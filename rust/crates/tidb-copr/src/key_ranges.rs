@@ -199,7 +199,10 @@ impl KeyRanges {
     pub fn split(&self, key: &Key) -> (Self, Self) {
         let key = key.as_bytes();
         let (index, range) = self.split_position(key);
-        (self.split_left(index, range, key), self.split_right(index, range, key))
+        (
+            self.split_left(index, range, key),
+            self.split_right(index, range, key),
+        )
     }
 
     pub(crate) fn split_for_paging(&self, key: &[u8], descending: bool) -> Self {
@@ -222,7 +225,9 @@ impl KeyRanges {
         } else {
             self.split_with_boundaries(ends_before)
         };
-        let range = self.get(index).filter(|range| key > range.start_key.as_bytes());
+        let range = self
+            .get(index)
+            .filter(|range| key > range.start_key.as_bytes());
         (index, range)
     }
 

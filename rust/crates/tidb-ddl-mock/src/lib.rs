@@ -26,14 +26,11 @@ use tidb_ddl_systable::{DdlSession, Manager, SystemTableManagerError};
 use tidb_model::JobW;
 
 type ReloadCall = Box<dyn FnOnce() -> Result<(), String> + Send>;
-type JobCall =
-    Box<dyn FnOnce(i64) -> Result<JobW, SystemTableManagerError> + Send>;
+type JobCall = Box<dyn FnOnce(i64) -> Result<JobW, SystemTableManagerError> + Send>;
 type BytesCall =
     Box<dyn FnOnce(&DdlSession, i64) -> Result<Vec<u8>, SystemTableManagerError> + Send>;
-type I64Call =
-    Box<dyn FnOnce(i64) -> Result<i64, SystemTableManagerError> + Send>;
-type BoolCall =
-    Box<dyn FnOnce(i64) -> Result<bool, SystemTableManagerError> + Send>;
+type I64Call = Box<dyn FnOnce(i64) -> Result<i64, SystemTableManagerError> + Send>;
+type BoolCall = Box<dyn FnOnce(i64) -> Result<bool, SystemTableManagerError> + Send>;
 
 /// Native recorder for generated Go `MockSchemaLoader`.
 #[derive(Default)]
@@ -148,9 +145,7 @@ impl MockManagerRecorder<'_> {
     /// Records one expected Go `GetJobByID` call.
     pub fn get_job_by_id(
         self,
-        call: impl FnOnce(i64) -> Result<JobW, SystemTableManagerError>
-            + Send
-            + 'static,
+        call: impl FnOnce(i64) -> Result<JobW, SystemTableManagerError> + Send + 'static,
     ) {
         self.mock
             .job_calls
@@ -162,9 +157,7 @@ impl MockManagerRecorder<'_> {
     /// Records one expected Go `GetJobBytesByIDWithSe` call.
     pub fn get_job_bytes_by_id_with_se(
         self,
-        call: impl FnOnce(&DdlSession, i64) -> Result<Vec<u8>, SystemTableManagerError>
-            + Send
-            + 'static,
+        call: impl FnOnce(&DdlSession, i64) -> Result<Vec<u8>, SystemTableManagerError> + Send + 'static,
     ) {
         self.mock
             .bytes_calls
@@ -176,9 +169,7 @@ impl MockManagerRecorder<'_> {
     /// Records one expected Go `GetMDLVer` call.
     pub fn get_mdl_version(
         self,
-        call: impl FnOnce(i64) -> Result<i64, SystemTableManagerError>
-            + Send
-            + 'static,
+        call: impl FnOnce(i64) -> Result<i64, SystemTableManagerError> + Send + 'static,
     ) {
         self.mock
             .mdl_calls
@@ -190,9 +181,7 @@ impl MockManagerRecorder<'_> {
     /// Records one expected Go `GetMinJobID` call.
     pub fn get_min_job_id(
         self,
-        call: impl FnOnce(i64) -> Result<i64, SystemTableManagerError>
-            + Send
-            + 'static,
+        call: impl FnOnce(i64) -> Result<i64, SystemTableManagerError> + Send + 'static,
     ) {
         self.mock
             .min_calls
@@ -204,9 +193,7 @@ impl MockManagerRecorder<'_> {
     /// Records one expected Go `HasFlashbackClusterJob` call.
     pub fn has_flashback_cluster_job(
         self,
-        call: impl FnOnce(i64) -> Result<bool, SystemTableManagerError>
-            + Send
-            + 'static,
+        call: impl FnOnce(i64) -> Result<bool, SystemTableManagerError> + Send + 'static,
     ) {
         self.mock
             .flashback_calls
@@ -217,10 +204,7 @@ impl MockManagerRecorder<'_> {
 }
 
 impl Manager for MockManager {
-    fn get_job_by_id(
-        &self,
-        job_id: i64,
-    ) -> Result<JobW, SystemTableManagerError> {
+    fn get_job_by_id(&self, job_id: i64) -> Result<JobW, SystemTableManagerError> {
         self.job_calls
             .lock()
             .unwrap()
@@ -240,10 +224,7 @@ impl Manager for MockManager {
             .expect("unexpected GetJobBytesByIDWithSe call")(se, job_id)
     }
 
-    fn get_mdl_ver(
-        &self,
-        job_id: i64,
-    ) -> Result<i64, SystemTableManagerError> {
+    fn get_mdl_ver(&self, job_id: i64) -> Result<i64, SystemTableManagerError> {
         self.mdl_calls
             .lock()
             .unwrap()
@@ -251,10 +232,7 @@ impl Manager for MockManager {
             .expect("unexpected GetMDLVer call")(job_id)
     }
 
-    fn get_min_job_id(
-        &self,
-        previous_min_job_id: i64,
-    ) -> Result<i64, SystemTableManagerError> {
+    fn get_min_job_id(&self, previous_min_job_id: i64) -> Result<i64, SystemTableManagerError> {
         self.min_calls
             .lock()
             .unwrap()
@@ -262,10 +240,7 @@ impl Manager for MockManager {
             .expect("unexpected GetMinJobID call")(previous_min_job_id)
     }
 
-    fn has_flashback_cluster_job(
-        &self,
-        min_job_id: i64,
-    ) -> Result<bool, SystemTableManagerError> {
+    fn has_flashback_cluster_job(&self, min_job_id: i64) -> Result<bool, SystemTableManagerError> {
         self.flashback_calls
             .lock()
             .unwrap()

@@ -19,22 +19,37 @@ fn distinct_aggregate_forms() {
 
     // COUNT vs COUNT(DISTINCT): 3 rows but 2 distinct a values.
     assert_eq!(
-        rows(&mut session, "select count(a), count(distinct a) from t where g = 1"),
+        rows(
+            &mut session,
+            "select count(a), count(distinct a) from t where g = 1"
+        ),
         "3|2"
     );
 
     // SUM vs SUM(DISTINCT): 4 total but 3 distinct. SUM folds to a DECIMAL,
     // so assert the digit bytes ('4' = 52, '3' = 51).
-    let sums = rows(&mut session, "select sum(a), sum(distinct a) from t where g = 1");
+    let sums = rows(
+        &mut session,
+        "select sum(a), sum(distinct a) from t where g = 1",
+    );
     assert!(sums.contains("52"), "{sums}");
     assert!(sums.contains("51"), "{sums}");
 
     // Multi-column DISTINCT counts distinct TUPLES: (1,10)x2 + (2,20) -> 2.
-    assert_eq!(rows(&mut session, "select count(distinct a, b) from t where g = 1"), "2");
+    assert_eq!(
+        rows(
+            &mut session,
+            "select count(distinct a, b) from t where g = 1"
+        ),
+        "2"
+    );
 
     // The semantics hold under GROUP BY.
     assert_eq!(
-        rows(&mut session, "select g, count(distinct a) from t group by g order by g"),
+        rows(
+            &mut session,
+            "select g, count(distinct a) from t group by g order by g"
+        ),
         "1|2;2|2"
     );
 }

@@ -3,12 +3,15 @@
 use std::collections::HashMap;
 use std::sync::atomic::AtomicUsize;
 
-use super::super::api::{affinity_group_by_id_path, affinity_group_policy_by_id_path, config_with_ttl_seconds, AFFINITY_GROUPS, HOT_HISTORY};
+use super::super::api::{
+    affinity_group_by_id_path, affinity_group_policy_by_id_path, config_with_ttl_seconds,
+    AFFINITY_GROUPS, HOT_HISTORY,
+};
 use super::super::interface::{with_inherit_policy_from, with_skip_exist_check};
-use super::super::types::AffinityGroupKeyRange;
 use super::super::testutil::{
     new_client_with_mock_service_discovery, new_http_client_with_request_checker,
 };
+use super::super::types::AffinityGroupKeyRange;
 use super::super::types::HistoryHotRegionsRequest;
 use super::*;
 
@@ -255,7 +258,13 @@ impl RoundTripper for JsonTestTransport {
 }
 
 // Go `newJSONTestClient`.
-fn new_json_test_client(name: &str, method: &'static str, uri: &str, want_body: &str, response: &str) -> Client {
+fn new_json_test_client(
+    name: &str,
+    method: &'static str,
+    uri: &str,
+    want_body: &str,
+    response: &str,
+) -> Client {
     let transport = Arc::new(JsonTestTransport {
         method,
         uri: uri.to_owned(),
@@ -286,7 +295,10 @@ async fn test_config_with_trailing_slash() {
             assert_eq!(req.method.as_str(), "POST");
             recorder.lock().unwrap().push(req.url.clone());
             let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
-            assert_eq!(body, serde_json::json!({"schedule.leader-schedule-limit": 8}));
+            assert_eq!(
+                body,
+                serde_json::json!({"schedule.leader-schedule-limit": 8})
+            );
             Ok(())
         });
         let c = new_client_with_mock_service_discovery(
@@ -296,9 +308,16 @@ async fn test_config_with_trailing_slash() {
         )
         .unwrap();
         let mut config = HashMap::new();
-        config.insert("schedule.leader-schedule-limit".to_owned(), serde_json::json!(8));
+        config.insert(
+            "schedule.leader-schedule-limit".to_owned(),
+            serde_json::json!(8),
+        );
         c.set_config(&config, Some(5.0)).await.unwrap();
-        assert_eq!(*seen.lock().unwrap(), [format!("http://pd{request_path}")], "{suffix}");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [format!("http://pd{request_path}")],
+            "{suffix}"
+        );
         c.close().await;
     }
 }
@@ -313,7 +332,10 @@ async fn test_update_affinity_group_policy() {
         r#"{"balance_policy":"fixed"}"#,
         r#"{"id":"_tidb_t_1","balance_policy":"fixed"}"#,
     );
-    let state = c.update_affinity_group_policy("_tidb_t_1", "fixed").await.unwrap();
+    let state = c
+        .update_affinity_group_policy("_tidb_t_1", "fixed")
+        .await
+        .unwrap();
     assert_eq!(state.id, "_tidb_t_1");
     assert_eq!(state.balance_policy, "fixed");
     c.close().await;
@@ -330,7 +352,10 @@ async fn test_update_affinity_group_policies() {
         r#"{"affinity_groups":{"_tidb_pt_1_p2":{"id":"_tidb_pt_1_p2","balance_policy":"fixed"},"_tidb_pt_1_p3":{"id":"_tidb_pt_1_p3","balance_policy":"fixed"}}}"#,
     );
     let states = c
-        .update_affinity_group_policies(&["_tidb_pt_1_p2".to_owned(), "_tidb_pt_1_p3".to_owned()], "fixed")
+        .update_affinity_group_policies(
+            &["_tidb_pt_1_p2".to_owned(), "_tidb_pt_1_p3".to_owned()],
+            "fixed",
+        )
         .await
         .unwrap();
     assert_eq!(states.len(), 2);
@@ -350,17 +375,25 @@ async fn test_create_affinity_groups_with_inherit_policy_from() {
             "_tidb_t_3":{"ranges":[{"start_key":"Yg==","end_key":"Yw=="}]}}}"#,
         r#"{"affinity_groups":{}}"#,
     );
-    let range = |start: &[u8], end: &[u8]| AffinityGroupKeyRange { start_key: start.to_vec(), end_key: end.to_vec() };
+    let range = |start: &[u8], end: &[u8]| AffinityGroupKeyRange {
+        start_key: start.to_vec(),
+        end_key: end.to_vec(),
+    };
     let groups: HashMap<String, Vec<AffinityGroupKeyRange>> = [
         ("_tidb_t_2".to_owned(), vec![range(b"a", b"b")]),
         ("_tidb_t_3".to_owned(), vec![range(b"b", b"c")]),
     ]
     .into_iter()
     .collect();
-    let sources: HashMap<String, String> = [("_tidb_t_2".to_owned(), "_tidb_t_1".to_owned())].into_iter().collect();
-    c.create_affinity_groups(&groups, &[with_skip_exist_check(), with_inherit_policy_from(sources)])
-        .await
-        .unwrap();
+    let sources: HashMap<String, String> = [("_tidb_t_2".to_owned(), "_tidb_t_1".to_owned())]
+        .into_iter()
+        .collect();
+    c.create_affinity_groups(
+        &groups,
+        &[with_skip_exist_check(), with_inherit_policy_from(sources)],
+    )
+    .await
+    .unwrap();
     c.close().await;
 }
 
@@ -374,7 +407,10 @@ async fn test_get_affinity_groups_by_prefix() {
         "",
         r#"{"affinity_groups":{"_tidb_ks1_pt_100_p101":{"id":"_tidb_ks1_pt_100_p101"}}}"#,
     );
-    let groups = c.get_affinity_groups_by_prefix("_tidb_ks1_pt_100_p").await.unwrap();
+    let groups = c
+        .get_affinity_groups_by_prefix("_tidb_ks1_pt_100_p")
+        .await
+        .unwrap();
     assert_eq!(groups.len(), 1);
     assert!(groups.contains_key("_tidb_ks1_pt_100_p101"));
     c.close().await;
@@ -386,12 +422,19 @@ fn test_affinity_group_path_escaping() {
     for (id, escaped) in [
         ("group", "group"),
         ("g1?force=true", "g1%3Fforce=true"),
-        ("../affinity-groups?force=true", "..%2Faffinity-groups%3Fforce=true"),
+        (
+            "../affinity-groups?force=true",
+            "..%2Faffinity-groups%3Fforce=true",
+        ),
         ("a/b#c% d", "a%2Fb%23c%25%20d"),
     ] {
         let path = format!("{AFFINITY_GROUPS}/{escaped}");
         assert_eq!(affinity_group_by_id_path(id), path, "{id}");
-        assert_eq!(affinity_group_policy_by_id_path(id), format!("{path}/policy"), "{id}");
+        assert_eq!(
+            affinity_group_policy_by_id_path(id),
+            format!("{path}/policy"),
+            "{id}"
+        );
     }
 }
 
@@ -399,24 +442,43 @@ fn test_affinity_group_path_escaping() {
 #[tokio::test]
 async fn test_affinity_group_path_validation() {
     let valid_id = format!("Group_1-{}", "g".repeat(56));
-    for (method, suffix, case) in [("GET", "", 0), ("PUT", "", 1), ("PATCH", "/policy", 2), ("DELETE", "", 3), ("DELETE", "?force=true", 4)] {
+    for (method, suffix, case) in [
+        ("GET", "", 0),
+        ("PUT", "", 1),
+        ("PATCH", "/policy", 2),
+        ("DELETE", "", 3),
+        ("DELETE", "?force=true", 4),
+    ] {
         let calls = Arc::new(AtomicUsize::new(0));
-        let (counter, expected) = (calls.clone(), format!("/pd/api/v2/affinity-groups/{valid_id}{suffix}"));
+        let (counter, expected) = (
+            calls.clone(),
+            format!("/pd/api/v2/affinity-groups/{valid_id}{suffix}"),
+        );
         let transport = new_http_client_with_request_checker(move |req| {
             counter.fetch_add(1, Ordering::SeqCst);
             assert_eq!(req.method.as_str(), method);
             assert_eq!(req.url.trim_start_matches("http://127.0.0.1"), expected);
             Ok(())
         });
-        let c = new_client_with_mock_service_discovery("affinity-path", &["http://127.0.0.1".to_owned()], vec![with_http_client(transport)])
-            .unwrap();
+        let c = new_client_with_mock_service_discovery(
+            "affinity-path",
+            &["http://127.0.0.1".to_owned()],
+            vec![with_http_client(transport)],
+        )
+        .unwrap();
         let send = |id: String| {
             let c = c.clone();
             async move {
                 match case {
                     0 => c.get_affinity_group(&id).await.map(|_| ()),
-                    1 => c.update_affinity_group_peers(&id, 1, &[1]).await.map(|_| ()),
-                    2 => c.update_affinity_group_policy(&id, "fixed").await.map(|_| ()),
+                    1 => c
+                        .update_affinity_group_peers(&id, 1, &[1])
+                        .await
+                        .map(|_| ()),
+                    2 => c
+                        .update_affinity_group_policy(&id, "fixed")
+                        .await
+                        .map(|_| ()),
                     3 => c.delete_affinity_group(&id, false).await,
                     _ => c.delete_affinity_group(&id, true).await,
                 }
@@ -424,9 +486,16 @@ async fn test_affinity_group_path_validation() {
         };
         let error = send(String::new()).await.unwrap_err().to_string();
         assert!(error.contains("group ID must not be empty"), "{error}");
-        for id in ["g/", "../g", "a/b", "../a?force=true#% b", "a b", "g\n"].map(str::to_owned).into_iter().chain([format!("{valid_id}g")]) {
+        for id in ["g/", "../g", "a/b", "../a?force=true#% b", "a b", "g\n"]
+            .map(str::to_owned)
+            .into_iter()
+            .chain([format!("{valid_id}g")])
+        {
             let error = send(id.clone()).await.unwrap_err().to_string();
-            assert!(error.contains("invalid group ID"), "{method} {id:?}: {error}");
+            assert!(
+                error.contains("invalid group ID"),
+                "{method} {id:?}: {error}"
+            );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         send(valid_id.clone()).await.unwrap();

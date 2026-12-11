@@ -8,10 +8,7 @@ use tidb_session::Session;
 use crate::support::integer_rows as rows;
 
 fn error(session: &mut Session, sql: &str) -> String {
-    session
-        .run(sql)
-        .expect_err(sql)
-        .to_string()
+    session.run(sql).expect_err(sql).to_string()
 }
 
 #[test]
@@ -19,10 +16,7 @@ fn use_and_drop_database_errors() {
     let mut session = Session::new();
 
     // USE on a missing database: 1049.
-    assert_eq!(
-        error(&mut session, "use nope"),
-        "Unknown database 'nope'"
-    );
+    assert_eq!(error(&mut session, "use nope"), "Unknown database 'nope'");
 
     // The full lifecycle inside a real schema.
     session.run("create database probe_db").unwrap();

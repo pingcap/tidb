@@ -30,8 +30,7 @@ use tidb_server::{resolve_server_tls, ClientStream, MysqlServerTls};
 
 fn tls_config(cert: Option<&Path>, key: Option<&Path>, auto_tls: bool) -> tidb_server::NodeConfig {
     let mut config =
-        tidb_server::parse_node_config(["tidb-server", "--store", "unistore"])
-            .unwrap();
+        tidb_server::parse_node_config(["tidb-server", "--store", "unistore"]).unwrap();
     config.ssl_cert = cert.map(Path::to_owned);
     config.ssl_key = key.map(Path::to_owned);
     config.auto_tls = auto_tls;

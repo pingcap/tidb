@@ -16,14 +16,14 @@
 
 use std::collections::BTreeSet;
 
-use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::predicates::is_mutable_effects_expr;
 use tidb_expr::expression::Expression;
+use tidb_expression_aggregation::ByItems;
 
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
-use tidb_planner_core_operator_logicalop::{LogicalPlan};
-use tidb_planner_core_base::{PlanError};
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 /// Go `OrderAwareJoinReorder`.
 pub struct OrderAwareJoinReorder;
@@ -324,16 +324,16 @@ fn rewrite_ordering_for_projection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_planner_core_base::LogicalJoinType;
-    use tidb_planner_core_operator_logicalop::data_source::DataSource;
-    use tidb_planner_core_operator_logicalop::join::LogicalJoin;
-    use tidb_planner_core_operator_logicalop::topn::LogicalTopN;
-    use tidb_planner_core_operator_logicalop::BaseLogicalPlan;
-    use tidb_planner_core_base::PlanIdAllocator;
     use tidb_datatype::{
         FieldName, FieldNameMetadata, FieldType, FieldTypeCode, IdentifierMetadata,
     };
     use tidb_expr::schema::Schema;
+    use tidb_planner_core_base::LogicalJoinType;
+    use tidb_planner_core_base::PlanIdAllocator;
+    use tidb_planner_core_operator_logicalop::data_source::DataSource;
+    use tidb_planner_core_operator_logicalop::join::LogicalJoin;
+    use tidb_planner_core_operator_logicalop::topn::LogicalTopN;
+    use tidb_planner_core_operator_logicalop::BaseLogicalPlan;
 
     fn column(id: i64) -> Column {
         let mut column = Column::new(id, FieldType::new(FieldTypeCode::LongLong));
@@ -370,7 +370,8 @@ mod tests {
                     name: tidb_ast::CiString::new("a"),
                     offset: 0,
                     ..tidb_model::IndexColumn::default()
-                }].into(),
+                }]
+                .into(),
                 ..tidb_model::IndexInfo::default()
             })]);
         }

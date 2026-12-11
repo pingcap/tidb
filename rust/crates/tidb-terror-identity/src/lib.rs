@@ -90,12 +90,19 @@ impl Registry {
             if let Some(description) = descriptions.get(&class) {
                 classes_by_description.insert(description.clone(), class);
             }
-            codes.entry(class).or_default().insert(TerrorCode::new(code));
+            codes
+                .entry(class)
+                .or_default()
+                .insert(TerrorCode::new(code));
         }
         Self {
             descriptions,
             lookup: ErrorCodeLookup {
-                longest_description: classes_by_description.keys().map(String::len).max().unwrap_or(0),
+                longest_description: classes_by_description
+                    .keys()
+                    .map(String::len)
+                    .max()
+                    .unwrap_or(0),
                 classes_by_description,
                 codes,
             },
@@ -141,7 +148,6 @@ pub fn register_error_class(class_code: isize, description: impl Into<String>) -
     class
 }
 
-
 /// Reports whether error-code registration is frozen.
 pub fn registration_frozen() -> bool {
     FROZEN_LOOKUP.get().is_some()
@@ -160,8 +166,12 @@ pub fn register_error_code(class: TerrorClass, code: TerrorCode) {
         .get(&class)
         .cloned()
         .unwrap_or_default();
-    registry.lookup.longest_description = registry.lookup.longest_description.max(description.len());
-    registry.lookup.classes_by_description.insert(description, class);
+    registry.lookup.longest_description =
+        registry.lookup.longest_description.max(description.len());
+    registry
+        .lookup
+        .classes_by_description
+        .insert(description, class);
     registry.lookup.codes.entry(class).or_default().insert(code);
 }
 
@@ -180,12 +190,13 @@ pub fn class_for_rfc_code(rfc_code: &str) -> Option<TerrorClass> {
     }
     with_lookup(|lookup| {
         // A colon beyond the longest registered description cannot name a class.
-        let limit = bytes.len().min(lookup.longest_description.saturating_add(1));
+        let limit = bytes
+            .len()
+            .min(lookup.longest_description.saturating_add(1));
         let end = memchr::memchr(b':', &bytes[..limit])?;
         lookup.classes_by_description.get(&rfc_code[..end]).copied()
     })
 }
-
 
 /// Freezes registration (the tail of Go's `RegisterFinish`).
 pub fn freeze_registration() {
@@ -195,7 +206,12 @@ pub fn freeze_registration() {
 
 /// Whether `code` was registered under `class`.
 pub fn is_registered_code(class: TerrorClass, code: TerrorCode) -> bool {
-    with_lookup(|lookup| lookup.codes.get(&class).is_some_and(|codes| codes.contains(&code)))
+    with_lookup(|lookup| {
+        lookup
+            .codes
+            .get(&class)
+            .is_some_and(|codes| codes.contains(&code))
+    })
 }
 
 /// A code within one [`TerrorClass`].
@@ -324,7 +340,6 @@ impl TerrorClass {
             .cloned()
             .unwrap_or_else(|| self.code().to_string())
     }
-
 }
 
 impl fmt::Display for TerrorClass {
@@ -416,4 +431,3 @@ mod tests {
         assert!(!is_registered_code(class, TerrorCode::new(60_002)));
     }
 }
-

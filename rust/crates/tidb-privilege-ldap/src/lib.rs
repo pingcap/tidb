@@ -34,5 +34,5 @@ pub use consts::{
     SASL_AUTH_METHOD_GSSAPI, SASL_AUTH_METHOD_SCRAM_SHA1, SASL_AUTH_METHOD_SCRAM_SHA256,
 };
 pub use ldap_common::LdapAuthImpl;
-pub use sasl::{LDAP_SASL_AUTH_IMPL, LdapSaslAuthImpl};
-pub use simple::{LDAP_SIMPLE_AUTH_IMPL, LdapSimpleAuthImpl};
+pub use sasl::{LdapSaslAuthImpl, LDAP_SASL_AUTH_IMPL};
+pub use simple::{LdapSimpleAuthImpl, LDAP_SIMPLE_AUTH_IMPL};

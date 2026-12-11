@@ -177,8 +177,8 @@ pub(super) fn eval(
                 return trim_cells(function, ctx, input, result);
             }
         }
-        Left | LeftUtf8 | Right | RightUtf8 | Substring2Args | Substring2ArgsUtf8 | Substring3Args
-        | Substring3ArgsUtf8 => {
+        Left | LeftUtf8 | Right | RightUtf8 | Substring2Args | Substring2ArgsUtf8
+        | Substring3Args | Substring3ArgsUtf8 => {
             if let Some(args) = slice_arguments(function) {
                 return slice_strings(function.pb_code(), args, ctx, input, result);
             }
@@ -188,7 +188,11 @@ pub(super) fn eval(
                 .args
                 .iter()
                 .map(|arg| arg.static_type().map(FieldType::eval_type))
-                .eq([Some(EvalType::String), Some(EvalType::String), Some(EvalType::Int)]) =>
+                .eq([
+                    Some(EvalType::String),
+                    Some(EvalType::String),
+                    Some(EvalType::Int),
+                ]) =>
         {
             return substring_index(function, ctx, input, result);
         }
@@ -220,52 +224,59 @@ fn string_integer_result(
     let argument = &function.args[0];
     let signature = function.pb_code();
     let num_rows = input.num_rows();
-    vec_eval::with_argument_column(argument, EvalType::String, ctx, input, |column, selection| {
-        let rows = (0..num_rows).map(|row| selection.map_or(row, |selection| selection[row]));
-        let cells = column.raw_cells();
-        if matches!(signature, Length | CharLength | BitLength) {
-            if selection.is_none() {
-                result.resize_int64(num_rows, false);
-                result.merge_nulls(&[column]);
-                result.with_fixed_cells_mut(|values, bitmap| {
-                    if signature == BitLength {
-                        cells.write_variable_lengths::<8>(values, bitmap);
-                    } else {
-                        cells.write_variable_lengths::<1>(values, bitmap);
-                    }
-                });
+    vec_eval::with_argument_column(
+        argument,
+        EvalType::String,
+        ctx,
+        input,
+        |column, selection| {
+            let rows = (0..num_rows).map(|row| selection.map_or(row, |selection| selection[row]));
+            let cells = column.raw_cells();
+            if matches!(signature, Length | CharLength | BitLength) {
+                if selection.is_none() {
+                    result.resize_int64(num_rows, false);
+                    result.merge_nulls(&[column]);
+                    result.with_fixed_cells_mut(|values, bitmap| {
+                        if signature == BitLength {
+                            cells.write_variable_lengths::<8>(values, bitmap);
+                        } else {
+                            cells.write_variable_lengths::<1>(values, bitmap);
+                        }
+                    });
+                    return;
+                }
+                let scale = if signature == BitLength { 8 } else { 1 };
+                result.write_int64_rows(rows.map(|row| {
+                    (!column.is_null(row)).then(|| column.get_raw_length(row) as i64 * scale)
+                }));
                 return;
             }
-            let scale = if signature == BitLength { 8 } else { 1 };
-            result.write_int64_rows(rows.map(|row| {
-                (!column.is_null(row)).then(|| column.get_raw_length(row) as i64 * scale)
-            }));
-            return;
-        }
 
-        let bytes_at = cells.variable_cells();
-        let bitmap = cells.not_null_bitmap();
-        let values = rows.map(|row| (bitmap[row >> 3] & (1 << (row & 7)) != 0).then(|| bytes_at(row)));
-        match signature {
-            Ascii => result.write_int64_rows(values.map(|value| {
-                value.map(|bytes| i64::from(bytes.first().copied().unwrap_or(0)))
-            })),
-            CharLengthUtf8 => result.write_int64_rows(values.map(|value| {
-                value.map(|bytes| crate::build::go_utf8_rune_count(bytes) as i64)
-            })),
-            Ord => {
-                let charset = argument
-                    .static_type()
-                    .expect("typed string argument")
-                    .charset_name();
-                let encoding = tidb_charset::find_encoding(charset);
-                result.write_int64_rows(values.map(|value| {
-                    value.map(|bytes| crate::string_fn::ord_in_encoding(bytes, encoding))
-                }));
+            let bytes_at = cells.variable_cells();
+            let bitmap = cells.not_null_bitmap();
+            let values =
+                rows.map(|row| (bitmap[row >> 3] & (1 << (row & 7)) != 0).then(|| bytes_at(row)));
+            match signature {
+                Ascii => result.write_int64_rows(values.map(|value| {
+                    value.map(|bytes| i64::from(bytes.first().copied().unwrap_or(0)))
+                })),
+                CharLengthUtf8 => result.write_int64_rows(values.map(|value| {
+                    value.map(|bytes| crate::build::go_utf8_rune_count(bytes) as i64)
+                })),
+                Ord => {
+                    let charset = argument
+                        .static_type()
+                        .expect("typed string argument")
+                        .charset_name();
+                    let encoding = tidb_charset::find_encoding(charset);
+                    result.write_int64_rows(values.map(|value| {
+                        value.map(|bytes| crate::string_fn::ord_in_encoding(bytes, encoding))
+                    }));
+                }
+                _ => unreachable!("unary string integer signature"),
             }
-            _ => unreachable!("unary string integer signature"),
-        }
-    })
+        },
+    )
 }
 
 fn case_convert<const UPPER: bool>(
@@ -297,24 +308,25 @@ fn case_convert<const UPPER: bool>(
             return;
         }
 
-        let append: Result<(), std::convert::Infallible> = result.try_append_byte_rows(rows, |row, out| {
-            let row = selection.map_or(row, |selection| selection[row]);
-            if cells.is_null(row) {
-                return Ok(false);
-            }
-            let bytes = bytes_at(row);
-            let text = match simdutf8::basic::from_utf8(bytes) {
-                Ok(text) => Cow::Borrowed(text),
-                Err(_) => Cow::Owned(tidb_goruntime::decode_go_utf8_lossy(bytes)),
-            };
-            let output = if UPPER {
-                encoding.to_upper_cow(&text)
-            } else {
-                encoding.to_lower_cow(&text)
-            };
-            out.append(output.as_bytes());
-            Ok(true)
-        });
+        let append: Result<(), std::convert::Infallible> =
+            result.try_append_byte_rows(rows, |row, out| {
+                let row = selection.map_or(row, |selection| selection[row]);
+                if cells.is_null(row) {
+                    return Ok(false);
+                }
+                let bytes = bytes_at(row);
+                let text = match simdutf8::basic::from_utf8(bytes) {
+                    Ok(text) => Cow::Borrowed(text),
+                    Err(_) => Cow::Owned(tidb_goruntime::decode_go_utf8_lossy(bytes)),
+                };
+                let output = if UPPER {
+                    encoding.to_upper_cow(&text)
+                } else {
+                    encoding.to_lower_cow(&text)
+                };
+                out.append(output.as_bytes());
+                Ok(true)
+            });
         match append {
             Ok(()) => {}
             Err(never) => match never {},
@@ -419,9 +431,7 @@ fn slice_arguments(
         {
             (value, position, Some(length))
         }
-        [value, position]
-            if !matches!(function.pb_code(), Substring3Args | Substring3ArgsUtf8) =>
-        {
+        [value, position] if !matches!(function.pb_code(), Substring3Args | Substring3ArgsUtf8) => {
             (value, position, None)
         }
         _ => return None,
@@ -556,7 +566,9 @@ fn replace(
     let mut output = Vec::new();
     result.reserve_string(input.num_rows());
     for row in 0..input.num_rows() {
-        let (Some(value), Some(from), Some(to)) = (value.bytes(row), from.bytes(row), to.bytes(row)) else {
+        let (Some(value), Some(from), Some(to)) =
+            (value.bytes(row), from.bytes(row), to.bytes(row))
+        else {
             result.append_null();
             continue;
         };
@@ -1331,9 +1343,7 @@ fn format_number(
         };
         let locale_text;
         let style = if let Some(locales) = &locale {
-            locale_text = locales
-                .bytes(row)
-                .map(tidb_hack::raw_bytes::bytes_to_str);
+            locale_text = locales.bytes(row).map(tidb_hack::raw_bytes::bytes_to_str);
             format_locale(locale_text.as_deref(), ctx)
         } else {
             default_style
@@ -1621,12 +1631,8 @@ fn copy_insert_noops(
     rows: usize,
     result: &mut Column,
 ) -> bool {
-    let [
-        (source, None),
-        (position, None),
-        (length, None),
-        (replacement, None),
-    ] = args.map(vec_eval::ReadArgument::source)
+    let [(source, None), (position, None), (length, None), (replacement, None)] =
+        args.map(vec_eval::ReadArgument::source)
     else {
         return false;
     };
@@ -1698,7 +1704,12 @@ fn concat(
     }
     let columns: Vec<_> = args.iter().map(vec_eval::ReadArgument::cells).collect();
     result.append_byte_rows(lengths.into_iter().enumerate().map(|(row, length)| {
-        length.map(|length| (length, columns.iter().map(move |column| column.bytes(row).unwrap())))
+        length.map(|length| {
+            (
+                length,
+                columns.iter().map(move |column| column.bytes(row).unwrap()),
+            )
+        })
     }));
     Ok(())
 }
@@ -1763,7 +1774,9 @@ fn trim_cells(
     result.reserve_string(input.num_rows());
     result.append_byte_rows((0..input.num_rows()).map(|row| {
         let bytes = bytes.bytes(row)?;
-        let remove = remove.as_ref().map_or(Some(b" ".as_slice()), |cell| cell.bytes(row))?;
+        let remove = remove
+            .as_ref()
+            .map_or(Some(b" ".as_slice()), |cell| cell.bytes(row))?;
         let direction = direction.as_ref().map_or(Some(1), |cell| cell.int64(row))?;
         let range = crate::string_fn::trim_range(bytes, remove, trim_direction(direction));
         Some((range.len(), std::iter::once(&bytes[range])))
@@ -1909,7 +1922,9 @@ fn find_in_set(
     let collation = function.derived_collation();
     if function.args[1].const_level() >= crate::expression::ConstLevel::ONLY_IN_CONTEXT {
         let lookup = function
-            .extra.get_or_init().find_in_set_cache
+            .extra
+            .get_or_init()
+            .find_in_set_cache
             .get_or_init_cache(ctx.context_id(), || {
                 let list = function.args[1].eval(ctx, tidb_chunk::row::Row::empty())?;
                 crate::builtin_ext::build_find_in_set_lookup(&list, collation)
@@ -1996,7 +2011,11 @@ fn repeat(
         return Ok(());
     }
     result.reserve_string(rows);
-    if within_limits && raw_counts.iter().all(|&count| i64::from_ne_bytes(count) <= 1) {
+    if within_limits
+        && raw_counts
+            .iter()
+            .all(|&count| i64::from_ne_bytes(count) <= 1)
+    {
         result.append_byte_rows((0..rows).map(|row| {
             let value = values.bytes(row)?;
             let count = i64::from_ne_bytes(*counts(row)?);
@@ -2355,7 +2374,9 @@ fn go_rune_slice_prefix(text: &str, width: usize) -> Result<(&[u8], usize), Eval
             go_64_next_slice_capacity_for_element(runes, 0, 4, GoSliceElementLayout::NoPointers)
         };
         if width > capacity {
-            return Err(EvalError::Unsupported("LPAD/RPAD rune slice exceeds capacity"));
+            return Err(EvalError::Unsupported(
+                "LPAD/RPAD rune slice exceeds capacity",
+            ));
         }
     }
     Ok((text.as_bytes(), width - runes))
@@ -2393,7 +2414,10 @@ fn space(
             let widths = cells.fixed_cells::<8>();
             result.reserve_string(rows);
             let direct_limit = ctx.max_allowed_packet().min(SPACES.len() as u64) as i64;
-            if widths.iter().all(|&width| i64::from_ne_bytes(width) <= direct_limit) {
+            if widths
+                .iter()
+                .all(|&width| i64::from_ne_bytes(width) <= direct_limit)
+            {
                 result.append_byte_rows((0..rows).map(|row| {
                     let row = selection.map_or(row, |selection| selection[row]);
                     (!cells.is_null(row)).then(|| {

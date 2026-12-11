@@ -413,21 +413,36 @@ fn test_random_panic_consume() {
     tk.must_exec("set @@tidb_init_chunk_size=1");
     tk.must_exec("drop table if exists t;");
     tk.must_exec("create table t(pk bigint primary key auto_random,a int, index idx(a));");
-    tk.must_exec("SPLIT TABLE t BETWEEN (-9223372036854775808) AND (9223372036854775807) REGIONS 50;");
+    tk.must_exec(
+        "SPLIT TABLE t BETWEEN (-9223372036854775808) AND (9223372036854775807) REGIONS 50;",
+    );
     for i in 0..=1000 {
         tk.must_exec(&format!("insert into t(a) values({i}),({i}),({i})"));
     }
     tk.must_exec("drop table if exists s;");
     tk.must_exec("create table s(pk bigint primary key auto_random,a int, b int, index idx(a));");
-    tk.must_exec("SPLIT TABLE s BETWEEN (-9223372036854775808) AND (9223372036854775807) REGIONS 50;");
+    tk.must_exec(
+        "SPLIT TABLE s BETWEEN (-9223372036854775808) AND (9223372036854775807) REGIONS 50;",
+    );
     for i in 0..=1000 {
-        tk.must_exec(&format!("insert into s(a,b) values({i},{i}),({i},{i}),({i},{i})"));
+        tk.must_exec(&format!(
+            "insert into s(a,b) values({i},{i}),({i},{i}),({i},{i})"
+        ));
     }
 
     let panic = r#"panic("ERROR 1105 (HY000): Out Of Memory Quota![conn=1]")"#;
-    let _agg = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic", &format!("5%{panic}"));
-    let _copr = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/ConsumeRandomPanic", &format!("3%{panic}"));
-    let _join = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic", &format!("3%{panic}"));
+    let _agg = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/aggregate/ConsumeRandomPanic",
+        &format!("5%{panic}"),
+    );
+    let _copr = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/copr/ConsumeRandomPanic",
+        &format!("3%{panic}"),
+    );
+    let _join = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic",
+        &format!("3%{panic}"),
+    );
 
     let sqls = [
         // Without index
@@ -470,7 +485,9 @@ fn test_random_panic_consume() {
             tk.must_exec(&format!("set @@tidb_merge_join_concurrency={concurrency}"));
             tk.must_exec(&format!("set @@tidb_streamagg_concurrency={concurrency}"));
             let dist_concurrency = random(15) + 1;
-            tk.must_exec(&format!("set @@tidb_distsql_scan_concurrency={dist_concurrency}"));
+            tk.must_exec(&format!(
+                "set @@tidb_distsql_scan_concurrency={dist_concurrency}"
+            ));
             let mut error = None;
             for _ in 0..1000 {
                 if let Err(err) = tk.exec(sql) {

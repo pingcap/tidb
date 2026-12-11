@@ -74,10 +74,12 @@ impl Version {
         let (version, metadata) = version.split_once('+').unwrap_or((version, ""));
         let (version, pre_release) = version.split_once('-').unwrap_or((version, ""));
         let mut parts = version.splitn(3, '.');
-        let (Some(major), Some(minor), Some(patch)) = (parts.next(), parts.next(), parts.next()) else {
+        let (Some(major), Some(minor), Some(patch)) = (parts.next(), parts.next(), parts.next())
+        else {
             return Err(format!("{version} is not in dotted-tri format"));
         };
-        validate_identifier(pre_release).map_err(|e| format!("failed to validate pre-release: {e}"))?;
+        validate_identifier(pre_release)
+            .map_err(|e| format!("failed to validate pre-release: {e}"))?;
         validate_identifier(metadata).map_err(|e| format!("failed to validate metadata: {e}"))?;
         let mut parsed = [0_i64; 3];
         for (i, part) in [major, minor, patch].into_iter().enumerate() {
@@ -230,7 +232,9 @@ fn recursive_compare(a: &[i64], b: &[i64]) -> i32 {
 /// Go `validateIdentifier`: `^[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*$` or empty.
 fn validate_identifier(id: &str) -> Result<(), String> {
     let valid = id.is_empty()
-        || id.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        || id.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
     if valid {
         Ok(())
     } else {

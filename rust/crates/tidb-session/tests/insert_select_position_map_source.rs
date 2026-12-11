@@ -7,10 +7,16 @@ use tidb_session::Session;
 use crate::support::quoted_string_integer_rows as rows;
 
 fn setup(session: &mut Session) {
-    session.run("create table src (x int, y varchar(4))").unwrap();
-    session.run("insert into src values (1, 'one'), (2, 'two')").unwrap();
+    session
+        .run("create table src (x int, y varchar(4))")
+        .unwrap();
+    session
+        .run("insert into src values (1, 'one'), (2, 'two')")
+        .unwrap();
     // dst declares its columns in the OPPOSITE order.
-    session.run("create table dst (b varchar(4), a int)").unwrap();
+    session
+        .run("create table dst (b varchar(4), a int)")
+        .unwrap();
 }
 
 #[test]

@@ -25,7 +25,9 @@ fn named_check_lifecycle() {
     assert!(error.to_string().contains("'pos_b' is violated"), "{error}");
 
     // NOT ENFORCED disables it.
-    session.run("alter table t alter check pos_b not enforced").unwrap();
+    session
+        .run("alter table t alter check pos_b not enforced")
+        .unwrap();
     session.run("insert into t values (2, -5)").unwrap();
 
     // Re-ENFORCING validates the EXISTING rows: row 2 violates -> 3819.
@@ -36,7 +38,9 @@ fn named_check_lifecycle() {
 
     // Removing the violating row lets the ALTER succeed...
     session.run("delete from t where a = 2").unwrap();
-    session.run("alter table t alter check pos_b enforced").unwrap();
+    session
+        .run("alter table t alter check pos_b enforced")
+        .unwrap();
     // ...and enforcement is back.
     let error = session
         .run("insert into t values (3, -6)")
@@ -46,5 +50,8 @@ fn named_check_lifecycle() {
     // DROP CHECK removes it entirely.
     session.run("alter table t drop check pos_b").unwrap();
     session.run("insert into t values (4, -7)").unwrap();
-    assert_eq!(rows(&mut session, "select a, b from t order by a"), "1|5;4|-7");
+    assert_eq!(
+        rows(&mut session, "select a, b from t order by a"),
+        "1|5;4|-7"
+    );
 }

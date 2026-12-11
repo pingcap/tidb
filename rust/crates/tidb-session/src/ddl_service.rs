@@ -25,8 +25,8 @@
 //! production node, and later the in-process tier, differ only in the service
 //! they hand in and in how they commit the open transaction.
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_driver_error::DriverError;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_sessionctx::StmtContext;
 
 use crate::Session;
@@ -129,21 +129,22 @@ impl Session {
         alter: &tidb_ast::AlterTableStmt,
     ) -> Result<(), DriverError> {
         let current_db = self.vars.current_db.clone();
-        let (database, name) =
-            tidb_infoschema::split_table_path_pub(&alter.name, &current_db)?;
+        let (database, name) = tidb_infoschema::split_table_path_pub(&alter.name, &current_db)?;
         let (database, name) = (database.to_owned(), name.to_owned());
         self.with_catalog_mut(|catalog| match catalog.table_in(&database, &name) {
             None => Err(DriverError::from(
                 tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
                     .gen_with_stack_by_args(&[(&database).into(), (&name).into()]),
             )),
-            Some(tidb_infoschema::TableEntry::View(_) | tidb_infoschema::TableEntry::Sequence(_)) => {
-                Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT.gen_with_stack_by_args(
-                        &[(&database).into(), (&name).into(), ("BASE TABLE").into()],
-                    ),
-                ))
-            }
+            Some(
+                tidb_infoschema::TableEntry::View(_) | tidb_infoschema::TableEntry::Sequence(_),
+            ) => Err(DriverError::from(
+                tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
+                    (&database).into(),
+                    (&name).into(),
+                    ("BASE TABLE").into(),
+                ]),
+            )),
             Some(_) => Ok(()),
         })
     }
@@ -167,7 +168,10 @@ impl tidb_executor::ddl_exec::DdlExecSession for Session {
         Session::current_database(self)
     }
 
-    fn validate_executor_ddl_references(&mut self, parsed: &tidb_ast::Stmt) -> Result<(), DriverError> {
+    fn validate_executor_ddl_references(
+        &mut self,
+        parsed: &tidb_ast::Stmt,
+    ) -> Result<(), DriverError> {
         Session::validate_executor_ddl_references(self, parsed)
     }
 
@@ -175,7 +179,11 @@ impl tidb_executor::ddl_exec::DdlExecSession for Session {
         Session::cluster_executor_lock_effect(self, parsed)
     }
 
-    fn finish_cluster_ddl_lock_effect(&mut self, effect: Self::LockEffect, created_id: Option<i64>) {
+    fn finish_cluster_ddl_lock_effect(
+        &mut self,
+        effect: Self::LockEffect,
+        created_id: Option<i64>,
+    ) {
         Session::finish_cluster_ddl_lock_effect(self, effect, created_id);
     }
 

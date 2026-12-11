@@ -23,11 +23,14 @@
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 
-use tidb_protocol::{PacketReader, PacketWriter, DEFAULT_MAX_ALLOWED_PACKET};
-use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
+use tidb_protocol::{PacketReader, PacketWriter, DEFAULT_MAX_ALLOWED_PACKET};
+use tidb_server::{
+    serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit,
+    ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext,
+};
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
@@ -132,14 +135,21 @@ fn handshake_response(user: &str, plugin: &str, auth: &[u8]) -> Vec<u8> {
 
 /// Logs in once and returns the first reply packet and how the connection
 /// ended.
-fn login(users: &ConfiguredUserStore, user: &str, plugin: &str, auth: &[u8]) -> (Vec<u8>, ConnectionExit) {
+fn login(
+    users: &ConfiguredUserStore,
+    user: &str,
+    plugin: &str,
+    auth: &[u8],
+) -> (Vec<u8>, ConnectionExit) {
     let (address, worker) = serve(users);
     let mut client = TcpStream::connect(address).unwrap();
     let mut reader = PacketReader::new(client.try_clone().unwrap());
     reader.set_sequence(0);
     reader.read_packet().unwrap();
     let mut writer = PacketWriter::with_sequence(&mut client, 1);
-    writer.write_packet(&handshake_response(user, plugin, auth)).unwrap();
+    writer
+        .write_packet(&handshake_response(user, plugin, auth))
+        .unwrap();
     writer.flush().unwrap();
     reader.set_sequence(2);
     let reply = reader.read_packet().unwrap();
@@ -183,7 +193,10 @@ fn a_migrated_session_logs_in_with_its_session_token_like_go() {
     // login succeeds even if the password expires now
     // `ALTER USER auth_session_token PASSWORD EXPIRE`, reloaded.
     users.accounts().replace_from(&registry_from_user_rows([
-        LoadedUser { password_expired: true, ..token_user },
+        LoadedUser {
+            password_expired: true,
+            ..token_user
+        },
         another_user,
     ]));
     let (reply, exit) = login(&users, "auth_session_token", NATIVE, &[]);

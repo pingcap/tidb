@@ -848,9 +848,7 @@ mod tests {
         );
         assert_eq!(
             compile_filter("(cn=a*b)").unwrap(),
-            [
-                0xa4, 12, 4, 2, b'c', b'n', 0x30, 6, 0x80, 1, b'a', 0x82, 1, b'b'
-            ]
+            [0xa4, 12, 4, 2, b'c', b'n', 0x30, 6, 0x80, 1, b'a', 0x82, 1, b'b']
         );
         // An injected second filter is extra at the end.
         assert_eq!(

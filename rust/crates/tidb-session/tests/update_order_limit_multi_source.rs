@@ -30,5 +30,6 @@ fn multi_table_update_joins_and_filters() {
     // Only the join row with label 'y' updates.
     assert_eq!(tk.affected_rows(), 1);
 
-    tk.must_query("select a, b from t order by a").check(["1 0", "2 5"]);
+    tk.must_query("select a, b from t order by a")
+        .check(["1 0", "2 5"]);
 }

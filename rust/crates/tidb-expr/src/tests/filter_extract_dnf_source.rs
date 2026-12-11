@@ -59,7 +59,8 @@ fn f(name: &str, args: Vec<Expression>) -> Expression {
         name,
         FieldType::new(FieldTypeCode::LongLong),
         args,
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 fn eq(column: &Expression, v: i64) -> Expression {

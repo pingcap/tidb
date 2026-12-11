@@ -189,9 +189,7 @@ fn removed_variable_check_ignores_unrecognized_options() {
 #[test]
 fn removed_variable_check_full_6_0_config_matches_source() {
     let conf = new_config();
-    let err = conf
-        .removed_variable_check(TIDB_6_0_CONFIG)
-        .unwrap_err();
+    let err = conf.removed_variable_check(TIDB_6_0_CONFIG).unwrap_err();
     assert_eq!(err, EXPECTED_6_0_ERROR);
 }
 
@@ -200,8 +198,6 @@ fn removed_variable_check_full_6_0_config_matches_source() {
 #[test]
 fn removed_variable_check_passes_on_example_config() {
     let conf = new_config();
-    conf.removed_variable_check(include_str!(
-        "../testdata/config.toml.example"
-    ))
-    .unwrap();
+    conf.removed_variable_check(include_str!("../testdata/config.toml.example"))
+        .unwrap();
 }

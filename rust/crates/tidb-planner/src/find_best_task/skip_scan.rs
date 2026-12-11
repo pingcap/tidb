@@ -32,14 +32,19 @@ const UNSPECIFIED_LENGTH: i64 = -1;
 /// the table. A prefix can span several regions and yield a representative
 /// row in each, so the global estimate can undercount both the scan's and
 /// the partial aggregation's rows.
-pub(super) fn estimate_skip_scan_ndv(ds: &DataSource, sort_items: &[SortItem], group_ndv_skew_ratio: f64) -> f64 {
+pub(super) fn estimate_skip_scan_ndv(
+    ds: &DataSource,
+    sort_items: &[SortItem],
+    group_ndv_skew_ratio: f64,
+) -> f64 {
     let (Some(stats), Some(table)) = (ds.table_stats.as_ref(), ds.statistic_table.as_ref()) else {
         return 0.0;
     };
     if sort_items.is_empty() || stats.stats_version() == tidb_stats::PSEUDO_VERSION {
         return 0.0;
     }
-    let cols: Vec<tidb_expr::column::Column> = sort_items.iter().map(|item| item.col.clone()).collect();
+    let cols: Vec<tidb_expr::column::Column> =
+        sort_items.iter().map(|item| item.col.clone()).collect();
     let mut prefix_stats = stats.clone();
     if stats.get_group_ndv_4_cols(&cols).is_none() {
         if stats.col_ndvs().is_empty() {
@@ -50,7 +55,9 @@ pub(super) fn estimate_skip_scan_ndv(ds: &DataSource, sort_items: &[SortItem], g
             let Some(hist) = table.hist_coll.get_column(col.id) else {
                 return 0.0;
             };
-            let hist = hist.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let hist = hist
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !hist.is_stats_initialized() {
                 return 0.0;
             }
@@ -83,7 +90,11 @@ pub(super) fn estimate_skip_scan_ndv(ds: &DataSource, sort_items: &[SortItem], g
 
 /// Go `matchesSkipScanPath`: a full-range, filter-free TiKV path whose
 /// leading full-length key columns are the grouping key, then the target.
-pub(super) fn matches_skip_scan_path(ds: &DataSource, path: &AccessPath, prop: &PhysicalProperty) -> bool {
+pub(super) fn matches_skip_scan_path(
+    ds: &DataSource,
+    path: &AccessPath,
+    prop: &PhysicalProperty,
+) -> bool {
     let Some(skip) = &prop.skip_scan_info else {
         return false;
     };
@@ -124,7 +135,10 @@ pub(super) fn matches_skip_scan_path(ds: &DataSource, path: &AccessPath, prop: &
         if !path.is_single_scan.unwrap_or(false) {
             return false;
         }
-        path.idx_cols.iter().map(|(col, len)| (Some(col), *len)).collect()
+        path.idx_cols
+            .iter()
+            .map(|(col, len)| (Some(col), *len))
+            .collect()
     };
     let n = prop.sort_items.len();
     let required_cols = n + usize::from(skip.target_col.is_some());
@@ -137,7 +151,12 @@ pub(super) fn matches_skip_scan_path(ds: &DataSource, path: &AccessPath, prop: &
             && len == UNSPECIFIED_LENGTH
             && col.virtual_expr.is_none()
     };
-    if !prop.sort_items.iter().enumerate().all(|(i, item)| full_length_key(i, &item.col)) {
+    if !prop
+        .sort_items
+        .iter()
+        .enumerate()
+        .all(|(i, item)| full_length_key(i, &item.col))
+    {
         return false;
     }
     if let Some(target) = &skip.target_col {
@@ -154,7 +173,9 @@ pub(super) fn matches_skip_scan_path(ds: &DataSource, path: &AccessPath, prop: &
                     .read()
                     .columns
                     .get(usize::try_from(col.offset).unwrap_or(usize::MAX))
-                    .is_some_and(|info| info.read().get_flag() & tidb_mysql::NotNullFlag as u64 == 0)
+                    .is_some_and(|info| {
+                        info.read().get_flag() & tidb_mysql::NotNullFlag as u64 == 0
+                    })
             })
         });
     }
@@ -168,18 +189,24 @@ pub(crate) fn set_skip_scan_rows(plan: &mut PhysicalPlan, rows: f64) {
     let Some(stats) = plan.stats_info().cloned() else {
         return;
     };
-    let mut capped = StatsInfo::new(rows, stats.col_ndvs().iter().map(|(id, ndv)| (*id, ndv.min(rows))))
-        .with_group_ndvs(
-            stats
-                .group_ndvs()
-                .iter()
-                .map(|group| tidb_planner_property::stats_info::GroupNdv {
-                    columns: group.columns.clone(),
-                    ndv: group.ndv.min(rows),
-                })
-                .collect(),
-        )
-        .with_stats_version(stats.stats_version());
+    let mut capped = StatsInfo::new(
+        rows,
+        stats
+            .col_ndvs()
+            .iter()
+            .map(|(id, ndv)| (*id, ndv.min(rows))),
+    )
+    .with_group_ndvs(
+        stats
+            .group_ndvs()
+            .iter()
+            .map(|group| tidb_planner_property::stats_info::GroupNdv {
+                columns: group.columns.clone(),
+                ndv: group.ndv.min(rows),
+            })
+            .collect(),
+    )
+    .with_stats_version(stats.stats_version());
     if let Some(hist_coll) = stats.hist_coll() {
         capped = capped.with_hist_coll(std::sync::Arc::clone(hist_coll));
     }
@@ -189,14 +216,22 @@ pub(crate) fn set_skip_scan_rows(plan: &mut PhysicalPlan, rows: f64) {
 /// Go `applySkipScanToCopTask`: marks the scan of a skip-scan candidate and
 /// prices it at the prefix NDV, before the reader inherits its statistics.
 /// A task that cannot carry the skip scan is refused.
-pub(super) fn apply_skip_scan_to_cop_task(prefix_count: usize, ndv: f64, cop: &mut CopTask) -> bool {
+pub(super) fn apply_skip_scan_to_cop_task(
+    prefix_count: usize,
+    ndv: f64,
+    cop: &mut CopTask,
+) -> bool {
     if prefix_count == 0 {
         return true;
     }
     if !cop.keep_order || !cop.root_task_conds.is_empty() {
         return false;
     }
-    let scan = if cop.index_plan_finished { cop.table_plan.as_deref_mut() } else { cop.index_plan.as_deref_mut() };
+    let scan = if cop.index_plan_finished {
+        cop.table_plan.as_deref_mut()
+    } else {
+        cop.index_plan.as_deref_mut()
+    };
     let Some(scan) = scan else {
         return false;
     };

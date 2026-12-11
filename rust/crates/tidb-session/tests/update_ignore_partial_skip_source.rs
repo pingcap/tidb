@@ -15,7 +15,9 @@ fn ignore_applies_conforming_rows_and_skips_violating_ones() {
     session
         .run("create table t (a int primary key, b int check (b > 0))")
         .unwrap();
-    session.run("insert into t values (1, 1), (2, 2), (3, 3)").unwrap();
+    session
+        .run("insert into t values (1, 1), (2, 2), (3, 3)")
+        .unwrap();
 
     // Only row 2's new value violates; rows 1 and 3 apply.
     let affected = match session

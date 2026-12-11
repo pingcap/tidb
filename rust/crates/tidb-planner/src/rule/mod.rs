@@ -117,8 +117,10 @@ use tidb_planner_core_rule::{
 
 use tidb_planner_core_base::PlanError;
 
+use tidb_planner_core_operator_logicalop::plan_context::{
+    DisabledLogicalRules, LogicalOptRule, RuleContext,
+};
 use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_operator_logicalop::plan_context::{DisabledLogicalRules, LogicalOptRule, RuleContext};
 
 pub mod rule_aggregation_elimination;
 pub mod rule_aggregation_push_down;
@@ -299,21 +301,15 @@ impl RuleId {
             Self::AggregationEliminator => {
                 Some(&rule_aggregation_elimination::AggregationEliminator)
             }
-            Self::ProjectionEliminator => {
-                Some(&rule_projection_elimination::ProjectionEliminator)
-            }
+            Self::ProjectionEliminator => Some(&rule_projection_elimination::ProjectionEliminator),
             Self::PpdSolver => Some(&PpdSolver),
             Self::JoinKeyTypeCastRewriter => {
                 Some(&rule_join_key_type_cast::JoinKeyTypeCastRewriter)
             }
             Self::PushDownTopNOptimizer => Some(&PushDownTopNOptimizer),
             Self::ResultReorder => Some(&rule_result_reorder::ResultReorder),
-            Self::DeriveTopNFromWindow => {
-                Some(&rule_derive_topn_from_window::DeriveTopNFromWindow)
-            }
-            Self::PushDownSequenceSolver => {
-                Some(&rule_push_down_sequence::PushDownSequenceSolver)
-            }
+            Self::DeriveTopNFromWindow => Some(&rule_derive_topn_from_window::DeriveTopNFromWindow),
+            Self::PushDownSequenceSolver => Some(&rule_push_down_sequence::PushDownSequenceSolver),
             Self::EliminateUnionAllDualItem => {
                 Some(&rule_eliminate_unionall_dual_item::EliminateUnionAllDualItem)
             }
@@ -324,9 +320,7 @@ impl RuleId {
             Self::CollectPredicateColumnsPoint => {
                 Some(&rule_collect_plan_stats::CollectPredicateColumnsPoint)
             }
-            Self::SyncWaitStatsLoadPoint => {
-                Some(&rule_collect_plan_stats::SyncWaitStatsLoadPoint)
-            }
+            Self::SyncWaitStatsLoadPoint => Some(&rule_collect_plan_stats::SyncWaitStatsLoadPoint),
             Self::PartitionProcessor => Some(&rule_partition_processor::PartitionProcessor),
             Self::ConstantPropagationSolver => {
                 Some(&rule_constant_propagation::ConstantPropagationSolver)
@@ -342,9 +336,7 @@ impl RuleId {
             Self::AggregationPushDownSolver => {
                 Some(&rule_aggregation_push_down::AggregationPushDownSolver)
             }
-            Self::OuterJoinToSemiJoin => {
-                Some(&rule_outer_join_to_semi_join::OuterJoinToSemiJoin)
-            }
+            Self::OuterJoinToSemiJoin => Some(&rule_outer_join_to_semi_join::OuterJoinToSemiJoin),
             Self::GcSubstituter => Some(&rule_generate_column_substitute::GcSubstituter),
             Self::SemiJoinRewriter => Some(&rule_semi_join_rewrite::SemiJoinRewriter),
             Self::SkewDistinctAggRewriter => {
@@ -514,7 +506,14 @@ pub fn normalize_optimize(
     flag: u64,
     plan: LogicalPlan,
 ) -> Result<OptimizeOutcome, (LogicalPlan, PlanError)> {
-    run_rule_list(ctx, flag, plan, &NORMALIZE_RULE_LIST, &NORMALIZE_RULE_FLAGS, false)
+    run_rule_list(
+        ctx,
+        flag,
+        plan,
+        &NORMALIZE_RULE_LIST,
+        &NORMALIZE_RULE_FLAGS,
+        false,
+    )
 }
 
 #[allow(clippy::result_large_err)]
@@ -586,7 +585,11 @@ impl LogicalOptRule for PpdSolver {
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
         let (plan, _remaining, failure) =
-            tidb_planner_core_operator_logicalop::rewrite::predicate_push_down(ctx, plan, Vec::new());
+            tidb_planner_core_operator_logicalop::rewrite::predicate_push_down(
+                ctx,
+                plan,
+                Vec::new(),
+            );
         match failure {
             None => Ok((plan, false)),
             Some(error) => Err((plan, error)),
@@ -612,7 +615,12 @@ impl LogicalOptRule for PushDownTopNOptimizer {
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
         Ok((
-            tidb_planner_core_operator_logicalop::rewrite::push_down_topn_with_builder(ctx.builder, ctx.allocator, plan, None),
+            tidb_planner_core_operator_logicalop::rewrite::push_down_topn_with_builder(
+                ctx.builder,
+                ctx.allocator,
+                plan,
+                None,
+            ),
             false,
         ))
     }

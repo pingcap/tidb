@@ -28,11 +28,11 @@ use super::builder::RealFunctionBuilder;
 use super::*;
 use crate::column::{Column, CorrelatedColumn};
 use crate::constant::Constant;
-use tidb_exprctx::context::NoColumns;
 use crate::expression::Expression;
 use crate::scalar_function::ScalarFunction;
 use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
+use tidb_exprctx::context::NoColumns;
 
 fn int_type() -> FieldType {
     FieldType::new(FieldTypeCode::LongLong)
@@ -290,12 +290,9 @@ fn go_disable_parse_json_flag_4_expr() {
     // A scalar function loses it.
     let mut ret_type = int_type();
     ret_type.add_flags(FieldTypeFlags::PARSE_TO_JSON);
-    let mut expr = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "abs",
-        ret_type,
-        vec![col(1)],
-    ).unwrap();
+    let mut expr =
+        crate::new_function::new_function_base(&crate::NoColumns, "abs", ret_type, vec![col(1)])
+            .unwrap();
     disable_parse_json_flag_4_expr(&mut expr);
     assert!(expr.static_type().expect("a type").flags() & FieldTypeFlags::PARSE_TO_JSON == 0);
 }
@@ -379,9 +376,15 @@ fn go_projection_benefits_from_pushed_down() {
         func("json_type", vec![json_col(1)]),
         func("json_valid", vec![json_col(1)]),
         func("json_contains", vec![json_col(1), json_col(2)]),
-        func("json_contains_path", vec![json_col(1), str_const("one"), str_const("$.a")]),
+        func(
+            "json_contains_path",
+            vec![json_col(1), str_const("one"), str_const("$.a")],
+        ),
         func("json_keys", vec![json_col(1)]),
-        func("json_search", vec![json_col(1), str_const("one"), str_const("a")]),
+        func(
+            "json_search",
+            vec![json_col(1), str_const("one"), str_const("a")],
+        ),
         func("json_memberof", vec![json_col(2), json_col(1)]),
         func("json_overlaps", vec![json_col(1), json_col(2)]),
     ];
@@ -409,7 +412,10 @@ fn go_projection_benefits_from_pushed_down() {
 #[test]
 fn force_push_down_tikv_pushes_every_projection() {
     let bare_unquote = vec![func("json_unquote", vec![json_col(1)])];
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/expression/forcePushDownTiKV", "return");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/expression/forcePushDownTiKV",
+        "return",
+    );
     assert!(projection_benefits_from_pushed_down(&bare_unquote, 3));
     assert!(projection_benefits_from_pushed_down(&[col(0), col(1)], 2));
 }
@@ -494,12 +500,9 @@ fn normalized_cast_prints_go_s_name_and_target_type() {
     let mut decimal = FieldType::new(FieldTypeCode::NewDecimal);
     decimal.set_flen(10);
     decimal.set_decimal(0);
-    let cast = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "cast",
-        decimal,
-        vec![col(1)],
-    ).unwrap();
+    let cast =
+        crate::new_function::new_function_base(&crate::NoColumns, "cast", decimal, vec![col(1)])
+            .unwrap();
     assert_eq!(explain_normalized_info(&cast), "cast(t.c1, decimal(10,0))");
     assert_eq!(
         explain_normalized_info_4_in_list(&cast),

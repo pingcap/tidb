@@ -18,8 +18,8 @@ use chrono::{DateTime, FixedOffset};
 use tidb_datatype::Datum;
 use tidb_dxf::{NodeResource, Subtask, Task, TaskState, TASK_STATE_CANCELLING, TASK_STATE_PENDING};
 use tidb_dxf_storage::{
-    get_node_resource, row2_sub_task, row2_task, set_node_resource, task_id_to_key, Result, TaskManager,
-    SUBTASK_COLUMNS, TASK_COLUMNS,
+    get_node_resource, row2_sub_task, row2_task, set_node_resource, task_id_to_key, Result,
+    TaskManager, SUBTASK_COLUMNS, TASK_COLUMNS,
 };
 use tidb_sqlescape::SqlArg;
 
@@ -47,7 +47,8 @@ fn get_string(row: &[Datum], idx: usize) -> String {
 /// # Errors
 /// The statement failed.
 pub fn get_one_task(ctx: &tidb_gocontext::Context, mgr: &TaskManager) -> Result<Option<Task>> {
-    let rs = mgr.execute_sql_with_new_session(ctx, 
+    let rs = mgr.execute_sql_with_new_session(
+        ctx,
         &format!("select {TASK_COLUMNS} from mysql.tidb_global_task t where state = %? limit 1"),
         &[SqlArg::String(TASK_STATE_PENDING.to_string().as_bytes())],
     )?;
@@ -58,18 +59,31 @@ pub fn get_one_task(ctx: &tidb_gocontext::Context, mgr: &TaskManager) -> Result<
 ///
 /// # Errors
 /// The statement failed.
-pub fn get_subtasks_from_history(ctx: &tidb_gocontext::Context, mgr: &TaskManager) -> Result<usize> {
-    Ok(mgr.execute_sql_with_new_session(ctx, "select * from mysql.tidb_background_subtask_history", &[])?.len())
+pub fn get_subtasks_from_history(
+    ctx: &tidb_gocontext::Context,
+    mgr: &TaskManager,
+) -> Result<usize> {
+    Ok(mgr
+        .execute_sql_with_new_session(
+            ctx,
+            "select * from mysql.tidb_background_subtask_history",
+            &[],
+        )?
+        .len())
 }
 
 /// Go `GetSubtasksFromHistoryByTaskID`.
 ///
 /// # Errors
 /// The statement failed.
-pub fn get_subtasks_from_history_by_task_id(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task_id: i64) -> Result<usize> {
+pub fn get_subtasks_from_history_by_task_id(
+    ctx: &tidb_gocontext::Context,
+    mgr: &TaskManager,
+    task_id: i64,
+) -> Result<usize> {
     let key = task_id_to_key(task_id);
     Ok(mgr
-        .execute_sql_with_new_session(ctx, 
+        .execute_sql_with_new_session(ctx,
             &format!("select {SUBTASK_COLUMNS} from mysql.tidb_background_subtask_history where task_key = %?"),
             &[SqlArg::String(key.as_bytes())],
         )?
@@ -80,9 +94,14 @@ pub fn get_subtasks_from_history_by_task_id(ctx: &tidb_gocontext::Context, mgr: 
 ///
 /// # Errors
 /// The statement failed.
-pub fn get_subtasks_by_task_id(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task_id: i64) -> Result<Vec<Subtask>> {
+pub fn get_subtasks_by_task_id(
+    ctx: &tidb_gocontext::Context,
+    mgr: &TaskManager,
+    task_id: i64,
+) -> Result<Vec<Subtask>> {
     let key = task_id_to_key(task_id);
-    let rs = mgr.execute_sql_with_new_session(ctx, 
+    let rs = mgr.execute_sql_with_new_session(
+        ctx,
         &format!("select {SUBTASK_COLUMNS} from mysql.tidb_background_subtask where task_key = %?"),
         &[SqlArg::String(key.as_bytes())],
     )?;
@@ -94,15 +113,22 @@ pub fn get_subtasks_by_task_id(ctx: &tidb_gocontext::Context, mgr: &TaskManager,
 /// # Errors
 /// The statement failed.
 pub fn get_tasks_from_history(ctx: &tidb_gocontext::Context, mgr: &TaskManager) -> Result<usize> {
-    Ok(mgr.execute_sql_with_new_session(ctx, "select * from mysql.tidb_global_task_history", &[])?.len())
+    Ok(mgr
+        .execute_sql_with_new_session(ctx, "select * from mysql.tidb_global_task_history", &[])?
+        .len())
 }
 
 /// Go `GetTaskEndTime`.
 ///
 /// # Errors
 /// The time does not convert.
-pub fn get_task_end_time(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task_id: i64) -> Result<DateTime<FixedOffset>> {
-    let Ok(rs) = mgr.execute_sql_with_new_session(ctx, 
+pub fn get_task_end_time(
+    ctx: &tidb_gocontext::Context,
+    mgr: &TaskManager,
+    task_id: i64,
+) -> Result<DateTime<FixedOffset>> {
+    let Ok(rs) = mgr.execute_sql_with_new_session(
+        ctx,
         "select end_time
 \t\tfrom mysql.tidb_global_task
 \t    where id = %?",
@@ -117,8 +143,13 @@ pub fn get_task_end_time(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task_
 ///
 /// # Errors
 /// The time does not convert.
-pub fn get_subtask_end_time(ctx: &tidb_gocontext::Context, mgr: &TaskManager, subtask_id: i64) -> Result<DateTime<FixedOffset>> {
-    let Ok(rs) = mgr.execute_sql_with_new_session(ctx, 
+pub fn get_subtask_end_time(
+    ctx: &tidb_gocontext::Context,
+    mgr: &TaskManager,
+    subtask_id: i64,
+) -> Result<DateTime<FixedOffset>> {
+    let Ok(rs) = mgr.execute_sql_with_new_session(
+        ctx,
         "select end_time
 \t\tfrom mysql.tidb_background_subtask
 \t    where id = %?",
@@ -133,28 +164,49 @@ pub fn get_subtask_end_time(ctx: &tidb_gocontext::Context, mgr: &TaskManager, su
 ///
 /// # Errors
 /// The statement failed.
-pub fn get_subtask_nodes(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task_id: i64) -> Result<Vec<String>> {
+pub fn get_subtask_nodes(
+    ctx: &tidb_gocontext::Context,
+    mgr: &TaskManager,
+    task_id: i64,
+) -> Result<Vec<String>> {
     let key = task_id_to_key(task_id);
-    let rs = mgr.execute_sql_with_new_session(ctx, 
+    let rs = mgr.execute_sql_with_new_session(
+        ctx,
         "
 \t\tselect distinct(exec_id) from mysql.tidb_background_subtask where task_key=%?
 \t\tunion
 \t\tselect distinct(exec_id) from mysql.tidb_background_subtask_history where task_key=%?",
-        &[SqlArg::String(key.as_bytes()), SqlArg::String(key.as_bytes())],
+        &[
+            SqlArg::String(key.as_bytes()),
+            SqlArg::String(key.as_bytes()),
+        ],
     )?;
-    Ok(rs.iter().filter(|r| !matches!(r.first(), None | Some(Datum::Null))).map(|r| get_string(r, 0)).collect())
+    Ok(rs
+        .iter()
+        .filter(|r| !matches!(r.first(), None | Some(Datum::Null)))
+        .map(|r| get_string(r, 0))
+        .collect())
 }
 
 /// Go `UpdateSubtaskExecID`.
 ///
 /// # Errors
 /// The statement failed.
-pub fn update_subtask_exec_id(ctx: &tidb_gocontext::Context, mgr: &TaskManager, tidb_id: &str, subtask_id: i64) -> Result<()> {
-    mgr.execute_sql_with_new_session(ctx, 
+pub fn update_subtask_exec_id(
+    ctx: &tidb_gocontext::Context,
+    mgr: &TaskManager,
+    tidb_id: &str,
+    subtask_id: i64,
+) -> Result<()> {
+    mgr.execute_sql_with_new_session(
+        ctx,
         "update mysql.tidb_background_subtask
 \t\t set exec_id = %?, state_update_time = unix_timestamp()
 \t\t where id = %?",
-        &[SqlArg::String(tidb_id.as_bytes()), SqlArg::Signed(subtask_id)],
+        &[
+            SqlArg::String(tidb_id.as_bytes()),
+            SqlArg::Signed(subtask_id),
+        ],
     )?;
     Ok(())
 }
@@ -163,21 +215,35 @@ pub fn update_subtask_exec_id(ctx: &tidb_gocontext::Context, mgr: &TaskManager, 
 ///
 /// # Errors
 /// A statement failed.
-pub fn transfer_sub_tasks2_history(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task_id: i64) -> Result<()> {
-    mgr.with_new_session(&mut |se| TaskManager::transfer_subtasks2_history_with_session(ctx, se, task_id))
+pub fn transfer_sub_tasks2_history(
+    ctx: &tidb_gocontext::Context,
+    mgr: &TaskManager,
+    task_id: i64,
+) -> Result<()> {
+    mgr.with_new_session(&mut |se| {
+        TaskManager::transfer_subtasks2_history_with_session(ctx, se, task_id)
+    })
 }
 
 /// Go `GetTasksFromHistoryInStates`.
 ///
 /// # Errors
 /// The statement failed.
-pub fn get_tasks_from_history_in_states(ctx: &tidb_gocontext::Context, mgr: &TaskManager, states: &[TaskState]) -> Result<Vec<Task>> {
+pub fn get_tasks_from_history_in_states(
+    ctx: &tidb_gocontext::Context,
+    mgr: &TaskManager,
+    states: &[TaskState],
+) -> Result<Vec<Task>> {
     if states.is_empty() {
         return Ok(Vec::new());
     }
     let states: Vec<String> = states.iter().map(ToString::to_string).collect();
-    let args: Vec<SqlArg<'_>> = states.iter().map(|state| SqlArg::String(state.as_bytes())).collect();
-    let rs = mgr.execute_sql_with_new_session(ctx, 
+    let args: Vec<SqlArg<'_>> = states
+        .iter()
+        .map(|state| SqlArg::String(state.as_bytes()))
+        .collect();
+    let rs = mgr.execute_sql_with_new_session(
+        ctx,
         &format!(
             "select {TASK_COLUMNS} from mysql.tidb_global_task_history t where state in ({}%?)",
             "%?,".repeat(states.len() - 1)
@@ -191,9 +257,14 @@ pub fn get_tasks_from_history_in_states(ctx: &tidb_gocontext::Context, mgr: &Tas
 ///
 /// # Errors
 /// The statement failed.
-pub fn delete_subtasks_by_task_id(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task_id: i64) -> Result<()> {
+pub fn delete_subtasks_by_task_id(
+    ctx: &tidb_gocontext::Context,
+    mgr: &TaskManager,
+    task_id: i64,
+) -> Result<()> {
     let key = task_id_to_key(task_id);
-    mgr.execute_sql_with_new_session(ctx, 
+    mgr.execute_sql_with_new_session(
+        ctx,
         "delete from mysql.tidb_background_subtask
 \t\twhere task_key = %?",
         &[SqlArg::String(key.as_bytes())],
@@ -205,10 +276,18 @@ pub fn delete_subtasks_by_task_id(ctx: &tidb_gocontext::Context, mgr: &TaskManag
 ///
 /// # Errors
 /// The statement failed.
-pub fn is_task_cancelling(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task_id: i64) -> Result<bool> {
-    let rs = mgr.execute_sql_with_new_session(ctx, 
+pub fn is_task_cancelling(
+    ctx: &tidb_gocontext::Context,
+    mgr: &TaskManager,
+    task_id: i64,
+) -> Result<bool> {
+    let rs = mgr.execute_sql_with_new_session(
+        ctx,
         "select 1 from mysql.tidb_global_task where id=%? and state = %?",
-        &[SqlArg::Signed(task_id), SqlArg::String(TASK_STATE_CANCELLING.to_string().as_bytes())],
+        &[
+            SqlArg::Signed(task_id),
+            SqlArg::String(TASK_STATE_CANCELLING.to_string().as_bytes()),
+        ],
     )?;
     Ok(!rs.is_empty())
 }
@@ -218,14 +297,17 @@ pub fn print_subtask_info(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task
     let key = task_id_to_key(task_id);
     let args = [SqlArg::String(key.as_bytes())];
     let mut rs = mgr
-        .execute_sql_with_new_session(ctx, 
+        .execute_sql_with_new_session(ctx,
             &format!("select {SUBTASK_COLUMNS} from mysql.tidb_background_subtask_history where task_key = %?"),
             &args,
         )
         .unwrap_or_default();
     rs.extend(
-        mgr.execute_sql_with_new_session(ctx, 
-            &format!("select {SUBTASK_COLUMNS} from mysql.tidb_background_subtask where task_key = %?"),
+        mgr.execute_sql_with_new_session(
+            ctx,
+            &format!(
+                "select {SUBTASK_COLUMNS} from mysql.tidb_background_subtask where task_key = %?"
+            ),
             &args,
         )
         .unwrap_or_default(),
@@ -240,7 +322,11 @@ pub fn print_subtask_info(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task
 #[must_use]
 pub fn mock_node_resource(cpu: isize) -> NodeResourceGuard {
     let origin_node_resource = get_node_resource();
-    set_node_resource(NodeResource::new(cpu, cpu as i64 * 2 * (1 << 30), 100 * (1 << 30)));
+    set_node_resource(NodeResource::new(
+        cpu,
+        cpu as i64 * 2 * (1 << 30),
+        100 * (1 << 30),
+    ));
     NodeResourceGuard(Some(origin_node_resource))
 }
 

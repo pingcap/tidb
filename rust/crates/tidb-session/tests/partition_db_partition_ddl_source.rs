@@ -68,13 +68,17 @@ fn assert_partitions_must_be_defined(tk: &mut TestKit, sql: &str) {
 fn sub_partitioning_under_range_list_warns_8200() {
     let mut tk = TestKit::new();
     tk.must_exec("use test");
-    tk.must_exec("create table t (a int) partition by range (a) subpartition by hash (a) subpartitions 2 \
-         (partition pMax values less than (maxvalue))");
+    tk.must_exec(
+        "create table t (a int) partition by range (a) subpartition by hash (a) subpartitions 2 \
+         (partition pMax values less than (maxvalue))",
+    );
     tk.must_query("show warnings")
         .check(["Warning 8200 Unsupported subpartitioning, only using RANGE partitioning"]);
     tk.must_exec("drop table t");
-    tk.must_exec("create table t (a int) partition by list (a) subpartition by key (a) subpartitions 2 \
-         (partition pMax values in (1,3,4))");
+    tk.must_exec(
+        "create table t (a int) partition by list (a) subpartition by key (a) subpartitions 2 \
+         (partition pMax values in (1,3,4))",
+    );
     tk.must_query("show warnings")
         .check(["Warning 8200 Unsupported subpartitioning, only using LIST partitioning"]);
 }
@@ -82,24 +86,32 @@ fn sub_partitioning_under_range_list_warns_8200() {
 #[test]
 fn sub_partitioning_hash_key_mix_errors_1500() {
     let mut tk = TestKit::new();
-    let hash_sub = tk.must_exec_to_err("create table t (a int) partition by hash (a) partitions 2 \
-         subpartition by key (a) subpartitions 2");
+    let hash_sub = tk.must_exec_to_err(
+        "create table t (a int) partition by hash (a) partitions 2 \
+         subpartition by key (a) subpartitions 2",
+    );
     assert_eq!(hash_sub.code, 1500, "Go MustGetErrMsg row 1");
     assert_eq!(
         hash_sub.message,
         "It is only possible to mix RANGE/LIST partitioning with HASH/KEY partitioning for subpartitioning"
     );
-    let key_sub = tk.must_exec_to_err("create table t (a int) partition by key (a) partitions 2 \
-         subpartition by hash (a) subpartitions 2");
+    let key_sub = tk.must_exec_to_err(
+        "create table t (a int) partition by key (a) partitions 2 \
+         subpartition by hash (a) subpartitions 2",
+    );
     assert_eq!(key_sub.code, 1500, "Go MustGetErrMsg row 2");
     // The two wide spellings from the same block (db_partition_test.go:441-446).
-    let hash_hash = tk.must_exec_to_err("CREATE TABLE t ( col1 INT NOT NULL, col2 INT NOT NULL, col3 INT NOT NULL, \
+    let hash_hash = tk.must_exec_to_err(
+        "CREATE TABLE t ( col1 INT NOT NULL, col2 INT NOT NULL, col3 INT NOT NULL, \
          col4 INT NOT NULL, primary KEY (col1,col3) ) PARTITION BY HASH(col1) PARTITIONS 4 \
-         SUBPARTITION BY HASH(col3) SUBPARTITIONS 2");
+         SUBPARTITION BY HASH(col3) SUBPARTITIONS 2",
+    );
     assert_eq!(hash_hash.code, 1500);
-    let key_key = tk.must_exec_to_err("CREATE TABLE t ( col1 INT NOT NULL, col2 INT NOT NULL, col3 INT NOT NULL, \
+    let key_key = tk.must_exec_to_err(
+        "CREATE TABLE t ( col1 INT NOT NULL, col2 INT NOT NULL, col3 INT NOT NULL, \
          col4 INT NOT NULL, primary KEY (col1,col3) ) PARTITION BY KEY(col1) PARTITIONS 4 \
-         SUBPARTITION BY KEY(col3) SUBPARTITIONS 2");
+         SUBPARTITION BY KEY(col3) SUBPARTITIONS 2",
+    );
     assert_eq!(key_key.code, 1500);
 }
 
@@ -116,7 +128,10 @@ fn create_table_with_range_column_partition_error_matrix() {
     // "create table t (id int) partition by range columns (id);" ->
     // ast.ErrPartitionsMustBeDefined (1492); this tier raises the same
     // code+message from the parser layer.
-    assert_partitions_must_be_defined(&mut tk, "create table t (id int) partition by range columns (id)");
+    assert_partitions_must_be_defined(
+        &mut tk,
+        "create table t (id int) partition by range columns (id)",
+    );
     let cases: &[(&str, u16)] = &[
         // "'2000-02-01'" then "'20000102'" -> ErrRangeNotIncreasing.
         (
@@ -287,7 +302,11 @@ fn create_table_with_range_column_partition_valid_shapes() {
             assert!(matches!(spec.kind, PartitionKind::RangeColumns { .. }));
             assert_eq!(partition_info(&table).definitions.len(), 8);
             assert_eq!(
-                partition_info(&table).definitions.get(0).less_than.snapshot(),
+                partition_info(&table)
+                    .definitions
+                    .get(0)
+                    .less_than
+                    .snapshot(),
                 vec!["'2014-04-01 00:00:00'"],
                 "Go stores DATETIME bounds in the normalized full spelling"
             );
@@ -296,9 +315,11 @@ fn create_table_with_range_column_partition_valid_shapes() {
     }
     drop_table(&mut tk, "log_message_1");
     // HASH(year(hired)) over 4 partitions parses and stores.
-    tk.must_exec("create table log_message_1 (id int not null, fname varchar(30), lname varchar(30), \
+    tk.must_exec(
+        "create table log_message_1 (id int not null, fname varchar(30), lname varchar(30), \
          hired date not null default '1970-01-01', separated date not null default '9999-12-31', \
-         job_code int, store_id int) partition by hash( year(hired) ) partitions 4");
+         job_code int, store_id int) partition by hash( year(hired) ) partitions 4",
+    );
     assert!(matches!(
         kv_table(&tk, "log_message_1").partition().unwrap().kind,
         PartitionKind::Hash
@@ -312,8 +333,10 @@ fn create_table_with_range_column_partition_valid_shapes() {
           partition pMax values less than (maxvalue,\"\"))");
     drop_table(&mut tk, "t");
     // The collation rows Go creates (db_partition_test.go:712-727).
-    tk.must_exec("create table t(a char(10) collate utf8mb4_unicode_ci) partition by range columns (a) \
-         (partition p0 values less than ('a'), partition p1 values less than ('G'))");
+    tk.must_exec(
+        "create table t(a char(10) collate utf8mb4_unicode_ci) partition by range columns (a) \
+         (partition p0 values less than ('a'), partition p1 values less than ('G'))",
+    );
     drop_table(&mut tk, "t");
     tk.must_exec("create table t (a varchar(255) charset utf8mb4 collate utf8mb4_bin) \
          partition by range columns (a) (partition pnull values less than (\"\"),\
@@ -321,8 +344,10 @@ fn create_table_with_range_column_partition_valid_shapes() {
           partition pmax values less than (MAXVALUE))");
     drop_table(&mut tk, "t");
     // Plain int bounds plus the 18446744073709551615 edge.
-    tk.must_exec("create table t(a int) partition by range columns (a) \
-         (partition p0 values less than (10), partition p1 values less than (20))");
+    tk.must_exec(
+        "create table t(a int) partition by range columns (a) \
+         (partition p0 values less than (10), partition p1 values less than (20))",
+    );
     drop_table(&mut tk, "t");
     tk.must_exec("create table t(a int) partition by range (a) (partition p0 values less than (18446744073709551615))");
     drop_table(&mut tk, "t");
@@ -332,7 +357,8 @@ fn create_table_with_range_column_partition_valid_shapes() {
     tk.must_exec("alter table t add partition (partition p1 values less than (X'0D'), partition p2 values less than (X'0E'))");
     tk.must_exec("insert into t values (X'0B'), (X'0C'), (X'0D')");
     // Go: Rows("\x0B", "\x0C")
-    tk.must_query("select * from t where a < X'0D' order by a").check(["\x0B", "\x0C"]);
+    tk.must_query("select * from t where a < X'0D' order by a")
+        .check(["\x0B", "\x0C"]);
     drop_table(&mut tk, "t");
     // TIME bounds fold '2020' to '00:20:20' at DDL time
     // (db_partition_test.go:737-744); the stored bound text is what Go's
@@ -342,15 +368,28 @@ fn create_table_with_range_column_partition_valid_shapes() {
     let table = kv_table(&tk, "t");
     match table.partition() {
         Some(_) => {
-            assert_eq!(partition_info(&table).definitions.get(0).less_than.snapshot(), vec!["'00:20:20'"], "Go SHOW pins '00:20:20'");
-            assert_eq!(partition_info(&table).columns.snapshot(), vec![tidb_ast::CiString::new("a")]);
+            assert_eq!(
+                partition_info(&table)
+                    .definitions
+                    .get(0)
+                    .less_than
+                    .snapshot(),
+                vec!["'00:20:20'"],
+                "Go SHOW pins '00:20:20'"
+            );
+            assert_eq!(
+                partition_info(&table).columns.snapshot(),
+                vec![tidb_ast::CiString::new("a")]
+            );
         }
         None => panic!("t must be partitioned"),
     }
     drop_table(&mut tk, "t");
     // The two-column TIME table (db_partition_test.go:745-752).
-    tk.must_exec("create table t (a time, b time) partition by range columns (a) \
-         (partition p1 values less than ('2020'), partition p2 values less than ('20:20:10'))");
+    tk.must_exec(
+        "create table t (a time, b time) partition by range columns (a) \
+         (partition p1 values less than ('2020'), partition p2 values less than ('20:20:10'))",
+    );
     tk.must_exec("insert into t values ('2019','2019'),('20:20:09','20:20:09')");
     drop_table(&mut tk, "t");
     tk.must_exec("create table t (a time, b time) partition by range columns (a,b) \
@@ -359,8 +398,22 @@ fn create_table_with_range_column_partition_valid_shapes() {
     let table = kv_table(&tk, "t");
     match table.partition() {
         Some(_) => {
-            assert_eq!(partition_info(&table).definitions.get(0).less_than.snapshot(), vec!["'00:20:20'", "'00:20:20'"]);
-            assert_eq!(partition_info(&table).definitions.get(1).less_than.snapshot(), vec!["'20:20:10'", "'20:20:10'"]);
+            assert_eq!(
+                partition_info(&table)
+                    .definitions
+                    .get(0)
+                    .less_than
+                    .snapshot(),
+                vec!["'00:20:20'", "'00:20:20'"]
+            );
+            assert_eq!(
+                partition_info(&table)
+                    .definitions
+                    .get(1)
+                    .less_than
+                    .snapshot(),
+                vec!["'20:20:10'", "'20:20:10'"]
+            );
         }
         None => panic!("t must be partitioned"),
     }
@@ -398,10 +451,12 @@ fn create_table_with_range_column_partition_value_count_rows_report_1653() {
 fn create_table_with_range_column_partition_datetime_int_bounds_are_1654() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
-    let error = tk.must_exec_to_err("create table t (col datetime not null default '2000-01-01') \
+    let error = tk.must_exec_to_err(
+        "create table t (col datetime not null default '2000-01-01') \
          partition by range columns (col) \
          (partition p0 values less than (20190905), \
-          partition p1 values less than (20190906))");
+          partition p1 values less than (20190906))",
+    );
     assert_eq!(error.code, 1654);
     assert_eq!(error.message, "Partition column values of incorrect type");
 }
@@ -413,9 +468,11 @@ fn create_table_with_range_column_partition_datetime_int_bounds_are_1654() {
 fn create_table_with_range_column_partition_check_order_row_is_maxvalue_1481() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
-    let error = tk.must_exec_to_err("create table t (c1 float) partition by range(c1) \
+    let error = tk.must_exec_to_err(
+        "create table t (c1 float) partition by range(c1) \
          (partition p1 values less than maxvalue, \
-          partition p0 values less than (2000))");
+          partition p0 values less than (2000))",
+    );
     assert_eq!(error.code, 1481);
     assert_eq!(
         error.message,
@@ -566,7 +623,10 @@ fn create_table_with_list_partition_valid_shapes() {
             .partition()
             .unwrap_or_else(|| panic!("{sql} must store partition metadata"));
         assert!(
-            matches!(spec.kind, PartitionKind::List { .. } | PartitionKind::ListColumns { .. }),
+            matches!(
+                spec.kind,
+                PartitionKind::List { .. } | PartitionKind::ListColumns { .. }
+            ),
             "{sql}"
         );
     }
@@ -621,8 +681,10 @@ fn create_table_with_list_partition_values_not_int_rows_report_1697() {
 fn create_table_with_range_column_partition_collate_bound_is_1564() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
-    let error = tk.must_exec_to_err("create table t (b char(10)) partition by range columns (b) \
-         (partition p1 values less than ('G' collate utf8mb4_unicode_ci))");
+    let error = tk.must_exec_to_err(
+        "create table t (b char(10)) partition by range columns (b) \
+         (partition p1 values less than ('G' collate utf8mb4_unicode_ci))",
+    );
     assert_eq!(error.code, 1564);
     assert_eq!(error.message, "This partition function is not allowed");
 }
@@ -636,7 +698,10 @@ fn create_table_with_range_column_partition_collate_bound_is_1564() {
 fn create_table_with_list_columns_partition_error_matrix() {
     let mut tk = TestKit::new();
     // No definitions -> 1492 (parser layer).
-    assert_partitions_must_be_defined(&mut tk, "create table t (id int) partition by list columns (id)");
+    assert_partitions_must_be_defined(
+        &mut tk,
+        "create table t (id int) partition by list columns (id)",
+    );
     let cases: &[(&str, u16)] = &[
         // Unknown partition column -> ErrFieldNotFoundPart (1488).
         (
@@ -786,7 +851,10 @@ fn create_table_with_list_columns_partition_valid_shapes() {
             .partition()
             .unwrap_or_else(|| panic!("{sql} must store partition metadata"));
         assert!(
-            matches!(spec.kind, PartitionKind::List { .. } | PartitionKind::ListColumns { .. }),
+            matches!(
+                spec.kind,
+                PartitionKind::List { .. } | PartitionKind::ListColumns { .. }
+            ),
             "{sql}"
         );
     }
@@ -827,18 +895,45 @@ fn alter_table_truncate_partition_by_list() {
     tk.must_exec("create table t (id int) partition by list  (id) \
          (partition p0 values in (1,2), partition p1 values in (3,4), partition p3 values in (5,null))");
     tk.must_exec("insert into t values (1),(3),(5),(null)");
-    let old_id = kv_table(&tk, "t").meta().read().get_partition_info().unwrap().read().definitions.snapshot()[1].id;
+    let old_id = kv_table(&tk, "t")
+        .meta()
+        .read()
+        .get_partition_info()
+        .unwrap()
+        .read()
+        .definitions
+        .snapshot()[1]
+        .id;
 
     tk.must_exec("alter table t truncate partition p1");
-    tk.must_query("select * from t").sort().check(["1", "5", "<nil>"]);
+    tk.must_query("select * from t")
+        .sort()
+        .check(["1", "5", "<nil>"]);
     {
         let table = kv_table(&tk, "t");
         let spec = table.partition().unwrap();
         assert!(matches!(spec.kind, PartitionKind::List { .. }));
         assert_eq!(partition_info(&table).definitions.len(), 3);
-        assert_eq!(partition_info(&table).definitions.get(1).in_values.snapshot().iter().map(|tuple| tuple.snapshot()).collect::<Vec<_>>(), vec![vec!["3"], vec!["4"]]);
-        assert_eq!(partition_info(&table).definitions.get(1).name.original(), "p1");
-        assert_ne!(partition_info(&table).definitions.get(1).id, old_id, "truncate reassigns the physical id");
+        assert_eq!(
+            partition_info(&table)
+                .definitions
+                .get(1)
+                .in_values
+                .snapshot()
+                .iter()
+                .map(|tuple| tuple.snapshot())
+                .collect::<Vec<_>>(),
+            vec![vec!["3"], vec!["4"]]
+        );
+        assert_eq!(
+            partition_info(&table).definitions.get(1).name.original(),
+            "p1"
+        );
+        assert_ne!(
+            partition_info(&table).definitions.get(1).id,
+            old_id,
+            "truncate reassigns the physical id"
+        );
     }
     // Unknown partition -> errno.ErrUnknownPartition (1735).
     let error = tk.must_exec_to_err("alter table t truncate partition p10");
@@ -859,14 +954,26 @@ fn alter_table_truncate_partition_by_list() {
 #[test]
 fn alter_table_truncate_partition_by_list_columns() {
     let mut tk = TestKit::new();
-    tk.must_exec("create table t (id int, name varchar(10)) partition by list columns (id,name) \
+    tk.must_exec(
+        "create table t (id int, name varchar(10)) partition by list columns (id,name) \
          (partition p0 values in ((1,'a'),(2,'b')), partition p1 values in ((3,'a'),(4,'b')), \
-          partition p3 values in ((5,'a'),(null,null)))");
+          partition p3 values in ((5,'a'),(null,null)))",
+    );
     tk.must_exec("insert into t values (1,'a'),(3,'a'),(5,'a'),(null,null)");
-    let old_id = kv_table(&tk, "t").meta().read().get_partition_info().unwrap().read().definitions.snapshot()[1].id;
+    let old_id = kv_table(&tk, "t")
+        .meta()
+        .read()
+        .get_partition_info()
+        .unwrap()
+        .read()
+        .definitions
+        .snapshot()[1]
+        .id;
 
     tk.must_exec("alter table t truncate partition p1");
-    tk.must_query("select * from t").sort().check(["1 a", "5 a", "<nil> <nil>"]);
+    tk.must_query("select * from t")
+        .sort()
+        .check(["1 a", "5 a", "<nil> <nil>"]);
     {
         let table = kv_table(&tk, "t");
         let spec = table.partition().unwrap();
@@ -877,8 +984,21 @@ fn alter_table_truncate_partition_by_list_columns() {
             PartitionKind::List { .. } | PartitionKind::ListColumns { .. }
         ));
         assert_eq!(partition_info(&table).definitions.len(), 3);
-        assert_eq!(partition_info(&table).definitions.get(1).in_values.snapshot().iter().map(|tuple| tuple.snapshot()).collect::<Vec<_>>(), vec![vec!["3", "'a'"], vec!["4", "'b'"]]);
-        assert_eq!(partition_info(&table).definitions.get(1).name.original(), "p1");
+        assert_eq!(
+            partition_info(&table)
+                .definitions
+                .get(1)
+                .in_values
+                .snapshot()
+                .iter()
+                .map(|tuple| tuple.snapshot())
+                .collect::<Vec<_>>(),
+            vec![vec!["3", "'a'"], vec!["4", "'b'"]]
+        );
+        assert_eq!(
+            partition_info(&table).definitions.get(1).name.original(),
+            "p1"
+        );
         assert_ne!(partition_info(&table).definitions.get(1).id, old_id);
     }
     let error = tk.must_exec_to_err("alter table t truncate partition p10");
@@ -909,13 +1029,17 @@ fn create_table_with_key_partition() {
     }
     drop_table(&mut tk, "tm1");
 
-    let error = tk.must_exec_to_err("create table tm2 (a char(5), unique key(a(5))) partition by key() partitions 5");
+    let error = tk.must_exec_to_err(
+        "create table tm2 (a char(5), unique key(a(5))) partition by key() partitions 5",
+    );
     assert_eq!(
         error.message,
         "Table partition metadata not correct, neither partition expression or list of partition columns"
     );
     // With `a` NOT NULL the empty column list resolves from the primary key.
-    tk.must_exec("create table tm2 (a char(5) not null, unique key(a(5))) partition by key() partitions 5");
+    tk.must_exec(
+        "create table tm2 (a char(5) not null, unique key(a(5))) partition by key() partitions 5",
+    );
 }
 
 // --- TestAddPartitionTooManyPartitions
@@ -949,7 +1073,8 @@ fn add_partition_too_many_partitions() {
     }
     sql.push_str(",partition p8192 values less than (8192) )");
     tk.must_exec(&sql);
-    let error = tk.must_exec_to_err("alter table p2 add partition (partition p8193 values less than (8193))");
+    let error = tk
+        .must_exec_to_err("alter table p2 add partition (partition p8193 values less than (8193))");
     assert_eq!(error.code, 1499);
 }
 
@@ -1034,7 +1159,10 @@ fn partition_add_index_over_range_and_hash() {
             .enumerate()
             .map(|(i, year)| format!("({i}, '{year}-01-01')"))
             .collect();
-        tk.must_exec(&format!("insert into partition_add_idx values {}", values.join(",")));
+        tk.must_exec(&format!(
+            "insert into partition_add_idx values {}",
+            values.join(",")
+        ));
         tk.must_exec("alter table partition_add_idx add index idx1 (hired)");
         tk.must_exec("alter table partition_add_idx add index idx2 (id, hired)");
     }
@@ -1049,8 +1177,10 @@ fn partition_add_index_over_range_and_hash() {
          partition p7 values less than (2018))",
         &years,
     );
-    tk.must_query("select count(hired) from partition_add_idx use index(idx1)").check(["500"]);
-    tk.must_query("select count(id) from partition_add_idx use index(idx2)").check(["500"]);
+    tk.must_query("select count(hired) from partition_add_idx use index(idx1)")
+        .check(["500"]);
+    tk.must_query("select count(id) from partition_add_idx use index(idx2)")
+        .check(["500"]);
     tk.must_exec("admin check table partition_add_idx");
     drop_table(&mut tk, "partition_add_idx");
 
@@ -1061,7 +1191,8 @@ fn partition_add_index_over_range_and_hash() {
          partition by hash( year(hired) ) partitions 4",
         &years,
     );
-    tk.must_query("select count(hired) from partition_add_idx use index(idx1)").check(["500"]);
+    tk.must_query("select count(hired) from partition_add_idx use index(idx1)")
+        .check(["500"]);
     tk.must_exec("admin check table partition_add_idx");
     drop_table(&mut tk, "partition_add_idx");
 
@@ -1074,8 +1205,10 @@ fn partition_add_index_over_range_and_hash() {
     drop_table(&mut tk, "t1");
 
     // pr 10475 range shape (db_partition_test.go:2420-2427).
-    tk.must_exec("create table t1 (a int, b int, unique key(a)) partition by range (a) \
-         (partition p0 values less than (10), partition p1 values less than (20))");
+    tk.must_exec(
+        "create table t1 (a int, b int, unique key(a)) partition by range (a) \
+         (partition p0 values less than (10), partition p1 values less than (20))",
+    );
     tk.must_exec("insert into t1 values (0,0)");
     tk.must_exec("alter table t1 add index idx(a)");
     tk.must_exec("admin check table t1");
@@ -1096,8 +1229,10 @@ fn issue_40135_modify_partition_column() {
     let mut tk = TestKit::new();
     tk.must_exec("CREATE TABLE t40135 ( a int DEFAULT NULL, b varchar(32) DEFAULT 'md', c varchar(255), index(a)) \
          PARTITION BY HASH (a) PARTITIONS 6");
-    tk.must_exec("insert into t40135 values (1, 'md', '1-md'), (2, 'ma','2-ma'), (3, 'md','3-md'), \
-         (4, 'ma','4-ma'), (5, 'md','5-md'), (6, 'ma','6-ma')");
+    tk.must_exec(
+        "insert into t40135 values (1, 'md', '1-md'), (2, 'ma','2-ma'), (3, 'md','3-md'), \
+         (4, 'ma','4-ma'), (5, 'md','5-md'), (6, 'ma','6-ma')",
+    );
     // The widening alter Go runs as the DDL under test.
     tk.must_exec("alter table t40135 modify column a bigint NULL DEFAULT '6243108' FIRST");
     // Go's concurrent `modify column a int NULL` (tk1) must fail with
@@ -1141,8 +1276,10 @@ fn alter_modify_partition_col_shrink_refused_8200() {
     tk.must_exec("create database truncWarn");
     tk.must_exec("use truncWarn");
     tk.must_exec("set sql_mode = default");
-    tk.must_exec("create table t (a varchar(255)) partition by range columns (a) \
-         (partition p1 values less than (\"0\"), partition p2 values less than (\"zzzz\"))");
+    tk.must_exec(
+        "create table t (a varchar(255)) partition by range columns (a) \
+         (partition p1 values less than (\"0\"), partition p2 values less than (\"zzzz\"))",
+    );
     tk.must_exec("insert into t values (\"123456\"),(\" 654321\")");
     // Default sql_mode.
     tk.must_get_err_code("alter table t modify a varchar(5)", 8200);
@@ -1172,21 +1309,44 @@ fn alter_modify_column_on_partitioned_table() {
           partition p2 values less than (30), partition pMax values less than (MAXVALUE))");
     tk.must_exec("insert into t values (7, \"07\"), (8, \"08\"),(23,\"23\"),(34,\"34💥\"),(46,\"46\"),(57,\"57\")");
     // Sorted-by-a and ordered-by-b row sets Go pins before the change.
-    tk.must_query("select * from t order by b").check(["7 07", "8 08", "23 23", "34 34💥", "46 46", "57 57"]);
+    tk.must_query("select * from t order by b").check([
+        "7 07",
+        "8 08",
+        "23 23",
+        "34 34💥",
+        "46 46",
+        "57 57",
+    ]);
     // Widen the column under latin1: the bytes survive untouched.
     tk.must_exec("alter table t modify b varchar(200) charset latin1");
     // Go pins the raw utf8 bytes through the charset relabel
-    tk.must_query("select hex(b) from t where a = 34").check(["3334F09F92A5"]);
-    assert_eq!(tk.must_query("select * from t order by b").rows()[3], vec!["34", "34💥"]);
+    tk.must_query("select hex(b) from t where a = 34")
+        .check(["3334F09F92A5"]);
+    assert_eq!(
+        tk.must_query("select * from t order by b").rows()[3],
+        vec!["34", "34💥"]
+    );
     // Rename + narrow back to utf8mb4 under the kept index `b`.
     tk.must_exec("alter table t change b c varchar(150) charset utf8mb4");
     {
         let table = kv_table(&tk, "t");
-        assert!(table.indexes().iter().any(|index| index.read().name.original() == "b"), "index b survives");
+        assert!(
+            table
+                .indexes()
+                .iter()
+                .any(|index| index.read().name.original() == "b"),
+            "index b survives"
+        );
         assert_eq!(partition_info(&table).definitions.len(), 4);
-        assert_eq!(partition_info(&table).definitions.get(3).name.original(), "pMax");
+        assert_eq!(
+            partition_info(&table).definitions.get(3).name.original(),
+            "pMax"
+        );
     }
-    assert_eq!(tk.must_query("select * from t order by c").rows()[3], vec!["34", "34💥"]);
+    assert_eq!(
+        tk.must_query("select * from t order by c").rows()[3],
+        vec!["34", "34💥"]
+    );
     // Narrowing the partitioning column's type stays refused (8200).
     tk.must_get_err_code("alter table t modify a varchar(20)", 8200);
     tk.must_exec("admin check table t");
@@ -1227,12 +1387,17 @@ fn primary_global_index_clustered_partition_key_errors() {
     drop_table(&mut tk, "t");
     // Covering clustered PK + partition by key(b) IS legal
     // (db_partition_test.go:3765-3770).
-    tk.must_exec("create table t (a varchar(255), b varchar(255), primary key (a, b) clustered) \
-         partition by key(b) partitions 3");
+    tk.must_exec(
+        "create table t (a varchar(255), b varchar(255), primary key (a, b) clustered) \
+         partition by key(b) partitions 3",
+    );
     {
         let table = kv_table(&tk, "t");
         assert_eq!(table.indexes().len(), 1);
-        assert!(matches!(table.partition().unwrap().kind, PartitionKind::Key));
+        assert!(matches!(
+            table.partition().unwrap().kind,
+            PartitionKind::Key
+        ));
     }
 }
 
@@ -1273,16 +1438,20 @@ fn primary_no_global_index_errors() {
 #[test]
 fn issue_57780_add_and_change_column_on_partitioned_table() {
     let mut tk = TestKit::new();
-    tk.must_exec("create table cis_assay_report_detail (org_code varchar(9) NOT NULL, \
+    tk.must_exec(
+        "create table cis_assay_report_detail (org_code varchar(9) NOT NULL, \
          branch_code varchar(2) NOT NULL DEFAULT '00', report_no varchar(20) NOT NULL, \
          report_time datetime, modify_empid varchar(10) DEFAULT NULL, \
          PRIMARY KEY (report_time, org_code, branch_code, report_no) NONCLUSTERED) \
          PARTITION BY RANGE COLUMNS(report_time) \
          (PARTITION p201001 VALUES LESS THAN ('2010-02-01 00:00:00'), \
           PARTITION p201002 VALUES LESS THAN ('2010-03-01 00:00:00'), \
-          PARTITION pmax VALUES LESS THAN (MAXVALUE))");
+          PARTITION pmax VALUES LESS THAN (MAXVALUE))",
+    );
     tk.must_exec("alter table cis_assay_report_detail add column test_decimal decimal(9,2)");
-    tk.must_exec("alter table cis_assay_report_detail change column test_decimal test_decimal decimal(11,2)");
+    tk.must_exec(
+        "alter table cis_assay_report_detail change column test_decimal test_decimal decimal(11,2)",
+    );
     // The change must have landed on the stored metadata as decimal(11,2).
     let table = kv_table(&tk, "cis_assay_report_detail");
     let column = table
@@ -1297,7 +1466,8 @@ fn issue_57780_add_and_change_column_on_partitioned_table() {
 /// Each global-index check of a DDL hook: `(schema state, label, rows or
 /// error)`, asserted after the job finishes (a panic on the DDL worker would
 /// not reach the test).
-type Observed = std::sync::Arc<std::sync::Mutex<Vec<(tidb_model::SchemaState, &'static str, String)>>>;
+type Observed =
+    std::sync::Arc<std::sync::Mutex<Vec<(tidb_model::SchemaState, &'static str, String)>>>;
 
 fn observe(tk: &mut TestKit, sql: &str) -> String {
     match tk.exec_rs(sql) {
@@ -1307,7 +1477,11 @@ fn observe(tk: &mut TestKit, sql: &str) -> String {
 }
 
 fn plan_of(tk: &mut TestKit, sql: &str) -> String {
-    format!("{:?}", tk.must_query(&format!("explain format='brief' {sql}")).rows())
+    format!(
+        "{:?}",
+        tk.must_query(&format!("explain format='brief' {sql}"))
+            .rows()
+    )
 }
 
 /// Go `TestTruncatePartitionWithGlobalIndex`: while TRUNCATE PARTITION p2
@@ -1327,7 +1501,9 @@ fn truncate_partition_with_global_index() {
     );
     tk.must_exec("Alter Table test_global Add Unique Index idx_b (b) global");
     tk.must_exec("Alter Table test_global Add Unique Index idx_c (c) global");
-    tk.must_exec("INSERT INTO test_global VALUES (1, 1, 1), (2, 2, 2), (11, 3, 3), (12, 4, 4), (15, 15, 15)");
+    tk.must_exec(
+        "INSERT INTO test_global VALUES (1, 1, 1), (2, 2, 2), (11, 3, 3), (12, 4, 4), (15, 15, 15)",
+    );
     let table_id = match tk.get_table_by_name("test", "test_global") {
         TableEntry::Kv(table) => table.meta().read().id,
         _ => unreachable!(),
@@ -1337,44 +1513,115 @@ fn truncate_partition_with_global_index() {
     let tk1 = std::sync::Mutex::new(tk.new_tk());
     let seen = std::sync::Mutex::new(std::collections::HashSet::new());
     let record = observed.clone();
-    let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
-        let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-        if job.type_ != ActionType::ACTION_TRUNCATE_TABLE_PARTITION || job.table_id != table_id {
-            return;
-        }
-        let state = job.schema_state;
-        if !matches!(state, SchemaState::WRITE_ONLY | SchemaState::DELETE_ONLY | SchemaState::DELETE_REORGANIZATION)
-            || !seen.lock().unwrap().insert(state)
-        {
-            return;
-        }
-        let mut tk1 = tk1.lock().unwrap();
-        tk1.must_exec("use test");
-        let mut push = |label, value| record.lock().unwrap().push((state, label, value));
-        push("batch plan", plan_of(&mut tk1, "select * from test_global where b in (1,15)"));
-        push("b = 15", observe(&mut tk1, "select * from test_global where b = 15"));
-        push("b in (15)", observe(&mut tk1, "select * from test_global where b in (15)"));
-        push("b in (1,15)", observe(&mut tk1, "select * from test_global where b in (1,15)"));
-        match state {
-            SchemaState::WRITE_ONLY => {
-                push("count", observe(&mut tk1, "select count(*) from test_global"));
-                push("insert 5", observe(&mut tk1, "insert into test_global values (5,5,5)"));
+    let _hook = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |arg| {
+            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.type_ != ActionType::ACTION_TRUNCATE_TABLE_PARTITION || job.table_id != table_id
+            {
+                return;
             }
-            SchemaState::DELETE_ONLY => {
-                push("b point plan", plan_of(&mut tk1, "select b from test_global use index(idx_b) where b = 15"));
-                push("c point plan", plan_of(&mut tk1, "select c from test_global use index(idx_c) where c = 15"));
-                push("b via idx_b", observe(&mut tk1, "select b from test_global use index(idx_b) where b = 15"));
-                push("c via idx_c", observe(&mut tk1, "select c from test_global use index(idx_c) where c = 15"));
-                push("insert 15", observe(&mut tk1, "insert into test_global values (15,15,15)"));
+            let state = job.schema_state;
+            if !matches!(
+                state,
+                SchemaState::WRITE_ONLY
+                    | SchemaState::DELETE_ONLY
+                    | SchemaState::DELETE_REORGANIZATION
+            ) || !seen.lock().unwrap().insert(state)
+            {
+                return;
             }
-            _ => {
-                push("b via idx_b", observe(&mut tk1, "select b from test_global use index(idx_b) where b = 15"));
-                push("c via idx_c", observe(&mut tk1, "select c from test_global use index(idx_c) where c = 15"));
-                push("insert 15", observe(&mut tk1, "insert into test_global values (15,15,15)"));
-                push("b in (15) after", observe(&mut tk1, "select * from test_global where b in (15)"));
+            let mut tk1 = tk1.lock().unwrap();
+            tk1.must_exec("use test");
+            let mut push = |label, value| record.lock().unwrap().push((state, label, value));
+            push(
+                "batch plan",
+                plan_of(&mut tk1, "select * from test_global where b in (1,15)"),
+            );
+            push(
+                "b = 15",
+                observe(&mut tk1, "select * from test_global where b = 15"),
+            );
+            push(
+                "b in (15)",
+                observe(&mut tk1, "select * from test_global where b in (15)"),
+            );
+            push(
+                "b in (1,15)",
+                observe(&mut tk1, "select * from test_global where b in (1,15)"),
+            );
+            match state {
+                SchemaState::WRITE_ONLY => {
+                    push(
+                        "count",
+                        observe(&mut tk1, "select count(*) from test_global"),
+                    );
+                    push(
+                        "insert 5",
+                        observe(&mut tk1, "insert into test_global values (5,5,5)"),
+                    );
+                }
+                SchemaState::DELETE_ONLY => {
+                    push(
+                        "b point plan",
+                        plan_of(
+                            &mut tk1,
+                            "select b from test_global use index(idx_b) where b = 15",
+                        ),
+                    );
+                    push(
+                        "c point plan",
+                        plan_of(
+                            &mut tk1,
+                            "select c from test_global use index(idx_c) where c = 15",
+                        ),
+                    );
+                    push(
+                        "b via idx_b",
+                        observe(
+                            &mut tk1,
+                            "select b from test_global use index(idx_b) where b = 15",
+                        ),
+                    );
+                    push(
+                        "c via idx_c",
+                        observe(
+                            &mut tk1,
+                            "select c from test_global use index(idx_c) where c = 15",
+                        ),
+                    );
+                    push(
+                        "insert 15",
+                        observe(&mut tk1, "insert into test_global values (15,15,15)"),
+                    );
+                }
+                _ => {
+                    push(
+                        "b via idx_b",
+                        observe(
+                            &mut tk1,
+                            "select b from test_global use index(idx_b) where b = 15",
+                        ),
+                    );
+                    push(
+                        "c via idx_c",
+                        observe(
+                            &mut tk1,
+                            "select c from test_global use index(idx_c) where c = 15",
+                        ),
+                    );
+                    push(
+                        "insert 15",
+                        observe(&mut tk1, "insert into test_global values (15,15,15)"),
+                    );
+                    push(
+                        "b in (15) after",
+                        observe(&mut tk1, "select * from test_global where b in (15)"),
+                    );
+                }
             }
-        }
-    });
+        },
+    );
     tk.must_exec("alter table test_global truncate partition p2");
     drop(_hook);
 
@@ -1383,12 +1630,21 @@ fn truncate_partition_with_global_index() {
         observed
             .iter()
             .find(|(s, l, _)| *s == state && *l == label)
-            .unwrap_or_else(|| panic!("schema state {state:?} / {label} was not observed: {observed:?}"))
+            .unwrap_or_else(|| {
+                panic!("schema state {state:?} / {label} was not observed: {observed:?}")
+            })
             .2
             .clone()
     };
-    for state in [SchemaState::WRITE_ONLY, SchemaState::DELETE_ONLY, SchemaState::DELETE_REORGANIZATION] {
-        assert!(get(state, "batch plan").contains("Batch_Point_Get"), "{state:?}");
+    for state in [
+        SchemaState::WRITE_ONLY,
+        SchemaState::DELETE_ONLY,
+        SchemaState::DELETE_REORGANIZATION,
+    ] {
+        assert!(
+            get(state, "batch plan").contains("Batch_Point_Get"),
+            "{state:?}"
+        );
         assert_eq!(get(state, "b = 15"), get(state, "b in (15)"), "{state:?}");
         let expected = if state == SchemaState::WRITE_ONLY {
             r#"[["1", "1", "1"], ["15", "15", "15"]]"#
@@ -1404,17 +1660,29 @@ fn truncate_partition_with_global_index() {
     assert_eq!(get(SchemaState::DELETE_ONLY, "b via idx_b"), "[]");
     assert_eq!(get(SchemaState::DELETE_ONLY, "c via idx_c"), "[]");
     let duplicate = get(SchemaState::DELETE_ONLY, "insert 15");
-    assert!(duplicate.starts_with("ERR") && duplicate.contains("Duplicate entry '15'"), "{duplicate}");
+    assert!(
+        duplicate.starts_with("ERR") && duplicate.contains("Duplicate entry '15'"),
+        "{duplicate}"
+    );
     assert_eq!(get(SchemaState::DELETE_REORGANIZATION, "b via idx_b"), "[]");
     assert_eq!(get(SchemaState::DELETE_REORGANIZATION, "c via idx_c"), "[]");
     assert_eq!(get(SchemaState::DELETE_REORGANIZATION, "insert 15"), "[]");
-    assert_eq!(get(SchemaState::DELETE_REORGANIZATION, "b in (15) after"), r#"[["15", "15", "15"]]"#);
+    assert_eq!(
+        get(SchemaState::DELETE_REORGANIZATION, "b in (15) after"),
+        r#"[["15", "15", "15"]]"#
+    );
 
-    tk.must_query("select * from test_global;").sort().check(["1 1 1", "15 15 15", "2 2 2", "5 5 5"]);
-    tk.must_query("select b from test_global use index(idx_b) where b = 15").check(["15"]);
-    tk.must_query("select c from test_global use index(idx_c) where c = 15").check(["15"]);
-    tk.must_query("explain format='brief' select b from test_global use index(idx_b) where b = 15").check_contain("Point_Get");
-    tk.must_query("explain format='brief' select c from test_global use index(idx_c) where c = 15").check_contain("Point_Get");
+    tk.must_query("select * from test_global;")
+        .sort()
+        .check(["1 1 1", "15 15 15", "2 2 2", "5 5 5"]);
+    tk.must_query("select b from test_global use index(idx_b) where b = 15")
+        .check(["15"]);
+    tk.must_query("select c from test_global use index(idx_c) where c = 15")
+        .check(["15"]);
+    tk.must_query("explain format='brief' select b from test_global use index(idx_b) where b = 15")
+        .check_contain("Point_Get");
+    tk.must_query("explain format='brief' select c from test_global use index(idx_c) where c = 15")
+        .check_contain("Point_Get");
 }
 
 /// Go `TestGlobalIndexReaderInDropPartition`: in DROP PARTITION p1's
@@ -1430,32 +1698,62 @@ fn global_index_reader_in_drop_partition() {
         "create table test_global ( a int, b int, c int) partition by range( a ) (partition p1 values less than (10), partition p2 values less than (20), partition p3 values less than (30))",
     );
     tk.must_exec("alter table test_global add unique index idx_b (b) global");
-    tk.must_exec("insert into test_global values (1, 1, 1), (8, 8, 8), (11, 11, 11), (12, 12, 12);");
+    tk.must_exec(
+        "insert into test_global values (1, 1, 1), (8, 8, 8), (11, 11, 11), (12, 12, 12);",
+    );
 
     let observed: Observed = Default::default();
     let tk1 = std::sync::Mutex::new(tk.new_tk());
     let record = observed.clone();
-    let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
-        let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-        if job.type_ != ActionType::ACTION_DROP_TABLE_PARTITION || job.schema_state != SchemaState::DELETE_ONLY {
-            return;
-        }
-        let mut tk1 = tk1.lock().unwrap();
-        tk1.must_exec("use test");
-        let mut push = |label, value| record.lock().unwrap().push((SchemaState::DELETE_ONLY, label, value));
-        push("index scan", observe(&mut tk1, "select b from test_global use index(idx_b)"));
-        push("batch plan", plan_of(&mut tk1, "select * from test_global where b in (1,11)"));
-        push("b in (1,11)", observe(&mut tk1, "select * from test_global where b in (1,11)"));
-    });
+    let _hook = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |arg| {
+            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.type_ != ActionType::ACTION_DROP_TABLE_PARTITION
+                || job.schema_state != SchemaState::DELETE_ONLY
+            {
+                return;
+            }
+            let mut tk1 = tk1.lock().unwrap();
+            tk1.must_exec("use test");
+            let mut push = |label, value| {
+                record
+                    .lock()
+                    .unwrap()
+                    .push((SchemaState::DELETE_ONLY, label, value))
+            };
+            push(
+                "index scan",
+                observe(&mut tk1, "select b from test_global use index(idx_b)"),
+            );
+            push(
+                "batch plan",
+                plan_of(&mut tk1, "select * from test_global where b in (1,11)"),
+            );
+            push(
+                "b in (1,11)",
+                observe(&mut tk1, "select * from test_global where b in (1,11)"),
+            );
+        },
+    );
     tk.must_exec("alter table test_global drop partition p1");
     drop(_hook);
 
     let observed = observed.lock().unwrap();
     let get = |label: &str| -> String {
-        observed.iter().find(|(_, l, _)| *l == label).unwrap_or_else(|| panic!("{label} not observed")).2.clone()
+        observed
+            .iter()
+            .find(|(_, l, _)| *l == label)
+            .unwrap_or_else(|| panic!("{label} not observed"))
+            .2
+            .clone()
     };
     assert_eq!(get("index scan"), r#"[["11"], ["12"]]"#);
-    assert!(get("batch plan").contains("Batch_Point_Get"), "{}", get("batch plan"));
+    assert!(
+        get("batch plan").contains("Batch_Point_Get"),
+        "{}",
+        get("batch plan")
+    );
     assert_eq!(get("b in (1,11)"), r#"[["11", "11", "11"]]"#);
 }
 
@@ -1480,7 +1778,13 @@ fn exchange_partition_hook_generated_and_auto_inc() {
     let observed: Observed = Default::default();
     let tk_insert = std::sync::Arc::new(std::sync::Mutex::new(tk.new_tk()));
     for (table, statements) in [
-        ("pt_gen", vec!["insert into nt_gen (a) values (10)", "insert into nt_gen (a) select 10"]),
+        (
+            "pt_gen",
+            vec![
+                "insert into nt_gen (a) values (10)",
+                "insert into nt_gen (a) select 10",
+            ],
+        ),
         ("pt_ai", vec!["insert into nt_ai () values ()"]),
     ] {
         if table == "pt_ai" {
@@ -1491,35 +1795,53 @@ fn exchange_partition_hook_generated_and_auto_inc() {
         }
         let checked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (record, tk_insert, seen) = (observed.clone(), tk_insert.clone(), checked.clone());
-        let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", move |arg| {
-            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-            if job.type_ != ActionType::ACTION_EXCHANGE_TABLE_PARTITION
-                || job.schema_state != SchemaState::WRITE_ONLY
-                || seen.swap(true, std::sync::atomic::Ordering::SeqCst)
-            {
-                return;
-            }
-            let mut tk = tk_insert.lock().unwrap();
-            tk.must_exec("use test");
-            for sql in &statements {
-                let outcome = match tk.exec_to_err(sql) {
-                    Some(error) => format!("{}", error.code),
-                    None => "ok".to_owned(),
-                };
-                record.lock().unwrap().push((SchemaState::WRITE_ONLY, *sql, outcome));
-            }
-        });
-        tk.must_exec(&format!("alter table {table} exchange partition p0 with table {}", table.replace("pt_", "nt_")));
+        let _hook = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+            move |arg| {
+                let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+                if job.type_ != ActionType::ACTION_EXCHANGE_TABLE_PARTITION
+                    || job.schema_state != SchemaState::WRITE_ONLY
+                    || seen.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    return;
+                }
+                let mut tk = tk_insert.lock().unwrap();
+                tk.must_exec("use test");
+                for sql in &statements {
+                    let outcome = match tk.exec_to_err(sql) {
+                        Some(error) => format!("{}", error.code),
+                        None => "ok".to_owned(),
+                    };
+                    record
+                        .lock()
+                        .unwrap()
+                        .push((SchemaState::WRITE_ONLY, *sql, outcome));
+                }
+            },
+        );
+        tk.must_exec(&format!(
+            "alter table {table} exchange partition p0 with table {}",
+            table.replace("pt_", "nt_")
+        ));
         drop(_hook);
-        assert!(checked.load(std::sync::atomic::Ordering::SeqCst), "{table}: the write-only hook never ran");
+        assert!(
+            checked.load(std::sync::atomic::Ordering::SeqCst),
+            "{table}: the write-only hook never ran"
+        );
     }
     let observed = observed.lock().unwrap();
     assert_eq!(observed.len(), 3, "{observed:?}");
     for (_, sql, outcome) in observed.iter() {
-        assert_eq!(outcome, &ERR_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET.to_string(), "{sql}");
+        assert_eq!(
+            outcome,
+            &ERR_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET.to_string(),
+            "{sql}"
+        );
     }
-    tk.must_query("select a, b from pt_gen partition(p0)").check(["1 11"]);
-    tk.must_query("select id from pt_ai partition(p0)").check_empty();
+    tk.must_query("select a, b from pt_gen partition(p0)")
+        .check(["1 11"]);
+    tk.must_query("select id from pt_ai partition(p0)")
+        .check_empty();
 }
 
 /// Go `checkPartitionFuncType`: CREATE TABLE hands it the written
@@ -1535,7 +1857,10 @@ fn a_non_integer_partition_column_is_named_like_go() {
         "alter table tq partition by hash(a) partitions 2",
         "alter table tq partition by hash((a)) partitions 2",
     ] {
-        tk.must_contain_err_msg(sql, "Field 'test.tq.a' is of a not allowed type for this type of partitioning");
+        tk.must_contain_err_msg(
+            sql,
+            "Field 'test.tq.a' is of a not allowed type for this type of partitioning",
+        );
     }
     tk.must_contain_err_msg(
         "create table tq2 (a varchar(10)) partition by hash(a) partitions 2",

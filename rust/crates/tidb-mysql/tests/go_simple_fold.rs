@@ -20,7 +20,9 @@ use tidb_jemalloc as _;
 
 use std::borrow::Cow;
 
-use tidb_mysql::{equal_fold, equal_fold_key, lowercase_equal, simple_fold, to_lowercase_cow, to_uppercase_cow};
+use tidb_mysql::{
+    equal_fold, equal_fold_key, lowercase_equal, simple_fold, to_lowercase_cow, to_uppercase_cow,
+};
 
 /// The string a Go string holding `bytes` is carried in: valid UTF-8 as is,
 /// each other byte `b` as the raw-byte escape `U+10FF00 + b`.
@@ -115,7 +117,10 @@ fn identifier_comparisons_decode_escaped_utf8_before_casing() {
 
 #[test]
 fn simple_case_borrows_unchanged_text_and_transforms_raw_escape_runs() {
-    assert!(matches!(to_uppercase_cow("SELECT"), Cow::Borrowed("SELECT")));
+    assert!(matches!(
+        to_uppercase_cow("SELECT"),
+        Cow::Borrowed("SELECT")
+    ));
     assert!(matches!(
         to_lowercase_cow("already_lower_σ中"),
         Cow::Borrowed("already_lower_σ中")

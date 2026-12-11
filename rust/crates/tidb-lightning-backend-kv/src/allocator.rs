@@ -51,7 +51,12 @@ impl PanickingAllocators {
 
     /// Go `NewPanickingAllocatorsWithBase`.
     #[must_use]
-    pub fn with_base(sep_auto_inc: bool, auto_rand_base: i64, auto_incr_base: i64, auto_row_id_base: i64) -> Self {
+    pub fn with_base(
+        sep_auto_inc: bool,
+        auto_rand_base: i64,
+        auto_incr_base: i64,
+        auto_row_id_base: i64,
+    ) -> Self {
         let alloc = |base| {
             let a = PanickingAllocator::default();
             a.rebase(base);

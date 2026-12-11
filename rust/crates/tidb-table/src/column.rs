@@ -21,8 +21,8 @@
 //! [`CastCompletion`]. `RawCast` is the caller that completes nothing.
 
 use tidb_datatype::{Datum, FieldType};
-use tidb_terror::MysqlError;
 use tidb_expr::EvalErrorSql;
+use tidb_terror::MysqlError;
 
 /// Go `table.Column`: the table's shared `*model.ColumnInfo`, embedded, and
 /// what is built from it once, when the table is loaded.
@@ -101,8 +101,6 @@ impl std::fmt::Display for CastError {
     }
 }
 
-
-
 /// Go `pkg/table`'s column helpers' failures (`CheckNotNull`,
 /// `GetColDefaultValue`, `FillVirtualColumnValue`, `CastValue`), typed where
 /// the executor tells them apart and rendered otherwise.
@@ -149,7 +147,6 @@ impl From<CastError> for ColumnError {
         }
     }
 }
-
 
 /// Go `table.CastValue`: the raw conversion before an INSERT/UPDATE caller
 /// completes its error, including the exceptional `forceIgnoreTruncate`
@@ -485,11 +482,11 @@ fn cast_contextual_value(
                 // (1292), the same diagnostic strict mode raises below.
                 let reported = dst_transition_error(source, column, row);
                 ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            reported.code,
-            reported.message.clone(),
-            reported.identity,
-        ));
+                    tidb_context::WarningLevel::Warning,
+                    reported.code,
+                    reported.message.clone(),
+                    reported.identity,
+                ));
             } else if flags.truncate_as_warning() {
                 let reported = completion.complete_warning(
                     raw,
@@ -503,11 +500,11 @@ fn cast_contextual_value(
                     row,
                 );
                 ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
-            tidb_context::WarningLevel::Warning,
-            reported.code,
-            reported.message.clone(),
-            reported.identity,
-        ));
+                    tidb_context::WarningLevel::Warning,
+                    reported.code,
+                    reported.message.clone(),
+                    reported.identity,
+                ));
             } else if !force_ignore {
                 if raw.code == 8179
                     && completion.completes_dst_transition()
@@ -624,13 +621,12 @@ fn wrong_value(field_type: &FieldType, text: &str) -> tidb_terror::TerrorError {
 /// `exeerrors.ErrTruncateWrongInsertValue.GenWithStackByArgs(...)`.
 fn dst_transition_error(source: &Datum, column: &str, row: usize) -> MysqlError {
     MysqlError::from_terror(
-        &tidb_exeerrors::ERR_TRUNCATE_WRONG_INSERT_VALUE
-            .gen_with_stack_by_args(&[
-                "timestamp".into(),
-                datum_error_text(source).into(),
-                column.into(),
-                (row + 1).into(),
-            ]),
+        &tidb_exeerrors::ERR_TRUNCATE_WRONG_INSERT_VALUE.gen_with_stack_by_args(&[
+            "timestamp".into(),
+            datum_error_text(source).into(),
+            column.into(),
+            (row + 1).into(),
+        ]),
     )
 }
 
@@ -730,7 +726,9 @@ fn apply_zero_date(
 /// document that cannot exist, not a value that can be clamped.
 pub fn json_write_error(error: &tidb_datatype::DatumValueError) -> Option<tidb_exprctx::EvalError> {
     let json = match error {
-        tidb_datatype::DatumValueError::InvalidJsonCharset => tidb_exprctx::JsonError::InvalidCharset,
+        tidb_datatype::DatumValueError::InvalidJsonCharset => {
+            tidb_exprctx::JsonError::InvalidCharset
+        }
         tidb_datatype::DatumValueError::Json(tidb_datatype::BinaryJSONError::EmptyDocument) => {
             tidb_exprctx::JsonError::EmptyText
         }

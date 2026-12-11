@@ -50,7 +50,12 @@ impl ClusterConfigClient {
     /// # Errors
     /// The request or its body read failing.
     pub fn post(&self, url: &str, body: String) -> Result<(u16, String, String), String> {
-        let response = self.http.post(url).body(body).send().map_err(|error| error.to_string())?;
+        let response = self
+            .http
+            .post(url)
+            .body(body)
+            .send()
+            .map_err(|error| error.to_string())?;
         let status = response.status();
         let text = response.text().map_err(|error| error.to_string())?;
         Ok((status.as_u16(), status.to_string(), text))
@@ -70,7 +75,9 @@ impl ClusterConfigClient {
                     continue;
                 }
                 // Go's fetch goroutines inherit the statement's labels.
-                workers.push(scope.spawn(tidb_cpuprofile::labels::inherit(move || self.fetch_node(server))));
+                workers.push(scope.spawn(tidb_cpuprofile::labels::inherit(move || {
+                    self.fetch_node(server)
+                })));
             }
             let mut rows = Vec::new();
             for worker in workers {

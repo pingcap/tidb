@@ -29,6 +29,8 @@ pub static EXTERNAL_WORKLOAD_TASK_COUNTER: LazyLock<CounterVec> = LazyLock::new(
         &["type", "action"],
     )
     .expect("valid metric definition");
-    prometheus::default_registry().register(Box::new(collector.clone())).expect("metric registered once");
+    prometheus::default_registry()
+        .register(Box::new(collector.clone()))
+        .expect("metric registered once");
     collector
 });

@@ -134,8 +134,7 @@ fn set_sys_variable(
         is_instance = true;
         ctx.append_sql_warning(tidb_context::SqlWarn::raised(
             tidb_context::WarningLevel::Warning,
-            tidb_exeerrors::ERR_INSTANCE_SCOPE
-                .gen_with_stack_by_args(&[sys_var.name.into()]),
+            tidb_exeerrors::ERR_INSTANCE_SCOPE.gen_with_stack_by_args(&[sys_var.name.into()]),
         ));
     }
 
@@ -168,8 +167,7 @@ fn set_sys_variable(
             || (is_snapshot && ctx.txn_is_staleness()))
     {
         return Err(DriverError::Mysql(MysqlError::from_terror(
-            &tidb_exeerrors::ERR_CANT_CHANGE_TX_CHARACTERISTICS
-                .gen_with_stack_by_args(&[]),
+            &tidb_exeerrors::ERR_CANT_CHANGE_TX_CHARACTERISTICS.gen_with_stack_by_args(&[]),
         )));
     }
     ctx.set_system_var(name, val_str)?;

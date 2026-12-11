@@ -16,9 +16,9 @@
 //! `kv.DecodeTableIDFunc`, read by the resource-group tagger.
 
 use prost::Message;
+use tidb_kv::ResourceGroupTagBuilder;
 use tidb_proto::ResourceGroupTag;
 use tidb_tablecodec::table_key::{encode_row_key, gen_table_record_prefix};
-use tidb_kv::ResourceGroupTagBuilder;
 
 fn tagged_table_id(key: &[u8]) -> Option<i64> {
     let tag = ResourceGroupTagBuilder::new(None).encode_tag_with_key(key);

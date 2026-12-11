@@ -18,7 +18,8 @@
 //! partitioning, and creation-side SPLIT remain shared parser leaves.
 
 use tidb_ast::{
-    CreateTableAsQuery, OnDuplicateKeyHandlingType, CreateTableStmt, CreateTableTemporary, QueryStmt,
+    CreateTableAsQuery, CreateTableStmt, CreateTableTemporary, OnDuplicateKeyHandlingType,
+    QueryStmt,
 };
 
 use tidb_lexer::{is_builtin_function_keyword, TokenKind};

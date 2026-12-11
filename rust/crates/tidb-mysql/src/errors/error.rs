@@ -14,7 +14,6 @@ pub const ERR_BAD_CONN: &str = "connection was bad";
 /// Portable ErrMalformPacket message from the Go source.
 pub const ERR_MALFORM_PACKET: &str = "malform packet error";
 
-
 /// Global argument-redaction mode used by source error constructors.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
@@ -1031,9 +1030,7 @@ fn render_argument(verb: u8, spec: FormatSpec, argument: &FormatArg) -> String {
         b's' => match argument.kind {
             // `*errors.Error` implements `fmt.Formatter` and prints its own
             // text for `%s`, ignoring the template's width and precision.
-            FormatKind::Custom if argument.type_name == "*errors.Error" => {
-                argument.display.clone()
-            }
+            FormatKind::Custom if argument.type_name == "*errors.Error" => argument.display.clone(),
             FormatKind::String | FormatKind::Custom => {
                 pad_width(truncate(&argument.display, spec.precision), spec, false)
             }
@@ -1169,10 +1166,23 @@ fn render_argument(verb: u8, spec: FormatSpec, argument: &FormatArg) -> String {
             } else {
                 ""
             };
-            let digits = if upper { b"0123456789ABCDEF" } else { b"0123456789abcdef" };
-            let separators = if spec.space { bytes.len().saturating_sub(1) } else { 0 };
-            let prefixes = if spec.space { bytes.len() } else { usize::from(!bytes.is_empty()) };
-            let mut rendered = String::with_capacity(2 * bytes.len() + separators + prefixes * prefix.len());
+            let digits = if upper {
+                b"0123456789ABCDEF"
+            } else {
+                b"0123456789abcdef"
+            };
+            let separators = if spec.space {
+                bytes.len().saturating_sub(1)
+            } else {
+                0
+            };
+            let prefixes = if spec.space {
+                bytes.len()
+            } else {
+                usize::from(!bytes.is_empty())
+            };
+            let mut rendered =
+                String::with_capacity(2 * bytes.len() + separators + prefixes * prefix.len());
             for (i, &byte) in bytes.iter().enumerate() {
                 if i == 0 || spec.space {
                     if i != 0 {
@@ -1355,7 +1365,11 @@ mod tests {
             r#"FormatArg { display: "é\n", debug: "\"é\\n\"", type_name: "string", precision: None, kind: String, character: None }"#,
         );
         assert_eq!(
-            format_template("%.1s %q %#v", &[], &[argument.clone(), argument.clone(), argument]),
+            format_template(
+                "%.1s %q %#v",
+                &[],
+                &[argument.clone(), argument.clone(), argument]
+            ),
             r#"é "é\n" "é\n""#,
         );
     }

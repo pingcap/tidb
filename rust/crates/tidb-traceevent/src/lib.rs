@@ -51,8 +51,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tidb_log::{Field, Value};
 
-use tidb_logutil as logutil;
 use tidb_hack::go_to_lower;
+use tidb_logutil as logutil;
 use tidb_tracing::{self as tracing, TraceContext};
 
 pub use tidb_tracing::{Event, Sink, TraceCategory};

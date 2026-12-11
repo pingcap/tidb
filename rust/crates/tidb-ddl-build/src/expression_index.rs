@@ -171,11 +171,11 @@ use tidb_datatype::FieldType;
 use tidb_terror::MysqlError;
 
 use crate::generated_column::is_disallowed_generated_function;
-use tidb_table::generated_column::TableColumnResolver;
-use tidb_table::generated_column::{GeneratedColumn, GeneratedColumnDefinition};
+use tidb_expr::EvalErrorSql;
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
-use tidb_expr::EvalErrorSql;
+use tidb_table::generated_column::TableColumnResolver;
+use tidb_table::generated_column::{GeneratedColumn, GeneratedColumnDefinition};
 
 /// Go `pkg/ddl/executor.go`'s `expressionIndexPrefix`.
 const HIDDEN_COLUMN_PREFIX: &str = "_V$";
@@ -553,8 +553,7 @@ impl AdmissibilityScan {
         }
         if self.agg_func {
             return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_plannererrors::ERR_INVALID_GROUP_FUNC_USE
-                    .gen_with_stack_by_args(&[]),
+                &tidb_plannererrors::ERR_INVALID_GROUP_FUNC_USE.gen_with_stack_by_args(&[]),
             ));
         }
         if self.row_val {
@@ -586,8 +585,7 @@ impl AdmissibilityScan {
                 .allows_expression_index
         {
             return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_UNSUPPORTED_EXPRESSION_INDEX
-                    .gen_with_stack_by_args(&[]),
+                &tidb_dbterror::ERR_UNSUPPORTED_EXPRESSION_INDEX.gen_with_stack_by_args(&[]),
             ));
         }
         if self.gen_type == GenType::Column && self.cast_array {
@@ -671,16 +669,18 @@ pub fn build_hidden_columns_with_like_default_escape(
         };
         // Go `BuildHiddenColumnInfo` (3189a0ef128): the session's WEEK mode
         // is captured in the hidden column.
-        let expr = &*crate::generated_column::normalize_generated_column_week_mode(default_week_format, expr);
+        let expr = &*crate::generated_column::normalize_generated_column_week_mode(
+            default_week_format,
+            expr,
+        );
         let name = format!("{HIDDEN_COLUMN_PREFIX}_{index_name}_{position}");
         // Go `precheckBuildHiddenColumnInfo`: the generated name is subject
         // to the ordinary identifier length limit, reported against the
         // hidden column rather than the index.
         if name.chars().count() > MAX_COLUMN_NAME_LENGTH {
             return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_TOO_LONG_IDENT.gen_with_stack_by_args(&[
-                    ("hidden column".to_owned()).to_string().into(),
-                ]),
+                &tidb_dbterror::ERR_TOO_LONG_IDENT
+                    .gen_with_stack_by_args(&[("hidden column".to_owned()).to_string().into()]),
             ));
         }
         check_illegal_fn_4_generated(&tidb_hack::go_to_lower(index_name), GenType::Index, expr)?;
@@ -707,12 +707,10 @@ pub fn build_hidden_columns_with_like_default_escape(
                     // Go reports 1054 with the clause `expression`, not the
                     // `generated column function` a column generation uses.
                     (Some(missing), _) => tidb_terror::MysqlError::from_terror(
-                        &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(
-                            &[
-                                tidb_hack::go_to_lower(missing).into(),
-                                ("expression".to_owned()).to_string().into(),
-                            ],
-                        ),
+                        &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                            tidb_hack::go_to_lower(missing).into(),
+                            ("expression".to_owned()).to_string().into(),
+                        ]),
                     ),
                     (None, tidb_exprctx::EvalError::Unsupported(_)) => {
                         tidb_terror::MysqlError::unknown(
@@ -738,8 +736,7 @@ pub fn build_hidden_columns_with_like_default_escape(
         // caught, exactly as Go's `expr.(*expression.Column)` is.
         if matches!(built_expr, tidb_expr::expression::Expression::Column(_)) {
             return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_FUNCTIONAL_INDEX_ON_FIELD
-                    .gen_with_stack_by_args(&[]),
+                &tidb_dbterror::ERR_FUNCTIONAL_INDEX_ON_FIELD.gen_with_stack_by_args(&[]),
             ));
         }
 
@@ -803,7 +800,8 @@ pub fn build_hidden_columns_with_like_default_escape(
                     // temporal literal folds in that session's zone.
                     zone_sensitive: resolver.zone_was_read(),
                     like_default_escape_sensitive: resolver.like_default_escape_was_read(),
-                }.into(),
+                }
+                .into(),
             },
         ));
     }

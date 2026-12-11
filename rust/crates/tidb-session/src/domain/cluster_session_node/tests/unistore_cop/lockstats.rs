@@ -20,9 +20,16 @@ use super::*;
 
 const SELECT_TABLE_LOCK_SQL: &str = "select count(*) from mysql.stats_table_locked";
 
-fn session_with(connection: u64, table: &str) -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
-    let (stack, users) = cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut session = stack.factory.open_session(session_context(connection)).expect("session opens");
+fn session_with(
+    connection: u64,
+    table: &str,
+) -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
+    let (stack, users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut session = stack
+        .factory
+        .open_session(session_context(connection))
+        .expect("session opens");
     rows(&mut session, "set @@tidb_analyze_version = 2");
     rows(&mut session, "use test");
     rows(&mut session, table);
@@ -31,7 +38,10 @@ fn session_with(connection: u64, table: &str) -> (UnistoreClusterStack, Arc<Conf
 }
 
 fn warnings(session: &mut Session) -> Vec<String> {
-    displayed(rows(session, "show warnings")).into_iter().map(|row| row.join(" ")).collect()
+    displayed(rows(session, "show warnings"))
+        .into_iter()
+        .map(|row| row.join(" "))
+        .collect()
 }
 
 fn locked_count(session: &mut Session) -> String {
@@ -54,15 +64,18 @@ fn stats_meta(session: &mut Session, table: &str) -> Vec<(String, String, String
 /// Go `TestLockAndUnlockTableStats`.
 #[test]
 fn test_lock_and_unlock_table_stats() {
-    let (_stack, _users, mut session) =
-        session_with(1201, "create table t(a int, b varchar(10), index idx_b (b))");
+    let (_stack, _users, mut session) = session_with(
+        1201,
+        "create table t(a int, b varchar(10), index idx_b (b))",
+    );
     rows(&mut session, "lock stats t");
     assert_eq!(locked_count(&mut session), "1");
     rows(&mut session, "insert into t(a, b) values(1,'a')");
     rows(&mut session, "insert into t(a, b) values(2,'b')");
     let before = stats_meta(&mut session, "t");
     rows(&mut session, "analyze table test.t");
-    assert!(warnings(&mut session).contains(&"Warning 1105 skip analyze locked table: test.t".to_owned()));
+    assert!(warnings(&mut session)
+        .contains(&"Warning 1105 skip analyze locked table: test.t".to_owned()));
     assert_eq!(stats_meta(&mut session, "t"), before);
 
     rows(&mut session, "insert into t(a, b) values(3,'c')");
@@ -100,12 +113,22 @@ fn unlock_merges_the_delta_at_the_mocked_stats_version() {
 /// Go `TestLockAndUnlockTablesStats`.
 #[test]
 fn test_lock_and_unlock_tables_stats() {
-    let (stack, _users) = cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut session = stack.factory.open_session(session_context(1202)).expect("session opens");
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let mut session = stack
+        .factory
+        .open_session(session_context(1202))
+        .expect("session opens");
     rows(&mut session, "set @@tidb_analyze_version = 2");
     rows(&mut session, "use test");
-    rows(&mut session, "create table t1(a int, b varchar(10), index idx_b (b))");
-    rows(&mut session, "create table t2(a int, b varchar(10), index idx_b (b))");
+    rows(
+        &mut session,
+        "create table t1(a int, b varchar(10), index idx_b (b))",
+    );
+    rows(
+        &mut session,
+        "create table t2(a int, b varchar(10), index idx_b (b))",
+    );
     rows(&mut session, "analyze table test.t1, test.t2");
     rows(&mut session, "lock stats t1, t2");
     assert_eq!(locked_count(&mut session), "2");
@@ -113,10 +136,20 @@ fn test_lock_and_unlock_tables_stats() {
     rows(&mut session, "insert into t1(a, b) values(2,'b')");
     rows(&mut session, "insert into t2(a, b) values(1,'a')");
     rows(&mut session, "insert into t2(a, b) values(2,'b')");
-    let before = (stats_meta(&mut session, "t1"), stats_meta(&mut session, "t2"));
+    let before = (
+        stats_meta(&mut session, "t1"),
+        stats_meta(&mut session, "t2"),
+    );
     rows(&mut session, "analyze table test.t1, test.t2");
-    assert!(warnings(&mut session).contains(&"Warning 1105 skip analyze locked tables: test.t1, test.t2".to_owned()));
-    assert_eq!((stats_meta(&mut session, "t1"), stats_meta(&mut session, "t2")), before);
+    assert!(warnings(&mut session)
+        .contains(&"Warning 1105 skip analyze locked tables: test.t1, test.t2".to_owned()));
+    assert_eq!(
+        (
+            stats_meta(&mut session, "t1"),
+            stats_meta(&mut session, "t2")
+        ),
+        before
+    );
 
     rows(&mut session, "unlock stats test.t1, test.t2");
     assert_eq!(locked_count(&mut session), "0");
@@ -125,7 +158,8 @@ fn test_lock_and_unlock_tables_stats() {
     assert_eq!(stats_meta(&mut session, "t2")[0].2, "2");
 }
 
-const PARTITIONED_T: &str = "create table t(a int, b varchar(10), index idx_b (b)) partition by range(a) \
+const PARTITIONED_T: &str =
+    "create table t(a int, b varchar(10), index idx_b (b)) partition by range(a) \
      (partition p0 values less than (10), partition p1 values less than (20))";
 
 /// Go `TestLockAndUnlockPartitionStats`.
@@ -140,13 +174,19 @@ fn test_lock_and_unlock_partition_stats() {
     rows(&mut session, "analyze table test.t");
     assert!(warnings(&mut session)
         .contains(&"Warning 1105 skip analyze locked table: test.t partition (p0)".to_owned()));
-    let p0 = |meta: Vec<(String, String, String)>| meta.into_iter().find(|row| row.0 == "p0").expect("p0").2;
+    let p0 = |meta: Vec<(String, String, String)>| {
+        meta.into_iter().find(|row| row.0 == "p0").expect("p0").2
+    };
     assert_eq!(p0(stats_meta(&mut session, "t")), "0");
 
     rows(&mut session, "unlock stats t partition p0");
     assert_eq!(locked_count(&mut session), "0");
     rows(&mut session, "analyze table test.t partition p0");
-    let global = stats_meta(&mut session, "t").into_iter().find(|row| row.0 == "global").expect("global").2;
+    let global = stats_meta(&mut session, "t")
+        .into_iter()
+        .find(|row| row.0 == "global")
+        .expect("global")
+        .2;
     assert_eq!(global, "2");
     assert!(rows(&mut session, "show stats_locked").is_empty());
 }
@@ -163,10 +203,15 @@ fn test_lock_and_unlock_partitions_stats() {
     rows(&mut session, "insert into t(a, b) values(12,'b')");
     rows(&mut session, "analyze table test.t partition p0, p1");
     assert!(warnings(&mut session).contains(
-        &"Warning 1105 skip analyze locked tables: test.t partition (p0), test.t partition (p1)".to_owned()
+        &"Warning 1105 skip analyze locked tables: test.t partition (p0), test.t partition (p1)"
+            .to_owned()
     ));
     let count = |session: &mut Session, partition: &str| {
-        stats_meta(session, "t").into_iter().find(|row| row.0 == partition).expect("partition").2
+        stats_meta(session, "t")
+            .into_iter()
+            .find(|row| row.0 == partition)
+            .expect("partition")
+            .2
     };
     assert_eq!(count(&mut session, "p0"), "0");
     assert_eq!(count(&mut session, "p1"), "0");

@@ -18,13 +18,24 @@ fn add_partitions_rehashes_rows() {
         .unwrap();
     session.run("insert into t values (1), (2), (3)").unwrap();
 
-    session.run("alter table t add partition partitions 2").unwrap();
+    session
+        .run("alter table t add partition partitions 2")
+        .unwrap();
 
     // Four partitions; every row still present under id % 4.
     assert_eq!(rows(&mut session, "select count(*) from t"), "Int(3)");
-    assert_eq!(rows(&mut session, "select id from t order by id"), "Int(1);Int(2);Int(3)");
-    assert_eq!(rows(&mut session, "select count(*) from t partition (p1)"), "Int(1)");
-    assert_eq!(rows(&mut session, "select count(*) from t partition (p3)"), "Int(1)");
+    assert_eq!(
+        rows(&mut session, "select id from t order by id"),
+        "Int(1);Int(2);Int(3)"
+    );
+    assert_eq!(
+        rows(&mut session, "select count(*) from t partition (p1)"),
+        "Int(1)"
+    );
+    assert_eq!(
+        rows(&mut session, "select count(*) from t partition (p3)"),
+        "Int(1)"
+    );
 }
 
 #[test]

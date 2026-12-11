@@ -14,16 +14,16 @@
 
 //! Material contracts from `pkg/util/rowDecoder`.
 
-use tidb_kv::storage::TableStorage as _;
-use tidb_executor::KvTableReader;
 use tidb_datatype::{
     CoreTime, Datum, Decimal, FieldType, FieldTypeCode, FieldTypeFlags, MySqlDuration,
     SessionTimeZone, Time, TimeType,
 };
+use tidb_executor::KvTableReader;
+use tidb_kv::storage::TableStorage as _;
 use tidb_sessionctx::StmtContext;
 use tidb_table::tables::TableHandle;
 use tidb_table::tables::{
-    GeneratedColumnSelection, Index, TableCommon, RowDecodeContext, RowDecoder,
+    GeneratedColumnSelection, Index, RowDecodeContext, RowDecoder, TableCommon,
 };
 
 fn column(id: i64, name: &str, field_type: FieldType) -> tidb_table::column::Column {
@@ -129,7 +129,9 @@ fn assert_point_chunks(
         table
             .columns()
             .iter()
-            .map(|column| tidb_expr::column::Column::new(column.read().id, column.read().field_type.clone()))
+            .map(|column| {
+                tidb_expr::column::Column::new(column.read().id, column.read().field_type.clone())
+            })
             .collect(),
     );
     let mut source = tidb_executor::batch_point_get::BatchPointGetExec::new_by_handles(
@@ -137,7 +139,9 @@ fn assert_point_chunks(
         table.clone(),
         storage.clone_box(),
         rows.iter().map(|(handle, _, _)| handle.clone()).collect(),
-        (0..table.columns().len()).map(tidb_executor::access_path::HandleOutputColumn::Stored).collect(),
+        (0..table.columns().len())
+            .map(tidb_executor::access_path::HandleOutputColumn::Stored)
+            .collect(),
         query_context(zone),
     );
     for _ in 0..2 {
@@ -155,7 +159,10 @@ fn assert_point_chunks(
     }
 }
 
-fn source_columns(zone: &SessionTimeZone, unsigned_handle: bool) -> Vec<tidb_table::column::Column> {
+fn source_columns(
+    zone: &SessionTimeZone,
+    unsigned_handle: bool,
+) -> Vec<tidb_table::column::Column> {
     let mut columns = vec![
         column(1, "c1", FieldType::new(FieldTypeCode::LongLong)),
         column(2, "c2", FieldType::new(FieldTypeCode::Varchar)),
@@ -389,7 +396,8 @@ fn row_decoder_restores_every_common_handle_column() {
         column(3, "c3", FieldType::new(FieldTypeCode::NewDecimal)),
     ];
     let handle =
-        tidb_codec::encode_key(&[Datum::Int(100), Datum::new_bytes_datum(b"abc".to_vec())]).unwrap();
+        tidb_codec::encode_key(&[Datum::Int(100), Datum::new_bytes_datum(b"abc".to_vec())])
+            .unwrap();
     let bytes = encode(&[3], &[Datum::Decimal(Decimal::from_int(1))], true, &zone);
     let decoded = RowDecoder::new(
         columns,
@@ -451,10 +459,17 @@ fn restored_common_handle_value_wins_over_its_lossy_sort_key_even_when_fast_path
     let mut store = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
     table.set_common_handle_offsets(vec![0]);
     table
-        .insert_row(&mut store, &[Datum::new_string_datum("abc"), Datum::Int(9)], &statement)
+        .insert_row(
+            &mut store,
+            &[Datum::new_string_datum("abc"), Datum::Int(9)],
+            &statement,
+        )
         .unwrap();
     let (_, stored) = table
-        .row_cursor_with_context(&mut *store.clone_box(), &RowDecodeContext::for_query(&statement))
+        .row_cursor_with_context(
+            &mut *store.clone_box(),
+            &RowDecodeContext::for_query(&statement),
+        )
         .unwrap()
         .next_row()
         .unwrap()
@@ -467,13 +482,21 @@ fn restored_common_handle_value_wins_over_its_lossy_sort_key_even_when_fast_path
     // while Go's table decoder must materialize this handle component when
     // the table explicitly disables new collations.
     let mut old_collation_table = TableCommon::new(44, columns).with_new_collation_mode(false);
-    let mut old_collation_table_store = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
+    let mut old_collation_table_store =
+        tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
     old_collation_table.set_common_handle_offsets(vec![0]);
     old_collation_table
-        .insert_row(&mut old_collation_table_store, &[Datum::new_string_datum("abc"), Datum::Int(10)], &statement)
+        .insert_row(
+            &mut old_collation_table_store,
+            &[Datum::new_string_datum("abc"), Datum::Int(10)],
+            &statement,
+        )
         .unwrap();
     let (_, stored) = old_collation_table
-        .row_cursor_with_context(&mut *old_collation_table_store.clone_box(), &RowDecodeContext::for_query(&statement))
+        .row_cursor_with_context(
+            &mut *old_collation_table_store.clone_box(),
+            &RowDecodeContext::for_query(&statement),
+        )
         .unwrap()
         .next_row()
         .unwrap()
@@ -495,7 +518,8 @@ fn projected_row_decoder_keeps_common_handle_component_positions() {
         column(3, "payload", FieldType::new(FieldTypeCode::LongLong)),
     ];
     let handle =
-        tidb_codec::encode_key(&[Datum::Int(100), Datum::new_bytes_datum(b"abc".to_vec())]).unwrap();
+        tidb_codec::encode_key(&[Datum::Int(100), Datum::new_bytes_datum(b"abc".to_vec())])
+            .unwrap();
     let bytes = encode(&[3], &[Datum::Int(9)], true, &zone);
 
     let decoded = RowDecoder::projected(
@@ -522,12 +546,19 @@ fn projected_row_decoder_keeps_common_handle_component_positions() {
     let mut store = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
     table.set_common_handle_offsets(vec![0, 1]);
     table
-        .insert_row(&mut store, &[Datum::Int(100), Datum::new_string_datum("abc"), Datum::Int(9)],
+        .insert_row(
+            &mut store,
+            &[
+                Datum::Int(100),
+                Datum::new_string_datum("abc"),
+                Datum::Int(9),
+            ],
             &statement,
         )
         .unwrap();
     let mut cursor = table
-        .row_cursor_projected_with_context(&mut *store.clone_box(), 
+        .row_cursor_projected_with_context(
+            &mut *store.clone_box(),
             Some(&[1]),
             None,
             &RowDecodeContext::for_query(&statement),
@@ -676,8 +707,8 @@ fn changing_column_cast_uses_the_statement_error_level() {
     .unwrap()
     .decode_and_eval(&TableHandle::Int(1), &bytes)
     .unwrap_err();
-    let error =
-        tidb_driver_error::DriverError::from(tidb_driver_error::ExecError::from(error)).to_mysql_error();
+    let error = tidb_driver_error::DriverError::from(tidb_driver_error::ExecError::from(error))
+        .to_mysql_error();
     // Go `GetChangingColVal` casts with `CastColumnValue(..., false, false)`:
     // the strict statement's `HandleTruncate` returns `ConvertTo`'s overflow
     // as is. Only an INSERT's own column cast rewrites it to 1264.
@@ -745,7 +776,11 @@ fn live_consumers_share_full_and_projected_decoder_semantics() {
     let rewritten = generated_column("a + 2", true, &table.columns()[..1], &zone);
     table.columns_mut()[1].generated = Some(rewritten);
     let read = table
-        .get_row_by_handle_with_context(&mut store, &handle, &RowDecodeContext::for_query(&statement))
+        .get_row_by_handle_with_context(
+            &mut store,
+            &handle,
+            &RowDecodeContext::for_query(&statement),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(read, [Datum::Int(2), Datum::Int(3)]);
@@ -837,7 +872,10 @@ fn generated_read_policy_preserves_query_warnings_before_forced_suppression() {
         );
         if class == 0 {
             assert_eq!(warnings[0].code(), 1292);
-            assert_eq!(warnings[0].message(), "Truncated incorrect DOUBLE value: '12x'");
+            assert_eq!(
+                warnings[0].message(),
+                "Truncated incorrect DOUBLE value: '12x'"
+            );
         }
     }
 }
@@ -865,8 +903,8 @@ fn generated_read_policy_zero_date_errors_survive_decoder_transport() {
     let error = decoder
         .decode_and_eval(&TableHandle::Int(1), &bytes)
         .expect_err("forceIgnoreTruncate cannot suppress handleZeroDatetime");
-    let error =
-        tidb_driver_error::DriverError::from(tidb_driver_error::ExecError::from(error)).to_mysql_error();
+    let error = tidb_driver_error::DriverError::from(tidb_driver_error::ExecError::from(error))
+        .to_mysql_error();
     assert_eq!(error.code, 1292);
     assert_eq!(error.message, "Incorrect date value: '0000-00-00'");
 }
@@ -918,10 +956,15 @@ fn legacy_generated_enum_set_cursor_preserves_members_and_declared_collation() {
             field_type.set_elems(vec!["A".into(), "a".into(), "B".into()]);
             let mut generated = column(2, "generated", field_type);
             generated.generated = Some(generated_column("source", false, &[source.clone()], &zone));
-            let mut table = TableCommon::new(42, vec![source, generated]).with_new_collation_mode(mode);
+            let mut table =
+                TableCommon::new(42, vec![source, generated]).with_new_collation_mode(mode);
             let mut store = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
             table
-                .insert_row(&mut store, &[Datum::new_string_datum("a"), Datum::Null], &statement)
+                .insert_row(
+                    &mut store,
+                    &[Datum::new_string_datum("a"), Datum::Null],
+                    &statement,
+                )
                 .unwrap();
             let context = RowDecodeContext::for_query(&statement);
             let (_, row) = table
@@ -931,7 +974,12 @@ fn legacy_generated_enum_set_cursor_preserves_members_and_declared_collation() {
                 .unwrap()
                 .unwrap();
             let (_, projected) = table
-                .row_cursor_projected_with_context(&mut *store.clone_box(), Some(&[1]), None, &context)
+                .row_cursor_projected_with_context(
+                    &mut *store.clone_box(),
+                    Some(&[1]),
+                    None,
+                    &context,
+                )
                 .unwrap()
                 .next_row()
                 .unwrap()

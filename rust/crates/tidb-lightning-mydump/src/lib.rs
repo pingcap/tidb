@@ -27,14 +27,14 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+mod loader;
 mod parser;
 mod router;
-mod loader;
-pub use router::{Compression, SourceType, parse_compression_on_file_extension};
 pub use loader::{
-    estimate_real_size_for_file, parallel_process, sample_file_compress_ratio, ExtendColumnData, FileInfo,
-    FilterTable, MDTableMeta, RawFile, SourceFileMeta,
+    estimate_real_size_for_file, parallel_process, sample_file_compress_ratio, ExtendColumnData,
+    FileInfo, FilterTable, MDTableMeta, RawFile, SourceFileMeta,
 };
+pub use router::{parse_compression_on_file_extension, Compression, SourceType};
 mod reader;
 pub use reader::{new_reader_opener, open_reader, ParquetParser, ParserReader};
 pub mod region;
@@ -75,14 +75,19 @@ pub fn parquet_row_count(
 }
 
 /// Go `ToStorageCompressType`.
-pub fn to_storage_compress_type(compression: Compression) -> Result<tidb_objstore::compressedio::CompressType, String> {
+pub fn to_storage_compress_type(
+    compression: Compression,
+) -> Result<tidb_objstore::compressedio::CompressType, String> {
     use tidb_objstore::compressedio::CompressType;
     match compression {
         Compression::GZ => Ok(CompressType::Gzip),
         Compression::Snappy => Ok(CompressType::Snappy),
         Compression::ZStd => Ok(CompressType::Zstd),
         Compression::None => Ok(CompressType::NoCompression),
-        other => Err(format!("compression {} doesn't have related storage compressType", other as i32)),
+        other => Err(format!(
+            "compression {} doesn't have related storage compressType",
+            other as i32
+        )),
     }
 }
 pub use parser::{read_chunks, read_until, Chunk, ChunkParser, Parser, Row};
@@ -385,7 +390,10 @@ pub(crate) struct BlockReader {
 
 impl BlockReader {
     pub(crate) fn new(reader: Box<dyn ReadSeek>, block_buf_size: usize) -> Self {
-        Self { reader, block_buf_size }
+        Self {
+            reader,
+            block_buf_size,
+        }
     }
 
     /// Go `PooledReader.ReadFull(blockBuf)`: the block, and whether it was
@@ -409,10 +417,14 @@ impl BlockReader {
     pub(crate) fn seek(&mut self, pos: i64) -> Result<(), CsvError> {
         let p = self
             .reader
-            .seek(std::io::SeekFrom::Start(u64::try_from(pos).map_err(|_| CsvError::Other("negative seek position".to_owned()))?))
+            .seek(std::io::SeekFrom::Start(u64::try_from(pos).map_err(
+                |_| CsvError::Other("negative seek position".to_owned()),
+            )?))
             .map_err(|e| CsvError::Other(e.to_string()))?;
         if p != pos as u64 {
-            return Err(CsvError::Other(format!("set pos failed, required position: {pos}, got: {p}")));
+            return Err(CsvError::Other(format!(
+                "set pos failed, required position: {pos}, got: {p}"
+            )));
         }
         Ok(())
     }
@@ -558,7 +570,13 @@ impl CsvParser {
         source: Vec<u8>,
         charset_convertor: Option<CharsetConvertor>,
     ) -> Result<Self, CsvError> {
-        Self::new(config, Box::new(std::io::Cursor::new(source)), READ_BLOCK_SIZE, false, charset_convertor)
+        Self::new(
+            config,
+            Box::new(std::io::Cursor::new(source)),
+            READ_BLOCK_SIZE,
+            false,
+            charset_convertor,
+        )
     }
 
     /// Go `blockParser.SetPos`.
@@ -600,7 +618,9 @@ impl CsvParser {
         self.columns = self
             .record_fields(self.field_indexes.len())
             .map(|(range, quoted)| {
-                let name = self.decode_field(&self.record_buffer[range], quoted).unwrap_or_default();
+                let name = self
+                    .decode_field(&self.record_buffer[range], quoted)
+                    .unwrap_or_default();
                 String::from_utf8_lossy(&name).to_lowercase()
             })
             .collect();
@@ -783,7 +803,8 @@ impl CsvParser {
             }
             output.extend_from_slice(self.rest());
             if self.check_row_len
-                && self.pos - self.row_start_pos + (output.len() - begin) as i64 > LARGEST_ENTRY_LIMIT
+                && self.pos - self.row_start_pos + (output.len() - begin) as i64
+                    > LARGEST_ENTRY_LIMIT
             {
                 return (0, Some(CsvError::RowTooLarge));
             }
@@ -887,8 +908,7 @@ impl CsvParser {
                         if is_empty_line {
                             continue;
                         }
-                        if !at_eof && whitespace_line && record.trim_ascii().is_empty()
-                        {
+                        if !at_eof && whitespace_line && record.trim_ascii().is_empty() {
                             record.clear();
                             continue;
                         }
@@ -963,18 +983,24 @@ impl CsvParser {
             _ => Cow::Borrowed(input),
         };
         let escape_null = self.esc_flavor == EscapeFlavor::MySqlWithNull;
-        let is_escape_null = |value: &[u8]| value.strip_prefix(self.escaped_by.as_slice()) == Some(b"N");
+        let is_escape_null =
+            |value: &[u8]| value.strip_prefix(self.escaped_by.as_slice()) == Some(b"N");
         if escape_null && is_escape_null(&decoded) {
             return None;
         }
         if let Some(&escape) = self.escaped_by.first() {
-            if let Some(pos) = memchr::memchr(escape, &decoded).filter(|&pos| pos + 1 < decoded.len()) {
+            if let Some(pos) =
+                memchr::memchr(escape, &decoded).filter(|&pos| pos + 1 < decoded.len())
+            {
                 decoded = Cow::Owned(unescape_from(&decoded, escape, pos));
             }
         }
         if !self.not_null
             && (self.quote.is_empty() || !self.quoted_null_is_text || !quoted)
-            && self.field_null_defined_by.iter().any(|marker| marker.as_slice() == decoded.as_ref())
+            && self
+                .field_null_defined_by
+                .iter()
+                .any(|marker| marker.as_slice() == decoded.as_ref())
             && !(escape_null && is_escape_null(&decoded))
         {
             return None;
@@ -1024,7 +1050,11 @@ impl CsvParser {
         for (range, quoted) in self.record_fields(count) {
             let value = self.decode_field(&self.record_buffer[range.clone()], quoted);
             if let Some(raw) = raw.as_deref_mut() {
-                raw.push(value.as_ref().map_or(Datum::Null, |v| Datum::Bytes(v.to_vec())));
+                raw.push(
+                    value
+                        .as_ref()
+                        .map_or(Datum::Null, |v| Datum::Bytes(v.to_vec())),
+                );
             }
             row.push(match value {
                 Some(Cow::Borrowed(_)) => {

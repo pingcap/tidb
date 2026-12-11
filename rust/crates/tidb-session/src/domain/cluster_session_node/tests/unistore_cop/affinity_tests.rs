@@ -20,13 +20,13 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI64};
 use std::sync::Mutex;
-use tidb_goruntime::go_runtime::GoSharedSlice;
-use tidb_model::{GoField, GoShared};
 use tidb_domain_affinity::{
-    AffinityGroupKeyRange, AffinityGroupState, AffinityGroupStates, AffinityGroups, PdAffinityClient,
-    PdHttpError,
+    AffinityGroupKeyRange, AffinityGroupState, AffinityGroupStates, AffinityGroups,
+    PdAffinityClient, PdHttpError,
 };
+use tidb_goruntime::go_runtime::GoSharedSlice;
 use tidb_model::{ActionType, Job, SchemaState, TableInfo};
+use tidb_model::{GoField, GoShared};
 
 const PARTITIONS: &str =
     "partition by range(a) (partition p0 values less than (10), partition p1 values less than maxvalue)";
@@ -87,8 +87,16 @@ impl TruncateAffinityPdClient {
 
     /// Go `createPartially`: commits groups in id order and fails if it
     /// reaches `limit`.
-    fn create_partially(&self, groups: &AffinityGroups, limit: usize) -> Result<AffinityGroupStates, PdHttpError> {
-        let committed: AffinityGroups = groups.iter().take(limit).map(|(id, ranges)| (id.clone(), ranges.clone())).collect();
+    fn create_partially(
+        &self,
+        groups: &AffinityGroups,
+        limit: usize,
+    ) -> Result<AffinityGroupStates, PdHttpError> {
+        let committed: AffinityGroups = groups
+            .iter()
+            .take(limit)
+            .map(|(id, ranges)| (id.clone(), ranges.clone()))
+            .collect();
         self.commit(&committed);
         *self.partial_created_ids.lock().unwrap() = committed.keys().cloned().collect();
         if committed.len() == limit {
@@ -105,7 +113,10 @@ impl TruncateAffinityPdClient {
         assert!(!groups.is_empty());
         let ever = self.ever_created.lock().unwrap();
         for id in groups.keys() {
-            assert!(ever.contains(id), "group {id} must have been created before the job was cancelled");
+            assert!(
+                ever.contains(id),
+                "group {id} must have been created before the job was cancelled"
+            );
         }
     }
 
@@ -117,9 +128,9 @@ impl TruncateAffinityPdClient {
     fn update_policies(&self, ids: &[String], policy: &str) -> Result<(), PdHttpError> {
         let rules = self.label_rules.lock().unwrap();
         if let Some(id) = ids.iter().find(|id| !rules.contains_key(*id)) {
-            return Err(PdHttpError::GroupNotFound(Box::new(PdHttpError::Message(format!(
-                "affinity group {id} not found"
-            )))));
+            return Err(PdHttpError::GroupNotFound(Box::new(PdHttpError::Message(
+                format!("affinity group {id} not found"),
+            ))));
         }
         let mut policies = self.policies.lock().unwrap();
         for id in ids {
@@ -155,9 +166,13 @@ impl PdAffinityClient for TruncateAffinityPdClient {
         }
         if self.fail_create.load(Ordering::SeqCst) || self.fail_once.swap(false, Ordering::SeqCst) {
             self.create_failures.fetch_add(1, Ordering::SeqCst);
-            return Err(PdHttpError::Message("injected affinity creation failure".to_owned()));
+            return Err(PdHttpError::Message(
+                "injected affinity creation failure".to_owned(),
+            ));
         }
-        if self.partial_create_limit.load(Ordering::SeqCst) > 0 && self.partial_create_skip.fetch_sub(1, Ordering::SeqCst) - 1 < 0 {
+        if self.partial_create_limit.load(Ordering::SeqCst) > 0
+            && self.partial_create_skip.fetch_sub(1, Ordering::SeqCst) - 1 < 0
+        {
             let limit = self.partial_create_limit.swap(0, Ordering::SeqCst) as usize;
             return self.create_partially(groups, limit);
         }
@@ -191,14 +206,28 @@ impl PdAffinityClient for TruncateAffinityPdClient {
             .collect())
     }
 
-    fn get_affinity_groups_by_prefix(&self, prefix: &str) -> Result<AffinityGroupStates, PdHttpError> {
-        let ids: Vec<String> = self.label_rules.lock().unwrap().keys().filter(|id| id.starts_with(prefix)).cloned().collect();
+    fn get_affinity_groups_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<AffinityGroupStates, PdHttpError> {
+        let ids: Vec<String> = self
+            .label_rules
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|id| id.starts_with(prefix))
+            .cloned()
+            .collect();
         self.get_affinity_groups(&ids)
     }
 
     /// Go `truncateAffinityPDClient.UpdateAffinityGroupPolicies`: the mock
     /// manager's update, or a 500 after the first `policy_chunk_size` groups.
-    fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<AffinityGroupStates, PdHttpError> {
+    fn update_affinity_group_policies(
+        &self,
+        ids: &[String],
+        policy: &str,
+    ) -> Result<AffinityGroupStates, PdHttpError> {
         self.policy_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_policy.load(Ordering::SeqCst) {
             let chunk_size = self.policy_chunk_size.load(Ordering::SeqCst) as usize;
@@ -216,7 +245,9 @@ impl PdAffinityClient for TruncateAffinityPdClient {
     fn batch_delete_affinity_groups(&self, ids: &[String], _: bool) -> Result<(), PdHttpError> {
         self.delete_calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_delete.load(Ordering::SeqCst) {
-            return Err(PdHttpError::Message("injected affinity deletion failure".to_owned()));
+            return Err(PdHttpError::Message(
+                "injected affinity deletion failure".to_owned(),
+            ));
         }
         let mut rules = self.label_rules.lock().unwrap();
         let mut policies = self.policies.lock().unwrap();
@@ -244,8 +275,21 @@ fn new_affinity_ddl_test() -> AffinityDdlTest {
     let mut tk = testkit(&stack, 9301);
     tk.must_exec("use test");
     let tk_cancel = Arc::new(Mutex::new(testkit(&stack, 9302)));
-    let schema_id = stack.factory.catalog.get_latest().schema_by_name("test").unwrap().read().id;
-    AffinityDdlTest { stack, cli, tk, tk_cancel, schema_id }
+    let schema_id = stack
+        .factory
+        .catalog
+        .get_latest()
+        .schema_by_name("test")
+        .unwrap()
+        .read()
+        .id;
+    AffinityDdlTest {
+        stack,
+        cli,
+        tk,
+        tk_cancel,
+        schema_id,
+    }
 }
 
 impl Drop for AffinityDdlTest {
@@ -256,7 +300,15 @@ impl Drop for AffinityDdlTest {
 
 impl AffinityDdlTest {
     fn table_info(&self, name: &str) -> TableInfo {
-        self.stack.factory.catalog.get_latest().table_info_by_name("test", name).expect(name).1.read().clone_like_go()
+        self.stack
+            .factory
+            .catalog
+            .get_latest()
+            .table_info_by_name("test", name)
+            .expect(name)
+            .1
+            .read()
+            .clone_like_go()
     }
 
     /// Go `meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetTable`.
@@ -266,7 +318,10 @@ impl AffinityDdlTest {
         let domain = session.domain_services().unwrap().domain.upgrade().unwrap();
         let ts = domain.transactions.fresh_timestamp().unwrap();
         let mut meta = domain.get_snapshot_meta(ts).unwrap();
-        tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.table(schema_id, id)).unwrap()
+        tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| {
+            reader.table(schema_id, id)
+        })
+        .unwrap()
     }
 
     fn groups_of(&self, info: &TableInfo) -> AffinityGroups {
@@ -287,9 +342,18 @@ fn newly_requested_groups(requested: &AffinityGroups, original: &AffinityGroups)
 /// Go `latestHistoryJobByType`: the newest of the last 20 history jobs of
 /// `action`.
 fn latest_history_job_by_type(tk: &mut crate::testkit::TestKit, action: ActionType) -> Job {
-    for row in tk.must_query("select hex(job_meta) from mysql.tidb_ddl_history order by job_id desc limit 20").rows().to_vec() {
+    for row in tk
+        .must_query(
+            "select hex(job_meta) from mysql.tidb_ddl_history order by job_id desc limit 20",
+        )
+        .rows()
+        .to_vec()
+    {
         let hex = &row[0];
-        let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
         let mut job = Job::default();
         job.decode(&bytes).unwrap();
         if job.type_ == action {
@@ -319,10 +383,17 @@ fn require_affinity_groups_with_label_rules(
     for (id, ranges) in groups {
         if should_exist {
             assert!(states.contains_key(id), "group {id}: {msg}");
-            assert_eq!(rules.get(id), Some(ranges), "label rule of group {id} should exist: {msg}");
+            assert_eq!(
+                rules.get(id),
+                Some(ranges),
+                "label rule of group {id} should exist: {msg}"
+            );
         } else {
             assert!(!states.contains_key(id), "group {id}: {msg}");
-            assert!(!rules.contains_key(id), "label rule of group {id} should be deleted: {msg}");
+            assert!(
+                !rules.contains_key(id),
+                "label rule of group {id} should be deleted: {msg}"
+            );
         }
     }
 }
@@ -332,7 +403,9 @@ fn job_arg(arg: &mut dyn std::any::Any) -> &mut Job {
 }
 
 fn error_text(tk: &mut crate::testkit::TestKit, sql: &str) -> String {
-    tk.exec_to_err(sql).unwrap_or_else(|| panic!("{sql} must fail")).error_string()
+    tk.exec_to_err(sql)
+        .unwrap_or_else(|| panic!("{sql} must fail"))
+        .error_string()
 }
 
 /// Go `TestAffinityTruncateTableFailureAtomicity`.
@@ -349,14 +422,19 @@ fn test_affinity_truncate_table_failure_atomicity() {
         let persisted_before = json(&s.persisted(before.id));
         for after_create in [false, true] {
             s.cli.fail_create.store(!after_create, Ordering::SeqCst);
-            s.cli.fail_after_create.store(after_create, Ordering::SeqCst);
+            s.cli
+                .fail_after_create
+                .store(after_create, Ordering::SeqCst);
             let failure = if after_create {
                 "injected response loss after affinity creation"
             } else {
                 "injected affinity creation failure"
             };
             let error = error_text(&mut s.tk, "truncate table t");
-            assert!(error.contains(failure), "policy={with_policy} loss={after_create}: {error}");
+            assert!(
+                error.contains(failure),
+                "policy={with_policy} loss={after_create}: {error}"
+            );
             s.cli.fail_create.store(false, Ordering::SeqCst);
             assert_eq!(
                 json(&s.persisted(before.id)),
@@ -366,17 +444,30 @@ fn test_affinity_truncate_table_failure_atomicity() {
             s.tk.must_query("select tidb_table_id from information_schema.tables where table_schema='test' and table_name='t'")
                 .check([before.id.to_string()]);
             if with_policy {
-                s.tk.must_query("select table_id from mysql.tidb_masking_policy where policy_name='mp'")
-                    .check([before.id.to_string()]);
+                s.tk.must_query(
+                    "select table_id from mysql.tidb_masking_policy where policy_name='mp'",
+                )
+                .check([before.id.to_string()]);
             }
             s.tk.must_query("select * from t").check(["1"]);
-            require_affinity_groups_with_label_rules(&s.cli, &s.groups_of(&before), true, "failed truncate must keep the original groups");
+            require_affinity_groups_with_label_rules(
+                &s.cli,
+                &s.groups_of(&before),
+                true,
+                "failed truncate must keep the original groups",
+            );
             if after_create {
-                require_affinity_groups_with_label_rules(&s.cli, &s.cli.last_created(), false, "failed truncate must clean up new table groups");
+                require_affinity_groups_with_label_rules(
+                    &s.cli,
+                    &s.cli.last_created(),
+                    false,
+                    "failed truncate must clean up new table groups",
+                );
             }
         }
         s.tk.must_exec("truncate table t");
-        s.tk.must_query("select * from t").check(Vec::<String>::new());
+        s.tk.must_query("select * from t")
+            .check(Vec::<String>::new());
     }
 }
 
@@ -385,7 +476,9 @@ fn test_affinity_truncate_table_failure_atomicity() {
 fn test_affinity_truncate_partition_create_response_loss() {
     for fail_delete in [false, true] {
         let mut s = new_affinity_ddl_test();
-        s.tk.must_exec(&format!("create table p(a int) affinity='partition' {PARTITIONS}"));
+        s.tk.must_exec(&format!(
+            "create table p(a int) affinity='partition' {PARTITIONS}"
+        ));
         s.tk.must_exec("insert into p values (1),(11)");
         let before = s.table_info("p");
         let persisted_before = json(&s.persisted(before.id));
@@ -397,16 +490,30 @@ fn test_affinity_truncate_partition_create_response_loss() {
         // replacement group.
         let removed_during_rollback = Arc::new(Mutex::new(None::<bool>));
         let rollback_hook = {
-            let (cli, removed, original) = (Arc::clone(&s.cli), Arc::clone(&removed_during_rollback), original_groups.clone());
-            tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", move |arg| {
-                let job = job_arg(arg);
-                let mut removed = removed.lock().unwrap();
-                if job.type_ != ActionType::ACTION_TRUNCATE_TABLE_PARTITION || !job.is_cancelled() || removed.is_some() {
-                    return;
-                }
-                let rules = cli.label_rules.lock().unwrap();
-                *removed = Some(cli.last_created().keys().all(|id| original.contains_key(id) || !rules.contains_key(id)));
-            })
+            let (cli, removed, original) = (
+                Arc::clone(&s.cli),
+                Arc::clone(&removed_during_rollback),
+                original_groups.clone(),
+            );
+            tidb_failpoint::enable_call_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep",
+                move |arg| {
+                    let job = job_arg(arg);
+                    let mut removed = removed.lock().unwrap();
+                    if job.type_ != ActionType::ACTION_TRUNCATE_TABLE_PARTITION
+                        || !job.is_cancelled()
+                        || removed.is_some()
+                    {
+                        return;
+                    }
+                    let rules = cli.label_rules.lock().unwrap();
+                    *removed = Some(
+                        cli.last_created()
+                            .keys()
+                            .all(|id| original.contains_key(id) || !rules.contains_key(id)),
+                    );
+                },
+            )
         };
         let error = error_text(&mut s.tk, "alter table p truncate partition p0");
         drop(rollback_hook);
@@ -417,13 +524,31 @@ fn test_affinity_truncate_partition_create_response_loss() {
             "the in-step rollback must remove the replacement group's label rule"
         );
         s.cli.fail_delete.store(false, Ordering::SeqCst);
-        assert_eq!(json(&Some(s.table_info("p"))), json(&Some(before.clone_like_go())));
+        assert_eq!(
+            json(&Some(s.table_info("p"))),
+            json(&Some(before.clone_like_go()))
+        );
         assert_eq!(json(&s.persisted(before.id)), persisted_before);
-        s.tk.must_query("select * from p order by a").check(["1", "11"]);
-        require_affinity_groups_with_label_rules(&s.cli, &original_groups, true, "cleanup must preserve both original partition groups");
+        s.tk.must_query("select * from p order by a")
+            .check(["1", "11"]);
+        require_affinity_groups_with_label_rules(
+            &s.cli,
+            &original_groups,
+            true,
+            "cleanup must preserve both original partition groups",
+        );
         let replacement_groups = newly_requested_groups(&s.cli.last_created(), &original_groups);
-        assert_eq!(replacement_groups.len(), 1, "the PD request must contain exactly one replacement group");
-        require_affinity_groups_with_label_rules(&s.cli, &replacement_groups, fail_delete, "failed cleanup must not prevent cancellation");
+        assert_eq!(
+            replacement_groups.len(),
+            1,
+            "the PD request must contain exactly one replacement group"
+        );
+        require_affinity_groups_with_label_rules(
+            &s.cli,
+            &replacement_groups,
+            fail_delete,
+            "failed cleanup must not prevent cancellation",
+        );
     }
 }
 
@@ -431,22 +556,34 @@ fn test_affinity_truncate_partition_create_response_loss() {
 #[test]
 fn test_affinity_truncate_partition_failure() {
     let mut s = new_affinity_ddl_test();
-    s.tk.must_exec(&format!("create table p(a int, b int, unique key idx(b) global) affinity='partition' {PARTITIONS}"));
+    s.tk.must_exec(&format!(
+        "create table p(a int, b int, unique key idx(b) global) affinity='partition' {PARTITIONS}"
+    ));
     s.tk.must_exec("insert into p values (1,1),(2,2),(11,11),(12,12)");
     let before = s.table_info("p");
     s.cli.fail_create.store(true, Ordering::SeqCst);
     let error = error_text(&mut s.tk, "alter table p truncate partition p0");
-    assert!(error.contains("injected affinity creation failure"), "{error}");
+    assert!(
+        error.contains("injected affinity creation failure"),
+        "{error}"
+    );
     s.cli.fail_create.store(false, Ordering::SeqCst);
     assert_eq!(
         json(&Some(s.table_info("p"))),
         json(&Some(before.clone_like_go())),
         "failed affinity creation must not publish new partition IDs or DDL state"
     );
-    s.tk.must_query("select * from p order by a").check(["1 1", "2 2", "11 11", "12 12"]);
-    s.tk.must_query("select * from p use index(idx) order by a").check(["1 1", "2 2", "11 11", "12 12"]);
+    s.tk.must_query("select * from p order by a")
+        .check(["1 1", "2 2", "11 11", "12 12"]);
+    s.tk.must_query("select * from p use index(idx) order by a")
+        .check(["1 1", "2 2", "11 11", "12 12"]);
     s.tk.must_exec("admin check table p");
-    require_affinity_groups_with_label_rules(&s.cli, &s.groups_of(&before), true, "the groups must stay");
+    require_affinity_groups_with_label_rules(
+        &s.cli,
+        &s.groups_of(&before),
+        true,
+        "the groups must stay",
+    );
 
     s.tk.must_exec("alter table p truncate partition p0");
     assert_eq!(
@@ -455,19 +592,45 @@ fn test_affinity_truncate_partition_failure() {
         "only the exhausted attempts before replacement failed"
     );
     let after = s.table_info("p");
-    let definitions = |info: &TableInfo| info.get_partition_info().unwrap().read().definitions.snapshot();
+    let definitions = |info: &TableInfo| {
+        info.get_partition_info()
+            .unwrap()
+            .read()
+            .definitions
+            .snapshot()
+    };
     assert_ne!(definitions(&before)[0].id, definitions(&after)[0].id);
     assert_eq!(definitions(&before)[1].id, definitions(&after)[1].id);
-    assert_eq!(after.get_partition_info().unwrap().read().ddl_state, SchemaState::NONE);
-    assert!(after.get_partition_info().unwrap().read().dropping_definitions.snapshot().is_empty());
-    s.tk.must_query("select * from p order by a").check(["11 11", "12 12"]);
+    assert_eq!(
+        after.get_partition_info().unwrap().read().ddl_state,
+        SchemaState::NONE
+    );
+    assert!(after
+        .get_partition_info()
+        .unwrap()
+        .read()
+        .dropping_definitions
+        .snapshot()
+        .is_empty());
+    s.tk.must_query("select * from p order by a")
+        .check(["11 11", "12 12"]);
     s.tk.must_exec("admin check table p");
-    require_affinity_groups_with_label_rules(&s.cli, &s.groups_of(&after), true, "the new groups must exist");
-    let old_id = tidb_ddl::ddl_affinity::get_partition_affinity_group_id(before.id, definitions(&before)[0].id);
+    require_affinity_groups_with_label_rules(
+        &s.cli,
+        &s.groups_of(&after),
+        true,
+        "the new groups must exist",
+    );
+    let old_id = tidb_ddl::ddl_affinity::get_partition_affinity_group_id(
+        before.id,
+        definitions(&before)[0].id,
+    );
     // Go master 6cc48a0c639: the old partition's group stays until
     // delete-range GC.
     assert!(
-        tidb_domain_affinity::get_groups(&[old_id.clone()]).unwrap().contains_key(&old_id),
+        tidb_domain_affinity::get_groups(&[old_id.clone()])
+            .unwrap()
+            .contains_key(&old_id),
         "old partition affinity group must stay until delete-range GC"
     );
     let end_key = tidb_tablecodec::table_key::encode_table_prefix(definitions(&before)[0].id + 1)
@@ -481,74 +644,139 @@ fn test_affinity_truncate_partition_failure() {
 
     for scenario in ["delete succeeds", "delete fails", "metadata not committed"] {
         s.tk.must_exec("drop table if exists pc");
-        s.tk.must_exec(&format!("create table pc(a int) affinity='partition' {PARTITIONS}"));
+        s.tk.must_exec(&format!(
+            "create table pc(a int) affinity='partition' {PARTITIONS}"
+        ));
         s.tk.must_exec("insert into pc values (1),(11)");
         let before = s.table_info("pc");
         let persisted_before = s.persisted(before.id).unwrap();
-        s.cli.fail_delete.store(scenario == "delete fails", Ordering::SeqCst);
+        s.cli
+            .fail_delete
+            .store(scenario == "delete fails", Ordering::SeqCst);
         let cancelled = Arc::new(AtomicBool::new(false));
         let replacement_id = Arc::new(AtomicI64::new(0));
         let mut guards = Vec::new();
-        const UPDATE_HOOK: &str = "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr";
+        const UPDATE_HOOK: &str =
+            "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr";
         if scenario == "metadata not committed" {
             // Fail the first step after PD has created the replacement groups,
             // before the replacement ids reach the persistent metadata.
             guards.push(tidb_failpoint::enable_for_test(UPDATE_HOOK, "return(1)"));
             let table_id = before.id;
-            guards.push(tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", move |arg| {
-                let job = job_arg(arg);
-                if job.table_id == table_id && job.schema_state == SchemaState::WRITE_ONLY {
-                    tidb_failpoint::disable(UPDATE_HOOK);
-                }
-            }));
+            guards.push(tidb_failpoint::enable_call_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep",
+                move |arg| {
+                    let job = job_arg(arg);
+                    if job.table_id == table_id && job.schema_state == SchemaState::WRITE_ONLY {
+                        tidb_failpoint::disable(UPDATE_HOOK);
+                    }
+                },
+            ));
         }
         {
-            let (cancelled, replacement_id, tk_cancel) = (Arc::clone(&cancelled), Arc::clone(&replacement_id), Arc::clone(&s.tk_cancel));
-            let (table_id, metadata_not_committed) = (before.id, scenario == "metadata not committed");
-            guards.push(tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
-                let job = job_arg(arg);
-                let ready_to_cancel = if metadata_not_committed {
-                    // The restoration keeps the schema state public after the
-                    // failed step resets.
-                    job.schema_state == SchemaState::PUBLIC && job.error_count > 0
-                } else {
-                    job.schema_state == SchemaState::WRITE_ONLY
-                };
-                if job.table_id == table_id
-                    && job.type_ == ActionType::ACTION_TRUNCATE_TABLE_PARTITION
-                    && ready_to_cancel
-                    && !cancelled.swap(true, Ordering::SeqCst)
-                {
-                    let args = tidb_model::get_truncate_table_args(job).unwrap().unwrap();
-                    replacement_id.store(args.read().new_partition_ids.get().snapshot()[0], Ordering::SeqCst);
-                    tk_cancel.lock().unwrap().must_exec(&format!("admin cancel ddl jobs {}", job.id));
-                }
-            }));
+            let (cancelled, replacement_id, tk_cancel) = (
+                Arc::clone(&cancelled),
+                Arc::clone(&replacement_id),
+                Arc::clone(&s.tk_cancel),
+            );
+            let (table_id, metadata_not_committed) =
+                (before.id, scenario == "metadata not committed");
+            guards.push(tidb_failpoint::enable_call_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+                move |arg| {
+                    let job = job_arg(arg);
+                    let ready_to_cancel = if metadata_not_committed {
+                        // The restoration keeps the schema state public after the
+                        // failed step resets.
+                        job.schema_state == SchemaState::PUBLIC && job.error_count > 0
+                    } else {
+                        job.schema_state == SchemaState::WRITE_ONLY
+                    };
+                    if job.table_id == table_id
+                        && job.type_ == ActionType::ACTION_TRUNCATE_TABLE_PARTITION
+                        && ready_to_cancel
+                        && !cancelled.swap(true, Ordering::SeqCst)
+                    {
+                        let args = tidb_model::get_truncate_table_args(job).unwrap().unwrap();
+                        replacement_id.store(
+                            args.read().new_partition_ids.get().snapshot()[0],
+                            Ordering::SeqCst,
+                        );
+                        tk_cancel
+                            .lock()
+                            .unwrap()
+                            .must_exec(&format!("admin cancel ddl jobs {}", job.id));
+                    }
+                },
+            ));
         }
-        assert!(s.tk.exec_to_err("alter table pc truncate partition p0").is_some(), "{scenario}");
+        assert!(
+            s.tk.exec_to_err("alter table pc truncate partition p0")
+                .is_some(),
+            "{scenario}"
+        );
         drop(guards);
         s.cli.fail_delete.store(false, Ordering::SeqCst);
-        assert!(cancelled.load(Ordering::SeqCst), "{scenario}: expected partition truncate cancellation");
+        assert!(
+            cancelled.load(Ordering::SeqCst),
+            "{scenario}: expected partition truncate cancellation"
+        );
         assert_ne!(replacement_id.load(Ordering::SeqCst), 0);
         let after_cancel = s.table_info("pc");
-        assert_eq!(after_cancel.get_partition_info().unwrap().read().ddl_state, SchemaState::NONE, "{scenario}");
+        assert_eq!(
+            after_cancel.get_partition_info().unwrap().read().ddl_state,
+            SchemaState::NONE,
+            "{scenario}"
+        );
         let persisted = s.persisted(before.id).unwrap();
         assert_eq!(
             serde_json::to_string(&persisted.partition).unwrap(),
             serde_json::to_string(&persisted_before.partition).unwrap(),
             "{scenario}"
         );
-        assert_eq!(definitions(&after_cancel).iter().map(|d| d.id).collect::<Vec<_>>(), definitions(&before).iter().map(|d| d.id).collect::<Vec<_>>());
-        assert!(after_cancel.get_partition_info().unwrap().read().new_partition_ids.is_empty());
-        assert_eq!(after_cancel.get_partition_info().unwrap().read().ddl_action, ActionType::ACTION_NONE);
-        s.tk.must_query("select * from pc order by a").check(["1", "11"]);
-        require_affinity_groups_with_label_rules(&s.cli, &s.groups_of(&before), true, "the original groups stay");
-        let new_group_id = tidb_ddl::ddl_affinity::get_partition_affinity_group_id(before.id, replacement_id.load(Ordering::SeqCst));
+        assert_eq!(
+            definitions(&after_cancel)
+                .iter()
+                .map(|d| d.id)
+                .collect::<Vec<_>>(),
+            definitions(&before)
+                .iter()
+                .map(|d| d.id)
+                .collect::<Vec<_>>()
+        );
+        assert!(after_cancel
+            .get_partition_info()
+            .unwrap()
+            .read()
+            .new_partition_ids
+            .is_empty());
+        assert_eq!(
+            after_cancel.get_partition_info().unwrap().read().ddl_action,
+            ActionType::ACTION_NONE
+        );
+        s.tk.must_query("select * from pc order by a")
+            .check(["1", "11"]);
+        require_affinity_groups_with_label_rules(
+            &s.cli,
+            &s.groups_of(&before),
+            true,
+            "the original groups stay",
+        );
+        let new_group_id = tidb_ddl::ddl_affinity::get_partition_affinity_group_id(
+            before.id,
+            replacement_id.load(Ordering::SeqCst),
+        );
         let groups = tidb_domain_affinity::get_groups(std::slice::from_ref(&new_group_id)).unwrap();
         if scenario == "delete fails" {
-            assert!(groups.contains_key(&new_group_id), "failed cleanup must not prevent metadata rollback");
+            assert!(
+                groups.contains_key(&new_group_id),
+                "failed cleanup must not prevent metadata rollback"
+            );
         } else {
-            assert!(groups.is_empty(), "{scenario}: successful rollback must remove replacement groups");
+            assert!(
+                groups.is_empty(),
+                "{scenario}: successful rollback must remove replacement groups"
+            );
         }
     }
 }
@@ -559,7 +787,10 @@ fn test_affinity_truncate_table_cancel_keeps_original_groups() {
     let mut s = new_affinity_ddl_test();
     for level in ["table", "partition"] {
         for (point, want_err) in [
-            ("beforeUpdateSchemaVersion", "injected schema version update failure"),
+            (
+                "beforeUpdateSchemaVersion",
+                "injected schema version update failure",
+            ),
             ("asyncNotifyEventError", "mock publish event error"),
             ("afterUpdateJobToTable", "Cancelled DDL job"),
             ("truncateTableErr", "occur an error after dropping table"),
@@ -569,7 +800,9 @@ fn test_affinity_truncate_table_cancel_keeps_original_groups() {
             }
             s.tk.must_exec("drop table if exists t");
             if level == "partition" {
-                s.tk.must_exec(&format!("create table t(a int) affinity='partition' {PARTITIONS}"));
+                s.tk.must_exec(&format!(
+                    "create table t(a int) affinity='partition' {PARTITIONS}"
+                ));
             } else {
                 s.tk.must_exec("create table t(a int) affinity='table'");
             }
@@ -578,24 +811,61 @@ fn test_affinity_truncate_table_cancel_keeps_original_groups() {
             let persisted_before = json(&s.persisted(before.id));
             let original_groups = s.groups_of(&before);
             let table_id = before.id;
-            let matches = move |job: &Job| job.type_ == ActionType::ACTION_TRUNCATE_TABLE && job.table_id == table_id;
-            let error = fail_and_cancel(&mut s, point, matches, |s| error_text(&mut s.tk, "truncate table t"));
+            let matches = move |job: &Job| {
+                job.type_ == ActionType::ACTION_TRUNCATE_TABLE && job.table_id == table_id
+            };
+            let error = fail_and_cancel(&mut s, point, matches, |s| {
+                error_text(&mut s.tk, "truncate table t")
+            });
             assert!(error.contains(want_err), "{level}/{point}: {error}");
-            assert_eq!(json(&s.persisted(before.id)), persisted_before, "{level}/{point}: cancelled truncate must preserve table metadata");
-            s.tk.must_query("select * from t order by a").check(["1", "11"]);
-            require_affinity_groups_with_label_rules(&s.cli, &original_groups, true, "cancelled truncate must keep the original groups");
+            assert_eq!(
+                json(&s.persisted(before.id)),
+                persisted_before,
+                "{level}/{point}: cancelled truncate must preserve table metadata"
+            );
+            s.tk.must_query("select * from t order by a")
+                .check(["1", "11"]);
+            require_affinity_groups_with_label_rules(
+                &s.cli,
+                &original_groups,
+                true,
+                "cancelled truncate must keep the original groups",
+            );
             let replacement_groups = s.cli.last_created();
-            assert_eq!(replacement_groups.len(), original_groups.len(), "{level}/{point}");
+            assert_eq!(
+                replacement_groups.len(),
+                original_groups.len(),
+                "{level}/{point}"
+            );
             for id in replacement_groups.keys() {
-                assert!(!original_groups.contains_key(id), "the failed attempt must create replacement groups");
+                assert!(
+                    !original_groups.contains_key(id),
+                    "the failed attempt must create replacement groups"
+                );
             }
-            require_affinity_groups_with_label_rules(&s.cli, &replacement_groups, false, "cancelled truncate must delete the replacement groups");
+            require_affinity_groups_with_label_rules(
+                &s.cli,
+                &replacement_groups,
+                false,
+                "cancelled truncate must delete the replacement groups",
+            );
 
             s.tk.must_exec("truncate table t");
-            s.tk.must_query("select * from t").check(Vec::<String>::new());
+            s.tk.must_query("select * from t")
+                .check(Vec::<String>::new());
             let truncated = s.table_info("t");
-            require_affinity_groups_with_label_rules(&s.cli, &s.groups_of(&truncated), true, "committed truncate must create the new groups");
-            require_affinity_groups_with_label_rules(&s.cli, &original_groups, true, "committed truncate must keep the original groups until delete-range GC");
+            require_affinity_groups_with_label_rules(
+                &s.cli,
+                &s.groups_of(&truncated),
+                true,
+                "committed truncate must create the new groups",
+            );
+            require_affinity_groups_with_label_rules(
+                &s.cli,
+                &original_groups,
+                true,
+                "committed truncate must keep the original groups until delete-range GC",
+            );
         }
     }
 }
@@ -625,18 +895,32 @@ fn fail_and_cancel(
     match point {
         "asyncNotifyEventError" => {
             s.tk.must_exec("set @@global.tidb_ddl_error_count_limit = 1");
-            guards.push(tidb_failpoint::enable_for_test(&format!("{PREFIX}{point}"), "return"));
+            guards.push(tidb_failpoint::enable_for_test(
+                &format!("{PREFIX}{point}"),
+                "return",
+            ));
         }
         "truncateTableErr" => {
-            guards.push(tidb_failpoint::enable_call_for_test(&format!("{PREFIX}beforeUpdateSchemaVersion"), inject_schema_version));
-            guards.push(tidb_failpoint::enable_for_test(&format!("{PREFIX}{point}"), "1*return(false)->return(true)"));
+            guards.push(tidb_failpoint::enable_call_for_test(
+                &format!("{PREFIX}beforeUpdateSchemaVersion"),
+                inject_schema_version,
+            ));
+            guards.push(tidb_failpoint::enable_for_test(
+                &format!("{PREFIX}{point}"),
+                "1*return(false)->return(true)",
+            ));
         }
         "beforeUpdateSchemaVersion" => {
-            guards.push(tidb_failpoint::enable_call_for_test(&format!("{PREFIX}{point}"), inject_schema_version));
+            guards.push(tidb_failpoint::enable_call_for_test(
+                &format!("{PREFIX}{point}"),
+                inject_schema_version,
+            ));
         }
         "afterUpdateJobToTable" => {
             let (failed, matches) = (Arc::clone(&failed), matches.clone());
-            guards.push(tidb_failpoint::enable_call_ref_for_test::<tidb_ddl::cluster_ddl::AfterUpdateJobToTable>(
+            guards.push(tidb_failpoint::enable_call_ref_for_test::<
+                tidb_ddl::cluster_ddl::AfterUpdateJobToTable,
+            >(
                 &format!("{PREFIX}{point}"),
                 Arc::new(move |job, err| {
                     if matches(job) && !failed.swap(true, Ordering::SeqCst) {
@@ -650,22 +934,41 @@ fn fail_and_cancel(
         other => panic!("unknown failure point {other}"),
     }
     if point != "asyncNotifyEventError" && point != "truncateTableErr" {
-        let (failed, cancelled, tk_cancel) = (Arc::clone(&failed), Arc::clone(&cancelled), Arc::clone(&s.tk_cancel));
-        guards.push(tidb_failpoint::enable_call_for_test(&format!("{PREFIX}beforeRefreshJob"), move |arg| {
-            let job = job_arg(arg);
-            if matches(job) && failed.load(Ordering::SeqCst) && !cancelled.swap(true, Ordering::SeqCst) {
-                tk_cancel.lock().unwrap().must_exec(&format!("admin cancel ddl jobs {}", job.id));
-            }
-        }));
+        let (failed, cancelled, tk_cancel) = (
+            Arc::clone(&failed),
+            Arc::clone(&cancelled),
+            Arc::clone(&s.tk_cancel),
+        );
+        guards.push(tidb_failpoint::enable_call_for_test(
+            &format!("{PREFIX}beforeRefreshJob"),
+            move |arg| {
+                let job = job_arg(arg);
+                if matches(job)
+                    && failed.load(Ordering::SeqCst)
+                    && !cancelled.swap(true, Ordering::SeqCst)
+                {
+                    tk_cancel
+                        .lock()
+                        .unwrap()
+                        .must_exec(&format!("admin cancel ddl jobs {}", job.id));
+                }
+            },
+        ));
     }
     let error = run(s);
     drop(guards);
     if point == "asyncNotifyEventError" {
         s.tk.must_exec("set @@global.tidb_ddl_error_count_limit = default");
     } else {
-        assert!(failed.load(Ordering::SeqCst), "the failed attempt must precede cancellation");
+        assert!(
+            failed.load(Ordering::SeqCst),
+            "the failed attempt must precede cancellation"
+        );
         if point != "truncateTableErr" {
-            assert!(cancelled.load(Ordering::SeqCst), "the retry must be cancelled by the user");
+            assert!(
+                cancelled.load(Ordering::SeqCst),
+                "the retry must be cancelled by the user"
+            );
         }
     }
     error
@@ -675,37 +978,59 @@ fn fail_and_cancel(
 fn capture_create_job(tp: ActionType) -> (Arc<Mutex<Option<Job>>>, tidb_failpoint::Guard) {
     let captured = Arc::new(Mutex::new(None::<Job>));
     let sink = Arc::clone(&captured);
-    let guard = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", move |arg| {
-        let job = job_arg(arg);
-        let mut captured = sink.lock().unwrap();
-        if job.type_ == tp && job.schema_name.to_string() == "test" && captured.is_none() {
-            *captured = Some(job.clone());
-        }
-    });
+    let guard = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep",
+        move |arg| {
+            let job = job_arg(arg);
+            let mut captured = sink.lock().unwrap();
+            if job.type_ == tp && job.schema_name.to_string() == "test" && captured.is_none() {
+                *captured = Some(job.clone());
+            }
+        },
+    );
     (captured, guard)
 }
 
 fn captured_tables(captured: &Mutex<Option<Job>>) -> Vec<TableInfo> {
-    let mut job = captured.lock().unwrap().clone().expect("the create job must have run");
+    let mut job = captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the create job must have run");
     if job.type_ == ActionType::ACTION_CREATE_TABLES {
-        let args = tidb_model::get_batch_create_table_args(&mut job).unwrap().unwrap();
+        let args = tidb_model::get_batch_create_table_args(&mut job)
+            .unwrap()
+            .unwrap();
         return args
             .read()
             .tables
             .get()
             .handles()
             .into_iter()
-            .map(|table| table.unwrap().read().table_info.get().unwrap().read().clone_like_go())
+            .map(|table| {
+                table
+                    .unwrap()
+                    .read()
+                    .table_info
+                    .get()
+                    .unwrap()
+                    .read()
+                    .clone_like_go()
+            })
             .collect();
     }
-    let args = tidb_model::get_create_table_args(&mut job).unwrap().unwrap();
+    let args = tidb_model::get_create_table_args(&mut job)
+        .unwrap()
+        .unwrap();
     let info = args.read().table_info.get().unwrap().read().clone_like_go();
     vec![info]
 }
 
 fn with_affinity(info: &TableInfo, level: &str) -> TableInfo {
     let mut info = info.clone_like_go();
-    info.affinity = tidb_model::new_table_affinity_info_with_level(level).unwrap().map(GoShared::new);
+    info.affinity = tidb_model::new_table_affinity_info_with_level(level)
+        .unwrap()
+        .map(GoShared::new);
     info
 }
 
@@ -725,7 +1050,9 @@ fn test_affinity_mview_out_of_place_cutover_cleanup() {
         s.tk.must_exec("set tidb_mview_enable = on");
         s.tk.must_exec("create table source (a int not null)");
         s.tk.must_exec("create materialized view log on source (a)");
-        s.tk.must_exec("create materialized view mv (a, cnt) as select a, count(*) from source group by a");
+        s.tk.must_exec(
+            "create materialized view mv (a, cnt) as select a, count(*) from source group by a",
+        );
         let mut old_mv = s.table_info("mv");
         if old_affinity {
             old_mv = with_affinity(&old_mv, "table");
@@ -735,10 +1062,16 @@ fn test_affinity_mview_out_of_place_cutover_cleanup() {
                 .meta_store
                 .get()
                 .unwrap()
-                .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-                    tidb_meta::transaction::Mutator::new(txn).update_table(schema_id, &mut old_mv.clone_like_go())?;
-                    Ok(())
-                })
+                .run_in_new_txn(
+                    &tidb_gocontext::Context::background(),
+                    tidb_kv::INTERNAL_TXN_DDL,
+                    true,
+                    &mut |txn| {
+                        tidb_meta::transaction::Mutator::new(txn)
+                            .update_table(schema_id, &mut old_mv.clone_like_go())?;
+                        Ok(())
+                    },
+                )
                 .unwrap();
             tidb_domain_affinity::create_groups_if_not_exists(&s.groups_of(&old_mv)).unwrap();
         }
@@ -751,10 +1084,12 @@ fn test_affinity_mview_out_of_place_cutover_cleanup() {
             false,
         )
         .unwrap();
-        shadow.materialized_view_shadow = Some(GoShared::new(tidb_model::table::MaterializedViewShadowInfo {
-            source_mview_id: old_mv.id,
-            ..Default::default()
-        }));
+        shadow.materialized_view_shadow = Some(GoShared::new(
+            tidb_model::table::MaterializedViewShadowInfo {
+                source_mview_id: old_mv.id,
+                ..Default::default()
+            },
+        ));
         // The cleanup decision must describe the retired table, even when the
         // internal DDL API is given a shadow with different affinity metadata.
         shadow.affinity = None;
@@ -763,12 +1098,18 @@ fn test_affinity_mview_out_of_place_cutover_cleanup() {
         }
         let ddl = Arc::clone(&s.tk.session().domain_services().unwrap().ddl);
         let context = s.tk.session().ddl_statement_context();
-        ddl.create_materialized_view_shadow_table(s.schema_id, "test", shadow, &context).expect("the shadow is created");
+        ddl.create_materialized_view_shadow_table(s.schema_id, "test", shadow, &context)
+            .expect("the shadow is created");
         let shadow = s.table_info(shadow_name);
         let source = s.table_info("source");
         let sources = vec![tidb_model::MViewRefreshSource {
             table_id: source.id,
-            mlog_id: source.materialized_view_base.as_ref().unwrap().read().mlog_id,
+            mlog_id: source
+                .materialized_view_base
+                .as_ref()
+                .unwrap()
+                .read()
+                .mlog_id,
         }];
         s.tk.must_exec(&format!(
             "update mysql.tidb_mview_refresh_info set last_success_read_tso = null where mview_id = {}",
@@ -783,27 +1124,56 @@ fn test_affinity_mview_out_of_place_cutover_cleanup() {
             expected_last_success_read_tso_null: true,
             ..Default::default()
         };
-        let context = s
-            .tk
-            .session()
-            .ddl_statement_context()
-            .with_ddl_query("REFRESH MATERIALIZED VIEW mv COMPLETE OUT OF PLACE".to_owned());
-        ddl.refresh_materialized_view_complete_out_of_place_cutover(s.schema_id, "test", "mv", args, &context)
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert_eq!(s.table_info("mv").id, shadow.id, "{name}: cutover must promote shadow table");
+        let context =
+            s.tk.session()
+                .ddl_statement_context()
+                .with_ddl_query("REFRESH MATERIALIZED VIEW mv COMPLETE OUT OF PLACE".to_owned());
+        ddl.refresh_materialized_view_complete_out_of_place_cutover(
+            s.schema_id,
+            "test",
+            "mv",
+            args,
+            &context,
+        )
+        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(
+            s.table_info("mv").id,
+            shadow.id,
+            "{name}: cutover must promote shadow table"
+        );
         assert_eq!(
             s.cli.delete_calls.load(Ordering::SeqCst),
             0,
             "{name}: cutover must defer affinity group deletion to delete-range GC"
         );
-        let mut cutover_job = latest_history_job_by_type(&mut s.tk, ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER);
-        let cutover_args = tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut cutover_job)
+        let mut cutover_job = latest_history_job_by_type(
+            &mut s.tk,
+            ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
+        );
+        let cutover_args =
+            tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(
+                &mut cutover_job,
+            )
             .unwrap()
             .unwrap();
-        assert_eq!(cutover_args.read().old_mview_has_affinity, old_affinity, "{name}");
-        let resolved = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(&tidb_ddl_label::CodecV1, &cutover_job).unwrap();
+        assert_eq!(
+            cutover_args.read().old_mview_has_affinity,
+            old_affinity,
+            "{name}"
+        );
+        let resolved = tidb_ddl::ddl_affinity::resolve_retired_affinity_group_ids(
+            &tidb_ddl_label::CodecV1,
+            &cutover_job,
+        )
+        .unwrap();
         if old_affinity {
-            assert_eq!(resolved, [tidb_ddl::ddl_affinity::get_table_affinity_group_id(old_mv.id)], "{name}");
+            assert_eq!(
+                resolved,
+                [tidb_ddl::ddl_affinity::get_table_affinity_group_id(
+                    old_mv.id
+                )],
+                "{name}"
+            );
             require_affinity_groups_with_label_rules(
                 &s.cli,
                 &s.groups_of(&old_mv),
@@ -835,7 +1205,11 @@ fn test_affinity_cancelled_ddl_group_cleanup() {
         cli.partial_create_limit.store(1, Ordering::SeqCst);
     };
     let require_partially_created = |cli: &TruncateAffinityPdClient, groups: &AffinityGroups| {
-        assert_eq!(cli.partial_create_limit.load(Ordering::SeqCst), 0, "the partial creation failure must have been injected");
+        assert_eq!(
+            cli.partial_create_limit.load(Ordering::SeqCst),
+            0,
+            "the partial creation failure must have been injected"
+        );
         let committed = cli.partial_created_ids.lock().unwrap().clone();
         assert!(!committed.is_empty());
         for id in &committed {
@@ -852,13 +1226,22 @@ fn test_affinity_cancelled_ddl_group_cleanup() {
         let (captured, capture) = capture_create_job(ActionType::ACTION_CREATE_TABLE);
         let error = if delayed {
             let sql = create_sql.clone();
-            fail_and_cancel(&mut s, "beforeUpdateSchemaVersion", |job| job.type_ == ActionType::ACTION_CREATE_TABLE, move |s| error_text(&mut s.tk, &sql))
+            fail_and_cancel(
+                &mut s,
+                "beforeUpdateSchemaVersion",
+                |job| job.type_ == ActionType::ACTION_CREATE_TABLE,
+                move |s| error_text(&mut s.tk, &sql),
+            )
         } else {
             fail_creation(&s.cli, 0);
             error_text(&mut s.tk, &create_sql)
         };
         drop(capture);
-        let want = if delayed { "injected schema version update failure" } else { "injected affinity creation failure after 1 of" };
+        let want = if delayed {
+            "injected schema version update failure"
+        } else {
+            "injected affinity creation failure after 1 of"
+        };
         assert!(error.contains(want), "create/{level}/{delayed}: {error}");
         let created = captured_tables(&captured).remove(0);
         let groups = s.groups_of(&created);
@@ -869,10 +1252,20 @@ fn test_affinity_cancelled_ddl_group_cleanup() {
         }
         assert!(s.persisted(created.id).is_none());
         assert!(error_text(&mut s.tk, "select * from c").contains("doesn't exist"));
-        require_affinity_groups_with_label_rules(&s.cli, &groups, false, "cancelled CREATE must delete unused groups");
+        require_affinity_groups_with_label_rules(
+            &s.cli,
+            &groups,
+            false,
+            "cancelled CREATE must delete unused groups",
+        );
         if !delayed {
             s.tk.must_exec(&create_sql);
-            require_affinity_groups_with_label_rules(&s.cli, &s.groups_of(&s.table_info("c")), true, "the created table has its groups");
+            require_affinity_groups_with_label_rules(
+                &s.cli,
+                &s.groups_of(&s.table_info("c")),
+                true,
+                "the created table has its groups",
+            );
         }
     }
 
@@ -888,47 +1281,85 @@ fn test_affinity_cancelled_ddl_group_cleanup() {
                 continue;
             }
             s.tk.must_exec("drop table if exists a");
-            s.tk.must_exec(&if partitioned { format!("create table a(a int) {PARTITIONS}") } else { "create table a(a int)".to_owned() });
+            s.tk.must_exec(&if partitioned {
+                format!("create table a(a int) {PARTITIONS}")
+            } else {
+                "create table a(a int)".to_owned()
+            });
             if !old_level.is_empty() {
                 s.tk.must_exec(&format!("alter table a affinity='{old_level}'"));
             }
             let before = s.table_info("a");
             let persisted_before = json(&s.persisted(before.id));
             let old_groups = s.groups_of(&before);
-            let new_groups = (!new_level.is_empty()).then(|| s.groups_of(&with_affinity(&before, new_level)));
+            let new_groups =
+                (!new_level.is_empty()).then(|| s.groups_of(&with_affinity(&before, new_level)));
             let alter_sql = format!("alter table a affinity='{new_level}'");
             if delayed {
                 let (sql, table_id) = (alter_sql.clone(), before.id);
                 let error = fail_and_cancel(
                     &mut s,
                     "beforeUpdateSchemaVersion",
-                    move |job| job.type_ == ActionType::ACTION_ALTER_TABLE_AFFINITY && job.table_id == table_id,
+                    move |job| {
+                        job.type_ == ActionType::ACTION_ALTER_TABLE_AFFINITY
+                            && job.table_id == table_id
+                    },
                     move |s| error_text(&mut s.tk, &sql),
                 );
-                assert!(error.contains("injected schema version update failure"), "alter/{name}: {error}");
+                assert!(
+                    error.contains("injected schema version update failure"),
+                    "alter/{name}: {error}"
+                );
                 if let Some(new_groups) = &new_groups {
                     s.cli.require_ever_created(new_groups);
                 }
             } else {
                 fail_creation(&s.cli, 0);
                 let error = error_text(&mut s.tk, &alter_sql);
-                assert!(error.contains("injected affinity creation failure after 1 of"), "alter/{name}: {error}");
+                assert!(
+                    error.contains("injected affinity creation failure after 1 of"),
+                    "alter/{name}: {error}"
+                );
                 require_partially_created(&s.cli, new_groups.as_ref().unwrap());
             }
-            assert_eq!(json(&s.persisted(before.id)), persisted_before, "alter/{name}: cancelled ALTER must keep its metadata");
+            assert_eq!(
+                json(&s.persisted(before.id)),
+                persisted_before,
+                "alter/{name}: cancelled ALTER must keep its metadata"
+            );
             if !old_groups.is_empty() {
-                require_affinity_groups_with_label_rules(&s.cli, &old_groups, true, "cancelled ALTER must keep its original groups");
+                require_affinity_groups_with_label_rules(
+                    &s.cli,
+                    &old_groups,
+                    true,
+                    "cancelled ALTER must keep its original groups",
+                );
             }
             if let Some(new_groups) = &new_groups {
-                require_affinity_groups_with_label_rules(&s.cli, new_groups, old_level == new_level, "cancelled ALTER must delete only groups of a new level");
+                require_affinity_groups_with_label_rules(
+                    &s.cli,
+                    new_groups,
+                    old_level == new_level,
+                    "cancelled ALTER must delete only groups of a new level",
+                );
             }
             if old_level != new_level {
                 s.tk.must_exec(&alter_sql);
                 if let Some(new_groups) = &new_groups {
-                    require_affinity_groups_with_label_rules(&s.cli, new_groups, true, "committed ALTER must create the new groups");
+                    require_affinity_groups_with_label_rules(
+                        &s.cli,
+                        new_groups,
+                        true,
+                        "committed ALTER must create the new groups",
+                    );
                 }
                 if !old_groups.is_empty() {
-                    require_affinity_groups_with_label_rules(&s.cli, &old_groups, false, "committed ALTER must delete the old groups");
+                    require_affinity_groups_with_label_rules(
+                        &s.cli,
+                        &old_groups,
+                        false,
+                        "committed ALTER must delete the old groups",
+                    );
                 }
             }
         }
@@ -945,7 +1376,9 @@ fn test_affinity_truncate_table_partition_growth() {
     for job_version in [tidb_model::JobVersion::V1, tidb_model::JobVersion::V2] {
         tidb_model::set_job_ver_in_use(job_version);
         let mut s = new_affinity_ddl_test();
-        s.tk.must_exec("create table p(a int) partition by range(a) (partition p0 values less than (10))");
+        s.tk.must_exec(
+            "create table p(a int) partition by range(a) (partition p0 values less than (10))",
+        );
         s.tk.must_exec("insert into p values (1)");
         let original = s.table_info("p");
         let (read_table_tx, read_table_rx) = std::sync::mpsc::channel::<()>();
@@ -957,7 +1390,9 @@ fn test_affinity_truncate_table_partition_growth() {
         let _hold = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/ddl/afterCheckTruncateTableMaterializedViewConstraints",
             move |arg| {
-                if *arg.downcast_mut::<i64>().unwrap() == original_id && !held.swap(true, Ordering::SeqCst) {
+                if *arg.downcast_mut::<i64>().unwrap() == original_id
+                    && !held.swap(true, Ordering::SeqCst)
+                {
                     read_table_tx.lock().unwrap().send(()).unwrap();
                     let _ = resume_rx.lock().unwrap().recv();
                 }
@@ -966,38 +1401,68 @@ fn test_affinity_truncate_table_partition_growth() {
         let job_id = Arc::new(AtomicI64::new(0));
         let initial_ids = Arc::new(AtomicI64::new(-1));
         let _step = {
-            let (job_id, initial_ids, cli) = (Arc::clone(&job_id), Arc::clone(&initial_ids), Arc::clone(&s.cli));
-            tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
-                let job = job_arg(arg);
-                if job.type_ == ActionType::ACTION_TRUNCATE_TABLE
-                    && job.table_id == original_id
-                    && job_id.compare_exchange(0, job.id, Ordering::SeqCst, Ordering::SeqCst).is_ok()
-                {
-                    let args = tidb_model::get_truncate_table_args(job).unwrap().unwrap();
-                    initial_ids.store(args.read().new_partition_ids.get().len() as i64, Ordering::SeqCst);
-                    cli.fail_after_create.store(true, Ordering::SeqCst);
-                }
-            })
+            let (job_id, initial_ids, cli) = (
+                Arc::clone(&job_id),
+                Arc::clone(&initial_ids),
+                Arc::clone(&s.cli),
+            );
+            tidb_failpoint::enable_call_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+                move |arg| {
+                    let job = job_arg(arg);
+                    if job.type_ == ActionType::ACTION_TRUNCATE_TABLE
+                        && job.table_id == original_id
+                        && job_id
+                            .compare_exchange(0, job.id, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                    {
+                        let args = tidb_model::get_truncate_table_args(job).unwrap().unwrap();
+                        initial_ids.store(
+                            args.read().new_partition_ids.get().len() as i64,
+                            Ordering::SeqCst,
+                        );
+                        cli.fail_after_create.store(true, Ordering::SeqCst);
+                    }
+                },
+            )
         };
         let mut tk = testkit(&s.stack, 9303);
         tk.must_exec("use test");
         let truncate = std::thread::spawn(move || error_text(&mut tk, "truncate table p"));
-        read_table_rx.recv_timeout(std::time::Duration::from_secs(30)).expect("TRUNCATE reads the table");
+        read_table_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("TRUNCATE reads the table");
         s.tk.must_exec("alter table p add partition (partition p1 values less than (20))");
         s.tk.must_exec("alter table p affinity='partition'");
         let original_groups = s.groups_of(&s.table_info("p"));
         resume_tx.send(()).unwrap();
         let error = truncate.join().unwrap();
-        assert!(error.contains("injected response loss after affinity creation"), "{job_version:?}: {error}");
+        assert!(
+            error.contains("injected response loss after affinity creation"),
+            "{job_version:?}: {error}"
+        );
         assert_eq!(initial_ids.load(Ordering::SeqCst), 1);
         let created = s.cli.last_created();
         assert_eq!(created.len(), 2, "{job_version:?}");
         let after = s.table_info("p");
-        assert_eq!(after.get_partition_info().unwrap().read().definitions.len(), 2);
+        assert_eq!(
+            after.get_partition_info().unwrap().read().definitions.len(),
+            2
+        );
         assert_eq!(after.id, original.id);
         s.tk.must_query("select * from p").check(["1"]);
-        require_affinity_groups_with_label_rules(&s.cli, &original_groups, true, "old groups follow the metadata commit");
-        require_affinity_groups_with_label_rules(&s.cli, &created, false, "all replacement groups follow the DDL outcome");
+        require_affinity_groups_with_label_rules(
+            &s.cli,
+            &original_groups,
+            true,
+            "old groups follow the metadata commit",
+        );
+        require_affinity_groups_with_label_rules(
+            &s.cli,
+            &created,
+            false,
+            "all replacement groups follow the DDL outcome",
+        );
     }
     tidb_model::set_job_ver_in_use(version);
 }
@@ -1010,12 +1475,22 @@ fn test_affinity_create_transient_503() {
     s.tk.must_exec("create table retry_create(a int) affinity='table'");
     assert_eq!(s.cli.create_failures.load(Ordering::SeqCst), 1);
     assert_eq!(s.cli.create_calls.load(Ordering::SeqCst), 2);
-    require_affinity_groups_with_label_rules(&s.cli, &s.groups_of(&s.table_info("retry_create")), true, "created after one retry");
+    require_affinity_groups_with_label_rules(
+        &s.cli,
+        &s.groups_of(&s.table_info("retry_create")),
+        true,
+        "created after one retry",
+    );
     s.tk.must_exec("create table retry_alter(a int)");
     s.cli.fail_503_once.store(true, Ordering::SeqCst);
     s.tk.must_exec("alter table retry_alter affinity='table'");
     assert_eq!(s.cli.create_failures.load(Ordering::SeqCst), 2);
-    require_affinity_groups_with_label_rules(&s.cli, &s.groups_of(&s.table_info("retry_alter")), true, "altered after one retry");
+    require_affinity_groups_with_label_rules(
+        &s.cli,
+        &s.groups_of(&s.table_info("retry_alter")),
+        true,
+        "altered after one retry",
+    );
 }
 
 /// Go master `TestShowAffinitySnapshot` (727915525b9): SHOW AFFINITY lists
@@ -1036,13 +1511,19 @@ fn test_show_affinity_snapshot() {
     let snapshot = session.current_tso().value() as u64;
     rows(&mut session, "rollback");
     rows(&mut session, "drop table p");
-    rows(&mut session, "create table current_t (id int) affinity='table'");
+    rows(
+        &mut session,
+        "create table current_t (id int) affinity='table'",
+    );
     let first_three = |rows: Vec<Vec<String>>| -> Vec<Vec<String>> {
         let mut rows: Vec<Vec<String>> = rows.into_iter().map(|row| row[..3].to_vec()).collect();
         rows.sort();
         rows
     };
-    assert_eq!(first_three(displayed(rows(&mut session, "show affinity"))), [["test", "current_t", "NULL"]]);
+    assert_eq!(
+        first_three(displayed(rows(&mut session, "show affinity"))),
+        [["test", "current_t", "NULL"]]
+    );
 
     rows(&mut session, &format!("set @@tidb_snapshot = {snapshot}"));
     assert_eq!(
@@ -1066,19 +1547,34 @@ fn test_affinity_truncate_partition_preparation() {
             let name = format!("{version:?}/{scenario}");
             let mut s = new_affinity_ddl_test();
             tidb_model::set_job_ver_in_use(version);
-            s.tk.must_exec(&format!("create table p(a int) affinity='partition' {PARTITIONS}"));
+            s.tk.must_exec(&format!(
+                "create table p(a int) affinity='partition' {PARTITIONS}"
+            ));
             s.tk.must_exec("insert into p values (1),(11)");
             let before = s.persisted(s.table_info("p").id).unwrap();
-            let before_definitions = before.get_partition_info().unwrap().read().definitions.snapshot();
-            let untouched_id = tidb_ddl::ddl_affinity::get_partition_affinity_group_id(before.id, before_definitions[1].id);
+            let before_definitions = before
+                .get_partition_info()
+                .unwrap()
+                .read()
+                .definitions
+                .snapshot();
+            let untouched_id = tidb_ddl::ddl_affinity::get_partition_affinity_group_id(
+                before.id,
+                before_definitions[1].id,
+            );
             if scenario == "prepared" {
                 // Groups can be missing when the table was created before PD supported affinity.
-                s.cli.batch_delete_affinity_groups(&[untouched_id.clone()], true).unwrap();
+                s.cli
+                    .batch_delete_affinity_groups(&[untouched_id.clone()], true)
+                    .unwrap();
                 // Both groups fit below the injection limit, so the partial path succeeds.
                 s.cli.partial_create_limit.store(3, Ordering::SeqCst);
             }
             let error_limit = (scenario == "legacy finalization").then(|| {
-                let limit = s.tk.must_query("select @@global.tidb_ddl_error_count_limit").rows()[0][0].clone();
+                let limit =
+                    s.tk.must_query("select @@global.tidb_ddl_error_count_limit")
+                        .rows()[0][0]
+                        .clone();
                 s.tk.must_exec("set global tidb_ddl_error_count_limit = 1");
                 limit
             });
@@ -1090,7 +1586,15 @@ fn test_affinity_truncate_partition_preparation() {
             let prepared_at_write_only = Arc::new(AtomicBool::new(false));
             let hook = {
                 let prepared_at_write_only = Arc::clone(&prepared_at_write_only);
-                let (cli, final_attempts, injected, rollback_args, original_args, job_id, untouched_id) = (
+                let (
+                    cli,
+                    final_attempts,
+                    injected,
+                    rollback_args,
+                    original_args,
+                    job_id,
+                    untouched_id,
+                ) = (
                     Arc::clone(&s.cli),
                     Arc::clone(&final_attempts),
                     Arc::clone(&injected),
@@ -1123,13 +1627,19 @@ fn test_affinity_truncate_partition_preparation() {
                     if scenario == "prepared" && job.schema_state == SchemaState::WRITE_ONLY {
                         prepared_at_write_only.store(ids(job).2, Ordering::SeqCst);
                     }
-                    let state =
-                        if scenario == "legacy write only" { SchemaState::WRITE_ONLY } else { SchemaState::DELETE_REORGANIZATION };
+                    let state = if scenario == "legacy write only" {
+                        SchemaState::WRITE_ONLY
+                    } else {
+                        SchemaState::DELETE_REORGANIZATION
+                    };
                     if job.schema_state != state {
                         return;
                     }
                     if scenario == "legacy finalization" {
-                        final_attempts.lock().unwrap().push(std::time::Instant::now());
+                        final_attempts
+                            .lock()
+                            .unwrap()
+                            .push(std::time::Instant::now());
                     }
                     if injected.swap(true, Ordering::SeqCst) {
                         return;
@@ -1139,19 +1649,37 @@ fn test_affinity_truncate_partition_preparation() {
                         let (old_ids, new_ids, _) = ids(job);
                         // Re-encode the job with only the fields written by older owners.
                         job.fill_args(Some(GoShared::new(tidb_model::TruncateTableArgs {
-                            old_partition_ids: GoField::new(GoSharedSlice::from_vec(old_ids.clone())),
-                            new_partition_ids: GoField::new(GoSharedSlice::from_vec(new_ids.clone())),
+                            old_partition_ids: GoField::new(GoSharedSlice::from_vec(
+                                old_ids.clone(),
+                            )),
+                            new_partition_ids: GoField::new(GoSharedSlice::from_vec(
+                                new_ids.clone(),
+                            )),
                             ..Default::default()
                         })));
                         job.encode(true).unwrap();
                         *original_args.lock().unwrap() = Some((old_ids, new_ids.clone(), false));
                         if scenario == "legacy finalization" {
                             // Simulate missing groups on an owner upgrade.
-                            let replacement_id = tidb_ddl::ddl_affinity::get_partition_affinity_group_id(table_id, new_ids[0]);
-                            cli.batch_delete_affinity_groups(&[replacement_id, untouched_id.clone()], true).unwrap();
+                            let replacement_id =
+                                tidb_ddl::ddl_affinity::get_partition_affinity_group_id(
+                                    table_id, new_ids[0],
+                                );
+                            cli.batch_delete_affinity_groups(
+                                &[replacement_id, untouched_id.clone()],
+                                true,
+                            )
+                            .unwrap();
                         }
                     }
-                    cli.not_found_creates.store(if scenario == "legacy finalization" { 3 } else { 1 }, Ordering::SeqCst);
+                    cli.not_found_creates.store(
+                        if scenario == "legacy finalization" {
+                            3
+                        } else {
+                            1
+                        },
+                        Ordering::SeqCst,
+                    );
                 })
             };
             let error = s.tk.exec_to_err("alter table p truncate partition p0");
@@ -1161,40 +1689,78 @@ fn test_affinity_truncate_partition_preparation() {
             }
             assert!(injected.load(Ordering::SeqCst), "{name}");
             let after = s.persisted(before.id).unwrap();
-            let after_definitions = after.get_partition_info().unwrap().read().definitions.snapshot();
+            let after_definitions = after
+                .get_partition_info()
+                .unwrap()
+                .read()
+                .definitions
+                .snapshot();
             if scenario == "legacy write only" {
                 let error = error.expect("the truncate fails").error_string();
-                assert!(error.contains("unsupported affinity POST"), "{name}: {error}");
+                assert!(
+                    error.contains("unsupported affinity POST"),
+                    "{name}: {error}"
+                );
                 assert_eq!(
                     serde_json::to_string(&after.partition).unwrap(),
                     serde_json::to_string(&before.partition).unwrap(),
                     "{name}"
                 );
-                assert_eq!(*rollback_args.lock().unwrap(), *original_args.lock().unwrap(), "{name}");
+                assert_eq!(
+                    *rollback_args.lock().unwrap(),
+                    *original_args.lock().unwrap(),
+                    "{name}"
+                );
                 assert!(rollback_args.lock().unwrap().is_some(), "{name}");
-                let hex = s
-                    .tk
-                    .must_query(&format!(
+                let hex =
+                    s.tk.must_query(&format!(
                         "select hex(job_meta) from mysql.tidb_ddl_history where job_id = {}",
                         job_id.load(Ordering::SeqCst)
                     ))
                     .rows()[0][0]
-                    .clone();
-                let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+                        .clone();
+                let bytes: Vec<u8> = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                    .collect();
                 let mut history = Job::default();
                 history.decode(&bytes).unwrap();
                 assert_eq!(history.state, tidb_model::JobState::CANCELLED, "{name}");
-                assert!(history.error.unwrap().read().to_string().contains("unsupported affinity POST"), "{name}");
-                s.tk.must_query("select * from p order by a").check(["1", "11"]);
+                assert!(
+                    history
+                        .error
+                        .unwrap()
+                        .read()
+                        .to_string()
+                        .contains("unsupported affinity POST"),
+                    "{name}"
+                );
+                s.tk.must_query("select * from p order by a")
+                    .check(["1", "11"]);
             } else {
-                assert!(error.is_none(), "{name}: {:?}", error.map(|error| error.error_string()));
+                assert!(
+                    error.is_none(),
+                    "{name}: {:?}",
+                    error.map(|error| error.error_string())
+                );
                 assert_ne!(before_definitions[0].id, after_definitions[0].id, "{name}");
                 assert_eq!(before_definitions[1].id, after_definitions[1].id, "{name}");
                 if scenario == "prepared" {
-                    assert_eq!(s.cli.not_found_creates.load(Ordering::SeqCst), 1, "{name}: finalization must not send a create request");
-                    assert!(prepared_at_write_only.load(Ordering::SeqCst), "{name}: the public step records the prepared groups");
+                    assert_eq!(
+                        s.cli.not_found_creates.load(Ordering::SeqCst),
+                        1,
+                        "{name}: finalization must not send a create request"
+                    );
+                    assert!(
+                        prepared_at_write_only.load(Ordering::SeqCst),
+                        "{name}: the public step records the prepared groups"
+                    );
                 } else {
-                    assert_eq!(s.cli.not_found_creates.load(Ordering::SeqCst), 0, "{name}: legacy finalization must retry a failed create");
+                    assert_eq!(
+                        s.cli.not_found_creates.load(Ordering::SeqCst),
+                        0,
+                        "{name}: legacy finalization must retry a failed create"
+                    );
                     let times = final_attempts.lock().unwrap().clone();
                     assert_eq!(times.len(), 4, "{name}");
                     for pair in times.windows(2) {
@@ -1202,12 +1768,20 @@ fn test_affinity_truncate_partition_preparation() {
                         // its default second.
                         assert!(pair[1] - pair[0] >= std::time::Duration::from_millis(60), "{name}: legacy finalization keeps backing off beyond the DDL error limit");
                     }
-                    let replacement_id = tidb_ddl::ddl_affinity::get_partition_affinity_group_id(before.id, after_definitions[0].id);
+                    let replacement_id = tidb_ddl::ddl_affinity::get_partition_affinity_group_id(
+                        before.id,
+                        after_definitions[0].id,
+                    );
                     let created = s.cli.last_created();
                     assert!(created.contains_key(&replacement_id), "{name}");
                     assert!(created.contains_key(&untouched_id), "{name}");
                 }
-                require_affinity_groups_with_label_rules(&s.cli, &s.groups_of(&after), true, "all current partition groups must exist");
+                require_affinity_groups_with_label_rules(
+                    &s.cli,
+                    &s.groups_of(&after),
+                    true,
+                    "all current partition groups must exist",
+                );
                 s.tk.must_query("select * from p order by a").check(["11"]);
             }
             s.tk.must_exec("admin check table p");
@@ -1238,7 +1812,10 @@ fn test_show_tables_follows_tidb_snapshot() {
     assert_eq!(displayed(rows(&mut session, "show tables")), [["now_t"]]);
     rows(&mut session, "drop temporary table tmp_t");
     rows(&mut session, &format!("set @@tidb_snapshot = {snapshot}"));
-    assert_eq!(displayed(rows(&mut session, "select * from snap_t")), [["7"]]);
+    assert_eq!(
+        displayed(rows(&mut session, "select * from snap_t")),
+        [["7"]]
+    );
     assert_eq!(displayed(rows(&mut session, "show tables")), [["snap_t"]]);
 }
 
@@ -1246,7 +1823,12 @@ fn test_show_tables_follows_tidb_snapshot() {
 /// [PARTITION `partitions`] AFFINITY_POLICY = `policy`; the job resolves its
 /// groups when it runs. (The statement's grammar is not in this parser yet,
 /// so the tests submit the job the executor builds.)
-fn affinity_policy_job(stack: &UnistoreClusterStack, table: &str, policy: &str, partitions: &[&str]) -> tidb_ddl::JobWrapper {
+fn affinity_policy_job(
+    stack: &UnistoreClusterStack,
+    table: &str,
+    policy: &str,
+    partitions: &[&str],
+) -> tidb_ddl::JobWrapper {
     let catalog = stack.factory.catalog.get_latest();
     let schema_id = catalog.schema_by_name("test").unwrap().read().id;
     let (_, info) = catalog.table_info_by_name("test", table).expect(table);
@@ -1261,7 +1843,10 @@ fn affinity_policy_job(stack: &UnistoreClusterStack, table: &str, policy: &str, 
     job.binlog_info = Some(GoShared::new(Default::default()));
     let args = tidb_model::AlterTableAffinityPolicyArgs {
         policy: policy.to_owned(),
-        partition_names: partitions.iter().map(|name| tidb_ast::CiString::new(*name)).collect(),
+        partition_names: partitions
+            .iter()
+            .map(|name| tidb_ast::CiString::new(*name))
+            .collect(),
     };
     tidb_ddl::JobWrapper {
         job,
@@ -1274,7 +1859,9 @@ fn affinity_policy_job(stack: &UnistoreClusterStack, table: &str, policy: &str, 
 fn deliver_job(tk: &mut crate::testkit::TestKit, job: tidb_ddl::JobWrapper) -> Result<(), String> {
     let session = tk.session();
     let ddl = Arc::clone(&session.domain_services().unwrap().ddl);
-    ddl.do_ddl_job_wrapper(&session.ddl_statement_context(), job).map(|_| ()).map_err(|error| error.to_string())
+    ddl.do_ddl_job_wrapper(&session.ddl_statement_context(), job)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
 fn alter_affinity_policy(
@@ -1292,13 +1879,23 @@ fn alter_affinity_policy(
 fn affinity_policies(ids: &[String]) -> Vec<String> {
     let groups = tidb_domain_affinity::get_groups(ids).unwrap();
     ids.iter()
-        .map(|id| groups.get(id).map_or_else(|| "missing".to_owned(), |group| group.group.balance_policy.clone()))
+        .map(|id| {
+            groups.get(id).map_or_else(
+                || "missing".to_owned(),
+                |group| group.group.balance_policy.clone(),
+            )
+        })
         .collect()
 }
 
 /// Go `affinityGroupIDsOf`: a table's group IDs in partition order.
 fn affinity_group_ids_of(stack: &UnistoreClusterStack, name: &str) -> Vec<String> {
-    let (_, info) = stack.factory.catalog.get_latest().table_info_by_name("test", name).expect(name);
+    let (_, info) = stack
+        .factory
+        .catalog
+        .get_latest()
+        .table_info_by_name("test", name)
+        .expect(name);
     let info = info.read();
     match info.get_partition_info() {
         None => vec![tidb_ddl::ddl_affinity::get_table_affinity_group_id(info.id)],
@@ -1307,7 +1904,9 @@ fn affinity_group_ids_of(stack: &UnistoreClusterStack, name: &str) -> Vec<String
             .definitions
             .snapshot()
             .iter()
-            .map(|definition| tidb_ddl::ddl_affinity::get_partition_affinity_group_id(info.id, definition.id))
+            .map(|definition| {
+                tidb_ddl::ddl_affinity::get_partition_affinity_group_id(info.id, definition.id)
+            })
             .collect(),
     }
 }
@@ -1331,19 +1930,30 @@ fn test_affinity_policy_transient_error() {
     let failed_state = Arc::new(Mutex::new(None));
     let _hook = {
         let (cli, failed_state) = (Arc::clone(&s.cli), Arc::clone(&failed_state));
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", move |arg| {
-            let job = job_arg(arg);
-            if job.type_ == ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY && cli.fail_policy.swap(false, Ordering::SeqCst) {
-                *failed_state.lock().unwrap() = Some(job.state);
-            }
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep",
+            move |arg| {
+                let job = job_arg(arg);
+                if job.type_ == ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY
+                    && cli.fail_policy.swap(false, Ordering::SeqCst)
+                {
+                    *failed_state.lock().unwrap() = Some(job.state);
+                }
+            },
+        )
     };
     let result = alter_affinity_policy(&s.stack, &mut s.tk, "t", "fixed", &[]);
-    assert_eq!(*failed_state.lock().unwrap(), Some(tidb_model::JobState::RUNNING));
+    assert_eq!(
+        *failed_state.lock().unwrap(),
+        Some(tidb_model::JobState::RUNNING)
+    );
     assert_eq!(result, Ok(()));
     // Four HTTP failures exhaust the manager retries; the next worker attempt succeeds.
     assert_eq!(s.cli.policy_calls.load(Ordering::SeqCst), 5);
-    assert_eq!(affinity_policies(&affinity_group_ids_of(&s.stack, "t")), policies(&["fixed", "fixed"]));
+    assert_eq!(
+        affinity_policies(&affinity_group_ids_of(&s.stack, "t")),
+        policies(&["fixed", "fixed"])
+    );
     assert_eq!(last_ddl_job(&mut s.tk)[11], "synced");
 }
 
@@ -1354,7 +1964,10 @@ fn test_affinity_policy_transient_error() {
 fn test_affinity_policy_partial_commit_on_cancellation() {
     let mut s = new_affinity_ddl_test();
     s.tk.must_exec("create table t(a int) affinity='partition' partition by hash(a) partitions 2");
-    let error_limit = s.tk.must_query("select @@global.tidb_ddl_error_count_limit").rows()[0][0].clone();
+    let error_limit =
+        s.tk.must_query("select @@global.tidb_ddl_error_count_limit")
+            .rows()[0][0]
+            .clone();
     s.tk.must_exec("set global tidb_ddl_error_count_limit = 1");
     s.cli.policy_chunk_size.store(1, Ordering::SeqCst);
     s.cli.fail_policy.store(true, Ordering::SeqCst);
@@ -1377,15 +1990,26 @@ fn test_affinity_policy_partial_commit_on_cancellation() {
     }
     let mut rows = s.tk.must_query(SHOW).rows().to_vec();
     rows.sort();
-    assert_eq!(rows.iter().map(|row| row[2].as_str()).collect::<Vec<_>>(), ["p0", "p1"]);
-    assert_eq!(rows.iter().map(|row| row[8].as_str()).collect::<Vec<_>>(), expected);
+    assert_eq!(
+        rows.iter().map(|row| row[2].as_str()).collect::<Vec<_>>(),
+        ["p0", "p1"]
+    );
+    assert_eq!(
+        rows.iter().map(|row| row[8].as_str()).collect::<Vec<_>>(),
+        expected
+    );
 
     s.cli.fail_policy.store(false, Ordering::SeqCst);
     alter_affinity_policy(&s.stack, &mut s.tk, "t", "fixed", &[]).unwrap();
     let mut rows = s.tk.must_query(SHOW).rows().to_vec();
     rows.sort();
-    assert_eq!(rows.iter().map(|row| row[8].as_str()).collect::<Vec<_>>(), ["fixed", "fixed"]);
-    s.tk.must_exec(&format!("set global tidb_ddl_error_count_limit = {error_limit}"));
+    assert_eq!(
+        rows.iter().map(|row| row[8].as_str()).collect::<Vec<_>>(),
+        ["fixed", "fixed"]
+    );
+    s.tk.must_exec(&format!(
+        "set global tidb_ddl_error_count_limit = {error_limit}"
+    ));
 }
 
 /// Go `TestAffinityReenableResetsPolicyAfterDeleteFailure` (Go master
@@ -1433,37 +2057,71 @@ fn test_affinity_policy() {
 
     // The table clause sets every group.
     alter_affinity_policy(&stack, &mut tk, "tp", "fixed", &[]).unwrap();
-    assert_eq!(affinity_policies(&ids_of("tp")), policies(&["fixed", "fixed", "fixed"]));
+    assert_eq!(
+        affinity_policies(&ids_of("tp")),
+        policies(&["fixed", "fixed", "fixed"])
+    );
     let job = last_ddl_job(&mut tk);
     assert_eq!(job[3], "alter table affinity policy");
     assert_eq!(job[11], "synced");
 
     // The partition clause sets one group, and repeating it changes nothing.
     alter_affinity_policy(&stack, &mut tk, "tp", "auto", &["p1"]).unwrap();
-    assert_eq!(affinity_policies(&ids_of("tp")), policies(&["fixed", "auto", "fixed"]));
+    assert_eq!(
+        affinity_policies(&ids_of("tp")),
+        policies(&["fixed", "auto", "fixed"])
+    );
     alter_affinity_policy(&stack, &mut tk, "tp", "auto", &["P1"]).unwrap();
-    assert_eq!(affinity_policies(&ids_of("tp")), policies(&["fixed", "auto", "fixed"]));
+    assert_eq!(
+        affinity_policies(&ids_of("tp")),
+        policies(&["fixed", "auto", "fixed"])
+    );
 
     alter_affinity_policy(&stack, &mut tk, "t", "fixed", &[]).unwrap();
     assert_eq!(affinity_policies(&ids_of("t")), policies(&["fixed"]));
 
     // LIKE copies the affinity level. Its new groups use the default policy.
     tk.must_exec("create table tp_copy like tp");
-    assert_eq!(affinity_policies(&ids_of("tp_copy")), policies(&["", "", ""]));
+    assert_eq!(
+        affinity_policies(&ids_of("tp_copy")),
+        policies(&["", "", ""])
+    );
 
     // Invalid targets cancel the job and change nothing.
     for (table, partitions, message) in [
-        ("tn", &[][..], "Can not set AFFINITY_POLICY on a table without AFFINITY."),
-        ("tnp", &["p0"][..], "Can not set AFFINITY_POLICY on a table without AFFINITY."),
-        ("t", &["p0"][..], "Can not set AFFINITY_POLICY on a partition of a table with AFFINITY='table'."),
+        (
+            "tn",
+            &[][..],
+            "Can not set AFFINITY_POLICY on a table without AFFINITY.",
+        ),
+        (
+            "tnp",
+            &["p0"][..],
+            "Can not set AFFINITY_POLICY on a table without AFFINITY.",
+        ),
+        (
+            "t",
+            &["p0"][..],
+            "Can not set AFFINITY_POLICY on a partition of a table with AFFINITY='table'.",
+        ),
         ("tp", &["p9"][..], "Unknown partition 'p9' in table 'tp'"),
     ] {
         let error = alter_affinity_policy(&stack, &mut tk, table, "fixed", partitions).unwrap_err();
         assert!(error.contains(message), "{table} {partitions:?}: {error}");
-        assert_eq!(last_ddl_job(&mut tk)[11], "cancelled", "{table} {partitions:?}");
+        assert_eq!(
+            last_ddl_job(&mut tk)[11],
+            "cancelled",
+            "{table} {partitions:?}"
+        );
     }
-    assert_eq!(affinity_policies(&ids_of("tp")), policies(&["fixed", "auto", "fixed"]));
-    assert_eq!(tk.must_query("show create table tp").rows().to_vec(), show_create);
+    assert_eq!(
+        affinity_policies(&ids_of("tp")),
+        policies(&["fixed", "auto", "fixed"])
+    );
+    assert_eq!(
+        tk.must_query("show create table tp").rows().to_vec(),
+        show_create
+    );
 
     // TRUNCATE PARTITION and TRUNCATE TABLE keep the policies.
     let old_ids = ids_of("tp");
@@ -1471,12 +2129,21 @@ fn test_affinity_policy() {
     let new_ids = ids_of("tp");
     assert_ne!(old_ids[..2], new_ids[..2]);
     assert_eq!(old_ids[2], new_ids[2]);
-    assert_eq!(affinity_policies(&new_ids), policies(&["fixed", "auto", "fixed"]));
+    assert_eq!(
+        affinity_policies(&new_ids),
+        policies(&["fixed", "auto", "fixed"])
+    );
     // Retired partition groups stay in PD with their policies until
     // delete-range GC (Go master 6cc48a0c639).
-    assert_eq!(affinity_policies(&old_ids[..2]), policies(&["fixed", "auto"]));
+    assert_eq!(
+        affinity_policies(&old_ids[..2]),
+        policies(&["fixed", "auto"])
+    );
     tk.must_exec("truncate table tp");
-    assert_eq!(affinity_policies(&ids_of("tp")), policies(&["fixed", "auto", "fixed"]));
+    assert_eq!(
+        affinity_policies(&ids_of("tp")),
+        policies(&["fixed", "auto", "fixed"])
+    );
     tk.must_exec("truncate table t");
     assert_eq!(affinity_policies(&ids_of("t")), policies(&["fixed"]));
 
@@ -1492,7 +2159,10 @@ fn test_affinity_policy() {
         "{error}"
     );
     assert_eq!(last_ddl_job(&mut tk)[11], "cancelled");
-    assert_eq!(affinity_policies(&ids), policies(&["fixed", "missing", "fixed"]));
+    assert_eq!(
+        affinity_policies(&ids),
+        policies(&["fixed", "missing", "fixed"])
+    );
     tk.must_exec("alter table tp affinity = 'partition'");
     assert_eq!(affinity_policies(&ids), policies(&["fixed", "", "fixed"]));
     alter_affinity_policy(&stack, &mut tk, "tp", "auto", &[]).unwrap();
@@ -1502,9 +2172,15 @@ fn test_affinity_policy() {
     alter_affinity_policy(&stack, &mut tk, "tp", "fixed", &[]).unwrap();
     tk.must_exec("alter table tp affinity = ''");
     let error = alter_affinity_policy(&stack, &mut tk, "tp", "fixed", &[]).unwrap_err();
-    assert!(error.contains("Can not set AFFINITY_POLICY on a table without AFFINITY."), "{error}");
+    assert!(
+        error.contains("Can not set AFFINITY_POLICY on a table without AFFINITY."),
+        "{error}"
+    );
     tk.must_exec("alter table tp affinity = 'partition'");
-    assert_eq!(affinity_policies(&ids_of("tp")), policies(&["auto", "auto", "auto"]));
+    assert_eq!(
+        affinity_policies(&ids_of("tp")),
+        policies(&["auto", "auto", "auto"])
+    );
     tidb_domain_affinity::init_manager(None);
 }
 
@@ -1518,11 +2194,18 @@ fn test_affinity_policy_resolved_when_run() {
     tidb_domain_affinity::init_manager(None);
     let mut tk = testkit(&stack, 9321);
     tk.must_exec("use test");
-    tk.must_exec(&format!("create table tp(a int) affinity='partition' {PARTITIONS}"));
+    tk.must_exec(&format!(
+        "create table tp(a int) affinity='partition' {PARTITIONS}"
+    ));
     let tk_policy = Arc::new(Mutex::new(testkit(&stack, 9322)));
     tk_policy.lock().unwrap().must_exec("use test");
     let tk_check = Arc::new(Mutex::new(testkit(&stack, 9323)));
-    let policy_job = Arc::new(Mutex::new(Some(affinity_policy_job(&stack, "tp", "fixed", &["p0"]))));
+    let policy_job = Arc::new(Mutex::new(Some(affinity_policy_job(
+        &stack,
+        "tp",
+        "fixed",
+        &["p0"],
+    ))));
 
     let (policy_done_tx, policy_done) = std::sync::mpsc::channel();
     let (queued_tx, queued) = std::sync::mpsc::channel();
@@ -1536,8 +2219,11 @@ fn test_affinity_policy_resolved_when_run() {
             return;
         }
         // Queue the policy job while the TRUNCATE job holds the table.
-        let (tk_policy, policy_job, policy_done_tx) =
-            (Arc::clone(&tk_policy), policy_job.lock().unwrap().take().unwrap(), policy_done_tx.clone());
+        let (tk_policy, policy_job, policy_done_tx) = (
+            Arc::clone(&tk_policy),
+            policy_job.lock().unwrap().take().unwrap(),
+            policy_done_tx.clone(),
+        );
         std::thread::spawn(move || {
             let result = deliver_job(&mut tk_policy.lock().unwrap(), policy_job);
             policy_done_tx.send(result).unwrap();
@@ -1579,7 +2265,9 @@ fn test_affinity_truncate_partition_inherits_policy_when_finishing() {
     tidb_domain_affinity::init_manager(None);
     let mut tk = testkit(&stack, 9331);
     tk.must_exec("use test");
-    tk.must_exec(&format!("create table tp(a int) affinity='partition' {PARTITIONS}"));
+    tk.must_exec(&format!(
+        "create table tp(a int) affinity='partition' {PARTITIONS}"
+    ));
     alter_affinity_policy(&stack, &mut tk, "tp", "fixed", &["p0"]).unwrap();
 
     let once = Arc::new(AtomicBool::new(false));
@@ -1606,12 +2294,17 @@ fn test_affinity_truncate_partition_inherits_policy_when_finishing() {
             .iter()
             .map(|id| tidb_ddl::ddl_affinity::get_partition_affinity_group_id(job.table_id, *id))
             .collect();
-        deleted_tx.send(tidb_domain_affinity::delete_groups(&ids)).unwrap();
+        deleted_tx
+            .send(tidb_domain_affinity::delete_groups(&ids))
+            .unwrap();
     });
     tk.must_exec("alter table tp truncate partition p0");
     drop(hook);
     assert_eq!(deleted.recv().unwrap(), Ok(()));
-    assert_eq!(affinity_policies(&affinity_group_ids_of(&stack, "tp")), policies(&["fixed", ""]));
+    assert_eq!(
+        affinity_policies(&affinity_group_ids_of(&stack, "tp")),
+        policies(&["fixed", ""])
+    );
     tidb_domain_affinity::init_manager(None);
 }
 
@@ -1628,29 +2321,60 @@ fn test_affinity_replacement_transient_503() {
                 "alter table retry_truncate truncate partition p0",
             )
         } else {
-            ("create table retry_truncate(a int) affinity='table'".to_owned(), "truncate table retry_truncate")
+            (
+                "create table retry_truncate(a int) affinity='table'".to_owned(),
+                "truncate table retry_truncate",
+            )
         };
         s.tk.must_exec(&create_sql);
         s.tk.must_exec("insert into retry_truncate values(1),(11)");
         let before = s.table_info("retry_truncate");
         s.cli.fail_503_once.store(true, Ordering::SeqCst);
         s.tk.must_exec(truncate_sql);
-        assert_eq!(s.cli.create_failures.load(Ordering::SeqCst), 1, "partition={partition}");
+        assert_eq!(
+            s.cli.create_failures.load(Ordering::SeqCst),
+            1,
+            "partition={partition}"
+        );
         let after = s.table_info("retry_truncate");
         // Go `require.Equal(t, after, s.persisted(t, after.ID).Clone())`.
         let persisted = s.persisted(after.id).map(|info| info.clone_like_go());
-        assert_eq!(json(&Some(after.clone_like_go())), json(&persisted), "partition={partition}");
+        assert_eq!(
+            json(&Some(after.clone_like_go())),
+            json(&persisted),
+            "partition={partition}"
+        );
         if partition {
-            let before_definitions = before.get_partition_info().unwrap().read().definitions.snapshot();
-            let after_definitions = after.get_partition_info().unwrap().read().definitions.snapshot();
+            let before_definitions = before
+                .get_partition_info()
+                .unwrap()
+                .read()
+                .definitions
+                .snapshot();
+            let after_definitions = after
+                .get_partition_info()
+                .unwrap()
+                .read()
+                .definitions
+                .snapshot();
             assert_ne!(before_definitions[0].id, after_definitions[0].id);
             assert_eq!(before_definitions[1].id, after_definitions[1].id);
-            s.tk.must_query("select * from retry_truncate").check(["11"]);
+            s.tk.must_query("select * from retry_truncate")
+                .check(["11"]);
         } else {
             assert_ne!(before.id, after.id);
-            assert!(s.tk.must_query("select * from retry_truncate").rows().is_empty());
+            assert!(s
+                .tk
+                .must_query("select * from retry_truncate")
+                .rows()
+                .is_empty());
         }
-        require_affinity_groups_with_label_rules(&s.cli, &s.groups_of(&after), true, "the replacement groups exist");
+        require_affinity_groups_with_label_rules(
+            &s.cli,
+            &s.groups_of(&after),
+            true,
+            "the replacement groups exist",
+        );
         s.tk.must_exec("admin check table retry_truncate");
     }
 }

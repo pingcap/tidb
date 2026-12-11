@@ -419,14 +419,15 @@ pub type BoxError = Box<dyn StdError + Send + Sync + 'static>;
 
 /// Extract the highest-priority typed error from a TiKV key error.
 pub fn extract_key_error(key_error: &mut kvrpcpb::KeyError) -> BoxError {
-    if crate::util::failpoints_enabled() && fail::eval("mockRetryableErrorResp", |value| {
-        value
-            .as_deref()
-            .expect("mockRetryableErrorResp must return a bool")
-            .parse::<bool>()
-            .expect("mockRetryableErrorResp must return a bool")
-    })
-    .unwrap_or(false)
+    if crate::util::failpoints_enabled()
+        && fail::eval("mockRetryableErrorResp", |value| {
+            value
+                .as_deref()
+                .expect("mockRetryableErrorResp must return a bool")
+                .parse::<bool>()
+                .expect("mockRetryableErrorResp must return a bool")
+        })
+        .unwrap_or(false)
     {
         key_error.conflict = None;
         key_error.retryable = "mock retryable error".to_owned();
@@ -580,9 +581,11 @@ pub fn chain<'a>(
             // client-go returns the first key error a response carries
             // (`extractKeyErr` on `keyErrs[0]`); the native client keeps them
             // all, so the walk continues into that first one.
-            Some(crate::Error::MultipleKeyErrors(errors) | crate::Error::ExtractedErrors(errors)) => {
-                errors.first().map(|error| error as &(dyn StdError + 'static))
-            }
+            Some(
+                crate::Error::MultipleKeyErrors(errors) | crate::Error::ExtractedErrors(errors),
+            ) => errors
+                .first()
+                .map(|error| error as &(dyn StdError + 'static)),
             // A transparent variant's `source()` is its inner error's source;
             // Go's `errors.As` finds the inner error itself.
             Some(error) => transparent_inner(error).or_else(|| current.source()),
@@ -621,7 +624,6 @@ fn error_chain<'a>(
 ) -> impl Iterator<Item = &'a (dyn StdError + 'static)> {
     chain(error)
 }
-
 
 /// Log an error when one is present.
 pub fn log(error: Option<&(dyn StdError + 'static)>) {
@@ -1018,7 +1020,10 @@ mod tests {
     fn chain_reaches_the_first_of_several_key_errors() {
         let conflict = |start_ts| {
             crate::Error::from(WriteConflictError {
-                conflict: kvrpcpb::WriteConflict { start_ts, ..Default::default() },
+                conflict: kvrpcpb::WriteConflict {
+                    start_ts,
+                    ..Default::default()
+                },
             })
         };
         for error in [
@@ -1028,7 +1033,9 @@ mod tests {
             let found = chain(&error).find_map(|e| e.downcast_ref::<WriteConflictError>());
             assert_eq!(found.map(|e| e.conflict.start_ts), Some(1));
         }
-        assert!(chain(&crate::Error::MultipleKeyErrors(Vec::new())).nth(1).is_none());
+        assert!(chain(&crate::Error::MultipleKeyErrors(Vec::new()))
+            .nth(1)
+            .is_none());
     }
 
     struct DisableRedaction;

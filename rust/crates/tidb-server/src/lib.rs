@@ -28,59 +28,58 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-
 mod advertised_status;
-mod global_variables_handler;
-mod user_admin_handler;
-mod cluster_stack;
+mod auth_exchange;
 mod brie_node;
-mod log_backup;
+mod cluster_stack;
+mod global_variables_handler;
 mod import_store;
+mod log_backup;
 mod process_shutdown;
 pub mod standby_node;
-mod auth_exchange;
+mod user_admin_handler;
 pub(crate) use tidb_session::domain::auth_identity;
 mod auth_plugin_registry;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_session::domain::cluster_session_node;
 pub(crate) use tidb_session::domain::configured_user_store;
-mod client_socket;
-mod buffered_read_conn;
-mod packet_read_loop;
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 pub mod binary_params;
-pub mod prepared_statement;
-pub mod error_packet;
-pub mod command;
-pub mod resultset;
-pub mod resultset_stream;
-pub mod server_errors;
-pub mod plugin_errors;
+mod buffered_read_conn;
+mod client_socket;
 pub mod column_convert;
+pub mod command;
 pub mod connection_resultset;
 mod connection_writers;
 mod cursor_state;
+mod ddl_check_handler;
 pub mod driver;
 mod driver_tidb;
+mod dxf_handler;
+pub mod error_packet;
+mod extractor_handler;
 pub mod handshake;
 mod handshake_response;
 pub mod http_settings;
 pub mod http_status;
 /// Go `IngestConcurrencyHandler`.
 pub mod ingest_handler;
-mod mvcc_routes;
-mod region_routes;
-pub mod upgrade_handler;
-pub mod tikv_handler;
-mod extractor_handler;
-mod dxf_handler;
 mod keyspace_jobs;
-mod ddl_check_handler;
 pub mod main_flags;
+mod mvcc_routes;
 mod mysql_connection;
-pub mod node_flags;
 mod mysql_tls;
-pub(crate) use tidb_session::domain::native_password;
+pub mod node_flags;
+mod packet_read_loop;
+pub mod plugin_errors;
+pub mod prepared_statement;
+mod region_routes;
+pub mod resultset;
+pub mod resultset_stream;
+pub mod server_errors;
+pub mod tikv_handler;
+pub mod upgrade_handler;
 pub(crate) use tidb_domain_core::node_config;
+pub(crate) use tidb_session::domain::native_password;
 pub mod peer_rpc;
 pub(crate) use tidb_session::domain::pipeline_session;
 mod query_metrics;
@@ -95,17 +94,17 @@ pub(crate) use tidb_session::domain::session_api;
 mod cluster_boot;
 pub use cluster_boot::{realtikv_test_stack, run_cluster_session_node};
 pub use cluster_stack::ClusterStack;
-mod unistore_run;
-mod node_status;
-mod domain_wire_tests;
 #[cfg(test)]
 mod domain_test_support;
+mod domain_wire_tests;
+mod node_status;
 #[cfg(test)]
 mod production_replay;
 mod set_global_vars;
 mod sql_node;
 mod stat;
 mod status_transport;
+mod unistore_run;
 mod user_connections;
 pub use auth_exchange::{
     decode_client_packet, AuthClientResponse, AuthExchangeError, AuthMoreData, AuthSwitchRequest,
@@ -119,6 +118,7 @@ pub use auth_identity::{
 pub use auth_plugin_registry::{
     AuthPluginAdmission, AuthPluginDescriptor, AuthPluginRegistry, AuthPluginRegistryError,
 };
+pub use client_socket::ClientSocket;
 use cluster_boot::run_cluster_session_node_with_spill;
 pub use cluster_session_node::ClusterServerSession;
 pub use configured_user_store::{
@@ -130,7 +130,6 @@ pub use handshake::{
     InitialHandshake,
 };
 pub use handshake_response::{HandshakeResponse41, WireString};
-pub use client_socket::ClientSocket;
 
 pub use mysql_connection::{
     serve_mysql_connection, serve_mysql_connection_with_tls, ConnectionCommandCounts,
@@ -150,17 +149,17 @@ pub use pipeline_session::MaterializedResultSetSource;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
+pub use driver::{QuerySession, QuerySessionFactory};
 pub use process_shutdown::{run_with_process_shutdown, ProcessReadAuthority};
 pub use real_tikv_node::RunConfiguredNodeError;
 pub use resultset_source::ResultSetSource;
 pub use secure_transport::{
     SecureTransportError, SecureTransportPolicy, TransportDecision, TransportKind,
 };
-pub use driver::{QuerySession, QuerySessionFactory};
 pub use sql_node::{
     ActiveQueryCancellation, BoxedResultSetSource, ConcurrentSqlNode, ConnectionCancellation,
-    ConnectionTracker, GeneralExecuteOutcome, PreparedGeneral,
-    QueryCancellationLease, QueryResult, SessionContext, ShutdownHandle, SqlNodeError,
+    ConnectionTracker, GeneralExecuteOutcome, PreparedGeneral, QueryCancellationLease, QueryResult,
+    SessionContext, ShutdownHandle, SqlNodeError,
 };
 
 /// Starts the shared SQL session/catalog lifecycle over the selected storage engine.
@@ -170,8 +169,9 @@ pub fn run_configured_node(config: NodeConfig) -> Result<(), RunConfiguredNodeEr
     setup_log()?;
     setup_extensions()?;
     // Go `main`: `signal.SetupUSR1Handler()` before `registerStores`.
-    crate::shutdown_signal::setup_usr1_handler()
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+    crate::shutdown_signal::setup_usr1_handler().map_err(|error| {
+        RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string()))
+    })?;
     let result = run_node_with_log(config);
     // Go `main`: `syncLog()` after the server exited; a failed sync turns
     // the exit into a generic failure.
@@ -246,13 +246,6 @@ fn setup_log() -> Result<(), RunConfiguredNodeError> {
         .map_err(RunConfiguredNodeError::Log)
 }
 
-
-
-
-
-
-
-
 /// Go `printInfo`: the TiDB info is always printed, whatever the level.
 fn print_info() {
     let level = tidb_log::get_level();
@@ -274,8 +267,7 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     {
         let global_config = tidb_config::config_tree::config::get_global_config();
         tidb_domainutil::REPAIR_INFO.set_repair_mode(global_config.repair_mode);
-        tidb_domainutil::REPAIR_INFO
-            .set_repair_table_list(global_config.repair_table_list.clone());
+        tidb_domainutil::REPAIR_INFO.set_repair_table_list(global_config.repair_table_list.clone());
     }
     print_info();
     start_system_time_monitor();
@@ -466,9 +458,6 @@ fn install_server_boot_gauges() {
         .set(start_seconds as i64);
 }
 
-
-
-
 #[cfg(test)]
 mod skip_grant_startup_tests {
     use super::*;
@@ -501,7 +490,6 @@ mod skip_grant_startup_tests {
         assert!(!arbitrator.stop());
     }
 }
-
 
 #[cfg(test)]
 mod compute_topology_batch_tests {
@@ -668,9 +656,12 @@ pub(crate) fn isolate_process_globals() -> bool {
     );
     true
 }
-pub(crate) use tidb_session::domain::{log_mysql_listening, log_status_listen, log_status_listen_failed, open_spill_storage, MemoryArbitratorAuthority};
 pub(crate) use tidb_logutil::zap_error;
 pub(crate) use tidb_logutil::zap_stack;
+pub(crate) use tidb_session::domain::{
+    log_mysql_listening, log_status_listen, log_status_listen_failed, open_spill_storage,
+    MemoryArbitratorAuthority,
+};
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
 #[cfg(test)]

@@ -19,13 +19,13 @@
 //! column (the V1 form).
 
 use super::{BasePhysicalPlan, PhysicalPlan};
-use tidb_planner_core_operator_logicalop::LogicalExpand;
-use tidb_planner_property::{MppPartitionType, PhysicalProperty, TaskType};
-use tidb_planner_core_base::PlanIdAllocator;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::grouping_sets::GroupingSets;
 use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_core_base::PlanIdAllocator;
+use tidb_planner_core_operator_logicalop::LogicalExpand;
+use tidb_planner_property::{MppPartitionType, PhysicalProperty, TaskType};
 
 /// Go `PhysicalExpand`.
 #[derive(Clone, Debug, Default)]

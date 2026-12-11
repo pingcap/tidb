@@ -19,9 +19,9 @@ use std::sync::{Arc, LazyLock};
 
 use parking_lot::{Mutex, MutexGuard};
 
+use tidb_errno::errcode;
 use tidb_mysql::errors::FormatArg;
 use tidb_terror::TerrorError;
-use tidb_errno::errcode;
 
 use super::Tracker;
 use tidb_sqlkiller::{KillSignal, SqlKiller};

@@ -19,8 +19,8 @@
 use crate::{
     AlterTableAction, AlterTableStmt, ColumnDef, ColumnOption, ColumnPosition, CreateIndexStmt,
     CreateTableStmt, CreateTableTemporary, DdlStmt, DropIndexLock, DropIndexStmt, DropTableStmt,
-    DropTemporary, Expr, ForeignKeyConstraintDefinition, MatchType, ReferenceDef,
-    IndexConstraintDefinition, IndexConstraintKind, IndexKind, IndexPart, NodeBox, Stmt,
+    DropTemporary, Expr, ForeignKeyConstraintDefinition, IndexConstraintDefinition,
+    IndexConstraintKind, IndexKind, IndexPart, MatchType, NodeBox, ReferenceDef, Stmt,
     TableConstraint, ViewCheckOption, ViewSecurity,
 };
 use crate::{CreateViewStmt, RenameTableStmt, UserSpec};

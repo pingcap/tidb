@@ -85,7 +85,8 @@ pub(super) fn eval(
             |column, selection| {
                 let cells = column.raw_cells();
                 let get = cells.variable_cells();
-                let hash = |row| (!cells.is_null(row)).then(|| i64::from(crc32fast::hash(get(row))));
+                let hash =
+                    |row| (!cells.is_null(row)).then(|| i64::from(crc32fast::hash(get(row))));
                 if let Some(selection) = selection {
                     result.write_int64_rows(selection.iter().copied().map(hash));
                 } else {
@@ -134,9 +135,8 @@ pub(super) fn eval(
                     AbsReal => result.map_float64_rows(|value| Some(value.abs())),
                     CeilReal => result.map_float64_rows(|value| Some(value.ceil())),
                     FloorReal => result.map_float64_rows(|value| Some(value.floor())),
-                    RoundReal => result.map_float64_rows(|value| {
-                        Some(crate::math_fn::go_round_float(value, 0))
-                    }),
+                    RoundReal => result
+                        .map_float64_rows(|value| Some(crate::math_fn::go_round_float(value, 0))),
                     Sqrt => result.map_float64_rows(|value| {
                         if value < 0.0 {
                             None
@@ -154,8 +154,8 @@ pub(super) fn eval(
     }
     let reuse = match sig {
         Pow => Some(1),
-        Sign | CeilIntToDec | CeilDecToInt | FloorIntToDec | FloorDecToInt | Pi | Conv
-        | Rand | RandWithSeedFirstGen => None,
+        Sign | CeilIntToDec | CeilDecToInt | FloorIntToDec | FloorDecToInt | Pi | Conv | Rand
+        | RandWithSeedFirstGen => None,
         _ => Some(0),
     };
     vec_eval::map_arguments(function, ctx, input, result, reuse, |values| match sig {
@@ -184,34 +184,42 @@ fn dec_to_int(
 ) -> Result<(), EvalError> {
     let n = input.num_rows();
     let mut overflow = false;
-    vec_eval::with_argument_column(&function.args[0], EvalType::Decimal, ctx, input, |column, sel| {
-        result.write_int64_rows((0..n).map(|row| {
-            let row = sel.map_or(row, |sel| sel[row]);
-            if column.is_null(row) {
-                return None;
-            }
-            if overflow {
-                // Go initialized the untouched result rows to zero and merged
-                // the source null bitmap before attempting any conversions.
-                return Some(0);
-            }
-            let decimal = column.get_my_decimal(row);
-            let (mut value, error) = decimal.to_int();
-            match error {
-                Some(DecimalError::Overflow) => overflow = true,
-                Some(DecimalError::Truncated) if ceiling && !decimal.is_negative() => {
-                    value = value.wrapping_add(1);
+    vec_eval::with_argument_column(
+        &function.args[0],
+        EvalType::Decimal,
+        ctx,
+        input,
+        |column, sel| {
+            result.write_int64_rows((0..n).map(|row| {
+                let row = sel.map_or(row, |sel| sel[row]);
+                if column.is_null(row) {
+                    return None;
                 }
-                Some(DecimalError::Truncated) if !ceiling && decimal.is_negative() => {
-                    value = value.wrapping_sub(1);
+                if overflow {
+                    // Go initialized the untouched result rows to zero and merged
+                    // the source null bitmap before attempting any conversions.
+                    return Some(0);
                 }
-                _ => {}
-            }
-            Some(value)
-        }));
-    })?;
+                let decimal = column.get_my_decimal(row);
+                let (mut value, error) = decimal.to_int();
+                match error {
+                    Some(DecimalError::Overflow) => overflow = true,
+                    Some(DecimalError::Truncated) if ceiling && !decimal.is_negative() => {
+                        value = value.wrapping_add(1);
+                    }
+                    Some(DecimalError::Truncated) if !ceiling && decimal.is_negative() => {
+                        value = value.wrapping_sub(1);
+                    }
+                    _ => {}
+                }
+                Some(value)
+            }));
+        },
+    )?;
     if overflow {
-        return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_OVERFLOW.clone()));
+        return Err(EvalError::Conversion(
+            tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
+        ));
     }
     Ok(())
 }
@@ -222,16 +230,21 @@ fn sign(
     input: &Chunk,
     result: &mut Column,
 ) -> Result<(), EvalError> {
-    vec_eval::with_argument_column(&function.args[0], EvalType::Real, ctx, input, |column, sel| {
-        let cells = column.raw_cells();
-        result.write_int64_rows((0..input.num_rows()).map(|row| {
-            let row = sel.map_or(row, |sel| sel[row]);
-            (!cells.is_null(row)).then(|| {
-                let value = f64::from_ne_bytes(
-                    cells.get(row).try_into().expect("Float64 cell width"),
-                );
-                crate::math_fn::sign_of_real(value)
-            })
-        }));
-    })
+    vec_eval::with_argument_column(
+        &function.args[0],
+        EvalType::Real,
+        ctx,
+        input,
+        |column, sel| {
+            let cells = column.raw_cells();
+            result.write_int64_rows((0..input.num_rows()).map(|row| {
+                let row = sel.map_or(row, |sel| sel[row]);
+                (!cells.is_null(row)).then(|| {
+                    let value =
+                        f64::from_ne_bytes(cells.get(row).try_into().expect("Float64 cell width"));
+                    crate::math_fn::sign_of_real(value)
+                })
+            }));
+        },
+    )
 }

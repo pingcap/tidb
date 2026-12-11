@@ -708,7 +708,12 @@ async fn resolve_locks_with_context_body(
         }
         if !call.for_read && status.ttl != 0 {
             stats::increment_lock_resolver_action("not_expired");
-            wait_for(&mut ms_before_txn_expired, &mut live_locks, call.until_expired(&l, status.ttl), l);
+            wait_for(
+                &mut ms_before_txn_expired,
+                &mut live_locks,
+                call.until_expired(&l, status.ttl),
+                l,
+            );
             continue;
         }
         if status.action == kvrpcpb::Action::MinCommitTsPushed
@@ -720,7 +725,12 @@ async fn resolve_locks_with_context_body(
             can_access.push(l.lock_version);
         } else {
             stats::increment_lock_resolver_action("not_expired");
-            wait_for(&mut ms_before_txn_expired, &mut live_locks, call.until_expired(&l, status.ttl), l);
+            wait_for(
+                &mut ms_before_txn_expired,
+                &mut live_locks,
+                call.until_expired(&l, status.ttl),
+                l,
+            );
         }
     }
 
@@ -785,7 +795,11 @@ impl<PdC: PdClient> ResolveLocksCall<'_, PdC> {
                     self.keyspace_name,
                 )
                 .await?;
-            let ttl_expired = self.lr.ctx.store_oracle.is_expired(l.lock_version, status.ttl);
+            let ttl_expired = self
+                .lr
+                .ctx
+                .store_oracle
+                .is_expired(l.lock_version, status.ttl);
             let expired_async_commit_locks = status
                 .primary_lock
                 .as_ref()
@@ -942,7 +956,11 @@ impl<PdC: PdClient> ResolveLocksCall<'_, PdC> {
             let mut keys = primary_lock
                 .secondaries
                 .into_iter()
-                .map(|key| crate::Key::from(key).encode_keyspace(self.keyspace, KeyMode::Txn).into())
+                .map(|key| {
+                    crate::Key::from(key)
+                        .encode_keyspace(self.keyspace, KeyMode::Txn)
+                        .into()
+                })
                 .collect::<Vec<Vec<u8>>>();
             keys.push(l.primary_lock.clone());
             keys
@@ -967,17 +985,23 @@ impl<PdC: PdClient> ResolveLocksCall<'_, PdC> {
             status.commit_ts = resolve_data.commit_ts;
             let status = Arc::new(status.clone());
             if status.status_cacheable() {
-                self.lr.ctx.save_resolved(l.lock_version, Arc::clone(&status)).await;
+                self.lr
+                    .ctx
+                    .save_resolved(l.lock_version, Arc::clone(&status))
+                    .await;
             }
             resolve_data.keys
         };
         let status = Arc::new(status);
 
-        if crate::util::eval_failpoint_async("resolveAsyncCommitLockReturn", crate::util::FailpointValue)
-            .await
-            .ok()
-            .flatten()
-            .is_some()
+        if crate::util::eval_failpoint_async(
+            "resolveAsyncCommitLockReturn",
+            crate::util::FailpointValue,
+        )
+        .await
+        .ok()
+        .flatten()
+        .is_some()
         {
             return Ok(Some(status));
         }
@@ -1016,7 +1040,6 @@ impl<PdC: PdClient> ResolveLocksCall<'_, PdC> {
         }
         Ok(Some(status))
     }
-
 }
 
 /// client-go `lr.store.SendReq(bo, req, region, client.ReadTimeoutShort)`
@@ -1093,13 +1116,23 @@ where
                     }
                     RegionErrorRetry::Backoff(config)
                     | RegionErrorRetry::BackoffPreservingRegionError(config) => {
-                        backoff_resolve_lock(&ctx.retry_owner, backoff, config, Error::RegionError(e))
-                            .await?;
+                        backoff_resolve_lock(
+                            &ctx.retry_owner,
+                            backoff,
+                            config,
+                            Error::RegionError(e),
+                        )
+                        .await?;
                     }
                     RegionErrorRetry::TerminalAfterBackoff(config) => {
                         let terminal = Error::RegionError(e.clone());
-                        backoff_resolve_lock(&ctx.retry_owner, backoff, config, Error::RegionError(e))
-                            .await?;
+                        backoff_resolve_lock(
+                            &ctx.retry_owner,
+                            backoff,
+                            config,
+                            Error::RegionError(e),
+                        )
+                        .await?;
                         return Err(terminal);
                     }
                 }
@@ -1170,7 +1203,10 @@ async fn resolve_lock<PdC: PdClient>(
     }
     let mut backoff = OPTIMISTIC_BACKOFF;
     loop {
-        let store = pd_client.clone().store_for_key(&l.key.clone().into()).await?;
+        let store = pd_client
+            .clone()
+            .store_for_key(&l.key.clone().into())
+            .await?;
         let region = store.region_with_leader.ver_id();
         if clean_regions
             .as_ref()
@@ -1188,7 +1224,17 @@ async fn resolve_lock<PdC: PdClient>(
         } else if !result_required && NEXT_GEN {
             request.is_async = true;
         }
-        match send_req(ctx, &pd_client, keyspace, keyspace_name, request, store, &mut backoff).await {
+        match send_req(
+            ctx,
+            &pd_client,
+            keyspace,
+            keyspace_name,
+            request,
+            store,
+            &mut backoff,
+        )
+        .await
+        {
             Ok(None) => continue,
             Ok(Some(_)) => {}
             Err(Error::KeyError(key_err)) => {
@@ -1233,7 +1279,17 @@ fn resolve_region_locks<'a, PdC: PdClient>(
         let mut request =
             requests::new_resolve_lock_request(l.lock_version, status.commit_ts, l.is_txn_file);
         request.keys = keys.clone();
-        match send_req(ctx, &pd_client, keyspace, keyspace_name, request, store, backoff).await {
+        match send_req(
+            ctx,
+            &pd_client,
+            keyspace,
+            keyspace_name,
+            request,
+            store,
+            backoff,
+        )
+        .await
+        {
             Ok(Some(_)) => Ok(()),
             // Regroup locks. Recursion ends when the resolve request succeeds
             // or the backoffer reaches its limit.
@@ -1274,7 +1330,11 @@ fn resolve_region_locks<'a, PdC: PdClient>(
 /// client-go `batchLiteResolveLocks`' `inplaceOrScheduleAsync`: a read's
 /// cleanup goes to the async resolve pool with `newAsyncResolveBackoffer`,
 /// else runs in place; a read never returns the cleanup's error.
-async fn inplace_or_schedule_async<F, B>(ctx: &ResolveLocksContext, for_read: bool, f: B) -> Result<()>
+async fn inplace_or_schedule_async<F, B>(
+    ctx: &ResolveLocksContext,
+    for_read: bool,
+    f: B,
+) -> Result<()>
 where
     F: Future<Output = Result<()>> + Send + 'static,
     B: FnOnce(ResolveLocksContext) -> F + Send + 'static,
@@ -1332,12 +1392,18 @@ async fn batch_lite_resolve_locks<PdC: PdClient>(
     inplace_or_schedule_async(ctx, for_read, move |ctx| async move {
         let regions = group_keys_by_region(&pd_client, &keys)
             .await
-            .inspect_err(|error| log_batch_lite_resolve_error(&l, &keys, &status, for_read, error))?;
+            .inspect_err(|error| {
+                log_batch_lite_resolve_error(&l, &keys, &status, for_read, error)
+            })?;
         // Multiple lite keys are resolved with exact key lists per region. This
         // avoids one RPC per key while still avoiding a whole-region resolve scan.
         for (store, region_keys) in regions {
-            let (pd_client, keyspace_name, l, status) =
-                (pd_client.clone(), keyspace_name.clone(), l.clone(), Arc::clone(&status));
+            let (pd_client, keyspace_name, l, status) = (
+                pd_client.clone(),
+                keyspace_name.clone(),
+                l.clone(),
+                Arc::clone(&status),
+            );
             inplace_or_schedule_async(&ctx, for_read, move |ctx| async move {
                 stats::increment_lock_resolver_action("query_resolve_lock_lite");
                 let mut backoff = OPTIMISTIC_BACKOFF;
@@ -1502,7 +1568,17 @@ fn check_secondaries<'a, PdC: PdClient>(
     Box::pin(async move {
         stats::increment_lock_resolver_action("query_check_secondary_locks");
         let request = new_check_secondary_locks_request(cur_keys.clone(), txn_id);
-        match send_req(ctx, &pd_client, keyspace, keyspace_name, request, store, backoff).await? {
+        match send_req(
+            ctx,
+            &pd_client,
+            keyspace,
+            keyspace_name,
+            request,
+            store,
+            backoff,
+        )
+        .await?
+        {
             Some(response) => shared.lock().unwrap().add_keys(
                 response.locks,
                 cur_keys.len(),
@@ -1695,7 +1771,9 @@ async fn resolve_async_resolve_data<PdC: PdClient>(
     status: Arc<TxnStatus>,
     keys: Vec<Vec<u8>>,
 ) -> Result<()> {
-    let _ = crate::util::eval_failpoint_async("resolveAsyncResolveData", crate::util::FailpointValue).await;
+    let _ =
+        crate::util::eval_failpoint_async("resolveAsyncResolveData", crate::util::FailpointValue)
+            .await;
     let keys_by_region = group_keys_by_region(&pd_client, &keys).await?;
     let mut results = Vec::with_capacity(keys_by_region.len());
     let mut cancellations = RetryForkCancellations::default();
@@ -1709,8 +1787,12 @@ async fn resolve_async_resolve_data<PdC: PdClient>(
             cancellations.0.push(cancellation);
             resolve_ctx.retry_owner = Some(Arc::new(Mutex::new(child)));
         }
-        let (pd_client, keyspace_name, l, status) =
-            (pd_client.clone(), keyspace_name.clone(), l.clone(), Arc::clone(&status));
+        let (pd_client, keyspace_name, l, status) = (
+            pd_client.clone(),
+            keyspace_name.clone(),
+            l.clone(),
+            Arc::clone(&status),
+        );
         let last_forked = Arc::clone(&last_forked);
         let (result_tx, result_rx) = oneshot::channel();
         let resolve_fn = async move {
@@ -1890,7 +1972,11 @@ async fn resolve_lock_with_retry(
     .await?;
     match clean_regions.into_iter().next() {
         Some(region) => Ok(region),
-        None => Ok(pd_client.store_for_key(&key.clone().into()).await?.region_with_leader.ver_id()),
+        None => Ok(pd_client
+            .store_for_key(&key.clone().into())
+            .await?
+            .region_with_leader
+            .ver_id()),
     }
 }
 
@@ -2427,9 +2513,7 @@ impl LockResolver {
     }
 
     pub fn new(ctx: ResolveLocksContext) -> Self {
-        Self {
-            ctx,
-        }
+        Self { ctx }
     }
 
     /// Whether an error reports that the primary transaction record was not
@@ -2500,7 +2584,10 @@ impl LockResolver {
         }
         let mut backoff = OPTIMISTIC_BACKOFF;
         loop {
-            let store = pd_client.clone().store_for_key(&l.key.clone().into()).await?;
+            let store = pd_client
+                .clone()
+                .store_for_key(&l.key.clone().into())
+                .await?;
             let region = store.region_with_leader.ver_id();
             if pessimistic_region_resolve && pessimistic_clean_regions.contains(&region) {
                 return Ok(());
@@ -2518,8 +2605,16 @@ impl LockResolver {
             if pessimistic_region_resolve {
                 request.keys.clear();
             }
-            match send_req(&self.ctx, &pd_client, keyspace, keyspace_name, request, store, &mut backoff)
-                .await
+            match send_req(
+                &self.ctx,
+                &pd_client,
+                keyspace,
+                keyspace_name,
+                request,
+                store,
+                &mut backoff,
+            )
+            .await
             {
                 Ok(None) => continue,
                 Ok(Some(_)) => {}
@@ -2788,7 +2883,6 @@ impl LockResolver {
         Ok(res)
     }
 
-
     async fn batch_resolve_locks(
         &mut self,
         pd_client: Arc<impl PdClient>,
@@ -2842,7 +2936,12 @@ impl LockResolver {
         };
 
         // Go `LockResolver.getTxnStatusFromLock`.
-        if crate::util::eval_failpoint_async("getTxnStatusDelay", crate::util::FailpointValue).await.ok().flatten().is_some() {
+        if crate::util::eval_failpoint_async("getTxnStatusDelay", crate::util::FailpointValue)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+        {
             sleep(Duration::from_millis(100)).await;
         }
         let mut rollback_if_not_exist = false;
@@ -2868,7 +2967,15 @@ impl LockResolver {
                     let txn_not_found = txn_not_found_error(&error)
                         .expect("TxnNotFound guard checked above")
                         .clone();
-                    if crate::util::eval_failpoint_async("txnNotFoundRetTTL", crate::util::FailpointValue).await.ok().flatten().is_some() {
+                    if crate::util::eval_failpoint_async(
+                        "txnNotFoundRetTTL",
+                        crate::util::FailpointValue,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                    {
                         return Ok(Arc::new(TxnStatus {
                             ttl: lock.lock_ttl,
                             action: kvrpcpb::Action::NoAction,
@@ -2887,8 +2994,19 @@ impl LockResolver {
                             status = "ttl:0 commit_ts:0 action: NoAction";
                             "lock txn not found, lock has expired"
                         );
-                        if is_pessimistic_lock(lock) && crate::util::eval_failpoint_async("txnExpireRetTTL", crate::util::FailpointValue).await.ok().flatten().is_some() {
-                            return Err(Error::StringError("error txn not found and lock expired".to_owned()));
+                        if is_pessimistic_lock(lock)
+                            && crate::util::eval_failpoint_async(
+                                "txnExpireRetTTL",
+                                crate::util::FailpointValue,
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some()
+                        {
+                            return Err(Error::StringError(
+                                "error txn not found and lock expired".to_owned(),
+                            ));
                         }
                         rollback_if_not_exist = true;
                         continue;
@@ -3170,7 +3288,9 @@ mod tests {
         assert!(data
             .add_keys(vec![secondary_lock(7, 100)], 1, 7, 5, Keyspace::Disable)
             .is_ok());
-        assert!(data.add_keys(Vec::new(), 1, 7, 120, Keyspace::Disable).is_ok());
+        assert!(data
+            .add_keys(Vec::new(), 1, 7, 120, Keyspace::Disable)
+            .is_ok());
         assert!(data.missing_lock);
         assert_eq!(data.commit_ts, 120);
     }
@@ -3187,8 +3307,12 @@ mod tests {
             key: vec![key],
             ..secondary_lock(7, min_commit_ts)
         };
-        assert!(data.add_keys(vec![lock(1, 100)], 1, 7, 5, Keyspace::Disable).is_ok());
-        assert!(data.add_keys(vec![lock(2, 110)], 1, 7, 6, Keyspace::Disable).is_ok());
+        assert!(data
+            .add_keys(vec![lock(1, 100)], 1, 7, 5, Keyspace::Disable)
+            .is_ok());
+        assert!(data
+            .add_keys(vec![lock(2, 110)], 1, 7, 6, Keyspace::Disable)
+            .is_ok());
         assert_eq!(data.commit_ts, 110);
         assert_eq!(data.keys, [vec![1], vec![2]]);
     }
@@ -3197,7 +3321,9 @@ mod tests {
     #[test]
     fn add_keys_rejects_inconsistent_missing_commit_ts() {
         let mut data = AsyncResolveData::default();
-        assert!(data.add_keys(Vec::new(), 1, 7, 120, Keyspace::Disable).is_ok());
+        assert!(data
+            .add_keys(Vec::new(), 1, 7, 120, Keyspace::Disable)
+            .is_ok());
         assert!(matches!(
             data.add_keys(Vec::new(), 1, 7, 121, Keyspace::Disable),
             Err(CheckSecondariesError::Other(_))
@@ -3229,7 +3355,8 @@ mod tests {
         let captured = Arc::clone(&resolved);
         let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
             move |request| {
-                if let Some(request) = request.downcast_ref::<kvrpcpb::CheckSecondaryLocksRequest>() {
+                if let Some(request) = request.downcast_ref::<kvrpcpb::CheckSecondaryLocksRequest>()
+                {
                     let locks = if request.keys[0][0] < 10 {
                         vec![kvrpcpb::LockInfo {
                             key: request.keys[0].clone(),
@@ -3359,7 +3486,9 @@ mod tests {
     /// lock costs the store no TSO request.
     #[tokio::test]
     async fn resolving_a_live_lock_reads_only_the_low_resolution_timestamp() {
-        use crate::oracle::{Oracle, OracleOption, OracleResult, ReadTimestampValidator, TimestampFuture};
+        use crate::oracle::{
+            Oracle, OracleOption, OracleResult, ReadTimestampValidator, TimestampFuture,
+        };
         #[derive(Default)]
         struct CountingOracle {
             local: crate::oracle::oracles::LocalOracle,
@@ -3368,7 +3497,12 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl ReadTimestampValidator for CountingOracle {
-            async fn validate_read_timestamp(&self, ts: u64, stale: bool, option: &OracleOption) -> OracleResult<()> {
+            async fn validate_read_timestamp(
+                &self,
+                ts: u64,
+                stale: bool,
+                option: &OracleOption,
+            ) -> OracleResult<()> {
                 self.local.validate_read_timestamp(ts, stale, option).await
             }
         }
@@ -3382,19 +3516,35 @@ mod tests {
                 self.tso.fetch_add(1, Ordering::SeqCst);
                 self.local.get_timestamp_async(option)
             }
-            async fn get_low_resolution_timestamp(&self, option: &OracleOption) -> OracleResult<u64> {
+            async fn get_low_resolution_timestamp(
+                &self,
+                option: &OracleOption,
+            ) -> OracleResult<u64> {
                 self.low_resolution.fetch_add(1, Ordering::SeqCst);
                 self.local.get_low_resolution_timestamp(option).await
             }
-            fn get_low_resolution_timestamp_async(&self, option: &OracleOption) -> Box<dyn TimestampFuture> {
+            fn get_low_resolution_timestamp_async(
+                &self,
+                option: &OracleOption,
+            ) -> Box<dyn TimestampFuture> {
                 self.low_resolution.fetch_add(1, Ordering::SeqCst);
                 self.local.get_low_resolution_timestamp_async(option)
             }
-            fn set_low_resolution_timestamp_update_interval(&self, interval: Duration) -> OracleResult<()> {
-                self.local.set_low_resolution_timestamp_update_interval(interval)
+            fn set_low_resolution_timestamp_update_interval(
+                &self,
+                interval: Duration,
+            ) -> OracleResult<()> {
+                self.local
+                    .set_low_resolution_timestamp_update_interval(interval)
             }
-            async fn get_stale_timestamp(&self, scope: &str, previous_seconds: u64) -> OracleResult<u64> {
-                self.local.get_stale_timestamp(scope, previous_seconds).await
+            async fn get_stale_timestamp(
+                &self,
+                scope: &str,
+                previous_seconds: u64,
+            ) -> OracleResult<u64> {
+                self.local
+                    .get_stale_timestamp(scope, previous_seconds)
+                    .await
             }
             fn is_expired(&self, lock_timestamp: u64, ttl: u64, option: &OracleOption) -> bool {
                 self.local.is_expired(lock_timestamp, ttl, option)
@@ -3583,19 +3733,46 @@ mod tests {
             ..Default::default()
         };
         let tests = [
-            ("write-resolved-hint", false, LockHintsInRequest::new(&[42], &[]), 0),
-            ("write-committed-hint", false, LockHintsInRequest::new(&[], &[42]), 0),
+            (
+                "write-resolved-hint",
+                false,
+                LockHintsInRequest::new(&[42], &[]),
+                0,
+            ),
+            (
+                "write-committed-hint",
+                false,
+                LockHintsInRequest::new(&[], &[42]),
+                0,
+            ),
             ("read-no-hints", true, LockHintsInRequest::default(), 0),
-            ("read-unrelated-hints", true, LockHintsInRequest::new(&[43], &[44]), 0),
-            ("read-resolved-hint", true, LockHintsInRequest::new(&[42], &[]), 1),
-            ("read-committed-hint", true, LockHintsInRequest::new(&[], &[42]), 1),
+            (
+                "read-unrelated-hints",
+                true,
+                LockHintsInRequest::new(&[43], &[44]),
+                0,
+            ),
+            (
+                "read-resolved-hint",
+                true,
+                LockHintsInRequest::new(&[42], &[]),
+                1,
+            ),
+            (
+                "read-committed-hint",
+                true,
+                LockHintsInRequest::new(&[], &[42]),
+                1,
+            ),
         ];
         for (name, for_read, lock_hints_in_request, backoffs) in tests {
             // client-go's mocktikv answers the lock's owner as rolled back.
             let pd = Arc::new(MockPdClient::new(MockKvClient::with_dispatch_hook(
                 move |request| {
                     if request.is::<kvrpcpb::CheckTxnStatusRequest>() {
-                        return Ok(Box::<kvrpcpb::CheckTxnStatusResponse>::default() as Box<dyn Any>);
+                        return Ok(
+                            Box::<kvrpcpb::CheckTxnStatusResponse>::default() as Box<dyn Any>
+                        );
                     }
                     assert!(request.is::<kvrpcpb::ResolveLockRequest>(), "{name}");
                     Ok(Box::<kvrpcpb::ResolveLockResponse>::default() as Box<dyn Any>)

@@ -39,7 +39,11 @@ impl Notifier {
     #[must_use]
     pub fn new() -> Self {
         let (tx, c) = bounded(1);
-        Self { tx, c, awake: AtomicI32::new(0) }
+        Self {
+            tx,
+            c,
+            awake: AtomicI32::new(0),
+        }
     }
 
     /// Go `clear`: resets the awake flag and returns the previous state.
@@ -98,7 +102,11 @@ pub struct PriorityQueue<V> {
 
 impl<V> Default for PriorityQueue<V> {
     fn default() -> Self {
-        Self { heap: Vec::new(), index: HashMap::new(), next: 0 }
+        Self {
+            heap: Vec::new(),
+            index: HashMap::new(),
+            next: 0,
+        }
     }
 }
 
@@ -124,7 +132,9 @@ impl<V: Lessable> PriorityQueue<V> {
     /// Go `item.Value` of a live handle.
     #[must_use]
     pub fn get(&self, item: Item) -> Option<&V> {
-        self.index.get(&item).map(|&position| &self.heap[position].1)
+        self.index
+            .get(&item)
+            .map(|&position| &self.heap[position].1)
     }
 
     /// Go `Push`.

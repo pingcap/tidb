@@ -1,11 +1,11 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ddl/ingest/disk_root.go`.
-use crate::{Error, Result, check_env_error};
+use crate::{check_env_error, Error, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{
-    Arc, RwLock,
     atomic::{AtomicBool, Ordering},
+    Arc, RwLock,
 };
 use tidb_lightning_common::get_storage_size;
 
@@ -245,10 +245,9 @@ mod tests {
             );
             let err = check_local_sort_disk_space("10.0.1.8:4000", 1).unwrap_err();
             assert!(matches!(err, Error::Other(_)));
-            assert!(
-                err.to_string()
-                    .contains("mock local sort disk probe failed")
-            );
+            assert!(err
+                .to_string()
+                .contains("mock local sort disk probe failed"));
         }
         {
             let _fp = tidb_failpoint::enable_for_test(
@@ -257,10 +256,9 @@ mod tests {
             );
             let err = check_local_sort_disk_space("10.0.1.8:4000", 1).unwrap_err();
             assert!(matches!(err, Error::Database(_)));
-            assert!(
-                err.to_string()
-                    .contains("mock insufficient local sort disk space")
-            );
+            assert!(err
+                .to_string()
+                .contains("mock insufficient local sort disk space"));
         }
     }
 }

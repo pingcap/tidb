@@ -45,7 +45,8 @@ impl DistributeTableExec {
     /// A partition the table does not have.
     pub fn open(mut p: DistributeTable) -> Result<Self, DriverError> {
         let key_ranges = get_key_ranges(&p)?;
-        p.partition_names.sort_by(|i, j| i.lowercase().cmp(j.lowercase()));
+        p.partition_names
+            .sort_by(|i, j| i.lowercase().cmp(j.lowercase()));
         Ok(Self { p, key_ranges })
     }
 
@@ -120,8 +121,11 @@ impl DistributeTableExec {
         if !self.p.timeout.is_empty() {
             input.insert("timeout".to_owned(), self.p.timeout.clone().into());
         }
-        let (start_keys, end_keys): (Vec<String>, Vec<String>) =
-            self.key_ranges.iter().map(pd_http::KeyRange::escape_as_utf8_str).unzip();
+        let (start_keys, end_keys): (Vec<String>, Vec<String>) = self
+            .key_ranges
+            .iter()
+            .map(pd_http::KeyRange::escape_as_utf8_str)
+            .unzip();
         input.insert("start-key".to_owned(), start_keys.join(",").into());
         input.insert("end-key".to_owned(), end_keys.join(",").into());
         tidb_domain_infosync::region::create_scheduler_config_with_input(SCHEDULER_NAME, input)
@@ -133,10 +137,20 @@ impl DistributeTableExec {
         let partition_str = if self.p.partition_names.is_empty() {
             String::new()
         } else {
-            let names: Vec<&str> = self.p.partition_names.iter().map(|name| name.original()).collect();
+            let names: Vec<&str> = self
+                .p
+                .partition_names
+                .iter()
+                .map(|name| name.original())
+                .collect();
             format!("partition({})", names.join(","))
         };
-        [self.p.db_name.as_str(), self.p.table_info.read().name.original(), partition_str.as_str()].join(".")
+        [
+            self.p.db_name.as_str(),
+            self.p.table_info.read().name.original(),
+            partition_str.as_str(),
+        ]
+        .join(".")
     }
 }
 
@@ -154,10 +168,14 @@ fn get_key_ranges(p: &DistributeTable) -> Result<Vec<pd_http::KeyRange>, DriverE
                     .iter()
                     .find(|definition| definition.name.lowercase() == name.lowercase())
                     .ok_or_else(|| {
-                        DriverError::from(tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
-                            name.lowercase().to_owned().into(),
-                            info.name.original().to_owned().into(),
-                        ]))
+                        DriverError::from(
+                            tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(
+                                &[
+                                    name.lowercase().to_owned().into(),
+                                    info.name.original().to_owned().into(),
+                                ],
+                            ),
+                        )
                     })?;
                 physical_ids.push(definition.id);
             }
@@ -197,7 +215,8 @@ pub fn cancel_distribution_job(job_id: u64) -> Result<(), DriverError> {
 /// # Errors
 /// PD's, or a job PD answered in another shape.
 pub fn fetch_show_distribution_jobs(job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
-    let config = tidb_domain_infosync::region::get_scheduler_config(SCHEDULER_NAME).map_err(unknown)?;
+    let config =
+        tidb_domain_infosync::region::get_scheduler_config(SCHEDULER_NAME).map_err(unknown)?;
     let Some(configs) = config.as_array() else {
         // it means that no any jobs
         return Ok(Vec::new());
@@ -227,8 +246,15 @@ pub fn fetch_show_distribution_jobs(job_id: Option<i64>) -> Result<Vec<Vec<Datum
 }
 
 /// Go `fillDistributionJobToChunk`.
-fn fill_distribution_job_to_chunk(job: &serde_json::Map<String, serde_json::Value>) -> Result<Vec<Datum>, DriverError> {
-    let text = |name: &str| job.get(name).and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+fn fill_distribution_job_to_chunk(
+    job: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Vec<Datum>, DriverError> {
+    let text = |name: &str| {
+        job.get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
     // alias is {db_name}.{table_name}.{partition_name}
     let alias_text = text("alias");
     let alias: Vec<&str> = alias_text.split('.').collect();
@@ -237,13 +263,18 @@ fn fill_distribution_job_to_chunk(job: &serde_json::Map<String, serde_json::Valu
             "[PD:proto:ErrClientProtoUnmarshal]failed to unmarshal proto, alias:{alias_text} is invalid"
         )));
     }
-    let number = |name: &str| job.get(name).and_then(serde_json::Value::as_f64).unwrap_or_default();
+    let number = |name: &str| {
+        job.get(name)
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or_default()
+    };
     let time = |name: &str| -> Result<Datum, DriverError> {
         let Some(value) = job.get(name).and_then(serde_json::Value::as_str) else {
             return Ok(Datum::Null);
         };
         // Go `time.Time.UnmarshalText` (RFC 3339), its wall clock kept.
-        let parsed = chrono::DateTime::parse_from_rfc3339(value).map_err(|error| unknown(error.to_string()))?;
+        let parsed = chrono::DateTime::parse_from_rfc3339(value)
+            .map_err(|error| unknown(error.to_string()))?;
         let local = parsed.naive_local();
         use chrono::{Datelike, Timelike};
         let core = tidb_datatype::CoreTime::from_date(
@@ -264,11 +295,17 @@ fn fill_distribution_job_to_chunk(job: &serde_json::Map<String, serde_json::Valu
         Datum::new_string_datum(alias[0]),
         Datum::new_string_datum(alias[1]),
         // partition name maybe empty when the table is not partitioned
-        if alias[2].is_empty() { Datum::Null } else { Datum::new_string_datum(alias[2]) },
+        if alias[2].is_empty() {
+            Datum::Null
+        } else {
+            Datum::new_string_datum(alias[2])
+        },
         Datum::new_string_datum(text("engine")),
         Datum::new_string_datum(text("rule")),
         Datum::new_string_datum(text("status")),
-        Datum::new_string_datum(tidb_config_configtypes::Duration(number("timeout") as u64 as i64).to_string()),
+        Datum::new_string_datum(
+            tidb_config_configtypes::Duration(number("timeout") as u64 as i64).to_string(),
+        ),
         time("create")?,
         time("start")?,
         time("finish")?,

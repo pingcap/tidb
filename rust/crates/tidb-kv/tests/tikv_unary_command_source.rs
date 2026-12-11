@@ -71,8 +71,10 @@ fn pinned_transaction_commands_preserve_exact_fields() {
 /// cancelling the scope ends every clone of the call, which keep one deadline.
 #[test]
 fn call_context_inherits_the_scope_cancellation() {
-    let (scope, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
-    let call = tidb_gocontext::Context::with_timeout(&scope, std::time::Duration::from_millis(250)).0;
+    let (scope, cancel) =
+        tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+    let call =
+        tidb_gocontext::Context::with_timeout(&scope, std::time::Duration::from_millis(250)).0;
     let lock_call = call.clone();
     assert!(call.err().is_none());
     assert_eq!(lock_call.deadline(), call.deadline());

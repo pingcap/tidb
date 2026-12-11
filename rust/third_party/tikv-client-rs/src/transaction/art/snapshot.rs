@@ -91,11 +91,17 @@ impl SnapshotIterator {
     }
 
     pub(crate) fn valid(&self) -> bool {
-        self.inner.as_ref().expect("snapshot iterator is open").valid()
+        self.inner
+            .as_ref()
+            .expect("snapshot iterator is open")
+            .valid()
     }
 
     pub(crate) fn key(&self) -> &[u8] {
-        self.inner.as_ref().expect("snapshot iterator is open").key()
+        self.inner
+            .as_ref()
+            .expect("snapshot iterator is open")
+            .key()
     }
 
     /// Go `SnapIter.Value`.

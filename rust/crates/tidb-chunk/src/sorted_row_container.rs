@@ -123,7 +123,9 @@ impl SortedInner {
         state.comparisons = comparisons;
         match sorted {
             Ok(result) => result,
-            Err(payload) => Err(DiskError::Owned(tidb_goruntime::recovered::sprint(payload.as_ref()))),
+            Err(payload) => Err(DiskError::Owned(tidb_goruntime::recovered::sprint(
+                payload.as_ref(),
+            ))),
         }
     }
 

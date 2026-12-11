@@ -38,7 +38,8 @@ fn native_service(package: &str) -> FileDescriptorSet {
 fn analyze_input(output: &Path) {
     let descriptor =
         std::fs::read(output.join("upstream_descriptor.bin")).expect("read TiPB descriptor");
-    let mut input = FileDescriptorSet::decode(descriptor.as_slice()).expect("decode TiPB descriptor");
+    let mut input =
+        FileDescriptorSet::decode(descriptor.as_slice()).expect("decode TiPB descriptor");
     input.file.retain(|file| {
         file.package.as_deref() == Some("tipb")
             && file
@@ -112,7 +113,10 @@ fn main() {
     tonic_prost_build::configure()
         .build_client(false)
         .build_server(false)
-        .compile_protos(&[PathBuf::from("proto/pprof/profile.proto")], &[PathBuf::from("proto/pprof")])
+        .compile_protos(
+            &[PathBuf::from("proto/pprof/profile.proto")],
+            &[PathBuf::from("proto/pprof")],
+        )
         .expect("compile the pprof profile format");
 
     // All message and enum identities belong to the native client. This

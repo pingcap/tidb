@@ -21,7 +21,7 @@ pub mod exec;
 pub mod txn_control;
 
 use crate::sessionctx::SessionContext;
-use crate::{SessionExtendedInfoSchema, DriverError};
+use crate::{DriverError, SessionExtendedInfoSchema};
 
 /// Go `SimpleExec.executeUse`: an invisible schema is refused (1044) before
 /// it is looked up, so it cannot be told apart from a missing one; an unknown
@@ -120,7 +120,9 @@ pub fn execute_set_role(
         .and_then(|identity| identity.split_once('@'))
         .map(|(user, host)| (user.to_owned(), host.to_owned()))
         .ok_or_else(|| {
-            DriverError::unsupported("CURRENT_USER requires a session with an authenticated identity")
+            DriverError::unsupported(
+                "CURRENT_USER requires a session with an authenticated identity",
+            )
         })?;
     let checker = ctx.privilege_manager();
     let granted = |roles: &[tidb_ast::RoleIdentity]| -> Result<Vec<(String, String)>, DriverError> {
@@ -132,11 +134,10 @@ pub fn execute_set_role(
                     Ok(role)
                 } else {
                     Err(DriverError::from(
-                        tidb_exeerrors::ERR_ROLE_NOT_GRANTED
-                            .gen_with_stack_by_args(&[
-                                format!("`{}`@`{}`", role.0, role.1).into(),
-                                format!("{}@{}", account.0.clone(), account.1.clone()).into(),
-                            ]),
+                        tidb_exeerrors::ERR_ROLE_NOT_GRANTED.gen_with_stack_by_args(&[
+                            format!("`{}`@`{}`", role.0, role.1).into(),
+                            format!("{}@{}", account.0.clone(), account.1.clone()).into(),
+                        ]),
                     ))
                 }
             })
@@ -170,7 +171,6 @@ fn role_identity(spec: &tidb_ast::RoleIdentity) -> (String, String) {
     (spec.role.clone(), host)
 }
 
-
 /// Go `broadcast`: one `BroadcastQuery` coprocessor request on the `kv.TiDB`
 /// store to every TiDB (`SetTiDBServerID(0)`), this one included, each of
 /// which runs `sql` as a statement from remote (`pbToBroadcastQuery`). The
@@ -201,9 +201,8 @@ pub fn broadcast(
         executors: vec![broadcast_exec],
         ..Default::default()
     };
-    let mut builder = tidb_distsql::RequestBuilder::from_context(
-        &crate::table_reader::dist_sql_context(ctx),
-    );
+    let mut builder =
+        tidb_distsql::RequestBuilder::from_context(&crate::table_reader::dist_sql_context(ctx));
     builder
         .set_dag_request(
             crate::table_reader::executor_shapes(&dag_req),

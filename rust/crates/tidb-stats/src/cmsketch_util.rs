@@ -37,7 +37,8 @@ pub fn top_n_meta_to_datum<TZ: TimeZone>(
         return Ok(Datum::Bytes(encoded_value.to_vec()));
     }
     let datum = decode_one(encoded_value).map_err(TopNDecodeError::Codec)?.1;
-    tidb_tablecodec::unflatten_datum_in_time_zone(datum, field_type, timezone).map_err(TopNDecodeError::Unflatten)
+    tidb_tablecodec::unflatten_datum_in_time_zone(datum, field_type, timezone)
+        .map_err(TopNDecodeError::Unflatten)
 }
 
 /// Why [`top_n_meta_to_datum`] failed.

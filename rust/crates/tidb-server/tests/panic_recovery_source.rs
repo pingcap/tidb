@@ -9,12 +9,12 @@
 //! panics ends ITS connection, and the server lives to serve the next one.
 //! Recovery writes through the retained PacketIO before transport/session cleanup.
 
-use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tidb_datatype::{Datum, FieldTypeCode};
+use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 
 use sha1::{Digest, Sha1};
 use tidb_protocol::CompressionAlgorithm;
@@ -22,12 +22,15 @@ use tidb_protocol::PacketIoReader;
 use tidb_protocol::PacketIoWriter;
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
+use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::command::COM_PING;
 use tidb_server::command::COM_QUERY;
 use tidb_server::command::COM_QUIT;
 use tidb_server::command::COM_STMT_PREPARE;
-use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::{ConcurrentSqlNode, ConfiguredUserStore, NodeConfig, PreparedGeneral, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
+use tidb_server::{
+    ConcurrentSqlNode, ConfiguredUserStore, NodeConfig, PreparedGeneral, QueryResult, QuerySession,
+    QuerySessionFactory, ResultSetSource, SessionContext,
+};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;

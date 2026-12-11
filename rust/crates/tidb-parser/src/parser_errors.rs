@@ -22,9 +22,9 @@
 
 use std::sync::LazyLock;
 
+use tidb_mysql::errors::errcode;
 use tidb_terror::catalog_support::{std_err, Class};
 use tidb_terror::TerrorError;
-use tidb_mysql::errors::errcode;
 
 /// Source `parser.ErrWarnOptimizerHintUnsupportedHint` (`pkg/parser/hintparser.go:1066`).
 pub static ERR_WARN_OPTIMIZER_HINT_UNSUPPORTED_HINT: LazyLock<TerrorError> =
@@ -121,9 +121,7 @@ mod go_class_code_tests {
             "parser::ERR_WARN_OPTIMIZER_HINT_INVALID_TOKEN"
         );
         assert_eq!(
-            super::ERR_WARN_OPTIMIZER_HINT_INVALID_TOKEN
-                .code()
-                .value(),
+            super::ERR_WARN_OPTIMIZER_HINT_INVALID_TOKEN.code().value(),
             errcode::ErrWarnOptimizerHintInvalidToken as isize,
             "parser::ERR_WARN_OPTIMIZER_HINT_INVALID_TOKEN"
         );
@@ -133,9 +131,7 @@ mod go_class_code_tests {
             "parser::ERR_WARN_MEMORY_QUOTA_OVERFLOW"
         );
         assert_eq!(
-            super::ERR_WARN_MEMORY_QUOTA_OVERFLOW
-                .code()
-                .value(),
+            super::ERR_WARN_MEMORY_QUOTA_OVERFLOW.code().value(),
             errcode::ErrWarnMemoryQuotaOverflow as isize,
             "parser::ERR_WARN_MEMORY_QUOTA_OVERFLOW"
         );
@@ -145,9 +141,7 @@ mod go_class_code_tests {
             "parser::ERR_WARN_OPTIMIZER_HINT_PARSE_ERROR"
         );
         assert_eq!(
-            super::ERR_WARN_OPTIMIZER_HINT_PARSE_ERROR
-                .code()
-                .value(),
+            super::ERR_WARN_OPTIMIZER_HINT_PARSE_ERROR.code().value(),
             errcode::ErrWarnOptimizerHintParseError as isize,
             "parser::ERR_WARN_OPTIMIZER_HINT_PARSE_ERROR"
         );
@@ -169,9 +163,7 @@ mod go_class_code_tests {
             "parser::ERR_WARN_OPTIMIZER_HINT_WRONG_POS"
         );
         assert_eq!(
-            super::ERR_WARN_OPTIMIZER_HINT_WRONG_POS
-                .code()
-                .value(),
+            super::ERR_WARN_OPTIMIZER_HINT_WRONG_POS.code().value(),
             errcode::ErrWarnOptimizerHintWrongPos as isize,
             "parser::ERR_WARN_OPTIMIZER_HINT_WRONG_POS"
         );
@@ -211,9 +203,7 @@ mod go_class_code_tests {
             "parser::ERR_INVALID_YEAR_COLUMN_LENGTH"
         );
         assert_eq!(
-            super::ERR_INVALID_YEAR_COLUMN_LENGTH
-                .code()
-                .value(),
+            super::ERR_INVALID_YEAR_COLUMN_LENGTH.code().value(),
             errcode::ErrInvalidYearColumnLength as isize,
             "parser::ERR_INVALID_YEAR_COLUMN_LENGTH"
         );

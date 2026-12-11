@@ -5,23 +5,27 @@
 
 #![allow(missing_docs)]
 
-use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 
 use sha1::{Digest, Sha1};
 use tidb_datatype::{Datum, FieldTypeCode};
+use tidb_globalconn::{parse_conn_id, Gcid};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
+use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::command::COM_PING;
 use tidb_server::command::COM_QUERY;
 use tidb_server::command::COM_QUIT;
-use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::{ActiveQueryCancellation, ConcurrentSqlNode, ConfiguredUserStore, ConnectionCancellation, NodeConfig, QueryCancellationLease, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
+use tidb_server::{
+    ActiveQueryCancellation, ConcurrentSqlNode, ConfiguredUserStore, ConnectionCancellation,
+    NodeConfig, QueryCancellationLease, QueryResult, QuerySession, QuerySessionFactory,
+    ResultSetSource, SessionContext,
+};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
-use tidb_globalconn::{parse_conn_id, Gcid};
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
@@ -228,10 +232,7 @@ struct BlockingResultSet {
 }
 
 impl ResultSetSource for BlockingResultSet {
-    fn next_batch(
-        &mut self,
-        _max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn next_batch(&mut self, _max_rows: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
         self.state.entered.store(true, Ordering::Release);
         let mut cancelled = self.state.cancelled.lock().unwrap();
         while !*cancelled {
@@ -441,7 +442,18 @@ fn command_token_releases_on_error_no_response_quit_protocol_failure_and_panic()
         [&[COM_QUERY][..], b"error"].concat(),
         [&[tidb_server::command::COM_STMT_PREPARE][..], b"select ?"].concat(),
         // Unknown prepared handle: dispatch returns a protocol ERR.
-        vec![tidb_server::command::COM_STMT_EXECUTE, 123, 0, 0, 0, 0, 1, 0, 0, 0],
+        vec![
+            tidb_server::command::COM_STMT_EXECUTE,
+            123,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            0,
+        ],
         vec![0xfe],
     ] {
         write_packet(&mut first, 0, &command);
@@ -755,7 +767,11 @@ impl QuerySession for MetricsSession {
         &mut self,
         sql: &str,
     ) -> Result<tidb_server::PreparedGeneral, SqlQueryError> {
-        Ok(tidb_server::PreparedGeneral::new(sql.to_owned(), 0, Vec::new()))
+        Ok(tidb_server::PreparedGeneral::new(
+            sql.to_owned(),
+            0,
+            Vec::new(),
+        ))
     }
     fn execute_general<'a>(
         &'a mut self,
@@ -763,9 +779,13 @@ impl QuerySession for MetricsSession {
         _values: &[tidb_param::PreparedValue],
     ) -> Result<tidb_server::GeneralExecuteOutcome<'a>, SqlQueryError> {
         if statement.sql() != "BEGIN" {
-            return Err(SqlQueryError::unknown("only a prepared BEGIN is part of this fixture"));
+            return Err(SqlQueryError::unknown(
+                "only a prepared BEGIN is part of this fixture",
+            ));
         }
-        Ok(tidb_server::GeneralExecuteOutcome::Write(tidb_executor::ddl_exec::WriteOutcome::default()))
+        Ok(tidb_server::GeneralExecuteOutcome::Write(
+            tidb_executor::ddl_exec::WriteOutcome::default(),
+        ))
     }
 }
 
@@ -903,7 +923,10 @@ fn a_client_logs_in_over_the_unix_socket_like_go() {
     let error = ConcurrentSqlNode::bind(&config, Arc::clone(&factory), Arc::new(users()))
         .err()
         .expect("the second node refuses the live socket");
-    assert!(format!("{error:?}").contains("exists and is functional"), "{error:?}");
+    assert!(
+        format!("{error:?}").contains("exists and is functional"),
+        "{error:?}"
+    );
     let shutdown = node.shutdown_handle();
     let tracker = node.tracker();
     let server = std::thread::spawn(move || node.run());
@@ -934,7 +957,11 @@ fn a_client_logs_in_over_the_unix_socket_like_go() {
     };
     send(&mut client, 1, &response);
     reader.set_sequence(2);
-    assert_eq!(reader.read_packet().unwrap()[0], 0, "auth OK over the socket");
+    assert_eq!(
+        reader.read_packet().unwrap()[0],
+        0,
+        "auth OK over the socket"
+    );
     send(&mut client, 0, &[COM_PING]);
     reader.set_sequence(1);
     assert_eq!(reader.read_packet().unwrap()[0], 0);
@@ -951,7 +978,10 @@ fn a_client_logs_in_over_the_unix_socket_like_go() {
 
     let contexts = factory.contexts.lock().unwrap();
     assert_eq!(contexts.len(), 1);
-    assert_eq!(contexts[0].peer_addr, tidb_session::domain::peer_address::PeerAddress::Unix);
+    assert_eq!(
+        contexts[0].peer_addr,
+        tidb_session::domain::peer_address::PeerAddress::Unix
+    );
     assert_eq!(contexts[0].peer_addr.host(), "localhost");
     // A Unix socket negotiates no TLS: Go's `TLSConnectionState` stays nil.
     assert_eq!(contexts[0].tls_state, None);
@@ -975,7 +1005,10 @@ fn a_regular_file_at_the_socket_path_is_refused_like_go() {
     let error = ConcurrentSqlNode::bind(&config, factory, Arc::new(users()))
         .err()
         .expect("a regular file is not taken over");
-    assert!(format!("{error:?}").contains("instead of a socket file"), "{error:?}");
+    assert!(
+        format!("{error:?}").contains("instead of a socket file"),
+        "{error:?}"
+    );
     assert!(path.exists(), "the file is left alone");
     std::fs::remove_file(&path).unwrap();
 }
@@ -1030,7 +1063,11 @@ impl QuerySession for RetrySession {
         &mut self,
         sql: &str,
     ) -> Result<tidb_server::PreparedGeneral, SqlQueryError> {
-        Ok(tidb_server::PreparedGeneral::new(sql.to_owned(), 0, Vec::new()))
+        Ok(tidb_server::PreparedGeneral::new(
+            sql.to_owned(),
+            0,
+            Vec::new(),
+        ))
     }
 
     /// The binary execute meets the same retryable conflict.
@@ -1066,11 +1103,10 @@ impl QuerySession for RetrySession {
     }
 
     fn reopen_statement_boundary(&mut self, fallback_error: Option<&SqlQueryError>) {
-        self.log
-            .0
-            .lock()
-            .unwrap()
-            .push(format!("reopen {:?}", fallback_error.map(|error| error.code)));
+        self.log.0.lock().unwrap().push(format!(
+            "reopen {:?}",
+            fallback_error.map(|error| error.code)
+        ));
     }
 }
 
@@ -1104,7 +1140,11 @@ fn a_statement_its_transaction_retries_is_re_run_once_before_the_client_sees_it(
     server.join().unwrap().unwrap();
     assert_eq!(
         *log.0.lock().unwrap(),
-        ["execute retrying=false", "reopen None", "execute retrying=true"]
+        [
+            "execute retrying=false",
+            "reopen None",
+            "execute retrying=true"
+        ]
     );
 }
 
@@ -1188,7 +1228,11 @@ fn run_classified(sql: &str, retrying: bool, classify_error: bool) -> (Vec<u8>, 
     let log = Arc::new(RetryLog::default());
     let node = ConcurrentSqlNode::bind(
         &config(),
-        Arc::new(ClassifyFactory { log: Arc::clone(&log), retrying, classify_error }),
+        Arc::new(ClassifyFactory {
+            log: Arc::clone(&log),
+            retrying,
+            classify_error,
+        }),
         users().into(),
     )
     .unwrap();
@@ -1196,7 +1240,9 @@ fn run_classified(sql: &str, retrying: bool, classify_error: bool) -> (Vec<u8>, 
     let shutdown = node.shutdown_handle();
     let server = std::thread::spawn(move || node.serve_connections(1));
     let (mut client, mut reader) = authenticate(address);
-    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     write_packet(&mut client, 0, &[&[COM_QUERY][..], sql.as_bytes()].concat());
     reader.set_sequence(1);
     let answer = reader.read_packet().unwrap();
@@ -1219,10 +1265,28 @@ fn error_code(packet: &[u8]) -> u16 {
 fn a_re_run_restores_the_prior_retrying_flag() {
     let (answer, log) = run_classified("SELECT 1", true, false);
     assert_eq!(answer[0], 0, "the re-run's OK");
-    assert_eq!(log, ["execute 1", "classify 9007", "retrying=true", "execute 2", "retrying=true"]);
+    assert_eq!(
+        log,
+        [
+            "execute 1",
+            "classify 9007",
+            "retrying=true",
+            "execute 2",
+            "retrying=true"
+        ]
+    );
     let (answer, log) = run_classified("SELECT 1", false, false);
     assert_eq!(answer[0], 0, "the re-run's OK");
-    assert_eq!(log, ["execute 1", "classify 9007", "retrying=true", "execute 2", "retrying=false"]);
+    assert_eq!(
+        log,
+        [
+            "execute 1",
+            "classify 9007",
+            "retrying=true",
+            "execute 2",
+            "retrying=false"
+        ]
+    );
 }
 
 /// Go returns `OnStmtErrorForNextAction`'s own error in place of the
@@ -1231,7 +1295,10 @@ fn a_re_run_restores_the_prior_retrying_flag() {
 fn a_classification_error_replaces_the_statement_error() {
     let (answer, log) = run_classified("SELECT 1", false, true);
     assert_eq!(error_code(&answer), 1105);
-    assert!(String::from_utf8_lossy(&answer).contains("classification failed"), "{answer:?}");
+    assert!(
+        String::from_utf8_lossy(&answer).contains("classification failed"),
+        "{answer:?}"
+    );
     assert_eq!(log, ["execute 1", "classify 9007"]);
 }
 
@@ -1239,7 +1306,8 @@ fn a_classification_error_replaces_the_statement_error() {
 /// have streamed a client file) and answers its error without a re-run.
 #[test]
 fn an_unsafe_attempt_is_classified_but_not_re_run() {
-    let (answer, log) = run_classified("LOAD DATA LOCAL INFILE '/tmp/f' INTO TABLE t", false, false);
+    let (answer, log) =
+        run_classified("LOAD DATA LOCAL INFILE '/tmp/f' INTO TABLE t", false, false);
     assert_eq!(error_code(&answer), 9007);
     assert_eq!(log, ["execute 1", "classify 9007"]);
 }
@@ -1281,7 +1349,11 @@ impl QuerySession for FallbackSession {
         if self.fallback {
             Ok(None)
         } else {
-            Err(SqlQueryError::new(9012, *b"HY000", "TiFlash server timeout"))
+            Err(SqlQueryError::new(
+                9012,
+                *b"HY000",
+                "TiFlash server timeout",
+            ))
         }
     }
 
@@ -1289,7 +1361,11 @@ impl QuerySession for FallbackSession {
         &mut self,
         sql: &str,
     ) -> Result<tidb_server::PreparedGeneral, SqlQueryError> {
-        Ok(tidb_server::PreparedGeneral::new(sql.to_owned(), 0, Vec::new()))
+        Ok(tidb_server::PreparedGeneral::new(
+            sql.to_owned(),
+            0,
+            Vec::new(),
+        ))
     }
 
     /// The binary execute times out on TiFlash the same way.
@@ -1308,7 +1384,11 @@ impl QuerySession for FallbackSession {
                 tidb_executor::ddl_exec::WriteOutcome::default(),
             ))
         } else {
-            Err(SqlQueryError::new(9012, *b"HY000", "TiFlash server timeout"))
+            Err(SqlQueryError::new(
+                9012,
+                *b"HY000",
+                "TiFlash server timeout",
+            ))
         }
     }
 
@@ -1329,11 +1409,10 @@ impl QuerySession for FallbackSession {
     }
 
     fn reopen_statement_boundary(&mut self, fallback_error: Option<&SqlQueryError>) {
-        self.log
-            .0
-            .lock()
-            .unwrap()
-            .push(format!("reopen {:?}", fallback_error.map(|error| error.code)));
+        self.log.0.lock().unwrap().push(format!(
+            "reopen {:?}",
+            fallback_error.map(|error| error.code)
+        ));
     }
 }
 

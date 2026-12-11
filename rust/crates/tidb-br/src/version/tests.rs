@@ -60,11 +60,19 @@ fn test_check_cluster_version() {
                 id: 2,
                 peer_address: "127.0.0.1:3930".into(),
                 version: s("store"),
-                labels: vec![metapb::StoreLabel { key: "engine".into(), value: "tiflash".into() }],
+                labels: vec![metapb::StoreLabel {
+                    key: "engine".into(),
+                    value: "tiflash".into(),
+                }],
                 ..Default::default()
             }
         } else {
-            metapb::Store { id: 1, address: "127.0.0.1:20160".into(), version: s("store"), ..Default::default() }
+            metapb::Store {
+                id: 1,
+                address: "127.0.0.1:20160".into(),
+                version: s("store"),
+                ..Default::default()
+            }
         };
         let pd = MockPdClient::with_stores(vec![store]);
         let ck = checker(&s("checker"));
@@ -72,10 +80,18 @@ fn test_check_cluster_version() {
         assert_eq!(got, s("err"), "{r}");
         let tiflash = r["tiflash"].as_bool().unwrap();
         if let Some(cp) = r.get("checkpoint").filter(|_| !tiflash) {
-            assert_eq!(err_text(check_checkpoint_support()), cp.as_str().unwrap(), "{r}");
+            assert_eq!(
+                err_text(check_checkpoint_support()),
+                cp.as_str().unwrap(),
+                "{r}"
+            );
         }
         if let Some(b) = r.get("pitr_batch").filter(|_| !tiflash) {
-            assert_eq!(check_pitr_support_batch_kv_files(), b.as_bool().unwrap(), "{r}");
+            assert_eq!(
+                check_pitr_support_batch_kv_files(),
+                b.as_bool().unwrap(),
+                "{r}"
+            );
         }
     }
     build::set_release_version(None);
@@ -102,12 +118,30 @@ fn test_compare_version() {
     assert_eq!(n("4.0.0-beta.3").compare(&n("4.0.0-rc.2")), -1);
     assert_eq!(n("4.0.0-rc.1").compare(&n("4.0.0")), -1);
     assert_eq!(n("4.0.0-beta.1").compare(&n("4.0.0")), -1);
-    assert_eq!(n(&remove_v_and_hash("4.0.0-rc-35-g31dae220")).compare(&n("4.0.0-rc.2")), -1);
-    assert_eq!(n(&remove_v_and_hash("4.0.0-9-g30f0b014")).compare(&n("4.0.0-rc.1")), 1);
-    assert_eq!(n(&remove_v_and_hash("v3.0.0-beta-211-g09beefbe0-dirty")).compare(&n("3.0.0-beta")), 0);
-    assert_eq!(n(&remove_v_and_hash("v3.0.5-dirty")).compare(&n("3.0.5")), 0);
-    assert_eq!(n(&remove_v_and_hash("v3.0.5-beta.12-dirty")).compare(&n("3.0.5-beta.12")), 0);
-    assert_eq!(n(&remove_v_and_hash("v2.1.0-rc.1-7-g38c939f-dirty")).compare(&n("2.1.0-rc.1")), 0);
+    assert_eq!(
+        n(&remove_v_and_hash("4.0.0-rc-35-g31dae220")).compare(&n("4.0.0-rc.2")),
+        -1
+    );
+    assert_eq!(
+        n(&remove_v_and_hash("4.0.0-9-g30f0b014")).compare(&n("4.0.0-rc.1")),
+        1
+    );
+    assert_eq!(
+        n(&remove_v_and_hash("v3.0.0-beta-211-g09beefbe0-dirty")).compare(&n("3.0.0-beta")),
+        0
+    );
+    assert_eq!(
+        n(&remove_v_and_hash("v3.0.5-dirty")).compare(&n("3.0.5")),
+        0
+    );
+    assert_eq!(
+        n(&remove_v_and_hash("v3.0.5-beta.12-dirty")).compare(&n("3.0.5-beta.12")),
+        0
+    );
+    assert_eq!(
+        n(&remove_v_and_hash("v2.1.0-rc.1-7-g38c939f-dirty")).compare(&n("2.1.0-rc.1")),
+        0
+    );
 }
 
 /// Go `TestExtractTiDBVersion`.
@@ -128,8 +162,17 @@ fn test_extract_tidb_version() {
 #[test]
 fn test_check_version() {
     for r in go_records("check_version") {
-        let v: Vec<Version> = r["in"].as_array().unwrap().iter().map(|s| tidb_go_semver::new(s.as_str().unwrap())).collect();
-        assert_eq!(err_text(check_version("TiNB", &v[0], &v[1], &v[2])), r["err"].as_str().unwrap(), "{r}");
+        let v: Vec<Version> = r["in"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| tidb_go_semver::new(s.as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            err_text(check_version("TiNB", &v[0], &v[1], &v[2])),
+            r["err"].as_str().unwrap(),
+            "{r}"
+        );
     }
 }
 
@@ -137,7 +180,8 @@ fn test_check_version() {
 #[test]
 fn test_normalize_backup_version() {
     for r in go_records("normalize") {
-        let out = normalize_backup_version(r["in"].as_str().unwrap()).map_or("<nil>".to_owned(), |v| v.to_string());
+        let out = normalize_backup_version(r["in"].as_str().unwrap())
+            .map_or("<nil>".to_owned(), |v| v.to_string());
         assert_eq!(out, r["out"].as_str().unwrap(), "{r}");
     }
 }
@@ -147,8 +191,16 @@ fn test_normalize_backup_version() {
 fn test_parse_server_info() {
     for r in go_records("server_info") {
         let info = parse_server_info(r["in"].as_str().unwrap());
-        assert_eq!(info.server_type.to_string(), r["type"].as_str().unwrap(), "{r}");
-        assert_eq!(info.server_version.to_string(), r["version"].as_str().unwrap(), "{r}");
+        assert_eq!(
+            info.server_type.to_string(),
+            r["type"].as_str().unwrap(),
+            "{r}"
+        );
+        assert_eq!(
+            info.server_version.to_string(),
+            r["version"].as_str().unwrap(),
+            "{r}"
+        );
         assert_eq!(info.next_gen, r["next_gen"].as_bool().unwrap(), "{r}");
     }
 }

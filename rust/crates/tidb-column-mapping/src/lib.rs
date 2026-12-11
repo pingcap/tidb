@@ -26,10 +26,10 @@ use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-use tidb_table_rule_selector::{InsertType, Selector, TrieSelector};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use tidb_mysql::to_lowercase as go_simple_lowercase;
+use tidb_table_rule_selector::{InsertType, Selector, TrieSelector};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PartitionRule {
@@ -275,7 +275,9 @@ struct CacheShard(Mutex<MappingCache>);
 
 impl CacheShard {
     fn lock(&self) -> MutexGuard<'_, MappingCache> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -329,9 +331,7 @@ impl Mapping {
         let rule_debug = format!("{rule:?}");
         let selector = self.selector();
         self.clear_cache();
-        if let Err(error) =
-            selector.insert(&schema, &table, Some(Arc::new(rule)), insert_type)
-        {
+        if let Err(error) = selector.insert(&schema, &table, Some(Arc::new(rule)), insert_type) {
             let method = if is_update { "update" } else { "add" };
             return Err(ColumnMappingError::new(error.to_string())
                 .annotate(&format!("{method} rule {rule_debug} into mapping")));
@@ -467,9 +467,7 @@ impl Mapping {
             return Ok(info.clone());
         }
 
-        let rules = selector
-            .match_rules(schema, table)
-            .unwrap_or_default();
+        let rules = selector.match_rules(schema, table).unwrap_or_default();
         if rules.is_empty() {
             let info = MappingInfo::ignored();
             cache.insert(key.into_vec(), info.clone());
@@ -796,7 +794,10 @@ mod tests {
             .handle_row_value(&schema.to_lowercase(), "tbl_1", &["other", "id"], row())
             .unwrap();
         assert_eq!(positions, Some(vec![0, 0]));
-        assert_eq!(values, vec![Value::Str("old:a".into()), Value::Str("b".into())]);
+        assert_eq!(
+            values,
+            vec![Value::Str("old:a".into()), Value::Str("b".into())]
+        );
 
         let mut updated = rule;
         updated.arguments[0] = "new:".into();
@@ -805,7 +806,10 @@ mod tests {
             .handle_row_value(&schema, table, &["other", "id"], row())
             .unwrap();
         assert_eq!(positions, Some(vec![1, 1]));
-        assert_eq!(values, vec![Value::Str("a".into()), Value::Str("new:b".into())]);
+        assert_eq!(
+            values,
+            vec![Value::Str("a".into()), Value::Str("new:b".into())]
+        );
     }
 
     #[test]

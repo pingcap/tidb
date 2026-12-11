@@ -17,26 +17,26 @@
 use std::time::Duration;
 
 use prost::Message;
-use tidb_copr::cop_paging::decode_tikv_unary_response;
 use tidb_copr::cop_paging::calculate_paging_remain;
 use tidb_copr::cop_paging::calculate_paging_retry;
 use tidb_copr::cop_paging::coprocessor_response_process_time_nanos;
+use tidb_copr::cop_paging::decode_tikv_unary_response;
 use tidb_copr::cop_paging::paging_response_read_bytes;
 use tidb_copr::cop_paging::BatchBucketVersionUpdate;
 use tidb_copr::cop_paging::CopPagingError;
 use tidb_copr::cop_paging::CopPagingState;
 use tidb_copr::cop_paging::CopRuntimeConfig;
 use tidb_copr::cop_paging::ReadEngineGeneration;
+use tidb_copr::key_ranges::KeyRanges;
 use tidb_copr::region_task::RegionTaskEnvelope;
 use tidb_copr::region_task::RegionTaskTopology;
-use tidb_kv::KeyRange;
 use tidb_copr::response_channel::ResponseChannelEvent;
+use tidb_kv::Key;
+use tidb_kv::KeyRange;
 use tidb_proto::{
     CoprocessorExecDetails, CoprocessorExecDetailsV2, CoprocessorKeyRange, CoprocessorResponse,
     CoprocessorScanDetailV2, CoprocessorTimeDetail, CoprocessorTimeDetailV2, KvrpcLockInfo,
 };
-use tidb_kv::Key;
-use tidb_copr::key_ranges::KeyRanges;
 
 fn ranges(keys: &[&str]) -> KeyRanges {
     KeyRanges::new(
@@ -276,7 +276,8 @@ fn successful_page_updates_ema_grows_size_and_feeds_response_channel() {
                 start_key: b"e".to_vec().into(),
                 end_key: b"g".to_vec().into(),
             },
-        ].into(),
+        ]
+        .into(),
         paging: true,
         paging_size: 128,
         ..Default::default()
@@ -321,7 +322,8 @@ fn terminal_nil_range_cannot_resurrect_completed_paging_state() {
         ranges: vec![KeyRange {
             start_key: b"a".to_vec().into(),
             end_key: b"z".to_vec().into(),
-        }].into(),
+        }]
+        .into(),
         paging: true,
         paging_size: 128,
         ..Default::default()
@@ -366,7 +368,8 @@ fn bounded_multi_page_channel_drains_then_emits_terminal_closed() {
         ranges: vec![KeyRange {
             start_key: b"a".to_vec().into(),
             end_key: b"z".to_vec().into(),
-        }].into(),
+        }]
+        .into(),
         paging: true,
         paging_size: 128,
         response_channel_capacity: 2,
@@ -402,7 +405,10 @@ fn bounded_multi_page_channel_drains_then_emits_terminal_closed() {
         state.next_response().map(|(event, _)| event),
         Some(ResponseChannelEvent::Result(b"page-2".to_vec().into()))
     );
-    assert_eq!(state.next_response().map(|(event, _)| event), Some(ResponseChannelEvent::Closed));
+    assert_eq!(
+        state.next_response().map(|(event, _)| event),
+        Some(ResponseChannelEvent::Closed)
+    );
     assert_eq!(state.next_response().map(|(event, _)| event), None);
 }
 
@@ -412,7 +418,8 @@ fn bounded_channel_applies_backpressure_before_continuation_mutation() {
         ranges: vec![KeyRange {
             start_key: b"a".to_vec().into(),
             end_key: b"z".to_vec().into(),
-        }].into(),
+        }]
+        .into(),
         paging: true,
         paging_size: 128,
         response_channel_capacity: 1,

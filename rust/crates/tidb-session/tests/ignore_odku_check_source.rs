@@ -32,5 +32,9 @@ fn ignore_odku_skips_the_violating_update() {
     };
     assert_eq!(affected, 0, "the ODKU update does not apply");
 
-    assert_eq!(rows(&mut session, "select a, b from t"), "1|5", "the stored row is untouched");
+    assert_eq!(
+        rows(&mut session, "select a, b from t"),
+        "1|5",
+        "the stored row is untouched"
+    );
 }

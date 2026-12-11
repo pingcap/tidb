@@ -29,13 +29,19 @@ fn limit_after_grouping_and_having_forms() {
 
     // HAVING through the alias (MySQL extension).
     assert_eq!(
-        rows(&mut session, "select g, count(*) as cnt from t group by g having cnt > 1 order by g"),
+        rows(
+            &mut session,
+            "select g, count(*) as cnt from t group by g having cnt > 1 order by g"
+        ),
         "1|2;3|3"
     );
 
     // HAVING with a bare aggregate.
     assert_eq!(
-        rows(&mut session, "select g from t group by g having sum(v) > 5 order by g"),
+        rows(
+            &mut session,
+            "select g from t group by g having sum(v) > 5 order by g"
+        ),
         "3"
     );
 }

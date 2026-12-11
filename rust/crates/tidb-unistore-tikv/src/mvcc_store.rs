@@ -57,20 +57,20 @@
 //! `reqCtx.buf` (Go's per-request lock-buffer reuse) is an allocation
 //! detail with no observable content.
 
-use tidb_unistore_dbreader::KvPair;
-use tidb_unistore_dbreader::ScanReq;
-use tidb_unistore_kverrors::KvError;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use tidb_unistore_dbreader::KvPair;
+use tidb_unistore_dbreader::ScanReq;
+use tidb_unistore_kverrors::KvError;
 
 use tidb_proto::{KvrpcLockInfo, KvrpcMutation, KvrpcOp, KvrpcTxnAction};
 
+use crate::tikv_util::{exceed_end_key, keys_to_hash_vals, mutations_to_hash_vals};
+use crate::write::{DbWriter, WriteBatch};
 use tidb_unistore_lockstore::MemStore;
 use tidb_unistore_mvcc::db_writer::WriteBatch as _;
-use crate::write::{DbWriter, WriteBatch};
 use tidb_unistore_mvcc::{decode_lock, encode_extra_txn_status_key, DbUserMeta, Lock, LockHdr};
-use crate::tikv_util::{exceed_end_key, keys_to_hash_vals, mutations_to_hash_vals};
 
 /// The version-keyed committed store standing in for badger. Keys are
 /// `(user key, version)`, iterated newest-first per key exactly as badger's
@@ -415,7 +415,9 @@ impl MvccStore {
                 Ok(head)
             }
             fn u64(&mut self) -> Result<u64, String> {
-                Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+                Ok(u64::from_le_bytes(
+                    self.take(8)?.try_into().expect("8 bytes"),
+                ))
             }
             fn bytes(&mut self) -> Result<&'a [u8], String> {
                 let len = u32::from_le_bytes(self.take(4)?.try_into().expect("4 bytes"));
@@ -433,7 +435,10 @@ impl MvccStore {
             let meta = DbUserMeta(reader.bytes()?.to_vec());
             entries.insert((key, inverted_version), (value, meta));
         }
-        self.engine.write().unwrap_or_else(PoisonError::into_inner).entries = entries;
+        self.engine
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries = entries;
         // Go `loadLocks`.
         while !reader.0.is_empty() {
             let key = reader.bytes()?;
@@ -752,12 +757,7 @@ impl MvccStore {
     }
 
     /// Go `MVCCStore.Commit` (`mvcc.go:1232`).
-    pub fn commit(
-        &self,
-        keys: &[Vec<u8>],
-        start_ts: u64,
-        commit_ts: u64,
-    ) -> Result<(), KvError> {
+    pub fn commit(&self, keys: &[Vec<u8>], start_ts: u64, commit_ts: u64) -> Result<(), KvError> {
         // Go `sortKeys(keys)` sorts the request's keys in place.
         let mut keys: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
         keys.sort_unstable();
@@ -1105,10 +1105,7 @@ impl MvccStore {
             .engine_get(key, version)
             .map(|(value, meta)| {
                 let commit_ts = if need_commit_ts { meta.commit_ts() } else { 0 };
-                (
-                    (Some(value).filter(|value| !value.is_empty())),
-                    commit_ts,
-                )
+                ((Some(value).filter(|value| !value.is_empty())), commit_ts)
             })
             .unwrap_or((None, 0)))
     }
@@ -1185,7 +1182,9 @@ impl MvccStore {
         end_key: &[u8],
         start_ts: u64,
     ) -> Option<(MvccInfo, Vec<u8>)> {
-        let key = self.engine().key_by_start_ts(start_key, end_key, start_ts)?;
+        let key = self
+            .engine()
+            .key_by_start_ts(start_key, end_key, start_ts)?;
         let info = self.mvcc_get_by_key(&key);
         Some((info, key))
     }
@@ -1748,7 +1747,11 @@ impl MvccStore {
         start_key: &[u8],
         end_key: &[u8],
     ) -> Result<Vec<KvPair>, KvPair> {
-        let limit = if req.sample_step == 0 { req.limit } else { req.limit * req.sample_step };
+        let limit = if req.sample_step == 0 {
+            req.limit
+        } else {
+            req.limit * req.sample_step
+        };
         // Go `kvScanProcessor` over `dbreader.Scan`: newest version at or
         // below the read ts per key, sampled every `sample_step`-th key.
         let mut scanned = Vec::new();
@@ -1840,7 +1843,11 @@ impl MvccStore {
             Ok(scanned) => scanned,
             Err(error_pair) => return vec![error_pair],
         };
-        let limit = if req.sample_step == 0 { req.limit } else { req.limit * req.sample_step };
+        let limit = if req.sample_step == 0 {
+            req.limit
+        } else {
+            req.limit * req.sample_step
+        };
         let mut pairs = lock_pairs;
         pairs.extend(scanned);
         pairs.sort_by(|a, b| {
@@ -1990,7 +1997,9 @@ impl MvccStore {
     /// by a lock asks about the lock's PRIMARY — alive, expired, committed,
     /// or gone — and what the store does about each answer.
     pub fn check_txn_status(&self, req: &CheckTxnStatusReq) -> Result<TxnStatus, KvError> {
-        let _latches = self.latches.acquire(&hash_vals_of(&[req.primary_key.clone()]));
+        let _latches = self
+            .latches
+            .acquire(&hash_vals_of(&[req.primary_key.clone()]));
         let mut batch = WriteBatch::new(req.lock_ts, 0);
         let buf = self.lock_bytes(&req.primary_key);
         if !buf.is_empty() {
@@ -2830,7 +2839,10 @@ mod tests {
                     })
                 })
                 .collect();
-            let won: usize = racers.into_iter().map(|racer| usize::from(racer.join().unwrap())).sum();
+            let won: usize = racers
+                .into_iter()
+                .map(|racer| usize::from(racer.join().unwrap()))
+                .sum();
             assert_eq!(won, 1, "round {round}: both prewrites locked the key");
         }
     }
@@ -5541,14 +5553,10 @@ mod tests {
         must_load(&mut store, 10, 20, &["t0:v0"]);
         let ctx = ReadContext::default();
         let key = b"t0";
-        let (value, commit_ts) = store
-            .get_pair(&ctx, key, 40, true)
-            .expect("reads");
+        let (value, commit_ts) = store.get_pair(&ctx, key, 40, true).expect("reads");
         assert_eq!(value.as_deref(), Some(b"v0".as_slice()));
         assert_eq!(commit_ts, 20);
-        let (value, commit_ts) = store
-            .get_pair(&ctx, key, 40, false)
-            .expect("reads");
+        let (value, commit_ts) = store.get_pair(&ctx, key, 40, false).expect("reads");
         assert_eq!(value.as_deref(), Some(b"v0".as_slice()));
         assert_eq!(commit_ts, 0);
     }
@@ -5589,4 +5597,3 @@ mod tests {
         assert_eq!(pairs[0].commit_ts, 0);
     }
 }
-

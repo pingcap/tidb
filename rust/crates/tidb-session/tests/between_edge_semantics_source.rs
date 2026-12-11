@@ -25,7 +25,9 @@ fn rows(session: &mut Session, sql: &str) -> String {
 
 fn seed(session: &mut Session) {
     session.run("create table t (a int)").unwrap();
-    session.run("insert into t values (1), (5), (10), (NULL)").unwrap();
+    session
+        .run("insert into t values (1), (5), (10), (NULL)")
+        .unwrap();
 }
 
 #[test]
@@ -33,7 +35,10 @@ fn between_edge_semantics() {
     let mut session = Session::new();
     seed(&mut session);
 
-    assert_eq!(rows(&mut session, "select a from t where a between 2 and 9"), "5");
+    assert_eq!(
+        rows(&mut session, "select a from t where a between 2 and 9"),
+        "5"
+    );
     assert_eq!(
         rows(&mut session, "select a from t where a between 9 and 2"),
         "",
@@ -45,7 +50,10 @@ fn between_edge_semantics() {
         "a NULL bound yields UNKNOWN"
     );
     assert_eq!(
-        rows(&mut session, "select a from t where a not between 2 and 9 order by a"),
+        rows(
+            &mut session,
+            "select a from t where a not between 2 and 9 order by a"
+        ),
         "1;10",
         "NOT BETWEEN also excludes the NULL row"
     );

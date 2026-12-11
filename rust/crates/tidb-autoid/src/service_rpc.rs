@@ -91,4 +91,3 @@ pub trait AutoIdServiceRpc: Send + Sync + 'static {
         request: AutoIdServiceRebaseRequest,
     ) -> Result<(), AutoIdServiceRpcError>;
 }
-

@@ -161,7 +161,10 @@ fn use_virtual_host_style_by_default(opts: &S3BackendOptions, raw_url: &str) -> 
     {
         return false;
     }
-    opts.provider == "aws" || opts.provider == "volcengine" || opts.endpoint.contains(DOMAIN_AWS) || !opts.role_arn.is_empty()
+    opts.provider == "aws"
+        || opts.provider == "volcengine"
+        || opts.endpoint.contains(DOMAIN_AWS)
+        || !opts.role_arn.is_empty()
 }
 
 /// Go `encodeSSEKMSContext`: the user's JSON object of string pairs,

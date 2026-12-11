@@ -221,7 +221,12 @@ impl<'p> Binder<'p> {
     }
 
     /// Go `dfsMatch(p, parentHolder)`.
-    fn dfs_match(&mut self, memo: &Memo<'_>, p: &Pattern, parent_holder: &mut Option<Holder>) -> bool {
+    fn dfs_match(
+        &mut self,
+        memo: &Memo<'_>,
+        p: &Pattern,
+        parent_holder: &mut Option<Holder>,
+    ) -> bool {
         let Some(holder) = parent_holder else {
             return false;
         };
@@ -259,7 +264,11 @@ impl<'p> Binder<'p> {
         let current_group = usize::try_from(self.trace_id).expect("traced in");
         let current = self.stack_info[current_group];
         match current {
-            Some(cur) if match_pattern(p, memo.ge(cur)) && !any_has_been_matched(p, memo, g, cur) => Some(cur),
+            Some(cur)
+                if match_pattern(p, memo.ge(cur)) && !any_has_been_matched(p, memo, g, cur) =>
+            {
+                Some(cur)
+            }
             _ => {
                 self.stack_info.truncate(current_group);
                 None
@@ -272,7 +281,8 @@ impl<'p> Binder<'p> {
         self.trace_id += 1;
         let trace_id = usize::try_from(self.trace_id).expect("non-negative");
         while self.stack_info.len() <= trace_id {
-            self.stack_info.push(memo.group(g).get_first_elem(p.operand));
+            self.stack_info
+                .push(memo.group(g).get_first_elem(p.operand));
         }
     }
 
@@ -356,7 +366,8 @@ impl OperandRules {
 
 /// Go `DefaultRuleSets`: the rules the optimizer applies, by operand. Go
 /// lists none today (the Apply set is commented out).
-pub static DEFAULT_RULE_SETS: LazyLock<HashMap<Operand, OperandRules>> = LazyLock::new(HashMap::new);
+pub static DEFAULT_RULE_SETS: LazyLock<HashMap<Operand, OperandRules>> =
+    LazyLock::new(HashMap::new);
 
 static XF_DECORRELATE_SIMPLE_APPLY: LazyLock<XFDeCorrelateSimpleApply> =
     LazyLock::new(XFDeCorrelateSimpleApply::new);
@@ -467,7 +478,9 @@ impl Rule for XFDeCorrelateSimpleApply {
         memo: &Memo<'a>,
         allocator: &PlanIdAllocator,
     ) -> Result<(Vec<CopyInPlan<'a>>, bool), PlanError> {
-        let (Some(Some(outer)), Some(Some(inner))) = (holder.children.first(), holder.children.get(1)) else {
+        let (Some(Some(outer)), Some(Some(inner))) =
+            (holder.children.first(), holder.children.get(1))
+        else {
             return Ok((Vec::new(), false));
         };
         let LogicalPlan::Apply(apply) = memo.ge(holder.ge).get_wrapped_logical_plan() else {
@@ -481,8 +494,10 @@ impl Rule for XFDeCorrelateSimpleApply {
             .cloned()
             .unwrap_or_default();
         let mut inner_plan = memo.ge(inner.ge).get_wrapped_logical_plan().clone();
-        let cor_cols =
-            crate::expression_rewriter::extract_cor_columns_by_schema_4_logical_plan(&mut inner_plan, &outer_schema);
+        let cor_cols = crate::expression_rewriter::extract_cor_columns_by_schema_4_logical_plan(
+            &mut inner_plan,
+            &outer_schema,
+        );
         if cor_cols.is_empty() {
             // Go `LogicalJoinShallowRef` and `ReAlloc4Cascades(TypeJoin, ...)`:
             // the embedded join as a new operator with its own plan id.

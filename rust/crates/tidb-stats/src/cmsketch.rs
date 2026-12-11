@@ -28,8 +28,8 @@ use std::{
 };
 
 use crate::{estimate::calculate_estimate_ndv, scalar_geometry::common_prefix_length};
-use tidb_goruntime::go_pdqsort::go_sort_func_by;
 use tidb_datatype::Datum;
+use tidb_goruntime::go_pdqsort::go_sort_func_by;
 
 const MURMUR_C1: u64 = 0x87c3_7b91_1142_53d5;
 const MURMUR_C2: u64 = 0x4cf5_ad43_2745_937f;
@@ -51,7 +51,9 @@ impl Hash128 {
     #[must_use]
     pub fn from_bytes(bytes: &[u8]) -> Self {
         let (blocks, tail) = bytes.as_chunks::<16>();
-        Self::default().mix_blocks(blocks).finish(tail, bytes.len() as u64)
+        Self::default()
+            .mix_blocks(blocks)
+            .finish(tail, bytes.len() as u64)
     }
 
     #[inline]
@@ -73,7 +75,9 @@ impl Hash128 {
             h2 = h2.rotate_left(31).wrapping_add(h1);
             // Fold the first lane's addition into the second lane's bias.
             // Both lanes have the same values at the end of each block.
-            h2 = h2.wrapping_mul(5).wrapping_add(SECOND_LANE_ADD + 5 * FIRST_LANE_ADD);
+            h2 = h2
+                .wrapping_mul(5)
+                .wrapping_add(SECOND_LANE_ADD + 5 * FIRST_LANE_ADD);
             h1 = h1.wrapping_add(FIRST_LANE_ADD);
         }
         Self { h1, h2 }
@@ -135,7 +139,10 @@ impl Murmur3Hasher128 {
     #[must_use]
     #[inline]
     pub fn finish(self) -> Hash128 {
-        self.lanes.finish(&self.pending[..(self.byte_count & 15) as usize], self.byte_count)
+        self.lanes.finish(
+            &self.pending[..(self.byte_count & 15) as usize],
+            self.byte_count,
+        )
     }
 }
 
@@ -522,14 +529,17 @@ fn new_topn_helper(sample: &[Vec<u8>], num_top: u32) -> TopNBuildHelper {
         .map(|(encoded, count)| TopNEntry { encoded, count })
         .collect();
     sorted.sort_by_key(|entry| std::cmp::Reverse(entry.count));
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/StabilizeV1AnalyzeTopN", |value| {
-        if value.bool() {
-            // The earlier TopN entry modifies the CMSketch and so the later
-            // entries' row counts: order ties by bytes to make analyze v1
-            // stats deterministic.
-            sorted.sort_by(topn_meta_compare);
-        }
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/statistics/StabilizeV1AnalyzeTopN",
+        |value| {
+            if value.bool() {
+                // The earlier TopN entry modifies the CMSketch and so the later
+                // entries' row counts: order ties by bytes to make analyze v1
+                // stats deterministic.
+                sorted.sort_by(topn_meta_compare);
+            }
+        },
+    );
     let sample_ndv = sorted.len() as u32;
     let num_top = num_top.min(sample_ndv);
     let mut actual_num_top = 0_u32;
@@ -1172,7 +1182,13 @@ pub fn check_empty_topns(topns: &[Option<&TopN>]) -> bool {
 
 /// Merges equal encoded values from multiple TopN lists and keeps the top `n`.
 pub fn merge_topn(topns: &[Option<&TopN>], n: u32) -> (Option<TopN>, Vec<TopNEntry>) {
-    let nonempty = || topns.iter().copied().flatten().filter(|topn| topn.total_count() != 0);
+    let nonempty = || {
+        topns
+            .iter()
+            .copied()
+            .flatten()
+            .filter(|topn| topn.total_count() != 0)
+    };
     let Some(first) = nonempty().next() else {
         return (None, Vec::new());
     };
@@ -1482,7 +1498,10 @@ fn encode_cmsketch_proto(sketch: Option<&CmsSketch>, topn: Option<&TopN>) -> Vec
         for (index, entry) in topn.entries.iter().enumerate() {
             topn.with_resolved_bytes(index, |encoded| {
                 output.push(0x12); // CMSketch.top_n = 2, message.
-                encode_varint(topn_entry_len(encoded.len(), entry.count) as u64, &mut output);
+                encode_varint(
+                    topn_entry_len(encoded.len(), entry.count) as u64,
+                    &mut output,
+                );
                 output.push(0x0a); // CMSketchTopN.data = 1, bytes.
                 encode_varint(encoded.len() as u64, &mut output);
                 output.extend_from_slice(encoded);
@@ -1752,7 +1771,11 @@ pub fn decode_cmsketch_and_embedded_topn(
         return Ok((None, None));
     }
     let (rows, entries, default_value) = decode_proto(data)?;
-    cmsketch_and_topn_from_decoded(rows.iter().map(Vec::as_slice), entries.into_iter(), default_value)
+    cmsketch_and_topn_from_decoded(
+        rows.iter().map(Vec::as_slice),
+        entries.into_iter(),
+        default_value,
+    )
 }
 
 /// Decodes TopN rows supplied by the caller's storage layer.

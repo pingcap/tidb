@@ -629,7 +629,8 @@ pub struct SysVarDef {
 /// Go `SysVar.GetStateValue`: the value a session-state migration encodes
 /// for the variable, and whether to encode it at all
 /// (`GetSessionStatesSystemVar` asks it before `GetSession`).
-pub type GetStateHook = fn(&crate::vars::SessionVars) -> Result<(String, bool), crate::vars::VarError>;
+pub type GetStateHook =
+    fn(&crate::vars::SessionVars) -> Result<(String, bool), crate::vars::VarError>;
 
 /// Go `SysVar.GetGlobal`: the GLOBAL value a variable answers from the
 /// process's state rather than from the global table (`GetGlobalFromHook`),
@@ -698,8 +699,13 @@ pub type SetHook = fn(&mut crate::vars::SessionVars, &str) -> Result<(), crate::
 /// `Validation(vars, normalizedValue, originalValue, scope)`, run after
 /// `ValidateFromType`, whose result is the value stored. The last argument
 /// reads sibling variables (Go's `vars`).
-pub type Validation =
-    fn(&SysVarDef, Validated, &str, u8, validation::Lookup<'_>) -> Result<Validated, ValidationError>;
+pub type Validation = fn(
+    &SysVarDef,
+    Validated,
+    &str,
+    u8,
+    validation::Lookup<'_>,
+) -> Result<Validated, ValidationError>;
 
 impl SysVarDef {
     /// A fill value for the catalog merge's output array before every slot is
@@ -811,7 +817,8 @@ impl SysVarDef {
 
 /// Go's `func(isGlobal bool, sem bool) []string` of
 /// `SysVar.RequireDynamicPrivileges`.
-pub type RequireDynamicPrivilegesFn = std::sync::Arc<dyn Fn(bool, bool) -> Vec<String> + Send + Sync>;
+pub type RequireDynamicPrivilegesFn =
+    std::sync::Arc<dyn Fn(bool, bool) -> Vec<String> + Send + Sync>;
 
 /// Go `*variable.SysVar` as `RegisterSysVar` takes it: the entry's data and
 /// the hook an extension's variable may carry.
@@ -837,11 +844,15 @@ static DYNAMIC_SYS_VARS: std::sync::LazyLock<RwLock<DynamicSysVars>> =
     std::sync::LazyLock::new(RwLock::default);
 
 fn dynamic_sys_vars() -> std::sync::RwLockReadGuard<'static, DynamicSysVars> {
-    DYNAMIC_SYS_VARS.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    DYNAMIC_SYS_VARS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn dynamic_sys_vars_mut() -> std::sync::RwLockWriteGuard<'static, DynamicSysVars> {
-    DYNAMIC_SYS_VARS.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    DYNAMIC_SYS_VARS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Go `RegisterSysVar`: adds a variable to the registry. Its entry lives as
@@ -1028,7 +1039,11 @@ impl std::hash::Hasher for SysVarFnvHasher {
     }
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
+        let mut h = if self.0 == 0 {
+            0xcbf29ce484222325
+        } else {
+            self.0
+        };
         for &b in bytes {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x100000001b3);
@@ -1770,7 +1785,6 @@ pub fn order_by_dependency<S: AsRef<str>>(names: &[S]) -> Vec<String> {
     depended
 }
 
-
 /// Go `collate.GetCollationByName` (`pkg/util/collate/collate.go`), which
 /// `checkCollation` and `checkDefaultCollationForUTF8MB4` (`varsutil.go`)
 /// resolve through: a name outside the parser registry is
@@ -1923,7 +1937,12 @@ mod variable_core_tests {
             "character_set_server",
         ];
         let ordered = order_by_dependency(&names);
-        let index = |name: &str| ordered.iter().position(|n| n == name).unwrap_or_else(|| panic!("{name}"));
+        let index = |name: &str| {
+            ordered
+                .iter()
+                .position(|n| n == name)
+                .unwrap_or_else(|| panic!("{name}"))
+        };
         assert!(index("time_zone") < index("tx_read_ts"));
         assert!(index("tidb_skip_isolation_level_check") < index("tx_isolation"));
         assert!(index("tidb_skip_isolation_level_check") < index("transaction_isolation"));
@@ -2042,7 +2061,9 @@ mod tests {
         assert_eq!(sv.scope, SCOPE_GLOBAL | SCOPE_SESSION);
         assert_eq!(sv.var_type, TypeFlag::Bool);
         assert_eq!(sv.value, "OFF");
-        assert!(crate::hint_updatable_vars::is_hint_updatable_verified("tidb_enable_tikv_short_circuit_expression"));
+        assert!(crate::hint_updatable_vars::is_hint_updatable_verified(
+            "tidb_enable_tikv_short_circuit_expression"
+        ));
     }
 
     /// Go `TestDMLMaxExecutionTime` (b82bed1eca2).
@@ -2051,11 +2072,14 @@ mod tests {
         let sv = get_sys_var("tidb_dml_max_execution_time").unwrap();
         assert_eq!(sv.scope, SCOPE_GLOBAL | SCOPE_SESSION);
         assert_eq!(sv.value, "0");
-        assert!(crate::hint_updatable_vars::is_hint_updatable_verified("tidb_dml_max_execution_time"));
+        assert!(crate::hint_updatable_vars::is_hint_updatable_verified(
+            "tidb_dml_max_execution_time"
+        ));
         assert_eq!(sv.validate("-10").unwrap().value, "0");
         assert_eq!(sv.validate("99999").unwrap().value, "99999");
         let mut vars = crate::vars::SessionVars::default();
-        vars.set_system("tidb_dml_max_execution_time", "99999".to_owned()).unwrap();
+        vars.set_system("tidb_dml_max_execution_time", "99999".to_owned())
+            .unwrap();
         assert_eq!(vars.dml_max_execution_time(), 99999);
     }
 
@@ -2347,8 +2371,10 @@ mod tests {
         if tidb_memory::mem_total().is_ok() {
             assert!(sv.validate("75%").is_ok());
         }
-        let _no_total =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/memory/GetMemTotalError", "return(true)");
+        let _no_total = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/util/memory/GetMemTotalError",
+            "return(true)",
+        );
         assert!(sv.validate("75%").is_err());
     }
 
@@ -2854,9 +2880,18 @@ mod tests {
         assert_eq!(sv.validate("bogus"), Err(ValidationError::WrongType));
         let clamped = sv.validate("-5").unwrap();
         assert_eq!((clamped.value.as_str(), clamped.truncated), ("0", true));
-        assert!(matches!(sv.validate("0.7"), Err(ValidationError::Refused(_))));
-        let raised = |name: &str| (name == "tidb_server_memory_limit_gc_trigger").then(|| "0.99".to_owned());
-        assert_eq!(sv.validate_in_scope_with_lookup("0.9", SCOPE_GLOBAL, Some(&raised)).unwrap().value, "0.9");
+        assert!(matches!(
+            sv.validate("0.7"),
+            Err(ValidationError::Refused(_))
+        ));
+        let raised =
+            |name: &str| (name == "tidb_server_memory_limit_gc_trigger").then(|| "0.99".to_owned());
+        assert_eq!(
+            sv.validate_in_scope_with_lookup("0.9", SCOPE_GLOBAL, Some(&raised))
+                .unwrap()
+                .value,
+            "0.9"
+        );
     }
 
     /// Go's allow-fallback engine whitelist (`sysvar.go:2657`) and the
@@ -3072,10 +3107,7 @@ fn database_charset_and_collation_set_validation_matches_go() {
             "Unknown charset bogus_charset".to_owned()
         ))
     );
-    assert!(matches!(
-        cs.validate(""),
-        Err(ValidationError::SqlError(_))
-    ));
+    assert!(matches!(cs.validate(""), Err(ValidationError::SqlError(_))));
 
     let coll = get_sys_var("collation_database").unwrap();
     assert_eq!(

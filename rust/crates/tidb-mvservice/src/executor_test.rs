@@ -21,13 +21,19 @@ use std::time::Duration;
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use tidb_timer::go_time::{HOUR, SECOND};
 
-use crate::backpressure::{CpuMemBackpressureController, TaskBackpressureController, DEFAULT_TASK_BACKPRESSURE_DELAY};
+use crate::backpressure::{
+    CpuMemBackpressureController, TaskBackpressureController, DEFAULT_TASK_BACKPRESSURE_DELAY,
+};
 use crate::executor::TaskExecutor;
 use crate::test_helpers_test::*;
 
 const MS: i64 = SECOND / 1000;
 
-fn blocking_task(started: Sender<String>, name: &str, block: Receiver<()>) -> crate::executor::TaskFn {
+fn blocking_task(
+    started: Sender<String>,
+    name: &str,
+    block: Receiver<()>,
+) -> crate::executor::TaskFn {
     let name = name.to_owned();
     Box::new(move || {
         started.send(name).unwrap();
@@ -123,7 +129,10 @@ fn test_task_executor_timeout_releases_slot() {
     module.advance(500 * MS);
     wait_for_count(|| exec.metrics.counters.timeout_count.load(SeqCst), 1);
     wait_for_count(|| exec.metrics.gauges.running_count.load(SeqCst), 0);
-    wait_for_count(|| exec.metrics.gauges.timed_out_running_count.load(SeqCst), 1);
+    wait_for_count(
+        || exec.metrics.gauges.timed_out_running_count.load(SeqCst),
+        1,
+    );
 
     exec.submit(
         "short",
@@ -174,7 +183,10 @@ fn test_task_executor_update_timeout() {
     );
     module.advance(40 * MS);
     wait_for_named_start(&started, "short", 300 * MS);
-    wait_for_count(|| exec.metrics.gauges.timed_out_running_count.load(SeqCst), 1);
+    wait_for_count(
+        || exec.metrics.gauges.timed_out_running_count.load(SeqCst),
+        1,
+    );
 
     drop(block_tx);
     wait_for_count(|| exec.metrics.counters.timeout_count.load(SeqCst), 1);
@@ -238,7 +250,10 @@ fn test_task_executor_backpressure() {
     let (module, _clock) = install_mock_time_for_test();
     let exec = TaskExecutor::new(1, 0);
     exec.run();
-    let controller = Arc::new(ToggleBackpressureController { blocked: AtomicBool::new(true), delay: SECOND });
+    let controller = Arc::new(ToggleBackpressureController {
+        blocked: AtomicBool::new(true),
+        delay: SECOND,
+    });
     exec.set_backpressure_controller(Some(controller.clone()));
 
     let (started_tx, started) = bounded::<()>(1);
@@ -251,22 +266,37 @@ fn test_task_executor_backpressure() {
             Ok(())
         }),
     );
-    assert!(started.try_recv().is_err(), "task should not start under backpressure");
+    assert!(
+        started.try_recv().is_err(),
+        "task should not start under backpressure"
+    );
 
     module.advance(5 * SECOND);
     assert!(started.try_recv().is_err(), "task should still be blocked");
-    eventually(|| exec.metrics.counters.backpressure_count.load(SeqCst) > 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    eventually(
+        || exec.metrics.counters.backpressure_count.load(SeqCst) > 0,
+        TEST_EVENTUALLY_WAIT,
+        TEST_EVENTUALLY_TICK,
+    );
     assert_eq!(exec.metrics.counters.backpressure_count.load(SeqCst), 1);
     // The 5 s advance fired the worker's backpressure wait; the worker then
     // re-checks and waits again. The next advance must find that wait, or its
     // deadline lies past the last mock instant and the task never runs (Go's
     // test has the same race, which load widens).
-    eventually(|| module.after_waiters_len() == 1, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    eventually(
+        || module.after_waiters_len() == 1,
+        TEST_EVENTUALLY_WAIT,
+        TEST_EVENTUALLY_TICK,
+    );
 
     controller.blocked.store(false, SeqCst);
     module.advance(SECOND);
     wait_for_signal(&done, HOUR);
-    eventually(|| exec.metrics.gauges.backpressure_blocked.load(SeqCst) == 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    eventually(
+        || exec.metrics.gauges.backpressure_blocked.load(SeqCst) == 0,
+        TEST_EVENTUALLY_WAIT,
+        TEST_EVENTUALLY_TICK,
+    );
     exec.close();
 }
 
@@ -277,21 +307,35 @@ fn test_task_executor_backpressure_check_does_not_block_submit() {
     exec.run();
     let (entered_tx, entered) = bounded(1);
     let (release_tx, release) = bounded::<()>(0);
-    exec.set_backpressure_controller(Some(Arc::new(BlockingBackpressureController { entered: entered_tx, release })));
+    exec.set_backpressure_controller(Some(Arc::new(BlockingBackpressureController {
+        entered: entered_tx,
+        release,
+    })));
 
     let (started_tx, started) = unbounded();
     let s1 = started_tx.clone();
-    exec.submit("t1", Box::new(move || s1.send("t1".to_owned()).map_err(|e| e.to_string())));
-    entered.recv_timeout(Duration::from_secs(1)).expect("worker did not reach backpressure controller");
+    exec.submit(
+        "t1",
+        Box::new(move || s1.send("t1".to_owned()).map_err(|e| e.to_string())),
+    );
+    entered
+        .recv_timeout(Duration::from_secs(1))
+        .expect("worker did not reach backpressure controller");
 
     let (submit_done_tx, submit_done) = bounded::<()>(0);
     let exec2 = Arc::clone(&exec);
     std::thread::spawn(move || {
-        exec2.submit("t2", Box::new(move || started_tx.send("t2".to_owned()).map_err(|e| e.to_string())));
+        exec2.submit(
+            "t2",
+            Box::new(move || started_tx.send("t2".to_owned()).map_err(|e| e.to_string())),
+        );
         drop(submit_done_tx);
     });
     assert!(
-        matches!(submit_done.recv_timeout(Duration::from_secs(1)), Err(crossbeam_channel::RecvTimeoutError::Disconnected)),
+        matches!(
+            submit_done.recv_timeout(Duration::from_secs(1)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ),
         "submit should not be blocked by backpressure check"
     );
 
@@ -305,7 +349,11 @@ fn test_task_executor_backpressure_check_does_not_block_submit() {
     };
     wait_started("t1");
     wait_started("t2");
-    eventually(|| exec.metrics.counters.finished_count.load(SeqCst) == 2, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    eventually(
+        || exec.metrics.counters.finished_count.load(SeqCst) == 2,
+        TEST_EVENTUALLY_WAIT,
+        TEST_EVENTUALLY_TICK,
+    );
     exec.close();
 }
 
@@ -315,9 +363,17 @@ fn test_task_executor_close_interrupts_backpressure_wait() {
     let exec = TaskExecutor::new(1, 0);
     exec.run();
     let (entered_tx, entered) = bounded(1);
-    exec.set_backpressure_controller(Some(Arc::new(SignalBackpressureController { entered: entered_tx, delay: HOUR })));
-    exec.submit("blocked", Box::new(|| panic!("task should not run under persistent backpressure")));
-    entered.recv_timeout(Duration::from_secs(1)).expect("worker did not reach backpressure check");
+    exec.set_backpressure_controller(Some(Arc::new(SignalBackpressureController {
+        entered: entered_tx,
+        delay: HOUR,
+    })));
+    exec.submit(
+        "blocked",
+        Box::new(|| panic!("task should not run under persistent backpressure")),
+    );
+    entered
+        .recv_timeout(Duration::from_secs(1))
+        .expect("worker did not reach backpressure check");
 
     let (closed_tx, closed) = bounded::<()>(0);
     let exec2 = Arc::clone(&exec);
@@ -326,10 +382,17 @@ fn test_task_executor_close_interrupts_backpressure_wait() {
         drop(closed_tx);
     });
     assert!(
-        matches!(closed.recv_timeout(Duration::from_secs(1)), Err(crossbeam_channel::RecvTimeoutError::Disconnected)),
+        matches!(
+            closed.recv_timeout(Duration::from_secs(1)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ),
         "close should interrupt backpressure wait"
     );
-    eventually(|| exec.metrics.gauges.backpressure_blocked.load(SeqCst) == 0, TEST_EVENTUALLY_WAIT, TEST_EVENTUALLY_TICK);
+    eventually(
+        || exec.metrics.gauges.backpressure_blocked.load(SeqCst) == 0,
+        TEST_EVENTUALLY_WAIT,
+        TEST_EVENTUALLY_TICK,
+    );
     assert!(exec.metrics.counters.backpressure_count.load(SeqCst) > 0);
 }
 
@@ -339,7 +402,10 @@ fn test_cpu_mem_backpressure_controller() {
     controller.get_cpu_usage = Box::new(|| (0.9, false));
     controller.get_mem_total = Box::new(|| 100);
     controller.get_mem_used = Box::new(|| Ok(20));
-    assert_eq!(controller.should_backpressure(), (true, DEFAULT_TASK_BACKPRESSURE_DELAY));
+    assert_eq!(
+        controller.should_backpressure(),
+        (true, DEFAULT_TASK_BACKPRESSURE_DELAY)
+    );
 
     controller.get_cpu_usage = Box::new(|| (0.1, false));
     controller.get_mem_used = Box::new(|| Ok(90));
@@ -362,7 +428,10 @@ fn test_wait_for_count_does_not_advance_mock_time() {
 }
 
 fn mk_req(i: i32) -> crate::executor::TaskRequest {
-    crate::executor::TaskRequest { name: format!("t{i}"), task: Box::new(|| Ok(())) }
+    crate::executor::TaskRequest {
+        name: format!("t{i}"),
+        task: Box::new(|| Ok(())),
+    }
 }
 
 /// Go `TestTaskQueueRingBufferFIFO`.

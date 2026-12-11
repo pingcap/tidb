@@ -57,7 +57,9 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
         let mut really_needed = 0_i64;
         for requested in needed.all_items() {
             let item = requested.table_item_id;
-            let Some(statistics) = handle.table_statistics(item.table_id, || self.statistics_schema(item.table_id)) else {
+            let Some(statistics) =
+                handle.table_statistics(item.table_id, || self.statistics_schema(item.table_id))
+            else {
                 needed.delete(item);
                 continue;
             };
@@ -94,12 +96,19 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
         for requested in needed.all_items() {
             let item = requested.table_item_id;
             let valid_metadata = if item.is_index {
-                self.kv_table_by_id(item.table_id)
-                    .is_some_and(|table| table.indexes().iter().any(|index| index.read().id == item.id))
+                self.kv_table_by_id(item.table_id).is_some_and(|table| {
+                    table
+                        .indexes()
+                        .iter()
+                        .any(|index| index.read().id == item.id)
+                })
             } else {
                 item.id > 0
                     && self.kv_table_by_id(item.table_id).is_some_and(|table| {
-                        table.columns().iter().any(|column| column.read().id == item.id)
+                        table
+                            .columns()
+                            .iter()
+                            .any(|column| column.read().id == item.id)
                     })
             };
             let load_needed = handle
@@ -151,13 +160,13 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
         // unless some column or non-MV index is already full.
         {
             for table_id in &usage.visited_logical_table_ids {
-                let Some(statistics) = handle.table_statistics(*table_id, || self.statistics_schema(*table_id)) else {
+                let Some(statistics) =
+                    handle.table_statistics(*table_id, || self.statistics_schema(*table_id))
+                else {
                     continue;
                 };
                 if columns.iter().any(|(item, full)| {
-                    item.table_id == *table_id
-                        && *full
-                        && has_analyzed(&statistics, item.id, false)
+                    item.table_id == *table_id && *full && has_analyzed(&statistics, item.id, false)
                 }) {
                     continue;
                 }
@@ -206,8 +215,11 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
         // Go `indexedColumns` (e55756b2312): a column there only as the base
         // of a virtual generated column needs neither its indexes' nor its
         // depending virtual columns' statistics.
-        let indexed_columns =
-            columns.keys().filter(|item| !usage.base_only_columns.contains(item)).copied().collect::<Vec<_>>();
+        let indexed_columns = columns
+            .keys()
+            .filter(|item| !usage.base_only_columns.contains(item))
+            .copied()
+            .collect::<Vec<_>>();
         let mut index_source_columns = indexed_columns.clone();
         for column in &indexed_columns {
             let Some(table) = self.kv_table_by_id(column.table_id) else {
@@ -247,7 +259,9 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
             else {
                 continue;
             };
-            let Some(statistics) = handle.table_statistics(column.table_id, || self.statistics_schema(column.table_id)) else {
+            let Some(statistics) = handle
+                .table_statistics(column.table_id, || self.statistics_schema(column.table_id))
+            else {
                 continue;
             };
             // Go `collectSyncIndices`: the handle's cached `tblStats.Pseudo`.
@@ -311,7 +325,9 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
         // Go's stats handle drops requests already satisfied by the shared
         // cache before queueing workers.
         items.retain(|item, full_load| {
-            let Some(statistics) = handle.table_statistics(item.table_id, || self.statistics_schema(item.table_id)) else {
+            let Some(statistics) =
+                handle.table_statistics(item.table_id, || self.statistics_schema(item.table_id))
+            else {
                 return false;
             };
             // Go `statsSyncLoad.removeHistLoadedColumns`.
@@ -337,10 +353,6 @@ impl CatalogStatistics for SessionExtendedInfoSchema {
         });
         result
     }
-
-
-
-
 
     /// One table's loaded statistics as `handle` holds them; `None` is Go's
     /// `PseudoTable`.

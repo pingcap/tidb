@@ -27,8 +27,8 @@ use tidb_driver_error::ExecError;
 use tidb_serialization as util;
 
 use crate::agg_func::{
-    deserialize_partial_result_common, partial, AggFunc, AggFuncUpdateContext, MaxMinSlidingWindowAggFunc, PartialResult,
-    SlidingWindowAggFunc,
+    deserialize_partial_result_common, partial, AggFunc, AggFuncUpdateContext,
+    MaxMinSlidingWindowAggFunc, PartialResult, SlidingWindowAggFunc,
 };
 use crate::func_max_min::{MaxMin, MaxMinKind};
 use crate::spill_serialize_helper::SerializeHelper;
@@ -91,7 +91,10 @@ pub(crate) struct MinMaxCountDeque {
 
 impl MinMaxCountDeque {
     fn new(is_max: bool) -> Self {
-        Self { items: std::collections::VecDeque::with_capacity(64), is_max }
+        Self {
+            items: std::collections::VecDeque::with_capacity(64),
+            is_max,
+        }
     }
 
     /// Go `enqueue`.
@@ -113,14 +116,21 @@ impl MinMaxCountDeque {
             }
             break;
         }
-        self.items.push_back(MaxMinCountDequeItem { item, idxs: std::collections::VecDeque::from([idx]) });
+        self.items.push_back(MaxMinCountDequeItem {
+            item,
+            idxs: std::collections::VecDeque::from([idx]),
+        });
         Ok(())
     }
 
     /// Go `dequeue`: drops every position at or before `boundary`.
     fn dequeue(&mut self, boundary: u64) {
         while let Some(front) = self.items.front_mut() {
-            let first_alive = front.idxs.iter().take_while(|&&idx| idx <= boundary).count();
+            let first_alive = front
+                .idxs
+                .iter()
+                .take_while(|&&idx| idx <= boundary)
+                .count();
             if first_alive == 0 {
                 return;
             }
@@ -168,33 +178,47 @@ impl MaxMinCount {
     /// `Some(false)` accumulates, `None` keeps.
     fn decide(&self, candidate: &Datum, current: &Datum) -> Result<Option<bool>, ExecError> {
         let cmp = self.inner.compare(candidate, current)?;
-        Ok(if (self.inner.is_max && cmp.is_gt()) || (!self.inner.is_max && cmp.is_lt()) {
-            Some(true)
-        } else if cmp.is_eq() {
-            Some(false)
-        } else {
-            None
-        })
+        Ok(
+            if (self.inner.is_max && cmp.is_gt()) || (!self.inner.is_max && cmp.is_lt()) {
+                Some(true)
+            } else if cmp.is_eq() {
+                Some(false)
+            } else {
+                None
+            },
+        )
     }
 }
 
 impl AggFunc for MaxMinCount {
     fn alloc_partial_result(&self) -> (PartialResult, i64) {
-        (Box::new(PartialResult4MaxMinCount::default()), Self::size(self.inner.kind))
+        (
+            Box::new(PartialResult4MaxMinCount::default()),
+            Self::size(self.inner.kind),
+        )
     }
 
     fn reset_partial_result(&self, pr: &mut PartialResult) {
         *partial::<PartialResult4MaxMinCount>(pr) = PartialResult4MaxMinCount::default();
     }
 
-    fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         if let Some(name) = self.unsupported_row_based_final {
-            return Err(ExecError::internal(format!("row-based final aggregation for {name} is unsupported")));
+            return Err(ExecError::internal(format!(
+                "row-based final aggregation for {name} is unsupported"
+            )));
         }
         let p = partial::<PartialResult4MaxMinCount>(pr);
         let mut mem_delta = 0;
         for row in rows_in_group {
-            let input = self.inner.base.args[0].eval(sctx, *row).map_err(ExecError::Eval)?;
+            let input = self.inner.base.args[0]
+                .eval(sctx, *row)
+                .map_err(ExecError::Eval)?;
             if input.is_null() {
                 continue;
             }
@@ -207,7 +231,8 @@ impl AggFunc for MaxMinCount {
                 }
                 Some(current) => match self.decide(&input, current)? {
                     Some(true) => {
-                        mem_delta += self.inner.kind.value_bytes(&input) - self.inner.kind.value_bytes(current);
+                        mem_delta += self.inner.kind.value_bytes(&input)
+                            - self.inner.kind.value_bytes(current);
                         p.val = Some(input);
                         p.count = 1;
                     }
@@ -219,7 +244,12 @@ impl AggFunc for MaxMinCount {
         Ok(mem_delta)
     }
 
-    fn merge_partial_result(&self, _sctx: &AggFuncUpdateContext, src: &mut PartialResult, dst: &mut PartialResult) -> Result<i64, ExecError> {
+    fn merge_partial_result(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        src: &mut PartialResult,
+        dst: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let p1 = partial::<PartialResult4MaxMinCount>(src).clone();
         let Some(value) = p1.val else {
             return Ok(0);
@@ -243,9 +273,17 @@ impl AggFunc for MaxMinCount {
     }
 
     /// Go `appendFinalResult`: the count, 0 when no row had a value.
-    fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final_result_2_chunk(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         let p = partial::<PartialResult4MaxMinCount>(pr);
-        chk.append_int64(self.inner.base.ordinal, if p.val.is_none() { 0 } else { p.count });
+        chk.append_int64(
+            self.inner.base.ordinal,
+            if p.val.is_none() { 0 } else { p.count },
+        );
         Ok(())
     }
 
@@ -271,7 +309,11 @@ impl AggFunc for MaxMinCount {
                 let is_null = pab.read_bool();
                 let count = pab.read_i64();
                 let value = self.inner.decode_value(pab);
-                PartialResult4MaxMinCount { val: (!is_null).then_some(value), count, deque: None }
+                PartialResult4MaxMinCount {
+                    val: (!is_null).then_some(value),
+                    count,
+                    deque: None,
+                }
             })?;
             Some((pr, mem_delta))
         })
@@ -290,21 +332,36 @@ pub struct MaxMinCountSliding {
 
 impl MaxMinCountSliding {
     fn deque(pr: &mut PartialResult) -> &mut MinMaxCountDeque {
-        partial::<PartialResult4MaxMinCount>(pr).deque.as_mut().expect("a sliding MAX_COUNT/MIN_COUNT keeps a deque")
+        partial::<PartialResult4MaxMinCount>(pr)
+            .deque
+            .as_mut()
+            .expect("a sliding MAX_COUNT/MIN_COUNT keeps a deque")
     }
 
     /// Go `refreshCount4MaxMinCountSliding`.
     fn refresh_count(pr: &mut PartialResult) {
         let p = partial::<PartialResult4MaxMinCount>(pr);
-        let front = p.deque.as_ref().and_then(|deque| deque.items.front()).map(|front| (front.item.clone(), front.idxs.len()));
+        let front = p
+            .deque
+            .as_ref()
+            .and_then(|deque| deque.items.front())
+            .map(|front| (front.item.clone(), front.idxs.len()));
         (p.val, p.count) = match front {
             Some((item, count)) => (Some(item), count as i64),
             None => (None, 0),
         };
     }
 
-    fn enqueue(&self, sctx: &AggFuncUpdateContext, idx: u64, row: Row<'_>, pr: &mut PartialResult) -> Result<(), ExecError> {
-        let input = self.inner.inner.base.args[0].eval(sctx, row).map_err(ExecError::Eval)?;
+    fn enqueue(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        idx: u64,
+        row: Row<'_>,
+        pr: &mut PartialResult,
+    ) -> Result<(), ExecError> {
+        let input = self.inner.inner.base.args[0]
+            .eval(sctx, row)
+            .map_err(ExecError::Eval)?;
         if input.is_null() {
             return Ok(());
         }
@@ -316,8 +373,14 @@ impl MaxMinCountSliding {
 impl AggFunc for MaxMinCountSliding {
     /// Go `allocPartialResult4MaxMinCountSliding`.
     fn alloc_partial_result(&self) -> (PartialResult, i64) {
-        let p = PartialResult4MaxMinCount { deque: Some(MinMaxCountDeque::new(self.inner.inner.is_max)), ..Default::default() };
-        (Box::new(p), DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_SLIDING_SIZE + DEF_MAX_MIN_COUNT_DEQUE_SIZE)
+        let p = PartialResult4MaxMinCount {
+            deque: Some(MinMaxCountDeque::new(self.inner.inner.is_max)),
+            ..Default::default()
+        };
+        (
+            Box::new(p),
+            DEF_PARTIAL_RESULT_4_MAX_MIN_COUNT_SLIDING_SIZE + DEF_MAX_MIN_COUNT_DEQUE_SIZE,
+        )
     }
 
     /// Go `resetPartialResult4MaxMinCountSliding`.
@@ -329,7 +392,12 @@ impl AggFunc for MaxMinCountSliding {
         }
     }
 
-    fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let start = self.start.load(std::sync::atomic::Ordering::SeqCst);
         for (i, row) in rows_in_group.iter().enumerate() {
             self.enqueue(sctx, i as u64 + start, *row, pr)?;
@@ -338,16 +406,32 @@ impl AggFunc for MaxMinCountSliding {
         Ok(0)
     }
 
-    fn merge_partial_result(&self, sctx: &AggFuncUpdateContext, src: &mut PartialResult, dst: &mut PartialResult) -> Result<i64, ExecError> {
+    fn merge_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        src: &mut PartialResult,
+        dst: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         self.inner.merge_partial_result(sctx, src, dst)
     }
 
-    fn append_final_result_2_chunk(&self, sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final_result_2_chunk(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         self.inner.append_final_result_2_chunk(sctx, pr, chk)
     }
 
-    fn serialize_partial_result(&self, partial_result: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
-        self.inner.serialize_partial_result(partial_result, chk, spill_helper);
+    fn serialize_partial_result(
+        &self,
+        partial_result: &mut PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.inner
+            .serialize_partial_result(partial_result, chk, spill_helper);
     }
 
     fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
@@ -364,9 +448,23 @@ impl AggFunc for MaxMinCountSliding {
 }
 
 impl SlidingWindowAggFunc for MaxMinCountSliding {
-    fn slide<'a>(&self, sctx: &AggFuncUpdateContext, get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>, last_start: u64, last_end: u64, shift_start: u64, shift_end: u64, pr: &mut PartialResult) -> Result<(), ExecError> {
+    fn slide<'a>(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>,
+        last_start: u64,
+        last_end: u64,
+        shift_start: u64,
+        shift_end: u64,
+        pr: &mut PartialResult,
+    ) -> Result<(), ExecError> {
         for i in 0..shift_end {
-            self.enqueue(sctx, last_end.wrapping_add(i), get_row(last_end.wrapping_add(i))?, pr)?;
+            self.enqueue(
+                sctx,
+                last_end.wrapping_add(i),
+                get_row(last_end.wrapping_add(i))?,
+                pr,
+            )?;
         }
         if last_start.wrapping_add(shift_start) >= 1 {
             Self::deque(pr).dequeue(last_start.wrapping_add(shift_start) - 1);

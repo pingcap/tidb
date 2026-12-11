@@ -857,7 +857,11 @@ fn skip_unsupported_ddl_job_types() {
     ] {
         assert!(skipped(action), "{action}");
     }
-    for action in [A::ACTION_ALTER_TABLE_AFFINITY, A::ACTION_CREATE_TABLE, A::ACTION_TRUNCATE_TABLE] {
+    for action in [
+        A::ACTION_ALTER_TABLE_AFFINITY,
+        A::ACTION_CREATE_TABLE,
+        A::ACTION_TRUNCATE_TABLE,
+    ] {
         assert!(!skipped(action), "{action}");
     }
 }

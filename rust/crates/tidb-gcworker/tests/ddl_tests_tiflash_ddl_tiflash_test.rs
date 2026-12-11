@@ -47,7 +47,12 @@ fn table_meta(tk: &TestKit, db: &str, table: &str) -> tidb_model::TableInfo {
 }
 
 /// Go `ChangeGCSafePoint`.
-fn change_gc_safe_point(tk: &mut TestKit, at: chrono::DateTime<chrono::Local>, enable: &str, life_time: &str) {
+fn change_gc_safe_point(
+    tk: &mut TestKit,
+    at: chrono::DateTime<chrono::Local>,
+    enable: &str,
+    life_time: &str,
+) {
     let last_safe_point = at.format("%Y%m%d-%H:%M:%S %z").to_string();
     for (name, value) in [
         ("tikv_gc_safe_point", last_safe_point.as_str()),
@@ -85,7 +90,8 @@ impl Drop for TempDisableEmulatorGc {
 /// Go `gcworker.NewMockGCWorker(s.store)`.
 fn new_mock_gc_worker(tk: &mut TestKit) -> tidb_gcworker::MockGcWorker {
     let (factory, opener) = tk.session().gc_worker_parts_for_test();
-    let deps = tidb_gcworker::node::gc_worker_deps(&factory, opener.store(), Arc::new(opener.clone()));
+    let deps =
+        tidb_gcworker::node::gc_worker_deps(&factory, opener.store(), Arc::new(opener.clone()));
     tidb_gcworker::MockGcWorker::new(deps).expect("the mock GC worker")
 }
 
@@ -143,7 +149,9 @@ fn test_tiflash_no_redundant_pd_rules() {
     assert_eq!(tiflash.placement_rules_len(), total);
 
     let less_than = 40;
-    tk.must_exec(&format!("ALTER TABLE ddltiflashp ADD PARTITION (PARTITION pn VALUES LESS THAN ({less_than}))"));
+    tk.must_exec(&format!(
+        "ALTER TABLE ddltiflashp ADD PARTITION (PARTITION pn VALUES LESS THAN ({less_than}))"
+    ));
     total += 1;
     std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE_PARTITION_TABLE);
     assert_eq!(tiflash.placement_rules_len(), total);
@@ -205,7 +213,12 @@ fn test_set_placement_rule_with_gc_worker() {
     let expect_rule = make_new_rule(meta.id, 1, &["a".to_owned(), "b".to_owned()]);
     assert!(tiflash.check_placement_rule(&expect_rule));
 
-    change_gc_safe_point(&mut tk, chrono::Local::now() - chrono::Duration::hours(1), "true", "10m0s");
+    change_gc_safe_point(
+        &mut tk,
+        chrono::Local::now() - chrono::Duration::hours(1),
+        "true",
+        "10m0s",
+    );
     tk.must_exec("drop table ddltiflash_gc");
     // Run delete-range GC to remove the old KV range and its associated rules.
     gc_worker.delete_ranges(u64::MAX).unwrap();
@@ -218,7 +231,12 @@ fn test_set_placement_rule_with_gc_worker() {
 /// Go `CheckTableAvailable`.
 fn check_table_available(tk: &TestKit, count: u64) {
     let meta = table_meta(tk, "test", "ddltiflash");
-    let replica = meta.tiflash_replica.as_ref().expect("a TiFlash replica").read().clone();
+    let replica = meta
+        .tiflash_replica
+        .as_ref()
+        .expect("a TiFlash replica")
+        .read()
+        .clone();
     assert!(replica.available);
     assert_eq!(replica.count, count);
     assert!(replica.location_labels.is_empty());
@@ -243,7 +261,14 @@ fn test_tiflash_reorg_partition() {
     std::thread::sleep(poll_tiflash_interval() * ROUND_TO_BE_AVAILABLE * 3);
     check_table_available(&tk, 1);
     let meta = table_meta(&tk, "test", "ddltiflash");
-    let first_partition_id = meta.partition.as_ref().unwrap().read().definitions.snapshot()[0].id;
+    let first_partition_id = meta
+        .partition
+        .as_ref()
+        .unwrap()
+        .read()
+        .definitions
+        .snapshot()[0]
+        .id;
     let rule_name = format!("table-{first_partition_id}-r");
     assert!(tiflash.get_placement_rule(&rule_name).is_some());
 
@@ -265,7 +290,10 @@ fn test_tiflash_reorg_partition() {
             }
         }
     };
-    let fail_once = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", hook);
+    let fail_once = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        hook,
+    );
     tk.must_contain_err_msg(
         "alter table ddltiflash reorganize partition p0 into (partition p0 values less than (500000), partition p500k values less than (1000000))",
         "[ddl] add partition wait for tiflash replica to complete",
@@ -288,10 +316,18 @@ fn test_tiflash_reorg_partition() {
                     // Add the tiflash stores as peers for the new regions, to fullfil the check
                     // in checkPartitionReplica
                     let args = tidb_model::get_table_partition_args(job).unwrap().unwrap();
-                    let definitions = args.read().part_info.get().unwrap().read().definitions.snapshot();
+                    let definitions = args
+                        .read()
+                        .part_info
+                        .get()
+                        .unwrap()
+                        .read()
+                        .definitions
+                        .snapshot();
                     let stores = regions.get_all_stores();
                     for definition in definitions.iter() {
-                        let (start_key, end_key) = tidb_tablecodec::table_key::get_table_handle_key_range(definition.id);
+                        let (start_key, end_key) =
+                            tidb_tablecodec::table_key::get_table_handle_key_range(definition.id);
                         // Go's PD client encodes the keys (client-go's codec PD client).
                         let (mut start, mut end) = (Vec::new(), Vec::new());
                         tidb_codec::encode_bytes(&mut start, &start_key);
@@ -313,7 +349,10 @@ fn test_tiflash_reorg_partition() {
             }
         }
     };
-    let add_peers = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", hook);
+    let add_peers = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        hook,
+    );
     tk.must_exec("alter table ddltiflash reorganize partition p0 into (partition p0 values less than (500000), partition p500k values less than (1000000))");
     drop(add_peers);
     tk.must_exec("admin check table ddltiflash");

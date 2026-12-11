@@ -25,17 +25,17 @@
 //! coverage is the two `aggregation_test.go` cases above.
 
 use super::names;
-use tidb_expr::wrap_cast::type_of;
 use super::*;
-use tidb_expr::column::Column;
-use tidb_expr::constant::Constant;
-use tidb_exprctx::context::NoColumns;
-use tidb_expr::expression::Expression;
-use tidb_expr::scalar_function::ScalarFunction;
 use tidb_ast::CiString;
 use tidb_datatype::{
     Datum, FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_WIDTH, UNSPECIFIED_LENGTH,
 };
+use tidb_expr::column::Column;
+use tidb_expr::constant::Constant;
+use tidb_expr::expression::Expression;
+use tidb_expr::scalar_function::ScalarFunction;
+use tidb_expr::wrap_cast::type_of;
+use tidb_exprctx::context::NoColumns;
 
 fn col(unique_id: i64, code: FieldTypeCode) -> Expression {
     Expression::Column(Column::new(unique_id, FieldType::new(code)))
@@ -202,7 +202,8 @@ fn type_infer_4_avg_sum_follows_a_division_argument_through() {
         "div",
         div_ret.clone(),
         vec![div_arg(20), div_arg(5)],
-    ).unwrap();
+    )
+    .unwrap();
     let mut avg = BaseFuncDesc::new(&NoColumns, names::AVG, vec![div_node]).unwrap();
     assert_eq!(avg.ret_type.flen(), 29);
     assert_eq!(avg.ret_type.decimal(), 8);
@@ -266,7 +267,8 @@ fn type_infer_4_avg_scale() {
         arg_type.set_flen(40);
         arg_type.set_decimal(scale);
 
-        let mut avg = BaseFuncDesc::new(&ctx, names::AVG, vec![col_typed(0, arg_type.clone())]).unwrap();
+        let mut avg =
+            BaseFuncDesc::new(&ctx, names::AVG, vec![col_typed(0, arg_type.clone())]).unwrap();
         assert_eq!(avg.ret_type.code(), FieldTypeCode::NewDecimal, "{name}");
         assert_eq!(avg.ret_type.flen(), want_flen, "{name}");
         assert_eq!(avg.ret_type.decimal(), want_avg_scale, "{name}");
@@ -788,7 +790,8 @@ fn max_of_a_float_scalar_function_is_cast_to_double() {
         "ifnull",
         float_ret,
         vec![col(0, FieldTypeCode::Float), col(1, FieldTypeCode::Float)],
-    ).unwrap();
+    )
+    .unwrap();
     let d = desc(names::MAX, vec![inner]);
     assert_eq!(d.ret_type().code(), FieldTypeCode::Double);
     assert_eq!(d.ret_type().flen(), 23);
@@ -1313,7 +1316,11 @@ fn explain_renders_distinct_order_by_and_the_separator() {
 #[test]
 fn explain_agg_func_shows_the_mode_under_show_agg_mode() {
     let count = desc(names::COUNT, vec![col(0, FieldTypeCode::Long)]);
-    tidb_failpoint::enable("github.com/pingcap/tidb/pkg/expression/aggregation/show-agg-mode", "return(true)").unwrap();
+    tidb_failpoint::enable(
+        "github.com/pingcap/tidb/pkg/expression/aggregation/show-agg-mode",
+        "return(true)",
+    )
+    .unwrap();
     assert!(explain_agg_func(&tidb_exprctx::NoColumns, &count, true).starts_with("count(complete,"));
     tidb_failpoint::disable("github.com/pingcap/tidb/pkg/expression/aggregation/show-agg-mode");
 }
@@ -1329,7 +1336,10 @@ fn test_check_agg_push_down_max_min_count() {
         let mut desc = AggFuncDesc::new(
             &NoColumns,
             name,
-            vec![Expression::Column(Column::new(0, FieldType::new(tidb_datatype::FieldTypeCode::LongLong)))],
+            vec![Expression::Column(Column::new(
+                0,
+                FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            ))],
             false,
         )
         .unwrap();
@@ -1358,7 +1368,10 @@ fn test_check_agg_push_down_max_min_count() {
 
 #[test]
 fn test_base_func_infer_max_min_count_ret_type() {
-    for input in [tidb_datatype::FieldTypeCode::Double, tidb_datatype::FieldTypeCode::Bit] {
+    for input in [
+        tidb_datatype::FieldTypeCode::Double,
+        tidb_datatype::FieldTypeCode::Bit,
+    ] {
         for name in [names::MAX_COUNT, names::MIN_COUNT] {
             let desc = AggFuncDesc::new(
                 &NoColumns,
@@ -1367,7 +1380,10 @@ fn test_base_func_infer_max_min_count_ret_type() {
                 false,
             )
             .unwrap();
-            assert_eq!(desc.ret_type().code(), tidb_datatype::FieldTypeCode::LongLong);
+            assert_eq!(
+                desc.ret_type().code(),
+                tidb_datatype::FieldTypeCode::LongLong
+            );
             assert_eq!(desc.ret_type().flen(), 21);
             assert_eq!(desc.ret_type().decimal(), 0);
             assert_ne!(desc.ret_type().flags() & FieldTypeFlags::NOT_NULL, 0);

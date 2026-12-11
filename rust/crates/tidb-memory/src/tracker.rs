@@ -86,7 +86,8 @@ pub static MEM_USAGE_TOP1_TRACKER: AtomicTracker = AtomicTracker::new();
 
 /// Go `EnableGCAwareMemoryTrack` is used to turn on/off the GC-aware memory
 /// track (`tidb_enable_gc_aware_memory_track`).
-pub static ENABLE_GC_AWARE_MEMORY_TRACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static ENABLE_GC_AWARE_MEMORY_TRACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Consumption is buffered until it exceeds this (Go `TrackMemWhenExceeds`,
 /// 100MB).
@@ -210,7 +211,9 @@ impl ArbitrateHelper for TrackerArbitrationHelper {
 
     /// Go `memArbitrator.Done`: the killer's current kill-event channel.
     fn done(&self) -> Option<CancelChannel> {
-        Some(CancelChannel::from_kill_event(self.killer.get_kill_event_chan()))
+        Some(CancelChannel::from_kill_event(
+            self.killer.get_kill_event_chan(),
+        ))
     }
 }
 
@@ -377,7 +380,11 @@ impl TrackerArbitration {
             .max(big.capacity)
             .max(big.used * 1053 / 1000)
             - big.capacity;
-        if self.await_alloc.timed(extra, || big.budget.grow(extra)).is_err() {
+        if self
+            .await_alloc
+            .timed(extra, || big.budget.grow(extra))
+            .is_err()
+        {
             return false;
         }
         big.capacity += extra;
@@ -397,7 +404,11 @@ impl TrackerArbitration {
         let mut extra = (((big.used * 2783) >> 10) - big.capacity).max(align);
         extra = extra.min(profile.max_pool_alloc_unit);
         extra = extra.max(big.used - big.capacity);
-        if self.await_alloc.timed(extra, || big.budget.grow(extra)).is_err() {
+        if self
+            .await_alloc
+            .timed(extra, || big.budget.grow(extra))
+            .is_err()
+        {
             return false;
         }
         big.capacity += extra;
@@ -442,7 +453,11 @@ impl TrackerArbitration {
                 // Go `Tracker.Consume`: `addBigBudgetUsed(bs)`, and a grow
                 // only when a positive delta crosses the threshold.
                 big.used += delta;
-                if enforce && delta > 0 && big.used > big.grow_threshold && !self.grow_big_budget(big) {
+                if enforce
+                    && delta > 0
+                    && big.used > big.grow_threshold
+                    && !self.grow_big_budget(big)
+                {
                     self.helper.stop(ArbitratorStopReason::StandardCancel);
                 }
                 self.helper.heap_inuse.store(big.used, SeqCst);
@@ -482,7 +497,11 @@ impl TrackerArbitration {
 /// Go's `mu.children` map, keyed by label. A fixed hasher: the map is
 /// created with every tracker, and std's random one reads thread-local keys
 /// each time (Go's map is nil until the first child attaches).
-type Children = HashMap<i64, Vec<Arc<Tracker>>, std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>>;
+type Children = HashMap<
+    i64,
+    Vec<Arc<Tracker>>,
+    std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>,
+>;
 
 /// The hierarchical memory tracker (Go `Tracker`). Always used behind an
 /// [`Arc`], mirroring Go's `*Tracker`.
@@ -614,13 +633,8 @@ impl Tracker {
             killer: Arc::clone(&killer),
             heap_inuse: AtomicI64::new(0),
         });
-        let context = ArbitrationContext::new(
-            None,
-            Some(helper.clone()),
-            priority,
-            wait_averse,
-            true,
-        );
+        let context =
+            ArbitrationContext::new(None, Some(helper.clone()), priority, wait_averse, true);
         let registration = Arc::new(TrackerArbitration {
             arbitrator,
             uid,
@@ -675,18 +689,25 @@ impl Tracker {
     /// Go `MemArbitration` returns the time cost of memory arbitration.
     #[must_use]
     pub fn mem_arbitration(&self) -> std::time::Duration {
-        lock_unpoison(&self.await_alloc).as_ref().map_or(std::time::Duration::ZERO, |await_alloc| {
-            std::time::Duration::from_nanos(await_alloc.total_dur.load(SeqCst).max(0) as u64)
-        })
+        lock_unpoison(&self.await_alloc)
+            .as_ref()
+            .map_or(std::time::Duration::ZERO, |await_alloc| {
+                std::time::Duration::from_nanos(await_alloc.total_dur.load(SeqCst).max(0) as u64)
+            })
     }
 
     /// Go `WaitArbitrate` returns the start time (Unix nanoseconds) and size
     /// of the allocation attempt in progress.
     #[must_use]
     pub fn wait_arbitrate(&self) -> (i64, i64) {
-        lock_unpoison(&self.await_alloc).as_ref().map_or((0, 0), |await_alloc| {
-            (await_alloc.start_utime.load(SeqCst), await_alloc.size.load(SeqCst))
-        })
+        lock_unpoison(&self.await_alloc)
+            .as_ref()
+            .map_or((0, 0), |await_alloc| {
+                (
+                    await_alloc.start_utime.load(SeqCst),
+                    await_alloc.size.load(SeqCst),
+                )
+            })
     }
 
     /// Go `CheckBytesLimit` (test helper).
@@ -1027,7 +1048,11 @@ impl Tracker {
 
     /// Buffers consumption, flushing at `TRACK_MEM_WHEN_EXCEEDS` (Go
     /// `BufferedConsume`; single-threaded by contract).
-    pub fn buffered_consume(self: &Arc<Self>, buffered: &mut i64, bytes: i64) -> Result<(), crate::KillStop> {
+    pub fn buffered_consume(
+        self: &Arc<Self>,
+        buffered: &mut i64,
+        bytes: i64,
+    ) -> Result<(), crate::KillStop> {
         *buffered += bytes;
         if *buffered >= TRACK_MEM_WHEN_EXCEEDS {
             let flushed = std::mem::take(buffered);
@@ -1314,15 +1339,30 @@ mod tests {
         let observed = await_alloc.timed(4096, || {
             std::thread::sleep(std::time::Duration::from_millis(5));
             (
-                await_alloc.start_utime.load(std::sync::atomic::Ordering::SeqCst),
+                await_alloc
+                    .start_utime
+                    .load(std::sync::atomic::Ordering::SeqCst),
                 await_alloc.size.load(std::sync::atomic::Ordering::SeqCst),
             )
         });
         assert!(observed.0 > 0);
         assert_eq!(observed.1, 4096);
-        assert_eq!(await_alloc.start_utime.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(await_alloc.size.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(await_alloc.total_dur.load(std::sync::atomic::Ordering::SeqCst) >= 5_000_000);
+        assert_eq!(
+            await_alloc
+                .start_utime
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            await_alloc.size.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(
+            await_alloc
+                .total_dur
+                .load(std::sync::atomic::Ordering::SeqCst)
+                >= 5_000_000
+        );
     }
     use std::sync::mpsc;
     use std::time::Duration;
@@ -1456,10 +1496,19 @@ mod tests {
         leaf.consume(10).unwrap();
         root.killer.send_kill_signal(KillSignal::QueryInterrupted);
 
-        assert!(leaf.consume(200).is_err(), "a positive consumption reports the kill");
+        assert!(
+            leaf.consume(200).is_err(),
+            "a positive consumption reports the kill"
+        );
         assert_eq!(root.bytes_consumed(), 210, "the bytes are accounted first");
-        assert!(!hard_action.called(), "the kill leaves before the limit actions run");
-        assert!(leaf.consume(-200).is_ok(), "a release never checks the killer");
+        assert!(
+            !hard_action.called(),
+            "the kill leaves before the limit actions run"
+        );
+        assert!(
+            leaf.consume(-200).is_ok(),
+            "a release never checks the killer"
+        );
         leaf.release(5);
         assert_eq!(root.bytes_consumed(), 5);
     }
@@ -1565,9 +1614,13 @@ mod tests {
         tracker.attach_to_global_tracker(&parent);
 
         let mut buffered = 0_i64;
-        tracker.buffered_consume(&mut buffered, TRACK_MEM_WHEN_EXCEEDS / 2).unwrap();
+        tracker
+            .buffered_consume(&mut buffered, TRACK_MEM_WHEN_EXCEEDS / 2)
+            .unwrap();
         assert_eq!(tracker.bytes_consumed(), 0);
-        tracker.buffered_consume(&mut buffered, TRACK_MEM_WHEN_EXCEEDS / 2).unwrap();
+        tracker
+            .buffered_consume(&mut buffered, TRACK_MEM_WHEN_EXCEEDS / 2)
+            .unwrap();
         assert_eq!(tracker.bytes_consumed(), TRACK_MEM_WHEN_EXCEEDS);
 
         let mut buffered_release = 0_i64;

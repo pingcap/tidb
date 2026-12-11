@@ -20,12 +20,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Wake, Waker};
 
-use tidb_kv::rpc::{
-    go_max_procs, query_worker_runtime, wait_with_call};
+use tidb_kv::rpc::{go_max_procs, query_worker_runtime, wait_with_call};
 
-use tidb_kv::Response;
 use tidb_kv::QueryResponseError;
 use tidb_kv::QueryResultSubset;
+use tidb_kv::Response;
 
 pub(crate) trait CopTaskSource: tidb_kv::Response {
     fn try_next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError>;
@@ -148,14 +147,19 @@ impl tidb_memory::ActionOnExceed for RateLimitAction {
             self.set_enabled(false);
             tidb_logutil::bg_logger().info(
                 "memory exceeds quota, rateLimitAction delegate to fallback action",
-                &[tidb_log::Field::new("total token count", tidb_log::Value::U64(self.total_token_num as u64))],
+                &[tidb_log::Field::new(
+                    "total token count",
+                    tidb_log::Value::U64(self.total_token_num as u64),
+                )],
             );
             drop(cond);
             self.base.trigger_fall_back_action(tracker);
             return;
         }
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/testRateLimitActionMockConsumeAndAssert")
-            .is_some_and(|val| val.bool())
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/store/copr/testRateLimitActionMockConsumeAndAssert",
+        )
+        .is_some_and(|val| val.bool())
             && cond.trigger_count_for_test + cond.remaining_token_num != self.total_token_num
         {
             panic!("triggerCount + remainingTokenNum not equal to totalTokenNum");
@@ -165,8 +169,14 @@ impl tidb_memory::ActionOnExceed for RateLimitAction {
             &[
                 tidb_log::Field::new("consumed", tidb_log::Value::I64(tracker.bytes_consumed())),
                 tidb_log::Field::new("quota", tidb_log::Value::I64(tracker.get_bytes_limit())),
-                tidb_log::Field::new("total token count", tidb_log::Value::U64(self.total_token_num as u64)),
-                tidb_log::Field::new("remaining token count", tidb_log::Value::U64(cond.remaining_token_num as u64)),
+                tidb_log::Field::new(
+                    "total token count",
+                    tidb_log::Value::U64(self.total_token_num as u64),
+                ),
+                tidb_log::Field::new(
+                    "remaining token count",
+                    tidb_log::Value::U64(cond.remaining_token_num as u64),
+                ),
             ],
         );
         cond.exceeded = true;
@@ -244,7 +254,8 @@ impl<R: tidb_kv::Response> CopIterator<R> {
             let action = Arc::new(RateLimitAction::new(tokens));
             let (tracker, enabled) = &session_mem_tracker;
             if let (Some(tracker), true) = (tracker, *enabled) {
-                tracker.fallback_old_and_set_new_action(Arc::clone(&action) as tidb_memory::ArcAction);
+                tracker
+                    .fallback_old_and_set_new_action(Arc::clone(&action) as tidb_memory::ArcAction);
             }
             action.set_enabled(*enabled);
             action
@@ -340,7 +351,8 @@ impl<R: CopTaskSource> CopIterator<R> {
                     else {
                         unreachable!()
                     };
-                    self.driver = Driver::Concurrent(start(source, true, self.action_on_exceed.clone()));
+                    self.driver =
+                        Driver::Concurrent(start(source, true, self.action_on_exceed.clone()));
                 }
             }
         } else if !matches!(&result, Err(QueryResponseError::Pending)) {
@@ -368,7 +380,8 @@ impl<R: CopTaskSource> tidb_kv::Response for CopIterator<R> {
         let result = self.next_response();
         // Go's deferred `ticase-4170`: the iterator returns no response.
         if !matches!(&result, Ok(Some(_)) | Err(QueryResponseError::Pending))
-            && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ticase-4170").is_some_and(|val| val.bool())
+            && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ticase-4170")
+                .is_some_and(|val| val.bool())
         {
             if let Some(tracker) = &self.mem_tracker {
                 let _ = tracker.consume(10 * super::MOCK_RESPONSE_SIZE_FOR_TEST);
@@ -403,7 +416,6 @@ impl<R: CopTaskSource> tidb_kv::Response for CopIterator<R> {
         stats
     }
 }
-
 
 impl<R: tidb_kv::Response> Drop for CopIterator<R> {
     fn drop(&mut self) {
@@ -483,7 +495,9 @@ struct WorkerExit<R>(Arc<WorkerGroup<R>>);
 impl<R> Drop for WorkerExit<R> {
     /// Go `copIteratorWorker.run`'s defer.
     fn drop(&mut self) {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ticase-4169").is_some_and(|val| val.bool()) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ticase-4169")
+            .is_some_and(|val| val.bool())
+        {
             if let Some(tracker) = &self.0.mem_tracker {
                 let _ = tracker.consume(10 * super::MOCK_RESPONSE_SIZE_FOR_TEST);
                 let _ = tracker.consume(10 * super::MOCK_RESPONSE_SIZE_FOR_TEST);
@@ -755,24 +769,34 @@ async fn run_worker<R: CopWorkerSource + Send + 'static>(
                 Err(QueryResponseError::Pending) => match spin_pending(&mut source) {
                     Err(QueryResponseError::Pending) => completed.await,
                     Ok(Some(row)) => {
-                        if !group.send_row(index, (Ok(row), source.take_response_charge())).await {
+                        if !group
+                            .send_row(index, (Ok(row), source.take_response_charge()))
+                            .await
+                        {
                             break;
                         }
                     }
                     Ok(None) => break,
                     Err(error) => {
-                        group.send_row(index, (Err(error), source.take_response_charge())).await;
+                        group
+                            .send_row(index, (Err(error), source.take_response_charge()))
+                            .await;
                         break;
                     }
                 },
                 Ok(Some(row)) => {
-                    if !group.send_row(index, (Ok(row), source.take_response_charge())).await {
+                    if !group
+                        .send_row(index, (Ok(row), source.take_response_charge()))
+                        .await
+                    {
                         break;
                     }
                 }
                 Ok(None) => break,
                 Err(error) => {
-                    group.send_row(index, (Err(error), source.take_response_charge())).await;
+                    group
+                        .send_row(index, (Err(error), source.take_response_charge()))
+                        .await;
                     break;
                 }
             }
@@ -829,7 +853,6 @@ impl<R: CopTaskSource + Send + 'static> tidb_kv::Response for ConcurrentResponse
     }
 }
 
-
 impl<R: CopTaskSource + Send + 'static> Drop for ConcurrentResponse<R> {
     fn drop(&mut self) {
         self.group.close();
@@ -840,8 +863,13 @@ impl<R: CopTaskSource + Send + 'static> Drop for ConcurrentResponse<R> {
 /// smallTaskConcurrency` tokens, twice that under keep-order except for
 /// internal TTL scans (Go 7e6543dfffb), which paginate in key order with a
 /// small LIMIT and must not leave unconsumed next-region tasks on TiKV.
-fn send_rate_capacity(keep_order: bool, request_source: &tidb_kv::RequestSource, concurrency: usize) -> usize {
-    let internal_ttl = request_source.internal && request_source.source_type == tidb_kv::INTERNAL_TXN_TTL;
+fn send_rate_capacity(
+    keep_order: bool,
+    request_source: &tidb_kv::RequestSource,
+    concurrency: usize,
+) -> usize {
+    let internal_ttl =
+        request_source.internal && request_source.source_type == tidb_kv::INTERNAL_TXN_TTL;
     if keep_order && !internal_ttl {
         2 * concurrency
     } else {
@@ -934,13 +962,17 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
     for (index, wake) in group.worker_wakes.iter().enumerate() {
         // Go's `copIteratorWorker` goroutines inherit the statement's
         // profiler labels.
-        drop(runtime.spawn(tidb_cpuprofile::labels::inherit_future(run_worker(
-            WorkerExit(Arc::clone(&group)),
-            Arc::clone(wake),
-            usize::from(index >= normal_workers),
-        ))));
+        drop(
+            runtime.spawn(tidb_cpuprofile::labels::inherit_future(run_worker(
+                WorkerExit(Arc::clone(&group)),
+                Arc::clone(wake),
+                usize::from(index >= normal_workers),
+            ))),
+        );
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ticase-4171").is_some_and(|val| val.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ticase-4171")
+        .is_some_and(|val| val.bool())
+    {
         if let Some(tracker) = &mem_tracker {
             let _ = tracker.consume(10 * super::MOCK_RESPONSE_SIZE_FOR_TEST);
             let _ = tracker.consume(10 * super::MOCK_RESPONSE_SIZE_FOR_TEST);
@@ -1004,7 +1036,6 @@ mod tests {
         }
     }
 
-
     impl CopTaskSource for PendingSource {
         fn try_next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
             self.polls += 1;
@@ -1024,7 +1055,11 @@ mod tests {
         }
 
         fn call(&self) -> tidb_gocontext::Context {
-            tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(1)).0
+            tidb_gocontext::Context::with_timeout(
+                &tidb_gocontext::Context::background(),
+                Duration::from_secs(1),
+            )
+            .0
         }
 
         fn cancel_scope(&self) -> Arc<tidb_kv::CancelHandle> {
@@ -1078,9 +1113,21 @@ mod tests {
         };
         for (name, request_source, want) in [
             ("external-keep-order", source(false, ""), 2),
-            ("internal-non-ttl-keep-order", source(true, tidb_kv::INTERNAL_TXN_STATS), 2),
-            ("internal-ttl-keep-order", source(true, tidb_kv::INTERNAL_TXN_TTL), 1),
-            ("external-ttl-type-keep-order", source(false, tidb_kv::INTERNAL_TXN_TTL), 2),
+            (
+                "internal-non-ttl-keep-order",
+                source(true, tidb_kv::INTERNAL_TXN_STATS),
+                2,
+            ),
+            (
+                "internal-ttl-keep-order",
+                source(true, tidb_kv::INTERNAL_TXN_TTL),
+                1,
+            ),
+            (
+                "external-ttl-type-keep-order",
+                source(false, tidb_kv::INTERNAL_TXN_TTL),
+                2,
+            ),
         ] {
             assert_eq!(send_rate_capacity(true, &request_source, 1), want, "{name}");
         }
@@ -1095,7 +1142,10 @@ mod tests {
         let action = RateLimitAction::new(3);
         action.set_fallback(Some(Arc::clone(&fallback) as tidb_memory::ArcAction));
         action.set_enabled(true);
-        assert!(!action.destroy_token_if_needed(), "no round is exceeded yet");
+        assert!(
+            !action.destroy_token_if_needed(),
+            "no round is exceeded yet"
+        );
         action.action(&tracker);
         action.action(&tracker);
         assert!(action.destroy_token_if_needed());
@@ -1108,7 +1158,11 @@ mod tests {
         assert_eq!(fallback.acted.load(Ordering::SeqCst), 1);
         assert!(!action.destroy_token_if_needed());
         action.action(&tracker);
-        assert_eq!(fallback.acted.load(Ordering::SeqCst), 2, "a disabled action falls back");
+        assert_eq!(
+            fallback.acted.load(Ordering::SeqCst),
+            2,
+            "a disabled action falls back"
+        );
     }
 
     #[test]

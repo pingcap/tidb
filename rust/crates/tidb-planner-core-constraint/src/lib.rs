@@ -131,7 +131,8 @@ mod tests {
             name,
             FieldType::new(FieldTypeCode::Tiny),
             arguments,
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     fn not_is_null(column: Column) -> Expression {

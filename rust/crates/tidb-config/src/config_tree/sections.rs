@@ -403,7 +403,10 @@ mod tests {
         let ru = RuV2Config::default();
         assert_eq!(ru.report_mode, RU_REPORT_MODE_RESULT);
         assert_eq!(ru.stmt_weights, tidb_resourcegroup_ruv2::default_weights());
-        assert_eq!(ru.ddl_weights, tidb_resourcegroup_ruv2::default_ddl_weights());
+        assert_eq!(
+            ru.ddl_weights,
+            tidb_resourcegroup_ruv2::default_ddl_weights()
+        );
 
         let ppc = PreparedPlanCache::default();
         assert!(ppc.enabled);
@@ -448,6 +451,9 @@ write-key = 1.5
         assert_eq!(ru.stmt_weights.write_key, 1.5);
         // Unspecified fields keep defaults.
         assert_eq!(ru.stmt_weights.cpu_work, 1.0);
-        assert_eq!(ru.ddl_weights, tidb_resourcegroup_ruv2::default_ddl_weights());
+        assert_eq!(
+            ru.ddl_weights,
+            tidb_resourcegroup_ruv2::default_ddl_weights()
+        );
     }
 }

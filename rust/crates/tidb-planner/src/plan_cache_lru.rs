@@ -38,7 +38,11 @@ impl Hasher for PlanCacheFnvHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = if self.0 == 0 { 0xcbf29ce484222325 } else { self.0 };
+        let mut h = if self.0 == 0 {
+            0xcbf29ce484222325
+        } else {
+            self.0
+        };
         for &b in bytes {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x100000001b3);
@@ -506,8 +510,8 @@ mod tests {
     #[test]
     fn replacement_updates_accounting_without_memory_pressure_eviction() {
         use std::sync::{
-            Arc,
             atomic::{AtomicU64, Ordering},
+            Arc,
         };
         let used = Arc::new(AtomicU64::new(0));
         let probe = Arc::clone(&used);

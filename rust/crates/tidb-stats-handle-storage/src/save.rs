@@ -23,8 +23,8 @@ use tidb_stats_handle_util::{exec_rows, get_start_ts, StatsSessionContext};
 
 use crate::cluster_stats_load::{ClusterStatsItem, ClusterTableStats};
 use crate::cluster_stats_write::{convert_bound_to_blob, save_stats_item_sql, LastAnalyzedAt};
-use tidb_model::ColumnInfo;
 use tidb_model::table_info::TableInfo;
+use tidb_model::ColumnInfo;
 
 /// Go `statistics.Version2`.
 pub const STATS_VERSION_2: i64 = 2;
@@ -84,12 +84,17 @@ pub fn save_analyze_result_to_storage<C: StatsSessionContext + ?Sized>(
     let need_dump_fms = results.is_partition;
     let table_id = stats.table_id;
     let version = get_start_ts(sctx)?;
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/storage/saveAnalyzeResultToStorageErr")
-        .is_some_and(|value| value.bool())
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/statistics/handle/storage/saveAnalyzeResultToStorageErr",
+    )
+    .is_some_and(|value| value.bool())
     {
         return Err(SqlExecError::from("mock save analyze result error"));
     }
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/statistics/handle/storage/saveAnalyzeResultToStorage", &mut ());
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/statistics/handle/storage/saveAnalyzeResultToStorage",
+        &mut (),
+    );
     let result_count = stats.row_count as i64;
     // 1. Save mysql.stats_meta.
     // Lock this row to prevent writing of concurrent analyze; the fake
@@ -150,13 +155,18 @@ pub fn save_analyze_result_to_storage<C: StatsSessionContext + ?Sized>(
     } else {
         // 1-3. A normal v2 analyze over an existing row.
         let logger = tidb_stats_handle_logutil::stats_logger();
-        let modify_cnt = cur_modify_cnt.wrapping_sub(results.base_modify_count).max(0);
+        let modify_cnt = cur_modify_cnt
+            .wrapping_sub(results.base_modify_count)
+            .max(0);
         logger.info(
             "incrementally update modifyCount",
             &[
                 tidb_log::Field::new("tableID", tidb_log::Value::I64(table_id)),
                 tidb_log::Field::new("curModifyCnt", tidb_log::Value::I64(cur_modify_cnt)),
-                tidb_log::Field::new("results.BaseModifyCnt", tidb_log::Value::I64(results.base_modify_count)),
+                tidb_log::Field::new(
+                    "results.BaseModifyCnt",
+                    tidb_log::Value::I64(results.base_modify_count),
+                ),
                 tidb_log::Field::new("modifyCount", tidb_log::Value::I64(modify_cnt)),
             ],
         );
@@ -171,7 +181,10 @@ pub fn save_analyze_result_to_storage<C: StatsSessionContext + ?Sized>(
                     tidb_log::Field::new("tableID", tidb_log::Value::I64(table_id)),
                     tidb_log::Field::new("curCnt", tidb_log::Value::I64(cur_cnt)),
                     tidb_log::Field::new("results.Count", tidb_log::Value::I64(result_count)),
-                    tidb_log::Field::new("results.BaseCount", tidb_log::Value::I64(results.base_count)),
+                    tidb_log::Field::new(
+                        "results.BaseCount",
+                        tidb_log::Value::I64(results.base_count),
+                    ),
                     tidb_log::Field::new("count", tidb_log::Value::I64(cnt)),
                 ],
             );
@@ -456,7 +469,8 @@ pub fn insert_col_stats_2_kv<C: StatsSessionContext + ?Sized>(
             continue;
         }
         has_stats_update = true;
-        let bound = convert_bound_to_blob(&value).map_err(|error| Box::new(error) as SqlExecError)?;
+        let bound =
+            convert_bound_to_blob(&value).map_err(|error| Box::new(error) as SqlExecError)?;
         let bound = bound.go_bytes();
         // The one bucket of this column: the default value.
         exec(

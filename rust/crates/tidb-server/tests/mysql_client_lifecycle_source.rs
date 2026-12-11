@@ -5,20 +5,23 @@
 
 #![allow(missing_docs)]
 
-use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::collections::VecDeque;
 use std::fs;
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 
 use sha1::{Digest, Sha1};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_executor::ddl_exec::WriteOutcome;
+use tidb_executor::stmt_ctx_build::ResultMaterializationAuthority;
 use tidb_executor::StatementMemory;
-use tidb_vardef::OomAction;
+use tidb_format_textrow::TYPE_LONGLONG;
 use tidb_planner::transaction_control::{classify_transaction_control, TransactionControl};
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
+use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::command::COM_INIT_DB;
 use tidb_server::command::COM_PING;
 use tidb_server::command::COM_QUERY;
@@ -29,16 +32,17 @@ use tidb_server::command::COM_STMT_FETCH;
 use tidb_server::command::COM_STMT_PREPARE;
 use tidb_server::command::COM_STMT_RESET;
 use tidb_server::command::COM_STMT_SEND_LONG_DATA;
-use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
+use tidb_server::{
+    serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit,
+    ConnectionTracker, GeneralExecuteOutcome, PreparedGeneral, QueryResult, QuerySession,
+    QuerySessionFactory, ResultSetSource, SessionContext,
+};
 use tidb_server_internal_column::TYPE_BLOB;
-use tidb_format_textrow::TYPE_LONGLONG;
-use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, GeneralExecuteOutcome, PreparedGeneral, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
+use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_vardef::OomAction;
 use tidb_variable::wire_status::WireStatus;
 use tidb_variable::wire_status::SERVER_STATUS_IN_TRANS;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
-use tidb_executor::ddl_exec::WriteOutcome;
-use tidb_executor::stmt_ctx_build::ResultMaterializationAuthority;
-use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
@@ -62,10 +66,7 @@ struct Rows {
 }
 
 impl ResultSetSource for Rows {
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn next_batch(&mut self, max_rows: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
         Ok((0..max_rows).map_while(|_| self.rows.pop_front()).collect())
     }
 
@@ -483,10 +484,7 @@ struct PreparedRows {
 }
 
 impl ResultSetSource for PreparedRows {
-    fn next_batch(
-        &mut self,
-        _max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn next_batch(&mut self, _max_rows: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
         self.lifecycle.lock().unwrap().next_batches += 1;
         Ok(self
             .value
@@ -622,10 +620,7 @@ struct CursorEncodingRows {
 }
 
 impl ResultSetSource for CursorEncodingRows {
-    fn next_batch(
-        &mut self,
-        _max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn next_batch(&mut self, _max_rows: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
         if std::mem::replace(&mut self.emitted, true) {
             return Ok(Vec::new());
         }
@@ -792,10 +787,7 @@ struct CursorReaderFailureRows {
 }
 
 impl ResultSetSource for CursorReaderFailureRows {
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn next_batch(&mut self, max_rows: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
         Ok((0..max_rows.max(1))
             .map_while(|_| self.rows.pop_front())
             .collect())
@@ -1899,7 +1891,6 @@ impl TransactionSession {
             ))),
         }
     }
-
 }
 
 struct TransactionFactory;
@@ -2131,8 +2122,9 @@ impl BoundValue {
     fn of(value: &tidb_param::PreparedValue) -> Self {
         match value {
             tidb_param::PreparedValue::SignedLongLong(value) => Self::Int(*value),
-            tidb_param::PreparedValue::String(bytes)
-            | tidb_param::PreparedValue::Bytes(bytes) => Self::Bytes(bytes.clone()),
+            tidb_param::PreparedValue::String(bytes) | tidb_param::PreparedValue::Bytes(bytes) => {
+                Self::Bytes(bytes.clone())
+            }
             tidb_param::PreparedValue::Null => Self::Null,
             other => panic!("unexpected long-data test parameter {other:?}"),
         }
@@ -2167,7 +2159,11 @@ impl QuerySession for LongDataSession {
     }
 
     fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
-        Ok(PreparedGeneral::new(sql.to_owned(), sql.matches('?').count(), Vec::new()))
+        Ok(PreparedGeneral::new(
+            sql.to_owned(),
+            sql.matches('?').count(),
+            Vec::new(),
+        ))
     }
 
     fn execute_general<'a>(
@@ -2713,9 +2709,18 @@ impl QuerySession for LastStatementSession {
 
     /// A text that parses to no statement splits into none (Go
     /// `handleQuery`'s `len(stmts) == 0`).
-    fn split_statements(&mut self, sql: &str, _client_multi_statements: bool) -> Result<Vec<String>, SqlQueryError> {
-        let statements = tidb_parser::parse_multi(sql).map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
-        Ok(if statements.is_empty() { Vec::new() } else { vec![sql.to_owned()] })
+    fn split_statements(
+        &mut self,
+        sql: &str,
+        _client_multi_statements: bool,
+    ) -> Result<Vec<String>, SqlQueryError> {
+        let statements = tidb_parser::parse_multi(sql)
+            .map_err(|error| SqlQueryError::unknown(format!("{error:?}")))?;
+        Ok(if statements.is_empty() {
+            Vec::new()
+        } else {
+            vec![sql.to_owned()]
+        })
     }
 }
 
@@ -2827,10 +2832,18 @@ fn test_stmt_send_long_data_max_allowed_packet() {
 
     let statement_id = prepare_long_data_insert(&mut client, &mut reader);
     for chunk in [vec![b'a'; 600], vec![b'a'; 424]] {
-        write_packet(&mut client, 0, &send_long_data_command(statement_id, 1, &chunk));
+        write_packet(
+            &mut client,
+            0,
+            &send_long_data_command(statement_id, 1, &chunk),
+        );
     }
     // 1024 bytes are within the limit; one more byte passes it.
-    write_packet(&mut client, 0, &send_long_data_command(statement_id, 1, b"c"));
+    write_packet(
+        &mut client,
+        0,
+        &send_long_data_command(statement_id, 1, b"c"),
+    );
     assert_no_pending_packet(&timeout_side, &mut reader, "after the oversized chunk");
 
     let mut execute = vec![COM_STMT_EXECUTE];
@@ -2846,13 +2859,24 @@ fn test_stmt_send_long_data_max_allowed_packet() {
     let error = reader.read_packet().unwrap();
     assert_eq!(error[0], 0xff, "EXECUTE must return an ERR packet");
     assert_eq!(u16::from_le_bytes([error[1], error[2]]), 1153);
-    assert!(bound.lock().unwrap().is_empty(), "the oversized parameter skips the write");
+    assert!(
+        bound.lock().unwrap().is_empty(),
+        "the oversized parameter skips the write"
+    );
 
     // RESET by EXECUTE: a parameter within the limit binds again.
-    write_packet(&mut client, 0, &send_long_data_command(statement_id, 1, &vec![b'd'; 1000]));
+    write_packet(
+        &mut client,
+        0,
+        &send_long_data_command(statement_id, 1, &vec![b'd'; 1000]),
+    );
     write_packet(&mut client, 0, &execute);
     reader.set_sequence(1);
-    assert_eq!(reader.read_packet().unwrap()[0], 0, "EXECUTE after RESET succeeds");
+    assert_eq!(
+        reader.read_packet().unwrap()[0],
+        0,
+        "EXECUTE after RESET succeeds"
+    );
     assert_eq!(bound.lock().unwrap().len(), 1);
     write_packet(&mut client, 0, &[COM_QUIT]);
     worker.join().unwrap();

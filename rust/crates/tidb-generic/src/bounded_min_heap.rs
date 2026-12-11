@@ -165,9 +165,8 @@ mod tests {
     fn into_sorted_slice_moves_items_and_preserves_ties() {
         struct Item(i32, &'static str);
 
-        let mut heap = BoundedMinHeap::new(3, Some(|a: &Item, b: &Item| {
-            int_comparator(&a.0, &b.0)
-        }));
+        let mut heap =
+            BoundedMinHeap::new(3, Some(|a: &Item, b: &Item| int_comparator(&a.0, &b.0)));
         heap.add(Item(1, "first"));
         heap.add(Item(1, "second"));
         heap.add(Item(2, "highest"));

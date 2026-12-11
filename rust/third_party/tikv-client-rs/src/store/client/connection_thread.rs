@@ -160,12 +160,12 @@ async fn transport(
         connector.connect_channels_with_count(&identity.address, 1),
     )
     .await
-        .map_err(|_| {
-            shared.wrap_connection_error(Error::GrpcAPI(tonic::Status::deadline_exceeded(
-                "connection-local read transport dial timed out",
-            )))
-        })?
-        .map_err(|error| shared.wrap_connection_error(error))?;
+    .map_err(|_| {
+        shared.wrap_connection_error(Error::GrpcAPI(tonic::Status::deadline_exceeded(
+            "connection-local read transport dial timed out",
+        )))
+    })?
+    .map_err(|error| shared.wrap_connection_error(error))?;
     client.event_listener = Arc::clone(&shared.event_listener);
     client.store_metrics = Arc::clone(&shared.store_metrics);
     // A shared pool's invalidation applies to its private transport too. An

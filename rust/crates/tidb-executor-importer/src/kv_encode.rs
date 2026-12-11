@@ -6,7 +6,9 @@
 use tidb_datatype::{Datum, FieldTypeFlags};
 use tidb_expr::expression::Expression;
 use tidb_lightning_backend_encode::EncodingConfig;
-use tidb_lightning_backend_kv::{AllocatorType, BaseKVEncoder, EncodeError, Pairs, PanickingAllocators};
+use tidb_lightning_backend_kv::{
+    AllocatorType, BaseKVEncoder, EncodeError, Pairs, PanickingAllocators,
+};
 use tidb_model::{ColumnInfo, TableInfo};
 
 use super::{FieldMapping, LoadDataController};
@@ -30,8 +32,12 @@ fn create_col_assign_simple_exprs(
     assignments
         .iter()
         .map(|a| {
-            tidb_expr::simple_expr::build_simple_expr(&resolver, &a.value, &tidb_expr::simple_expr::BuildOptions::default())
-                .map_err(|e| EncodeError::Other(e.to_string()))
+            tidb_expr::simple_expr::build_simple_expr(
+                &resolver,
+                &a.value,
+                &tidb_expr::simple_expr::BuildOptions::default(),
+            )
+            .map_err(|e| EncodeError::Other(e.to_string()))
         })
         .collect()
 }
@@ -48,7 +54,13 @@ impl TableKVEncoder {
         allocators: PanickingAllocators,
     ) -> Result<Self, EncodeError> {
         let insert_columns = ctrl.insert_columns.iter().map(offset_of).collect();
-        Self::new_inner(config, &ctrl.ast_args.column_assignments, ctrl.field_mappings.clone(), insert_columns, allocators)
+        Self::new_inner(
+            config,
+            &ctrl.ast_args.column_assignments,
+            ctrl.field_mappings.clone(),
+            insert_columns,
+            allocators,
+        )
     }
 
     /// Go `NewTableKVEncoderForDupResolve`: every visible column, in order,
@@ -59,8 +71,17 @@ impl TableKVEncoder {
         allocators: PanickingAllocators,
     ) -> Result<Self, EncodeError> {
         let (mappings, _) = super::table_vis_cols_2_field_mappings(&ctrl.table);
-        let insert_columns = mappings.iter().filter_map(|m| m.column.as_ref().map(offset_of)).collect();
-        Self::new_inner(config, &ctrl.ast_args.column_assignments, mappings, insert_columns, allocators)
+        let insert_columns = mappings
+            .iter()
+            .filter_map(|m| m.column.as_ref().map(offset_of))
+            .collect();
+        Self::new_inner(
+            config,
+            &ctrl.ast_args.column_assignments,
+            mappings,
+            insert_columns,
+            allocators,
+        )
     }
 
     fn new_inner(
@@ -72,7 +93,12 @@ impl TableKVEncoder {
     ) -> Result<Self, EncodeError> {
         let base = BaseKVEncoder::new(config, allocators)?;
         let column_assignments = create_col_assign_simple_exprs(&base, assignments)?;
-        Ok(Self { base, column_assignments, field_mappings, insert_columns })
+        Ok(Self {
+            base,
+            column_assignments,
+            field_mappings,
+            insert_columns,
+        })
     }
 
     /// The embedded `BaseKVEncoder`.
@@ -95,7 +121,11 @@ impl TableKVEncoder {
     }
 
     /// Go `parserData2TableData`.
-    fn parser_data_2_table_data(&mut self, parser_data: &[Datum], row_id: i64) -> Result<(Vec<Datum>, Option<i64>), EncodeError> {
+    fn parser_data_2_table_data(
+        &mut self,
+        parser_data: &[Datum],
+        row_id: i64,
+    ) -> Result<(Vec<Datum>, Option<i64>), EncodeError> {
         let mut row = Vec::with_capacity(self.insert_columns.len());
         let session = self.base.session();
         let set_var = |name: &str, col: Option<&Datum>| match col {
@@ -115,8 +145,12 @@ impl TableKVEncoder {
                     continue;
                 };
                 let info = col.read();
-                if is_type_time(&info.field_type) && info.field_type.flags() & FieldTypeFlags::NOT_NULL != 0 {
-                    row.push(Datum::Time(tidb_datatype::Time::current(time_type_of(&info.field_type))));
+                if is_type_time(&info.field_type)
+                    && info.field_type.flags() & FieldTypeFlags::NOT_NULL != 0
+                {
+                    row.push(Datum::Time(tidb_datatype::Time::current(time_type_of(
+                        &info.field_type,
+                    ))));
                     continue;
                 }
                 row.push(Datum::Null);
@@ -124,23 +158,31 @@ impl TableKVEncoder {
                 continue;
             }
             if col.is_none() {
-                set_var(mapping.user_var.as_deref().unwrap_or_default(), Some(&parser_data[i]));
+                set_var(
+                    mapping.user_var.as_deref().unwrap_or_default(),
+                    Some(&parser_data[i]),
+                );
                 continue;
             }
             row.push(parser_data[i].clone());
         }
         let ctx = self.base.session().context();
         for expr in &self.column_assignments {
-            let d = expr
-                .eval(ctx, tidb_chunk::row::Row::empty())
-                .map_err(|e| EncodeError::Other(tidb_expr::EvalErrorSql::to_mysql_error(&e).error_string()))?;
+            let d = expr.eval(ctx, tidb_chunk::row::Row::empty()).map_err(|e| {
+                EncodeError::Other(tidb_expr::EvalErrorSql::to_mysql_error(&e).error_string())
+            })?;
             row.push(d);
         }
         self.get_row(row, has_value, row_id)
     }
 
     /// Go `getRow`.
-    fn get_row(&mut self, vals: Vec<Datum>, has_value: Vec<bool>, row_id: i64) -> Result<(Vec<Datum>, Option<i64>), EncodeError> {
+    fn get_row(
+        &mut self,
+        vals: Vec<Datum>,
+        has_value: Vec<bool>,
+        row_id: i64,
+    ) -> Result<(Vec<Datum>, Option<i64>), EncodeError> {
         let mut row = vec![Datum::Null; self.base.columns().len()];
         for (i, offset) in self.insert_columns.iter().enumerate() {
             let info = self.base.columns()[*offset].read().clone();
@@ -154,15 +196,27 @@ impl TableKVEncoder {
     }
 
     /// Go `fillRow`.
-    fn fill_row(&mut self, row: Vec<Datum>, has_value: &[bool], row_id: i64) -> Result<(Vec<Datum>, Option<i64>), EncodeError> {
+    fn fill_row(
+        &mut self,
+        row: Vec<Datum>,
+        has_value: &[bool],
+        row_id: i64,
+    ) -> Result<(Vec<Datum>, Option<i64>), EncodeError> {
         let columns = self.base.columns().to_vec();
         let mut record = Vec::with_capacity(columns.len() + 1);
         for (i, col) in columns.iter().enumerate() {
-            let (datum, do_cast) = if has_value[i] { (Some(&row[i]), false) } else { (None, true) };
+            let (datum, do_cast) = if has_value[i] {
+                (Some(&row[i]), false)
+            } else {
+                (None, true)
+            };
             let value = self
                 .base
                 .process_col_datum(col, row_id, datum, do_cast)
-                .map_err(|e| self.base.log_kv_convert_failed(&row, i as isize, &col.read(), e))?;
+                .map_err(|e| {
+                    self.base
+                        .log_kv_convert_failed(&row, i as isize, &col.read(), e)
+                })?;
             record.push(value);
         }
         let mut record_id = None;
@@ -171,7 +225,10 @@ impl TableKVEncoder {
             let new_row_id = self.base.auto_id(row_id);
             record.push(Datum::Int(new_row_id));
             record_id = Some(new_row_id);
-            self.base.table_allocators().get(AllocatorType::RowId).rebase(row_id);
+            self.base
+                .table_allocators()
+                .get(AllocatorType::RowId)
+                .rebase(row_id);
         }
         if self.base.has_generated_columns() {
             self.base
@@ -186,7 +243,9 @@ impl TableKVEncoder {
 fn is_type_time(ft: &tidb_datatype::FieldType) -> bool {
     matches!(
         ft.code(),
-        tidb_datatype::FieldTypeCode::Date | tidb_datatype::FieldTypeCode::Datetime | tidb_datatype::FieldTypeCode::Timestamp
+        tidb_datatype::FieldTypeCode::Date
+            | tidb_datatype::FieldTypeCode::Datetime
+            | tidb_datatype::FieldTypeCode::Timestamp
     )
 }
 
@@ -220,7 +279,13 @@ pub fn get_indices_gen_kv(tbl_info: &TableInfo) -> std::collections::BTreeMap<i6
         if idx.primary && tbl_info.has_clustered_index() {
             continue;
         }
-        res.insert(idx.id, GenKVIndex { name: idx.name.lowercase().to_owned(), unique: idx.unique });
+        res.insert(
+            idx.id,
+            GenKVIndex {
+                name: idx.name.lowercase().to_owned(),
+                unique: idx.unique,
+            },
+        );
     }
     res
 }

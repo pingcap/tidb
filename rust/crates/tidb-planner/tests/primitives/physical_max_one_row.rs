@@ -18,10 +18,12 @@
 //! `pkg/executor/test/executor/executor_test.go:2157`; it proves the
 //! user-visible subquery error that motivates this physical operator.
 
-use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalMaxOneRow};
-use tidb_planner_core_operator_physicalop::{exhaust_physical_plans_4_logical_max_one_row, PhysicalPlan};
-use tidb_planner_property::{CteProducerStatus, PhysicalProperty, SortItem, TaskType};
 use tidb_planner_core_base::PlanIdAllocator;
+use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalMaxOneRow};
+use tidb_planner_core_operator_physicalop::{
+    exhaust_physical_plans_4_logical_max_one_row, PhysicalPlan,
+};
+use tidb_planner_property::{CteProducerStatus, PhysicalProperty, SortItem, TaskType};
 
 #[test]
 fn unsupported_sort_or_flash_requirements_do_not_emit_a_plan() {

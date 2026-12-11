@@ -15,7 +15,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Sender, bounded};
+use crossbeam_channel::{bounded, Sender};
 
 use super::CallbackDone;
 
@@ -46,7 +46,10 @@ pub(super) fn dispatch(body: impl FnOnce() + Send + 'static, done: CallbackDone)
             // Publish the callback before releasing the same lock the idle
             // worker uses to retire. A worker missing from the cache has work.
             callback.done.set_dispatch_pending(true);
-            assert!(sender.try_send(callback).is_ok(), "an idle timer worker accepts one callback");
+            assert!(
+                sender.try_send(callback).is_ok(),
+                "an idle timer worker accepts one callback"
+            );
             return;
         }
     }
@@ -88,7 +91,9 @@ fn run_worker(mut callback: Callback) {
                     idle.swap_remove(index);
                     return;
                 }
-                break receiver.try_recv().expect("a claimed timer worker has a callback");
+                break receiver
+                    .try_recv()
+                    .expect("a claimed timer worker has a callback");
             }
             std::hint::spin_loop();
         };

@@ -101,13 +101,17 @@ fn classify(value: &Expr) -> OptionValue {
         Expr::String(text) => OptionValue::Text(text.clone()),
         Expr::CharsetString { value, .. } => OptionValue::Text(value.clone()),
         Expr::Hex(digits) => OptionValue::Text(digits.clone()),
-        Expr::Int(text) => text.parse::<i64>().map_or(OptionValue::Other, OptionValue::Int),
+        Expr::Int(text) => text
+            .parse::<i64>()
+            .map_or(OptionValue::Other, OptionValue::Int),
         Expr::Unary(UnaryOp::Plus, inner) => match classify(inner) {
             OptionValue::Int(value) => OptionValue::Int(value),
             _ => OptionValue::Other,
         },
         Expr::Unary(UnaryOp::Minus, inner) => match classify(inner) {
-            OptionValue::Int(value) => value.checked_neg().map_or(OptionValue::Other, OptionValue::Int),
+            OptionValue::Int(value) => value
+                .checked_neg()
+                .map_or(OptionValue::Other, OptionValue::Int),
             _ => OptionValue::Other,
         },
         _ => OptionValue::Other,
@@ -139,7 +143,11 @@ fn is_supported_cloud_storage_uri(uri: &str) -> bool {
     let Some((scheme, rest)) = uri.split_once("://") else {
         return false;
     };
-    if scheme.is_empty() || !scheme.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'-' || byte == b'.') {
+    if scheme.is_empty()
+        || !scheme.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'-' || byte == b'.'
+        })
+    {
         return false;
     }
     let bucket = rest.split(['/', '?']).next().unwrap_or_default();
@@ -174,7 +182,10 @@ pub fn validate_import_into_options(stmt: &ImportIntoStmt) -> Result<(), DriverE
 }
 
 /// Go `Plan.initOptions`: validation before controller construction.
-pub(crate) fn validate_import_into_options_with_cloud_storage(stmt: &ImportIntoStmt, default_cloud_storage_uri: &str) -> Result<(), DriverError> {
+pub(crate) fn validate_import_into_options_with_cloud_storage(
+    stmt: &ImportIntoStmt,
+    default_cloud_storage_uri: &str,
+) -> Result<(), DriverError> {
     let (format, path) = match &stmt.source {
         ImportSource::File { path, format } => (
             format
@@ -343,7 +354,9 @@ pub(crate) fn validate_import_into_options_with_cloud_storage(stmt: &ImportIntoS
 pub(crate) fn check_field_params(stmt: &ImportIntoStmt) -> Result<(), DriverError> {
     let (format, path) = match &stmt.source {
         ImportSource::File { path, format } => (
-            format.as_deref().map_or_else(|| "auto".to_owned(), str::to_ascii_lowercase),
+            format
+                .as_deref()
+                .map_or_else(|| "auto".to_owned(), str::to_ascii_lowercase),
             Some(path.as_str()),
         ),
         ImportSource::Select { .. } => ("auto".to_owned(), None),

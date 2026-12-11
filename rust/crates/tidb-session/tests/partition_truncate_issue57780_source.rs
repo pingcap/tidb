@@ -74,5 +74,6 @@ fn issue57780_range_columns_datetime_add_and_widen_column() {
          ('o','00','r1','s1','seq',null,'2010-01-15 12:00:00',null,null,null,null,null,null,null,null,null,null,null,'0',null,null,1.5)",
     );
     // decimal(9,2) -> decimal(11,2) keeps the value
-    tk.must_query("select test_decimal from cis_assay_report_detail").check(["1.50"]);
+    tk.must_query("select test_decimal from cis_assay_report_detail")
+        .check(["1.50"]);
 }

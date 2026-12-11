@@ -32,7 +32,9 @@ fn setup(session: &mut Session) {
         .run("create table gen_t (a int primary key, b int as (a * 3) virtual)")
         .unwrap();
     session.run("create database other").unwrap();
-    session.run("create table other.u (x int primary key)").unwrap();
+    session
+        .run("create table other.u (x int primary key)")
+        .unwrap();
 }
 
 #[test]
@@ -46,5 +48,8 @@ fn generated_extra_and_qualified_show() {
     assert!(desc[1].contains("VIRTUAL GENERATED"), "{desc:?}");
 
     // SHOW COLUMNS resolves the schema-qualified target.
-    assert_eq!(strings(&mut session, "show columns from other.u"), vec!["x|int|NO|PRI|Null|"]);
+    assert_eq!(
+        strings(&mut session, "show columns from other.u"),
+        vec!["x|int|NO|PRI|Null|"]
+    );
 }

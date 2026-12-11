@@ -27,7 +27,9 @@ fn ttl_enable_and_interval_flip_the_config() {
     // The untouched interval survives.
     assert!(shown.contains("TTL_JOB_INTERVAL='8h'"), "{shown}");
 
-    session.run("alter table t ttl_job_interval = '12h'").unwrap();
+    session
+        .run("alter table t ttl_job_interval = '12h'")
+        .unwrap();
     let shown = strings(&mut session, "show create table t");
     assert!(shown.contains("TTL_JOB_INTERVAL='12h'"), "{shown}");
     assert!(shown.contains("TTL_ENABLE='ON'"), "{shown}");
@@ -43,7 +45,10 @@ fn ttl_redefinition_inherits_and_remove_clears() {
         .run("alter table t ttl = created + interval 6 month")
         .unwrap();
     let shown = strings(&mut session, "show create table t");
-    assert!(shown.contains("TTL=`created` + INTERVAL 6 MONTH"), "{shown}");
+    assert!(
+        shown.contains("TTL=`created` + INTERVAL 6 MONTH"),
+        "{shown}"
+    );
     assert!(shown.contains("TTL_ENABLE='OFF'"), "{shown}");
     assert!(shown.contains("TTL_JOB_INTERVAL='8h'"), "{shown}");
 

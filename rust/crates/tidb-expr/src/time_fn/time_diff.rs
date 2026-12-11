@@ -22,7 +22,9 @@
 //! for most text and a DATETIME only for a twelve-digit-or-longer value, and
 //! the call is NULL when the two sides land on different kinds.
 
-use tidb_datatype::{Datum, DurationOrTime, MySqlDuration, SessionTimeZone, Time, TimeType, MAX_FSP};
+use tidb_datatype::{
+    Datum, DurationOrTime, MySqlDuration, SessionTimeZone, Time, TimeType, MAX_FSP,
+};
 
 use crate::{Columns, EvalError};
 
@@ -76,7 +78,11 @@ pub(crate) fn time_diff(
     )))
 }
 
-pub(crate) fn difference(left: Operand, right: Operand, cols: &dyn Columns) -> Result<Option<MySqlDuration>, EvalError> {
+pub(crate) fn difference(
+    left: Operand,
+    right: Operand,
+    cols: &dyn Columns,
+) -> Result<Option<MySqlDuration>, EvalError> {
     let difference = match (left, right) {
         (Operand::Duration(left), Operand::Duration(right)) => {
             let difference = MySqlDuration::from_raw_parts(
@@ -86,11 +92,13 @@ pub(crate) fn difference(left: Operand, right: Operand, cols: &dyn Columns) -> R
             truncate_overflow(difference, cols)?
         }
         (Operand::Time(left), Operand::Time(right)) => {
-            let difference = if left.kind() == TimeType::Timestamp && right.kind() == TimeType::Timestamp {
-                left.sub(right, &cols.time_zone())
-            } else {
-                left.sub(right, &chrono::Utc)
-            }.map_err(|_| EvalError::Unsupported("TIMEDIFF over an unconvertible TIMESTAMP"))?;
+            let difference =
+                if left.kind() == TimeType::Timestamp && right.kind() == TimeType::Timestamp {
+                    left.sub(right, &cols.time_zone())
+                } else {
+                    left.sub(right, &chrono::Utc)
+                }
+                .map_err(|_| EvalError::Unsupported("TIMEDIFF over an unconvertible TIMESTAMP"))?;
             truncate_overflow(difference, cols)?
         }
         // A string side that parsed to the other kind: `lhsIsDuration !=
@@ -190,9 +198,12 @@ pub(crate) fn convert_string_to_duration(
 }
 
 fn truncated_time(text: &str, cols: &dyn Columns) -> Result<(), EvalError> {
-    cols.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(format!(
-        "Truncated incorrect time value: '{}'", tidb_datatype::warning_subject_byte_cap(text),
-    )))
+    cols.handle_truncate_error(
+        tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(format!(
+            "Truncated incorrect time value: '{}'",
+            tidb_datatype::warning_subject_byte_cap(text),
+        )),
+    )
 }
 
 /// The tail of `calculateTimeDiff` / `calculateDurationTimeDiff`:
@@ -229,7 +240,10 @@ pub(crate) fn duration_overflow(left: i64, right: i64) -> EvalError {
 }
 
 #[inline]
-pub(crate) fn truncate_duration_difference(nanos: i64, ctx: &dyn Columns) -> Result<i64, EvalError> {
+pub(crate) fn truncate_duration_difference(
+    nanos: i64,
+    ctx: &dyn Columns,
+) -> Result<i64, EvalError> {
     let limit = tidb_datatype::MAX_TIME_NANOS;
     if nanos.unsigned_abs() <= limit as u64 {
         return Ok(nanos);
@@ -241,7 +255,8 @@ pub(crate) fn truncate_duration_difference(nanos: i64, ctx: &dyn Columns) -> Res
 #[cold]
 fn time_difference_overflow(nanos: i64, ctx: &dyn Columns) -> Result<(), EvalError> {
     let value = tidb_model::go_duration::format_go_duration(nanos);
-    ctx.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(
-        format!("Truncated incorrect time value: '{value}'"),
-    ))
+    ctx.handle_truncate_error(
+        tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL
+            .generate(format!("Truncated incorrect time value: '{value}'")),
+    )
 }

@@ -113,9 +113,12 @@ fn vectorized_time_harness_representative_cases_match_scalar_answers() {
         pairs
             .iter()
             .map(|(left, right)| {
-                eval(&[Datum::new_string_datum(*left), Datum::new_string_datum(*right)])
-                    .expect("source pair must evaluate")
-                    .label()
+                eval(&[
+                    Datum::new_string_datum(*left),
+                    Datum::new_string_datum(*right),
+                ])
+                .expect("source pair must evaluate")
+                .label()
             })
             .collect()
     }
@@ -164,7 +167,11 @@ fn vectorized_time_format_empty_format_returns_null() {
     let noon = MySqlDuration::new(12, 34, 56, 0, 0).expect("a valid duration");
     let early = MySqlDuration::new(1, 2, 3, 0, 0).expect("a valid duration");
     let rows = [
-        (Datum::Duration(noon.clone()), Datum::new_string_datum(""), "NULL"),
+        (
+            Datum::Duration(noon.clone()),
+            Datum::new_string_datum(""),
+            "NULL",
+        ),
         (
             Datum::Duration(early),
             Datum::new_string_datum("%H:%i:%s"),
@@ -261,7 +268,8 @@ fn elementwise_plus_over_columns_matches_the_mock_contract() {
         "plus",
         long_long(),
         vec![side(0), side(1)],
-    ).unwrap();
+    )
+    .unwrap();
 
     for repeat in 0..2 {
         let suite = EvaluatorSuite::new(vec![plus.clone()], false);
@@ -313,7 +321,8 @@ fn double_evaluation_reproduces_the_projected_column_exactly() {
 
     let mut first = Chunk::new_chunk_with_capacity(std::slice::from_ref(&decimal_type), ROWS);
     let mut second = Chunk::new_chunk_with_capacity(std::slice::from_ref(&decimal_type), ROWS);
-    let mut recalculated = Chunk::new_chunk_with_capacity(std::slice::from_ref(&decimal_type), ROWS);
+    let mut recalculated =
+        Chunk::new_chunk_with_capacity(std::slice::from_ref(&decimal_type), ROWS);
     transfer_suite
         .run(&NoColumns, &mut input.clone(), &mut first)
         .expect("first transfer");
@@ -380,7 +389,8 @@ fn vectorized_check_predicates_over_constants_columns_and_correlated() {
             Expression::Column(Column::new(1, FieldType::new(FieldTypeCode::VarString))),
             Expression::Column(Column::new(2, FieldType::new(FieldTypeCode::VarString))),
         ],
-    ).unwrap();
+    )
+    .unwrap();
     assert!(!vectorizable(std::slice::from_ref(&raw_setvar)));
 }
 

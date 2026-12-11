@@ -11,7 +11,10 @@ fn null_propagation_and_seeded_rand() {
     let mut session = Session::new();
 
     assert_eq!(
-        rows(&mut session, "select greatest(1, null, 3), least(1, null, 3)"),
+        rows(
+            &mut session,
+            "select greatest(1, null, 3), least(1, null, 3)"
+        ),
         "Null|Null"
     );
     assert_eq!(

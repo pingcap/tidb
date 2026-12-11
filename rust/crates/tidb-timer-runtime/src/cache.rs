@@ -338,7 +338,10 @@ impl TimersCache {
             // Verified positions for every map key account for the entire
             // sorted vector when both collections have the same length.
             if self.sorted.len() == self.items.len()
-                && self.items.iter().all(|(id, item)| self.sorted.get(item.sort_index) == Some(id))
+                && self
+                    .items
+                    .iter()
+                    .all(|(id, item)| self.sorted.get(item.sort_index) == Some(id))
             {
                 self.sorted.clear();
             } else {
@@ -367,10 +370,15 @@ impl TimersCache {
             }
         }
         if present < self.items.len() {
-            let keep = |id: &String| self.items.get(id).is_none_or(|item| item.present_on_refresh);
+            let keep = |id: &String| {
+                self.items
+                    .get(id)
+                    .is_none_or(|item| item.present_on_refresh)
+            };
             self.sorted.retain(keep);
             self.wait_close_timer_ids.retain(keep);
-            self.items.retain(|_, item| std::mem::take(&mut item.present_on_refresh));
+            self.items
+                .retain(|_, item| std::mem::take(&mut item.present_on_refresh));
         } else {
             for item in self.items.values_mut() {
                 item.present_on_refresh = false;
@@ -575,13 +583,15 @@ impl TimersCache {
             && trigger_at(&self.sorted[position + 1]) < next_trigger
         {
             let last = self.sorted.len() - 1;
-            let destination = if position + 1 == last || trigger_at(&self.sorted[last]) < next_trigger {
-                last
-            } else {
-                position + 1
-                    + self.sorted[position + 2..last]
-                        .partition_point(|id| trigger_at(id) < next_trigger)
-            };
+            let destination =
+                if position + 1 == last || trigger_at(&self.sorted[last]) < next_trigger {
+                    last
+                } else {
+                    position
+                        + 1
+                        + self.sorted[position + 2..last]
+                            .partition_point(|id| trigger_at(id) < next_trigger)
+                };
             self.sorted[position..=destination].rotate_left(1);
             destination
         } else {

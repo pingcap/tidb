@@ -14,8 +14,8 @@
 
 //! Source-backed tests for hash-join row metadata decisions.
 
-use tidb_executor_join::join_table_meta::{ColumnType, JoinTableMeta, KeyMode};
 use tidb_codec::SerializeMode;
+use tidb_executor_join::join_table_meta::{ColumnType, JoinTableMeta, KeyMode};
 
 fn meta(
     keys: &[usize],

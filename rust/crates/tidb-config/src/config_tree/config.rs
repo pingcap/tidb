@@ -39,10 +39,9 @@ use super::helpers::{
 use super::log_instance::{Instance, Log};
 use super::marshal::AtomicBool;
 use super::sections::{
-    Experimental, IsolationRead, OpenTracing, PessimisticTxn, Plugin, PreparedPlanCache,
-    ProxyProtocol, RuV2Config, Standby, StarterParams, TopSql, HostedEmbedding,
+    Experimental, HostedEmbedding, IsolationRead, OpenTracing, PessimisticTxn, Plugin,
+    PreparedPlanCache, ProxyProtocol, RuV2Config, Standby, StarterParams, TopSql,
 };
-use tidb_config_deploymode::Mode;
 use crate::external_workload::ExternalWorkload;
 use crate::keyspace_observability::{
     KeyspaceObservability, KeyspaceObservabilityLogField, KeyspaceObservabilityValues,
@@ -50,6 +49,7 @@ use crate::keyspace_observability::{
 use crate::store::StoreType;
 use crate::tiflash::is_valid_auto_scaler_config;
 use crate::tikvcfg;
+use tidb_config_deploymode::Mode;
 use tidb_hack::go_to_lower;
 
 // Config number limitations (Go `pkg/config` consts).
@@ -498,7 +498,10 @@ pub fn with_global_config<R>(f: impl FnOnce(&Config) -> R) -> R {
         }
         let (fresh_gen, fresh) = {
             let guard = global_config().read().expect("global config lock poisoned");
-            (GLOBAL_CONFIG_GEN.load(Ordering::Acquire), Arc::clone(&guard))
+            (
+                GLOBAL_CONFIG_GEN.load(Ordering::Acquire),
+                Arc::clone(&guard),
+            )
         };
         if let Ok(mut borrow) = cell.try_borrow_mut() {
             *borrow = (fresh_gen, Some(Arc::clone(&fresh)));
@@ -521,7 +524,10 @@ pub fn get_global_config() -> Arc<Config> {
         }
         let (fresh_gen, fresh) = {
             let guard = global_config().read().expect("global config lock poisoned");
-            (GLOBAL_CONFIG_GEN.load(Ordering::Acquire), Arc::clone(&guard))
+            (
+                GLOBAL_CONFIG_GEN.load(Ordering::Acquire),
+                Arc::clone(&guard),
+            )
         };
         if let Ok(mut borrow) = cell.try_borrow_mut() {
             *borrow = (fresh_gen, Some(Arc::clone(&fresh)));
@@ -796,8 +802,14 @@ impl Config {
         }
         tidb_naming::check_keyspace_name(&self.keyspace_name)
             .map_err(|error| format!("invalid keyspace name: {error}"))?;
-        self.ru_v2.stmt_weights.validate().map_err(|error| format!("ru-v2.stmt-weights.{error}"))?;
-        self.ru_v2.ddl_weights.validate().map_err(|error| format!("ru-v2.ddl-weights.{error}"))?;
+        self.ru_v2
+            .stmt_weights
+            .validate()
+            .map_err(|error| format!("ru-v2.stmt-weights.{error}"))?;
+        self.ru_v2
+            .ddl_weights
+            .validate()
+            .map_err(|error| format!("ru-v2.ddl-weights.{error}"))?;
         if self.log.enable_error_stack == self.log.disable_error_stack
             && self.log.enable_error_stack != crate::config_tree::NB_UNSET
         {
@@ -846,7 +858,8 @@ impl Config {
         }
         if !self.starter_params.bootstrap_file.is_empty() && self.deploy_mode != Mode::Starter {
             return Err(
-                "starter-params.bootstrap-file can only be configured for starter deploy mode".into(),
+                "starter-params.bootstrap-file can only be configured for starter deploy mode"
+                    .into(),
             );
         }
         if self.starter_params.max_import_data_size.0 > 0 && self.deploy_mode != Mode::Starter {
@@ -1177,8 +1190,14 @@ mod tests {
             CHECK_TABLE_BEFORE_DROP.store(false, Ordering::Relaxed);
             init_by_ld_flags(edition, flag);
 
-            assert_eq!(get_global_config().keyspace_name,
-                if tidb_intest::in_test() && tidb_config_kerneltype::is_next_gen() { "SYSTEM" } else { "" });
+            assert_eq!(
+                get_global_config().keyspace_name,
+                if tidb_intest::in_test() && tidb_config_kerneltype::is_next_gen() {
+                    "SYSTEM"
+                } else {
+                    ""
+                }
+            );
             assert!(new_config().keyspace_name.is_empty());
 
             assert_eq!(get_global_config().enable_telemetry, enable_telemetry);
@@ -1271,7 +1290,8 @@ metric-label = "keyspace_meta_label_a"
     // Go TestConfig's hosted-embedding cases.
     #[test]
     fn test_hosted_embedding_is_starter_only() {
-        let hosted_embedding_err = "hosted-embedding can only be configured for starter deploy mode";
+        let hosted_embedding_err =
+            "hosted-embedding can only be configured for starter deploy mode";
         let mut config = new_config();
         assert!(config
             .load_str("tidb.toml", "[hosted-embedding]")
@@ -1296,12 +1316,21 @@ metric-label = "keyspace_meta_label_a"
                 )
                 .unwrap();
             assert!(config.hosted_embedding.enabled);
-            assert_eq!(config.hosted_embedding.api_endpoint, "https://example.com/v1");
-            assert_eq!(config.hosted_embedding.api_key_path, "/tmp/embedding-api-key");
+            assert_eq!(
+                config.hosted_embedding.api_endpoint,
+                "https://example.com/v1"
+            );
+            assert_eq!(
+                config.hosted_embedding.api_key_path,
+                "/tmp/embedding-api-key"
+            );
             config.valid().unwrap();
         }
         // Go's `json:",omitempty"` fields: the unset section marshals as `{}`.
-        assert_eq!(serde_json::to_string(&HostedEmbedding::default()).unwrap(), "{}");
+        assert_eq!(
+            serde_json::to_string(&HostedEmbedding::default()).unwrap(),
+            "{}"
+        );
     }
 
     // Go TestConfig: starter-params.bootstrap-file (9fed09dc9d5).
@@ -1315,24 +1344,33 @@ metric-label = "keyspace_meta_label_a"
                     "deploy-mode = \"starter\"\n[starter-params]\nbootstrap-file = \"/etc/tidb/starter-bootstrap.json\"\n",
                 )
                 .unwrap();
-            assert_eq!(config.starter_params.bootstrap_file, "/etc/tidb/starter-bootstrap.json");
+            assert_eq!(
+                config.starter_params.bootstrap_file,
+                "/etc/tidb/starter-bootstrap.json"
+            );
             config.valid().unwrap();
         }
 
         let mut config = new_config();
         config.starter_params.bootstrap_file = "/etc/tidb/starter-bootstrap.json".into();
-        assert!(config
-            .valid()
-            .unwrap_err()
-            .contains("starter-params.bootstrap-file can only be configured for starter deploy mode"));
+        assert!(config.valid().unwrap_err().contains(
+            "starter-params.bootstrap-file can only be configured for starter deploy mode"
+        ));
         let mut config = new_config();
-        config.load_str("tidb.toml", "[starter-params]\nbootstrap-file = \"\"\n").unwrap();
+        config
+            .load_str("tidb.toml", "[starter-params]\nbootstrap-file = \"\"\n")
+            .unwrap();
         let mut config = new_config();
         assert!(config
-            .load_str("tidb.toml", "[starter-params]\nbootstrap-file = \"/etc/tidb/starter-bootstrap.json\"\n")
+            .load_str(
+                "tidb.toml",
+                "[starter-params]\nbootstrap-file = \"/etc/tidb/starter-bootstrap.json\"\n"
+            )
             .unwrap_err()
             .to_string()
-            .contains("starter-params.bootstrap-file can only be configured for starter deploy mode"));
+            .contains(
+                "starter-params.bootstrap-file can only be configured for starter deploy mode"
+            ));
     }
 
     // Go TestConfig: Starter's default IMPORT INTO size limit (76eca21ea10);
@@ -1344,12 +1382,17 @@ metric-label = "keyspace_meta_label_a"
         assert_eq!(config.starter_params.max_import_data_size.0, 0);
         if tidb_config_kerneltype::is_next_gen() {
             let mut config = new_config();
-            config.load_str("tidb.toml", "deploy-mode = \"starter\"\n").unwrap();
+            config
+                .load_str("tidb.toml", "deploy-mode = \"starter\"\n")
+                .unwrap();
             assert_eq!(config.starter_params.max_import_data_size.0, 25 << 30);
             config.valid().unwrap();
             let mut config = new_config();
             config
-                .load_str("tidb.toml", "deploy-mode = \"starter\"\n[starter-params]\nmax-import-data-size = \"0B\"\n")
+                .load_str(
+                    "tidb.toml",
+                    "deploy-mode = \"starter\"\n[starter-params]\nmax-import-data-size = \"0B\"\n",
+                )
                 .unwrap();
             assert_eq!(config.starter_params.max_import_data_size.0, 0);
             config.valid().unwrap();
@@ -1976,7 +2019,13 @@ mod update_concurrency_tests {
         })
         .join()
         .unwrap();
-        assert_eq!(get_global_config().labels.get("tls-vis-test").map(String::as_str), Some("v1"));
+        assert_eq!(
+            get_global_config()
+                .labels
+                .get("tls-vis-test")
+                .map(String::as_str),
+            Some("v1")
+        );
         assert_eq!(crate::tikvcfg::async_batch_get_enabled(), flipped_async);
         restore();
         assert_eq!(get_global_config().labels.get("tls-vis-test"), None);

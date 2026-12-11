@@ -34,25 +34,25 @@
 use std::sync::{Arc, Mutex};
 
 use prost::Message;
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_kv::QueryResponseError;
-use tidb_kv::QueryResultSubset;
-use tidb_copr::query_transport::QueryOperation;
-use tidb_copr::query_transport::QueryTransport;
-use tidb_kv::TransportRequest;
 use tidb_copr::cop_client::CopClient;
 use tidb_copr::cop_client::RealTiKvSessionTransportFactory;
-use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
-use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
+use tidb_copr::query_transport::QueryOperation;
+use tidb_copr::query_transport::QueryTransport;
+use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_executor::driver::run_select_on;
 use tidb_infoschema::SessionExtendedInfoSchema;
-use tidb_table::tables::TableCommon;
+use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_kv::storage::StorageError;
-use tidb_sessionctx::StmtContext;
+use tidb_kv::Key;
+use tidb_kv::QueryResponseError;
+use tidb_kv::QueryResultSubset;
+use tidb_kv::TransportRequest;
 use tidb_proto::tipb::{
     Chunk, DagRequest, ExecType, Expr, ExprType, ScalarFuncSig, SelectResponse,
 };
-use tidb_kv::Key;
+use tidb_sessionctx::StmtContext;
+use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
+use tidb_table::tables::TableCommon;
 
 /// The region's rows, as `(id, s)`. `'A'` and `'a'` differ only in case, so a
 /// case-insensitive and a binary collation disagree about how many of them
@@ -148,7 +148,6 @@ impl tidb_kv::Response for FakeResponse {
         Ok(())
     }
 }
-
 
 /// Evaluates one `Selection` condition over a row, the way TiKV does it.
 ///
@@ -294,7 +293,13 @@ impl RealTiKvSessionTransportFactory for FakeFactory {
 
 /// `t(id BIGINT, s VARCHAR(20) COLLATE <collation>)` read through a real
 /// coprocessor reader.
-fn fixture(collation: &str) -> (SessionExtendedInfoSchema, Arc<FakeRegion>, ClusterTableStorage) {
+fn fixture(
+    collation: &str,
+) -> (
+    SessionExtendedInfoSchema,
+    Arc<FakeRegion>,
+    ClusterTableStorage,
+) {
     let region = Arc::new(FakeRegion::default());
     let factory = Arc::new(FakeFactory {
         region: Arc::clone(&region),
@@ -511,7 +516,9 @@ fn a_refused_string_comparison_still_answers_right_and_sends_the_whole_relation(
 fn each_request_carries_the_issuing_statements_time_zone() {
     let zoned = |zone: tidb_datatype::SessionTimeZone| {
         let (catalog, region, storage) = fixture("utf8mb4_bin");
-        let context = StmtContext::for_query().with_txn_store(Box::new(storage.clone())).with_clock((0, 0, 0), zone);
+        let context = StmtContext::for_query()
+            .with_txn_store(Box::new(storage.clone()))
+            .with_clock((0, 0, 0), zone);
         run_select_on("SELECT id, s FROM t WHERE s = 'a'", &catalog, &context)
             .expect("the scan is served by the coprocessor");
         sole_observation(&region).time_zone
@@ -530,7 +537,9 @@ fn each_request_carries_the_issuing_statements_time_zone() {
 #[test]
 fn the_request_carries_the_statement_concurrency_and_resource_group() {
     let (catalog, region, storage) = fixture("utf8mb4_bin");
-    let context = StmtContext::for_query().with_txn_store(Box::new(storage.clone())).with_resource_group_name("analytics");
+    let context = StmtContext::for_query()
+        .with_txn_store(Box::new(storage.clone()))
+        .with_resource_group_name("analytics");
     run_select_on("SELECT id, s FROM t WHERE s = 'a'", &catalog, &context)
         .expect("the scan is served by the coprocessor");
     let observation = sole_observation(&region);
@@ -544,7 +553,9 @@ fn the_request_carries_the_statement_concurrency_and_resource_group() {
 #[test]
 fn the_request_carries_the_sessions_distsql_scan_concurrency() {
     let (catalog, region, storage) = fixture("utf8mb4_bin");
-    let context = StmtContext::for_query().with_txn_store(Box::new(storage.clone())).with_dist_sql_scan_concurrency(3);
+    let context = StmtContext::for_query()
+        .with_txn_store(Box::new(storage.clone()))
+        .with_dist_sql_scan_concurrency(3);
     run_select_on("SELECT id, s FROM t WHERE s = 'a'", &catalog, &context)
         .expect("the scan is served by the coprocessor");
     assert_eq!(sole_observation(&region).concurrency, 3);
@@ -571,7 +582,9 @@ fn each_request_carries_the_statements_division_scale() {
     );
 
     let (catalog, region, storage) = fixture("utf8mb4_bin");
-    let context = StmtContext::for_query().with_txn_store(Box::new(storage.clone())).with_week_and_division_scale(0, 5);
+    let context = StmtContext::for_query()
+        .with_txn_store(Box::new(storage.clone()))
+        .with_week_and_division_scale(0, 5);
     run_select_on("SELECT id, s FROM t WHERE s = 'a'", &catalog, &context)
         .expect("the scan is served by the coprocessor");
     assert_eq!(
@@ -592,7 +605,8 @@ fn each_request_carries_the_statements_division_scale() {
 #[test]
 fn each_request_carries_the_statements_priority_and_cache_policy() {
     let (catalog, region, storage) = fixture("utf8mb4_bin");
-    let context = StmtContext::for_query().with_txn_store(Box::new(storage.clone()))
+    let context = StmtContext::for_query()
+        .with_txn_store(Box::new(storage.clone()))
         .with_statement_priority(tidb_ast::StatementPriority::High)
         .with_not_fill_cache(true);
     run_select_on("SELECT id, s FROM t WHERE s = 'a'", &catalog, &context)

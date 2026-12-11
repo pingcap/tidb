@@ -48,7 +48,9 @@ fn set_sig_of_arg(bf: &mut BaseBuiltinFunc, arg_tp: EvalType, sigs: [ScalarFuncS
         EvalType::String => string,
         EvalType::VectorFloat32 => {
             bf.sig = SigFields::CastVectorFloat32AsUnsupported;
-            bf.kernel = Some(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::cast_vector_float32_as_unsupported));
+            bf.kernel = Some(crate::scalar_function::Kernel::Row(
+                crate::scalar_function::class_kernels::cast_vector_float32_as_unsupported,
+            ));
             return;
         }
     };
@@ -387,7 +389,10 @@ impl FunctionClass for CastAsArrayFunctionClass {
         let array_type = self.tp.array_type();
         if matches!(
             array_type.code(),
-            FieldTypeCode::Year | FieldTypeCode::Json | FieldTypeCode::Float | FieldTypeCode::NewDecimal
+            FieldTypeCode::Year
+                | FieldTypeCode::Json
+                | FieldTypeCode::Float
+                | FieldTypeCode::NewDecimal
         ) {
             return Err(EvalError::NotImplemented(
                 format!("CAST-ing data to array of {}", array_type.source_string()).into(),
@@ -409,7 +414,9 @@ impl FunctionClass for CastAsArrayFunctionClass {
         }
         let mut bf = new_base_builtin_func(ctx, "cast", args, self.tp.clone())?;
         bf.sig = SigFields::CastJsonAsArray;
-        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::cast_json_as_array)))
+        Ok(bf.evaluated_by(crate::scalar_function::Kernel::Row(
+            crate::scalar_function::class_kernels::cast_json_as_array,
+        )))
     }
 }
 
@@ -431,11 +438,15 @@ impl FunctionClass for CastAsVectorFloat32FunctionClass {
             }
             EvalType::String => {
                 bf.sig = SigFields::CastStringAsVectorFloat32;
-                bf.kernel = Some(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::cast_string_as_vector_float32));
+                bf.kernel = Some(crate::scalar_function::Kernel::Row(
+                    crate::scalar_function::class_kernels::cast_string_as_vector_float32,
+                ));
             }
             _ => {
                 bf.sig = SigFields::CastUnsupportedAsVectorFloat32;
-                bf.kernel = Some(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::cast_unsupported_as_vector_float32));
+                bf.kernel = Some(crate::scalar_function::Kernel::Row(
+                    crate::scalar_function::class_kernels::cast_unsupported_as_vector_float32,
+                ));
             }
         }
         Ok(bf)
@@ -472,8 +483,7 @@ pub fn build_cast_function_with_check(
     if !type_of(&expr).has_flag(FieldTypeFlags::NOT_NULL) {
         tp.del_flag(FieldTypeFlags::NOT_NULL);
     }
-    let expr =
-        try_push_cast_into_control_function_for_hybrid_type(ctx, expr, &tp);
+    let expr = try_push_cast_into_control_function_for_hybrid_type(ctx, expr, &tp);
     let f = match tp.eval_type() {
         EvalType::Int => CastAsIntFunctionClass { tp }.get_function(ctx, vec![expr])?,
         EvalType::Decimal => CastAsDecimalFunctionClass { tp }.get_function(ctx, vec![expr])?,
@@ -525,12 +535,12 @@ pub fn try_push_cast_into_control_function_for_hybrid_type(
     let Expression::ScalarFunction(sf) = &expr else {
         return expr;
     };
-    let wrap_cast_func: &dyn Fn(Expression) -> Result<Expression, EvalError> =
-        match tp.eval_type() {
-            EvalType::Int => &|expr| crate::wrap_cast::wrap_with_cast_as_int(ctx, expr, Some(tp)),
-            EvalType::Real => &|expr| crate::wrap_cast::wrap_with_cast_as_real(ctx, expr),
-            _ => return expr,
-        };
+    let wrap_cast_func: &dyn Fn(Expression) -> Result<Expression, EvalError> = match tp.eval_type()
+    {
+        EvalType::Int => &|expr| crate::wrap_cast::wrap_with_cast_as_int(ctx, expr, Some(tp)),
+        EvalType::Real => &|expr| crate::wrap_cast::wrap_with_cast_as_real(ctx, expr),
+        _ => return expr,
+    };
     // todo: compatible with mysql control function using bit type. issue 24725
     let is_hybrid = |expr: &Expression| {
         let ft = type_of(expr);

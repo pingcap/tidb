@@ -17,14 +17,20 @@
 //! percentile and vector partial result survives a spill round trip.
 
 use tidb_chunk::chunk::Chunk;
-use tidb_datatype::{Datum, FieldType, FieldTypeCode, MyDecimal, MySqlDuration, Time, VectorFloat32};
+use tidb_datatype::{
+    Datum, FieldType, FieldTypeCode, MyDecimal, MySqlDuration, Time, VectorFloat32,
+};
 use tidb_goruntime::GoString;
 
 use crate::agg_func::{partial, AggFunc, BaseAggFunc, PartialResult};
 use crate::spill_serialize_helper::SerializeHelper;
 
 fn base() -> BaseAggFunc {
-    BaseAggFunc { args: Vec::new(), ordinal: 0, ret_tp: FieldType::new(FieldTypeCode::Blob) }
+    BaseAggFunc {
+        args: Vec::new(),
+        ordinal: 0,
+        ret_tp: FieldType::new(FieldTypeCode::Blob),
+    }
 }
 
 /// Go `getChunk`: one spill column.
@@ -77,34 +83,71 @@ macro_rules! round_trip_set {
 fn test_partial_result_4_distinct_agg() {
     use crate::func_count_distinct::*;
     // count int / count duration
-    round_trip_set!(CountPartialWithDistinct4Int(BaseCountDistinct4Int(BaseCountDistinct { base: base() })),
-        PartialResult4CountDistinctInt, [1, -2], |s| sorted(s.iter().copied()));
-    round_trip_set!(CountPartialWithDistinct4Duration(BaseCountDistinct4Duration(BaseCountDistinct { base: base() })),
-        PartialResult4CountDistinctInt, [123, -456], |s| sorted(s.iter().copied()));
+    round_trip_set!(
+        CountPartialWithDistinct4Int(BaseCountDistinct4Int(BaseCountDistinct { base: base() })),
+        PartialResult4CountDistinctInt,
+        [1, -2],
+        |s| sorted(s.iter().copied())
+    );
+    round_trip_set!(
+        CountPartialWithDistinct4Duration(BaseCountDistinct4Duration(BaseCountDistinct {
+            base: base()
+        })),
+        PartialResult4CountDistinctInt,
+        [123, -456],
+        |s| sorted(s.iter().copied())
+    );
     // count real
-    round_trip_set!(CountPartialWithDistinct4Real(BaseCountDistinct4Real(BaseCountDistinct { base: base() })),
-        PartialResult4CountDistinctReal, [1.25, -2.5], |s| sorted(s.iter()));
+    round_trip_set!(
+        CountPartialWithDistinct4Real(BaseCountDistinct4Real(BaseCountDistinct { base: base() })),
+        PartialResult4CountDistinctReal,
+        [1.25, -2.5],
+        |s| sorted(s.iter())
+    );
     // count decimal / string / multi args
-    round_trip_set!(CountPartialWithDistinct4Decimal(BaseCountDistinct4Decimal(BaseCountDistinct { base: base() })),
-        PartialResult4CountDistinctString, [GoString::from("decimal-key"), GoString::from(vec![0, 1, 2, b'x'])],
-        |s| sorted(s.iter().map(|v| v.as_bytes().to_vec())));
-    round_trip_set!(CountPartialWithDistinct4String(BaseCountDistinct4String(BaseCountDistinct { base: base() })),
-        PartialResult4CountDistinctString, [GoString::from(""), long_str(b'a')],
-        |s| sorted(s.iter().map(|v| v.as_bytes().to_vec())));
-    round_trip_set!(CountPartialWithDistinct(BaseCountDistinct4MultiArgs(BaseCountDistinct { base: base() })),
-        PartialResult4CountDistinctString, [GoString::from("arg1\x00arg2"), long_str(b'b')],
-        |s| sorted(s.iter().map(|v| v.as_bytes().to_vec())));
+    round_trip_set!(
+        CountPartialWithDistinct4Decimal(BaseCountDistinct4Decimal(BaseCountDistinct {
+            base: base()
+        })),
+        PartialResult4CountDistinctString,
+        [
+            GoString::from("decimal-key"),
+            GoString::from(vec![0, 1, 2, b'x'])
+        ],
+        |s| sorted(s.iter().map(|v| v.as_bytes().to_vec()))
+    );
+    round_trip_set!(
+        CountPartialWithDistinct4String(BaseCountDistinct4String(BaseCountDistinct {
+            base: base()
+        })),
+        PartialResult4CountDistinctString,
+        [GoString::from(""), long_str(b'a')],
+        |s| sorted(s.iter().map(|v| v.as_bytes().to_vec()))
+    );
+    round_trip_set!(
+        CountPartialWithDistinct(BaseCountDistinct4MultiArgs(BaseCountDistinct {
+            base: base()
+        })),
+        PartialResult4CountDistinctString,
+        [GoString::from("arg1\x00arg2"), long_str(b'b')],
+        |s| sorted(s.iter().map(|v| v.as_bytes().to_vec()))
+    );
 
     // approx count distinct
     {
         let agg_func = ApproxCountDistinctOriginal(BaseApproxCountDistinct { base: base() });
         let mut pr = new_agg_partial_result(&agg_func);
         for val in [0, 1, 2, 1, 1024, (1u64 << 32) - 1] {
-            partial::<crate::approx_count_distinct::PartialResult4ApproxCountDistinct>(&mut pr).insert_hash64(val);
+            partial::<crate::approx_count_distinct::PartialResult4ApproxCountDistinct>(&mut pr)
+                .insert_hash64(val);
         }
         let mut restored = round_trip_agg_partial_result(&agg_func, &mut pr);
-        let approx = partial::<crate::approx_count_distinct::PartialResult4ApproxCountDistinct>(&mut pr).clone();
-        let restored_approx = partial::<crate::approx_count_distinct::PartialResult4ApproxCountDistinct>(&mut restored);
+        let approx =
+            partial::<crate::approx_count_distinct::PartialResult4ApproxCountDistinct>(&mut pr)
+                .clone();
+        let restored_approx = partial::<
+            crate::approx_count_distinct::PartialResult4ApproxCountDistinct,
+        >(&mut restored);
         assert_eq!(approx.serialize(), restored_approx.serialize());
         assert_eq!(approx.fixed_size(), restored_approx.fixed_size());
     }
@@ -113,15 +156,35 @@ fn test_partial_result_4_distinct_agg() {
     let dec = |v: i64| Box::new(MyDecimal::from_int(v));
     // (the macro takes one value per insert; decimal maps insert pairs)
     for (agg_func, pairs) in [
-        (Box::new(crate::func_avg::AvgPartial4DistinctDecimal(crate::func_avg::BaseAvgDistinct4Decimal { base: base() })) as Box<dyn AggFunc>, true),
-        (Box::new(crate::func_sum::Sum4PartialDistinct4Decimal(crate::func_sum::BaseSumDistinct4Decimal { base: base() })), false),
+        (
+            Box::new(crate::func_avg::AvgPartial4DistinctDecimal(
+                crate::func_avg::BaseAvgDistinct4Decimal { base: base() },
+            )) as Box<dyn AggFunc>,
+            true,
+        ),
+        (
+            Box::new(crate::func_sum::Sum4PartialDistinct4Decimal(
+                crate::func_sum::BaseSumDistinct4Decimal { base: base() },
+            )),
+            false,
+        ),
     ] {
         let mut pr = new_agg_partial_result(agg_func.as_ref());
         let contents = |pr: &mut PartialResult| -> Vec<(Vec<u8>, Vec<u8>)> {
             if pairs {
-                sorted(partial::<crate::func_avg::PartialResult4AvgDistinctDecimal>(pr).val_set.iter().map(|(k, v)| (k.as_bytes().to_vec(), v.to_raw_bytes().to_vec())))
+                sorted(
+                    partial::<crate::func_avg::PartialResult4AvgDistinctDecimal>(pr)
+                        .val_set
+                        .iter()
+                        .map(|(k, v)| (k.as_bytes().to_vec(), v.to_raw_bytes().to_vec())),
+                )
             } else {
-                sorted(partial::<crate::func_sum::PartialResult4SumDistinctDecimal>(pr).val_set.iter().map(|(k, v)| (k.as_bytes().to_vec(), v.to_raw_bytes().to_vec())))
+                sorted(
+                    partial::<crate::func_sum::PartialResult4SumDistinctDecimal>(pr)
+                        .val_set
+                        .iter()
+                        .map(|(k, v)| (k.as_bytes().to_vec(), v.to_raw_bytes().to_vec())),
+                )
             }
         };
         if pairs {
@@ -139,18 +202,48 @@ fn test_partial_result_4_distinct_agg() {
     }
 
     // avg / sum / variance float64
-    round_trip_set!(crate::func_avg::AvgPartial4DistinctFloat64(crate::func_avg::BaseAvgDistinct4Float64 { base: base() }),
-        crate::func_avg::PartialResult4AvgDistinctFloat64, [10.5, -20.75], |s| sorted(s.iter()));
-    round_trip_set!(crate::func_sum::Sum4PartialDistinctFloat64(crate::func_sum::BaseSumDistinct4Float64 { base: base() }),
-        crate::func_sum::PartialResult4SumDistinctFloat64, [100.5, -200.75], |s| sorted(s.iter()));
-    round_trip_set!(crate::func_varpop::VarPopOriginal4DistinctFloat64(crate::func_varpop::BaseVarPopAggFunc { base: base() }),
-        crate::func_varpop::PartialResult4VarPopDistinctFloat64, [1.5, 3.5], |s| sorted(s.iter()));
+    round_trip_set!(
+        crate::func_avg::AvgPartial4DistinctFloat64(crate::func_avg::BaseAvgDistinct4Float64 {
+            base: base()
+        }),
+        crate::func_avg::PartialResult4AvgDistinctFloat64,
+        [10.5, -20.75],
+        |s| sorted(s.iter())
+    );
+    round_trip_set!(
+        crate::func_sum::Sum4PartialDistinctFloat64(crate::func_sum::BaseSumDistinct4Float64 {
+            base: base()
+        }),
+        crate::func_sum::PartialResult4SumDistinctFloat64,
+        [100.5, -200.75],
+        |s| sorted(s.iter())
+    );
+    round_trip_set!(
+        crate::func_varpop::VarPopOriginal4DistinctFloat64(crate::func_varpop::BaseVarPopAggFunc {
+            base: base()
+        }),
+        crate::func_varpop::PartialResult4VarPopDistinctFloat64,
+        [1.5, 3.5],
+        |s| sorted(s.iter())
+    );
 
     // sum int64 / uint64 (unsigned values are stored as int64 bit-pattern keys)
-    round_trip_set!(crate::func_sum_int::SumDistinctInt64(crate::func_sum_int::BaseSumIntAggFunc { base: base() }),
-        crate::func_sum_int::PartialResult4SumDistinctInt64, [100, -200], |s| sorted(s.iter().copied()));
-    round_trip_set!(crate::func_sum_int::SumDistinctUint64(crate::func_sum_int::BaseSumIntAggFunc { base: base() }),
-        crate::func_sum_int::PartialResult4SumDistinctInt64, [100, -1], |s| sorted(s.iter().copied()));
+    round_trip_set!(
+        crate::func_sum_int::SumDistinctInt64(crate::func_sum_int::BaseSumIntAggFunc {
+            base: base()
+        }),
+        crate::func_sum_int::PartialResult4SumDistinctInt64,
+        [100, -200],
+        |s| sorted(s.iter().copied())
+    );
+    round_trip_set!(
+        crate::func_sum_int::SumDistinctUint64(crate::func_sum_int::BaseSumIntAggFunc {
+            base: base()
+        }),
+        crate::func_sum_int::PartialResult4SumDistinctInt64,
+        [100, -1],
+        |s| sorted(s.iter().copied())
+    );
 
     // group concat
     {
@@ -168,24 +261,43 @@ fn test_partial_result_4_distinct_agg() {
         p.val_set.insert(long_str(b'c'), long_str(b'd'));
         let mut restored = round_trip_agg_partial_result(&agg_func, &mut pr);
         let contents = |pr: &mut PartialResult| {
-            sorted(partial::<PartialResult4GroupConcatDistinct>(pr).val_set.iter().map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())))
+            sorted(
+                partial::<PartialResult4GroupConcatDistinct>(pr)
+                    .val_set
+                    .iter()
+                    .map(|(k, v)| (k.as_bytes().to_vec(), v.as_bytes().to_vec())),
+            )
         };
         assert_eq!(contents(&mut pr), contents(&mut restored));
-        assert!(partial::<PartialResult4GroupConcatDistinct>(&mut restored).vals_buf.is_empty());
+        assert!(partial::<PartialResult4GroupConcatDistinct>(&mut restored)
+            .vals_buf
+            .is_empty());
     }
 
     // non-distinct variance
     {
         use crate::func_varpop::{BaseVarPopAggFunc, PartialResult4VarPopFloat64};
         let functions: [Box<dyn AggFunc>; 4] = [
-            Box::new(crate::func_varpop::VarPop4Float64(BaseVarPopAggFunc { base: base() })),
-            Box::new(crate::func_varsamp::VarSamp4Float64(BaseVarPopAggFunc { base: base() })),
-            Box::new(crate::func_stddevpop::StdDevPop4Float64(BaseVarPopAggFunc { base: base() })),
-            Box::new(crate::func_stddevsamp::StddevSamp4Float64(BaseVarPopAggFunc { base: base() })),
+            Box::new(crate::func_varpop::VarPop4Float64(BaseVarPopAggFunc {
+                base: base(),
+            })),
+            Box::new(crate::func_varsamp::VarSamp4Float64(BaseVarPopAggFunc {
+                base: base(),
+            })),
+            Box::new(crate::func_stddevpop::StdDevPop4Float64(
+                BaseVarPopAggFunc { base: base() },
+            )),
+            Box::new(crate::func_stddevsamp::StddevSamp4Float64(
+                BaseVarPopAggFunc { base: base() },
+            )),
         ];
         for agg_func in functions {
             let mut pr = new_agg_partial_result(agg_func.as_ref());
-            *partial::<PartialResult4VarPopFloat64>(&mut pr) = PartialResult4VarPopFloat64 { count: 3, sum: 7.5, variance: 4.25 };
+            *partial::<PartialResult4VarPopFloat64>(&mut pr) = PartialResult4VarPopFloat64 {
+                count: 3,
+                sum: 7.5,
+                variance: 4.25,
+            };
             let mut restored = round_trip_agg_partial_result(agg_func.as_ref(), &mut pr);
             let r = *partial::<PartialResult4VarPopFloat64>(&mut restored);
             assert_eq!((r.count, r.sum, r.variance), (3, 7.5, 4.25));
@@ -196,7 +308,10 @@ fn test_partial_result_4_distinct_agg() {
 #[test]
 fn test_partial_result_4_distinct_agg_percentile() {
     use crate::func_percentile::*;
-    let base_percentile = || BasePercentile { percent: 50, base: base() };
+    let base_percentile = || BasePercentile {
+        percent: 50,
+        base: base(),
+    };
 
     // no state
     {
@@ -209,7 +324,12 @@ fn test_partial_result_4_distinct_agg_percentile() {
         assert_eq!(mem_delta, 0);
         let ctx = tidb_exprctx::context::NoColumns;
         let mut dst: PartialResult = Box::new(());
-        assert_eq!(agg_func.merge_partial_result(&ctx, &mut restored[0], &mut dst).unwrap(), 0);
+        assert_eq!(
+            agg_func
+                .merge_partial_result(&ctx, &mut restored[0], &mut dst)
+                .unwrap(),
+            0
+        );
     }
 
     macro_rules! percentile_round_trip {
@@ -219,15 +339,39 @@ fn test_partial_result_4_distinct_agg_percentile() {
             *partial::<Vec<$val>>(&mut pr) = $values;
             let mut restored = round_trip_agg_partial_result(&agg_func, &mut pr);
             let key = |values: &Vec<$val>| values.iter().map(|$v| $key).collect::<Vec<_>>();
-            assert_eq!(key(partial::<Vec<$val>>(&mut pr)), key(partial::<Vec<$val>>(&mut restored)));
+            assert_eq!(
+                key(partial::<Vec<$val>>(&mut pr)),
+                key(partial::<Vec<$val>>(&mut restored))
+            );
         }};
     }
     percentile_round_trip!(PercentileOriginal4Int, i64, vec![-3, 0, 10], |v| *v);
-    percentile_round_trip!(PercentileOriginal4Real, f64, vec![-1.5, 2.25], |v| v.to_bits());
-    percentile_round_trip!(PercentileOriginal4Decimal, MyDecimal, vec![MyDecimal::from_int(-2), MyDecimal::from_int(11)], |v| v.to_raw_bytes());
-    percentile_round_trip!(PercentileOriginal4Time, Time, vec![Time::from_go_raw_like_go(0x1977_7a00_0000_0000), Time::from_go_raw_like_go(0x1977_8c00_0000_0000)], |v| v.go_raw());
-    percentile_round_trip!(PercentileOriginal4Duration, MySqlDuration,
-        vec![MySqlDuration::from_nanoseconds(-123, 2).unwrap(), MySqlDuration::from_nanoseconds(456, 4).unwrap()], |v| (v.nanoseconds(), v.fsp()));
+    percentile_round_trip!(PercentileOriginal4Real, f64, vec![-1.5, 2.25], |v| v
+        .to_bits());
+    percentile_round_trip!(
+        PercentileOriginal4Decimal,
+        MyDecimal,
+        vec![MyDecimal::from_int(-2), MyDecimal::from_int(11)],
+        |v| v.to_raw_bytes()
+    );
+    percentile_round_trip!(
+        PercentileOriginal4Time,
+        Time,
+        vec![
+            Time::from_go_raw_like_go(0x1977_7a00_0000_0000),
+            Time::from_go_raw_like_go(0x1977_8c00_0000_0000)
+        ],
+        |v| v.go_raw()
+    );
+    percentile_round_trip!(
+        PercentileOriginal4Duration,
+        MySqlDuration,
+        vec![
+            MySqlDuration::from_nanoseconds(-123, 2).unwrap(),
+            MySqlDuration::from_nanoseconds(456, 4).unwrap()
+        ],
+        |v| (v.nanoseconds(), v.fsp())
+    );
 }
 
 #[test]
@@ -247,7 +391,10 @@ fn test_partial_result_4_distinct_agg_vector() {
     // first row
     {
         use crate::func_first_row::{FirstRow, FirstRowKind, PartialResult4FirstRow};
-        let agg_func = FirstRow { base: base(), kind: FirstRowKind::VectorFloat32 };
+        let agg_func = FirstRow {
+            base: base(),
+            kind: FirstRowKind::VectorFloat32,
+        };
         let mut pr = new_agg_partial_result(&agg_func);
         *partial::<PartialResult4FirstRow>(&mut pr) = PartialResult4FirstRow {
             is_null: false,
@@ -263,11 +410,19 @@ fn test_partial_result_4_distinct_agg_vector() {
     // max min
     {
         use crate::func_max_min::{MaxMin, MaxMinKind, PartialResult4MaxMin};
-        let agg_func = MaxMin { base: base(), is_max: true, kind: MaxMinKind::VectorFloat32, collation: tidb_charset::Collation::DEFAULT };
+        let agg_func = MaxMin {
+            base: base(),
+            is_max: true,
+            kind: MaxMinKind::VectorFloat32,
+            collation: tidb_charset::Collation::DEFAULT,
+        };
         let mut pr = new_agg_partial_result(&agg_func);
         partial::<PartialResult4MaxMin>(&mut pr).val = Some(Datum::VectorFloat32(vector.clone()));
         let mut restored = round_trip_agg_partial_result(&agg_func, &mut pr);
-        assert_eq!(encoded(&partial::<PartialResult4MaxMin>(&mut restored).val), expected);
+        assert_eq!(
+            encoded(&partial::<PartialResult4MaxMin>(&mut restored).val),
+            expected
+        );
     }
 }
 
@@ -276,11 +431,15 @@ fn test_partial_result_4_distinct_agg_vector() {
 #[test]
 fn count_distinct_string_spill_charges_key_bytes() {
     use crate::func_count_distinct::*;
-    let agg_func = CountPartialWithDistinct4String(BaseCountDistinct4String(BaseCountDistinct { base: base() }));
+    let agg_func = CountPartialWithDistinct4String(BaseCountDistinct4String(BaseCountDistinct {
+        base: base(),
+    }));
     let keys = [GoString::from("abc"), long_str(b'z')];
     let mut pr = new_agg_partial_result(&agg_func);
     for key in &keys {
-        partial::<PartialResult4CountDistinctString>(&mut pr).val_set.insert(key.clone());
+        partial::<PartialResult4CountDistinctString>(&mut pr)
+            .val_set
+            .insert(key.clone());
     }
     let mut chunk = get_chunk();
     agg_func.serialize_partial_result(&mut pr, &mut chunk, &mut SerializeHelper::new());
@@ -288,7 +447,10 @@ fn count_distinct_string_spill_charges_key_bytes() {
 
     let (mut fresh, mut expected) = agg_func.alloc_partial_result();
     for key in &keys {
-        expected += partial::<PartialResult4CountDistinctString>(&mut fresh).val_set.insert(key.clone()) + key.len() as i64;
+        expected += partial::<PartialResult4CountDistinctString>(&mut fresh)
+            .val_set
+            .insert(key.clone())
+            + key.len() as i64;
     }
     assert_eq!(mem_delta, expected);
 }

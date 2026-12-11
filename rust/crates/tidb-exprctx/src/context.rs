@@ -737,7 +737,6 @@ pub trait Columns {
         true
     }
 
-
     /// Go `tc.HandleTruncate(err)` of an error other than
     /// `types.ErrTruncatedWrongVal`, which keeps its own class at either
     /// level.
@@ -751,7 +750,6 @@ pub trait Columns {
             ErrorLevel::Error => Err(EvalError::Conversion(error)),
         }
     }
-
 
     /// The `mysql.expr_pushdown_blacklist` image this statement converts
     /// expressions to coprocessor form under (Go `map[string]uint32`). Go
@@ -851,7 +849,6 @@ pub trait Columns {
         64 << 20
     }
 
-
     /// Go `SessionVars.SQLMode`'s three temporal bits, shared with the write
     /// path (`tidb_table::zero_date`) so one table decides what a zero,
     /// zero-in, or invalid date means on BOTH sides of a value.
@@ -861,7 +858,6 @@ pub trait Columns {
     fn date_modes(&self) -> tidb_datatype::DateModes {
         tidb_datatype::DateModes::TIDB_DEFAULT_SQL_MODE
     }
-
 
     /// Shared session owner used by the plan-aware user-variable rewriter.
     fn user_vars(&self) -> Option<&tidb_variable::user_vars::UserVars> {

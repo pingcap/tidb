@@ -36,5 +36,8 @@ fn aggregate_arithmetic() {
     assert!(mean.starts_with("d:2.333"), "{mean}");
 
     // SUM of an INT column is exact DECIMAL; COUNT stays integer.
-    assert_eq!(rows(&mut session, "select sum(v), count(*) from t"), "d:7|i:3");
+    assert_eq!(
+        rows(&mut session, "select sum(v), count(*) from t"),
+        "d:7|i:3"
+    );
 }

@@ -22,8 +22,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ops::{Deref, DerefMut};
 
-use tidb_intset::FastIntSet;
 use tidb_datatype::FieldTypeFlags;
+use tidb_intset::FastIntSet;
 use tidb_size::{SIZE_OF_INTERFACE, SIZE_OF_POINTER, SIZE_OF_SLICE};
 
 use crate::column::Column;
@@ -68,14 +68,21 @@ go_slice!(GroupingExprs, Expression);
 fn grouping_column(expr: &Expression) -> &Column {
     match expr {
         Expression::Column(column) => column,
-        other => panic!("interface conversion: expression.Expression is {other:?}, not *expression.Column"),
+        other => panic!(
+            "interface conversion: expression.Expression is {other:?}, not *expression.Column"
+        ),
     }
 }
 
 /// Go `NewGroupingSets`: one grouping set per expression.
 #[must_use]
 pub fn new_grouping_sets(group_cols: &[Expression]) -> GroupingSets {
-    GroupingSets(group_cols.iter().map(|g_col| GroupingSet(vec![GroupingExprs(vec![g_col.clone()])])).collect())
+    GroupingSets(
+        group_cols
+            .iter()
+            .map(|g_col| GroupingSet(vec![GroupingExprs(vec![g_col.clone()])]))
+            .collect(),
+    )
 }
 
 impl GroupingSets {
@@ -142,13 +149,15 @@ impl GroupingSets {
     /// when there is none.
     #[must_use]
     pub fn target_one(&self, normal_agg_args: &[Expression]) -> i32 {
-        let column_in_normal_agg_args: Vec<Column> = normal_agg_args.iter().flat_map(extract_columns).collect();
+        let column_in_normal_agg_args: Vec<Column> =
+            normal_agg_args.iter().flat_map(extract_columns).collect();
         if column_in_normal_agg_args.is_empty() {
             // no column in normal agg. eg: count(1), specify the default grouping set ID 0+1.
             return 0;
         }
         // for other normal agg args like: count(a), count(a+b), count(not(a is null)) and so on.
-        let normal_agg_args_id_set = FastIntSet::new(column_in_normal_agg_args.iter().map(|one| one.unique_id));
+        let normal_agg_args_id_set =
+            FastIntSet::new(column_in_normal_agg_args.iter().map(|one| one.unique_id));
 
         // identify the suitable grouping set for normal agg.
         let all_grouping_col_ids = self.all_sets_col_ids();
@@ -197,8 +206,18 @@ impl GroupingSets {
 
     /// Go `StringWithCtx(ctx, redact)`.
     #[must_use]
-    pub fn string_with_ctx(&self, ctx: &dyn crate::Columns, redact: crate::explain::RedactionMode) -> String {
-        format!("[{}]", self.iter().map(|gs| gs.string_with_ctx(ctx, redact)).collect::<Vec<_>>().join(","))
+    pub fn string_with_ctx(
+        &self,
+        ctx: &dyn crate::Columns,
+        redact: crate::explain::RedactionMode,
+    ) -> String {
+        format!(
+            "[{}]",
+            self.iter()
+                .map(|gs| gs.string_with_ctx(ctx, redact))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
     }
 
     /// Go `DistinctSize`: [`Self::distinct_size_with_threshold`] at 64.
@@ -220,8 +239,9 @@ impl GroupingSets {
 
         for one_grouping_set in self.iter() {
             let cur_ids = one_grouping_set.all_col_ids();
-            let duplicate =
-                distinct_grouping_ids_pos.iter().any(|offset| origin_grouping_ids_slice[*offset].equals(&cur_ids));
+            let duplicate = distinct_grouping_ids_pos
+                .iter()
+                .any(|offset| origin_grouping_ids_slice[*offset].equals(&cur_ids));
             if !duplicate {
                 distinct_grouping_ids_pos.push(origin_grouping_ids_slice.len());
             }
@@ -286,14 +306,26 @@ impl GroupingSet {
 
     /// Go `StringWithCtx(ctx, redact)`.
     #[must_use]
-    pub fn string_with_ctx(&self, ctx: &dyn crate::Columns, redact: crate::explain::RedactionMode) -> String {
-        format!("{{{}}}", self.iter().map(|one| one.string_with_ctx(ctx, redact)).collect::<Vec<_>>().join(","))
+    pub fn string_with_ctx(
+        &self,
+        ctx: &dyn crate::Columns,
+        redact: crate::explain::RedactionMode,
+    ) -> String {
+        format!(
+            "{{{}}}",
+            self.iter()
+                .map(|one| one.string_with_ctx(ctx, redact))
+                .collect::<Vec<_>>()
+                .join(",")
+        )
     }
 
     /// Go `MemoryUsage`.
     #[must_use]
     pub fn memory_usage(&self) -> i64 {
-        SIZE_OF_SLICE + self.capacity() as i64 * SIZE_OF_POINTER + self.iter().map(GroupingExprs::memory_usage).sum::<i64>()
+        SIZE_OF_SLICE
+            + self.capacity() as i64 * SIZE_OF_POINTER
+            + self.iter().map(GroupingExprs::memory_usage).sum::<i64>()
     }
 }
 
@@ -317,13 +349,22 @@ impl GroupingExprs {
 
     /// Go `StringWithCtx(ctx, redact)`.
     #[must_use]
-    pub fn string_with_ctx(&self, ctx: &dyn crate::Columns, redact: crate::explain::RedactionMode) -> String {
+    pub fn string_with_ctx(
+        &self,
+        ctx: &dyn crate::Columns,
+        redact: crate::explain::RedactionMode,
+    ) -> String {
         format!(
             "<{}>",
             self.iter()
                 .map(|one| {
-                    physical_expression_text_with_columns(ctx, one, &[], ExpressionTextStyle::StringWithCtx(redact))
-                        .unwrap_or_default()
+                    physical_expression_text_with_columns(
+                        ctx,
+                        one,
+                        &[],
+                        ExpressionTextStyle::StringWithCtx(redact),
+                    )
+                    .unwrap_or_default()
                 })
                 .collect::<Vec<_>>()
                 .join(",")
@@ -333,7 +374,9 @@ impl GroupingExprs {
     /// Go `MemoryUsage`.
     #[must_use]
     pub fn memory_usage(&self) -> i64 {
-        SIZE_OF_SLICE + self.capacity() as i64 * SIZE_OF_INTERFACE + self.iter().map(Expression::memory_usage).sum::<i64>()
+        SIZE_OF_SLICE
+            + self.capacity() as i64 * SIZE_OF_INTERFACE
+            + self.iter().map(Expression::memory_usage).sum::<i64>()
     }
 }
 
@@ -357,7 +400,10 @@ pub fn adjust_nullability_from_grouping_sets(gss: &GroupingSets, schema: &mut Sc
         if !grouping_ids.has(col.unique_id) {
             continue;
         }
-        if grouping_ids_slice.iter().any(|one_set_ids| !one_set_ids.has(col.unique_id)) {
+        if grouping_ids_slice
+            .iter()
+            .any(|one_set_ids| !one_set_ids.has(col.unique_id))
+        {
             if let Some(ret_type) = col.ret_type.as_mut() {
                 ret_type.del_flag(FieldTypeFlags::NOT_NULL);
             }
@@ -388,7 +434,10 @@ pub fn deduplicate_gby_expression(exprs: &[Expression]) -> (Vec<Expression>, Vec
 /// columns.
 #[must_use]
 pub fn restore_gby_expression(exprs: &[Column], idxes: &[usize]) -> Vec<Expression> {
-    idxes.iter().map(|pos| Expression::Column(exprs[*pos].clone())).collect()
+    idxes
+        .iter()
+        .map(|pos| Expression::Column(exprs[*pos].clone()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -409,7 +458,8 @@ mod tests {
             "plus",
             FieldType::new(FieldTypeCode::LongLong),
             vec![left, right],
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     fn longlong(value: i64) -> Expression {
@@ -423,7 +473,9 @@ mod tests {
         GroupingSets(
             groups
                 .iter()
-                .map(|ids| GroupingSet(vec![GroupingExprs(ids.iter().map(|id| col(*id)).collect())]))
+                .map(|ids| {
+                    GroupingSet(vec![GroupingExprs(ids.iter().map(|id| col(*id)).collect())])
+                })
                 .collect(),
         )
     }
@@ -447,13 +499,22 @@ mod tests {
         let new_grouping_sets = sets(&[&[1, 2], &[3]]);
         // mock normal agg count(1)
         assert_eq!(new_grouping_sets.target_one(&[longlong(1)]), 0); // default
-        // mock normal agg count(d+1)
-        assert_eq!(new_grouping_sets.target_one(&[plus(d.clone(), longlong(1))]), 0); // default
-        // mock normal agg count(d+c)
-        assert_eq!(new_grouping_sets.target_one(&[plus(d.clone(), c.clone())]), 1); // only {c} can supply d and c
-        // mock normal agg count(d+a)
-        assert_eq!(new_grouping_sets.target_one(&[plus(d.clone(), a.clone())]), 0); // only {a,b} can supply d and a
-        // mock normal agg count(d+a+c)
+                                                                     // mock normal agg count(d+1)
+        assert_eq!(
+            new_grouping_sets.target_one(&[plus(d.clone(), longlong(1))]),
+            0
+        ); // default
+           // mock normal agg count(d+c)
+        assert_eq!(
+            new_grouping_sets.target_one(&[plus(d.clone(), c.clone())]),
+            1
+        ); // only {c} can supply d and c
+           // mock normal agg count(d+a)
+        assert_eq!(
+            new_grouping_sets.target_one(&[plus(d.clone(), a.clone())]),
+            0
+        ); // only {a,b} can supply d and a
+           // mock normal agg count(d+a+c)
         assert_eq!(new_grouping_sets.target_one(&[plus(d, plus(a, c))]), -1);
     }
 
@@ -488,9 +549,16 @@ mod tests {
             tp.set_flag(FieldTypeFlags::NOT_NULL);
             Column::new(unique_id, tp)
         };
-        let (a, b, c, d) = (not_null_col(1), not_null_col(2), not_null_col(3), not_null_col(4));
-        let rollup_exprs: Vec<Expression> =
-            [&a, &b, &c].into_iter().map(|one| Expression::Column(one.clone())).collect();
+        let (a, b, c, d) = (
+            not_null_col(1),
+            not_null_col(2),
+            not_null_col(3),
+            not_null_col(4),
+        );
+        let rollup_exprs: Vec<Expression> = [&a, &b, &c]
+            .into_iter()
+            .map(|one| Expression::Column(one.clone()))
+            .collect();
         let rollup_grouping_sets = rollup_grouping_sets(&rollup_exprs);
         assert_eq!(rollup_grouping_sets.len(), 4);
         for (i, set) in rollup_grouping_sets.iter().enumerate() {
@@ -505,7 +573,11 @@ mod tests {
         let rollup_grouping_sets2 = GroupingSets(rollup_grouping_sets[1..].to_vec());
         adjust_nullability_from_grouping_sets(&rollup_grouping_sets2, &mut expand_schema2);
         let not_null = |schema: &Schema, i: usize| {
-            schema.columns[i].ret_type.as_ref().unwrap().has_flag(FieldTypeFlags::NOT_NULL)
+            schema.columns[i]
+                .ret_type
+                .as_ref()
+                .unwrap()
+                .has_flag(FieldTypeFlags::NOT_NULL)
         };
         assert!(not_null(&expand_schema2, 0));
         assert!(!not_null(&expand_schema2, 1));
@@ -547,7 +619,13 @@ mod tests {
     fn test_distinct_grouping_sets() {
         let ctx = crate::NoColumns;
         let text = |expr: &Expression| {
-            physical_expression_text_with_columns(&ctx, expr, &[], ExpressionTextStyle::StringWithCtx(crate::explain::RedactionMode::Disabled)).unwrap()
+            physical_expression_text_with_columns(
+                &ctx,
+                expr,
+                &[],
+                ExpressionTextStyle::StringWithCtx(crate::explain::RedactionMode::Disabled),
+            )
+            .unwrap()
         };
         let (a, b, c, d) = (col(1), col(2), col(3), col(4));
         // case1: non-duplicated case.
@@ -567,9 +645,14 @@ mod tests {
         // case2: duplicated case.
         let raw_rollup_exprs = vec![a, b.clone(), b, c];
         let (deduplicate_exprs, pos) = deduplicate_gby_expression(&raw_rollup_exprs);
-        assert_eq!(deduplicate_exprs.iter().map(text).collect::<Vec<_>>(), ["Column#1", "Column#2", "Column#3"]);
-        let deduplicate_columns: Vec<Column> =
-            deduplicate_exprs.iter().map(|one| grouping_column(one).clone()).collect();
+        assert_eq!(
+            deduplicate_exprs.iter().map(text).collect::<Vec<_>>(),
+            ["Column#1", "Column#2", "Column#3"]
+        );
+        let deduplicate_columns: Vec<Column> = deduplicate_exprs
+            .iter()
+            .map(|one| grouping_column(one).clone())
+            .collect();
         assert_eq!(pos, [0, 1, 1, 2]);
 
         // restoreGbyExpression (some complicated expression will be projected as column before enter Expand)

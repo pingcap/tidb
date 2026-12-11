@@ -173,7 +173,9 @@ impl AdvisoryLockSessionState {
             // globally unique. Lock exclusion, reentrancy and release do not
             // require globally unique owner IDs. Only the holding session
             // reports this ID; other sessions report 1.
-            let next = INTERNAL_ADVISORY_LOCK_OWNER_ID_ALLOC.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let next = INTERNAL_ADVISORY_LOCK_OWNER_ID_ALLOC
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
             owner_id = INTERNAL_ADVISORY_LOCK_OWNER_ID_BASE + (next << 1);
         }
         self.owner_id = owner_id;
@@ -209,7 +211,12 @@ impl AdvisoryLockSession {
     /// Whether this session owns any advisory lock, including recursive holds.
     #[must_use]
     pub fn has_locks(&self) -> bool {
-        !self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).held.is_empty()
+        !self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .held
+            .is_empty()
     }
 
     /// Creates session ownership over `service`.
@@ -371,7 +378,10 @@ mod tests {
         session.acquire(lock_name, Duration::from_secs(1)).unwrap();
         let owner_id = session.owner(lock_name).unwrap();
         assert_ne!(owner_id, 0);
-        assert!(owner_id > INTERNAL_ADVISORY_LOCK_OWNER_ID_BASE && owner_id % 2 == 0, "{owner_id}");
+        assert!(
+            owner_id > INTERNAL_ADVISORY_LOCK_OWNER_ID_BASE && owner_id % 2 == 0,
+            "{owner_id}"
+        );
 
         // Executing SQL must not change the owner of later locks on this session.
         session.set_owner(12345);
@@ -394,8 +404,16 @@ mod tests {
         const CONN_ID: u64 = 12345;
         let session = AdvisoryLockSession::default();
         session.set_owner(CONN_ID);
-        session.acquire("TestAdvisoryLockUsesProcessInfoOwner", Duration::from_secs(1)).unwrap();
-        assert_eq!(session.owner("TestAdvisoryLockUsesProcessInfoOwner"), Some(CONN_ID));
+        session
+            .acquire(
+                "TestAdvisoryLockUsesProcessInfoOwner",
+                Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(
+            session.owner("TestAdvisoryLockUsesProcessInfoOwner"),
+            Some(CONN_ID)
+        );
         assert!(session.release("TestAdvisoryLockUsesProcessInfoOwner"));
     }
 }

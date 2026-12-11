@@ -17,11 +17,17 @@ fn expression_default_gets_default_generated_extra() {
     let rows = strings(&mut session, "show columns from t");
 
     // The expression-default column: DEFAULT_GENERATED extra, bare text.
-    let v = rows.iter().find(|row| row.starts_with("v|")).expect("v row");
+    let v = rows
+        .iter()
+        .find(|row| row.starts_with("v|"))
+        .expect("v row");
     assert!(v.ends_with("|DEFAULT_GENERATED"), "{v}");
     assert!(v.contains("|rand()|"), "{v}");
 
     // A plain column has neither.
-    let w = rows.iter().find(|row| row.starts_with("w|")).expect("w row");
+    let w = rows
+        .iter()
+        .find(|row| row.starts_with("w|"))
+        .expect("w row");
     assert!(!w.contains("DEFAULT_GENERATED"), "{w}");
 }

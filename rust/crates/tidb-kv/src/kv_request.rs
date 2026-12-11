@@ -251,7 +251,11 @@ impl TransportRequest {
 
     /// Go `ClientSendOption{SessionMemTracker, EnabledRateLimitAction}`.
     #[must_use]
-    pub fn with_session_mem_tracker(mut self, tracker: Arc<tidb_memory::Tracker>, enabled_rate_limit_action: bool) -> Self {
+    pub fn with_session_mem_tracker(
+        mut self,
+        tracker: Arc<tidb_memory::Tracker>,
+        enabled_rate_limit_action: bool,
+    ) -> Self {
         self.session_mem_tracker = Some(SessionMemTracker(tracker));
         self.enabled_rate_limit_action = enabled_rate_limit_action;
         self
@@ -261,7 +265,9 @@ impl TransportRequest {
     #[must_use]
     pub fn session_mem_tracker(&self) -> (Option<Arc<tidb_memory::Tracker>>, bool) {
         (
-            self.session_mem_tracker.as_ref().map(|tracker| Arc::clone(&tracker.0)),
+            self.session_mem_tracker
+                .as_ref()
+                .map(|tracker| Arc::clone(&tracker.0)),
             self.enabled_rate_limit_action,
         )
     }
@@ -269,7 +275,10 @@ impl TransportRequest {
     /// Go `WithSQLKvExecCounterInterceptor` on the request ctx: retains the
     /// statement interceptor through paging and worker copies.
     #[must_use]
-    pub fn with_rpc_interceptor(mut self, interceptor: crate::option::RpcInterceptorOption) -> Self {
+    pub fn with_rpc_interceptor(
+        mut self,
+        interceptor: crate::option::RpcInterceptorOption,
+    ) -> Self {
         self.rpc_interceptor = interceptor;
         self
     }
@@ -379,7 +388,9 @@ impl TransportRequest {
     ///
     /// # Errors
     /// Returns [`TransportRequestError::Unbound`] before the transport claims the request.
-    pub fn shared_metadata_for_send(&self) -> Result<Arc<KvRequestMetadata>, TransportRequestError> {
+    pub fn shared_metadata_for_send(
+        &self,
+    ) -> Result<Arc<KvRequestMetadata>, TransportRequestError> {
         self.metadata_for_send()?;
         Ok(Arc::clone(&self.metadata))
     }

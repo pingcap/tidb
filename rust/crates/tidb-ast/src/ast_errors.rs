@@ -22,9 +22,9 @@
 
 use std::sync::LazyLock;
 
+use tidb_mysql::errors::errcode;
 use tidb_terror::catalog_support::{std_err, Class};
 use tidb_terror::TerrorError;
-use tidb_mysql::errors::errcode;
 
 /// Source `parser/ast.ErrNoParts` (`pkg/parser/ast/ddl.go:4418`).
 pub static ERR_NO_PARTS: LazyLock<TerrorError> =
@@ -178,9 +178,7 @@ mod go_class_code_tests {
             "ast::ERR_SYSTEM_VERSIONING_WRONG_PARTITIONS"
         );
         assert_eq!(
-            super::ERR_SYSTEM_VERSIONING_WRONG_PARTITIONS
-                .code()
-                .value(),
+            super::ERR_SYSTEM_VERSIONING_WRONG_PARTITIONS.code().value(),
             errcode::ErrSystemVersioningWrongPartitions as isize,
             "ast::ERR_SYSTEM_VERSIONING_WRONG_PARTITIONS"
         );
@@ -222,9 +220,7 @@ mod go_class_code_tests {
             "ast::ERR_COALESCE_PARTITION_NO_PARTITION"
         );
         assert_eq!(
-            super::ERR_COALESCE_PARTITION_NO_PARTITION
-                .code()
-                .value(),
+            super::ERR_COALESCE_PARTITION_NO_PARTITION.code().value(),
             errcode::ErrCoalescePartitionNoPartition as isize,
             "ast::ERR_COALESCE_PARTITION_NO_PARTITION"
         );

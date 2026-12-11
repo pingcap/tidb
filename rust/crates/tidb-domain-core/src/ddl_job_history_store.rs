@@ -20,11 +20,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tidb_store_driver_txn::meta_txn::MetaTxnStorage;
+use tidb_kv::{NewTxnStorage, NewTxnTransaction};
 use tidb_meta::transaction::Mutator;
 use tidb_model::Job;
+use tidb_store_driver_txn::meta_txn::MetaTxnStorage;
 use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
-use tidb_kv::{NewTxnStorage, NewTxnTransaction};
 
 /// Go `ddl.batchNumHistoryJobs`, the history read's page size.
 const BATCH_NUM_HISTORY_JOBS: i32 = 128;
@@ -42,10 +42,12 @@ impl<S: StoreClient> ClusterDdlJobHistoryStore<S> {
         timeout: Duration,
         sess_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
     ) -> Self {
-        Self { opener, timeout, sess_pool }
+        Self {
+            opener,
+            timeout,
+            sess_pool,
+        }
     }
-
-
 }
 
 impl<S> tidb_ddl::ddl_history::DdlJobHistoryStore for ClusterDdlJobHistoryStore<S>
@@ -76,11 +78,12 @@ where
         let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
         let mut transaction = storage.begin().map_err(|error| error.to_string())?;
         let history = (|| {
-            let mut iterator = Mutator::new(&mut transaction).get_last_history_ddl_jobs_iterator_with_filter::<Job>(
-                filter.schema_names.clone(),
-                filter.table_names.clone(),
-                filter.min_job_id,
-            )?;
+            let mut iterator = Mutator::new(&mut transaction)
+                .get_last_history_ddl_jobs_iterator_with_filter::<Job>(
+                    filter.schema_names.clone(),
+                    filter.table_names.clone(),
+                    filter.min_job_id,
+                )?;
             let mut history = Vec::new();
             loop {
                 let mut page = Vec::new();
@@ -101,9 +104,11 @@ where
         // Go `get2JobsFromTable`: `not reorg order by job_id limit 1`, then
         // `reorg order by job_id limit 1`.
         let jobs = tidb_ddl::ddl_history::with_pool_session(self.sess_pool.as_ref(), |se| {
-            let mut jobs =
-                tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(se, "not reorg order by job_id limit 1")
-                    .map_err(|error| error.to_string())?;
+            let mut jobs = tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(
+                se,
+                "not reorg order by job_id limit 1",
+            )
+            .map_err(|error| error.to_string())?;
             jobs.extend(
                 tidb_ddl::ddl_job_scheduler::get_jobs_by_sql(se, "reorg order by job_id limit 1")
                     .map_err(|error| error.to_string())?,
@@ -125,7 +130,11 @@ where
     fn scan_history_ddl_jobs(&self, start_job_id: i64, limit: i32) -> Result<Vec<Job>, String> {
         let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
         let mut transaction = storage.begin().map_err(|error| error.to_string())?;
-        let jobs = tidb_ddl::ddl_history::scan_history_ddl_jobs(&Mutator::new(&mut transaction), start_job_id, limit);
+        let jobs = tidb_ddl::ddl_history::scan_history_ddl_jobs(
+            &Mutator::new(&mut transaction),
+            start_job_id,
+            limit,
+        );
         let _ = NewTxnTransaction::rollback(&mut transaction);
         jobs
     }

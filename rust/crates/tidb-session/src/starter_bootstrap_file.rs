@@ -175,7 +175,10 @@ fn run_bootstrap_txn(
         if let Err(error) = execute_internal(s, "ROLLBACK", &[]) {
             tidb_logutil::bg_logger().warn(
                 "rollback starter bootstrap file failed",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.error_string()))],
+                &[tidb_log::Field::new(
+                    "error",
+                    tidb_log::Value::Str(error.error_string()),
+                )],
             );
         }
     }
@@ -218,7 +221,10 @@ fn delete_privilege_batch(s: &mut dyn UpgradeSession, table: &str) -> Result<u64
         if let Err(error) = execute_internal(s, "ROLLBACK", &[]) {
             tidb_logutil::bg_logger().warn(
                 "rollback starter privilege reset batch failed",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.error_string()))],
+                &[tidb_log::Field::new(
+                    "error",
+                    tidb_log::Value::Str(error.error_string()),
+                )],
             );
         }
     }
@@ -247,7 +253,9 @@ pub fn upgrade_starter_bootstrap_with_file(
     // sufficient for the no-reset fast path.
     let (mut reset_state, mut privilege_reset_pending) = read_privilege_reset_from_codec(store)?;
     let mut completed_version = get_store_starter_bootstrap_version(store.upgrade_store())?;
-    if !privilege_reset_pending && !need_starter_bootstrap_upgrade(completed_version, bootstrap_file) {
+    if !privilege_reset_pending
+        && !need_starter_bootstrap_upgrade(completed_version, bootstrap_file)
+    {
         return Ok(());
     }
 
@@ -260,7 +268,9 @@ pub fn upgrade_starter_bootstrap_with_file(
             (reset_state, privilege_reset_pending) = load_privilege_reset_from_pd(store)?;
         }
         completed_version = get_store_starter_bootstrap_version(store.upgrade_store())?;
-        if !privilege_reset_pending && !need_starter_bootstrap_upgrade(completed_version, bootstrap_file) {
+        if !privilege_reset_pending
+            && !need_starter_bootstrap_upgrade(completed_version, bootstrap_file)
+        {
             return Ok(());
         }
         let mut run = |s: &mut dyn UpgradeSession| {
@@ -308,7 +318,10 @@ fn upgrade_on_session(
         tidb_logutil::bg_logger().info(
             "starter privilege reset finished",
             &[
-                tidb_log::Field::new("keyspace", tidb_log::Value::Str(reset_state.keyspace_name.clone())),
+                tidb_log::Field::new(
+                    "keyspace",
+                    tidb_log::Value::Str(reset_state.keyspace_name.clone()),
+                ),
                 tidb_log::Field::new("version", tidb_log::Value::I64(bootstrap_file.version)),
                 cost_field(start_time),
             ],
@@ -346,7 +359,9 @@ fn upgrade_on_session(
 fn cost_field(start_time: Instant) -> tidb_log::Field {
     tidb_log::Field::new(
         "cost",
-        tidb_log::Value::Duration(i64::try_from(start_time.elapsed().as_nanos()).unwrap_or(i64::MAX)),
+        tidb_log::Value::Duration(
+            i64::try_from(start_time.elapsed().as_nanos()).unwrap_or(i64::MAX),
+        ),
     )
 }
 
@@ -369,7 +384,9 @@ pub fn parse_privilege_reset(
             continue;
         };
         let Some(complete) = parse_bool(value) else {
-            return Err(format!("invalid starter privilege reset marker {key}={value:?}"));
+            return Err(format!(
+                "invalid starter privilege reset marker {key}={value:?}"
+            ));
         };
         if complete {
             continue;
@@ -425,7 +442,9 @@ fn mark_privilege_reset_complete(
     let mut params = tikv_client::pd_http::UpdateKeyspaceConfigParams::default();
     for (key, value) in &state.pending_markers {
         params.config.insert(key.clone(), Some("True".to_owned()));
-        params.preconditions.insert(key.clone(), Some(value.clone()));
+        params
+            .preconditions
+            .insert(key.clone(), Some(value.clone()));
     }
     store.set_keyspace_config(&state.keyspace_name, &params)
 }
@@ -449,8 +468,10 @@ pub fn load_starter_bootstrap_file() -> Result<Option<StarterBootstrapFileSpec>,
     if !tidb_config_deploymode::is_starter() {
         return Ok(None);
     }
-    let bootstrap_file_path =
-        tidb_config::config_tree::config::get_global_config().starter_params.bootstrap_file.clone();
+    let bootstrap_file_path = tidb_config::config_tree::config::get_global_config()
+        .starter_params
+        .bootstrap_file
+        .clone();
     if bootstrap_file_path.is_empty() {
         return Ok(None);
     }
@@ -467,7 +488,10 @@ pub fn load_starter_bootstrap_file() -> Result<Option<StarterBootstrapFileSpec>,
                 "bootstrapBlocks",
                 tidb_log::Value::I64(bootstrap_file.bootstrap_sql_blocks.len() as i64),
             ),
-            tidb_log::Field::new("upgradeEntries", tidb_log::Value::I64(bootstrap_file.upgrades.len() as i64)),
+            tidb_log::Field::new(
+                "upgradeEntries",
+                tidb_log::Value::I64(bootstrap_file.upgrades.len() as i64),
+            ),
         ],
     );
     Ok(Some(bootstrap_file))
@@ -507,7 +531,8 @@ impl StarterBootstrapFileSpec {
             return Err("bootstrap file version must be greater than 0".into());
         }
         validate_starter_bootstrap_sql_blocks("bootstrap", &self.bootstrap_sql_blocks)?;
-        let mut seen_upgrade_versions = std::collections::HashSet::with_capacity(self.upgrades.len());
+        let mut seen_upgrade_versions =
+            std::collections::HashSet::with_capacity(self.upgrades.len());
         for (i, upgrade) in self.upgrades.iter().enumerate() {
             if upgrade.version <= 0 {
                 return Err(format!("upgrades[{i}].version must be greater than 0"));
@@ -521,7 +546,10 @@ impl StarterBootstrapFileSpec {
             if !seen_upgrade_versions.insert(upgrade.version) {
                 return Err(format!("duplicated upgrade version {}", upgrade.version));
             }
-            validate_starter_bootstrap_sql_blocks(&format!("upgrades[{i}].sql"), &upgrade.sql_blocks)?;
+            validate_starter_bootstrap_sql_blocks(
+                &format!("upgrades[{i}].sql"),
+                &upgrade.sql_blocks,
+            )?;
         }
         self.upgrades.sort_by_key(|upgrade| upgrade.version);
         Ok(())
@@ -529,7 +557,9 @@ impl StarterBootstrapFileSpec {
 
     /// Go `pendingUpgrades`: the upgrades after `stored_version`.
     fn pending_upgrades(&self, stored_version: i64) -> &[StarterBootstrapUpgradeSpec] {
-        let idx = self.upgrades.partition_point(|upgrade| upgrade.version <= stored_version);
+        let idx = self
+            .upgrades
+            .partition_point(|upgrade| upgrade.version <= stored_version);
         &self.upgrades[idx..]
     }
 }
@@ -543,7 +573,9 @@ fn starter_bootstrap_placeholders(block: &str) -> Vec<&str> {
     while i < bytes.len() {
         if bytes[i] == b'<' {
             let mut j = i + 1;
-            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-') {
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'-')
+            {
                 j += 1;
             }
             if j > i + 1 && j < bytes.len() && bytes[j] == b'>' {
@@ -565,7 +597,9 @@ fn validate_starter_bootstrap_sql_blocks(field: &str, blocks: &[String]) -> Resu
         }
         for placeholder in starter_bootstrap_placeholders(block) {
             if placeholder != STARTER_BOOTSTRAP_KEYSPACE_PLACEHOLDER {
-                return Err(format!("{field}[{i}] uses unsupported placeholder {placeholder:?}"));
+                return Err(format!(
+                    "{field}[{i}] uses unsupported placeholder {placeholder:?}"
+                ));
             }
         }
     }
@@ -573,13 +607,19 @@ fn validate_starter_bootstrap_sql_blocks(field: &str, blocks: &[String]) -> Resu
 }
 
 /// Go `needStarterBootstrapUpgrade`.
-fn need_starter_bootstrap_upgrade(stored_version: i64, bootstrap_file: &StarterBootstrapFileSpec) -> bool {
+fn need_starter_bootstrap_upgrade(
+    stored_version: i64,
+    bootstrap_file: &StarterBootstrapFileSpec,
+) -> bool {
     if stored_version > bootstrap_file.version {
         tidb_logutil::bg_logger().warn(
             "starter bootstrap file is older than cluster state",
             &[
                 tidb_log::Field::new("storedVersion", tidb_log::Value::I64(stored_version)),
-                tidb_log::Field::new("bootstrapFileVersion", tidb_log::Value::I64(bootstrap_file.version)),
+                tidb_log::Field::new(
+                    "bootstrapFileVersion",
+                    tidb_log::Value::I64(bootstrap_file.version),
+                ),
             ],
         );
         return false;
@@ -603,11 +643,17 @@ pub fn upgrade_starter_bootstrap_from_version(
             &[
                 tidb_log::Field::new("storedVersion", tidb_log::Value::I64(stored_version)),
                 tidb_log::Field::new("upgradeVersion", tidb_log::Value::I64(upgrade.version)),
-                tidb_log::Field::new("targetVersion", tidb_log::Value::I64(bootstrap_file.version)),
+                tidb_log::Field::new(
+                    "targetVersion",
+                    tidb_log::Value::I64(bootstrap_file.version),
+                ),
             ],
         );
         execute_starter_bootstrap_sql_blocks(s, &upgrade.sql_blocks).map_err(|error| {
-            format!("upgrade starter bootstrap file to version {}: {error}", upgrade.version)
+            format!(
+                "upgrade starter bootstrap file to version {}: {error}",
+                upgrade.version
+            )
         })?;
     }
     update_starter_bootstrap_version(s, bootstrap_file.version)
@@ -615,7 +661,9 @@ pub fn upgrade_starter_bootstrap_from_version(
 
 /// Go `getStarterBootstrapVersion`.
 pub fn get_starter_bootstrap_version(s: &mut dyn UpgradeSession) -> Result<i64, String> {
-    let Some(s_val) = get_tidb_var(s, STARTER_BOOTSTRAP_VERSION_VAR).map_err(|error| error.error_string())? else {
+    let Some(s_val) =
+        get_tidb_var(s, STARTER_BOOTSTRAP_VERSION_VAR).map_err(|error| error.error_string())?
+    else {
         return Ok(0);
     };
     s_val
@@ -624,7 +672,10 @@ pub fn get_starter_bootstrap_version(s: &mut dyn UpgradeSession) -> Result<i64, 
 }
 
 /// Go `updateStarterBootstrapVersion`.
-pub fn update_starter_bootstrap_version(s: &mut dyn UpgradeSession, version: i64) -> Result<(), String> {
+pub fn update_starter_bootstrap_version(
+    s: &mut dyn UpgradeSession,
+    version: i64,
+) -> Result<(), String> {
     execute_internal(
         s,
         "INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?",
@@ -646,41 +697,57 @@ fn in_restricted_sql<T>(
     s: &mut dyn UpgradeSession,
     f: impl FnOnce(&mut dyn UpgradeSession) -> Result<T, String>,
 ) -> Result<T, String> {
-    let original = s.set_in_restricted_sql(true).map_err(|error| error.error_string())?;
+    let original = s
+        .set_in_restricted_sql(true)
+        .map_err(|error| error.error_string())?;
     let result = f(s);
-    s.set_in_restricted_sql(original).map_err(|error| error.error_string())?;
+    s.set_in_restricted_sql(original)
+        .map_err(|error| error.error_string())?;
     result
 }
 
 /// Go `s.Parse` of one rendered block, which must hold exactly one statement.
-fn parse_block(s: &mut dyn UpgradeSession, block_idx: usize, rendered: &str) -> Result<Stmt, String> {
+fn parse_block(
+    s: &mut dyn UpgradeSession,
+    block_idx: usize,
+    rendered: &str,
+) -> Result<Stmt, String> {
     let mut stmts = s
         .parse(rendered)
         .map_err(|error| format!("parse SQL block {block_idx}: {}", error.error_string()))?;
     if stmts.len() != 1 {
-        return Err(format!("SQL block {block_idx} must contain exactly one statement"));
+        return Err(format!(
+            "SQL block {block_idx} must contain exactly one statement"
+        ));
     }
     Ok(stmts.pop().expect("one statement"))
 }
 
 /// Go `executeStarterBootstrapSQLBlocks`: each block parsed under the
 /// session's current sql_mode, then executed.
-pub fn execute_starter_bootstrap_sql_blocks(s: &mut dyn UpgradeSession, blocks: &[String]) -> Result<(), String> {
+pub fn execute_starter_bootstrap_sql_blocks(
+    s: &mut dyn UpgradeSession,
+    blocks: &[String],
+) -> Result<(), String> {
     in_restricted_sql(s, |s| {
         for (block_idx, block) in blocks.iter().enumerate() {
             let rendered = render_starter_bootstrap_sql(block);
             parse_block(s, block_idx, &rendered)?;
             // Go `ExecuteStmt` of the parsed node: the session runs the same
             // text under the same sql_mode.
-            s.execute_internal(&rendered)
-                .map_err(|error| format!("execute SQL block {block_idx}: {}", error.error_string()))?;
+            s.execute_internal(&rendered).map_err(|error| {
+                format!("execute SQL block {block_idx}: {}", error.error_string())
+            })?;
         }
         Ok(())
     })
 }
 
 /// Go `prepareBootstrapStmts`.
-fn prepare_bootstrap_stmts(s: &mut dyn UpgradeSession, blocks: &[String]) -> Result<Vec<(String, Stmt)>, String> {
+fn prepare_bootstrap_stmts(
+    s: &mut dyn UpgradeSession,
+    blocks: &[String],
+) -> Result<Vec<(String, Stmt)>, String> {
     if blocks.is_empty() {
         return Err("starter bootstrap file must contain bootstrap SQL".into());
     }
@@ -691,7 +758,10 @@ fn prepare_bootstrap_stmts(s: &mut dyn UpgradeSession, blocks: &[String]) -> Res
 
 /// Go `parseBootstrapBlocks`: every block's one statement, beside its
 /// rendered text.
-fn parse_bootstrap_blocks(s: &mut dyn UpgradeSession, blocks: &[String]) -> Result<Vec<(String, Stmt)>, String> {
+fn parse_bootstrap_blocks(
+    s: &mut dyn UpgradeSession,
+    blocks: &[String],
+) -> Result<Vec<(String, Stmt)>, String> {
     in_restricted_sql(s, |s| {
         let mut stmts = Vec::with_capacity(blocks.len());
         for (block_idx, block) in blocks.iter().enumerate() {
@@ -711,16 +781,25 @@ fn validate_bootstrap_stmts(stmts: &[(String, Stmt)]) -> Result<(), String> {
             Stmt::Dml(dml)
                 if matches!(
                     dml.as_ref(),
-                    tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
+                    tidb_ast::DmlStmt::Insert(_)
+                        | tidb_ast::DmlStmt::Update(_)
+                        | tidb_ast::DmlStmt::Delete(_)
                 ) => {}
-            _ => return Err(format!("bootstrap SQL block {i} must be INSERT, REPLACE, UPDATE, or DELETE")),
+            _ => {
+                return Err(format!(
+                    "bootstrap SQL block {i} must be INSERT, REPLACE, UPDATE, or DELETE"
+                ))
+            }
         }
     }
     Ok(())
 }
 
 /// Go `executeBootstrapStmts`.
-fn execute_bootstrap_stmts(s: &mut dyn UpgradeSession, stmts: &[(String, Stmt)]) -> Result<(), String> {
+fn execute_bootstrap_stmts(
+    s: &mut dyn UpgradeSession,
+    stmts: &[(String, Stmt)],
+) -> Result<(), String> {
     in_restricted_sql(s, |s| {
         for (i, (rendered, _)) in stmts.iter().enumerate() {
             s.execute_internal(rendered)
@@ -732,7 +811,10 @@ fn execute_bootstrap_stmts(s: &mut dyn UpgradeSession, stmts: &[(String, Stmt)])
 
 /// Go `verifyRootUser`: the bootstrap SQL must create `<keyspace>.root@%`.
 fn verify_root_user(s: &mut dyn UpgradeSession) -> Result<(), String> {
-    let root_user = format!("{}.root", tidb_config::config_tree::config::get_global_keyspace_name());
+    let root_user = format!(
+        "{}.root",
+        tidb_config::config_tree::config::get_global_keyspace_name()
+    );
     let rows = execute_internal(
         s,
         "SELECT 1 FROM mysql.user WHERE Host = '%' AND User = %? LIMIT 1",
@@ -740,7 +822,9 @@ fn verify_root_user(s: &mut dyn UpgradeSession) -> Result<(), String> {
     )
     .map_err(|error| format!("verify starter root user: {}", error.error_string()))?;
     if rows.is_empty() {
-        return Err(format!("starter bootstrap file must create '{root_user}'@'%'"));
+        return Err(format!(
+            "starter bootstrap file must create '{root_user}'@'%'"
+        ));
     }
     Ok(())
 }

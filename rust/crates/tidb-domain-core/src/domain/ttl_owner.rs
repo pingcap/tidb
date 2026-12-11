@@ -49,7 +49,10 @@ impl Drop for TtlJobManagerGuard {
             Ok(()) => tidb_logutil::bg_logger().info("ttlJobManager exited.", &[]),
             Err(error) => tidb_logutil::bg_logger().warn(
                 "fail to wait until the ttl job manager stop",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::new(
+                    "error",
+                    tidb_log::Value::Str(error.to_string()),
+                )],
             ),
         }
     }
@@ -62,7 +65,10 @@ impl Domain {
     /// first manager and returns no guard.
     pub fn start_ttl_job_manager(self: &Arc<Self>) -> Option<TtlJobManagerGuard> {
         let mut skip = false;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/domain/skipStartTTLJobManager", |_| skip = true);
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/domain/skipStartTTLJobManager",
+            |_| skip = true,
+        );
         if skip {
             return None;
         }

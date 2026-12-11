@@ -12,7 +12,9 @@ fn update_honors_order_and_limit() {
     session
         .run("create table t (id int primary key, v int)")
         .unwrap();
-    session.run("insert into t values (1, 1), (2, 2), (3, 3)").unwrap();
+    session
+        .run("insert into t values (1, 1), (2, 2), (3, 3)")
+        .unwrap();
 
     session
         .run("update t set v = 100 order by v asc limit 2")

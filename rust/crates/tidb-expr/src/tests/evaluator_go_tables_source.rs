@@ -313,7 +313,9 @@ fn sleep_errctx_levels_and_null_arguments_follow_the_caller() {
             &self,
             key: tidb_exprctx::OptionalEvalPropKey,
         ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            crate::test_identity::TestSession::default().props().get(key)
+            crate::test_identity::TestSession::default()
+                .props()
+                .get(key)
         }
     }
 
@@ -326,7 +328,10 @@ fn sleep_errctx_levels_and_null_arguments_follow_the_caller() {
                 arg,
                 FieldType::new(FieldTypeCode::Double),
             ))],
-        ).unwrap().into_scalar_function().unwrap()
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap()
         .eval(ctx, empty_row())
     }
 

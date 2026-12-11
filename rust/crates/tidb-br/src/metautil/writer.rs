@@ -4,7 +4,7 @@
 use super::Storage;
 use prost::Message;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use tidb_gocontext::Context;
 use tidb_proto::backup::{BackupMeta, CipherInfo, File, MetaFile, Schema};
@@ -202,7 +202,9 @@ impl WriterState {
         self.total_meta_file_size = self
             .total_meta_file_size
             .wrapping_add(encrypted.len() as u64);
-        self.storage.write_file(&Context::background(), &name, &encrypted).map_err(|e| e.to_string())?;
+        self.storage
+            .write_file(&Context::background(), &name, &encrypted)
+            .map_err(|e| e.to_string())?;
         let file = File {
             name,
             sha256: Sha256::digest(&content).to_vec(),
@@ -290,24 +292,22 @@ impl MetaWriter {
             state.error = None;
             state.flushed_item_num = 0;
         }
-        self.worker = Some(std::thread::spawn(move || {
-            loop {
-                if ctx.err().is_some() {
+        self.worker = Some(std::thread::spawn(move || loop {
+            if ctx.err().is_some() {
+                break;
+            }
+            let item = match receiver.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(item) => item,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
+            assert_eq!(item.op(), op);
+            let mut state = state.lock().unwrap();
+            let flush = state.metafiles.append(item);
+            if state.use_v2_meta && flush {
+                if let Err(error) = state.flush_metas_v2(op) {
+                    state.error = Some(error);
                     break;
-                }
-                let item = match receiver.recv_timeout(std::time::Duration::from_millis(10)) {
-                    Ok(item) => item,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                };
-                assert_eq!(item.op(), op);
-                let mut state = state.lock().unwrap();
-                let flush = state.metafiles.append(item);
-                if state.use_v2_meta && flush {
-                    if let Err(error) = state.flush_metas_v2(op) {
-                        state.error = Some(error);
-                        break;
-                    }
                 }
             }
         }));
@@ -359,7 +359,10 @@ impl MetaWriter {
         let (encrypted, mut iv) =
             encrypt(&state.backup_meta.encode_to_vec(), state.cipher.as_ref())?;
         iv.extend_from_slice(&encrypted);
-        state.storage.write_file(&Context::background(), &state.meta_file_name, &iv).map_err(|e| e.to_string())
+        state
+            .storage
+            .write_file(&Context::background(), &state.meta_file_name, &iv)
+            .map_err(|e| e.to_string())
     }
     /// Go `MetaWriter.ArchiveSize`.
     pub fn archive_size(&self) -> u64 {

@@ -292,7 +292,6 @@ impl Lfu {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-
 }
 
 fn adjust_mem_cost(total_mem_cost: i64) -> Result<i64, String> {
@@ -388,7 +387,11 @@ impl Lfu {
         let mut shards: Vec<_> = self
             .cache
             .iter()
-            .map(|shard| shard.write().unwrap_or_else(std::sync::PoisonError::into_inner))
+            .map(|shard| {
+                shard
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
             .collect();
         if self.state.closed.swap(true, Ordering::AcqRel) {
             return;

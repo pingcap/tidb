@@ -34,11 +34,17 @@ fn cast_boundaries_and_binary_operator() {
     let mut session = Session::new();
 
     assert_eq!(
-        rows(&mut session, "select cast(-1 as unsigned), cast(18446744073709551615 as signed)"),
+        rows(
+            &mut session,
+            "select cast(-1 as unsigned), cast(18446744073709551615 as signed)"
+        ),
         "u:18446744073709551615|i:-1"
     );
     assert_eq!(rows(&mut session, "select cast(123 as char)"), "s:123");
-    assert_eq!(rows(&mut session, "select cast('1.999' as decimal(3,1))"), "d:2.0");
+    assert_eq!(
+        rows(&mut session, "select cast('1.999' as decimal(3,1))"),
+        "d:2.0"
+    );
     assert_eq!(
         rows(&mut session, "select 'abc' = binary 'ABC', 'abc' = 'ABC'"),
         "i:0|i:0"

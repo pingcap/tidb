@@ -576,7 +576,11 @@ impl Time {
     }
 
     /// Appends MySQL `DATE_FORMAT` text to a reusable buffer.
-    pub fn append_date_format(self, mut layout: &str, output: &mut String) -> Result<(), TimeError> {
+    pub fn append_date_format(
+        self,
+        mut layout: &str,
+        output: &mut String,
+    ) -> Result<(), TimeError> {
         while let Some(percent) = layout.find('%') {
             output.push_str(&layout[..percent]);
             layout = &layout[percent + 1..];
@@ -622,11 +626,7 @@ impl Time {
                 push_time_number(output, twelve_hour, width);
             }
             'i' => push_time_number(output, minute, 2),
-            'p' => output.push_str(if hour % 24 < 12 {
-                "AM"
-            } else {
-                "PM"
-            }),
+            'p' => output.push_str(if hour % 24 < 12 { "AM" } else { "PM" }),
             'r' => {
                 let normalized = hour % 24;
                 let twelve_hour = match normalized {
@@ -943,7 +943,14 @@ mod tests {
     /// (which it would normalize into the previous month) does not.
     #[test]
     fn go_time_refuses_fields_go_would_normalize() {
-        let at = |day| Time::new(CoreTime::from_date(2026, 11, day, 1, 2, 3, 4), TimeType::DateTime, 6).unwrap();
+        let at = |day| {
+            Time::new(
+                CoreTime::from_date(2026, 11, day, 1, 2, 3, 4),
+                TimeType::DateTime,
+                6,
+            )
+            .unwrap()
+        };
         let converted = at(5).go_time(&chrono::Utc).unwrap();
         assert_eq!(converted.to_rfc3339(), "2026-11-05T01:02:03.000004+00:00");
         assert!(at(0).go_time(&chrono::Utc).is_err());

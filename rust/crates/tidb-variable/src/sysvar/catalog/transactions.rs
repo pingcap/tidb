@@ -132,7 +132,9 @@ pub(super) static ENTRIES: [SysVarDef; 48] = [
         possible_values: &[],
         auto_convert_negative_bool: false,
         validation: None,
-        set_session: Some(crate::vars::SessionVars::set_session_tidb_constraint_check_in_place_pessimistic),
+        set_session: Some(
+            crate::vars::SessionVars::set_session_tidb_constraint_check_in_place_pessimistic,
+        ),
         set_global: None,
         get_session: None,
         get_global: None,

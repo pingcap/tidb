@@ -32,12 +32,12 @@
 //! and with the default `-1`, no bound applies at all.
 
 use tidb_datatype::{BinaryJSON, Datum, VectorFloat32};
+use tidb_kv::{Handle, IntHandle};
 use tidb_stats::row_sample_collector::{
-    RowSampleCollector, RowSampleCollectorProto, RowSampleProto, RowSampleRng,
-    SamplePolicy, SampledRow, ScannedRow, SlotStats, SlotValue,
+    RowSampleCollector, RowSampleCollectorProto, RowSampleProto, RowSampleRng, SamplePolicy,
+    SampledRow, ScannedRow, SlotStats, SlotValue,
 };
 use tidb_stats::FmSketchProto;
-use tidb_kv::{Handle, IntHandle};
 
 #[derive(Default)]
 struct WordRng {
@@ -84,11 +84,10 @@ fn offer(collector: &mut RowSampleCollector, value: i64) {
         size: encoded.len() as i64,
         is_null: false,
     }];
-    collector
-        .collect(&ScannedRow {
-            columns: &columns,
-            slots: &slots,
-        });
+    collector.collect(&ScannedRow {
+        columns: &columns,
+        slots: &slots,
+    });
 }
 
 /// A free-standing ANALYZE tracker with no limit (Go `memory.NewTracker(id, -1)`).
@@ -183,11 +182,10 @@ fn source_row_samples_to_proto_encodes_null_as_the_nil_flag() {
         size: 1,
         is_null: true,
     }];
-    collector
-        .collect(&ScannedRow {
-            columns: &columns,
-            slots: &slots,
-        });
+    collector.collect(&ScannedRow {
+        columns: &columns,
+        slots: &slots,
+    });
     assert_eq!(
         collector.to_proto().samples[0].row[0],
         [tidb_codec::NIL_FLAG]
@@ -203,11 +201,10 @@ fn source_row_samples_to_proto_uses_get_bytes_for_non_byte_datums() {
         size: -1,
         is_null: false,
     }];
-    collector
-        .collect(&ScannedRow {
-            columns: &columns,
-            slots: &slots,
-        });
+    collector.collect(&ScannedRow {
+        columns: &columns,
+        slots: &slots,
+    });
     assert_eq!(collector.to_proto().samples[0].row[0], Vec::<u8>::new());
 }
 
@@ -221,11 +218,10 @@ fn source_row_samples_to_proto_reads_json_and_vector_backing_bytes() {
     ];
     let slots: [SlotValue<'_>; 0] = [];
     let mut collector = RowSampleCollector::new(0, SamplePolicy::Bernoulli { sample_rate: 1.0 });
-    collector
-        .collect(&ScannedRow {
-            columns: &columns,
-            slots: &slots,
-        });
+    collector.collect(&ScannedRow {
+        columns: &columns,
+        slots: &slots,
+    });
     assert_eq!(
         collector.to_proto().samples[0].row,
         [json.value().to_vec(), vector.serialize()]
@@ -285,14 +281,13 @@ fn source_row_scan_int64_counters_wrap_at_boundaries() {
         },
     ];
     let mut rng = WordRng::from([1]);
-    collector
-        .collect_with_rng(
-            &ScannedRow {
-                columns: &columns,
-                slots: &slots,
-            },
-            &mut rng,
-        );
+    collector.collect_with_rng(
+        &ScannedRow {
+            columns: &columns,
+            slots: &slots,
+        },
+        &mut rng,
+    );
     let wrapped = collector.to_proto();
     assert_eq!(wrapped.count, i64::MIN);
     assert_eq!(wrapped.total_sizes[0], i64::MIN);
@@ -499,7 +494,10 @@ fn full_reservoir_materializes_only_admitted_proto_rows() {
 
     assert_eq!(conversions.get(), 1);
     assert_eq!(actual.go_mem_size(), expected.go_mem_size());
-    assert_eq!(lazy_tracker.bytes_consumed(), eager_tracker.bytes_consumed());
+    assert_eq!(
+        lazy_tracker.bytes_consumed(),
+        eager_tracker.bytes_consumed()
+    );
     assert_eq!(actual.into_proto(), expected.into_proto());
 }
 
@@ -554,8 +552,7 @@ fn source_go_float64_consumes_int63_without_low_bit_truncation() {
 
     let mut collector = RowSampleCollector::new(0, SamplePolicy::Bernoulli { sample_rate: 0.25 });
     let mut rounded_one_then_zero = WordRng::from([i64::MAX, 0]);
-    collector
-        .collect_with_rng(&row, &mut rounded_one_then_zero);
+    collector.collect_with_rng(&row, &mut rounded_one_then_zero);
     assert_eq!(collector.to_proto().samples.len(), 1);
     assert_eq!(rounded_one_then_zero.consumed, 2);
 }
@@ -567,14 +564,13 @@ fn source_reservoir_consumes_one_int63_and_handle_order_sets_ordinals() {
     let mut rng = WordRng::from([11, 12]);
     for value in [2, 1] {
         let columns = [Datum::Int(value)];
-        collector
-            .collect_with_rng(
-                &ScannedRow {
-                    columns: &columns,
-                    slots: &slots,
-                },
-                &mut rng,
-            );
+        collector.collect_with_rng(
+            &ScannedRow {
+                columns: &columns,
+                slots: &slots,
+            },
+            &mut rng,
+        );
     }
     assert_eq!(rng.consumed, 2);
     let (_, _, rows) = finish(collector);
@@ -631,11 +627,8 @@ fn owned_reservoir_transfers_selected_bytes_and_counts_rejected_rows() {
 
 #[test]
 fn source_max_fm_sketch_size_is_applied_to_every_slot() {
-    let collector = RowSampleCollector::with_fm_sketch_size(
-        3,
-        SamplePolicy::Bernoulli { sample_rate: 1.0 },
-        2,
-    );
+    let collector =
+        RowSampleCollector::with_fm_sketch_size(3, SamplePolicy::Bernoulli { sample_rate: 1.0 }, 2);
     assert_eq!(collector.fm_sketch_max_sizes(), [Some(2), Some(2), Some(2)]);
 }
 
@@ -655,6 +648,9 @@ fn source_from_proto_samples_only_with_a_sample_count() {
             SamplePolicy::Bernoulli { sample_rate: 1.0 },
             &tracker(),
         );
-        assert_eq!(collector.fm_sketches()[0].as_ref().unwrap().sampled(), sampled);
+        assert_eq!(
+            collector.fm_sketches()[0].as_ref().unwrap().sampled(),
+            sampled
+        );
     }
 }

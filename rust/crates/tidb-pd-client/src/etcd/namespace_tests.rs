@@ -106,11 +106,18 @@ fn test_namespace_operations() {
                     assert_eq!(prefix, b"/keyspaces/tidb/42/");
                     reply.send(Ok((vec![entry()], 3))).unwrap();
                 }
-                EtcdCommand::Scan { from, to, limit, reply } => {
+                EtcdCommand::Scan {
+                    from,
+                    to,
+                    limit,
+                    reply,
+                } => {
                     assert_eq!(from, b"/keyspaces/tidb/42/");
                     assert_eq!(to, b"/keyspaces/tidb/420");
                     assert_eq!(limit, 2);
-                    reply.send(Ok((vec![(physical.to_vec(), b"v2".to_vec())], true))).unwrap();
+                    reply
+                        .send(Ok((vec![(physical.to_vec(), b"v2".to_vec())], true)))
+                        .unwrap();
                 }
                 EtcdCommand::CreateWithLease {
                     key, lease, reply, ..

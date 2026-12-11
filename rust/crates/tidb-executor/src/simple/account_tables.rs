@@ -18,9 +18,9 @@
 //! session primitives [`AccountSession`] names.
 
 use tidb_datatype::Datum;
+use tidb_hack::go_to_lower;
 use tidb_hack::GoToLower;
 use tidb_privilege::PrivilegeTypeExt;
-use tidb_hack::go_to_lower;
 
 use crate::DriverError;
 
@@ -54,11 +54,21 @@ pub trait AccountSession: crate::stmt_ctx_build::ResetContextOfStmt {
     /// Whether another account holds a dynamic privilege.
     fn target_has_dynamic_privilege(&self, user: &str, host: &str, name: &str) -> bool;
     /// Go `ExecRestrictedSQL`.
-    fn exec_restricted_sql(&mut self, source: &str, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError>;
+    fn exec_restricted_sql(
+        &mut self,
+        source: &str,
+        sql: &str,
+    ) -> Result<Vec<Vec<Datum>>, DriverError>;
     /// The statement's infoschema.
-    fn lock_catalog(&self) -> Result<std::sync::MutexGuard<'_, crate::SessionExtendedInfoSchema>, DriverError>;
+    fn lock_catalog(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, crate::SessionExtendedInfoSchema>, DriverError>;
     /// The `RESOURCE_GROUP` user attribute after Go's resource-group checks.
-    fn user_resource_group_attribute(&self, name: &str, is_role: bool) -> Result<String, DriverError>;
+    fn user_resource_group_attribute(
+        &self,
+        name: &str,
+        is_role: bool,
+    ) -> Result<String, DriverError>;
     /// Go `domain.GetDomain(e.Ctx()).NotifyUpdatePrivilege(users)` at the
     /// end of an account executor: the users whose privilege rows it
     /// changed, reloaded once its writes commit.
@@ -206,13 +216,22 @@ pub fn alter_user_failed_login_json(info: &AlterUserPasswordLocking, lock_accoun
             ));
             password_locking_array.push(format!("\"failed_login_count\": {}", 0));
         }
-        password_locking_array.push(format!("\"failed_login_attempts\": {}", info.failed_login_attempts));
-        password_locking_array.push(format!("\"password_lock_time_days\": {}", info.password_lock_time));
+        password_locking_array.push(format!(
+            "\"failed_login_attempts\": {}",
+            info.failed_login_attempts
+        ));
+        password_locking_array.push(format!(
+            "\"password_lock_time_days\": {}",
+            info.password_lock_time
+        ));
     }
     if password_locking_array.is_empty() {
         return String::new();
     }
-    format!("\"Password_locking\": {{{}}}", password_locking_array.join(","))
+    format!(
+        "\"Password_locking\": {{{}}}",
+        password_locking_array.join(",")
+    )
 }
 
 /// The privilege-table writes, over [`AccountSession`].
@@ -257,7 +276,10 @@ pub trait UserTableExec: AccountSession {
             sql_str(user),
             sql_str(&host.to_lowercase())
         ))?;
-        let row = rows.first().cloned().unwrap_or_else(|| vec![Datum::Null; 3]);
+        let row = rows
+            .first()
+            .cloned()
+            .unwrap_or_else(|| vec![Datum::Null; 3]);
         let parse = |datum: &Datum| -> Result<i64, DriverError> {
             datum_text(datum)
                 .parse::<i64>()
@@ -309,7 +331,11 @@ pub trait UserTableExec: AccountSession {
         } else {
             "UPDATE mysql.user SET user_attributes=JSON_REMOVE(user_attributes, '$.Password_locking') "
         };
-        self.run_user_table_write(&format!("{set} WHERE Host={} and User={};", sql_str(host), sql_str(user)))
+        self.run_user_table_write(&format!(
+            "{set} WHERE Host={} and User={};",
+            sql_str(host),
+            sql_str(user)
+        ))
     }
 
     /// Go `checkPasswordReusePolicy`: refuses a password the account's reuse
@@ -342,7 +368,11 @@ pub trait UserTableExec: AccountSession {
                 .get_global(name)
                 .map_err(DriverError::from)?
                 .parse::<i64>()
-                .map_err(|error| DriverError::Exec(crate::ExecError::internal(format!("invalid {name}: {error}"))))
+                .map_err(|error| {
+                    DriverError::Exec(crate::ExecError::internal(format!(
+                        "invalid {name}: {error}"
+                    )))
+                })
         };
         let lower_host = host.to_lowercase();
         // Go `getUserPasswordLimit`: the account's rules, else the globals,
@@ -379,7 +409,10 @@ pub trait UserTableExec: AccountSession {
         // Go `passwordVerification`.
         let count_rows = |this: &mut Self, sql: String| -> Result<i64, DriverError> {
             let rows = this.user_table_rows(&sql)?;
-            Ok(rows.first().and_then(|row| row.first()).map_or(0, |value| datum_text(value).parse().unwrap_or(0)))
+            Ok(rows
+                .first()
+                .and_then(|row| row.first())
+                .map_or(0, |value| datum_text(value).parse().unwrap_or(0)))
         };
         let password_num = {
             let rows = self.user_table_rows(&format!(
@@ -413,20 +446,26 @@ pub trait UserTableExec: AccountSession {
         );
         if !native && !hashing {
             return Err(DriverError::from(
-                tidb_exeerrors::ERR_PLUGIN_IS_NOT_LOADED.gen_with_stack_by_args(&[auth_plugin.to_owned().into()]),
+                tidb_exeerrors::ERR_PLUGIN_IS_NOT_LOADED
+                    .gen_with_stack_by_args(&[auth_plugin.to_owned().into()]),
             ));
         }
         // Go `checkPasswordsMatch`: whether no stored hash matches.
         let passwords_match = |rows: &[Vec<Datum>]| -> bool {
             !rows.iter().any(|row| {
                 !row[0].is_null()
-                    && tidb_parser::auth::check_hashing_password(datum_text(&row[0]).as_bytes(), auth_string, auth_plugin)
-                        .unwrap_or(false)
+                    && tidb_parser::auth::check_hashing_password(
+                        datum_text(&row[0]).as_bytes(),
+                        auth_string,
+                        auth_plugin,
+                    )
+                    .unwrap_or(false)
             })
         };
         let can_use = if password_history <= 0 && password_reuse_interval <= 0 {
             true
-        } else if password_num <= password_history || password_reuse_interval > i64::from(i32::MAX) {
+        } else if password_num <= password_history || password_reuse_interval > i64::from(i32::MAX)
+        {
             // Go `fullRecordCheck`.
             if native {
                 count_rows(self, format!(
@@ -436,7 +475,8 @@ pub trait UserTableExec: AccountSession {
             } else {
                 let rows = self.user_table_rows(&format!(
                     "SELECT Password FROM mysql.password_history WHERE User= {} AND Host= {} ;",
-                    sql_str(user), sql_str(&lower_host)
+                    sql_str(user),
+                    sql_str(&lower_host)
                 ))?;
                 passwords_match(&rows)
             }
@@ -500,7 +540,9 @@ pub trait UserTableExec: AccountSession {
         if password_history > 0 || password_reuse_interval > 0 {
             self.run_user_table_write(&format!(
                 "INSERT INTO mysql.password_history (Host, User, Password) VALUES ({}, {}, {}) ",
-                sql_str(&lower_host), sql_str(user), sql_str(pwd)
+                sql_str(&lower_host),
+                sql_str(user),
+                sql_str(pwd)
             ))?;
         }
         Ok(())
@@ -541,7 +583,6 @@ pub trait UserTableExec: AccountSession {
             sql_str(old_host)
         ))
     }
-
 
     /// Mirrors one freshly created account into `mysql.user` -- Go
     /// `executeCreateUser`'s `INSERT INTO mysql.user (Host, User,
@@ -624,11 +665,7 @@ pub trait UserTableExec: AccountSession {
 
     /// Mirrors `DROP USER`'s row removal -- Go `executeDropUser`'s
     /// `DELETE FROM mysql.user WHERE Host = %? and User = %?`.
-    fn mirror_drop_user_row(
-        &mut self,
-        user: &str,
-        host: &str,
-    ) -> Result<(), DriverError> {
+    fn mirror_drop_user_row(&mut self, user: &str, host: &str) -> Result<(), DriverError> {
         if !self.user_table_present() {
             return Ok(());
         }
@@ -779,7 +816,10 @@ pub trait UserTableExec: AccountSession {
         db: &str,
         table: &str,
         privs: &[tidb_mysql::PrivilegeType],
-        all: Option<(Vec<tidb_mysql::PrivilegeType>, Vec<tidb_mysql::PrivilegeType>)>,
+        all: Option<(
+            Vec<tidb_mysql::PrivilegeType>,
+            Vec<tidb_mysql::PrivilegeType>,
+        )>,
         grant: bool,
     ) -> Result<(), DriverError> {
         if !self.user_table_present() {
@@ -832,8 +872,14 @@ pub trait UserTableExec: AccountSession {
         if grant {
             // Go `tablePrivsForGrantTarget`: what ALL means on the target.
             if let Some((all_table_privs, all_column_privs)) = &all {
-                table_privs = all_table_privs.iter().map(|priv_| priv_.set_name().to_owned()).collect();
-                column_privs = all_column_privs.iter().map(|priv_| priv_.set_name().to_owned()).collect();
+                table_privs = all_table_privs
+                    .iter()
+                    .map(|priv_| priv_.set_name().to_owned())
+                    .collect();
+                column_privs = all_column_privs
+                    .iter()
+                    .map(|priv_| priv_.set_name().to_owned())
+                    .collect();
             }
             for priv_ in privs {
                 // `ALL`'s own expansion is the target's set above; only what
@@ -962,11 +1008,7 @@ pub trait UserTableExec: AccountSession {
 
     /// Go `revokeGlobalPriv` for `ALL`: every dynamic privilege of the
     /// account goes with it.
-    fn mirror_revoke_all_dynamic(
-        &mut self,
-        user: &str,
-        host: &str,
-    ) -> Result<(), DriverError> {
+    fn mirror_revoke_all_dynamic(&mut self, user: &str, host: &str) -> Result<(), DriverError> {
         if !self.user_table_present() {
             return Ok(());
         }
@@ -1090,11 +1132,7 @@ pub trait UserTableExec: AccountSession {
 
     /// Go `executeDropUser`'s deletes after `mysql.user` and
     /// `mysql.password_history`, in its order and with its spelling.
-    fn mirror_drop_user_privileges(
-        &mut self,
-        user: &str,
-        host: &str,
-    ) -> Result<(), DriverError> {
+    fn mirror_drop_user_privileges(&mut self, user: &str, host: &str) -> Result<(), DriverError> {
         if !self.user_table_present() {
             return Ok(());
         }
@@ -1152,4 +1190,3 @@ pub trait UserTableExec: AccountSession {
 }
 
 impl<S: AccountSession> UserTableExec for S {}
-

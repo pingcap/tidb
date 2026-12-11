@@ -30,43 +30,47 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod statistics_errors;
 pub mod analysis_policy;
+pub mod analyze_index;
 pub mod analyze_jobs;
 pub mod analyze_version_policy;
 pub mod builder;
 pub mod cmsketch;
+pub mod cmsketch_util;
 pub mod column;
 pub mod constants;
 pub mod correlation;
-pub mod cmsketch_util;
 pub mod estimate;
 pub mod existence_map;
 pub mod fmsketch;
 pub mod fmsketch_codec;
-pub mod partition_ndv;
 mod go_stable_sort;
 pub mod histogram;
 pub mod histogram_allocation;
-pub mod analyze_index;
 pub mod index;
 pub mod index_query;
 pub mod memory_usage;
 pub mod overlap_geometry;
+pub mod partition_ndv;
 pub mod row_estimate;
 pub mod row_sample_collector;
 pub mod sample_bytes;
 pub mod scalar_enum;
 pub mod scalar_geometry;
-pub mod table_statistics;
 pub mod sorted_builder;
+pub mod statistics_errors;
 pub mod stats_version;
 pub mod status;
 pub mod table;
+pub mod table_statistics;
 
 pub use analysis_policy::{
     is_eligible_for_analysis, meets_auto_analyze_min_count, table_is_analyzed,
     AUTO_ANALYZE_MIN_CNT, DEFAULT_AUTO_ANALYZE_MIN_COUNT,
+};
+pub use analyze_index::{
+    AnalyzeIndexMergeError, AnalyzeIndexResult, AnalyzeIndexStatistics, DEFAULT_INDEX_CMS_DEPTH,
+    DEFAULT_INDEX_CMS_WIDTH,
 };
 pub use analyze_jobs::{
     go_zero_time, AnalyzeJob, AnalyzeProgress, AnalyzeStatusJob, JobType, ANALYZE_FAILED,
@@ -74,19 +78,18 @@ pub use analyze_jobs::{
 };
 pub use analyze_version_policy::analyze_version_matches;
 pub use builder::{
-    build_column, build_column_hist, build_hist_and_topn, try_build_column_histogram,
-    try_build_column_histogram_in_place, try_build_hist_and_topn, build_hist_and_top_n,
+    build_column, build_column_hist, build_hist_and_top_n, build_hist_and_topn,
+    try_build_column_histogram, try_build_column_histogram_in_place, try_build_hist_and_topn,
     try_build_hist_and_topn_tracked, BuildOptions, BuilderMemoryBuffer, ComparedBytesResult,
     HistogramAndTopN, HistogramBuildError, SampleCollector, SampleItem, SequentialRangeChecker,
 };
 pub use cmsketch::{
-    check_empty_topns, cm_sketch_and_top_n_from_proto, cmsketch_and_topn_from_decoded, decode_cmsketch,
-    decode_cmsketch_and_embedded_topn, decode_cmsketch_and_topn, decode_topn_rows,
+    check_empty_topns, cm_sketch_and_top_n_from_proto, cmsketch_and_topn_from_decoded,
+    decode_cmsketch, decode_cmsketch_and_embedded_topn, decode_cmsketch_and_topn, decode_topn_rows,
     encode_cmsketch_and_topn, encode_cmsketch_without_topn, find_top_n,
     get_merged_topn_from_sorted_slice, merge_topn, merge_topn_and_update_cmsketch,
-    new_cmsketch_and_topn, query_top_n,
-    sort_topn_meta, topn_between_count, topn_lower_bound, topn_meta_compare, topn_min_count,
-    topn_total_count, CodecError,
+    new_cmsketch_and_topn, query_top_n, sort_topn_meta, topn_between_count, topn_lower_bound,
+    topn_meta_compare, topn_min_count, topn_total_count, CodecError,
 };
 pub use cmsketch::{
     hash_bytes, query_value, query_value_with_encoder, topn_decoded_string, topn_display_string,
@@ -98,8 +101,9 @@ pub use constants::{DEFAULT_HISTOGRAM_BUCKETS, DEFAULT_TOP_N_VALUE};
 pub use correlation::calc_correlation;
 pub use estimate::{estimate_global_singleton_by_sketches, estimate_ndv_by_gee};
 pub use existence_map::ColAndIdxExistenceMap;
-pub use fmsketch::{copy_fm_sketch, fm_sketch_ndv, merge_fm_sketch, FmSketch, NdvCounts, MAX_SKETCH_SIZE};
-pub use partition_ndv::PartitionNdvMerger;
+pub use fmsketch::{
+    copy_fm_sketch, fm_sketch_ndv, merge_fm_sketch, FmSketch, NdvCounts, MAX_SKETCH_SIZE,
+};
 pub use fmsketch_codec::{
     decode_fm_sketch, encode_fm_sketch, fm_sketch_from_proto, fm_sketch_to_proto, hash_datum,
     hash_datum_with_error_policy, hash_row, hash_row_with_error_policy, insert_encoded_row,
@@ -107,14 +111,11 @@ pub use fmsketch_codec::{
     insert_value_with_error_policy, FmSketchCodecError, FmSketchProto,
 };
 pub use histogram::{Bucket, Histogram, HistogramAllocation};
-pub use analyze_index::{
-    AnalyzeIndexMergeError, AnalyzeIndexResult, AnalyzeIndexStatistics, DEFAULT_INDEX_CMS_DEPTH,
-    DEFAULT_INDEX_CMS_WIDTH,
-};
 pub use index::{copy_index, index_is_all_evicted, Index, IndexInfo};
 pub use index_query::query_index_bytes;
 pub use memory_usage::{ColumnMemUsage, IndexMemUsage};
 pub use overlap_geometry::{left_overlap_percent, right_overlap_percent};
+pub use partition_ndv::PartitionNdvMerger;
 pub use row_estimate::{calculate_skew_ratio_counts, default_row_est, RowEstimate};
 pub use row_sample_collector::{
     get_adjusted_sample_rate, RowSampleCollector, RowSampleCollectorProto, RowSampleProto,
@@ -134,8 +135,7 @@ pub use stats_version::{
 };
 pub use status::{StatsLoadedStatus, ALL_EVICTED, ALL_LOADED};
 pub use table::{
-    PseudoStatsTable,
-    pseudo_hist_coll, pseudo_table, CopyIntent, HistColl,
-    SharedColumn, SharedIndex,
-    StatsInfo, Table, TableMemoryUsage, PSEUDO_ROW_COUNT, PSEUDO_VERSION, RATIO_OF_PSEUDO_ESTIMATE,
+    pseudo_hist_coll, pseudo_table, CopyIntent, HistColl, PseudoStatsTable, SharedColumn,
+    SharedIndex, StatsInfo, Table, TableMemoryUsage, PSEUDO_ROW_COUNT, PSEUDO_VERSION,
+    RATIO_OF_PSEUDO_ESTIMATE,
 };

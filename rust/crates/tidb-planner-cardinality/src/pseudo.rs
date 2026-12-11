@@ -371,7 +371,6 @@ pub enum PseudoFunctionKind {
     Other,
 }
 
-
 /// One CNF item as `pseudoSelectivity` sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PseudoPredicate {

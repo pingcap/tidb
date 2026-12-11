@@ -34,9 +34,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use tidb_tiflashcompute::{DispatchPolicy, TopologyError};
 
 use tidb_kv::driver::tikv_store::TikvStore;
-use tikv_client::tikv::Backoffer;
 use tidb_tiflash::ReplicaRead;
 use tidb_tiflash::MAX_REMOTE_READ_COUNT_PER_NODE_FOR_CLOSEST_REPLICAS;
+use tikv_client::tikv::Backoffer;
 use tikv_client::TiFlashLabelFilter;
 
 /// Go `copBuildTaskMaxBackoff`, in milliseconds.
@@ -85,7 +85,10 @@ impl Ranges {
     ) {
         if let Self::Logical(ranges) = self {
             if crate::mpp_client::mpp_windows_are_ordered(plans) {
-                *self = Self::Ordered { remaining: std::mem::take(ranges).into_iter(), index: 0 };
+                *self = Self::Ordered {
+                    remaining: std::mem::take(ranges).into_iter(),
+                    index: 0,
+                };
             }
         }
     }
@@ -197,7 +200,10 @@ pub(crate) async fn build_batch_cop_tasks<S: tikv_client::PdClient>(
         Ok::<_, TopologyError>((tasks, Vec::new()))
     };
     let (tasks, warnings) = crate::cop_store::with_statement_kv_context(kv_context, build).await?;
-    Ok((store_tasks(tasks, partition_ids, &mut ranges_for_each_physical_table), warnings))
+    Ok((
+        store_tasks(tasks, partition_ids, &mut ranges_for_each_physical_table),
+        warnings,
+    ))
 }
 
 /// Go `bo.Backoff(tikv.BoTiFlashRPC(), err)`: `err` once the budget is spent
@@ -207,7 +213,9 @@ async fn backoff_tiflash_rpc(
     ctx: &tidb_gocontext::Context,
     err: String,
 ) -> Result<(), String> {
-    if crate::mpp_client::mpp_backoff(bo, ctx, tikv_client::retry::BO_TIFLASH_RPC, err.clone()).await {
+    if crate::mpp_client::mpp_backoff(bo, ctx, tikv_client::retry::BO_TIFLASH_RPC, err.clone())
+        .await
+    {
         Ok(())
     } else {
         Err(err)
@@ -236,7 +244,10 @@ fn split_ranges_for_each_physical_table<S: tikv_client::PdClient>(
 
 /// Go `getTiFlashComputeRPCContextByConsistentHash`: each region's
 /// rendezvous-hash node.
-fn get_tiflash_compute_rpc_context_by_consistent_hash(ids: &[u64], stores_str: &[String]) -> Vec<String> {
+fn get_tiflash_compute_rpc_context_by_consistent_hash(
+    ids: &[u64],
+    stores_str: &[String],
+) -> Vec<String> {
     ids.iter()
         .map(|id| {
             let mut max_hash = 0;
@@ -254,7 +265,10 @@ fn get_tiflash_compute_rpc_context_by_consistent_hash(ids: &[u64], stores_str: &
 }
 
 /// Go `getTiFlashComputeRPCContextByRoundRobin`.
-fn get_tiflash_compute_rpc_context_by_round_robin(ids: &[u64], stores_str: &[String]) -> Vec<String> {
+fn get_tiflash_compute_rpc_context_by_round_robin(
+    ids: &[u64],
+    stores_str: &[String],
+) -> Vec<String> {
     let mut start_idx = tidb_fastrand::uint64_n(stores_str.len() as u64) as usize;
     ids.iter()
         .map(|_| {
@@ -273,10 +287,14 @@ fn get_tiflash_compute_rpc_contexts(
 ) -> Result<Vec<String>, TopologyError> {
     let region_ids: Vec<u64> = tasks.iter().map(|task| task.region.region.id).collect();
     match dispatch_policy {
-        DispatchPolicy::RoundRobin => Ok(get_tiflash_compute_rpc_context_by_round_robin(&region_ids, stores_str)),
-        DispatchPolicy::ConsistentHash => {
-            Ok(get_tiflash_compute_rpc_context_by_consistent_hash(&region_ids, stores_str))
-        }
+        DispatchPolicy::RoundRobin => Ok(get_tiflash_compute_rpc_context_by_round_robin(
+            &region_ids,
+            stores_str,
+        )),
+        DispatchPolicy::ConsistentHash => Ok(get_tiflash_compute_rpc_context_by_consistent_hash(
+            &region_ids,
+            stores_str,
+        )),
         DispatchPolicy::Invalid => Err("unexpected dispatch policy 2".into()),
     }
 }
@@ -320,12 +338,18 @@ async fn build_batch_cop_tasks_consistent_hash<S: tikv_client::PdClient>(
     failpoint_check_which_policy(dispatch_policy);
     // Go `backoff.NewBackofferWithVars(ctx, fetchTopoMaxBackoff, nil)`.
     let mut fetch_topo_bo = Backoffer::new(Default::default(), FETCH_TOPO_MAX_BACKOFF);
-    let tasks = split_ranges_for_each_physical_table(store, ranges_for_each_physical_table, ctx, kv_context)?;
+    let tasks = split_ranges_for_each_physical_table(
+        store,
+        ranges_for_each_physical_table,
+        ctx,
+        kv_context,
+    )?;
     let mut retry_num = 0;
     let stores_str = loop {
         retry_num += 1;
-        let fetcher = tidb_tiflashcompute::global_topo_fetcher()
-            .ok_or_else(|| TopologyError::from("TiFlash compute topology fetcher is not initialized"))?;
+        let fetcher = tidb_tiflashcompute::global_topo_fetcher().ok_or_else(|| {
+            TopologyError::from("TiFlash compute topology fetcher is not initialized")
+        })?;
         let stores_str = tokio::task::spawn_blocking(move || fetcher.fetch_and_get_topo())
             .await
             .map_err(|error| TopologyError::from(error.to_string()))??;
@@ -367,7 +391,12 @@ async fn build_batch_cop_tasks_consistent_hash_for_pd<S: tikv_client::PdClient>(
     failpoint_check_which_policy(dispatch_policy);
     let pd = store.store().pd_client();
     loop {
-        let tasks = split_ranges_for_each_physical_table(store, ranges_for_each_physical_table, ctx, kv_context)?;
+        let tasks = split_ranges_for_each_physical_table(
+            store,
+            ranges_for_each_physical_table,
+            ctx,
+            kv_context,
+        )?;
         let stores = pd
             .get_tiflash_compute_stores()
             .await
@@ -398,35 +427,41 @@ async fn build_batch_cop_tasks_consistent_hash_for_pd<S: tikv_client::PdClient>(
 /// tiflash_compute nodes the failpoint lists, separated by semicolons. This
 /// failpoint is tested in a test-infra case, which sets up a cluster.
 fn failpoint_check_for_consistent_hash(tasks: &[BatchCopTask]) {
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/copr/checkOnlyDispatchToTiFlashComputeNodes", |val| {
-        let str = val.string();
-        let addrs: Vec<&str> = str.split(';').collect();
-        assert!(
-            !addrs.is_empty(),
-            "unexpected length of tiflash_compute node addrs: {}, {str}",
-            addrs.len()
-        );
-        let addr_map: std::collections::HashSet<&str> = addrs.into_iter().collect();
-        for batch_task in tasks {
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/store/copr/checkOnlyDispatchToTiFlashComputeNodes",
+        |val| {
+            let str = val.string();
+            let addrs: Vec<&str> = str.split(';').collect();
             assert!(
+                !addrs.is_empty(),
+                "unexpected length of tiflash_compute node addrs: {}, {str}",
+                addrs.len()
+            );
+            let addr_map: std::collections::HashSet<&str> = addrs.into_iter().collect();
+            for batch_task in tasks {
+                assert!(
                 addr_map.contains(batch_task.store_addr.as_str()),
                 "batchCopTask send to node which is not tiflash_compute: {}(tiflash_compute nodes: {str})",
                 batch_task.store_addr
             );
-        }
-    });
+            }
+        },
+    );
 }
 
 /// Go `failpointCheckWhichPolicy`.
 fn failpoint_check_which_policy(act: DispatchPolicy) {
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/copr/testWhichDispatchPolicy", |exp| {
-        let exp_str = exp.string();
-        let act_str = act.as_str();
-        assert!(
-            act_str == exp_str,
-            "tiflash_compute dispatch should be {exp_str}, but got {act_str}"
-        );
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/store/copr/testWhichDispatchPolicy",
+        |exp| {
+            let exp_str = exp.string();
+            let act_str = act.as_str();
+            assert!(
+                act_str == exp_str,
+                "tiflash_compute dispatch should be {exp_str}, but got {act_str}"
+            );
+        },
+    );
 }
 
 /// Go `buildBatchCopTasksCore` on classic TiFlash over the regions covering
@@ -472,7 +507,8 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
             tasks_for_partitions.sort_by(|a, b| match (a.first(), b.first()) {
                 (None, _) => std::cmp::Ordering::Less,
                 (_, None) => std::cmp::Ordering::Greater,
-                (Some(a), Some(b)) => first_start_key(a, ranges_for_each_physical_table).cmp(first_start_key(b, ranges_for_each_physical_table)),
+                (Some(a), Some(b)) => first_start_key(a, ranges_for_each_physical_table)
+                    .cmp(first_start_key(b, ranges_for_each_physical_table)),
             });
             // The ranges corresponding to each partiton do not intersect, so
             // we can merge tasks directly.
@@ -602,7 +638,8 @@ async fn build_batch_cop_tasks_core<S: tikv_client::PdClient>(
 
 /// Go `ranges.RefAt(0).StartKey`: a located region's first range start.
 fn first_start_key<'a>(task: &'a LocatedRegion, inputs: &'a [Ranges]) -> &'a [u8] {
-    task.info.first_start(&task.region, &inputs[task.partition_index as usize])
+    task.info
+        .first_start(&task.region, &inputs[task.partition_index as usize])
 }
 
 /// Go `convertRegionInfosToPartitionTableRegions`: each task's regions by
@@ -644,7 +681,9 @@ pub(crate) fn store_tasks(
 ) -> Vec<tidb_kv::MppStoreTask> {
     if let [input] = inputs {
         input.use_ordered_materialization(
-            tasks.iter().flat_map(|task| task.region_infos.iter().map(|region| &region.info)),
+            tasks
+                .iter()
+                .flat_map(|task| task.region_infos.iter().map(|region| &region.info)),
         );
     }
     let mut partition_table_regions = if partition_ids.is_empty() {
@@ -666,7 +705,12 @@ pub(crate) fn store_tasks(
             regions: task
                 .region_infos
                 .into_iter()
-                .map(|mut region| region.info.materialize(&mut region.region, &mut inputs[region.partition_index as usize]))
+                .map(|mut region| {
+                    region.info.materialize(
+                        &mut region.region,
+                        &mut inputs[region.partition_index as usize],
+                    )
+                })
                 .collect(),
             partition_table_regions,
         })
@@ -784,7 +828,9 @@ fn can_skip_check_alive_stores(
     min_replica_num: u64,
 ) -> bool {
     let mut skip_check = tidb_intest::in_test();
-    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/mockNoAliveTiFlash") {
+    if let Some(val) =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/mockNoAliveTiFlash")
+    {
         skip_check = false;
         if val.bool() && retry_num <= 1 {
             alive_stores.stores_in_all_zones = Vec::new();
@@ -901,10 +947,7 @@ fn is_balance(score: i64) -> bool {
 }
 
 /// Go `checkBatchCopTaskBalance`.
-fn check_batch_cop_task_balance(
-    placements: &BTreeMap<u64, Vec<usize>>,
-    continuous: usize,
-) -> i64 {
+fn check_batch_cop_task_balance(placements: &BTreeMap<u64, Vec<usize>>, continuous: usize) -> i64 {
     let mut counts = placements.values().map(Vec::len);
     let Some(first) = counts.next() else {
         return 0;
@@ -973,7 +1016,8 @@ fn candidate_queues(
 ) -> Option<BTreeMap<u64, CandidateQueue>> {
     // The weighted path has always selected its store's smallest region key
     // first. Store only indexes and lazily skip choices made by other stores.
-    let mut ordered: Vec<_> = candidates.iter()
+    let mut ordered: Vec<_> = candidates
+        .iter()
         .map(|&index| (region_key(&regions[index]), index))
         .collect();
     ordered.sort_unstable();
@@ -983,7 +1027,9 @@ fn candidate_queues(
             if !placements.contains_key(id) {
                 continue;
             }
-            let (previous, indexes) = store_indexes.entry(*id).or_insert_with(|| (key, Vec::new()));
+            let (previous, indexes) = store_indexes
+                .entry(*id)
+                .or_insert_with(|| (key, Vec::new()));
             if !indexes.is_empty() && *previous == key {
                 // A duplicated region for the same store gives up balancing.
                 return None;
@@ -992,10 +1038,21 @@ fn candidate_queues(
             indexes.push(index);
         }
     }
-    Some(store_indexes.into_iter().map(|(id, (_, indexes))| {
-        let remaining = indexes.len();
-        (id, CandidateQueue { indexes: indexes.into_iter(), remaining })
-    }).collect())
+    Some(
+        store_indexes
+            .into_iter()
+            .map(|(id, (_, indexes))| {
+                let remaining = indexes.len();
+                (
+                    id,
+                    CandidateQueue {
+                        indexes: indexes.into_iter(),
+                        remaining,
+                    },
+                )
+            })
+            .collect(),
+    )
 }
 
 fn find_next_store(
@@ -1008,8 +1065,8 @@ fn find_next_store(
         let mut best: Option<(u64, f64)> = None;
         for id in ids {
             if let Some(queue) = queues.get(id) {
-                let weight = queue.remaining as f64 / avg_store_per_region
-                    + placements[id].len() as f64;
+                let weight =
+                    queue.remaining as f64 / avg_store_per_region + placements[id].len() as f64;
                 if best.is_none_or(|(_, current)| weight < current) {
                     best = Some((*id, weight));
                 }
@@ -1037,10 +1094,18 @@ fn weighted_placement(
     let mut remaining = total;
     let mut memberships: usize = queues.values().map(|queue| queue.remaining).sum();
     let mut selected = vec![false; regions.len()];
-    let mut store = find_next_store(None, &queues, placements, memberships as f64 / remaining as f64);
+    let mut store = find_next_store(
+        None,
+        &queues,
+        placements,
+        memberships as f64 / remaining as f64,
+    );
     while remaining > 0 {
         let id = store?;
-        let index = queues.get_mut(&id)?.indexes.find(|&index| !selected[index])?;
+        let index = queues
+            .get_mut(&id)?
+            .indexes
+            .find(|&index| !selected[index])?;
         selected[index] = true;
         remaining -= 1;
         let affected = &regions[index].all_stores;
@@ -1056,7 +1121,12 @@ fn weighted_placement(
         placements.get_mut(&id)?.push(index);
         if remaining > 0 {
             // Go checks only stores affected by this assignment first.
-            store = find_next_store(Some(affected), &queues, placements, memberships as f64 / remaining as f64);
+            store = find_next_store(
+                Some(affected),
+                &queues,
+                placements,
+                memberships as f64 / remaining as f64,
+            );
         }
     }
     Some(())
@@ -1076,10 +1146,14 @@ pub(crate) fn balance_batch_cop_task(
         return original_tasks;
     }
     let stores: BTreeMap<_, _> = alive_stores.iter().map(|store| (store.id, store)).collect();
-    let mut placements: BTreeMap<_, Vec<usize>> = stores.keys().map(|&id| (id, Vec::new())).collect();
+    let mut placements: BTreeMap<_, Vec<usize>> =
+        stores.keys().map(|&id| (id, Vec::new())).collect();
     let mut candidates = Vec::new();
     for (index, region) in all_region_infos.iter().enumerate() {
-        let mut valid = region.all_stores.iter().filter(|id| stores.contains_key(id));
+        let mut valid = region
+            .all_stores
+            .iter()
+            .filter(|id| stores.contains_key(id));
         let Some(id) = valid.next() else {
             return original_tasks;
         };
@@ -1092,28 +1166,43 @@ pub(crate) fn balance_batch_cop_task(
     let Some(queues) = candidate_queues(&placements, &all_region_infos, &candidates) else {
         return original_tasks;
     };
-    let continuity = balance_with_continuity.then(|| {
-        balance_batch_cop_task_with_continuity(&placements, &all_region_infos, &candidates, continuous)
-    }).flatten();
+    let continuity = balance_with_continuity
+        .then(|| {
+            balance_batch_cop_task_with_continuity(
+                &placements,
+                &all_region_infos,
+                &candidates,
+                continuous,
+            )
+        })
+        .flatten();
     let placements = match continuity {
         Some(plan) if is_balance(check_batch_cop_task_balance(&plan, continuous)) => plan,
         alternate => {
-            if weighted_placement(&mut placements, queues, &all_region_infos, candidates.len()).is_none() {
+            if weighted_placement(&mut placements, queues, &all_region_infos, candidates.len())
+                .is_none()
+            {
                 return original_tasks;
             }
             match alternate {
-                Some(plan) if !is_balance(check_batch_cop_task_balance(&placements, continuous)) => plan,
+                Some(plan)
+                    if !is_balance(check_batch_cop_task_balance(&placements, continuous)) =>
+                {
+                    plan
+                }
                 _ => placements,
             }
         }
     };
     let mut regions: Vec<_> = all_region_infos.into_iter().map(Some).collect();
-    placements.into_iter()
+    placements
+        .into_iter()
         .filter(|(_, indexes)| !indexes.is_empty())
         .map(|(id, indexes)| BatchCopTask {
             store_id: id,
             store_addr: stores[&id].address.clone(),
-            region_infos: indexes.into_iter()
+            region_infos: indexes
+                .into_iter()
                 .map(|index| regions[index].take().expect("region assigned once"))
                 .collect(),
         })
@@ -1173,8 +1262,14 @@ mod tests {
         let start = b"a".to_vec();
         let start_ptr = start.as_ptr();
         let mut inputs = [
-            Ranges::Logical(vec![tidb_kv::KeyRange::new(start.into(), b"b".as_slice().into())]),
-            Ranges::Logical(vec![tidb_kv::KeyRange::new(b"x".as_slice().into(), b"y".as_slice().into())]),
+            Ranges::Logical(vec![tidb_kv::KeyRange::new(
+                start.into(),
+                b"b".as_slice().into(),
+            )]),
+            Ranges::Logical(vec![tidb_kv::KeyRange::new(
+                b"x".as_slice().into(),
+                b"y".as_slice().into(),
+            )]),
         ];
         let mut infos = Vec::new();
         for index in [1, 0] {
@@ -1217,10 +1312,19 @@ mod tests {
     /// Go `TestAliveStoreSkipCheck`.
     #[test]
     fn test_alive_store_skip_check() {
-        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/mockNoAliveTiFlash", "return(false)");
+        let _fp = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/store/copr/mockNoAliveTiFlash",
+            "return(false)",
+        );
         let used_tiflash_stores_map = BTreeSet::from([1, 2, 3]);
         let can_skip = |alive_stores: &mut AliveStores, policy, min_replica_num| {
-            can_skip_check_alive_stores(alive_stores, &used_tiflash_stores_map, policy, 2, min_replica_num)
+            can_skip_check_alive_stores(
+                alive_stores,
+                &used_tiflash_stores_map,
+                policy,
+                2,
+                min_replica_num,
+            )
         };
 
         {
@@ -1232,7 +1336,11 @@ mod tests {
 
             // 1, 2 is alive, cannot skip check.
             alive_stores.store_ids_in_all_zones = BTreeSet::from([1, 2]);
-            assert!(!can_skip(&mut alive_stores, ReplicaRead::ClosestAdaptive, 1));
+            assert!(!can_skip(
+                &mut alive_stores,
+                ReplicaRead::ClosestAdaptive,
+                1
+            ));
             assert!(!can_skip(&mut alive_stores, ReplicaRead::AllReplicas, 1));
         }
 
@@ -1253,7 +1361,11 @@ mod tests {
             // closest_replica(always need check).
             for tidb_zone in [&[1][..], &[1, 2], &[1, 2, 3]] {
                 let mut alive_stores = alive(&[1, 2, 3], tidb_zone);
-                assert!(!can_skip(&mut alive_stores, ReplicaRead::ClosestReplicas, min_replica_num));
+                assert!(!can_skip(
+                    &mut alive_stores,
+                    ReplicaRead::ClosestReplicas,
+                    min_replica_num
+                ));
             }
         }
     }
@@ -1261,7 +1373,10 @@ mod tests {
     /// Go `TestCheckAliveStore`.
     #[test]
     fn test_check_alive_store() {
-        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/mockNoAliveTiFlash", "return(false)");
+        let _fp = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/store/copr/mockNoAliveTiFlash",
+            "return(false)",
+        );
         let used_tiflash_stores_map = BTreeSet::from([1, 2, 3]);
         let used_tiflash_stores = [
             vec![1, 2], // region-1

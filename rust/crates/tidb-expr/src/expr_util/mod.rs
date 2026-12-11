@@ -150,7 +150,6 @@ pub use explain_normalized::{
     sorted_explain_normalized_scalar_func_list,
 };
 pub use fold::{fold_constant, fold_constant_with, FoldOptions};
-pub use sql_digest_text_retriever::SqlDigestTextRetriever;
 pub use param::{
     construct_position_expr, datum_to_constant, get_int_from_constant, get_string_from_constant,
     param_marker_expression, pos_from_position_expr, ConstantReadError, ParamMarkerValue,
@@ -169,6 +168,7 @@ pub use predicates::{
 pub use push_not::{
     eliminate_no_precision_loss_cast, no_precision_loss_cast_compatible, push_down_not,
 };
+pub use sql_digest_text_retriever::SqlDigestTextRetriever;
 pub use substitute::{
     build_not_null_expr, column_substitute, column_substitute_all, column_substitute_impl,
     evaluate_expr_with_null, pop_row_first_arg, substitute_cor_col_2_constant, SubstituteError,
@@ -181,9 +181,7 @@ pub use normal_form::{
     split_dnf_items,
 };
 
-pub use builder::{
-    FunctionBuildError, FunctionBuilder, RealFunctionBuilder,
-};
+pub use builder::{FunctionBuildError, FunctionBuilder, RealFunctionBuilder};
 pub use extract::{
     extract_all_columns_from_expressions, extract_all_columns_from_expressions_in_used_slices,
     extract_column_set, extract_columns_and_cor_columns_from_expressions,

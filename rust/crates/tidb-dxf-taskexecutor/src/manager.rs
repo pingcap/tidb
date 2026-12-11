@@ -19,11 +19,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use tidb_dxf::{NodeResource, TaskBase, TASK_STATE_PAUSING, TASK_STATE_REVERTING, TASK_STATE_RUNNING};
+use tidb_dxf::{
+    NodeResource, TaskBase, TASK_STATE_PAUSING, TASK_STATE_REVERTING, TASK_STATE_RUNNING,
+};
 use tidb_dxf_storage::{StorageError, TaskExecInfo};
 use tidb_gocontext::{CancelFunc, Context};
 
-use crate::task_executor::{as_dyn, error_field, i64_field, plain, read, retry_err, run_with_log, str_field};
+use crate::task_executor::{
+    as_dyn, error_field, i64_field, plain, read, retry_err, run_with_log, str_field,
+};
 use crate::{get_task_executor_factory, Error, Param, SlotManager, TaskExecutor, TaskTable};
 
 /// Go `TaskCheckInterval`: how often the manager looks for tasks to run.
@@ -68,7 +72,12 @@ pub struct Manager {
 impl Manager {
     /// Go `NewManager`.
     #[must_use]
-    pub fn new(ctx: &Context, id: &str, task_table: Arc<dyn TaskTable>, resource: NodeResource) -> Arc<Self> {
+    pub fn new(
+        ctx: &Context,
+        id: &str,
+        task_table: Arc<dyn TaskTable>,
+        resource: NodeResource,
+    ) -> Arc<Self> {
         let mut logger = tidb_logutil::err_verbose_logger();
         let mut fields = Vec::new();
         if tidb_intest::in_test() {
@@ -100,8 +109,13 @@ impl Manager {
     pub fn init_meta(&self) -> Result<(), Error> {
         self.run_with_retry(
             || {
-                self.task_table
-                    .init_meta(&self.ctx, &self.id, &tidb_config::config_tree::config::get_global_config().instance.tidb_service_scope)
+                self.task_table.init_meta(
+                    &self.ctx,
+                    &self.id,
+                    &tidb_config::config_tree::config::get_global_config()
+                        .instance
+                        .tidb_service_scope,
+                )
             },
             "init meta failed",
         )
@@ -111,8 +125,13 @@ impl Manager {
     fn recover_meta(&self) -> Result<(), Error> {
         self.run_with_retry(
             || {
-                self.task_table
-                    .recover_meta(&self.ctx, &self.id, &tidb_config::config_tree::config::get_global_config().instance.tidb_service_scope)
+                self.task_table.recover_meta(
+                    &self.ctx,
+                    &self.id,
+                    &tidb_config::config_tree::config::get_global_config()
+                        .instance
+                        .tidb_service_scope,
+                )
             },
             "recover meta failed",
         )
@@ -131,7 +150,10 @@ impl Manager {
                 }
             })
             .expect("the task executor manager thread spawns");
-        self.wg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(handle);
+        self.wg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(handle);
     }
 
     /// Go `Start`.
@@ -159,7 +181,8 @@ impl Manager {
 
     /// Go `WaitGroupWrapper.Wait`.
     fn wait(wg: &Mutex<Vec<JoinHandle<()>>>) {
-        let handles = std::mem::take(&mut *wg.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let handles =
+            std::mem::take(&mut *wg.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         for handle in handles {
             let _ = handle.join();
         }
@@ -211,10 +234,14 @@ impl Manager {
         // queried out soon as 'modifying' is a fast process.
         // it's possible that after we create task executor for a 'running' task, it
         // enters 'modifying', as slots are allocated already, that's ok.
-        let tasks = match self.task_table.get_task_exec_info_by_exec_id(&self.ctx, &self.id) {
+        let tasks = match self
+            .task_table
+            .get_task_exec_info_by_exec_id(&self.ctx, &self.id)
+        {
             Ok(tasks) => tasks,
             Err(err) => {
-                self.sample_logger.error("failed to get executable task", &[error_field(&err)]);
+                self.sample_logger
+                    .error("failed to get executable task", &[error_field(&err)]);
                 return;
             }
         };
@@ -228,11 +255,17 @@ impl Manager {
                 }
             } else if *state == TASK_STATE_PAUSING {
                 if let Err(err) = self.handle_pausing_task(task.task_base.id) {
-                    self.logger.error("failed to handle task in pausing state", &[error_field(&err)]);
+                    self.logger.error(
+                        "failed to handle task in pausing state",
+                        &[error_field(&err)],
+                    );
                 }
             } else if *state == TASK_STATE_REVERTING {
                 if let Err(err) = self.handle_reverting_task(task.task_base.id) {
-                    self.logger.error("failed to handle task in reverting state", &[error_field(&err)]);
+                    self.logger.error(
+                        "failed to handle task in reverting state",
+                        &[error_field(&err)],
+                    );
                 }
             }
         }
@@ -274,7 +307,10 @@ impl Manager {
                 // try to run tasks of low ranking
                 self.logger.debug(
                     "no enough slots to run task",
-                    &[i64_field("task-id", task.task_base.id), str_field("task-key", task.task_base.key.clone())],
+                    &[
+                        i64_field("task-id", task.task_base.id),
+                        str_field("task-key", task.task_base.key.clone()),
+                    ],
                 );
                 continue;
             }
@@ -294,17 +330,25 @@ impl Manager {
     /// Go `cancelRunningSubtaskOf`: the task's running subtask switches to
     /// `canceled`.
     pub(crate) fn cancel_running_subtask_of(&self, task_id: i64) {
-        let executors = self.task_executors.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let executors = self
+            .task_executors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(executor) = executors.get(&task_id) {
-            self.logger.info("onCanceledTasks", &[i64_field("task-id", task_id)]);
+            self.logger
+                .info("onCanceledTasks", &[i64_field("task-id", task_id)]);
             executor.cancel_running_subtask();
         }
     }
 
     /// Go `handlePausingTask`: pauses/cancels the pending/running subtasks.
     pub(crate) fn handle_pausing_task(&self, task_id: i64) -> Result<(), StorageError> {
-        let executors = self.task_executors.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.logger.info("handle pausing task", &[i64_field("task-id", task_id)]);
+        let executors = self
+            .task_executors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.logger
+            .info("handle pausing task", &[i64_field("task-id", task_id)]);
         if let Some(executor) = executors.get(&task_id) {
             executor.cancel();
         }
@@ -343,9 +387,13 @@ impl Manager {
     /// Go `cancelTaskExecutors`: unlike `cancelRunningSubtaskOf`, the
     /// subtasks' states stay.
     pub(crate) fn cancel_task_executors(&self, tasks: &[TaskBase]) {
-        let executors = self.task_executors.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let executors = self
+            .task_executors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for task in tasks {
-            self.logger.info("cancel task executor", &[i64_field("task-id", task.id)]);
+            self.logger
+                .info("cancel task executor", &[i64_field("task-id", task.id)]);
             if let Some(executor) = executors.get(&task.id) {
                 executor.cancel();
             }
@@ -358,7 +406,10 @@ impl Manager {
     /// tasks in `tasks` are left running while waiting and will be preempted
     /// once only preemptible tasks remain.
     pub(crate) fn drain_non_preemptible(&self, tasks: &[TaskBase]) -> bool {
-        let executors = self.task_executors.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let executors = self
+            .task_executors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut has_non_preemptible = false;
         for task in tasks {
             if !task.extra_params.non_preemptible {
@@ -380,7 +431,11 @@ impl Manager {
             Err(err) => {
                 self.logger.error(
                     "get task failed",
-                    &[i64_field("task-id", task_base.id), str_field("task-key", task_base.key.clone()), error_field(&err)],
+                    &[
+                        i64_field("task-id", task_base.id),
+                        str_field("task-key", task_base.key.clone()),
+                        error_field(&err),
+                    ],
                 );
                 return false;
             }
@@ -393,7 +448,10 @@ impl Manager {
                     i64_field("task-id", task_base.id),
                     str_field("task-key", task_base.key.clone()),
                     i64_field("required-slots", task_base.required_slots as i64),
-                    i64_field("remaining-slots", self.slot_manager.available_slots() as i64),
+                    i64_field(
+                        "remaining-slots",
+                        self.slot_manager.available_slots() as i64,
+                    ),
                 ],
             );
             return false;
@@ -408,20 +466,31 @@ impl Manager {
     }
 
     /// The rest of Go `startTaskExecutor`, once the slots are allocated.
-    fn start_allocated_task_executor(self: &Arc<Self>, task_base: &TaskBase, task: tidb_dxf::Task) -> bool {
+    fn start_allocated_task_executor(
+        self: &Arc<Self>,
+        task_base: &TaskBase,
+        task: tidb_dxf::Task,
+    ) -> bool {
         let holder_id = tidb_dxf_dxfutil::gen_holder_id("executor", task.base.id);
         let session_provider = TaskTableSessions(Arc::clone(&self.task_table));
-        let (task_runtime, release_fn) =
-            match tidb_dxf_dxfutil::acquire_task_runtime(&session_provider, &task.base.keyspace, &holder_id) {
-                Ok(acquired) => acquired,
-                Err(err) => {
-                    self.logger.warn(
-                        "acquire task runtime failed",
-                        &[i64_field("task-id", task_base.id), str_field("task-key", task_base.key.clone()), error_field(&err)],
-                    );
-                    return false;
-                }
-            };
+        let (task_runtime, release_fn) = match tidb_dxf_dxfutil::acquire_task_runtime(
+            &session_provider,
+            &task.base.keyspace,
+            &holder_id,
+        ) {
+            Ok(acquired) => acquired,
+            Err(err) => {
+                self.logger.warn(
+                    "acquire task runtime failed",
+                    &[
+                        i64_field("task-id", task_base.id),
+                        str_field("task-key", task_base.key.clone()),
+                        error_field(&err),
+                    ],
+                );
+                return false;
+            }
+        };
 
         let Some(factory) = get_task_executor_factory(&task.base.tp) else {
             let err = plain(format!("task type {} not found", task.base.tp));
@@ -461,7 +530,10 @@ impl Manager {
                 str_field("type", task_type.to_string()),
                 i64_field("required-slots", required_slots as i64),
                 i64_field("runtime-slots", runtime_slots as i64),
-                i64_field("node-remaining-slots", self.slot_manager.available_slots() as i64),
+                i64_field(
+                    "node-remaining-slots",
+                    self.slot_manager.available_slots() as i64,
+                ),
             ],
         );
         let manager = Arc::clone(self);
@@ -475,11 +547,18 @@ impl Manager {
                 manager.slot_manager.free(task_id);
                 manager.logger.info(
                     "task executor exit",
-                    &[i64_field("task-id", task_id), str_field("task-key", task_key), str_field("type", task_type.to_string())],
+                    &[
+                        i64_field("task-id", task_id),
+                        str_field("task-key", task_key),
+                        str_field("type", task_type.to_string()),
+                    ],
                 );
             })
             .expect("the task executor thread spawns");
-        self.executor_wg.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(handle);
+        self.executor_wg
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(handle);
         true
     }
 
@@ -491,44 +570,72 @@ impl Manager {
     /// Go `addTaskExecutor`.
     pub(crate) fn add_task_executor(&self, executor: Arc<dyn TaskExecutor>) {
         let id = executor.get_task_base().id;
-        self.task_executors.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id, executor);
+        self.task_executors
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, executor);
     }
 
     /// Go `delTaskExecutor`.
     pub(crate) fn del_task_executor(&self, executor: &dyn TaskExecutor) {
         let id = executor.get_task_base().id;
-        self.task_executors.write().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&id);
+        self.task_executors
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
     }
 
     /// Go `isExecutorStarted`.
     pub(crate) fn is_executor_started(&self, task_id: i64) -> bool {
-        self.task_executors.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(&task_id)
+        self.task_executors
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&task_id)
     }
 
     /// Go `failSubtask`. `Init`'s error ought to be fatal, but add-index's
     /// `Init` has code that needs retry: a retryable error is skipped until
     /// that is decoupled.
     fn fail_subtask(&self, err: &Error, task_id: i64, task_executor: Option<&dyn TaskExecutor>) {
-        self.logger.error("update one subtask as failed", &[error_field(err)]);
+        self.logger
+            .error("update one subtask as failed", &[error_field(err)]);
         if task_executor.is_some_and(|executor| executor.is_retryable_error(as_dyn(err.as_ref()))) {
             self.logger.warn("met retryable err", &[error_field(err)]);
             return;
         }
         let err1 = self.run_with_retry(
-            || self.task_table.fail_subtask(&self.ctx, &self.id, task_id, Some(as_dyn(err.as_ref()))),
+            || {
+                self.task_table.fail_subtask(
+                    &self.ctx,
+                    &self.id,
+                    task_id,
+                    Some(as_dyn(err.as_ref())),
+                )
+            },
             "update to subtask failed",
         );
         if err1.is_ok() {
-            self.logger.info("update error to subtask success", &[i64_field("task-id", task_id), error_field(err)]);
+            self.logger.info(
+                "update error to subtask success",
+                &[i64_field("task-id", task_id), error_field(err)],
+            );
         }
     }
 
     /// Go `runWithRetry`.
-    fn run_with_retry(&self, f: impl Fn() -> Result<(), StorageError>, msg: &str) -> Result<(), Error> {
+    fn run_with_retry(
+        &self,
+        f: impl Fn() -> Result<(), StorageError>,
+        msg: &str,
+    ) -> Result<(), Error> {
         let mut backoffer = tidb_dxf_scheduler::new_retry_backoffer();
-        tidb_dxf_handle::run_with_retry(&self.ctx, tidb_dxf_scheduler::retry_sql_times(), &mut backoffer, &self.logger, |_| {
-            (true, f())
-        })
+        tidb_dxf_handle::run_with_retry(
+            &self.ctx,
+            tidb_dxf_scheduler::retry_sql_times(),
+            &mut backoffer,
+            &self.logger,
+            |_| (true, f()),
+        )
         .map_err(|err1| {
             self.logger.warn(msg, &[error_field(&err1)]);
             retry_err(err1)

@@ -23,11 +23,11 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{plain_err, std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
-use crate::{Columns, ErrorLevel, EvalError};
 use crate::EvalErrorSql;
+use crate::{Columns, ErrorLevel, EvalError};
 
 /// Source `expression.errCannotConvertString` (`pkg/expression/builtin_convert_charset.go:43`).
 pub static ERR_CANNOT_CONVERT_STRING: LazyLock<TerrorError> =
@@ -169,9 +169,7 @@ mod go_class_code_tests {
             "expression::ERR_CANNOT_CONVERT_STRING"
         );
         assert_eq!(
-            super::ERR_CANNOT_CONVERT_STRING
-                .code()
-                .value(),
+            super::ERR_CANNOT_CONVERT_STRING.code().value(),
             errcode::ErrCannotConvertString as isize,
             "expression::ERR_CANNOT_CONVERT_STRING"
         );
@@ -181,9 +179,7 @@ mod go_class_code_tests {
             "expression::ERR_INCORRECT_PARAMETER_COUNT"
         );
         assert_eq!(
-            super::ERR_INCORRECT_PARAMETER_COUNT
-                .code()
-                .value(),
+            super::ERR_INCORRECT_PARAMETER_COUNT.code().value(),
             errcode::ErrWrongParamcountToNativeFct as isize,
             "expression::ERR_INCORRECT_PARAMETER_COUNT"
         );
@@ -223,9 +219,7 @@ mod go_class_code_tests {
             "expression::ERR_CUT_VALUE_GROUP_CONCAT"
         );
         assert_eq!(
-            super::ERR_CUT_VALUE_GROUP_CONCAT
-                .code()
-                .value(),
+            super::ERR_CUT_VALUE_GROUP_CONCAT.code().value(),
             errcode::ErrCutValueGroupConcat as isize,
             "expression::ERR_CUT_VALUE_GROUP_CONCAT"
         );
@@ -245,9 +239,7 @@ mod go_class_code_tests {
             "expression::ERR_INVALID_ARGUMENT_FOR_LOGARITHM"
         );
         assert_eq!(
-            super::ERR_INVALID_ARGUMENT_FOR_LOGARITHM
-                .code()
-                .value(),
+            super::ERR_INVALID_ARGUMENT_FOR_LOGARITHM.code().value(),
             errcode::ErrInvalidArgumentForLogarithm as isize,
             "expression::ERR_INVALID_ARGUMENT_FOR_LOGARITHM"
         );
@@ -267,9 +259,7 @@ mod go_class_code_tests {
             "expression::ERR_INVALID_TYPE_FOR_JSON"
         );
         assert_eq!(
-            super::ERR_INVALID_TYPE_FOR_JSON
-                .code()
-                .value(),
+            super::ERR_INVALID_TYPE_FOR_JSON.code().value(),
             errcode::ErrInvalidTypeForJSON as isize,
             "expression::ERR_INVALID_TYPE_FOR_JSON"
         );
@@ -299,9 +289,7 @@ mod go_class_code_tests {
             "expression::ERR_INVALID_JSON_FOR_FUNC_INDEX"
         );
         assert_eq!(
-            super::ERR_INVALID_JSON_FOR_FUNC_INDEX
-                .code()
-                .value(),
+            super::ERR_INVALID_JSON_FOR_FUNC_INDEX.code().value(),
             errcode::ErrInvalidJSONValueForFuncIndex as isize,
             "expression::ERR_INVALID_JSON_FOR_FUNC_INDEX"
         );
@@ -311,9 +299,7 @@ mod go_class_code_tests {
             "expression::ERR_DATA_OUT_OF_RANGE_FUNC_INDEX"
         );
         assert_eq!(
-            super::ERR_DATA_OUT_OF_RANGE_FUNC_INDEX
-                .code()
-                .value(),
+            super::ERR_DATA_OUT_OF_RANGE_FUNC_INDEX.code().value(),
             errcode::ErrDataOutOfRangeFunctionalIndex as isize,
             "expression::ERR_DATA_OUT_OF_RANGE_FUNC_INDEX"
         );
@@ -323,9 +309,7 @@ mod go_class_code_tests {
             "expression::ERR_FUNC_INDEX_DATA_IS_TOO_LONG"
         );
         assert_eq!(
-            super::ERR_FUNC_INDEX_DATA_IS_TOO_LONG
-                .code()
-                .value(),
+            super::ERR_FUNC_INDEX_DATA_IS_TOO_LONG.code().value(),
             errcode::ErrFunctionalIndexDataIsTooLong as isize,
             "expression::ERR_FUNC_INDEX_DATA_IS_TOO_LONG"
         );
@@ -375,9 +359,7 @@ mod go_class_code_tests {
             "expression::ERR_UNKNOWN_CHARACTER_SET"
         );
         assert_eq!(
-            super::ERR_UNKNOWN_CHARACTER_SET
-                .code()
-                .value(),
+            super::ERR_UNKNOWN_CHARACTER_SET.code().value(),
             errcode::ErrUnknownCharacterSet as isize,
             "expression::ERR_UNKNOWN_CHARACTER_SET"
         );
@@ -397,9 +379,7 @@ mod go_class_code_tests {
             "expression::ERR_DEPRECATED_SYNTAX_NO_REPLACEMENT"
         );
         assert_eq!(
-            super::ERR_DEPRECATED_SYNTAX_NO_REPLACEMENT
-                .code()
-                .value(),
+            super::ERR_DEPRECATED_SYNTAX_NO_REPLACEMENT.code().value(),
             errcode::ErrWarnDeprecatedSyntaxNoReplacement as isize,
             "expression::ERR_DEPRECATED_SYNTAX_NO_REPLACEMENT"
         );
@@ -409,9 +389,7 @@ mod go_class_code_tests {
             "expression::ERR_WARN_ALLOWED_PACKET_OVERFLOWED"
         );
         assert_eq!(
-            super::ERR_WARN_ALLOWED_PACKET_OVERFLOWED
-                .code()
-                .value(),
+            super::ERR_WARN_ALLOWED_PACKET_OVERFLOWED.code().value(),
             errcode::ErrWarnAllowedPacketOverflowed as isize,
             "expression::ERR_WARN_ALLOWED_PACKET_OVERFLOWED"
         );
@@ -431,9 +409,7 @@ mod go_class_code_tests {
             "expression::ERR_TRUNCATED_WRONG_VALUE"
         );
         assert_eq!(
-            super::ERR_TRUNCATED_WRONG_VALUE
-                .code()
-                .value(),
+            super::ERR_TRUNCATED_WRONG_VALUE.code().value(),
             errcode::ErrTruncatedWrongValue as isize,
             "expression::ERR_TRUNCATED_WRONG_VALUE"
         );
@@ -483,9 +459,7 @@ mod go_class_code_tests {
             "expression::ERR_SPECIFIC_ACCESS_DENIED"
         );
         assert_eq!(
-            super::ERR_SPECIFIC_ACCESS_DENIED
-                .code()
-                .value(),
+            super::ERR_SPECIFIC_ACCESS_DENIED.code().value(),
             errcode::ErrSpecificAccessDenied as isize,
             "expression::ERR_SPECIFIC_ACCESS_DENIED"
         );
@@ -515,9 +489,7 @@ mod go_class_code_tests {
             "expression::ERR_JSON_IN_BOOLEAN_CONTEXT"
         );
         assert_eq!(
-            super::ERR_JSON_IN_BOOLEAN_CONTEXT
-                .code()
-                .value(),
+            super::ERR_JSON_IN_BOOLEAN_CONTEXT.code().value(),
             errcode::ErrJSONInBooleanContext as isize,
             "expression::ERR_JSON_IN_BOOLEAN_CONTEXT"
         );
@@ -537,9 +509,7 @@ mod go_class_code_tests {
             "expression::ERR_SEQUENCE_ACCESS_DENIED"
         );
         assert_eq!(
-            super::ERR_SEQUENCE_ACCESS_DENIED
-                .code()
-                .value(),
+            super::ERR_SEQUENCE_ACCESS_DENIED.code().value(),
             errcode::ErrTableaccessDenied as isize,
             "expression::ERR_SEQUENCE_ACCESS_DENIED"
         );
@@ -549,9 +519,7 @@ mod go_class_code_tests {
             "expression::ERR_UNSUPPORTED_JSON_COMPARISON"
         );
         assert_eq!(
-            super::ERR_UNSUPPORTED_JSON_COMPARISON
-                .code()
-                .value(),
+            super::ERR_UNSUPPORTED_JSON_COMPARISON.code().value(),
             errcode::ErrNotSupportedYet as isize,
             "expression::ERR_UNSUPPORTED_JSON_COMPARISON"
         );
@@ -583,8 +551,16 @@ pub fn handle_truncate<C: Columns + ?Sized>(ctx: &C, message: &str) -> Result<()
 /// Go `errCtx(ctx).HandleError(errWrongValueForType.FastGenByArgs("string",
 /// value, function))`: 1411 is in the truncate group, so a SELECT warns and
 /// a strict DML fails.
-pub fn handle_wrong_value_for_type<C: Columns + ?Sized>(ctx: &C, value: &str, function: &'static str) -> Result<(), EvalError> {
-    let error = EvalError::WrongValueForType { value_class: "string", value: value.to_owned(), function };
+pub fn handle_wrong_value_for_type<C: Columns + ?Sized>(
+    ctx: &C,
+    value: &str,
+    function: &'static str,
+) -> Result<(), EvalError> {
+    let error = EvalError::WrongValueForType {
+        value_class: "string",
+        value: value.to_owned(),
+        function,
+    };
     match ctx.truncate_level() {
         ErrorLevel::Ignore => Ok(()),
         ErrorLevel::Warn => {
@@ -597,7 +573,10 @@ pub fn handle_wrong_value_for_type<C: Columns + ?Sized>(ctx: &C, value: &str, fu
 
 /// Applies this statement's truncate policy to a `GROUP_CONCAT` value
 /// that exceeded `group_concat_max_len`.
-pub fn handle_group_concat_cut<C: Columns + ?Sized>(ctx: &C, message: &str) -> Result<(), EvalError> {
+pub fn handle_group_concat_cut<C: Columns + ?Sized>(
+    ctx: &C,
+    message: &str,
+) -> Result<(), EvalError> {
     match ctx.truncate_level() {
         ErrorLevel::Ignore => Ok(()),
         ErrorLevel::Warn => {
@@ -625,7 +604,10 @@ pub fn handle_group_concat_cut<C: Columns + ?Sized>(ctx: &C, message: &str) -> R
 /// That is the SAME pair of flags [`Columns::truncate_level`] already
 /// reduces, so a strict `INSERT` errors and every read and non-strict
 /// write warns. The caller's `NULL` stands on the warning arm.
-pub fn handle_allowed_packet_overflowed<C: Columns + ?Sized>(ctx: &C, expr_name: &str) -> Result<(), EvalError> {
+pub fn handle_allowed_packet_overflowed<C: Columns + ?Sized>(
+    ctx: &C,
+    expr_name: &str,
+) -> Result<(), EvalError> {
     let message = format!(
         "Result of {expr_name}() was larger than max_allowed_packet ({}) - truncated",
         ctx.max_allowed_packet()

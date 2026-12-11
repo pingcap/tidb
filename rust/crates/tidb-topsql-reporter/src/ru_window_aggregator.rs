@@ -38,15 +38,15 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use tidb_topsql_reporter_metrics::{
-    IGNORE_LATE_COMPACTED_RU_KEYS_COUNTER, IGNORE_LATE_COMPACTED_RU_TOTAL_COUNTER,
-};
 use super::ru_datamodel::{
     RuCollecting, TopRuRecord, MAX_PRE_TOP_N_SQLS_PER_USER, MAX_PRE_TOP_N_USERS,
     MAX_TOP_SQLS_PER_USER, MAX_TOP_USERS,
 };
-use tidb_topsql_stmtstats::{normalize_ru_version, RuIncrementMap};
 use tidb_pd_client::rm_client::RuVersion;
+use tidb_topsql_reporter_metrics::{
+    IGNORE_LATE_COMPACTED_RU_KEYS_COUNTER, IGNORE_LATE_COMPACTED_RU_TOTAL_COUNTER,
+};
+use tidb_topsql_stmtstats::{normalize_ru_version, RuIncrementMap};
 
 /// Go `ruBaseBucketSeconds`.
 pub const RU_BASE_BUCKET_SECONDS: u64 = 15;
@@ -328,8 +328,10 @@ pub fn build_report_records(
 
     let mut interval_start = window_start;
     while interval_start < window_end {
-        let mut interval_collecting =
-            RuCollecting::new_ru_collecting_with_caps(interval_pre_cap_users, interval_pre_cap_sqls_per_user);
+        let mut interval_collecting = RuCollecting::new_ru_collecting_with_caps(
+            interval_pre_cap_users,
+            interval_pre_cap_sqls_per_user,
+        );
         let mut bucket_start = interval_start;
         while bucket_start < interval_start + item_interval {
             if let Some(compacted) = buckets
@@ -366,15 +368,13 @@ pub fn build_report_records(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::datamodel::{
-        NormalizedPlanMap, NormalizedSqlMap, PlanMetaProto, SqlMetaProto,
-    };
+    use crate::datamodel::{NormalizedPlanMap, NormalizedSqlMap, PlanMetaProto, SqlMetaProto};
     use crate::ru_datamodel::{TopRuRecordItem, OTHERS_USER_WIRE_LABEL};
-    use tidb_topsql_state as topsql_state;
-    use tidb_topsql_stmtstats::{default_ru_version, BinaryDigest, RuIncrement, RuKey};
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
     use tidb_hack::go_to_lower;
+    use tidb_topsql_state as topsql_state;
+    use tidb_topsql_stmtstats::{default_ru_version, BinaryDigest, RuIncrement, RuKey};
 
     /// The two late-drop counters are process-global and the Go test binary
     /// runs these cases sequentially; the cases that read counter deltas are
@@ -567,15 +567,26 @@ mod tests {
     #[test]
     fn test_ru_window_aggregator_backpressure_drop_keeps_still_open_window() {
         let agg = RuWindowAggregator::new();
-        agg.add_batch_to_bucket(1, one(ru_key("u-closed", "sql-closed", "plan-closed"), incr(1.0, 1, 1)));
+        agg.add_batch_to_bucket(
+            1,
+            one(
+                ru_key("u-closed", "sql-closed", "plan-closed"),
+                incr(1.0, 1, 1),
+            ),
+        );
         for ts in [61, 76, 91] {
-            agg.add_batch_to_bucket(ts, one(ru_key("u-open", "sql-open", "plan-open"), incr(2.0, 1, 1)));
+            agg.add_batch_to_bucket(
+                ts,
+                one(ru_key("u-open", "sql-open", "plan-open"), incr(2.0, 1, 1)),
+            );
         }
 
         agg.drop_report_data(97);
 
         let records = agg.take_report_records(120, 60, b"ks").expect("records");
-        assert!(find_ru_record_by_digest(&records, "u-closed", "sql-closed", "plan-closed").is_none());
+        assert!(
+            find_ru_record_by_digest(&records, "u-closed", "sql-closed", "plan-closed").is_none()
+        );
         let open = find_ru_record(&records, "u-open", "sql-open", "plan-open");
         assert_eq!(open.items.len(), 1);
         assert_eq!(open.items[0].timestamp_sec, 60);

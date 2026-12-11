@@ -9,7 +9,9 @@ use crate::support::byte_rows as strings;
 #[test]
 fn add_index_if_not_exists_is_idempotent() {
     let mut session = Session::new();
-    session.run("create table t (a int primary key, b int)").unwrap();
+    session
+        .run("create table t (a int primary key, b int)")
+        .unwrap();
 
     session
         .run("alter table t add index if not exists kb (b)")

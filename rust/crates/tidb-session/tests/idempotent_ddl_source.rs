@@ -15,7 +15,11 @@ fn idempotent_ddl_forms() {
     session.run("drop database if exists nope_db").unwrap();
 
     // ADD COLUMN IF NOT EXISTS adds once and no-ops after.
-    session.run("alter table t add column if not exists c int").unwrap();
-    session.run("alter table t add column if not exists c int").unwrap();
+    session
+        .run("alter table t add column if not exists c int")
+        .unwrap();
+    session
+        .run("alter table t add column if not exists c int")
+        .unwrap();
     assert_eq!(strings(&mut session, "desc t").len(), 2, "exactly one c");
 }

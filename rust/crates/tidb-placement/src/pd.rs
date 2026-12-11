@@ -124,7 +124,11 @@ pub struct LabelConstraint {
     #[serde(rename = "op", skip_serializing_if = "op_is_empty")]
     pub op: LabelConstraintOp,
     /// The accepted (or rejected) label values.
-    #[serde(rename = "values", skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        rename = "values",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub values: Vec<String>,
 }
 
@@ -164,10 +168,18 @@ pub struct Rule {
     #[serde(rename = "count")]
     pub count: i64,
     /// The store-label predicates the peers must satisfy.
-    #[serde(rename = "label_constraints", skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        rename = "label_constraints",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub label_constraints: Vec<LabelConstraint>,
     /// The isolation labels PD spreads the peers across.
-    #[serde(rename = "location_labels", skip_serializing_if = "Vec::is_empty", deserialize_with = "null_as_default")]
+    #[serde(
+        rename = "location_labels",
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "null_as_default"
+    )]
     pub location_labels: Vec<String>,
 }
 

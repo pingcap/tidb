@@ -56,9 +56,11 @@ pub const WINDOW_SIZE: Duration = Duration::from_secs(60 * 60);
 pub const SUB_WINDOW_SIZE: Duration = Duration::from_secs(60);
 
 /// Go `maxSubWindowLength`.
-const MAX_SUB_WINDOW_LENGTH: usize = (crate::REPORT_INTERVAL.as_secs() / SUB_WINDOW_SIZE.as_secs()) as usize;
+const MAX_SUB_WINDOW_LENGTH: usize =
+    (crate::REPORT_INTERVAL.as_secs() / SUB_WINDOW_SIZE.as_secs()) as usize;
 /// Go `maxSubWindowLengthInWindow`.
-const MAX_SUB_WINDOW_LENGTH_IN_WINDOW: usize = (WINDOW_SIZE.as_secs() / SUB_WINDOW_SIZE.as_secs()) as usize;
+const MAX_SUB_WINDOW_LENGTH_IN_WINDOW: usize =
+    (WINDOW_SIZE.as_secs() / SUB_WINDOW_SIZE.as_secs()) as usize;
 
 /// Go `windowData`.
 #[derive(Clone, Debug, Serialize)]
@@ -143,7 +145,12 @@ impl BuiltinFunctionsUsageCollector {
 
     /// Go `Dump`: takes the collected usage.
     pub fn dump(&self) -> BuiltinFunctionsUsage {
-        std::mem::take(&mut *self.usage_data.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(
+            &mut *self
+                .usage_data
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 }
 
@@ -165,7 +172,8 @@ pub fn rotate_sub_window() {
             push_down: CURRENT_TIFLASH_PUSH_DOWN_COUNT.swap(0, Ordering::Relaxed),
             exchange_push_down: CURRENT_TIFLASH_EXCHANGE_PUSH_DOWN_COUNT.swap(0, Ordering::Relaxed),
             table_scan: CURRENT_TIFLASH_TABLE_SCAN_COUNT.swap(0, Ordering::Relaxed),
-            table_scan_with_fast_scan: CURRENT_TIFLASH_TABLE_SCAN_WITH_FAST_SCAN_COUNT.swap(0, Ordering::Relaxed),
+            table_scan_with_fast_scan: CURRENT_TIFLASH_TABLE_SCAN_WITH_FAST_SCAN_COUNT
+                .swap(0, Ordering::Relaxed),
         },
         copr_cache_usage: CoprCacheUsageData {
             gte0: CURRENT_COPR_CACHE_HIT_RATIO_GTE0_COUNT.swap(0, Ordering::Relaxed),
@@ -178,7 +186,9 @@ pub fn rotate_sub_window() {
         },
         builtin_functions_usage: GLOBAL_BUILTIN_FUNCTIONS_USAGE.dump(),
     };
-    let mut windows = ROTATED_SUB_WINDOWS.write().unwrap_or_else(PoisonError::into_inner);
+    let mut windows = ROTATED_SUB_WINDOWS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner);
     windows.push(this_sub_window);
     if windows.len() > MAX_SUB_WINDOW_LENGTH {
         // Only retain the last N sub windows, according to the report
@@ -190,7 +200,9 @@ pub fn rotate_sub_window() {
 
 /// Go `getWindowData`: the sub windows aggregated by window size.
 pub(crate) fn get_window_data() -> Vec<WindowData> {
-    let windows = ROTATED_SUB_WINDOWS.read().unwrap_or_else(PoisonError::into_inner);
+    let windows = ROTATED_SUB_WINDOWS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
     let mut results = Vec::new();
     let mut i = 0;
     while i < windows.len() {
@@ -204,7 +216,8 @@ pub(crate) fn get_window_data() -> Vec<WindowData> {
             this_window.tiflash_usage.push_down += next.tiflash_usage.push_down;
             this_window.tiflash_usage.exchange_push_down += next.tiflash_usage.exchange_push_down;
             this_window.tiflash_usage.table_scan += next.tiflash_usage.table_scan;
-            this_window.tiflash_usage.table_scan_with_fast_scan += next.tiflash_usage.table_scan_with_fast_scan;
+            this_window.tiflash_usage.table_scan_with_fast_scan +=
+                next.tiflash_usage.table_scan_with_fast_scan;
             this_window.copr_cache_usage.gte0 += next.copr_cache_usage.gte0;
             this_window.copr_cache_usage.gte1 += next.copr_cache_usage.gte1;
             this_window.copr_cache_usage.gte10 += next.copr_cache_usage.gte10;
@@ -212,7 +225,9 @@ pub(crate) fn get_window_data() -> Vec<WindowData> {
             this_window.copr_cache_usage.gte40 += next.copr_cache_usage.gte40;
             this_window.copr_cache_usage.gte80 += next.copr_cache_usage.gte80;
             this_window.copr_cache_usage.gte100 += next.copr_cache_usage.gte100;
-            this_window.builtin_functions_usage.merge(&next.builtin_functions_usage);
+            this_window
+                .builtin_functions_usage
+                .merge(&next.builtin_functions_usage);
             aggregated_sub_windows += 1;
             i += 1;
         }
@@ -246,6 +261,13 @@ pub(crate) fn go_rfc3339_nano(time: &DateTime<Local>) -> String {
     out
 }
 
-fn sorted_map<S: Serializer>(usage: &BuiltinFunctionsUsage, serializer: S) -> Result<S::Ok, S::Error> {
-    usage.0.iter().collect::<BTreeMap<_, _>>().serialize(serializer)
+fn sorted_map<S: Serializer>(
+    usage: &BuiltinFunctionsUsage,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    usage
+        .0
+        .iter()
+        .collect::<BTreeMap<_, _>>()
+        .serialize(serializer)
 }

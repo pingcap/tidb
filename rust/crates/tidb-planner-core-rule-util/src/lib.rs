@@ -192,7 +192,10 @@ pub fn check_index_can_be_key(
             unique_key.push(column.clone());
             found = true;
             if strong {
-                if !source.field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL) {
+                if !source
+                    .field_type
+                    .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
+                {
                     strong = false;
                     break;
                 }

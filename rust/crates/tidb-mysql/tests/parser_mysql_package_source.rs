@@ -100,7 +100,10 @@ fn sql_mode_large_tokens_preserve_partial_result_and_rune_precision() {
     assert_eq!(invalid.partial, ModeANSIQuotes);
     assert_eq!(
         invalid.sql_error.message,
-        format!("Variable 'sql_mode' can't be set to the value of '{}'", "🙂".repeat(200))
+        format!(
+            "Variable 'sql_mode' can't be set to the value of '{}'",
+            "🙂".repeat(200)
+        )
     );
     assert_eq!(
         format_sql_mode_str("mysql40,MYSQL40,ANSI_QUOTES,mysql40,custom,CUSTOM   "),
@@ -332,10 +335,7 @@ fn test_priv_all_consistency() {
             privilege.0
         )
     }
-    assert_eq!(
-        ALL_GLOBAL_PRIVS.len() + 1,
-        PRIVILEGE_USER_COLUMNS.len()
-    );
+    assert_eq!(ALL_GLOBAL_PRIVS.len() + 1, PRIVILEGE_USER_COLUMNS.len());
     assert_eq!(PRIVILEGE_USER_COLUMNS.len() + 2, PRIVILEGE_NAMES.len());
 }
 
@@ -397,7 +397,18 @@ fn production_tables_and_locale_helpers_match_source() {
 
 #[test]
 fn range_graph_matches_unicode_is_one_of_union() {
-    for character in ['A', '_', '-', '١', 'Ⅷ', '½', '\u{0301}', '中', '🦀', '\u{1e6c0}'] {
+    for character in [
+        'A',
+        '_',
+        '-',
+        '١',
+        'Ⅷ',
+        '½',
+        '\u{0301}',
+        '中',
+        '🦀',
+        '\u{1e6c0}',
+    ] {
         assert!(is_range_graph(character), "U+{:04X}", character as u32);
     }
     for character in [' ', '\n', '\u{200D}', '\u{E000}', '\u{0378}'] {

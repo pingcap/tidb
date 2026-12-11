@@ -24,7 +24,6 @@
 //! descriptors exactly as Go leaves them.
 
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags};
-use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode, ByItems};
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_expr::expr_util::exprs_has_side_effects;
@@ -38,13 +37,19 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::extract_columns;
 use tidb_exprctx::NoColumns;
+use tidb_expression_aggregation::{names, AggFuncDesc, AggFunctionMode, ByItems};
 
-use tidb_planner_core_operator_physicalop::final_mode_agg::{build_final_mode_aggregation, AggInfo};
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_physicalop::final_mode_agg::{
+    build_final_mode_aggregation, AggInfo,
+};
 
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
-use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalAggregation, LogicalJoin, LogicalPlan, LogicalProjection, LogicalUnionAll};
+use tidb_planner_core_operator_logicalop::{
+    BaseLogicalPlan, LogicalAggregation, LogicalJoin, LogicalPlan, LogicalProjection,
+    LogicalUnionAll,
+};
 
 /// Go `isDecomposableWithJoin` (`rule_aggregation_push_down.go:44`).
 ///
@@ -945,10 +950,11 @@ fn push_down_over_join(
     // aggregations' own key info (their group-by columns are unique) is what
     // lets the join keep the other side's key, and with it the outer
     // aggregation's elimination below.
-    let mut join_plan = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal_with_allocator(
-        LogicalPlan::Join(join),
-        ctx.column_allocator,
-    );
+    let mut join_plan =
+        tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal_with_allocator(
+            LogicalPlan::Join(join),
+            ctx.column_allocator,
+        );
 
     // count(a) -> ifnull(col#x, 0, 1) in rewriteExpr of agg function, since
     // col#x is already the final pushed-down aggregation's result, we don't
@@ -990,10 +996,11 @@ fn push_down_over_join(
     join_plan.set_children(vec![new_l, new_r]);
     if changed {
         // Go: join.SetChildren(lChild, rChild); BuildKeyInfoPortal(join).
-        join_plan = tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal_with_allocator(
-            join_plan,
-            ctx.column_allocator,
-        );
+        join_plan =
+            tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal_with_allocator(
+                join_plan,
+                ctx.column_allocator,
+            );
     }
 
     if let Some(expressions) = outer_eliminated {
@@ -1044,7 +1051,9 @@ fn agg_push_down(ctx: &RuleContext<'_>, plan: LogicalPlan) -> Result<LogicalPlan
                         LogicalPlan::Projection(projection) => {
                             match cross_projection(ctx, &mut agg, projection)? {
                                 CrossOutcome::Crossed(new_child) => new_child,
-                                CrossOutcome::Kept(projection) => LogicalPlan::Projection(projection),
+                                CrossOutcome::Kept(projection) => {
+                                    LogicalPlan::Projection(projection)
+                                }
                             }
                         }
                         other => other,
@@ -1055,8 +1064,11 @@ fn agg_push_down(ctx: &RuleContext<'_>, plan: LogicalPlan) -> Result<LogicalPlan
                             LogicalPlan::UnionAll(union)
                         }
                         LogicalPlan::PartitionUnionAll(mut partition_union) => {
-                            let (union, _) =
-                                try_agg_push_down_for_union(ctx, &mut agg, partition_union.union_all)?;
+                            let (union, _) = try_agg_push_down_for_union(
+                                ctx,
+                                &mut agg,
+                                partition_union.union_all,
+                            )?;
                             partition_union.union_all = union;
                             LogicalPlan::PartitionUnionAll(partition_union)
                         }
@@ -1105,15 +1117,15 @@ impl LogicalOptRule for AggregationPushDownSolver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_planner_core_operator_logicalop::data_source::DataSource;
     use crate::rule::rule_tests::test_context;
-    use tidb_planner_core_operator_logicalop::LogicalPartitionUnionAll;
-    use tidb_planner_core_base::PlanIdAllocator;
-    use tidb_planner_property::stats_info::StatsInfo;
     use tidb_ast::CiString;
     use tidb_datatype::{FieldName, FieldNameMetadata, IdentifierMetadata};
-    use tidb_expression_aggregation::BaseFuncDesc;
     use tidb_expr::expression::ScalarFunction;
+    use tidb_expression_aggregation::BaseFuncDesc;
+    use tidb_planner_core_base::PlanIdAllocator;
+    use tidb_planner_core_operator_logicalop::data_source::DataSource;
+    use tidb_planner_core_operator_logicalop::LogicalPartitionUnionAll;
+    use tidb_planner_property::stats_info::StatsInfo;
 
     fn column(id: i64) -> Column {
         Column::new(id, FieldType::new(FieldTypeCode::LongLong))
@@ -1189,12 +1201,17 @@ mod tests {
         base.base.set_schema(Some(schema));
         let mut join = LogicalJoin::new(base, join_type);
         if let Some((l, r)) = equality {
-            join.equal_conditions.push(tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "eq",
-                FieldType::new(FieldTypeCode::Tiny),
-                vec![Expression::Column(column(l)), Expression::Column(column(r))],
-            ).unwrap().into_scalar_function().unwrap());
+            join.equal_conditions.push(
+                tidb_expr::new_function_base(
+                    &tidb_exprctx::NoColumns,
+                    "eq",
+                    FieldType::new(FieldTypeCode::Tiny),
+                    vec![Expression::Column(column(l)), Expression::Column(column(r))],
+                )
+                .unwrap()
+                .into_scalar_function()
+                .unwrap(),
+            );
         }
         join.base.set_children(vec![left, right]);
         LogicalPlan::Join(join)
@@ -1502,7 +1519,8 @@ mod tests {
                 "plus",
                 FieldType::new(FieldTypeCode::LongLong),
                 vec![Expression::Column(column(1)), Expression::Column(column(1))],
-            ).unwrap(),
+            )
+            .unwrap(),
             source,
         );
         let plan = aggregation_node(
@@ -1536,7 +1554,8 @@ mod tests {
                 "sleep",
                 FieldType::new(FieldTypeCode::LongLong),
                 vec![Expression::Column(column(1))],
-            ).unwrap(),
+            )
+            .unwrap(),
             source,
         );
         let plan = aggregation_node(

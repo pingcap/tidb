@@ -48,22 +48,60 @@ pub struct MetricsReporter {
 /// Go `reportCounterDelta`: only the positive delta since the last flush.
 fn report_counter_delta(component: &str, event: &str, last: &mut i64, current: i64) {
     if current > *last {
-        m::MV_SERVICE_RUN_EVENT_COUNTER_VEC.with_label_values(&[component, event]).inc_by((current - *last) as f64);
+        m::MV_SERVICE_RUN_EVENT_COUNTER_VEC
+            .with_label_values(&[component, event])
+            .inc_by((current - *last) as f64);
     }
     *last = current;
 }
 
 impl MetricsReporter {
     /// Go `reportTaskExecutorMetrics`.
-    fn report_task_executor_metrics(component: &str, metrics: TaskExecutorMetricsSnapshot, cache: &mut TaskExecutorReportCache) {
-        report_counter_delta(component, "submitted", &mut cache.submitted_count, metrics.submitted_count);
-        report_counter_delta(component, "finished", &mut cache.finished_count, metrics.finished_count);
-        report_counter_delta(component, "failed", &mut cache.failed_count, metrics.failed_count);
-        report_counter_delta(component, "timeout", &mut cache.timeout_count, metrics.timeout_count);
-        report_counter_delta(component, "rejected", &mut cache.rejected_count, metrics.rejected_count);
-        report_counter_delta(component, "backpressure", &mut cache.backpressure_count, metrics.backpressure_count);
+    fn report_task_executor_metrics(
+        component: &str,
+        metrics: TaskExecutorMetricsSnapshot,
+        cache: &mut TaskExecutorReportCache,
+    ) {
+        report_counter_delta(
+            component,
+            "submitted",
+            &mut cache.submitted_count,
+            metrics.submitted_count,
+        );
+        report_counter_delta(
+            component,
+            "finished",
+            &mut cache.finished_count,
+            metrics.finished_count,
+        );
+        report_counter_delta(
+            component,
+            "failed",
+            &mut cache.failed_count,
+            metrics.failed_count,
+        );
+        report_counter_delta(
+            component,
+            "timeout",
+            &mut cache.timeout_count,
+            metrics.timeout_count,
+        );
+        report_counter_delta(
+            component,
+            "rejected",
+            &mut cache.rejected_count,
+            metrics.rejected_count,
+        );
+        report_counter_delta(
+            component,
+            "backpressure",
+            &mut cache.backpressure_count,
+            metrics.backpressure_count,
+        );
         let status = |name: &str, value: i64| {
-            m::MV_SERVICE_TASK_STATUS_GAUGE_VEC.with_label_values(&[component, name]).set(value as f64);
+            m::MV_SERVICE_TASK_STATUS_GAUGE_VEC
+                .with_label_values(&[component, name])
+                .set(value as f64);
         };
         status("running", metrics.running_count);
         status("waiting", metrics.waiting_count);
@@ -95,11 +133,13 @@ impl MVMetricsReporter for MetricsReporter {
             );
         }
         m::MV_SERVICE_MV_REFRESH_TOTAL_GAUGE.set(service.metrics.mv_count.load(SeqCst) as f64);
-        m::MV_SERVICE_MV_LOG_PURGE_TOTAL_GAUGE.set(service.metrics.mv_log_count.load(SeqCst) as f64);
+        m::MV_SERVICE_MV_LOG_PURGE_TOTAL_GAUGE
+            .set(service.metrics.mv_log_count.load(SeqCst) as f64);
         let (warning, overdue) = service.refresh_alert_metric_counts();
         m::MV_SERVICE_MV_REFRESH_WARNING_GAUGE.set(warning as f64);
         m::MV_SERVICE_MV_REFRESH_OVERDUE_GAUGE.set(overdue as f64);
-        m::MV_SERVICE_MV_LOG_ACCUMULATION_GAUGE.set(service.metrics.mv_log_accumulation_count.load(SeqCst) as f64);
+        m::MV_SERVICE_MV_LOG_ACCUMULATION_GAUGE
+            .set(service.metrics.mv_log_accumulation_count.load(SeqCst) as f64);
     }
 
     /// Go `observeTaskDuration`.
@@ -107,7 +147,9 @@ impl MVMetricsReporter for MetricsReporter {
         if duration < 0 {
             return;
         }
-        m::MV_SERVICE_OPERATION_DURATION_HISTOGRAM_VEC.with_label_values(&[task_type, result]).observe(duration as f64 / 1e9);
+        m::MV_SERVICE_OPERATION_DURATION_HISTOGRAM_VEC
+            .with_label_values(&[task_type, result])
+            .observe(duration as f64 / 1e9);
     }
 
     /// Go `observeRunEvent`.
@@ -115,6 +157,8 @@ impl MVMetricsReporter for MetricsReporter {
         if event_type.is_empty() {
             return;
         }
-        m::MV_SERVICE_RUN_EVENT_COUNTER_VEC.with_label_values(&[MV_METRIC_COMPONENT_SERVICE, event_type]).inc();
+        m::MV_SERVICE_RUN_EVENT_COUNTER_VEC
+            .with_label_values(&[MV_METRIC_COMPONENT_SERVICE, event_type])
+            .inc();
     }
 }

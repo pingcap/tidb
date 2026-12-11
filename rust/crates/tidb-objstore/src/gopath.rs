@@ -53,7 +53,11 @@ pub fn rel(base: &str, target: &str) -> Option<String> {
     if base == "." {
         return Some(target);
     }
-    let prefix = if base.ends_with('/') { base.clone() } else { format!("{base}/") };
+    let prefix = if base.ends_with('/') {
+        base.clone()
+    } else {
+        format!("{base}/")
+    };
     target.strip_prefix(&prefix).map(str::to_owned)
 }
 
@@ -72,7 +76,11 @@ pub fn dir(path: &str) -> String {
 pub fn base(path: &str) -> String {
     let trimmed = path.trim_end_matches('/');
     if trimmed.is_empty() {
-        return if path.is_empty() { ".".to_owned() } else { "/".to_owned() };
+        return if path.is_empty() {
+            ".".to_owned()
+        } else {
+            "/".to_owned()
+        };
     }
     trimmed.rsplit('/').next().unwrap_or(trimmed).to_owned()
 }

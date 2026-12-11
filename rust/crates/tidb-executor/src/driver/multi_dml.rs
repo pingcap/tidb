@@ -92,13 +92,15 @@
 //! row identity.
 
 use std::collections::BTreeMap;
-pub(crate) use tidb_planner::dml_optimize::{MultiDmlRef, multi_dml_explain_plan, multi_dml_physical_plan};
+pub(crate) use tidb_planner::dml_optimize::{
+    multi_dml_explain_plan, multi_dml_physical_plan, MultiDmlRef,
+};
 
 use super::dml::update_record::UpdateRecords;
 use super::*;
-use tidb_table::tables::TableHandle;
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
+use tidb_table::tables::TableHandle;
 
 /// What the executor needs of one updated base table beside the planner's
 /// layout: its columns, default metadata and write policy.
@@ -133,20 +135,24 @@ fn selected_partition_ids(
     };
     let Some(_) = kv.partition() else {
         return Err(DriverError::from(
-            tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED
-                .gen_with_stack_by_args(&[]),
+            tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
         ));
     };
     tidb_planner_core_rule::rule_partition_processor::pruners::ids_for_selected_partitions(
-                    &kv.meta().read().get_partition_info().expect("partitioned").read(),
-                    partitions)
-        .map(Some)
-        .map_err(|partition| {
-            DriverError::from(
-                tidb_table::table_errors::ERR_UNKNOWN_PARTITION
-                    .gen_with_stack_by_args(&[partition.into(), name.to_owned().into()]),
-            )
-        })
+        &kv.meta()
+            .read()
+            .get_partition_info()
+            .expect("partitioned")
+            .read(),
+        partitions,
+    )
+    .map(Some)
+    .map_err(|partition| {
+        DriverError::from(
+            tidb_table::table_errors::ERR_UNKNOWN_PARTITION
+                .gen_with_stack_by_args(&[partition.into(), name.to_owned().into()]),
+        )
+    })
 }
 
 /// Runs a multi-table `UPDATE`, returning MySQL's affected-row count. The
@@ -182,10 +188,7 @@ pub(crate) fn run_multi_update(
             .ok_or_else(|| {
                 DriverError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[
-                            (&table.database).into(),
-                            (&table.table).into(),
-                        ]),
+                        .gen_with_stack_by_args(&[(&table.database).into(), (&table.table).into()]),
                 )
             })?;
         let TableEntry::Kv(kv) = entry else {
@@ -193,14 +196,22 @@ pub(crate) fn run_multi_update(
                 "a multi-table UPDATE target is not a base table",
             ));
         };
-        let heap = matches!(table.handle, tidb_planner_core_operator_physicalop::DeleteHandle::Extra(_));
+        let heap = matches!(
+            table.handle,
+            tidb_planner_core_operator_physicalop::DeleteHandle::Extra(_)
+        );
         // The planner's assignment offsets and the composed rows address
         // the stored row, `TableInfo.Columns` with any hidden column.
         updated.push(UpdatedTable {
             columns: kv
                 .columns()
                 .iter()
-                .map(|column| (column.read().name.original().to_owned(), column.read().field_type.clone()))
+                .map(|column| {
+                    (
+                        column.read().name.original().to_owned(),
+                        column.read().field_type.clone(),
+                    )
+                })
                 .collect(),
             default_meta: super::dml::stored_column_metadata(entry),
             generated_columns: kv
@@ -210,11 +221,7 @@ pub(crate) fn run_multi_update(
                 .filter_map(|(offset, column)| column.generated.is_some().then_some(offset))
                 .collect(),
             partitioned_heap: heap && kv.partition().is_some(),
-            selected_partitions: selected_partition_ids(
-                &table.partitions,
-                entry,
-                &table.table,
-            )?,
+            selected_partitions: selected_partition_ids(&table.partitions, entry, &table.table)?,
         });
     }
     check_update_list(tables, assigns, &updated, catalog)?;
@@ -231,28 +238,29 @@ pub(crate) fn run_multi_update(
             )
         })
         .collect::<Result<_, _>>()?;
-    let field_types: Vec<FieldType> = plan
-        .schema()
-        .ok_or_else(|| DriverError::unsupported("a multi-table read has no schema"))?
-        .columns
-        .iter()
-        .map(|column| {
-            column
-                .ret_type
-                .clone()
-                .ok_or_else(|| DriverError::unsupported("a multi-table read column has no type"))
-        })
-        .collect::<Result<_, _>>()?;
+    let field_types: Vec<FieldType> =
+        plan.schema()
+            .ok_or_else(|| DriverError::unsupported("a multi-table read has no schema"))?
+            .columns
+            .iter()
+            .map(|column| {
+                column.ret_type.clone().ok_or_else(|| {
+                    DriverError::unsupported("a multi-table read column has no type")
+                })
+            })
+            .collect::<Result<_, _>>()?;
     let delete_layout: Vec<tidb_planner_core_operator_physicalop::DeleteTablePos> = tables
         .iter()
-        .map(|table| tidb_planner_core_operator_physicalop::DeleteTablePos {
-            table_id: table.table_id,
-            database: table.database.clone(),
-            table: table.table.clone(),
-            stored_width: table.stored_width,
-            columns: table.columns.clone(),
-            handle: table.handle.clone(),
-        })
+        .map(
+            |table| tidb_planner_core_operator_physicalop::DeleteTablePos {
+                table_id: table.table_id,
+                database: table.database.clone(),
+                table: table.table.clone(),
+                stored_width: table.stored_width,
+                columns: table.columns.clone(),
+                handle: table.handle.clone(),
+            },
+        )
         .collect();
     // Go keeps updatedRowKeys per target position, but mergedRowData per
     // base table and handle. Neither map can stand in for the other.
@@ -304,8 +312,10 @@ pub(crate) fn run_multi_update(
     let mut merged: BTreeMap<(String, String), tidb_kv::MemAwareHandleMap<Vec<Datum>>> =
         BTreeMap::new();
     // Go `UpdateExec.updatedRowKeys`, per target position.
-    let mut updated_row_keys: Vec<tidb_kv::MemAwareHandleMap<bool>> =
-        tables.iter().map(|_| tidb_kv::MemAwareHandleMap::new()).collect();
+    let mut updated_row_keys: Vec<tidb_kv::MemAwareHandleMap<bool>> = tables
+        .iter()
+        .map(|_| tidb_kv::MemAwareHandleMap::new())
+        .collect();
     let fk = std::cell::RefCell::new(crate::foreign_key::WithForeignKeyTrigger::build(
         fk_triggers,
         catalog,
@@ -314,7 +324,9 @@ pub(crate) fn run_multi_update(
     // Go `buildUpdate`'s `wrapTableWithMLogIfExists`, per target table.
     let mlogs = super::dml::MLogTables::wrap(
         catalog,
-        tables.iter().map(|table| (table.database.as_str(), table.table.as_str())),
+        tables
+            .iter()
+            .map(|table| (table.database.as_str(), table.table.as_str())),
         tidb_table::tables::mview_log::MLogSourceStmt::Update,
     )?;
     let mut records = UpdateRecords::new(&fk).with_mlogs(&mlogs);
@@ -333,177 +345,185 @@ pub(crate) fn run_multi_update(
         dml,
         |catalog, row| {
             let row = split(row)?;
-        let ids = &row.ids;
-        let chunk = row_chunk(&row.raw, &field_types)?;
-        let evaluated = assigns
-            .iter()
-            .map(|assign| {
-                let table = &tables[assign.table];
-                let extra = assign.column == table.stored_width;
-                if !extra && ids[assign.table].is_none() {
-                    return Ok(None);
-                }
-                let expression = expressions
-                    .get(assign.expr)
-                    .and_then(Option::as_ref)
-                    .ok_or_else(|| DriverError::unsupported("an UPDATE assignment was not planned"))?;
-                let value = expression
-                    .eval(ctx, chunk.get_row(0))
-                    .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
-                if extra {
-                    return Ok(None);
-                }
-                let columns = &updated[assign.table].columns;
-                handle_update_error(
-                    value,
-                    &columns[assign.column].1,
-                    &columns[assign.column].0,
-                    row_index,
-                    ctx,
-                )
-                .map(Some)
-                .map_err(DriverError::from)
-            })
-            .collect::<Result<Vec<_>, DriverError>>()?;
-        let mut prepared = Vec::with_capacity(tables.len());
-        // Compose every target from the same input row before merging aliases.
-        for (slot, table) in updated.iter().enumerate() {
-            let Some(id) = ids[slot].as_ref().filter(|_| targets[slot].is_some()) else {
-                prepared.push(None);
-                continue;
-            };
-            // Go `UpdateExec.rowKeys`: each updatable target's row key. It is
-            // built afresh at each use, as Go reads it from the row: a clone
-            // would report a different buffer capacity to the memory tracker.
-            let row_key = |catalog: &SessionExtendedInfoSchema| {
-                partition_row_key(catalog, &tables[slot], table, id, &row.stored[slot], ctx)
-            };
-            if updated_row_keys[slot].get(&row_key(catalog)?) == Some(&true) {
-                prepared.push(None);
-                continue;
-            }
-            let mut old = row.stored[slot].clone();
-            let mut new = old.clone();
-            for (assign, value) in assigns.iter().zip(&evaluated) {
-                if assign.table == slot {
-                    if let Some(value) = value {
-                        new[assign.column] = value.clone();
+            let ids = &row.ids;
+            let chunk = row_chunk(&row.raw, &field_types)?;
+            let evaluated = assigns
+                .iter()
+                .map(|assign| {
+                    let table = &tables[assign.table];
+                    let extra = assign.column == table.stored_width;
+                    if !extra && ids[assign.table].is_none() {
+                        return Ok(None);
                     }
-                }
-            }
-            if multiple[slot] {
-                // Go `mergeNonGenerated`.
-                let handle = row_key(catalog)?;
-                let rows = merged
-                    .entry(targets[slot].clone().expect("an assigned base table"))
-                    .or_default();
-                let merged_data = match rows.get(&handle) {
-                    Some(previous) => {
-                        let mut previous = previous.clone();
-                        for (column, meta) in table.default_meta.iter().enumerate() {
-                            if meta.generated {
-                                continue;
-                            }
-                            old[column] = previous[column].clone();
-                            if assigns
-                                .iter()
-                                .any(|a| a.table == slot && a.column == column)
-                            {
-                                previous[column] = new[column].clone();
-                            } else {
-                                new[column] = previous[column].clone();
-                            }
-                        }
-                        previous
+                    let expression = expressions
+                        .get(assign.expr)
+                        .and_then(Option::as_ref)
+                        .ok_or_else(|| {
+                            DriverError::unsupported("an UPDATE assignment was not planned")
+                        })?;
+                    let value = expression
+                        .eval(ctx, chunk.get_row(0))
+                        .map_err(|error| DriverError::Exec(ExecError::Eval(error)))?;
+                    if extra {
+                        return Ok(None);
                     }
-                    None => new.clone(),
-                };
-                let mut mem_delta = tidb_datatype::estimated_mem_usage(&merged_data, 1)
-                    + i64::try_from(handle.extra_mem_size()).unwrap_or(i64::MAX);
-                mem_delta += rows.set(handle, merged_data);
-                dml.mem_tracker
-                    .consume_checked(mem_delta)
-                    .map_err(DriverError::from)?;
-            }
-            prepared.push(Some((old, new)));
-        }
-        for (slot, prepared) in prepared.iter_mut().enumerate() {
-            let Some((old, new)) = prepared else { continue };
-            let table = &updated[slot];
-            let id = ids[slot].as_ref().expect("prepared target has an identity");
-            let (database, name) = targets[slot]
-                .as_ref()
-                .expect("prepared target is a base table");
-            let handle = partition_row_key(catalog, &tables[slot], table, id, &row.stored[slot], ctx)?;
-            let merge_key = (database.clone(), name.clone());
-            // Go `mergeGenerated(..., beforeEval=true)`: it sets the merged
-            // row back unchanged, charging its estimate and the handle's.
-            if multiple[slot] && has_virtual_assignments {
-                let previous = merged[&merge_key]
-                    .get(&handle)
-                    .cloned()
-                    .expect("non-generated merge ran first");
-                for &column in &table.generated_columns {
-                    old[column] = previous[column].clone();
-                    new[column] = previous[column].clone();
-                }
-                dml.mem_tracker
-                    .consume_checked(
-                        tidb_datatype::estimated_mem_usage(&previous, 1)
-                            + i64::try_from(handle.extra_mem_size()).unwrap_or(i64::MAX),
+                    let columns = &updated[assign.table].columns;
+                    handle_update_error(
+                        value,
+                        &columns[assign.column].1,
+                        &columns[assign.column].0,
+                        row_index,
+                        ctx,
                     )
-                    .map_err(DriverError::from)?;
-            }
-            if updated_row_keys[slot].get(&handle).is_none() {
-                matched_rows += 1;
-                write_rows[slot] += 1;
-            }
-            on_update_now[slot].apply(old, new, ctx, chunk.get_row(0))?;
-            collect_stats.before_write();
-            let outcome = records.write(
-                catalog,
-                database,
-                name,
-                id,
-                old,
-                new,
-                table.selected_partitions.as_deref(),
-                update.ignore,
-                super::GeneratedWrite::Update { row_index },
-                &assigns
-                    .iter()
-                    .filter(|assign| assign.table == slot)
-                    .map(|assign| assign.column)
-                    .collect::<Vec<_>>(),
-                ctx,
-            )?;
-            // Go `mergeGenerated(..., beforeEval=false)`.
-            if multiple[slot] && has_virtual_assignments {
-                let rows = merged.get_mut(&merge_key).expect("non-generated merge ran first");
-                let mut previous = rows.get(&handle).cloned().expect("non-generated merge ran first");
-                for &column in &table.generated_columns {
-                    previous[column] = new[column].clone();
+                    .map(Some)
+                    .map_err(DriverError::from)
+                })
+                .collect::<Result<Vec<_>, DriverError>>()?;
+            let mut prepared = Vec::with_capacity(tables.len());
+            // Compose every target from the same input row before merging aliases.
+            for (slot, table) in updated.iter().enumerate() {
+                let Some(id) = ids[slot].as_ref().filter(|_| targets[slot].is_some()) else {
+                    prepared.push(None);
+                    continue;
+                };
+                // Go `UpdateExec.rowKeys`: each updatable target's row key. It is
+                // built afresh at each use, as Go reads it from the row: a clone
+                // would report a different buffer capacity to the memory tracker.
+                let row_key = |catalog: &SessionExtendedInfoSchema| {
+                    partition_row_key(catalog, &tables[slot], table, id, &row.stored[slot], ctx)
+                };
+                if updated_row_keys[slot].get(&row_key(catalog)?) == Some(&true) {
+                    prepared.push(None);
+                    continue;
                 }
-                let mut mem_delta = tidb_datatype::estimated_mem_usage(&previous, 1)
-                    + i64::try_from(handle.extra_mem_size()).unwrap_or(i64::MAX);
-                mem_delta += rows.set(handle.clone(), previous);
-                dml.mem_tracker
-                    .consume_checked(mem_delta)
-                    .map_err(DriverError::from)?;
-            }
-            if !outcome.ignored() {
-                let rows = &mut updated_row_keys[slot];
-                let exist = rows.get(&handle).is_some();
-                let extra = i64::try_from(handle.extra_mem_size()).unwrap_or(i64::MAX);
-                let mut mem_delta = rows.set(handle, outcome.changed());
-                if !exist {
-                    mem_delta += extra;
+                let mut old = row.stored[slot].clone();
+                let mut new = old.clone();
+                for (assign, value) in assigns.iter().zip(&evaluated) {
+                    if assign.table == slot {
+                        if let Some(value) = value {
+                            new[assign.column] = value.clone();
+                        }
+                    }
                 }
-                dml.mem_tracker
-                    .consume_checked(mem_delta)
-                    .map_err(DriverError::from)?;
+                if multiple[slot] {
+                    // Go `mergeNonGenerated`.
+                    let handle = row_key(catalog)?;
+                    let rows = merged
+                        .entry(targets[slot].clone().expect("an assigned base table"))
+                        .or_default();
+                    let merged_data = match rows.get(&handle) {
+                        Some(previous) => {
+                            let mut previous = previous.clone();
+                            for (column, meta) in table.default_meta.iter().enumerate() {
+                                if meta.generated {
+                                    continue;
+                                }
+                                old[column] = previous[column].clone();
+                                if assigns
+                                    .iter()
+                                    .any(|a| a.table == slot && a.column == column)
+                                {
+                                    previous[column] = new[column].clone();
+                                } else {
+                                    new[column] = previous[column].clone();
+                                }
+                            }
+                            previous
+                        }
+                        None => new.clone(),
+                    };
+                    let mut mem_delta = tidb_datatype::estimated_mem_usage(&merged_data, 1)
+                        + i64::try_from(handle.extra_mem_size()).unwrap_or(i64::MAX);
+                    mem_delta += rows.set(handle, merged_data);
+                    dml.mem_tracker
+                        .consume_checked(mem_delta)
+                        .map_err(DriverError::from)?;
+                }
+                prepared.push(Some((old, new)));
             }
-        }
+            for (slot, prepared) in prepared.iter_mut().enumerate() {
+                let Some((old, new)) = prepared else { continue };
+                let table = &updated[slot];
+                let id = ids[slot].as_ref().expect("prepared target has an identity");
+                let (database, name) = targets[slot]
+                    .as_ref()
+                    .expect("prepared target is a base table");
+                let handle =
+                    partition_row_key(catalog, &tables[slot], table, id, &row.stored[slot], ctx)?;
+                let merge_key = (database.clone(), name.clone());
+                // Go `mergeGenerated(..., beforeEval=true)`: it sets the merged
+                // row back unchanged, charging its estimate and the handle's.
+                if multiple[slot] && has_virtual_assignments {
+                    let previous = merged[&merge_key]
+                        .get(&handle)
+                        .cloned()
+                        .expect("non-generated merge ran first");
+                    for &column in &table.generated_columns {
+                        old[column] = previous[column].clone();
+                        new[column] = previous[column].clone();
+                    }
+                    dml.mem_tracker
+                        .consume_checked(
+                            tidb_datatype::estimated_mem_usage(&previous, 1)
+                                + i64::try_from(handle.extra_mem_size()).unwrap_or(i64::MAX),
+                        )
+                        .map_err(DriverError::from)?;
+                }
+                if updated_row_keys[slot].get(&handle).is_none() {
+                    matched_rows += 1;
+                    write_rows[slot] += 1;
+                }
+                on_update_now[slot].apply(old, new, ctx, chunk.get_row(0))?;
+                collect_stats.before_write();
+                let outcome = records.write(
+                    catalog,
+                    database,
+                    name,
+                    id,
+                    old,
+                    new,
+                    table.selected_partitions.as_deref(),
+                    update.ignore,
+                    super::GeneratedWrite::Update { row_index },
+                    &assigns
+                        .iter()
+                        .filter(|assign| assign.table == slot)
+                        .map(|assign| assign.column)
+                        .collect::<Vec<_>>(),
+                    ctx,
+                )?;
+                // Go `mergeGenerated(..., beforeEval=false)`.
+                if multiple[slot] && has_virtual_assignments {
+                    let rows = merged
+                        .get_mut(&merge_key)
+                        .expect("non-generated merge ran first");
+                    let mut previous = rows
+                        .get(&handle)
+                        .cloned()
+                        .expect("non-generated merge ran first");
+                    for &column in &table.generated_columns {
+                        previous[column] = new[column].clone();
+                    }
+                    let mut mem_delta = tidb_datatype::estimated_mem_usage(&previous, 1)
+                        + i64::try_from(handle.extra_mem_size()).unwrap_or(i64::MAX);
+                    mem_delta += rows.set(handle.clone(), previous);
+                    dml.mem_tracker
+                        .consume_checked(mem_delta)
+                        .map_err(DriverError::from)?;
+                }
+                if !outcome.ignored() {
+                    let rows = &mut updated_row_keys[slot];
+                    let exist = rows.get(&handle).is_some();
+                    let extra = i64::try_from(handle.extra_mem_size()).unwrap_or(i64::MAX);
+                    let mut mem_delta = rows.set(handle, outcome.changed());
+                    if !exist {
+                        mem_delta += extra;
+                    }
+                    dml.mem_tracker
+                        .consume_checked(mem_delta)
+                        .map_err(DriverError::from)?;
+                }
+            }
             row_index += 1;
             Ok(())
         },
@@ -601,11 +621,9 @@ fn check_update_list(
                     || partition_col_updated
                 {
                     return Err(DriverError::Mysql(MysqlError::from_terror(
-                        &tidb_plannererrors::ERR_MULTI_UPDATE_KEY_CONFLICT
-                            .gen_with_stack_by_args(&[
-                                other.name.clone().into(),
-                                table.visible.clone().into(),
-                            ]),
+                        &tidb_plannererrors::ERR_MULTI_UPDATE_KEY_CONFLICT.gen_with_stack_by_args(
+                            &[other.name.clone().into(), table.visible.clone().into()],
+                        ),
                     )));
                 }
             }
@@ -651,12 +669,16 @@ pub(crate) fn run_multi_delete(
     // are keyed by their partition too (`kv.NewPartitionHandle`).
     let partitioned: Vec<_> = tables
         .iter()
-        .map(|table| match catalog.get_in(&table.database, &table.table) {
-            Some(TableEntry::Kv(kv)) if kv.partition().is_some() && !kv.meta().read().has_clustered_index() => {
-                Some(kv.clone())
-            }
-            _ => None,
-        })
+        .map(
+            |table| match catalog.get_in(&table.database, &table.table) {
+                Some(TableEntry::Kv(kv))
+                    if kv.partition().is_some() && !kv.meta().read().has_clustered_index() =>
+                {
+                    Some(kv.clone())
+                }
+                _ => None,
+            },
+        )
         .collect();
     {
         let plan = physical_plan
@@ -665,8 +687,10 @@ pub(crate) fn run_multi_delete(
             visit_delete_source_rows(tables, plan, catalog, ctx, dml, |row, joined_row_mem| {
                 // Go `composeTblRowMap`.
                 let mut total_mem_delta = 0;
-                for ((table, partitioned), (id, stored)) in
-                    tables.iter().zip(&partitioned).zip(row.ids.into_iter().zip(row.stored))
+                for ((table, partitioned), (id, stored)) in tables
+                    .iter()
+                    .zip(&partitioned)
+                    .zip(row.ids.into_iter().zip(row.stored))
                 {
                     // Go `unmatchedOuterRow`.
                     let Some(id) = id else {
@@ -674,18 +698,19 @@ pub(crate) fn run_multi_delete(
                     };
                     let mut handle = super::dml::kv_handle(&id)?;
                     if let Some(kv) = partitioned {
-                        let physical_id = kv.locate_partition(&stored, ctx).map_err(kv_write_error)?;
-                        handle = tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(physical_id, Some(handle)));
+                        let physical_id =
+                            kv.locate_partition(&stored, ctx).map_err(kv_write_error)?;
+                        handle = tidb_kv::Handle::Partition(tidb_kv::PartitionHandle::new(
+                            physical_id,
+                            Some(handle),
+                        ));
                     }
                     let rows = tbl_row_map
                         .entry((table.database.clone(), table.table.clone()))
                         .or_default();
                     let exist = rows.get(&handle).is_some();
                     let extra = i64::try_from(handle.extra_mem_size()).unwrap_or(i64::MAX);
-                    let mut mem_delta = rows.set(
-                        handle,
-                        HandleInfoPair { id, stored },
-                    );
+                    let mut mem_delta = rows.set(handle, HandleInfoPair { id, stored });
                     if !exist {
                         mem_delta += joined_row_mem + extra;
                     }
@@ -706,7 +731,9 @@ pub(crate) fn run_multi_delete(
     // Go `buildDelete`'s `wrapTableWithMLogIfExists`, per target table.
     let mlogs = super::dml::MLogTables::wrap(
         catalog,
-        tables.iter().map(|table| (table.database.as_str(), table.table.as_str())),
+        tables
+            .iter()
+            .map(|table| (table.database.as_str(), table.table.as_str())),
         tidb_table::tables::mview_log::MLogSourceStmt::Delete,
     )?;
     let mut records = super::dml::delete_record::DeleteRecords::new(&fk).with_mlogs(&mlogs);
@@ -723,7 +750,8 @@ pub(crate) fn run_multi_delete(
             doomed.sort_by(|left, right| left.0.cmp(&right.0));
             let processed_rows = doomed.len() as u64;
             for (id, old) in doomed {
-                let removed = records.write(catalog, database, name, &id, &old, delete.ignore, ctx)?;
+                let removed =
+                    records.write(catalog, database, name, &id, &old, delete.ignore, ctx)?;
                 if removed {
                     // Go `DeleteExec.removeRow`'s `AddAffectedRows(1)`.
                     ctx.add_affected_rows(1);
@@ -775,10 +803,14 @@ fn delete_source_splitter<'a>(
     use tidb_planner_core_operator_physicalop::DeleteHandle;
     let kv_tables = tables
         .iter()
-        .map(|table| match catalog.get_in(&table.database, &table.table) {
-            Some(TableEntry::Kv(kv)) => Ok(kv.clone()),
-            _ => Err(DriverError::unsupported("a multi-table DELETE target is not a base table")),
-        })
+        .map(
+            |table| match catalog.get_in(&table.database, &table.table) {
+                Some(TableEntry::Kv(kv)) => Ok(kv.clone()),
+                _ => Err(DriverError::unsupported(
+                    "a multi-table DELETE target is not a base table",
+                )),
+            },
+        )
         .collect::<Result<Vec<_>, _>>()?;
     let zone = ctx.session_zone();
     let integer = |datum: &Datum| match datum {
@@ -842,21 +874,9 @@ fn visit_delete_source_rows(
     mut visit: impl FnMut(DeleteSourceRow, i64) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     let split = delete_source_splitter(tables, catalog, ctx, false)?;
-    super::physical_builder::execute_dml_source(
-        plan,
-        catalog,
-        ctx,
-        Some(dml),
-        true,
-        |row| {
-            let joined_row_mem = tidb_datatype::estimated_mem_usage(&row, 1);
-            visit(split(row)?, joined_row_mem)
-        },
-    )?;
+    super::physical_builder::execute_dml_source(plan, catalog, ctx, Some(dml), true, |row| {
+        let joined_row_mem = tidb_datatype::estimated_mem_usage(&row, 1);
+        visit(split(row)?, joined_row_mem)
+    })?;
     Ok(())
 }
-
-
-
-
-

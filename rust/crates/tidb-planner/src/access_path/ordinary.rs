@@ -11,12 +11,12 @@
 
 //! Range/filter derivation shared by ordinary and index-merge alternatives.
 
+use super::AccessPathDerivationContext;
+use tidb_expr::{column::Column, expression::Expression};
+use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::DataSource;
 use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_planner_util::path::AccessPath;
-use super::AccessPathDerivationContext;
-use tidb_planner_core_operator_logicalop::DataSource;
-use tidb_planner_core_base::PlanError;
-use tidb_expr::{column::Column, expression::Expression};
 
 pub(crate) fn filter_selectivity(
     source: &DataSource,
@@ -39,7 +39,7 @@ pub(crate) fn filter_selectivity(
         None,
         Some(&record_used_item),
     )
-        .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR)
+    .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR)
 }
 
 /// Go `fillIndexPath` with its `detachCondAndBuildRangeForPath`: fills
@@ -86,9 +86,12 @@ pub(crate) fn fill_index_path(
                 tidb_ranger::points::PointBuilderError::Terror(error) => PlanError::from(error),
                 // Go's `errInvalidTimestampRange` never leaves the ranger: it becomes
                 // a range fallback there.
-                error @ tidb_ranger::points::PointBuilderError::InvalidTimestampRange => PlanError::from(
-                    tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[error.to_string().into()]),
-                ),
+                error @ tidb_ranger::points::PointBuilderError::InvalidTimestampRange => {
+                    PlanError::from(
+                        tidb_plannererrors::ERR_INTERNAL
+                            .gen_with_stack_by_args(&[error.to_string().into()]),
+                    )
+                }
             })?
     };
     path.full_idx_cols = Some(full_columns);
@@ -163,17 +166,16 @@ pub(crate) fn split_index_filter_conditions(
     path: &mut AccessPath,
     prefix_single_scan: bool,
 ) {
-    let (index_filters, table_filters): (Vec<_>, Vec<_>) =
-        std::mem::take(&mut path.table_filters)
-            .into_iter()
-            .partition(|condition| {
-                tidb_planner_core_operator_logicalop::data_source::index_covers_condition(
-                    source,
-                    index,
-                    condition,
-                    prefix_single_scan,
-                )
-            });
+    let (index_filters, table_filters): (Vec<_>, Vec<_>) = std::mem::take(&mut path.table_filters)
+        .into_iter()
+        .partition(|condition| {
+            tidb_planner_core_operator_logicalop::data_source::index_covers_condition(
+                source,
+                index,
+                condition,
+                prefix_single_scan,
+            )
+        });
     path.index_filters.extend(index_filters);
     path.table_filters = table_filters;
 }
@@ -194,18 +196,25 @@ fn split_correlated_access(
         return (0, Vec::new());
     }
     let (cols, lengths): (Vec<_>, Vec<_>) = columns.iter().cloned().unzip();
-    let (accesses, remained, const_cols) = tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
-        remained_conds,
-        &cols,
-        &lengths,
-        eq_or_in_count,
-    );
+    let (accesses, remained, const_cols) =
+        tidb_planner_core_operator_logicalop::data_source_paths::split_correlated_access_conditions(
+            remained_conds,
+            &cols,
+            &lengths,
+            eq_or_in_count,
+        );
     let moved = accesses.len();
     if moved > 0 {
         access_conds.extend(accesses);
         *remained_conds = remained;
     }
-    (moved, const_cols.into_iter().map(|i| columns[i].0.unique_id).collect())
+    (
+        moved,
+        const_cols
+            .into_iter()
+            .map(|i| columns[i].0.unique_id)
+            .collect(),
+    )
 }
 
 /// Go's CountAfterAccess for an access prefix extended by correlated
@@ -277,13 +286,7 @@ pub(crate) fn derive_index_path_stats(
             .map_or(0.0, |hist| hist.realtime_count() as f64);
         tidb_stats::RowEstimate::new(realtime, 0.0, 0.0)
     } else {
-        super::index_merge::estimate_index_ranges(
-            source,
-            index,
-            &path.ranges,
-            idx_cols,
-            context,
-        )?
+        super::index_merge::estimate_index_ranges(source, index, &path.ranges, idx_cols, context)?
     };
     let index_filters = &path.index_filters;
     // Go adjusts access rows before computing CountAfterIndex, preserving
@@ -294,54 +297,50 @@ pub(crate) fn derive_index_path_stats(
         .iter()
         .map(|(column, _)| column.clone())
         .collect::<Vec<_>>();
-    let estimate = Some(derived)
-        .map(|mut estimate| {
-            if !correlated_columns.is_empty() {
-                let count_before_split = estimate.est;
-                estimate.est = correlated_access_count_after_access(
-                    source,
-                    estimate.est,
-                    &correlated_columns,
-                );
-                scale_cor_col_count_after_access(
-                    estimate.est,
-                    &mut estimate.min_est,
-                    &mut estimate.max_est,
-                    count_before_split,
-                );
-            }
-            if let (Some(filtered), Some(table)) =
-                (source.base.base.stats_info(), source.table_stats.as_ref())
+    let estimate = Some(derived).map(|mut estimate| {
+        if !correlated_columns.is_empty() {
+            let count_before_split = estimate.est;
+            estimate.est =
+                correlated_access_count_after_access(source, estimate.est, &correlated_columns);
+            scale_cor_col_count_after_access(
+                estimate.est,
+                &mut estimate.min_est,
+                &mut estimate.max_est,
+                count_before_split,
+            );
+        }
+        if let (Some(filtered), Some(table)) =
+            (source.base.base.stats_info(), source.table_stats.as_ref())
+        {
+            if estimate.est + tidb_planner_core_cost::TOLERANCE_FACTOR < filtered.row_count()
+                && super::index_merge::path_ranges_include_appended_handle(&path)
             {
-                if estimate.est + tidb_planner_core_cost::TOLERANCE_FACTOR < filtered.row_count()
-                    && super::index_merge::path_ranges_include_appended_handle(&path)
-                {
-                    // Go `adjustCountAfterAccess`: "the handle predicates were
-                    // credited with deliberately damped exponential backoff, so
-                    // falling below the independence-leaning stats.RowCount is
-                    // expected ... Align to stats.RowCount without the
-                    // SelectionFactor penalty."
-                    estimate.min_est = if estimate.min_est > 0.0 {
-                        estimate.min_est.min(estimate.est)
-                    } else {
-                        estimate.est
-                    };
-                    estimate.est = filtered.row_count();
-                    estimate.max_est = estimate.max_est.max(estimate.est);
-                } else if estimate.est + tidb_planner_core_cost::TOLERANCE_FACTOR < filtered.row_count() {
-                    estimate.min_est = if estimate.min_est > 0.0 {
-                        estimate.min_est.min(estimate.est)
-                    } else {
-                        estimate.est
-                    };
-                    estimate.est = (filtered.row_count()
-                        / tidb_planner_core_cost::SELECTION_FACTOR)
-                        .min(table.row_count());
-                    estimate.max_est = estimate.max_est.max(estimate.est);
-                }
+                // Go `adjustCountAfterAccess`: "the handle predicates were
+                // credited with deliberately damped exponential backoff, so
+                // falling below the independence-leaning stats.RowCount is
+                // expected ... Align to stats.RowCount without the
+                // SelectionFactor penalty."
+                estimate.min_est = if estimate.min_est > 0.0 {
+                    estimate.min_est.min(estimate.est)
+                } else {
+                    estimate.est
+                };
+                estimate.est = filtered.row_count();
+                estimate.max_est = estimate.max_est.max(estimate.est);
+            } else if estimate.est + tidb_planner_core_cost::TOLERANCE_FACTOR < filtered.row_count()
+            {
+                estimate.min_est = if estimate.min_est > 0.0 {
+                    estimate.min_est.min(estimate.est)
+                } else {
+                    estimate.est
+                };
+                estimate.est = (filtered.row_count() / tidb_planner_core_cost::SELECTION_FACTOR)
+                    .min(table.row_count());
+                estimate.max_est = estimate.max_est.max(estimate.est);
             }
-            estimate
-        });
+        }
+        estimate
+    });
     let count_after_index = estimate.map(|estimate| {
         if index_filters.is_empty() {
             estimate.est
@@ -405,12 +404,11 @@ pub(crate) fn detach_table_path(
     let map_error = |error| match error {
         tidb_ranger::points::PointBuilderError::Eval(error) => PlanError::from(error),
         tidb_ranger::points::PointBuilderError::Value(error) => PlanError::from(
-            tidb_plannererrors::ERR_INTERNAL
-                .gen_with_stack_by_args(&[(error.to_string()).into()]),
+            tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[(error.to_string()).into()]),
         ),
-        tidb_ranger::points::PointBuilderError::Unsupported(message) => PlanError::from(
-            tidb_plannererrors::ERR_UNSUPPORTED_TYPE.gen_with_stack(message),
-        ),
+        tidb_ranger::points::PointBuilderError::Unsupported(message) => {
+            PlanError::from(tidb_plannererrors::ERR_UNSUPPORTED_TYPE.gen_with_stack(message))
+        }
         // Go returns `ConvertTo`'s typed error as it is.
         tidb_ranger::points::PointBuilderError::Terror(error) => PlanError::from(error),
         // Go's `errInvalidTimestampRange` never leaves the ranger: it becomes
@@ -434,13 +432,12 @@ pub(crate) fn detach_table_path(
                 .detach_index_range(conditions, &columns, &lengths)
                 .map_err(map_error)?;
             if correlated_access {
-                (correlated_access_count, const_col_ids) =
-                    split_correlated_access(
-                        &mut detached.access_conds,
-                        &mut detached.remained_conds,
-                        detached.eq_or_in_count,
-                        &common_columns,
-                    );
+                (correlated_access_count, const_col_ids) = split_correlated_access(
+                    &mut detached.access_conds,
+                    &mut detached.remained_conds,
+                    detached.eq_or_in_count,
+                    &common_columns,
+                );
             }
             detached
         }
@@ -705,8 +702,7 @@ pub(crate) fn estimate_int_table_path(
     .map(|estimate| estimate.est)
     .map_err(|error| {
         PlanError::from(
-            tidb_plannererrors::ERR_INTERNAL
-                .gen_with_stack_by_args(&[(error.to_string()).into()]),
+            tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[(error.to_string()).into()]),
         )
     })
 }

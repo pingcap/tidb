@@ -53,15 +53,15 @@ mod sql_node_lifecycle_source;
 #[macro_use]
 mod realtikvtest;
 mod realtikv_addindex_source;
-mod realtikv_testutils;
 mod realtikv_addindextest;
 mod realtikv_addindextest2;
 mod realtikv_addindextest3;
 mod realtikv_addindextest4;
 mod realtikv_brietest;
-mod realtikv_txntest;
 mod realtikv_pessimistictest;
 mod realtikv_pipelineddmltest;
+mod realtikv_testutils;
+mod realtikv_txntest;
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
 tidb_planner_init::link!();

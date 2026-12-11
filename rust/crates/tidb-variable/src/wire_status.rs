@@ -38,7 +38,6 @@
 //! ServerStatusLastRowSend  uint16 = 0x0080
 //! ```
 
-
 /// `ServerStatusInTrans` (`pkg/parser/mysql/const.go:120`).
 ///
 /// Go sets it through `SessionVars.SetInTxn(true)`
@@ -102,7 +101,6 @@ impl WireStatus {
     /// `data = dump.Uint16(data, mysql.ServerStatusAutocommit)`), since the
     /// handshake precedes any session.
     pub const AUTOCOMMIT: Self = Self(SERVER_STATUS_AUTOCOMMIT);
-
 
     /// Assembles the word from the two session facts Go keeps in it.
     ///

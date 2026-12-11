@@ -53,9 +53,9 @@ pub mod row_number;
 pub mod spill_deserialize_helper;
 pub mod spill_serialize_helper;
 
+use tidb_charset::Collation;
 use tidb_datatype::CollationCollator;
 use tidb_datatype::Datum;
-use tidb_charset::Collation;
 use tidb_expr::expression::Expression;
 
 /// The collation a MIN/MAX partial orders under: its ARGUMENT expression's

@@ -150,8 +150,8 @@ use tidb_ast::{SelectStmt, Stmt, TableRef, Visitable as _, Visitor};
 use tidb_mysql::to_lowercase as go_simple_lowercase;
 use tidb_stats_handle_metrics::domain_metrics;
 
-use tidb_replayer::PlanReplayerTaskKey;
 use tidb_datatype::Datum;
+use tidb_replayer::PlanReplayerTaskKey;
 use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::{RestrictedSqlExecutor, SqlExecutor};
 use tikv_client::trace::TraceContext;
@@ -280,7 +280,10 @@ impl PlanReplayerSessionVars {
     /// # Errors
     /// The read's error, or an unknown variable.
     pub fn get_session_or_global_system_var(&self, name: &str) -> Result<String, String> {
-        self.values.get(name).cloned().unwrap_or_else(|| Err(format!("unknown system variable '{name}'")))
+        self.values
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| Err(format!("unknown system variable '{name}'")))
     }
 }
 
@@ -327,7 +330,10 @@ pub fn execute_internal_rows<E: SqlExecutor + ?Sized>(
     sql: &str,
 ) -> Result<Option<Vec<Vec<Datum>>>, PlanReplayerError> {
     let ctx = plan_replayer_ctx();
-    let Some(mut rs) = exec.execute_internal(&ctx, sql, &[]).map_err(sql_exec_error)? else {
+    let Some(mut rs) = exec
+        .execute_internal(&ctx, sql, &[])
+        .map_err(sql_exec_error)?
+    else {
         return Ok(None);
     };
     let rows = tidb_sqlexec::drain_record_set(&ctx, rs.as_mut(), 8);
@@ -346,7 +352,10 @@ pub fn exec_restricted_sql<E: RestrictedSqlExecutor + ?Sized>(
     sql: &str,
     params: &[&str],
 ) -> Result<(), PlanReplayerError> {
-    let params = params.iter().map(|param| SqlArg::from(*param)).collect::<Vec<_>>();
+    let params = params
+        .iter()
+        .map(|param| SqlArg::from(*param))
+        .collect::<Vec<_>>();
     exec.exec_restricted_sql(&plan_replayer_ctx(), &[], sql, &params)
         .map(drop)
         .map_err(sql_exec_error)
@@ -733,7 +742,10 @@ pub fn check_plan_replayer_task_exists<E: SqlExecutor + ?Sized>(
     sql_digest: &str,
     plan_digest: &str,
 ) -> Result<bool, PlanReplayerError> {
-    match execute_internal_rows(exec, &check_plan_replayer_task_exists_sql(sql_digest, plan_digest))? {
+    match execute_internal_rows(
+        exec,
+        &check_plan_replayer_task_exists_sql(sql_digest, plan_digest),
+    )? {
         None => Ok(false),
         Some(rows) => Ok(!rows.is_empty()),
     }
@@ -927,7 +939,11 @@ impl<E: SqlExecutor> PlanReplayerTaskCollectorHandle<E> {
             return Ok(Vec::new());
         };
         // Go `row.GetString(0)`, `row.GetString(1)`.
-        let text = |datum: Option<&Datum>| datum.and_then(|datum| datum.sql_string().ok()).unwrap_or_default();
+        let text = |datum: Option<&Datum>| {
+            datum
+                .and_then(|datum| datum.sql_string().ok())
+                .unwrap_or_default()
+        };
         Ok(rows
             .iter()
             .map(|row| PlanReplayerTaskKey {
@@ -951,7 +967,11 @@ pub struct PlanReplayerTaskDumpWorker<E, D> {
 impl<E: SqlExecutor, D: PlanReplayerDumper> PlanReplayerTaskDumpWorker<E, D> {
     /// A worker over a shared status.
     pub fn new(sctx: E, dumper: D, status: std::sync::Arc<PlanReplayerDumpTaskStatus>) -> Self {
-        Self { sctx, dumper, status }
+        Self {
+            sctx,
+            dumper,
+            status,
+        }
     }
 
     /// Go `(*planReplayerTaskDumpWorker).run` (`plan_replayer.go:406`): drain
@@ -1047,7 +1067,10 @@ impl<E: SqlExecutor, D: PlanReplayerDumper> PlanReplayerTaskDumpWorker<E, D> {
         }
         // boundary: Go also fetches the global external storage here and
         // fails the task when that fails; the storage is the dumper's here.
-        let file_name = match self.dumper.generate_plan_replayer_file(task.is_capture, task.is_continues_capture) {
+        let file_name = match self
+            .dumper
+            .generate_plan_replayer_file(task.is_capture, task.is_continues_capture)
+        {
             Ok(name) => name,
             // boundary: Go logs "generate task file failed".
             Err(_) => return false,
@@ -1207,7 +1230,9 @@ mod tests {
         fn record_set(rows: Vec<Vec<Datum>>) -> Box<dyn tidb_sqlexec::RecordSet> {
             let fields = vec![tidb_model::GoShared::new(tidb_resolve::ResultField {
                 column: Some(tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    field_type: tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString),
+                    field_type: tidb_datatype::FieldType::new(
+                        tidb_datatype::FieldTypeCode::VarString,
+                    ),
                     ..tidb_model::ColumnInfo::default()
                 })),
                 ..tidb_resolve::ResultField::default()
@@ -1267,7 +1292,12 @@ mod tests {
                 .unwrap_or_default()
                 .to_owned();
             let count = self.status_rows.get(&digest).copied().unwrap_or(0);
-            Ok(Some(Self::record_set(vec![vec![Datum::new_string_datum(digest)]; count])))
+            Ok(Some(Self::record_set(vec![
+                vec![Datum::new_string_datum(
+                    digest
+                )];
+                count
+            ])))
         }
 
         fn execute_stmt(
@@ -1394,7 +1424,8 @@ mod tests {
 
         for is_capture in [false, true] {
             for is_continues_capture in [false, true] {
-                let name = generate_plan_replayer_file_name(is_capture, is_continues_capture).unwrap();
+                let name =
+                    generate_plan_replayer_file_name(is_capture, is_continues_capture).unwrap();
                 assert!(parse_time(&name).is_ok(), "{name}");
             }
         }
@@ -1937,7 +1968,9 @@ mod tests {
             is_capture: bool,
             is_continues_capture: bool,
         ) -> Result<String, PlanReplayerError> {
-            self.generated.borrow_mut().push((is_capture, is_continues_capture));
+            self.generated
+                .borrow_mut()
+                .push((is_capture, is_continues_capture));
             if self.generate_err {
                 return Err(PlanReplayerError::Other("no file".to_owned()));
             }
@@ -2242,7 +2275,9 @@ pub mod sql_meta_key {
 /// one task. A Go `toml` encoder writes the map with alphabetically sorted
 /// keys, which the `BTreeMap` reproduces.
 #[must_use]
-pub fn build_sql_meta_records(task: &PlanReplayerDumpTask) -> std::collections::BTreeMap<String, String> {
+pub fn build_sql_meta_records(
+    task: &PlanReplayerDumpTask,
+) -> std::collections::BTreeMap<String, String> {
     let mut records = std::collections::BTreeMap::new();
     records.insert(sql_meta_key::START_TS.to_owned(), task.start_ts.to_string());
     records.insert(
@@ -2253,7 +2288,10 @@ pub fn build_sql_meta_records(task: &PlanReplayerDumpTask) -> std::collections::
         sql_meta_key::IS_CONTINUES.to_owned(),
         task.is_continues_capture.to_string(),
     );
-    records.insert(sql_meta_key::SQL_DIGEST.to_owned(), task.key.sql_digest.clone());
+    records.insert(
+        sql_meta_key::SQL_DIGEST.to_owned(),
+        task.key.sql_digest.clone(),
+    );
     records.insert(
         sql_meta_key::PLAN_DIGEST.to_owned(),
         task.key.plan_digest.clone(),
@@ -2264,7 +2302,6 @@ pub fn build_sql_meta_records(task: &PlanReplayerDumpTask) -> std::collections::
 #[cfg(test)]
 mod dump_seed_tests {
     use super::*;
-    
 
     /// Go `dumpSQLMeta`: every task field lands in `sql_meta.toml` under its
     /// pinned key.
@@ -2274,7 +2311,10 @@ mod dump_seed_tests {
             start_ts: 4_377_391_814_500_000_000,
             is_capture: true,
             is_continues_capture: false,
-            key: PlanReplayerTaskKey { sql_digest: "dig".to_owned(), plan_digest: "pdig".to_owned() },
+            key: PlanReplayerTaskKey {
+                sql_digest: "dig".to_owned(),
+                plan_digest: "pdig".to_owned(),
+            },
             ..PlanReplayerDumpTask::default()
         };
         let records = build_sql_meta_records(&task);
@@ -2518,7 +2558,6 @@ impl Visitor for TableNameExtractor<'_> {
 #[cfg(test)]
 pub(crate) mod table_name_extractor_tests {
     use super::*;
-    
 
     struct FakeSchema {
         tables: Vec<(String, String)>,              // (db, table), lowercased
@@ -2560,7 +2599,6 @@ pub(crate) mod table_name_extractor_tests {
 
     impl ExtractViewParser for RealParser {
         fn parse(&self, sql: &str) -> Result<Stmt, PlanReplayerError> {
-            
             tidb_parser::parse(sql)
                 .map_err(|error| PlanReplayerError::Other(error.compatibility_message(sql)))
         }
@@ -2798,7 +2836,10 @@ pub fn build_variables_records(
         if source.hidden_for_sem(&name) {
             continue;
         }
-        records.insert(name.clone(), session_vars.get_session_or_global_system_var(&name)?);
+        records.insert(
+            name.clone(),
+            session_vars.get_session_or_global_system_var(&name)?,
+        );
     }
     Ok(records)
 }
@@ -2837,7 +2878,10 @@ pub(super) mod variables_dump_tests {
         let session_vars = PlanReplayerSessionVars {
             current_db: String::new(),
             values: [
-                ("windowing_use_high_precision".to_owned(), Ok("ON".to_owned())),
+                (
+                    "windowing_use_high_precision".to_owned(),
+                    Ok("ON".to_owned()),
+                ),
                 ("tidb_enable_noop_func".to_owned(), Ok("OFF".to_owned())),
                 ("hidden_one".to_owned(), Ok("x".to_owned())),
             ]
@@ -2861,7 +2905,10 @@ pub(super) mod variables_dump_tests {
         );
         vars.enable_noop = true;
         let records = build_variables_records(&vars, &session_vars).unwrap();
-        assert_eq!(records.get("tidb_enable_noop_func").map(String::as_str), Some("OFF"));
+        assert_eq!(
+            records.get("tidb_enable_noop_func").map(String::as_str),
+            Some("OFF")
+        );
         // A registered variable the session cannot read fails the file.
         vars.names.push("unread".to_owned());
         assert!(build_variables_records(&vars, &session_vars).is_err());
@@ -2962,7 +3009,10 @@ mod presign_tests {
         let mut capture = PlanReplayerDumpTask {
             is_capture: true,
             file_name: Some("capture_normal_replayer_x.zip".to_owned()),
-            key: PlanReplayerTaskKey { sql_digest: "sdig".to_owned(), plan_digest: String::new() },
+            key: PlanReplayerTaskKey {
+                sql_digest: "sdig".to_owned(),
+                plan_digest: String::new(),
+            },
             ..PlanReplayerDumpTask::default()
         };
         assert!(
@@ -2975,7 +3025,10 @@ mod presign_tests {
         let mut dump = PlanReplayerDumpTask {
             is_capture: false,
             file_name: Some("replayer_y.zip".to_owned()),
-            key: PlanReplayerTaskKey { sql_digest: "sdig".to_owned(), plan_digest: String::new() },
+            key: PlanReplayerTaskKey {
+                sql_digest: "sdig".to_owned(),
+                plan_digest: String::new(),
+            },
             ..PlanReplayerDumpTask::default()
         };
         let records = generate_status_records(
@@ -3161,7 +3214,10 @@ pub fn dump_stats(
             continue;
         }
         let json = source.stats_json_for_table(&pair.db_name, &pair.table_name)?;
-        zw.create_file(&format!("stats/{}.{}.json", pair.db_name, pair.table_name), json.as_bytes())?;
+        zw.create_file(
+            &format!("stats/{}.{}.json", pair.db_name, pair.table_name),
+            json.as_bytes(),
+        )?;
     }
     Ok(())
 }
@@ -3324,7 +3380,10 @@ fn toml_maybe_quoted_key(key: &str) -> String {
     if key.is_empty() {
         return "\"\"".to_owned();
     }
-    if key.chars().all(|r| r.is_ascii_alphanumeric() || r == '_' || r == '-') {
+    if key
+        .chars()
+        .all(|r| r.is_ascii_alphanumeric() || r == '_' || r == '-')
+    {
         return key.to_owned();
     }
     toml_quoted(key)
@@ -3376,7 +3435,10 @@ pub fn execute_to_string_slice(
     empty_as_nil: bool,
 ) -> Result<Vec<Vec<String>>, PlanReplayerError> {
     let ctx = tidb_sqlexec::BackgroundContext;
-    let mut record_sets = sctx.get_sql_executor().execute(&ctx, sql).map_err(sql_exec_error)?;
+    let mut record_sets = sctx
+        .get_sql_executor()
+        .execute(&ctx, sql)
+        .map_err(sql_exec_error)?;
     if record_sets.is_empty() {
         return Err(PlanReplayerError::Other(
             "runtime error: index out of range [0] with length 0".to_owned(),
@@ -3407,7 +3469,11 @@ pub fn result_set_to_string_slice(
                         let text = datum
                             .sql_string()
                             .map_err(|error| PlanReplayerError::Other(error.to_string()))?;
-                        Ok(if text.is_empty() && empty_as_nil { "<nil>".to_owned() } else { text })
+                        Ok(if text.is_empty() && empty_as_nil {
+                            "<nil>".to_owned()
+                        } else {
+                            text
+                        })
                     }
                 })
                 .collect()
@@ -3418,7 +3484,9 @@ pub fn result_set_to_string_slice(
 /// Tab-joined lines, each ending in a newline (Go `fmt.Fprintf(bf,
 /// "%s\n", strings.Join(row, "\t"))`).
 fn tab_lines(rows: &[Vec<String>]) -> String {
-    rows.iter().map(|row| format!("{}\n", row.join("\t"))).collect()
+    rows.iter()
+        .map(|row| format!("{}\n", row.join("\t")))
+        .collect()
 }
 
 /// Go `getShowCreateTable`: `show create table` of the pair into its view or
@@ -3434,9 +3502,17 @@ fn get_show_create_table(
         false,
     )?;
     let (file, width, what) = if pair.is_view {
-        (format!("view/{}.{}.view.txt", pair.db_name, pair.table_name), 4, "view")
+        (
+            format!("view/{}.{}.view.txt", pair.db_name, pair.table_name),
+            4,
+            "view",
+        )
     } else {
-        (format!("schema/{}.{}.schema.txt", pair.db_name, pair.table_name), 2, "table")
+        (
+            format!("schema/{}.{}.schema.txt", pair.db_name, pair.table_name),
+            2,
+            "table",
+        )
     };
     let Some(row) = rows.first().filter(|row| row.len() == width) else {
         // Go creates the file before it checks the row.
@@ -3479,7 +3555,10 @@ pub(crate) fn dump_global_bindings(
     zw: &mut dyn DumpArchiveWriter,
 ) -> Result<(), PlanReplayerError> {
     let global_bindings = execute_to_string_slice(sql, "show global bindings", false)?;
-    zw.create_file(dump_file::PLAN_REPLAYER_GLOBAL_BINDING_FILE, tab_lines(&global_bindings).as_bytes())
+    zw.create_file(
+        dump_file::PLAN_REPLAYER_GLOBAL_BINDING_FILE,
+        tab_lines(&global_bindings).as_bytes(),
+    )
 }
 
 /// Go `dumpExplain`: `explain [analyze]` of each statement, all in
@@ -3504,7 +3583,10 @@ fn dump_explain(
             };
             let rows = execute_to_string_slice(sql, &text, empty_as_nil)?;
             if use_separate_files {
-                zw.create_file(&format!("explain/explain{index}.txt"), tab_lines(&rows).as_bytes())?;
+                zw.create_file(
+                    &format!("explain/explain{index}.txt"),
+                    tab_lines(&rows).as_bytes(),
+                )?;
             } else {
                 single.push_str(&tab_lines(&rows));
                 if index + 1 < sqls.len() {
@@ -3546,7 +3628,10 @@ pub fn dump_plan_replayer_info(
             build_config_toml().unwrap_or_default().as_bytes(),
         )?;
         // Dump meta
-        zw.create_file(dump_file::PLAN_REPLAYER_META_FILE, build_meta_txt().as_bytes())?;
+        zw.create_file(
+            dump_file::PLAN_REPLAYER_META_FILE,
+            build_meta_txt().as_bytes(),
+        )?;
         // Retrieve all tables
         let mut extractor = TableNameExtractor {
             schema: seams.extract_schema,
@@ -3560,7 +3645,10 @@ pub fn dump_plan_replayer_info(
             PlanReplayerError::Other(format!("plan replayer: invalid SQL text, err: {e}"))
         };
         for statement in exec_stmts {
-            let mut stmt = seams.view_parser.parse(statement).map_err(|e| invalid(&e))?;
+            let mut stmt = seams
+                .view_parser
+                .parse(statement)
+                .map_err(|e| invalid(&e))?;
             stmt.accept(&mut extractor);
         }
         let pairs = extractor.get_tables_and_views().map_err(|e| invalid(&e))?;
@@ -3575,8 +3663,12 @@ pub fn dump_plan_replayer_info(
         dump_stats(seams.stats, &pairs, zw)?;
         dump_stats_mem_status(seams.mem_stats, &pairs, zw)?;
         // Dump variables
-        let variables = build_variables_records(seams.variables, &task.session_vars).map_err(PlanReplayerError::Other)?;
-        zw.create_file(dump_file::PLAN_REPLAYER_VARIABLES_FILE, flat_toml(&variables).as_bytes())?;
+        let variables = build_variables_records(seams.variables, &task.session_vars)
+            .map_err(PlanReplayerError::Other)?;
+        zw.create_file(
+            dump_file::PLAN_REPLAYER_VARIABLES_FILE,
+            flat_toml(&variables).as_bytes(),
+        )?;
         // Dump sql
         dump_sqls(exec_stmts, zw)?;
         // Dump session bindings
@@ -3626,14 +3718,20 @@ pub fn dump_plan_replayer_info(
     match result {
         Ok(()) => {
             domain_metrics::plan_replayer_dump_task_success().inc();
-            DumpOutcome { records, error: None }
+            DumpOutcome {
+                records,
+                error: None,
+            }
         }
         Err(error) => {
             domain_metrics::plan_replayer_dump_task_failed().inc();
             for record in &mut records {
                 record.failed_reason = error.to_string();
             }
-            DumpOutcome { records, error: Some(error) }
+            DumpOutcome {
+                records,
+                error: Some(error),
+            }
         }
     }
 }
@@ -3723,16 +3821,22 @@ mod dump_assembly_tests {
             self.ran.lock().unwrap().push(sql.to_owned());
             let text = |value: &str| Datum::new_string_datum(value);
             let rows = match sql {
-                "show create table `db1`.`t1`" => vec![vec![text("t1"), text("CREATE TABLE `t1` (`a` int)")]],
+                "show create table `db1`.`t1`" => {
+                    vec![vec![text("t1"), text("CREATE TABLE `t1` (`a` int)")]]
+                }
                 "show bindings" => vec![vec![text("select ?"), text(""), Datum::Null]],
                 "show global bindings" => Vec::new(),
-                "explain select * from db1.t1" => vec![vec![text("TableReader_5"), text("10000.00")]],
+                "explain select * from db1.t1" => {
+                    vec![vec![text("TableReader_5"), text("10000.00")]]
+                }
                 other => return Err(format!("unexpected {other}").into()),
             };
             let width = rows.first().map_or(1, Vec::len);
             let field = tidb_model::GoShared::new(tidb_resolve::ResultField {
                 column: Some(tidb_model::GoShared::new(tidb_model::ColumnInfo {
-                    field_type: tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString),
+                    field_type: tidb_datatype::FieldType::new(
+                        tidb_datatype::FieldTypeCode::VarString,
+                    ),
                     ..tidb_model::ColumnInfo::default()
                 })),
                 ..tidb_resolve::ResultField::default()
@@ -3788,7 +3892,9 @@ mod dump_assembly_tests {
         let tiflash = NoReplica;
         let session_vars = PlanReplayerSessionVars {
             current_db: "db1".to_owned(),
-            values: [("sql_mode".to_owned(), Ok("STRICT".to_owned()))].into_iter().collect(),
+            values: [("sql_mode".to_owned(), Ok("STRICT".to_owned()))]
+                .into_iter()
+                .collect(),
         };
         let registry = super::variables_dump_tests::FakeVars {
             names: vec!["sql_mode".to_owned()],
@@ -3809,7 +3915,10 @@ mod dump_assembly_tests {
             variables: &registry,
         };
         let mut task = PlanReplayerDumpTask {
-            key: PlanReplayerTaskKey { sql_digest: "sdig".to_owned(), plan_digest: String::new() },
+            key: PlanReplayerTaskKey {
+                sql_digest: "sdig".to_owned(),
+                plan_digest: String::new(),
+            },
             session_vars: session_vars.clone(),
             exec_stmts: vec!["select * from db1.t1".to_owned()],
             ..PlanReplayerDumpTask::default()
@@ -3821,7 +3930,10 @@ mod dump_assembly_tests {
         let success = domain_metrics::plan_replayer_dump_task_success().get();
         let outcome = dump_plan_replayer_info(&seams, &mut task, &mut writer);
         assert!(outcome.error.is_none(), "{:?}", outcome.error);
-        assert_eq!(domain_metrics::plan_replayer_dump_task_success().get(), success + 1.0);
+        assert_eq!(
+            domain_metrics::plan_replayer_dump_task_success().get(),
+            success + 1.0
+        );
         assert_eq!(1, outcome.records.len());
         assert_eq!(outcome.records[0].origin_sql, "select * from db1.t1");
         // Go's files, in Go's order of creation.
@@ -3849,14 +3961,23 @@ mod dump_assembly_tests {
         );
         assert_eq!(text_of(&writer, "schema/schema_meta.txt"), "db1.t1;");
         // The task's captured variables, not the dumping session's.
-        assert_eq!(text_of(&writer, "variables.toml"), "sql_mode = \"STRICT\"\n");
+        assert_eq!(
+            text_of(&writer, "variables.toml"),
+            "sql_mode = \"STRICT\"\n"
+        );
         // `show bindings` turns an empty value into `<nil>` too.
-        assert_eq!(text_of(&writer, "session_bindings.sql"), "select ?\t<nil>\t<nil>\n");
+        assert_eq!(
+            text_of(&writer, "session_bindings.sql"),
+            "select ?\t<nil>\t<nil>\n"
+        );
         assert_eq!(text_of(&writer, "explain.txt"), "TableReader_5\t10000.00\n");
         assert_eq!(*sql.in_plan_replayer.lock().unwrap(), [true, false]);
 
         // An explain failure goes to the error file; the dump still succeeds.
-        let mut writer = Collecting { files: std::collections::BTreeMap::new(), order: Vec::new() };
+        let mut writer = Collecting {
+            files: std::collections::BTreeMap::new(),
+            order: Vec::new(),
+        };
         let mut task = PlanReplayerDumpTask {
             analyze: true,
             session_vars: session_vars.clone(),
@@ -3865,19 +3986,34 @@ mod dump_assembly_tests {
         };
         let outcome = dump_plan_replayer_info(&seams, &mut task, &mut writer);
         assert!(outcome.error.is_none());
-        assert_eq!(text_of(&writer, "errors.txt"), "unexpected explain analyze select * from db1.t1\n");
+        assert_eq!(
+            text_of(&writer, "errors.txt"),
+            "unexpected explain analyze select * from db1.t1\n"
+        );
 
         // A failed `SHOW CREATE` is the dump's error, stamped on no record.
-        let mut writer = Collecting { files: std::collections::BTreeMap::new(), order: Vec::new() };
+        let mut writer = Collecting {
+            files: std::collections::BTreeMap::new(),
+            order: Vec::new(),
+        };
         let mut task = PlanReplayerDumpTask {
-            session_vars: PlanReplayerSessionVars { current_db: "db2".to_owned(), ..session_vars },
+            session_vars: PlanReplayerSessionVars {
+                current_db: "db2".to_owned(),
+                ..session_vars
+            },
             exec_stmts: vec!["select * from t9".to_owned()],
             ..PlanReplayerDumpTask::default()
         };
         let failed = domain_metrics::plan_replayer_dump_task_failed().get();
         let outcome = dump_plan_replayer_info(&seams, &mut task, &mut writer);
-        assert_eq!(outcome.error.unwrap().to_string(), "unexpected show create table `db2`.`t9`");
-        assert_eq!(domain_metrics::plan_replayer_dump_task_failed().get(), failed + 1.0);
+        assert_eq!(
+            outcome.error.unwrap().to_string(),
+            "unexpected show create table `db2`.`t9`"
+        );
+        assert_eq!(
+            domain_metrics::plan_replayer_dump_task_failed().get(),
+            failed + 1.0
+        );
         assert!(outcome.records.is_empty());
     }
 }

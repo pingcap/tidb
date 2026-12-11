@@ -41,7 +41,9 @@ fn test_alter_range_placement_policy() {
     assert_eq!(bundle.rules[0].location_labels.len(), 0);
 
     // Test Issue #51712
-    tk.must_exec("alter placement policy fiveReplicas followers=4 SURVIVAL_PREFERENCES=\"[region]\"");
+    tk.must_exec(
+        "alter placement policy fiveReplicas followers=4 SURVIVAL_PREFERENCES=\"[region]\"",
+    );
     tk.must_query("show placement;").sort().check([
         "POLICY fiveReplicas FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[region]\" NULL",
         "RANGE TiDB_GLOBAL FOLLOWERS=4 SURVIVAL_PREFERENCES=\"[region]\" PENDING",
@@ -59,9 +61,16 @@ fn test_alter_range_placement_policy() {
     tk.must_exec("create placement policy fiveRepl followers=4 SURVIVAL_PREFERENCES=\"[region]\"");
     tk.must_exec("drop placement policy fiveRepl");
 
-    let err = tk.exec_to_err("drop placement policy fiveReplicas").expect("the policy is in use");
-    assert_eq!(err.error_string(), "[ddl:8241]Placement policy 'fiveReplicas' is still in use");
+    let err = tk
+        .exec_to_err("drop placement policy fiveReplicas")
+        .expect("the policy is in use");
+    assert_eq!(
+        err.error_string(),
+        "[ddl:8241]Placement policy 'fiveReplicas' is still in use"
+    );
     tk.must_exec("alter range global placement policy default");
     tk.must_exec("alter range meta placement policy default");
-    assert!(tk.exec_to_err("drop placement policy fiveReplicas").is_none());
+    assert!(tk
+        .exec_to_err("drop placement policy fiveReplicas")
+        .is_none());
 }

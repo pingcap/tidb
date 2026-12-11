@@ -54,10 +54,14 @@ impl VarMap {
     }
 
     /// Go `sessionexpr`'s session-vars provider over the map.
-    fn provider(&self, key: tidb_exprctx::OptionalEvalPropKey) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
+    fn provider(
+        &self,
+        key: tidb_exprctx::OptionalEvalPropKey,
+    ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
         (key == tidb_exprctx::OptionalEvalPropKey::SessionVars).then(|| {
-            std::sync::Arc::new(tidb_expropt::new_session_vars_provider(std::sync::Arc::new(self.clone())))
-                as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
+            std::sync::Arc::new(tidb_expropt::new_session_vars_provider(
+                std::sync::Arc::new(self.clone()),
+            )) as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
         })
     }
 }
@@ -153,7 +157,10 @@ fn eval_setvar(value: Datum, value_ft: FieldType, store: &VarStore) -> Result<Da
         "setvar",
         value_ft.clone(),
         vec![var_name("f"), const_arg(value, value_ft)],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     let empty = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     function.eval(store, empty.get_row(0))
 }
@@ -186,7 +193,10 @@ fn setvar_stores_session_value_and_returns_it() {
             var_name("g"),
             const_arg(text("34"), FieldType::new(C::VarString)),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     let empty = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     assert_eq!(renamed.eval(&store, empty.get_row(0)).unwrap(), text("34"));
     assert_eq!(store.get("g"), Some(text("34")));
@@ -200,7 +210,10 @@ fn setvar_stores_session_value_and_returns_it() {
             var_name("h"),
             const_arg(Datum::Null, FieldType::new(C::Null)),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     assert_eq!(
         null_call.eval(&store, empty.get_row(0)).unwrap(),
         Datum::Null
@@ -216,7 +229,10 @@ fn setvar_stores_session_value_and_returns_it() {
             var_name("h"),
             const_arg(text("ABC"), FieldType::new(C::VarString)),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     assert_eq!(abc.eval(&store, empty.get_row(0)).unwrap(), text("ABC"));
     assert_eq!(store.get("h"), Some(text("ABC")));
     let def = crate::new_function::new_function_base(
@@ -227,7 +243,10 @@ fn setvar_stores_session_value_and_returns_it() {
             var_name("h"),
             const_arg(text("dEf"), FieldType::new(C::VarString)),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     assert_eq!(def.eval(&store, empty.get_row(0)).unwrap(), text("dEf"));
     assert_eq!(store.get("h"), Some(text("dEf")));
 
@@ -240,7 +259,10 @@ fn setvar_stores_session_value_and_returns_it() {
             var_name("i"),
             const_arg(Datum::Int(3), FieldType::new(C::LongLong)),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     assert_eq!(
         int_sig.eval(&store, empty.get_row(0)).unwrap(),
         Datum::Int(3)
@@ -256,7 +278,10 @@ fn setvar_stores_session_value_and_returns_it() {
             var_name("j"),
             const_arg(Datum::Real(2.5), FieldType::new(C::Double)),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     assert_eq!(
         real_sig.eval(&store, empty.get_row(0)).unwrap(),
         Datum::Real(2.5)
@@ -273,7 +298,10 @@ fn setvar_stores_session_value_and_returns_it() {
             var_name("k"),
             const_arg(Datum::Decimal(dec.clone()), FieldType::new(C::NewDecimal)),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     assert_eq!(
         decimal_sig.eval(&store, empty.get_row(0)).unwrap(),
         Datum::Decimal(dec.clone())
@@ -294,11 +322,8 @@ fn setvar_stores_session_value_and_returns_it() {
             ],
         )
         .unwrap();
-    let time_sig = crate::new_function::scalar_function_of(
-        "setvar",
-        FieldType::new(C::Unspecified),
-        f,
-    );
+    let time_sig =
+        crate::new_function::scalar_function_of("setvar", FieldType::new(C::Unspecified), f);
     assert_eq!(
         time_sig.eval(&store, empty.get_row(0)).unwrap(),
         text("2025-01-02 03:04:05")
@@ -319,7 +344,9 @@ fn getvar_time_variable_signature() {
     let time = Time::from_date_checked(2025, 1, 2, 3, 4, 5, 0, TimeType::Timestamp, 0)
         .expect("a valid fixed timestamp");
     let store = VarStore {
-        vars: VarMap(std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::from([("h".to_owned(), Datum::Time(time))])))),
+        vars: VarMap(std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::from(
+            [("h".to_owned(), Datum::Time(time))],
+        )))),
     };
     assert_eq!(eval_getvar("time", "h", &store).unwrap(), Datum::Time(time));
     assert_eq!(eval_getvar("time", "missing", &store).unwrap(), Datum::Null);
@@ -398,7 +425,9 @@ fn eval_getvar(kind: &str, name: &str, ctx: &VarStore) -> Result<Datum, EvalErro
 #[test]
 fn type_conversion_read_one_stored_int_through_decimal_and_real_signatures() {
     let store = VarStore {
-        vars: VarMap(std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::from([("a".to_owned(), Datum::Int(3))])))),
+        vars: VarMap(std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::from(
+            [("a".to_owned(), Datum::Int(3))],
+        )))),
     };
     assert_eq!(
         eval_getvar("decimal", "a", &store).unwrap(),
@@ -426,11 +455,16 @@ fn setvar_from_column_snapshots_the_row_value() {
         "setvar",
         string_ft(),
         vec![var_name("a"), Expression::Column(column)],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
 
     let build_chunk = |value: &str| {
-        let mut chunk =
-            tidb_chunk::chunk::Chunk::new_chunk_with_capacity(std::slice::from_ref(&string_ft()), 1);
+        let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(
+            std::slice::from_ref(&string_ft()),
+            1,
+        );
         chunk.append_datum(0, &Datum::new_string_datum(value.to_owned()));
         chunk
     };
@@ -440,7 +474,10 @@ fn setvar_from_column_snapshots_the_row_value() {
         .eval(&store, first.get_row(0))
         .expect("assignment must evaluate");
     assert_eq!(assigned, Datum::new_string_datum("a".to_owned()));
-    assert_eq!(store.get("a"), Some(Datum::new_string_datum("a".to_owned())));
+    assert_eq!(
+        store.get("a"),
+        Some(Datum::new_string_datum("a".to_owned()))
+    );
 
     // Change the underlying chunk cell WITHOUT evaluating SETVAR again: the
     // column now reads "b", proving the mutation is visible, while the user
@@ -452,7 +489,10 @@ fn setvar_from_column_snapshots_the_row_value() {
             .expect("column read"),
         Datum::new_string_datum("b".to_owned())
     );
-    assert_eq!(store.get("a"), Some(Datum::new_string_datum("a".to_owned())));
+    assert_eq!(
+        store.get("a"),
+        Some(Datum::new_string_datum("a".to_owned()))
+    );
 }
 
 /// GO PORT of `pkg/expression/builtin_other_test.go:200 TestValues` and
@@ -532,7 +572,10 @@ fn getparam_function_evaluation_matches_plan_cache_values() {
             "getparam",
             FieldType::new(C::VarString),
             vec![const_arg(Datum::Int(index), FieldType::new(C::LongLong))],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_eq!(
             function.eval(&ctx, empty.get_row(0)).unwrap(),
             Datum::new_string_datum(expected.to_owned())
@@ -544,12 +587,14 @@ fn getparam_function_evaluation_matches_plan_cache_values() {
         "getparam",
         FieldType::new(C::VarString),
         vec![const_arg(Datum::Int(2), FieldType::new(C::LongLong))],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     assert_eq!(
         out_of_range.eval(&ctx, empty.get_row(0)),
         Err(EvalError::ParamIndexExceedParamCounts)
     );
-
 }
 
 /// GO PORT of `pkg/expression/builtin_other_vec_test.go:58
@@ -587,7 +632,10 @@ fn vectorized_builtin_other_func_representable_arms() {
             "setvar",
             ft.clone(),
             vec![var_name(name), const_arg(value.clone(), ft)],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_eq!(sig.eval(&store, empty.get_row(0)).unwrap(), value, "{name}");
         assert_eq!(store.get(name), Some(value), "{name}");
     }
@@ -624,33 +672,93 @@ fn build_get_var_function_types_the_read_like_go() {
     const BINARY: u64 = 128;
     const UNSIGNED: u64 = 32;
     const NOT_NULL: u64 = 1;
-    type Pin = (C, i64, i64, u64, &'static str, &'static str, &'static str, &'static str, i32, i32);
+    type Pin = (
+        C,
+        i64,
+        i64,
+        u64,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        i32,
+        i32,
+    );
     let numeric = |code: C, flen: i64, decimal: i64, flags: u64| -> Pin {
-        (code, flen, decimal, flags, "binary", "binary", "binary", "binary", 5, 1)
+        (
+            code, flen, decimal, flags, "binary", "binary", "binary", "binary", 5, 1,
+        )
     };
     let string = |code: C, flen: i64, charset: &'static str, collation: &'static str| -> Pin {
-        (code, flen, -1, 0, charset, collation, "utf8mb4", "utf8mb4_bin", 4, 3)
+        (
+            code,
+            flen,
+            -1,
+            0,
+            charset,
+            collation,
+            "utf8mb4",
+            "utf8mb4_bin",
+            4,
+            3,
+        )
     };
     let cases: Vec<(&str, FieldType, Pin)> = vec![
-        ("int", declared(C::LongLong, 20, 0, BINARY, None), numeric(C::LongLong, 20, 0, 128)),
+        (
+            "int",
+            declared(C::LongLong, 20, 0, BINARY, None),
+            numeric(C::LongLong, 20, 0, 128),
+        ),
         (
             "uint",
             declared(C::LongLong, 20, 0, UNSIGNED | BINARY, None),
             numeric(C::LongLong, 20, 0, 160),
         ),
-        ("tiny_notnull", declared(C::Tiny, 4, 0, NOT_NULL, None), numeric(C::LongLong, 4, 0, 1)),
-        ("real", declared(C::Double, 23, 31, 0, None), numeric(C::Double, 23, -1, 128)),
-        ("float", declared(C::Float, 12, 2, 0, None), numeric(C::Double, 12, -1, 128)),
-        ("decimal", declared(C::NewDecimal, 20, 4, 0, None), numeric(C::NewDecimal, 20, 0, 128)),
+        (
+            "tiny_notnull",
+            declared(C::Tiny, 4, 0, NOT_NULL, None),
+            numeric(C::LongLong, 4, 0, 1),
+        ),
+        (
+            "real",
+            declared(C::Double, 23, 31, 0, None),
+            numeric(C::Double, 23, -1, 128),
+        ),
+        (
+            "float",
+            declared(C::Float, 12, 2, 0, None),
+            numeric(C::Double, 12, -1, 128),
+        ),
+        (
+            "decimal",
+            declared(C::NewDecimal, 20, 4, 0, None),
+            numeric(C::NewDecimal, 20, 0, 128),
+        ),
         (
             "decimal_wide",
             declared(C::NewDecimal, 80, 4, 0, None),
             numeric(C::NewDecimal, 65, 0, 128),
         ),
-        ("datetime0", declared(C::Datetime, 19, 0, 0, None), numeric(C::Datetime, 19, 0, 128)),
-        ("datetime3", declared(C::Datetime, 23, 3, 0, None), numeric(C::Datetime, 23, 3, 128)),
-        ("datetime6", declared(C::Datetime, 26, 6, 0, None), numeric(C::Datetime, 26, 6, 128)),
-        ("date", declared(C::Date, 10, 0, 0, None), numeric(C::Date, 10, 0, 128)),
+        (
+            "datetime0",
+            declared(C::Datetime, 19, 0, 0, None),
+            numeric(C::Datetime, 19, 0, 128),
+        ),
+        (
+            "datetime3",
+            declared(C::Datetime, 23, 3, 0, None),
+            numeric(C::Datetime, 23, 3, 128),
+        ),
+        (
+            "datetime6",
+            declared(C::Datetime, 26, 6, 0, None),
+            numeric(C::Datetime, 26, 6, 128),
+        ),
+        (
+            "date",
+            declared(C::Date, 10, 0, 0, None),
+            numeric(C::Date, 10, 0, 128),
+        ),
         (
             "timestamp3",
             declared(C::Timestamp, 23, 3, 0, None),
@@ -671,7 +779,11 @@ fn build_get_var_function_types_the_read_like_go() {
             declared(C::VarString, 30, -1, BINARY, Some(("binary", "binary"))),
             string(C::VarString, 30, "binary", "binary"),
         ),
-        ("duration", declared(C::Duration, 10, 0, 0, None), string(C::VarString, 10, "binary", "binary")),
+        (
+            "duration",
+            declared(C::Duration, 10, 0, 0, None),
+            string(C::VarString, 10, "binary", "binary"),
+        ),
         (
             "json",
             declared(C::Json, 4_294_967_295, 0, 0, None),

@@ -1,26 +1,27 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ddl/ingest/backend.go`, `engine_mgr.go` and `backend_mgr.go`.
 use crate::{
-    Error, Result,
     checkpoint::CheckpointManager,
     disk_root::{DiskRootImpl, ResourceTracker},
     engine::EngineInfo,
     mem_root::MemRootImpl,
+    Error, Result,
 };
 use std::collections::HashMap;
 use std::sync::{
-    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 use tidb_gocontext::Context;
 use tidb_ingestor_ingestctrl::{
-    disk_quota::{DiskUsage, check_disk_quota},
+    disk_quota::{check_disk_quota, DiskUsage},
     local::Backend,
 };
 
 /// Go `ForceSyncFlagForTest`: every chunk flushes and imports.
-pub static FORCE_SYNC_FLAG_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static FORCE_SYNC_FLAG_FOR_TEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Go `UnregisterOpt`.
 #[derive(Clone, Copy)]
@@ -163,10 +164,13 @@ impl LitBackendCtx {
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/ingest/mockSyncIntervalMs")
                 .map(|v| Duration::from_millis(v.int() as u64))
                 .unwrap_or(Duration::from_secs(600));
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/ingest/forceSyncFlagForTest", |_| {
-            // used in a manual test
-            FORCE_SYNC_FLAG_FOR_TEST.store(true, Ordering::SeqCst);
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/ddl/ingest/forceSyncFlagForTest",
+            |_| {
+                // used in a manual test
+                FORCE_SYNC_FLAG_FOR_TEST.store(true, Ordering::SeqCst);
+            },
+        );
         let force = FORCE_SYNC_FLAG_FOR_TEST.load(Ordering::SeqCst);
         if !force && !should_import && self.time_of_last_flush.lock().unwrap().elapsed() < interval
         {
@@ -199,7 +203,10 @@ impl LitBackendCtx {
         let _import = self.import.lock().unwrap();
         self.flush_engines()?;
         self.import_and_checkpoint(ctx, || {
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/ingest/beforeBackendIngest", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/ingest/beforeBackendIngest",
+                &mut (),
+            );
         })
     }
     fn flush_engines(&self) -> Result<()> {

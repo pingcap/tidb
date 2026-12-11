@@ -456,8 +456,14 @@ fn recommend_index_restore_source_rows() {
             "recommend index return result for 'select * from t where a=1' with A = 1, B = 2",
             "RECOMMEND INDEX RETURN RESULT FOR 'select * from t where a=1' WITH A = 1, B = 2",
         ),
-        ("recommend index return result for ''", "RECOMMEND INDEX RETURN RESULT FOR ''"),
-        ("select return, result from result", "SELECT `return`,`result` FROM `result`"),
+        (
+            "recommend index return result for ''",
+            "RECOMMEND INDEX RETURN RESULT FOR ''",
+        ),
+        (
+            "select return, result from result",
+            "SELECT `return`,`result` FROM `result`",
+        ),
     ] {
         assert_eq!(r(sql), expected, "{sql}");
     }
@@ -1242,7 +1248,13 @@ fn test_redact_url() {
     ];
     for raw in leaks {
         let output = tidb_ast::redact_url(raw);
-        for secret in ["FAKE_AST_USER", "FAKE_AST_PASS", "FAKE_AST_AK", "FAKE_AST_SK", "FAKE_AST_SAS"] {
+        for secret in [
+            "FAKE_AST_USER",
+            "FAKE_AST_PASS",
+            "FAKE_AST_AK",
+            "FAKE_AST_SK",
+            "FAKE_AST_SAS",
+        ] {
             assert!(!output.contains(secret), "{raw} -> {output}");
         }
     }

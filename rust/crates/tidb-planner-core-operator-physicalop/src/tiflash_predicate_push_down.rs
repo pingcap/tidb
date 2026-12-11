@@ -78,7 +78,10 @@ fn group_by_columns_sort_by_selectivity(
     ts: &PhysicalTableScan,
     selectivity: &dyn Fn(&[Expression]) -> Option<f64>,
 ) -> Vec<ExpressionGroup> {
-    let table_columns = ts.table.as_ref().map_or(0, |table| table.read().columns.len());
+    let table_columns = ts
+        .table
+        .as_ref()
+        .map_or(0, |table| table.read().columns.len());
     // Create a map to store the groupMap of conditions keyed by the columns
     let mut group_map: BTreeMap<Vec<u8>, Vec<Expression>> = BTreeMap::new();
 
@@ -109,7 +112,10 @@ fn group_by_columns_sort_by_selectivity(
             continue;
         };
         if selectivity <= SELECTIVITY_THRESHOLD {
-            expr_groups.push(ExpressionGroup { exprs: group, selectivity });
+            expr_groups.push(ExpressionGroup {
+                exprs: group,
+                selectivity,
+            });
         }
     }
 
@@ -138,20 +144,41 @@ fn with_heavy_cost_function_for_tiflash_prefetch(cond: &Expression) -> bool {
         }
         "not" => with_heavy_cost_function_for_tiflash_prefetch(&args[0]),
         // JSON functions
-        "json_array" | "json_array_append" | "json_array_insert" | "json_contains"
-        | "json_contains_path" | "json_depth" | "json_extract" | "json_insert" | "json_keys"
-        | "json_length" | "json_memberof" | "json_merge" | "json_merge_patch"
-        | "json_merge_preserve" | "json_object" | "json_overlaps" | "json_pretty" | "json_quote"
-        | "json_remove" | "json_replace" | "json_schema_valid" | "json_search" | "json_set"
-        | "json_storage_free" | "json_storage_size" | "json_type" | "json_unquote"
+        "json_array"
+        | "json_array_append"
+        | "json_array_insert"
+        | "json_contains"
+        | "json_contains_path"
+        | "json_depth"
+        | "json_extract"
+        | "json_insert"
+        | "json_keys"
+        | "json_length"
+        | "json_memberof"
+        | "json_merge"
+        | "json_merge_patch"
+        | "json_merge_preserve"
+        | "json_object"
+        | "json_overlaps"
+        | "json_pretty"
+        | "json_quote"
+        | "json_remove"
+        | "json_replace"
+        | "json_schema_valid"
+        | "json_search"
+        | "json_set"
+        | "json_storage_free"
+        | "json_storage_size"
+        | "json_type"
+        | "json_unquote"
         | "json_valid" => true,
         // some time functions
         "adddate" | "addtime" | "convert_tz" | "dateliteral" | "date_add" | "date_format"
         | "from_unixtime" | "get_format" | "utc_timestamp" => true,
         "date_sub" | "datediff" | "dayofyear" | "extract" | "from_days" | "timestampliteral"
         | "timestampadd" | "unix_timestamp" => true,
-        "localtimestamp" | "makedate" | "maketime" | "monthname" | "period_add"
-        | "period_diff" | "quarter" | "sec_to_time" | "to_seconds" => true,
+        "localtimestamp" | "makedate" | "maketime" | "monthname" | "period_add" | "period_diff"
+        | "quarter" | "sec_to_time" | "to_seconds" => true,
         "str_to_date" | "subdate" | "subtime" | "timeliteral" | "time_format" | "time_to_sec"
         | "timediff" | "timestampdiff" => true,
         // regexp functions
@@ -179,7 +206,11 @@ fn predicate_push_down_to_table_scan(
     let mut selected_column_count = 0;
     let mut selected_selectivity = 1.0;
     let total_column_count = ts.columns.len() as f64;
-    let table_row_count = ts.base.base.stats_info().map_or(0.0, |stats| stats.row_count());
+    let table_row_count = ts
+        .base
+        .base
+        .stats_info()
+        .map_or(0.0, |stats| stats.row_count());
 
     for expr_group in sorted_conds {
         let mut merged_conds = selected_conds.clone();
@@ -224,7 +255,9 @@ fn is_predicate_simple_compare(cond: &Expression) -> bool {
     };
     match sf.func_name.lowercase() {
         "eq" | "ge" | "le" | "lt" | "gt" | "in" => true,
-        "and" | "or" => is_predicate_simple_compare(&sf.args[0]) && is_predicate_simple_compare(&sf.args[1]),
+        "and" | "or" => {
+            is_predicate_simple_compare(&sf.args[0]) && is_predicate_simple_compare(&sf.args[1])
+        }
         "not" => is_predicate_simple_compare(&sf.args[0]),
         _ => false,
     }
@@ -243,13 +276,18 @@ pub fn handle_tiflash_predicate_push_down(
     skew_ratio: f64,
 ) {
     // When the table is small, there is no need to push down the conditions.
-    if realtime_count <= TIFLASH_DATA_PACK_SIZE as i64 || ts.keep_order || ts.filter_condition.is_empty() {
+    if realtime_count <= TIFLASH_DATA_PACK_SIZE as i64
+        || ts.keep_order
+        || ts.filter_condition.is_empty()
+    {
         return;
     }
 
     // Currently, TiFlash does not support vector index with predicates.
     assert!(
-        !ts.used_columnar_indexes.iter().any(|index| index.index_info.read().vector_info.is_some()),
+        !ts.used_columnar_indexes
+            .iter()
+            .any(|index| index.index_info.read().vector_info.is_some()),
         "TiFlash does not support vector index with pedicates"
     );
 
@@ -287,7 +325,10 @@ pub fn handle_tiflash_predicate_push_down(
 
     // Go's map from the indexed column's name to its inverted index: a later
     // index on the same column replaces an earlier one.
-    let mut indexed_column_name_to_index_info: Vec<(String, tidb_model::GoShared<tidb_model::IndexInfo>)> = Vec::new();
+    let mut indexed_column_name_to_index_info: Vec<(
+        String,
+        tidb_model::GoShared<tidb_model::IndexInfo>,
+    )> = Vec::new();
     if let Some(table) = &ts.table {
         for index in table.read().indices.iter_deref() {
             let info = index.read();
@@ -296,8 +337,16 @@ pub fn handle_tiflash_predicate_push_down(
                     continue;
                 }
                 // inverted index only support one column
-                let column = info.columns.iter_deref().next().map(|column| column.read().name.lowercase().to_owned()).expect("an inverted index has one column");
-                match indexed_column_name_to_index_info.iter_mut().find(|(name, _)| *name == column) {
+                let column = info
+                    .columns
+                    .iter_deref()
+                    .next()
+                    .map(|column| column.read().name.lowercase().to_owned())
+                    .expect("an inverted index has one column");
+                match indexed_column_name_to_index_info
+                    .iter_mut()
+                    .find(|(name, _)| *name == column)
+                {
                     Some(entry) => entry.1 = index.clone(),
                     None => indexed_column_name_to_index_info.push((column, index.clone())),
                 }
@@ -320,9 +369,11 @@ pub fn handle_tiflash_predicate_push_down(
             let name = col.orig_name.rsplit('.').next().unwrap_or_default();
             column_names.push(tidb_hack::go_to_lower(name));
         }
-        let all_have_inverted_index = column_names
-            .iter()
-            .all(|name| indexed_column_name_to_index_info.iter().any(|(column, _)| column == name));
+        let all_have_inverted_index = column_names.iter().all(|name| {
+            indexed_column_name_to_index_info
+                .iter()
+                .any(|(column, _)| column == name)
+        });
         if !all_have_inverted_index {
             continue;
         }
@@ -344,10 +395,12 @@ pub fn handle_tiflash_predicate_push_down(
 
     for (column, index) in &indexed_column_name_to_index_info {
         if selected_columns.contains(column) {
-            ts.used_columnar_indexes.push(crate::build_inverted_index_extra(index));
+            ts.used_columnar_indexes
+                .push(crate::build_inverted_index_extra(index));
         } else if hinted(index.read().name.lowercase()) == i64::MAX {
             // if the index is not used, but the index hint is force use, add it to the used indexes
-            ts.used_columnar_indexes.push(crate::build_inverted_index_extra(index));
+            ts.used_columnar_indexes
+                .push(crate::build_inverted_index_extra(index));
         }
     }
 
@@ -366,10 +419,15 @@ pub fn handle_tiflash_predicate_push_down(
     if !selected_conditions.is_empty() || !ts.late_materialization_filter_condition.is_empty() {
         selected_conditions.extend(ts.late_materialization_filter_condition.iter().cloned());
         let selectivity = selectivity(&selected_conditions).unwrap_or(SELECTIVITY_THRESHOLD);
-        let stats = ts.base.base.stats_info().map(|stats| stats.scale(selectivity, skew_ratio));
+        let stats = ts
+            .base
+            .base
+            .stats_info()
+            .map(|stats| stats.scale(selectivity, skew_ratio));
         ts.base.base.set_stats(stats);
         // just to make explain result stable
-        ts.used_columnar_indexes.sort_by_key(|index| index.index_info.read().id);
+        ts.used_columnar_indexes
+            .sort_by_key(|index| index.index_info.read().id);
     }
 }
 
@@ -380,7 +438,12 @@ pub fn handle_tiflash_predicate_push_down(
 pub fn conditions_after_late_materialization(ts: &PhysicalTableScan) -> Vec<Expression> {
     ts.filter_condition
         .iter()
-        .filter(|cond| !tidb_expr::expr_util::predicates::contains(&ts.late_materialization_filter_condition, cond))
+        .filter(|cond| {
+            !tidb_expr::expr_util::predicates::contains(
+                &ts.late_materialization_filter_condition,
+                cond,
+            )
+        })
         .cloned()
         .collect()
 }

@@ -35,7 +35,8 @@ fn out_of_range_enum_truncates_or_stores_empty() {
 
     // IGNORE stores the empty enum.
     tk.must_exec("insert ignore into t values (3, 9, 'p')");
-    tk.must_query("select e, e + 0 from t where a = 3").check([" 0"]);
+    tk.must_query("select e, e + 0 from t where a = 3")
+        .check([" 0"]);
 }
 
 #[test]

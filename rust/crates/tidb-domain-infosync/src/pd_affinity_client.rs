@@ -56,7 +56,9 @@ impl PdHttpAffinityClient {
                 PdHttpError::Message(message)
             }
         };
-        match tidb_kv::driver::tikv_store::block_on_store_runtime(request).map_err(PdHttpError::Message)? {
+        match tidb_kv::driver::tikv_store::block_on_store_runtime(request)
+            .map_err(PdHttpError::Message)?
+        {
             Ok(value) => Ok(value),
             Err(error) => Err(match crate::pd_http::pd_http_status_error(&error) {
                 Some(status) => PdHttpError::Status {
@@ -120,7 +122,10 @@ impl PdAffinityClient for PdHttpAffinityClient {
         }
         if !inherit_policy_from.is_empty() {
             opts.push(pd_http::with_inherit_policy_from(
-                inherit_policy_from.iter().map(|(id, source)| (id.clone(), source.clone())).collect(),
+                inherit_policy_from
+                    .iter()
+                    .map(|(id, source)| (id.clone(), source.clone()))
+                    .collect(),
             ));
         }
         Self::request(
@@ -135,12 +140,24 @@ impl PdAffinityClient for PdHttpAffinityClient {
         Self::request(self.pd_http_client.get_affinity_groups(ids)).map(affinity_group_states)
     }
 
-    fn get_affinity_groups_by_prefix(&self, prefix: &str) -> Result<AffinityGroupStates, PdHttpError> {
-        Self::request(self.pd_http_client.get_affinity_groups_by_prefix(prefix)).map(affinity_group_states)
+    fn get_affinity_groups_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<AffinityGroupStates, PdHttpError> {
+        Self::request(self.pd_http_client.get_affinity_groups_by_prefix(prefix))
+            .map(affinity_group_states)
     }
 
-    fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<AffinityGroupStates, PdHttpError> {
-        Self::request(self.pd_http_client.update_affinity_group_policies(ids, policy)).map(affinity_group_states)
+    fn update_affinity_group_policies(
+        &self,
+        ids: &[String],
+        policy: &str,
+    ) -> Result<AffinityGroupStates, PdHttpError> {
+        Self::request(
+            self.pd_http_client
+                .update_affinity_group_policies(ids, policy),
+        )
+        .map(affinity_group_states)
     }
 
     fn batch_delete_affinity_groups(&self, ids: &[String], force: bool) -> Result<(), PdHttpError> {

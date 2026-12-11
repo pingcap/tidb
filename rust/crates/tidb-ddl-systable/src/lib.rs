@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_datatype::Datum;
-use tidb_model::{GoShared, Job, JobW};
 use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_model::{GoShared, Job, JobW};
 
 use tidb_syssession::mysql_system_tables::SystemTableError;
 

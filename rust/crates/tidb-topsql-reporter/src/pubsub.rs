@@ -17,6 +17,7 @@
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+use futures::StreamExt as _;
 use prometheus::Histogram;
 use tidb_proto::tipb::top_sql_pub_sub_server::TopSqlPubSub;
 use tidb_proto::tipb::top_sql_sub_response::RespOneof;
@@ -32,7 +33,6 @@ use tidb_topsql_reporter_metrics::{
     TOPSQL_REPORT_SQL_COUNT_HISTOGRAM,
 };
 use tidb_topsql_state::ItemInterval;
-use futures::StreamExt as _;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::datasink::{DataSink, DataSinkRegisterer, PubSubSubscription, ReportData};
@@ -55,7 +55,9 @@ impl TopSqlPubSubService {
     /// Go `NewTopSQLPubSubService` creates a new TopSQLPubSubService.
     #[must_use]
     pub fn new(data_sink_registerer: Arc<dyn DataSinkRegisterer>) -> Self {
-        Self { data_sink_registerer }
+        Self {
+            data_sink_registerer,
+        }
     }
 }
 
@@ -73,16 +75,21 @@ impl TopSqlPubSub for TopSqlPubSubService {
     ) -> Result<tonic::Response<tonic::codegen::BoxStream<TopSqlSubResponse>>, tonic::Status> {
         // Go's gRPC stream buffers one message per Send; so does this one.
         let (stream, responses) = mpsc::channel(1);
-        let (ds, send_task_ch) =
-            new_pub_sub_data_sink(Some(request.get_ref()), Arc::clone(&self.data_sink_registerer))
-                .map_err(tonic::Status::unknown)?;
+        let (ds, send_task_ch) = new_pub_sub_data_sink(
+            Some(request.get_ref()),
+            Arc::clone(&self.data_sink_registerer),
+        )
+        .map_err(tonic::Status::unknown)?;
         let sink: Arc<dyn DataSink> = ds.clone();
-        self.data_sink_registerer.register(sink).map_err(tonic::Status::unknown)?;
+        self.data_sink_registerer
+            .register(sink)
+            .map_err(tonic::Status::unknown)?;
         let (status, ended) = oneshot::channel();
         tokio::spawn(ds.run(send_task_ch, stream, status));
         // The handler's error is the stream's trailing status, sent after the
         // buffered responses however full they are.
-        let ended = futures::stream::once(ended).filter_map(|status| async move { status.ok().map(Err) });
+        let ended =
+            futures::stream::once(ended).filter_map(|status| async move { status.ok().map(Err) });
         Ok(tonic::Response::new(Box::pin(
             tokio_stream::wrappers::ReceiverStream::new(responses).chain(ended),
         )))
@@ -113,7 +120,8 @@ pub fn parse_top_sql_subscription(req: Option<&TopSqlSubRequest>) -> bool {
     };
     req.collectors.is_empty()
         || req.collectors.iter().any(|collector| {
-            *collector == CollectorType::Topsql as i32 || *collector == CollectorType::Unspecified as i32
+            *collector == CollectorType::Topsql as i32
+                || *collector == CollectorType::Unspecified as i32
         })
 }
 
@@ -125,7 +133,9 @@ pub const ERR_TOP_RU_CONFIG: &str = "topru config is empty";
 ///
 /// # Errors
 /// [`ERR_TOP_RU_CONFIG`] when TOPRU is requested without its config.
-pub fn parse_top_ru_subscription(req: Option<&TopSqlSubRequest>) -> Result<(bool, ItemInterval), String> {
+pub fn parse_top_ru_subscription(
+    req: Option<&TopSqlSubRequest>,
+) -> Result<(bool, ItemInterval), String> {
     let Some(req) = req else {
         return Ok((false, ItemInterval::UNSPECIFIED));
     };
@@ -285,18 +295,25 @@ impl PubSubDataSink {
                 &self.ctx,
                 data.data_records.iter().cloned().map(RespOneof::Record),
                 &TOPSQL_REPORT_RECORD_COUNTER_HISTOGRAM,
-                (&REPORT_RECORD_DURATION_SUCC_HISTOGRAM, &REPORT_RECORD_DURATION_FAILED_HISTOGRAM),
+                (
+                    &REPORT_RECORD_DURATION_SUCC_HISTOGRAM,
+                    &REPORT_RECORD_DURATION_FAILED_HISTOGRAM,
+                ),
             )
             .await?;
         }
         // Defense in depth: only send RU records when TopRU is enabled.
-        if !data.ru_records.is_empty() && self.enable_top_ru && tidb_topsql_state::top_ru_enabled() {
+        if !data.ru_records.is_empty() && self.enable_top_ru && tidb_topsql_state::top_ru_enabled()
+        {
             send(
                 stream,
                 &self.ctx,
                 data.ru_records.iter().cloned().map(RespOneof::RuRecord),
                 &TOPSQL_REPORT_RU_RECORD_COUNTER_HISTOGRAM,
-                (&REPORT_RU_RECORD_DURATION_SUCC_HISTOGRAM, &REPORT_RU_RECORD_DURATION_FAILED_HISTOGRAM),
+                (
+                    &REPORT_RU_RECORD_DURATION_SUCC_HISTOGRAM,
+                    &REPORT_RU_RECORD_DURATION_FAILED_HISTOGRAM,
+                ),
             )
             .await?;
         }
@@ -305,7 +322,10 @@ impl PubSubDataSink {
             &self.ctx,
             data.sql_metas.iter().cloned().map(RespOneof::SqlMeta),
             &TOPSQL_REPORT_SQL_COUNT_HISTOGRAM,
-            (&REPORT_SQL_DURATION_SUCC_HISTOGRAM, &REPORT_SQL_DURATION_FAILED_HISTOGRAM),
+            (
+                &REPORT_SQL_DURATION_SUCC_HISTOGRAM,
+                &REPORT_SQL_DURATION_FAILED_HISTOGRAM,
+            ),
         )
         .await?;
         send(
@@ -313,7 +333,10 @@ impl PubSubDataSink {
             &self.ctx,
             data.plan_metas.iter().cloned().map(RespOneof::PlanMeta),
             &TOPSQL_REPORT_PLAN_COUNT_HISTOGRAM,
-            (&REPORT_PLAN_DURATION_SUCC_HISTOGRAM, &REPORT_PLAN_DURATION_FAILED_HISTOGRAM),
+            (
+                &REPORT_PLAN_DURATION_SUCC_HISTOGRAM,
+                &REPORT_PLAN_DURATION_FAILED_HISTOGRAM,
+            ),
         )
         .await
     }
@@ -336,7 +359,13 @@ async fn send(
     let mut sent_count = 0;
     let mut result = Ok(());
     for item in items {
-        if stream.send(Ok(TopSqlSubResponse { resp_oneof: Some(item) })).await.is_err() {
+        if stream
+            .send(Ok(TopSqlSubResponse {
+                resp_oneof: Some(item),
+            }))
+            .await
+            .is_err()
+        {
             result = Err(SendError::Stream("transport is closing".to_owned()));
             break;
         }
@@ -348,7 +377,11 @@ async fn send(
     }
     count.observe(f64::from(sent_count));
     let elapsed = start.elapsed().as_secs_f64();
-    if result.is_ok() { succ.observe(elapsed) } else { failed.observe(elapsed) }
+    if result.is_ok() {
+        succ.observe(elapsed)
+    } else {
+        failed.observe(elapsed)
+    }
     result
 }
 
@@ -364,7 +397,9 @@ mod tests {
     fn request(collectors: &[CollectorType], topru: Option<i32>) -> TopSqlSubRequest {
         TopSqlSubRequest {
             collectors: collectors.iter().map(|c| *c as i32).collect(),
-            topru: topru.map(|item_interval_seconds| TopRuConfig { item_interval_seconds }),
+            topru: topru.map(|item_interval_seconds| TopRuConfig {
+                item_interval_seconds,
+            }),
         }
     }
 
@@ -373,11 +408,23 @@ mod tests {
     fn parse_subscriptions() {
         assert!(parse_top_sql_subscription(None));
         assert!(parse_top_sql_subscription(Some(&request(&[], None))));
-        assert!(parse_top_sql_subscription(Some(&request(&[CollectorType::Unspecified], None))));
-        assert!(!parse_top_sql_subscription(Some(&request(&[CollectorType::Topru], None))));
-        assert!(parse_top_sql_subscription(Some(&request(&[CollectorType::Topru, CollectorType::Topsql], None))));
+        assert!(parse_top_sql_subscription(Some(&request(
+            &[CollectorType::Unspecified],
+            None
+        ))));
+        assert!(!parse_top_sql_subscription(Some(&request(
+            &[CollectorType::Topru],
+            None
+        ))));
+        assert!(parse_top_sql_subscription(Some(&request(
+            &[CollectorType::Topru, CollectorType::Topsql],
+            None
+        ))));
 
-        assert_eq!(parse_top_ru_subscription(None), Ok((false, ItemInterval::UNSPECIFIED)));
+        assert_eq!(
+            parse_top_ru_subscription(None),
+            Ok((false, ItemInterval::UNSPECIFIED))
+        );
         assert_eq!(
             parse_top_ru_subscription(Some(&request(&[CollectorType::Topsql], Some(15)))),
             Ok((false, ItemInterval::UNSPECIFIED))
@@ -400,33 +447,59 @@ mod tests {
         tidb_topsql_state::disable_top_sql();
         let reporter = new_reporter();
         let registerer = Arc::clone(&reporter).data_sink_registerer().unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
         runtime.block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             tokio::spawn(
                 tonic::transport::Server::builder()
-                    .add_service(TopSqlPubSubServer::new(TopSqlPubSubService::new(Arc::clone(&registerer))))
+                    .add_service(TopSqlPubSubServer::new(TopSqlPubSubService::new(
+                        Arc::clone(&registerer),
+                    )))
                     .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
             );
-            let mut client = TopSqlPubSubClient::connect(format!("http://{address}")).await.unwrap();
+            let mut client = TopSqlPubSubClient::connect(format!("http://{address}"))
+                .await
+                .unwrap();
 
             // TOPRU without its config fails the subscription.
-            let status = client.subscribe(request(&[CollectorType::Topru], None)).await.unwrap_err();
+            let status = client
+                .subscribe(request(&[CollectorType::Topru], None))
+                .await
+                .unwrap_err();
             assert_eq!(status.code(), tonic::Code::Unknown);
             assert_eq!(status.message(), ERR_TOP_RU_CONFIG);
 
-            let mut stream = client.subscribe(request(&[], None)).await.unwrap().into_inner();
+            let mut stream = client
+                .subscribe(request(&[], None))
+                .await
+                .unwrap()
+                .into_inner();
             assert!(tidb_topsql_state::top_sql_enabled());
             let data = Arc::new(ReportData {
-                data_records: vec![TopSqlRecord { sql_digest: b"S1".to_vec(), ..Default::default() }],
-                sql_metas: vec![SqlMeta { sql_digest: b"S1".to_vec(), ..Default::default() }],
-                plan_metas: vec![tidb_proto::tipb::PlanMeta { plan_digest: b"P1".to_vec(), ..Default::default() }],
+                data_records: vec![TopSqlRecord {
+                    sql_digest: b"S1".to_vec(),
+                    ..Default::default()
+                }],
+                sql_metas: vec![SqlMeta {
+                    sql_digest: b"S1".to_vec(),
+                    ..Default::default()
+                }],
+                plan_metas: vec![tidb_proto::tipb::PlanMeta {
+                    plan_digest: b"P1".to_vec(),
+                    ..Default::default()
+                }],
                 ..ReportData::default()
             });
             let sinks = reporter.registerer.lock().data_sinks.clone();
             assert_eq!(sinks.len(), 1);
-            sinks[0].try_send(data, Instant::now() + std::time::Duration::from_secs(10)).unwrap();
+            sinks[0]
+                .try_send(data, Instant::now() + std::time::Duration::from_secs(10))
+                .unwrap();
             let mut received = Vec::new();
             for _ in 0..3 {
                 received.push(stream.message().await.unwrap().unwrap().resp_oneof.unwrap());
@@ -454,7 +527,11 @@ mod tests {
     fn a_send_past_its_deadline_ends_the_subscription() {
         let reporter = new_reporter();
         let registerer = Arc::clone(&reporter).data_sink_registerer().unwrap();
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
         runtime.block_on(async {
             let (ds, send_task_ch) = new_pub_sub_data_sink(None, Arc::clone(&registerer)).unwrap();
             registerer.register(ds.clone()).unwrap();
@@ -463,8 +540,12 @@ mod tests {
             let (status, ended) = oneshot::channel();
             let run = tokio::spawn(ds.clone().run(send_task_ch, stream, status));
             let records = (0..3).map(|_| TopSqlRecord::default()).collect();
-            let data = Arc::new(ReportData { data_records: records, ..ReportData::default() });
-            ds.try_send(data, Instant::now() + std::time::Duration::from_millis(200)).unwrap();
+            let data = Arc::new(ReportData {
+                data_records: records,
+                ..ReportData::default()
+            });
+            ds.try_send(data, Instant::now() + std::time::Duration::from_millis(200))
+                .unwrap();
             run.await.unwrap();
             let status = ended.await.unwrap();
             assert_eq!(status.code(), tonic::Code::DeadlineExceeded);

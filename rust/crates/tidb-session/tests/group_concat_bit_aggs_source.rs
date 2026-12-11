@@ -30,7 +30,9 @@ fn rows(session: &mut Session, sql: &str) -> String {
 
 fn seed(session: &mut Session) {
     session.run("create table t (g int, v int)").unwrap();
-    session.run("insert into t values (1, 3), (1, 1), (1, 2), (2, 5)").unwrap();
+    session
+        .run("insert into t values (1, 3), (1, 1), (1, 2), (2, 5)")
+        .unwrap();
 }
 
 #[test]
@@ -58,7 +60,10 @@ fn group_concat_forms_and_bit_folds() {
 
     // BIT folds over {3,1,2}: AND=0, OR=3, XOR=0.
     assert_eq!(
-        rows(&mut session, "select bit_and(v), bit_or(v), bit_xor(v) from t where g = 1"),
+        rows(
+            &mut session,
+            "select bit_and(v), bit_or(v), bit_xor(v) from t where g = 1"
+        ),
         "0|3|0"
     );
 }

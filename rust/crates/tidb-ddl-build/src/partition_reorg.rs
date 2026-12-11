@@ -19,8 +19,8 @@
 //! exchanged in against the partition's condition.
 
 use tidb_datatype::Datum;
-use tidb_table::tables::{TableCommon, KvTableError, RowDecodeContext, TableHandle};
 use tidb_kv::Key;
+use tidb_table::tables::{KvTableError, RowDecodeContext, TableCommon, TableHandle};
 
 use crate::backfilling::ReorgBatch;
 
@@ -44,7 +44,6 @@ pub trait KvTablePartitionReorg {
         batch_count: usize,
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<ReorgBatch, KvTableError>;
-
 }
 
 impl KvTablePartitionReorg for TableCommon {
@@ -150,5 +149,4 @@ impl KvTablePartitionReorg for TableCommon {
         }
         Ok(batch)
     }
-
 }

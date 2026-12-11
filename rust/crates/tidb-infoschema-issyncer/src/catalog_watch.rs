@@ -101,7 +101,10 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 /// from it. The domain installs it, as only the domain holds the auto-id
 /// allocators the tables are built over.
 pub type SchemaBuilder = Box<
-    dyn Fn(&SessionExtendedInfoSchema, Option<&SessionExtendedInfoSchema>) -> SessionExtendedInfoSchema
+    dyn Fn(
+            &SessionExtendedInfoSchema,
+            Option<&SessionExtendedInfoSchema>,
+        ) -> SessionExtendedInfoSchema
         + Send
         + Sync,
 >;
@@ -155,7 +158,10 @@ impl InfoCache {
     #[must_use]
     pub fn new(mut catalog: SessionExtendedInfoSchema) -> Self {
         catalog.set_uses_infoschema_v2(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::SeqCst) > 0);
-        let data = catalog.v2().map_or_else(|| Arc::new(tidb_infoschema::infoschema_v2::Data::new()), |v2| v2.data.clone());
+        let data = catalog.v2().map_or_else(
+            || Arc::new(tidb_infoschema::infoschema_v2::Data::new()),
+            |v2| v2.data.clone(),
+        );
         let built = Arc::new(catalog);
         let mut historical = tidb_infoschema::cache::InfoCache::new(16);
         historical.insert(built.clone(), built.schema_commit_ts());
@@ -184,13 +190,19 @@ impl InfoCache {
     }
 
     /// Go `Loader.crossKS` / `Syncer.crossKS`.
-    pub fn is_cross_ks(&self) -> bool { self.cross_ks }
+    pub fn is_cross_ks(&self) -> bool {
+        self.cross_ks
+    }
 
     /// Go `Loader.legacyNextGen`, for the loads that initialize it.
-    pub fn legacy_next_gen_cell(&self) -> &std::sync::OnceLock<bool> { &self.legacy_next_gen }
+    pub fn legacy_next_gen_cell(&self) -> &std::sync::OnceLock<bool> {
+        &self.legacy_next_gen
+    }
 
     /// Go `Loader.isLegacyNextGen`: false until a load initialized it.
-    pub fn is_legacy_next_gen(&self) -> bool { self.legacy_next_gen.get().copied().unwrap_or(false) }
+    pub fn is_legacy_next_gen(&self) -> bool {
+        self.legacy_next_gen.get().copied().unwrap_or(false)
+    }
 
     /// Go `NewCache(store)`: install the store used to compact V2 btrees.
     pub fn install_gc_store(&self, store: Arc<dyn tidb_kv::kv_storage::Storage>) {
@@ -200,27 +212,50 @@ impl InfoCache {
     /// Go `InfoCache.Insert`'s 128-version / one-minute GC trigger.
     fn check_old_versions(&self, version: i64) {
         let mut check = self.gc_check.lock().unwrap();
-        if check.0 == 0 { *check = (version, std::time::Instant::now()); return; }
-        if version <= check.0.saturating_add(128) || check.1.elapsed() <= std::time::Duration::from_secs(60) { return; }
+        if check.0 == 0 {
+            *check = (version, std::time::Instant::now());
+            return;
+        }
+        if version <= check.0.saturating_add(128)
+            || check.1.elapsed() <= std::time::Duration::from_secs(60)
+        {
+            return;
+        }
         // Go `gcRunning.CompareAndSwap(false, true)`: while a compaction
         // runs, the check window stays where it was.
-        if self.gc_running.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
+        if self
+            .gc_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         *check = (version, std::time::Instant::now());
         // Go `defer h.gcRunning.Store(false)`, on every exit of the run.
         struct Running(Arc<std::sync::atomic::AtomicBool>);
         impl Drop for Running {
-            fn drop(&mut self) { self.0.store(false, Ordering::Release); }
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
         }
         let running = Running(Arc::clone(&self.gc_running));
         let store = self.gc_store.read().unwrap().clone();
         let data = self.data.clone();
-        let _ = std::thread::Builder::new().name("infoschema-gc".into()).spawn(move || {
-            let _running = running;
-            // Go `InfoCache.gcOldVersion`: only a `helper.Storage` store.
-            let Some(store) = store else { return; };
-            let Some(helper) = store.as_helper_storage() else { return; };
-            if let Ok(oldest) = tidb_meta::transaction::get_oldest_schema_version(helper) { data.gc_old_version_all(oldest); }
-        });
+        let _ = std::thread::Builder::new()
+            .name("infoschema-gc".into())
+            .spawn(move || {
+                let _running = running;
+                // Go `InfoCache.gcOldVersion`: only a `helper.Storage` store.
+                let Some(store) = store else {
+                    return;
+                };
+                let Some(helper) = store.as_helper_storage() else {
+                    return;
+                };
+                if let Ok(oldest) = tidb_meta::transaction::get_oldest_schema_version(helper) {
+                    data.gc_old_version_all(oldest);
+                }
+            });
     }
 
     /// Go `InfoCache.GetAndResetRecentInfoSchemaTS`: the min start ts for
@@ -230,9 +265,13 @@ impl InfoCache {
             // Go: readers older than `tidb_gc_max_wait_time` stop reporting.
             let lower_limit = tikv_client::oracle::go_time_to_lower_limit_start_ts(
                 tikv_client::oracle::get_time_from_ts(now),
-                tidb_vardef::GC_MAX_WAIT_TIME.load(Ordering::Acquire).wrapping_mul(1000),
+                tidb_vardef::GC_MAX_WAIT_TIME
+                    .load(Ordering::Acquire)
+                    .wrapping_mul(1000),
             );
-            self.data.recent_min_ts_lower_limit.store(lower_limit, Ordering::Release);
+            self.data
+                .recent_min_ts_lower_limit
+                .store(lower_limit, Ordering::Release);
         }
         self.data.recent_min_ts.swap(now, Ordering::AcqRel)
     }
@@ -240,11 +279,18 @@ impl InfoCache {
     /// Go Loader.LoadWithTS cache hit: refresh the V2 reader timestamp even
     /// when no DDL changed its schema version.
     pub fn refresh_snapshot_ts(&self, ts: u64) {
-        let mut versions = self.historical.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut versions = self
+            .historical
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let published = self.published.load();
-        if !published.is_v2() { return; }
+        if !published.is_v2() {
+            return;
+        }
         let size = tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire);
-        if size > 0 && self.data.cache_capacity() != size { self.data.set_cache_capacity(size); }
+        if size > 0 && self.data.cache_capacity() != size {
+            self.data.set_cache_capacity(size);
+        }
         let mut schema = (**published).clone();
         schema.set_schema_ts(ts);
         let schema = Arc::new(schema);
@@ -270,7 +316,10 @@ impl InfoCache {
 
     /// An adapter over the historical cache's `insert_empty_schema_version`.
     pub fn insert_empty_schema_version(&self, version: i64) {
-        self.historical.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert_empty_schema_version(version);
+        self.historical
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert_empty_schema_version(version);
     }
 
     /// Go's loader building one version's `InfoSchema`.
@@ -368,11 +417,17 @@ impl InfoCache {
     {
         let version = crate::catalog_reload::get_schema_version_with_non_empty_diff(snapshot)?;
         let start_ts = snapshot.start_ts();
-        let mut schema_ts = if version > 0 { snapshot.schema_commit_ts(version).unwrap_or(0) } else { 0 };
+        let mut schema_ts = if version > 0 {
+            snapshot.schema_commit_ts(version).unwrap_or(0)
+        } else {
+            0
+        };
         if schema_ts == 0 && version > 0 {
             let store = self.gc_store.read().unwrap().clone();
             if let Some(store) = store {
-                schema_ts = tidb_meta::transaction::get_schema_diff_commit_ts(&*store, version, start_ts).unwrap_or(0);
+                schema_ts =
+                    tidb_meta::transaction::get_schema_diff_commit_ts(&*store, version, start_ts)
+                        .unwrap_or(0);
             }
         }
         let found = {
@@ -393,8 +448,13 @@ impl InfoCache {
                 let mut cloned = (*found).clone();
                 cloned.set_schema_ts(start_ts);
                 Arc::new(cloned)
-            } else { found };
-            self.historical.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(found.clone(), schema_ts);
+            } else {
+                found
+            };
+            self.historical
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(found.clone(), schema_ts);
             return Ok(found);
         }
         let _loading = self
@@ -410,51 +470,54 @@ impl InfoCache {
         // than `LoadSchemaDiffVersionGapThreshold` diffs ahead, is the latest
         // advanced by those diffs; otherwise (a first load, an older version,
         // a diff that cannot apply) the whole schema is read.
-        let mut loaded = if latest.schema_meta_version() != 0
-            && version > latest.schema_meta_version()
-        {
-            let reloaded = if self.cross_ks {
-                crate::catalog_reload::reload_cross_ks_catalog(snapshot, &latest, &self.legacy_next_gen)?
-            } else {
-                crate::catalog_reload::reload_cluster_catalog(
-                    snapshot,
-                    &latest,
-                    self.row_ids
-                        .read()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .as_deref(),
-                )?
-            };
-            match reloaded {
-                crate::catalog_reload::ReloadedCatalog::Cached { catalog }
-                | crate::catalog_reload::ReloadedCatalog::Diffs { catalog, .. }
-                | crate::catalog_reload::ReloadedCatalog::Full { catalog, .. } => catalog,
-                // The version and the reload's needed version come from one
-                // snapshot, so this is the latest image itself, published by
-                // another loader since the cache lookup: Go's `GetByVersion`
-                // hit, with a V2 reader at this load's timestamp.
-                crate::catalog_reload::ReloadedCatalog::Unchanged { .. } => {
-                    let mut image = (*latest).clone();
-                    if image.is_v2() {
-                        image.set_schema_ts(start_ts);
+        let mut loaded =
+            if latest.schema_meta_version() != 0 && version > latest.schema_meta_version() {
+                let reloaded = if self.cross_ks {
+                    crate::catalog_reload::reload_cross_ks_catalog(
+                        snapshot,
+                        &latest,
+                        &self.legacy_next_gen,
+                    )?
+                } else {
+                    crate::catalog_reload::reload_cluster_catalog(
+                        snapshot,
+                        &latest,
+                        self.row_ids
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .as_deref(),
+                    )?
+                };
+                match reloaded {
+                    crate::catalog_reload::ReloadedCatalog::Cached { catalog }
+                    | crate::catalog_reload::ReloadedCatalog::Diffs { catalog, .. }
+                    | crate::catalog_reload::ReloadedCatalog::Full { catalog, .. } => catalog,
+                    // The version and the reload's needed version come from one
+                    // snapshot, so this is the latest image itself, published by
+                    // another loader since the cache lookup: Go's `GetByVersion`
+                    // hit, with a V2 reader at this load's timestamp.
+                    crate::catalog_reload::ReloadedCatalog::Unchanged { .. } => {
+                        let mut image = (*latest).clone();
+                        if image.is_v2() {
+                            image.set_schema_ts(start_ts);
+                        }
+                        return Ok(Arc::new(image));
                     }
-                    return Ok(Arc::new(image));
                 }
-            }
-        } else {
-            let mut loaded = if self.cross_ks {
-                crate::cross_ks::init_legacy_next_gen(snapshot, &self.legacy_next_gen)?;
-                crate::cross_ks::load_info_schema(snapshot)?
             } else {
-                crate::catalog_reload::load_info_schema_for_mode(snapshot, latest.is_v2())?
+                let mut loaded = if self.cross_ks {
+                    crate::cross_ks::init_legacy_next_gen(snapshot, &self.legacy_next_gen)?;
+                    crate::cross_ks::load_info_schema(snapshot)?
+                } else {
+                    crate::catalog_reload::load_info_schema_for_mode(snapshot, latest.is_v2())?
+                };
+                // The reserved counter may be ahead of the committed schema diff.
+                // Use the same effective version as the live reload owner.
+                loaded.set_schema_meta_version(version);
+                // Go shouldUseV2: historical loads retain the current implementation.
+                loaded.set_uses_infoschema_v2(latest.uses_infoschema_v2());
+                loaded
             };
-            // The reserved counter may be ahead of the committed schema diff.
-            // Use the same effective version as the live reload owner.
-            loaded.set_schema_meta_version(version);
-            // Go shouldUseV2: historical loads retain the current implementation.
-            loaded.set_uses_infoschema_v2(latest.uses_infoschema_v2());
-            loaded
-        };
         // Go shouldUseV2 applies to diff fallbacks as well as direct full loads.
         loaded.set_uses_infoschema_v2(latest.uses_infoschema_v2());
         let built = self.build(loaded, Some(&latest));
@@ -463,7 +526,9 @@ impl InfoCache {
             .historical
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for &empty in built.empty_schema_versions() { versions.insert_empty_schema_version(empty); }
+        for &empty in built.empty_schema_versions() {
+            versions.insert_empty_schema_version(empty);
+        }
         let found = versions.get_by_version(version).unwrap_or_else(|| {
             versions.insert(built.clone(), schema_ts);
             built
@@ -652,7 +717,9 @@ impl InfoCache {
             .historical
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for &empty in built.empty_schema_versions() { versions.insert_empty_schema_version(empty); }
+        for &empty in built.empty_schema_versions() {
+            versions.insert_empty_schema_version(empty);
+        }
         versions.insert(Arc::clone(&built), built.schema_commit_ts());
         versions.resize(self.capacity.load(Ordering::Relaxed));
         let current = self.published.load();
@@ -753,8 +820,9 @@ pub type CatalogReloadStatsSource = Arc<dyn Fn() -> CatalogReloadStats + Send + 
 /// publish. `Unchanged` and an error both leave the published catalog alone.
 /// Keeping the storage access outside this module is what lets the thread be
 /// tested without PD or TiKV.
-pub type ReloadPass =
-    Box<dyn FnMut(&SessionExtendedInfoSchema) -> Result<CatalogReloadPass, String> + Send + 'static>;
+pub type ReloadPass = Box<
+    dyn FnMut(&SessionExtendedInfoSchema) -> Result<CatalogReloadPass, String> + Send + 'static,
+>;
 
 /// The outcome one reload pass reports back to the thread.
 #[derive(Clone, Debug)]
@@ -879,15 +947,19 @@ impl Syncer {
                     // Go `SyncLoop`: `failpoint.Inject("disableOnTickReload",
                     // func() { failpoint.Continue() })` on the ticker arm.
                     if !nudged
-                        && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload")
-                            .is_some()
+                        && tidb_failpoint::eval(
+                            "github.com/pingcap/tidb/pkg/infoschema/issyncer/disableOnTickReload",
+                        )
+                        .is_some()
                     {
                         continue;
                     }
                     run_one_pass(&catalog, &worker_stats, &mut pass, nudged);
                     // Go `SyncLoop`: `select { case s.mdlCheckCh <- struct{}{}: default: }`.
                     let (count, waiting) = &*worker_passes;
-                    *count.lock().unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
+                    *count
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
                     waiting.notify_all();
                 }
             })
@@ -957,12 +1029,7 @@ impl Drop for Syncer {
 ///
 /// A failed read is not fatal: the previously published catalog stays in force
 /// and the next tick tries again, exactly as Go's reload loop logs and retries.
-fn run_one_pass(
-    catalog: &InfoCache,
-    stats: &StatCounters,
-    pass: &mut ReloadPass,
-    nudged: bool,
-) {
+fn run_one_pass(catalog: &InfoCache, stats: &StatCounters, pass: &mut ReloadPass, nudged: bool) {
     // `trigger` is what makes the watch leg observable from outside the
     // process: without it a prompt reload and a lucky tick look identical in
     // a log, and the live proof would be asserting nothing.
@@ -975,7 +1042,10 @@ fn run_one_pass(
         stats.failures.fetch_add(1, Ordering::AcqRel);
         tidb_logutil::bg_logger().error(
             "reload schema in loop failed",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str("mock reload failed".to_owned()))],
+            &[tidb_log::Field::new(
+                "error",
+                tidb_log::Value::Str("mock reload failed".to_owned()),
+            )],
         );
         return;
     }
@@ -1037,8 +1107,27 @@ mod tests {
     fn v2_reader_timestamps_feed_the_reporting_cache() {
         struct Empty;
         impl tidb_infoschema::infoschema_v2::TableLoader for Empty {
-            fn load_table(&self, _: i64, _: i64, _: u64) -> Result<tidb_infoschema::infoschema_v2::CachedTable, tidb_infoschema::cluster_catalog::ClusterCatalogError> { panic!("no tables") }
-            fn list_tables(&self, _: i64, _: u64) -> Result<Vec<tidb_model::GoShared<tidb_model::TableInfo>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> { Ok(vec![]) }
+            fn load_table(
+                &self,
+                _: i64,
+                _: i64,
+                _: u64,
+            ) -> Result<
+                tidb_infoschema::infoschema_v2::CachedTable,
+                tidb_infoschema::cluster_catalog::ClusterCatalogError,
+            > {
+                panic!("no tables")
+            }
+            fn list_tables(
+                &self,
+                _: i64,
+                _: u64,
+            ) -> Result<
+                Vec<tidb_model::GoShared<tidb_model::TableInfo>>,
+                tidb_infoschema::cluster_catalog::ClusterCatalogError,
+            > {
+                Ok(vec![])
+            }
         }
         let cache = InfoCache::new(catalog_at(7));
         let data = cache.data.clone();
@@ -1052,14 +1141,21 @@ mod tests {
         let old = cache.get_latest();
         // Timestamps within `tidb_gc_max_wait_time` of the reporting round.
         let ts = |secs_ago: u64| {
-            tikv_client::oracle::go_time_to_ts(std::time::SystemTime::now() - Duration::from_secs(secs_ago))
+            tikv_client::oracle::go_time_to_ts(
+                std::time::SystemTime::now() - Duration::from_secs(secs_ago),
+            )
         };
         let (now, newer) = (ts(0), ts(10));
         cache.refresh_snapshot_ts(newer);
         assert_eq!(cache.get_latest().schema_ts(), newer);
         assert_eq!(old.schema_ts(), 42);
         cache.get_and_reset_recent_info_schema_ts(now);
-        cache.get_latest().v2().unwrap().schema_table_infos("absent").unwrap();
+        cache
+            .get_latest()
+            .v2()
+            .unwrap()
+            .schema_table_infos("absent")
+            .unwrap();
         assert_eq!(cache.get_and_reset_recent_info_schema_ts(now), newer);
         // A reader older than `tidb_gc_max_wait_time` no longer reports.
         old.v2().unwrap().schema_table_infos("absent").unwrap();
@@ -1075,18 +1171,45 @@ mod tests {
     fn expired_and_zero_ts_readers_do_not_hide_eligible_ones() {
         struct Empty;
         impl tidb_infoschema::infoschema_v2::TableLoader for Empty {
-            fn load_table(&self, _: i64, _: i64, _: u64) -> Result<tidb_infoschema::infoschema_v2::CachedTable, tidb_infoschema::cluster_catalog::ClusterCatalogError> { panic!("no tables") }
-            fn list_tables(&self, _: i64, _: u64) -> Result<Vec<tidb_model::GoShared<tidb_model::TableInfo>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> { Ok(vec![]) }
+            fn load_table(
+                &self,
+                _: i64,
+                _: i64,
+                _: u64,
+            ) -> Result<
+                tidb_infoschema::infoschema_v2::CachedTable,
+                tidb_infoschema::cluster_catalog::ClusterCatalogError,
+            > {
+                panic!("no tables")
+            }
+            fn list_tables(
+                &self,
+                _: i64,
+                _: u64,
+            ) -> Result<
+                Vec<tidb_model::GoShared<tidb_model::TableInfo>>,
+                tidb_infoschema::cluster_catalog::ClusterCatalogError,
+            > {
+                Ok(vec![])
+            }
         }
         let cache = InfoCache::new(catalog_at(7));
         let now = std::time::SystemTime::now();
         let now_ts = tikv_client::oracle::go_time_to_ts(now);
         cache.get_and_reset_recent_info_schema_ts(now_ts);
         let read = |ts| {
-            tidb_infoschema::infoschema_v2::InfoSchemaV2::new(cache.data.clone(), Arc::new(Empty), 7, ts).table_item_by_id(1)
+            tidb_infoschema::infoschema_v2::InfoSchemaV2::new(
+                cache.data.clone(),
+                Arc::new(Empty),
+                7,
+                ts,
+            )
+            .table_item_by_id(1)
         };
         let max_wait = tidb_vardef::GC_MAX_WAIT_TIME.load(Ordering::Acquire) as u64;
-        read(tikv_client::oracle::go_time_to_ts(now - Duration::from_secs(max_wait + 60)));
+        read(tikv_client::oracle::go_time_to_ts(
+            now - Duration::from_secs(max_wait + 60),
+        ));
         read(0);
         let eligible = tikv_client::oracle::go_time_to_ts(now - Duration::from_secs(10));
         read(eligible);
@@ -1100,7 +1223,8 @@ mod tests {
             fn get(
                 &mut self,
                 key: &[u8],
-            ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+            ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError>
+            {
                 Ok(Some(if key == tidb_meta::key::schema_version_kv_key() {
                     b"7".to_vec()
                 } else {
@@ -1141,7 +1265,8 @@ mod tests {
             fn get(
                 &mut self,
                 key: &[u8],
-            ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+            ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError>
+            {
                 if key == tidb_meta::key::schema_version_kv_key() {
                     return Ok(Some(self.version.to_string().into_bytes()));
                 }
@@ -1171,7 +1296,11 @@ mod tests {
         let loaded = shared.load_with_ts(&mut snapshot, 16).unwrap();
         assert_eq!(loaded.schema_meta_version(), 12);
         assert_eq!(snapshot.scans, 0, "the diffs advance the latest schema");
-        assert_eq!(shared.get_latest().schema_meta_version(), 10, "a load never publishes");
+        assert_eq!(
+            shared.get_latest().schema_meta_version(),
+            10,
+            "a load never publishes"
+        );
     }
 
     #[test]
@@ -1184,7 +1313,8 @@ mod tests {
             fn get(
                 &mut self,
                 key: &[u8],
-            ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+            ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError>
+            {
                 Ok(Some(if key == tidb_meta::key::schema_version_kv_key() {
                     self.version.to_string().into_bytes()
                 } else {
@@ -1229,7 +1359,8 @@ mod tests {
             fn get(
                 &mut self,
                 key: &[u8],
-            ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+            ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError>
+            {
                 if key == tidb_meta::key::schema_version_kv_key() {
                     Ok(Some(self.version.to_string().into_bytes()))
                 } else {
@@ -1278,7 +1409,8 @@ mod tests {
         );
         assert_eq!(shared.get_latest().schema_meta_version(), 10);
         assert_eq!(
-            old.schema_meta_version(), 7,
+            old.schema_meta_version(),
+            7,
             "eviction does not invalidate an active reader"
         );
         snapshot.version = 7;
@@ -1343,17 +1475,46 @@ mod tests {
     fn empty_schema_diffs_advance_a_v2_image_without_loading_tables() {
         struct NoTables;
         impl tidb_infoschema::infoschema_v2::TableLoader for NoTables {
-            fn load_table(&self, _: i64, _: i64, _: u64) -> Result<tidb_infoschema::infoschema_v2::CachedTable, tidb_infoschema::cluster_catalog::ClusterCatalogError> { panic!("an empty diff loads no table") }
-            fn list_tables(&self, _: i64, _: u64) -> Result<Vec<tidb_model::GoShared<tidb_model::TableInfo>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> { panic!("an empty diff lists no table") }
+            fn load_table(
+                &self,
+                _: i64,
+                _: i64,
+                _: u64,
+            ) -> Result<
+                tidb_infoschema::infoschema_v2::CachedTable,
+                tidb_infoschema::cluster_catalog::ClusterCatalogError,
+            > {
+                panic!("an empty diff loads no table")
+            }
+            fn list_tables(
+                &self,
+                _: i64,
+                _: u64,
+            ) -> Result<
+                Vec<tidb_model::GoShared<tidb_model::TableInfo>>,
+                tidb_infoschema::cluster_catalog::ClusterCatalogError,
+            > {
+                panic!("an empty diff lists no table")
+            }
         }
         struct Snapshot;
         impl tidb_infoschema::cluster_catalog::MetaSnapshot for Snapshot {
-            fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+            fn get(
+                &mut self,
+                key: &[u8],
+            ) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError>
+            {
                 // Version 12 with no diff at 12 or 11: Go's
                 // `getSchemaVersionWithNonEmptyDiff` loads 11, an empty diff.
                 Ok((key == tidb_meta::key::schema_version_kv_key()).then(|| b"12".to_vec()))
             }
-            fn scan_prefix(&mut self, _: &[u8]) -> Result<tidb_infoschema::cluster_catalog::MetaPairs, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+            fn scan_prefix(
+                &mut self,
+                _: &[u8],
+            ) -> Result<
+                tidb_infoschema::cluster_catalog::MetaPairs,
+                tidb_infoschema::cluster_catalog::ClusterCatalogError,
+            > {
                 panic!("an empty diff scans no metadata")
             }
         }
@@ -1384,12 +1545,7 @@ mod tests {
     }
 
     fn catalog_at(version: i64) -> SessionExtendedInfoSchema {
-        SessionExtendedInfoSchema::init_with_db_infos(
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            version,
-        )
+        SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), version)
     }
 
     #[test]

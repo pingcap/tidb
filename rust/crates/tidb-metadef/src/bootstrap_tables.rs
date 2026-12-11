@@ -431,7 +431,8 @@ pub const BOOTSTRAP_TABLES: &[BootstrapTable] = &[
 
 /// Go `versionedBootstrapSchema.nextGenOnly`: the [`BOOTSTRAP_TABLES`] the
 /// classic `doDDLWorks` skips.
-pub const NEXT_GEN_ONLY_BOOTSTRAP_TABLES: &[&str] = &[TIDB_STORAGE_CLASS_TRANSITION_HISTORY_TABLE_NAME];
+pub const NEXT_GEN_ONLY_BOOTSTRAP_TABLES: &[&str] =
+    &[TIDB_STORAGE_CLASS_TRANSITION_HISTORY_TABLE_NAME];
 
 #[cfg(test)]
 mod source_tests {

@@ -30,16 +30,20 @@
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 
-use tidb_protocol::PacketReader;
-use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_QUIT;
-use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_parser::auth::hash_password_with_salt_bytes;
-use tidb_server::{serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
 use tidb_privilege::{encode_password_for_plugin, PluginCredential};
+use tidb_protocol::PacketReader;
+use tidb_protocol::PacketWriter;
+use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
+use tidb_server::command::COM_QUIT;
+use tidb_server::{
+    serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation,
+    ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory,
+    SessionContext,
+};
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
@@ -89,10 +93,8 @@ fn write_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
 }
 
 fn handshake_response(user: &str, plugin: &str, auth: &[u8]) -> Vec<u8> {
-    let capabilities = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_DEPRECATE_EOF;
+    let capabilities =
+        CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_DEPRECATE_EOF;
     let mut response = Vec::new();
     response.extend_from_slice(&capabilities.to_le_bytes());
     response.extend_from_slice(&(DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
@@ -112,13 +114,17 @@ fn handshake_response(user: &str, plugin: &str, auth: &[u8]) -> Vec<u8> {
 fn store_with(user: &str, plugin: &str, password: Option<&str>) -> ConfiguredUserStore {
     let credential = password.map_or(PluginCredential::None, PluginCredential::By);
     let stored = encode_password_for_plugin(plugin, &credential).expect("a valid credential");
-    ConfiguredUserStore::from_accounts(registry_from_user_rows([LoadedUser::new(user, "%", plugin, &stored)]))
+    ConfiguredUserStore::from_accounts(registry_from_user_rows([LoadedUser::new(
+        user, "%", plugin, &stored,
+    )]))
 }
 
 fn store_with_password_bytes(user: &str, plugin: &str, password: &[u8]) -> ConfiguredUserStore {
     let stored = hash_password_with_salt_bytes(password, b"source-compatible-20", plugin);
     let stored = String::from_utf8(stored).expect("authentication strings are ASCII");
-    ConfiguredUserStore::from_accounts(registry_from_user_rows([LoadedUser::new(user, "%", plugin, &stored)]))
+    ConfiguredUserStore::from_accounts(registry_from_user_rows([LoadedUser::new(
+        user, "%", plugin, &stored,
+    )]))
 }
 
 struct Wire {
@@ -135,7 +141,11 @@ fn open(address: std::net::SocketAddr, user: &str, client_plugin: &str, auth: &[
     reader.set_sequence(0);
     let greeting = reader.read_packet().unwrap();
     assert_eq!(greeting[0], 10, "protocol 10 greeting");
-    write_packet(&mut client, 1, &handshake_response(user, client_plugin, auth));
+    write_packet(
+        &mut client,
+        1,
+        &handshake_response(user, client_plugin, auth),
+    );
     reader.set_sequence(2);
     Wire { client, reader }
 }
@@ -251,11 +261,8 @@ fn an_sm3_account_authenticates_through_the_same_exchange() {
 #[test]
 fn an_arbitrary_byte_password_authenticates_without_utf8_narrowing() {
     let password = b"not-utf8-\xff";
-    let (address, _factory, worker) = serve(store_with_password_bytes(
-        "bytes",
-        CACHING_SHA2,
-        password,
-    ));
+    let (address, _factory, worker) =
+        serve(store_with_password_bytes("bytes", CACHING_SHA2, password));
     let mut wire = open(address, "bytes", NATIVE, b"ignored");
     let switch = AuthSwitchRequest::parse_payload(&wire.reader.read_packet().unwrap()).unwrap();
     assert_eq!(switch.client_plugin, CACHING_SHA2);
@@ -327,6 +334,9 @@ fn an_empty_hashing_response_skips_the_full_auth_exchange() {
     let reply = wire.reader.read_packet().unwrap();
     assert_eq!(reply[0], 0xff, "never a fastAuthFail: {reply:?}");
     assert_eq!(u16::from_le_bytes([reply[1], reply[2]]), 1045);
-    assert_eq!(worker.join().unwrap().exit, ConnectionExit::AuthenticationRejected);
+    assert_eq!(
+        worker.join().unwrap().exit,
+        ConnectionExit::AuthenticationRejected
+    );
     assert!(factory.contexts.lock().unwrap().is_empty());
 }

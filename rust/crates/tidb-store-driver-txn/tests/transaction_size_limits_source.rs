@@ -15,12 +15,12 @@
 // Global size settings must be isolated from parallel transaction fixtures.
 
 // Runs on jemalloc, as the server binary does.
-use tidb_jemalloc as _;
 use std::sync::Arc;
-use tidb_store_driver_txn::TikvTransactionError;
-use tidb_store_driver_txn::transaction::client::TikvTxn;
+use tidb_jemalloc as _;
 use tidb_kv::Key;
 use tidb_store_driver_txn::driver::tikv_mem_buffer::TikvMemBufferError;
+use tidb_store_driver_txn::transaction::client::TikvTxn;
+use tidb_store_driver_txn::TikvTransactionError;
 use tikv_client::{PdClient, Transaction, TransactionOptions};
 
 #[test]
@@ -34,12 +34,16 @@ fn driver_captures_configured_byte_limits_at_begin() {
     let total = tidb_kv::txn_total_size_limit();
     tidb_kv::set_txn_entry_size_limit(12);
     tidb_kv::set_txn_total_size_limit(20);
-    let mut txn = txn_on(&pd, &runtime, Transaction::new(
+    let mut txn = txn_on(
+        &pd,
+        &runtime,
+        Transaction::new(
             ts,
             pd.clone(),
             TransactionOptions::new_optimistic(),
             tikv_client::request::Keyspace::Disable,
-        ));
+        ),
+    );
     tidb_kv::set_txn_entry_size_limit(entry);
     tidb_kv::set_txn_total_size_limit(total);
     let error = txn
@@ -72,5 +76,8 @@ fn txn_on<S: PdClient>(
             tikv_client::Config::default(),
         ))
         .expect("a store over the mock PD");
-    TikvTxn::new_tikv_txn(&tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store), transaction)
+    TikvTxn::new_tikv_txn(
+        &tidb_kv::driver::tikv_store::TikvStore::new(runtime.clone(), store),
+        transaction,
+    )
 }

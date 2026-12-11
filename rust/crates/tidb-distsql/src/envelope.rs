@@ -211,7 +211,8 @@ impl RequestEnvelope {
             .and_then(|index| self.executors.get(index))
             .is_some_and(|executor| executor.kind == ExecutorKind::IndexLookup);
         let scan_limit = self.executors.len() == 2
-            && row_count_upper_bound.is_none_or(|bound| second.limit.is_some_and(|limit| bound > limit));
+            && row_count_upper_bound
+                .is_none_or(|bound| second.limit.is_some_and(|limit| bound > limit));
         (small_limit && (scan_limit || (self.executors.len() > 2 && index_lookup_pushdown)))
             .then_some(partition_count.max(1) as u64)
     }
@@ -219,7 +220,12 @@ impl RequestEnvelope {
     /// Applies the only DAG rule owned by Go `Build` itself.
     #[must_use]
     pub fn build_concurrency(&self, current: u64, default_concurrency: u64) -> u64 {
-        build_dag_concurrency(self.is_single_scan(), self.keep_order, current, default_concurrency)
+        build_dag_concurrency(
+            self.is_single_scan(),
+            self.keep_order,
+            current,
+            default_concurrency,
+        )
     }
 
     pub(crate) fn is_single_scan(&self) -> bool {
@@ -242,8 +248,10 @@ pub(crate) fn build_dag_concurrency(
     if single_scan && keep_order && current == default_concurrency {
         // When the concurrency is too small, Go's TestCoprocessorOOMAction
         // can't trigger the OOM condition.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/distsql/testRateLimitActionMockConsumeAndAssert")
-            .is_some_and(|val| val.bool())
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/distsql/testRateLimitActionMockConsumeAndAssert",
+        )
+        .is_some_and(|val| val.bool())
         {
             return current;
         }

@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_unistore_tikv::mvcc_store::MvccStore;
 use super::*;
 use std::io::Read;
 use tidb_proto::{KvrpcMutation, KvrpcOp};
+use tidb_unistore_tikv::mvcc_store::MvccStore;
 
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len())
@@ -31,11 +31,9 @@ fn hex(s: &[u8]) -> String {
 #[test]
 fn region_group_matches_go_coprocessor_responses() {
     let mut data = String::new();
-    flate2::read::GzDecoder::new(
-        include_bytes!("../testdata/region-group-go.tsv.gz").as_slice(),
-    )
-    .read_to_string(&mut data)
-    .unwrap();
+    flate2::read::GzDecoder::new(include_bytes!("../testdata/region-group-go.tsv.gz").as_slice())
+        .read_to_string(&mut data)
+        .unwrap();
     assert_eq!(data.lines().count(), 11232);
     let previous = tidb_datatype::new_collation_enabled();
     tidb_datatype::set_new_collation_enabled_for_test(true);

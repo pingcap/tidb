@@ -17,15 +17,30 @@ fn hash_routing_and_qualified_delete() {
         .run("insert into t values (0), (1), (2), (3), (4), (5), (6)")
         .unwrap();
 
-    assert_eq!(rows(&mut session, "select a from t partition (p0) order by a"), "0;3;6");
-    assert_eq!(rows(&mut session, "select a from t partition (p1) order by a"), "1;4");
-    assert_eq!(rows(&mut session, "select a from t partition (p2) order by a"), "2;5");
-    assert_eq!(rows(&mut session, "select a from t order by a"), "0;1;2;3;4;5;6");
+    assert_eq!(
+        rows(&mut session, "select a from t partition (p0) order by a"),
+        "0;3;6"
+    );
+    assert_eq!(
+        rows(&mut session, "select a from t partition (p1) order by a"),
+        "1;4"
+    );
+    assert_eq!(
+        rows(&mut session, "select a from t partition (p2) order by a"),
+        "2;5"
+    );
+    assert_eq!(
+        rows(&mut session, "select a from t order by a"),
+        "0;1;2;3;4;5;6"
+    );
 
     let removed = match session.run("delete from t partition (p1)").unwrap() {
         tidb_session::StmtResult::Affected(count) => count,
         other => panic!("expected affected, got {other:?}"),
     };
     assert_eq!(removed, 2, "p1 holds rows 1 and 4");
-    assert_eq!(rows(&mut session, "select a from t order by a"), "0;2;3;5;6");
+    assert_eq!(
+        rows(&mut session, "select a from t order by a"),
+        "0;2;3;5;6"
+    );
 }

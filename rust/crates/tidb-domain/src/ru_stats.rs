@@ -824,7 +824,10 @@ mod tests {
         let now = move || at;
         let mut slept = Vec::new();
         let wait = request_units_writer_round(&mut writer, &now, false, |d| slept.push(d));
-        assert!(writer.deps.statements.borrow().is_empty(), "a non-owner issues no SQL");
+        assert!(
+            writer.deps.statements.borrow().is_empty(),
+            "a non-owner issues no SQL"
+        );
         assert!(slept.is_empty(), "a non-owner never enters the retry sleep");
         // The 24h boundary at 13:30 UTC is that day's 00:00; the next wake is
         // the following midnight, 10h30m away.
@@ -855,7 +858,9 @@ mod tests {
             MAX_RETRY_COUNT as usize,
             "one sleep between each of Go's attempts"
         );
-        assert!(slept.iter().all(|d| *d == std::time::Duration::from_secs(1)));
+        assert!(slept
+            .iter()
+            .all(|d| *d == std::time::Duration::from_secs(1)));
         assert_eq!(wait, std::time::Duration::from_secs(18 * 3600));
     }
 
@@ -954,11 +959,7 @@ mod tests {
             expect(10, 45)
         );
         assert_eq!(
-            get_last_expected_time_tz(
-                &at(tz, 2023, 12, 28, 10, 45, 0),
-                Duration::minutes(5),
-                &tz
-            ),
+            get_last_expected_time_tz(&at(tz, 2023, 12, 28, 10, 45, 0), Duration::minutes(5), &tz),
             expect(10, 45)
         );
         assert_eq!(
@@ -1046,7 +1047,11 @@ mod tests {
         let _ = get_last_expected_time_tz(&at(tz, 2023, 12, 28, 1, 0, 0), Duration::zero(), &tz);
     }
 
-    fn writer<Z: TimeZone>(deps: MockDeps, start: DateTime<Z>, tz: Z) -> RuStatsWriter<MockDeps, Z> {
+    fn writer<Z: TimeZone>(
+        deps: MockDeps,
+        start: DateTime<Z>,
+        tz: Z,
+    ) -> RuStatsWriter<MockDeps, Z> {
         RuStatsWriter::new(deps, start, tz)
     }
 
@@ -1287,7 +1292,11 @@ mod tests {
         GroupRuStats {
             id,
             name: name.to_owned(),
-            ru_consumption: Some(Consumption { rru, wru, ..Default::default() }),
+            ru_consumption: Some(Consumption {
+                rru,
+                wru,
+                ..Default::default()
+            }),
         }
     }
 
@@ -1396,11 +1405,19 @@ mod tests {
             groups: RefCell::new(vec![
                 ResourceGroupWithRuStats {
                     name: "DEFAULT".to_owned(),
-                    ru_stats: Some(Consumption { rru: 1.0, wru: 2.0, ..Default::default() }),
+                    ru_stats: Some(Consumption {
+                        rru: 1.0,
+                        wru: 2.0,
+                        ..Default::default()
+                    }),
                 },
                 ResourceGroupWithRuStats {
                     name: "gone".to_owned(),
-                    ru_stats: Some(Consumption { rru: 9.0, wru: 9.0, ..Default::default() }),
+                    ru_stats: Some(Consumption {
+                        rru: 9.0,
+                        wru: 9.0,
+                        ..Default::default()
+                    }),
                 },
             ]),
             infoschema: vec![ResourceGroupInfo {
@@ -1416,7 +1433,11 @@ mod tests {
             vec![GroupRuStats {
                 id: 1,
                 name: "default".to_owned(),
-                ru_consumption: Some(Consumption { rru: 1.0, wru: 2.0, ..Default::default() }),
+                ru_consumption: Some(Consumption {
+                    rru: 1.0,
+                    wru: 2.0,
+                    ..Default::default()
+                }),
             }]
         );
     }

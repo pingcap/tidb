@@ -229,7 +229,8 @@ pub struct JoinRowCounter {
 impl JoinRowCounter {
     /// Go `joinRowCounter.resetJoinedRows`.
     pub fn reset_joined_rows(&mut self, enabled: bool) {
-        self.joined_rows = enabled.then(tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats::default);
+        self.joined_rows =
+            enabled.then(tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats::default);
     }
 
     /// Go `joinRowCounter.addJoinedRow`.
@@ -669,7 +670,9 @@ impl<C: Columns + Clone + Send + 'static> Joiner for SemiJoiner<C> {
                 budget -= 1;
             }
             // Go's deferred `addJoinedRows(initialRemainCap - numToAppend)`.
-            self.base.counter.add_joined_rows(joined_rows_of(initial_remain_cap - budget));
+            self.base
+                .counter
+                .add_joined_rows(joined_rows_of(initial_remain_cap - budget));
             return Ok(());
         }
         while budget > 0 {
@@ -990,7 +993,9 @@ impl<C: Columns + Clone + Send + 'static> Joiner for LeftOuterSemiJoiner<C> {
                 budget -= 1;
             }
             // Go's deferred `addJoinedRows(initialRemainCap - numToAppend)`.
-            self.base.counter.add_joined_rows(joined_rows_of(initial_remain_cap - budget));
+            self.base
+                .counter
+                .add_joined_rows(joined_rows_of(initial_remain_cap - budget));
             return Ok(());
         }
         while budget > 0 {
@@ -1225,7 +1230,9 @@ impl<C: Columns + Clone + Send + 'static> Joiner for AntiLeftOuterSemiJoiner<C> 
                 budget -= 1;
             }
             // Go's deferred `addJoinedRows(initialRemainCap - numToAppend)`.
-            self.base.counter.add_joined_rows(joined_rows_of(initial_remain_cap - budget));
+            self.base
+                .counter
+                .add_joined_rows(joined_rows_of(initial_remain_cap - budget));
             return Ok(());
         }
         while budget > 0 {

@@ -42,20 +42,20 @@
 
 mod ver1;
 
-use tidb_planner_property::stats_info::HistCollExt as _;
-use tidb_planner_cardinality::row_size::RowSizeColumn;
-use tidb_planner_costusage::{CostVer2, PlanCostOption};
-use tidb_planner_core_operator_physicalop::PhysicalPlan;
-use tidb_planner_core_base::PlanError;
 use crate::plan_cost_ver2::{
     exchange_receiver_cost, filter_cost, hash_agg_cost, hash_join_cost, index_join_cost,
     merge_join_cost, net_cost, projection_cost, sort_cost, stream_agg_cost, top_n_cost,
     CostFactorVars, CostSessionOpts, HashAggInput, HashJoinInput, IndexJoinInput, NetOwner,
     Ver2Factors,
 };
-use tidb_planner_core_operator_physicalop::task::Task;
-use tidb_planner_property::task_type::TaskType;
 use tidb_expr::column::Column;
+use tidb_planner_cardinality::row_size::RowSizeColumn;
+use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_physicalop::task::Task;
+use tidb_planner_core_operator_physicalop::PhysicalPlan;
+use tidb_planner_costusage::{CostVer2, PlanCostOption};
+use tidb_planner_property::stats_info::HistCollExt as _;
+use tidb_planner_property::task_type::TaskType;
 
 use super::dispatch::TaskCoster;
 
@@ -92,7 +92,8 @@ pub struct Ver2Coster {
     ver1: Option<crate::plan_cost_ver1::Ver1Factors>,
     // Go stores costs on physical nodes. EXPLAIN uses a temporary cache over
     // its immutable retained tree so child rendering reuses recursive costs.
-    explain_costs: Option<std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, CostVer2>>>>,
+    explain_costs:
+        Option<std::rc::Rc<std::cell::RefCell<std::collections::HashMap<usize, CostVer2>>>>,
 }
 
 impl TaskCoster for Ver2Coster {
@@ -143,7 +144,9 @@ impl TaskCoster for Ver2Coster {
                         // means indexPlanFinished is false".
                         None => partial_cost(),
                         Some(plan) => {
-                            let index_partial_cost = if cop.index_plan_finished && !cop.idx_merge_part_plans.is_empty() {
+                            let index_partial_cost = if cop.index_plan_finished
+                                && !cop.idx_merge_part_plans.is_empty()
+                            {
                                 partial_cost()
                             } else {
                                 0.0
@@ -196,7 +199,11 @@ impl Ver2Coster {
     /// The statement's `tidb_opt_prefer_range_scan` and `StmtCtx.IndexForce`,
     /// which Go's `getTableScanPenalty` reads at cost time.
     #[must_use]
-    pub fn with_scan_penalty_vars(mut self, allow_prefer_range_scan: bool, index_force: bool) -> Self {
+    pub fn with_scan_penalty_vars(
+        mut self,
+        allow_prefer_range_scan: bool,
+        index_force: bool,
+    ) -> Self {
         self.allow_prefer_range_scan = allow_prefer_range_scan;
         self.index_force = index_force;
         self
@@ -252,7 +259,8 @@ impl Ver2Coster {
     fn recalculates(&self) -> bool {
         self.cost_option().is_some_and(|option| {
             option.cost_flag()
-                & (tidb_planner_costusage::COST_FLAG_RECALCULATE | tidb_planner_costusage::COST_FLAG_TRACE)
+                & (tidb_planner_costusage::COST_FLAG_RECALCULATE
+                    | tidb_planner_costusage::COST_FLAG_TRACE)
                 != 0
         })
     }
@@ -264,7 +272,6 @@ impl Ver2Coster {
         self.cost_option = Some(option);
         self
     }
-
 
     fn rows(plan: &PhysicalPlan) -> f64 {
         crate::plan_cost_ver2::cardinality(plan.stats_info().map_or(1.0, |stats| stats.row_count()))
@@ -375,7 +382,9 @@ impl Ver2Coster {
         }
         // Go `getPlanCost`: version 1 unless the session runs version 2.
         let cost = match &self.ver1 {
-            Some(factors) => tidb_planner_costusage::cost_ver2_of_value(self.price_ver1(plan, task_type, factors)),
+            Some(factors) => tidb_planner_costusage::cost_ver2_of_value(
+                self.price_ver1(plan, task_type, factors),
+            ),
             None => self.price_uncached(plan, task_type, is_child_of_inl),
         };
         if let Some(cache) = &self.explain_costs {
@@ -410,14 +419,17 @@ impl Ver2Coster {
                             .filter(|column| column.id != crate::plan_builder::EXTRA_COMMIT_TS_ID),
                         plan.stats_info()
                             .and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll)
-                .map(std::convert::AsRef::as_ref),
+                            .map(std::convert::AsRef::as_ref),
                     )
                 };
                 if scan.store_type == tidb_kv::store_type::StoreType::TiFlash {
                     // Go: "late materialization cost = lmRowSize * scanFactor
                     // * totalRowCount + restRowSize * scanFactor * rows *
                     // lateMaterializationFactor".
-                    let late_materialization = (!scan.late_materialization_filter_condition.is_empty()).then(|| {
+                    let late_materialization = (!scan
+                        .late_materialization_filter_condition
+                        .is_empty())
+                    .then(|| {
                         let cols = tidb_expr::simple_expr::extract_columns_from_expressions(
                             &scan.late_materialization_filter_condition,
                             None,
@@ -492,7 +504,7 @@ impl Ver2Coster {
                         scan.cost_columns.iter(),
                         plan.stats_info()
                             .and_then(tidb_planner_property::stats_info::StatsInfo::hist_coll)
-                .map(std::convert::AsRef::as_ref),
+                            .map(std::convert::AsRef::as_ref),
                     )
                 },
                 self.factors.task_scan(
@@ -501,7 +513,11 @@ impl Ver2Coster {
                     task_type,
                     scan.desc,
                 ),
-                if scan.range_info.is_empty() { scan.ranges.len() } else { 0 },
+                if scan.range_info.is_empty() {
+                    scan.ranges.len()
+                } else {
+                    0
+                },
                 self.session_factors.index_scan,
                 Some(scan.index_id),
             ),
@@ -557,8 +573,11 @@ impl Ver2Coster {
                         crate::plan_cost_ver2::MPP_ENFORCED_DISCOUNT,
                     );
                 }
-                let cost = tidb_planner_costusage::mul_cost_ver2(&cost, self.session_factors.table_reader);
-                crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_TABLE_READER_COST_FACTOR);
+                let cost =
+                    tidb_planner_costusage::mul_cost_ver2(&cost, self.session_factors.table_reader);
+                crate::plan_cost_ver2::record_relevant_opt_var(
+                    tidb_vardef::tidb_vars::TIDB_OPT_TABLE_READER_COST_FACTOR,
+                );
                 cost
             }
             PhysicalPlan::ExchangeReceiver(_receiver) => {
@@ -694,10 +713,15 @@ impl Ver2Coster {
                     .is_some_and(|limit| table_rows <= limit.count as f64)
                 {
                     cost = tidb_planner_costusage::mul_cost_ver2(&cost, self.session_factors.limit);
-                    crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_LIMIT_COST_FACTOR);
+                    crate::plan_cost_ver2::record_relevant_opt_var(
+                        tidb_vardef::tidb_vars::TIDB_OPT_LIMIT_COST_FACTOR,
+                    );
                 }
-                let cost = tidb_planner_costusage::mul_cost_ver2(&cost, self.session_factors.index_lookup);
-                crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_INDEX_LOOKUP_COST_FACTOR);
+                let cost =
+                    tidb_planner_costusage::mul_cost_ver2(&cost, self.session_factors.index_lookup);
+                crate::plan_cost_ver2::record_relevant_opt_var(
+                    tidb_vardef::tidb_vars::TIDB_OPT_INDEX_LOOKUP_COST_FACTOR,
+                );
                 cost
             }
             PhysicalPlan::IndexReader(reader) => {
@@ -724,8 +748,11 @@ impl Ver2Coster {
                     ]),
                     self.session.distsql_scan_concurrency,
                 );
-                let cost = tidb_planner_costusage::mul_cost_ver2(&cost, self.session_factors.index_reader);
-                crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_INDEX_READER_COST_FACTOR);
+                let cost =
+                    tidb_planner_costusage::mul_cost_ver2(&cost, self.session_factors.index_reader);
+                crate::plan_cost_ver2::record_relevant_opt_var(
+                    tidb_vardef::tidb_vars::TIDB_OPT_INDEX_READER_COST_FACTOR,
+                );
                 cost
             }
             // `getPlanCostVer24PhysicalIndexMergeReader`: every partial and
@@ -1194,14 +1221,17 @@ impl Ver2Coster {
     }
 }
 
-
 /// Go `getNumberOfRanges` (`plan_cost_ver2.go:918`): the ranges every scan
 /// under a plan reads, which the index join's seeking cost multiplies by its
 /// build rows. A lookup's table side carries no ranges of its own.
 fn number_of_ranges(plan: &PhysicalPlan) -> usize {
     match plan {
-        PhysicalPlan::TableReader(reader) => reader.table_plan.as_deref().map_or(0, number_of_ranges),
-        PhysicalPlan::IndexReader(reader) => reader.index_plan.as_deref().map_or(0, number_of_ranges),
+        PhysicalPlan::TableReader(reader) => {
+            reader.table_plan.as_deref().map_or(0, number_of_ranges)
+        }
+        PhysicalPlan::IndexReader(reader) => {
+            reader.index_plan.as_deref().map_or(0, number_of_ranges)
+        }
         PhysicalPlan::IndexLookUpReader(reader) => {
             reader.index_plan.as_deref().map_or(0, number_of_ranges)
                 + reader.table_plan.as_deref().map_or(0, number_of_ranges)
@@ -1243,15 +1273,15 @@ fn plan_is_temporary(plan: &PhysicalPlan) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_planner_core_operator_physicalop::{
-        BasePhysicalPlan, PhysicalCTE, PhysicalPlan, PointGetPlan, PhysicalTableDual,
-        PhysicalUnionAll,
-    };
-    use tidb_planner_core_base::PlanIdAllocator;
-    use tidb_planner_property::stats_info::StatsInfo;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
     use tidb_expr::schema::Schema;
+    use tidb_planner_core_base::PlanIdAllocator;
+    use tidb_planner_core_operator_physicalop::{
+        BasePhysicalPlan, PhysicalCTE, PhysicalPlan, PhysicalTableDual, PhysicalUnionAll,
+        PointGetPlan,
+    };
+    use tidb_planner_property::stats_info::StatsInfo;
 
     fn point(id: i32, access_cols: bool) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(id, "Point_Get", 0);
@@ -1284,25 +1314,38 @@ mod tests {
         let mut base = BasePhysicalPlan::with_id(1, "TableScan", 0);
         base.base.set_stats(Some(StatsInfo::new(100.0, [])));
         base.base.set_schema(Some(Schema::new(vec![Column::new(
-            1, FieldType::new(FieldTypeCode::LongLong),
+            1,
+            FieldType::new(FieldTypeCode::LongLong),
         )])));
-        let scan = PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PhysicalTableScan {
-            base,
-            ..Default::default()
-        });
-        let plan = PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PhysicalTableReader {
-            table_plan: Some(Box::new(scan)),
-            ..Default::default()
-        });
+        let scan =
+            PhysicalPlan::TableScan(tidb_planner_core_operator_physicalop::PhysicalTableScan {
+                base,
+                ..Default::default()
+            });
+        let plan =
+            PhysicalPlan::TableReader(tidb_planner_core_operator_physicalop::PhysicalTableReader {
+                table_plan: Some(Box::new(scan)),
+                ..Default::default()
+            });
         let coster = Ver2Coster::default().with_explain_cache();
         let root_cost = coster.plan_cost(&plan, TaskType::Root, false).value();
-        let PhysicalPlan::TableReader(reader) = &plan else { unreachable!() };
+        let PhysicalPlan::TableReader(reader) = &plan else {
+            unreachable!()
+        };
         let scan = reader.table_plan.as_deref().unwrap();
         let scan_key = std::ptr::from_ref(scan) as usize;
         let cached = coster.explain_costs.as_ref().unwrap().borrow()[&scan_key].value();
-        assert_eq!(coster.plan_cost(scan, TaskType::Root, false).value(), cached);
+        assert_eq!(
+            coster.plan_cost(scan, TaskType::Root, false).value(),
+            cached
+        );
         assert_eq!(coster.explain_costs.as_ref().unwrap().borrow().len(), 2);
-        assert_eq!(root_cost, Ver2Coster::default().plan_cost(&plan, TaskType::Root, false).value());
+        assert_eq!(
+            root_cost,
+            Ver2Coster::default()
+                .plan_cost(&plan, TaskType::Root, false)
+                .value()
+        );
     }
 
     #[test]
@@ -1316,19 +1359,28 @@ mod tests {
         });
         let coster = Ver2Coster::default();
         let priced = coster.plan_cost(&union, TaskType::Root, false).value();
-        let recorded = union.base().plan_cost_ver2.get().expect("recorded cost").value();
+        let recorded = union
+            .base()
+            .plan_cost_ver2
+            .get()
+            .expect("recorded cost")
+            .value();
         assert_eq!(recorded, priced);
         assert!(recorded > 0.0);
         // Go `GetPlanCostVer2`: an operator put under it after enumeration
         // (`InjectExtraProjection`) does not move the cost EXPLAIN shows.
         union.base_mut().children_mut()[1] = point(5, false);
-        assert_eq!(coster.plan_cost(&union, TaskType::Root, false).value(), recorded);
+        assert_eq!(
+            coster.plan_cost(&union, TaskType::Root, false).value(),
+            recorded
+        );
         let recalculated = coster
             .plan_cost_with_option(
                 &union,
                 TaskType::Root,
                 false,
-                *PlanCostOption::new().with_cost_flag(tidb_planner_costusage::COST_FLAG_RECALCULATE),
+                *PlanCostOption::new()
+                    .with_cost_flag(tidb_planner_costusage::COST_FLAG_RECALCULATE),
             )
             .value();
         assert_ne!(recalculated, recorded);
@@ -1341,7 +1393,8 @@ mod tests {
         let mut base = BasePhysicalPlan::with_id(1, "TableScan", 0);
         base.base.set_stats(Some(StatsInfo::new(100.0, [])));
         base.base.set_schema(Some(Schema::new(vec![Column::new(
-            1, FieldType::new(FieldTypeCode::LongLong),
+            1,
+            FieldType::new(FieldTypeCode::LongLong),
         )])));
         let scan = || {
             let mut topn_base = BasePhysicalPlan::with_id(2, "TopN", 0);
@@ -1367,8 +1420,18 @@ mod tests {
             ..Default::default()
         });
         let cost = coster.task_cost(&cop).unwrap();
-        assert_eq!(cost, Ver2Coster::default().plan_cost(&scan(), TaskType::Mpp, false).value());
-        assert_ne!(cost, Ver2Coster::default().plan_cost(&scan(), TaskType::CopSingleRead, false).value());
+        assert_eq!(
+            cost,
+            Ver2Coster::default()
+                .plan_cost(&scan(), TaskType::Mpp, false)
+                .value()
+        );
+        assert_ne!(
+            cost,
+            Ver2Coster::default()
+                .plan_cost(&scan(), TaskType::CopSingleRead, false)
+                .value()
+        );
     }
 
     /// Go `getTaskPlanCost` prices an index-lookup cop task's row-id scan
@@ -1381,7 +1444,8 @@ mod tests {
             let mut base = BasePhysicalPlan::with_id(if index { 1 } else { 2 }, "Scan", 0);
             base.base.set_stats(Some(StatsInfo::new(0.5, [])));
             base.base.set_schema(Some(Schema::new(vec![Column::new(
-                1, FieldType::new(FieldTypeCode::LongLong),
+                1,
+                FieldType::new(FieldTypeCode::LongLong),
             )])));
             if index {
                 PhysicalPlan::IndexScan(tidb_planner_core_operator_physicalop::PhysicalIndexScan {
@@ -1396,11 +1460,13 @@ mod tests {
             }
         }
         fn reader(index: PhysicalPlan, table: PhysicalPlan) -> PhysicalPlan {
-            PhysicalPlan::IndexLookUpReader(tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader {
-                index_plan: Some(Box::new(index)),
-                table_plan: Some(Box::new(table)),
-                ..Default::default()
-            })
+            PhysicalPlan::IndexLookUpReader(
+                tidb_planner_core_operator_physicalop::PhysicalIndexLookUpReader {
+                    index_plan: Some(Box::new(index)),
+                    table_plan: Some(Box::new(table)),
+                    ..Default::default()
+                },
+            )
         }
         let coster = Ver2Coster::default();
         let cop = Task::Cop(tidb_planner_core_operator_physicalop::task::CopTask {
@@ -1412,17 +1478,29 @@ mod tests {
         coster.task_cost(&cop).unwrap();
         let Task::Cop(cop) = cop else { unreachable!() };
         let table = *cop.table_plan.unwrap();
-        let task_priced = table.base().plan_cost_ver2.get().expect("priced by the task").value();
-        let row_id_priced = coster.plan_cost(&scan(false), TaskType::CopMultiRead, true).value();
+        let task_priced = table
+            .base()
+            .plan_cost_ver2
+            .get()
+            .expect("priced by the task")
+            .value();
+        let row_id_priced = coster
+            .plan_cost(&scan(false), TaskType::CopMultiRead, true)
+            .value();
         assert_ne!(task_priced, row_id_priced);
 
         let from_task = reader(*cop.index_plan.unwrap(), table);
         let fresh = reader(scan(true), scan(false));
         let from_task_cost = coster.plan_cost(&from_task, TaskType::Root, false).value();
         let fresh_cost = coster.plan_cost(&fresh, TaskType::Root, false).value();
-        let PhysicalPlan::IndexLookUpReader(built) = &from_task else { unreachable!() };
+        let PhysicalPlan::IndexLookUpReader(built) = &from_task else {
+            unreachable!()
+        };
         let table = built.table_plan.as_deref().unwrap();
-        assert_eq!(table.base().plan_cost_ver2.get().unwrap().value(), task_priced);
+        assert_eq!(
+            table.base().plan_cost_ver2.get().unwrap().value(),
+            task_priced
+        );
         assert_ne!(from_task_cost, fresh_cost);
     }
 
@@ -1521,21 +1599,25 @@ mod tests {
         let child = point(6, true);
         let mut sender_base = BasePhysicalPlan::new(&allocator, "ExchangeSender", 0);
         sender_base.set_children(vec![child]);
-        let sender = PhysicalPlan::ExchangeSender(tidb_planner_core_operator_physicalop::PhysicalExchangeSender {
-            base: sender_base,
-            exchange_type: tidb_planner_core_operator_physicalop::ExchangeType::Broadcast,
-            hash_cols: Vec::new(),
-            compression_mode: Default::default(),
-            target_tasks: Vec::new(),
-            tasks: Vec::new(),
-        });
+        let sender = PhysicalPlan::ExchangeSender(
+            tidb_planner_core_operator_physicalop::PhysicalExchangeSender {
+                base: sender_base,
+                exchange_type: tidb_planner_core_operator_physicalop::ExchangeType::Broadcast,
+                hash_cols: Vec::new(),
+                compression_mode: Default::default(),
+                target_tasks: Vec::new(),
+                tasks: Vec::new(),
+            },
+        );
         let mut receiver_base = BasePhysicalPlan::new(&allocator, "ExchangeReceiver", 0);
         receiver_base.base.set_stats(Some(StatsInfo::new(5.0, [])));
         receiver_base.set_children(vec![sender]);
-        let receiver = PhysicalPlan::ExchangeReceiver(tidb_planner_core_operator_physicalop::PhysicalExchangeReceiver {
-            base: receiver_base,
-            tasks: Vec::new(),
-        });
+        let receiver = PhysicalPlan::ExchangeReceiver(
+            tidb_planner_core_operator_physicalop::PhysicalExchangeReceiver {
+                base: receiver_base,
+                tasks: Vec::new(),
+            },
+        );
 
         let coster = Ver2Coster::default();
         let actual = coster.price(&receiver, TaskType::Mpp);

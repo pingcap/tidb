@@ -201,7 +201,8 @@ pub fn with_rpc_interceptor(
 pub fn get_rpc_interceptor_from_ctx(
     ctx: &crate::trace::TraceContext,
 ) -> Option<RpcInterceptorChain> {
-    ctx.value::<RpcInterceptorCtxKey, RpcInterceptorChain>().cloned()
+    ctx.value::<RpcInterceptorCtxKey, RpcInterceptorChain>()
+        .cloned()
 }
 
 /// A named, ordered collection of RPC interceptors.
@@ -232,7 +233,9 @@ impl RpcInterceptorChain {
 
     /// Whether every linked interceptor is currently a pass-through no-op.
     pub fn is_passthrough(&self) -> bool {
-        self.interceptors.iter().all(|interceptor| interceptor.is_passthrough())
+        self.interceptors
+            .iter()
+            .all(|interceptor| interceptor.is_passthrough())
     }
 
     /// Link an interceptor, replacing a prior interceptor with the same name.
@@ -658,5 +661,4 @@ mod tests {
         futures::executor::block_on(chain.wrap("store", &request, next)).unwrap();
         assert_eq!(*order.lock().unwrap(), vec!["first", "second"]);
     }
-
 }

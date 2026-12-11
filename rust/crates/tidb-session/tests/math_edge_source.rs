@@ -30,7 +30,10 @@ fn try_sql(session: &mut Session, sql: &str) -> String {
 fn sqrt_pow_sign_edges() {
     let mut session = Session::new();
 
-    assert_eq!(try_sql(&mut session, "select sqrt(9), sqrt(2), sqrt(-1)").contains("Null"), true);
+    assert_eq!(
+        try_sql(&mut session, "select sqrt(9), sqrt(2), sqrt(-1)").contains("Null"),
+        true
+    );
     assert_eq!(
         try_sql(&mut session, "select pow(2, 10), pow(2, -2)").contains("1024"),
         true

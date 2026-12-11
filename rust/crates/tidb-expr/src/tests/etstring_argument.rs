@@ -46,8 +46,8 @@
 
 use super::*;
 use crate::arg_eval_type::eval_string;
-use tidb_datatype::{BinaryLiteral, MysqlEnum, MysqlSet};
 use tidb_charset::Collation;
+use tidb_datatype::{BinaryLiteral, MysqlEnum, MysqlSet};
 
 /// Both evaluator tiers impose the layer, so every expression assertion is
 /// made twice. A tier that stopped casting the argument would otherwise
@@ -300,12 +300,18 @@ fn field_reads_a_hybrid_by_its_own_eval_type() {
         (vec![s.clone(), Datum::new_string_datum("a,b")], 1),
         (vec![hex, Datum::new_string_datum("a")], 1),
         (vec![e.clone(), Datum::Int(2)], 1),
-        (vec![e.clone(), Datum::new_string_datum("b"), Datum::Int(2)], 2),
+        (
+            vec![e.clone(), Datum::new_string_datum("b"), Datum::Int(2)],
+            2,
+        ),
         (vec![e, b.clone()], 0),
         (vec![b.clone(), Datum::Int(3)], 1),
         (vec![b, Datum::new_string_datum("3")], 1),
         (
-            vec![Datum::new_bytes_datum(b"a".to_vec()), Datum::new_string_datum("a")],
+            vec![
+                Datum::new_bytes_datum(b"a".to_vec()),
+                Datum::new_string_datum("a"),
+            ],
             1,
         ),
     ];

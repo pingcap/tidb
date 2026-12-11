@@ -24,14 +24,14 @@
 
 use tidb_ast::CiString;
 use tidb_meta::transaction::{
-    fast_unmarshal_table_name_info, is_table_info_must_load, MemoryTransaction, Mutator,
-    DdlTableVersion, NextGenBootTableVersion,
+    fast_unmarshal_table_name_info, is_table_info_must_load, DdlTableVersion, MemoryTransaction,
+    Mutator, NextGenBootTableVersion,
 };
 use tidb_meta::value;
+use tidb_model::column::ColumnInfo;
 use tidb_model::go_runtime::GoSharedPointerSlice;
 use tidb_model::index::{IndexColumn, IndexInfo};
 use tidb_model::table_info::TableInfo;
-use tidb_model::column::ColumnInfo;
 
 /// Go `benchCases` (`pkg/meta/meta_test.go:1017`): the narrow and wide CREATE
 /// TABLE shapes whose marshalled TableInfo feeds both benchmarks. Go builds
@@ -174,7 +174,10 @@ fn boot_table_version_writes_only_the_next_gen_key() {
     // 4, its refresh-source table 5.
     assert_eq!(NextGenBootTableVersion::STORAGE_CLASS_TRANSITION.0, 3);
     assert_eq!(NextGenBootTableVersion::MATERIALIZED_VIEW.0, 4);
-    assert_eq!(NextGenBootTableVersion::MATERIALIZED_VIEW_REFRESH_SOURCE.0, 5);
+    assert_eq!(
+        NextGenBootTableVersion::MATERIALIZED_VIEW_REFRESH_SOURCE.0,
+        5
+    );
     // Make sure we use the correct key.
     assert_eq!(meta.ddl_table_version().unwrap(), DdlTableVersion::INIT);
 }

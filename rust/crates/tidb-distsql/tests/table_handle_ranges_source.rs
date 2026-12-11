@@ -16,10 +16,10 @@
 //! `pkg/distsql/request_builder_test.go`.
 
 use tidb_codec::{encode_int, encode_key};
-use tidb_tablecodec::table_key::encode_row_key;
 use tidb_datatype::Datum;
 use tidb_distsql::{table_handles_to_kv_ranges, KvRequestBuilder};
 use tidb_kv::{CommonHandle, Handle, IntHandle, PartitionHandle};
+use tidb_tablecodec::table_key::encode_row_key;
 
 fn int(value: i64) -> Handle {
     Handle::Int(IntHandle::new(value))
@@ -164,16 +164,10 @@ fn empty_handles_preserve_non_partitioned_builder_shape() {
     let mut builder = KvRequestBuilder::new();
     builder.set_table_handles(1, &[]);
     let request = builder.build().expect("empty table-handle request build");
-    let attached = request
-        .key_ranges
-        .as_ref()
-        .expect("empty ranges attached");
+    let attached = request.key_ranges.as_ref().expect("empty ranges attached");
     assert!(attached.is_non_partitioned());
     assert_eq!(attached.partitions(), vec![vec![]]);
-    assert_eq!(
-        attached.row_count_hints(),
-        vec![Vec::<usize>::new()]
-    );
+    assert_eq!(attached.row_count_hints(), vec![Vec::<usize>::new()]);
 }
 
 #[test]

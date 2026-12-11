@@ -47,17 +47,16 @@ impl LookupWorkerPool {
 
     /// Go workerPool.submit. The current worker can take a single queued
     /// job itself. A second queued job can use another worker.
-    pub(super) fn submit(
-        self: &Arc<Self>,
-        job: impl FnOnce() + Send + 'static,
-    ) {
+    pub(super) fn submit(self: &Arc<Self>, job: impl FnOnce() + Send + 'static) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.queue.push_back(Box::new(job));
         // An adaptive index worker can block on its next reservation until
         // the consumer receives this first table task. Start a table worker
         // for that task even when it is the only job in the queue.
         let minimum_backlog = if self.adaptive_admission { 1 } else { 2 };
-        if state.workers != 0 && (state.workers >= self.concurrency || state.queue.len() < minimum_backlog) {
+        if state.workers != 0
+            && (state.workers >= self.concurrency || state.queue.len() < minimum_backlog)
+        {
             return;
         }
         state.workers += 1;
@@ -67,7 +66,9 @@ impl LookupWorkerPool {
         }
         drop(state);
         let pool = Arc::clone(self);
-        if let Err(error) = tidb_goruntime::worker_pool::try_spawn_lane_detached("index-lookup", move || pool.run()) {
+        if let Err(error) =
+            tidb_goruntime::worker_pool::try_spawn_lane_detached("index-lookup", move || pool.run())
+        {
             // The runtime could not start this worker. Existing workers can drain
             // the FIFO. Failure to start the first worker must reach the caller.
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());

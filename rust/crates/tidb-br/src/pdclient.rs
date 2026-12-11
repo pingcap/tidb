@@ -60,8 +60,13 @@ pub trait PdClient: Send + Sync {
     ///
     /// # Errors
     /// PD's error.
-    fn update_service_gc_safe_point(&self, ctx: &Context, service_id: &str, ttl: i64, safe_point: u64)
-        -> Result<u64>;
+    fn update_service_gc_safe_point(
+        &self,
+        ctx: &Context,
+        service_id: &str,
+        ttl: i64,
+        safe_point: u64,
+    ) -> Result<u64>;
     /// Go `GetGCStatesClient(keyspaceID).GetGCState`'s `GCSafePoint`.
     ///
     /// # Errors
@@ -91,42 +96,68 @@ pub trait PdClient: Send + Sync {
     /// # Errors
     /// PD's error.
     fn get_region(&self, _ctx: &Context, _key: &[u8]) -> Result<Option<PdRegion>> {
-        Err(errors::errorf("GetRegion is not implemented by this PD client"))
+        Err(errors::errorf(
+            "GetRegion is not implemented by this PD client",
+        ))
     }
     /// Go `GetRegionByID` from PD.
     ///
     /// # Errors
     /// PD's error.
     fn get_region_by_id(&self, _ctx: &Context, _region_id: u64) -> Result<Option<PdRegion>> {
-        Err(errors::errorf("GetRegionByID is not implemented by this PD client"))
+        Err(errors::errorf(
+            "GetRegionByID is not implemented by this PD client",
+        ))
     }
     /// Go `ScanRegions(key, endKey, limit)`.
     ///
     /// # Errors
     /// PD's error.
-    fn scan_regions(&self, _ctx: &Context, _key: &[u8], _end_key: &[u8], _limit: usize) -> Result<Vec<PdRegion>> {
-        Err(errors::errorf("ScanRegions is not implemented by this PD client"))
+    fn scan_regions(
+        &self,
+        _ctx: &Context,
+        _key: &[u8],
+        _end_key: &[u8],
+        _limit: usize,
+    ) -> Result<Vec<PdRegion>> {
+        Err(errors::errorf(
+            "ScanRegions is not implemented by this PD client",
+        ))
     }
     /// Go `ScatterRegions(regionIDs, opt.WithSkipStoreLimit())`.
     ///
     /// # Errors
     /// PD's error.
-    fn scatter_regions(&self, _ctx: &Context, _region_ids: &[u64]) -> Result<tidb_proto::pdpb::ScatterRegionResponse> {
-        Err(errors::errorf("ScatterRegions is not implemented by this PD client"))
+    fn scatter_regions(
+        &self,
+        _ctx: &Context,
+        _region_ids: &[u64],
+    ) -> Result<tidb_proto::pdpb::ScatterRegionResponse> {
+        Err(errors::errorf(
+            "ScatterRegions is not implemented by this PD client",
+        ))
     }
     /// Go `ScatterRegion(regionID)`: the legacy one-region scatter.
     ///
     /// # Errors
     /// PD's error.
     fn scatter_region(&self, _ctx: &Context, _region_id: u64) -> Result<()> {
-        Err(errors::errorf("ScatterRegion is not implemented by this PD client"))
+        Err(errors::errorf(
+            "ScatterRegion is not implemented by this PD client",
+        ))
     }
     /// Go `GetOperator(regionID)`.
     ///
     /// # Errors
     /// PD's error.
-    fn get_operator(&self, _ctx: &Context, _region_id: u64) -> Result<tidb_proto::pdpb::GetOperatorResponse> {
-        Err(errors::errorf("GetOperator is not implemented by this PD client"))
+    fn get_operator(
+        &self,
+        _ctx: &Context,
+        _region_id: u64,
+    ) -> Result<tidb_proto::pdpb::GetOperatorResponse> {
+        Err(errors::errorf(
+            "GetOperator is not implemented by this PD client",
+        ))
     }
 }
 
@@ -202,7 +233,10 @@ impl PdClient for TikvPdClient {
 
     fn get_all_stores(&self, _: &Context, exclude_tombstone: bool) -> Result<Vec<metapb::Store>> {
         let pd = self.store.store().pd_client();
-        let stores = self.store.block_on(async move { pd.get_all_stores().await }).map_err(from_client_error)?;
+        let stores = self
+            .store
+            .block_on(async move { pd.get_all_stores().await })
+            .map_err(from_client_error)?;
         Ok(stores
             .into_iter()
             .filter(|s| !exclude_tombstone || s.state != metapb::StoreState::Tombstone as i32)
@@ -211,13 +245,18 @@ impl PdClient for TikvPdClient {
 
     fn get_ts(&self, _: &Context) -> Result<(i64, i64)> {
         let pd = self.store.store().pd_client();
-        let ts = self.store.block_on(async move { pd.get_timestamp().await }).map_err(from_client_error)?;
+        let ts = self
+            .store
+            .block_on(async move { pd.get_timestamp().await })
+            .map_err(from_client_error)?;
         Ok((ts.physical, ts.logical))
     }
 
     fn update_gc_safe_point(&self, _: &Context, safe_point: u64) -> Result<u64> {
         let pd = self.store.store().pd_client();
-        self.store.block_on(async move { pd.update_safepoint_value(safe_point).await }).map_err(from_client_error)
+        self.store
+            .block_on(async move { pd.update_safepoint_value(safe_point).await })
+            .map_err(from_client_error)
     }
 
     fn update_service_gc_safe_point(
@@ -259,13 +298,19 @@ impl PdClient for TikvPdClient {
             .store
             .block_on(async move { pd.set_gc_barrier(&id, barrier_ts, ttl_seconds).await })
             .map_err(from_client_error)?;
-        Ok((info.barrier_id, info.barrier_ts, std::time::Duration::from_secs(info.ttl_seconds.max(0) as u64)))
+        Ok((
+            info.barrier_id,
+            info.barrier_ts,
+            std::time::Duration::from_secs(info.ttl_seconds.max(0) as u64),
+        ))
     }
 
     fn delete_gc_barrier(&self, _: &Context, _keyspace_id: u32, barrier_id: &str) -> Result<()> {
         let pd = self.store.store().pd_client();
         let id = barrier_id.to_owned();
-        self.store.block_on(async move { pd.delete_gc_barrier(&id).await }).map_err(from_client_error)
+        self.store
+            .block_on(async move { pd.delete_gc_barrier(&id).await })
+            .map_err(from_client_error)
     }
 
     fn get_store(&self, _: &Context, store_id: u64) -> Result<metapb::Store> {
@@ -279,15 +324,29 @@ impl PdClient for TikvPdClient {
     fn get_region(&self, _: &Context, key: &[u8]) -> Result<Option<PdRegion>> {
         let pd = self.store.store().pd_client();
         let key = key.to_vec();
-        Ok(self.store.block_on(async move { pd.pd_get_region(key).await }).map_err(from_client_error)?.map(PdRegion::from))
+        Ok(self
+            .store
+            .block_on(async move { pd.pd_get_region(key).await })
+            .map_err(from_client_error)?
+            .map(PdRegion::from))
     }
 
     fn get_region_by_id(&self, _: &Context, region_id: u64) -> Result<Option<PdRegion>> {
         let pd = self.store.store().pd_client();
-        Ok(self.store.block_on(async move { pd.pd_get_region_by_id(region_id).await }).map_err(from_client_error)?.map(PdRegion::from))
+        Ok(self
+            .store
+            .block_on(async move { pd.pd_get_region_by_id(region_id).await })
+            .map_err(from_client_error)?
+            .map(PdRegion::from))
     }
 
-    fn scan_regions(&self, _: &Context, key: &[u8], end_key: &[u8], limit: usize) -> Result<Vec<PdRegion>> {
+    fn scan_regions(
+        &self,
+        _: &Context,
+        key: &[u8],
+        end_key: &[u8],
+        limit: usize,
+    ) -> Result<Vec<PdRegion>> {
         let pd = self.store.store().pd_client();
         let (key, end_key) = (key.to_vec(), end_key.to_vec());
         Ok(self
@@ -299,19 +358,34 @@ impl PdClient for TikvPdClient {
             .collect())
     }
 
-    fn scatter_regions(&self, _: &Context, region_ids: &[u64]) -> Result<tidb_proto::pdpb::ScatterRegionResponse> {
+    fn scatter_regions(
+        &self,
+        _: &Context,
+        region_ids: &[u64],
+    ) -> Result<tidb_proto::pdpb::ScatterRegionResponse> {
         let pd = self.store.store().pd_client();
         let ids = region_ids.to_vec();
-        self.store.block_on(async move { pd.pd_scatter_regions_skip_store_limit(ids).await }).map_err(from_client_error)
+        self.store
+            .block_on(async move { pd.pd_scatter_regions_skip_store_limit(ids).await })
+            .map_err(from_client_error)
     }
 
     fn scatter_region(&self, _: &Context, region_id: u64) -> Result<()> {
         let pd = self.store.store().pd_client();
-        self.store.block_on(async move { pd.pd_scatter_region(region_id).await }).map(|_| ()).map_err(from_client_error)
+        self.store
+            .block_on(async move { pd.pd_scatter_region(region_id).await })
+            .map(|_| ())
+            .map_err(from_client_error)
     }
 
-    fn get_operator(&self, _: &Context, region_id: u64) -> Result<tidb_proto::pdpb::GetOperatorResponse> {
+    fn get_operator(
+        &self,
+        _: &Context,
+        region_id: u64,
+    ) -> Result<tidb_proto::pdpb::GetOperatorResponse> {
         let pd = self.store.store().pd_client();
-        self.store.block_on(async move { pd.get_operator(region_id).await }).map_err(from_client_error)
+        self.store
+            .block_on(async move { pd.get_operator(region_id).await })
+            .map_err(from_client_error)
     }
 }

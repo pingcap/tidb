@@ -45,7 +45,10 @@ enum ListColumnsLocated {
 
 /// Go `PartitionInfo.GetOverlappingDroppingPartitionIdx` as an ordinal, `None`
 /// for a definition no read reaches.
-fn overlapping_dropping_partition_idx(pi: &tidb_model::partition::PartitionInfo, index: usize) -> Option<usize> {
+fn overlapping_dropping_partition_idx(
+    pi: &tidb_model::partition::PartitionInfo,
+    index: usize,
+) -> Option<usize> {
     usize::try_from(pi.get_overlapping_dropping_partition_idx(index as isize))
         .ok()
         .filter(|replacement| *replacement < pi.definitions.len())
@@ -128,20 +131,19 @@ fn locate_list_columns_condition(
                 let Some(range_fallback_handler) = ctx.range_fallback_handler else {
                     return Ok(ListColumnsLocated::Full);
                 };
-                let detached =
-                    tidb_ranger::detacher::detach_partition_range_with_fallback_handler(
-                        std::slice::from_ref(condition),
-                        std::slice::from_ref(&columns[column_index]),
-                        &[tidb_datatype::UNSPECIFIED_LENGTH],
-                        ctx.range_max_size,
-                        range_fallback_handler,
-                        ctx.ranger_options,
-                    )
-                    .map_err(|error| {
-                        tidb_planner_core_base::PlanError::internal(format!(
-                            "LIST COLUMNS range detachment failed: {error:?}"
-                        ))
-                    })?;
+                let detached = tidb_ranger::detacher::detach_partition_range_with_fallback_handler(
+                    std::slice::from_ref(condition),
+                    std::slice::from_ref(&columns[column_index]),
+                    &[tidb_datatype::UNSPECIFIED_LENGTH],
+                    ctx.range_max_size,
+                    range_fallback_handler,
+                    ctx.ranger_options,
+                )
+                .map_err(|error| {
+                    tidb_planner_core_base::PlanError::internal(format!(
+                        "LIST COLUMNS range detachment failed: {error:?}"
+                    ))
+                })?;
                 let location = super::pruners::list_column_location_for_ranges(
                     &detached.ranges,
                     values,
@@ -299,11 +301,7 @@ pub fn partition_pruning(
         if let Some(ids) = list_columns_pruned_ids(partition, pi, &conditions, &columns, ctx)? {
             surviving.retain(|index| ids.contains(&pi.definitions.get(*index).id));
         }
-        return Ok(remap_partition_indices(
-            pi,
-            partition_names,
-            surviving,
-        ));
+        return Ok(remap_partition_indices(pi, partition_names, surviving));
     }
     // Go `PartitionRangeForCNFExpr` prunes a single-column RANGE COLUMNS
     // table by its predicates, and only a wider one through the ranger.
@@ -320,27 +318,26 @@ pub fn partition_pruning(
         ) {
             surviving.retain(|index| ids.contains(&pi.definitions.get(*index).id));
         }
-        return Ok(remap_partition_indices(
-            pi,
-            partition_names,
-            surviving,
-        ));
+        return Ok(remap_partition_indices(pi, partition_names, surviving));
     }
     // Go `PruneRangePartition` prunes `PARTITION BY RANGE (expr)` by its
     // predicates too (`PartitionRangeForCNFExpr`), never through the ranger.
-    if matches!(partition.kind, tidb_table::partition_routing::PartitionKind::Range { .. }) {
+    if matches!(
+        partition.kind,
+        tidb_table::partition_routing::PartitionKind::Range { .. }
+    ) {
         if let [column] = columns.as_slice() {
-            if let Some(ids) =
-                super::pruners::scalar_range_pruned_ids(partition, pi, &conditions, column, ctx.eval)
-            {
+            if let Some(ids) = super::pruners::scalar_range_pruned_ids(
+                partition,
+                pi,
+                &conditions,
+                column,
+                ctx.eval,
+            ) {
                 surviving.retain(|index| ids.contains(&pi.definitions.get(*index).id));
             }
         }
-        return Ok(remap_partition_indices(
-            pi,
-            partition_names,
-            surviving,
-        ));
+        return Ok(remap_partition_indices(pi, partition_names, surviving));
     }
     let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH; columns.len()];
     let Some(Ok(detached)) = ctx.range_fallback_handler.map(|range_fallback_handler| {
@@ -359,17 +356,12 @@ pub fn partition_pruning(
             0..pi.definitions.len(),
         ));
     };
-    let pruned =
-        super::pruners::pruned_ids_from_ranger(partition, pi, &detached.ranges, ctx.eval)
-            .map_err(|error| tidb_planner_core_base::PlanError::internal(format!("{error:?}")))?;
+    let pruned = super::pruners::pruned_ids_from_ranger(partition, pi, &detached.ranges, ctx.eval)
+        .map_err(|error| tidb_planner_core_base::PlanError::internal(format!("{error:?}")))?;
     if let Some(ids) = pruned {
         surviving.retain(|index| ids.contains(&pi.definitions.get(*index).id));
     }
-    Ok(remap_partition_indices(
-        pi,
-        partition_names,
-        surviving,
-    ))
+    Ok(remap_partition_indices(pi, partition_names, surviving))
 }
 
 /// The partitions of `source` its conditions and `PARTITION (...)` names
@@ -384,13 +376,19 @@ pub fn partition_indices(
     source: &tidb_planner_core_operator_logicalop::DataSource,
 ) -> Result<Vec<usize>, tidb_planner_core_base::PlanError> {
     let table = source.table.as_ref().ok_or_else(|| {
-        tidb_planner_core_base::PlanError::internal("partitioned logical table is absent from the catalog")
+        tidb_planner_core_base::PlanError::internal(
+            "partitioned logical table is absent from the catalog",
+        )
     })?;
     let partition = table.partition().ok_or_else(|| {
-        tidb_planner_core_base::PlanError::internal("partition processor received an unpartitioned table")
+        tidb_planner_core_base::PlanError::internal(
+            "partition processor received an unpartitioned table",
+        )
     })?;
     let pi = table.meta().read().get_partition_info().ok_or_else(|| {
-        tidb_planner_core_base::PlanError::internal("partition processor received an unpartitioned table")
+        tidb_planner_core_base::PlanError::internal(
+            "partition processor received an unpartitioned table",
+        )
     })?;
     let pi = pi.read();
     let ctx = PruneContext {
@@ -403,7 +401,14 @@ pub fn partition_indices(
             ..rule_ctx.estimator_options.ranger_options()
         },
     };
-    partition_pruning(partition, &pi, &source.all_conds, &source.partition_names, &source.table_columns, &ctx)
+    partition_pruning(
+        partition,
+        &pi,
+        &source.all_conds,
+        &source.partition_names,
+        &source.table_columns,
+        &ctx,
+    )
 }
 
 /// Go `generateHashPartitionExpr` and `MakePartitionByFnCol` each
@@ -414,12 +419,17 @@ pub fn spend_partition_expression_plan_id(
     rule_ctx: &tidb_planner_core_operator_logicalop::plan_context::RuleContext<'_>,
     source: &tidb_planner_core_operator_logicalop::DataSource,
 ) {
-    let spends = source.table.as_ref().and_then(|table| table.partition()).is_some_and(|partition| {
-        matches!(
-            partition.kind,
-            tidb_table::partition_routing::PartitionKind::Hash | tidb_table::partition_routing::PartitionKind::Range { .. }
-        )
-    });
+    let spends = source
+        .table
+        .as_ref()
+        .and_then(|table| table.partition())
+        .is_some_and(|partition| {
+            matches!(
+                partition.kind,
+                tidb_table::partition_routing::PartitionKind::Hash
+                    | tidb_table::partition_routing::PartitionKind::Range { .. }
+            )
+        });
     if spends {
         rule_ctx.allocator.alloc();
     }
@@ -428,16 +438,18 @@ pub fn spend_partition_expression_plan_id(
 #[cfg(test)]
 mod list_columns_pruning_tests {
     use super::*;
-    use tidb_model::partition::{PartitionDefinition, PartitionInfo};
-    use tidb_table::partition_routing::{PartitionKind, PartitionExpr};
     use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::{column::Column, constant::Constant, scalar_function::ScalarFunction};
-
+    use tidb_model::partition::{PartitionDefinition, PartitionInfo};
+    use tidb_table::partition_routing::{PartitionExpr, PartitionKind};
 
     /// The pruning context of a test statement.
     fn prune_context<'a>(
-        builder: &'a tidb_expr::expr_util::builder::RealFunctionBuilder<'a, tidb_sessionctx::StmtContext>,
+        builder: &'a tidb_expr::expr_util::builder::RealFunctionBuilder<
+            'a,
+            tidb_sessionctx::StmtContext,
+        >,
         context: &'a tidb_sessionctx::StmtContext,
     ) -> PruneContext<'a> {
         PruneContext {
@@ -469,7 +481,8 @@ mod list_columns_pruning_tests {
                 Expression::Column(column.clone()),
                 Expression::Constant(Constant::new(Datum::Int(value), integer_type())),
             ],
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     fn or(arguments: Vec<Expression>) -> Expression {
@@ -478,7 +491,8 @@ mod list_columns_pruning_tests {
             "or",
             FieldType::new(FieldTypeCode::Tiny),
             arguments,
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     fn list_columns_spec() -> PartitionExpr {
@@ -531,7 +545,11 @@ mod list_columns_pruning_tests {
     }
 
     fn list_columns_definitions() -> PartitionInfo {
-        list_columns_pi([&[&["1", "5"], &["1", "6"]], &[&["1", "7"], &["9", "9"]], &[&["DEFAULT"]]])
+        list_columns_pi([
+            &[&["1", "5"], &["1", "6"]],
+            &[&["1", "7"], &["9", "9"]],
+            &[&["DEFAULT"]],
+        ])
     }
 
     /// Go's `DROP PARTITION` write-only state over `pi` with `dropping`.
@@ -557,8 +575,7 @@ mod list_columns_pruning_tests {
         let ctx = prune_context(&builder, &context);
 
         assert_eq!(
-            list_columns_pruned_ids(&spec, &pi, &[equals(&columns[1], 7)], &columns, &ctx)
-                .unwrap(),
+            list_columns_pruned_ids(&spec, &pi, &[equals(&columns[1], 7)], &columns, &ctx).unwrap(),
             Some(vec![502, 503]),
             "a predicate on the second partition column is prunable; Go also retains DEFAULT"
         );

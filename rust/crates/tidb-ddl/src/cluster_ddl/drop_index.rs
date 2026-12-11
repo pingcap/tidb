@@ -18,7 +18,8 @@
 //! leaving the entries to the delete range the finished job records.
 
 use super::add_index::{
-    action_step, partition_ids, remove_index_and_hidden_columns, update_version_and_table_info, AddIndexSubmission,
+    action_step, partition_ids, remove_index_and_hidden_columns, update_version_and_table_info,
+    AddIndexSubmission,
 };
 use super::*;
 
@@ -53,8 +54,12 @@ pub(crate) fn drop_index_by_name<S: MetaSnapshot>(
     let index_name = index.clone();
     let (schema_id, stored) = locate_table(&catalog, schema, table)?;
     let stored = stored.read();
-    super::materialized_view::check_materialized_view_group_key_index_constraints(&stored, &index_name, "DROP INDEX")
-        .map_err(DdlPlanError::from_mysql_error)?;
+    super::materialized_view::check_materialized_view_group_key_index_constraints(
+        &stored,
+        &index_name,
+        "DROP INDEX",
+    )
+    .map_err(DdlPlanError::from_mysql_error)?;
     let index = find_index(&stored, &index_name);
     // Go `CheckIsDropPrimaryKey`: a general index merely named `primary` is
     // not the primary key (#14243).
@@ -94,8 +99,12 @@ pub(crate) fn drop_index_by_name<S: MetaSnapshot>(
                 .gen_with_stack(format!("index {} doesn't exist", (index_name))),
         ));
     };
-    super::materialized_view::check_index_operation_materialized_view_constraints(&stored, "DROP INDEX", false)
-        .map_err(DdlPlanError::from_mysql_error)?;
+    super::materialized_view::check_index_operation_materialized_view_constraints(
+        &stored,
+        "DROP INDEX",
+        false,
+    )
+    .map_err(DdlPlanError::from_mysql_error)?;
     if !multi_schema {
         super::materialized_view::check_base_table_dependent_mview_min_max_index_constraints(
             job_context,
@@ -154,7 +163,9 @@ fn check_drop_index(
     ),
     DdlPlanError,
 > {
-    let stored = checked_job_table(txn, active, false)?.read().clone_like_go();
+    let stored = checked_job_table(txn, active, false)?
+        .read()
+        .clone_like_go();
     let args = tidb_model::get_drop_index_args(&mut active.job)
         .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?
         .ok_or_else(|| {
@@ -172,12 +183,20 @@ fn check_drop_index(
         // cannot be safely cancelled. Rollback of an add-index job must still
         // be able to remove it."
         if !active.job.is_rollingback()
-            && find_index(&stored, &name).is_none_or(|index| index.read().state == SchemaState::PUBLIC)
+            && find_index(&stored, &name)
+                .is_none_or(|index| index.read().state == SchemaState::PUBLIC)
         {
             if let Err(error) =
-                super::materialized_view::check_materialized_view_group_key_index_constraints(&stored, &name, "DROP INDEX")
+                super::materialized_view::check_materialized_view_group_key_index_constraints(
+                    &stored,
+                    &name,
+                    "DROP INDEX",
+                )
             {
-                return Err(cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)));
+                return Err(cancel_ddl_job(
+                    active,
+                    DdlPlanError::from_mysql_error(error),
+                ));
             }
         }
         let Some(index) = find_index(&stored, &name) else {
@@ -270,7 +289,8 @@ pub(super) fn on_drop_index(
     if !active.job.is_rollingback() && is_revertible_sub_job(&active.job) {
         active.job.mark_non_revertible();
         active.job.schema_state = original_state;
-        let write = update_version_and_table_info(txn, active, database_id, &info, false, start_ts)?;
+        let write =
+            update_version_and_table_info(txn, active, database_id, &info, false, start_ts)?;
         return Ok(action_step(write));
     }
     let next = match original_state {
@@ -303,7 +323,9 @@ pub(super) fn on_drop_index(
         index_ids.push(removed.id);
         remove_index_and_hidden_columns(&mut info, &removed);
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit").is_some_and(|val| val.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockExceedErrorLimit")
+        .is_some_and(|val| val.bool())
+    {
         panic!("panic test in cancelling add index");
     }
     let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;

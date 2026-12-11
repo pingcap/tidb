@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! The kv path's Go `context.Context`: client-go's interceptor value on it,
 //! and the cancel scope detached execution shares with its requests.
 
@@ -26,11 +25,15 @@ struct RpcInterceptorCtxKey;
 /// client-go `interceptor.WithRPCInterceptor`: `ctx` with the statement's
 /// RPC interceptor bound (an unset option leaves `ctx` as it is).
 #[must_use]
-pub fn with_rpc_interceptor(ctx: &Context, interceptor: crate::option::RpcInterceptorOption) -> Context {
+pub fn with_rpc_interceptor(
+    ctx: &Context,
+    interceptor: crate::option::RpcInterceptorOption,
+) -> Context {
     match interceptor.0 {
-        Some(interceptor) => {
-            Context::with_value::<RpcInterceptorCtxKey, tikv_client::RpcInterceptorHandle>(ctx, interceptor)
-        }
+        Some(interceptor) => Context::with_value::<
+            RpcInterceptorCtxKey,
+            tikv_client::RpcInterceptorHandle,
+        >(ctx, interceptor),
         None => ctx.clone(),
     }
 }
@@ -46,8 +49,9 @@ pub fn get_rpc_interceptor_from_ctx(ctx: &Context) -> Option<tikv_client::RpcInt
 /// budget, `Duration::MAX` for a context with no deadline.
 #[must_use]
 pub fn time_until_deadline(ctx: &Context) -> Duration {
-    ctx.deadline()
-        .map_or(Duration::MAX, |deadline| deadline.saturating_duration_since(Instant::now()))
+    ctx.deadline().map_or(Duration::MAX, |deadline| {
+        deadline.saturating_duration_since(Instant::now())
+    })
 }
 
 /// A `context.WithCancel` scope shared by detached execution and its
@@ -60,7 +64,10 @@ pub struct CancelHandle {
 
 impl std::fmt::Debug for CancelHandle {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("CancelHandle").field("ctx", &self.ctx).finish_non_exhaustive()
+        formatter
+            .debug_struct("CancelHandle")
+            .field("ctx", &self.ctx)
+            .finish_non_exhaustive()
     }
 }
 
@@ -112,7 +119,8 @@ mod tests {
         });
         let background = Context::background();
         assert!(get_rpc_interceptor_from_ctx(&background).is_none());
-        let unset = with_rpc_interceptor(&background, crate::option::RpcInterceptorOption::default());
+        let unset =
+            with_rpc_interceptor(&background, crate::option::RpcInterceptorOption::default());
         assert!(get_rpc_interceptor_from_ctx(&unset).is_none());
         let bound = with_rpc_interceptor(
             &background,

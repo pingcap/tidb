@@ -654,7 +654,9 @@ fn show_builtins_restores_the_source_row() {
     let Stmt::Admin(admin) = statement else {
         panic!("expected administrative statement");
     };
-    assert!(matches!(admin.as_ref(), tidb_ast::AdminStmt::Show(show) if show.tp == tidb_ast::ShowStmtType::Builtins));
+    assert!(
+        matches!(admin.as_ref(), tidb_ast::AdminStmt::Show(show) if show.tp == tidb_ast::ShowStmtType::Builtins)
+    );
 }
 
 #[test]

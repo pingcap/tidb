@@ -26,9 +26,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use tidb_ddl_label::{
-    use_keyspace_aware_rules, LabelCodec, LabelRulePatch, Rule, KEYSPACE_PREFIX,
-};
+use tidb_ddl_label::{use_keyspace_aware_rules, LabelCodec, LabelRulePatch, Rule, KEYSPACE_PREFIX};
 
 /// Go `LabelRuleManager`.
 pub trait LabelRuleManager: Send + Sync + std::fmt::Debug {

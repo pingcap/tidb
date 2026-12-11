@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! `RecommendIndexExec` (`pkg/executor/recommend_index.go`): `RECOMMEND INDEX
 //! RUN | SET | SHOW` over the advisor of `tidb-planner-indexadvisor`, and the
 //! session's what-if [`Optimizer`] (Go `optimizerImpl`).
@@ -101,7 +100,9 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
                 let results = if persist {
                     tidb_planner_indexadvisor::advise_indexes(optimizer, sqls, options)?
                 } else {
-                    tidb_planner_indexadvisor::advise_indexes_without_persist(optimizer, sqls, options)?
+                    tidb_planner_indexadvisor::advise_indexes_without_persist(
+                        optimizer, sqls, options,
+                    )?
                 };
                 let rows = results
                     .iter()
@@ -145,9 +146,10 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
                     ("value".to_owned(), varchar(64)),
                     ("description".to_owned(), varchar(256)),
                 ];
-                let values = tidb_planner_indexadvisor::get_options(&mut SessionOptimizer::<Self> {
-                    session: self,
-                })?;
+                let values =
+                    tidb_planner_indexadvisor::get_options(&mut SessionOptimizer::<Self> {
+                        session: self,
+                    })?;
                 let rows = ALL_OPTIONS
                     .iter()
                     .filter_map(|name| {
@@ -169,7 +171,6 @@ pub trait RecommendIndexExec: crate::bind_exec::SqlBindExec {
             Stmt::Unknown(action) => Err(advisor_error(format!("unsupported action {action}"))),
         }
     }
-
 }
 
 /// The what-if optimizer over a live session (Go `optimizerImpl`).
@@ -185,7 +186,12 @@ impl<S: RecommendIndexExec> SessionOptimizer<'_, S> {
                 Some(crate::TableEntry::Kv(stored)) => Ok(stored
                     .columns()
                     .iter()
-                    .map(|column| (column.read().name.original().go_to_lower(), column.read().field_type.clone()))
+                    .map(|column| {
+                        (
+                            column.read().name.original().go_to_lower(),
+                            column.read().field_type.clone(),
+                        )
+                    })
                     .collect()),
                 Some(_) => Ok(Vec::new()),
                 None => Err(DriverError::from(
@@ -325,7 +331,10 @@ impl<S: RecommendIndexExec> Optimizer for SessionOptimizer<'_, S> {
                     continue;
                 }
                 let matched = index.columns.iter().enumerate().all(|(position, column)| {
-                    table.columns()[stored.column_offsets[position]].read().name.lowercase()
+                    table.columns()[stored.column_offsets[position]]
+                        .read()
+                        .name
+                        .lowercase()
                         == column.column_name.go_to_lower()
                 });
                 if matched {
@@ -351,8 +360,7 @@ impl<S: RecommendIndexExec> Optimizer for SessionOptimizer<'_, S> {
             };
             let mut found = Vec::new();
             for name in names {
-                if let Some(crate::TableEntry::Kv(table)) = catalog.table_in(&schema, &name)
-                {
+                if let Some(crate::TableEntry::Kv(table)) = catalog.table_in(&schema, &name) {
                     for column in table.columns() {
                         if column.read().name.original().go_to_lower() == column_name {
                             found.push(Column {
@@ -382,8 +390,7 @@ impl<S: RecommendIndexExec> Optimizer for SessionOptimizer<'_, S> {
 
     fn index_name_exist(&mut self, schema: &str, table: &str, index_name: &str) -> Result<bool> {
         self.session.with_catalog_mut(|catalog| {
-            let Some(crate::TableEntry::Kv(stored)) = catalog.table_in(schema, table)
-            else {
+            let Some(crate::TableEntry::Kv(stored)) = catalog.table_in(schema, table) else {
                 return Err(DriverError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
                         .gen_with_stack_by_args(&[(&schema).into(), (&table).into()]),
@@ -399,8 +406,7 @@ impl<S: RecommendIndexExec> Optimizer for SessionOptimizer<'_, S> {
     fn est_index_size(&mut self, database: &str, table: &str, columns: &[String]) -> Result<f64> {
         let stats_handle = self.session.stats_handle();
         self.session.with_catalog_mut(|catalog| {
-            let Some(crate::TableEntry::Kv(stored)) = catalog.table_in(database, table)
-            else {
+            let Some(crate::TableEntry::Kv(stored)) = catalog.table_in(database, table) else {
                 return Err(DriverError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
                         .gen_with_stack_by_args(&[(&database).into(), (&table).into()]),
@@ -418,7 +424,10 @@ impl<S: RecommendIndexExec> Optimizer for SessionOptimizer<'_, S> {
                     .iter()
                     .find(|column| column.read().name.original().go_to_lower() == wanted)
                     .and_then(|column| {
-                        let column_stats = statistics.as_ref()?.hist_coll.get_column(column.read().id)?;
+                        let column_stats = statistics
+                            .as_ref()?
+                            .hist_coll
+                            .get_column(column.read().id)?;
                         let column_stats = column_stats
                             .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);

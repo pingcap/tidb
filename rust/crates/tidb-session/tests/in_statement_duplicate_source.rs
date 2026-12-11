@@ -13,7 +13,8 @@ fn ignore_keeps_first_and_skips_in_statement_duplicate() {
     tk.must_exec("insert ignore into t values (1, 10), (1, 11), (2, 20)");
     // The duplicate is skipped, the rest insert.
     assert_eq!(tk.affected_rows(), 2);
-    tk.must_query("select a, v from t order by a").check(["1 10", "2 20"]);
+    tk.must_query("select a, v from t order by a")
+        .check(["1 10", "2 20"]);
 }
 
 #[test]

@@ -14,7 +14,10 @@ fn case_mapping_rules() {
         try_sql(&mut session, "select lower('AbC'), upper('AbC')"),
         "s:abc|s:ABC"
     );
-    assert_eq!(try_sql(&mut session, "select lower('ÉÀ'), upper('éà')"), "s:éà|s:ÉÀ");
+    assert_eq!(
+        try_sql(&mut session, "select lower('ÉÀ'), upper('éà')"),
+        "s:éà|s:ÉÀ"
+    );
     assert_eq!(try_sql(&mut session, "select lower(null)"), "Null");
     // NOT the word-final sigma a full Unicode fold would produce.
     assert_eq!(try_sql(&mut session, "select lower('Σ')"), "s:σ");

@@ -29,14 +29,18 @@ fn test_outer_table_build_hash_table_isuse13933() {
     tk.must_exec("create table s (a int,b int)");
     tk.must_exec("insert into t values (11,11),(1,2)");
     tk.must_exec("insert into s values (1,2),(2,1),(11,11)");
-    tk.must_query("select /*+ HASH_JOIN_BUILD(t) */ * from t left join s on s.a > t.a").sort().check(["1 2 11 11", "1 2 2 1", "11 11 <nil> <nil>"]);
+    tk.must_query("select /*+ HASH_JOIN_BUILD(t) */ * from t left join s on s.a > t.a")
+        .sort()
+        .check(["1 2 11 11", "1 2 2 1", "11 11 <nil> <nil>"]);
     tk.must_query("explain format = 'brief' select /*+ HASH_JOIN_BUILD(t) */ * from t left join s on s.a > t.a").check(["HashJoin 99900000.00 root  CARTESIAN left outer join, left side:TableReader, other cond:gt(test.s.a, test.t.a)", "├─TableReader(Build) 10000.00 root  data:TableFullScan", "│ └─TableFullScan 10000.00 cop[tikv] table:t keep order:false, stats:pseudo", "└─TableReader(Probe) 9990.00 root  data:Selection", "  └─Selection 9990.00 cop[tikv]  not(isnull(test.s.a))", "    └─TableFullScan 10000.00 cop[tikv] table:s keep order:false, stats:pseudo"]);
     tk.must_exec("drop table if exists t, s");
     tk.must_exec("Create table s (a int, b int, key(b))");
     tk.must_exec("Create table t (a int, b int, key(b))");
     tk.must_exec("Insert into s values (1,2),(2,1),(11,11)");
     tk.must_exec("Insert into t values (11,2),(1,2),(5,2)");
-    tk.must_query("select /*+ INL_HASH_JOIN(s) */ * from t left join s on s.b=t.b and s.a < t.a;").sort().check(["1 2 <nil> <nil>", "11 2 1 2", "5 2 1 2"]);
+    tk.must_query("select /*+ INL_HASH_JOIN(s) */ * from t left join s on s.b=t.b and s.a < t.a;")
+        .sort()
+        .check(["1 2 <nil> <nil>", "11 2 1 2", "5 2 1 2"]);
     tk.must_query("explain format = 'brief' select /*+ INL_HASH_JOIN(s) */ * from t left join s on s.b=t.b and s.a < t.a;").check(["IndexHashJoin 12475.01 root  left outer join, inner:IndexLookUp, left side:TableReader, outer key:test.t.b, inner key:test.s.b, equal cond:eq(test.t.b, test.s.b), other cond:lt(test.s.a, test.t.a)", "├─TableReader(Build) 10000.00 root  data:TableFullScan", "│ └─TableFullScan 10000.00 cop[tikv] table:t keep order:false, stats:pseudo", "└─IndexLookUp(Probe) 12475.01 root  ", "  ├─Selection(Build) 12487.50 cop[tikv]  not(isnull(test.s.b))", "  │ └─IndexRangeScan 12500.00 cop[tikv] table:s, index:b(b) range: decided by [eq(test.s.b, test.t.b)], keep order:false, stats:pseudo", "  └─Selection(Probe) 12475.01 cop[tikv]  not(isnull(test.s.a))", "    └─TableRowIDScan 12487.50 cop[tikv] table:s keep order:false, stats:pseudo"]);
 }
 
@@ -84,9 +88,13 @@ fn test_issue55016() {
     tk.must_exec("drop table if exists t;");
     tk.must_exec("create table t(a varchar(10), b char(10))");
     tk.must_exec("insert into t values('aa','a')");
-    for hash_join_v2 in ["set tidb_hash_join_version = legacy", "set tidb_hash_join_version = optimized"] {
-    tk.must_exec(hash_join_v2);
-    tk.must_query("select count(*) from t t1 join t t2 on t1.a = t2.b and t2.a = t1.b").check(["0"]);
+    for hash_join_v2 in [
+        "set tidb_hash_join_version = legacy",
+        "set tidb_hash_join_version = optimized",
+    ] {
+        tk.must_exec(hash_join_v2);
+        tk.must_query("select count(*) from t t1 join t t2 on t1.a = t2.b and t2.a = t1.b")
+            .check(["0"]);
     }
 }
 
@@ -104,18 +112,53 @@ fn test_issue56825() {
     tk.must_exec("analyze table t1");
     tk.must_exec("analyze table t2");
     // t1 as build side
-    for hash_join_v2 in ["set tidb_hash_join_version = legacy", "set tidb_hash_join_version = optimized"] {
-    tk.must_exec(hash_join_v2);
-    tk.must_query("select * from t1 left join t2 on t1.id = t2.id and t1.col1 <= t2.col1 order by t1.id").check(["1 2 1 2 3 4 5 6", "2 3 <nil> <nil> <nil> <nil> <nil> <nil>"]);
-    tk.must_query("select * from t1 right join t2 on t1.id = t2.id and t1.col1 <= t2.col1 order by t2.id").check(["1 2 1 2 3 4 5 6", "<nil> <nil> 3 4 5 6 7 8", "<nil> <nil> 4 5 6 7 8 9"]);
+    for hash_join_v2 in [
+        "set tidb_hash_join_version = legacy",
+        "set tidb_hash_join_version = optimized",
+    ] {
+        tk.must_exec(hash_join_v2);
+        tk.must_query(
+            "select * from t1 left join t2 on t1.id = t2.id and t1.col1 <= t2.col1 order by t1.id",
+        )
+        .check(["1 2 1 2 3 4 5 6", "2 3 <nil> <nil> <nil> <nil> <nil> <nil>"]);
+        tk.must_query(
+            "select * from t1 right join t2 on t1.id = t2.id and t1.col1 <= t2.col1 order by t2.id",
+        )
+        .check([
+            "1 2 1 2 3 4 5 6",
+            "<nil> <nil> 3 4 5 6 7 8",
+            "<nil> <nil> 4 5 6 7 8 9",
+        ]);
     }
     tk.must_exec("insert into t1 values(10,20),(11,21),(12,22),(13,23),(14,24),(15,25)");
     tk.must_exec("analyze table t1");
     // t2 as build side
-    for hash_join_v2 in ["set tidb_hash_join_version = legacy", "set tidb_hash_join_version = optimized"] {
-    tk.must_exec(hash_join_v2);
-    tk.must_query("select * from t1 left join t2 on t1.id = t2.id and t1.col1 <= t2.col1 order by t1.id").check(["1 2 1 2 3 4 5 6", "2 3 <nil> <nil> <nil> <nil> <nil> <nil>", "10 20 <nil> <nil> <nil> <nil> <nil> <nil>", "11 21 <nil> <nil> <nil> <nil> <nil> <nil>", "12 22 <nil> <nil> <nil> <nil> <nil> <nil>", "13 23 <nil> <nil> <nil> <nil> <nil> <nil>", "14 24 <nil> <nil> <nil> <nil> <nil> <nil>", "15 25 <nil> <nil> <nil> <nil> <nil> <nil>"]);
-    tk.must_query("select * from t1 right join t2 on t1.id = t2.id and t1.col1 <= t2.col1 order by t2.id").check(["1 2 1 2 3 4 5 6", "<nil> <nil> 3 4 5 6 7 8", "<nil> <nil> 4 5 6 7 8 9"]);
+    for hash_join_v2 in [
+        "set tidb_hash_join_version = legacy",
+        "set tidb_hash_join_version = optimized",
+    ] {
+        tk.must_exec(hash_join_v2);
+        tk.must_query(
+            "select * from t1 left join t2 on t1.id = t2.id and t1.col1 <= t2.col1 order by t1.id",
+        )
+        .check([
+            "1 2 1 2 3 4 5 6",
+            "2 3 <nil> <nil> <nil> <nil> <nil> <nil>",
+            "10 20 <nil> <nil> <nil> <nil> <nil> <nil>",
+            "11 21 <nil> <nil> <nil> <nil> <nil> <nil>",
+            "12 22 <nil> <nil> <nil> <nil> <nil> <nil>",
+            "13 23 <nil> <nil> <nil> <nil> <nil> <nil>",
+            "14 24 <nil> <nil> <nil> <nil> <nil> <nil>",
+            "15 25 <nil> <nil> <nil> <nil> <nil> <nil>",
+        ]);
+        tk.must_query(
+            "select * from t1 right join t2 on t1.id = t2.id and t1.col1 <= t2.col1 order by t2.id",
+        )
+        .check([
+            "1 2 1 2 3 4 5 6",
+            "<nil> <nil> 3 4 5 6 7 8",
+            "<nil> <nil> 4 5 6 7 8 9",
+        ]);
     }
 }
 
@@ -209,11 +252,18 @@ fn test_issue18572_1() {
     tk.must_exec("insert into t1 values(1, 1);");
     tk.must_exec("insert into t1 select * from t1;");
 
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinInnerWorkerErr", "return");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinInnerWorkerErr",
+        "return",
+    );
     let err = tk
         .exec_to_err("select /*+ inl_hash_join(t1) */ * from t1 right join t1 t2 on t1.b=t2.b;")
         .expect("the injected error");
-    assert!(err.message.contains("mockIndexHashJoinInnerWorkerErr"), "{}", err.message);
+    assert!(
+        err.message.contains("mockIndexHashJoinInnerWorkerErr"),
+        "{}",
+        err.message
+    );
 }
 
 /// Go `TestIssue18572_2`.
@@ -226,11 +276,18 @@ fn test_issue18572_2() {
     tk.must_exec("insert into t1 values(1, 1);");
     tk.must_exec("insert into t1 select * from t1;");
 
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinOuterWorkerErr", "return");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinOuterWorkerErr",
+        "return",
+    );
     let err = tk
         .exec_to_err("select /*+ inl_hash_join(t1) */ * from t1 right join t1 t2 on t1.b=t2.b;")
         .expect("the injected error");
-    assert!(err.message.contains("mockIndexHashJoinOuterWorkerErr"), "{}", err.message);
+    assert!(
+        err.message.contains("mockIndexHashJoinOuterWorkerErr"),
+        "{}",
+        err.message
+    );
 }
 
 /// Go `TestIssue18572_3`.
@@ -243,11 +300,18 @@ fn test_issue18572_3() {
     tk.must_exec("insert into t1 values(1, 1);");
     tk.must_exec("insert into t1 select * from t1;");
 
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinBuildErr", "return");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/testIndexHashJoinBuildErr",
+        "return",
+    );
     let err = tk
         .exec_to_err("select /*+ inl_hash_join(t1) */ * from t1 right join t1 t2 on t1.b=t2.b;")
         .expect("the injected error");
-    assert!(err.message.contains("mockIndexHashJoinBuildErr"), "{}", err.message);
+    assert!(
+        err.message.contains("mockIndexHashJoinBuildErr"),
+        "{}",
+        err.message
+    );
 }
 
 /// Go `TestIssue31129`.
@@ -272,7 +336,10 @@ fn test_issue31129() {
     let sql = "select /*+ INL_HASH_JOIN(s) */ * from t left join s on t.a=s.a order by t.pk";
 
     // Test IndexNestedLoopHashJoin keepOrder.
-    let fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/TestIssue31129", "return");
+    let fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/TestIssue31129",
+        "return",
+    );
     let err = tk.exec_to_err(sql).expect("an error");
     assert!(err.message.contains("TestIssue31129"), "{}", err.message);
     drop(fp);
@@ -283,7 +350,11 @@ fn test_issue31129() {
         "panic(\"IndexHashJoinBuildHashTablePanic\")",
     );
     let err = tk.exec_to_err(sql).expect("an error");
-    assert!(err.message.contains("IndexHashJoinBuildHashTablePanic"), "{}", err.message);
+    assert!(
+        err.message.contains("IndexHashJoinBuildHashTablePanic"),
+        "{}",
+        err.message
+    );
     drop(fp);
 
     // Test IndexNestedLoopHashJoin fetch inner fail.
@@ -292,7 +363,11 @@ fn test_issue31129() {
         "return",
     );
     let err = tk.exec_to_err(sql).expect("an error");
-    assert!(err.message.contains("IndexHashJoinFetchInnerResultsErr"), "{}", err.message);
+    assert!(
+        err.message.contains("IndexHashJoinFetchInnerResultsErr"),
+        "{}",
+        err.message
+    );
     drop(fp);
 
     // Test IndexNestedLoopHashJoin build hash table panic and IndexNestedLoopHashJoin fetch inner fail at the same time.
@@ -305,7 +380,11 @@ fn test_issue31129() {
         "return",
     );
     let err = tk.exec_to_err(sql).expect("an error");
-    assert!(err.message.contains("IndexHashJoinBuildHashTablePanic"), "{}", err.message);
+    assert!(
+        err.message.contains("IndexHashJoinBuildHashTablePanic"),
+        "{}",
+        err.message
+    );
     drop(fp1);
     drop(fp2);
 }
@@ -322,7 +401,10 @@ fn test_issue20270() {
     tk.must_exec("insert into t values(1,1),(2,2)");
     tk.must_exec("insert into t1 values(2,3),(4,4)");
     tk.must_exec("set tidb_hash_join_version = legacy");
-    let fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/join/killedInJoin2Chunk", "return(true)");
+    let fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/killedInJoin2Chunk",
+        "return(true)",
+    );
     let err = tk
         .exec_to_err("select /*+ HASH_JOIN(t, t1) */ * from t left join t1 on t.c1 = t1.c1 where t.c1 = 1 or t1.c2 > 20")
         .expect("the probe is interrupted");

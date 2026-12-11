@@ -37,13 +37,9 @@ pub(crate) const GO_NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0001);
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-
 use crate::coerce::{coerce_str, coerce_str_bytes};
 use crate::ops::{to_f64, to_f64_with_mysql_string};
 use crate::{Columns, Datum, EvalError, MysqlRng};
-
-
-
 
 /// `CONV(n, from_base, to_base)`: reinterprets `n`'s digits in `from_base`
 /// and re-emits them (uppercase) in `to_base`. Ported from `builtinConvSig`
@@ -237,13 +233,15 @@ pub(crate) fn abs(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError>
         // counterpart.  Do not use `wrapping_abs`: that would silently turn
         // ABS(MININT) back into MININT and diverge from the source contract.
         // The message quotes the evaluated value (`abs(%d)`), not the source.
-        Datum::Int(value) => value
-            .checked_abs()
-            .map(Datum::Int)
-            .ok_or_else(|| EvalError::DataOutOfRange {
-                value: "BIGINT",
-                expression: format!("abs({value})"),
-            })?,
+        Datum::Int(value) => {
+            value
+                .checked_abs()
+                .map(Datum::Int)
+                .ok_or_else(|| EvalError::DataOutOfRange {
+                    value: "BIGINT",
+                    expression: format!("abs({value})"),
+                })?
+        }
         Datum::UInt(value) => Datum::UInt(*value),
         Datum::Decimal(value) => Datum::Decimal(value.abs()),
         Datum::Real(value) => Datum::Real(value.abs()),
@@ -355,7 +353,9 @@ pub(crate) fn log(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError>
                 );
                 return Ok(Datum::Null);
             }
-            Ok(Datum::Real(go_exp_log::go_log(x) / go_exp_log::go_log(base)))
+            Ok(Datum::Real(
+                go_exp_log::go_log(x) / go_exp_log::go_log(base),
+            ))
         }
         _ => Err(EvalError::Unsupported("bad function arity")),
     }
@@ -555,7 +555,9 @@ pub(crate) fn acos(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError
         return Err(EvalError::Unsupported("bad function arity"));
     };
     Ok(match numeric_arg(v, ctx)? {
-        Some(x) => asin_acos_domain(x, |x| std::f64::consts::FRAC_PI_2 - go_trig::asin::<GO_MATH_FMA>(x)),
+        Some(x) => asin_acos_domain(x, |x| {
+            std::f64::consts::FRAC_PI_2 - go_trig::asin::<GO_MATH_FMA>(x)
+        }),
         None => Datum::Null,
     })
 }
@@ -888,10 +890,26 @@ fn go_pow10(n: i64) -> f64 {
 
 /// Go `uint64Pow10`: 10^i for every power of ten a `uint64` holds.
 const UINT64_POW10: [u64; 20] = [
-    1, 10, 100, 1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000, 1_000_000_000,
-    10_000_000_000, 100_000_000_000, 1_000_000_000_000, 10_000_000_000_000,
-    100_000_000_000_000, 1_000_000_000_000_000, 10_000_000_000_000_000,
-    100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000,
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
 ];
 
 /// Go `roundIntOverflowErr`.
@@ -902,7 +920,8 @@ fn round_int_overflow_err(val: i64, frac: i64, unsigned: bool) -> EvalError {
         ("BIGINT", format!("round({val}, {frac})"))
     };
     EvalError::Conversion(
-        tidb_datatype::types_errors::ERR_OVERFLOW.gen_with_stack_by_args(&[type_name.into(), shown.into()]),
+        tidb_datatype::types_errors::ERR_OVERFLOW
+            .gen_with_stack_by_args(&[type_name.into(), shown.into()]),
     )
 }
 
@@ -937,7 +956,11 @@ fn round_int_with_frac(val: i64, frac: i64, unsigned: bool) -> Result<i64, EvalE
     if !unsigned && abs > i64::MAX as u64 {
         return Err(round_int_overflow_err(val, frac, unsigned));
     }
-    Ok(if negative { (abs as i64).wrapping_neg() } else { abs as i64 })
+    Ok(if negative {
+        (abs as i64).wrapping_neg()
+    } else {
+        abs as i64
+    })
 }
 
 /// Go's `types.Round(f, dec)` (`pkg/types/helper.go`) ported bit-for-bit:
@@ -1082,7 +1105,10 @@ mod tests {
     #[test]
     fn real_math_signatures_coerce_mysql_string_prefixes() {
         assert_eq!(
-            sqrt(&[Datum::new_string_datum("4".to_owned())], &crate::NoColumns),
+            sqrt(
+                &[Datum::new_string_datum("4".to_owned())],
+                &crate::NoColumns
+            ),
             Ok(Datum::Real(2.0))
         );
         assert_eq!(
@@ -1093,11 +1119,17 @@ mod tests {
             Ok(Datum::Real(0.0))
         );
         assert_eq!(
-            log2(&[Datum::new_string_datum("4abc".to_owned())], &crate::NoColumns),
+            log2(
+                &[Datum::new_string_datum("4abc".to_owned())],
+                &crate::NoColumns
+            ),
             Ok(Datum::Real(2.0))
         );
         assert_eq!(
-            log2(&[Datum::new_string_datum("abc".to_owned())], &crate::NoColumns),
+            log2(
+                &[Datum::new_string_datum("abc".to_owned())],
+                &crate::NoColumns
+            ),
             Ok(Datum::Null)
         );
     }
@@ -1105,7 +1137,10 @@ mod tests {
     #[test]
     fn cot_preserves_go_overflow_after_string_coercion() {
         assert_eq!(
-            cot(&[Datum::new_string_datum("tidb".to_owned())], &crate::NoColumns),
+            cot(
+                &[Datum::new_string_datum("tidb".to_owned())],
+                &crate::NoColumns
+            ),
             Err(EvalError::DataOutOfRange {
                 value: "DOUBLE",
                 expression: "cot(0)".to_owned(),
@@ -1128,17 +1163,48 @@ mod round_int_with_frac_tests {
             (-25, -1, false, -30),
             (24, -1, false, 20),
             (-24, -1, false, -20),
-            (1_234_567_890_123_456_789, -1, false, 1_234_567_890_123_456_790),
+            (
+                1_234_567_890_123_456_789,
+                -1,
+                false,
+                1_234_567_890_123_456_790,
+            ),
             (i64::MAX, 0, false, i64::MAX),
-            (9_223_372_036_854_775_815_u64 as i64, -1, true, 9_223_372_036_854_775_820_u64 as i64),
-            (18_446_744_073_709_551_605_u64 as i64, -1, true, 18_446_744_073_709_551_610_u64 as i64),
+            (
+                9_223_372_036_854_775_815_u64 as i64,
+                -1,
+                true,
+                9_223_372_036_854_775_820_u64 as i64,
+            ),
+            (
+                18_446_744_073_709_551_605_u64 as i64,
+                -1,
+                true,
+                18_446_744_073_709_551_610_u64 as i64,
+            ),
         ] {
-            assert_eq!(round_int_with_frac(val, frac, unsigned).unwrap(), want, "{val} {frac}");
+            assert_eq!(
+                round_int_with_frac(val, frac, unsigned).unwrap(),
+                want,
+                "{val} {frac}"
+            );
         }
         for (val, unsigned, message) in [
-            (i64::MAX, false, "BIGINT value is out of range in 'round(9223372036854775807, -1)'"),
-            (i64::MIN, false, "BIGINT value is out of range in 'round(-9223372036854775808, -1)'"),
-            (-1, true, "BIGINT UNSIGNED value is out of range in 'round(18446744073709551615, -1)'"),
+            (
+                i64::MAX,
+                false,
+                "BIGINT value is out of range in 'round(9223372036854775807, -1)'",
+            ),
+            (
+                i64::MIN,
+                false,
+                "BIGINT value is out of range in 'round(-9223372036854775808, -1)'",
+            ),
+            (
+                -1,
+                true,
+                "BIGINT UNSIGNED value is out of range in 'round(18446744073709551615, -1)'",
+            ),
         ] {
             let error = round_int_with_frac(val, -1, unsigned).unwrap_err();
             assert!(format!("{error:?}").contains(message), "{error:?}");

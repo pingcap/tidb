@@ -16,7 +16,9 @@ fn setup(session: &mut Session) {
              (partition p0 values less than (10), partition p1 values less than (20))",
         )
         .unwrap();
-    session.run("insert into t values (1, 1), (11, 11)").unwrap();
+    session
+        .run("insert into t values (1, 1), (11, 11)")
+        .unwrap();
 }
 
 #[test]
@@ -29,13 +31,17 @@ fn checks_span_every_partition() {
             .run(&format!("insert into t values ({a}, -{a})"))
             .expect_err("violations are refused in every partition");
         assert!(
-            error.to_string().contains("Check constraint 't_chk_1' is violated."),
+            error
+                .to_string()
+                .contains("Check constraint 't_chk_1' is violated."),
             "{error}"
         );
     }
 
     // The conforming rows land in both partitions.
-    session.run("insert into t values (3, 3), (13, 13)").unwrap();
+    session
+        .run("insert into t values (3, 3), (13, 13)")
+        .unwrap();
     assert_eq!(
         rows(&mut session, "select a, b from t order by a"),
         "1|1;3|3;11|11;13|13"

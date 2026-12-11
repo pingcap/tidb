@@ -155,8 +155,13 @@ fn check_merge_and_run(tk: &mut TestKit, sql: &str) -> TkResult {
 #[test]
 fn test_merge_join_in_disk() {
     let temp_dir = std::env::temp_dir().join(format!("tidb-mj-{}", std::process::id()));
-    let _config = update_global_config(|conf| conf.temp_storage_path = temp_dir.to_string_lossy().into_owned());
-    let _fp = enable_failpoint("github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill", "return(true)");
+    let _config = update_global_config(|conf| {
+        conf.temp_storage_path = temp_dir.to_string_lossy().into_owned()
+    });
+    let _fp = enable_failpoint(
+        "github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill",
+        "return(true)",
+    );
     let mut tk = TestKit::new();
     tk.must_exec("SET GLOBAL tidb_mem_oom_action='LOG'");
     tk.must_exec("use test");
@@ -172,7 +177,10 @@ fn test_merge_join_in_disk() {
         "select /*+ TIDB_SMJ(t) */ * from t1 left outer join t on t.c1 = t1.c1 where t.c1 = 1 or t1.c2 > 20",
     );
     result.check(["1 3 1 1"]);
-    let (mem, disk) = tk.session().stmt_ctx_trackers().expect("the statement's trackers");
+    let (mem, disk) = tk
+        .session()
+        .stmt_ctx_trackers()
+        .expect("the statement's trackers");
     assert_eq!(0, mem.bytes_consumed());
     assert!(mem.max_consumed() > 0);
     assert_eq!(0, disk.bytes_consumed());
@@ -183,7 +191,10 @@ fn test_merge_join_in_disk() {
 /// Go `TestShuffleMergeJoinInDisk`.
 #[test]
 fn test_shuffle_merge_join_in_disk() {
-    let _fp = enable_failpoint("github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill", "return(true)");
+    let _fp = enable_failpoint(
+        "github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill",
+        "return(true)",
+    );
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("set @@tidb_mem_quota_query=1;");
@@ -197,7 +208,14 @@ fn test_shuffle_merge_join_in_disk() {
     for i in (1..=1024).step_by(4) {
         tk.must_exec(&format!(
             "insert into t1 values({},{}),({},{}),({},{}),({},{})",
-            i, i, i + 1, i + 1, i + 2, i + 2, i + 3, i + 3
+            i,
+            i,
+            i + 1,
+            i + 1,
+            i + 2,
+            i + 2,
+            i + 3,
+            i + 3
         ));
     }
     let result = check_merge_and_run(
@@ -210,7 +228,10 @@ fn test_shuffle_merge_join_in_disk() {
     }
     expect.sort();
     result.sort().check(expect);
-    let (mem, disk) = tk.session().session_trackers().expect("the session's trackers");
+    let (mem, disk) = tk
+        .session()
+        .session_trackers()
+        .expect("the session's trackers");
     assert_eq!(0, mem.bytes_consumed());
     assert!(mem.max_consumed() > 0);
     assert_eq!(0, disk.bytes_consumed());

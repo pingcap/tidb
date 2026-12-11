@@ -25,13 +25,13 @@ use tidb_goruntime::GoString;
 use tidb_terror::{TerrorCode, TerrorError};
 
 use crate::go_runtime::GoShared;
-use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::job::{JobMeta, TimeZoneLocation};
 use crate::serde_helpers::{
     deserialize_go_object, go_json_field_matches, ignore_unknown, impl_go_json_deserialize,
     is_fatal_json_error, FatalSeed, FatalValueSeed, GoJsonMerge, NullDefaultSeed, NullNoopSeed,
     OptionSharedAtomicReplaceSeed, OptionSharedMergeSeed, OptionSharedScalarSeed,
 };
+use tidb_goruntime::go_runtime::GoSharedSlice;
 
 /// Go `BackfillState` (a `byte`): the state of the backfill-merge process.
 /// A newtype over `u8` so unknown values round-trip; [`Display`] falls

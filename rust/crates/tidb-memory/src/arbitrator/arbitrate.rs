@@ -86,8 +86,11 @@ impl MemArbitrator {
             let mut pos = self.entry_map.max_quota_shard_index;
             while pos > self.entry_map.min_quota_shard_index_to_check {
                 pos -= 1;
-                let entries: Vec<Arc<RootPoolEntry>> =
-                    round.quota_shards[prio as usize][pos].entries.values().cloned().collect();
+                let entries: Vec<Arc<RootPoolEntry>> = round.quota_shards[prio as usize][pos]
+                    .entries
+                    .values()
+                    .cloned()
+                    .collect();
                 for entry in entries {
                     if entry.arbitrator_mu.lock().unwrap().under_cancel.start || entry.not_running()
                     {
@@ -175,7 +178,11 @@ impl MemArbitrator {
     }
 
     /// Go `arbitrate`.
-    pub(crate) fn arbitrate(&self, round: &mut ExecMuState, target: &Arc<RootPoolEntry>) -> (bool, i64) {
+    pub(crate) fn arbitrate(
+        &self,
+        round: &mut ExecMuState,
+        target: &Arc<RootPoolEntry>,
+    ) -> (bool, i64) {
         let mut reclaimed_bytes = 0i64;
         let mut remain_bytes = target.request.quota.load(SeqCst);
 
@@ -190,7 +197,8 @@ impl MemArbitrator {
         {
             let mut ok = false;
             if self.exec_mode() == ArbitratorWorkMode::Priority {
-                let (o, reclaimed) = self.allocate_from_privileged_budget(round, target, remain_bytes);
+                let (o, reclaimed) =
+                    self.allocate_from_privileged_budget(round, target, remain_bytes);
                 ok = o;
                 reclaimed_bytes += reclaimed;
                 remain_bytes -= reclaimed;
@@ -344,7 +352,11 @@ impl MemArbitrator {
             return;
         }
         if self.exec_mode() == ArbitratorWorkMode::Priority {
-            self.do_reclaim_mem_by_priority(round, entry, entry.request.quota.load(SeqCst) - reclaimed);
+            self.do_reclaim_mem_by_priority(
+                round,
+                entry,
+                entry.request.quota.load(SeqCst) - reclaimed,
+            );
         }
     }
 
@@ -354,7 +366,11 @@ impl MemArbitrator {
             let entry = self.cleanup_fifo.lock().unwrap().pop_front();
             let Some(entry) = entry else { break };
 
-            if round.privileged_entry.as_ref().is_some_and(|e| Arc::ptr_eq(e, &entry)) {
+            if round
+                .privileged_entry
+                .as_ref()
+                .is_some_and(|e| Arc::ptr_eq(e, &entry))
+            {
                 round.privileged_entry = None;
             }
             self.delete_under_cancel(round, &entry);

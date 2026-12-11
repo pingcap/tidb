@@ -47,127 +47,130 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+pub mod adapter;
+pub mod admin_errors;
+pub mod exec_stmt_observation;
 pub mod executor_errors;
 mod expression_codec_fn;
-pub mod inspection_profile;
-pub mod admin_errors;
 pub mod handle_range;
-pub mod exec_stmt_observation;
-pub mod adapter;
+pub mod inspection_profile;
 pub mod sessionctx;
-pub use tidb_stats_handle::stmt_ctx::{PendingStatisticsLoad, StatsStmtCtx, StatsStmtCtxData};
 pub use sessionctx::StmtOutput;
+pub use tidb_stats_handle::stmt_ctx::{PendingStatisticsLoad, StatsStmtCtx, StatsStmtCtxData};
 pub mod account_state;
 pub mod admin;
-pub mod operate_ddl_jobs;
+pub mod bind_exec;
+pub mod blacklist;
 pub mod builder;
+pub mod builder_telemetry;
+pub mod builder_utils;
+pub mod calibrate_resource;
+pub mod cluster_config;
+pub mod cluster_diagnostics;
+pub mod cluster_peer;
+pub mod cluster_state;
+pub mod compact_table;
+pub mod compiler;
+pub mod coprocessor;
 pub mod ddl_exec;
-pub mod stats_exec;
+pub mod ddl_jobs;
+pub mod distribute;
+pub mod index_advisor;
+pub mod index_lookup_stats;
+pub mod infoschema_reader;
+pub mod inspection;
+pub mod inspection_result;
+mod isolation_advise;
+pub mod memtable_reader;
+pub mod memtable_retrievers;
+pub mod metrics_reader;
+pub mod operate_ddl_jobs;
 pub mod record_set;
-pub mod staticrecordset;
-pub mod stmt_ctx_build;
+mod runtime_stats_groups;
+pub mod set;
+pub mod set_config;
+pub mod show;
+pub mod show_regions;
+pub mod simple;
+pub mod split_region;
 pub mod statement_cop_stats;
 mod statement_ru_mpp;
 pub mod statement_ru_plan_walk;
 mod statement_ru_reporting;
 mod statement_ru_result;
-mod runtime_stats_groups;
+pub mod staticrecordset;
+pub mod stats_exec;
+pub mod stmt_ctx_build;
 pub mod table_privilege;
-pub mod compiler;
-pub mod blacklist;
-pub mod index_advisor;
-pub mod bind_exec;
 pub mod trace;
-pub mod cluster_state;
-pub mod inspection;
-pub mod inspection_result;
-pub mod memtable_reader;
-pub mod metrics_reader;
-pub mod cluster_config;
-pub mod set_config;
-pub mod distribute;
-pub mod cluster_diagnostics;
-pub mod builder_utils;
-pub mod calibrate_resource;
-pub mod cluster_peer;
-pub mod coprocessor;
-pub mod show;
-pub mod ddl_jobs;
-pub mod infoschema_reader;
-pub mod memtable_retrievers;
-pub mod builder_telemetry;
-pub mod compact_table;
-mod isolation_advise;
-pub mod set;
-pub mod simple;
-pub mod index_lookup_stats;
-pub mod show_regions;
-pub mod split_region;
 
 pub mod access_cost;
 pub mod access_path;
+pub mod admin_check;
 pub mod batch_point_get;
+pub(crate) mod check_table_index;
+pub mod checksum;
+pub mod fast_check_table;
 pub mod plan_replayer;
 pub mod point_get;
-pub mod admin_check;
-pub(crate) mod check_table_index;
-pub mod fast_check_table;
-pub mod checksum;
 
 pub mod analyze;
-pub mod cluster_analyze;
-pub mod real_tikv_analyze;
 mod analyze_global_stats;
 mod analyze_idx;
 mod analyze_worker;
 pub mod apply;
+pub mod cluster_analyze;
+pub mod real_tikv_analyze;
 pub(crate) use tidb_table::bad_null;
-#[cfg(test)]
-mod tests_bad_null;
-#[cfg(test)]
-mod tests_predicate_pushdown;
-#[cfg(test)]
-mod tests_cluster_storage;
+pub mod cop_reader;
+pub mod dag_request;
 pub mod ddl;
 pub mod ddl_sequence;
-pub mod cop_reader;
-pub mod mpp_coordinator;
-pub mod recovery_handler;
-pub mod local_mpp_coordinator;
-pub mod mpp_gather;
-pub mod mppcoordmanager;
-#[cfg(test)]
-pub(crate) mod test_region;
-pub mod dag_request;
 pub mod driver;
 pub mod explain;
 pub(crate) mod foreign_key;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
+pub mod local_mpp_coordinator;
+pub mod mpp_coordinator;
+pub mod mpp_gather;
+pub mod mppcoordmanager;
+pub mod recovery_handler;
+#[cfg(test)]
+pub(crate) mod test_region;
+#[cfg(test)]
+mod tests_bad_null;
+#[cfg(test)]
+mod tests_cluster_storage;
+#[cfg(test)]
+mod tests_predicate_pushdown;
 use tidb_distsql::select_response::CopResponseSink;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 #[cfg(test)]
 mod tests_generated_column_ddl;
 use tidb_distsql::split_ranges_across_int64_boundary;
+pub mod calc_found_rows;
 pub mod import_into;
-pub mod mview;
 pub mod index_merge_reader;
 pub mod kv_table;
 pub mod limit;
-pub mod calc_found_rows;
 pub mod load_data;
 pub mod max_one_row;
+pub mod mview;
 use tidb_variable::mem_quota;
-#[cfg(test)]
-mod tests_mem_quota;
 pub mod mem_reader;
 pub mod mem_table;
 pub mod mem_table_retrieval;
+#[cfg(test)]
+mod tests_mem_quota;
 use tidb_kv::mpp_query;
 #[cfg(test)]
 mod tests_mpp_query;
 use tidb_table::partition_routing;
 mod physical_cte;
+pub mod range_group_merge;
 pub mod select_into;
 pub mod select_lock;
+pub mod slow_query;
+pub mod slow_query_cache;
 #[cfg(test)]
 mod tests_aggfuncs_approx_pushdown_source;
 #[cfg(test)]
@@ -182,12 +185,14 @@ mod tests_required_rows_source;
 mod tests_table_part1_source;
 #[cfg(test)]
 mod tests_table_part2_source;
-pub mod range_group_merge;
 pub mod union_all;
-pub mod slow_query;
-pub mod slow_query_cache;
-pub use partition_routing::{PartitionKind, PartitionExpr, RangeBound};
+pub use partition_routing::{PartitionExpr, PartitionKind, RangeBound};
+mod admin_index_exec;
+mod check_index_range;
 pub mod expand;
+pub(crate) mod index_join_reader;
+pub mod index_lookup;
+pub mod index_reader;
 pub mod projection;
 pub mod remote_scan;
 pub mod selection;
@@ -196,12 +201,7 @@ pub mod shuffle;
 pub mod stats_lock;
 pub mod table_dual;
 pub mod table_reader;
-pub mod index_reader;
-pub mod index_lookup;
-pub(crate) mod index_join_reader;
 mod table_sample;
-mod check_index_range;
-mod admin_index_exec;
 #[cfg(test)]
 mod tests_passwordtest_source;
 pub mod union_scan;
@@ -217,31 +217,38 @@ pub use driver::plan_cache::{PlanCacheInvalidation, SessionPlanCache};
 pub use driver::planner_bridge::driver_hooks;
 pub use driver::{
     access::{
-        build_prepared_select_plan, PreparedPlanCacheEnvironment, PlanCacheExecution,
-        PlanCacheStmt,
+        build_prepared_select_plan, PlanCacheExecution, PlanCacheStmt, PreparedPlanCacheEnvironment,
     },
     bind_parameters, bind_prepared_statement, bind_statement, bound_parameter_values,
-    build_prepared_dml_plan, parameter_count, parsed_parameter_count,
-    plan_query_meta_stmt, plan_query_meta_stmt_with_subqueries, plan_query_result_columns, PlannedResultColumns,
-    run_delete_in, run_delete_on, run_delete_stmt, run_delete_stmt_with_physical, run_insert_in,
-    run_insert_on, run_insert_reporting, run_insert_stmt, run_insert_stmt_with_physical,
+    build_prepared_dml_plan, parameter_count, parsed_parameter_count, plan_query_meta_stmt,
+    plan_query_meta_stmt_with_subqueries, plan_query_result_columns, run_delete_in, run_delete_on,
+    run_delete_stmt, run_delete_stmt_with_physical, run_insert_in, run_insert_on,
+    run_insert_reporting, run_insert_stmt, run_insert_stmt_with_physical,
     run_query_meta_stmt_with_physical, run_select, run_select_meta_in, run_select_meta_on,
     run_select_meta_stmt, run_select_meta_stmt_with_physical, run_select_on, run_set_opr_stmt,
     run_update_in, run_update_on, run_update_stmt, run_update_stmt_with_physical,
-    ImportSelectSource, SelectMeta,
+    ImportSelectSource, PlannedResultColumns, SelectMeta,
 };
-use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry, ViewDef, DEFAULT_DATABASE};
+pub use explain::{
+    brief_binary_plan, calculate_plan_digest, explain_analyze_delete_stmt,
+    explain_analyze_insert_stmt, explain_analyze_physical_plan, explain_analyze_select_stmt,
+    explain_analyze_set_opr_stmt, explain_analyze_update_stmt, explain_connection_brief_plan,
+    explain_connection_plan, explain_delete_stmt, explain_insert_stmt,
+    explain_mview_complete_delta_apply, explain_mview_delta_merge, explain_physical_plan,
+    explain_select_stmt, explain_set_opr_stmt, explain_update_stmt, gen_brief_plan,
+    process_plan_info, query_plan_cost, record_relevant_opt_vars_and_fixes, AnalyzedWrite,
+};
+pub use kv_table::{KvTableReader, RowDecodeContextExt};
+use tidb_ddl_build::table_backfill::KvTableBackfill;
+use tidb_ddl_build::table_lifecycle::split_drop_table_targets;
+use tidb_driver_error::DriverError;
+use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::predicate_pushdown::PushedScanFilter;
 use tidb_executor_internal_exec::table_access::TableAccess;
-use tidb_ddl_build::table_lifecycle::split_drop_table_targets;
 use tidb_executor_join::join::{JoinExec, JoinKind};
-use tidb_ddl_build::table_backfill::KvTableBackfill;
-use tidb_driver_error::DriverError;
-use tidb_terror::MysqlError;
-use tidb_driver_error::ExecError;
-pub use explain::{brief_binary_plan, calculate_plan_digest, gen_brief_plan, record_relevant_opt_vars_and_fixes, AnalyzedWrite, explain_analyze_delete_stmt, explain_analyze_insert_stmt, explain_connection_brief_plan, explain_connection_plan, query_plan_cost, explain_analyze_physical_plan, explain_analyze_select_stmt, explain_analyze_set_opr_stmt, explain_analyze_update_stmt, explain_delete_stmt, explain_insert_stmt, explain_mview_complete_delta_apply, explain_mview_delta_merge, explain_physical_plan, explain_select_stmt, explain_set_opr_stmt, explain_update_stmt, process_plan_info};
+use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry, ViewDef, DEFAULT_DATABASE};
 use tidb_sessionctx::explain_format::ExplainFormat;
-pub use kv_table::{KvTableReader, RowDecodeContextExt};
+use tidb_terror::MysqlError;
 
 /// An adapter over `txn_store`: Go `sctx.Txn()`: the store the statement's session reads and writes
 /// through. Every statement runs over one -- a session's transaction, or a
@@ -303,33 +310,38 @@ pub fn with_statement_store<R>(
         None => panic!("a statement runs over its session's transaction store"),
     }
 }
-use tidb_table::tables::{TableCommon, RowDecodeContext, TableCharset};
 pub use limit::LimitExec;
 pub use mem_quota::{SessionMemory, StatementMemory};
-use tidb_vardef::OomAction;
 pub use mem_table::MemTableSourceExec;
 pub use mpp_query::MppQueryInfo;
 pub use projection::ProjectionExec;
 pub use selection::SelectionExec;
-use tidb_sessionctx::{scanner_sql_mode, SessionPrivilegeCheck, LatestInfoSchema, LockedTables, RetryAutoIds, RowIdShardGenerator, ViewDefinerPrivilegeCheck, StatementClass, StatementPhase, StmtContext, StmtContextSessionState};
-use tidb_stmtctx::{PlanSource, ProcessPlanInfo, StoredPlan};
-use tidb_variable::session_vars::DdlReorgVars;
-use tidb_variable::MdlRelatedTableRecorder;
-use tidb_kv::keys_read::KeysReadBudget;
 pub use table_dual::TableDualExec;
-use tidb_kv::ReplicaReadType;
+use tidb_datatype::SessionTimeZone;
 /// The level a statement warning carries -- Go's three `contextutil` levels,
 /// re-exported so the session can read the one a `StmtContext` recorded
 /// without depending on `tidb-distsql` directly.
 use tidb_expr::builtin_registry::get_builtin_list;
 use tidb_expr::infer_pushdown::{blacklist_name, blacklist_store_mask, ExprPushDownBlacklist};
-use tidb_exprctx::CurrentTso;
 use tidb_exprctx::BlockEncryptionMode;
+use tidb_exprctx::CurrentTso;
 use tidb_exprctx::EvalError;
-use tidb_datatype::SessionTimeZone;
+use tidb_kv::keys_read::KeysReadBudget;
+use tidb_kv::ReplicaReadType;
 use tidb_mathutil::MysqlRng;
+use tidb_sessionctx::{
+    scanner_sql_mode, LatestInfoSchema, LockedTables, RetryAutoIds, RowIdShardGenerator,
+    SessionPrivilegeCheck, StatementClass, StatementPhase, StmtContext, StmtContextSessionState,
+    ViewDefinerPrivilegeCheck,
+};
+use tidb_stmtctx::{PlanSource, ProcessPlanInfo, StoredPlan};
+use tidb_table::tables::{RowDecodeContext, TableCharset, TableCommon};
+use tidb_vardef::OomAction;
+use tidb_variable::session_vars::DdlReorgVars;
+use tidb_variable::MdlRelatedTableRecorder;
 pub use view::{resolve_view_definition, view_column_list};
 
+pub mod cluster_analyze_seam;
 /// Explicit isolated spill authorities for executor tests.
 #[cfg(test)]
 mod tests_executor_internal_source;
@@ -339,7 +351,6 @@ mod tests_executor_part22_source;
 mod tests_executor_suite_statements_source;
 #[cfg(test)]
 mod tests_set_show_stats_slow_query_source;
-pub mod cluster_analyze_seam;
 #[cfg(test)]
 pub(crate) mod test_temp_storage {
     use std::path::Path;

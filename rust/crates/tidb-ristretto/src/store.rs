@@ -113,12 +113,7 @@ impl<V: Clone> Store<V> {
     pub fn get(&self, key: u64, conflict: u64) -> Option<V> {
         self.get_with(key, conflict, V::clone)
     }
-    pub fn get_with<R>(
-        &self,
-        key: u64,
-        conflict: u64,
-        inspect: impl FnOnce(&V) -> R,
-    ) -> Option<R> {
+    pub fn get_with<R>(&self, key: u64, conflict: u64, inspect: impl FnOnce(&V) -> R) -> Option<R> {
         self.shard(key).read(true, |shard| {
             let item = shard.get(&key)?;
             if conflict != 0 && conflict != item.conflict {
@@ -235,7 +230,7 @@ impl<V: Clone> Store<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Weak, atomic::AtomicUsize, mpsc};
+    use std::sync::{atomic::AtomicUsize, mpsc, Weak};
 
     struct CountedValue(Arc<AtomicUsize>);
 
@@ -276,15 +271,13 @@ mod tests {
         }
         assert!(store.shard(1).published.load().is_none());
         assert!(store.get(257, 0).is_some());
-        assert!(
-            store
-                .shard(1)
-                .published
-                .load()
-                .as_ref()
-                .unwrap()
-                .contains_key(&257)
-        );
+        assert!(store
+            .shard(1)
+            .published
+            .load()
+            .as_ref()
+            .unwrap()
+            .contains_key(&257));
     }
 
     #[test]

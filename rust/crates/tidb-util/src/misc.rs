@@ -256,7 +256,11 @@ pub fn columns_to_proto(
 /// collation is always one TiDB supports, which the collation registry
 /// answers alike.
 #[must_use]
-pub fn column_to_proto(c: &tidb_model::ColumnInfo, for_index: bool, is_tiflash_store: bool) -> tidb_proto::tipb::ColumnInfo {
+pub fn column_to_proto(
+    c: &tidb_model::ColumnInfo,
+    for_index: bool,
+    is_tiflash_store: bool,
+) -> tidb_proto::tipb::ColumnInfo {
     let mut fields = column_proto_fields(c, for_index, is_tiflash_store);
     fields.elems = c.field_type.with_elems_visible(column_elements_to_proto);
     fields
@@ -268,7 +272,11 @@ fn column_is_handle(column: &ColumnInfo, pk_is_handle: bool) -> bool {
 }
 
 #[inline]
-fn column_proto_fields(c: &ColumnInfo, for_index: bool, is_tiflash_store: bool) -> tipb::ColumnInfo {
+fn column_proto_fields(
+    c: &ColumnInfo,
+    for_index: bool,
+    is_tiflash_store: bool,
+) -> tipb::ColumnInfo {
     let field_type = &c.field_type;
     let code = if for_index {
         field_type.array_element_code()
@@ -326,7 +334,11 @@ impl ColumnProjection {
 /// Go `ColumnToProto` for a caller that encodes directly to the wire.
 #[must_use]
 #[inline]
-pub fn column_to_proto_shared(c: &ColumnInfo, for_index: bool, is_tiflash_store: bool) -> ColumnProjection {
+pub fn column_to_proto_shared(
+    c: &ColumnInfo,
+    for_index: bool,
+    is_tiflash_store: bool,
+) -> ColumnProjection {
     ColumnProjection {
         fields: column_proto_fields(c, for_index, is_tiflash_store),
         labels: c.field_type.elems(),
@@ -341,12 +353,15 @@ pub fn columns_to_proto_shared(
     for_index: bool,
     is_tiflash_store: bool,
 ) -> Vec<ColumnProjection> {
-    columns.iter().map(|column| {
-        let column = column.read();
-        let mut result = column_to_proto_shared(&column, for_index, is_tiflash_store);
-        result.fields.pk_handle = Some(column_is_handle(&column, pk_is_handle));
-        result
-    }).collect()
+    columns
+        .iter()
+        .map(|column| {
+            let column = column.read();
+            let mut result = column_to_proto_shared(&column, for_index, is_tiflash_store);
+            result.fields.pk_handle = Some(column_is_handle(&column, pk_is_handle));
+            result
+        })
+        .collect()
 }
 
 /// Appends generated `ColumnInfo` metadata with labels from the source slice.
@@ -398,7 +413,9 @@ pub fn visit_column_proto_elements(
         && elements[0].len() <= MAX_BATCHED_LABEL_BYTES
         && elements[0].known_utf8().is_none()
         && !elements[0].as_bytes().is_ascii()
-        && elements.iter().all(|label| label.len() <= MAX_BATCHED_LABEL_BYTES)
+        && elements
+            .iter()
+            .all(|label| label.len() <= MAX_BATCHED_LABEL_BYTES)
     {
         let mut packed = Vec::with_capacity(LABELS_PER_BATCH * (MAX_BATCHED_LABEL_BYTES + 1));
         for batch in elements.chunks(LABELS_PER_BATCH) {
@@ -450,31 +467,34 @@ pub fn column_label_size(labels: &[GoString]) -> (usize, Option<usize>) {
         // Each width is a subset of the accumulated bits. The sum proves
         // that every width equals that upper bound.
         let length = width_sum + 3 * labels.len();
-        (length, (width_bits <= MAX_INLINED_LABEL_WIDTH).then_some(length))
+        (
+            length,
+            (width_bits <= MAX_INLINED_LABEL_WIDTH).then_some(length),
+        )
     } else {
-        (labels.iter().map(|label| 1 + encoded_len_varint(label.len() as u64) + label.len()).sum(), None)
+        (
+            labels
+                .iter()
+                .map(|label| 1 + encoded_len_varint(label.len() as u64) + label.len())
+                .sum(),
+            None,
+        )
     }
 }
 
 const COLUMN_ELEMENT_TAG: u32 = 7; // ColumnInfo.elems
-// Beyond the inlined word copies, append the payload with one slice copy.
+                                   // Beyond the inlined word copies, append the payload with one slice copy.
 const MAX_INLINED_LABEL_WIDTH: usize = 256;
 
 /// Appends the repeated `ColumnInfo.elems` fields.
 #[doc(hidden)]
 #[inline]
-pub fn encode_column_labels(
-    labels: &[GoString],
-    packed_size: Option<usize>,
-    output: &mut Vec<u8>,
-) {
-    let packed = packed_size.is_some_and(|length| {
-        match labels.first().map(GoString::len) {
-            Some(width @ 128..=MAX_INLINED_LABEL_WIDTH) => {
-                try_encode_equal_width_labels(labels, width, length, output)
-            }
-            _ => try_encode_short_column_labels(labels, length, output),
+pub fn encode_column_labels(labels: &[GoString], packed_size: Option<usize>, output: &mut Vec<u8>) {
+    let packed = packed_size.is_some_and(|length| match labels.first().map(GoString::len) {
+        Some(width @ 128..=MAX_INLINED_LABEL_WIDTH) => {
+            try_encode_equal_width_labels(labels, width, length, output)
         }
+        _ => try_encode_short_column_labels(labels, length, output),
     });
     if !packed {
         visit_column_proto_elements(labels, |label| {
@@ -497,7 +517,10 @@ fn try_encode_equal_width_labels(
     output.resize(start + estimated_length, 0);
     let key = ((COLUMN_ELEMENT_TAG << 3) | WireType::LengthDelimited as u32) as u8;
     let header = [key, (width as u8) | 0x80, (width >> 7) as u8];
-    for (label, field) in labels.iter().zip(output[start..].chunks_exact_mut(field_width)) {
+    for (label, field) in labels
+        .iter()
+        .zip(output[start..].chunks_exact_mut(field_width))
+    {
         let Some(text) = label.known_utf8().filter(|text| text.len() == width) else {
             output.truncate(start);
             return false;
@@ -591,7 +614,9 @@ fn encode_column_label(label: &str, output: &mut Vec<u8>) {
 #[cfg(test)]
 mod column_to_proto_tests {
     use prost::Message;
-    use tidb_datatype::{set_new_collation_enabled_for_test, FieldType, FieldTypeBuilder, FieldTypeCode};
+    use tidb_datatype::{
+        set_new_collation_enabled_for_test, FieldType, FieldTypeBuilder, FieldTypeCode,
+    };
     use tidb_model::{ColumnInfo, GoShared};
     use tidb_mysql::types::GeneratedColumnFlag;
     use tidb_proto::tipb;
@@ -632,9 +657,17 @@ mod column_to_proto_tests {
         }
         let mut output = vec![1, 2, 3];
         let label_length = expected.len() - output.len();
-        assert!(!try_encode_short_column_labels(&labels, label_length - 1, &mut output));
+        assert!(!try_encode_short_column_labels(
+            &labels,
+            label_length - 1,
+            &mut output
+        ));
         assert_eq!(output, [1, 2, 3]);
-        assert!(try_encode_short_column_labels(&labels, label_length + 1, &mut output));
+        assert!(try_encode_short_column_labels(
+            &labels,
+            label_length + 1,
+            &mut output
+        ));
         assert_eq!(output, expected);
     }
 
@@ -647,24 +680,33 @@ mod column_to_proto_tests {
         for _ in &labels {
             encode_column_label(text.known_utf8().unwrap(), &mut expected);
         }
-        assert!(try_encode_short_column_labels(&labels, expected.len(), &mut output));
+        assert!(try_encode_short_column_labels(
+            &labels,
+            expected.len(),
+            &mut output
+        ));
         assert_eq!(output, expected);
 
         labels[15] = text.slice(1..);
         let previous = output.len();
-        assert!(!try_encode_short_column_labels(&labels, expected.len() - 1, &mut output));
+        assert!(!try_encode_short_column_labels(
+            &labels,
+            expected.len() - 1,
+            &mut output
+        ));
         assert_eq!(output.len(), previous);
         assert_eq!(output, expected);
     }
-
-
 
     fn field_type(tp: u8) -> FieldType {
         FieldType::new(FieldTypeCode::from_mysql_type(tp))
     }
 
     fn column(field_type: FieldType) -> ColumnInfo {
-        ColumnInfo { field_type, ..ColumnInfo::default() }
+        ColumnInfo {
+            field_type,
+            ..ColumnInfo::default()
+        }
     }
 
     #[test]
@@ -678,7 +720,9 @@ mod column_to_proto_tests {
         let projected = column_to_proto_shared(&source, true, false);
         source.field_type.set_elem(0, "changed");
         let expected = column_to_proto(&source, true, false).encode_to_vec();
-        source.field_type.set_elems(vec![tidb_goruntime::GoString::from("replaced")]);
+        source
+            .field_type
+            .set_elems(vec![tidb_goruntime::GoString::from("replaced")]);
 
         let mut output = Vec::new();
         projected.encode(&mut output);
@@ -793,17 +837,34 @@ mod column_to_proto_tests {
             ..column(tp.clone())
         };
         assert!(gen_col.is_virtual_generated());
-        let normal_col = ColumnInfo { id: 2, ..column(tp) };
+        let normal_col = ColumnInfo {
+            id: 2,
+            ..column(tp)
+        };
 
         let gen_flag = GeneratedColumnFlag as i32;
 
         // When isTiFlashStore=true, GeneratedColumnFlag should be set on virtual generated columns.
-        assert_ne!(column_to_proto(&gen_col, false, true).flag.unwrap() & gen_flag, 0);
-        assert_eq!(column_to_proto(&gen_col, false, false).flag.unwrap() & gen_flag, 0);
-        assert_eq!(column_to_proto(&normal_col, false, true).flag.unwrap() & gen_flag, 0);
+        assert_ne!(
+            column_to_proto(&gen_col, false, true).flag.unwrap() & gen_flag,
+            0
+        );
+        assert_eq!(
+            column_to_proto(&gen_col, false, false).flag.unwrap() & gen_flag,
+            0
+        );
+        assert_eq!(
+            column_to_proto(&normal_col, false, true).flag.unwrap() & gen_flag,
+            0
+        );
 
         // Test via ColumnsToProto with isTiFlashStore=true.
-        let pcs = columns_to_proto(&[GoShared::new(gen_col), GoShared::new(normal_col)], false, false, true);
+        let pcs = columns_to_proto(
+            &[GoShared::new(gen_col), GoShared::new(normal_col)],
+            false,
+            false,
+            true,
+        );
         assert_ne!(pcs[0].flag.unwrap() & gen_flag, 0);
         assert_eq!(pcs[1].flag.unwrap() & gen_flag, 0);
     }
@@ -813,7 +874,11 @@ mod column_to_proto_tests {
     #[test]
     fn test_to_pb() {
         set_new_collation_enabled_for_test(true);
-        let mut column = ColumnInfo { id: 1, hidden: true, ..column(field_type(0)) };
+        let mut column = ColumnInfo {
+            id: 1,
+            hidden: true,
+            ..column(field_type(0))
+        };
         column.field_type.set_collation_name("utf8mb4_general_ci");
         let mut column2 = column.clone();
         column2.field_type.set_collation_name("utf8mb4_bin");
@@ -830,7 +895,15 @@ mod column_to_proto_tests {
             ..tipb::ColumnInfo::default()
         };
         assert_eq!(column_to_proto(&column, false, false), expect);
-        assert_eq!(columns_to_proto(&[GoShared::new(column), GoShared::new(column2)], false, false, false)[0], expect);
+        assert_eq!(
+            columns_to_proto(
+                &[GoShared::new(column), GoShared::new(column2)],
+                false,
+                false,
+                false
+            )[0],
+            expect
+        );
     }
 }
 
@@ -848,7 +921,12 @@ pub fn run_with_retry<E: std::fmt::Display + From<tidb_gocontext::CtxError>>(
     backoff: u64,
     f: impl FnMut() -> (bool, Result<(), E>),
 ) -> Result<(), E> {
-    run_with_retry_context(&tidb_gocontext::Context::background(), retry_cnt, backoff, f)
+    run_with_retry_context(
+        &tidb_gocontext::Context::background(),
+        retry_cnt,
+        backoff,
+        f,
+    )
 }
 
 /// Go `RunWithRetryContext`: `run_with_retry` that allows cancellation
@@ -873,7 +951,9 @@ pub fn run_with_retry_context<E: std::fmt::Display + From<tidb_gocontext::CtxErr
             Err(err) if !retry_able => return Err(err),
             Err(err) => err,
         };
-        tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.with_label_values(&[&err.to_string()]).inc();
+        tidb_metrics::ddl::RETRYABLE_ERROR_COUNT
+            .with_label_values(&[&err.to_string()])
+            .inc();
         result = Err(err);
         let sleep_time = std::time::Duration::from_millis(backoff * i as u64);
         crossbeam_channel::select! {
@@ -894,7 +974,8 @@ mod run_with_retry_tests {
     #[test]
     fn test_run_with_retry() {
         // cancellation interrupts backoff
-        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let (ctx, cancel) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let mut attempts = 0;
         let start = std::time::Instant::now();
         let err = run_with_retry_context(&ctx, 2, 10_000, || {

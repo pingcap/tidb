@@ -127,27 +127,30 @@ pub struct SqlKiller {
 impl SqlKiller {
     #[cfg(feature = "failpoints")]
     fn inject_random_panic(&self) {
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/util/sqlkiller/randomPanic", |value| {
-            let Some(probability) = value.as_int() else {
-                return;
-            };
-            let random = ((u64::from(tidb_fastrand::uint32()) << 31)
-                | u64::from(tidb_fastrand::uint32() >> 1)) as f64
-                / (1_u64 << 63) as f64;
-            if random <= probability as f64 / 1000.0 || self.conn_id.load(SeqCst) == 0 {
-                return;
-            }
-
-            let status = loop {
-                let value = tidb_fastrand::uint32() >> 1;
-                const MAX_MULTIPLE_OF_FIVE: u32 = i32::MAX as u32 - (1_u32 << 31) % 5;
-                if value <= MAX_MULTIPLE_OF_FIVE {
-                    break value % 5;
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/util/sqlkiller/randomPanic",
+            |value| {
+                let Some(probability) = value.as_int() else {
+                    return;
+                };
+                let random = ((u64::from(tidb_fastrand::uint32()) << 31)
+                    | u64::from(tidb_fastrand::uint32() >> 1)) as f64
+                    / (1_u64 << 63) as f64;
+                if random <= probability as f64 / 1000.0 || self.conn_id.load(SeqCst) == 0 {
+                    return;
                 }
-            };
-            let _state = lock_unpoison(&self.kill_event.state);
-            self.signal.store(status, SeqCst);
-        });
+
+                let status = loop {
+                    let value = tidb_fastrand::uint32() >> 1;
+                    const MAX_MULTIPLE_OF_FIVE: u32 = i32::MAX as u32 - (1_u32 << 31) % 5;
+                    if value <= MAX_MULTIPLE_OF_FIVE {
+                        break value % 5;
+                    }
+                };
+                let _state = lock_unpoison(&self.kill_event.state);
+                self.signal.store(status, SeqCst);
+            },
+        );
     }
 
     /// Returns the current statement's kill-event receiver (Go
@@ -233,7 +236,10 @@ impl SqlKiller {
         };
         if signal_sent {
             #[cfg(feature = "failpoints")]
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/util/sqlkiller/beforeLogKillSignal", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/util/sqlkiller/beforeLogKillSignal",
+                &mut (),
+            );
             self.log_kill_signal(reason, &event_desc);
         }
     }
@@ -409,7 +415,10 @@ impl SqlKiller {
             let mut state = lock_unpoison(&self.kill_event.state);
             let status = self.signal.swap(0, SeqCst);
             #[cfg(feature = "failpoints")]
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/util/sqlkiller/afterResetKillSignalSwap", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/util/sqlkiller/afterResetKillSignalSwap",
+                &mut (),
+            );
             Self::reset_kill_event_locked(&mut state);
             status
         };
@@ -470,7 +479,10 @@ impl QueryCancellation {
     /// Whether the current command's cancellation was requested.
     #[must_use]
     pub fn requested(&self) -> bool {
-        self.0.lock().unwrap_or_else(|error| error.into_inner()).requested
+        self.0
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .requested
     }
 }
 
@@ -628,9 +640,12 @@ mod tests {
     fn concurrent_reset_keeps_signal_and_event_state_consistent() {
         let killer = Arc::new(SqlKiller::default());
         let before_log_killer = Arc::clone(&killer);
-        tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/util/sqlkiller/beforeLogKillSignal", move |_| {
-            before_log_killer.reset();
-        })
+        tidb_failpoint::enable_call(
+            "github.com/pingcap/tidb/pkg/util/sqlkiller/beforeLogKillSignal",
+            move |_| {
+                before_log_killer.reset();
+            },
+        )
         .unwrap();
 
         killer.send_kill_signal(KillSignal::QueryInterrupted);
@@ -653,16 +668,19 @@ mod tests {
         let after_reset_killer = Arc::clone(&killer);
         let (sent_tx, sent_rx) = mpsc::channel();
         let stale_receiver = killer.get_kill_event_chan();
-        tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/util/sqlkiller/afterResetKillSignalSwap", move |_| {
-            assert!(after_reset_killer.kill_event.state.try_lock().is_err());
-            let sender_killer = Arc::clone(&after_reset_killer);
-            let sent_tx = sent_tx.clone();
-            thread::spawn(move || {
-                sender_killer
-                    .send_kill_signal_with_reason(KillSignal::KilledByMemArbitrator, reason);
-                sent_tx.send(()).unwrap();
-            });
-        })
+        tidb_failpoint::enable_call(
+            "github.com/pingcap/tidb/pkg/util/sqlkiller/afterResetKillSignalSwap",
+            move |_| {
+                assert!(after_reset_killer.kill_event.state.try_lock().is_err());
+                let sender_killer = Arc::clone(&after_reset_killer);
+                let sent_tx = sent_tx.clone();
+                thread::spawn(move || {
+                    sender_killer
+                        .send_kill_signal_with_reason(KillSignal::KilledByMemArbitrator, reason);
+                    sent_tx.send(()).unwrap();
+                });
+            },
+        )
         .unwrap();
 
         killer.reset();
@@ -671,7 +689,9 @@ mod tests {
             Err(crossbeam_channel::TryRecvError::Disconnected)
         ));
         sent_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        tidb_failpoint::disable("github.com/pingcap/tidb/pkg/util/sqlkiller/afterResetKillSignalSwap");
+        tidb_failpoint::disable(
+            "github.com/pingcap/tidb/pkg/util/sqlkiller/afterResetKillSignalSwap",
+        );
 
         assert_eq!(killer.get_kill_signal(), KillSignal::KilledByMemArbitrator);
         let error = killer.handle_signal().unwrap();

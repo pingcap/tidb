@@ -31,7 +31,11 @@ pub trait Runtime<C: ?Sized>: Send + Sync {
     /// Go `Runtime.Store`: the runtime's target transaction store.
     fn store(&self) -> Arc<dyn tidb_kv::kv_storage::Storage>;
     /// Go `Runtime.AlterTableMode`.
-    fn alter_table_mode(&self, ctx: &tidb_gocontext::Context, target: &tidb_model::AlterTableModeTarget) -> Result<(), String>;
+    fn alter_table_mode(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        target: &tidb_model::AlterTableModeTarget,
+    ) -> Result<(), String>;
     /// Go `Store().GetKeyspace()`: the keyspace of the runtime's store.
     /// The narrowed Rust `kv.Storage` carries no keyspace, so the runtime
     /// answers for its store.
@@ -63,5 +67,9 @@ pub trait Server<C: ?Sized>: Send + Sync {
     ///
     /// # Errors
     /// The keyspace cannot be reached from this instance.
-    fn acquire_ks_runtime(&self, target_ks: &str, holder_id: &str) -> Result<Arc<dyn KsRuntimeHandle<C>>, String>;
+    fn acquire_ks_runtime(
+        &self,
+        target_ks: &str,
+        holder_id: &str,
+    ) -> Result<Arc<dyn KsRuntimeHandle<C>>, String>;
 }

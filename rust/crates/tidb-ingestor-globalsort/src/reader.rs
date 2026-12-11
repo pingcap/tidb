@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tidb_gocontext::Context;
-use tidb_ingestor_simplesst::{KVPair, KVReader, CONCURRENT_READER_BUFFER_SIZE_PER_CONC, DEFAULT_READ_BUFFER_SIZE};
+use tidb_ingestor_simplesst::{
+    KVPair, KVReader, CONCURRENT_READER_BUFFER_SIZE_PER_CONC, DEFAULT_READ_BUFFER_SIZE,
+};
 use tidb_objstore::storeapi::Storage;
 
 use crate::engine::MemKVsAndBuffers;
@@ -59,7 +61,14 @@ pub(crate) fn read_all_data(
     if result.is_err() {
         *output = MemKVsAndBuffers::default();
     }
-    task.end(tidb_log::Level::Error, result.as_ref().err().map(|e| e.as_ref() as &(dyn std::error::Error + 'static)), &[]);
+    task.end(
+        tidb_log::Level::Error,
+        result
+            .as_ref()
+            .err()
+            .map(|e| e.as_ref() as &(dyn std::error::Error + 'static)),
+        &[],
+    );
     result
 }
 
@@ -101,7 +110,10 @@ fn read_all_data_inner(
     }
     tidb_log::info(
         "estimated file size of this range group",
-        &[str_field("totalSize", &tidb_config_configtypes::bytes_size(total_file_size as f64))],
+        &[str_field(
+            "totalSize",
+            &tidb_config_configtypes::bytes_size(total_file_size as f64),
+        )],
     );
 
     let read_conn = 1000.min(data_files.len());
@@ -128,15 +140,23 @@ fn read_all_data_inner(
                 );
                 if let Err(e) = result {
                     let e = crate::other(format!("failed to read file {}: {e}", data_files[i]));
-                    first_err.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(e);
+                    first_err
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get_or_insert(e);
                     cancel.cancel();
                     return;
                 }
             });
         }
     });
-    *output = shared.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(e) = first_err.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+    *output = shared
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(e) = first_err
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
         return Err(e);
     }
     if let Some(e) = ctx.err() {
@@ -158,7 +178,8 @@ fn read_one_file(
     output: &Mutex<MemKVsAndBuffers>,
 ) -> Result<()> {
     let ts = Instant::now();
-    let mut rd = KVReader::new(ctx, data_file, store.as_ref(), start_offset, 64 * 1024).map_err(crate::sst)?;
+    let mut rd = KVReader::new(ctx, data_file, store.as_ref(), start_offset, 64 * 1024)
+        .map_err(crate::sst)?;
     let result = (|| {
         if concurrency > 1 {
             rd.enable_concurrent_read(
@@ -196,7 +217,9 @@ fn read_one_file(
         tidb_metrics::globalsort::READ_FROM_CLOUD_STORAGE_DURATION
             .with_label_values(&["read_one_file"])
             .observe(ts.elapsed().as_secs_f64());
-        let mut out = output.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut out = output
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         out.kvs_per_file.push(kvs);
         out.size += size;
         out.dropped_size_per_file.push(dropped_size);
@@ -213,13 +236,18 @@ pub fn read_kv_files_async(
     ctx: &Context,
     store: Arc<dyn Storage>,
     files: Vec<String>,
-) -> (crossbeam_channel::Receiver<KVPair>, std::thread::JoinHandle<Result<()>>) {
+) -> (
+    crossbeam_channel::Receiver<KVPair>,
+    std::thread::JoinHandle<Result<()>>,
+) {
     let (tx, rx) = crossbeam_channel::bounded(0);
     let ctx = ctx.clone();
     let handle = std::thread::spawn(move || {
         for file in &files {
             // Go `readOneKVFile2Ch`.
-            let mut reader = KVReader::new(&ctx, file, store.as_ref(), 0, 3 * DEFAULT_READ_BUFFER_SIZE).map_err(crate::sst)?;
+            let mut reader =
+                KVReader::new(&ctx, file, store.as_ref(), 0, 3 * DEFAULT_READ_BUFFER_SIZE)
+                    .map_err(crate::sst)?;
             let result = loop {
                 let (key, value) = match reader.next_kv() {
                     Ok(kv) => kv,

@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{plain_err, std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `util/workloadrepo.errWrongValueForVar` (`pkg/util/workloadrepo/const.go:46`).
 pub static ERR_WRONG_VALUE_FOR_VAR: LazyLock<TerrorError> =
@@ -70,9 +70,7 @@ mod go_class_code_tests {
             "workloadrepo::ERR_WRONG_VALUE_FOR_VAR"
         );
         assert_eq!(
-            super::ERR_WRONG_VALUE_FOR_VAR
-                .code()
-                .value(),
+            super::ERR_WRONG_VALUE_FOR_VAR.code().value(),
             errcode::ErrWrongValueForVar as isize,
             "workloadrepo::ERR_WRONG_VALUE_FOR_VAR"
         );
@@ -82,9 +80,7 @@ mod go_class_code_tests {
             "workloadrepo::ERR_UNSUPPORTED_ETCD_REQUIRED"
         );
         assert_eq!(
-            super::ERR_UNSUPPORTED_ETCD_REQUIRED
-                .code()
-                .value(),
+            super::ERR_UNSUPPORTED_ETCD_REQUIRED.code().value(),
             errcode::ErrNotSupportedYet as isize,
             "workloadrepo::ERR_UNSUPPORTED_ETCD_REQUIRED"
         );
@@ -94,9 +90,7 @@ mod go_class_code_tests {
             "workloadrepo::ERR_WORKLOAD_NOT_STARTED"
         );
         assert_eq!(
-            super::ERR_WORKLOAD_NOT_STARTED
-                .code()
-                .value(),
+            super::ERR_WORKLOAD_NOT_STARTED.code().value(),
             errcode::ErrNotSupportedYet as isize,
             "workloadrepo::ERR_WORKLOAD_NOT_STARTED"
         );
@@ -106,9 +100,7 @@ mod go_class_code_tests {
             "workloadrepo::ERR_COULD_NOT_START_SNAPSHOT"
         );
         assert_eq!(
-            super::ERR_COULD_NOT_START_SNAPSHOT
-                .code()
-                .value(),
+            super::ERR_COULD_NOT_START_SNAPSHOT.code().value(),
             errcode::ErrUnknown as isize,
             "workloadrepo::ERR_COULD_NOT_START_SNAPSHOT"
         );

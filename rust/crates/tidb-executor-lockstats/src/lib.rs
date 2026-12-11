@@ -113,7 +113,10 @@ impl ClusterStatsLockStatement {
     ///
     /// Go's statement errors (an empty target list, `ErrTableNotExists`, a
     /// non-partitioned table named with partitions, `ErrUnknownPartition`).
-    pub fn resolve(&self, catalog: &SessionExtendedInfoSchema) -> Result<StatsLockRequest, ClusterStatsLockError> {
+    pub fn resolve(
+        &self,
+        catalog: &SessionExtendedInfoSchema,
+    ) -> Result<StatsLockRequest, ClusterStatsLockError> {
         if self.targets.is_empty() {
             return Err(ClusterStatsLockError::Invalid(if self.lock {
                 "Lock Stats: table should not empty".to_owned()
@@ -160,7 +163,10 @@ impl ClusterStatsLockStatement {
                 },
             );
         }
-        Ok(StatsLockRequest::Tables { lock: self.lock, tables })
+        Ok(StatsLockRequest::Tables {
+            lock: self.lock,
+            tables,
+        })
     }
 }
 
@@ -201,11 +207,20 @@ fn resolve_partitions(
         partitions.insert(id, written.go_to_lower());
     }
     let displayed = if lock {
-        format!("{}.{}", target.schema.go_to_lower(), target.table.go_to_lower())
+        format!(
+            "{}.{}",
+            target.schema.go_to_lower(),
+            target.table.go_to_lower()
+        )
     } else {
         format!("{}.{}", target.schema, target.table)
     };
-    Ok(StatsLockRequest::Partitions { lock, table_id: table.id, displayed, partitions })
+    Ok(StatsLockRequest::Partitions {
+        lock,
+        table_id: table.id,
+        displayed,
+        partitions,
+    })
 }
 
 /// Go `is.TableByName` over the stored tables.
@@ -214,10 +229,13 @@ fn user_table<'a>(
     schema: &str,
     table: &str,
 ) -> Result<tidb_model::GoShared<TableInfo>, ClusterStatsLockError> {
-    catalog.table_info_by_name(schema, table).map(|(_, table)| table).ok_or_else(|| {
-        ClusterStatsLockError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                .gen_with_stack_by_args(&[schema.into(), table.into()]),
-        )
-    })
+    catalog
+        .table_info_by_name(schema, table)
+        .map(|(_, table)| table)
+        .ok_or_else(|| {
+            ClusterStatsLockError::from(
+                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                    .gen_with_stack_by_args(&[schema.into(), table.into()]),
+            )
+        })
 }

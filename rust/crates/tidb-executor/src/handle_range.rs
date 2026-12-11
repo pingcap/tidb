@@ -22,13 +22,13 @@
 //! `points2TableRanges`, which the planner already applied to a planned
 //! table path), so every bound is an integer the boundary split can read.
 
-use tidb_table::tables::TableCommon;
-use tidb_ranger::types::Range;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_distsql::{
     signed_handle_ranges_to_kv_ranges, split_ranges_across_int64_boundary, SignedHandleRange,
 };
 use tidb_kv::Key;
+use tidb_ranger::types::Range;
+use tidb_table::tables::TableCommon;
 
 /// The primary-key column that IS the row handle, when the table has one and
 /// this tier can range over it.
@@ -176,8 +176,7 @@ pub fn record_key_ranges(
     ranges: &[Range],
     zone: &tidb_datatype::SessionTimeZone,
     keep_order: bool,
-) -> Result<Option<Vec<(Key, Key)>>, tidb_distsql::KvRequestBuildError>
-{
+) -> Result<Option<Vec<(Key, Key)>>, tidb_distsql::KvRequestBuildError> {
     match record_key_range_value_halves(table, ranges, zone)? {
         Some([signed_half, unsigned_half]) => {
             if keep_order {
@@ -230,10 +229,7 @@ pub fn record_key_range_value_halves(
     table: &TableCommon,
     ranges: &[Range],
     zone: &tidb_datatype::SessionTimeZone,
-) -> Result<
-    Option<[Vec<(Key, Key)>; 2]>,
-    tidb_distsql::KvRequestBuildError,
-> {
+) -> Result<Option<[Vec<(Key, Key)>; 2]>, tidb_distsql::KvRequestBuildError> {
     // DDL does not materialize the clustered PRIMARY as a secondary index.
     // The table path still carries the common-handle column offsets, and Go's
     // `CommonHandleRangesToKVRanges` uses those record keys directly.

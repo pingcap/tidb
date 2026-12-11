@@ -90,7 +90,12 @@ impl SchemaLeaseChecker for SessionSchemaLeaseChecker {
             }
         }
         if mdl_enabled && !self.skipped_mdl_table_ids.is_empty() {
-            return self.check_at(check_ts, self.schema_ver, Some(self.skipped_mdl_table_ids.clone()), true);
+            return self.check_at(
+                check_ts,
+                self.schema_ver,
+                Some(self.skipped_mdl_table_ids.clone()),
+                true,
+            );
         }
         self.check_at(check_ts, self.schema_ver, Some(related), !mdl_enabled)
     }
@@ -115,7 +120,12 @@ impl SessionSchemaLeaseChecker {
         need_check_schema_by_delta: bool,
     ) -> Result<(), SchemaLeaseError> {
         let adapter = ValidatorAdapter(&self.validator);
-        let checker = SchemaChecker::new(&adapter, schema_ver, related_physical_table_ids, need_check_schema_by_delta);
+        let checker = SchemaChecker::new(
+            &adapter,
+            schema_ver,
+            related_physical_table_ids,
+            need_check_schema_by_delta,
+        );
         match checker.check(check_ts) {
             Ok(_) => Ok(()),
             Err((_, error)) => Err(SchemaLeaseError {

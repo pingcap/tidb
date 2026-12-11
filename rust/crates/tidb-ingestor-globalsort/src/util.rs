@@ -21,8 +21,14 @@ const META_NAME: &str = "meta.json";
 ///
 /// # Errors
 /// The files could not be listed or deleted.
-pub fn clean_up_files(ctx: &Context, store: &dyn Storage, non_partitioned_dirs: &[&str]) -> Result<()> {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/globalsort/skipCleanUpFiles").is_some() {
+pub fn clean_up_files(
+    ctx: &Context,
+    store: &dyn Storage,
+    non_partitioned_dirs: &[&str],
+) -> Result<()> {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/globalsort/skipCleanUpFiles")
+        .is_some()
+    {
         return Ok(());
     }
     if non_partitioned_dirs.is_empty() {
@@ -48,7 +54,9 @@ pub fn clean_up_files(ctx: &Context, store: &dyn Storage, non_partitioned_dirs: 
     if names.is_empty() {
         return Ok(());
     }
-    store.delete_files(ctx, &names).map_err(|e| crate::sst(e.into()))
+    store
+        .delete_files(ctx, &names)
+        .map_err(|e| crate::sst(e.into()))
 }
 
 /// Go `SortedKVMeta`: the sorted KV files of a group and their key range.
@@ -109,7 +117,9 @@ impl SortedKVMeta {
         self.total_kv_cnt += other.total_kv_cnt;
         if let Some(stats) = &other.multiple_files_stats {
             if !stats.is_empty() || self.multiple_files_stats.is_some() {
-                self.multiple_files_stats.get_or_insert_with(Vec::new).extend(stats.iter().cloned());
+                self.multiple_files_stats
+                    .get_or_insert_with(Vec::new)
+                    .extend(stats.iter().cloned());
             }
         }
         self.conflict_info.merge(&other.conflict_info);
@@ -129,13 +139,19 @@ impl SortedKVMeta {
     /// Go `GetDataFiles`.
     #[must_use]
     pub fn get_data_files(&self) -> Vec<String> {
-        self.stats().iter().flat_map(|s| s.filenames.iter().map(|f| f[0].clone())).collect()
+        self.stats()
+            .iter()
+            .flat_map(|s| s.filenames.iter().map(|f| f[0].clone()))
+            .collect()
     }
 
     /// Go `GetStatFiles`.
     #[must_use]
     pub fn get_stat_files(&self) -> Vec<String> {
-        self.stats().iter().flat_map(|s| s.filenames.iter().map(|f| f[1].clone())).collect()
+        self.stats()
+            .iter()
+            .flat_map(|s| s.filenames.iter().map(|f| f[1].clone()))
+            .collect()
     }
 }
 
@@ -163,7 +179,13 @@ pub fn bytes_max<'a>(a: &'a [u8], b: &'a [u8]) -> &'a [u8] {
 /// meta of the `idx`-th subtask the planner made for `step`.
 #[must_use]
 pub fn plan_meta_path(task_id: i64, step: &str, idx: usize) -> String {
-    tidb_objstore::gopath::join(&[&task_id.to_string(), "plan", step, &idx.to_string(), META_NAME])
+    tidb_objstore::gopath::join(&[
+        &task_id.to_string(),
+        "plan",
+        step,
+        &idx.to_string(),
+        META_NAME,
+    ])
 }
 
 /// Go `PreparedMetaPath`.
@@ -187,7 +209,11 @@ pub fn subtask_meta_path(task_id: i64, subtask_id: i64) -> String {
 /// # Errors
 /// `node_cnt` is 0, or the files cannot be merged into few enough target
 /// files (`ErrTooManyDataFiles`).
-pub fn divide_merge_sort_data_files(files: &[String], node_cnt: usize, concurrency: usize) -> Result<Vec<Vec<String>>> {
+pub fn divide_merge_sort_data_files(
+    files: &[String],
+    node_cnt: usize,
+    concurrency: usize,
+) -> Result<Vec<Vec<String>>> {
     if node_cnt == 0 {
         return Err(crate::other("unsupported zero node count"));
     }
@@ -195,13 +221,16 @@ pub fn divide_merge_sort_data_files(files: &[String], node_cnt: usize, concurren
         return Ok(Vec::new());
     }
     let too_many = |file_cnt: usize, target_limit: usize| -> crate::Error {
-        Box::new(tidb_ingestor_errdef::ERR_TOO_MANY_DATA_FILES.gen_with_stack_by_args(&[
-            (file_cnt as i64).into(),
-            (concurrency as i64).into(),
-            (target_limit as i64).into(),
-        ]))
+        Box::new(
+            tidb_ingestor_errdef::ERR_TOO_MANY_DATA_FILES.gen_with_stack_by_args(&[
+                (file_cnt as i64).into(),
+                (concurrency as i64).into(),
+                (target_limit as i64).into(),
+            ]),
+        )
     };
-    let max_files = tidb_ingestor_simplesst::get_adjusted_merge_sort_file_count_step(concurrency as i64);
+    let max_files =
+        tidb_ingestor_simplesst::get_adjusted_merge_sort_file_count_step(concurrency as i64);
     let file_cnt = files.len();
     let mut rest = files;
     let mut groups = Vec::with_capacity(node_cnt);
@@ -211,7 +240,9 @@ pub fn divide_merge_sort_data_files(files: &[String], node_cnt: usize, concurren
         rest = &rest[max_files..];
     }
     let target_cnt = full_group_cnt * get_target_file_count(max_files, concurrency);
-    let target_limit = tidb_ingestor_simplesst::get_adjusted_merge_sort_overlap_threshold(concurrency as i64) as usize;
+    let target_limit =
+        tidb_ingestor_simplesst::get_adjusted_merge_sort_overlap_threshold(concurrency as i64)
+            as usize;
     let remaining = file_cnt - full_group_cnt * max_files;
     if remaining == 0 {
         if target_cnt > target_limit {
@@ -226,7 +257,9 @@ pub fn divide_merge_sort_data_files(files: &[String], node_cnt: usize, concurren
     let mut group_cnt = 0;
     let mut candidate = max_groups;
     while candidate >= min_groups && candidate > 0 {
-        if target_cnt + get_grouped_target_file_count(remaining, candidate, concurrency) <= target_limit {
+        if target_cnt + get_grouped_target_file_count(remaining, candidate, concurrency)
+            <= target_limit
+        {
             group_cnt = candidate;
             break;
         }

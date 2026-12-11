@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tidb_ast::CiString;
-use tidb_gocontext::{Context, CtxError};
 use tidb_datatype::Datum;
+use tidb_gocontext::{Context, CtxError};
 use tidb_model::MaskingPolicyInfo;
 use tidb_terror::MysqlError;
 
@@ -261,7 +261,11 @@ impl MaskingPolicyCache {
             };
             // The loader's own cancellation is not a result of the load, so
             // its waiters retry within their remaining budget.
-            load.finish(if caller_err.is_none() { err.clone() } else { None });
+            load.finish(if caller_err.is_none() {
+                err.clone()
+            } else {
+                None
+            });
             state.load = None;
             drop(state);
             return err.map_or(Ok(()), Err);
@@ -332,7 +336,10 @@ impl MaskingPolicyCache {
     /// # Errors
     ///
     /// The policies could not be loaded.
-    pub fn all_masking_policies(&self, ctx: &Context) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {
+    pub fn all_masking_policies(
+        &self,
+        ctx: &Context,
+    ) -> Result<Vec<MaskingPolicyInfo>, MysqlError> {
         self.load_masking_policies_if_needed(ctx)?;
         let mut policies: Vec<_> = self
             .lock()
@@ -507,7 +514,9 @@ mod tests {
         }
     }
 
-    fn cache_with(factory: impl Fn() -> Result<Box<dyn MaskingPolicySession>, MysqlError> + Send + Sync + 'static) -> MaskingPolicyCache {
+    fn cache_with(
+        factory: impl Fn() -> Result<Box<dyn MaskingPolicySession>, MysqlError> + Send + Sync + 'static,
+    ) -> MaskingPolicyCache {
         MaskingPolicyCache::default().with_factory_and_ts(Some(Arc::new(factory)), 0)
     }
 
@@ -637,11 +646,15 @@ mod tests {
             let err = load_err.clone();
             let cache = cache_with(move || Err(err.clone()));
             assert_eq!(
-                cache.masking_policy_by_name(&bg(), &CiString::new("p")).unwrap_err(),
+                cache
+                    .masking_policy_by_name(&bg(), &CiString::new("p"))
+                    .unwrap_err(),
                 load_err
             );
             assert_eq!(
-                cache.masking_policy_by_table_column(&bg(), 1, 1).unwrap_err(),
+                cache
+                    .masking_policy_by_table_column(&bg(), 1, 1)
+                    .unwrap_err(),
                 load_err
             );
             assert_eq!(cache.all_masking_policies(&bg()).unwrap_err(), load_err);
@@ -726,7 +739,9 @@ mod tests {
         });
         let spawn = |cache: &Arc<MaskingPolicyCache>| {
             let cache = Arc::clone(cache);
-            std::thread::spawn(move || cache.load_masking_policies_if_needed(&Context::background()))
+            std::thread::spawn(move || {
+                cache.load_masking_policies_if_needed(&Context::background())
+            })
         };
         let mut finished = vec![spawn(&cache)];
         started.recv().unwrap();
@@ -741,7 +756,10 @@ mod tests {
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         // The failure is not cached: a request arriving afterwards loads again.
-        assert_eq!(cache.load_masking_policies_if_needed(&bg()).unwrap_err(), second_err);
+        assert_eq!(
+            cache.load_masking_policies_if_needed(&bg()).unwrap_err(),
+            second_err
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
@@ -772,7 +790,9 @@ mod tests {
         started.recv().unwrap();
         let waiter = {
             let cache = Arc::clone(&cache);
-            std::thread::spawn(move || cache.load_masking_policies_if_needed(&Context::background()))
+            std::thread::spawn(move || {
+                cache.load_masking_policies_if_needed(&Context::background())
+            })
         };
         wait_for_waiters(&cache, 3);
         cancel.cancel();
@@ -806,11 +826,25 @@ mod tests {
             sub_action_types: tidb_model::serde_helpers::GoValueSlice::allocated(subs),
             ..SchemaDiff::default()
         };
-        for tp in [A::ACTION_DROP_MATERIALIZED_VIEW, A::ACTION_DROP_MATERIALIZED_VIEW_LOG, A::ACTION_EXCHANGE_TABLE_PARTITION, A::ACTION_RECOVER_TABLE] {
-            assert!(need_refresh_masking_policies_for_table_diff(&diff(tp, vec![])));
+        for tp in [
+            A::ACTION_DROP_MATERIALIZED_VIEW,
+            A::ACTION_DROP_MATERIALIZED_VIEW_LOG,
+            A::ACTION_EXCHANGE_TABLE_PARTITION,
+            A::ACTION_RECOVER_TABLE,
+        ] {
+            assert!(need_refresh_masking_policies_for_table_diff(&diff(
+                tp,
+                vec![]
+            )));
         }
-        assert!(!need_refresh_masking_policies_for_table_diff(&diff(A::ACTION_DROP_SCHEMA, vec![])));
-        assert!(!need_refresh_masking_policies_for_table_diff(&diff(A::ACTION_ADD_COLUMN, vec![])));
+        assert!(!need_refresh_masking_policies_for_table_diff(&diff(
+            A::ACTION_DROP_SCHEMA,
+            vec![]
+        )));
+        assert!(!need_refresh_masking_policies_for_table_diff(&diff(
+            A::ACTION_ADD_COLUMN,
+            vec![]
+        )));
         assert!(need_refresh_masking_policies_for_table_diff(&diff(
             A::ACTION_MULTI_SCHEMA_CHANGE,
             vec![A::ACTION_ADD_COLUMN, A::ACTION_DROP_COLUMN]
@@ -960,7 +994,15 @@ mod snapshot_tests {
         let readers: Vec<_> = (0..4)
             .map(|_| {
                 let cache = Arc::clone(&cache);
-                std::thread::spawn(move || assert_eq!(cache.all_masking_policies(&Context::background()).unwrap().len(), 2))
+                std::thread::spawn(move || {
+                    assert_eq!(
+                        cache
+                            .all_masking_policies(&Context::background())
+                            .unwrap()
+                            .len(),
+                        2
+                    )
+                })
             })
             .collect();
         entered_rx.recv().unwrap();
@@ -1028,7 +1070,9 @@ mod snapshot_tests {
         let mut unknown = row(1, "Z", "DISABLED");
         unknown[9] = Datum::Bytes(b"bad".to_vec());
         assert_eq!(
-            masking_policy_info_from_chunk_row(&unknown).unwrap().masking_type,
+            masking_policy_info_from_chunk_row(&unknown)
+                .unwrap()
+                .masking_type,
             tidb_model::MaskingPolicyType::CUSTOM
         );
     }

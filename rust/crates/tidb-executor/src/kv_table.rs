@@ -19,34 +19,34 @@
 use tidb_table::tables::*;
 
 #[allow(unused_imports)]
-use tidb_hack::GoCaseCompare;
-#[allow(unused_imports)]
-use tidb_kv::storage::{MemTableStorage, StorageError, StorageIterator, TableStorage};
-#[allow(unused_imports)]
-use tidb_autoid::AutoIdAllocator;
-#[allow(unused_imports)]
-use tidb_table::tables::row_decoder::fill_handle_columns;
-#[allow(unused_imports)]
 use std::collections::HashSet;
 #[allow(unused_imports)]
-use tidb_tablecodec::table_key::{encode_row_key_with_handle, get_table_handle_key_range};
+use tidb_autoid::AutoIdAllocator;
 #[allow(unused_imports)]
 use tidb_datatype::{new_collation_enabled, Datum, FieldType, SessionTimeZone};
 #[allow(unused_imports)]
 use tidb_expr::expression::Expression;
 #[allow(unused_imports)]
-use tidb_table::tables::index_entries::duplicate_value_text;
+use tidb_hack::GoCaseCompare;
 #[allow(unused_imports)]
 use tidb_hack::GoToLower;
 #[allow(unused_imports)]
-use tidb_tablecodec::encode_table_row;
+use tidb_kv::storage::{MemTableStorage, StorageError, StorageIterator, TableStorage};
 #[allow(unused_imports)]
 use tidb_kv::{CommonHandle, Key};
+#[allow(unused_imports)]
+use tidb_table::tables::index_entries::duplicate_value_text;
+#[allow(unused_imports)]
+use tidb_table::tables::row_decoder::fill_handle_columns;
+#[allow(unused_imports)]
+use tidb_tablecodec::encode_table_row;
+#[allow(unused_imports)]
+use tidb_tablecodec::table_key::{encode_row_key_with_handle, get_table_handle_key_range};
 
 mod table_scan;
-pub use table_scan::RowDecodeContextExt;
 pub(crate) use table_scan::insert_extra_handle;
 pub use table_scan::KvTableReader;
+pub use table_scan::RowDecodeContextExt;
 pub use table_scan::{capture_decoded_column_ids, RowCursor};
 
 #[cfg(test)]

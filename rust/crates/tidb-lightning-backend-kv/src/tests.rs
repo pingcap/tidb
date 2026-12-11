@@ -20,17 +20,23 @@
 
 use super::*;
 use serde_json::Value;
-use tidb_lightning_backend_encode::{EncodingConfig, Encoder, SessionOptions};
+use tidb_lightning_backend_encode::{Encoder, EncodingConfig, SessionOptions};
 
 fn case_config(case: &Value, table: tidb_model::TableInfo) -> EncodingConfig {
-    let sql_mode = tidb_mysql::get_sql_mode(case["sql_mode"].as_str().unwrap()).unwrap().0;
+    let sql_mode = tidb_mysql::get_sql_mode(case["sql_mode"].as_str().unwrap())
+        .unwrap()
+        .0;
     EncodingConfig {
         session_options: SessionOptions {
             sql_mode,
             timestamp: case["timestamp"].as_i64().unwrap(),
             sys_vars: case["sys_vars"]
                 .as_object()
-                .map(|vars| vars.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned())).collect())
+                .map(|vars| {
+                    vars.iter()
+                        .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
+                        .collect()
+                })
                 .unwrap_or_default(),
             auto_random_seed: case["seed"].as_i64().unwrap(),
             ..SessionOptions::default()
@@ -48,11 +54,18 @@ fn encode_matches_go_capture() {
         let rec: Value = serde_json::from_str(line).unwrap();
         let case = &rec["case"];
         let create = case["create"].as_str().unwrap();
-        let table = tidb_meta::value::parse_table_info(rec["table_info"].to_string().as_bytes(), 0).unwrap();
+        let table = tidb_meta::value::parse_table_info(rec["table_info"].to_string().as_bytes(), 0)
+            .unwrap();
         let allocators = PanickingAllocators::new(table.sep_auto_inc());
         let config = case_config(case, table);
-        let mut encoder = TableKVEncoder::new(&config, allocators.clone()).unwrap_or_else(|e| panic!("{create}: {e}"));
-        for (row_case, want) in case["rows"].as_array().unwrap().iter().zip(rec["results"].as_array().unwrap()) {
+        let mut encoder = TableKVEncoder::new(&config, allocators.clone())
+            .unwrap_or_else(|e| panic!("{create}: {e}"));
+        for (row_case, want) in case["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(rec["results"].as_array().unwrap())
+        {
             let row: Vec<tidb_datatype::Datum> = row_case["values"]
                 .as_array()
                 .unwrap()
@@ -62,21 +75,41 @@ fn encode_matches_go_capture() {
                     None => tidb_datatype::Datum::Null,
                 })
                 .collect();
-            let perm: Vec<isize> = row_case["perm"].as_array().unwrap().iter().map(|v| v.as_i64().unwrap() as isize).collect();
+            let perm: Vec<isize> = row_case["perm"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_i64().unwrap() as isize)
+                .collect();
             let context = format!("{create} / {} row {}", case["sql_mode"], row_case);
             match encoder.encode(&row, row_case["row_id"].as_i64().unwrap(), &perm, 0) {
                 Ok(pairs) => {
-                    assert_eq!(want.get("err"), None, "{context}: Go failed, Rust encoded {pairs:?}");
+                    assert_eq!(
+                        want.get("err"),
+                        None,
+                        "{context}: Go failed, Rust encoded {pairs:?}"
+                    );
                     let got: Vec<[String; 3]> = pairs
                         .pairs
                         .iter()
-                        .map(|kv| [hex::encode(&kv.key), hex::encode(&kv.val), hex::encode(&kv.row_id)])
+                        .map(|kv| {
+                            [
+                                hex::encode(&kv.key),
+                                hex::encode(&kv.val),
+                                hex::encode(&kv.row_id),
+                            ]
+                        })
                         .collect();
-                    let want: Vec<[String; 3]> = serde_json::from_value(want["kvs"].clone()).unwrap();
+                    let want: Vec<[String; 3]> =
+                        serde_json::from_value(want["kvs"].clone()).unwrap();
                     assert_eq!(got, want, "{context}");
                 }
                 Err(error) => {
-                    assert_eq!(Some(error.to_string().as_str()), want["err"].as_str(), "{context}");
+                    assert_eq!(
+                        Some(error.to_string().as_str()),
+                        want["err"].as_str(),
+                        "{context}"
+                    );
                 }
             }
             for (name, ty) in [
@@ -84,7 +117,11 @@ fn encode_matches_go_capture() {
                 ("auto_inc", AllocatorType::AutoIncrement),
                 ("auto_random", AllocatorType::AutoRandom),
             ] {
-                assert_eq!(allocators.get(ty).base(), want["bases"][name].as_i64().unwrap(), "{context}: {name} base");
+                assert_eq!(
+                    allocators.get(ty).base(),
+                    want["bases"][name].as_i64().unwrap(),
+                    "{context}: {name} base"
+                );
             }
             rows_checked += 1;
         }

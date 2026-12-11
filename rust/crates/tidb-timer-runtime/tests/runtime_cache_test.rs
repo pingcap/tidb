@@ -24,10 +24,10 @@ use std::sync::Arc;
 
 use tidb_timer::cron::parse_standard;
 use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
+use tidb_timer::timer::{ManualRequest, SchedEventStatus, SchedPolicyType, TimerRecord};
 use tidb_timer_runtime::cache::{
     location_changed, never_try_trigger_time, RuntimeProcStatus, TimersCache,
 };
-use tidb_timer::timer::{ManualRequest, SchedEventStatus, SchedPolicyType, TimerRecord};
 use tidb_timeutil::{load_location, TimeZone};
 
 use common::new_test_timer;
@@ -274,10 +274,16 @@ fn reschedule_finds_an_equal_time_timer_after_its_index_shifts() {
         timer.version += 1;
         assert!(cache.update_timer(timer));
     }
-    assert_eq!(cache.sorted, ["t6", "t7", "t8", "t1", "t2", "t3", "t4", "t5"]);
+    assert_eq!(
+        cache.sorted,
+        ["t6", "t7", "t8", "t1", "t2", "t3", "t4", "t5"]
+    );
 
     cache.update_next_try_trigger_time("t3", now.add(8 * MINUTE));
-    assert_eq!(cache.sorted, ["t6", "t7", "t8", "t1", "t2", "t4", "t5", "t3"]);
+    assert_eq!(
+        cache.sorted,
+        ["t6", "t7", "t8", "t1", "t2", "t4", "t5", "t3"]
+    );
 }
 
 #[test]

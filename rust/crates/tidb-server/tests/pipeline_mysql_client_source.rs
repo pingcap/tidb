@@ -24,8 +24,10 @@
 use sha1::{Digest, Sha1};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use tidb_globalconn::parse_conn_id;
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
+use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::command::COM_PING;
 use tidb_server::command::COM_QUERY;
 use tidb_server::command::COM_STMT_CLOSE;
@@ -33,13 +35,11 @@ use tidb_server::command::COM_STMT_EXECUTE;
 use tidb_server::command::COM_STMT_FETCH;
 use tidb_server::command::COM_STMT_PREPARE;
 use tidb_server::command::COM_STMT_RESET;
-use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::{
     serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit,
     ConnectionTracker,
 };
 use tidb_session::domain::mock_store::MockStoreDomain;
-use tidb_globalconn::parse_conn_id;
 
 /// Go's server over a mock store whose node authenticates against, and keeps
 /// its accounts in, `store`: connections are served from its session factory.
@@ -191,7 +191,14 @@ fn handshake_reply_as(
     additional_capabilities: u32,
     collation: u8,
 ) -> Vec<u8> {
-    handshake_reply_with_password(client, reader, user, b"secret", additional_capabilities, collation)
+    handshake_reply_with_password(
+        client,
+        reader,
+        user,
+        b"secret",
+        additional_capabilities,
+        collation,
+    )
 }
 
 /// [`handshake_reply_as`] with `password` (empty: no auth response, as a
@@ -225,7 +232,11 @@ fn handshake_reply_with_password(
     response.extend_from_slice(&[0; 23]);
     response.extend_from_slice(user);
     response.push(0);
-    let auth = if password.is_empty() { Vec::new() } else { native_response(password, &salt).to_vec() };
+    let auth = if password.is_empty() {
+        Vec::new()
+    } else {
+        native_response(password, &salt).to_vec()
+    };
     response.push(u8::try_from(auth.len()).unwrap());
     response.extend_from_slice(&auth);
     response.extend_from_slice(b"mysql_native_password\0");
@@ -244,10 +255,7 @@ fn read_length_encoded_string(packet: &mut &[u8]) -> Vec<u8> {
         // 0xfb is the protocol's NULL marker. `read_text_value` distinguishes
         // it; a caller that reaches here for a NULL reads an empty value.
         0xfb => (0, 1),
-        0xfc => (
-            usize::from(u16::from_le_bytes([packet[1], packet[2]])),
-            3,
-        ),
+        0xfc => (usize::from(u16::from_le_bytes([packet[1], packet[2]])), 3),
         0xfd => (
             u32::from_le_bytes([packet[1], packet[2], packet[3], 0]) as usize,
             4,
@@ -285,7 +293,10 @@ fn run_write(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: 
     write_packet(client, 0, &command);
     reader.set_sequence(1);
     let packet = reader.read_packet().unwrap();
-    assert_eq!(packet[0], 0x00, "a write answers with an OK packet: {packet:?}");
+    assert_eq!(
+        packet[0], 0x00,
+        "a write answers with an OK packet: {packet:?}"
+    );
     // OK payload: header 0x00, length-encoded affected_rows, ...
     let affected = packet[1];
     assert!(affected < 0xfb, "test writes report small counts");
@@ -304,7 +315,10 @@ fn run_write_with_info(
     write_packet(client, 0, &command);
     reader.set_sequence(1);
     let packet = reader.read_packet().unwrap();
-    assert_eq!(packet[0], 0x00, "a write answers with an OK packet: {packet:?}");
+    assert_eq!(
+        packet[0], 0x00,
+        "a write answers with an OK packet: {packet:?}"
+    );
     assert!(packet[1] < 0xfb, "test writes report small counts");
     assert!(packet[2] < 0xfb, "test writes report small ids");
     // header | affected | last_insert_id | status(2) | warnings(2) |
@@ -334,7 +348,10 @@ fn run_write_insert_id(
     write_packet(client, 0, &command);
     reader.set_sequence(1);
     let packet = reader.read_packet().unwrap();
-    assert_eq!(packet[0], 0x00, "a write answers with an OK packet: {packet:?}");
+    assert_eq!(
+        packet[0], 0x00,
+        "a write answers with an OK packet: {packet:?}"
+    );
     // OK payload: header, length-encoded affected_rows, then length-encoded
     // last_insert_id.
     assert!(packet[1] < 0xfb, "test writes report small counts");
@@ -392,7 +409,10 @@ fn run_query(
         if packet[0] == 0xfe && packet.len() < (1 << 24) {
             break;
         }
-        assert_ne!(packet[0], 0xff, "query {sql} failed while streaming: {packet:?}");
+        assert_ne!(
+            packet[0], 0xff,
+            "query {sql} failed while streaming: {packet:?}"
+        );
         let mut remaining = packet.as_slice();
         let mut row = Vec::new();
         for _ in 0..column_count {
@@ -813,7 +833,11 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
 
     // DDL and DML answer with real OK packets, as a stock client expects.
     assert_eq!(
-        run_write(&mut client, &mut reader, "CREATE TABLE t (a BIGINT, b BIGINT)"),
+        run_write(
+            &mut client,
+            &mut reader,
+            "CREATE TABLE t (a BIGINT, b BIGINT)"
+        ),
         0
     );
     assert_eq!(
@@ -841,7 +865,11 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
     // answers with an OK packet, and the server properties read back as rows.
     assert_eq!(run_write(&mut client, &mut reader, "SET NAMES utf8mb4"), 0);
     assert_eq!(
-        run_write(&mut client, &mut reader, "SET autocommit = 1, sql_mode = 'ANSI_QUOTES'"),
+        run_write(
+            &mut client,
+            &mut reader,
+            "SET autocommit = 1, sql_mode = 'ANSI_QUOTES'"
+        ),
         0
     );
     let comment = run_query(&mut client, &mut reader, "SELECT @@version_comment");
@@ -869,7 +897,11 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
         1
     );
     assert_eq!(
-        run_write_insert_id(&mut client, &mut reader, "INSERT INTO gen (v) VALUES (2), (3)"),
+        run_write_insert_id(
+            &mut client,
+            &mut reader,
+            "INSERT INTO gen (v) VALUES (2), (3)"
+        ),
         2,
         "a multi-row insert reports its first id"
     );
@@ -900,7 +932,11 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
     // A statement that allocates nothing at all reports 0 on the wire and
     // still leaves the function where it was.
     assert_eq!(
-        run_write_insert_id(&mut client, &mut reader, "UPDATE gen SET v = 5 WHERE id = 50"),
+        run_write_insert_id(
+            &mut client,
+            &mut reader,
+            "UPDATE gen SET v = 5 WHERE id = 50"
+        ),
         0
     );
     assert_eq!(
@@ -952,7 +988,10 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
     let created = run_query(&mut client, &mut reader, "SHOW CREATE TABLE t");
     // The session is still under the ANSI_QUOTES set above, and Go escapes
     // SHOW CREATE identifiers by it (`stringutil.Escape`).
-    assert!(created[0][1].starts_with("CREATE TABLE \"t\""), "{created:?}");
+    assert!(
+        created[0][1].starts_with("CREATE TABLE \"t\""),
+        "{created:?}"
+    );
     let columns = run_query(&mut client, &mut reader, "SHOW COLUMNS FROM t");
     assert_eq!(columns.len(), 2, "{columns:?}");
     let index = run_query(&mut client, &mut reader, "SHOW INDEX FROM gen");
@@ -977,9 +1016,11 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
     );
     assert_eq!(
         run_query(&mut client, &mut reader, "SELECT b FROM vwire ORDER BY a"),
-        vec![vec!["20".to_owned()], vec!["30".to_owned()], vec![
-            "40".to_owned()
-        ]]
+        vec![
+            vec!["20".to_owned()],
+            vec!["30".to_owned()],
+            vec!["40".to_owned()]
+        ]
     );
     let created_view = run_query(&mut client, &mut reader, "SHOW CREATE VIEW vwire");
     // Go `fetchShowCreateTable4View` escapes the definer, the view name and
@@ -1076,8 +1117,7 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
     );
     let other = run_query(&mut client, &mut reader, "SHOW GRANTS FOR 'wireusage'@'%'");
     assert_eq!(
-        other[0][0],
-        "GRANT USAGE ON *.* TO \"wireusage\"@\"%\"",
+        other[0][0], "GRANT USAGE ON *.* TO \"wireusage\"@\"%\"",
         "{other:?}"
     );
 
@@ -1136,7 +1176,10 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
     assert_eq!(scan_row[2], "4", "actRows counts the real scanned rows");
 
     // Roles over the wire: create, grant, activate, and read the active set.
-    assert_eq!(run_write(&mut client, &mut reader, "CREATE ROLE wirerole"), 0);
+    assert_eq!(
+        run_write(&mut client, &mut reader, "CREATE ROLE wirerole"),
+        0
+    );
     // Go grant executors have an empty schema and answer with an OK packet.
     assert_eq!(
         run_write(&mut client, &mut reader, "GRANT wirerole TO 'alice'@'%'"),
@@ -1159,7 +1202,11 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
         0
     );
     assert_eq!(
-        run_write(&mut client, &mut reader, "INSERT INTO cs VALUES ('ab', 'ab')"),
+        run_write(
+            &mut client,
+            &mut reader,
+            "INSERT INTO cs VALUES ('ab', 'ab')"
+        ),
         1
     );
     assert_eq!(
@@ -1330,7 +1377,10 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
     write_packet(&mut client, 0, &reset);
     reader.set_sequence(1);
     let reset_response = reader.read_packet().unwrap();
-    assert_eq!(reset_response[0], 0x00, "reset answers OK: {reset_response:?}");
+    assert_eq!(
+        reset_response[0], 0x00,
+        "reset answers OK: {reset_response:?}"
+    );
     assert_eq!(
         execute_statement(&mut client, &mut reader, statement_id, &[2]),
         vec![vec!["2".to_owned(), "20".to_owned()]]
@@ -1384,7 +1434,11 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
     let (cursor_columns, execute_status) =
         execute_with_cursor(&mut client, &mut reader, cursor_stmt, &[]);
     assert_eq!(cursor_columns, 2);
-    assert_ne!(execute_status & 0x0040, 0, "cursor advertised: {execute_status:#06x}");
+    assert_ne!(
+        execute_status & 0x0040,
+        0,
+        "cursor advertised: {execute_status:#06x}"
+    );
     // t currently holds rows (1,10),(2,20),(3,30),(4,40) from the earlier
     // stages of this test; fetch two at a time.
     let types = [0x08u8, 0x08];
@@ -1483,7 +1537,11 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
     // EXPLAIN answers the five-column plan table.
     // `t` has no primary key, so its plan is honestly a full scan; `gen`
     // has one, so its equality is a point get.
-    let plan = run_query(&mut client, &mut reader, "EXPLAIN SELECT a FROM t WHERE a = 1");
+    let plan = run_query(
+        &mut client,
+        &mut reader,
+        "EXPLAIN SELECT a FROM t WHERE a = 1",
+    );
     assert!(
         plan.iter().any(|row| row[0].contains("TableFullScan")),
         "explain over the wire: {plan:?}"
@@ -1504,7 +1562,11 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
         &mut reader,
         "CREATE TABLE wg (g BIGINT, n BIGINT)",
     );
-    run_write(&mut client, &mut reader, "INSERT INTO wg VALUES (1,1),(2,2)");
+    run_write(
+        &mut client,
+        &mut reader,
+        "INSERT INTO wg VALUES (1,1),(2,2)",
+    );
     let grouped = run_query(
         &mut client,
         &mut reader,
@@ -1603,7 +1665,11 @@ fn mysql_client_runs_the_pipeline_end_to_end() {
         &mut reader,
         "SELECT column_name FROM information_schema.key_column_usage          WHERE table_name = 'gen' AND constraint_name = 'PRIMARY'",
     );
-    assert_eq!(kcu, vec![vec!["id".to_owned()]], "key_column_usage over the wire");
+    assert_eq!(
+        kcu,
+        vec![vec!["id".to_owned()]],
+        "key_column_usage over the wire"
+    );
 
     // The fifth integration's query features, through the socket.
     assert_eq!(
@@ -1677,15 +1743,18 @@ fn client_found_rows_reports_matched_updates_over_the_mysql_wire() {
         ),
         2
     );
-    let (affected, info) = run_write_with_info(
-        &mut client,
-        &mut reader,
-        "UPDATE found_rows_t SET v = 10",
+    let (affected, info) =
+        run_write_with_info(&mut client, &mut reader, "UPDATE found_rows_t SET v = 10");
+    assert_eq!(
+        affected, 2,
+        "one changed row plus one unchanged matched row"
     );
-    assert_eq!(affected, 2, "one changed row plus one unchanged matched row");
     assert_eq!(info, "Rows matched: 2  Changed: 1  Warnings: 0");
     let (_, set_info) = run_write_with_info(&mut client, &mut reader, "SET sql_mode = ''");
-    assert!(set_info.is_empty(), "a later SET must not reuse UPDATE info");
+    assert!(
+        set_info.is_empty(),
+        "a later SET must not reuse UPDATE info"
+    );
     assert_eq!(
         run_write(
             &mut client,
@@ -1751,12 +1820,7 @@ fn system_variable_scope_errors_reach_text_and_prepare_wire() {
             command.extend_from_slice(sql.as_bytes());
             write_packet(&mut client, 0, &command);
             reader.set_sequence(1);
-            assert_error_packet_exact(
-                &reader.read_packet().unwrap(),
-                code,
-                b"HY000",
-                message,
-            );
+            assert_error_packet_exact(&reader.read_packet().unwrap(), code, b"HY000", message);
         }
     }
 
@@ -1919,11 +1983,8 @@ fn cursor_materialization_without_tmp_storage_is_8175_and_never_opens_cursor() {
         ),
         0
     );
-    let (statement_id, parameter_count, column_count) = prepare_statement(
-        &mut client,
-        &mut reader,
-        "SELECT a, b FROM cursor_quota",
-    );
+    let (statement_id, parameter_count, column_count) =
+        prepare_statement(&mut client, &mut reader, "SELECT a, b FROM cursor_quota");
     assert_eq!((parameter_count, column_count), (0, 2));
     assert_eq!(
         run_write(
@@ -1970,13 +2031,7 @@ fn cursor_materialization_without_tmp_storage_is_8175_and_never_opens_cursor() {
         execute_with_cursor(&mut client, &mut reader, statement_id, &[]);
     assert_eq!(columns, 2);
     assert_ne!(execute_status & 0x0040, 0);
-    let (rows, fetch_status) = fetch_rows(
-        &mut client,
-        &mut reader,
-        statement_id,
-        4,
-        &[0x08, 0x08],
-    );
+    let (rows, fetch_status) = fetch_rows(&mut client, &mut reader, statement_id, 4, &[0x08, 0x08]);
     assert_eq!(
         rows,
         vec![
@@ -1993,7 +2048,6 @@ fn cursor_materialization_without_tmp_storage_is_8175_and_never_opens_cursor() {
     drop(client);
     assert_eq!(worker.join().unwrap().exit, ConnectionExit::Quit);
 }
-
 
 /// `SHOW PROCESSLIST` over the wire: the connection sees ITSELF in the list a
 /// real server keeps, with the identity the handshake authenticated and the
@@ -2087,7 +2141,6 @@ fn mysql_client_reads_the_process_list_and_kills_by_id() {
     worker.join().unwrap();
 }
 
-
 /// sysbench's `simple_ranges` over the binary protocol, whose packet SEQUENCE
 /// is what a client frames its next command against.
 ///
@@ -2152,8 +2205,11 @@ fn prepared_handle_range_frames_its_binary_result_set() {
     // marker count is the only thing it binds later. A prepare plans with the
     // markers bound to NULL, which is the shape that first met the empty
     // handle range.
-    let (point, point_parameters, point_columns) =
-        prepare_statement(&mut client, &mut reader, "SELECT c FROM sbtest1 WHERE id = ?");
+    let (point, point_parameters, point_columns) = prepare_statement(
+        &mut client,
+        &mut reader,
+        "SELECT c FROM sbtest1 WHERE id = ?",
+    );
     let (simple, simple_parameters, simple_columns) = prepare_statement(
         &mut client,
         &mut reader,
@@ -2300,7 +2356,11 @@ fn kill_connection_ends_the_targeted_peer() {
     let victim_id: u64 = victim_row[0].parse().unwrap();
 
     assert_eq!(
-        run_write(&mut killer, &mut killer_reader, &format!("KILL {victim_id}")),
+        run_write(
+            &mut killer,
+            &mut killer_reader,
+            &format!("KILL {victim_id}")
+        ),
         0
     );
 
@@ -2696,7 +2756,11 @@ fn session_migration_moves_text_and_binary_prepared_handles_over_mysql() {
         execute_statement(&mut source, &mut reader, id, &[42]),
         vec![vec!["42".to_owned()]]
     );
-    run_write(&mut source, &mut reader, "PREPARE migration_export FROM 'SHOW SESSION_STATES'");
+    run_write(
+        &mut source,
+        &mut reader,
+        "PREPARE migration_export FROM 'SHOW SESSION_STATES'",
+    );
     let state = run_query(&mut source, &mut reader, "EXECUTE migration_export")[0][0].clone();
     let json: serde_json::Value = serde_json::from_str(&state).unwrap();
     assert_eq!(json["prepared-stmts"][id.to_string()]["types"], "CAA=");
@@ -2771,7 +2835,12 @@ fn session_migration_moves_text_and_binary_prepared_handles_over_mysql() {
     execute_with_cursor(&mut target, &mut reader, id, &[45]);
     write_packet(&mut target, 0, &show);
     reader.set_sequence(1);
-    assert_error_packet_exact(&reader.read_packet().unwrap(), 8146, b"HY000", "cannot migrate the current session: prepared statements have unfetched rows");
+    assert_error_packet_exact(
+        &reader.read_packet().unwrap(),
+        8146,
+        b"HY000",
+        "cannot migrate the current session: prepared statements have unfetched rows",
+    );
     target.shutdown(std::net::Shutdown::Both).unwrap();
     worker.join().unwrap();
 }
@@ -3116,8 +3185,16 @@ fn explain_for_connection_charges_reused_chunks_like_go() {
     };
     let (mut target, mut target_reader) = connect();
     let (mut other, mut other_reader) = connect();
-    run_write(&mut target, &mut target_reader, "CREATE TABLE t (id INT PRIMARY KEY, uk INT, b INT, UNIQUE KEY(uk))");
-    run_write(&mut target, &mut target_reader, "INSERT INTO t VALUES (1,10,0),(2,20,0),(3,30,0)");
+    run_write(
+        &mut target,
+        &mut target_reader,
+        "CREATE TABLE t (id INT PRIMARY KEY, uk INT, b INT, UNIQUE KEY(uk))",
+    );
+    run_write(
+        &mut target,
+        &mut target_reader,
+        "INSERT INTO t VALUES (1,10,0),(2,20,0),(3,30,0)",
+    );
     let id = run_query(&mut target, &mut target_reader, "SELECT connection_id()")[0][0].clone();
     let root_memory = |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>| {
         let plan = run_query(client, reader, &format!("EXPLAIN FOR CONNECTION {id}"));
@@ -3128,18 +3205,33 @@ fn explain_for_connection_charges_reused_chunks_like_go() {
         ("SELECT id FROM t", "889 Bytes"),
         ("UPDATE t SET b = b + 1 WHERE b > 100", "1.11 KB"),
     ] {
-        run_write(&mut target, &mut target_reader, "UPDATE t SET b = 1 WHERE id = 3");
+        run_write(
+            &mut target,
+            &mut target_reader,
+            "UPDATE t SET b = 1 WHERE id = 3",
+        );
         if warm.starts_with("SELECT") {
             run_query(&mut target, &mut target_reader, warm);
         } else {
             run_write(&mut target, &mut target_reader, warm);
         }
-        run_write(&mut target, &mut target_reader, "UPDATE t SET b = b + 1 WHERE id = 1");
-        assert_eq!(root_memory(&mut other, &mut other_reader), ("Update_3".to_owned(), memory.to_owned()), "{warm}");
+        run_write(
+            &mut target,
+            &mut target_reader,
+            "UPDATE t SET b = b + 1 WHERE id = 1",
+        );
+        assert_eq!(
+            root_memory(&mut other, &mut other_reader),
+            ("Update_3".to_owned(), memory.to_owned()),
+            "{warm}"
+        );
     }
     // The connection explaining itself reads its own current statement's
     // trackers, which hold no `Update_3`.
-    assert_eq!(root_memory(&mut target, &mut target_reader), ("Update_3".to_owned(), "N/A".to_owned()));
+    assert_eq!(
+        root_memory(&mut target, &mut target_reader),
+        ("Update_3".to_owned(), "N/A".to_owned())
+    );
 }
 
 #[test]
@@ -3171,14 +3263,22 @@ fn lazy_cursor_fetch_detaches_and_tracks_the_cursor_like_go() {
     let mut reader = PacketReader::new(read_side);
     authenticate(&mut client, &mut reader);
 
-    run_write(&mut client, &mut reader, "CREATE TABLE t1 (id BIGINT PRIMARY KEY, v BIGINT)");
+    run_write(
+        &mut client,
+        &mut reader,
+        "CREATE TABLE t1 (id BIGINT PRIMARY KEY, v BIGINT)",
+    );
     run_write(
         &mut client,
         &mut reader,
         "INSERT INTO t1 VALUES (1,10),(2,20),(3,30),(4,40),(5,50)",
     );
     let types = [0x08u8];
-    let ids = |rows: Vec<Vec<String>>| rows.into_iter().map(|row| row[0].clone()).collect::<Vec<_>>();
+    let ids = |rows: Vec<Vec<String>>| {
+        rows.into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>()
+    };
 
     // Lazy cursor fetch OFF (Go's default): the eager cursor tracks nothing.
     let (statement, _, _) = prepare_statement(&mut client, &mut reader, "SELECT id FROM t1");
@@ -3186,9 +3286,16 @@ fn lazy_cursor_fetch_detaches_and_tracks_the_cursor_like_go() {
     assert_eq!(status, 0x0042);
     assert_eq!(tracked_cursor_start_ts(&processes), Vec::<u64>::new());
     let (rows, status) = fetch_rows(&mut client, &mut reader, statement, 10, &types);
-    assert_eq!((ids(rows), status), (strings(&["1", "2", "3", "4", "5"]), 0x0082));
+    assert_eq!(
+        (ids(rows), status),
+        (strings(&["1", "2", "3", "4", "5"]), 0x0082)
+    );
 
-    run_write(&mut client, &mut reader, "SET tidb_enable_lazy_cursor_fetch = ON");
+    run_write(
+        &mut client,
+        &mut reader,
+        "SET tidb_enable_lazy_cursor_fetch = ON",
+    );
 
     // A detached table reader: one cursor at the statement's start TS.
     let (_, status) = execute_with_cursor(&mut client, &mut reader, statement, &[]);
@@ -3198,43 +3305,74 @@ fn lazy_cursor_fetch_detaches_and_tracks_the_cursor_like_go() {
     assert_ne!(cursors[0], 0);
     // The cursor holds back the reported minimum start TS.
     let pl = tidb_sessmgr::processinfo::SessionManager::show_process_list(&processes);
-    assert!(tidb_domain_infosync::min_start_ts::process_list_min_start_ts_candidates(&pl)
-        .contains(&cursors[0]));
+    assert!(
+        tidb_domain_infosync::min_start_ts::process_list_min_start_ts_candidates(&pl)
+            .contains(&cursors[0])
+    );
     let (rows, status) = fetch_rows(&mut client, &mut reader, statement, 2, &types);
     assert_eq!((ids(rows), status), (strings(&["1", "2"]), 0x0042));
     // The session runs another statement; the cursor still reads its own
     // snapshot.
-    assert_eq!(run_write(&mut client, &mut reader, "INSERT INTO t1 VALUES (6,60)"), 1);
+    assert_eq!(
+        run_write(&mut client, &mut reader, "INSERT INTO t1 VALUES (6,60)"),
+        1
+    );
     assert_eq!(tracked_cursor_start_ts(&processes), cursors);
     let (rows, status) = fetch_rows(&mut client, &mut reader, statement, 10, &types);
     assert_eq!((ids(rows), status), (strings(&["3", "4", "5"]), 0x0082));
     // Reaching the end resets the statement, which closes the cursor.
-    assert_eq!(settled_cursor_start_ts(&mut client, &mut reader, &processes), Vec::<u64>::new());
+    assert_eq!(
+        settled_cursor_start_ts(&mut client, &mut reader, &processes),
+        Vec::<u64>::new()
+    );
     run_write(&mut client, &mut reader, "DELETE FROM t1 WHERE id = 6");
 
     // Go `TestStaticRecordSetWithTxn`: a statement between the execute and
     // the first FETCH does not reach the detached reader's snapshot.
     let (_, status) = execute_with_cursor(&mut client, &mut reader, statement, &[]);
     assert_eq!(status, 0x0042);
-    assert_eq!(run_write(&mut client, &mut reader, "INSERT INTO t1 VALUES (6,60)"), 1);
+    assert_eq!(
+        run_write(&mut client, &mut reader, "INSERT INTO t1 VALUES (6,60)"),
+        1
+    );
     let (rows, status) = fetch_rows(&mut client, &mut reader, statement, 10, &types);
-    assert_eq!((ids(rows), status), (strings(&["1", "2", "3", "4", "5"]), 0x0082));
+    assert_eq!(
+        (ids(rows), status),
+        (strings(&["1", "2", "3", "4", "5"]), 0x0082)
+    );
     run_write(&mut client, &mut reader, "DELETE FROM t1 WHERE id = 6");
 
     // Rows spanning several chunks keep coming from the snapshot while
     // other statements change the table between FETCHes.
-    run_write(&mut client, &mut reader, "CREATE TABLE big (id BIGINT PRIMARY KEY)");
-    let values = (1..=3000).map(|id| format!("({id})")).collect::<Vec<_>>().join(",");
+    run_write(
+        &mut client,
+        &mut reader,
+        "CREATE TABLE big (id BIGINT PRIMARY KEY)",
+    );
+    let values = (1..=3000)
+        .map(|id| format!("({id})"))
+        .collect::<Vec<_>>()
+        .join(",");
     // (`run_transaction_control` only checks for the OK packet: these counts
     // do not fit `run_write`'s one-byte decoding.)
-    run_transaction_control(&mut client, &mut reader, &format!("INSERT INTO big VALUES {values}"));
+    run_transaction_control(
+        &mut client,
+        &mut reader,
+        &format!("INSERT INTO big VALUES {values}"),
+    );
     let (big, _, _) = prepare_statement(&mut client, &mut reader, "SELECT id FROM big");
     execute_with_cursor(&mut client, &mut reader, big, &[]);
     assert_eq!(tracked_cursor_start_ts(&processes).len(), 1);
     let (rows, _) = fetch_rows(&mut client, &mut reader, big, 10, &types);
-    assert_eq!(ids(rows), (1..=10).map(|id| id.to_string()).collect::<Vec<_>>());
+    assert_eq!(
+        ids(rows),
+        (1..=10).map(|id| id.to_string()).collect::<Vec<_>>()
+    );
     run_transaction_control(&mut client, &mut reader, "DELETE FROM big WHERE id > 5");
-    assert_eq!(run_write(&mut client, &mut reader, "INSERT INTO big VALUES (5000)"), 1);
+    assert_eq!(
+        run_write(&mut client, &mut reader, "INSERT INTO big VALUES (5000)"),
+        1
+    );
     // Go caps one FETCH at 1024 rows (`parse.StmtFetchCmd`'s `maxFetchSize`).
     let mut rest = Vec::new();
     let mut statuses = Vec::new();
@@ -3244,39 +3382,65 @@ fn lazy_cursor_fetch_detaches_and_tracks_the_cursor_like_go() {
         statuses.push(status);
     }
     assert_eq!(statuses, [0x0042, 0x0042, 0x0082]);
-    assert_eq!(rest, (11..=3000).map(|id| id.to_string()).collect::<Vec<_>>());
-    assert_eq!(settled_cursor_start_ts(&mut client, &mut reader, &processes), Vec::<u64>::new());
+    assert_eq!(
+        rest,
+        (11..=3000).map(|id| id.to_string()).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        settled_cursor_start_ts(&mut client, &mut reader, &processes),
+        Vec::<u64>::new()
+    );
 
     // A projection and a parameterized selection detach too.
     let (projection, _, _) = prepare_statement(&mut client, &mut reader, "SELECT id + v FROM t1");
     execute_with_cursor(&mut client, &mut reader, projection, &[]);
     assert_eq!(tracked_cursor_start_ts(&processes).len(), 1);
     let (rows, status) = fetch_rows(&mut client, &mut reader, projection, 10, &types);
-    assert_eq!((ids(rows), status), (strings(&["11", "22", "33", "44", "55"]), 0x0082));
+    assert_eq!(
+        (ids(rows), status),
+        (strings(&["11", "22", "33", "44", "55"]), 0x0082)
+    );
     let (selection, _, _) =
         prepare_statement(&mut client, &mut reader, "SELECT id FROM t1 WHERE v >= ?");
     execute_with_cursor(&mut client, &mut reader, selection, &[30]);
     assert_eq!(tracked_cursor_start_ts(&processes).len(), 1);
     let (rows, status) = fetch_rows(&mut client, &mut reader, selection, 10, &types);
     assert_eq!((ids(rows), status), (strings(&["3", "4", "5"]), 0x0082));
-    assert_eq!(settled_cursor_start_ts(&mut client, &mut reader, &processes), Vec::<u64>::new());
+    assert_eq!(
+        settled_cursor_start_ts(&mut client, &mut reader, &processes),
+        Vec::<u64>::new()
+    );
 
     // `CONNECTION_ID()` folds into the plan as Go's `NewFunction` builds it
     // (`plus(1, test.t1.id)` in a Go testkit), so its projection detaches.
-    let (folded, _, _) = prepare_statement(&mut client, &mut reader, "SELECT connection_id() + id FROM t1");
+    let (folded, _, _) = prepare_statement(
+        &mut client,
+        &mut reader,
+        "SELECT connection_id() + id FROM t1",
+    );
     execute_with_cursor(&mut client, &mut reader, folded, &[]);
     assert_eq!(tracked_cursor_start_ts(&processes).len(), 1);
     fetch_rows(&mut client, &mut reader, folded, 10, &types);
-    assert_eq!(settled_cursor_start_ts(&mut client, &mut reader, &processes), Vec::<u64>::new());
+    assert_eq!(
+        settled_cursor_start_ts(&mut client, &mut reader, &processes),
+        Vec::<u64>::new()
+    );
 
     // A root Limit does not detach (Go `BaseExecutorV2.Detach`), and neither
     // does a projection reading an optional property (`FOUND_ROWS()` reads
     // the session variables): both take the eager cursor.
-    for sql in ["SELECT id FROM t1 LIMIT 3", "SELECT found_rows() + id FROM t1"] {
+    for sql in [
+        "SELECT id FROM t1 LIMIT 3",
+        "SELECT found_rows() + id FROM t1",
+    ] {
         let (eager, _, _) = prepare_statement(&mut client, &mut reader, sql);
         let (_, status) = execute_with_cursor(&mut client, &mut reader, eager, &[]);
         assert_eq!(status, 0x0042, "{sql}");
-        assert_eq!(tracked_cursor_start_ts(&processes), Vec::<u64>::new(), "{sql}");
+        assert_eq!(
+            tracked_cursor_start_ts(&processes),
+            Vec::<u64>::new(),
+            "{sql}"
+        );
         fetch_rows(&mut client, &mut reader, eager, 10, &types);
     }
 
@@ -3335,8 +3499,16 @@ fn test_finish_stmt_error() {
     let mut reader = PacketReader::new(client.try_clone().unwrap());
     authenticate(&mut client, &mut reader);
     run_write(&mut client, &mut reader, "CREATE TABLE t (id INT)");
-    run_write(&mut client, &mut reader, "INSERT INTO t VALUES (1), (2), (3)");
-    run_write(&mut client, &mut reader, "SET tidb_enable_lazy_cursor_fetch = ON");
+    run_write(
+        &mut client,
+        &mut reader,
+        "INSERT INTO t VALUES (1), (2), (3)",
+    );
+    run_write(
+        &mut client,
+        &mut reader,
+        "SET tidb_enable_lazy_cursor_fetch = ON",
+    );
     let conn_id = run_query(&mut client, &mut reader, "SELECT connection_id()")[0][0].clone();
     let (statement, _, _) = prepare_statement(&mut client, &mut reader, "SELECT * FROM t");
     let _fp = tidb_failpoint::enable_for_test(
@@ -3389,9 +3561,21 @@ fn a_detached_cursor_statement_is_not_summarized_like_go() {
     let read_side = client.try_clone().unwrap();
     let mut reader = PacketReader::new(read_side);
     authenticate(&mut client, &mut reader);
-    run_write(&mut client, &mut reader, "CREATE TABLE lazy_summary (id BIGINT PRIMARY KEY)");
-    run_write(&mut client, &mut reader, "INSERT INTO lazy_summary VALUES (1),(2),(3)");
-    run_write(&mut client, &mut reader, "SET tidb_enable_lazy_cursor_fetch = ON");
+    run_write(
+        &mut client,
+        &mut reader,
+        "CREATE TABLE lazy_summary (id BIGINT PRIMARY KEY)",
+    );
+    run_write(
+        &mut client,
+        &mut reader,
+        "INSERT INTO lazy_summary VALUES (1),(2),(3)",
+    );
+    run_write(
+        &mut client,
+        &mut reader,
+        "SET tidb_enable_lazy_cursor_fetch = ON",
+    );
     let summarized = |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, table: &str| {
         run_query(
             client,
@@ -3404,14 +3588,21 @@ fn a_detached_cursor_statement_is_not_summarized_like_go() {
             .clone()
     };
     let types = [0x08u8];
-    let (statement, _, _) =
-        prepare_statement(&mut client, &mut reader, "SELECT id FROM lazy_summary WHERE id > 0");
+    let (statement, _, _) = prepare_statement(
+        &mut client,
+        &mut reader,
+        "SELECT id FROM lazy_summary WHERE id > 0",
+    );
     let (_, status) = execute_with_cursor(&mut client, &mut reader, statement, &[]);
     assert_eq!(status, 0x0042);
     let (rows, status) = fetch_rows(&mut client, &mut reader, statement, 10, &types);
     assert_eq!((rows.len(), status), (3, 0x0082));
     assert_eq!(summarized(&mut client, &mut reader, "lazy_summary"), "0");
-    run_query(&mut client, &mut reader, "SELECT id FROM lazy_summary WHERE id > 0");
+    run_query(
+        &mut client,
+        &mut reader,
+        "SELECT id FROM lazy_summary WHERE id > 0",
+    );
     assert_eq!(summarized(&mut client, &mut reader, "lazy_summary"), "1");
     write_packet(&mut client, 0, &[0x01]);
     drop(client);
@@ -3456,26 +3647,58 @@ fn a_stream_agg_takes_its_child_chunk_from_the_pool_when_it_opens_like_go() {
         authenticate(&mut client, &mut reader);
         (client, reader)
     };
-    let stream_agg_memory = |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, from: &str| {
-        let plan = run_query(client, reader, &format!("EXPLAIN ANALYZE SELECT /*+ stream_agg() */ count(*) FROM {from}"));
-        plan.iter()
-            .find(|row| row[0].starts_with("StreamAgg"))
-            .unwrap_or_else(|| panic!("{plan:?}"))[7]
-            .clone()
-    };
+    let stream_agg_memory =
+        |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, from: &str| {
+            let plan = run_query(
+                client,
+                reader,
+                &format!("EXPLAIN ANALYZE SELECT /*+ stream_agg() */ count(*) FROM {from}"),
+            );
+            plan.iter()
+                .find(|row| row[0].starts_with("StreamAgg"))
+                .unwrap_or_else(|| panic!("{plan:?}"))[7]
+                .clone()
+        };
     let (mut fresh, mut fresh_reader) = connect();
-    run_write(&mut fresh, &mut fresh_reader, "CREATE TABLE i (a INT PRIMARY KEY, b INT, KEY (b))");
-    let values = (1..=199).map(|x| format!("({x}, {x})")).collect::<Vec<_>>().join(", ");
-    run_write(&mut fresh, &mut fresh_reader, &format!("INSERT INTO i VALUES {values}"));
+    run_write(
+        &mut fresh,
+        &mut fresh_reader,
+        "CREATE TABLE i (a INT PRIMARY KEY, b INT, KEY (b))",
+    );
+    let values = (1..=199)
+        .map(|x| format!("({x}, {x})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run_write(
+        &mut fresh,
+        &mut fresh_reader,
+        &format!("INSERT INTO i VALUES {values}"),
+    );
     // Go `LimitExec.open` takes its child chunk from the pool after its
     // children opened, so the StreamAgg above it, opened later, gets the
     // grown column (1.02 KB fresh, 2.16 KB after the scan).
     let limited = "(SELECT b FROM i WHERE b > 0 LIMIT 100) t";
     for (from, fresh_memory) in [("i", "388 Bytes"), (limited, "1.02 KB")] {
         let (mut scanned, mut scanned_reader) = connect();
-        assert_eq!(stream_agg_memory(&mut scanned, &mut scanned_reader, from), fresh_memory, "{from}");
-        assert_eq!(run_query(&mut scanned, &mut scanned_reader, "SELECT * FROM i WHERE b > 10").len(), 189);
-        assert_eq!(stream_agg_memory(&mut scanned, &mut scanned_reader, from), "2.16 KB", "{from}");
+        assert_eq!(
+            stream_agg_memory(&mut scanned, &mut scanned_reader, from),
+            fresh_memory,
+            "{from}"
+        );
+        assert_eq!(
+            run_query(
+                &mut scanned,
+                &mut scanned_reader,
+                "SELECT * FROM i WHERE b > 10"
+            )
+            .len(),
+            189
+        );
+        assert_eq!(
+            stream_agg_memory(&mut scanned, &mut scanned_reader, from),
+            "2.16 KB",
+            "{from}"
+        );
     }
 }
 
@@ -3515,29 +3738,76 @@ fn a_connections_statements_reuse_each_others_chunks_like_go() {
     // goroutine race in Go), so the aggregation runs unparallel (Go
     // `buildHashAgg`: both concurrencies 1); the figures are Go's for that,
     // from the same statement loop.
-    run_write(&mut client, &mut reader, "SET tidb_hashagg_partial_concurrency = 1");
-    run_write(&mut client, &mut reader, "SET tidb_hashagg_final_concurrency = 1");
-    run_write(&mut client, &mut reader, "CREATE TABLE ch (a VARCHAR(10) PRIMARY KEY CLUSTERED, b INT, c INT, KEY(b))");
+    run_write(
+        &mut client,
+        &mut reader,
+        "SET tidb_hashagg_partial_concurrency = 1",
+    );
+    run_write(
+        &mut client,
+        &mut reader,
+        "SET tidb_hashagg_final_concurrency = 1",
+    );
+    run_write(
+        &mut client,
+        &mut reader,
+        "CREATE TABLE ch (a VARCHAR(10) PRIMARY KEY CLUSTERED, b INT, c INT, KEY(b))",
+    );
     run_write(
         &mut client,
         &mut reader,
         "INSERT INTO ch VALUES ('x',1,1),('y',2,2),('z',3,3),('w',4,4),('v',5,5),('u',6,6)",
     );
-    run_write(&mut client, &mut reader, "CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, KEY (b))");
-    let values = (1..=100).map(|x| format!("({x}, {x}, {})", x % 5)).collect::<Vec<_>>().join(", ");
-    run_write(&mut client, &mut reader, &format!("INSERT INTO t VALUES {values}"));
+    run_write(
+        &mut client,
+        &mut reader,
+        "CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT, KEY (b))",
+    );
+    let values = (1..=100)
+        .map(|x| format!("({x}, {x}, {})", x % 5))
+        .collect::<Vec<_>>()
+        .join(", ");
+    run_write(
+        &mut client,
+        &mut reader,
+        &format!("INSERT INTO t VALUES {values}"),
+    );
     for (sql, operator, memory) in [
         // `ch` is the first user table, id 129 under Go master's bootstrap:
         // its id is one varint byte longer in each `dagPB.Size()` than at
         // the July branch's 117 (3.18 KB), as a Go run at 129 shows.
-        ("SELECT * FROM ch USE INDEX(b) WHERE b > 1", "IndexLookUp_7", "3.19 KB"),
-        ("SELECT * FROM ch USE INDEX(b) WHERE b > 1 ORDER BY b", "IndexLookUp_14", "3.54 KB"),
-        ("SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "HashAgg_13", "1012 Bytes"),
-        ("SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "HashAgg_13", "1012 Bytes"),
+        (
+            "SELECT * FROM ch USE INDEX(b) WHERE b > 1",
+            "IndexLookUp_7",
+            "3.19 KB",
+        ),
+        (
+            "SELECT * FROM ch USE INDEX(b) WHERE b > 1 ORDER BY b",
+            "IndexLookUp_14",
+            "3.54 KB",
+        ),
+        (
+            "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1",
+            "HashAgg_13",
+            "1012 Bytes",
+        ),
+        (
+            "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1",
+            "HashAgg_13",
+            "1012 Bytes",
+        ),
         ("SELECT * FROM t WHERE c > 2 LIMIT 3", "Limit_8", "N/A"),
-        ("SELECT b, c FROM t USE INDEX(b) WHERE b > 1", "IndexLookUp_7", "14.1 KB"),
+        (
+            "SELECT b, c FROM t USE INDEX(b) WHERE b > 1",
+            "IndexLookUp_7",
+            "14.1 KB",
+        ),
         ("SELECT * FROM t WHERE c > 2 LIMIT 3", "Limit_8", "N/A"),
-        ("SELECT * FROM ch USE INDEX(b) WHERE b > 1 ORDER BY b", "IndexLookUp_14", "12.0 KB"),
+        (
+            "SELECT * FROM ch USE INDEX(b) WHERE b > 1 ORDER BY b",
+            "IndexLookUp_14",
+            "12.0 KB",
+        ),
     ] {
         let plan = run_query(&mut client, &mut reader, &format!("EXPLAIN ANALYZE {sql}"));
         let row = plan
@@ -3578,20 +3848,56 @@ fn an_explain_result_is_written_through_its_pooled_chunk_like_go() {
     let mut client = TcpStream::connect(address).unwrap();
     let mut reader = PacketReader::new(client.try_clone().unwrap());
     authenticate(&mut client, &mut reader);
-    run_write(&mut client, &mut reader, "CREATE TABLE t (a INT, b VARCHAR(20), KEY(a))");
-    run_write(&mut client, &mut reader, "INSERT INTO t VALUES (1,'x'),(2,'yy'),(2,'zzz'),(3,'w')");
+    run_write(
+        &mut client,
+        &mut reader,
+        "CREATE TABLE t (a INT, b VARCHAR(20), KEY(a))",
+    );
+    run_write(
+        &mut client,
+        &mut reader,
+        "INSERT INTO t VALUES (1,'x'),(2,'yy'),(2,'zzz'),(3,'w')",
+    );
     // A parallel HashAgg's peak is one group higher when a final worker
     // charges a group before the partial worker releases its chunk (the same
     // goroutine race in Go), so the aggregation runs unparallel; the figures
     // are Go's for that, from the same statement loop.
-    run_write(&mut client, &mut reader, "SET tidb_executor_concurrency = 1");
+    run_write(
+        &mut client,
+        &mut reader,
+        "SET tidb_executor_concurrency = 1",
+    );
     for (sql, operator, memory) in [
-        ("SELECT * FROM t USE INDEX(a) WHERE a > 0", "IndexLookUp_7", "2.10 KB"),
-        ("SELECT * FROM t USE INDEX(a) WHERE a > 0", "IndexLookUp_7", "9.97 KB"),
-        ("SELECT /*+ hash_agg() */ b, count(a) FROM t GROUP BY b", "HashAgg_9", "1.75 KB"),
-        ("SELECT /*+ hash_agg() */ b, count(a) FROM t GROUP BY b", "HashAgg_9", "9.62 KB"),
-        ("SELECT /*+ hash_agg() */ a, group_concat(b) FROM t GROUP BY a", "HashAgg_5", "2.31 KB"),
-        ("SELECT * FROM t USE INDEX(a) WHERE a > 0", "IndexLookUp_7", "2.10 KB"),
+        (
+            "SELECT * FROM t USE INDEX(a) WHERE a > 0",
+            "IndexLookUp_7",
+            "2.10 KB",
+        ),
+        (
+            "SELECT * FROM t USE INDEX(a) WHERE a > 0",
+            "IndexLookUp_7",
+            "9.97 KB",
+        ),
+        (
+            "SELECT /*+ hash_agg() */ b, count(a) FROM t GROUP BY b",
+            "HashAgg_9",
+            "1.75 KB",
+        ),
+        (
+            "SELECT /*+ hash_agg() */ b, count(a) FROM t GROUP BY b",
+            "HashAgg_9",
+            "9.62 KB",
+        ),
+        (
+            "SELECT /*+ hash_agg() */ a, group_concat(b) FROM t GROUP BY a",
+            "HashAgg_5",
+            "2.31 KB",
+        ),
+        (
+            "SELECT * FROM t USE INDEX(a) WHERE a > 0",
+            "IndexLookUp_7",
+            "2.10 KB",
+        ),
     ] {
         let plan = run_query(&mut client, &mut reader, &format!("EXPLAIN ANALYZE {sql}"));
         let row = plan
@@ -3616,7 +3922,13 @@ struct UnistoreServerProcess {
 
 impl UnistoreServerProcess {
     fn start(name: &str) -> Self {
-        let free_port = || TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        let free_port = || {
+            TcpListener::bind(("127.0.0.1", 0))
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
         let base = std::env::temp_dir().join(format!("tidb-server-{name}-{}", std::process::id()));
         for attempt in 0.. {
             let (port, status_port) = (free_port(), free_port());
@@ -3624,13 +3936,30 @@ impl UnistoreServerProcess {
             let output = std::fs::File::create(&log).expect("create the server log");
             let child = std::process::Command::new(env!("CARGO_BIN_EXE_tidb-server"))
                 .args(["--store", "unistore", "--path", base.to_str().unwrap()])
-                .args(["--host", "127.0.0.1", "-P", &port.to_string(), "--socket", ""])
-                .args(["--status-host", "127.0.0.1", "--status", &status_port.to_string()])
+                .args([
+                    "--host",
+                    "127.0.0.1",
+                    "-P",
+                    &port.to_string(),
+                    "--socket",
+                    "",
+                ])
+                .args([
+                    "--status-host",
+                    "127.0.0.1",
+                    "--status",
+                    &status_port.to_string(),
+                ])
                 .stdout(output.try_clone().unwrap())
                 .stderr(output)
                 .spawn()
                 .expect("start tidb-server");
-            let mut server = Self { child, port, log, base: base.clone() };
+            let mut server = Self {
+                child,
+                port,
+                log,
+                base: base.clone(),
+            };
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
             loop {
                 if TcpStream::connect(("127.0.0.1", port)).is_ok() {
@@ -3687,7 +4016,11 @@ fn a_plain_explain_and_a_show_write_through_pooled_chunks_like_go() {
     // into statements as Go's `handleQuery` does.
     let multi = (1 << 16) | (1 << 17);
     // The bootstrap's passwordless `root@%`.
-    assert_eq!(handshake_reply_with_password(&mut client, &mut reader, b"root", b"", multi, 46)[0], 0, "auth OK");
+    assert_eq!(
+        handshake_reply_with_password(&mut client, &mut reader, b"root", b"", multi, 46)[0],
+        0,
+        "auth OK"
+    );
     for sql in [
         "SET AUTOCOMMIT = 1",
         "CREATE DATABASE w",
@@ -3702,39 +4035,84 @@ fn a_plain_explain_and_a_show_write_through_pooled_chunks_like_go() {
     ] {
         run_write(&mut client, &mut reader, sql);
     }
-    let memory = |client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str, operator: &str| {
+    let memory = |client: &mut TcpStream,
+                  reader: &mut PacketReader<TcpStream>,
+                  sql: &str,
+                  operator: &str| {
         let plan = run_query(client, reader, &format!("EXPLAIN ANALYZE {sql}"));
         plan.iter()
             .find(|row| row[0].trim_start_matches(|c: char| !c.is_ascii_alphabetic()) == operator)
             .unwrap_or_else(|| panic!("{sql}: no {operator} in {plan:?}"))[7]
             .clone()
     };
-    run_query(&mut client, &mut reader, "EXPLAIN SELECT /*+ hash_agg() */ a, group_concat(b) FROM t GROUP BY a");
+    run_query(
+        &mut client,
+        &mut reader,
+        "EXPLAIN SELECT /*+ hash_agg() */ a, group_concat(b) FROM t GROUP BY a",
+    );
     let sql = "SELECT /*+ hash_agg() */ a, group_concat(b) FROM t GROUP BY a";
-    assert_eq!(memory(&mut client, &mut reader, sql, "HashAgg_5"), "2.31 KB");
-    run_query(&mut client, &mut reader, "EXPLAIN FORMAT='brief' SELECT * FROM t WHERE a > 1 ORDER BY b");
+    assert_eq!(
+        memory(&mut client, &mut reader, sql, "HashAgg_5"),
+        "2.31 KB"
+    );
+    run_query(
+        &mut client,
+        &mut reader,
+        "EXPLAIN FORMAT='brief' SELECT * FROM t WHERE a > 1 ORDER BY b",
+    );
     let sql = "SELECT /*+ hash_agg() */ b, count(a) FROM t GROUP BY b";
-    assert_eq!(memory(&mut client, &mut reader, sql, "HashAgg_9"), "2.00 KB");
+    assert_eq!(
+        memory(&mut client, &mut reader, sql, "HashAgg_9"),
+        "2.00 KB"
+    );
     run_query(&mut client, &mut reader, "SHOW COLUMNS FROM t");
     let sql = "SELECT * FROM t USE INDEX(a) WHERE a > 0";
-    assert_eq!(memory(&mut client, &mut reader, sql, "IndexLookUp_7"), "2.10 KB");
+    assert_eq!(
+        memory(&mut client, &mut reader, sql, "IndexLookUp_7"),
+        "2.10 KB"
+    );
     // Go zzprobe/c02.TestC02Materialized: analyzed DML runs in
     // handleNoDelayExecutor BEFORE the Explain record set takes its chunk.
     // One projection worker fixes the empty-output swap's allocation order.
     run_write(&mut client, &mut reader, "SET tidb_executor_concurrency=1");
-    assert_eq!(memory(&mut client, &mut reader, "UPDATE t SET b='changed' WHERE a=1", "Update_4"), "1.61 KB");
+    assert_eq!(
+        memory(
+            &mut client,
+            &mut reader,
+            "UPDATE t SET b='changed' WHERE a=1",
+            "Update_4"
+        ),
+        "1.61 KB"
+    );
     let sql = "SELECT /*+ hash_agg() */ b, count(a) FROM t GROUP BY b";
-    assert_eq!(memory(&mut client, &mut reader, sql, "HashAgg_9"), "1.76 KB");
-    assert_eq!(memory(&mut client, &mut reader, "INSERT INTO t SELECT a+10,b FROM t", "Insert_1"), "1.83 KB");
+    assert_eq!(
+        memory(&mut client, &mut reader, sql, "HashAgg_9"),
+        "1.76 KB"
+    );
+    assert_eq!(
+        memory(
+            &mut client,
+            &mut reader,
+            "INSERT INTO t SELECT a+10,b FROM t",
+            "Insert_1"
+        ),
+        "1.83 KB"
+    );
     // The aggregate reuses a string column an earlier EXPLAIN ANALYZE result
     // grew, whose capacity follows the length of that result's timing text:
     // Go's own allocator trace pops the same columns in the same order and
     // reads 2.01 KB, or 2.38 KB when the column had grown to 896 bytes (13 of
     // 48 Go runs under load). An unpooled INSERT source leaves 1.76 KB.
     let after_insert = memory(&mut client, &mut reader, sql, "HashAgg_9");
-    assert!(matches!(after_insert.as_str(), "2.01 KB" | "2.38 KB"), "{after_insert}");
+    assert!(
+        matches!(after_insert.as_str(), "2.01 KB" | "2.38 KB"),
+        "{after_insert}"
+    );
     run_query(&mut client, &mut reader, "TRACE SELECT * FROM t");
-    assert_eq!(memory(&mut client, &mut reader, sql, "HashAgg_9"), "1.76 KB");
+    assert_eq!(
+        memory(&mut client, &mut reader, sql, "HashAgg_9"),
+        "1.76 KB"
+    );
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -3769,7 +4147,11 @@ fn a_login_loads_its_user_and_counts_against_max_user_connections_like_go() {
         response.extend_from_slice(user.as_bytes());
         response.push(0);
         // `root` is passwordless; every other account's password is `secret`.
-        let auth = if user == "root" { Vec::new() } else { native_response(b"secret", &salt).to_vec() };
+        let auth = if user == "root" {
+            Vec::new()
+        } else {
+            native_response(b"secret", &salt).to_vec()
+        };
         response.push(u8::try_from(auth.len()).unwrap());
         response.extend_from_slice(&auth);
         response.extend_from_slice(b"mysql_native_password\0");
@@ -3795,11 +4177,22 @@ fn a_login_loads_its_user_and_counts_against_max_user_connections_like_go() {
         "INSERT INTO mysql.user (Host, User, authentication_string, plugin) \
          VALUES ('%', 'raw', '*14E65567ABDB5135D0CFD9A70B3032C179A49EE7', 'mysql_native_password')",
     );
-    assert_eq!(login("raw").2, "OK", "a user written after startup loads at its login");
-    run_write(&mut root, &mut root_reader, "CREATE USER u1 IDENTIFIED BY 'secret' WITH MAX_USER_CONNECTIONS 1");
+    assert_eq!(
+        login("raw").2,
+        "OK",
+        "a user written after startup loads at its login"
+    );
+    run_write(
+        &mut root,
+        &mut root_reader,
+        "CREATE USER u1 IDENTIFIED BY 'secret' WITH MAX_USER_CONNECTIONS 1",
+    );
     let first = login("u1");
     assert_eq!(first.2, "OK");
-    assert_eq!(login("u1").2, "1203 User u1@% has exceeded the 'max_user_connections' resource");
+    assert_eq!(
+        login("u1").2,
+        "1203 User u1@% has exceeded the 'max_user_connections' resource"
+    );
     drop(first);
     let again = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -3807,12 +4200,26 @@ fn a_login_loads_its_user_and_counts_against_max_user_connections_like_go() {
         if answer == "OK" {
             break;
         }
-        assert!(std::time::Instant::now() < again, "a closed connection releases its count: {answer}");
+        assert!(
+            std::time::Instant::now() < again,
+            "a closed connection releases its count: {answer}"
+        );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    run_write(&mut root, &mut root_reader, "SET GLOBAL max_user_connections = 1");
-    assert_eq!(login("root").2, "1203 User root@% has exceeded the 'max_user_connections' resource");
-    run_write(&mut root, &mut root_reader, "SET GLOBAL max_user_connections = 0");
+    run_write(
+        &mut root,
+        &mut root_reader,
+        "SET GLOBAL max_user_connections = 1",
+    );
+    assert_eq!(
+        login("root").2,
+        "1203 User root@% has exceeded the 'max_user_connections' resource"
+    );
+    run_write(
+        &mut root,
+        &mut root_reader,
+        "SET GLOBAL max_user_connections = 0",
+    );
     assert_eq!(login("root").2, "OK");
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -4681,12 +5088,19 @@ fn a_binary_execute_meets_the_staleness_check_as_its_execute() {
     let read_side = client.try_clone().unwrap();
     let mut reader = PacketReader::new(read_side);
     authenticate(&mut client, &mut reader);
-    run_write(&mut client, &mut reader, "CREATE TABLE t (a INT PRIMARY KEY, b INT)");
+    run_write(
+        &mut client,
+        &mut reader,
+        "CREATE TABLE t (a INT PRIMARY KEY, b INT)",
+    );
     run_write(&mut client, &mut reader, "INSERT INTO t VALUES (1, 1)");
     let (update_id, _, _) =
         prepare_statement(&mut client, &mut reader, "UPDATE t SET b = 2 WHERE a = 1");
-    let (locking_id, _, _) =
-        prepare_statement(&mut client, &mut reader, "SELECT * FROM t WHERE a = 1 FOR UPDATE");
+    let (locking_id, _, _) = prepare_statement(
+        &mut client,
+        &mut reader,
+        "SELECT * FROM t WHERE a = 1 FOR UPDATE",
+    );
     let (commit_id, _, _) = prepare_statement(&mut client, &mut reader, "COMMIT");
     run_write(
         &mut client,

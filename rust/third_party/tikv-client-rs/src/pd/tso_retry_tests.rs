@@ -16,7 +16,10 @@ fn status(code: tonic::Code, message: &str) -> Error {
 }
 
 fn stream_closed() -> Error {
-    errs::ERR_CLIENT_TSO_STREAM_CLOSED.error().with_stack().into()
+    errs::ERR_CLIENT_TSO_STREAM_CLOSED
+        .error()
+        .with_stack()
+        .into()
 }
 
 /// `(sample count, sample sum)` of `TSORetryCount`.
@@ -32,7 +35,11 @@ fn require_retry_sample(before: (u64, f64), retries: usize) {
 }
 
 fn timestamp(physical: i64, logical: i64) -> Timestamp {
-    Timestamp { physical, logical, ..Timestamp::default() }
+    Timestamp {
+        physical,
+        logical,
+        ..Timestamp::default()
+    }
 }
 
 /// Go `TestSyncTSORetryPolicy` "intervals and attempt limit".
@@ -43,7 +50,12 @@ async fn sync_retry_intervals_and_attempt_limit() {
     let offsets = Mutex::new(Vec::new());
     let result = get_ts_with_retry(&ctx, MAX_TSO_RETRY_TIMES, || {
         offsets.lock().unwrap().push(start.elapsed());
-        async { Err(status(tonic::Code::FailedPrecondition, errs::MISMATCH_CALLEE_ID_ERR)) }
+        async {
+            Err(status(
+                tonic::Code::FailedPrecondition,
+                errs::MISMATCH_CALLEE_ID_ERR,
+            ))
+        }
     })
     .await;
     assert!(errs::is_callee_mismatch(Some(&result.unwrap_err())));
@@ -83,23 +95,34 @@ async fn async_retry_backoff() {
     let intervals = Arc::new(Mutex::new(Vec::new()));
     let last_attempt = Arc::new(Mutex::new(Instant::now()));
     let before = retry_histogram();
-    let result = retry_async_tso(&ctx, status(tonic::Code::Unknown, "not leader"), |on_dispatch| {
-        let now = Instant::now();
-        let mut last = last_attempt.lock().unwrap();
-        intervals.lock().unwrap().push(now - *last);
-        *last = now;
-        on_dispatch();
-        async {
-            Redispatched { result: Some(Err(status(tonic::Code::Unknown, "not primary"))), try_again: false }
-        }
-    })
+    let result = retry_async_tso(
+        &ctx,
+        status(tonic::Code::Unknown, "not leader"),
+        |on_dispatch| {
+            let now = Instant::now();
+            let mut last = last_attempt.lock().unwrap();
+            intervals.lock().unwrap().push(now - *last);
+            *last = now;
+            on_dispatch();
+            async {
+                Redispatched {
+                    result: Some(Err(status(tonic::Code::Unknown, "not primary"))),
+                    try_again: false,
+                }
+            }
+        },
+    )
     .await;
     assert!(result.unwrap_err().to_string().contains("not primary"));
     let intervals = intervals.lock().unwrap().clone();
     assert_eq!(intervals.len(), 15);
     assert_eq!(
         intervals[..3],
-        [Duration::from_millis(20), Duration::from_millis(40), Duration::from_millis(80)]
+        [
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+            Duration::from_millis(80)
+        ]
     );
     for interval in &intervals[3..] {
         assert_eq!(*interval, Duration::from_millis(100));
@@ -116,7 +139,10 @@ async fn async_retry_stops_on_other_errors() {
     let errors = || {
         [
             status(tonic::Code::Unknown, "unrelated server error"),
-            status(tonic::Code::FailedPrecondition, errs::MISMATCH_CALLEE_ID_ERR),
+            status(
+                tonic::Code::FailedPrecondition,
+                errs::MISMATCH_CALLEE_ID_ERR,
+            ),
             status(tonic::Code::DeadlineExceeded, "upstream timed out"),
             status(tonic::Code::Cancelled, "upstream canceled"),
         ]
@@ -126,7 +152,12 @@ async fn async_retry_stops_on_other_errors() {
         let rounds = AtomicUsize::new(0);
         let result = retry_async_tso(&ctx, first, |_| {
             rounds.fetch_add(1, Ordering::SeqCst);
-            async { Redispatched { result: None, try_again: false } }
+            async {
+                Redispatched {
+                    result: None,
+                    try_again: false,
+                }
+            }
         })
         .await;
         assert_eq!(result.unwrap_err().to_string(), message);
@@ -137,7 +168,12 @@ async fn async_retry_stops_on_other_errors() {
             rounds.fetch_add(1, Ordering::SeqCst);
             on_dispatch();
             let error = later.lock().unwrap().take().unwrap();
-            async move { Redispatched { result: Some(Err(error)), try_again: false } }
+            async move {
+                Redispatched {
+                    result: Some(Err(error)),
+                    try_again: false,
+                }
+            }
         })
         .await;
         assert_eq!(result.unwrap_err().to_string(), message);
@@ -154,9 +190,11 @@ async fn async_retry_canceled_during_backoff() {
         tokio::time::sleep(Duration::from_millis(10)).await;
         canceler.cancel();
     });
-    let result = retry_async_tso(&ctx, stream_closed(), |_| -> std::future::Ready<Redispatched> {
-        panic!("dispatched a retry after cancellation")
-    })
+    let result = retry_async_tso(
+        &ctx,
+        stream_closed(),
+        |_| -> std::future::Ready<Redispatched> { panic!("dispatched a retry after cancellation") },
+    )
     .await;
     assert!(matches!(result, Err(Error::ContextCanceled)));
 }
@@ -168,23 +206,33 @@ async fn async_retry_counts_only_dispatches() {
     let ctx = Cancellation::default();
     let before = retry_histogram();
     let round = AtomicUsize::new(0);
-    let result = retry_async_tso(&ctx, status(tonic::Code::Unknown, "not leader"), |on_dispatch| {
-        let outcome = match round.fetch_add(1, Ordering::SeqCst) + 1 {
-            1 | 3 => Redispatched { result: None, try_again: true },
-            2 => {
-                on_dispatch();
-                Redispatched {
-                    result: Some(Err(status(tonic::Code::Unknown, "not primary"))),
+    let result = retry_async_tso(
+        &ctx,
+        status(tonic::Code::Unknown, "not leader"),
+        |on_dispatch| {
+            let outcome = match round.fetch_add(1, Ordering::SeqCst) + 1 {
+                1 | 3 => Redispatched {
+                    result: None,
                     try_again: true,
+                },
+                2 => {
+                    on_dispatch();
+                    Redispatched {
+                        result: Some(Err(status(tonic::Code::Unknown, "not primary"))),
+                        try_again: true,
+                    }
                 }
-            }
-            _ => {
-                on_dispatch();
-                Redispatched { result: Some(Ok(timestamp(100, 1))), try_again: false }
-            }
-        };
-        async move { outcome }
-    })
+                _ => {
+                    on_dispatch();
+                    Redispatched {
+                        result: Some(Ok(timestamp(100, 1))),
+                        try_again: false,
+                    }
+                }
+            };
+            async move { outcome }
+        },
+    )
     .await
     .unwrap();
     assert_eq!((result.physical, result.logical), (100, 1));

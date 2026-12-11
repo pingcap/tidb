@@ -184,12 +184,14 @@ pub type Oracle = std::sync::Arc<dyn Fn() -> OracleFuture + Send + Sync>;
 /// the statement context that carries the advisor outlives the transaction
 /// (a retained plan keeps it), and the provider never outlives its
 /// transaction.
-pub type WeakTxnFuture = std::sync::Weak<dyn tidb_domain_core::cluster_transactions::TxnFuturePreparer>;
+pub type WeakTxnFuture =
+    std::sync::Weak<dyn tidb_domain_core::cluster_transactions::TxnFuturePreparer>;
 
 /// The transaction's future, weakly.
 #[must_use]
 pub fn txn_future(txn: &dyn OpenClusterTransaction) -> Option<WeakTxnFuture> {
-    txn.txn_future_preparer().map(|future| std::sync::Arc::downgrade(&future))
+    txn.txn_future_preparer()
+        .map(|future| std::sync::Arc::downgrade(&future))
 }
 
 /// Go `baseTxnContextProvider.AdviseWarmup` -> `prepareTxn`: requests the
@@ -232,7 +234,10 @@ impl tidb_sessionctx::TxnPlanAdvisor for BaseTxnAdvisor {
         advise_warmup(Some(&self.future));
     }
 
-    fn prepare_txn_pipelined(&self, pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>) {
+    fn prepare_txn_pipelined(
+        &self,
+        pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>,
+    ) {
         prepare_txn_pipelined(Some(&self.future), pipelined);
     }
 }
@@ -380,7 +385,10 @@ mod tests {
     #[test]
     fn error_action_helpers_answer_as_go() {
         let error = SqlQueryError::unknown("boom".to_owned());
-        assert_eq!(error_action(error.clone()).unwrap_err().message, error.message);
+        assert_eq!(
+            error_action(error.clone()).unwrap_err().message,
+            error.message
+        );
         assert_eq!(retry_ready().unwrap(), StmtErrorAction::RetryReady);
         assert_eq!(no_idea().unwrap(), StmtErrorAction::NoIdea);
         assert_eq!(EnterNewTxnRequest::default().tp, EnterNewTxnType::Default);

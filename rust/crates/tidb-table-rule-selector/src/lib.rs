@@ -697,7 +697,12 @@ impl<R: Clone> TrieState<R> {
         }
     }
 
-    fn match_rules_cached(&mut self, schema: &str, table: &str, cache_key: String) -> Option<Vec<R>> {
+    fn match_rules_cached(
+        &mut self,
+        schema: &str,
+        table: &str,
+        cache_key: String,
+    ) -> Option<Vec<R>> {
         if let Some(rules) = self.cache.get(&cache_key) {
             return rules.clone();
         }
@@ -1143,15 +1148,27 @@ mod tests {
     #[test]
     fn snapshot_accepts_multibyte_schema_and_table_patterns() {
         let selector = TrieSelector::new();
-        selector.insert("Café", "", Some(1), InsertType::Insert).unwrap();
-        selector.insert("Café", "表名", Some(2), InsertType::Insert).unwrap();
-        selector.insert("数据库", "sales*", Some(3), InsertType::Insert).unwrap();
+        selector
+            .insert("Café", "", Some(1), InsertType::Insert)
+            .unwrap();
+        selector
+            .insert("Café", "表名", Some(2), InsertType::Insert)
+            .unwrap();
+        selector
+            .insert("数据库", "sales*", Some(3), InsertType::Insert)
+            .unwrap();
 
         let (schemas, tables) = selector.all_rules();
         assert_eq!(schemas, HashMap::from([("Café".to_owned(), vec![1])]));
         assert_eq!(tables.len(), 2);
-        assert_eq!(tables["Café"], HashMap::from([("表名".to_owned(), vec![2])]));
-        assert_eq!(tables["数据库"], HashMap::from([("sales*".to_owned(), vec![3])]));
+        assert_eq!(
+            tables["Café"],
+            HashMap::from([("表名".to_owned(), vec![2])])
+        );
+        assert_eq!(
+            tables["数据库"],
+            HashMap::from([("sales*".to_owned(), vec![3])])
+        );
     }
 
     #[test]

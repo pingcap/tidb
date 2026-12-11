@@ -9,7 +9,9 @@ use crate::support::nullable_integer_rows_with_sql as rows;
 fn nulls_sort_first_then_last_and_group_together() {
     let mut session = Session::new();
     session.run("create table t (a int)").unwrap();
-    session.run("insert into t values (NULL), (2), (1), (NULL)").unwrap();
+    session
+        .run("insert into t values (NULL), (2), (1), (NULL)")
+        .unwrap();
 
     assert_eq!(
         rows(&mut session, "select a from t order by a"),
@@ -22,7 +24,10 @@ fn nulls_sort_first_then_last_and_group_together() {
         "NULLs trail the descending order"
     );
     assert_eq!(
-        rows(&mut session, "select a, count(*) from t group by a order by a"),
+        rows(
+            &mut session,
+            "select a, count(*) from t group by a order by a"
+        ),
         "NULL|2;1|1;2|1",
         "the two NULLs group into one bucket of 2"
     );

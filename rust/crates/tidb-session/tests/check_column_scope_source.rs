@@ -1,5 +1,5 @@
 //! Column-level CHECK scope rules: a column CHECK referencing ANOTHER
-//! column is refused with Go's 3813 ("Column check constraint '...' 
+//! column is refused with Go's 3813 ("Column check constraint '...'
 //! references other column."), while the equivalent table-level CHECK is
 //! accepted and enforces.
 

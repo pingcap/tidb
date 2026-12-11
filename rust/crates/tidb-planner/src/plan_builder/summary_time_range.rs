@@ -25,8 +25,8 @@ use chrono::{DateTime, Duration, Local, NaiveDate, NaiveDateTime, TimeZone, Time
 
 use tidb_exprctx::Columns;
 
-use tidb_infoschema::table_source::TableSource;
 use super::PlanBuilder;
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_operator_logicalop::mem_table::QueryTimeRange;
 
 /// Go `util.MetricTableTimeFormat`.

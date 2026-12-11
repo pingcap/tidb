@@ -24,8 +24,11 @@ use tidb_jemalloc as _;
 
 use tidb_ast::{CiString, PartitionType, ViewSecurity};
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH};
-use tidb_model::go_runtime::{GoShared, GoSharedPointerSlice};
 use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_infoschema::table_source::SourceTable;
+use tidb_infoschema::table_source::SourceView;
+use tidb_infoschema::table_source::TableSource;
+use tidb_model::go_runtime::{GoShared, GoSharedPointerSlice};
 use tidb_model::serde_helpers::GoValueSlice;
 use tidb_model::table::ViewInfo;
 use tidb_model::{
@@ -33,9 +36,6 @@ use tidb_model::{
     TableInfo,
 };
 use tidb_parser::auth::UserIdentity;
-use tidb_infoschema::table_source::TableSource;
-use tidb_infoschema::table_source::SourceView;
-use tidb_infoschema::table_source::SourceTable;
 
 const DEFAULT_DIV_PRECISION_INCREMENT: u32 = 4;
 
@@ -501,34 +501,40 @@ pub fn get_field_value(prefix: &str, row: &str) -> String {
 
 fn source_table(table: GoShared<TableInfo>) -> SourceTable {
     let info = table.read();
-    let columns = std::sync::Arc::new(info
-        .columns
-        .iter_deref()
-        .map(|column| {
-            let column = column.read();
-            tidb_infoschema::table_source::SourceColumn {
-                info: tidb_model::GoShared::new({
-                    let mut info = tidb_model::ColumnInfo {
-                        id: column.id,
-                        name: tidb_ast::CiString::new(column.name.original().to_owned()),
-                        offset: (usize::try_from(column.offset)
-                    .expect("fixture column offsets are nonnegative")) as i64,
-                        field_type: column.field_type.clone(),
-                        state: if column.state == SchemaState::PUBLIC { tidb_model::SchemaState::PUBLIC } else { tidb_model::SchemaState::NONE },
-                        hidden: column.hidden,
-                        ..tidb_model::ColumnInfo::default()
-                    };
-                    if column.get_flag() & u64::from(FieldTypeFlags::PRI_KEY) != 0 {
-                        info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
-                    }
-                    info
-                }),
-                generated: None,
-                default_value: None,
-                origin_default: None,
-            }
-        })
-        .collect());
+    let columns = std::sync::Arc::new(
+        info.columns
+            .iter_deref()
+            .map(|column| {
+                let column = column.read();
+                tidb_infoschema::table_source::SourceColumn {
+                    info: tidb_model::GoShared::new({
+                        let mut info = tidb_model::ColumnInfo {
+                            id: column.id,
+                            name: tidb_ast::CiString::new(column.name.original().to_owned()),
+                            offset: (usize::try_from(column.offset)
+                                .expect("fixture column offsets are nonnegative"))
+                                as i64,
+                            field_type: column.field_type.clone(),
+                            state: if column.state == SchemaState::PUBLIC {
+                                tidb_model::SchemaState::PUBLIC
+                            } else {
+                                tidb_model::SchemaState::NONE
+                            },
+                            hidden: column.hidden,
+                            ..tidb_model::ColumnInfo::default()
+                        };
+                        if column.get_flag() & u64::from(FieldTypeFlags::PRI_KEY) != 0 {
+                            info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
+                        }
+                        info
+                    }),
+                    generated: None,
+                    default_value: None,
+                    origin_default: None,
+                }
+            })
+            .collect(),
+    );
     let (partition_definition_names, partition_definition_ids) = info
         .partition
         .as_ref()
@@ -552,18 +558,24 @@ fn source_table(table: GoShared<TableInfo>) -> SourceTable {
     } else {
         Vec::new()
     };
-    { let mut fixture = SourceTable {
-        db_info: Some(GoShared::new(DBInfo {
-            name: CiString::new("test"),
-            state: SchemaState::PUBLIC,
-            ..DBInfo::default()
-        })),
-        table_info: Some(table.clone()),
-        db_name: "test".to_owned(),
-        physical_table_id: info.id,
-        columns,
-        ..SourceTable::default()
-    }; fixture.set_is_partitioned(info.partition.is_some()); fixture.set_partition_definition_names(partition_definition_names); fixture.set_partition_definition_ids(partition_definition_ids); fixture }
+    {
+        let mut fixture = SourceTable {
+            db_info: Some(GoShared::new(DBInfo {
+                name: CiString::new("test"),
+                state: SchemaState::PUBLIC,
+                ..DBInfo::default()
+            })),
+            table_info: Some(table.clone()),
+            db_name: "test".to_owned(),
+            physical_table_id: info.id,
+            columns,
+            ..SourceTable::default()
+        };
+        fixture.set_is_partitioned(info.partition.is_some());
+        fixture.set_partition_definition_names(partition_definition_names);
+        fixture.set_partition_definition_ids(partition_definition_ids);
+        fixture
+    }
 }
 
 /// Rust infoschema counterpart for the package fixtures.
@@ -604,10 +616,16 @@ impl MockInfoSchema {
                                 info: tidb_model::GoShared::new({
                                     let info = tidb_model::ColumnInfo {
                                         id: column.id,
-                                        name: tidb_ast::CiString::new(column.name.original().to_owned()),
+                                        name: tidb_ast::CiString::new(
+                                            column.name.original().to_owned(),
+                                        ),
                                         offset: (usize::try_from(column.offset).unwrap()) as i64,
                                         field_type: column.field_type.clone(),
-                                        state: if column.state == SchemaState::PUBLIC { tidb_model::SchemaState::PUBLIC } else { tidb_model::SchemaState::NONE },
+                                        state: if column.state == SchemaState::PUBLIC {
+                                            tidb_model::SchemaState::PUBLIC
+                                        } else {
+                                            tidb_model::SchemaState::NONE
+                                        },
                                         ..tidb_model::ColumnInfo::default()
                                     };
                                     info

@@ -40,7 +40,9 @@ struct CacheState {
 
 impl PessimisticLockCache {
     fn state(&self) -> std::sync::MutexGuard<'_, CacheState> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `GetKeyInPessimisticLockCache`: the running statement's entry
@@ -58,7 +60,9 @@ impl PessimisticLockCache {
     /// Go `SetPessimisticLockCache`: buffered in the statement's cache until
     /// the statement finishes.
     pub fn set_pessimistic_lock_cache(&self, key: Vec<u8>, value: Option<Vec<u8>>) {
-        self.state().current_stmt_pessimistic_lock_cache.insert(key, value);
+        self.state()
+            .current_stmt_pessimistic_lock_cache
+            .insert(key, value);
     }
 
     /// Go `FlushStmtPessimisticLockCache`: a successful statement's values

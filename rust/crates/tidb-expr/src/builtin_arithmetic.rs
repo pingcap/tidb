@@ -26,17 +26,15 @@
 //! `newReturnFieldTypeForBaseBuiltinFunc`'s boolean flag is irrelevant because
 //! none of these six functions is boolean.
 
-use crate::builtin::{
-    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass,
-};
+use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
 use crate::expression::Expression;
 use crate::wrap_cast::type_of;
 use crate::EvalError;
-use tidb_proto::tipb::ScalarFuncSig;
 use tidb_datatype::{
     Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_WIDTH,
     UNSPECIFIED_LENGTH,
 };
+use tidb_proto::tipb::ScalarFuncSig;
 
 /// Go `mysql.MaxRealWidth` (`pkg/parser/mysql/const.go` = 23).
 const MAX_REAL_WIDTH: i64 = 23;
@@ -429,10 +427,16 @@ impl FunctionClass for ArithmeticPlusFunctionClass {
                 EvalType::VectorFloat32,
                 &[EvalType::VectorFloat32, EvalType::VectorFloat32],
             )
-            .map(|bf| bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::plus_vector_float32)));
+            .map(|bf| {
+                bf.evaluated_by(crate::scalar_function::Kernel::Row(
+                    crate::scalar_function::class_kernels::plus_vector_float32,
+                ))
+            });
         }
-        let (lhs_eval_tp, rhs_eval_tp) =
-            (numeric_context_result_type(&args[0]), numeric_context_result_type(&args[1]));
+        let (lhs_eval_tp, rhs_eval_tp) = (
+            numeric_context_result_type(&args[0]),
+            numeric_context_result_type(&args[1]),
+        );
         if lhs_eval_tp == EvalType::Real || rhs_eval_tp == EvalType::Real {
             let mut bf = new_base_builtin_func_with_tp(
                 ctx,
@@ -492,10 +496,16 @@ impl FunctionClass for ArithmeticMinusFunctionClass {
                 EvalType::VectorFloat32,
                 &[EvalType::VectorFloat32, EvalType::VectorFloat32],
             )
-            .map(|bf| bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::minus_vector_float32)));
+            .map(|bf| {
+                bf.evaluated_by(crate::scalar_function::Kernel::Row(
+                    crate::scalar_function::class_kernels::minus_vector_float32,
+                ))
+            });
         }
-        let (lhs_eval_tp, rhs_eval_tp) =
-            (numeric_context_result_type(&args[0]), numeric_context_result_type(&args[1]));
+        let (lhs_eval_tp, rhs_eval_tp) = (
+            numeric_context_result_type(&args[0]),
+            numeric_context_result_type(&args[1]),
+        );
         if lhs_eval_tp == EvalType::Real || rhs_eval_tp == EvalType::Real {
             let mut bf = new_base_builtin_func_with_tp(
                 ctx,
@@ -557,13 +567,19 @@ impl FunctionClass for ArithmeticMultiplyFunctionClass {
                 EvalType::VectorFloat32,
                 &[EvalType::VectorFloat32, EvalType::VectorFloat32],
             )
-            .map(|bf| bf.evaluated_by(crate::scalar_function::Kernel::Row(crate::scalar_function::class_kernels::multiply_vector_float32)));
+            .map(|bf| {
+                bf.evaluated_by(crate::scalar_function::Kernel::Row(
+                    crate::scalar_function::class_kernels::multiply_vector_float32,
+                ))
+            });
         }
         // The types of the arguments as given, before their casts.
         let (lhs_unsigned, rhs_unsigned) =
             (has_unsigned_flag(&args[0]), has_unsigned_flag(&args[1]));
-        let (lhs_eval_tp, rhs_eval_tp) =
-            (numeric_context_result_type(&args[0]), numeric_context_result_type(&args[1]));
+        let (lhs_eval_tp, rhs_eval_tp) = (
+            numeric_context_result_type(&args[0]),
+            numeric_context_result_type(&args[1]),
+        );
         if lhs_eval_tp == EvalType::Real || rhs_eval_tp == EvalType::Real {
             let mut bf = new_base_builtin_func_with_tp(
                 ctx,
@@ -616,8 +632,10 @@ impl FunctionClass for ArithmeticDivideFunctionClass {
         args: Vec<Expression>,
     ) -> Result<BaseBuiltinFunc, EvalError> {
         const FUNC_NAME: &str = "div";
-        let (lhs_eval_tp, rhs_eval_tp) =
-            (numeric_context_result_type(&args[0]), numeric_context_result_type(&args[1]));
+        let (lhs_eval_tp, rhs_eval_tp) = (
+            numeric_context_result_type(&args[0]),
+            numeric_context_result_type(&args[1]),
+        );
         if lhs_eval_tp == EvalType::Real || rhs_eval_tp == EvalType::Real {
             let mut bf = new_base_builtin_func_with_tp(
                 ctx,
@@ -658,8 +676,10 @@ impl FunctionClass for ArithmeticIntDivideFunctionClass {
         // The types of the arguments as given, before their casts.
         let (lhs_unsigned, rhs_unsigned) =
             (has_unsigned_flag(&args[0]), has_unsigned_flag(&args[1]));
-        let (lhs_eval_tp, rhs_eval_tp) =
-            (numeric_context_result_type(&args[0]), numeric_context_result_type(&args[1]));
+        let (lhs_eval_tp, rhs_eval_tp) = (
+            numeric_context_result_type(&args[0]),
+            numeric_context_result_type(&args[1]),
+        );
         if lhs_eval_tp == EvalType::Int && rhs_eval_tp == EvalType::Int {
             let mut bf = new_base_builtin_func_with_tp(
                 ctx,
@@ -701,8 +721,10 @@ impl FunctionClass for ArithmeticModFunctionClass {
         const FUNC_NAME: &str = "mod";
         // The types of the arguments as given, before their casts.
         let (lhs_tp, rhs_tp) = (type_of(&args[0]), type_of(&args[1]));
-        let (lhs_eval_tp, rhs_eval_tp) =
-            (numeric_context_result_type(&args[0]), numeric_context_result_type(&args[1]));
+        let (lhs_eval_tp, rhs_eval_tp) = (
+            numeric_context_result_type(&args[0]),
+            numeric_context_result_type(&args[1]),
+        );
         if lhs_eval_tp == EvalType::Real || rhs_eval_tp == EvalType::Real {
             let mut bf = new_base_builtin_func_with_tp(
                 ctx,
@@ -743,7 +765,10 @@ impl FunctionClass for ArithmeticModFunctionClass {
             bf.tp.add_flags(FieldTypeFlags::UNSIGNED);
         }
         // The signature reads the arguments after their casts.
-        bf.pb_code = match (has_unsigned_flag(&bf.args[0]), has_unsigned_flag(&bf.args[1])) {
+        bf.pb_code = match (
+            has_unsigned_flag(&bf.args[0]),
+            has_unsigned_flag(&bf.args[1]),
+        ) {
             (true, true) => ScalarFuncSig::ModIntUnsignedUnsigned,
             (true, false) => ScalarFuncSig::ModIntUnsignedSigned,
             (false, true) => ScalarFuncSig::ModIntSignedUnsigned,

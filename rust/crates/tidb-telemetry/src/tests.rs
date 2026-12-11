@@ -66,7 +66,10 @@ impl Session for MockSession {
 #[test]
 fn sub_windows_aggregate_by_hour_and_rotation_takes_the_counters() {
     CURRENT_EXECUTE_COUNT.store(3, Ordering::Relaxed);
-    GLOBAL_BUILTIN_FUNCTIONS_USAGE.collect(&BuiltinFunctionsUsage(HashMap::from([("PlusInt".to_owned(), 2)])));
+    GLOBAL_BUILTIN_FUNCTIONS_USAGE.collect(&BuiltinFunctionsUsage(HashMap::from([(
+        "PlusInt".to_owned(),
+        2,
+    )])));
     rotate_sub_window();
     assert_eq!(CURRENT_EXECUTE_COUNT.load(Ordering::Relaxed), 0);
     for _ in 0..60 {
@@ -74,11 +77,21 @@ fn sub_windows_aggregate_by_hour_and_rotation_takes_the_counters() {
         rotate_sub_window();
     }
     let windows = get_window_data();
-    assert_eq!(windows.len(), 2, "61 sub windows make one full hour and one more");
+    assert_eq!(
+        windows.len(),
+        2,
+        "61 sub windows make one full hour and one more"
+    );
     assert_eq!(windows[0].execute_count, 3 + 59);
     assert_eq!(windows[1].execute_count, 1);
-    assert_eq!(windows[0].builtin_functions_usage.0.get("PlusInt"), Some(&2));
-    assert_eq!(GLOBAL_BUILTIN_FUNCTIONS_USAGE.dump(), BuiltinFunctionsUsage::default());
+    assert_eq!(
+        windows[0].builtin_functions_usage.0.get("PlusInt"),
+        Some(&2)
+    );
+    assert_eq!(
+        GLOBAL_BUILTIN_FUNCTIONS_USAGE.dump(),
+        BuiltinFunctionsUsage::default()
+    );
 }
 
 /// Go `UpdateTableHistWithDeleteRows` / `UpdateTableHistWithDelayTime` count
@@ -87,12 +100,24 @@ fn sub_windows_aggregate_by_hour_and_rotation_takes_the_counters() {
 fn ttl_histograms_count_into_the_first_bucket_above_the_value() {
     let mut counter = TtlUsageCounter {
         table_hist_with_delete_rows: vec![
-            TtlHistItem { less_than: Some(10), ..Default::default() },
-            TtlHistItem { less_than_max: true, ..Default::default() },
+            TtlHistItem {
+                less_than: Some(10),
+                ..Default::default()
+            },
+            TtlHistItem {
+                less_than_max: true,
+                ..Default::default()
+            },
         ],
         table_hist_with_delay_time: vec![
-            TtlHistItem { less_than: Some(1), ..Default::default() },
-            TtlHistItem { less_than_max: true, ..Default::default() },
+            TtlHistItem {
+                less_than: Some(1),
+                ..Default::default()
+            },
+            TtlHistItem {
+                less_than_max: true,
+                ..Default::default()
+            },
         ],
         ..Default::default()
     };
@@ -100,22 +125,34 @@ fn ttl_histograms_count_into_the_first_bucket_above_the_value() {
     counter.update_table_hist_with_delete_rows(10);
     counter.update_table_hist_with_delay_time(3, i64::MAX);
     assert_eq!(
-        counter.table_hist_with_delete_rows.iter().map(|item| item.count).collect::<Vec<_>>(),
+        counter
+            .table_hist_with_delete_rows
+            .iter()
+            .map(|item| item.count)
+            .collect::<Vec<_>>(),
         [1, 1]
     );
     assert_eq!(
-        counter.table_hist_with_delay_time.iter().map(|item| item.count).collect::<Vec<_>>(),
+        counter
+            .table_hist_with_delay_time
+            .iter()
+            .map(|item| item.count)
+            .collect::<Vec<_>>(),
         [0, 3]
     );
     let json = serde_json::to_string(&counter.table_hist_with_delay_time).unwrap();
-    assert_eq!(json, r#"[{"less_than":1,"count":0},{"less_than_max":true,"count":3}]"#);
+    assert_eq!(
+        json,
+        r#"[{"less_than":1,"count":0},{"less_than_max":true,"count":3}]"#
+    );
 }
 
 /// Go `time.Time` JSON is RFC 3339 with trailing nanosecond zeros trimmed.
 #[test]
 fn window_begin_at_is_gos_rfc3339_nano() {
     let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
-    let time = offset.with_ymd_and_hms(2026, 11, 4, 9, 30, 0).unwrap() + chrono::Duration::nanoseconds(120_000_000);
+    let time = offset.with_ymd_and_hms(2026, 11, 4, 9, 30, 0).unwrap()
+        + chrono::Duration::nanoseconds(120_000_000);
     let local = time.with_timezone(&chrono::Local);
     let text = go_rfc3339_nano(&local);
     assert!(text.contains(".12"), "{text}");
@@ -135,8 +172,14 @@ fn feature_usage_reads_the_sessions_globals_and_tables() {
             (tidb_vardef::tidb_vars::TIDB_STORE_BATCH_SIZE, "4"),
         ]),
         rows: vec![
-            vec![Datum::String(tidb_datatype::StringDatum::new(b"CLUSTERED".as_slice(), tidb_charset::Collation::Utf8Mb4Bin))],
-            vec![Datum::String(tidb_datatype::StringDatum::new(b"NONCLUSTERED".as_slice(), tidb_charset::Collation::Utf8Mb4Bin))],
+            vec![Datum::String(tidb_datatype::StringDatum::new(
+                b"CLUSTERED".as_slice(),
+                tidb_charset::Collation::Utf8Mb4Bin,
+            ))],
+            vec![Datum::String(tidb_datatype::StringDatum::new(
+                b"NONCLUSTERED".as_slice(),
+                tidb_charset::Collation::Utf8Mb4Bin,
+            ))],
         ],
     };
     let usage = get_feature_usage(&mut session).unwrap();

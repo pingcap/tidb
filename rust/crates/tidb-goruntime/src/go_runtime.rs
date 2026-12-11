@@ -133,9 +133,8 @@ mod tests {
 
     #[test]
     fn delete_moves_retained_pointers_and_clears_the_shared_tail() {
-        let mut values = super::GoSharedSlice::from_vec(
-            (0..4).map(|i| Some(Box::new(i))).collect(),
-        );
+        let mut values =
+            super::GoSharedSlice::from_vec((0..4).map(|i| Some(Box::new(i))).collect());
         let old = values.clone();
         let last = old.with_visible(|s| std::ptr::from_ref(s[3].as_deref().unwrap()));
         values.delete_go(1, 3);
@@ -157,7 +156,10 @@ mod tests {
     #[test]
     fn size_class_lookup_matches_search() {
         for bytes in 0..=2 * MAX_SMALL_SIZE {
-            for layout in [GoSliceElementLayout::NoPointers, GoSliceElementLayout::PointerBearing] {
+            for layout in [
+                GoSliceElementLayout::NoPointers,
+                GoSliceElementLayout::PointerBearing,
+            ] {
                 let expected = if bytes <= MAX_SMALL_SIZE - 8 {
                     let header = if layout == GoSliceElementLayout::PointerBearing && bytes > 512 {
                         8

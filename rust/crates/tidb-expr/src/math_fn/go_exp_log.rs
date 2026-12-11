@@ -244,7 +244,11 @@ fn exp_arm64_in_range<const NORMAL: bool>(x: f64) -> f64 {
 
 #[inline]
 pub(crate) fn exp<const FUSED: bool>(x: f64) -> f64 {
-    if FUSED { exp_arm64(x) } else { exp_amd64(x) }
+    if FUSED {
+        exp_arm64(x)
+    } else {
+        exp_amd64(x)
+    }
 }
 
 pub(crate) fn go_exp(x: f64) -> f64 {

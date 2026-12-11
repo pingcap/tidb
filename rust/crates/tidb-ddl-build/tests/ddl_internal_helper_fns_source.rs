@@ -18,9 +18,9 @@
 use tidb_jemalloc as _;
 
 use tidb_ddl_build::cluster::{merge_continuous_key_ranges, KeyRangeMayExclude};
-use tidb_model::{PartitionDefinition, PartitionInfo};
 use tidb_goruntime::go_runtime::GoSharedSlice;
 use tidb_kv::{Key, KeyRange};
+use tidb_model::{PartitionDefinition, PartitionInfo};
 
 // --- TestFindNextNonTouchedPartitionID (pkg/ddl/ddl_test.go:323) ---
 //
@@ -99,7 +99,10 @@ fn merge_continuous_key_ranges_drops_excluded_and_coalesces_rest() {
             .collect::<Vec<_>>()
     };
 
-    assert_eq!(output(&[range(1, 2, true)]), Vec::<(Vec<u8>, Vec<u8>)>::new());
+    assert_eq!(
+        output(&[range(1, 2, true)]),
+        Vec::<(Vec<u8>, Vec<u8>)>::new()
+    );
     assert_eq!(output(&[range(1, 2, false)]), vec![(vec![1], vec![2])]);
     assert_eq!(
         output(&[range(1, 2, false), range(3, 4, false)]),

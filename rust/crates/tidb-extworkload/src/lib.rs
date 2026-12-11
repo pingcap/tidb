@@ -26,8 +26,8 @@ pub mod client;
 use std::time::Duration;
 
 use tidb_config::external_workload::{
-    ExternalWorkload, ExternalWorkloadRole, ROLE_AUTO_ANALYZE_WORKER, ROLE_GCV2_WORKER, ROLE_MASTER,
-    ROLE_TTL_TASK_WORKER,
+    ExternalWorkload, ExternalWorkloadRole, ROLE_AUTO_ANALYZE_WORKER, ROLE_GCV2_WORKER,
+    ROLE_MASTER, ROLE_TTL_TASK_WORKER,
 };
 use tidb_log::{Field, Value};
 use tikv_client::proto::keyspacepb::KeyspaceMeta;
@@ -103,7 +103,11 @@ pub trait Manager: Send + Sync {
     /// # Errors
     ///
     /// The controller call failed.
-    fn register_ttl_table_info(&self, table_id: i64, ttl_job_enable: bool) -> Result<(), ClientError>;
+    fn register_ttl_table_info(
+        &self,
+        table_id: i64,
+        ttl_job_enable: bool,
+    ) -> Result<(), ClientError>;
     /// Go `DeleteTTLTableInfo`: reports that TTL was removed from a table,
     /// or the table was dropped.
     ///
@@ -174,18 +178,24 @@ pub fn is_auto_analyze_worker(m: Option<&dyn Manager>) -> bool {
 
 /// Go `managerStoreKey`'s value: the manager bound to the node's store (a
 /// node process opens one store).
-static STORE_MANAGER: std::sync::RwLock<Option<std::sync::Arc<dyn Manager>>> = std::sync::RwLock::new(None);
+static STORE_MANAGER: std::sync::RwLock<Option<std::sync::Arc<dyn Manager>>> =
+    std::sync::RwLock::new(None);
 
 /// Go `SetManagerForStore`: binds the manager to the store. Passing `None`
 /// removes it.
 pub fn set_manager_for_store(mgr: Option<std::sync::Arc<dyn Manager>>) {
-    *STORE_MANAGER.write().unwrap_or_else(std::sync::PoisonError::into_inner) = mgr;
+    *STORE_MANAGER
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = mgr;
 }
 
 /// Go `GetManagerFromStore`: the manager bound to the store.
 #[must_use]
 pub fn get_manager_from_store() -> Option<std::sync::Arc<dyn Manager>> {
-    STORE_MANAGER.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    STORE_MANAGER
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 fn role_is(m: Option<&dyn Manager>, role: &str) -> bool {
@@ -228,7 +238,9 @@ pub fn new_manager(
         return Ok(None);
     }
     let keyspace_meta = keyspace_meta.ok_or_else(|| {
-        ClientError::Other("external workload controller requires a non-nil keyspace meta".to_owned())
+        ClientError::Other(
+            "external workload controller requires a non-nil keyspace meta".to_owned(),
+        )
     })?;
     let cli = dial_client(keyspace_meta, cfg, tls_config)
         .map_err(|error| ClientError::Other(format!("init external workload client: {error}")))?;
@@ -237,10 +249,17 @@ pub fn new_manager(
         &[
             Field::new("role", Value::Str(cfg.role.0.clone())),
             Field::new("keyspace", Value::Str(keyspace_meta.name.clone())),
-            Field::new("keyspace-id", Value::U64(u64::from(keyspace_id(keyspace_meta)))),
+            Field::new(
+                "keyspace-id",
+                Value::U64(u64::from(keyspace_id(keyspace_meta))),
+            ),
         ],
     );
-    Ok(Some(new_manager_with_client(cli, cfg.role.clone(), keyspace_meta.clone())))
+    Ok(Some(new_manager_with_client(
+        cli,
+        cfg.role.clone(),
+        keyspace_meta.clone(),
+    )))
 }
 
 /// Go `keyspaceMeta.GetId()`.
@@ -253,7 +272,11 @@ fn keyspace_id(meta: &KeyspaceMeta) -> u32 {
 
 /// A Manager over `cli` (Go's `&manager{cli, role, meta}`).
 #[must_use]
-pub fn new_manager_with_client(cli: Box<dyn Client>, role: ExternalWorkloadRole, meta: KeyspaceMeta) -> Box<dyn Manager> {
+pub fn new_manager_with_client(
+    cli: Box<dyn Client>,
+    role: ExternalWorkloadRole,
+    meta: KeyspaceMeta,
+) -> Box<dyn Manager> {
     Box::new(ManagerImpl { cli, role, meta })
 }
 
@@ -270,14 +293,19 @@ fn dial_client(
         tls_config,
         interceptor: Some(metrics_interceptor),
     })?;
-    if let Err(error) = cli.ping(CallContext { timeout: DIAL_TIMEOUT, labels: None }) {
+    if let Err(error) = cli.ping(CallContext {
+        timeout: DIAL_TIMEOUT,
+        labels: None,
+    }) {
         if let Err(close_error) = cli.close() {
             tidb_logutil::bg_logger().warn(
                 "failed to close external workload client after ping failure",
                 &[tidb_logutil::zap_error(close_error.to_string())],
             );
         }
-        return Err(ClientError::Other(format!("ping external workload controller: {error}")));
+        return Err(ClientError::Other(format!(
+            "ping external workload controller: {error}"
+        )));
     }
     Ok(cli)
 }
@@ -293,7 +321,10 @@ fn metrics_interceptor(labels: &CallLabels) {
 fn ctx(labels: Option<(&'static str, &'static str)>) -> CallContext {
     CallContext {
         timeout: REQUEST_TIMEOUT,
-        labels: labels.map(|(worker_type, action)| CallLabels { worker_type, action }),
+        labels: labels.map(|(worker_type, action)| CallLabels {
+            worker_type,
+            action,
+        }),
     }
 }
 
@@ -316,12 +347,17 @@ impl Manager for ManagerImpl {
     }
 
     fn initialize_gcv2(&self, gc_life_time: Duration) -> Result<(), ClientError> {
-        self.cli.register_gcv2(ctx(Some((ROLE_GCV2_WORKER, WORKER_ACTION_INIT))), 0, seconds(gc_life_time))
+        self.cli.register_gcv2(
+            ctx(Some((ROLE_GCV2_WORKER, WORKER_ACTION_INIT))),
+            0,
+            seconds(gc_life_time),
+        )
     }
 
     fn abort_gcv2(&self) -> Result<(), ClientError> {
         // MaxUint64 asks the controller to recycle all GCV2 tasks.
-        self.cli.recycle_gcv2(ctx(Some((ROLE_GCV2_WORKER, WORKER_ACTION_ABORT))), u64::MAX)
+        self.cli
+            .recycle_gcv2(ctx(Some((ROLE_GCV2_WORKER, WORKER_ACTION_ABORT))), u64::MAX)
     }
 
     fn register_gcv2(&self, safe_point: u64, gc_life_time: Duration) -> Result<(), ClientError> {
@@ -333,14 +369,22 @@ impl Manager for ManagerImpl {
     }
 
     fn recycle_gcv2(&self, safe_point: u64) -> Result<(), ClientError> {
-        self.cli.recycle_gcv2(ctx(Some((ROLE_GCV2_WORKER, WORKER_ACTION_RECYCLE))), safe_point)
+        self.cli.recycle_gcv2(
+            ctx(Some((ROLE_GCV2_WORKER, WORKER_ACTION_RECYCLE))),
+            safe_point,
+        )
     }
 
     fn update_gc_life_time(&self, gc_life_time: Duration) -> Result<(), ClientError> {
-        self.cli.update_gc_life_time(ctx(None), seconds(gc_life_time))
+        self.cli
+            .update_gc_life_time(ctx(None), seconds(gc_life_time))
     }
 
-    fn register_ttl_table_info(&self, table_id: i64, ttl_job_enable: bool) -> Result<(), ClientError> {
+    fn register_ttl_table_info(
+        &self,
+        table_id: i64,
+        ttl_job_enable: bool,
+    ) -> Result<(), ClientError> {
         self.cli.register_ttl_task(
             ctx(Some((ROLE_TTL_TASK_WORKER, WORKER_ACTION_REGISTER))),
             table_id,
@@ -353,7 +397,10 @@ impl Manager for ManagerImpl {
     }
 
     fn recycle_ttl_task(&self, completed_job_create_time: u64) -> Result<(), ClientError> {
-        self.cli.recycle_ttl_task(ctx(Some((ROLE_TTL_TASK_WORKER, WORKER_ACTION_RECYCLE))), completed_job_create_time)
+        self.cli.recycle_ttl_task(
+            ctx(Some((ROLE_TTL_TASK_WORKER, WORKER_ACTION_RECYCLE))),
+            completed_job_create_time,
+        )
     }
 
     fn update_ttl_job_enable(&self, ttl_job_enable: bool) -> Result<(), ClientError> {
@@ -361,11 +408,17 @@ impl Manager for ManagerImpl {
     }
 
     fn register_auto_analyze(&self, task_id: u64) -> Result<(), ClientError> {
-        self.cli.register_auto_analyze(ctx(Some((ROLE_AUTO_ANALYZE_WORKER, WORKER_ACTION_REGISTER))), task_id)
+        self.cli.register_auto_analyze(
+            ctx(Some((ROLE_AUTO_ANALYZE_WORKER, WORKER_ACTION_REGISTER))),
+            task_id,
+        )
     }
 
     fn recycle_auto_analyze(&self, task_id: u64) -> Result<(), ClientError> {
-        self.cli.recycle_auto_analyze(ctx(Some((ROLE_AUTO_ANALYZE_WORKER, WORKER_ACTION_RECYCLE))), task_id)
+        self.cli.recycle_auto_analyze(
+            ctx(Some((ROLE_AUTO_ANALYZE_WORKER, WORKER_ACTION_RECYCLE))),
+            task_id,
+        )
     }
 }
 

@@ -20,9 +20,9 @@
 use std::collections::BTreeMap;
 
 use tidb_fixcontrol::{
-    parse_to_map, OptimizerFixControl, ParseError, FIX_33031, FIX_43817, FIX_44262,
-    FIX_44389, FIX_44823, FIX_44830, FIX_44855, FIX_45132, FIX_45798, FIX_45822,
-    FIX_46177, FIX_47400, FIX_49736, FIX_52592, FIX_52869, FIX_54337, FIX_56318,
+    parse_to_map, OptimizerFixControl, ParseError, FIX_33031, FIX_43817, FIX_44262, FIX_44389,
+    FIX_44823, FIX_44830, FIX_44855, FIX_45132, FIX_45798, FIX_45822, FIX_46177, FIX_47400,
+    FIX_49736, FIX_52592, FIX_52869, FIX_54337, FIX_56318,
 };
 
 #[test]
@@ -68,13 +68,13 @@ fn parse_to_map_reports_source_boundary_errors() {
 fn source_declares_the_complete_issue_number_catalog() {
     assert_eq!(
         [
-            FIX_52592, FIX_33031, FIX_43817, FIX_44262, FIX_44389, FIX_44830, FIX_44823,
-            FIX_44855, FIX_45132, FIX_45822, FIX_45798, FIX_46177, FIX_47400, FIX_49736,
-            FIX_52869, FIX_54337, FIX_56318,
+            FIX_52592, FIX_33031, FIX_43817, FIX_44262, FIX_44389, FIX_44830, FIX_44823, FIX_44855,
+            FIX_45132, FIX_45822, FIX_45798, FIX_46177, FIX_47400, FIX_49736, FIX_52869, FIX_54337,
+            FIX_56318,
         ],
         [
-            52592, 33031, 43817, 44262, 44389, 44830, 44823, 44855, 45132, 45822,
-            45798, 46177, 47400, 49736, 52869, 54337, 56318,
+            52592, 33031, 43817, 44262, 44389, 44830, 44823, 44855, 45132, 45822, 45798, 46177,
+            47400, 49736, 52869, 54337, 56318,
         ]
     );
 }

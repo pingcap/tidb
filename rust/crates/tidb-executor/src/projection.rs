@@ -19,13 +19,13 @@
 //! input-fetcher thread pulls the child ahead of the parent and `numWorkers`
 //! worker threads evaluate, circulating bounded input/output chunks.
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_driver_error::ExecError;
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
+use tidb_driver_error::ExecError;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::evaluator::{EvaluatorError, EvaluatorProgram, EvaluatorSuite};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
@@ -86,7 +86,10 @@ struct ProjectionInput {
 /// end, the fetcher) sends the chunk through `done`, so the one goroutine
 /// using it owns it, and the parent takes it from there.
 struct ProjectionOutput {
-    done: (Sender<Result<Chunk, ExecError>>, Receiver<Result<Chunk, ExecError>>),
+    done: (
+        Sender<Result<Chunk, ExecError>>,
+        Receiver<Result<Chunk, ExecError>>,
+    ),
 }
 
 impl ProjectionOutput {
@@ -211,7 +214,9 @@ impl<C: Columns> ProjectionExec<C> {
     }
 
     fn child(&mut self) -> &mut Box<dyn Executor> {
-        self.child.as_mut().expect("the projection owns its child outside the parallel run")
+        self.child
+            .as_mut()
+            .expect("the projection owns its child outside the parallel run")
     }
 
     /// Go `Close`'s wait for the fetcher and workers, which hands the child
@@ -313,12 +318,17 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
     /// (or, at the end, the fetcher) reports it done.
     fn parallel_next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.grow_and_reset(self.meta.max_chunk_size());
-        self.parent_req_rows
-            .store(i64::try_from(req.required_rows()).unwrap_or(i64::MAX), Ordering::SeqCst);
+        self.parent_req_rows.store(
+            i64::try_from(req.required_rows()).unwrap_or(i64::MAX),
+            Ordering::SeqCst,
+        );
         if self.parallel.is_none() {
             self.prepare()?;
         }
-        let parallel = self.parallel.as_ref().expect("the parallel projection is prepared above");
+        let parallel = self
+            .parallel
+            .as_ref()
+            .expect("the parallel projection is prepared above");
         let Ok(output) = parallel.output_ch.recv() else {
             return Ok(());
         };
@@ -356,28 +366,41 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
             self.consume(input_chk.memory_usage())?;
             fetcher_input_ch
                 .0
-                .send(ProjectionInput { chk: input_chk, target_worker: i })
+                .send(ProjectionInput {
+                    chk: input_chk,
+                    target_worker: i,
+                })
                 .expect("the fetcher's input channel holds every worker's input");
 
             let output_chk = self.meta.new_first_chunk();
             self.consume(output_chk.memory_usage())?;
             fetcher_output_ch
                 .0
-                .send(OutputSlot { output: ProjectionOutput::new(), chk: output_chk })
+                .send(OutputSlot {
+                    output: ProjectionOutput::new(),
+                    chk: output_chk,
+                })
                 .expect("the fetcher's output channel holds every worker's output");
         }
 
         let mut threads = Vec::with_capacity(num_workers + 1);
-        let spawn = |threads: &mut Vec<tidb_goruntime::goroutine::GoHandle<()>>, body: Box<dyn FnOnce() + Send>| {
+        let spawn = |threads: &mut Vec<tidb_goruntime::goroutine::GoHandle<()>>,
+                     body: Box<dyn FnOnce() + Send>| {
             tidb_goruntime::goroutine::go(body)
                 .map(|handle| threads.push(handle))
-                .map_err(|error| ExecError::internal(format!("projection thread creation failure: {error}")))
+                .map_err(|error| {
+                    ExecError::internal(format!("projection thread creation failure: {error}"))
+                })
         };
 
         let child_ch = bounded::<Box<dyn Executor>>(1);
         child_ch
             .0
-            .send(self.child.take().expect("the projection owns its child before the parallel run"))
+            .send(
+                self.child
+                    .take()
+                    .expect("the projection owns its child before the parallel run"),
+            )
             .expect("the child channel has room");
         let fetcher = ProjectionInputFetcher {
             child_ch: child_ch.clone(),
@@ -400,7 +423,11 @@ impl<C: Columns + Clone + Send + Sync + 'static> ProjectionExec<C> {
             child_ch,
         };
         let mut result = spawn(&mut threads, Box::new(move || fetcher.run()));
-        for (input_ch, output_ch) in parallel.worker_chs.iter().map(|(i, o)| (i.clone(), o.clone())) {
+        for (input_ch, output_ch) in parallel
+            .worker_chs
+            .iter()
+            .map(|(i, o)| (i.clone(), o.clone()))
+        {
             if result.is_err() {
                 break;
             }
@@ -470,19 +497,27 @@ impl ProjectionInputFetcher {
             };
             *current_output = Some(Arc::clone(&slot.output));
 
-            if self.global_output_ch.send(Arc::clone(&slot.output)).is_err() {
+            if self
+                .global_output_ch
+                .send(Arc::clone(&slot.output))
+                .is_err()
+            {
                 return;
             }
 
             let required_rows = self.parent_req_rows.load(Ordering::SeqCst);
             input.chk.reset();
-            input
-                .chk
-                .set_required_rows(isize::try_from(required_rows).unwrap_or(isize::MAX), self.max_chunk_size);
+            input.chk.set_required_rows(
+                isize::try_from(required_rows).unwrap_or(isize::MAX),
+                self.max_chunk_size,
+            );
             let m_size = input.chk.memory_usage();
             let err = child.next(&mut input.chk);
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/ConsumeRandomPanic");
-            let err = err.and(consume(self.mem_tracker.as_ref(), input.chk.memory_usage() - m_size));
+            let err = err.and(consume(
+                self.mem_tracker.as_ref(),
+                input.chk.memory_usage() - m_size,
+            ));
             if err.is_err() || input.chk.num_rows() == 0 {
                 let _ = slot.output.done.0.send(err.map(|()| slot.chk));
                 let _ = consume(self.mem_tracker.as_ref(), -input.chk.memory_usage());
@@ -517,7 +552,9 @@ impl<C: Columns + Send + Sync> ProjectionWorker<C> {
     fn run(self) {
         let suite = EvaluatorSuite::from_program(Arc::clone(&self.program));
         let mut output: Option<Arc<ProjectionOutput>> = None;
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.work(&suite, &mut output)));
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.work(&suite, &mut output)
+        }));
         if let Err(payload) = run {
             recovery_projection(output.as_deref(), payload.as_ref());
         }
@@ -528,7 +565,9 @@ impl<C: Columns + Send + Sync> ProjectionWorker<C> {
             let Some(mut input) = read_projection(&self.input_ch, &self.global_finish_ch) else {
                 return;
             };
-            let Some(OutputSlot { output, mut chk }) = read_projection(&self.output_ch, &self.global_finish_ch) else {
+            let Some(OutputSlot { output, mut chk }) =
+                read_projection(&self.output_ch, &self.global_finish_ch)
+            else {
                 return;
             };
             *current_output = Some(Arc::clone(&output));
@@ -537,13 +576,18 @@ impl<C: Columns + Send + Sync> ProjectionWorker<C> {
                 let m_size = chk.memory_usage() + input.chk.memory_usage();
                 let err = suite.run(&self.ctx, &mut input.chk, &mut chk);
                 tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/ConsumeRandomPanic");
-                let consumed = consume(self.mem_tracker.as_ref(), chk.memory_usage() + input.chk.memory_usage() - m_size);
+                let consumed = consume(
+                    self.mem_tracker.as_ref(),
+                    chk.memory_usage() + input.chk.memory_usage() - m_size,
+                );
                 (err, consumed)
             };
             let (err, consumed) = err;
             let in_coprocessor = self.in_coprocessor;
             let err = err.map_err(|error| match error {
-                EvaluatorError::Eval(error) if in_coprocessor => crate::driver::coprocessor_evaluation_error(error),
+                EvaluatorError::Eval(error) if in_coprocessor => {
+                    crate::driver::coprocessor_evaluation_error(error)
+                }
                 EvaluatorError::Eval(error) => ExecError::Eval(error),
                 EvaluatorError::Chunk(message) => ExecError::internal(message),
             });
@@ -573,7 +617,10 @@ fn recovery_projection(output: Option<&ProjectionOutput>, payload: &(dyn std::an
         .unwrap_or("projection executor panicked")
         .to_owned();
     if let Some(output) = output {
-        let _ = output.done.0.send(Err(ExecError::internal(message.clone())));
+        let _ = output
+            .done
+            .0
+            .send(Err(ExecError::internal(message.clone())));
     }
     tidb_logutil::bg_logger().warn(
         "projection executor panicked",
@@ -606,7 +653,10 @@ impl<C: ProjectionContext> Executor for ProjectionExec<C> {
     /// Go `ProjectionExec.Detach`: not when its `evaluatorSuit` requires any
     /// optional evaluation property, then its child.
     fn detach(&mut self) -> bool {
-        self.evaluator_suite.required_optional_eval_props().is_empty() && self.child().detach()
+        self.evaluator_suite
+            .required_optional_eval_props()
+            .is_empty()
+            && self.child().detach()
     }
 
     fn open(&mut self) -> Result<(), ExecError> {
@@ -789,10 +839,19 @@ mod tests {
     /// that never checks the killer.
     #[test]
     fn a_projection_stops_at_the_consumption_that_meets_the_kill() {
-        let memory = tidb_variable::mem_quota::StatementMemory::new(1, tidb_vardef::OomAction::Cancel, 9);
+        let memory =
+            tidb_variable::mem_quota::StatementMemory::new(1, tidb_vardef::OomAction::Cancel, 9);
         let ctx = crate::StmtContext::for_query();
         let child = GrowingChild {
-            meta: ExecutorMeta::new(Schema::new(vec![Column::new(0, FieldType::new(FieldTypeCode::VarString))]), 0, 1, 1024),
+            meta: ExecutorMeta::new(
+                Schema::new(vec![Column::new(
+                    0,
+                    FieldType::new(FieldTypeCode::VarString),
+                )]),
+                0,
+                1,
+                1024,
+            ),
             emitted: false,
         };
         let mut executor = ProjectionExec::new(
@@ -805,8 +864,13 @@ mod tests {
         // Open's consumption crosses the quota: the cancel action raises the kill.
         executor.open().unwrap();
         let mut output = executor.new_chunk();
-        let error = executor.next(&mut output).expect_err("the kill reaches Next");
-        assert!(matches!(error, ExecError::MemoryExceedForQuery { conn_id: 9 }), "{error:?}");
+        let error = executor
+            .next(&mut output)
+            .expect_err("the kill reaches Next");
+        assert!(
+            matches!(error, ExecError::MemoryExceedForQuery { conn_id: 9 }),
+            "{error:?}"
+        );
         executor.close().unwrap();
     }
 
@@ -856,7 +920,8 @@ mod tests {
             "plus",
             long(),
             vec![parameter(0), int_const(0)],
-        ).unwrap();
+        )
+        .unwrap();
         let planning =
             crate::StmtContext::for_query().with_prepared_params(vec![Datum::Int(1)].into());
         tidb_expr::fold_constant_in_mode(
@@ -958,13 +1023,15 @@ mod tests {
             "intdiv",
             long(),
             vec![int_const(1), parameter(1)],
-        ).unwrap();
+        )
+        .unwrap();
         let original = tidb_expr::new_function_base(
             &tidb_exprctx::NoColumns,
             "if",
             long(),
             vec![parameter(0), int_const(7), division],
-        ).unwrap();
+        )
+        .unwrap();
         let planning = crate::StmtContext::for_query()
             .with_prepared_params(vec![Datum::Int(1), Datum::Int(0)].into());
         let mut expression = original.clone();
@@ -988,7 +1055,10 @@ mod tests {
             let actual = ctx.take_warnings();
             assert_eq!(actual.len(), warnings);
             if warnings != 0 {
-                assert_eq!((actual[0].code(), actual[0].message()), (1365, "Division by 0"));
+                assert_eq!(
+                    (actual[0].code(), actual[0].message()),
+                    (1365, "Division by 0")
+                );
             }
         }
     }
@@ -1008,7 +1078,8 @@ mod tests {
             "plus",
             long(),
             vec![int_const(1), int_const(1)],
-        ).unwrap();
+        )
+        .unwrap();
         let mut proj = ProjectionExec::new(
             ExecutorMeta::new(proj_schema, 1, 1, 1024),
             vec![plus],
@@ -1117,7 +1188,8 @@ mod tests {
                 Expression::Column(first),
                 Expression::Column(second.clone()),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let mut projection = ProjectionExec::new(
             ExecutorMeta::new(
                 Schema::new(vec![Column::new(3, long()), Column::new(4, long())]),
@@ -1481,7 +1553,9 @@ mod tests {
             assert_eq!(chunk.num_rows(), 1);
             assert_eq!(chunk.get_row(0).get_int64(0), 7);
         }
-        assert!(format!("{:?}", projection.next(&mut chunk).unwrap_err()).contains("child fetch error"));
+        assert!(
+            format!("{:?}", projection.next(&mut chunk).unwrap_err()).contains("child fetch error")
+        );
         projection.close().unwrap();
     }
 
@@ -1521,7 +1595,8 @@ mod tests {
             "plus",
             long(),
             vec![Expression::Column(col), int_const(1)],
-        ).unwrap();
+        )
+        .unwrap();
         // Evaluate directly (the projection's inner loop) to confirm column reads.
         let row = input.get_row(0);
         let out = expr.eval(&NoColumns, row).unwrap();

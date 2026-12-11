@@ -52,7 +52,9 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
     /// Appends one note of a routed statement.
     fn append_routed_note(&mut self, code: u16, message: String);
     /// The session's catalog, read even after a panic poisoned its lock.
-    fn catalog_ignoring_poison(&self) -> std::sync::MutexGuard<'_, crate::SessionExtendedInfoSchema>;
+    fn catalog_ignoring_poison(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::SessionExtendedInfoSchema>;
 
     /// Go `AnalyzeExec` for the planned `Analyze`: runs it through `service`
     /// after `Compile` checked its privileges. The user's transaction is left
@@ -71,7 +73,11 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         // takes no limit of its own and joins `GlobalAnalyzeMemoryTracker`,
         // whose limit is `tidb_mem_quota_analyze`; it stays there until the
         // session closes.
-        let session_tracker = Arc::clone(self.analyze_statement_context().statement_memory().session_tracker());
+        let session_tracker = Arc::clone(
+            self.analyze_statement_context()
+                .statement_memory()
+                .session_tracker(),
+        );
         session_tracker.set_bytes_limit(-1);
         session_tracker.attach_to(&tidb_memory::GLOBAL_ANALYZE_MEMORY_TRACKER);
         let column_task_tables = crate::real_tikv_analyze::analyze_col_task_tables(plan);
@@ -81,7 +87,8 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         if let Some(build_ctx) = build_ctx {
             self.drain_context_warnings(build_ctx);
         }
-        let mut vars = self.analyze_statement_with_session_options(&AnalyzeStatement::session_vars());
+        let mut vars =
+            self.analyze_statement_with_session_options(&AnalyzeStatement::session_vars());
         // Go `buildAnalyze`'s executors pass `e.ctx.GetDistSQLCtx()` and the
         // plan's ID to `distsql.Analyze`; the statement's RU reads the scan
         // bytes they record under it.
@@ -107,7 +114,13 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             .chain(plan.idx_tasks.iter().map(|task| &task.tbl_info))
         {
             let local = tbl_info.read().temp_table_type == tidb_model::TempTableType::LOCAL;
-            if local && !local_temporary_tables.iter().any(|known: &tidb_model::GoShared<tidb_model::TableInfo>| known.read().id == tbl_info.read().id) {
+            if local
+                && !local_temporary_tables.iter().any(
+                    |known: &tidb_model::GoShared<tidb_model::TableInfo>| {
+                        known.read().id == tbl_info.read().id
+                    },
+                )
+            {
                 local_temporary_tables.push(tbl_info.clone());
             }
         }
@@ -195,7 +208,10 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         tidb_stats_handle_logutil::stats_logger().warn(
             "FLUSH STATS_DELTA CLUSTER broadcast rejected by a peer TiDB during analyze; \
              proceeding without the cluster-wide pre-analyze flush",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+            &[tidb_log::Field::new(
+                "error",
+                tidb_log::Value::Str(error.to_string()),
+            )],
         );
         Ok(())
     }
@@ -259,13 +275,16 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
             if !seen.insert((go_to_lower(db_name), go_to_lower(table_name))) {
                 continue;
             }
-            let Some(crate::TableEntry::Kv(table)) = catalog.table_in(db_name, table_name)
-            else {
+            let Some(crate::TableEntry::Kv(table)) = catalog.table_in(db_name, table_name) else {
                 continue;
             };
             ids.push(table.table_id());
             if let Some(pi) = table.meta().read().get_partition_info() {
-                ids.extend(pi.read().definitions.map_visible(|definition| definition.id));
+                ids.extend(
+                    pi.read()
+                        .definitions
+                        .map_visible(|definition| definition.id),
+                );
             }
         }
         ids
@@ -286,10 +305,12 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         // Go `buildAnalyze`: "auto " when the session is `InRestrictedSQL`.
         statement.auto_analyze = self.session_vars().restricted_sql;
         // Go `vardef.PersistAnalyzeOptions`.
-        statement.persist_options = tidb_vardef::PERSIST_ANALYZE_OPTIONS.load(std::sync::atomic::Ordering::SeqCst);
+        statement.persist_options =
+            tidb_vardef::PERSIST_ANALYZE_OPTIONS.load(std::sync::atomic::Ordering::SeqCst);
         statement.dynamic_partition_prune = !self
             .session_vars()
-            .partition_prune_mode().eq_ignore_ascii_case("static");
+            .partition_prune_mode()
+            .eq_ignore_ascii_case("static");
         statement.skip_missing_partition_stats =
             on(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS);
         statement.enable_ddl_analyze_exec_opt = self.session_vars().enable_ddl_analyze_exec_opt;
@@ -385,7 +406,10 @@ fn is_unsupported_broadcast_query_err(error: &DriverError) -> bool {
 
 /// Go `canBroadcastToTiDBRPCForTest`.
 fn can_broadcast_to_tidb_rpc_for_test(rpc_addrs: &[String]) -> bool {
-    !rpc_addrs.is_empty() && rpc_addrs.iter().all(|addr| is_tidb_rpc_reachable_for_test(addr))
+    !rpc_addrs.is_empty()
+        && rpc_addrs
+            .iter()
+            .all(|addr| is_tidb_rpc_reachable_for_test(addr))
 }
 
 /// Go `isTiDBRPCReachableForTest`: a 50 ms TCP dial.
@@ -432,8 +456,12 @@ mod analyze_utils_test {
         )));
 
         // Unrelated errors must still propagate and fail analyze.
-        assert!(!is_unsupported_broadcast_query_err(&err("context canceled")));
-        assert!(!is_unsupported_broadcast_query_err(&err("region unavailable")));
+        assert!(!is_unsupported_broadcast_query_err(&err(
+            "context canceled"
+        )));
+        assert!(!is_unsupported_broadcast_query_err(&err(
+            "region unavailable"
+        )));
     }
 
     /// Go `TestCollectStatsDeltaFlushObjectsForAnalyzeDottedNames`.
@@ -457,7 +485,10 @@ mod analyze_utils_test {
             .collect();
         assert_eq!(
             targets,
-            [("a.b".to_owned(), "c".to_owned()), ("a".to_owned(), "b.c".to_owned())]
+            [
+                ("a.b".to_owned(), "c".to_owned()),
+                ("a".to_owned(), "b.c".to_owned())
+            ]
         );
     }
 
@@ -467,6 +498,9 @@ mod analyze_utils_test {
         // In-process domains can register multiple server infos with an
         // empty IP but no TiDB RPC listener. Such targets must not take the
         // broadcast path.
-        assert!(!can_broadcast_to_tidb_rpc_for_test(&[String::new(), String::new()]));
+        assert!(!can_broadcast_to_tidb_rpc_for_test(&[
+            String::new(),
+            String::new()
+        ]));
     }
 }

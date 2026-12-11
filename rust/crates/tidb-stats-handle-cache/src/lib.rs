@@ -18,7 +18,6 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -157,7 +156,11 @@ impl StatsCacheImpl {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match unpublished.as_ref() {
             Some(cache) => Arc::clone(cache),
-            None => self.published.get().expect("cache was published").load_full(),
+            None => self
+                .published
+                .get()
+                .expect("cache was published")
+                .load_full(),
         }
     }
 
@@ -370,8 +373,10 @@ impl StatsCacheImpl {
     fn get_returns_nil() -> bool {
         #[cfg(feature = "failpoints")]
         {
-            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/cache/StatsCacheGetNil")
-                .is_some()
+            tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/statistics/handle/cache/StatsCacheGetNil",
+            )
+            .is_some()
         }
         #[cfg(not(feature = "failpoints"))]
         {
@@ -651,27 +656,30 @@ mod tests {
     #[cfg(feature = "failpoints")]
     #[test]
     fn source_stats_cache_get_nil_failpoint_forces_a_miss() {
-        let cache =
-            StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
+        let cache = StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
         cache.put(1, table(1, 7));
         assert!(cache.get(1).is_some());
         assert!(cache.contains_table(1));
         assert!(!cache.contains_table(2));
 
-        tidb_failpoint::enable("github.com/pingcap/tidb/pkg/statistics/handle/cache/StatsCacheGetNil", "return").expect("enable StatsCacheGetNil");
+        tidb_failpoint::enable(
+            "github.com/pingcap/tidb/pkg/statistics/handle/cache/StatsCacheGetNil",
+            "return",
+        )
+        .expect("enable StatsCacheGetNil");
         assert!(cache.get(1).is_none());
         assert!(!cache.contains_table(1));
-        tidb_failpoint::disable("github.com/pingcap/tidb/pkg/statistics/handle/cache/StatsCacheGetNil");
+        tidb_failpoint::disable(
+            "github.com/pingcap/tidb/pkg/statistics/handle/cache/StatsCacheGetNil",
+        );
         assert!(cache.get(1).is_some());
         assert!(cache.contains_table(1));
     }
 
     #[test]
     fn source_cache_replace_closes_the_replaced_cache() {
-        let cache =
-            StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
-        let replacement =
-            StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
+        let cache = StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
+        let replacement = StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
         cache.put(1, table(1, 2));
         replacement.put(1, table(1, 3));
 
@@ -695,8 +703,7 @@ mod tests {
         use std::sync::Barrier;
 
         for _ in 0..32 {
-            let cache =
-                StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
+            let cache = StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
             let replacement =
                 StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
             cache.put(1, table(1, 2));
@@ -898,7 +905,10 @@ mod tests {
         // second insert is rejected and only republished, evicted, in the
         // key set), so the refreshed payload is read from `Values`.
         let values = cache.values();
-        let reused = values.iter().find(|table| table.hist_coll.physical_id == 1).unwrap();
+        let reused = values
+            .iter()
+            .find(|table| table.hist_coll.physical_id == 1)
+            .unwrap();
         assert_eq!(reused.version, 11);
         assert_eq!(reused.hist_coll.realtime_count, 30);
         assert_eq!(reused.hist_coll.modify_count, 3);
@@ -913,8 +923,7 @@ mod tests {
 
     #[test]
     fn source_refresh_cancellation_discards_the_pending_batch() {
-        let cache =
-            StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
+        let cache = StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
         let source = RefreshSource {
             rows: vec![StatsMetaRow {
                 version: 1,
@@ -944,8 +953,7 @@ mod tests {
     #[test]
     fn update_observes_the_stats_delta_load_duration_histogram_on_every_exit() {
         let histogram = metrics::stats_delta_load_histogram();
-        let cache =
-            StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
+        let cache = StatsCacheImpl::with_cache(Arc::new(StatsCache::from_inner(test_lfu())));
         let source = RefreshSource {
             rows: vec![StatsMetaRow {
                 version: 1,

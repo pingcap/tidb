@@ -34,21 +34,21 @@ mod time_proxy;
 mod utils;
 
 #[cfg(test)]
-mod utils_test;
-#[cfg(test)]
-mod test_helpers_test;
-#[cfg(test)]
 mod executor_test;
 #[cfg(test)]
-mod time_proxy_test;
+mod mvservice_test;
 #[cfg(test)]
 mod server_maintainer_test;
-#[cfg(test)]
-mod mvservice_test;
 #[cfg(test)]
 mod service_helper_test;
 #[cfg(test)]
 mod task_handler_test;
+#[cfg(test)]
+mod test_helpers_test;
+#[cfg(test)]
+mod time_proxy_test;
+#[cfg(test)]
+mod utils_test;
 
 pub use backpressure::{
     CpuMemBackpressureController, TaskBackpressureController, DEFAULT_BACKPRESSURE_CPU_THRESHOLD,
@@ -57,26 +57,33 @@ pub use backpressure::{
 pub use consistenthash::ConsistentHash;
 pub use executor::{TaskExecutor, TaskFn};
 pub use metrics_reporter::MetricsReporter;
-pub use service_helper::{
-    latest_server_infos_by_instance, need_analyze_mlog, read_mlog_auto_analyze_ratio, resolve_mv_log_identity_by_id, MLogStats, should_handle_mv_create_event, MVServiceStatsHandle, MVServiceStatsSession, StatsHandleGetter, SysProcTracker, register_mv_service, ServerViews, MVServiceSessionContext, MVServiceSessionPool, ServiceHelper,
-    SystemSessionPool,
+pub use server_maintainer::{
+    int64_key_to_binary_bytes, AvailableKey, ServerConsistentHash, ServerDiscovery, ServerInfo,
 };
-pub use server_maintainer::{int64_key_to_binary_bytes, AvailableKey, ServerConsistentHash, ServerDiscovery, ServerInfo};
 pub use service::{
-    classify_refresh_alert_level, snapshot_task_executor_metrics, Helper, MVMetricsReporter, MVService, MViewTask,
-    MViewTaskState, MlogPurgeTask, RefreshAlertTask, ServiceMetrics, TaskBackpressureConfig, TaskExecutorMetricsSnapshot,
-    DEFAULT_MV_PURGE_TASK_TIMEOUT, DEFAULT_MV_REFRESH_TASK_TIMEOUT,
+    classify_refresh_alert_level, snapshot_task_executor_metrics, Helper, MVMetricsReporter,
+    MVService, MViewTask, MViewTaskState, MlogPurgeTask, RefreshAlertTask, ServiceMetrics,
+    TaskBackpressureConfig, TaskExecutorMetricsSnapshot, DEFAULT_MV_PURGE_TASK_TIMEOUT,
+    DEFAULT_MV_REFRESH_TASK_TIMEOUT,
+};
+pub use service_helper::{
+    latest_server_infos_by_instance, need_analyze_mlog, read_mlog_auto_analyze_ratio,
+    register_mv_service, resolve_mv_log_identity_by_id, should_handle_mv_create_event, MLogStats,
+    MVServiceSessionContext, MVServiceSessionPool, MVServiceStatsHandle, MVServiceStatsSession,
+    ServerViews, ServiceHelper, StatsHandleGetter, SysProcTracker, SystemSessionPool,
 };
 pub use service_settings::{
-    calc_retry_delay, default_mv_service_config, derive_history_gc_interval, new_mv_service, normalize_mv_service_config,
-    split_task_concurrency, Config,
+    calc_retry_delay, default_mv_service_config, derive_history_gc_interval, new_mv_service,
+    normalize_mv_service_config, split_task_concurrency, Config,
 };
 pub use task_handler::{
-    err_mv_task_canceled_manually, is_mv_task_canceled_manually, MVTaskHandler, MlogAccumulationTask, MlogAnalyzeTask,
-    MvsError, SessionPool, ERR_MV_LOG_PURGE_HANDLER_NOT_REGISTERED, ERR_MV_REFRESH_HANDLER_NOT_REGISTERED,
+    err_mv_task_canceled_manually, is_mv_task_canceled_manually, MVTaskHandler,
+    MlogAccumulationTask, MlogAnalyzeTask, MvsError, SessionPool,
+    ERR_MV_LOG_PURGE_HANDLER_NOT_REGISTERED, ERR_MV_REFRESH_HANDLER_NOT_REGISTERED,
     ERR_MV_TASK_CANCELED_MANUALLY,
 };
 pub use time_proxy::{
-    install_mock_time_module_for_test, mvs_now, mvs_since, mvs_sleep, mvs_unix, MockTimeGuard, MockTimeModule,
+    install_mock_time_module_for_test, mvs_now, mvs_since, mvs_sleep, mvs_unix, MockTimeGuard,
+    MockTimeModule,
 };
 pub use utils::{Item, Lessable, Notifier, PriorityQueue};

@@ -251,7 +251,10 @@ mod tests {
     fn ordinary_lookup_falls_back_to_partition_search() {
         let info_schema = PartitionItemLookupForbiddenInfoSchema::fixture(false);
         let getter = TableInfoGetter::new();
-        assert_eq!(getter.table_info_by_id(&info_schema, NORMAL_ID), Some(NORMAL_ID));
+        assert_eq!(
+            getter.table_info_by_id(&info_schema, NORMAL_ID),
+            Some(NORMAL_ID)
+        );
         assert_eq!(
             getter.table_info_by_id(&info_schema, PARTITION_ID),
             Some(PARTITIONED_ID)

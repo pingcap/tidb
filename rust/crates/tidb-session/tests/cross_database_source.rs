@@ -13,7 +13,9 @@ fn cross_schema_reads_writes_and_join() {
     session.run("insert into t values (1)").unwrap();
 
     session.run("create database other").unwrap();
-    session.run("create table other.u (a int primary key)").unwrap();
+    session
+        .run("create table other.u (a int primary key)")
+        .unwrap();
     session.run("insert into other.u values (99)").unwrap();
 
     // USE switches the current schema.
@@ -25,7 +27,10 @@ fn cross_schema_reads_writes_and_join() {
     // A join across schemas pairs the matching rows.
     session.run("insert into other.u values (1)").unwrap();
     assert_eq!(
-        rows(&mut session, "select t.a, u.a from test.t join other.u on t.a = u.a"),
+        rows(
+            &mut session,
+            "select t.a, u.a from test.t join other.u on t.a = u.a"
+        ),
         "1|1"
     );
 }

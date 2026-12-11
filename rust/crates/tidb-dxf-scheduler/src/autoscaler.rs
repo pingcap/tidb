@@ -59,8 +59,18 @@ impl ResourceCalc {
 
     /// Go `NewRCCalc`.
     #[must_use]
-    pub fn new(data_size: i64, node_cpu: isize, index_size_ratio: f64, factors: &TuneFactors) -> Self {
-        Self { data_size, node_cpu, index_size_ratio, factors: factors.clone() }
+    pub fn new(
+        data_size: i64,
+        node_cpu: isize,
+        index_size_ratio: f64,
+        factors: &TuneFactors,
+    ) -> Self {
+        Self {
+            data_size,
+            node_cpu,
+            index_size_ratio,
+            factors: factors.clone(),
+        }
     }
 
     /// Go `CalcMaxNodeCountForAddIndex`.
@@ -117,8 +127,10 @@ pub fn get_exec_cpu_node(ctx: &tidb_gocontext::Context) -> tidb_dxf_storage::Res
         Ok(mgr) => mgr,
         Err(error) => {
             if tidb_intest::in_test() {
-                tidb_logutil::bg_logger()
-                    .warn("failed to get DXFSvcTaskMgr in test mode, returning default CPU count", &[]);
+                tidb_logutil::bg_logger().warn(
+                    "failed to get DXFSvcTaskMgr in test mode, returning default CPU count",
+                    &[],
+                );
                 return Ok(tidb_cpu::get_cpu_count() as isize);
             }
             return Err(error);
@@ -177,7 +189,11 @@ mod tests {
         ];
         for (i, (table_size, cores, expected)) in tests.into_iter().enumerate() {
             let cal = ResourceCalc::new(table_size, cores, 0.0, &get_default_tune_factors());
-            assert_eq!(cal.calc_max_node_count_for_add_index(), expected, "case-{i} tableSize:{table_size} cores:{cores}");
+            assert_eq!(
+                cal.calc_max_node_count_for_add_index(),
+                expected,
+                "case-{i} tableSize:{table_size} cores:{cores}"
+            );
         }
     }
 
@@ -205,7 +221,11 @@ mod tests {
         ];
         for (i, (data_size, cores, expected)) in tests.into_iter().enumerate() {
             let calc = ResourceCalc::new(data_size, cores, 0.0, &get_default_tune_factors());
-            assert_eq!(calc.calc_max_node_count_for_import_into(), expected, "case-{i} dataSize:{data_size} cores:{cores}");
+            assert_eq!(
+                calc.calc_max_node_count_for_import_into(),
+                expected,
+                "case-{i} dataSize:{data_size} cores:{cores}"
+            );
         }
     }
 
@@ -230,7 +250,11 @@ mod tests {
         ];
         for (data_size, cores, expected) in tests {
             let calc = ResourceCalc::new(data_size, cores, 0.0, &get_default_tune_factors());
-            assert_eq!(calc.calc_required_slots(), expected, "dataSize:{data_size} cores:{cores}");
+            assert_eq!(
+                calc.calc_required_slots(),
+                expected,
+                "dataSize:{data_size} cores:{cores}"
+            );
         }
     }
 
@@ -273,11 +297,27 @@ mod tests {
     /// Go `TestIndexSizeRatio`.
     #[test]
     fn test_index_size_ratio() {
-        let tests = [(100 * GIB, 8, 0.0, 4, 1), (100 * GIB, 8, 1.0, 8, 1), (100 * GIB, 8, 1.5, 8, 1), (100 * GIB, 8, 2.0, 8, 2)];
-        for (i, (data_size, cores, index_size_ratio, expected_c, expected_n)) in tests.into_iter().enumerate() {
-            let calc = ResourceCalc::new(data_size, cores, index_size_ratio, &get_default_tune_factors());
+        let tests = [
+            (100 * GIB, 8, 0.0, 4, 1),
+            (100 * GIB, 8, 1.0, 8, 1),
+            (100 * GIB, 8, 1.5, 8, 1),
+            (100 * GIB, 8, 2.0, 8, 2),
+        ];
+        for (i, (data_size, cores, index_size_ratio, expected_c, expected_n)) in
+            tests.into_iter().enumerate()
+        {
+            let calc = ResourceCalc::new(
+                data_size,
+                cores,
+                index_size_ratio,
+                &get_default_tune_factors(),
+            );
             assert_eq!(calc.calc_required_slots(), expected_c, "case-{i}");
-            assert_eq!(calc.calc_max_node_count_for_import_into(), expected_n, "case-{i}");
+            assert_eq!(
+                calc.calc_max_node_count_for_import_into(),
+                expected_n,
+                "case-{i}"
+            );
         }
     }
 
@@ -293,11 +333,21 @@ mod tests {
             (100 * TIB, 8, 2.0, 8, 64, 60),
             (100 * TIB, 8, 5.0, 8, 160, 150),
         ];
-        for (i, (data_size, cores, amplify_factor, expected_c, import_n, add_index_n)) in tests.into_iter().enumerate() {
+        for (i, (data_size, cores, amplify_factor, expected_c, import_n, add_index_n)) in
+            tests.into_iter().enumerate()
+        {
             let calc = ResourceCalc::new(data_size, cores, 0.0, &TuneFactors { amplify_factor });
             assert_eq!(calc.calc_required_slots(), expected_c, "case-{i}");
-            assert_eq!(calc.calc_max_node_count_for_import_into(), import_n, "case-{i}");
-            assert_eq!(calc.calc_max_node_count_for_add_index(), add_index_n, "case-{i}");
+            assert_eq!(
+                calc.calc_max_node_count_for_import_into(),
+                import_n,
+                "case-{i}"
+            );
+            assert_eq!(
+                calc.calc_max_node_count_for_add_index(),
+                add_index_n,
+                "case-{i}"
+            );
         }
     }
 }

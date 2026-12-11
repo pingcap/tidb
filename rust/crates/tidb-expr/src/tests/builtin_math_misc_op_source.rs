@@ -23,8 +23,10 @@ use crate::math_fn::conv_valid_prefix;
 use crate::result_type::builtin_return_type;
 use crate::scalar_function::ScalarFunction;
 use tidb_ast::{CiString, QueryStmt, SelectField, Stmt};
-use tidb_datatype::{FieldType, FieldTypeCode as C, FieldTypeFlags, MySqlDuration, SessionTimeZone, Time};
 use tidb_charset::Collation;
+use tidb_datatype::{
+    FieldType, FieldTypeCode as C, FieldTypeFlags, MySqlDuration, SessionTimeZone, Time,
+};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
@@ -90,7 +92,10 @@ fn eval_as(
         name,
         ret_type,
         args.into_iter().map(const_arg).collect(),
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     function.eval(ctx, empty_row())
 }
 
@@ -248,7 +253,8 @@ fn crc32_gbk_charset_connection_rows() {
         let SelectField::Expr { expr, .. } = &select.fields[0] else {
             panic!("expected expression")
         };
-        let rewritten = crate::column_resolver::rewrite_expr_resolved(expr, &GbkSession).expect("rewrite");
+        let rewritten =
+            crate::column_resolver::rewrite_expr_resolved(expr, &GbkSession).expect("rewrite");
         let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
         chunk.set_num_virtual_rows(1);
         rewritten.eval(&GbkSession, chunk.get_row(0))
@@ -884,7 +890,9 @@ fn sleep_vectorized_incorrect_argument_levels() {
             &self,
             key: tidb_exprctx::OptionalEvalPropKey,
         ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
-            crate::test_identity::TestSession::default().props().get(key)
+            crate::test_identity::TestSession::default()
+                .props()
+                .get(key)
         }
     }
 
@@ -949,16 +957,31 @@ fn sleep_is_interrupted_by_the_session_killer() {
         });
         let started = std::time::Instant::now();
         assert_eq!(sleep_row(Datum::Real(5.0), &ctx), Ok(Datum::Int(1)));
-        assert!(started.elapsed() < std::time::Duration::from_secs(1), "the kill ends the sleep");
-        assert_eq!(killer.get_kill_signal() == tidb_sqlkiller::KillSignal::default(), reset, "in_dml = {in_dml}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the kill ends the sleep"
+        );
+        assert_eq!(
+            killer.get_kill_signal() == tidb_sqlkiller::KillSignal::default(),
+            reset,
+            "in_dml = {in_dml}"
+        );
     }
 }
 
 /// One SLEEP row through the scalar-function tier, exactly what `vecEvalType`
 /// collapses to per virtual row: result value or the failing error.
 fn sleep_row(arg: Datum, ctx: &impl Columns) -> Result<Datum, EvalError> {
-    crate::new_function::new_function_base(&crate::NoColumns, "sleep", int_ft(), vec![const_arg(arg)]).unwrap().into_scalar_function().unwrap()
-        .eval(ctx, empty_row())
+    crate::new_function::new_function_base(
+        &crate::NoColumns,
+        "sleep",
+        int_ft(),
+        vec![const_arg(arg)],
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap()
+    .eval(ctx, empty_row())
 }
 
 // ---------------------------------------------------------------------------
@@ -982,11 +1005,21 @@ fn unary_minus_source_table() {
         (9_223_372_036_854_775_809_u64, "-9223372036854775809"),
         (9_223_372_036_854_775_810, "-9223372036854775810"),
     ] {
-        assert_eq!(negate(Datum::UInt(bits)).label(), format!("DEC:{want_label}"), "{bits}");
+        assert_eq!(
+            negate(Datum::UInt(bits)).label(),
+            format!("DEC:{want_label}"),
+            "{bits}"
+        );
     }
-    assert_eq!(negate(Datum::UInt(9_223_372_036_854_775_808)), Datum::Int(i64::MIN));
+    assert_eq!(
+        negate(Datum::UInt(9_223_372_036_854_775_808)),
+        Datum::Int(i64::MIN)
+    );
     // --9223372036854775808: negating the SIGNED minimum constant.
-    assert_eq!(negate(Datum::Int(i64::MIN)).label(), "DEC:9223372036854775808");
+    assert_eq!(
+        negate(Datum::Int(i64::MIN)).label(),
+        "DEC:9223372036854775808"
+    );
 
     // Building the one-constant signature succeeds (Go:
     // `funcs[ast.UnaryMinus].getFunction(ctx, []Expression{NewZero()})`).

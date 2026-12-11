@@ -67,12 +67,16 @@ pub trait BuildSession:
     /// # Errors
     ///
     /// A client that cannot be built.
-    fn cluster_config_client(&self) -> Result<std::sync::Arc<crate::cluster_config::ClusterConfigClient>, String>;
+    fn cluster_config_client(
+        &self,
+    ) -> Result<std::sync::Arc<crate::cluster_config::ClusterConfigClient>, String>;
     /// Go `TestSetConfigHTTPHandlerKey`'s value, which `SetConfigExec`
     /// posts each node's request to instead of `InternalHTTPClient().Do`.
     fn set_config_http_handler(
         &self,
-    ) -> Option<std::sync::Arc<dyn Fn(&str, String) -> Result<(u16, String, String), String> + Send + Sync>>;
+    ) -> Option<
+        std::sync::Arc<dyn Fn(&str, String) -> Result<(u16, String, String), String> + Send + Sync>,
+    >;
     /// Go `AlterDDLJobExec` over the domain's DDL.
     ///
     /// # Errors
@@ -209,7 +213,9 @@ fn set_config_exec<S: BuildSession>(
     exec.open(&ctx)?;
     let mut warnings = Vec::new();
     let unknown = |error: String| DriverError::Mysql(tidb_terror::MysqlError::unknown(error));
-    let servers = session.set_config_server_info(&mut warnings).map_err(unknown)?;
+    let servers = session
+        .set_config_server_info(&mut warnings)
+        .map_err(unknown)?;
     let client = session.cluster_config_client().map_err(unknown)?;
     let test_handler = session.set_config_http_handler();
     let post = |url: &str, body: String| client.post(url, body);
@@ -235,7 +241,9 @@ fn compact_table_tiflash_exec<S: BuildSession>(
     compact: &tidb_ast::CompactTableStmt,
 ) -> Result<StmtOutput, DriverError> {
     let ctx = crate::stmt_ctx_build::ResetContextOfStmt::statement_context(session, false);
-    let current_db = crate::sessionctx::SessionContext::session_vars(session).current_db.clone();
+    let current_db = crate::sessionctx::SessionContext::session_vars(session)
+        .current_db
+        .clone();
     let result = crate::import_into::ImportIntoSession::with_planning_catalog(session, |catalog| {
         crate::compact_table::build_compact_table(compact, catalog, &current_db, &ctx)
     });
@@ -257,10 +265,9 @@ pub fn show_next_row_id_exec<S: BuildSession>(
         .map(|(name, column)| {
             (
                 name.names.column.original.clone(),
-                column
-                    .ret_type
-                    .clone()
-                    .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Varchar)),
+                column.ret_type.clone().unwrap_or_else(|| {
+                    tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Varchar)
+                }),
             )
         })
         .collect();

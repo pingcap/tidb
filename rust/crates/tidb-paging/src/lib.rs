@@ -77,7 +77,10 @@ pub fn calculate_seek_cnt(expect_cnt: u64) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{calculate_seek_cnt, grow_paging_size, MAX_PAGING_SIZE_SHIFT, MIN_ALLOWED_MAX_PAGING_SIZE, MIN_PAGING_SIZE, PAGING_GROWING_SUM, PAGING_SIZE_GROW};
+    use super::{
+        calculate_seek_cnt, grow_paging_size, MAX_PAGING_SIZE_SHIFT, MIN_ALLOWED_MAX_PAGING_SIZE,
+        MIN_PAGING_SIZE, PAGING_GROWING_SUM, PAGING_SIZE_GROW,
+    };
 
     fn assert_in_delta(actual: f64, expected: f64, delta: f64) {
         assert!(

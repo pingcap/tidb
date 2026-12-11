@@ -111,7 +111,9 @@ mod tests {
     #[test]
     fn start_without_etcd_fails_like_go() {
         assert_eq!(
-            start_owner_manager("owner-mgr-no-etcd", || Ok(None)).err().as_deref(),
+            start_owner_manager("owner-mgr-no-etcd", || Ok(None))
+                .err()
+                .as_deref(),
             Some("etcd client is nil, maybe the server is not started with PD")
         );
         assert!(get_owner_manager("owner-mgr-no-etcd").is_none());

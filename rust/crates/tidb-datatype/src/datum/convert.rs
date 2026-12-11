@@ -19,8 +19,8 @@
 //! aggregate-side opaque-JSON rule of `getRealJSONValue`
 //! (`pkg/executor/aggfuncs/func_json_objectagg.go`).
 
-use crate::CollationCollator;
 use crate::convert::decimal_conversion_error;
+use crate::CollationCollator;
 use std::cmp::Ordering;
 
 use super::{decimal_from_bytes, Datum, DatumStringError, DatumValueError};
@@ -492,11 +492,17 @@ mod tests {
     #[test]
     fn to_bool_reads_the_numeric_prefix_of_non_utf8_bytes() {
         assert_eq!(
-            Datum::new_bytes_datum(b"\xb5\xeb\x2d").to_bool().unwrap().value,
+            Datum::new_bytes_datum(b"\xb5\xeb\x2d")
+                .to_bool()
+                .unwrap()
+                .value,
             0
         );
         assert_eq!(
-            Datum::new_bytes_datum(b" 830\x88\x01").to_bool().unwrap().value,
+            Datum::new_bytes_datum(b" 830\x88\x01")
+                .to_bool()
+                .unwrap()
+                .value,
             1
         );
         let string = Datum::String(crate::StringDatum::new(

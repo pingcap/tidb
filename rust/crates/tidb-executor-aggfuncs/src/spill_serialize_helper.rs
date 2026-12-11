@@ -101,7 +101,11 @@ impl SerializeHelper {
     }
 
     /// Go `serializePartialResult4SumInt64`.
-    pub(crate) fn serialize_partial_result_4_sum_int64(&mut self, val: i64, not_null_row_count: i64) -> &[u8] {
+    pub(crate) fn serialize_partial_result_4_sum_int64(
+        &mut self,
+        val: i64,
+        not_null_row_count: i64,
+    ) -> &[u8] {
         self.buf.clear();
         util::serialize_i64(val, &mut self.buf);
         util::serialize_i64(not_null_row_count, &mut self.buf);
@@ -109,7 +113,11 @@ impl SerializeHelper {
     }
 
     /// Go `serializePartialResult4SumUint64`.
-    pub(crate) fn serialize_partial_result_4_sum_uint64(&mut self, val: u64, not_null_row_count: i64) -> &[u8] {
+    pub(crate) fn serialize_partial_result_4_sum_uint64(
+        &mut self,
+        val: u64,
+        not_null_row_count: i64,
+    ) -> &[u8] {
         self.buf.clear();
         util::serialize_u64(val, &mut self.buf);
         util::serialize_i64(not_null_row_count, &mut self.buf);
@@ -117,7 +125,11 @@ impl SerializeHelper {
     }
 
     /// Go `serializePartialResult4AvgDecimal`.
-    pub(crate) fn serialize_partial_result_4_avg_decimal(&mut self, sum: &tidb_datatype::MyDecimal, count: i64) -> &[u8] {
+    pub(crate) fn serialize_partial_result_4_avg_decimal(
+        &mut self,
+        sum: &tidb_datatype::MyDecimal,
+        count: i64,
+    ) -> &[u8] {
         self.buf.clear();
         util::serialize_my_decimal(sum, &mut self.buf);
         util::serialize_i64(count, &mut self.buf);
@@ -142,7 +154,10 @@ impl SerializeHelper {
     /// Go `serializePartialResult4GroupConcat`
     /// (`serializeBasePartialResult4GroupConcat`): whether a buffer exists,
     /// then its bytes.
-    pub(crate) fn serialize_partial_result_4_group_concat(&mut self, buffer: Option<&[u8]>) -> &[u8] {
+    pub(crate) fn serialize_partial_result_4_group_concat(
+        &mut self,
+        buffer: Option<&[u8]>,
+    ) -> &[u8] {
         self.buf.clear();
         util::serialize_bool(buffer.is_some(), &mut self.buf);
         if let Some(buffer) = buffer {
@@ -153,7 +168,10 @@ impl SerializeHelper {
 
     /// Go `serializePartialResult4JsonArrayagg`: each entry's interface
     /// encoding.
-    pub(crate) fn serialize_partial_result_4_json_arrayagg(&mut self, value: &crate::func_json_arrayagg::PartialResult4JsonArrayagg) -> &[u8] {
+    pub(crate) fn serialize_partial_result_4_json_arrayagg(
+        &mut self,
+        value: &crate::func_json_arrayagg::PartialResult4JsonArrayagg,
+    ) -> &[u8] {
         self.buf.clear();
         for value in &value.entries {
             crate::func_json_objectagg::serialize_interface(value, &mut self.buf);
@@ -163,7 +181,10 @@ impl SerializeHelper {
 
     /// Go `serializePartialResult4JsonObjectAgg`: each key, then its value's
     /// interface encoding.
-    pub(crate) fn serialize_partial_result_4_json_object_agg(&mut self, value: &crate::func_json_objectagg::PartialResult4JsonObjectAgg) -> &[u8] {
+    pub(crate) fn serialize_partial_result_4_json_object_agg(
+        &mut self,
+        value: &crate::func_json_objectagg::PartialResult4JsonObjectAgg,
+    ) -> &[u8] {
         self.buf.clear();
         for (key, value) in value.entries.iter() {
             util::serialize_string(key, &mut self.buf);
@@ -173,7 +194,11 @@ impl SerializeHelper {
     }
 
     /// Go `serializeInt64Set`: the count, then each value.
-    pub(crate) fn serialize_int64_set(&mut self, len: usize, values: impl Iterator<Item = i64>) -> &[u8] {
+    pub(crate) fn serialize_int64_set(
+        &mut self,
+        len: usize,
+        values: impl Iterator<Item = i64>,
+    ) -> &[u8] {
         self.buf.clear();
         util::serialize_int(len as isize, &mut self.buf);
         for val in values {
@@ -183,7 +208,11 @@ impl SerializeHelper {
     }
 
     /// Go `serializeFloat64Set`.
-    pub(crate) fn serialize_float64_set(&mut self, len: usize, values: impl Iterator<Item = f64>) -> &[u8] {
+    pub(crate) fn serialize_float64_set(
+        &mut self,
+        len: usize,
+        values: impl Iterator<Item = f64>,
+    ) -> &[u8] {
         self.buf.clear();
         util::serialize_int(len as isize, &mut self.buf);
         for val in values {
@@ -224,7 +253,10 @@ impl SerializeHelper {
     }
 
     /// Go `serializePartialResult4VarPopFloat64`.
-    pub(crate) fn serialize_partial_result_4_var_pop_float64(&mut self, value: &crate::func_varpop::PartialResult4VarPopFloat64) -> &[u8] {
+    pub(crate) fn serialize_partial_result_4_var_pop_float64(
+        &mut self,
+        value: &crate::func_varpop::PartialResult4VarPopFloat64,
+    ) -> &[u8] {
         self.buf.clear();
         util::serialize_i64(value.count, &mut self.buf);
         util::serialize_f64(value.sum, &mut self.buf);

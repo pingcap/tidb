@@ -28,8 +28,8 @@ use tidb_jemalloc as _;
 
 use std::sync::LazyLock;
 
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 use tidb_dbterror::CLASS_DDL;
 use tidb_dbterror::CLASS_EXECUTOR;
@@ -515,12 +515,18 @@ mod redaction_tests {
             (RedactionMode::Marker, "\u{2039}test-value\u{203a}"),
         ] {
             set_redaction_mode(mode);
-            let error = super::ERR_TRUNCATE_WRONG_INSERT_VALUE
-                .fast_gen_by_args(&["datetime".into(), "test-value".into(), "d".into(), 2.into()]);
+            let error = super::ERR_TRUNCATE_WRONG_INSERT_VALUE.fast_gen_by_args(&[
+                "datetime".into(),
+                "test-value".into(),
+                "d".into(),
+                2.into(),
+            ]);
             set_redaction_mode(RedactionMode::Disabled);
             assert_eq!(
                 error.to_string(),
-                format!("[table:1292]Incorrect datetime value: '{want_value}' for column 'd' at row 2"),
+                format!(
+                    "[table:1292]Incorrect datetime value: '{want_value}' for column 'd' at row 2"
+                ),
                 "{mode:?}"
             );
         }

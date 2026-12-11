@@ -474,8 +474,7 @@ impl Default for Config {
     }
 }
 
-static TIKV_CONFIG_GEN: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(1);
+static TIKV_CONFIG_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn global_config() -> &'static RwLock<std::sync::Arc<Config>> {
     static GLOBAL_CONFIG: OnceLock<RwLock<std::sync::Arc<Config>>> = OnceLock::new();
@@ -711,7 +710,10 @@ mod tls_tikv_config_tests {
         })
         .join()
         .unwrap();
-        assert_eq!(with_global_config(|c| c.tikv_client.max_batch_size), expected);
+        assert_eq!(
+            with_global_config(|c| c.tikv_client.max_batch_size),
+            expected
+        );
         assert_eq!(get_global_config().tikv_client.max_batch_size, expected);
         store_global_config(orig);
     }

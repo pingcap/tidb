@@ -20,20 +20,13 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
-use tidb_datatype::{
-    FieldType,
-    UNSPECIFIED_LENGTH, VAR_STORAGE_LEN,
-};
+use tidb_datatype::{FieldType, UNSPECIFIED_LENGTH, VAR_STORAGE_LEN};
 use tidb_model::table_info::TableInfo;
-use tidb_stats::cmsketch::{
-    CmsSketch, TopN,
-};
+use tidb_stats::cmsketch::{CmsSketch, TopN};
 use tidb_stats::histogram::Histogram;
 use tidb_stats::{
-    ColAndIdxExistenceMap, Column, ColumnInfo, HistColl, Index, StatsLoadedStatus,
-    Table,
+    ColAndIdxExistenceMap, Column, ColumnInfo, HistColl, Index, StatsLoadedStatus, Table,
 };
-
 
 /// One `mysql.stats_meta` row consumed by the information-schema size reader.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -263,7 +256,6 @@ impl ClusterTableStats {
     /// than cached independently.
     #[must_use]
     pub fn to_statistics_table(&self, table_info: &TableInfo) -> Arc<Table> {
-
         let row_count = stats_meta_count_as_go_int64(self.row_count);
         let stats_version = self
             .columns

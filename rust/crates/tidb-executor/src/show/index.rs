@@ -104,7 +104,11 @@ pub fn show_index_rows(
                 position + 1,
                 // Go `fetchShowIndex`: a hidden expression-index column is
                 // named by the STRING "NULL" (not SQL NULL).
-                Some(if expression.is_none() { column_name.as_str() } else { "NULL" }),
+                Some(if expression.is_none() {
+                    column_name.as_str()
+                } else {
+                    "NULL"
+                }),
                 column_ndv(column.read().id),
                 expression,
                 nullable,

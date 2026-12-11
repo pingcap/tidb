@@ -14,8 +14,6 @@
 
 //! Go NestedLoopApplyExec: reopen a built inner executor after rebinding
 //! correlated datum cells; tuple semantics belong to the shared Joiner.
-use tidb_executor_internal_applycache::ApplyCache;
-use tidb_executor_join::joiner::{Joiner, NAAJType};
 use crate::ExecError;
 use crate::Executor;
 use crate::ExecutorMeta;
@@ -28,6 +26,8 @@ use tidb_chunk::{
     list::List,
 };
 use tidb_datatype::FieldType;
+use tidb_executor_internal_applycache::ApplyCache;
+use tidb_executor_join::joiner::{Joiner, NAAJType};
 use tidb_expr::{column::CorrelatedColumn, expression::Expression, schema::Schema};
 use tidb_memory::Tracker;
 
@@ -195,30 +195,33 @@ impl NestedLoopApplyExec {
             self.new_inner_rows()
         };
         rows.list.reset();
-        let result: Result<(), ExecError> = tidb_driver_error::panic_recovery::recover_executor_panic(|| {
-            self.inner.open()?;
-            loop {
-                self.inner.next(&mut self.inner_chunk)?;
-                if self.inner_chunk.num_rows() == 0 {
-                    return Ok(());
-                }
-                self.inner_selected = tidb_expr::evaluator::vectorized_filter(
-                    &self.context,
-                    self.context.enable_vectorized_expression(),
-                    &self.inner_filter,
-                    &self.inner_chunk,
-                    std::mem::take(&mut self.inner_selected),
-                )?;
-                for row in 0..self.inner_chunk.num_rows() {
-                    let row = self.inner_chunk.get_row(row);
-                    if self.inner_selected[row.idx()] {
-                        rows.list.append_row(row);
+        let result: Result<(), ExecError> =
+            tidb_driver_error::panic_recovery::recover_executor_panic(|| {
+                self.inner.open()?;
+                loop {
+                    self.inner.next(&mut self.inner_chunk)?;
+                    if self.inner_chunk.num_rows() == 0 {
+                        return Ok(());
                     }
+                    self.inner_selected = tidb_expr::evaluator::vectorized_filter(
+                        &self.context,
+                        self.context.enable_vectorized_expression(),
+                        &self.inner_filter,
+                        &self.inner_chunk,
+                        std::mem::take(&mut self.inner_selected),
+                    )?;
+                    for row in 0..self.inner_chunk.num_rows() {
+                        let row = self.inner_chunk.get_row(row);
+                        if self.inner_selected[row.idx()] {
+                            rows.list.append_row(row);
+                        }
+                    }
+                    self.memory.check().map_err(ExecError::from)?;
                 }
-                self.memory.check().map_err(ExecError::from)?;
-            }
-        });
-        if let Err(error) = tidb_driver_error::panic_recovery::recover_executor_panic(|| self.inner.close()) {
+            });
+        if let Err(error) =
+            tidb_driver_error::panic_recovery::recover_executor_panic(|| self.inner.close())
+        {
             eprintln!("Apply inner close: {error:?}");
         }
         result?;
@@ -232,10 +235,16 @@ impl NestedLoopApplyExec {
     /// Go `chunk.NewListWithMemTracker(RetTypes(InnerExec), InitCap,
     /// MaxChunkSize, InnerList.GetMemTracker())`.
     fn new_inner_rows(&self) -> InnerRows {
-        let (types, init_cap, max_chunk_size) =
-            (self.inner.ret_field_types(), self.meta.init_cap(), self.meta.max_chunk_size());
+        let (types, init_cap, max_chunk_size) = (
+            self.inner.ret_field_types(),
+            self.meta.init_cap(),
+            self.meta.max_chunk_size(),
+        );
         let list = List::new_list_with_mem_tracker(
-            types, init_cap, max_chunk_size, Arc::clone(&self.inner_list_tracker),
+            types,
+            init_cap,
+            max_chunk_size,
+            Arc::clone(&self.inner_list_tracker),
         );
         InnerRows { list }
     }

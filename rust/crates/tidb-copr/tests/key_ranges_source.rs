@@ -13,9 +13,9 @@
 
 //! Direct source tests for `pkg/store/copr/key_ranges_test.go`.
 
+use tidb_copr::key_ranges::KeyRanges;
 use tidb_kv::Key;
 use tidb_kv::KeyRange;
-use tidb_copr::key_ranges::KeyRanges;
 
 fn key(value: &str) -> Key {
     Key::from_bytes(value.as_bytes())

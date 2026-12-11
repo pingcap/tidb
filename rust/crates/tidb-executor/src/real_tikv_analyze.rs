@@ -26,29 +26,32 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tidb_mysql::errors::SqlError;
+use tidb_sqlkiller::SqlKiller;
 use tidb_stats::row_sample_collector::get_adjusted_sample_rate;
 use tidb_stats_handle_globalstats::global_stats::GlobalStatsInfo;
-use tidb_store_driver_txn::transaction::StoreClient;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
-use tidb_sqlkiller::SqlKiller;
+use tidb_store_driver_txn::transaction::StoreClient;
 
-use crate::cluster_analyze::{analyze_independent_index_with_progress, AnalyzeError, AnalyzeStatement};
+pub use crate::analyze::sample_rate_reason;
+use crate::cluster_analyze::{
+    analyze_independent_index_with_progress, AnalyzeError, AnalyzeStatement,
+};
+use tidb_pdhelper::ApproximateTableCountProvider;
 use tidb_planner::plan_builder::analyze::{
     Analyze, AnalyzeColumnsTask, AnalyzeIndexTask, AnalyzeOptionType, AnalyzeOpts, AnalyzeTableID,
 };
+use tidb_sqlescape::SqlArg;
 use tidb_stats_handle_storage::save::{AnalyzeResults as AnalyzeResults_, STATS_VERSION_2};
 use tidb_stats_handle_storage::stats_read_writer::{self, StatsSessionPool};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
-use tidb_sqlescape::SqlArg;
 use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
-pub use crate::analyze::sample_rate_reason;
-use tidb_pdhelper::ApproximateTableCountProvider;
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 const ANALYZE_JOB_MAX_DELTA: i64 = 10_000_000;
 const ANALYZE_JOB_DUMP_INTERVAL: Duration = Duration::from_secs(5);
 
-
-pub use tidb_stats_handle_types::analyze_jobs::{AnalyzeJobKind, AnalyzeJobLifecycle, AnalyzeJobSpec};
+pub use tidb_stats_handle_types::analyze_jobs::{
+    AnalyzeJobKind, AnalyzeJobLifecycle, AnalyzeJobSpec,
+};
 
 /// Go `statistics.AnalyzeProgress`: progress writes are throttled by both a
 /// row threshold and elapsed time, while finish consumes the residual count.
@@ -129,7 +132,12 @@ impl AnalyzeJobHandle {
         }
     }
 
-    pub(crate) fn finish(&self, jobs: &dyn AnalyzeJobLifecycle, failure: Option<&str>, kind: AnalyzeJobKind) {
+    pub(crate) fn finish(
+        &self,
+        jobs: &dyn AnalyzeJobLifecycle,
+        failure: Option<&str>,
+        kind: AnalyzeJobKind,
+    ) {
         if let Some(id) = self.id {
             jobs.finish(id, self.progress.residual(), failure, kind);
         }
@@ -143,7 +151,12 @@ impl AnalyzeJobHandle {
 pub fn analyze_col_task_tables(plan: &Analyze) -> Vec<(String, String)> {
     plan.col_tasks
         .iter()
-        .map(|task| (task.analyze_info.db_name.clone(), task.analyze_info.table_name.clone()))
+        .map(|task| {
+            (
+                task.analyze_info.db_name.clone(),
+                task.analyze_info.table_name.clone(),
+            )
+        })
         .collect()
 }
 
@@ -211,16 +224,29 @@ fn build_analyze_sampling_pushdown<'a>(
     notes: &mut Vec<(bool, u16, String)>,
 ) -> Result<AnalyzeTask<'a>, ClusterAnalyzeError> {
     let info = &task.analyze_info;
-    let opts = info.v2_options.as_ref().map_or(&plan.opts, |options| &options.filled_opts);
+    let opts = info
+        .v2_options
+        .as_ref()
+        .map_or(&plan.opts, |options| &options.filled_opts);
     let mut snapshot = snapshot;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/injectAnalyzeSnapshot", |val| {
-        snapshot = val.int() as u64;
-    });
-    let (count, modify_count, no_meta) = stats_meta_count_and_modify_count(stats_pool, info.table_id.get_statistics_id())?;
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/executor/injectAnalyzeSnapshot",
+        |val| {
+            snapshot = val.int() as u64;
+        },
+    );
+    let (count, modify_count, no_meta) =
+        stats_meta_count_and_modify_count(stats_pool, info.table_id.get_statistics_id())?;
     let realtime_count = (!no_meta).then_some(count);
     let (mut count, mut modify_count) = (count, modify_count);
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/injectBaseCount", |val| count = val.int());
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/injectBaseModifyCount", |val| modify_count = val.int());
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/executor/injectBaseCount",
+        |val| count = val.int(),
+    );
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/executor/injectBaseModifyCount",
+        |val| modify_count = val.int(),
+    );
     let mut options = analyze_options_of(opts);
     if options.num_samples == 0 && options.sample_rate.is_none() {
         // Go `getAdjustedSampleRate`.
@@ -229,10 +255,15 @@ fn build_analyze_sampling_pushdown<'a>(
         let pseudo_cacheable = tbl_info.temp_table_type == tidb_model::TempTableType::NONE
             && !tidb_filter::is_system_schema(&tidb_hack::go_to_lower(&info.db_name));
         let realtime_count = stats
-            .get_physical_table_stats(physical_id, tbl_info.partition.is_some(), pseudo_cacheable, || {
-                tidb_stats::pseudo_table(&tbl_info, false, true)
-            })
-            .map_or(tidb_stats::PSEUDO_ROW_COUNT, |cached| cached.hist_coll.realtime_count);
+            .get_physical_table_stats(
+                physical_id,
+                tbl_info.partition.is_some(),
+                pseudo_cacheable,
+                || tidb_stats::pseudo_table(&tbl_info, false, true),
+            )
+            .map_or(tidb_stats::PSEUDO_ROW_COUNT, |cached| {
+                cached.hist_coll.realtime_count
+            });
         let (rate, reason) = automatic_sample_rate(
             Some(realtime_count),
             approximate_counts,
@@ -283,8 +314,12 @@ fn build_analyze_sampling_pushdown<'a>(
     statement.schema = info.db_name.clone();
     statement.table = info.table_name.clone();
     statement.options = options;
-    let selected_columns =
-        (!task.all_columns).then(|| task.cols_info.iter().map(|column| column.read().id).collect::<HashSet<_>>());
+    let selected_columns = (!task.all_columns).then(|| {
+        task.cols_info
+            .iter()
+            .map(|column| column.read().id)
+            .collect::<HashSet<_>>()
+    });
     let job = AnalyzeJobSpec {
         schema: info.db_name.clone(),
         table: info.table_name.clone(),
@@ -325,8 +360,13 @@ fn choose_ndv_rate(
     approximate_count: impl FnOnce() -> f64,
     notes: &mut Vec<(bool, u16, String)>,
 ) -> (f64, bool) {
-    let threshold = tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(std::sync::atomic::Ordering::SeqCst);
-    let mut rate = f64::from_bits(opts.get(&AnalyzeOptionType::NdvRate).copied().unwrap_or_default());
+    let threshold =
+        tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(std::sync::atomic::Ordering::SeqCst);
+    let mut rate = f64::from_bits(
+        opts.get(&AnalyzeOptionType::NdvRate)
+            .copied()
+            .unwrap_or_default(),
+    );
     // 1 NDVRATE reads every row whatever the row count, so skip the PD lookup.
     if threshold == 0 || rate >= 1.0 {
         return (1.0, false);
@@ -343,7 +383,10 @@ fn choose_ndv_rate(
         rate = MIN_NDV_RATE.max(threshold as f64 / rows);
     }
     let mut needed = sample_rate;
-    let samples = opts.get(&AnalyzeOptionType::NumSamples).copied().unwrap_or_default();
+    let samples = opts
+        .get(&AnalyzeOptionType::NumSamples)
+        .copied()
+        .unwrap_or_default();
     if samples > 0 {
         needed = (samples as f64 / rows).min(1.0);
     }
@@ -376,7 +419,8 @@ fn choose_ndv_rate(
 /// than `tidb_analyze_sampled_ndv_threshold` rows.
 fn warn_unused_ndv_rate(warnings: &mut Vec<(u16, String)>, tasks: &[AnalyzeTask<'_>]) {
     // Zero turns sampled NDV off, so skip the warning.
-    let threshold = tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(std::sync::atomic::Ordering::SeqCst);
+    let threshold =
+        tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(std::sync::atomic::Ordering::SeqCst);
     if threshold == 0 {
         return;
     }
@@ -426,7 +470,10 @@ fn build_analyze_index_pushdown<'a>(
             schema: info.db_name.clone(),
             table: info.table_name.clone(),
             partition: info.partition_name.clone(),
-            job_info: format!("{auto_analyze}analyze index {}", task.index_info.read().name.original()),
+            job_info: format!(
+                "{auto_analyze}analyze index {}",
+                task.index_info.read().name.original()
+            ),
         },
         statement,
         selected_columns: None,
@@ -454,7 +501,11 @@ fn prepare_analyze_columns_job_info(
     let indexes = &task.indexes;
     if !indexes.is_empty() {
         if indexes.len() < tbl_info.indices.len() {
-            b.push_str(if indexes.len() > 1 { " indexes " } else { " index " });
+            b.push_str(if indexes.len() > 1 {
+                " indexes "
+            } else {
+                " index "
+            });
             b.push_str(
                 &indexes
                     .iter()
@@ -484,7 +535,11 @@ fn prepare_analyze_columns_job_info(
             })
             .collect::<Vec<_>>();
         if filtered_cols.len() < tbl_info.get_non_temp_columns().len() {
-            b.push_str(if cols.len() > 1 { " columns " } else { " column " });
+            b.push_str(if cols.len() > 1 {
+                " columns "
+            } else {
+                " column "
+            });
             b.push_str(
                 &filtered_cols
                     .iter()
@@ -496,14 +551,23 @@ fn prepare_analyze_columns_job_info(
             b.push_str(" all columns");
         }
     }
-    b.push_str(&format!(" with {} buckets, {} topn, ", options.num_buckets, options.num_topn));
+    b.push_str(&format!(
+        " with {} buckets, {} topn, ",
+        options.num_buckets, options.num_topn
+    ));
     if options.num_samples != 0 {
         b.push_str(&format!("{} samples", options.num_samples));
     } else {
-        b.push_str(&format!("{} samplerate", options.sample_rate.unwrap_or(1.0)));
+        b.push_str(&format!(
+            "{} samplerate",
+            options.sample_rate.unwrap_or(1.0)
+        ));
     }
     if let Some(rate) = options.ndv_rate {
-        b.push_str(&format!(", {} ndvrate", tidb_goruntime::go_strconv::format_float(rate, b'g', -1, 64)));
+        b.push_str(&format!(
+            ", {} ndvrate",
+            tidb_goruntime::go_strconv::format_float(rate, b'g', -1, 64)
+        ));
     }
     b
 }
@@ -539,7 +603,10 @@ fn automatic_sample_rate(
 pub fn save_analyze_options(
     stats_pool: &dyn StatsSessionPool,
     vars: &AnalyzeStatement,
-    options_map: &std::collections::BTreeMap<i64, tidb_planner::plan_builder::analyze::V2AnalyzeOptions>,
+    options_map: &std::collections::BTreeMap<
+        i64,
+        tidb_planner::plan_builder::analyze::V2AnalyzeOptions,
+    >,
 ) -> Result<(), SqlQueryError> {
     if !vars.persist_options || options_map.is_empty() {
         return Ok(());
@@ -566,14 +633,19 @@ pub fn save_analyze_options(
     let mut args = Vec::with_capacity(to_save.len() * 8);
     // Go `writeSavedAnalyzeOption`: an option the statement did not set
     // writes the column DEFAULT, which the reader treats as unset.
-    let mut write_option = |sql: &mut String, args: &mut Vec<SqlArg>, raw: &AnalyzeOpts, opt_type: AnalyzeOptionType| {
+    let mut write_option = |sql: &mut String,
+                            args: &mut Vec<SqlArg>,
+                            raw: &AnalyzeOpts,
+                            opt_type: AnalyzeOptionType| {
         let Some(value) = raw.get(&opt_type) else {
             sql.push_str("DEFAULT");
             return;
         };
         sql.push_str("%?");
         args.push(match opt_type {
-            AnalyzeOptionType::SampleRate | AnalyzeOptionType::NdvRate => SqlArg::Float64(f64::from_bits(*value)),
+            AnalyzeOptionType::SampleRate | AnalyzeOptionType::NdvRate => {
+                SqlArg::Float64(f64::from_bits(*value))
+            }
             _ => SqlArg::Unsigned(*value),
         });
     };
@@ -766,25 +838,36 @@ fn get_locked_table_and_partition_ids(
     let tid_and_pids = tasks
         .iter()
         .flat_map(|task| {
-            std::iter::once(task.table_id.table_id)
-                .chain(task.table_id.is_partition_table().then_some(task.table_id.partition_id))
+            std::iter::once(task.table_id.table_id).chain(
+                task.table_id
+                    .is_partition_table()
+                    .then_some(task.table_id.partition_id),
+            )
         })
         .collect::<Vec<_>>();
     let mut locked = std::collections::BTreeSet::new();
     stats_pool
         .call_with_sctx(
             &mut |sctx| {
-                locked = tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx)?;
+                locked =
+                    tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx)?;
                 Ok(())
             },
             &[],
         )
         .map_err(ClusterAnalyzeError::Sql)?;
-    Ok(tidb_stats_handle_lockstats::lock_stats::get_locked_tables(&locked, tid_and_pids))
+    Ok(tidb_stats_handle_lockstats::lock_stats::get_locked_tables(
+        &locked,
+        tid_and_pids,
+    ))
 }
 
 /// Go `warnLockedTableMsg`.
-fn warn_locked_table_msg(warnings: &mut Vec<(u16, String)>, need_analyze_table_cnt: usize, skipped_tables: &[String]) {
+fn warn_locked_table_msg(
+    warnings: &mut Vec<(u16, String)>,
+    need_analyze_table_cnt: usize,
+    skipped_tables: &[String],
+) {
     if skipped_tables.is_empty() {
         return;
     }
@@ -803,7 +886,9 @@ fn warn_locked_table_msg(warnings: &mut Vec<(u16, String)>, need_analyze_table_c
 
 /// Go `errors.New(err.Error())` for a job's failure text.
 fn interrupted() -> ClusterAnalyzeError {
-    ClusterAnalyzeError::Mysql(tidb_terror::MysqlError::from_terror(&tidb_exeerrors::ERR_QUERY_INTERRUPTED))
+    ClusterAnalyzeError::Mysql(tidb_terror::MysqlError::from_terror(
+        &tidb_exeerrors::ERR_QUERY_INTERRUPTED,
+    ))
 }
 
 /// What one statement's `AnalyzeExec` shares with its workers.
@@ -858,8 +943,13 @@ pub fn analyze_exec_next<S: StoreClient>(
         &mut report.build_diagnostics,
     )?;
     // Filter the locked tables.
-    let (tasks, need_analyze_table_cnt, skipped_tables) = filter_and_collect_tasks(tasks, stats_pool)?;
-    warn_locked_table_msg(&mut report.exec_warnings, need_analyze_table_cnt, &skipped_tables);
+    let (tasks, need_analyze_table_cnt, skipped_tables) =
+        filter_and_collect_tasks(tasks, stats_pool)?;
+    warn_locked_table_msg(
+        &mut report.exec_warnings,
+        need_analyze_table_cnt,
+        &skipped_tables,
+    );
     warn_unused_ndv_rate(&mut report.exec_warnings, &tasks);
     if tasks.is_empty() {
         return Ok(report);
@@ -872,7 +962,10 @@ pub fn analyze_exec_next<S: StoreClient>(
         }
     }
     // Go `AddNewAnalyzeJob`, once the workers wait for the tasks.
-    let handles = tasks.iter().map(|task| AnalyzeJobHandle::pending(jobs, &task.job)).collect();
+    let handles = tasks
+        .iter()
+        .map(|task| AnalyzeJobHandle::pending(jobs, &task.job))
+        .collect();
     let exec = AnalyzeExec {
         opener,
         stats_pool,
@@ -920,7 +1013,10 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                 ],
             ),
             None => tidb_stats_handle_logutil::stats_logger().info(
-                &format!("analyze table `{}`.`{}` has finished", job.schema, job.table),
+                &format!(
+                    "analyze table `{}`.`{}` has finished",
+                    job.schema, job.table
+                ),
                 &[
                     tidb_log::Field::new("partition", tidb_log::Value::Str(job.partition.clone())),
                     tidb_log::Field::new("job info", tidb_log::Value::Str(job.job_info.clone())),
@@ -942,7 +1038,9 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         // Go `errExitCh`: dropping the sender closes it.
         let (err_exit_tx, err_exit_rx) = crossbeam_channel::bounded::<()>(0);
         let err_exit_tx = Mutex::new(Some(err_exit_tx));
-        let taken = (0..self.tasks.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect::<Vec<_>>();
+        let taken = (0..self.tasks.len())
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect::<Vec<_>>();
         let mut global_stats_map = std::collections::BTreeMap::new();
         let handled = std::thread::scope(|scope| {
             let workers = (0..build_stats_concurrency)
@@ -977,9 +1075,11 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                 }
             }
             drop(task_tx);
-            let handled = handler
-                .join()
-                .unwrap_or_else(|_| Err(ClusterAnalyzeError::Other(ERR_ANALYZE_WORKER_PANIC.to_owned())));
+            let handled = handler.join().unwrap_or_else(|_| {
+                Err(ClusterAnalyzeError::Other(
+                    ERR_ANALYZE_WORKER_PANIC.to_owned(),
+                ))
+            });
             for worker in workers {
                 let _ = worker.join();
             }
@@ -988,9 +1088,9 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         // Go `Next`: "Preserve the original cancellation cause" when the
         // workers stopped on a kill the handler did not see.
         let handled = handled.and_then(|()| {
-            self.killer
-                .handle_signal()
-                .map_or(Ok(()), |error| Err(ClusterAnalyzeError::Killed(error.to_sql_error())))
+            self.killer.handle_signal().map_or(Ok(()), |error| {
+                Err(ClusterAnalyzeError::Killed(error.to_sql_error()))
+            })
         });
         if let Err(error) = handled {
             let failure = error.to_string();
@@ -1029,12 +1129,17 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                 self.finish(task, Some(&error.to_sql_error().message));
                 return;
             }
-            if matches!(err_exit_rx.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected)) {
+            if matches!(
+                err_exit_rx.try_recv(),
+                Err(crossbeam_channel::TryRecvError::Disconnected)
+            ) {
                 self.finish(task, Some(&interrupted().to_string()));
                 return;
             }
             let outcome = crate::analyze::panic_recovery::recover_analyze_panic(|| {
-                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/handleAnalyzeWorkerPanic");
+                tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/executor/handleAnalyzeWorkerPanic",
+                );
                 self.handles[task].start(self.jobs);
                 self.analyze_task(task)
             });
@@ -1047,7 +1152,9 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                         AnalyzeResults {
                             table_id,
                             task,
-                            err: Some(ClusterAnalyzeError::Other(panic.rendered_message().to_owned())),
+                            err: Some(ClusterAnalyzeError::Other(
+                                panic.rendered_message().to_owned(),
+                            )),
                             stats: None,
                             base_count: 0,
                             base_modify_count: 0,
@@ -1083,7 +1190,10 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             recv(err_exit_rx) -> _ => None,
         };
         if let Some(result) = dropped {
-            let failure = result.err.as_ref().map_or_else(|| interrupted().to_string(), ToString::to_string);
+            let failure = result
+                .err
+                .as_ref()
+                .map_or_else(|| interrupted().to_string(), ToString::to_string);
             self.finish(result.task, Some(&failure));
         }
     }
@@ -1098,10 +1208,14 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
     ) -> Result<(), ClusterAnalyzeError> {
         // The concurrency of saving partition-level stats does not exceed the
         // number of tasks.
-        let save_stats_concurrency = session.analyze_partition_concurrency.clamp(1, self.tasks.len());
+        let save_stats_concurrency = session
+            .analyze_partition_concurrency
+            .clamp(1, self.tasks.len());
         crate::analyze::panic_recovery::recover_analyze_panic(|| {
             if save_stats_concurrency <= 1 {
-                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/handleResultsErrorSingleThreadPanic");
+                tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/executor/handleResultsErrorSingleThreadPanic",
+                );
             }
             self.handle_results_error_with_concurrency(
                 build_stats_concurrency,
@@ -1113,7 +1227,9 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         })
         .unwrap_or_else(|panic| {
             tidb_stats_handle_logutil::stats_logger().error("analyze save stats panic", &[]);
-            Err(ClusterAnalyzeError::Other(panic.rendered_message().to_owned()))
+            Err(ClusterAnalyzeError::Other(
+                panic.rendered_message().to_owned(),
+            ))
         })
     }
 
@@ -1126,17 +1242,24 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         global_stats_map: &mut std::collections::BTreeMap<(i64, i64), GlobalStatsInfo>,
         results_rx: &crossbeam_channel::Receiver<AnalyzeResults>,
     ) -> Result<(), ClusterAnalyzeError> {
-        let (save_tx, save_rx) = crossbeam_channel::bounded::<AnalyzeResults>(save_stats_concurrency);
+        let (save_tx, save_rx) =
+            crossbeam_channel::bounded::<AnalyzeResults>(save_stats_concurrency);
         let (err_tx, err_rx) = crossbeam_channel::bounded::<String>(save_stats_concurrency);
         let analyze_snapshot = session.analyze_snapshot;
         let need_global_stats = session.dynamic_partition_prune;
         std::thread::scope(|scope| {
             let savers = (0..save_stats_concurrency)
                 .map(|_| {
-                    let worker = crate::analyze_worker::AnalyzeSaveStatsWorker::new(save_rx.clone(), err_tx.clone(), self.killer);
+                    let worker = crate::analyze_worker::AnalyzeSaveStatsWorker::new(
+                        save_rx.clone(),
+                        err_tx.clone(),
+                        self.killer,
+                    );
                     scope.spawn(tidb_cpuprofile::labels::inherit(move || {
                         worker.run(
-                            |results: &AnalyzeResults| self.save_analyze_result_to_storage(results, analyze_snapshot),
+                            |results: &AnalyzeResults| {
+                                self.save_analyze_result_to_storage(results, analyze_snapshot)
+                            },
                             |results: &AnalyzeResults, failure| self.finish(results.task, failure),
                         );
                     }))
@@ -1161,7 +1284,10 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                     continue;
                 }
                 handle_global_stats_map(need_global_stats, global_stats_map, &results);
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/analyzeBeforeSendToSaveResults", &mut ());
+                tidb_failpoint::inject_call(
+                    "github.com/pingcap/tidb/pkg/executor/analyzeBeforeSendToSaveResults",
+                    &mut (),
+                );
                 if let Err(crossbeam_channel::SendError(results)) = save_tx.send(results) {
                     self.finish(results.task, Some(&interrupted().to_string()));
                 }
@@ -1181,7 +1307,11 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
     }
 
     /// Go `statsHandle.SaveAnalyzeResultToStorage`.
-    fn save_analyze_result_to_storage(&self, results: &AnalyzeResults, analyze_snapshot: bool) -> Result<(), String> {
+    fn save_analyze_result_to_storage(
+        &self,
+        results: &AnalyzeResults,
+        analyze_snapshot: bool,
+    ) -> Result<(), String> {
         let Some(stats) = &results.stats else {
             return Ok(());
         };
@@ -1208,7 +1338,9 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         let progress = |count| self.handles[task].update(self.jobs, count);
         let outcome = match &self.tasks[task].kind {
             AnalyzeTaskKind::Col(col) => self.analyze_columns(&self.tasks[task], col, &progress),
-            AnalyzeTaskKind::Idx(idx) => self.analyze_index(&self.tasks[task], idx, &progress).map(|stats| (stats, 0, 0)),
+            AnalyzeTaskKind::Idx(idx) => self
+                .analyze_index(&self.tasks[task], idx, &progress)
+                .map(|stats| (stats, 0, 0)),
         };
         let for_mv_index_or_global_index = matches!(self.tasks[task].kind, AnalyzeTaskKind::Idx(_));
         match outcome {
@@ -1240,7 +1372,14 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         task: &AnalyzeTask<'_>,
         col: &AnalyzeColumnsTask,
         progress: &(dyn Fn(i64) + Sync),
-    ) -> Result<(tidb_stats_handle_storage::cluster_stats_load::ClusterTableStats, i64, i64), ClusterAnalyzeError> {
+    ) -> Result<
+        (
+            tidb_stats_handle_storage::cluster_stats_load::ClusterTableStats,
+            i64,
+            i64,
+        ),
+        ClusterAnalyzeError,
+    > {
         let statement = &task.statement;
         let sample_transaction = self
             .opener
@@ -1248,7 +1387,11 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             .map_err(|error| ClusterAnalyzeError::Other(error.to_string()))?;
         // Go `buildResp`: the build's snapshot under
         // `tidb_enable_analyze_snapshot`, else the latest data.
-        let sample_ts = if statement.analyze_snapshot { task.snapshot } else { sample_transaction.start_ts() };
+        let sample_ts = if statement.analyze_snapshot {
+            task.snapshot
+        } else {
+            sample_transaction.start_ts()
+        };
         let report = {
             let table = col.tbl_info.read();
             crate::cluster_analyze::sampling::analyze_table(
@@ -1285,13 +1428,18 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         task: &AnalyzeTask<'_>,
         idx: &AnalyzeIndexTask,
         progress: &(dyn Fn(i64) + Sync),
-    ) -> Result<tidb_stats_handle_storage::cluster_stats_load::ClusterTableStats, ClusterAnalyzeError> {
+    ) -> Result<tidb_stats_handle_storage::cluster_stats_load::ClusterTableStats, ClusterAnalyzeError>
+    {
         let statement = &task.statement;
         let transaction = self
             .opener
             .begin_read_only()
             .map_err(|error| ClusterAnalyzeError::Other(error.to_string()))?;
-        let start_ts = if statement.analyze_snapshot { task.snapshot } else { transaction.start_ts() };
+        let start_ts = if statement.analyze_snapshot {
+            task.snapshot
+        } else {
+            transaction.start_ts()
+        };
         let index = idx.index_info.read().clone();
         let report = analyze_independent_index_with_progress(
             self.opener,
@@ -1347,7 +1495,11 @@ fn handle_global_stats_map(
     for index in &stats.indexes {
         global_stats_map.insert(
             (table_id, index.id),
-            GlobalStatsInfo { is_index: true, hist_ids: vec![index.id], stats_version: STATS_VERSION_2 },
+            GlobalStatsInfo {
+                is_index: true,
+                hist_ids: vec![index.id],
+                stats_version: STATS_VERSION_2,
+            },
         );
     }
 }
@@ -1374,19 +1526,31 @@ fn stats_meta_count_and_modify_count(
 }
 
 /// The session-visible error of a cluster ANALYZE.
-pub fn cluster_analyze_error(error: ClusterAnalyzeError) -> tidb_store_driver_error::sql_query_error::SqlQueryError {
+pub fn cluster_analyze_error(
+    error: ClusterAnalyzeError,
+) -> tidb_store_driver_error::sql_query_error::SqlQueryError {
     match error {
         ClusterAnalyzeError::Analyze(error) => {
             let error = crate::DriverError::from(error).to_mysql_error();
             tidb_store_driver_error::sql_query_error::SqlQueryError::from(error)
         }
-        ClusterAnalyzeError::Undetermined(_) => tidb_store_driver_error::sql_query_error::SqlQueryError::result_undetermined(),
-        ClusterAnalyzeError::Commit(error) => tidb_store_driver_error::sql_query_error::lock_sql_error(&error),
-        ClusterAnalyzeError::Killed(error) => {
-            tidb_store_driver_error::sql_query_error::SqlQueryError::from(tidb_terror::MysqlError::from_sql_error(error))
+        ClusterAnalyzeError::Undetermined(_) => {
+            tidb_store_driver_error::sql_query_error::SqlQueryError::result_undetermined()
         }
-        ClusterAnalyzeError::Other(detail) => tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(detail),
-        ClusterAnalyzeError::Mysql(error) => tidb_store_driver_error::sql_query_error::SqlQueryError::from(error),
+        ClusterAnalyzeError::Commit(error) => {
+            tidb_store_driver_error::sql_query_error::lock_sql_error(&error)
+        }
+        ClusterAnalyzeError::Killed(error) => {
+            tidb_store_driver_error::sql_query_error::SqlQueryError::from(
+                tidb_terror::MysqlError::from_sql_error(error),
+            )
+        }
+        ClusterAnalyzeError::Other(detail) => {
+            tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(detail)
+        }
+        ClusterAnalyzeError::Mysql(error) => {
+            tidb_store_driver_error::sql_query_error::SqlQueryError::from(error)
+        }
         ClusterAnalyzeError::Sql(error) => error,
         // Returned through its callback before it gets here; the pool's own
         // conversion of an error it does not recognize.
@@ -1399,10 +1563,8 @@ pub fn cluster_analyze_error(error: ClusterAnalyzeError) -> tidb_store_driver_er
 #[cfg(test)]
 mod tests {
     use super::{
-        automatic_sample_rate,
-        AnalyzeJobKind, AnalyzeJobLifecycle,
-        AnalyzeJobProgress, AnalyzeJobSpec, ApproximateTableCountProvider,
-        ANALYZE_JOB_MAX_DELTA,
+        automatic_sample_rate, AnalyzeJobKind, AnalyzeJobLifecycle, AnalyzeJobProgress,
+        AnalyzeJobSpec, ApproximateTableCountProvider, ANALYZE_JOB_MAX_DELTA,
     };
     use std::thread;
     use std::time::Duration;
@@ -1509,7 +1671,6 @@ mod tests {
         assert_eq!(progress.residual(), 7);
     }
 
-
     #[test]
     fn the_commit_budget_is_minted_after_the_scan_not_before_it() {
         // Regression for the ANALYZE commit that reached prewrite with
@@ -1522,14 +1683,22 @@ mod tests {
         // {bt}MultiStatementTransaction::transaction_end_call{bt} already
         // does for sessions.
         let statement_budget = Duration::from_millis(50);
-        let inherited = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), statement_budget).0;
+        let inherited = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            statement_budget,
+        )
+        .0;
         // The sample of a deep table: far longer than one request's budget.
         thread::sleep(statement_budget * 3);
         assert!(
             inherited.err() == Some(tidb_gocontext::CtxError::DeadlineExceeded),
             "a context minted before the scan is exhausted by it"
         );
-        let commit_call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), statement_budget).0;
+        let commit_call = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            statement_budget,
+        )
+        .0;
         assert!(
             commit_call.err().is_none(),
             "the commit mints its own full budget at commit time"

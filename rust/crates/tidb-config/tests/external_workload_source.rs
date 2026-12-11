@@ -15,8 +15,8 @@
 //! Source tests for Go `pkg/config/config_test.go::TestExternalWorkloadValid`.
 
 use tidb_config::config_tree::new_config;
-use tidb_config_deploymode::Mode;
 use tidb_config::external_workload::ROLE_GCV2_WORKER;
+use tidb_config_deploymode::Mode;
 
 #[test]
 fn external_workload_valid_matches_source() {

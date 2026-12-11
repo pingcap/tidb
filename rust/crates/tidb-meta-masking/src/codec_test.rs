@@ -39,8 +39,7 @@ fn test_decode_masking_policy_audit_time_across_time_zones() {
         text("root"),
     ];
     let policy = decode_masking_policy_row(&row).unwrap();
-    let expected = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 3, 8, 2, 30, 0)
-        .unwrap()
+    let expected = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 3, 8, 2, 30, 0).unwrap()
         + chrono::Duration::microseconds(123_456);
     assert_eq!(policy.created_at, expected.fixed_offset());
     assert_eq!(policy.updated_at, expected.fixed_offset());
@@ -93,7 +92,10 @@ fn test_select_sql_and_restrict_ops_to_string() {
         select_sql(),
         "SELECT policy_id, policy_name, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by FROM mysql.tidb_masking_policy"
     );
-    assert_eq!(restrict_ops_to_string(MaskingPolicyRestrictOps::default()), "NONE");
+    assert_eq!(
+        restrict_ops_to_string(MaskingPolicyRestrictOps::default()),
+        "NONE"
+    );
     let mut ops = MaskingPolicyRestrictOps::default();
     assert!(ops.insert_name("ctas"));
     assert!(ops.insert_name("INSERT_INTO_SELECT"));

@@ -55,8 +55,8 @@ pub fn build_list_columns_values(
         // Go `checkPartitionColumnsUnique`, from
         // `checkPartitionDefinitionConstraints`.
         if dependency_names
-                .iter()
-                .any(|candidate: &String| candidate.go_lower_eq(name))
+            .iter()
+            .any(|candidate: &String| candidate.go_lower_eq(name))
         {
             return Err(tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_SAME_NAME_PARTITION_FIELD
@@ -127,8 +127,7 @@ pub fn build_list_columns_values(
                     )
                     .map_err(|_| {
                         tidb_terror::MysqlError::from_terror(
-                            &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE
-                                .gen_with_stack_by_args(&[]),
+                            &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[]),
                         )
                     })?;
                     // Go `checkListPartitionValue`.
@@ -167,17 +166,13 @@ pub fn build_list_columns_values(
     ))
 }
 
-fn set_default_partition(
-    slot: &mut Option<usize>,
-    ordinal: usize,
-) -> Result<(), MysqlError> {
+fn set_default_partition(slot: &mut Option<usize>, ordinal: usize) -> Result<(), MysqlError> {
     // A second DEFAULT is `ErrMultipleDefConstInListPart` from
     // `formatListPartitionValue` (`ddl/partition.go:2010`), which
     // `checkListPartitionValue` reaches.
     if slot.replace(ordinal).is_some() {
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_MULTIPLE_DEF_CONST_IN_LIST_PART
-                .gen_with_stack_by_args(&[]),
+            &tidb_dbterror::ERR_MULTIPLE_DEF_CONST_IN_LIST_PART.gen_with_stack_by_args(&[]),
         ));
     }
     Ok(())

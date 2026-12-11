@@ -18,8 +18,8 @@
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
-use tidb_datatype::{add_int64, add_uint64, sub_int64, sub_uint64, OverflowError};
 use tidb_datatype::Datum;
+use tidb_datatype::{add_int64, add_uint64, sub_int64, sub_uint64, OverflowError};
 use tidb_driver_error::ExecError;
 use tidb_set::Int64SetWithMemoryUsage;
 
@@ -67,13 +67,19 @@ pub struct BaseSumIntAggFunc {
 
 impl BaseSumIntAggFunc {
     /// Go `EvalInt`: the argument's bit pattern, `None` for NULL.
-    fn eval_int(&self, sctx: &AggFuncUpdateContext, row: Row<'_>) -> Result<Option<i64>, ExecError> {
-        Ok(match self.base.args[0].eval(sctx, row).map_err(ExecError::Eval)? {
-            Datum::Null => None,
-            Datum::Int(value) => Some(value),
-            Datum::UInt(value) => Some(value as i64),
-            _ => return Err(ExecError::internal("SUM_INT read a non-integer argument")),
-        })
+    fn eval_int(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        row: Row<'_>,
+    ) -> Result<Option<i64>, ExecError> {
+        Ok(
+            match self.base.args[0].eval(sctx, row).map_err(ExecError::Eval)? {
+                Datum::Null => None,
+                Datum::Int(value) => Some(value),
+                Datum::UInt(value) => Some(value as i64),
+                _ => return Err(ExecError::internal("SUM_INT read a non-integer argument")),
+            },
+        )
     }
 }
 
@@ -107,7 +113,11 @@ macro_rules! sum_int {
                 Ok(())
             }
 
-            fn input(&self, sctx: &AggFuncUpdateContext, row: Row<'_>) -> Result<Option<$val>, ExecError> {
+            fn input(
+                &self,
+                sctx: &AggFuncUpdateContext,
+                row: Row<'_>,
+            ) -> Result<Option<$val>, ExecError> {
                 Ok(self.0.eval_int(sctx, row)?.map(|$input| $from))
             }
         }
@@ -121,7 +131,12 @@ macro_rules! sum_int {
                 *partial::<$pr>(pr) = $pr::default();
             }
 
-            fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+            fn append_final_result_2_chunk(
+                &self,
+                _sctx: &AggFuncUpdateContext,
+                pr: &mut PartialResult,
+                chk: &mut Chunk,
+            ) -> Result<(), ExecError> {
                 let p = *partial::<$pr>(pr);
                 if p.not_null_row_count == 0 {
                     chk.append_null(self.0.base.ordinal);
@@ -131,7 +146,12 @@ macro_rules! sum_int {
                 Ok(())
             }
 
-            fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+            fn update_partial_result(
+                &self,
+                sctx: &AggFuncUpdateContext,
+                rows_in_group: &[Row<'_>],
+                pr: &mut PartialResult,
+            ) -> Result<i64, ExecError> {
                 let p = partial::<$pr>(pr);
                 for row in rows_in_group {
                     if let Some(value) = self.input(sctx, *row)? {
@@ -141,7 +161,12 @@ macro_rules! sum_int {
                 Ok(0)
             }
 
-            fn merge_partial_result(&self, _sctx: &AggFuncUpdateContext, src: &mut PartialResult, dst: &mut PartialResult) -> Result<i64, ExecError> {
+            fn merge_partial_result(
+                &self,
+                _sctx: &AggFuncUpdateContext,
+                src: &mut PartialResult,
+                dst: &mut PartialResult,
+            ) -> Result<i64, ExecError> {
                 let p1 = *partial::<$pr>(src);
                 let p2 = partial::<$pr>(dst);
                 if p1.not_null_row_count == 0 {
@@ -156,7 +181,12 @@ macro_rules! sum_int {
                 Ok(0)
             }
 
-            fn serialize_partial_result(&self, partial_result: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+            fn serialize_partial_result(
+                &self,
+                partial_result: &mut PartialResult,
+                chk: &mut Chunk,
+                spill_helper: &mut SerializeHelper,
+            ) {
                 let pr = *partial::<$pr>(partial_result);
                 let res_buf = spill_helper.$serialize(pr.val, pr.not_null_row_count);
                 chk.append_bytes(self.0.base.ordinal, res_buf);
@@ -166,7 +196,10 @@ macro_rules! sum_int {
                 deserialize_partial_result_common(src, self.0.base.ordinal, |helper| {
                     let (mut pr, mem_delta) = self.alloc_partial_result();
                     let (val, not_null_row_count) = helper.$deserialize()?;
-                    *partial::<$pr>(&mut pr) = $pr { val, not_null_row_count };
+                    *partial::<$pr>(&mut pr) = $pr {
+                        val,
+                        not_null_row_count,
+                    };
                     Some((pr, mem_delta))
                 })
             }
@@ -177,10 +210,20 @@ macro_rules! sum_int {
         }
 
         impl SlidingWindowAggFunc for $name {
-            fn slide<'a>(&self, sctx: &AggFuncUpdateContext, get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>, last_start: u64, last_end: u64, shift_start: u64, shift_end: u64, pr: &mut PartialResult) -> Result<(), ExecError> {
+            fn slide<'a>(
+                &self,
+                sctx: &AggFuncUpdateContext,
+                get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>,
+                last_start: u64,
+                last_end: u64,
+                shift_start: u64,
+                shift_end: u64,
+                pr: &mut PartialResult,
+            ) -> Result<(), ExecError> {
                 let p = partial::<$pr>(pr);
                 for i in 0..shift_start {
-                    let Some(value) = self.input(sctx, get_row(last_start.wrapping_add(i))?)? else {
+                    let Some(value) = self.input(sctx, get_row(last_start.wrapping_add(i))?)?
+                    else {
                         continue;
                     };
                     p.val = $sub(p.val, value).map_err(overflow)?;
@@ -226,7 +269,10 @@ macro_rules! sum_distinct_int {
         impl AggFunc for $name {
             fn alloc_partial_result(&self) -> (PartialResult, i64) {
                 let (val_set, set_size) = Int64SetWithMemoryUsage::new(std::iter::empty());
-                (Box::new(PartialResult4SumDistinctInt64 { val_set }), $size + set_size)
+                (
+                    Box::new(PartialResult4SumDistinctInt64 { val_set }),
+                    $size + set_size,
+                )
             }
 
             fn reset_partial_result(&self, pr: &mut PartialResult) {
@@ -234,7 +280,12 @@ macro_rules! sum_distinct_int {
                     Int64SetWithMemoryUsage::new(std::iter::empty()).0;
             }
 
-            fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+            fn update_partial_result(
+                &self,
+                sctx: &AggFuncUpdateContext,
+                rows_in_group: &[Row<'_>],
+                pr: &mut PartialResult,
+            ) -> Result<i64, ExecError> {
                 let p = partial::<PartialResult4SumDistinctInt64>(pr);
                 let mut mem_delta = 0;
                 for row in rows_in_group {
@@ -249,7 +300,12 @@ macro_rules! sum_distinct_int {
                 Ok(mem_delta)
             }
 
-            fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+            fn append_final_result_2_chunk(
+                &self,
+                _sctx: &AggFuncUpdateContext,
+                pr: &mut PartialResult,
+                chk: &mut Chunk,
+            ) -> Result<(), ExecError> {
                 let p = partial::<PartialResult4SumDistinctInt64>(pr);
                 if p.val_set.is_empty() {
                     chk.append_null(self.0.base.ordinal);
@@ -263,8 +319,17 @@ macro_rules! sum_distinct_int {
                 Ok(())
             }
 
-            fn merge_partial_result(&self, _sctx: &AggFuncUpdateContext, src: &mut PartialResult, dst: &mut PartialResult) -> Result<i64, ExecError> {
-                let source: Vec<i64> = partial::<PartialResult4SumDistinctInt64>(src).val_set.iter().copied().collect();
+            fn merge_partial_result(
+                &self,
+                _sctx: &AggFuncUpdateContext,
+                src: &mut PartialResult,
+                dst: &mut PartialResult,
+            ) -> Result<i64, ExecError> {
+                let source: Vec<i64> = partial::<PartialResult4SumDistinctInt64>(src)
+                    .val_set
+                    .iter()
+                    .copied()
+                    .collect();
                 let d = partial::<PartialResult4SumDistinctInt64>(dst);
                 let mut mem_delta = 0;
                 for key in source {
@@ -277,20 +342,31 @@ macro_rules! sum_distinct_int {
             }
 
             /// Go `SerializePartialResult`: `serializeInt64Set`.
-            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+            fn serialize_partial_result(
+                &self,
+                pr: &mut PartialResult,
+                chk: &mut Chunk,
+                spill_helper: &mut SerializeHelper,
+            ) {
                 let p = partial::<PartialResult4SumDistinctInt64>(pr);
-                let buf = spill_helper.serialize_int64_set(p.val_set.len(), p.val_set.iter().copied());
+                let buf =
+                    spill_helper.serialize_int64_set(p.val_set.len(), p.val_set.iter().copied());
                 chk.append_bytes(self.0.base.ordinal, buf);
             }
 
             /// Go `DeserializePartialResult` / `deserializeForSpill`.
             fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
-                crate::agg_func::deserialize_partial_result_common(src, self.0.base.ordinal, |helper| {
-                    let (mut pr, mem_delta) = self.alloc_partial_result();
-                    let p = partial::<PartialResult4SumDistinctInt64>(&mut pr);
-                    let data_mem_delta = helper.deserialize_int64_set(|val| p.val_set.insert(val))?;
-                    Some((pr, mem_delta + data_mem_delta))
-                })
+                crate::agg_func::deserialize_partial_result_common(
+                    src,
+                    self.0.base.ordinal,
+                    |helper| {
+                        let (mut pr, mem_delta) = self.alloc_partial_result();
+                        let p = partial::<PartialResult4SumDistinctInt64>(&mut pr);
+                        let data_mem_delta =
+                            helper.deserialize_int64_set(|val| p.val_set.insert(val))?;
+                        Some((pr, mem_delta + data_mem_delta))
+                    },
+                )
             }
         }
     };

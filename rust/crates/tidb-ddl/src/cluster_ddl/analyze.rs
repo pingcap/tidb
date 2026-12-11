@@ -62,7 +62,6 @@ fn clear_analyze_cumulative_timeout(job_id: i64) {
     with_job_ctx(job_id, |ctx| ctx.analyze_cumulative_timeout = None);
 }
 
-
 /// Go `checkNeedAnalyze` check if the job need analyze.
 pub(crate) fn check_need_analyze(job: &Job, tbl_info: &TableInfo) -> bool {
     let mut analyze_ver = tidb_vardef::defaults::DEF_TIDB_ANALYZE_VERSION;
@@ -78,7 +77,10 @@ pub(crate) fn check_need_analyze(job: &Job, tbl_info: &TableInfo) -> bool {
         tidb_ddl_logutil::ddl_logger().info(
             "skip analyze",
             &[
-                Field::new("tidb_stats_update_during_ddl", Value::Bool(enable_ddl_analyze)),
+                Field::new(
+                    "tidb_stats_update_during_ddl",
+                    Value::Bool(enable_ddl_analyze),
+                ),
                 Field::new("is partitioned table", Value::Bool(has_partition)),
                 Field::new("tidb_analyze_version", Value::I64(analyze_ver)),
             ],
@@ -139,7 +141,8 @@ pub(crate) fn do_analyze_without_reorg(txn: &JobTxn<'_>, job: &Job, tbl_info: &T
 
 /// Go `startAnalyzeAndWait`.
 pub(crate) fn start_analyze_and_wait(txn: &JobTxn<'_>, job: &Job, tbl_info: &TableInfo) {
-    let (done, timed_out, failed) = analyze_table_inner(txn, job, tbl_info, &job.schema_name.to_string());
+    let (done, timed_out, failed) =
+        analyze_table_inner(txn, job, tbl_info, &job.schema_name.to_string());
     tidb_failpoint::inject_call_ref::<crate::cluster_ddl::AnalyzeTableDone>(
         "github.com/pingcap/tidb/pkg/ddl/analyzeTableDone",
         |f| f(job),
@@ -175,40 +178,40 @@ fn analyze_table_inner(
 ) -> (bool, bool, bool) {
     let pool = txn.session().pool;
     let tbl_name = tbl_info.name.lowercase().to_owned();
-    let mut cumulative_timeout =
-        match with_job_ctx(job.id, |ctx| ctx.analyze_cumulative_timeout) {
-            Some(timeout) => timeout,
-            None => {
-                let mut timeout = default_cumulative_timeout();
-                if job.real_start_ts != 0 {
-                    let add_start_millis = (job.real_start_ts >> 18) as i64;
-                    let elapsed = Duration::from_millis(
-                        (chrono::Utc::now().timestamp_millis() - add_start_millis).max(0) as u64,
-                    );
-                    if elapsed * 2 > timeout {
-                        timeout = elapsed * 2;
-                    }
+    let mut cumulative_timeout = match with_job_ctx(job.id, |ctx| ctx.analyze_cumulative_timeout) {
+        Some(timeout) => timeout,
+        None => {
+            let mut timeout = default_cumulative_timeout();
+            if job.real_start_ts != 0 {
+                let add_start_millis = (job.real_start_ts >> 18) as i64;
+                let elapsed = Duration::from_millis(
+                    (chrono::Utc::now().timestamp_millis() - add_start_millis).max(0) as u64,
+                );
+                if elapsed * 2 > timeout {
+                    timeout = elapsed * 2;
                 }
-                with_job_ctx(job.id, |ctx| ctx.analyze_cumulative_timeout = Some(timeout));
-                timeout
             }
-        };
+            with_job_ctx(job.id, |ctx| ctx.analyze_cumulative_timeout = Some(timeout));
+            timeout
+        }
+    };
 
     let has_done_ch = with_job_ctx(job.id, |ctx| ctx.analyze_done.is_some());
     if !has_done_ch {
-        let status = match query_analyze_status_since(pool.as_ref(), job.start_ts, db_name, &tbl_name) {
-            Ok(status) => status,
-            Err(error) => {
-                tidb_ddl_logutil::ddl_logger().warn(
-                    "query analyze status failed",
-                    &[
-                        Field::new("jobID", Value::I64(job.id)),
-                        tidb_logutil::zap_error(&error),
-                    ],
-                );
-                AnalyzeStatus::Unknown
-            }
-        };
+        let status =
+            match query_analyze_status_since(pool.as_ref(), job.start_ts, db_name, &tbl_name) {
+                Ok(status) => status,
+                Err(error) => {
+                    tidb_ddl_logutil::ddl_logger().warn(
+                        "query analyze status failed",
+                        &[
+                            Field::new("jobID", Value::I64(job.id)),
+                            tidb_logutil::zap_error(&error),
+                        ],
+                    );
+                    AnalyzeStatus::Unknown
+                }
+            };
 
         let (done, timed_out, failed, proceed) =
             analyze_status_decision(job, db_name, &tbl_name, status, cumulative_timeout);
@@ -231,7 +234,10 @@ fn analyze_table_inner(
         let (done_tx, done_rx) = mpsc::channel();
         let db_table = tidb_sqlescape::must_escape_sql_text(
             "%n.%n",
-            &[tidb_sqlescape::SqlArg::from(db_name), tidb_sqlescape::SqlArg::from(tbl_name.as_str())],
+            &[
+                tidb_sqlescape::SqlArg::from(db_name),
+                tidb_sqlescape::SqlArg::from(tbl_name.as_str()),
+            ],
         );
         let job_id = job.id;
         let db = db_name.to_owned();
@@ -239,7 +245,10 @@ fn analyze_table_inner(
         std::thread::spawn(tidb_cpuprofile::labels::inherit(move || {
             // Go `statsutil.UpdateSCtxVarsForStats`: the system session
             // loads the statistics variables from the global ones itself.
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeAnalyzeTable", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/beforeAnalyzeTable",
+                &mut (),
+            );
             let result = pool.get().and_then(|sess_ctx| {
                 sess_ctx
                     .get_restricted_sql_executor()
@@ -259,7 +268,10 @@ fn analyze_table_inner(
                     .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
             });
             let mut err = result.err();
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterAnalyzeTable", &mut err);
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/afterAnalyzeTable",
+                &mut err,
+            );
             if let Some(error) = err {
                 tidb_ddl_logutil::ddl_logger().warn(
                     "analyze table failed",
@@ -280,16 +292,20 @@ fn analyze_table_inner(
         .expect("the analyze done channel is set");
     match done_ch.recv_timeout(default_analyze_check_interval()) {
         Ok(error) => {
-            tidb_ddl_logutil::ddl_logger()
-                .info("analyze table after create index done", &[Field::new("jobID", Value::I64(job.id))]);
+            tidb_ddl_logutil::ddl_logger().info(
+                "analyze table after create index done",
+                &[Field::new("jobID", Value::I64(job.id))],
+            );
             clear_analyze_start_time(job.id);
             clear_analyze_cumulative_timeout(job.id);
             (true, false, error.is_some())
         }
         // Go reads nil from the closed channel.
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            tidb_ddl_logutil::ddl_logger()
-                .info("analyze table after create index done", &[Field::new("jobID", Value::I64(job.id))]);
+            tidb_ddl_logutil::ddl_logger().info(
+                "analyze table after create index done",
+                &[Field::new("jobID", Value::I64(job.id))],
+            );
             clear_analyze_start_time(job.id);
             clear_analyze_cumulative_timeout(job.id);
             (true, false, false)
@@ -359,7 +375,9 @@ fn query_analyze_status_since(
     );
     // set session time zone to UTC to match the time format in `startTimeStr`
     let original_time_zone = sess_ctx.time_zone();
-    sess_ctx.set_time_zone("UTC").map_err(|error| error.message)?;
+    sess_ctx
+        .set_time_zone("UTC")
+        .map_err(|error| error.message)?;
     let rows = sess_ctx.get_restricted_sql_executor().exec_restricted_sql(
         &kctx,
         &[std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session)],

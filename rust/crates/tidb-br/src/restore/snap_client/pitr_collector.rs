@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `restore/snap_client/pitr_collector.go`: a snapshot restore into a
 //! cluster with a running log backup. Log backup cannot back ingested SSTs,
 //! so the restored SSTs are copied into the task's storage under
@@ -60,7 +59,10 @@ impl IngestedSstsMeta {
     fn to_proto_message(&self) -> IngestedSsTs {
         let mut msg = self.msg.clone();
         for (&old, &new) in &self.rewrites {
-            msg.rewritten_tables.push(RewrittenTableId { ancestor_upstream: old, upstream: new });
+            msg.rewritten_tables.push(RewrittenTableId {
+                ancestor_upstream: old,
+                upstream: new,
+            });
         }
         msg
     }
@@ -112,7 +114,13 @@ impl PitrCollDep {
         storage: StorageBackend,
         operation_context: crate::operation::Context,
     ) -> Self {
-        Self { pd_cli, etcd_cli, storage, operation_context, max_copy_concurrency: 0 }
+        Self {
+            pd_cli,
+            etcd_cli,
+            storage,
+            operation_context,
+            max_copy_concurrency: 0,
+        }
     }
 
     /// Go `LoadMaxCopyConcurrency`: the per-store concurrency times the
@@ -120,13 +128,20 @@ impl PitrCollDep {
     ///
     /// # Errors
     /// PD's error.
-    pub fn load_max_copy_concurrency(&mut self, ctx: &Context, max_conc_per_tikv: usize) -> Result<()> {
+    pub fn load_max_copy_concurrency(
+        &mut self,
+        ctx: &Context,
+        max_conc_per_tikv: usize,
+    ) -> Result<()> {
         let stores = self.pd_cli.get_all_stores(ctx, false)?;
         self.max_copy_concurrency = max_conc_per_tikv * stores.len();
         tidb_log::info(
             "Load max copy concurrency",
             &[
-                Field::new("maxCopyConcurrency", Value::U64(self.max_copy_concurrency as u64)),
+                Field::new(
+                    "maxCopyConcurrency",
+                    Value::U64(self.max_copy_concurrency as u64),
+                ),
                 Field::new("stores", Value::U64(stores.len() as u64)),
             ],
         );
@@ -179,8 +194,11 @@ pub fn new_pitr_coll(ctx: &Context, deps: &PitrCollDep) -> Result<PitrCollector>
             ),
         ));
     }
-    let Some(task) = ts.into_iter().next() else { return Ok(PitrCollector::default()) };
-    let task_storage = tidb_objstore::create(ctx, &task.info.storage.unwrap_or_default(), false).map_err(objstore_err)?;
+    let Some(task) = ts.into_iter().next() else {
+        return Ok(PitrCollector::default());
+    };
+    let task_storage = tidb_objstore::create(ctx, &task.info.storage.unwrap_or_default(), false)
+        .map_err(objstore_err)?;
     let pd = Arc::clone(&deps.pd_cli);
     let tso = move |ctx: &Context| -> Result<u64> {
         let (l, o) = pd.get_ts(ctx)?;
@@ -188,7 +206,11 @@ pub fn new_pitr_coll(ctx: &Context, deps: &PitrCollDep) -> Result<PitrCollector>
     };
     let t = tso(ctx)?;
     let restore_storage = tidb_objstore::create(ctx, &deps.storage, false).map_err(objstore_err)?;
-    let max_conc = if deps.max_copy_concurrency == 0 { DEFAULT_MAX_CONCURRENT_COPY } else { deps.max_copy_concurrency };
+    let max_conc = if deps.max_copy_concurrency == 0 {
+        DEFAULT_MAX_CONCURRENT_COPY
+    } else {
+        deps.max_copy_concurrency
+    };
     let inner = Arc::new(Inner {
         task_storage,
         restore_storage,
@@ -265,18 +287,31 @@ impl Inner {
     /// Go `doPersistExtraBackupMeta`: only the persister calls it.
     fn do_persist_extra_backup_meta(&self, ctx: &Context) -> Result<()> {
         let begin = Instant::now();
-        let bs = self.ingested_sst_meta.lock().unwrap().to_proto_message().encode_to_vec();
+        let bs = self
+            .ingested_sst_meta
+            .lock()
+            .unwrap()
+            .to_proto_message()
+            .encode_to_vec();
         tidb_log::info(
             "Persisting extra backup meta.",
             &[
-                Field::new("uuid", Value::Str(self.restore_uuid.lock().unwrap().to_string())),
+                Field::new(
+                    "uuid",
+                    Value::Str(self.restore_uuid.lock().unwrap().to_string()),
+                ),
                 Field::new("path", Value::Str(self.meta_path())),
                 Field::new("takes", Value::Str(format!("{:?}", begin.elapsed()))),
             ],
         );
         self.task_storage
             .write_file(ctx, &self.meta_path(), &bs)
-            .map_err(|e| errors::annotate(objstore_err(e), format!("failed to put content to meta to {}", self.meta_path())))
+            .map_err(|e| {
+                errors::annotate(
+                    objstore_err(e),
+                    format!("failed to put content to meta to {}", self.meta_path()),
+                )
+            })
     }
 
     /// Go `persistExtraBackupMeta` / `persisterHandle.write`: everything
@@ -284,8 +319,14 @@ impl Inner {
     fn persist_extra_backup_meta(&self, ctx: &Context) -> Result<()> {
         // Buffered, so a fast persister cannot reply before we wait.
         let (tx, rx) = crossbeam_channel::bounded(1);
-        let hnd = self.writer.lock().unwrap().clone().ok_or_else(|| errors::errorf("the persister is closed"))?;
-        hnd.send((ctx.clone(), tx)).map_err(|_| errors::errorf("the persister is closed"))?;
+        let hnd = self
+            .writer
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| errors::errorf("the persister is closed"))?;
+        hnd.send((ctx.clone(), tx))
+            .map_err(|_| errors::errorf("the persister is closed"))?;
         crossbeam_channel::select! {
             recv(rx) -> r => r.unwrap_or_else(|_| Err(errors::errorf("[unreachable] A channel excepted to be never closed was closed."))),
             recv(ctx.done()) -> _ => Err(Arc::new(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled))),
@@ -294,16 +335,25 @@ impl Inner {
 
     /// Go `putSST`.
     fn put_sst(&self, ctx: &Context, f: &File) -> Result<()> {
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/br/pkg/restore/snap_client/put-sst", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/br/pkg/restore/snap_client/put-sst",
+            &mut (),
+        );
         let mut f = f.clone();
         let out = self.sst_path(&f.name);
         let Some(copier) = self.task_storage.as_copier() else {
             return Err(errors::annotatef(
                 &ERR_INVALID_ARGUMENT,
-                format!("storage {} does not support copying", self.task_storage.uri()),
+                format!(
+                    "storage {} does not support copying",
+                    self.task_storage.uri()
+                ),
             ));
         };
-        let spec = CopySpec { from: f.name.clone(), to: out.clone() };
+        let spec = CopySpec {
+            from: f.name.clone(),
+            to: out.clone(),
+        };
         let copy_start = Instant::now();
         copier.copy_from(ctx, self.restore_storage.as_ref(), &spec).map_err(|e| {
             errors::annotate(
@@ -354,9 +404,15 @@ impl Inner {
             .with_operation_context(self.operation_context.clone());
         let mut m = crate::stream::stream_metas::new_migration();
         m.ingested_sst_paths.push(self.meta_path());
-        est.append_migration(ctx, &m)
-            .map(|_| ())
-            .map_err(|e| errors::annotate(e, format!("failed to add the extra backup at path {}", self.meta_path())))
+        est.append_migration(ctx, &m).map(|_| ()).map_err(|e| {
+            errors::annotate(
+                e,
+                format!(
+                    "failed to add the extra backup at path {}",
+                    self.meta_path()
+                ),
+            )
+        })
     }
 
     /// Go `prepareMigIfNeeded`.
@@ -383,7 +439,9 @@ impl Inner {
 
 /// Go `verifyCompatibilityFor`.
 fn verify_compatibility_for(file_set: &BackupFileSet) -> Result<()> {
-    let Some(rules) = &file_set.rewrite_rules else { return Ok(()) };
+    let Some(rules) = &file_set.rewrite_rules else {
+        return Ok(());
+    };
     if !rules.new_keyspace.is_empty() {
         return Err(errors::annotatef(
             &ERR_UNSUPPORTED_OPERATION,
@@ -394,7 +452,9 @@ fn verify_compatibility_for(file_set: &BackupFileSet) -> Result<()> {
         if r.new_timestamp > 0 {
             return Err(errors::annotatef(
                 &ERR_UNSUPPORTED_OPERATION,
-                format!("rewrite rule #{i}: rewrite timestamp isn't supported when log backup enabled"),
+                format!(
+                    "rewrite rule #{i}: rewrite timestamp isn't supported when log backup enabled"
+                ),
             ));
         }
         if r.ignore_after_timestamp > 0 || r.ignore_before_timestamp > 0 {
@@ -427,7 +487,10 @@ impl PitrCollector {
     /// The task-storage directory this restore writes, for tests and logs.
     #[must_use]
     pub fn output_path(&self) -> String {
-        self.inner.as_ref().map(|i| i.output_path(&[])).unwrap_or_default()
+        self.inner
+            .as_ref()
+            .map(|i| i.output_path(&[]))
+            .unwrap_or_default()
     }
 
     /// Go `onBatch`: starts copying a batch's SSTs and recording its table
@@ -436,7 +499,9 @@ impl PitrCollector {
     /// # Errors
     /// The migration cannot be published, or the batch is incompatible.
     pub fn on_batch(&self, ctx: &Context, file_sets: &[BackupFileSet]) -> Result<Option<WaitDone>> {
-        let Some(inner) = &self.inner else { return Ok(None) };
+        let Some(inner) = &self.inner else {
+            return Ok(None);
+        };
         inner.prepare_mig_if_needed(ctx)?;
         let begin = Instant::now();
         let (eg, ectx) = ErrGroup::with_context(ctx);
@@ -446,23 +511,41 @@ impl PitrCollector {
             for file in &file_set.sst_files {
                 file_count += 1;
                 let (inner, ectx, file) = (Arc::clone(inner), ectx.clone(), Arc::clone(file));
-                inner.conc_control.clone().apply_on_error_group(&eg, move || {
-                    inner.put_sst(&ectx, &file).map_err(|e| errors::annotate(e, format!("failed to put sst {}", file.name)))
-                });
+                inner
+                    .conc_control
+                    .clone()
+                    .apply_on_error_group(&eg, move || {
+                        inner.put_sst(&ectx, &file).map_err(|e| {
+                            errors::annotate(e, format!("failed to put sst {}", file.name))
+                        })
+                    });
             }
-            for hint in file_set.rewrite_rules.iter().flat_map(|r| r.table_id_remap_hint.iter()) {
+            for hint in file_set
+                .rewrite_rules
+                .iter()
+                .flat_map(|r| r.table_id_remap_hint.iter())
+            {
                 let (inner, origin, rewritten) = (Arc::clone(inner), hint.origin, hint.rewritten);
-                inner.conc_control.clone().apply_on_error_group(&eg, move || {
-                    inner.put_rewrite_rule(origin, rewritten).map_err(|e| {
-                        errors::annotate(e, format!("failed to put rewrite rule of {origin} -> {rewritten}"))
-                    })
-                });
+                inner
+                    .conc_control
+                    .clone()
+                    .apply_on_error_group(&eg, move || {
+                        inner.put_rewrite_rule(origin, rewritten).map_err(|e| {
+                            errors::annotate(
+                                e,
+                                format!("failed to put rewrite rule of {origin} -> {rewritten}"),
+                            )
+                        })
+                    });
             }
         }
         let (inner, ctx) = (Arc::clone(inner), ctx.clone());
         Ok(Some(Box::new(move || {
             if let Err(err) = eg.wait() {
-                tidb_log::warn("Failed to upload SSTs for future PiTR.", &[Field::new("error", Value::Str(err.to_string()))]);
+                tidb_log::warn(
+                    "Failed to upload SSTs for future PiTR.",
+                    &[Field::new("error", Value::Str(err.to_string()))],
+                );
                 return Err(err);
             }
             tidb_log::info(
@@ -472,9 +555,9 @@ impl PitrCollector {
                     Field::new("file-count", Value::U64(file_count)),
                 ],
             );
-            inner
-                .persist_extra_backup_meta(&ctx)
-                .map_err(|e| errors::annotate(e, "failed to persist backup meta when finishing batch"))
+            inner.persist_extra_backup_meta(&ctx).map_err(|e| {
+                errors::annotate(e, "failed to persist backup meta when finishing batch")
+            })
         })))
     }
 
@@ -484,7 +567,9 @@ impl PitrCollector {
     /// # Errors
     /// The meta cannot be persisted.
     pub fn close(&self) -> Result<()> {
-        let Some(inner) = &self.inner else { return Ok(()) };
+        let Some(inner) = &self.inner else {
+            return Ok(());
+        };
         let (cx, cancel) = Context::with_timeout(&Context::background(), Duration::from_secs(30));
         let res = if (inner.restore_success)() {
             match inner.commit(&cx) {
@@ -503,9 +588,14 @@ impl PitrCollector {
         } else {
             tidb_log::warn(
                 "Backup not success, put a half-finished metadata to the log backup.",
-                &[Field::new("uuid", Value::Str(inner.restore_uuid.lock().unwrap().to_string()))],
+                &[Field::new(
+                    "uuid",
+                    Value::Str(inner.restore_uuid.lock().unwrap().to_string()),
+                )],
             );
-            inner.persist_extra_backup_meta(&cx).map_err(|e| errors::annotate(e, "failed to persist the meta"))
+            inner
+                .persist_extra_backup_meta(&cx)
+                .map_err(|e| errors::annotate(e, "failed to persist the meta"))
         };
         cancel.cancel();
         // Go `defer c.writerRoutine.close()`.
@@ -523,7 +613,10 @@ mod tests {
 
     fn tmp() -> (Arc<dyn Storage>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        (Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap()), dir)
+        (
+            Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap()),
+            dir,
+        )
     }
 
     /// Go `pitrCollectorT`.
@@ -552,7 +645,10 @@ mod tests {
         let task = wrap.map_or(Arc::clone(&task), |w| w(task));
         let mut op = crate::operation::Context::new("test pitr collector");
         op.set_hint_field("restore_id", "789");
-        let (tso_cnt, success) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicBool::new(false)));
+        let (tso_cnt, success) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
         let uuid = uuid::Uuid::new_v4();
         let mut t = CollT {
             coll: PitrCollector::default(),
@@ -594,7 +690,9 @@ mod tests {
         fn start_restore_batch(&self, fs: &[BackupFileSet]) -> Result<Option<WaitDone>> {
             for b in fs {
                 for file in &b.sst_files {
-                    self.restore.write_file(&self.cx, &file.name, b"something").map_err(objstore_err)?;
+                    self.restore
+                        .write_file(&self.cx, &file.name, b"something")
+                        .map_err(objstore_err)?;
                 }
             }
             self.coll.on_batch(&self.cx, fs)
@@ -611,7 +709,9 @@ mod tests {
 
         /// Go `ExtFullBkups`.
         fn ext_full_bkups(&self) -> Vec<IngestedSsTs> {
-            let migs = crate::stream::stream_metas::migration_extension(Arc::clone(&self.task)).load(&self.cx).unwrap();
+            let migs = crate::stream::stream_metas::migration_extension(Arc::clone(&self.task))
+                .load(&self.cx)
+                .unwrap();
             let mut res = Vec::new();
             for m in migs.list_all() {
                 for pth in &m.ingested_sst_paths {
@@ -637,7 +737,11 @@ mod tests {
 
         /// Go `RequireRewrite`.
         fn require_rewrite(&self, e: &IngestedSsTs, rules: &[(i64, i64)]) {
-            let mut got: Vec<(i64, i64)> = e.rewritten_tables.iter().map(|r| (r.ancestor_upstream, r.upstream)).collect();
+            let mut got: Vec<(i64, i64)> = e
+                .rewritten_tables
+                .iter()
+                .map(|r| (r.ancestor_upstream, r.upstream))
+                .collect();
             let mut want = rules.to_vec();
             got.sort_unstable();
             want.sort_unstable();
@@ -649,9 +753,20 @@ mod tests {
     fn backup_file_set(files: &[&str], remaps: &[(i64, i64)]) -> BackupFileSet {
         BackupFileSet {
             table_id: 0,
-            sst_files: files.iter().map(|n| Arc::new(File { name: (*n).to_owned(), ..Default::default() })).collect(),
+            sst_files: files
+                .iter()
+                .map(|n| {
+                    Arc::new(File {
+                        name: (*n).to_owned(),
+                        ..Default::default()
+                    })
+                })
+                .collect(),
             rewrite_rules: Some(Arc::new(RewriteRules {
-                table_id_remap_hint: remaps.iter().map(|&(origin, rewritten)| TableIDRemap { origin, rewritten }).collect(),
+                table_id_remap_hint: remaps
+                    .iter()
+                    .map(|&(origin, rewritten)| TableIDRemap { origin, rewritten })
+                    .collect(),
                 ..Default::default()
             })),
         }
@@ -698,7 +813,10 @@ mod tests {
     #[test]
     fn test_reopen() {
         let mut coll = new_coll_for_test("TestReopen");
-        let batch1 = [backup_file_set(&["foo.txt"], &[]), backup_file_set(&["bar.txt"], &[(1, 10)])];
+        let batch1 = [
+            backup_file_set(&["foo.txt"], &[]),
+            backup_file_set(&["bar.txt"], &[(1, 10)]),
+        ];
         let batch2 = [backup_file_set(&["baz.txt"], &[(2, 20)])];
         let batch3 = [backup_file_set(&["quux.txt"], &[(3, 21)])];
         coll.must_start_restore_batch(&batch1)().unwrap();
@@ -734,7 +852,10 @@ mod tests {
     #[test]
     fn test_conflict() {
         let coll = new_coll_for_test("TestConflict");
-        let batch = [backup_file_set(&["foo.txt"], &[(1, 10)]), backup_file_set(&["foo.txt"], &[(1, 11)])];
+        let batch = [
+            backup_file_set(&["foo.txt"], &[(1, 10)]),
+            backup_file_set(&["foo.txt"], &[(1, 11)]),
+        ];
         let cb = coll.coll.on_batch(&coll.cx, &batch).unwrap().unwrap();
         assert!(cb().is_err());
         coll.done();
@@ -746,20 +867,39 @@ mod tests {
     fn test_prepare_mig_writes_operation_metadata() {
         let writes = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         let w = Arc::clone(&writes);
-        let wrap = move |s: Arc<dyn Storage>| -> Arc<dyn Storage> { Arc::new(CaptureStorage { inner: s, writes: Arc::clone(&w), fail_write_path: Mutex::new(String::new()) }) };
-        let coll = new_coll_with_task_storage("TestPiTRCollectorPrepareMigWritesOperationMetadata", Some(&wrap));
+        let wrap = move |s: Arc<dyn Storage>| -> Arc<dyn Storage> {
+            Arc::new(CaptureStorage {
+                inner: s,
+                writes: Arc::clone(&w),
+                fail_write_path: Mutex::new(String::new()),
+            })
+        };
+        let coll = new_coll_with_task_storage(
+            "TestPiTRCollectorPrepareMigWritesOperationMetadata",
+            Some(&wrap),
+        );
         coll.inner().prepare_mig(&coll.cx).unwrap();
         let metas: Vec<tidb_objstore::locking::LockMeta> = writes
             .lock()
             .unwrap()
             .iter()
             .filter_map(|b| serde_json::from_slice(b).ok())
-            .filter(|m: &tidb_objstore::locking::LockMeta| m.lock_type == crate::operation::LOCK_RESOURCE_MIGRATION_APPEND)
+            .filter(|m: &tidb_objstore::locking::LockMeta| {
+                m.lock_type == crate::operation::LOCK_RESOURCE_MIGRATION_APPEND
+            })
             .collect();
         assert_eq!(metas.len(), 1);
         assert_eq!(metas[0].owner_id, coll.op.operation_id);
-        assert!(metas[0].hint.contains("operation_started_at="), "{}", metas[0].hint);
-        assert!(metas[0].hint.contains("restore_id=789"), "{}", metas[0].hint);
+        assert!(
+            metas[0].hint.contains("operation_started_at="),
+            "{}",
+            metas[0].hint
+        );
+        assert!(
+            metas[0].hint.contains("restore_id=789"),
+            "{}",
+            metas[0].hint
+        );
         coll.done();
     }
 
@@ -770,7 +910,11 @@ mod tests {
         let holder: Arc<Mutex<Option<Arc<CaptureStorage>>>> = Arc::default();
         let h = Arc::clone(&holder);
         let wrap = move |s: Arc<dyn Storage>| -> Arc<dyn Storage> {
-            let c = Arc::new(CaptureStorage { inner: s, writes: Arc::default(), fail_write_path: Mutex::new(String::new()) });
+            let c = Arc::new(CaptureStorage {
+                inner: s,
+                writes: Arc::default(),
+                fail_write_path: Mutex::new(String::new()),
+            });
             *h.lock().unwrap() = Some(Arc::clone(&c));
             c
         };
@@ -779,7 +923,10 @@ mod tests {
         *storage.fail_write_path.lock().unwrap() = coll.inner().meta_path();
         let batch = [backup_file_set(&[], &[(1, 10)])];
         let err = coll.start_restore_batch(&batch).err().unwrap();
-        assert!(err.to_string().contains("injected metadata write failure"), "{err}");
+        assert!(
+            err.to_string().contains("injected metadata write failure"),
+            "{err}"
+        );
         assert!(coll.ext_full_bkups().is_empty());
         storage.fail_write_path.lock().unwrap().clear();
         coll.must_start_restore_batch(&batch)().unwrap();
@@ -801,9 +948,16 @@ mod tests {
     }
 
     impl Storage for CaptureStorage {
-        fn write_file(&self, ctx: &Context, name: &str, data: &[u8]) -> tidb_objstore::error::Result<()> {
+        fn write_file(
+            &self,
+            ctx: &Context,
+            name: &str,
+            data: &[u8],
+        ) -> tidb_objstore::error::Result<()> {
             if *self.fail_write_path.lock().unwrap() == name {
-                return Err(tidb_objstore::Error::other("injected metadata write failure"));
+                return Err(tidb_objstore::Error::other(
+                    "injected metadata write failure",
+                ));
             }
             self.writes.lock().unwrap().push(data.to_vec());
             self.inner.write_file(ctx, name, data)
@@ -825,7 +979,11 @@ mod tests {
         ) -> tidb_objstore::error::Result<Box<dyn tidb_objstore::objectio::Reader>> {
             self.inner.open(ctx, path, option)
         }
-        fn delete_files(&self, ctx: &Context, names: &[String]) -> tidb_objstore::error::Result<()> {
+        fn delete_files(
+            &self,
+            ctx: &Context,
+            names: &[String],
+        ) -> tidb_objstore::error::Result<()> {
             self.inner.delete_files(ctx, names)
         }
         fn walk_dir(
@@ -847,10 +1005,20 @@ mod tests {
         ) -> tidb_objstore::error::Result<Box<dyn tidb_objstore::objectio::Writer>> {
             self.inner.create(ctx, path, option)
         }
-        fn rename(&self, ctx: &Context, old_file_name: &str, new_file_name: &str) -> tidb_objstore::error::Result<()> {
+        fn rename(
+            &self,
+            ctx: &Context,
+            old_file_name: &str,
+            new_file_name: &str,
+        ) -> tidb_objstore::error::Result<()> {
             self.inner.rename(ctx, old_file_name, new_file_name)
         }
-        fn presign_file(&self, ctx: &Context, file_name: &str, expire: Duration) -> tidb_objstore::error::Result<String> {
+        fn presign_file(
+            &self,
+            ctx: &Context,
+            file_name: &str,
+            expire: Duration,
+        ) -> tidb_objstore::error::Result<String> {
             self.inner.presign_file(ctx, file_name, expire)
         }
         fn as_copier(&self) -> Option<&dyn tidb_objstore::storeapi::Copier> {

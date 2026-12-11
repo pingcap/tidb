@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/table/tables` cases (`tables_test.go`, `partition_test.go`) as the
 //! executor's in-memory tier carried them -- through SQL rather than
 //! `AddRecord` on a bare store -- over the cop-backed TestKit stack (X11).
@@ -28,11 +27,14 @@ fn one(tk: &mut Session, sql: &str) -> String {
 fn test_basic() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 840);
-    exec_all(&mut tk, &[
-        "create table t (a int primary key auto_increment, b varchar(255) unique)",
-        "insert into t values (1, 'abc')",
-        "update t set b = 'cba' where a = 1",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "create table t (a int primary key auto_increment, b varchar(255) unique)",
+            "insert into t values (1, 'abc')",
+            "update t set b = 'cba' where a = 1",
+        ],
+    );
     assert_eq!(q(&mut tk, "select a, b from t"), [["1", "cba"]]);
     exec_all(&mut tk, &["create table t2 (a int)", "delete from t"]);
     assert_eq!(one(&mut tk, "select count(*) from t"), "0");
@@ -46,14 +48,23 @@ fn test_types() {
         "create table t (c1 tinyint, c2 smallint, c3 int, c4 bigint, c5 text, c6 blob, c7 varchar(64), c10 decimal(10,1))",
         "insert into t values (1, 2, 3, 4, '5', '6', '7', 1.4)",
     ]);
-    assert_eq!(q(&mut tk, "select c1, c5, c10 from t where c1 = 1"), [["1", "5", "1.4"]]);
+    assert_eq!(
+        q(&mut tk, "select c1, c5, c10 from t where c1 = 1"),
+        [["1", "5", "1.4"]]
+    );
 }
 
 #[test]
 fn test_unique_index_multiple_null_entries() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 842);
-    exec_all(&mut tk, &["create table t (a int primary key, b varchar(255) unique)", "insert into t values (1, null), (2, null)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "create table t (a int primary key, b varchar(255) unique)",
+            "insert into t values (1, null), (2, null)",
+        ],
+    );
     assert_eq!(one(&mut tk, "select count(*) from t"), "2");
 }
 
@@ -61,7 +72,13 @@ fn test_unique_index_multiple_null_entries() {
 fn test_unsigned_pk() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 843);
-    exec_all(&mut tk, &["create table t (a bigint unsigned primary key, b varchar(255))", "insert into t values (1, 'abc')"]);
+    exec_all(
+        &mut tk,
+        &[
+            "create table t (a bigint unsigned primary key, b varchar(255))",
+            "insert into t values (1, 'abc')",
+        ],
+    );
     let got = rows(&mut tk, "select a, b from t");
     assert!(matches!(got[0][0], Datum::UInt(1)), "{got:?}");
 }
@@ -70,8 +87,17 @@ fn test_unsigned_pk() {
 fn test_iter_records() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 844);
-    exec_all(&mut tk, &["create table t (a int primary key, b int)", "insert into t values (-1, 2), (2, null)"]);
-    assert_eq!(q(&mut tk, "select a, b from t"), [["-1", "2"], ["2", "NULL"]]);
+    exec_all(
+        &mut tk,
+        &[
+            "create table t (a int primary key, b int)",
+            "insert into t values (-1, 2), (2, null)",
+        ],
+    );
+    assert_eq!(
+        q(&mut tk, "select a, b from t"),
+        [["-1", "2"], ["2", "NULL"]]
+    );
 }
 
 #[test]
@@ -92,7 +118,14 @@ fn partition_add_record_routes_rows_to_range_partitions() {
     ]);
     assert_eq!(one(&mut tk, "select count(*) from t"), "4");
     for partition in ["p0", "p1", "p2", "p3"] {
-        assert_eq!(one(&mut tk, &format!("select count(*) from t partition ({partition})")), "1", "{partition}");
+        assert_eq!(
+            one(
+                &mut tk,
+                &format!("select count(*) from t partition ({partition})")
+            ),
+            "1",
+            "{partition}"
+        );
     }
 }
 
@@ -100,12 +133,29 @@ fn partition_add_record_routes_rows_to_range_partitions() {
 fn hash_partition_add_record_routes_rows_to_all_hash_partitions() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 847);
-    exec_all(&mut tk, &["create table t (id int, index(id)) partition by hash(id) partitions 4", "insert into t values (8), (-1), (3), (6)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "create table t (id int, index(id)) partition by hash(id) partitions 4",
+            "insert into t values (8), (-1), (3), (6)",
+        ],
+    );
     for id in [8, -1, 3, 6] {
-        assert_eq!(one(&mut tk, &format!("select count(*) from t where id = {id}")), "1", "id={id}");
+        assert_eq!(
+            one(&mut tk, &format!("select count(*) from t where id = {id}")),
+            "1",
+            "id={id}"
+        );
     }
     for (partition, id) in [("p0", "8"), ("p1", "-1"), ("p3", "3"), ("p2", "6")] {
-        assert_eq!(q(&mut tk, &format!("select id from t partition ({partition})")), [[id]], "{partition}");
+        assert_eq!(
+            q(
+                &mut tk,
+                &format!("select id from t partition ({partition})")
+            ),
+            [[id]],
+            "{partition}"
+        );
     }
 }
 
@@ -117,7 +167,10 @@ fn locate_partition_routes_list_columns_rows() {
         "create table t (id bigint, type varchar(255)) partition by list columns(type) (partition push_event values in ('PushEvent'), partition watch_event values in ('WatchEvent'))",
         "insert into t values (1, 'PushEvent'), (2, 'WatchEvent'), (3, 'WatchEvent')",
     ]);
-    assert_eq!(one(&mut tk, "select count(*) from t partition (watch_event)"), "2");
+    assert_eq!(
+        one(&mut tk, "select count(*) from t partition (watch_event)"),
+        "2"
+    );
 }
 
 #[test]
@@ -140,7 +193,10 @@ fn point_get_key_partitioning_returns_the_matching_row() {
         "create table t (a varchar(30) not null, b varchar(45) not null, c varchar(45) not null, primary key (b, a)) partition by key(b) partitions 5",
         "insert into t values ('Aa', 'Ab', 'Ac'), ('Ba', 'Bb', 'Bc')",
     ]);
-    assert_eq!(q(&mut tk, "select * from t where b = 'Ab'"), [["Aa", "Ab", "Ac"]]);
+    assert_eq!(
+        q(&mut tk, "select * from t where b = 'Ab'"),
+        [["Aa", "Ab", "Ac"]]
+    );
 }
 
 #[test]

@@ -73,13 +73,20 @@ fn default_tidb_exit(signal: ExitSignal) {
 }
 
 pub(crate) fn tidb_exit(signal: ExitSignal) {
-    let exit = *TIDB_EXIT.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let exit = *TIDB_EXIT
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     exit(signal);
 }
 
 /// Replaces Go's `tidbExit` (a test's hook); answers the previous one.
 pub fn set_tidb_exit(exit: fn(ExitSignal)) -> fn(ExitSignal) {
-    std::mem::replace(&mut *TIDB_EXIT.write().unwrap_or_else(std::sync::PoisonError::into_inner), exit)
+    std::mem::replace(
+        &mut *TIDB_EXIT
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        exit,
+    )
 }
 
 /// Go `ActivateRequest`: the request body for activating the tidb server.
@@ -136,7 +143,9 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
 static ACTIVATED: Condvar = Condvar::new();
 
 fn shared() -> std::sync::MutexGuard<'static, Shared> {
-    SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    SHARED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The server as the `/tidb-pool/` handlers reach it (Go `*server.Server`).
@@ -189,7 +198,10 @@ pub struct Request<'a> {
 
 impl Request<'_> {
     fn query_get(&self, key: &str) -> &str {
-        self.query.iter().find(|(name, _)| name == key).map_or("", |(_, value)| value.as_str())
+        self.query
+            .iter()
+            .find(|(name, _)| name == key)
+            .map_or("", |(_, value)| value.as_str())
     }
 }
 
@@ -206,11 +218,19 @@ pub struct Response {
 
 impl Response {
     fn status(status: u16) -> Self {
-        Self { status, content_type: None, body: Vec::new() }
+        Self {
+            status,
+            content_type: None,
+            body: Vec::new(),
+        }
     }
 
     fn text(status: u16, body: &str) -> Self {
-        Self { status, content_type: None, body: body.as_bytes().to_vec() }
+        Self {
+            status,
+            content_type: None,
+            body: body.as_bytes().to_vec(),
+        }
     }
 }
 
@@ -277,13 +297,18 @@ impl LoadKeyspaceController {
     #[must_use]
     pub fn activation_metadata(&self) -> Option<BTreeMap<String, String>> {
         let shared = shared();
-        (!shared.activate_request.metadata.is_empty()).then(|| shared.activate_request.metadata.clone())
+        (!shared.activate_request.metadata.is_empty())
+            .then(|| shared.activate_request.metadata.clone())
     }
 
     /// Go `Handler`'s mux: answers one request to query the pool status, or
     /// to activate or exit the tidb server. `None` for a path it does not
     /// serve.
-    pub fn serve(&self, svr: Option<&dyn StandbyServer>, request: &Request<'_>) -> Option<Response> {
+    pub fn serve(
+        &self,
+        svr: Option<&dyn StandbyServer>,
+        request: &Request<'_>,
+    ) -> Option<Response> {
         match request.path.strip_prefix(HTTP_PATH_PREFIX)? {
             "status" => Some(status_handler()),
             "activate" => Some(self.activate(svr, request)),
@@ -318,9 +343,13 @@ impl LoadKeyspaceController {
             // ready signal and return 200.
             shared.activation_timeout
         };
-        let deadline =
-            (activation_timeout > 0).then(|| Instant::now() + Duration::from_secs(activation_timeout as u64));
-        let mut done = self.server_start.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let deadline = (activation_timeout > 0)
+            .then(|| Instant::now() + Duration::from_secs(activation_timeout as u64));
+        let mut done = self
+            .server_start
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             if let Some(start_server_err) = done.as_ref() {
                 return match start_server_err {
@@ -366,8 +395,14 @@ impl LoadKeyspaceController {
             "receiving exit request",
             &[
                 Field::new("graceful", Value::Bool(options.graceful)),
-                Field::new("wait", Value::Duration(i64::try_from(options.wait.as_nanos()).unwrap_or(i64::MAX))),
-                Field::new("skip_auto_id_owner", Value::Bool(options.skip_auto_id_owner)),
+                Field::new(
+                    "wait",
+                    Value::Duration(i64::try_from(options.wait.as_nanos()).unwrap_or(i64::MAX)),
+                ),
+                Field::new(
+                    "skip_auto_id_owner",
+                    Value::Bool(options.skip_auto_id_owner),
+                ),
                 Field::new("need_mgr_free", Value::Bool(options.need_mgr_free)),
             ],
         );
@@ -388,7 +423,11 @@ impl LoadKeyspaceController {
                     tidb_exit(ExitSignal::Int);
                     return Response::status(200);
                 }
-                let wait = if options.wait.is_zero() { DEFAULT_CLOSE_CONN_WAIT } else { options.wait };
+                let wait = if options.wait.is_zero() {
+                    DEFAULT_CLOSE_CONN_WAIT
+                } else {
+                    options.wait
+                };
                 self.set_close_conn_wait(wait);
                 if options.need_mgr_free {
                     svr.set_need_request_mgr_free();
@@ -407,11 +446,16 @@ impl LoadKeyspaceController {
     }
 
     fn set_close_conn_wait(&self, wait: Duration) {
-        self.close_conn_wait.store(i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX), Ordering::SeqCst);
+        self.close_conn_wait.store(
+            i64::try_from(wait.as_nanos()).unwrap_or(i64::MAX),
+            Ordering::SeqCst,
+        );
     }
 
     fn get_close_conn_wait(&self) -> Duration {
-        Duration::from_nanos(u64::try_from(self.close_conn_wait.load(Ordering::SeqCst)).unwrap_or(0))
+        Duration::from_nanos(
+            u64::try_from(self.close_conn_wait.load(Ordering::SeqCst)).unwrap_or(0),
+        )
     }
 
     /// Go `WaitForActivate`: `listen` starts the temporary HTTP server over
@@ -420,16 +464,26 @@ impl LoadKeyspaceController {
     /// then waits for the activation signal and applies the request to the
     /// global configuration.
     pub fn wait_for_activate(&self, listen: impl FnOnce() -> Box<dyn FnOnce() + Send>) {
-        let timeout = tidb_config::config_tree::config::get_global_config().standby.activation_timeout;
+        let timeout = tidb_config::config_tree::config::get_global_config()
+            .standby
+            .activation_timeout;
         shared().activation_timeout = timeout;
         load_tidb_normal_restart_info_and_remove();
-        bg_logger().info("tidb-server is now running as standby, waiting for activation...", &[]);
-        *self.http_server_shutdown.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(listen());
+        bg_logger().info(
+            "tidb-server is now running as standby, waiting for activation...",
+            &[],
+        );
+        *self
+            .http_server_shutdown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(listen());
 
         let request = {
             let mut shared = shared();
             while !shared.activate_signalled {
-                shared = ACTIVATED.wait(shared).unwrap_or_else(std::sync::PoisonError::into_inner);
+                shared = ACTIVATED
+                    .wait(shared)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             shared.activate_signalled = false;
             shared.activate_request.clone()
@@ -438,7 +492,10 @@ impl LoadKeyspaceController {
             "standby receive activate request",
             &[
                 Field::new("keyspace-name", Value::Str(request.keyspace_name.clone())),
-                Field::new("max-idle-seconds", Value::U64(request.max_idle_seconds as u64)),
+                Field::new(
+                    "max-idle-seconds",
+                    Value::U64(request.max_idle_seconds as u64),
+                ),
                 Field::new("run-auto-analyze", Value::Bool(request.run_auto_analyze)),
                 Field::new("tidb-enable-ddl", Value::Bool(request.tidb_enable_ddl)),
                 Field::new("metadata-count", Value::I64(request.metadata.len() as i64)),
@@ -480,15 +537,22 @@ impl LoadKeyspaceController {
     /// is ready or failed to init.
     pub fn end_standby(&self, error: Option<String>) {
         {
-            let mut done = self.server_start.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut done = self
+                .server_start
+                .done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if done.is_some() {
                 return;
             }
             *done = Some(error);
             self.server_start.cond.notify_all();
         }
-        if let Some(shutdown) =
-            self.http_server_shutdown.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+        if let Some(shutdown) = self
+            .http_server_shutdown
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
         {
             shutdown();
         }
@@ -534,7 +598,10 @@ impl LoadKeyspaceController {
         }
         bg_logger().info(
             "waiting for tiproxy to migrate and close all connections",
-            &[Field::new("maxWaitTime", Value::Duration(i64::try_from(max_wait_time.as_nanos()).unwrap_or(i64::MAX)))],
+            &[Field::new(
+                "maxWaitTime",
+                Value::Duration(i64::try_from(max_wait_time.as_nanos()).unwrap_or(i64::MAX)),
+            )],
         );
         let (done, finished) = std::sync::mpsc::sync_channel(1);
         let waiting = Arc::clone(svr);
@@ -559,10 +626,16 @@ impl LoadKeyspaceController {
         let deadline = Instant::now() + tidb_tidbmanager::DEFAULT_TIMEOUT;
         let mut last_err = String::new();
         for attempt in 1..=MANAGER_FREE_MAX_ATTEMPTS {
-            match mgr_cli.free(deadline.saturating_duration_since(Instant::now()), exit_reason) {
+            match mgr_cli.free(
+                deadline.saturating_duration_since(Instant::now()),
+                exit_reason,
+            ) {
                 Ok(()) => {
                     if attempt > 1 {
-                        bg_logger().info("reported free after retry", &[Field::new("attempt", Value::I64(attempt as i64))]);
+                        bg_logger().info(
+                            "reported free after retry",
+                            &[Field::new("attempt", Value::I64(attempt as i64))],
+                        );
                     }
                     return true;
                 }
@@ -586,7 +659,10 @@ impl LoadKeyspaceController {
                 }
             }
         }
-        bg_logger().warn("failed to report free after retries", &[tidb_logutil::zap_error(last_err)]);
+        bg_logger().warn(
+            "failed to report free after retries",
+            &[tidb_logutil::zap_error(last_err)],
+        );
         false
     }
 }
@@ -610,12 +686,19 @@ fn keyspace_validate(request: &Request<'_>) -> Option<Response> {
     (remote != local).then(|| Response {
         status: 412,
         content_type: None,
-        body: serde_json::to_vec(&KeyspaceMismatch { remote, local: &local }).unwrap_or_default(),
+        body: serde_json::to_vec(&KeyspaceMismatch {
+            remote,
+            local: &local,
+        })
+        .unwrap_or_default(),
     })
 }
 
 fn checkconn(svr: Option<&dyn StandbyServer>, request: &Request<'_>) -> Response {
-    let (keyspace_name, conn_id) = (request.query_get("keyspace_name"), request.query_get("conn_id"));
+    let (keyspace_name, conn_id) = (
+        request.query_get("keyspace_name"),
+        request.query_get("conn_id"),
+    );
     if keyspace_name.is_empty() || conn_id.is_empty() {
         return Response::text(400, "keyspace_name or conn_id is empty");
     }
@@ -632,7 +715,10 @@ fn checkconn(svr: Option<&dyn StandbyServer>, request: &Request<'_>) -> Response
         bg_logger().info("connection is normal closed", &fields);
         Response::text(200, CONN_NORMAL_CLOSED)
     };
-    if let Some(msg) = svr.map(|svr| svr.get_normal_closed_conn(keyspace_name, conn_id)).filter(|msg| !msg.is_empty()) {
+    if let Some(msg) = svr
+        .map(|svr| svr.get_normal_closed_conn(keyspace_name, conn_id))
+        .filter(|msg| !msg.is_empty())
+    {
         return closed(msg);
     }
     if let (true, msg) = is_pre_tidb_normal_restart(keyspace_name) {
@@ -646,7 +732,10 @@ fn checkconn(svr: Option<&dyn StandbyServer>, request: &Request<'_>) -> Response
 fn parse_exit_options(request: &Request<'_>) -> Result<ExitOptions, &'static str> {
     Ok(ExitOptions {
         graceful: parse_exit_bool(request.query_get("graceful"), "graceful")?,
-        skip_auto_id_owner: parse_exit_bool(request.query_get("skip_auto_id_owner"), "skip_auto_id_owner")?,
+        skip_auto_id_owner: parse_exit_bool(
+            request.query_get("skip_auto_id_owner"),
+            "skip_auto_id_owner",
+        )?,
         need_mgr_free: parse_exit_bool(request.query_get("need_mgr_free"), "need_mgr_free")?,
         wait: parse_exit_wait(request.query_get("wait"))?,
     })
@@ -687,7 +776,11 @@ pub(crate) fn parse_exit_wait(value: &str) -> Result<Duration, &'static str> {
 /// Go `statusHandler`.
 fn status_handler() -> Response {
     let shared = shared();
-    let export_id = if tidb_config_deploymode::is_starter() { shared.activate_request.export_id.as_str() } else { "" };
+    let export_id = if tidb_config_deploymode::is_starter() {
+        shared.activate_request.export_id.as_str()
+    } else {
+        ""
+    };
     let mut body = serde_json::to_vec(&StatusResponse {
         state: shared.state,
         keyspace_name: &shared.activate_request.keyspace_name,
@@ -696,7 +789,11 @@ fn status_handler() -> Response {
     .unwrap_or_default();
     // Go `json.Encoder.Encode` ends the value with a newline.
     body.push(b'\n');
-    Response { status: 200, content_type: Some("application/json"), body }
+    Response {
+        status: 200,
+        content_type: Some("application/json"),
+        body,
+    }
 }
 
 fn load_tidb_normal_restart_info_and_remove() {
@@ -724,12 +821,18 @@ fn load_tidb_normal_restart_info_and_remove() {
     bg_logger().info(
         "load tidb normal restart log file",
         &[
-            Field::new("preTidbNormalRestartKeyspaceName", Value::Str(keyspace_name.to_owned())),
+            Field::new(
+                "preTidbNormalRestartKeyspaceName",
+                Value::Str(keyspace_name.to_owned()),
+            ),
             Field::new("preTidbNormalRestartMsg", Value::Str(msg.to_owned())),
         ],
     );
     if let Err(error) = std::fs::remove_file(TIDB_NORMAL_RESTART_LOG_PATH) {
-        bg_logger().error("failed to remove tidb normal restart log file", &[tidb_logutil::zap_error(error.to_string())]);
+        bg_logger().error(
+            "failed to remove tidb normal restart log file",
+            &[tidb_logutil::zap_error(error.to_string())],
+        );
     }
 }
 
@@ -739,8 +842,14 @@ pub fn save_tidb_normal_restart_info(msg: &str) {
     if keyspace_name.is_empty() {
         return;
     }
-    if let Err(error) = std::fs::write(TIDB_NORMAL_RESTART_LOG_PATH, format!("{keyspace_name}:{msg}")) {
-        bg_logger().error("failed to write tidb normal restart log file", &[tidb_logutil::zap_error(error.to_string())]);
+    if let Err(error) = std::fs::write(
+        TIDB_NORMAL_RESTART_LOG_PATH,
+        format!("{keyspace_name}:{msg}"),
+    ) {
+        bg_logger().error(
+            "failed to write tidb normal restart log file",
+            &[tidb_logutil::zap_error(error.to_string())],
+        );
     }
 }
 

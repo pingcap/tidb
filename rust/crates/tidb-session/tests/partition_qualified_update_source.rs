@@ -13,7 +13,9 @@ fn setup(session: &mut Session) {
              (partition p0 values less than (10), partition p1 values less than (20))",
         )
         .unwrap();
-    session.run("insert into t values (1), (2), (11), (12)").unwrap();
+    session
+        .run("insert into t values (1), (2), (11), (12)")
+        .unwrap();
 }
 
 #[test]
@@ -31,7 +33,10 @@ fn qualified_update_spares_other_partitions_and_refuses_escaping_values() {
         other => panic!("expected affected, got {other:?}"),
     };
     assert_eq!(changed, 2, "only p0's two rows update");
-    assert_eq!(rows(&mut session, "select a from t order by a"), "6;7;11;12");
+    assert_eq!(
+        rows(&mut session, "select a from t order by a"),
+        "6;7;11;12"
+    );
 
     // An update whose new value fits NO partition: Go's 1526, table
     // unchanged.
@@ -39,8 +44,13 @@ fn qualified_update_spares_other_partitions_and_refuses_escaping_values() {
         .run("update t partition (p0) set a = a + 100 where a = 6")
         .expect_err("the escaping value must fail the statement");
     assert!(
-        error.to_string().contains("Table has no partition for value"),
+        error
+            .to_string()
+            .contains("Table has no partition for value"),
         "{error}"
     );
-    assert_eq!(rows(&mut session, "select a from t order by a"), "6;7;11;12");
+    assert_eq!(
+        rows(&mut session, "select a from t order by a"),
+        "6;7;11;12"
+    );
 }

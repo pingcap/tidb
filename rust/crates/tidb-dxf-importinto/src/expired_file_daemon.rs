@@ -23,7 +23,8 @@ use tidb_gocontext::Context;
 
 /// Go `DefaultExpiredFileCleanInterval`: the interval of owner-side
 /// expired-file cleanup.
-pub static DEFAULT_EXPIRED_FILE_CLEAN_INTERVAL: RwLock<Duration> = RwLock::new(Duration::from_secs(3 * 60 * 60));
+pub static DEFAULT_EXPIRED_FILE_CLEAN_INTERVAL: RwLock<Duration> =
+    RwLock::new(Duration::from_secs(3 * 60 * 60));
 
 /// Go `expiredFileDaemon`.
 pub(crate) struct ExpiredFileDaemon {
@@ -32,7 +33,9 @@ pub(crate) struct ExpiredFileDaemon {
 
 impl Daemon for ExpiredFileDaemon {
     fn run(&mut self, ctx: &Context) {
-        let interval = *DEFAULT_EXPIRED_FILE_CLEAN_INTERVAL.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let interval = *DEFAULT_EXPIRED_FILE_CLEAN_INTERVAL
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         run_periodic(ctx, interval, |ctx| self.clean(ctx));
     }
 }
@@ -44,7 +47,10 @@ impl ExpiredFileDaemon {
             if ctx.err().is_none() {
                 self.param.logger.warn(
                     "expired file cleanup failed",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(err.to_string()))],
+                    &[tidb_log::Field::new(
+                        "error",
+                        tidb_log::Value::Str(err.to_string()),
+                    )],
                 );
             }
         }
@@ -92,11 +98,21 @@ mod tests {
     #[test]
     fn test_expired_file_daemon() {
         let original = tidb_vardef::CLOUD_STORAGE_URI.read().unwrap().clone();
-        let param = || DaemonParam { store: None, task_manager: None, logger: tidb_logutil::bg_logger() };
-        assert_eq!(new_expired_file_daemon(param()).is_some(), tidb_config_kerneltype::is_next_gen());
+        let param = || DaemonParam {
+            store: None,
+            task_manager: None,
+            logger: tidb_logutil::bg_logger(),
+        };
+        assert_eq!(
+            new_expired_file_daemon(param()).is_some(),
+            tidb_config_kerneltype::is_next_gen()
+        );
         let task_mgr = Arc::new(tidb_dxf_scheduler::mock::MockTaskManager::default());
         let expired = ExpiredFileDaemon {
-            param: DaemonParam { task_manager: Some(task_mgr as Arc<dyn tidb_dxf_scheduler::TaskManager>), ..param() },
+            param: DaemonParam {
+                task_manager: Some(task_mgr as Arc<dyn tidb_dxf_scheduler::TaskManager>),
+                ..param()
+            },
         };
         *tidb_vardef::CLOUD_STORAGE_URI.write().unwrap() = String::new();
         assert!(expired.run_once(&Context::background()).is_ok());

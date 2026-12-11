@@ -34,7 +34,8 @@ pub static ERR_NO_LEADER: LazyLock<TerrorError> =
 pub static ERR_KV_EPOCH_NOT_MATCH: LazyLock<TerrorError> =
     LazyLock::new(|| normalize("epoch not match", "Ingest:EpochNotMatch"));
 /// Go `ErrKVNotLeader`.
-pub static ERR_KV_NOT_LEADER: LazyLock<TerrorError> = LazyLock::new(|| normalize("not leader", "Ingest:NotLeader"));
+pub static ERR_KV_NOT_LEADER: LazyLock<TerrorError> =
+    LazyLock::new(|| normalize("not leader", "Ingest:NotLeader"));
 /// Go `ErrKVServerIsBusy`.
 pub static ERR_KV_SERVER_IS_BUSY: LazyLock<TerrorError> =
     LazyLock::new(|| normalize("server is busy", "Ingest:ServerIsBusy"));
@@ -90,7 +91,11 @@ pub struct HttpStatusError {
 
 impl std::fmt::Display for HttpStatusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "request failed with status code {}: {}", self.status_code, self.message)
+        write!(
+            f,
+            "request failed with status code {}: {}",
+            self.status_code, self.message
+        )
     }
 }
 
@@ -118,8 +123,19 @@ mod tests {
         let generated = ERR_KV_DISK_FULL.gen_with_stack("store 1 disk full");
         assert!(is_kv_disk_full_error(&*ERR_KV_DISK_FULL));
         assert!(is_kv_disk_full_error(&generated));
-        assert!(is_kv_disk_full_error(&tidb_terror::annotate(std::sync::Arc::new(generated), "ctx")));
-        assert!(!is_kv_disk_full_error(&tidb_terror::TerrorError::normalize("other", "Ingest:Other", tidb_terror::TerrorCode::new(0))));
-        assert!(!is_kv_disk_full_error(&std::io::Error::other("store disk full")));
+        assert!(is_kv_disk_full_error(&tidb_terror::annotate(
+            std::sync::Arc::new(generated),
+            "ctx"
+        )));
+        assert!(!is_kv_disk_full_error(
+            &tidb_terror::TerrorError::normalize(
+                "other",
+                "Ingest:Other",
+                tidb_terror::TerrorCode::new(0)
+            )
+        ));
+        assert!(!is_kv_disk_full_error(&std::io::Error::other(
+            "store disk full"
+        )));
     }
 }

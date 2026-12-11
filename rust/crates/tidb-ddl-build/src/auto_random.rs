@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_table::tables::{AutoRandomError, AutoRandomSpec};
 use tidb_autoid::AutoIdError;
+use tidb_table::tables::{AutoRandomError, AutoRandomSpec};
 use tidb_terror::MysqlError;
 
 use tidb_datatype::{FieldType, FieldTypeCode};
@@ -36,14 +36,12 @@ pub fn validate(
         };
         if fields[offset].code() != FieldTypeCode::LongLong {
             return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                    (format!(
-                "auto_random option must be defined on `bigint` column, but not on `{}` column",
-                fields[offset].compact_str(true)
-            ))
-                    .to_string()
-                    .into(),
-                ]),
+                &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[(format!(
+                    "auto_random option must be defined on `bigint` column, but not on `{}` column",
+                    fields[offset].compact_str(true)
+                ))
+                .to_string()
+                .into()]),
             ));
         }
         if handle_offsets.first().copied() != Some(offset) {
@@ -102,26 +100,22 @@ pub fn validate(
         }
         if shard_bits > 15 {
             return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                    (format!(
-                "max allowed auto_random shard bits is 15, but got {shard_bits} on column `{}`",
-                definition.name
-            ))
-                    .to_string()
-                    .into(),
-                ]),
+                &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[(format!(
+                    "max allowed auto_random shard bits is 15, but got {shard_bits} on column `{}`",
+                    definition.name
+                ))
+                .to_string()
+                .into()]),
             ));
         }
         let range_bits = option.range_bits.unwrap_or(64);
         if !(32..=64).contains(&range_bits) {
             return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[
-                    (format!(
-                        "auto_random range bits must be between 32 and 64, but got {range_bits}"
-                    ))
-                    .to_string()
-                    .into(),
-                ]),
+                &tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[(format!(
+                    "auto_random range bits must be between 32 and 64, but got {range_bits}"
+                ))
+                .to_string()
+                .into()]),
             ));
         }
         let unsigned = fields[offset].is_unsigned();

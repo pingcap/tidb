@@ -151,7 +151,11 @@ fn aes(name: &str, vals: &[Datum], ctx: &dyn Columns) -> Datum {
 #[test]
 fn an_aes_signature_keeps_the_mode_it_was_built_with() {
     let build = aes_context("aes-128-cbc");
-    let args = crate::tests::datums_to_constants(&[s("pingcap"), s("1234567890123456"), s("1234567890123456")]);
+    let args = crate::tests::datums_to_constants(&[
+        s("pingcap"),
+        s("1234567890123456"),
+        s("1234567890123456"),
+    ]);
     // `NewFunctionBase` leaves the constant call unfolded.
     let function = crate::new_function::new_function_base(
         &build,
@@ -163,7 +167,10 @@ fn an_aes_signature_keeps_the_mode_it_was_built_with() {
     let eval = aes_context("aes-128-ecb");
     let empty = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[], 1);
     let crypt = function.eval(&eval, empty.get_row(0)).unwrap();
-    assert_eq!(hex_upper(&bytes_of(&crypt)), "2ECA0077C5EA5768A0485AA522774792");
+    assert_eq!(
+        hex_upper(&bytes_of(&crypt)),
+        "2ECA0077C5EA5768A0485AA522774792"
+    );
     assert!(eval.warnings.borrow().is_empty());
 }
 
@@ -319,7 +326,11 @@ fn test_sql_decode() {
 fn test_sql_encode() {
     for (origin, password, _chs, crypt_hex) in CRYPT_ROWS {
         let h = decode_hex(crypt_hex);
-        let out = call("ENCODE", &[Datum::new_bytes_datum(h), s(password)], &NoColumns);
+        let out = call(
+            "ENCODE",
+            &[Datum::new_bytes_datum(h), s(password)],
+            &NoColumns,
+        );
         assert_eq!(
             bytes_of(&out),
             origin.as_bytes(),
@@ -330,7 +341,10 @@ fn test_sql_encode() {
     for (gbk_origin, gbk_password, crypt_hex) in CRYPT_GBK_ROWS {
         let out = call(
             "ENCODE",
-            &[Datum::new_bytes_datum(decode_hex(crypt_hex)), gbk(gbk_password)],
+            &[
+                Datum::new_bytes_datum(decode_hex(crypt_hex)),
+                gbk(gbk_password),
+            ],
             &NoColumns,
         );
         assert_eq!(bytes_of(&out), decode_hex(gbk_origin));
@@ -1067,7 +1081,8 @@ fn encoding_error_rows_follow_session_charset_conversion() {
         let SelectField::Expr { expr, .. } = &select.fields[0] else {
             panic!("expected expression")
         };
-        let rewritten = crate::column_resolver::rewrite_expr_resolved(expr, &GbkSession).expect("rewrite");
+        let rewritten =
+            crate::column_resolver::rewrite_expr_resolved(expr, &GbkSession).expect("rewrite");
         let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
         chunk.set_num_virtual_rows(1);
         rewritten.eval(&GbkSession, chunk.get_row(0))
@@ -1147,7 +1162,11 @@ fn test_compress_and_uncompress_length_framing() {
         ("你好".as_bytes(), 6u32),
         (&[0xc4u8, 0xe3, 0xba, 0xc3][..], 4),
     ] {
-        let compressed = call("COMPRESS", &[Datum::new_bytes_datum(raw.to_vec())], &NoColumns);
+        let compressed = call(
+            "COMPRESS",
+            &[Datum::new_bytes_datum(raw.to_vec())],
+            &NoColumns,
+        );
         assert_eq!(
             &bytes_of(&compressed)[..4],
             &declared.to_le_bytes(),
@@ -1182,7 +1201,11 @@ fn test_uncompress() {
     // Wrong declared length (02 != 11): corrupt framing -> NULL.
     let wrong_len = decode_hex("02000000789CCB48CDC9C95728CF2FCA4901001A0B045D");
     assert_eq!(
-        call("UNCOMPRESS", &[Datum::new_string_datum(wrong_len)], &NoColumns),
+        call(
+            "UNCOMPRESS",
+            &[Datum::new_string_datum(wrong_len)],
+            &NoColumns
+        ),
         Datum::Null
     );
 

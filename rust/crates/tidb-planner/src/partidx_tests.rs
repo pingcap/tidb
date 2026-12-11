@@ -16,17 +16,17 @@
 
 use tidb_ast::CiString;
 use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_expr::constant::Constant;
 use tidb_expr::column_resolver::NoResolver;
+use tidb_expr::constant::Constant;
 
-use tidb_planner_core_partidx::*;
 use tidb_datatype::Datum;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
-use tidb_planner_util::path::AccessPath;
-use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, DataSource};
 use tidb_planner_core_base::PlanIdAllocator;
+use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, DataSource};
+use tidb_planner_core_partidx::*;
+use tidb_planner_util::path::AccessPath;
 
 fn integer_column(id: i64) -> Expression {
     Expression::Column(Column::new(id, FieldType::new(FieldTypeCode::LongLong)))
@@ -45,7 +45,8 @@ fn call(name: &str, arguments: Vec<Expression>) -> Expression {
         name,
         FieldType::new(FieldTypeCode::Tiny),
         arguments,
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 fn compare(name: &str, left: Expression, right: Expression) -> Expression {
@@ -155,14 +156,14 @@ fn datasource_prunes_partial_paths_and_marks_the_ordinary_cached_plan() {
         .set_schema(Some(tidb_expr::schema::Schema::new(vec![column.clone()])));
     let mut source = DataSource::new(base, 1, "t");
     source.columns = vec![tidb_model::GoShared::new({
-            let info = tidb_model::ColumnInfo {
-                id: 1,
-                name: tidb_ast::CiString::new("a"),
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::ColumnInfo::default()
-            };
-            info
-        })];
+        let info = tidb_model::ColumnInfo {
+            id: 1,
+            name: tidb_ast::CiString::new("a"),
+            state: tidb_model::SchemaState::PUBLIC,
+            ..tidb_model::ColumnInfo::default()
+        };
+        info
+    })];
     source.set_table_indices(vec![
         tidb_model::GoShared::new(tidb_model::IndexInfo {
             id: 10,
@@ -191,19 +192,25 @@ fn datasource_prunes_partial_paths_and_marks_the_ordinary_cached_plan() {
         ]
     );
 
-    source
-        .all_possible_access_paths
-        .insert(1, tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()));
+    source.all_possible_access_paths.insert(
+        1,
+        tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()),
+    );
     source.pushed_down_conds = vec![compare("gt", integer_column(1), integer(5))];
     source.path_by_index_id_mut(10).unwrap().forced = true;
     source.check_partial_indexes(&NoResolver, true, true);
     assert_eq!(
         source.all_possible_access_paths,
-        vec![tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())]
+        vec![tidb_planner_util::path::AccessPath::index_path(
+            source.table_indices()[0].clone()
+        )]
     );
     assert_eq!(
-        source.path_by_index_id(10).unwrap().noncacheable_reason.as_deref(),
+        source
+            .path_by_index_id(10)
+            .unwrap()
+            .noncacheable_reason
+            .as_deref(),
         Some("IndexScan of partial index is uncacheable")
     );
 }
-

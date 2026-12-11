@@ -19,8 +19,7 @@ use std::time::{Duration, Instant};
 
 use tidb_owner::{
     acquire_distributed_lock, get_owner_key_info, get_owner_op_value, watch_owner_for_test,
-    Context, Listener, ListenersWrapper, Manager, OpType,
-    OwnerManager, OwnerStore, OwnerWatch,
+    Context, Listener, ListenersWrapper, Manager, OpType, OwnerManager, OwnerStore, OwnerWatch,
     WAIT_TIME_ON_FORCE_OWNER_MILLIS,
 };
 use tidb_pd_client::EtcdKeyValue;
@@ -297,9 +296,15 @@ fn test_set_and_get_owner_op_value() {
             "github.com/pingcap/tidb/pkg/owner/MockDelOwnerKey",
             r#"return("delOwnerKeyAndNotOwner")"#,
         );
-        let error = owner.set_owner_op_value(&Context::background(), OpType::NONE).unwrap_err();
-        assert!(error.contains("put owner key failed, cmp is false"), "{error}");
-        let error = get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").unwrap_err();
+        let error = owner
+            .set_owner_op_value(&Context::background(), OpType::NONE)
+            .unwrap_err();
+        assert!(
+            error.contains("put owner key failed, cmp is false"),
+            "{error}"
+        );
+        let error =
+            get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").unwrap_err();
         assert_eq!(error, "election: no leader");
     }
 
@@ -309,12 +314,22 @@ fn test_set_and_get_owner_op_value() {
     // Mock the manager become not owner because the owner is deleted(like TTL is timeout).
     // And then the manager campaigns the owner again, and become the owner.
     {
-        let _del =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/owner/MockDelOwnerKey", r#"return("onlyDelOwnerKey")"#);
-        let error = owner.set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE).unwrap_err();
-        assert!(error.contains("put owner key failed, cmp is false"), "{error}");
+        let _del = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/owner/MockDelOwnerKey",
+            r#"return("onlyDelOwnerKey")"#,
+        );
+        let error = owner
+            .set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE)
+            .unwrap_err();
+        assert!(
+            error.contains("put owner key failed, cmp is false"),
+            "{error}"
+        );
         // The re-elected owner puts its key back (Go reads after `checkOwner`).
-        wait_until(|| owner.is_owner() && get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").is_ok());
+        wait_until(|| {
+            owner.is_owner()
+                && get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").is_ok()
+        });
         assert_eq!(
             get_owner_op_value(&Context::background(), Some(&*store), "/owner-op").unwrap(),
             OpType::NONE
@@ -328,18 +343,34 @@ fn test_set_and_get_owner_op_value() {
 /// from being set.
 #[test]
 fn test_get_owner_op_value_before_set() {
-    let not_set = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/owner/MockNotSetOwnerOp", "return(true)");
+    let not_set = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/owner/MockNotSetOwnerOp",
+        "return(true)",
+    );
     let owner_mgr = tidb_owner::MockManager::new(Context::background(), "1", None, "/owner/key");
     owner_mgr.campaign_owner(&[]).unwrap();
     wait_until(|| owner_mgr.is_owner());
 
     // test set/get owner info
-    assert_eq!(owner_mgr.get_owner_id(&Context::background()).unwrap(), owner_mgr.id());
-    assert_eq!(get_owner_op_value(&Context::background(), None, "/owner/key").unwrap(), OpType::NONE);
-    owner_mgr.set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE).unwrap();
-    assert_eq!(get_owner_op_value(&Context::background(), None, "/owner/key").unwrap(), OpType::NONE);
+    assert_eq!(
+        owner_mgr.get_owner_id(&Context::background()).unwrap(),
+        owner_mgr.id()
+    );
+    assert_eq!(
+        get_owner_op_value(&Context::background(), None, "/owner/key").unwrap(),
+        OpType::NONE
+    );
+    owner_mgr
+        .set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE)
+        .unwrap();
+    assert_eq!(
+        get_owner_op_value(&Context::background(), None, "/owner/key").unwrap(),
+        OpType::NONE
+    );
     drop(not_set);
-    owner_mgr.set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE).unwrap();
+    owner_mgr
+        .set_owner_op_value(&Context::background(), OpType::SYNC_UPGRADING_STATE)
+        .unwrap();
     assert_eq!(
         get_owner_op_value(&Context::background(), None, "/owner/key").unwrap(),
         OpType::SYNC_UPGRADING_STATE
@@ -495,9 +526,7 @@ fn test_get_owner_key_info_returns_header_revision() {
     // returns `resp.Header.Revision` -- not the key's ModRevision -- so the
     // watch started from `revision + 1` cannot miss events past the read.
     let lease = store.lease_grant(1).unwrap();
-    store
-        .create_with_lease(b"/owner/1", b"one", lease)
-        .unwrap();
+    store.create_with_lease(b"/owner/1", b"one", lease).unwrap();
     let unrelated_lease = store.lease_grant(1).unwrap();
     store
         .create_with_lease(b"/unrelated", b"x", unrelated_lease)
@@ -505,5 +534,8 @@ fn test_get_owner_key_info_returns_header_revision() {
     let (key, revision) =
         get_owner_key_info(&Context::background(), store.as_ref(), "/owner", "one").unwrap();
     assert_eq!(key, "/owner/1");
-    assert_eq!(revision, 2, "Go GetOwnerKeyInfo returns resp.Header.Revision");
+    assert_eq!(
+        revision, 2,
+        "Go GetOwnerKeyInfo returns resp.Header.Revision"
+    );
 }

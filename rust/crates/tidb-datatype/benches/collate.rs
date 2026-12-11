@@ -18,9 +18,9 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use tidb_datatype::CollationCollator;
 use std::hint::black_box;
 use std::time::Instant;
+use tidb_datatype::CollationCollator;
 
 use tidb_charset::Collation;
 

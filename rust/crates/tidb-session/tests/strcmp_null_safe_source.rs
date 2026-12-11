@@ -11,13 +11,22 @@ fn three_way_and_null_safe() {
     let mut session = Session::new();
 
     assert_eq!(
-        try_sql(&mut session, "select strcmp('a', 'b'), strcmp('b', 'a'), strcmp('a', 'a')"),
+        try_sql(
+            &mut session,
+            "select strcmp('a', 'b'), strcmp('b', 'a'), strcmp('a', 'a')"
+        ),
         "i:-1|i:1|i:0"
     );
 
     // <=> treats NULL as an ordinary comparable value.
-    assert_eq!(try_sql(&mut session, "select 1 <=> 1, 1 <=> null, null <=> null"), "i:1|i:0|i:1");
+    assert_eq!(
+        try_sql(&mut session, "select 1 <=> 1, 1 <=> null, null <=> null"),
+        "i:1|i:0|i:1"
+    );
 
     // Plain = yields NULL with a NULL operand.
-    assert_eq!(try_sql(&mut session, "select 1 = null, null = null"), "Null|Null");
+    assert_eq!(
+        try_sql(&mut session, "select 1 = null, null = null"),
+        "Null|Null"
+    );
 }

@@ -25,11 +25,18 @@ use std::cmp::Ordering;
 use tidb_charset::Collation;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
-use tidb_datatype::{CollationCollator, Datum, Decimal, MyDecimal, StringDatum, MAX_DECIMAL_SCALE, MYDECIMAL_STRUCT_SIZE};
+use tidb_datatype::{
+    CollationCollator, Datum, Decimal, MyDecimal, StringDatum, MAX_DECIMAL_SCALE,
+    MYDECIMAL_STRUCT_SIZE,
+};
 use tidb_driver_error::ExecError;
 use tidb_serialization as util;
 
-use crate::agg_func::{append_rounded_decimal, deserialize_partial_result_common, deserialize_typed_partial_results, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, MaxMinSlidingWindowAggFunc, PartialResult, PartialResultString, SlidingWindowAggFunc};
+use crate::agg_func::{
+    append_rounded_decimal, deserialize_partial_result_common, deserialize_typed_partial_results,
+    partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, MaxMinSlidingWindowAggFunc, PartialResult,
+    PartialResultString, SlidingWindowAggFunc,
+};
 use crate::func_sum::eval_my_decimal;
 use crate::spill_serialize_helper::SerializeHelper;
 
@@ -119,7 +126,10 @@ impl MinMaxDeque {
     /// Go `NewDeque`.
     #[must_use]
     pub fn new(is_max: bool) -> Self {
-        Self { items: std::collections::VecDeque::new(), is_max }
+        Self {
+            items: std::collections::VecDeque::new(),
+            is_max,
+        }
     }
 
     /// Go `Reset`.
@@ -151,14 +161,23 @@ impl MinMaxDeque {
 
     /// Go `Dequeue`: pops the front items at or before `boundary`.
     pub fn dequeue(&mut self, boundary: u64) {
-        while self.items.front().is_some_and(|front| front.idx <= boundary) {
+        while self
+            .items
+            .front()
+            .is_some_and(|front| front.idx <= boundary)
+        {
             self.items.pop_front();
         }
     }
 
     /// Go `Enqueue`: pushes `item`, first popping each item at the back it
     /// equals or beats (`cmp_func(item, back)`).
-    pub fn enqueue(&mut self, idx: u64, item: Datum, cmp_func: impl Fn(&Datum, &Datum) -> Result<Ordering, ExecError>) -> Result<(), ExecError> {
+    pub fn enqueue(
+        &mut self,
+        idx: u64,
+        item: Datum,
+        cmp_func: impl Fn(&Datum, &Datum) -> Result<Ordering, ExecError>,
+    ) -> Result<(), ExecError> {
         while let Some(pair) = self.items.back() {
             let cmp = cmp_func(&item, &pair.item)?;
             if !(cmp.is_ge() && self.is_max || cmp.is_le() && !self.is_max) {
@@ -230,7 +249,9 @@ impl MaxMinKind {
             (Self::String, Datum::String(text)) => text.bytes().len() as i64,
             (Self::String, Datum::Bytes(bytes)) => bytes.len() as i64,
             (Self::JSON, Datum::Json(json)) => json.value().len() as i64,
-            (Self::VectorFloat32, Datum::VectorFloat32(vector)) => vector.estimated_mem_usage() as i64,
+            (Self::VectorFloat32, Datum::VectorFloat32(vector)) => {
+                vector.estimated_mem_usage() as i64
+            }
             (Self::Enum, Datum::Enum(value, _)) => value.name().len() as i64,
             (Self::Set, Datum::Set(value, _)) => value.name().len() as i64,
             _ => 0,
@@ -241,7 +262,9 @@ impl MaxMinKind {
     /// its `uint64`.
     pub(crate) fn store(self, value: Datum) -> Datum {
         match (self, value) {
-            (Self::Float32, Datum::Real(value) | Datum::Float32(value)) => Datum::Float32(value as f32 as f64),
+            (Self::Float32, Datum::Real(value) | Datum::Float32(value)) => {
+                Datum::Float32(value as f32 as f64)
+            }
             (Self::Uint, Datum::Int(value)) => Datum::UInt(value as u64),
             (_, value) => value,
         }
@@ -264,7 +287,11 @@ pub struct MaxMin {
 
 impl MaxMin {
     /// Go's typed comparison of `candidate` with `current`.
-    pub(crate) fn compare(&self, candidate: &Datum, current: &Datum) -> Result<Ordering, ExecError> {
+    pub(crate) fn compare(
+        &self,
+        candidate: &Datum,
+        current: &Datum,
+    ) -> Result<Ordering, ExecError> {
         if let (Datum::Duration(left), Datum::Duration(right)) = (candidate, current) {
             // Go `Duration.Compare`: the nanoseconds alone.
             return Ok(left.nanoseconds().cmp(&right.nanoseconds()));
@@ -274,17 +301,29 @@ impl MaxMin {
 
     fn better(&self, candidate: &Datum, current: &Datum) -> Result<bool, ExecError> {
         let cmp = self.compare(candidate, current)?;
-        Ok(if self.is_max { cmp == Ordering::Greater } else { cmp == Ordering::Less })
+        Ok(if self.is_max {
+            cmp == Ordering::Greater
+        } else {
+            cmp == Ordering::Less
+        })
     }
 
     fn decimal_better(&self, candidate: &MyDecimal, current: &MyDecimal) -> bool {
         let order = candidate.compare(current);
-        if self.is_max { order.is_gt() } else { order.is_lt() }
+        if self.is_max {
+            order.is_gt()
+        } else {
+            order.is_lt()
+        }
     }
 
     fn string_better(&self, candidate: &[u8], current: &[u8]) -> bool {
         let order = self.collation.compare(candidate, current);
-        if self.is_max { order.is_gt() } else { order.is_lt() }
+        if self.is_max {
+            order.is_gt()
+        } else {
+            order.is_lt()
+        }
     }
 
     fn keep_integer_extreme(&self, state: &mut PartialResult4MaxMinInt, value: i64) {
@@ -293,7 +332,11 @@ impl MaxMin {
         } else {
             value.cmp(&state.val)
         };
-        let better = if self.is_max { order.is_gt() } else { order.is_lt() };
+        let better = if self.is_max {
+            order.is_gt()
+        } else {
+            order.is_lt()
+        };
         if state.is_null || better {
             state.is_null = false;
             state.val = value;
@@ -315,21 +358,33 @@ impl MaxMin {
             (MaxMinKind::Int, _) => util::serialize_i64(0, buf),
             (MaxMinKind::Uint, Some(Datum::UInt(value))) => util::serialize_u64(*value, buf),
             (MaxMinKind::Uint, _) => util::serialize_u64(0, buf),
-            (MaxMinKind::Float32, Some(Datum::Float32(value) | Datum::Real(value))) => util::serialize_f32(*value as f32, buf),
+            (MaxMinKind::Float32, Some(Datum::Float32(value) | Datum::Real(value))) => {
+                util::serialize_f32(*value as f32, buf)
+            }
             (MaxMinKind::Float32, _) => util::serialize_f32(0.0, buf),
-            (MaxMinKind::Float64, Some(Datum::Real(value) | Datum::Float32(value))) => util::serialize_f64(*value, buf),
+            (MaxMinKind::Float64, Some(Datum::Real(value) | Datum::Float32(value))) => {
+                util::serialize_f64(*value, buf)
+            }
             (MaxMinKind::Float64, _) => util::serialize_f64(0.0, buf),
             (MaxMinKind::Decimal, Some(Datum::Decimal(value))) => util::serialize_my_decimal(
-                &value.to_my_decimal().expect("a decimal has Go's MyDecimal form"),
+                &value
+                    .to_my_decimal()
+                    .expect("a decimal has Go's MyDecimal form"),
                 buf,
             ),
             (MaxMinKind::Decimal, _) => util::serialize_my_decimal(&MyDecimal::default(), buf),
-            (MaxMinKind::String, Some(Datum::String(text))) => util::serialize_bytes_buffer(text.bytes(), buf),
-            (MaxMinKind::String, Some(Datum::Bytes(bytes))) => util::serialize_bytes_buffer(bytes, buf),
+            (MaxMinKind::String, Some(Datum::String(text))) => {
+                util::serialize_bytes_buffer(text.bytes(), buf)
+            }
+            (MaxMinKind::String, Some(Datum::Bytes(bytes))) => {
+                util::serialize_bytes_buffer(bytes, buf)
+            }
             (MaxMinKind::String, _) => util::serialize_bytes_buffer(&[], buf),
             (MaxMinKind::Time, Some(Datum::Time(value))) => util::serialize_time(*value, buf),
             (MaxMinKind::Time, _) => util::serialize_u64(0, buf),
-            (MaxMinKind::Duration, Some(Datum::Duration(value))) => util::serialize_duration(*value, buf),
+            (MaxMinKind::Duration, Some(Datum::Duration(value))) => {
+                util::serialize_duration(*value, buf)
+            }
             (MaxMinKind::Duration, _) => util::serialize_duration(Default::default(), buf),
             (MaxMinKind::JSON, Some(Datum::Json(value))) => util::serialize_binary_json(value, buf),
             (MaxMinKind::JSON, _) => {
@@ -342,8 +397,12 @@ impl MaxMin {
             (MaxMinKind::Set, _) => util::serialize_set(&Default::default(), buf),
             // Go `serializePartialResult4MaxMinVectorFloat32` (5d6fdbe6f55):
             // the length-prefixed vector, Go's zero vector before a row.
-            (MaxMinKind::VectorFloat32, Some(Datum::VectorFloat32(value))) => util::serialize_vector_float32(value, buf),
-            (MaxMinKind::VectorFloat32, _) => util::serialize_vector_float32(&tidb_datatype::VectorFloat32::default(), buf),
+            (MaxMinKind::VectorFloat32, Some(Datum::VectorFloat32(value))) => {
+                util::serialize_vector_float32(value, buf)
+            }
+            (MaxMinKind::VectorFloat32, _) => {
+                util::serialize_vector_float32(&tidb_datatype::VectorFloat32::default(), buf)
+            }
         }
     }
 
@@ -424,14 +483,26 @@ impl MaxMin {
 impl AggFunc for MaxMin {
     fn alloc_partial_result(&self) -> (PartialResult, i64) {
         if self.kind.is_integer() {
-            return (Box::new(PartialResult4MaxMinInt { is_null: true, val: 0 }), self.kind.size());
+            return (
+                Box::new(PartialResult4MaxMinInt {
+                    is_null: true,
+                    val: 0,
+                }),
+                self.kind.size(),
+            );
         }
         if self.kind == MaxMinKind::Decimal {
-            return (Box::new(PartialResult4MaxMinDecimal::default()), self.kind.size());
+            return (
+                Box::new(PartialResult4MaxMinDecimal::default()),
+                self.kind.size(),
+            );
         }
         if self.kind == MaxMinKind::String {
             return (
-                Box::new(PartialResult4MaxMinString { is_null: true, val: PartialResultString::new() }),
+                Box::new(PartialResult4MaxMinString {
+                    is_null: true,
+                    val: PartialResultString::new(),
+                }),
                 self.kind.size(),
             );
         }
@@ -441,7 +512,10 @@ impl AggFunc for MaxMin {
     fn reset_partial_result(&self, pr: &mut PartialResult) {
         if self.kind.is_integer() {
             if let Some(p) = pr.downcast_mut::<PartialResult4MaxMinInt>() {
-                *p = PartialResult4MaxMinInt { is_null: true, val: 0 };
+                *p = PartialResult4MaxMinInt {
+                    is_null: true,
+                    val: 0,
+                };
                 return;
             }
         }
@@ -460,7 +534,12 @@ impl AggFunc for MaxMin {
         partial::<PartialResult4MaxMin>(pr).val = None;
     }
 
-    fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         if self.kind.is_integer() {
             let p = partial::<PartialResult4MaxMinInt>(pr);
             for &row in rows_in_group {
@@ -468,7 +547,11 @@ impl AggFunc for MaxMin {
                     Datum::Int(value) => value,
                     Datum::UInt(value) => value as i64,
                     Datum::Null => continue,
-                    _ => return Err(ExecError::internal("MAX or MIN read a non-integer argument")),
+                    _ => {
+                        return Err(ExecError::internal(
+                            "MAX or MIN read a non-integer argument",
+                        ))
+                    }
                 };
                 self.keep_integer_extreme(p, value);
             }
@@ -508,7 +591,9 @@ impl AggFunc for MaxMin {
         let p = partial::<PartialResult4MaxMin>(pr);
         let mut mem_delta = 0;
         for row in rows_in_group {
-            let input = self.base.args[0].eval(sctx, *row).map_err(ExecError::Eval)?;
+            let input = self.base.args[0]
+                .eval(sctx, *row)
+                .map_err(ExecError::Eval)?;
             if input.is_null() {
                 continue;
             }
@@ -529,7 +614,12 @@ impl AggFunc for MaxMin {
         Ok(mem_delta)
     }
 
-    fn merge_partial_result(&self, _sctx: &AggFuncUpdateContext, src: &mut PartialResult, dst: &mut PartialResult) -> Result<i64, ExecError> {
+    fn merge_partial_result(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        src: &mut PartialResult,
+        dst: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         if self.kind.is_integer() {
             if let Some(source) = src.downcast_ref::<PartialResult4MaxMinInt>() {
                 if !source.is_null {
@@ -582,7 +672,12 @@ impl AggFunc for MaxMin {
         Ok(0)
     }
 
-    fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final_result_2_chunk(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         if self.kind.is_integer() {
             if let Some(p) = pr.downcast_ref::<PartialResult4MaxMinInt>() {
                 if p.is_null {
@@ -650,17 +745,18 @@ impl AggFunc for MaxMin {
             }
         }
         if self.kind == MaxMinKind::String {
-            let (is_null, value) = if let Some(p) = partial_result.downcast_ref::<PartialResult4MaxMinString>() {
-                (p.is_null, p.val.as_slice())
-            } else {
-                let p = partial::<PartialResult4MaxMin>(partial_result);
-                let value = match p.val.as_ref() {
-                    Some(Datum::String(value)) => value.bytes(),
-                    Some(Datum::Bytes(value)) => value,
-                    _ => &[],
+            let (is_null, value) =
+                if let Some(p) = partial_result.downcast_ref::<PartialResult4MaxMinString>() {
+                    (p.is_null, p.val.as_slice())
+                } else {
+                    let p = partial::<PartialResult4MaxMin>(partial_result);
+                    let value = match p.val.as_ref() {
+                        Some(Datum::String(value)) => value.bytes(),
+                        Some(Datum::Bytes(value)) => value,
+                        _ => &[],
+                    };
+                    (p.val.is_none(), value)
                 };
-                (p.val.is_none(), value)
-            };
             let mut header = [0; 1 + size_of::<isize>()];
             header[0] = u8::from(is_null);
             spill_helper.append_string_partial(chk, self.base.ordinal, header, value);
@@ -686,8 +782,9 @@ impl AggFunc for MaxMin {
         if self.kind.is_integer() {
             return deserialize_partial_result_common(src, self.base.ordinal, |helper| {
                 let state = helper.read_row_bytes(|bytes| {
-                    let &[is_null, value @ ..] =
-                        bytes.first_chunk::<9>().expect("integer MAX or MIN spill cell");
+                    let &[is_null, value @ ..] = bytes
+                        .first_chunk::<9>()
+                        .expect("integer MAX or MIN spill cell");
                     PartialResult4MaxMinInt {
                         is_null: is_null & 1 != 0,
                         val: i64::from_ne_bytes(value),
@@ -748,7 +845,10 @@ impl MaxMinSliding {
     }
 
     fn deque(pr: &mut PartialResult) -> &mut MinMaxDeque {
-        partial::<PartialResult4MaxMin>(pr).deque.as_mut().expect("a sliding MAX/MIN keeps a deque")
+        partial::<PartialResult4MaxMin>(pr)
+            .deque
+            .as_mut()
+            .expect("a sliding MAX/MIN keeps a deque")
     }
 
     /// The deque's front, or NULL.
@@ -757,8 +857,16 @@ impl MaxMinSliding {
         partial::<PartialResult4MaxMin>(pr).val = front;
     }
 
-    fn enqueue(&self, sctx: &AggFuncUpdateContext, idx: u64, row: Row<'_>, pr: &mut PartialResult) -> Result<(), ExecError> {
-        let input = self.inner.base.args[0].eval(sctx, row).map_err(ExecError::Eval)?;
+    fn enqueue(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        idx: u64,
+        row: Row<'_>,
+        pr: &mut PartialResult,
+    ) -> Result<(), ExecError> {
+        let input = self.inner.base.args[0]
+            .eval(sctx, row)
+            .map_err(ExecError::Eval)?;
         if input.is_null() {
             return Ok(());
         }
@@ -773,7 +881,10 @@ impl AggFunc for MaxMinSliding {
             deque: Some(MinMaxDeque::new(self.inner.is_max)),
             ..Default::default()
         };
-        (Box::new(pr), self.inner.kind.size() + DEF_MAX_MIN_DEQUE_SIZE)
+        (
+            Box::new(pr),
+            self.inner.kind.size() + DEF_MAX_MIN_DEQUE_SIZE,
+        )
     }
 
     fn reset_partial_result(&self, pr: &mut PartialResult) {
@@ -781,7 +892,12 @@ impl AggFunc for MaxMinSliding {
         Self::deque(pr).reset();
     }
 
-    fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         // The deque keys each row by its absolute position: its place in the
         // group from the window's start.
         let start = self.start.load(std::sync::atomic::Ordering::SeqCst);
@@ -792,16 +908,32 @@ impl AggFunc for MaxMinSliding {
         Ok(0)
     }
 
-    fn merge_partial_result(&self, sctx: &AggFuncUpdateContext, src: &mut PartialResult, dst: &mut PartialResult) -> Result<i64, ExecError> {
+    fn merge_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        src: &mut PartialResult,
+        dst: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         self.inner.merge_partial_result(sctx, src, dst)
     }
 
-    fn append_final_result_2_chunk(&self, sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final_result_2_chunk(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         self.inner.append_final_result_2_chunk(sctx, pr, chk)
     }
 
-    fn serialize_partial_result(&self, partial_result: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
-        self.inner.serialize_partial_result(partial_result, chk, spill_helper);
+    fn serialize_partial_result(
+        &self,
+        partial_result: &mut PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
+        self.inner
+            .serialize_partial_result(partial_result, chk, spill_helper);
     }
 
     fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
@@ -818,9 +950,23 @@ impl AggFunc for MaxMinSliding {
 }
 
 impl SlidingWindowAggFunc for MaxMinSliding {
-    fn slide<'a>(&self, sctx: &AggFuncUpdateContext, get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>, last_start: u64, last_end: u64, shift_start: u64, shift_end: u64, pr: &mut PartialResult) -> Result<(), ExecError> {
+    fn slide<'a>(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>,
+        last_start: u64,
+        last_end: u64,
+        shift_start: u64,
+        shift_end: u64,
+        pr: &mut PartialResult,
+    ) -> Result<(), ExecError> {
         for i in 0..shift_end {
-            self.enqueue(sctx, last_end.wrapping_add(i), get_row(last_end.wrapping_add(i))?, pr)?;
+            self.enqueue(
+                sctx,
+                last_end.wrapping_add(i),
+                get_row(last_end.wrapping_add(i))?,
+                pr,
+            )?;
         }
         // Check for unsigned underflow.
         if last_start.wrapping_add(shift_start) >= 1 {

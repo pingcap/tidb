@@ -14,8 +14,8 @@
 
 //! Callable region-location coverage validation used by child-task construction.
 
-use crate::region_task::RegionTaskEnvelope;
 use crate::key_ranges::KeyRanges;
+use crate::region_task::RegionTaskEnvelope;
 
 /// Region-cache location boundaries needed before constructing child tasks.
 ///

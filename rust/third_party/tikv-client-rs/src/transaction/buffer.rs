@@ -120,7 +120,10 @@ fn commit_mutations_from_memdb_with_filter(
             has_any_constraint_check = true;
         }
         let (operation, value) = if !iterator.has_value() {
-            (flags.has_locked().then(|| lock_operation(flags)), Vec::new())
+            (
+                flags.has_locked().then(|| lock_operation(flags)),
+                Vec::new(),
+            )
         } else {
             let filter_key = filter.map(|_| iterator.key().to_vec());
             let raw_value = iterator.value();
@@ -159,7 +162,10 @@ fn commit_mutations_from_memdb_with_filter(
             } else if !is_pessimistic && flags.has_presume_key_not_exists() {
                 (Some(kvrpcpb::Op::CheckNotExists), Vec::new())
             } else if flags.has_newly_inserted() {
-                (flags.has_locked().then(|| lock_operation(flags)), Vec::new())
+                (
+                    flags.has_locked().then(|| lock_operation(flags)),
+                    Vec::new(),
+                )
             } else {
                 (Some(kvrpcpb::Op::Del), Vec::new())
             }
@@ -363,7 +369,6 @@ impl Buffer {
         &self.memdb
     }
 
-
     pub(crate) fn mem_buffer_readonly(&self) -> &MemDb {
         &self.memdb
     }
@@ -371,13 +376,6 @@ impl Buffer {
     pub(crate) fn memdb_memory_hook_is_set(&self) -> bool {
         self.memdb.memory_hook_is_set()
     }
-
-
-
-
-
-
-
 
     /// Set the primary key if it is not set
     pub fn primary_key_or(&mut self, key: &Key) {
@@ -502,13 +500,6 @@ impl Buffer {
             MutationValue::Undetermined => None,
         }
     }
-
-
-
-
-
-
-
 
     /// Run `f` to fetch entries in `range` from TiKV. Combine them with mutations in local buffer. Returns the results.
     pub async fn scan_and_fetch<F, Fut>(
@@ -845,15 +836,6 @@ impl Buffer {
     pub fn get_write_size(&self) -> usize {
         self.memdb.size()
     }
-
-
-
-
-
-
-
-
-
 }
 
 // The state of a value as known by the buffer.
@@ -864,7 +846,6 @@ enum MutationValue {
     // The buffer cannot determine the value.
     Undetermined,
 }
-
 
 /// client-go `KVUnionStore.Iter` drained to `limit` over the physical `range`:
 /// the MemDB's view (its tombstones hide the fetched pairs) over what `f`
@@ -1103,7 +1084,6 @@ mod tests {
         assert_eq!(flags.assertion(), super::super::MutationAssertion::Exist);
     }
 
-
     #[test]
     #[allow(non_snake_case)]
     fn source_go_txnkv_transaction_TestBufferBatchGetter() {
@@ -1157,8 +1137,6 @@ mod tests {
         );
     }
 
-
-
     #[test]
     fn lock_return_values_do_not_replace_snapshot_reads() {
         // A lock's returned value is the lock's, not a snapshot read: it
@@ -1203,25 +1181,20 @@ mod tests {
         assert_eq!(buffer.memory_footprint(), 8192);
     }
 
-
-
-
-
     #[test]
     fn scan_and_fetch_redundant_limit_does_not_overflow() {
         let mut buffer = Buffer::new(false);
         buffer.delete(b"key1".to_vec().into()).unwrap();
 
         let range: BoundRange = (..).into();
-        let res =
-            block_on(
-                buffer.scan_and_fetch(range, u32::MAX, false, |_, redundant_limit| {
-                    assert_eq!(redundant_limit, u32::MAX);
-                    ready(Ok(Vec::<KvPair>::new()))
-                }),
-            )
-            .unwrap()
-            .collect::<Vec<_>>();
+        let res = block_on(
+            buffer.scan_and_fetch(range, u32::MAX, false, |_, redundant_limit| {
+                assert_eq!(redundant_limit, u32::MAX);
+                ready(Ok(Vec::<KvPair>::new()))
+            }),
+        )
+        .unwrap()
+        .collect::<Vec<_>>();
 
         assert!(res.is_empty());
     }
@@ -1422,4 +1395,3 @@ mod tests {
         assert_eq!(presume_from_flags, buffer.presume_key_not_exists_keys());
     }
 }
-

@@ -12,15 +12,24 @@ fn leap_year_clamps() {
     let mut session = Session::new();
 
     assert_eq!(
-        try_sql(&mut session, "select date_add('2024-02-29', interval 1 year)"),
+        try_sql(
+            &mut session,
+            "select date_add('2024-02-29', interval 1 year)"
+        ),
         "s:2025-02-28"
     );
     assert_eq!(
-        try_sql(&mut session, "select date_sub('2025-02-28', interval 1 year)"),
+        try_sql(
+            &mut session,
+            "select date_sub('2025-02-28', interval 1 year)"
+        ),
         "s:2024-02-28"
     );
     assert_eq!(
-        try_sql(&mut session, "select date_add('2024-08-31', interval 1 month)"),
+        try_sql(
+            &mut session,
+            "select date_add('2024-08-31', interval 1 month)"
+        ),
         "s:2024-09-30"
     );
 }

@@ -19,12 +19,7 @@
 //! connection state machine.  Keeping those boundaries explicit is important:
 //! a parsed auth response is not an authenticated session.
 
-use std::{
-    borrow::Cow,
-    collections::HashMap,
-    fmt,
-    sync::atomic::Ordering,
-};
+use std::{borrow::Cow, collections::HashMap, fmt, sync::atomic::Ordering};
 
 use tidb_protocol::{PacketError, PacketWriter};
 
@@ -526,7 +521,9 @@ fn read_nul_bytes<'a>(
         .ok_or_else(|| HandshakeError::Malformed(format!("{field} is truncated")))?;
     let (value, remaining) = tidb_server_internal_util::parse_null_term_string(tail);
     if remaining.len() == tail.len() {
-        return Err(HandshakeError::Malformed(format!("{field} is not NUL terminated")));
+        return Err(HandshakeError::Malformed(format!(
+            "{field} is not NUL terminated"
+        )));
     }
     Ok((value, offset + value.len() + 1))
 }

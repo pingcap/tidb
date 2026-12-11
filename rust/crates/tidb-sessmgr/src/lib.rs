@@ -291,7 +291,6 @@ struct ProcessEntry {
 type SharedProcessEntry = Arc<Mutex<ProcessEntry>>;
 
 impl ProcessEntry {
-
     /// `digest` is the statement's known digest -- a prepared statement's,
     /// fixed at PREPARE like Go's `PlanCacheStmt.SQLDigest` -- or `None` to
     /// derive it from `sql` here.
@@ -364,7 +363,11 @@ impl ProcessEntry {
                 transaction.current_sql_digest.clear();
                 transaction.current_sql_digest.push_str(digest);
             }
-            if let Some(last) = transaction.all_sql_digests.last_mut().filter(|last| **last == old) {
+            if let Some(last) = transaction
+                .all_sql_digests
+                .last_mut()
+                .filter(|last| **last == old)
+            {
                 *last = digest.to_owned();
             }
         }
@@ -415,13 +418,21 @@ impl ProcessEntry {
         self.transaction = Some(TransactionEntry {
             start_ts,
             created: Instant::now(),
-            current_sql_digest: if has_digest { self.digest.clone() } else { String::new() },
+            current_sql_digest: if has_digest {
+                self.digest.clone()
+            } else {
+                String::new()
+            },
             current_sql_digest_active: has_digest,
             state: "Idle",
             waiting_start: None,
             mem_buffer_keys: 0,
             mem_buffer_bytes: 0,
-            all_sql_digests: if has_digest { vec![self.digest.clone()] } else { Vec::new() },
+            all_sql_digests: if has_digest {
+                vec![self.digest.clone()]
+            } else {
+                Vec::new()
+            },
             related_table_ids: std::mem::take(&mut self.pending_related_table_ids),
         });
         self.cur_txn_start_ts = start_ts;
@@ -853,7 +864,9 @@ impl ProcessRegistry {
                 let transaction = entry.transaction.as_ref()?;
                 Some(TransactionRow {
                     start_ts: transaction.start_ts,
-                    current_sql_digest: transaction.current_sql_digest_active.then(|| transaction.current_sql_digest.clone()),
+                    current_sql_digest: transaction
+                        .current_sql_digest_active
+                        .then(|| transaction.current_sql_digest.clone()),
                     state: transaction.state,
                     waiting_start: transaction.waiting_start,
                     mem_buffer_keys: transaction.mem_buffer_keys,
@@ -938,12 +951,7 @@ impl ProcessRegistry {
     /// answers OK. (`ErrNoSuchThread`/1094 is raised by `EXPLAIN FOR
     /// CONNECTION`, not by `KILL`.)
     pub fn kill(&self, id: u64, query: bool) -> bool {
-        self.kill_with_signal(
-            id,
-            query,
-            tidb_sqlkiller::KillSignal::QueryInterrupted,
-            "",
-        )
+        self.kill_with_signal(id, query, tidb_sqlkiller::KillSignal::QueryInterrupted, "")
     }
 
     /// Go `Server.KillWithNormalCloseMsg`: [`SessionManager::kill`] that
@@ -1100,7 +1108,12 @@ impl ProcessRegistry {
 
     /// Go `Server.UpdateProcessCPUTime`: adds the profiler's TiDB CPU time to
     /// the connection's statement `sql_id`, if that is still the one running.
-    pub fn update_process_cpu_time(&self, conn_id: u64, sql_id: u64, cpu_time: std::time::Duration) {
+    pub fn update_process_cpu_time(
+        &self,
+        conn_id: u64,
+        sql_id: u64,
+        cpu_time: std::time::Duration,
+    ) {
         let Some(usage) = self.lock().get(&conn_id).and_then(|entry| {
             entry
                 .lock()
@@ -1110,7 +1123,10 @@ impl ProcessRegistry {
         }) else {
             return;
         };
-        usage.merge_tidb_cpu_time(sql_id, i64::try_from(cpu_time.as_nanos()).unwrap_or(i64::MAX));
+        usage.merge_tidb_cpu_time(
+            sql_id,
+            i64::try_from(cpu_time.as_nanos()).unwrap_or(i64::MAX),
+        );
     }
 
     fn process_info(&self, id: u64) -> Option<Arc<ProcessInfo>> {
@@ -1138,7 +1154,11 @@ impl ProcessRegistry {
                 host: entry.host.clone(),
                 db: entry.db.clone(),
                 digest: entry.digest.clone(),
-                info: if entry.info_active { entry.info.clone() } else { String::new() },
+                info: if entry.info_active {
+                    entry.info.clone()
+                } else {
+                    String::new()
+                },
                 redact_sql: entry.redact_sql,
                 time: started_at,
                 started_instant: Some(since),
@@ -1194,7 +1214,12 @@ impl SessionManager for ProcessRegistry {
     /// interrupts the statement with its own signal; any other kill is
     /// `QueryInterrupted`.
     fn kill(&self, connection_id: u64, query: bool, max_execution_time: bool, runaway: bool) {
-        self.kill_with_signal(connection_id, query, kill_signal(max_execution_time, runaway), "");
+        self.kill_with_signal(
+            connection_id,
+            query,
+            kill_signal(max_execution_time, runaway),
+            "",
+        );
     }
 
     fn get_client_capability_list(&self) -> Vec<u32> {
@@ -1211,10 +1236,15 @@ impl SessionManager for ProcessRegistry {
 
     /// Go `Server.GetConAttrs`: every client's attributes by process id, only
     /// `user`'s (user name and peer host) when given.
-    fn get_con_attrs(&self, user: Option<(&str, &str)>) -> HashMap<u64, std::collections::BTreeMap<String, String>> {
+    fn get_con_attrs(
+        &self,
+        user: Option<(&str, &str)>,
+    ) -> HashMap<u64, std::collections::BTreeMap<String, String>> {
         let mut rs = HashMap::new();
         for (id, entry) in self.client_entry_snapshot() {
-            let entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((username, hostname)) = user {
                 if username != entry.user || hostname != entry.peer_host {
                     continue;
@@ -1230,7 +1260,9 @@ impl SessionManager for ProcessRegistry {
     fn get_status_vars(&self) -> HashMap<u64, std::collections::BTreeMap<String, String>> {
         let mut rs = HashMap::new();
         for (id, entry) in self.client_entry_snapshot() {
-            let entry = entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = entry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some((cipher, version)) = &entry.tls_status {
                 rs.insert(
                     id,
@@ -1700,17 +1732,40 @@ mod tests {
     #[test]
     fn con_attrs_and_status_vars_by_client() {
         let registry = ProcessRegistry::default();
-        let _a = registry.register(1, "alice".to_owned(), "10.0.0.1:4001".to_owned(), String::new(), None);
-        let _b = registry.register(2, "alice".to_owned(), "10.0.0.2:4002".to_owned(), String::new(), None);
+        let _a = registry.register(
+            1,
+            "alice".to_owned(),
+            "10.0.0.1:4001".to_owned(),
+            String::new(),
+            None,
+        );
+        let _b = registry.register(
+            2,
+            "alice".to_owned(),
+            "10.0.0.2:4002".to_owned(),
+            String::new(),
+            None,
+        );
         registry.set_peer_host(1, "10.0.0.1".to_owned());
         registry.set_peer_host(2, "10.0.0.2".to_owned());
         let _internal = registry.register_internal(3, String::new());
-        registry.set_conn_attrs(1, std::collections::BTreeMap::from([("_client_name".to_owned(), "a".to_owned())]));
-        registry.set_conn_attrs(2, std::collections::BTreeMap::from([("_client_name".to_owned(), "b".to_owned())]));
+        registry.set_conn_attrs(
+            1,
+            std::collections::BTreeMap::from([("_client_name".to_owned(), "a".to_owned())]),
+        );
+        registry.set_conn_attrs(
+            2,
+            std::collections::BTreeMap::from([("_client_name".to_owned(), "b".to_owned())]),
+        );
         registry.set_tls_status(2, "TLS_AES_128_GCM_SHA256".to_owned(), "TLSv1.3".to_owned());
 
         let all = registry.get_con_attrs(None);
-        assert_eq!(all.keys().copied().collect::<std::collections::BTreeSet<_>>(), [1, 2].into());
+        assert_eq!(
+            all.keys()
+                .copied()
+                .collect::<std::collections::BTreeSet<_>>(),
+            [1, 2].into()
+        );
         let mine = registry.get_con_attrs(Some(("alice", "10.0.0.2")));
         assert_eq!(mine.len(), 1);
         assert_eq!(mine[&2]["_client_name"], "b");
@@ -1757,7 +1812,11 @@ mod tests {
         registry.update_process_cpu_time(7, sql_id + 1, std::time::Duration::from_millis(50));
         registry.update_process_cpu_time(8, sql_id, std::time::Duration::from_millis(50));
         usage.merge_tikv_cpu_time(5);
-        let row = registry.snapshot().into_iter().find(|row| row.id == 7).expect("registered");
+        let row = registry
+            .snapshot()
+            .into_iter()
+            .find(|row| row.id == 7)
+            .expect("registered");
         assert_eq!(row.cpu_usages.tidb_cpu_time, 3_000_000);
         assert_eq!(row.cpu_usages.tikv_cpu_time, 5);
         drop(guard);

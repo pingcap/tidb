@@ -33,7 +33,9 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering,
+};
 
 // Go's `vardef.DefTiDBEnableMDL` defaults to true.  Keep the process flag at
 // that effective value from the first instruction: startup may begin the
@@ -73,7 +75,9 @@ pub fn get_ddl_reorg_worker_counter() -> i32 {
 /// cluster upgrade gate is durably completed; NextGen disables legacy ECDSA
 /// tokens immediately (Go's `init`) because it uses RSA tokens.
 static DISABLE_LEGACY_ECDSA_SESSION_TOKEN: std::sync::LazyLock<std::sync::atomic::AtomicBool> =
-    std::sync::LazyLock::new(|| std::sync::atomic::AtomicBool::new(tidb_config_kerneltype::is_next_gen()));
+    std::sync::LazyLock::new(|| {
+        std::sync::atomic::AtomicBool::new(tidb_config_kerneltype::is_next_gen())
+    });
 
 /// Go `IsLegacyECDSASessionTokenDisabled`: whether legacy raw-input ECDSA
 /// session-token signatures are rejected.
@@ -207,7 +211,8 @@ pub static CONNECT_ATTRS_LOST: AtomicI64 = AtomicI64::new(0);
 
 /// Go `vardef.MaxDeltaSchemaCount` (`tidb_max_delta_schema_count`): how many
 /// schema deltas the schema validator keeps.
-static MAX_DELTA_SCHEMA_COUNT: AtomicI64 = AtomicI64::new(defaults::DEF_TIDB_MAX_DELTA_SCHEMA_COUNT);
+static MAX_DELTA_SCHEMA_COUNT: AtomicI64 =
+    AtomicI64::new(defaults::DEF_TIDB_MAX_DELTA_SCHEMA_COUNT);
 
 /// Go `vardef.SetMaxDeltaSchemaCount`.
 pub fn set_max_delta_schema_count(count: i64) {
@@ -246,12 +251,17 @@ pub static CLOUD_STORAGE_URI: std::sync::RwLock<String> = std::sync::RwLock::new
 /// Go `vardef.ServiceScope.Load()`.
 #[must_use]
 pub fn service_scope() -> String {
-    SERVICE_SCOPE.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    SERVICE_SCOPE
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// Go `vardef.ServiceScope.Store(scope)`.
 pub fn set_service_scope(scope: String) {
-    *SERVICE_SCOPE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = scope;
+    *SERVICE_SCOPE
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = scope;
 }
 
 /// Go `vardef.DDLDiskQuota` (`tidb_ddl_disk_quota`): the disk quota of
@@ -281,9 +291,11 @@ pub static TTL_SCAN_WORKER_COUNT: AtomicI32 =
 pub static TTL_DELETE_WORKER_COUNT: AtomicI32 =
     AtomicI32::new(defaults::DEF_TIDB_TTL_DELETE_WORKER_COUNT as i32);
 /// Go `vardef.TTLRunningTasks`.
-pub static TTL_RUNNING_TASKS: AtomicI32 = AtomicI32::new(defaults::DEF_TIDB_TTL_RUNNING_TASKS as i32);
+pub static TTL_RUNNING_TASKS: AtomicI32 =
+    AtomicI32::new(defaults::DEF_TIDB_TTL_RUNNING_TASKS as i32);
 /// Go master `TTLEnableIndexScan` (c5c97d97a64).
-pub static TTL_ENABLE_INDEX_SCAN: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_TTL_ENABLE_INDEX_SCAN);
+pub static TTL_ENABLE_INDEX_SCAN: AtomicBool =
+    AtomicBool::new(defaults::DEF_TIDB_TTL_ENABLE_INDEX_SCAN);
 
 /// The `time.Time` Go's `time.ParseInLocation(FullDayTimeFormat, s, time.UTC)`
 /// yields for a TTL schedule-window variable: a wall clock on Go's zero date
@@ -312,7 +324,11 @@ impl DayTime {
     /// Go `time.ParseInLocation(vardef.FullDayTimeFormat, s, time.UTC)`.
     pub fn parse(value: &str) -> Result<Self, String> {
         let clock = tidb_go_time_layout::parse_clock(tidb_vars::FULL_DAY_TIME_FORMAT, value)?;
-        Ok(Self::new(clock.hour, clock.minute, clock.zone_offset.unwrap_or(0)))
+        Ok(Self::new(
+            clock.hour,
+            clock.minute,
+            clock.zone_offset.unwrap_or(0),
+        ))
     }
 
     /// Go `t.Format(vardef.FullDayTimeFormat)`.
@@ -379,7 +395,9 @@ pub static LOW_RESOLUTION_TSO_UPDATE_INTERVAL: AtomicU32 =
 /// Go `vardef.SchemaCacheSizeOriginText`: the value text `tidb_schema_cache_size`
 /// was set with, which its `GetGlobal` reads back.
 pub static SCHEMA_CACHE_SIZE_ORIGIN_TEXT: std::sync::LazyLock<std::sync::Mutex<String>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(defaults::DEF_TIDB_SCHEMA_CACHE_SIZE.to_string()));
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(defaults::DEF_TIDB_SCHEMA_CACHE_SIZE.to_string())
+    });
 
 /// Go `vardef.CircuitBreakerPDMetadataErrorRateThresholdRatio`, stored as
 /// the IEEE-754 bit pattern for lock-free process-wide reads by the PD
@@ -429,7 +447,8 @@ const OOM_ACTION_LOG: u8 = 1;
 static OOM_ACTION: AtomicU8 = AtomicU8::new(OOM_ACTION_CANCEL);
 
 /// Go `vardef.GOGCTunerThreshold`.
-static GOGC_TUNER_THRESHOLD: AtomicU64 = AtomicU64::new(defaults::DEF_TIDB_GOGC_TUNER_THRESHOLD.to_bits());
+static GOGC_TUNER_THRESHOLD: AtomicU64 =
+    AtomicU64::new(defaults::DEF_TIDB_GOGC_TUNER_THRESHOLD.to_bits());
 
 /// Loads Go `vardef.GOGCTunerThreshold`.
 #[must_use]
@@ -585,7 +604,8 @@ impl OomAction {
 }
 
 /// Go `vardef.TiFlashEnablePipelineMode` (`tidb_enable_tiflash_pipeline_model`).
-pub static TI_FLASH_ENABLE_PIPELINE_MODE: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_TIFLASH_PIPELINE_MODE);
+pub static TI_FLASH_ENABLE_PIPELINE_MODE: AtomicBool =
+    AtomicBool::new(defaults::DEF_TIDB_ENABLE_TIFLASH_PIPELINE_MODE);
 
 /// Go `vardef.ProcessGeneralLog` (`tidb_general_log`).
 pub static PROCESS_GENERAL_LOG: AtomicBool = AtomicBool::new(false);
@@ -594,10 +614,12 @@ pub static PROCESS_GENERAL_LOG: AtomicBool = AtomicBool::new(false);
 pub static ENABLE_RC_READ_CHECK_TS: AtomicBool = AtomicBool::new(false);
 
 /// Go `vardef.PersistAnalyzeOptions` (`tidb_persist_analyze_options`).
-pub static PERSIST_ANALYZE_OPTIONS: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_PERSIST_ANALYZE_OPTIONS);
+pub static PERSIST_ANALYZE_OPTIONS: AtomicBool =
+    AtomicBool::new(defaults::DEF_TIDB_PERSIST_ANALYZE_OPTIONS);
 
 /// Go `vardef.StatsLoadPseudoTimeout` (`tidb_stats_load_pseudo_timeout`).
-pub static STATS_LOAD_PSEUDO_TIMEOUT: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_STATS_LOAD_PSEUDO_TIMEOUT);
+pub static STATS_LOAD_PSEUDO_TIMEOUT: AtomicBool =
+    AtomicBool::new(defaults::DEF_TIDB_STATS_LOAD_PSEUDO_TIMEOUT);
 
 /// Go `vardef.EnableBatchDML` (`tidb_enable_batch_dml`).
 pub static ENABLE_BATCH_DML: AtomicBool = AtomicBool::new(false);
@@ -606,22 +628,28 @@ pub static ENABLE_BATCH_DML: AtomicBool = AtomicBool::new(false);
 pub const MASK_PWD: &str = "******";
 
 /// Go `vardef.EnableNoopVariables` (`tidb_enable_noop_variables`).
-pub static ENABLE_NOOP_VARIABLES: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_NOOP_VARIABLES);
+pub static ENABLE_NOOP_VARIABLES: AtomicBool =
+    AtomicBool::new(defaults::DEF_TIDB_ENABLE_NOOP_VARIABLES);
 
 /// Go `vardef.EnableTmpStorageOnOOM` (`tidb_enable_tmp_storage_on_oom`).
-pub static ENABLE_TMP_STORAGE_ON_OOM: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_TMP_STORAGE_ON_OOM);
+pub static ENABLE_TMP_STORAGE_ON_OOM: AtomicBool =
+    AtomicBool::new(defaults::DEF_TIDB_ENABLE_TMP_STORAGE_ON_OOM);
 
 /// Go `vardef.EnableBindingUsage` (`tidb_enable_binding_usage`).
-pub static ENABLE_BINDING_USAGE: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_BINDING_USAGE);
+pub static ENABLE_BINDING_USAGE: AtomicBool =
+    AtomicBool::new(defaults::DEF_TIDB_ENABLE_BINDING_USAGE);
 
 /// Go `vardef.MLogLogSlowPurge` (`tidb_mlog_log_slow_purge`).
-pub static M_LOG_LOG_SLOW_PURGE: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_MLOG_LOG_SLOW_PURGE);
+pub static M_LOG_LOG_SLOW_PURGE: AtomicBool =
+    AtomicBool::new(defaults::DEF_TIDB_MLOG_LOG_SLOW_PURGE);
 
 /// Go `vardef.IgnoreInlistPlanDigest` (`tidb_ignore_inlist_plan_digest`).
-pub static IGNORE_INLIST_PLAN_DIGEST: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_IGNORE_INLIST_PLAN_DIGEST);
+pub static IGNORE_INLIST_PLAN_DIGEST: AtomicBool =
+    AtomicBool::new(defaults::DEF_TIDB_IGNORE_INLIST_PLAN_DIGEST);
 
 /// Go `vardef.EnableConnectionEventLog` (`tidb_enable_connection_event_log`).
-pub static ENABLE_CONNECTION_EVENT_LOG: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_CONNECTION_EVENT_LOG);
+pub static ENABLE_CONNECTION_EVENT_LOG: AtomicBool =
+    AtomicBool::new(defaults::DEF_TIDB_ENABLE_CONNECTION_EVENT_LOG);
 
 /// Go `vardef.EnableDistTask` (`tidb_enable_dist_task`).
 pub static ENABLE_DIST_TASK: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_DIST_TASK);
@@ -645,22 +673,27 @@ pub static PASSWORD_HISTORY: AtomicI64 = AtomicI64::new(defaults::DEF_PASSWORD_R
 pub static PASSWORD_REUSE_INTERVAL: AtomicI64 = AtomicI64::new(defaults::DEF_PASSWORD_REUSE_TIME);
 
 /// Go `vardef.MemQuotaBindingCache` (`tidb_mem_quota_binding_cache`).
-pub static MEM_QUOTA_BINDING_CACHE: AtomicI64 = AtomicI64::new(defaults::DEF_TIDB_MEM_QUOTA_BINDING_CACHE);
+pub static MEM_QUOTA_BINDING_CACHE: AtomicI64 =
+    AtomicI64::new(defaults::DEF_TIDB_MEM_QUOTA_BINDING_CACHE);
 
 /// Go `vardef.StatsLoadSyncWait` (`tidb_stats_load_sync_wait`).
-pub static STATS_LOAD_SYNC_WAIT: AtomicI64 = AtomicI64::new(defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT);
+pub static STATS_LOAD_SYNC_WAIT: AtomicI64 =
+    AtomicI64::new(defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT);
 
 /// Go `vardef.QueryLogMaxLen` (`tidb_query_log_max_len`).
-pub static QUERY_LOG_MAX_LEN: AtomicI32 = AtomicI32::new(defaults::DEF_TIDB_QUERY_LOG_MAX_LEN as i32);
+pub static QUERY_LOG_MAX_LEN: AtomicI32 =
+    AtomicI32::new(defaults::DEF_TIDB_QUERY_LOG_MAX_LEN as i32);
 
 /// Go `vardef.PagingSizeBytes` (`tidb_paging_size_bytes`).
 pub static PAGING_SIZE_BYTES: AtomicI64 = AtomicI64::new(defaults::DEF_PAGING_SIZE_BYTES);
 
 /// Go `vardef.ExpensiveQueryTimeThreshold` (`tidb_expensive_query_time_threshold`).
-pub static EXPENSIVE_QUERY_TIME_THRESHOLD: AtomicU64 = AtomicU64::new(defaults::DEF_TIDB_EXPENSIVE_QUERY_TIME_THRESHOLD as u64);
+pub static EXPENSIVE_QUERY_TIME_THRESHOLD: AtomicU64 =
+    AtomicU64::new(defaults::DEF_TIDB_EXPENSIVE_QUERY_TIME_THRESHOLD as u64);
 
 /// Go `vardef.ExpensiveTxnTimeThreshold` (`tidb_expensive_txn_time_threshold`).
-pub static EXPENSIVE_TXN_TIME_THRESHOLD: AtomicU64 = AtomicU64::new(defaults::DEF_TIDB_EXPENSIVE_TXN_TIME_THRESHOLD as u64);
+pub static EXPENSIVE_TXN_TIME_THRESHOLD: AtomicU64 =
+    AtomicU64::new(defaults::DEF_TIDB_EXPENSIVE_TXN_TIME_THRESHOLD as u64);
 
 /// Go `vardef.EnablePProfSQLCPU` (`tidb_pprof_sql_cpu`).
 pub static ENABLE_P_PROF_SQLCPU: AtomicBool = AtomicBool::new(false);
@@ -670,7 +703,8 @@ pub static PREPARED_PLAN_CACHE_MEMORY_GUARD_RATIO: AtomicU64 =
     AtomicU64::new(defaults::DEF_TIDB_PREP_PLAN_CACHE_MEMORY_GUARD_RATIO.to_bits());
 
 /// Go `vardef.AnalyzeColumnOptions`; empty reads as the default.
-pub static ANALYZE_COLUMN_OPTIONS: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+pub static ANALYZE_COLUMN_OPTIONS: std::sync::RwLock<String> =
+    std::sync::RwLock::new(String::new());
 
 /// Go `vardef.AdvancerCheckPointLagLimit`, in nanoseconds.
 pub static ADVANCER_CHECK_POINT_LAG_LIMIT: AtomicI64 =

@@ -21,9 +21,13 @@
 //! into the new partitions and their indexes built) -> delete-reorganization
 //! -> public -> none, DML double writing both partition sets meanwhile.
 
-use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, table_step_with_diff, AddIndexReorg, AddIndexSubmission, PartitionReorgPhase, ReorgOutcome, ReorgResult, ReorgStageRequest, COLUMN_ELEMENT_KEY};
-use tidb_ddl_build::session_pool::ReorgSessionVars;
+use super::add_index::{
+    action_step, get_ddl_reorg_handle, job_batch_size, job_concurrency, reorg_step, reorg_sub_job,
+    table_step_with_diff, AddIndexReorg, AddIndexSubmission, PartitionReorgPhase, ReorgOutcome,
+    ReorgResult, ReorgStageRequest, COLUMN_ELEMENT_KEY,
+};
 use super::*;
+use tidb_ddl_build::session_pool::ReorgSessionVars;
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
 
@@ -126,12 +130,16 @@ pub(crate) fn reorganize_partitions_job<S: MetaSnapshot>(
     let stored = stored.read();
     let mv_op = match action {
         tidb_ast::AlterPartitionAction::Repartition(_) => Some("ALTER TABLE ... PARTITION BY"),
-        tidb_ast::AlterPartitionAction::RemovePartitioning => Some("ALTER TABLE ... REMOVE PARTITIONING"),
+        tidb_ast::AlterPartitionAction::RemovePartitioning => {
+            Some("ALTER TABLE ... REMOVE PARTITIONING")
+        }
         _ => None,
     };
     if let Some(op) = mv_op {
-        super::materialized_view::check_base_table_materialized_view_dependency_constraints(&stored, op)
-            .map_err(DdlPlanError::from_mysql_error)?;
+        super::materialized_view::check_base_table_materialized_view_dependency_constraints(
+            &stored, op,
+        )
+        .map_err(DdlPlanError::from_mysql_error)?;
     }
     // Go `AlterTablePartitioning`.
     if matches!(action, tidb_ast::AlterPartitionAction::Repartition(_))
@@ -140,14 +148,14 @@ pub(crate) fn reorganize_partitions_job<S: MetaSnapshot>(
             stored.name.lowercase(),
         )
     {
-        return Err(DdlPlanError::from(tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[
-            format!(
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[format!(
                 "Change system table '{}.{}' to partitioned table",
                 schema.go_to_lower(),
                 stored.name.lowercase()
             )
-            .into(),
-        ])));
+            .into()]),
+        ));
     }
     let kv = tidb_ddl_build::partition_ddl::PartitionedTable::new(&stored)
         .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)))?;
@@ -680,8 +688,13 @@ pub(super) fn on_reorganize_partition(
             if !changed.is_empty() {
                 partition.write().ddl_changed_index = Some(GoShared::new(changed));
             }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartCancel1").is_some_and(|val| val.bool()) {
-                return Err(cancel_ddl_job(active, DdlPlanError::plain_refusal("Injected error by reorgPartCancel1")));
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartCancel1")
+                .is_some_and(|val| val.bool())
+            {
+                return Err(cancel_ddl_job(
+                    active,
+                    DdlPlanError::plain_refusal("Injected error by reorgPartCancel1"),
+                ));
             }
             // Go: the adding partitions' TiFlash PD rules must be set; a
             // refusal cancels.
@@ -729,7 +742,9 @@ pub(super) fn on_reorganize_partition(
             partition.write().ddl_state = SchemaState::DELETE_ONLY;
             check_table_info_valid(&info)?;
             let mut write = reorg_table_step(txn, active, database_id, &info, start_ts)?;
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback1").is_some_and(|val| val.bool()) {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback1")
+                .is_some_and(|val| val.bool())
+            {
                 return rollback_reorganize_partition_with_err(
                     txn,
                     active,
@@ -752,14 +767,15 @@ pub(super) fn on_reorganize_partition(
                     // For available state, the new added partition should wait its replica to
                     // be finished, otherwise the query to this partition will be blocked.
                     let adding = partition.read().adding_definitions.snapshot();
-                    let need_retry = match super::partition::check_partition_replica(count, &adding, txn) {
-                        Ok(need_retry) => need_retry,
-                        Err(error) => {
-                            return rollback_reorganize_partition_with_err(
-                                txn, active, &args, start_ts, error,
-                            );
-                        }
-                    };
+                    let need_retry =
+                        match super::partition::check_partition_replica(count, &adding, txn) {
+                            Ok(need_retry) => need_retry,
+                            Err(error) => {
+                                return rollback_reorganize_partition_with_err(
+                                    txn, active, &args, start_ts, error,
+                                );
+                            }
+                        };
                     if need_retry {
                         // The new added partition hasn't been replicated.
                         // Do nothing to the job this time, wait next worker round.
@@ -795,7 +811,9 @@ pub(super) fn on_reorganize_partition(
                     index.state = SchemaState::WRITE_ONLY;
                 }
             }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback2").is_some_and(|val| val.bool()) {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback2")
+                .is_some_and(|val| val.bool())
+            {
                 return rollback_reorganize_partition_with_err(
                     txn,
                     active,
@@ -823,10 +841,14 @@ pub(super) fn on_reorganize_partition(
             Ok(action_step(write))
         }
         SchemaState::WRITE_REORGANIZATION => {
-            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail1") {
+            if let Some(error) =
+                reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail1")
+            {
                 return Err(error);
             }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback3").is_some_and(|val| val.bool()) {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback3")
+                .is_some_and(|val| val.bool())
+            {
                 return rollback_reorganize_partition_with_err(
                     txn,
                     active,
@@ -839,13 +861,14 @@ pub(super) fn on_reorganize_partition(
                 PartitionReorgWork::Step(step) => return Ok(step),
                 PartitionReorgWork::Failed(error) => {
                     return rollback_reorganize_partition_with_err(
-                        txn,
-                        active, &args, start_ts, error,
+                        txn, active, &args, start_ts, error,
                     )
                 }
                 PartitionReorgWork::Done => {}
             }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback4").is_some_and(|val| val.bool()) {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback4")
+                .is_some_and(|val| val.bool())
+            {
                 return rollback_reorganize_partition_with_err(
                     txn,
                     active,
@@ -881,7 +904,9 @@ pub(super) fn on_reorganize_partition(
                     std::mem::swap(&mut partition.columns, &mut partition.ddl_columns);
                 }
             }
-            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail2") {
+            if let Some(error) =
+                reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail2")
+            {
                 return Err(error);
             }
             // The copies are done, but other nodes still see the dropping
@@ -901,7 +926,9 @@ pub(super) fn on_reorganize_partition(
                     index.state = SchemaState::DELETE_ONLY;
                 }
             }
-            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail3") {
+            if let Some(error) =
+                reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail3")
+            {
                 return Err(error);
             }
             active.job.schema_state = SchemaState::PUBLIC;
@@ -953,7 +980,9 @@ pub(super) fn on_reorganize_partition(
                     });
                 }
             }
-            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail4") {
+            if let Some(error) =
+                reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail4")
+            {
                 return Err(error);
             }
             let mut old_table_id = 0;
@@ -963,8 +992,12 @@ pub(super) fn on_reorganize_partition(
                 old_table_id = info.id;
                 let meta = txn.meta();
                 let meta_error = |error| job_meta_error(&meta, error);
-                let auto_ids = meta.auto_ids(database_id, old_table_id).get().map_err(meta_error)?;
-                meta.drop_table_or_view(database_id, old_table_id).map_err(meta_error)?;
+                let auto_ids = meta
+                    .auto_ids(database_id, old_table_id)
+                    .get()
+                    .map_err(meta_error)?;
+                meta.drop_table_or_view(database_id, old_table_id)
+                    .map_err(meta_error)?;
                 info.id = part_info.new_table_id;
                 if physical_table_ids.first() != Some(&old_table_id) {
                     physical_table_ids.push(old_table_id);
@@ -974,16 +1007,20 @@ pub(super) fn on_reorganize_partition(
                 } else if let Some(partition) = &info.partition {
                     partition.write().clear_reorg_intermediate_info();
                 }
-                meta.auto_ids(database_id, info.id).put(auto_ids).map_err(meta_error)?;
-                meta.create_table_or_view(database_id, &info).map_err(meta_error)?;
+                meta.auto_ids(database_id, info.id)
+                    .put(auto_ids)
+                    .map_err(meta_error)?;
+                meta.create_table_or_view(database_id, &info)
+                    .map_err(meta_error)?;
                 drop(meta);
                 // Go master `updateMaskingPolicyTableID` (ff28966df44).
                 super::masking_policy::update_masking_policy_table_id(txn, old_table_id, info.id)?;
             }
             // The bundles of the final partitions.
-            let bundles =
-                super::partition::alter_table_partition_bundles(txn, &info, Vec::new())?;
-            if let Some(error) = reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail5") {
+            let bundles = super::partition::alter_table_partition_bundles(txn, &info, Vec::new())?;
+            if let Some(error) =
+                reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail5")
+            {
                 return Err(error);
             }
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/updateVersionAndTableInfoErrInStateDeleteReorganization").is_some() {
@@ -1006,19 +1043,13 @@ pub(super) fn on_reorganize_partition(
             };
             let modifies = active.job.type_ != ActionType::ACTION_REORGANIZE_PARTITION;
             let job_table_id = active.job.table_id;
-            let mut write = table_step_with_diff(txn,
-                active,
-                database_id,
-                &info,
-                true,
-                start_ts,
-                |diff| {
+            let mut write =
+                table_step_with_diff(txn, active, database_id, &info, true, start_ts, |diff| {
                     diff.affected_options = affects.into();
                     if modifies {
                         diff.old_table_id = job_table_id;
                     }
-                },
-            )?;
+                })?;
             if !tidb_metadef::is_mem_or_sys_db(&schema.go_to_lower()) {
                 let event = match active.job.type_ {
                     ActionType::ACTION_REORGANIZE_PARTITION => {
@@ -1190,9 +1221,12 @@ fn do_partition_reorg_work(
         .filter(|outcome| outcome.job_id == active.job.id && outcome.partition_phase.is_some());
     // Go `getReorgInfoFromPartitions`' failpoint: the reorg info is missing.
     let mut missing_reorg_info = false;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/CheckReorgInfoEmptyErr", |value| {
-        missing_reorg_info = value.as_bool() == Some(true);
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/ddl/CheckReorgInfoEmptyErr",
+        |value| {
+            missing_reorg_info = value.as_bool() == Some(true);
+        },
+    );
     if missing_reorg_info {
         return Err(DdlPlanError::from(
             tidb_meta::meta_errors::ERR_DDL_REORG_ELEMENT_NOT_EXIST.gen_with_stack_by_args(&[]),
@@ -1263,11 +1297,14 @@ fn do_partition_reorg_work(
             _,
         )) => {
             active.job.row_count = *rows;
-            Ok(PartitionReorgWork::Failed(crate::cluster_ddl::reorg_failure(
-                *code, message, *identity,
-            )))
+            Ok(PartitionReorgWork::Failed(
+                crate::cluster_ddl::reorg_failure(*code, message, *identity),
+            ))
         }
-        Some((ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_), _)) => Err(DdlPlanError::Encode(
+        Some((
+            ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_),
+            _,
+        )) => Err(DdlPlanError::Encode(
             "a partition reorganization got a check's outcome".to_owned(),
         )),
     }
@@ -1275,13 +1312,18 @@ fn do_partition_reorg_work(
 
 /// Go's `reorgPartFail*` failpoints: "Failures will retry, then do
 /// rollback" -- the error counts half the error limit.
-fn reorg_part_fail(active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob, path: &str) -> Option<DdlPlanError> {
+fn reorg_part_fail(
+    active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    path: &str,
+) -> Option<DdlPlanError> {
     if !tidb_failpoint::eval(path).is_some_and(|val| val.bool()) {
         return None;
     }
     active.job.error_count += tidb_vardef::ddl_error_count_limit() / 2;
     let name = path.rsplit('/').next().unwrap_or(path);
-    Some(DdlPlanError::plain_refusal(format!("Injected error by {name}")))
+    Some(DdlPlanError::plain_refusal(format!(
+        "Injected error by {name}"
+    )))
 }
 
 /// Go `rollbackReorganizePartitionWithErr` (`convertReorgPartitionJob2RollbackJob`):

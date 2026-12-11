@@ -22,38 +22,64 @@ use super::*;
 /// of the database holds the read-only job until it commits.
 #[test]
 fn test_alter_db_read_only_block_by_txn() {
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL",
+        "return(true)",
+    );
     let (stack, _users) = cop_backed_stack();
     let factory = &stack.factory;
-    let mut tk1 = factory.open_session(session_context(140)).expect("session opens");
-    for sql in ["create database test_db", "use test_db", "create table t (a int)", "begin", "select * from t"] {
+    let mut tk1 = factory
+        .open_session(session_context(140))
+        .expect("session opens");
+    for sql in [
+        "create database test_db",
+        "use test_db",
+        "create table t (a int)",
+        "begin",
+        "select * from t",
+    ] {
         rows(&mut tk1, sql);
     }
-    let txn_id: i64 = displayed(rows(&mut tk1, "select @@tidb_current_ts"))[0][0].parse().unwrap();
+    let txn_id: i64 = displayed(rows(&mut tk1, "select @@tidb_current_ts"))[0][0]
+        .parse()
+        .unwrap();
     let (scanned, observed) = std::sync::mpsc::channel();
     let polls = std::sync::atomic::AtomicI32::new(0);
-    let _scan = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/checkUncommittedTxns", move |ids| {
-        if let Some(ids) = ids.downcast_ref::<std::collections::BTreeSet<i64>>() {
-            // Keep the transaction open until a later poll still sees it
-            // (2c5fce8fe09).
-            if ids.len() == 1 && ids.contains(&txn_id) && polls.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
-                let _ = scanned.send(());
+    let _scan = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/checkUncommittedTxns",
+        move |ids| {
+            if let Some(ids) = ids.downcast_ref::<std::collections::BTreeSet<i64>>() {
+                // Keep the transaction open until a later poll still sees it
+                // (2c5fce8fe09).
+                if ids.len() == 1
+                    && ids.contains(&txn_id)
+                    && polls.fetch_add(1, Ordering::SeqCst) + 1 >= 2
+                {
+                    let _ = scanned.send(());
+                }
             }
-        }
-    });
+        },
+    );
     std::thread::scope(|scope| {
         let alter = scope.spawn(|| {
-            let mut tk2 = factory.open_session(session_context(141)).expect("session opens");
+            let mut tk2 = factory
+                .open_session(session_context(141))
+                .expect("session opens");
             rows(&mut tk2, "alter database test_db read only = 1");
         });
         observed
             .recv_timeout(Duration::from_secs(10))
             .expect("the drain observes the open transaction before the deadline");
-        assert!(!alter.is_finished(), "ALTER completed before the open transaction ended");
+        assert!(
+            !alter.is_finished(),
+            "ALTER completed before the open transaction ended"
+        );
         rows(&mut tk1, "commit");
         alter.join().expect("ALTER finishes after COMMIT");
     });
-    let mut tk = factory.open_session(session_context(142)).expect("session opens");
+    let mut tk = factory
+        .open_session(session_context(142))
+        .expect("session opens");
     assert_eq!(
         displayed(rows(&mut tk, "show create database test_db")),
         [["test_db", "CREATE DATABASE `test_db` /*!40100 DEFAULT CHARACTER SET utf8mb4 */ /* READ ONLY = 1 */"]]
@@ -64,10 +90,19 @@ fn test_alter_db_read_only_block_by_txn() {
 /// another database does not hold the job.
 #[test]
 fn test_alter_db_read_only_not_block_by_irrelevant_txn() {
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL",
+        "return(true)",
+    );
     let (stack, _users) = cop_backed_stack();
-    let mut tk1 = stack.factory.open_session(session_context(143)).expect("session opens");
-    let mut tk2 = stack.factory.open_session(session_context(144)).expect("session opens");
+    let mut tk1 = stack
+        .factory
+        .open_session(session_context(143))
+        .expect("session opens");
+    let mut tk2 = stack
+        .factory
+        .open_session(session_context(144))
+        .expect("session opens");
     for sql in [
         "create database test_db",
         "create database if not exists test",
@@ -81,7 +116,10 @@ fn test_alter_db_read_only_not_block_by_irrelevant_txn() {
     rows(&mut tk2, "alter database test read only = 1");
     assert_eq!(
         displayed(rows(&mut tk2, "show create database test")),
-        [["test", "CREATE DATABASE `test` /*!40100 DEFAULT CHARACTER SET utf8mb4 */ /* READ ONLY = 1 */"]]
+        [[
+            "test",
+            "CREATE DATABASE `test` /*!40100 DEFAULT CHARACTER SET utf8mb4 */ /* READ ONLY = 1 */"
+        ]]
     );
     rows(&mut tk1, "commit");
 }
@@ -89,10 +127,19 @@ fn test_alter_db_read_only_not_block_by_irrelevant_txn() {
 /// Go `TestReadWriteDDLNotBlockByTxn`: turning read-only off needs no drain.
 #[test]
 fn test_read_write_ddl_not_block_by_txn() {
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL",
+        "return(true)",
+    );
     let (stack, _users) = cop_backed_stack();
-    let mut tk1 = stack.factory.open_session(session_context(145)).expect("session opens");
-    let mut tk2 = stack.factory.open_session(session_context(146)).expect("session opens");
+    let mut tk1 = stack
+        .factory
+        .open_session(session_context(145))
+        .expect("session opens");
+    let mut tk2 = stack
+        .factory
+        .open_session(session_context(146))
+        .expect("session opens");
     for sql in [
         "create database test_db",
         "create table test_db.t(a int)",
@@ -107,7 +154,10 @@ fn test_read_write_ddl_not_block_by_txn() {
     rows(&mut tk2, "alter database test_db read only = 0");
     assert_eq!(
         displayed(rows(&mut tk2, "show create database test_db")),
-        [["test_db", "CREATE DATABASE `test_db` /*!40100 DEFAULT CHARACTER SET utf8mb4 */"]]
+        [[
+            "test_db",
+            "CREATE DATABASE `test_db` /*!40100 DEFAULT CHARACTER SET utf8mb4 */"
+        ]]
     );
     rows(&mut tk1, "commit");
 }
@@ -119,9 +169,15 @@ fn test_read_write_ddl_not_block_by_txn() {
 /// advertises read-only support.
 #[test]
 fn test_create_existing_read_only_schema_with_mixed_versions() {
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL",
+        "return(true)",
+    );
     let (stack, _users) = cop_backed_stack();
-    let mut tk = stack.factory.open_session(session_context(143)).expect("session opens");
+    let mut tk = stack
+        .factory
+        .open_session(session_context(143))
+        .expect("session opens");
     rows(&mut tk, "create database ro");
     let mixed = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
@@ -133,14 +189,25 @@ fn test_create_existing_read_only_schema_with_mixed_versions() {
         read_only: true,
         ..Default::default()
     };
-    ddl.create_schema_with_info(info.clone(), tidb_ddl::OnExist::Ignore, &tk.ddl_statement_context())
-        .expect("an existing database is ignored before the read-only check");
+    ddl.create_schema_with_info(
+        info.clone(),
+        tidb_ddl::OnExist::Ignore,
+        &tk.ddl_statement_context(),
+    )
+    .expect("an existing database is ignored before the read-only check");
     let error = ddl
         .create_schema_with_info(info, tidb_ddl::OnExist::Error, &tk.ddl_statement_context())
         .expect_err("the database exists");
-    assert_eq!(error.code, tidb_errno::errcode::ErrDBCreateExists, "{error:?}");
+    assert_eq!(
+        error.code,
+        tidb_errno::errcode::ErrDBCreateExists,
+        "{error:?}"
+    );
     let (_, message) = query_error(&mut tk, "alter database ro read only = 1");
-    assert!(message.contains("do not support database read-only"), "{message}");
+    assert!(
+        message.contains("do not support database read-only"),
+        "{message}"
+    );
     drop(mixed);
     rows(&mut tk, "alter database ro read only = 1");
 }
@@ -153,10 +220,15 @@ fn test_create_existing_read_only_schema_with_mixed_versions() {
 #[test]
 fn test_schema_read_only_rollback_retries() {
     for panic_on_rollback in [false, true] {
-        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
+        let _fp = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL",
+            "return(true)",
+        );
         let (stack, _users) = cop_backed_stack();
         let factory = &stack.factory;
-        let mut tk = factory.open_session(session_context(150)).expect("session opens");
+        let mut tk = factory
+            .open_session(session_context(150))
+            .expect("session opens");
         rows(&mut tk, "create database ro");
         rows(&mut tk, "set global tidb_ddl_error_count_limit = 1");
         let _pending = tidb_failpoint::enable_for_test(
@@ -165,39 +237,56 @@ fn test_schema_read_only_rollback_retries() {
         );
         let attempts = Arc::new(std::sync::atomic::AtomicI32::new(0));
         let counted = Arc::clone(&attempts);
-        let _version = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion", move |arg| {
-            let (job, error) = arg.downcast_mut::<(tidb_model::Job, Option<String>)>().expect("Go's (job, &err)");
-            if job.type_ != tidb_model::ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY || !job.is_cancelling() {
-                return;
-            }
-            if counted.fetch_add(1, Ordering::SeqCst) + 1 > 2 {
-                return;
-            }
-            if panic_on_rollback {
-                panic!("transient read-only rollback panic");
-            }
-            *error = Some("transient read-only rollback error".to_owned());
-        });
+        let _version = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeUpdateSchemaVersion",
+            move |arg| {
+                let (job, error) = arg
+                    .downcast_mut::<(tidb_model::Job, Option<String>)>()
+                    .expect("Go's (job, &err)");
+                if job.type_ != tidb_model::ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY
+                    || !job.is_cancelling()
+                {
+                    return;
+                }
+                if counted.fetch_add(1, Ordering::SeqCst) + 1 > 2 {
+                    return;
+                }
+                if panic_on_rollback {
+                    panic!("transient read-only rollback panic");
+                }
+                *error = Some("transient read-only rollback error".to_owned());
+            },
+        );
         let (entry_tx, entry_rx) = std::sync::mpsc::channel::<i64>();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
         let resume_rx = std::sync::Mutex::new(resume_rx);
         let entry_tx = std::sync::Mutex::new(entry_tx);
-        let _transit = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", move |arg| {
-            let job_w = arg.downcast_mut::<tidb_model::JobW>().unwrap();
-            let job = job_w.job.as_ref().unwrap().read();
-            if job.type_ != tidb_model::ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY || !job.is_cancelling() {
-                return;
-            }
-            // The previous step has finished persisting its job accounting.
-            // Pause before the next attempt so a fresh transaction can
-            // inspect it.
-            if entry_tx.lock().unwrap().send(job.schema_id).is_ok() {
-                let _ = resume_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
-            }
-        });
+        let _transit = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep",
+            move |arg| {
+                let job_w = arg.downcast_mut::<tidb_model::JobW>().unwrap();
+                let job = job_w.job.as_ref().unwrap().read();
+                if job.type_ != tidb_model::ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY
+                    || !job.is_cancelling()
+                {
+                    return;
+                }
+                // The previous step has finished persisting its job accounting.
+                // Pause before the next attempt so a fresh transaction can
+                // inspect it.
+                if entry_tx.lock().unwrap().send(job.schema_id).is_ok() {
+                    let _ = resume_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10));
+                }
+            },
+        );
         std::thread::scope(|scope| {
             let alter = scope.spawn(|| {
-                let mut alter = factory.open_session(session_context(151)).expect("session opens");
+                let mut alter = factory
+                    .open_session(session_context(151))
+                    .expect("session opens");
                 query_error(&mut alter, "alter database ro read only = 1")
             });
             let mut published: Option<(i64, tidb_model::SchemaDiff)> = None;
@@ -211,27 +300,44 @@ fn test_schema_read_only_rollback_retries() {
                     .meta_store
                     .get()
                     .unwrap()
-                    .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-                        let meta = tidb_meta::transaction::Mutator::new(txn);
-                        let db = meta.database(schema_id)?;
-                        let version = meta.schema_version()?;
-                        let diff = meta.schema_diff(version)?;
-                        observed = Some((db, version, diff));
-                        Ok(())
-                    })
+                    .run_in_new_txn(
+                        &tidb_gocontext::Context::background(),
+                        tidb_kv::INTERNAL_TXN_DDL,
+                        false,
+                        &mut |txn| {
+                            let meta = tidb_meta::transaction::Mutator::new(txn);
+                            let db = meta.database(schema_id)?;
+                            let version = meta.schema_version()?;
+                            let diff = meta.schema_diff(version)?;
+                            observed = Some((db, version, diff));
+                            Ok(())
+                        },
+                    )
                     .unwrap();
                 let (db, version, diff) = observed.unwrap();
-                assert!(db.expect("the database").read_only, "failed rollback must not publish a writable database");
+                assert!(
+                    db.expect("the database").read_only,
+                    "failed rollback must not publish a writable database"
+                );
                 let diff = diff.expect("the published diff");
                 match &published {
                     None => {
-                        assert_eq!(diff.action_type, tidb_model::ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY);
+                        assert_eq!(
+                            diff.action_type,
+                            tidb_model::ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY
+                        );
                         assert_eq!(diff.schema_id, schema_id);
                         published = Some((version, diff));
                     }
                     Some((published_version, published_diff)) => {
-                        assert_eq!(version, *published_version, "failed rollback must not advance the schema version");
-                        assert_eq!(&diff, published_diff, "failed rollback must retain the published schema diff");
+                        assert_eq!(
+                            version, *published_version,
+                            "failed rollback must not advance the schema version"
+                        );
+                        assert_eq!(
+                            &diff, published_diff,
+                            "failed rollback must retain the published schema diff"
+                        );
                     }
                 }
                 resume_tx.send(()).unwrap();
@@ -241,7 +347,10 @@ fn test_schema_read_only_rollback_retries() {
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
         assert_eq!(
             displayed(rows(&mut tk, "show create database ro")),
-            [["ro", "CREATE DATABASE `ro` /*!40100 DEFAULT CHARACTER SET utf8mb4 */"]]
+            [[
+                "ro",
+                "CREATE DATABASE `ro` /*!40100 DEFAULT CHARACTER SET utf8mb4 */"
+            ]]
         );
         rows(&mut tk, "create table ro.writable(a int)");
         rows(&mut tk, "set global tidb_ddl_error_count_limit = default");

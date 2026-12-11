@@ -261,7 +261,9 @@ impl RetryClientTrait for PdClient {
             if range_regions.is_empty() {
                 continue;
             }
-            last_end_key = range_regions.last().map(|(region, _)| region.end_key.clone());
+            last_end_key = range_regions
+                .last()
+                .map(|(region, _)| region.end_key.clone());
             limit -= range_regions.len() as i64;
             regions.extend(range_regions.into_iter().map(region_with_leader));
             if limit <= 0 {
@@ -579,21 +581,60 @@ mod tests {
     #[test]
     fn gc_barriers_are_set_and_deleted() {
         let (_, pd, _) = crate::mock::new(Vec::new()).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
         runtime.block_on(async {
-            let set = Arc::clone(&pd).set_gc_barrier(7, "ddl-recover-7-1".to_owned(), 100, 3600).await.unwrap();
+            let set = Arc::clone(&pd)
+                .set_gc_barrier(7, "ddl-recover-7-1".to_owned(), 100, 3600)
+                .await
+                .unwrap();
             let info = set.new_barrier_info.unwrap();
-            assert_eq!((info.barrier_id.as_str(), info.barrier_ts), ("ddl-recover-7-1", 100));
-            let state = Arc::clone(&pd).get_gc_state(7).await.unwrap().gc_state.unwrap();
-            assert_eq!(state.gc_barriers.iter().map(|b| (b.barrier_id.as_str(), b.barrier_ts)).collect::<Vec<_>>(), [("ddl-recover-7-1", 100)]);
+            assert_eq!(
+                (info.barrier_id.as_str(), info.barrier_ts),
+                ("ddl-recover-7-1", 100)
+            );
+            let state = Arc::clone(&pd)
+                .get_gc_state(7)
+                .await
+                .unwrap()
+                .gc_state
+                .unwrap();
+            assert_eq!(
+                state
+                    .gc_barriers
+                    .iter()
+                    .map(|b| (b.barrier_id.as_str(), b.barrier_ts))
+                    .collect::<Vec<_>>(),
+                [("ddl-recover-7-1", 100)]
+            );
             // A zero TTL is an invalid argument, as Go's simulator says.
-            assert!(Arc::clone(&pd).set_gc_barrier(7, "zero-ttl".to_owned(), 100, 0).await.is_err());
-            let deleted = Arc::clone(&pd).delete_gc_barrier(7, "ddl-recover-7-1".to_owned()).await.unwrap();
-            assert_eq!(deleted.deleted_barrier_info.map(|b| b.barrier_ts), Some(100));
+            assert!(Arc::clone(&pd)
+                .set_gc_barrier(7, "zero-ttl".to_owned(), 100, 0)
+                .await
+                .is_err());
+            let deleted = Arc::clone(&pd)
+                .delete_gc_barrier(7, "ddl-recover-7-1".to_owned())
+                .await
+                .unwrap();
+            assert_eq!(
+                deleted.deleted_barrier_info.map(|b| b.barrier_ts),
+                Some(100)
+            );
             // Deleting a barrier that does not exist is no error.
-            let again = Arc::clone(&pd).delete_gc_barrier(7, "ddl-recover-7-1".to_owned()).await.unwrap();
+            let again = Arc::clone(&pd)
+                .delete_gc_barrier(7, "ddl-recover-7-1".to_owned())
+                .await
+                .unwrap();
             assert!(again.deleted_barrier_info.is_none());
-            assert!(Arc::clone(&pd).get_gc_state(7).await.unwrap().gc_state.unwrap().gc_barriers.is_empty());
+            assert!(Arc::clone(&pd)
+                .get_gc_state(7)
+                .await
+                .unwrap()
+                .gc_state
+                .unwrap()
+                .gc_barriers
+                .is_empty());
         });
     }
 

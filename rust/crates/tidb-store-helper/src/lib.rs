@@ -29,12 +29,12 @@ use tidb_jemalloc as _;
 
 use std::collections::{BTreeMap, HashMap};
 
+use tidb_hack::GoToLower;
+use tidb_kv::region_map::RegionStore;
 use tidb_tablecodec::table_key::{
     decode_key_head, decode_record_key, encode_index_seek_key, encode_table_prefix,
     get_table_handle_key_range, KeyHead, RecordHandle, TABLE_PREFIX, TABLE_SPLIT_KEY_LEN,
 };
-use tidb_kv::region_map::RegionStore;
-use tidb_hack::GoToLower;
 use tikv_client::pd_http;
 
 /// Go `helper.TryGetPDHTTPClient`'s failure for a store without PD.
@@ -55,8 +55,7 @@ where
     F: std::future::Future<Output = Result<T, tikv_client::Error>> + Send,
     T: Send,
 {
-    tidb_kv::driver::tikv_store::block_on_store_runtime(request)?
-        .map_err(|error| error.to_string())
+    tidb_kv::driver::tikv_store::block_on_store_runtime(request)?.map_err(|error| error.to_string())
 }
 
 /// Go `Store.GetCodec()` for this node's store: client-go's
@@ -363,9 +362,7 @@ pub fn fetch_hot_region(
 }
 
 /// The metric map Go `Helper.FetchHotRegion` builds from PD's answer.
-pub fn region_metrics(
-    region_resp: &pd_http::StoreHotPeersInfos,
-) -> BTreeMap<u64, RegionMetric> {
+pub fn region_metrics(region_resp: &pd_http::StoreHotPeersInfos) -> BTreeMap<u64, RegionMetric> {
     let mut stores = region_resp.as_leader.iter().collect::<Vec<_>>();
     stores.sort_by_key(|(store_id, _)| **store_id);
     let mut metric = BTreeMap::new();
@@ -463,7 +460,9 @@ pub fn new_frame_item_from_region_key(key: &[u8]) -> Result<FrameItem, String> {
                 Ok((_, RecordHandle::Int(handle))) => frame.record_id = handle,
                 Ok((_, RecordHandle::Common(data))) => {
                     frame.index_name = "PRIMARY".to_owned();
-                    if let Ok(values) = tidb_tablecodec::table_key::decode_values_bytes_to_strings(&data) {
+                    if let Ok(values) =
+                        tidb_tablecodec::table_key::decode_values_bytes_to_strings(&data)
+                    {
                         frame.index_values = values;
                     }
                 }

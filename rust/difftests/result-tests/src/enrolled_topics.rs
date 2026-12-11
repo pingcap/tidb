@@ -262,6 +262,9 @@ mod tests {
             .iter()
             .filter(|topic| !seen.insert(**topic))
             .collect();
-        assert!(duplicates.is_empty(), "listed more than once: {duplicates:?}");
+        assert!(
+            duplicates.is_empty(),
+            "listed more than once: {duplicates:?}"
+        );
     }
 }

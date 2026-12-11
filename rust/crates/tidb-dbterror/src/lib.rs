@@ -39,8 +39,8 @@ mod ddl_errors;
 
 pub use ddl_errors::*;
 
-use tidb_terror::{TerrorClass, TerrorCode, TerrorError};
 use tidb_mysql::errors::ErrMessage;
+use tidb_terror::{TerrorClass, TerrorCode, TerrorError};
 
 /// A class of errors (Go `dbterror.ErrClass`, wrapping `terror.ErrClass`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -94,8 +94,7 @@ pub const CLASS_UTIL: ErrClass = ErrClass(TerrorClass::Util);
 /// Resolves the standard `pkg/errno` catalog message (raw text + redaction
 /// positions) for an error code. This is Go's `errno.MySQLErrName[code]`.
 fn catalog_message(code: u16) -> ErrMessage {
-    *tidb_errno::message_by_code(code)
-        .expect("dbterror code exists in the errno message catalog")
+    *tidb_errno::message_by_code(code).expect("dbterror code exists in the errno message catalog")
 }
 
 impl ErrClass {
@@ -158,7 +157,8 @@ impl ErrClass {
     /// as 1105; `Error()` prints `[tikv:<code>]` either way.
     #[must_use]
     pub fn synthesize_tikv(code: u16, message: impl Into<String>) -> tidb_terror::MysqlError {
-        let identity = tidb_terror::TerrorIdentity::new(TerrorClass::TiKv, TerrorCode::new(code as isize));
+        let identity =
+            tidb_terror::TerrorIdentity::new(TerrorClass::TiKv, TerrorCode::new(code as isize));
         let message = message.into();
         let wire = if CLASS_TIKV_CODES.contains(&code) {
             tidb_terror::MysqlError::sql_error(code, message)
@@ -174,7 +174,10 @@ impl ErrClass {
     /// class's error (`[tikv:<code>]`); any other (`tidb_max_keys_read`'s
     /// 8274, a runaway kill's 8253, ...) keeps its own number.
     #[must_use]
-    pub fn response_iterator_error(code: u16, message: impl Into<String>) -> tidb_terror::MysqlError {
+    pub fn response_iterator_error(
+        code: u16,
+        message: impl Into<String>,
+    ) -> tidb_terror::MysqlError {
         if CLASS_TIKV_CODES.contains(&code) {
             tidb_terror::MysqlError::sql_error(code, message).with_identity(
                 tidb_terror::TerrorIdentity::new(TerrorClass::TiKv, TerrorCode::new(code as isize)),
@@ -209,8 +212,8 @@ mod tests {
     }
 
     use super::*;
-    use tidb_mysql::errors::{set_redaction_mode, FormatArg, RedactionMode};
     use tidb_errno::errcode;
+    use tidb_mysql::errors::{set_redaction_mode, FormatArg, RedactionMode};
 
     /// Every generated DDL error must match the identity and message dumped
     /// from the REAL Go package variable (`Code()`/`RFCCode()`/`GetMsg()`).
@@ -398,10 +401,7 @@ mod tests {
             let args: Vec<FormatArg> = case.args.iter().map(|a| FormatArg::from(*a)).collect();
 
             set_redaction_mode(RedactionMode::Enabled);
-            let msg = prototype
-                .fast_gen(&template, &args)
-                .message()
-                .to_string();
+            let msg = prototype.fast_gen(&template, &args).message().to_string();
             for want in case.enabled {
                 assert!(
                     msg.contains(want),
@@ -416,10 +416,7 @@ mod tests {
             );
 
             set_redaction_mode(RedactionMode::Marker);
-            let msg = prototype
-                .fast_gen(&template, &args)
-                .message()
-                .to_string();
+            let msg = prototype.fast_gen(&template, &args).message().to_string();
             assert!(
                 msg.contains("\u{2039}sensitive_data\u{203a}"),
                 "code {}: {msg:?} lacks the redaction marker",

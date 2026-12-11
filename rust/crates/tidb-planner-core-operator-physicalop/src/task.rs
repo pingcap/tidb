@@ -39,17 +39,19 @@
 //! * `StatsInfo.StatsVersion` is carried by the property profile; preserving
 //!   it through every task transition belongs to this task package.
 
-use crate::PhysicalPlan;
-use tidb_planner_property::MppPartitionType;
 use crate::physical_table_reader::ReadReqType;
-use tidb_kv::store_type::StoreType;
-use tidb_planner_core_base::PlanError;
+use crate::PhysicalPlan;
 use std::sync::Arc;
 use tidb_expr::expression::Expression;
+use tidb_kv::store_type::StoreType;
 use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_core_base::PlanError;
+use tidb_planner_property::MppPartitionType;
 
 mod virtual_columns;
-pub use virtual_columns::{expand as expand_virtual_column, expand_schema as expand_virtual_column_schema};
+pub use virtual_columns::{
+    expand as expand_virtual_column, expand_schema as expand_virtual_column_schema,
+};
 
 /// Go `utilfuncp.Attach2Task4X`: core's `attach2Task` bodies (`core/task.go`),
 /// which the operators reach through these variables -- here, the physical
@@ -82,9 +84,8 @@ pub struct TaskStatsContext {
     /// Go `cardinality.CollectFilters4MVIndex` / `BuildPartialPaths4MVIndex`,
     /// which core registers (`core_init.go`); core's task builder sets it
     /// beside the root conditions it estimates.
-    pub mv_index_filters: Option<
-        &'static (dyn tidb_planner_cardinality::selectivity::MvIndexFilters + Send + Sync),
-    >,
+    pub mv_index_filters:
+        Option<&'static (dyn tidb_planner_cardinality::selectivity::MvIndexFilters + Send + Sync)>,
     /// Go `SessionVars.AllowBatchCop`, which a TiFlash reader's
     /// `adjustReadReqType` reads at root conversion.
     pub allow_batch_cop: i64,
@@ -408,11 +409,8 @@ impl MppTask {
             return Ok(Task::invalid_task());
         }
 
-        let mut sender_base = crate::BasePhysicalPlan::new(
-            allocator,
-            "ExchangeSender",
-            plan.query_block_offset(),
-        );
+        let mut sender_base =
+            crate::BasePhysicalPlan::new(allocator, "ExchangeSender", plan.query_block_offset());
         sender_base.base.set_stats(plan.stats_info().cloned());
         sender_base.base.set_schema(plan.schema().cloned());
         let mut plan = *plan;
@@ -444,11 +442,8 @@ impl MppTask {
             [info] => info.phys_plan_part_info.clone(),
             _ => None,
         };
-        let mut reader_base = crate::BasePhysicalPlan::new(
-            allocator,
-            "TableReader",
-            sender.query_block_offset(),
-        );
+        let mut reader_base =
+            crate::BasePhysicalPlan::new(allocator, "TableReader", sender.query_block_offset());
         reader_base.base.set_stats(sender.stats_info().cloned());
         reader_base.base.set_schema(sender.schema().cloned());
         let reader = PhysicalPlan::TableReader(crate::PhysicalTableReader {
@@ -708,11 +703,8 @@ impl CopTask {
                 )
             })
             .unwrap_or(tidb_planner_core_cost::SELECTION_FACTOR);
-        let mut base = crate::BasePhysicalPlan::new(
-            allocator,
-            "Selection",
-            plan.query_block_offset(),
-        );
+        let mut base =
+            crate::BasePhysicalPlan::new(allocator, "Selection", plan.query_block_offset());
         base.base.set_stats(
             plan.stats_info()
                 .map(|stats| stats.scale(selectivity, stats_context.scale_ndv_skew_ratio)),
@@ -750,11 +742,8 @@ impl CopTask {
             &*table_plan,
             PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_)
         );
-        let mut base = crate::BasePhysicalPlan::new(
-            allocator,
-            "IndexLookUp",
-            table_plan.query_block_offset(),
-        );
+        let mut base =
+            crate::BasePhysicalPlan::new(allocator, "IndexLookUp", table_plan.query_block_offset());
         base.base.set_stats(table_plan.stats_info().cloned());
         base.base.set_schema(table_plan.schema().cloned());
         let mut index_look_up_push_down = if self.index_lookup_push_down_by
@@ -762,7 +751,9 @@ impl CopTask {
         {
             false
         } else if self.keep_order {
-            if self.index_lookup_push_down_by == tidb_planner_util::path::IndexLookUpPushDownByType::Hint {
+            if self.index_lookup_push_down_by
+                == tidb_planner_util::path::IndexLookUpPushDownByType::Hint
+            {
                 self.warnings.append_warning(
                     "hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported.",
                 );
@@ -952,22 +943,17 @@ impl CopTask {
         let schema = schema.ok_or_else(|| {
             PlanError::internal("NeedExtraProj requires the cop task's OriginSchema")
         })?;
-        let mut base = crate::BasePhysicalPlan::new(
-            allocator,
-            "Projection",
-            plan.query_block_offset(),
-        );
+        let mut base =
+            crate::BasePhysicalPlan::new(allocator, "Projection", plan.query_block_offset());
         base.base.set_stats(plan.stats_info().cloned());
         base.base.set_schema(Some(schema.clone()));
         base.set_children(vec![plan]);
-        Ok(PhysicalPlan::Projection(
-            crate::PhysicalProjection {
-                base,
-                exprs: schema.columns.into_iter().map(Expression::Column).collect(),
-                calculate_no_delay: false,
-                avoid_column_evaluator: false,
-            },
-        ))
+        Ok(PhysicalPlan::Projection(crate::PhysicalProjection {
+            base,
+            exprs: schema.columns.into_iter().map(Expression::Column).collect(),
+            calculate_no_delay: false,
+            avoid_column_evaluator: false,
+        }))
     }
 
     fn convert_expanded_to_root_task(
@@ -981,13 +967,11 @@ impl CopTask {
             let first = partial_plans_raw
                 .first()
                 .expect("the index-merge branch requires a partial plan");
-            let mut base = crate::BasePhysicalPlan::new(
-                allocator,
-                "IndexMerge",
-                first.query_block_offset(),
-            );
+            let mut base =
+                crate::BasePhysicalPlan::new(allocator, "IndexMerge", first.query_block_offset());
             let table_plan = self.table_plan.take();
-            let handle_cols = crate::PhysicalIndexMergeReader::table_plan_handle_cols(table_plan.as_deref());
+            let handle_cols =
+                crate::PhysicalIndexMergeReader::table_plan_handle_cols(table_plan.as_deref());
             // Go `PhysicalIndexMergeReader.Init`: with a table plan, its stats
             // and schema; without one (an index-only merge, Go 44174cf4745),
             // the first partial's stats scaled to the partials' total row
@@ -1016,25 +1000,24 @@ impl CopTask {
                 };
                 base.base.set_schema(schema);
             }
-            let reader =
-                PhysicalPlan::IndexMergeReader(crate::PhysicalIndexMergeReader {
-                    base,
-                    partial_plans_raw,
-                    table_plan,
-                    is_intersection_type: self.idx_merge_is_intersection,
-                    access_mv_index: self.idx_merge_access_mv_index,
-                    pushed_limit: None,
-                    by_items: if self.keep_order {
-                        self.idx_merge_order
-                            .take()
-                            .map_or_else(Vec::new, |order| order.by_items)
-                    } else {
-                        Vec::new()
-                    },
-                    keep_order: self.keep_order,
-                    plan_part_info: self.phys_plan_part_info.clone(),
-                    handle_cols,
-                });
+            let reader = PhysicalPlan::IndexMergeReader(crate::PhysicalIndexMergeReader {
+                base,
+                partial_plans_raw,
+                table_plan,
+                is_intersection_type: self.idx_merge_is_intersection,
+                access_mv_index: self.idx_merge_access_mv_index,
+                pushed_limit: None,
+                by_items: if self.keep_order {
+                    self.idx_merge_order
+                        .take()
+                        .map_or_else(Vec::new, |order| order.by_items)
+                } else {
+                    Vec::new()
+                },
+                keep_order: self.keep_order,
+                plan_part_info: self.phys_plan_part_info.clone(),
+                handle_cols,
+            });
             let reader = if self.need_extra_proj {
                 Self::project_origin_schema(reader, self.origin_schema.take(), allocator)?
             } else {
@@ -1179,7 +1162,12 @@ impl CopTask {
             } else {
                 match stats_context.allow_batch_cop {
                     1 if plans.iter().any(|plan| {
-                        matches!(plan, PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_) | PhysicalPlan::TopN(_))
+                        matches!(
+                            plan,
+                            PhysicalPlan::HashAgg(_)
+                                | PhysicalPlan::StreamAgg(_)
+                                | PhysicalPlan::TopN(_)
+                        )
                     }) =>
                     {
                         crate::physical_table_reader::ReadReqType::BatchCop
@@ -1195,15 +1183,13 @@ impl CopTask {
         // Go `PhysicalTableReader.Init`: `setMppOrBatchCopForTableScan`.
         if matches!(
             read_req_type,
-            crate::physical_table_reader::ReadReqType::BatchCop | crate::physical_table_reader::ReadReqType::Mpp
+            crate::physical_table_reader::ReadReqType::BatchCop
+                | crate::physical_table_reader::ReadReqType::Mpp
         ) {
             crate::set_mpp_or_batch_cop_for_table_scan(&mut table_plan);
         }
-        let mut base = crate::BasePhysicalPlan::new(
-            allocator,
-            "TableReader",
-            table_plan.query_block_offset(),
-        );
+        let mut base =
+            crate::BasePhysicalPlan::new(allocator, "TableReader", table_plan.query_block_offset());
         base.base.set_stats(table_plan.stats_info().cloned());
         base.base.set_schema(table_plan.schema().cloned());
         let reader = PhysicalPlan::TableReader(crate::PhysicalTableReader {
@@ -1408,7 +1394,6 @@ impl Task {
         }
     }
 }
-
 
 /// Go `collectPartitionInfosFromMPPPlan`'s walk: the table scans under
 /// `plan`, in child order.

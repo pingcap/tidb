@@ -50,12 +50,12 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_infoschema_context::MetaOnlyInfoSchema;
 use std::sync::Arc;
+use tidb_infoschema_context::MetaOnlyInfoSchema;
 
+use tidb_context::WarnErr;
 use tidb_datatype::ConversionFlags;
 use tidb_mysql::consts::SqlMode;
-use tidb_context::WarnErr;
 use tidb_vardef::defaults::{
     DEF_PRE_SPLIT_REGIONS, DEF_SHARD_ROW_ID_BITS, DEF_TIDB_ENABLE_AUTO_INCREMENT_IN_GENERATED,
     DEF_TIDB_ENABLE_CLUSTERED_INDEX,
@@ -244,11 +244,9 @@ impl Context {
         let eval_ctx = tidb_exprstatic::EvalContext::new([tidb_exprstatic::with_sql_mode(
             tidb_mysql::consts::ModeNone,
         )]);
-        Context::new([with_expr_ctx(Arc::new(
-            tidb_exprstatic::ExprContext::new([tidb_exprstatic::with_eval_ctx(Arc::new(
-                eval_ctx,
-            ))]),
-        ))])
+        Context::new([with_expr_ctx(Arc::new(tidb_exprstatic::ExprContext::new(
+            [tidb_exprstatic::with_eval_ctx(Arc::new(eval_ctx))],
+        )))])
     }
 
     /// Go `GetExprCtx`: returns the expression context of the session.

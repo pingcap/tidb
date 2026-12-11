@@ -20,9 +20,7 @@
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::sync::{
-    Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
-};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 use crate::alloc::ColumnRecycleRegistration;
 use crate::column::Column;
@@ -36,11 +34,15 @@ pub(crate) struct RegisteredColumn {
 
 impl RegisteredColumn {
     fn get(&self) -> &Column {
-        self.column.as_deref().expect("registered column is present")
+        self.column
+            .as_deref()
+            .expect("registered column is present")
     }
 
     fn get_mut(&mut self) -> &mut Column {
-        self.column.as_deref_mut().expect("registered column is present")
+        self.column
+            .as_deref_mut()
+            .expect("registered column is present")
     }
 
     fn take_parts(&mut self) -> (Box<Column>, Option<ColumnRecycleRegistration>) {
@@ -257,7 +259,10 @@ impl ColumnSlot {
             return;
         };
         if Arc::ptr_eq(destination, source) {
-            let mut column = destination.column.write().unwrap_or_else(PoisonError::into_inner);
+            let mut column = destination
+                .column
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
             copy_within(&mut column);
             return;
         }
@@ -271,7 +276,10 @@ impl ColumnSlot {
             Err(TryLockError::WouldBlock) => {
                 let snapshot = source.copy_construct();
                 drop(source);
-                let mut destination = destination.column.write().unwrap_or_else(PoisonError::into_inner);
+                let mut destination = destination
+                    .column
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
                 copy(&mut destination, &snapshot);
             }
         }

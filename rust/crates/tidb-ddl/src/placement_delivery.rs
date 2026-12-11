@@ -103,4 +103,3 @@ pub fn put_rule_bundles(
         pd_http_client.set_placement_rule_bundles(&rule_bundles, true),
     )
 }
-

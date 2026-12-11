@@ -51,16 +51,16 @@
 //! `pkg/sessionctx/vardef/tidb_vars.go`. Callers that later gain real session
 //! variables set the struct instead of changing a formula.
 
-use tidb_planner_core_operator_physicalop::IndexJoinKind;
-use tidb_planner_core_operator_logicalop::data_source::TableScanPenaltyInput;
-use tidb_planner_cardinality::row_size::{RowSizeColumn, get_avg_row_size_data_in_disk_by_rows};
-use tidb_planner_costusage::{
-    CostVer2, CostVer2Factor, PlanCostOption, ZERO_COST_VER2, add_cost_without_trace,
-    div_cost_ver2, mul_cost_ver2, new_cost_ver2, new_zero_cost_ver2, sum_cost_ver2, trace_cost,
-};
 use tidb_kv::store_type::StoreType;
-use tidb_planner_property::task_type::TaskType;
 use tidb_paging::THRESHOLD;
+use tidb_planner_cardinality::row_size::{get_avg_row_size_data_in_disk_by_rows, RowSizeColumn};
+use tidb_planner_core_operator_logicalop::data_source::TableScanPenaltyInput;
+use tidb_planner_core_operator_physicalop::IndexJoinKind;
+use tidb_planner_costusage::{
+    add_cost_without_trace, div_cost_ver2, mul_cost_ver2, new_cost_ver2, new_zero_cost_ver2,
+    sum_cost_ver2, trace_cost, CostVer2, CostVer2Factor, PlanCostOption, ZERO_COST_VER2,
+};
+use tidb_planner_property::task_type::TaskType;
 
 /// Minimum row count used to avoid underestimation (`MinNumRows`).
 pub const MIN_NUM_ROWS: f64 = 1.0;
@@ -95,7 +95,11 @@ pub fn plan_avg_row_size(columns: &[RowSizeColumn], hist_coll: Option<(bool, i64
 /// one row, because a zero-cost operator makes plan choice unstable.
 #[must_use]
 pub fn cardinality(stats_count: f64) -> f64 {
-    if stats_count <= 0.0 { 1.0 } else { stats_count }
+    if stats_count <= 0.0 {
+        1.0
+    } else {
+        stats_count
+    }
 }
 
 /// The `costVer2Factors` table. Values are `defaultVer2Factors`.
@@ -484,7 +488,6 @@ pub(crate) fn record_relevant_opt_var(var_name: &str) {
     tidb_variable::relevant_opt::record_relevant_opt_var(var_name);
 }
 
-
 /// `scanCostVer2`: `rows * max(log2(row-size), 0) * scan-factor`, with a
 /// row size below one byte raised to one byte first.
 #[must_use]
@@ -699,7 +702,11 @@ pub fn index_join_seeking_cost(
 /// (from the experiments in Go #62499), `indexJoinSeekingCostVer2`'s model
 /// without the build-row multiplier (Go master 1c0793ea576).
 #[must_use]
-pub fn range_seek_cost(option: Option<&PlanCostOption>, num_ranges: f64, scan_factor: &CostVer2Factor) -> CostVer2 {
+pub fn range_seek_cost(
+    option: Option<&PlanCostOption>,
+    num_ranges: f64,
+    scan_factor: &CostVer2Factor,
+) -> CostVer2 {
     new_cost_ver2(
         option,
         scan_factor,
@@ -763,7 +770,10 @@ pub fn index_scan_cost(
     // scans (typically from IN-lists) are not costed as if they were one
     // contiguous scan.
     if seek_ranges > 1 {
-        cost = sum_cost_ver2(&[cost, range_seek_cost(option, seek_ranges as f64, scan_factor)]);
+        cost = sum_cost_ver2(&[
+            cost,
+            range_seek_cost(option, seek_ranges as f64, scan_factor),
+        ]);
     }
     let cost = mul_cost_ver2(&cost, index_scan_cost_factor);
     record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_INDEX_SCAN_COST_FACTOR);
@@ -787,7 +797,9 @@ pub fn table_scan_penalty(
         return 0.0;
     }
     // Go `SessionVars.GetAllowPreferRangeScan` records the variable.
-    crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PREFER_RANGE_SCAN);
+    crate::plan_cost_ver2::record_relevant_opt_var(
+        tidb_vardef::tidb_vars::TIDB_OPT_PREFER_RANGE_SCAN,
+    );
     let has_unreliable_stats = input.pseudo_stats || input.analyze_row_count < 1;
     let has_high_modify_count = input.modify_count > input.analyze_row_count;
     let has_low_estimate = rows > 1.0
@@ -852,7 +864,10 @@ pub fn table_scan_cost(
     let mut cost = scan_cost(option, rows, row_size, scan_factor);
     // Per-range TiKV seeks, as for index scans (Go master 1c0793ea576).
     if !is_row_id_scan && input.seek_ranges > 1 {
-        cost = sum_cost_ver2(&[cost, range_seek_cost(option, input.seek_ranges as f64, scan_factor)]);
+        cost = sum_cost_ver2(&[
+            cost,
+            range_seek_cost(option, input.seek_ranges as f64, scan_factor),
+        ]);
     }
     if !is_row_id_scan && input.has_full_range_scan {
         let penalty_rows = table_scan_penalty(
@@ -866,11 +881,20 @@ pub fn table_scan_cost(
         }
     }
     let (cost_factor, var_name) = if is_row_id_scan {
-        (factors.table_row_id_scan, tidb_vardef::tidb_vars::TIDB_OPT_TABLE_ROW_ID_SCAN_COST_FACTOR)
+        (
+            factors.table_row_id_scan,
+            tidb_vardef::tidb_vars::TIDB_OPT_TABLE_ROW_ID_SCAN_COST_FACTOR,
+        )
     } else if input.has_full_range_scan {
-        (factors.table_full_scan, tidb_vardef::tidb_vars::TIDB_OPT_TABLE_FULL_SCAN_COST_FACTOR)
+        (
+            factors.table_full_scan,
+            tidb_vardef::tidb_vars::TIDB_OPT_TABLE_FULL_SCAN_COST_FACTOR,
+        )
     } else {
-        (factors.table_range_scan, tidb_vardef::tidb_vars::TIDB_OPT_TABLE_RANGE_SCAN_COST_FACTOR)
+        (
+            factors.table_range_scan,
+            tidb_vardef::tidb_vars::TIDB_OPT_TABLE_RANGE_SCAN_COST_FACTOR,
+        )
     };
     let cost = mul_cost_ver2(&cost, cost_factor);
     record_relevant_opt_var(var_name);
@@ -916,7 +940,9 @@ pub fn tiflash_table_scan_cost(
     let cost = columnar_indexes.iter().fold(cost, |cost, idx| {
         if idx.index_info.read().vector_info.is_some() {
             let top_k = match &idx.query_info.index {
-                Some(tidb_proto::tipb::columnar_index_info::Index::AnnQueryInfo(ann)) => ann.top_k(),
+                Some(tidb_proto::tipb::columnar_index_info::Index::AnnQueryInfo(ann)) => {
+                    ann.top_k()
+                }
                 _ => 0,
             };
             let start = &factors.ann_index_start;
@@ -926,9 +952,12 @@ pub fn tiflash_table_scan_cost(
                 new_cost_ver2(option, start, rows * start.value(), || {
                     format!("ann-index-start({rows}*{start})")
                 }),
-                new_cost_ver2(option, scan_row, f64::from(top_k) * scan_row.value(), || {
-                    format!("ann-index-topk({top_k}*{scan_row})")
-                }),
+                new_cost_ver2(
+                    option,
+                    scan_row,
+                    f64::from(top_k) * scan_row.value(),
+                    || format!("ann-index-topk({top_k}*{scan_row})"),
+                ),
             ])
         } else if idx.index_info.read().inverted_info.is_some() {
             // penalty = rows * inverted-index-scan-factor + inverted-index-search-factor * rows
@@ -1087,10 +1116,7 @@ pub fn index_lookup_reader_cost(
             double_read_concurrency,
         ),
     ]);
-    if session.enable_paging
-        && input.expected_cnt > 0.0
-        && input.expected_cnt <= THRESHOLD as f64
-    {
+    if session.enable_paging && input.expected_cnt > 0.0 && input.expected_cnt <= THRESHOLD as f64 {
         cost = mul_cost_ver2(&cost, 0.6);
     }
     if let Some(limit) = input.pushed_limit {

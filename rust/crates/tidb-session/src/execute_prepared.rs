@@ -12,15 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `session.ExecutePreparedStmt`: running a prepared statement through
 //! the session's statement lifecycle.
 
-use tidb_planner::optimize::PlanCacheContext as _;
 use crate::record_set::PendingExecution;
 use crate::*;
 use tidb_ast::Expr;
 use tidb_executor::compiler::PrepareExec;
+use tidb_planner::optimize::PlanCacheContext as _;
 
 impl Session {
     /// Go `ExecuteExec`: looks the statement up, binds the `USING` variables'
@@ -57,9 +56,10 @@ impl Session {
                     == Some(tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.identity());
                 if table_gone {
                     Err(DriverError::Mysql(tidb_terror::MysqlError::from_terror(
-                        &tidb_plannererrors::ERR_SCHEMA_CHANGED.gen_with_stack(
-                            format!("Schema change caused error: {}", inner.error_string()),
-                        ),
+                        &tidb_plannererrors::ERR_SCHEMA_CHANGED.gen_with_stack(format!(
+                            "Schema change caused error: {}",
+                            inner.error_string()
+                        )),
                     )))
                 } else {
                     Err(error)
@@ -119,7 +119,11 @@ impl Session {
         self.in_execute = true;
         // Go summarizes an EXECUTE under the digest of the statement text as
         // PREPAREd, not under the marker-aliased text the port runs.
-        self.retarget_prepared_statement_observation_with_digest(&prepared.original_sql, &prepared.normalized_sql, &prepared.sql_digest);
+        self.retarget_prepared_statement_observation_with_digest(
+            &prepared.original_sql,
+            &prepared.normalized_sql,
+            &prepared.sql_digest,
+        );
         let (effective_statement, binding_sql) =
             self.prepared_statement_with_binding(&prepared.statement);
         let mut effective_statement = effective_statement.into_owned();

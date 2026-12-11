@@ -15,9 +15,9 @@
 //! Source-owned native policy from Go `pkg/expression/infer_pushdown.go`.
 
 use crate::expression::Expression;
-use tidb_kv::store_type::StoreType;
 use tidb_datatype::{EvalType, FieldType, FieldTypeCode};
 use tidb_hack::go_to_lower;
+use tidb_kv::store_type::StoreType;
 use tidb_proto::tipb::ScalarFuncSig;
 
 /// The facts `infer_pushdown.go` reads from a resolved scalar function.
@@ -180,12 +180,16 @@ pub fn can_function_be_pushed(
     // integration test. Push down all expression if the `failpoint
     // expression` is `all`, otherwise, check whether scalar function's name is
     // contained in the enabled expression list (e.g.`ne,eq,lt`).
-    if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher") {
+    if let Some(val) =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher")
+    {
         let enabled = val.string();
         if enabled == "all" {
             return true;
         }
-        return enabled.split(',').any(|expr| expr.trim().to_lowercase() == policy.name);
+        return enabled
+            .split(',')
+            .any(|expr| expr.trim().to_lowercase() == policy.name);
     }
     let supported = match store {
         StoreType::TiKv => scalar_expr_supported_by_tikv(policy),
@@ -713,9 +717,9 @@ pub fn push_down_exprs_with_extra_info(
     can_enum_push: bool,
     report: &dyn Fn(String),
 ) -> (Vec<Expression>, Vec<Expression>) {
-    exprs
-        .into_iter()
-        .partition(|expr| can_expr_push_down_reported(expr, store, blacklist, can_enum_push, Some(report)))
+    exprs.into_iter().partition(|expr| {
+        can_expr_push_down_reported(expr, store, blacklist, can_enum_push, Some(report))
+    })
 }
 
 fn can_expr_push_down_tikv(expr: &Expression) -> bool {
@@ -758,7 +762,9 @@ pub fn can_exprs_push_down_with_extra_info(
 ) -> bool {
     exprs
         .iter()
-        .filter(|expr| !can_expr_push_down_reported(expr, store, blacklist, can_enum_push, Some(report)))
+        .filter(|expr| {
+            !can_expr_push_down_reported(expr, store, blacklist, can_enum_push, Some(report))
+        })
         .count()
         == 0
 }
@@ -789,7 +795,9 @@ fn can_expr_push_down_reported(
                     &crate::NoColumns,
                     expr,
                     &[],
-                    crate::explain::ExpressionTextStyle::StringWithCtx(crate::explain::RedactionMode::Disabled),
+                    crate::explain::ExpressionTextStyle::StringWithCtx(
+                        crate::explain::RedactionMode::Disabled,
+                    ),
                 )
                 .unwrap_or_default()
             };
@@ -840,9 +848,7 @@ fn can_expr_push_down_reported(
                     FieldTypeCode::Enum => {
                         is_push_down_enabled(blacklist, "enum", StoreType::Unspecified)
                     }
-                    FieldTypeCode::Bit => {
-                        is_push_down_enabled(blacklist, "bit", StoreType::TiKv)
-                    }
+                    FieldTypeCode::Bit => is_push_down_enabled(blacklist, "bit", StoreType::TiKv),
                     FieldTypeCode::Set | FieldTypeCode::Geometry | FieldTypeCode::Unspecified => {
                         false
                     }
@@ -875,9 +881,9 @@ fn can_expr_push_down_reported(
         return false;
     }
     let name = function.func_name.lowercase();
-    let can_enum_push = expr.static_type().is_some_and(|ret_type| {
-        can_enum_pushdown_preliminarily(name, ret_type)
-    });
+    let can_enum_push = expr
+        .static_type()
+        .is_some_and(|ret_type| can_enum_pushdown_preliminarily(name, ret_type));
     function
         .args
         .iter()
@@ -953,11 +959,7 @@ mod tests {
         let mut blacklist = std::collections::HashMap::new();
         blacklist.insert("round.roundreal".to_owned(), 1);
         let round = policy("round", "RoundReal");
-        assert!(!can_function_be_pushed(
-            &round,
-            StoreType::TiKv,
-            &blacklist
-        ));
+        assert!(!can_function_be_pushed(&round, StoreType::TiKv, &blacklist));
         assert!(can_function_be_pushed(
             &round,
             StoreType::TiFlash,
@@ -1225,10 +1227,10 @@ mod tests {
 #[cfg(test)]
 mod push_down_admission_tests {
     use super::*;
-    use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use crate::column::Column;
     use crate::constant::Constant;
     use crate::scalar_function::ScalarFunction;
+    use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 
     /// Go `NewFunctionBase`: the function its class builds, unfolded.
     fn func(name: &str, args: Vec<Expression>) -> Expression {
@@ -1368,7 +1370,8 @@ mod push_down_admission_tests {
             "cast",
             FieldType::new(FieldTypeCode::NewDecimal),
             vec![col.clone()],
-        ).unwrap();
+        )
+        .unwrap();
         assert!(can_exprs_push_down_tikv(std::slice::from_ref(&cast)));
         assert!(can_exprs_push_down_tikv(&[func(
             "not",

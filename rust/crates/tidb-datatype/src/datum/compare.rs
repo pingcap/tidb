@@ -312,7 +312,10 @@ impl Datum {
             Self::BinaryLiteral(left) | Self::Bit(left) => left.as_bytes(),
             _ => return self.compare_f64(value.to_int().value() as f64),
         };
-        Ok(comparer.compare(BinaryLiteral::compare_bytes_of(left), value.get_binary_literal4_cmp()))
+        Ok(comparer.compare(
+            BinaryLiteral::compare_bytes_of(left),
+            value.get_binary_literal4_cmp(),
+        ))
     }
 
     fn compare_json(&self, value: &BinaryJSON) -> Result<Ordering, DatumValueError> {
@@ -559,7 +562,11 @@ mod tests {
             (decimal_one(), decimal_one(), Equal),
             (decimal_one(), Datum::new_string_datum("1"), Equal),
             (decimal_one(), Datum::new_bytes_datum(b"1"), Equal),
-            (Datum::new_string_datum("1"), Datum::new_string_datum("1"), Equal),
+            (
+                Datum::new_string_datum("1"),
+                Datum::new_string_datum("1"),
+                Equal,
+            ),
             (Datum::new_string_datum("1"), Datum::Int(-1), Greater),
             (Datum::new_string_datum("1"), Datum::Real(2.0), Less),
             (Datum::new_string_datum("1"), Datum::UInt(1), Equal),
@@ -600,11 +607,27 @@ mod tests {
             (Datum::UInt(2), Datum::Int(-2), Greater),
             (Datum::UInt(2), Datum::Int(1), Greater),
             (Datum::new_string_datum(""), Datum::Null, Greater),
-            (Datum::new_string_datum(""), Datum::new_string_datum("24"), Less),
-            (Datum::new_string_datum("aasf"), Datum::new_string_datum("4"), Greater),
-            (Datum::new_string_datum(""), Datum::new_string_datum(""), Equal),
+            (
+                Datum::new_string_datum(""),
+                Datum::new_string_datum("24"),
+                Less,
+            ),
+            (
+                Datum::new_string_datum("aasf"),
+                Datum::new_string_datum("4"),
+                Greater,
+            ),
+            (
+                Datum::new_string_datum(""),
+                Datum::new_string_datum(""),
+                Equal,
+            ),
             (Datum::new_bytes_datum(b""), Datum::Null, Greater),
-            (Datum::new_bytes_datum(b""), Datum::new_bytes_datum(b"sff"), Less),
+            (
+                Datum::new_bytes_datum(b""),
+                Datum::new_bytes_datum(b"sff"),
+                Less,
+            ),
             (zero_time.clone(), Datum::Null, Greater),
             (zero_time.clone(), current_time.clone(), Less),
             (
@@ -616,8 +639,16 @@ mod tests {
             (duration(34), duration(29_034), Less),
             (duration(3_340), duration(34), Greater),
             (duration(34), duration(34), Equal),
-            (Datum::new_bytes_datum(b""), Datum::new_bytes_datum(b""), Equal),
-            (Datum::new_bytes_datum(b"abc"), Datum::new_bytes_datum(b"ab"), Greater),
+            (
+                Datum::new_bytes_datum(b""),
+                Datum::new_bytes_datum(b""),
+                Equal,
+            ),
+            (
+                Datum::new_bytes_datum(b"abc"),
+                Datum::new_bytes_datum(b"ab"),
+                Greater,
+            ),
             (Datum::new_bytes_datum(b"123"), Datum::Int(1234), Less),
             (Datum::new_bytes_datum(b""), Datum::Null, Greater),
             (literal(1), Datum::Int(1), Equal),

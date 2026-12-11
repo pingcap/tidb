@@ -65,5 +65,9 @@ fn full_pipeline_composition() {
          having sum(i.price) >= 60 \
          order by total desc",
     );
-    assert_eq!(got, vec!["'beta'|70"], "only beta survives; SUM folds to 70");
+    assert_eq!(
+        got,
+        vec!["'beta'|70"],
+        "only beta survives; SUM folds to 70"
+    );
 }

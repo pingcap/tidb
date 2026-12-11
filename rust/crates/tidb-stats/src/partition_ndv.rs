@@ -93,8 +93,12 @@ impl PartitionNdvMerger {
 
     fn state(&mut self) -> (&mut FmSketch, &mut HashMap<u64, f64>) {
         (
-            self.sketch.as_mut().expect("a converted merger keeps its sketch"),
-            self.distinct_per_hash.as_mut().expect("the merger is converted"),
+            self.sketch
+                .as_mut()
+                .expect("a converted merger keeps its sketch"),
+            self.distinct_per_hash
+                .as_mut()
+                .expect("the merger is converted"),
         )
     }
 

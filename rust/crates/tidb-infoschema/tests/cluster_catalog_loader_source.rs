@@ -28,7 +28,6 @@ use tidb_infoschema::cluster_catalog::{
     load_executor_info_schema, load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot,
 };
 
-
 use tidb_meta::{key, value};
 
 #[test]
@@ -56,9 +55,8 @@ fn batched_schema_uses_current_runtime_entries_and_keeps_stored_metadata() {
         .into(),
         ..Default::default()
     });
-    let mut catalog = SessionExtendedInfoSchema::init_with_db_infos(
-        Vec::new(), Vec::new(), Vec::new(), 1,
-    );
+    let mut catalog =
+        SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 1);
     catalog.load_stored_schema_tables_from_handles(db, None, |table| {
         let table = table.read();
         (table.state == SchemaState::PUBLIC)
@@ -76,9 +74,18 @@ fn batched_schema_uses_current_runtime_entries_and_keeps_stored_metadata() {
 
     let mut overlay = catalog.clone();
     overlay.adjust_table_row_count("app", "mixed", 5);
-    assert!(Arc::ptr_eq(&overlay.table_id_names, &catalog.table_id_names));
-    assert_eq!(overlay.kv_table_by_id(72).unwrap().storage_statistics().0, 5);
-    assert_eq!(catalog.kv_table_by_id(72).unwrap().storage_statistics().0, 0);
+    assert!(Arc::ptr_eq(
+        &overlay.table_id_names,
+        &catalog.table_id_names
+    ));
+    assert_eq!(
+        overlay.kv_table_by_id(72).unwrap().storage_statistics().0,
+        5
+    );
+    assert_eq!(
+        catalog.kv_table_by_id(72).unwrap().storage_statistics().0,
+        0
+    );
 }
 
 #[test]
@@ -88,23 +95,31 @@ fn published_v1_runtime_ids_follow_schema_positions_after_a_reload() {
     use tidb_model::{db::DBInfo, GoShared};
     use tidb_table::tables::TableCommon;
 
-    let db = |id, name| GoShared::new(DBInfo {
-        id,
-        name: CiString::new(name),
-        ..Default::default()
-    });
+    let db = |id, name| {
+        GoShared::new(DBInfo {
+            id,
+            name: CiString::new(name),
+            ..Default::default()
+        })
+    };
     let first = db(501, "First");
     let second = db(502, "Second");
     let mut previous = SessionExtendedInfoSchema::init_with_db_infos(
-        vec![first.clone(), second.clone()], Vec::new(), Vec::new(), 1,
+        vec![first.clone(), second.clone()],
+        Vec::new(),
+        Vec::new(),
+        1,
     );
-    previous.register_kv_in("first", "alpha", TableCommon::new(71, Vec::new())).unwrap();
-    previous.register_kv_in("second", "beta", TableCommon::new(72, Vec::new())).unwrap();
+    previous
+        .register_kv_in("first", "alpha", TableCommon::new(71, Vec::new()))
+        .unwrap();
+    previous
+        .register_kv_in("second", "beta", TableCommon::new(72, Vec::new()))
+        .unwrap();
     previous.prepare_v1_table_id_lookup(None);
 
-    let mut reloaded = SessionExtendedInfoSchema::init_with_db_infos(
-        Vec::new(), Vec::new(), Vec::new(), 2,
-    );
+    let mut reloaded =
+        SessionExtendedInfoSchema::init_with_db_infos(Vec::new(), Vec::new(), Vec::new(), 2);
     assert!(reloaded.adopt_built_database(&previous, &second));
     assert!(reloaded.adopt_built_database(&previous, &first));
     reloaded.prepare_v1_table_id_lookup(Some(&previous));
@@ -121,7 +136,7 @@ fn published_v1_runtime_ids_follow_schema_positions_after_a_reload() {
 fn published_v1_metadata_tracks_schema_replacement() {
     use tidb_ast::CiString;
     use tidb_infoschema::SessionExtendedInfoSchema;
-    use tidb_model::{GoShared, GoSharedPointerSlice, SchemaState, TableInfo, db::DBInfo};
+    use tidb_model::{db::DBInfo, GoShared, GoSharedPointerSlice, SchemaState, TableInfo};
 
     // A metadata-only table in an intermediate DDL state has no runtime entry.
     let old = GoShared::new(TableInfo {
@@ -136,7 +151,8 @@ fn published_v1_metadata_tracks_schema_replacement() {
         deprecated_tables: GoSharedPointerSlice::from_handles(vec![Some(old.clone())]),
         ..Default::default()
     });
-    let mut catalog = SessionExtendedInfoSchema::init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1);
+    let mut catalog =
+        SessionExtendedInfoSchema::init_with_db_infos(vec![db], Vec::new(), Vec::new(), 1);
     catalog.prepare_v1_table_id_lookup(None);
     let previous = catalog.clone();
     assert!(previous.kv_table_by_id(71).is_none());
@@ -185,7 +201,9 @@ impl MetaSnapshot for RecordedSnapshot {
         Ok(self.pairs.get(raw_key).cloned())
     }
 
-    fn latest_info_schema(&self) -> Option<&std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>> {
+    fn latest_info_schema(
+        &self,
+    ) -> Option<&std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>> {
         self.latest.as_ref()
     }
 
@@ -266,7 +284,11 @@ fn recorded_cluster() -> RecordedSnapshot {
     // committed step generated.
     snapshot.put(
         key::schema_diff_kv_key(412),
-        value::serialize_schema_diff(&tidb_model::SchemaDiff { version: 412, ..Default::default() }).unwrap(),
+        value::serialize_schema_diff(&tidb_model::SchemaDiff {
+            version: 412,
+            ..Default::default()
+        })
+        .unwrap(),
     );
     snapshot.put(key::database_kv_key(3), GO_DBINFO);
     snapshot.put(key::table_kv_key(3, 77), GO_SUPPORTED_TABLE);
@@ -302,7 +324,8 @@ fn loads_databases_tables_and_schema_version_from_stored_bytes() {
     assert_eq!(database.read().name.original(), "Campaign");
     // Allocator fields in the same hash must not be mistaken for tables.
     let tables = database
-        .read().deprecated_tables
+        .read()
+        .deprecated_tables
         .iter_deref()
         .map(|table| table.read().clone())
         .collect::<Vec<_>>();
@@ -321,8 +344,14 @@ fn failed_fetch_schemas_with_tables_fails_the_load() {
         "github.com/pingcap/tidb/pkg/infoschema/issyncer/failed-fetch-schemas-with-tables",
         "return()",
     );
-    let error = load_info_schema(&mut snapshot).map(drop).unwrap_err().to_string();
-    assert!(error.ends_with("failpoint: failed to fetch schemas with tables"), "{error}");
+    let error = load_info_schema(&mut snapshot)
+        .map(drop)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.ends_with("failpoint: failed to fetch schemas with tables"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -331,7 +360,12 @@ fn absent_schema_version_reads_as_go_zero() {
     snapshot.put(key::database_kv_key(3), GO_DBINFO);
     let catalog = load_info_schema(&mut snapshot).expect("catalog loads");
     assert_eq!(catalog.schema_meta_version(), 0);
-    assert!(catalog.stored_schemas()[0].read().deprecated_tables.iter_deref().next().is_none());
+    assert!(catalog.stored_schemas()[0]
+        .read()
+        .deprecated_tables
+        .iter_deref()
+        .next()
+        .is_none());
 }
 
 /// Go `initVirtualTables` adds each memory schema's driver `DBInfo`, whose
@@ -359,17 +393,37 @@ fn v2_full_load_retains_only_must_loaded_metadata() {
     for id in 77..=83 {
         let raw = snapshot.pairs.get_mut(&key::table_kv_key(3, id)).unwrap();
         raw.pop();
-        raw.extend_from_slice(br#","fk_info":null,"partition":null,"Lock":null,"tiflash_replica":"#);
+        raw.extend_from_slice(
+            br#","fk_info":null,"partition":null,"Lock":null,"tiflash_replica":"#,
+        );
         raw.extend_from_slice(if id == 78 { br#"{"count":1}"# } else { b"null" });
         raw.extend_from_slice(br#","temp_table_type":0,"policy_ref_info":null,"ttl_info":null}"#);
     }
-    let v2 = tidb_infoschema::cluster_catalog::load_info_schema_for_mode(&mut snapshot, &mut |_, _| true, true).unwrap();
-    let db = v2.stored_schemas().into_iter().find(|db| db.read().id == 3).unwrap();
+    let v2 = tidb_infoschema::cluster_catalog::load_info_schema_for_mode(
+        &mut snapshot,
+        &mut |_, _| true,
+        true,
+    )
+    .unwrap();
+    let db = v2
+        .stored_schemas()
+        .into_iter()
+        .find(|db| db.read().id == 3)
+        .unwrap();
     assert_eq!(db.read().table_name2id.as_ref().unwrap().read().len(), 7);
-    let residents: Vec<_> = db.read().deprecated_tables.iter_deref().map(|t| t.read().id).collect();
+    let residents: Vec<_> = db
+        .read()
+        .deprecated_tables
+        .iter_deref()
+        .map(|t| t.read().id)
+        .collect();
     assert_eq!(residents, vec![78]);
     let v1 = load_info_schema(&mut snapshot).unwrap();
-    let db = v1.stored_schemas().into_iter().find(|db| db.read().id == 3).unwrap();
+    let db = v1
+        .stored_schemas()
+        .into_iter()
+        .find(|db| db.read().id == 3)
+        .unwrap();
     assert_eq!(db.read().deprecated_tables.len(), 7);
 }
 
@@ -392,7 +446,11 @@ fn executor_schema_is_the_latest_image_only_at_the_snapshot_version() {
     behind.put(key::schema_version_kv_key(), value::encode_int_value(413));
     behind.put(
         key::schema_diff_kv_key(413),
-        value::serialize_schema_diff(&tidb_model::SchemaDiff { version: 413, ..Default::default() }).unwrap(),
+        value::serialize_schema_diff(&tidb_model::SchemaDiff {
+            version: 413,
+            ..Default::default()
+        })
+        .unwrap(),
     );
     behind.latest = Some(std::sync::Arc::clone(&latest));
     let image = load_executor_info_schema(&mut behind).expect("catalog loads");
@@ -414,7 +472,12 @@ fn executor_schema_is_the_latest_image_only_at_the_snapshot_version() {
     assert!(std::sync::Arc::ptr_eq(&image, &latest));
     let mut in_flight = recorded_cluster();
     in_flight.put(key::schema_version_kv_key(), value::encode_int_value(413));
-    assert_eq!(load_info_schema(&mut in_flight).expect("catalog loads").schema_meta_version(), 412);
+    assert_eq!(
+        load_info_schema(&mut in_flight)
+            .expect("catalog loads")
+            .schema_meta_version(),
+        412
+    );
 }
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.

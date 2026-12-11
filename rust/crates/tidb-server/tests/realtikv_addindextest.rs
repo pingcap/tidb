@@ -28,10 +28,16 @@ fn enable_fast_add_index_failpoints() -> [tidb_failpoint::Guard; 2] {
     // we also reduce the retry backoff to make the test faster when region job
     // is re-queued, as CI ENV might be slow and cause more re-queues.
     [
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/forceSplitRegion", "return(true)"),
+        tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/forceSplitRegion",
+            "return(true)",
+        ),
         tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/adjustRegionJobRetryBackoff",
-            |backoff| *backoff.downcast_mut::<std::time::Duration>().unwrap() = std::time::Duration::from_secs(1),
+            |backoff| {
+                *backoff.downcast_mut::<std::time::Duration>().unwrap() =
+                    std::time::Duration::from_secs(1)
+            },
         ),
     ]
 }
@@ -56,7 +62,11 @@ macro_rules! suite {
 fn test_create_non_unique_index() {
     let _fp = enable_fast_add_index_failpoints();
     let _restore = tidb_dxf_testutil::reduce_check_interval_for_test();
-    let col_ids: [&[usize]; 3] = [&[1, 4, 7, 10, 13, 16, 19, 22, 25], &[2, 5, 8, 11, 14, 17, 20, 23, 26], &[3, 6, 9, 12, 15, 18, 21, 24, 27]];
+    let col_ids: [&[usize]; 3] = [
+        &[1, 4, 7, 10, 13, 16, 19, 22, 25],
+        &[2, 5, 8, 11, 14, 17, 20, 23, 26],
+        &[3, 6, 9, 12, 15, 18, 21, 24, 27],
+    ];
     let mut ctx = suite!(testutils::init_test());
     ctx.test_one_col_frame(&col_ids, testutils::add_index_non_unique);
 }
@@ -66,7 +76,11 @@ fn test_create_non_unique_index() {
 fn test_create_unique_index() {
     let _fp = enable_fast_add_index_failpoints();
     let _restore = tidb_dxf_testutil::reduce_check_interval_for_test();
-    let col_ids: [&[usize]; 3] = [&[1, 6, 7, 8, 11, 13, 15, 16, 18, 19, 22, 26], &[2, 9, 11, 17], &[3, 12, 25]];
+    let col_ids: [&[usize]; 3] = [
+        &[1, 6, 7, 8, 11, 13, 15, 16, 18, 19, 22, 26],
+        &[2, 9, 11, 17],
+        &[3, 12, 25],
+    ];
     let mut ctx = suite!(testutils::init_test());
     ctx.test_one_col_frame(&col_ids, testutils::add_index_unique);
 }
@@ -95,9 +109,15 @@ fn test_create_multi_cols_index() {
     let _fp = enable_fast_add_index_failpoints();
     let _restore = tidb_dxf_testutil::reduce_check_interval_for_test();
     let (coli_ids, colj_ids): ([&[usize]; 3], [&[usize]; 3]) = if full_mode() {
-        ([&[1, 4, 7, 10, 13], &[2, 5, 8, 11], &[3, 6, 9, 12, 15]], [&[16, 19, 22, 25], &[14, 17, 20, 23, 26], &[18, 21, 24, 27]])
+        (
+            [&[1, 4, 7, 10, 13], &[2, 5, 8, 11], &[3, 6, 9, 12, 15]],
+            [&[16, 19, 22, 25], &[14, 17, 20, 23, 26], &[18, 21, 24, 27]],
+        )
     } else {
-        ([&[1, 4, 7], &[2, 5], &[3, 6, 9]], [&[16, 19], &[14, 17, 20], &[18, 21]])
+        (
+            [&[1, 4, 7], &[2, 5], &[3, 6, 9]],
+            [&[16, 19], &[14, 17, 20], &[18, 21]],
+        )
     };
     let mut ctx = suite!(testutils::init_test());
     ctx.test_two_cols_frame(&coli_ids, &colj_ids, testutils::add_index_multi_cols);
@@ -119,7 +139,10 @@ fn test_add_foreign_key_with_auto_create_index() {
         tk.must_exec("insert into employee (pid) select pid from employee");
     }
     tk.must_exec("update employee set pid=id-1 where id>1");
-    assert_eq!(tk.must_query("select count(*) from employee"), vec![vec!["131072".to_owned()]]);
+    assert_eq!(
+        tk.must_query("select count(*) from employee"),
+        vec![vec!["131072".to_owned()]]
+    );
     tk.must_exec("alter table employee add foreign key fk_1(pid) references employee(id)");
     tk.must_exec("alter table employee drop foreign key fk_1");
     tk.must_exec("alter table employee drop index fk_1");
@@ -156,7 +179,9 @@ fn test_issue51162() {
         "INSERT INTO tl VALUES
 	('[\\\"1\\\"]',0,'1','[1]','Wxup81','1','10:14:20');",
     );
-    tk.must_exec("alter table tl add index idx_16(`col_48`,(cast(`col_45` as signed array)),`col_46`(5));");
+    tk.must_exec(
+        "alter table tl add index idx_16(`col_48`,(cast(`col_45` as signed array)),`col_46`(5));",
+    );
     tk.must_exec("admin check table tl");
 }
 
@@ -188,57 +213,85 @@ fn test_add_unique_duplicate_indexes() {
 
     let tk1 = std::sync::Arc::new(std::sync::Mutex::new(store.new_tk()));
     tk1.lock().unwrap().must_exec("use test");
-    let _ = tk1.lock().unwrap().exec("INSERT INTO t VALUES (-18585,'duplicatevalue',0);");
+    let _ = tk1
+        .lock()
+        .unwrap()
+        .exec("INSERT INTO t VALUES (-18585,'duplicatevalue',0);");
 
     // Go's `assert` records a failure without stopping the goroutine.
     let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let _schema_synced = {
         let (tk1, errors) = (std::sync::Arc::clone(&tk1), std::sync::Arc::clone(&errors));
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", move |job| {
-            if job.downcast_ref::<tidb_model::Job>().unwrap().schema_state == tidb_model::SchemaState::DELETE_ONLY {
-                let mut tk1 = tk1.lock().unwrap();
-                if let Err(err) = tk1.exec("delete from t where c = 0;") {
-                    errors.lock().unwrap().push(err);
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+            move |job| {
+                if job.downcast_ref::<tidb_model::Job>().unwrap().schema_state
+                    == tidb_model::SchemaState::DELETE_ONLY
+                {
+                    let mut tk1 = tk1.lock().unwrap();
+                    if let Err(err) = tk1.exec("delete from t where c = 0;") {
+                        errors.lock().unwrap().push(err);
+                    }
+                    if let Err(err) = tk1.exec("insert INTO t VALUES (-18585,'duplicatevalue',1);")
+                    {
+                        errors.lock().unwrap().push(err);
+                    }
                 }
-                if let Err(err) = tk1.exec("insert INTO t VALUES (-18585,'duplicatevalue',1);") {
-                    errors.lock().unwrap().push(err);
-                }
-            }
-        })
+            },
+        )
     };
 
     let tk3 = std::sync::Arc::new(std::sync::Mutex::new(store.new_tk()));
     tk3.lock().unwrap().must_exec("use test");
     let rows = |tk: &mut crate::realtikvtest::Tk| -> Vec<String> {
-        tk.must_query("select * from t;").into_iter().map(|row| row.join(" ")).collect()
+        tk.must_query("select * from t;")
+            .into_iter()
+            .map(|row| row.join(" "))
+            .collect()
     };
 
     let before_ingest_once = std::sync::Once::new();
     let _before_ingest = {
         let tk3 = std::sync::Arc::clone(&tk3);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/ingest/beforeBackendIngest", move |_| {
-            before_ingest_once.call_once(|| {
-                let mut tk3 = tk3.lock().unwrap();
-                tk3.must_exec("replace INTO t VALUES (-18585,'duplicatevalue',4);");
-                assert_eq!(rows(&mut tk3), ["-18585 duplicatevalue 1", "-18585 duplicatevalue 4"]);
-            });
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/ingest/beforeBackendIngest",
+            move |_| {
+                before_ingest_once.call_once(|| {
+                    let mut tk3 = tk3.lock().unwrap();
+                    tk3.must_exec("replace INTO t VALUES (-18585,'duplicatevalue',4);");
+                    assert_eq!(
+                        rows(&mut tk3),
+                        ["-18585 duplicatevalue 1", "-18585 duplicatevalue 4"]
+                    );
+                });
+            },
+        )
     };
     let before_merge_once = std::sync::Once::new();
     let _before_merge = {
         let tk3 = std::sync::Arc::clone(&tk3);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge", move |_| {
-            before_merge_once.call_once(|| {
-                let mut tk3 = tk3.lock().unwrap();
-                assert_eq!(rows(&mut tk3), ["-18585 duplicatevalue 1", "-18585 duplicatevalue 4"]);
-                tk3.must_exec("replace into t values (-18585,'duplicatevalue',0);");
-            });
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge",
+            move |_| {
+                before_merge_once.call_once(|| {
+                    let mut tk3 = tk3.lock().unwrap();
+                    assert_eq!(
+                        rows(&mut tk3),
+                        ["-18585 duplicatevalue 1", "-18585 duplicatevalue 4"]
+                    );
+                    tk3.must_exec("replace into t values (-18585,'duplicatevalue',0);");
+                });
+            },
+        )
     };
 
     tk.must_exec("alter table t add unique index idx(b);");
     tk.must_exec("admin check table t;");
-    assert!(errors.lock().unwrap().is_empty(), "{:?}", errors.lock().unwrap());
+    assert!(
+        errors.lock().unwrap().is_empty(),
+        "{:?}",
+        errors.lock().unwrap()
+    );
 }
 
 /// Go `TestAddIndexOnGB18030Bin`.
@@ -265,7 +318,9 @@ fn test_add_index_on_gb18030_bin() {
 fn concurrent_ddl(col_i_ids: &[&[usize]], col_j_ids: &[&[usize]], t_type: TestType) {
     let _fp = enable_fast_add_index_failpoints();
     let _restore = tidb_dxf_testutil::reduce_check_interval_for_test();
-    let mut ctx = suite!(testutils::init_concurrent_ddl_test(col_i_ids, col_j_ids, t_type));
+    let mut ctx = suite!(testutils::init_concurrent_ddl_test(
+        col_i_ids, col_j_ids, t_type
+    ));
     ctx.comp_start();
     ctx.comp_stop().unwrap();
 }
@@ -273,13 +328,25 @@ fn concurrent_ddl(col_i_ids: &[&[usize]], col_j_ids: &[&[usize]], t_type: TestTy
 /// Go `TestConcurrentDDLCreateNonUniqueIndex`.
 #[test]
 fn test_concurrent_ddl_create_non_unique_index() {
-    concurrent_ddl(&[&[1, 4, 7, 10, 13], &[14, 17, 20, 23, 26], &[3, 6, 9, 21, 24]], &[], TestType::NonUnique);
+    concurrent_ddl(
+        &[
+            &[1, 4, 7, 10, 13],
+            &[14, 17, 20, 23, 26],
+            &[3, 6, 9, 21, 24],
+        ],
+        &[],
+        TestType::NonUnique,
+    );
 }
 
 /// Go `TestConcurrentDDLCreateUniqueIndex`.
 #[test]
 fn test_concurrent_ddl_create_unique_index() {
-    concurrent_ddl(&[&[1, 6, 11, 13], &[2, 11, 17], &[3, 19, 25]], &[], TestType::Unique);
+    concurrent_ddl(
+        &[&[1, 6, 11, 13], &[2, 11, 17], &[3, 19, 25]],
+        &[],
+        TestType::Unique,
+    );
 }
 
 /// Go `TestConcurrentDDLCreatePrimaryKey`.
@@ -297,7 +364,11 @@ fn test_concurrent_ddl_create_gen_col_index() {
 /// Go `TestConcurrentDDLCreateMultiColsIndex`.
 #[test]
 fn test_concurrent_ddl_create_multi_cols_index() {
-    concurrent_ddl(&[&[7], &[11], &[14]], &[&[16], &[23], &[19]], TestType::MultiCols);
+    concurrent_ddl(
+        &[&[7], &[11], &[14]],
+        &[&[16], &[23], &[19]],
+        TestType::MultiCols,
+    );
 }
 
 // Go `multi_schema_change_test.go`.
@@ -313,7 +384,10 @@ fn multi_schema_change_ctx() -> Option<testutils::SuiteContext> {
 fn test_multi_schema_change_create_non_unique_index() {
     let _fp = enable_fast_add_index_failpoints();
     let mut ctx = suite!(multi_schema_change_ctx());
-    ctx.test_one_col_frame(&[&[1, 4, 7], &[2, 5, 8], &[3, 6, 9]], testutils::add_index_non_unique);
+    ctx.test_one_col_frame(
+        &[&[1, 4, 7], &[2, 5, 8], &[3, 6, 9]],
+        testutils::add_index_non_unique,
+    );
 }
 
 /// Go `TestMultiSchemaChangeCreateUniqueIndex`.
@@ -345,7 +419,11 @@ fn test_multi_schema_change_create_gen_col_index() {
 fn test_multi_schema_change_multi_cols_index() {
     let _fp = enable_fast_add_index_failpoints();
     let mut ctx = suite!(multi_schema_change_ctx());
-    ctx.test_two_cols_frame(&[&[1], &[2], &[3]], &[&[16], &[14], &[18]], testutils::add_index_multi_cols);
+    ctx.test_two_cols_frame(
+        &[&[1], &[2], &[3]],
+        &[&[16], &[14], &[18]],
+        testutils::add_index_multi_cols,
+    );
 }
 
 // Go `pitr_test.go`.
@@ -361,7 +439,10 @@ fn pitr_ctx() -> Option<testutils::SuiteContext> {
 fn test_pitr_create_non_unique_index() {
     let _fp = enable_fast_add_index_failpoints();
     let mut ctx = suite!(pitr_ctx());
-    ctx.test_one_col_frame(&[&[1, 4, 7], &[2, 5, 8], &[3, 6, 9]], testutils::add_index_non_unique);
+    ctx.test_one_col_frame(
+        &[&[1, 4, 7], &[2, 5, 8], &[3, 6, 9]],
+        testutils::add_index_non_unique,
+    );
 }
 
 /// Go `TestPiTRCreateUniqueIndex`.
@@ -393,7 +474,11 @@ fn test_pitr_create_gen_col_index() {
 fn test_pitr_create_multi_cols_index() {
     let _fp = enable_fast_add_index_failpoints();
     let mut ctx = suite!(pitr_ctx());
-    ctx.test_two_cols_frame(&[&[1], &[8], &[11]], &[&[16], &[23], &[27]], testutils::add_index_multi_cols);
+    ctx.test_two_cols_frame(
+        &[&[1], &[8], &[11]],
+        &[&[16], &[23], &[27]],
+        testutils::add_index_multi_cols,
+    );
 }
 
 // Go `failpoints_test.go`: full mode only.
@@ -407,7 +492,11 @@ fn test_failpoints_create_non_unique_index() {
     }
     let mut ctx = suite!(testutils::init_test_failpoint());
     ctx.test_one_col_frame(
-        &[&[1, 4, 7, 10, 13, 16, 19, 22, 25], &[2, 5, 8, 11, 14, 17, 20, 23, 26], &[3, 6, 9, 12, 15, 18, 21, 24, 27]],
+        &[
+            &[1, 4, 7, 10, 13, 16, 19, 22, 25],
+            &[2, 5, 8, 11, 14, 17, 20, 23, 26],
+            &[3, 6, 9, 12, 15, 18, 21, 24, 27],
+        ],
         testutils::add_index_non_unique,
     );
 }
@@ -420,7 +509,14 @@ fn test_failpoints_create_unique_index() {
         return;
     }
     let mut ctx = suite!(testutils::init_test_failpoint());
-    ctx.test_one_col_frame(&[&[1, 6, 7, 8, 11, 13, 15, 16, 18, 19, 22, 26], &[2, 9, 11, 17], &[3, 12, 25]], testutils::add_index_unique);
+    ctx.test_one_col_frame(
+        &[
+            &[1, 6, 7, 8, 11, 13, 15, 16, 18, 19, 22, 26],
+            &[2, 9, 11, 17],
+            &[3, 12, 25],
+        ],
+        testutils::add_index_unique,
+    );
 }
 
 /// Go `TestFailpointsCreatePrimaryKeyFailpoints`.

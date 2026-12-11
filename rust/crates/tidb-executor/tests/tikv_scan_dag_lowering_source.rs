@@ -21,16 +21,16 @@ use tidb_executor::dag_request::{
     DEFAULT_DIV_PRECISION_INCREMENT,
 };
 use tidb_planner_cardinality::{
-        index_range_policy::{IndexRangeShape, RangeBoundKind},
-        live_index_optimizer::{IndexPointStatistics, LiveIndexCandidate},
+    index_range_policy::{IndexRangeShape, RangeBoundKind},
+    live_index_optimizer::{IndexPointStatistics, LiveIndexCandidate},
 };
 
 use tidb_planner_core_operator_physicalop::{PhysicalIndexScan, PhysicalTableScan};
 
 use tidb_planner_core_operator_logicalop::tikv_scan_spec::{
-        check_cover_index, IndexPushdownMetadataError, ResolvedIndexDescriptor, ScanColumnInfo,
-        TiKvIndexScanSpec, TiKvTableScanSpec, UnsupportedScanFeature,
-    };
+    check_cover_index, IndexPushdownMetadataError, ResolvedIndexDescriptor, ScanColumnInfo,
+    TiKvIndexScanSpec, TiKvTableScanSpec, UnsupportedScanFeature,
+};
 use tidb_proto::tipb::{DagRequest, EncodeType, Endian, EngineType, ExecType};
 
 fn value_range(width: usize) -> IndexRangeShape {
@@ -94,8 +94,8 @@ fn timezone_and_empty_table_scan_match_go_wire() {
     let go_wire = vec![
         0x12, 0x19, 0x08, 0x00, 0x12, 0x0d, 0x08, 0xb9, 0x60, 0x18, 0x00, 0x28, 0x00, 0x40, 0x00,
         0x48, 0x00, 0x60, 0x00, 0x52, 0x00, 0x88, 0x01, 0x00, 0x90, 0x01, 0x00, 0x18, 0x80, 0xe1,
-        0x01, 0x20, 0x20, 0x40, 0x00, 0x5a,
-        0x0d, b'A', b's', b'i', b'a', b'/', b'S', b'h', b'a', b'n', b'g', b'h', b'a', b'i',
+        0x01, 0x20, 0x20, 0x40, 0x00, 0x5a, 0x0d, b'A', b's', b'i', b'a', b'/', b'S', b'h', b'a',
+        b'n', b'g', b'h', b'a', b'i',
     ];
     assert_eq!(request.encode_to_vec(), go_wire);
     assert_eq!(DagRequest::decode(go_wire.as_slice()).unwrap(), request);

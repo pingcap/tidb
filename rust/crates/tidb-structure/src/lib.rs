@@ -67,8 +67,9 @@ fn encode_head_with(prefix: &[u8], key: &[u8], flag: u8) -> Vec<u8> {
 }
 
 fn encode_head_with_tail_capacity(prefix: &[u8], key: &[u8], flag: u8, tail_len: usize) -> Vec<u8> {
-    let mut encoded =
-        Vec::with_capacity(prefix.len() + encoded_bytes_len(key.len()) + size_of::<u64>() + tail_len);
+    let mut encoded = Vec::with_capacity(
+        prefix.len() + encoded_bytes_len(key.len()) + size_of::<u64>() + tail_len,
+    );
     encoded.extend_from_slice(prefix);
     encode_bytes(&mut encoded, key);
     encode_uint(&mut encoded, u64::from(flag));
@@ -82,7 +83,9 @@ fn decode_head_with<'a>(
     encoded: &'a [u8],
     expected: u8,
 ) -> Result<(Vec<u8>, &'a [u8]), StructureError> {
-    let tail = encoded.strip_prefix(prefix).ok_or(StructureError::InvalidKeyPrefix)?;
+    let tail = encoded
+        .strip_prefix(prefix)
+        .ok_or(StructureError::InvalidKeyPrefix)?;
     let (tail, key) = decode_bytes(tail).map_err(|_| StructureError::MalformedKey)?;
     let (tail, flag) = decode_uint(tail).map_err(|_| StructureError::MalformedKey)?;
     if flag != u64::from(expected) {
@@ -136,7 +139,10 @@ pub fn encode_list_data_key(prefix: &[u8], key: &[u8], index: i64) -> Vec<u8> {
 }
 
 /// Decodes [`encode_list_data_key`] back into its key and index.
-pub fn decode_list_data_key(prefix: &[u8], encoded: &[u8]) -> Result<(Vec<u8>, i64), StructureError> {
+pub fn decode_list_data_key(
+    prefix: &[u8],
+    encoded: &[u8],
+) -> Result<(Vec<u8>, i64), StructureError> {
     let (key, tail) = decode_head_with(prefix, encoded, LIST_DATA)?;
     let (_, index) = decode_int(tail).map_err(|_| StructureError::MalformedKey)?;
     Ok((key, index))
@@ -316,7 +322,9 @@ impl<'a, T: RawTransaction> TxStructure<'a, T> {
 
     /// Go `TxStructure.GetInt64`: a missing key is zero.
     pub fn get_int64(&mut self, key: &[u8]) -> Result<i64, T::Error> {
-        Ok(self.get(key)?.map_or(Ok(0), |stored| parse_int_value(&stored))?)
+        Ok(self
+            .get(key)?
+            .map_or(Ok(0), |stored| parse_int_value(&stored))?)
     }
 
     /// Go `TxStructure.Inc` via `kv.IncInt64`: read, add, write back as
@@ -329,8 +337,7 @@ impl<'a, T: RawTransaction> TxStructure<'a, T> {
             .get(&encoded)?
             .map_or(Ok(0), |stored| parse_int_value(&stored))?;
         let next = current.wrapping_add(step);
-        self.transaction
-            .set(encoded, encode_int_value(next))?;
+        self.transaction.set(encoded, encode_int_value(next))?;
         Ok(next)
     }
 
@@ -383,10 +390,7 @@ impl<'a, T: RawTransaction> TxStructure<'a, T> {
         field: &[u8],
         value: i64,
     ) -> (Vec<u8>, Vec<u8>) {
-        (
-            self.hash_data_key(key, field),
-            encode_int_value(value),
-        )
+        (self.hash_data_key(key, field), encode_int_value(value))
     }
 
     /// Go `TxStructure.HInc`.
@@ -407,7 +411,9 @@ impl<'a, T: RawTransaction> TxStructure<'a, T> {
 
     /// Go `TxStructure.HGetInt64`: a missing field is zero.
     pub fn h_get_int64(&mut self, key: &[u8], field: &[u8]) -> Result<i64, T::Error> {
-        Ok(self.h_get(key, field)?.map_or(Ok(0), |stored| parse_int_value(&stored))?)
+        Ok(self
+            .h_get(key, field)?
+            .map_or(Ok(0), |stored| parse_int_value(&stored))?)
     }
 
     /// Go `TxStructure.HDel`: only stored fields are deleted.
@@ -512,7 +518,11 @@ impl<'a, T: RawTransaction> TxStructure<'a, T> {
     }
 
     /// Go `TxStructure.IterateHash`: every field of one hash, in field order.
-    pub fn iterate_hash(&mut self, key: &[u8], visit: &mut RawRangeVisitor<'_, T::Error>) -> Result<(), T::Error> {
+    pub fn iterate_hash(
+        &mut self,
+        key: &[u8],
+        visit: &mut RawRangeVisitor<'_, T::Error>,
+    ) -> Result<(), T::Error> {
         let data_prefix = self.hash_data_key_prefix(key);
         let end = prefix_next(&data_prefix);
         let prefix = self.prefix.clone();
@@ -544,7 +554,10 @@ impl<'a, T: RawTransaction> TxStructure<'a, T> {
     }
 
     /// Go `structure.NewHashReverseIter`.
-    pub fn hash_reverse_iter(&mut self, key: &[u8]) -> Result<ReverseHashIterator<T::Error>, T::Error> {
+    pub fn hash_reverse_iter(
+        &mut self,
+        key: &[u8],
+    ) -> Result<ReverseHashIterator<T::Error>, T::Error> {
         self.new_hash_reverse_iter(key, None)
     }
 

@@ -13,7 +13,9 @@ fn rows(session: &mut Session, sql: &str) -> String {
                     .map(|d| match d {
                         tidb_datatype::Datum::Int(v) => format!("i:{v}"),
                         tidb_datatype::Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-                        tidb_datatype::Datum::String(string) => String::from_utf8_lossy(string.bytes()).into_owned(),
+                        tidb_datatype::Datum::String(string) => {
+                            String::from_utf8_lossy(string.bytes()).into_owned()
+                        }
                         other => format!("{other:?}"),
                     })
                     .collect::<Vec<_>>()
@@ -26,7 +28,9 @@ fn rows(session: &mut Session, sql: &str) -> String {
 }
 
 fn setup(session: &mut Session) {
-    session.run("create table t (id int primary key, a int)").unwrap();
+    session
+        .run("create table t (id int primary key, a int)")
+        .unwrap();
     session.run("insert into t values (1, 5), (2, 7)").unwrap();
 }
 
@@ -35,9 +39,18 @@ fn column_selection_variants() {
     let mut session = Session::new();
     setup(&mut session);
 
-    assert_eq!(rows(&mut session, "select id from t order by id"), "i:1;i:2");
-    assert_eq!(rows(&mut session, "select t.id from t order by t.id"), "i:1;i:2");
-    assert_eq!(rows(&mut session, "select t.* from t order by id"), "i:1|i:5;i:2|i:7");
+    assert_eq!(
+        rows(&mut session, "select id from t order by id"),
+        "i:1;i:2"
+    );
+    assert_eq!(
+        rows(&mut session, "select t.id from t order by t.id"),
+        "i:1;i:2"
+    );
+    assert_eq!(
+        rows(&mut session, "select t.* from t order by id"),
+        "i:1|i:5;i:2|i:7"
+    );
     assert_eq!(
         rows(&mut session, "select *, a from t order by id"),
         "i:1|i:5|i:5;i:2|i:7|i:7"

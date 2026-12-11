@@ -69,7 +69,12 @@ impl UpgradeSession for BootstrapSession<'_> {
         let mut result = None;
         cluster_stats_session(&*self.context)
             .with_session(|session| {
-                result = Some(session.session.parse_statements(sql).map_err(crate::store_session::sql_query_error));
+                result = Some(
+                    session
+                        .session
+                        .parse_statements(sql)
+                        .map_err(crate::store_session::sql_query_error),
+                );
                 Ok(())
             })
             .map_err(|error| SqlQueryError::unknown(error.to_string()))?;
@@ -84,7 +89,12 @@ impl UpgradeSession for BootstrapSession<'_> {
 
     fn set_in_restricted_sql(&mut self, restricted: bool) -> Result<bool, SqlQueryError> {
         cluster_stats_session(&*self.context)
-            .with_session(|session| Ok(std::mem::replace(&mut session.session.vars.restricted_sql, restricted)))
+            .with_session(|session| {
+                Ok(std::mem::replace(
+                    &mut session.session.vars.restricted_sql,
+                    restricted,
+                ))
+            })
             .map_err(|error| SqlQueryError::unknown(error.to_string()))
     }
 }
@@ -97,7 +107,10 @@ pub fn run_upgrade(
     state_syncer: &dyn tidb_ddl_serverstate::Syncer,
     migration: crate::upgrade_run::LegacyMdlMigration,
 ) -> Result<(), String> {
-    crate::upgrade_run::upgrade_with_mdl_migration(&mut bootstrap_session(domain, store, state_syncer)?, migration)
+    crate::upgrade_run::upgrade_with_mdl_migration(
+        &mut bootstrap_session(domain, store, state_syncer)?,
+        migration,
+    )
 }
 
 /// Go `upgradeStarterBootstrapWithFile`'s `createSession(store)` on the
@@ -140,7 +153,9 @@ pub fn check_bootstrapped(
 pub fn load_global_vars_from_system_db(domain: &Arc<Domain>) -> Result<(String, bool), String> {
     let context = super::open_pool_session(domain, 0)?;
     // Go `getTableValue`: `kv.InternalTxnSysVar` unless the caller set one.
-    cluster_stats_session(&*context).state.adopt_request_source_type(tidb_kv::INTERNAL_TXN_SYS_VAR);
+    cluster_stats_session(&*context)
+        .state
+        .adopt_request_source_type(tidb_kv::INTERNAL_TXN_SYS_VAR);
     let get_table_value = |var_name: &str| -> Result<String, String> {
         let sql = tidb_sqlexec::sql_with_params(
             "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?",
@@ -159,7 +174,9 @@ pub fn load_global_vars_from_system_db(domain: &Arc<Domain>) -> Result<(String, 
                 Ok(())
             })
             .map_err(|error| error.to_string())?;
-        let rows = result.expect("the session ran the statement").map_err(|error| error.error_string())?;
+        let rows = result
+            .expect("the session ran the statement")
+            .map_err(|error| error.error_string())?;
         let Some(row) = rows.first() else {
             return Err(crate::session_errors::ERR_RESULT_IS_EMPTY.to_string());
         };
@@ -169,17 +186,18 @@ pub fn load_global_vars_from_system_db(domain: &Arc<Domain>) -> Result<(String, 
     let tz = get_table_value(crate::mysql_bootstrap::SYSTEM_TZ_VAR)?;
     // Go `loadCollationParameter`.
     let para = get_table_value(crate::mysql_bootstrap::NEW_COLLATION_ENABLED_VAR)?;
-    let new_collation_enabled = match para.as_str() {
-        crate::mysql_bootstrap::VAR_TRUE => true,
-        crate::mysql_bootstrap::VAR_FALSE => false,
-        _ => {
-            tidb_logutil::bg_logger().warn(
+    let new_collation_enabled =
+        match para.as_str() {
+            crate::mysql_bootstrap::VAR_TRUE => true,
+            crate::mysql_bootstrap::VAR_FALSE => false,
+            _ => {
+                tidb_logutil::bg_logger().warn(
                 "Unexpected value of 'new_collation_enabled' in 'mysql.tidb', use 'False' instead",
                 &[tidb_log::Field::new("value", tidb_log::Value::Str(para.clone()))],
             );
-            false
-        }
-    };
+                false
+            }
+        };
     Ok((tz, new_collation_enabled))
 }
 
@@ -210,7 +228,9 @@ fn bootstrap_session<'a>(
 ) -> Result<BootstrapSession<'a>, String> {
     let context = super::open_pool_session(domain, 0)?;
     // Go's bootstrap and upgrade run under `kv.InternalTxnBootstrap`.
-    cluster_stats_session(&*context).state.adopt_request_source_type(tidb_kv::INTERNAL_TXN_BOOTSTRAP);
+    cluster_stats_session(&*context)
+        .state
+        .adopt_request_source_type(tidb_kv::INTERNAL_TXN_BOOTSTRAP);
     // For the bootstrap SQLs, the following variables should be compatible with old TiDB versions.
     cluster_stats_session(&*context).set_var(
         tidb_vardef::tidb_vars::TIDB_ENABLE_CLUSTERED_INDEX,
@@ -281,7 +301,10 @@ fn provision_accounts_on_worker(
             .collect();
     let account = |user: &str, host: &str| format!("{}@{}", quoted(user), quoted(host));
     for (user, host, _, _) in &existing {
-        if !desired.iter().any(|wanted| &wanted.user == user && &wanted.host == host) {
+        if !desired
+            .iter()
+            .any(|wanted| &wanted.user == user && &wanted.host == host)
+        {
             run(&format!("DROP USER {}", account(user, host)))?;
         }
     }
@@ -292,7 +315,9 @@ fn provision_accounts_on_worker(
             quoted(&wanted.authentication_string)
         );
         let target = account(&wanted.user, &wanted.host);
-        let stored = existing.iter().find(|(user, host, _, _)| user == &wanted.user && host == &wanted.host);
+        let stored = existing
+            .iter()
+            .find(|(user, host, _, _)| user == &wanted.user && host == &wanted.host);
         if let Some((_, _, auth_string, plugin)) = stored {
             // An account that already holds the file's credential is left as
             // it is, so a node whose file agrees with the bootstrap changes
@@ -303,7 +328,9 @@ fn provision_accounts_on_worker(
         } else {
             run(&format!("CREATE USER {target} {identified}"))?;
             if !wanted.privileges.is_empty() {
-                run(&format!("GRANT ALL PRIVILEGES ON *.* TO {target} WITH GRANT OPTION"))?;
+                run(&format!(
+                    "GRANT ALL PRIVILEGES ON *.* TO {target} WITH GRANT OPTION"
+                ))?;
             }
         }
     }

@@ -18,7 +18,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_goruntime::{GoChars, GoString, go_chars};
+use tidb_goruntime::{go_chars, GoChars, GoString};
 use tidb_vardef::option_values::tidb_opt_on;
 
 const VALIDATE_PASSWORD_POLICY: &str = "validate_password.policy";

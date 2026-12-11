@@ -18,10 +18,8 @@
 use std::collections::BTreeSet;
 
 use tidb_planner_core_operator_logicalop::DataSource;
-use tidb_stats::Table;
 use tidb_planner_property::stats_info::StatsInfo;
-
-
+use tidb_stats::Table;
 
 /// Go `initStats`: attaches the table profile (`TableStats`) and its
 /// generated `HistColl`, the analyzed index set and the scan penalty's
@@ -117,7 +115,10 @@ pub fn init_stats(
         &source.table_columns,
         // Go `statistics.PrepareCols4MVIndex`, which the planner injects.
         |_, index_info, _| {
-            let index = source.table_indices().into_iter().find(|index| index.read().id == index_info.id)?;
+            let index = source
+                .table_indices()
+                .into_iter()
+                .find(|index| index.read().id == index_info.id)?;
             crate::access_path::prepare_cols4_mv_index(source, &index)
         },
     );
@@ -146,7 +147,9 @@ pub fn init_stats(
             );
         }
     }
-    source.tbl_col_hists = Some(std::sync::Arc::new(table.hist_coll.id_2_unique_id(&source.table_columns)));
+    source.tbl_col_hists = Some(std::sync::Arc::new(
+        table.hist_coll.id_2_unique_id(&source.table_columns),
+    ));
     source.table_stats = Some(
         StatsInfo::new(row_count, ndvs)
             .with_hist_coll(std::sync::Arc::new(hist_coll))
@@ -161,20 +164,21 @@ pub fn init_stats(
 }
 
 fn read<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]
 mod tests {
+    use tidb_charset::Collation;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_charset::Collation;
     use tidb_expr::column::Column;
     use tidb_expr::schema::Schema;
-    use tidb_stats::{Bucket, Histogram, StatsLoadedStatus, Table};
     use tidb_planner_cardinality::row_count_estimator::EstimatorOptions;
-    use tidb_ranger::Range;
     use tidb_planner_cardinality::selectivity::get_row_count_by_index_ranges;
     use tidb_planner_core_operator_logicalop::DataSource;
+    use tidb_ranger::Range;
+    use tidb_stats::{Bucket, Histogram, StatsLoadedStatus, Table};
 
     /// Go `GetScaledRealtimeAndModifyCnt`: a fully loaded multi-valued
     /// index's entries count array elements, so its histogram scales with the
@@ -191,68 +195,66 @@ use tidb_charset::Collation;
         let mut topn = tidb_stats::cmsketch::TopN::new(1);
         topn.append(&tidb_codec::encode_key(&[Datum::Int(1)]).unwrap(), 50);
         let column_stats = |full: bool| tidb_stats::column::Column {
-                histogram: Histogram {
-                    id: 1,
+            histogram: Histogram {
+                id: 1,
+                ndv: 100,
+                last_update_version: 1,
+                buckets: vec![Bucket {
+                    count: 1_000,
+                    repeat: 1,
                     ndv: 100,
-                    last_update_version: 1,
-                    buckets: vec![Bucket {
-                        count: 1_000,
-                        repeat: 1,
-                        ndv: 100,
-                        lower_bound: Datum::Int(1),
-                        upper_bound: Datum::Int(100),
-                    }].into(),
-                    ..Histogram::default()
-                },
-                top_n: None,
-                cmsketch: None,
-                stats_version: 2,
-                stats_loaded_status: if full {
-                    StatsLoadedStatus::full_load()
-                } else {
-                    StatsLoadedStatus::default()
-                },
-                ..Default::default()
-            };
+                    lower_bound: Datum::Int(1),
+                    upper_bound: Datum::Int(100),
+                }]
+                .into(),
+                ..Histogram::default()
+            },
+            top_n: None,
+            cmsketch: None,
+            stats_version: 2,
+            stats_loaded_status: if full {
+                StatsLoadedStatus::full_load()
+            } else {
+                StatsLoadedStatus::default()
+            },
+            ..Default::default()
+        };
         let index_stats = |full: bool, multi_valued: bool| tidb_stats::index::Index {
-                histogram: Histogram {
-                    id: 7,
-                    ndv: 100,
-                    buckets: vec![Bucket {
-                        count: 4_950,
-                        repeat: 50,
-                        ndv: 99,
-                        lower_bound: Datum::Bytes(
-                            tidb_codec::encode_key(&[Datum::Int(2)]).unwrap(),
-                        ),
-                        upper_bound: Datum::Bytes(
-                            tidb_codec::encode_key(&[Datum::Int(100)]).unwrap(),
-                        ),
-                    }].into(),
-                    ..Histogram::default()
-                },
-                top_n: Some(topn.clone()),
-                cmsketch: None,
-                stats_version: 2,
-                info: Some(tidb_model::GoShared::new(tidb_model::IndexInfo {
-                    columns: (vec![String::new(); 1])
-                        .into_iter()
-                        .map(|name: String| tidb_model::IndexColumn {
-                            name: tidb_ast::CiString::new(name),
-                            ..Default::default()
-                        })
-                        .collect::<Vec<_>>()
-                        .into(),
-                    mv_index: multi_valued,
-                    ..tidb_model::IndexInfo::default()
-                })),
-                stats_loaded_status: if full {
-                    StatsLoadedStatus::full_load()
-                } else {
-                    StatsLoadedStatus::default()
-                },
-                ..Default::default()
-            };
+            histogram: Histogram {
+                id: 7,
+                ndv: 100,
+                buckets: vec![Bucket {
+                    count: 4_950,
+                    repeat: 50,
+                    ndv: 99,
+                    lower_bound: Datum::Bytes(tidb_codec::encode_key(&[Datum::Int(2)]).unwrap()),
+                    upper_bound: Datum::Bytes(tidb_codec::encode_key(&[Datum::Int(100)]).unwrap()),
+                }]
+                .into(),
+                ..Histogram::default()
+            },
+            top_n: Some(topn.clone()),
+            cmsketch: None,
+            stats_version: 2,
+            info: Some(tidb_model::GoShared::new(tidb_model::IndexInfo {
+                columns: (vec![String::new(); 1])
+                    .into_iter()
+                    .map(|name: String| tidb_model::IndexColumn {
+                        name: tidb_ast::CiString::new(name),
+                        ..Default::default()
+                    })
+                    .collect::<Vec<_>>()
+                    .into(),
+                mv_index: multi_valued,
+                ..tidb_model::IndexInfo::default()
+            })),
+            stats_loaded_status: if full {
+                StatsLoadedStatus::full_load()
+            } else {
+                StatsLoadedStatus::default()
+            },
+            ..Default::default()
+        };
         // Go `statistics.Table` with RealtimeCount 1500 / ModifyCount 100,
         // column 1 and index 7 analyzed.
         let table = |column_full: bool, index_full: bool, multi_valued: bool| {
@@ -276,23 +278,23 @@ use tidb_charset::Collation;
             let mut source = DataSource::new(Default::default(), 1, "t");
             source.columns = vec![
                 tidb_model::GoShared::new({
-                        let info = tidb_model::ColumnInfo {
-                            id: 1,
-                            name: tidb_ast::CiString::new("a"),
-                            state: tidb_model::SchemaState::PUBLIC,
-                            ..tidb_model::ColumnInfo::default()
-                        };
-                        info
-                    }),
+                    let info = tidb_model::ColumnInfo {
+                        id: 1,
+                        name: tidb_ast::CiString::new("a"),
+                        state: tidb_model::SchemaState::PUBLIC,
+                        ..tidb_model::ColumnInfo::default()
+                    };
+                    info
+                }),
                 tidb_model::GoShared::new({
-                        let info = tidb_model::ColumnInfo {
-                            id: 2,
-                            name: tidb_ast::CiString::new("j"),
-                            state: tidb_model::SchemaState::PUBLIC,
-                            ..tidb_model::ColumnInfo::default()
-                        };
-                        info
-                    }),
+                    let info = tidb_model::ColumnInfo {
+                        id: 2,
+                        name: tidb_ast::CiString::new("j"),
+                        state: tidb_model::SchemaState::PUBLIC,
+                        ..tidb_model::ColumnInfo::default()
+                    };
+                    info
+                }),
             ];
             source.table_columns = vec![a_column.clone(), j_column.clone()];
             source
@@ -307,12 +309,16 @@ use tidb_charset::Collation;
                     offset: 1,
                     length: -1,
                     ..tidb_model::IndexColumn::default()
-                }].into(),
+                }]
+                .into(),
                 state: tidb_model::SchemaState::PUBLIC,
                 mv_index: multi_valued,
                 ..tidb_model::IndexInfo::default()
             })]);
-            source.all_possible_access_paths = vec![tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())];
+            source.all_possible_access_paths =
+                vec![tidb_planner_util::path::AccessPath::index_path(
+                    source.table_indices()[0].clone(),
+                )];
             // Go `ds.TableInfo`: columns a and j, and the index on j.
             let table_info = tidb_model::TableInfo {
                 columns: vec![
@@ -370,7 +376,8 @@ use tidb_charset::Collation;
                 7,
                 &[range],
                 &[j_column.clone()],
-                &EstimatorOptions::default(), &|_| {},
+                &EstimatorOptions::default(),
+                &|_| {},
             )
             .unwrap()
             .est

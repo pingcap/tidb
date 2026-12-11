@@ -40,19 +40,19 @@ use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::chunk_in_disk::DataInDiskByChunks;
 use tidb_datatype::{Datum, FieldType};
-use tidb_exprctx::Columns;
 use tidb_disk as disk;
+use tidb_exprctx::Columns;
 use tidb_memory::{
     ActionOnExceed, ArcAction, BaseOomAction, Tracker, DEF_SPILL_PRIORITY, LABEL_FOR_ROW_CONTAINER,
 };
 use tidb_spill_storage::SpillStorage;
 
-use tidb_driver_error::ExecError;
-use tidb_variable::mem_quota::StatementMemory;
 use crate::{compare_rows, eval_sort_key};
-use tidb_expression_aggregation::ByItems;
 use tidb_chunk::compare::ColumnCompareFunc;
 use tidb_chunk::ColumnRead;
+use tidb_driver_error::ExecError;
+use tidb_expression_aggregation::ByItems;
+use tidb_variable::mem_quota::StatementMemory;
 
 /// Go `spillChunkSize`: rows per chunk written to the spill file.
 pub const SPILL_CHUNK_SIZE: usize = 1024;
@@ -194,7 +194,10 @@ impl SortPartition {
     /// A partition whose memory the parallel sort's fetcher has already
     /// charged (Go's `parallelSortWorker` holds rows its fetcher accounted on
     /// the sort's tracker), so its own tracker hangs off nothing.
-    pub(crate) fn new_detached(field_types: Vec<FieldType>, spill_storage: Arc<SpillStorage>) -> Self {
+    pub(crate) fn new_detached(
+        field_types: Vec<FieldType>,
+        spill_storage: Arc<SpillStorage>,
+    ) -> Self {
         SortPartition {
             field_types,
             chunks: Vec::new(),

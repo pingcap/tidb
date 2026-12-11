@@ -22,9 +22,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::{ExchangeType, MppTask, PhysicalPlan, PhysicalTableScan};
+use tidb_kv::{
+    KeyRange, MppBuildTasksRequest, MppQueryId, MppTaskLocation, MppVersion, PartitionIdAndRanges,
+};
 use tidb_planner_core_base::{PlanError, PlanIdAllocator};
-use tidb_kv::{KeyRange, MppBuildTasksRequest, MppQueryId, MppTaskLocation, MppVersion, PartitionIdAndRanges};
-
 
 /// Go `Fragment`: one piece of the pushed-down plan, cut from the whole by
 /// network communication (shuffling, broadcasting, passing through).
@@ -54,7 +55,9 @@ impl Fragment {
         match p {
             PhysicalPlan::TableScan(_) => {
                 if self.table_scan.is_some() {
-                    return Err(PlanError::internal("one task contains at most one table scan"));
+                    return Err(PlanError::internal(
+                        "one task contains at most one table scan",
+                    ));
                 }
                 self.table_scan = Some(p.id());
             }
@@ -67,7 +70,9 @@ impl Fragment {
                     );
                 self.exchange_receivers.push(p.id());
             }
-            PhysicalPlan::UnionAll(_) => return Err(PlanError::internal("unexpected union all detected")),
+            PhysicalPlan::UnionAll(_) => {
+                return Err(PlanError::internal("unexpected union all detected"))
+            }
             PhysicalPlan::CTE(_) => self.cte_readers.push(p.id()),
             _ => {
                 for ch in p.children() {
@@ -90,7 +95,12 @@ impl Fragment {
     fn flip_cte_reader(current_plan: &mut PhysicalPlan) {
         for child in current_plan.base_mut().children_mut() {
             if let PhysicalPlan::CTE(cte_reader) = child {
-                let receiver = cte_reader.base.take_children().into_iter().next().expect("a CTE reader's attached leaf");
+                let receiver = cte_reader
+                    .base
+                    .take_children()
+                    .into_iter()
+                    .next()
+                    .expect("a CTE reader's attached leaf");
                 *child = receiver;
             } else if !matches!(child, PhysicalPlan::ExchangeReceiver(_)) {
                 // The receiver is the leaf of the fragment though it has child, we need break it.
@@ -182,7 +192,10 @@ fn untwist_plan_and_remove_union_all<'a>(
                 if matches!(node, PhysicalPlan::UnionAll(_) | PhysicalPlan::Sequence(_)) {
                     continue;
                 }
-                p = if let Some(inner_child_idx) = node.inner_child_idx().filter(|_| matches!(node, PhysicalPlan::HashJoin(_))) {
+                p = if let Some(inner_child_idx) = node
+                    .inner_child_idx()
+                    .filter(|_| matches!(node, PhysicalPlan::HashJoin(_)))
+                {
                     let mut join = (*node).clone();
                     let mut children = join.base_mut().take_children();
                     children[1 - inner_child_idx] = p;
@@ -194,8 +207,14 @@ fn untwist_plan_and_remove_union_all<'a>(
                     ch
                 };
             }
-            if !matches!(p, PhysicalPlan::ExchangeSender(_) | PhysicalPlan::CTESink(_)) {
-                return Err(PlanError::internal(format!("unexpected sink plan {}", p.explain_id(false))));
+            if !matches!(
+                p,
+                PhysicalPlan::ExchangeSender(_) | PhysicalPlan::CTESink(_)
+            ) {
+                return Err(PlanError::internal(format!(
+                    "unexpected sink plan {}",
+                    p.explain_id(false)
+                )));
             }
             forest.push(p);
         }
@@ -219,10 +238,16 @@ fn untwist_plan_and_remove_union_all<'a>(
             // For PhysicalSequence, except the last child, all previous children are CTE producers.
             for producer in &children[..last_child_idx] {
                 let PhysicalPlan::CTEStorage(cte_storage) = producer else {
-                    return Err(PlanError::internal(format!("unexpected cte producer plan {}", producer.explain_id(false))));
+                    return Err(PlanError::internal(format!(
+                        "unexpected cte producer plan {}",
+                        producer.explain_id(false)
+                    )));
                 };
                 let [storage_child] = producer.children() else {
-                    return Err(PlanError::internal(format!("unexpected cte producer plan {}", cte_storage.explain_id())));
+                    return Err(PlanError::internal(format!(
+                        "unexpected cte producer plan {}",
+                        cte_storage.explain_id()
+                    )));
                 };
                 let storage_stats = producer.stats_info().cloned();
                 let cte_sink = crate::PhysicalCTESink::new(
@@ -249,7 +274,10 @@ fn untwist_plan_and_remove_union_all<'a>(
         }
         _ => {
             let [ch] = cur.children() else {
-                return Err(PlanError::internal(format!("unexpected plan {}", cur.explain_id(false))));
+                return Err(PlanError::internal(format!(
+                    "unexpected plan {}",
+                    cur.explain_id(false)
+                )));
             };
             stack.push(ch);
             let result = untwist_plan_and_remove_union_all(stack, forest, cte_groups, plan_ids);
@@ -303,7 +331,9 @@ fn traverse_frag_for_cte(p: &mut PhysicalPlan, visit: &mut dyn FnMut(&mut Physic
 /// Go `addCTELocalCount`.
 fn add_cte_local_count(tasks: &[MppTask], counts: &mut HashMap<String, u32>) {
     for task in tasks {
-        *counts.entry(task.location.address().to_owned()).or_default() += 1;
+        *counts
+            .entry(task.location.address().to_owned())
+            .or_default() += 1;
     }
 }
 
@@ -347,7 +377,9 @@ fn fill_local_cte_counts(frags: &mut [Fragment]) -> Result<(), PlanError> {
         let sink = f.sink.as_mut().expect("a fragment owns its sink");
         let tasks = sink.mpp_sink_self_tasks().to_vec();
         traverse_frag_for_cte(sink, &mut |node| match node {
-            PhysicalPlan::CTESink(x) => add_cte_local_count(&tasks, sink_counts.entry(x.id_for_storage).or_default()),
+            PhysicalPlan::CTESink(x) => {
+                add_cte_local_count(&tasks, sink_counts.entry(x.id_for_storage).or_default())
+            }
             PhysicalPlan::CTESource(x) => {
                 add_cte_local_count(&tasks, source_counts.entry(x.id_for_storage).or_default());
             }
@@ -364,8 +396,12 @@ fn fill_local_cte_counts(frags: &mut [Fragment]) -> Result<(), PlanError> {
                 return;
             }
             let (cte_id, sink_num, source_num) = match node {
-                PhysicalPlan::CTESink(x) => (x.id_for_storage, &mut x.cte_sink_num, &mut x.cte_source_num),
-                PhysicalPlan::CTESource(x) => (x.id_for_storage, &mut x.cte_sink_num, &mut x.cte_source_num),
+                PhysicalPlan::CTESink(x) => {
+                    (x.id_for_storage, &mut x.cte_sink_num, &mut x.cte_source_num)
+                }
+                PhysicalPlan::CTESource(x) => {
+                    (x.id_for_storage, &mut x.cte_sink_num, &mut x.cte_source_num)
+                }
                 _ => unreachable!("only CTE sinks and sources are visited"),
             };
             let sinks = sink_counts.get(&cte_id).unwrap_or(&empty);
@@ -436,14 +472,20 @@ pub trait MppTaskGeneratorContext {
     ///
     /// # Errors
     /// The store could not place the tasks.
-    fn construct_mpp_tasks(&self, req: MppBuildTasksRequest) -> Result<Vec<Arc<dyn MppTaskLocation>>, PlanError>;
+    fn construct_mpp_tasks(
+        &self,
+        req: MppBuildTasksRequest,
+    ) -> Result<Vec<Arc<dyn MppTaskLocation>>, PlanError>;
     /// Go `PhysicalTableScan.ResolveCorrelatedColumns`: the scan's ranges
     /// rebuilt from its access conditions with the correlated columns'
     /// current values.
     ///
     /// # Errors
     /// The ranges could not be rebuilt.
-    fn resolve_correlated_columns(&self, ts: &PhysicalTableScan) -> Result<Vec<tidb_ranger::types::Range>, PlanError>;
+    fn resolve_correlated_columns(
+        &self,
+        ts: &PhysicalTableScan,
+    ) -> Result<Vec<tidb_ranger::types::Range>, PlanError>;
 }
 
 /// Go `tasksAndFrags`: a sink's tasks and the indices of its fragments.
@@ -502,14 +544,19 @@ pub fn generate_root_mpp_tasks(
     };
     g.generate_mpp_tasks(sender)?;
     if g.kv_ranges.is_empty() {
-        return Err(PlanError::internal("kvRanges for MPPTask should not be empty"));
+        return Err(PlanError::internal(
+            "kvRanges for MPPTask should not be empty",
+        ));
     }
     Ok((g.frags, g.kv_ranges, g.node_info))
 }
 
 /// The largest plan id in `plan`'s tree, a CTE reader's producers included.
 fn max_plan_id(plan: &PhysicalPlan) -> i32 {
-    plan.children().iter().map(max_plan_id).fold(plan.id(), i32::max)
+    plan.children()
+        .iter()
+        .map(max_plan_id)
+        .fold(plan.id(), i32::max)
 }
 
 /// The plan node with `id` in `plan`'s tree.
@@ -517,14 +564,19 @@ fn find_mut(plan: &mut PhysicalPlan, id: i32) -> Option<&mut PhysicalPlan> {
     if plan.id() == id {
         return Some(plan);
     }
-    plan.base_mut().children_mut().iter_mut().find_map(|child| find_mut(child, id))
+    plan.base_mut()
+        .children_mut()
+        .iter_mut()
+        .find_map(|child| find_mut(child, id))
 }
 
 impl MppTaskGenerator<'_> {
     /// Go `generateMPPTasks`.
     fn generate_mpp_tasks(&mut self, s: &PhysicalPlan) -> Result<(), PlanError> {
         let tidb_task: MppTask = Arc::new(tidb_kv::MppTask {
-            location: Arc::new(MppAddr { addr: String::new() }) as Arc<dyn MppTaskLocation>,
+            location: Arc::new(MppAddr {
+                addr: String::new(),
+            }) as Arc<dyn MppTaskLocation>,
             id: -1,
             start_ts: self.start_ts,
             gather_id: self.gather_id,
@@ -551,7 +603,10 @@ impl MppTaskGenerator<'_> {
     }
 
     /// Go `generateMPPTasksForSink` / `generateMPPTasksForExchangeSender`.
-    fn generate_mpp_tasks_for_sink(&mut self, s: &PhysicalPlan) -> Result<TasksAndFrags, PlanError> {
+    fn generate_mpp_tasks_for_sink(
+        &mut self,
+        s: &PhysicalPlan,
+    ) -> Result<TasksAndFrags, PlanError> {
         if let Some(cached) = self.cache.get(&s.id()) {
             return Ok(cached.clone());
         }
@@ -564,7 +619,10 @@ impl MppTaskGenerator<'_> {
         }
         let first = self.frags.len();
         self.frags.extend(frags);
-        let cached = TasksAndFrags { tasks: results, frags: (first..self.frags.len()).collect() };
+        let cached = TasksAndFrags {
+            tasks: results,
+            frags: (first..self.frags.len()).collect(),
+        };
         self.cache.insert(s.id(), cached.clone());
         Ok(cached)
     }
@@ -578,7 +636,9 @@ impl MppTaskGenerator<'_> {
         // CTE reader fragments depend on the corresponding CTE producer tasks. Generate producer tasks first
         // so that task placement for this fragment can be constrained to producer addresses if needed.
         for &cte_reader in &f.cte_readers {
-            let PhysicalPlan::CTE(cte_reader) = find_mut(sink, cte_reader).expect("the fragment's CTE reader") else {
+            let PhysicalPlan::CTE(cte_reader) =
+                find_mut(sink, cte_reader).expect("the fragment's CTE reader")
+            else {
                 unreachable!("a fragment's CTE reader is a PhysicalCTE")
             };
             self.generate_tasks_for_cte_reader(cte_reader)?;
@@ -588,7 +648,11 @@ impl MppTaskGenerator<'_> {
         for &r in &f.exchange_receivers {
             let receiver = find_mut(sink, r).expect("the fragment's receiver");
             // chain call: to get lower fragments and tasks
-            let sender = receiver.children().first().cloned().expect("a receiver's sender");
+            let sender = receiver
+                .children()
+                .first()
+                .cloned()
+                .expect("a receiver's sender");
             let TasksAndFrags { tasks, frags } = self.generate_mpp_tasks_for_sink(&sender)?;
             if let PhysicalPlan::ExchangeReceiver(receiver) = receiver {
                 receiver.tasks.clone_from(&tasks);
@@ -597,7 +661,9 @@ impl MppTaskGenerator<'_> {
             lower_frags.push(frags);
         }
         let tasks = if let Some(ts) = f.table_scan {
-            let PhysicalPlan::TableScan(ts) = find_mut(sink, ts).expect("the fragment's table scan") else {
+            let PhysicalPlan::TableScan(ts) =
+                find_mut(sink, ts).expect("the fragment's table scan")
+            else {
                 unreachable!("a fragment's table scan is a table scan")
             };
             let ts = ts.clone();
@@ -612,19 +678,21 @@ impl MppTaskGenerator<'_> {
         } else {
             let mut children_tasks: Vec<MppTask> = receiver_tasks.into_iter().flatten().collect();
             let mut cte_producer_tasks = Vec::new();
-            let mut added_cte_producers = std::collections::HashSet::with_capacity(f.cte_readers.len());
+            let mut added_cte_producers =
+                std::collections::HashSet::with_capacity(f.cte_readers.len());
             for &cte_reader in &f.cte_readers {
-                let PhysicalPlan::CTE(cte_reader) = find_mut(sink, cte_reader).expect("the fragment's CTE reader") else {
+                let PhysicalPlan::CTE(cte_reader) =
+                    find_mut(sink, cte_reader).expect("the fragment's CTE reader")
+                else {
                     unreachable!("a fragment's CTE reader is a PhysicalCTE")
                 };
                 let cte_id = cte_reader.cte.read().unwrap().id_for_storage;
                 if !added_cte_producers.insert(cte_id) {
                     continue;
                 }
-                let cte_group = self
-                    .cte_groups
-                    .get(&cte_id)
-                    .ok_or_else(|| PlanError::internal(format!("cte group not found for id {cte_id}")))?;
+                let cte_group = self.cte_groups.get(&cte_id).ok_or_else(|| {
+                    PlanError::internal(format!("cte group not found for id {cte_id}"))
+                })?;
                 cte_producer_tasks.extend(cte_group.storage_tasks.iter().cloned());
                 children_tasks.extend(cte_group.storage_tasks.iter().cloned());
             }
@@ -661,7 +729,10 @@ impl MppTaskGenerator<'_> {
             // Storage fragments/tasks are shared among all readers of the same CTE storage. Generate them once.
             let storage_sink = group.storage_sink.clone();
             let TasksAndFrags { tasks, frags } = self.generate_mpp_tasks_for_sink(&storage_sink)?;
-            let group = self.cte_groups.get_mut(&cte_id).expect("the group looked up above");
+            let group = self
+                .cte_groups
+                .get_mut(&cte_id)
+                .expect("the group looked up above");
             group.storage_tasks = tasks;
             group.storage_fragments = Some(frags);
         }
@@ -671,8 +742,12 @@ impl MppTaskGenerator<'_> {
             .schema()
             .cloned()
             .ok_or_else(|| PlanError::internal("a CTE producer has no schema"))?;
-        let reader_schema =
-            cte_reader.base.base.schema().cloned().ok_or_else(|| PlanError::internal("a CTE reader has no schema"))?;
+        let reader_schema = cte_reader
+            .base
+            .base
+            .schema()
+            .cloned()
+            .ok_or_else(|| PlanError::internal("a CTE reader has no schema"))?;
         let reader_stats = cte_reader.base.base.stats_info().cloned();
         // CTESource is a schema producer, so we clone the schema from the CTE producer's output.
         let source = PhysicalPlan::CTESource(crate::PhysicalCTESource::new(
@@ -682,7 +757,10 @@ impl MppTaskGenerator<'_> {
             storage_schema.clone(),
         ));
         let not_null = |column: &tidb_expr::column::Column| {
-            column.ret_type.as_ref().is_some_and(|tp| tp.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL))
+            column
+                .ret_type
+                .as_ref()
+                .is_some_and(|tp| tp.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL))
         };
         let inconsistence_nullable = reader_schema
             .columns
@@ -702,7 +780,10 @@ impl MppTaskGenerator<'_> {
             base.set_children(vec![source]);
             let proj = PhysicalPlan::Projection(crate::PhysicalProjection {
                 base,
-                exprs: cols.into_iter().map(tidb_expr::expression::Expression::Column).collect(),
+                exprs: cols
+                    .into_iter()
+                    .map(tidb_expr::expression::Expression::Column)
+                    .collect(),
                 ..Default::default()
             });
             cte_reader.base.set_children(vec![proj]);
@@ -714,11 +795,17 @@ impl MppTaskGenerator<'_> {
 
     /// Go `constructMPPTasksByChildrenTasks`: one task per address the lower
     /// tasks cover.
-    fn construct_mpp_tasks_by_children_tasks(&self, tasks: &[MppTask], cte_producer_tasks: &[MppTask]) -> Vec<MppTask> {
+    fn construct_mpp_tasks_by_children_tasks(
+        &self,
+        tasks: &[MppTask],
+        cte_producer_tasks: &[MppTask],
+    ) -> Vec<MppTask> {
         let mut address_map = std::collections::HashSet::new();
         let mut new_tasks = Vec::with_capacity(tasks.len());
-        let cte_addr_map: std::collections::HashSet<&str> =
-            cte_producer_tasks.iter().map(|task| task.location.address()).collect();
+        let cte_addr_map: std::collections::HashSet<&str> = cte_producer_tasks
+            .iter()
+            .map(|task| task.location.address())
+            .collect();
         let mpp_version = self.ctx.choose_mpp_version();
         let session_id = self.ctx.connection_id();
         let session_alias = self.ctx.session_alias();
@@ -750,16 +837,28 @@ impl MppTaskGenerator<'_> {
 
     /// Go `constructMPPTasksImpl`: the tasks of a fragment that reads a
     /// table (a table without partitions, or a single partition of one).
-    fn construct_mpp_tasks_impl(&mut self, ts: &PhysicalTableScan) -> Result<Vec<MppTask>, PlanError> {
+    fn construct_mpp_tasks_impl(
+        &mut self,
+        ts: &PhysicalTableScan,
+    ) -> Result<Vec<MppTask>, PlanError> {
         // update ranges according to correlated columns in access conditions like in the Open() of TableReaderExecutor
         let ranges = if ts.have_cor_col() {
             self.ctx.resolve_correlated_columns(ts)?
         } else {
             ts.ranges.clone()
         };
-        let table = ts.table.as_ref().ok_or_else(|| PlanError::internal("an MPP table scan has no table"))?.read().clone();
-        let (splited_ranges, _) =
-            tidb_distsql::split_ranges_across_int64_boundary(ranges, false, false, table.is_common_handle);
+        let table = ts
+            .table
+            .as_ref()
+            .ok_or_else(|| PlanError::internal("an MPP table scan has no table"))?
+            .read()
+            .clone();
+        let (splited_ranges, _) = tidb_distsql::split_ranges_across_int64_boundary(
+            ranges,
+            false,
+            false,
+            table.is_common_handle,
+        );
         // True when:
         // 1. Is partition table.
         // 2. Dynamic prune is not used.
@@ -769,33 +868,55 @@ impl MppTaskGenerator<'_> {
             tiflash_static_prune = !self.ctx.use_dynamic_partition_prune();
             if tiflash_static_prune {
                 let req = MppBuildTasksRequest {
-                    key_ranges: Some(self.ctx.table_handle_ranges_to_kv_ranges(ts.physical_table_id, table.is_common_handle, &splited_ranges)?),
+                    key_ranges: Some(self.ctx.table_handle_ranges_to_kv_ranges(
+                        ts.physical_table_id,
+                        table.is_common_handle,
+                        &splited_ranges,
+                    )?),
                     start_ts: self.start_ts,
                     ..MppBuildTasksRequest::default()
                 };
-                self.kv_ranges.extend(req.key_ranges.iter().flatten().cloned());
+                self.kv_ranges
+                    .extend(req.key_ranges.iter().flatten().cloned());
                 req
             } else {
                 let mut partitions = self.ctx.partition_pruning(ts)?;
                 partitions.sort_unstable();
                 let mut partition_id_and_ranges = Vec::with_capacity(partitions.len());
                 for &pid in &partitions {
-                    let key_ranges = self.ctx.table_handle_ranges_to_kv_ranges(pid, table.is_common_handle, &splited_ranges)?;
-                    partition_id_and_ranges.push(PartitionIdAndRanges { id: pid, key_ranges });
+                    let key_ranges = self.ctx.table_handle_ranges_to_kv_ranges(
+                        pid,
+                        table.is_common_handle,
+                        &splited_ranges,
+                    )?;
+                    partition_id_and_ranges.push(PartitionIdAndRanges {
+                        id: pid,
+                        key_ranges,
+                    });
                 }
                 all_partitions_ids = partitions;
                 for partition_kv_ranges in &partition_id_and_ranges {
-                    self.kv_ranges.extend(partition_kv_ranges.key_ranges.iter().cloned());
+                    self.kv_ranges
+                        .extend(partition_kv_ranges.key_ranges.iter().cloned());
                 }
-                MppBuildTasksRequest { start_ts: self.start_ts, partition_id_and_ranges, ..MppBuildTasksRequest::default() }
+                MppBuildTasksRequest {
+                    start_ts: self.start_ts,
+                    partition_id_and_ranges,
+                    ..MppBuildTasksRequest::default()
+                }
             }
         } else {
             let req = MppBuildTasksRequest {
-                key_ranges: Some(self.ctx.table_handle_ranges_to_kv_ranges(table.id, table.is_common_handle, &splited_ranges)?),
+                key_ranges: Some(self.ctx.table_handle_ranges_to_kv_ranges(
+                    table.id,
+                    table.is_common_handle,
+                    &splited_ranges,
+                )?),
                 start_ts: self.start_ts,
                 ..MppBuildTasksRequest::default()
             };
-            self.kv_ranges.extend(req.key_ranges.iter().flatten().cloned());
+            self.kv_ranges
+                .extend(req.key_ranges.iter().flatten().cloned());
             req
         };
 
@@ -845,20 +966,32 @@ impl MppTaskGenerator<'_> {
 #[cfg(test)]
 mod tests {
     use super::Fragment;
-    use crate::{BasePhysicalPlan, ExchangeType, PhysicalExchangeReceiver, PhysicalExchangeSender, PhysicalHashJoin, PhysicalPlan};
+    use crate::{
+        BasePhysicalPlan, ExchangeType, PhysicalExchangeReceiver, PhysicalExchangeSender,
+        PhysicalHashJoin, PhysicalPlan,
+    };
 
     fn receiver(id: i32, exchange_type: ExchangeType) -> PhysicalPlan {
-        let mut sender = PhysicalExchangeSender { exchange_type, ..PhysicalExchangeSender::default() };
+        let mut sender = PhysicalExchangeSender {
+            exchange_type,
+            ..PhysicalExchangeSender::default()
+        };
         sender.base = BasePhysicalPlan::with_id(id + 100, "ExchangeSender", 0);
         let mut base = BasePhysicalPlan::with_id(id, "ExchangeReceiver", 0);
         base.set_children(vec![PhysicalPlan::ExchangeSender(sender)]);
-        PhysicalPlan::ExchangeReceiver(PhysicalExchangeReceiver { base, ..PhysicalExchangeReceiver::default() })
+        PhysicalPlan::ExchangeReceiver(PhysicalExchangeReceiver {
+            base,
+            ..PhysicalExchangeReceiver::default()
+        })
     }
 
     fn join(left: PhysicalPlan, right: PhysicalPlan) -> PhysicalPlan {
         let mut base = BasePhysicalPlan::with_id(1, "HashJoin", 0);
         base.set_children(vec![left, right]);
-        PhysicalPlan::HashJoin(PhysicalHashJoin { base, ..PhysicalHashJoin::default() })
+        PhysicalPlan::HashJoin(PhysicalHashJoin {
+            base,
+            ..PhysicalHashJoin::default()
+        })
     }
 
     fn node(id: i32, tp: &str, children: Vec<PhysicalPlan>) -> crate::BasePhysicalPlan {
@@ -868,7 +1001,10 @@ mod tests {
     }
 
     fn scan(id: i32) -> PhysicalPlan {
-        PhysicalPlan::TableScan(crate::PhysicalTableScan { base: node(id, "TableScan", vec![]), ..Default::default() })
+        PhysicalPlan::TableScan(crate::PhysicalTableScan {
+            base: node(id, "TableScan", vec![]),
+            ..Default::default()
+        })
     }
 
     fn ids(plan: &PhysicalPlan) -> String {
@@ -884,18 +1020,34 @@ mod tests {
     /// through the union becomes its own sink tree.
     #[test]
     fn untwist_copies_the_plans_above_a_union_all() {
-        let union = PhysicalPlan::UnionAll(crate::PhysicalUnionAll { base: node(3, "Union", vec![scan(4), scan(5)]), mpp: true });
-        let projection =
-            PhysicalPlan::Projection(crate::PhysicalProjection { base: node(2, "Projection", vec![union]), ..Default::default() });
+        let union = PhysicalPlan::UnionAll(crate::PhysicalUnionAll {
+            base: node(3, "Union", vec![scan(4), scan(5)]),
+            mpp: true,
+        });
+        let projection = PhysicalPlan::Projection(crate::PhysicalProjection {
+            base: node(2, "Projection", vec![union]),
+            ..Default::default()
+        });
         let sender = PhysicalPlan::ExchangeSender(PhysicalExchangeSender {
             base: node(1, "ExchangeSender", vec![projection]),
             ..Default::default()
         });
-        let fragments = super::build_fragments(&sender, &mut std::collections::BTreeMap::new(), &tidb_planner_core_base::PlanIdAllocator::new()).unwrap();
-        let shapes: Vec<String> = fragments.iter().map(|f| ids(f.sink.as_ref().unwrap())).collect();
+        let fragments = super::build_fragments(
+            &sender,
+            &mut std::collections::BTreeMap::new(),
+            &tidb_planner_core_base::PlanIdAllocator::new(),
+        )
+        .unwrap();
+        let shapes: Vec<String> = fragments
+            .iter()
+            .map(|f| ids(f.sink.as_ref().unwrap()))
+            .collect();
         assert_eq!(
             shapes,
-            ["ExchangeSender_1(Projection_2(TableScan_4))", "ExchangeSender_1(Projection_2(TableScan_5))"]
+            [
+                "ExchangeSender_1(Projection_2(TableScan_4))",
+                "ExchangeSender_1(Projection_2(TableScan_5))"
+            ]
         );
         assert_eq!(fragments[0].table_scan, Some(4));
         assert_eq!(fragments[1].table_scan, Some(5));
@@ -905,9 +1057,16 @@ mod tests {
     /// copied whole into each.
     #[test]
     fn untwist_follows_a_hash_join_probe_side() {
-        let union = PhysicalPlan::UnionAll(crate::PhysicalUnionAll { base: node(4, "Union", vec![scan(5), scan(6)]), mpp: true });
+        let union = PhysicalPlan::UnionAll(crate::PhysicalUnionAll {
+            base: node(4, "Union", vec![scan(5), scan(6)]),
+            mpp: true,
+        });
         let join = PhysicalPlan::HashJoin(PhysicalHashJoin {
-            base: node(2, "HashJoin", vec![receiver(3, ExchangeType::Broadcast), union]),
+            base: node(
+                2,
+                "HashJoin",
+                vec![receiver(3, ExchangeType::Broadcast), union],
+            ),
             inner_child_idx: 0,
             ..Default::default()
         });
@@ -915,8 +1074,16 @@ mod tests {
             base: node(1, "ExchangeSender", vec![join]),
             ..Default::default()
         });
-        let fragments = super::build_fragments(&sender, &mut std::collections::BTreeMap::new(), &tidb_planner_core_base::PlanIdAllocator::new()).unwrap();
-        let shapes: Vec<String> = fragments.iter().map(|f| ids(f.sink.as_ref().unwrap())).collect();
+        let fragments = super::build_fragments(
+            &sender,
+            &mut std::collections::BTreeMap::new(),
+            &tidb_planner_core_base::PlanIdAllocator::new(),
+        )
+        .unwrap();
+        let shapes: Vec<String> = fragments
+            .iter()
+            .map(|f| ids(f.sink.as_ref().unwrap()))
+            .collect();
         assert_eq!(
             shapes,
             [
@@ -959,19 +1126,32 @@ mod tests {
             _: bool,
             _: &[tidb_ranger::types::Range],
         ) -> Result<Vec<tidb_kv::KeyRange>, tidb_planner_core_base::PlanError> {
-            Ok(vec![tidb_kv::KeyRange::new(tidb_kv::Key::from_bytes(&tid.to_be_bytes()), tidb_kv::Key::from_bytes(&(tid + 1).to_be_bytes()))])
+            Ok(vec![tidb_kv::KeyRange::new(
+                tidb_kv::Key::from_bytes(&tid.to_be_bytes()),
+                tidb_kv::Key::from_bytes(&(tid + 1).to_be_bytes()),
+            )])
         }
-        fn partition_pruning(&self, _: &crate::PhysicalTableScan) -> Result<Vec<i64>, tidb_planner_core_base::PlanError> {
+        fn partition_pruning(
+            &self,
+            _: &crate::PhysicalTableScan,
+        ) -> Result<Vec<i64>, tidb_planner_core_base::PlanError> {
             unreachable!("no partitioned table here")
         }
         fn construct_mpp_tasks(
             &self,
             _: tidb_kv::MppBuildTasksRequest,
-        ) -> Result<Vec<std::sync::Arc<dyn tidb_kv::MppTaskLocation>>, tidb_planner_core_base::PlanError> {
+        ) -> Result<
+            Vec<std::sync::Arc<dyn tidb_kv::MppTaskLocation>>,
+            tidb_planner_core_base::PlanError,
+        > {
             Ok(self
                 .addrs
                 .iter()
-                .map(|addr| std::sync::Arc::new(super::MppAddr { addr: (*addr).to_owned() }) as std::sync::Arc<dyn tidb_kv::MppTaskLocation>)
+                .map(|addr| {
+                    std::sync::Arc::new(super::MppAddr {
+                        addr: (*addr).to_owned(),
+                    }) as std::sync::Arc<dyn tidb_kv::MppTaskLocation>
+                })
                 .collect())
         }
         fn resolve_correlated_columns(
@@ -992,7 +1172,10 @@ mod tests {
     /// TiDB-side task.
     #[test]
     fn generate_root_mpp_tasks_wires_each_fragment_to_the_next() {
-        let table = tidb_model::TableInfo { id: 42, ..tidb_model::TableInfo::default() };
+        let table = tidb_model::TableInfo {
+            id: 42,
+            ..tidb_model::TableInfo::default()
+        };
         let scan = PhysicalPlan::TableScan(crate::PhysicalTableScan {
             base: node(5, "TableScan", vec![]),
             table: Some(tidb_model::GoShared::new(table)),
@@ -1008,15 +1191,27 @@ mod tests {
             base: node(3, "ExchangeReceiver", vec![lower_sender]),
             ..Default::default()
         });
-        let agg = PhysicalPlan::HashAgg(crate::PhysicalHashAgg { base: node(2, "HashAgg", vec![receiver]), ..Default::default() });
+        let agg = PhysicalPlan::HashAgg(crate::PhysicalHashAgg {
+            base: node(2, "HashAgg", vec![receiver]),
+            ..Default::default()
+        });
         let root_sender = PhysicalPlan::ExchangeSender(PhysicalExchangeSender {
             base: node(1, "ExchangeSender", vec![agg]),
             ..Default::default()
         });
 
-        let ctx = FakeCtx { next_task_id: std::cell::Cell::new(0), addrs: &["tiflash0", "tiflash1"] };
-        let (frags, kv_ranges, node_info) =
-            super::generate_root_mpp_tasks(&ctx, 100, 1, tidb_kv::MppQueryId::default(), &root_sender).unwrap();
+        let ctx = FakeCtx {
+            next_task_id: std::cell::Cell::new(0),
+            addrs: &["tiflash0", "tiflash1"],
+        };
+        let (frags, kv_ranges, node_info) = super::generate_root_mpp_tasks(
+            &ctx,
+            100,
+            1,
+            tidb_kv::MppQueryId::default(),
+            &root_sender,
+        )
+        .unwrap();
         assert_eq!(frags.len(), 2);
         let sink = |f: &super::Fragment| match f.sink.as_ref().unwrap() {
             PhysicalPlan::ExchangeSender(sender) => sender.clone(),
@@ -1030,12 +1225,17 @@ mod tests {
         assert!(!frags[0].is_root);
         assert!(frags[1].is_root);
         let receiver = &frags[1].sink.as_ref().unwrap().children()[0].children()[0];
-        let PhysicalPlan::ExchangeReceiver(receiver) = receiver else { unreachable!() };
+        let PhysicalPlan::ExchangeReceiver(receiver) = receiver else {
+            unreachable!()
+        };
         assert_eq!(task_ids(&receiver.tasks), [1, 2]);
         assert_eq!(lower.tasks[0].table_id, 42);
         assert_eq!(upper.tasks[0].table_id, -1);
         assert_eq!(kv_ranges.len(), 1);
-        assert_eq!(node_info.keys().cloned().collect::<Vec<_>>(), ["tiflash0", "tiflash1"]);
+        assert_eq!(
+            node_info.keys().cloned().collect::<Vec<_>>(),
+            ["tiflash0", "tiflash1"]
+        );
     }
 
     /// Go `TestFillLocalCTECountsUsesLocalTaskCounts`: a CTE producer with
@@ -1046,7 +1246,9 @@ mod tests {
     fn test_fill_local_cte_counts_uses_local_task_counts() {
         let task = |addr: &str| -> crate::MppTask {
             std::sync::Arc::new(tidb_kv::MppTask {
-                location: std::sync::Arc::new(super::MppAddr { addr: addr.to_owned() }),
+                location: std::sync::Arc::new(super::MppAddr {
+                    addr: addr.to_owned(),
+                }),
                 id: 0,
                 start_ts: 0,
                 gather_id: 0,
@@ -1092,16 +1294,23 @@ mod tests {
             source_sink(5),
         ]
         .into_iter()
-        .map(|sink| Fragment { sink: Some(sink), ..Fragment::default() })
+        .map(|sink| Fragment {
+            sink: Some(sink),
+            ..Fragment::default()
+        })
         .collect();
         super::fill_local_cte_counts(&mut frags).unwrap();
 
         for f in &frags[..2] {
-            let Some(PhysicalPlan::CTESink(sink)) = &f.sink else { unreachable!() };
+            let Some(PhysicalPlan::CTESink(sink)) = &f.sink else {
+                unreachable!()
+            };
             assert_eq!((sink.cte_sink_num, sink.cte_source_num), (1, 2));
         }
         for f in &frags[2..] {
-            let PhysicalPlan::CTESource(source) = &f.sink.as_ref().unwrap().children()[0] else { unreachable!() };
+            let PhysicalPlan::CTESource(source) = &f.sink.as_ref().unwrap().children()[0] else {
+                unreachable!()
+            };
             assert_eq!((source.cte_sink_num, source.cte_source_num), (1, 2));
         }
     }
@@ -1109,7 +1318,12 @@ mod tests {
     fn schema(n: i64) -> tidb_expr::schema::Schema {
         tidb_expr::schema::Schema::new(
             (0..n)
-                .map(|i| tidb_expr::column::Column::new(i + 1, tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Long)))
+                .map(|i| {
+                    tidb_expr::column::Column::new(
+                        i + 1,
+                        tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Long),
+                    )
+                })
                 .collect(),
         )
     }
@@ -1120,7 +1334,10 @@ mod tests {
     }
 
     fn table_scan(id: i32, table_id: i64) -> PhysicalPlan {
-        let table = tidb_model::TableInfo { id: table_id, ..tidb_model::TableInfo::default() };
+        let table = tidb_model::TableInfo {
+            id: table_id,
+            ..tidb_model::TableInfo::default()
+        };
         with_schema(
             PhysicalPlan::TableScan(crate::PhysicalTableScan {
                 base: node(id, "TableFullScan", vec![]),
@@ -1135,8 +1352,14 @@ mod tests {
     fn one_child(id: i32, tp: &str, child: PhysicalPlan) -> PhysicalPlan {
         let base = node(id, tp, vec![child]);
         let plan = match tp {
-            "Selection" => PhysicalPlan::Selection(crate::PhysicalSelection { base, ..Default::default() }),
-            "Projection" => PhysicalPlan::Projection(crate::PhysicalProjection { base, ..Default::default() }),
+            "Selection" => PhysicalPlan::Selection(crate::PhysicalSelection {
+                base,
+                ..Default::default()
+            }),
+            "Projection" => PhysicalPlan::Projection(crate::PhysicalProjection {
+                base,
+                ..Default::default()
+            }),
             _ => unreachable!("{tp}"),
         };
         with_schema(plan, 3)
@@ -1156,7 +1379,11 @@ mod tests {
     fn exchange(id: i32, exchange_type: ExchangeType, child: PhysicalPlan) -> PhysicalPlan {
         with_schema(
             PhysicalPlan::ExchangeReceiver(PhysicalExchangeReceiver {
-                base: node(id, "ExchangeReceiver", vec![sender(id + 1, exchange_type, child)]),
+                base: node(
+                    id,
+                    "ExchangeReceiver",
+                    vec![sender(id + 1, exchange_type, child)],
+                ),
                 ..Default::default()
             }),
             3,
@@ -1229,7 +1456,9 @@ mod tests {
                     task_ids(&x.tasks),
                     task_ids(&x.target_tasks)
                 )),
-                PhysicalPlan::CTESource(x) => out.push_str(&format!("{tp}[{},{}]", x.cte_sink_num, x.cte_source_num)),
+                PhysicalPlan::CTESource(x) => {
+                    out.push_str(&format!("{tp}[{},{}]", x.cte_sink_num, x.cte_source_num))
+                }
                 PhysicalPlan::ExchangeSender(x) => out.push_str(&format!(
                     "{tp}[{:?} self={:?} target={:?}]",
                     x.exchange_type,
@@ -1273,7 +1502,11 @@ mod tests {
                     6,
                     "HashJoin",
                     vec![
-                        exchange(7, ExchangeType::Broadcast, one_child(9, "Selection", cte_reader(10))),
+                        exchange(
+                            7,
+                            ExchangeType::Broadcast,
+                            one_child(9, "Selection", cte_reader(10)),
+                        ),
                         one_child(11, "Selection", cte_reader(12)),
                     ],
                 ),
@@ -1282,7 +1515,10 @@ mod tests {
             }),
             3,
         );
-        let ctx = FakeCtx { next_task_id: std::cell::Cell::new(0), addrs: &["tiflash0"] };
+        let ctx = FakeCtx {
+            next_task_id: std::cell::Cell::new(0),
+            addrs: &["tiflash0"],
+        };
         let (frags, _, _) = super::generate_root_mpp_tasks(
             &ctx,
             100,
@@ -1310,10 +1546,17 @@ mod tests {
         let mut reader = cte_reader(10);
         let mut reader_schema = schema(3);
         let tp = reader_schema.columns[0].ret_type.take().unwrap();
-        reader_schema.columns[0].ret_type = Some(tp.with_added_flags(tidb_datatype::FieldTypeFlags::NOT_NULL));
-        reader.base_mut().base.set_schema(Some(reader_schema.clone()));
+        reader_schema.columns[0].ret_type =
+            Some(tp.with_added_flags(tidb_datatype::FieldTypeFlags::NOT_NULL));
+        reader
+            .base_mut()
+            .base
+            .set_schema(Some(reader_schema.clone()));
         let consumer = one_child(9, "Selection", reader);
-        let ctx = FakeCtx { next_task_id: std::cell::Cell::new(0), addrs: &["tiflash0"] };
+        let ctx = FakeCtx {
+            next_task_id: std::cell::Cell::new(0),
+            addrs: &["tiflash0"],
+        };
         let (frags, _, _) = super::generate_root_mpp_tasks(
             &ctx,
             100,
@@ -1336,7 +1579,12 @@ mod tests {
                 .unwrap()
                 .columns
                 .iter()
-                .map(|col| col.ret_type.as_ref().unwrap().has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL))
+                .map(|col| {
+                    col.ret_type
+                        .as_ref()
+                        .unwrap()
+                        .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
+                })
                 .collect()
         };
         assert_eq!(not_null(projection), [true, false, false]);
@@ -1351,7 +1599,14 @@ mod tests {
     fn generate_root_mpp_tasks_counts_a_union_all_producers_sinks_per_address() {
         let union = with_schema(
             PhysicalPlan::UnionAll(crate::PhysicalUnionAll {
-                base: node(20, "Union", vec![one_child(21, "Selection", table_scan(22, 42)), one_child(23, "Projection", table_scan(24, 43))]),
+                base: node(
+                    20,
+                    "Union",
+                    vec![
+                        one_child(21, "Selection", table_scan(22, 42)),
+                        one_child(23, "Projection", table_scan(24, 43)),
+                    ],
+                ),
                 mpp: true,
             }),
             3,
@@ -1362,8 +1617,16 @@ mod tests {
                     6,
                     "HashJoin",
                     vec![
-                        exchange(7, ExchangeType::Hash, one_child(9, "Selection", cte_reader(10))),
-                        exchange(11, ExchangeType::Hash, one_child(13, "Selection", cte_reader(14))),
+                        exchange(
+                            7,
+                            ExchangeType::Hash,
+                            one_child(9, "Selection", cte_reader(10)),
+                        ),
+                        exchange(
+                            11,
+                            ExchangeType::Hash,
+                            one_child(13, "Selection", cte_reader(14)),
+                        ),
                     ],
                 ),
                 inner_child_idx: 0,
@@ -1372,7 +1635,10 @@ mod tests {
             }),
             3,
         );
-        let ctx = FakeCtx { next_task_id: std::cell::Cell::new(0), addrs: &["tiflash1"] };
+        let ctx = FakeCtx {
+            next_task_id: std::cell::Cell::new(0),
+            addrs: &["tiflash1"],
+        };
         let (frags, _, _) = super::generate_root_mpp_tasks(
             &ctx,
             100,
@@ -1400,7 +1666,12 @@ mod tests {
         let r1 = || receiver(2, ExchangeType::PassThrough);
         let r2 = || receiver(3, ExchangeType::Broadcast);
 
-        for (left, right, singleton) in [(r1(), r1(), true), (r1(), r2(), true), (r2(), r1(), true), (r2(), r2(), false)] {
+        for (left, right, singleton) in [
+            (r1(), r1(), true),
+            (r1(), r2(), true),
+            (r2(), r1(), true),
+            (r2(), r2(), false),
+        ] {
             let mut f = Fragment::default();
             f.init(&join(left, right)).unwrap();
             assert_eq!(f.singleton(), singleton);

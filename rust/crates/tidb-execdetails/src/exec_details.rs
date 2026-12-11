@@ -373,13 +373,19 @@ impl SyncExecDetails {
 
     /// Go `MergeReadPoolTaskDetails`: merges an aggregate without changing
     /// cop-task counts or other execution details.
-    pub fn merge_read_pool_task_details(&self, details: Option<&tikv_client::util::PoolTaskDetails>) {
+    pub fn merge_read_pool_task_details(
+        &self,
+        details: Option<&tikv_client::util::PoolTaskDetails>,
+    ) {
         let Some(details) = details.filter(|details| !details.is_empty()) else {
             return;
         };
         let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
         let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
-        merge_read_pool_task_details(&mut inner.exec_details.read_pool_task_details, Some(details));
+        merge_read_pool_task_details(
+            &mut inner.exec_details.read_pool_task_details,
+            Some(details),
+        );
     }
 
     /// Go `MergeLockKeysExecDetails`.
@@ -763,7 +769,11 @@ impl fmt::Display for ExecDetails {
         if self.request_count > 0 {
             parts.push(format!("{REQUEST_COUNT_STR}: {}", self.request_count));
         }
-        if let Some(details) = self.read_pool_task_details.as_ref().filter(|details| !details.is_empty()) {
+        if let Some(details) = self
+            .read_pool_task_details
+            .as_ref()
+            .filter(|details| !details.is_empty())
+        {
             parts.push(format!("{READ_POOL_TASK_DETAILS_STR}: {details}"));
         }
         if let Some(commit) = &self.commit_detail {
@@ -958,7 +968,11 @@ impl ExecDetails {
                 ));
             }
         }
-        if let Some(details) = self.read_pool_task_details.as_ref().filter(|details| !details.is_empty()) {
+        if let Some(details) = self
+            .read_pool_task_details
+            .as_ref()
+            .filter(|details| !details.is_empty())
+        {
             fields.push(Field::new(
                 READ_POOL_TASK_DETAILS_STR.to_ascii_lowercase(),
                 Value::Str(details.to_string()),

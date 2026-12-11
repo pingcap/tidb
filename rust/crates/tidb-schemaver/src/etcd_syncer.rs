@@ -709,14 +709,19 @@ impl Syncer for EtcdSyncer {
 
     /// Go `Done`.
     fn done(&self) -> DoneCh {
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/schemaver/ErrorMockSessionDone", |val| {
-            if val.bool() {
-                let closed = self.load_session().map_or(Ok(()), |session| session.close());
-                // Go `zap.Error(nil)` adds no field.
-                let fields: Vec<Field> = closed.err().map(zap_error).into_iter().collect();
-                ddl_logger().error("close session failed", &fields);
-            }
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/ddl/schemaver/ErrorMockSessionDone",
+            |val| {
+                if val.bool() {
+                    let closed = self
+                        .load_session()
+                        .map_or(Ok(()), |session| session.close());
+                    // Go `zap.Error(nil)` adds no field.
+                    let fields: Vec<Field> = closed.err().map(zap_error).into_iter().collect();
+                    ddl_logger().error("close session failed", &fields);
+                }
+            },
+        );
         match self.load_session() {
             Some(session) => session.done(),
             None => never_channel(),
@@ -1020,10 +1025,16 @@ impl EtcdSyncer {
                 crate::Recv::Item(Ok(event)) => {
                     // Go sets the response's CompactRevision, so wresp.Err()
                     // is clientv3's ErrCompacted.
-                    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/schemaver/mockCompaction").is_some() {
+                    if tidb_failpoint::eval(
+                        "github.com/pingcap/tidb/pkg/ddl/schemaver/mockCompaction",
+                    )
+                    .is_some()
+                    {
                         ddl_logger().warn(
                             "watch job version failed",
-                            &[zap_error("etcdserver: mvcc: required revision has been compacted")],
+                            &[zap_error(
+                                "etcdserver: mvcc: required revision has been compacted",
+                            )],
                         );
                         stream.stop_watching();
                         return;
@@ -1057,15 +1068,9 @@ impl EtcdSyncer {
             // `zap.Stringer("kv", kv)` renders the etcd `KeyValue` in proto
             // compact text; the watch seam carries only its key and value,
             // not its revisions.
-            let mut kv = format!(
-                "key:{} ",
-                tidb_go_strconv::quote_bytes(key.as_bytes())
-            );
+            let mut kv = format!("key:{} ", tidb_go_strconv::quote_bytes(key.as_bytes()));
             if !value.is_empty() {
-                kv.push_str(&format!(
-                    "value:{} ",
-                    tidb_go_strconv::quote_bytes(value)
-                ));
+                kv.push_str(&format!("value:{} ", tidb_go_strconv::quote_bytes(value)));
             }
             ddl_logger().error(
                 "invalid job version kv",
@@ -1913,7 +1918,8 @@ mod tests {
             etcd.put_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/8/{node}"), "7");
         }
 
-        let (wait_ctx, _wait_cancel) = Context::with_timeout(&Context::background(), Duration::from_millis(500));
+        let (wait_ctx, _wait_cancel) =
+            Context::with_timeout(&Context::background(), Duration::from_millis(500));
         let result = loop_syncer
             .wait_version_synced(&wait_ctx, 8, 7, false)
             .expect("the background mirror should satisfy the wait");

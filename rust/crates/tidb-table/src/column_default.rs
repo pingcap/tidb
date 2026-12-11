@@ -53,13 +53,13 @@
 //!
 
 use tidb_ast::Expr;
-use tidb_terror::MysqlError;
 use tidb_datatype::{
     ConversionFlags, Datum, DatumValueError, FieldType, FieldTypeCode, SessionTimeZone,
 };
-use tidb_expr::expression::Expression;
 use tidb_expr::column_resolver::{rewrite_expr_resolved, NoResolver};
+use tidb_expr::expression::Expression;
 use tidb_model::column::COLUMN_INFO_VERSION1;
+use tidb_terror::MysqlError;
 
 /// Go's pair (`ColumnInfo.DefaultValue`, `ColumnInfo.DefaultIsExpr`): where
 /// the value of an omitted column comes from.
@@ -338,8 +338,7 @@ fn func_call_default(
         };
         if written_fsp != field_type.decimal() {
             return Err(MysqlError::from_terror(
-                &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE
-                    .gen_with_stack_by_args(&[column.into()]),
+                &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE.gen_with_stack_by_args(&[column.into()]),
             ));
         }
         return Ok(Some(ColumnDefault::Computed(Box::new(ComputedDefault {
@@ -864,8 +863,9 @@ fn materialize_stored_literal_with_system_zone(
         resolved_system_zone = system_zone();
         &resolved_system_zone
     };
-    let source_ctx =
-        ctx.with_location(tidb_datatype::ConversionLocation::from_time_zone(source_zone));
+    let source_ctx = ctx.with_location(tidb_datatype::ConversionLocation::from_time_zone(
+        source_zone,
+    ));
     let mut converted = stored.convert_to_in_context(field_type, &source_ctx, source_zone)?;
     let Datum::Time(time) = &mut converted.value else {
         return Ok(converted);
@@ -912,9 +912,15 @@ pub fn evaluate(
         .ok()
         .filter(|converted| converted.error.is_none())
         .map(|converted| converted.value)
-        .ok_or(tidb_exprctx::EvalError::Unsupported("a stored DEFAULT the column cannot hold"));
+        .ok_or(tidb_exprctx::EvalError::Unsupported(
+            "a stored DEFAULT the column cannot hold",
+        ));
     };
-    let value = computed.expr.as_ref().map_err(Clone::clone)?.eval(ctx, row)?;
+    let value = computed
+        .expr
+        .as_ref()
+        .map_err(Clone::clone)?
+        .eval(ctx, row)?;
     if value.is_null() {
         return Ok(Datum::Null);
     }
@@ -963,13 +969,14 @@ pub fn check_no_default_value_for_insert(
 ) -> Result<(), crate::column::ColumnError> {
     if no_default_value && default_value.is_none() && field_type.code() != FieldTypeCode::Enum {
         if ctx.strict() {
-            return Err(crate::column::ColumnError::NoDefaultForField(name.to_owned()));
+            return Err(crate::column::ColumnError::NoDefaultForField(
+                name.to_owned(),
+            ));
         }
         if !not_null {
             ctx.append_sql_warn(tidb_context::SqlWarn::raised(
                 tidb_context::WarningLevel::Warning,
-                crate::table_errors::ERR_NO_DEFAULT_VALUE
-                    .gen_with_stack_by_args(&[name.into()]),
+                crate::table_errors::ERR_NO_DEFAULT_VALUE.gen_with_stack_by_args(&[name.into()]),
             ));
         }
     }
@@ -1060,8 +1067,7 @@ pub fn get_col_default_value_from_nil(
             tidb_context::WarningLevel::Warning,
             &crate::table_errors::ERR_NO_DEFAULT_VALUE,
             MysqlError::from_terror(
-                &crate::table_errors::ERR_NO_DEFAULT_VALUE
-                    .gen_with_stack_by_args(&[name.into()]),
+                &crate::table_errors::ERR_NO_DEFAULT_VALUE.gen_with_stack_by_args(&[name.into()]),
             )
             .message,
         ));
@@ -1093,7 +1099,10 @@ mod tests {
         }
     }
 
-    fn strict_in<'a>(zone: &SessionTimeZone, warnings: &'a Warnings) -> tidb_datatype::ConversionContext<'a> {
+    fn strict_in<'a>(
+        zone: &SessionTimeZone,
+        warnings: &'a Warnings,
+    ) -> tidb_datatype::ConversionContext<'a> {
         tidb_datatype::ConversionContext::new(
             STRICT_FLAGS,
             tidb_datatype::ConversionLocation::from_time_zone(zone),

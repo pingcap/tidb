@@ -46,15 +46,15 @@ use tidb_proto::coprocessor;
 use tidb_proto::errorpb;
 use tidb_proto::kvrpcpb;
 use tidb_proto::mpp;
-use tidb_unistore_cophandler::mpp_task::{MppRpcClient, MppTaskHandler};
 use tidb_proto::KvrpcKeyError;
+use tidb_unistore_cophandler::mpp_task::{MppRpcClient, MppTaskHandler};
 
 use crate::mvcc_store::{
     CheckTxnStatusReq, MvccInfo, MvccStore, PessimisticLockReq, PrewriteReq, ReadContext,
 };
+use crate::region_manager::{MockRegionManager, RegionCtx};
 use tidb_unistore_dbreader::ScanReq;
 use tidb_unistore_kverrors::KvError;
-use crate::region_manager::{MockRegionManager, RegionCtx};
 
 /// Go `convertToKeyError` (`server.go:1174`): every store error becomes the
 /// `KeyError` arm a client's resolver switches on; anything unrecognized is
@@ -244,7 +244,9 @@ impl tidb_unistore_dbreader::DbReader for RequestDbReader<'_> {
         self.store.scan_with(&self.ctx, req)
     }
 
-    fn extra_db_reader_provider(&self) -> Option<&dyn tidb_unistore_dbreader::ExtraDbReaderProvider> {
+    fn extra_db_reader_provider(
+        &self,
+    ) -> Option<&dyn tidb_unistore_dbreader::ExtraDbReaderProvider> {
         Some(self)
     }
 }
@@ -278,7 +280,10 @@ fn extra_read_context(
 ) -> Result<ReadContext, errorpb::Error> {
     let reg_ctx = regions.get_region_from_ctx(&kvrpcpb::Context {
         region_id: ctx.region.as_ref().map_or(0, |region| region.id),
-        region_epoch: ctx.region.as_ref().and_then(|region| region.region_epoch.clone()),
+        region_epoch: ctx
+            .region
+            .as_ref()
+            .and_then(|region| region.region_epoch.clone()),
         peer: ctx.peer.clone(),
         ..kvrpcpb::Context::default()
     })?;
@@ -337,7 +342,9 @@ impl tidb_unistore_dbreader::DbReader for SharedDbReader {
         self.handler.store.db_reader_scan(&self.ctx, req)
     }
 
-    fn extra_db_reader_provider(&self) -> Option<&dyn tidb_unistore_dbreader::ExtraDbReaderProvider> {
+    fn extra_db_reader_provider(
+        &self,
+    ) -> Option<&dyn tidb_unistore_dbreader::ExtraDbReaderProvider> {
         Some(self)
     }
 }
@@ -347,7 +354,11 @@ impl tidb_unistore_dbreader::ExtraDbReaderProvider for SharedDbReader {
         &self,
         key: &[u8],
     ) -> Result<tidb_unistore_dbreader::LocateExtraRegionResult, String> {
-        Ok(locate_extra_region(&self.handler.regions, self.store_id, key))
+        Ok(locate_extra_region(
+            &self.handler.regions,
+            self.store_id,
+            key,
+        ))
     }
 
     fn get_extra_db_reader_by_region<'s>(
@@ -444,7 +455,10 @@ pub struct KvHandler {
 impl Default for KvHandler {
     /// A fresh store over the single-store fixture.
     fn default() -> Self {
-        Self::new(MvccStore::new(), Arc::new(MockRegionManager::single_store()))
+        Self::new(
+            MvccStore::new(),
+            Arc::new(MockRegionManager::single_store()),
+        )
     }
 }
 
@@ -524,7 +538,12 @@ impl KvHandler {
         kvrpcpb::ScanResponse {
             pairs: pairs
                 .into_iter()
-                .map(|pair| pair_to_proto(tidb_unistore_dbreader::KvPair { commit_ts: 0, ..pair }))
+                .map(|pair| {
+                    pair_to_proto(tidb_unistore_dbreader::KvPair {
+                        commit_ts: 0,
+                        ..pair
+                    })
+                })
                 .collect(),
             ..kvrpcpb::ScanResponse::default()
         }
@@ -591,7 +610,10 @@ impl KvHandler {
     /// Go `Server.KvFlush`.
     pub fn kv_flush(&self, req: &kvrpcpb::FlushRequest) -> kvrpcpb::FlushResponse {
         let _req_ctx = region_checked!(self, req, kvrpcpb::FlushResponse);
-        match self.store.flush(&req.mutations, &req.primary_key, req.start_ts) {
+        match self
+            .store
+            .flush(&req.mutations, &req.primary_key, req.start_ts)
+        {
             Ok(()) => kvrpcpb::FlushResponse::default(),
             Err(err) => kvrpcpb::FlushResponse {
                 errors: vec![convert_to_key_error(&err)],
@@ -1175,10 +1197,7 @@ impl KvHandler {
     }
 
     /// Go `Server.SplitRegion`: the region manager checks the region itself.
-    pub fn split_region(
-        &self,
-        req: &kvrpcpb::SplitRegionRequest,
-    ) -> kvrpcpb::SplitRegionResponse {
+    pub fn split_region(&self, req: &kvrpcpb::SplitRegionRequest) -> kvrpcpb::SplitRegionResponse {
         self.regions.split_region(req)
     }
 
@@ -1320,7 +1339,10 @@ impl KvHandler {
             tp: tidb_unistore_cophandler::REQ_TYPE_DAG,
             data: req.encoded_plan.clone().into(),
             start_ts: req.meta.as_ref().map_or(0, |meta| meta.start_ts),
-            ranges: regions.iter().flat_map(|region| region.ranges.iter().cloned()).collect(),
+            ranges: regions
+                .iter()
+                .flat_map(|region| region.ranges.iter().cloned())
+                .collect(),
             ..coprocessor::Request::default()
         };
         (read_ctx, cop_req)
@@ -1331,12 +1353,19 @@ impl KvHandler {
     ///
     /// # Errors
     /// The store has no MPP task set.
-    pub fn get_mpp_task_handler(&self, task_id: i64, store_id: u64) -> Result<Option<Arc<MppTaskHandler>>, String> {
+    pub fn get_mpp_task_handler(
+        &self,
+        task_id: i64,
+        store_id: u64,
+    ) -> Result<Option<Arc<MppTaskHandler>>, String> {
         let set = self
             .regions
             .get_mpp_task_set(store_id)
             .ok_or_else(|| "cannot find mpp task set for store".to_owned())?;
-        let task_handlers = set.task_handlers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let task_handlers = set
+            .task_handlers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         Ok(task_handlers.get(&task_id).cloned())
     }
 
@@ -1349,7 +1378,10 @@ impl KvHandler {
             .regions
             .get_mpp_task_set(store_id)
             .ok_or_else(|| "cannot find mpp task set for store".to_owned())?;
-        let mut task_handlers = set.task_handlers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut task_handlers = set
+            .task_handlers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if task_handlers.remove(&task_id).is_some() {
             return Ok(());
         }
@@ -1371,7 +1403,10 @@ impl KvHandler {
             .regions
             .get_mpp_task_set(store_id)
             .ok_or_else(|| "cannot find mpp task set for store".to_owned())?;
-        let mut task_handlers = set.task_handlers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut task_handlers = set
+            .task_handlers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if task_handlers.contains_key(&meta.task_id) {
             return Err(format!("Task {} has been created", meta.task_id));
         }
@@ -1741,7 +1776,9 @@ mod tests {
         };
         let local = reader(req_ctx.store_id);
         assert_eq!(req_ctx.store_id, crate::region_manager::STORE_ID);
-        let provider = local.extra_db_reader_provider().expect("a request reader provides");
+        let provider = local
+            .extra_db_reader_provider()
+            .expect("a request reader provides");
         let key = crate::region_manager::encode_region_key(b"z");
         let located = provider.locate_extra_region(&key).unwrap();
         let (region, leader) = handler.regions.get_region_by_key(&key).unwrap();
@@ -1767,19 +1804,34 @@ mod tests {
             peer: located.peer,
             ranges: Vec::new(),
         };
-        let extra = provider.get_extra_db_reader_by_region(&ctx).ok().expect("the region reads");
+        let extra = provider
+            .get_extra_db_reader_by_region(&ctx)
+            .ok()
+            .expect("the region reads");
         assert_eq!(scan(&local, b"a"), [b"a".to_vec()]);
         assert_eq!(scan(&local, b"m"), Vec::<Vec<u8>>::new());
         assert_eq!(scan(extra.as_ref(), b"m"), [b"m".to_vec(), b"z".to_vec()]);
         drop(extra);
 
-        ctx.region.as_mut().unwrap().region_epoch.as_mut().unwrap().version += 1;
-        let err = provider.get_extra_db_reader_by_region(&ctx).err().expect("a stale epoch");
+        ctx.region
+            .as_mut()
+            .unwrap()
+            .region_epoch
+            .as_mut()
+            .unwrap()
+            .version += 1;
+        let err = provider
+            .get_extra_db_reader_by_region(&ctx)
+            .err()
+            .expect("a stale epoch");
         assert!(err.epoch_not_match.is_some(), "{err:?}");
 
         let elsewhere = reader(req_ctx.store_id + 1);
         let provider = elsewhere.extra_db_reader_provider().unwrap();
-        assert_eq!(provider.locate_extra_region(&key).unwrap(), Default::default());
+        assert_eq!(
+            provider.locate_extra_region(&key).unwrap(),
+            Default::default()
+        );
     }
 
     /// Go's cophandler checks locks with the request's resolved locks only
@@ -1793,7 +1845,11 @@ mod tests {
         use tidb_unistore_dbreader::{DbReader, ScanReq};
         let mut handler = KvHandler::default();
         let (start, commit_ts) = (10, 11);
-        prewrite(&mut handler, vec![put(b"a", b"primary"), put(b"b", b"secondary")], start);
+        prewrite(
+            &mut handler,
+            vec![put(b"a", b"primary"), put(b"b", b"secondary")],
+            start,
+        );
         // The primary commits; the secondary is still locked.
         commit(&mut handler, &[b"a"], start, commit_ts);
         let mut context = ctx_for(&handler, b"a").expect("a region context");
@@ -1815,14 +1871,30 @@ mod tests {
             })
         };
         let cop = scan(req_ctx.cop_read_context());
-        let secondary = cop.iter().find(|pair| pair.key == b"b").expect("the secondary is reported");
+        let secondary = cop
+            .iter()
+            .find(|pair| pair.key == b"b")
+            .expect("the secondary is reported");
         assert!(
-            matches!(secondary.error.as_deref(), Some(tidb_unistore_kverrors::KvError::Locked(_))),
+            matches!(
+                secondary.error.as_deref(),
+                Some(tidb_unistore_kverrors::KvError::Locked(_))
+            ),
             "{secondary:?}"
         );
         let kv = scan(req_ctx.read_context());
-        let secondary = kv.iter().find(|pair| pair.key == b"b").expect("the secondary is read");
-        assert_eq!((secondary.value.as_slice(), secondary.commit_ts, secondary.error.is_none()), (&b"secondary"[..], 0, true));
+        let secondary = kv
+            .iter()
+            .find(|pair| pair.key == b"b")
+            .expect("the secondary is read");
+        assert_eq!(
+            (
+                secondary.value.as_slice(),
+                secondary.commit_ts,
+                secondary.error.is_none()
+            ),
+            (&b"secondary"[..], 0, true)
+        );
     }
 
     fn put_committed(

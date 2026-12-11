@@ -321,9 +321,9 @@ pub(crate) fn shift_right(a: u64, b: u64) -> u64 {
 mod source_tests {
     use super::*;
     use crate::column::Column;
-    use tidb_exprctx::context::NoColumns;
     use crate::expression::Expression;
     use tidb_datatype::{FieldTypeBuilder, FieldTypeCode, FieldTypeFlags};
+    use tidb_exprctx::context::NoColumns;
 
     fn integer_column(unsigned: bool) -> Expression {
         let mut field_type = FieldTypeBuilder::new()

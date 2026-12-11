@@ -48,12 +48,11 @@
 //! matching two TiDB nodes whose table objects independently reserve batches
 //! from the same meta key.
 
-use tidb_model::table::SequenceInfo;
-use tidb_autoid::sequence::{
-    seek_to_first_sequence_value, get_offset, LocalSequenceCounter,
-    SequenceCounter, SequenceError,
-};
 use std::sync::{Arc, Mutex};
+use tidb_autoid::sequence::{
+    get_offset, seek_to_first_sequence_value, LocalSequenceCounter, SequenceCounter, SequenceError,
+};
+use tidb_model::table::SequenceInfo;
 
 /// Go `sequenceCommon`: one table instance's local cache window.
 #[derive(Debug)]
@@ -273,7 +272,6 @@ impl SequenceAllocator {
         (state.base, state.end, state.round)
     }
 }
-
 
 #[cfg(test)]
 mod tests;

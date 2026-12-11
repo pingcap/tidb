@@ -89,8 +89,13 @@ fn test_string() {
 fn test_sort() {
     let sorted = ["1.0.0", "1.0.2", "1.2.0", "3.1.1"];
     for shift in 0..sorted.len() {
-        let mut versions: Vec<Version> =
-            sorted.iter().cycle().skip(shift).take(sorted.len()).map(|v| new_version(v).unwrap()).collect();
+        let mut versions: Vec<Version> = sorted
+            .iter()
+            .cycle()
+            .skip(shift)
+            .take(sorted.len())
+            .map(|v| new_version(v).unwrap())
+            .collect();
         sort(&mut versions);
         let got: Vec<String> = versions.iter().map(ToString::to_string).collect();
         assert_eq!(got, sorted);
@@ -136,9 +141,18 @@ fn test_bump_patch() {
 /// Go `TestMust`.
 #[test]
 fn test_must() {
-    assert_eq!(must(new_version("1.0.0")), Version { major: 1, ..Version::default() });
+    assert_eq!(
+        must(new_version("1.0.0")),
+        Version {
+            major: 1,
+            ..Version::default()
+        }
+    );
     let panic = std::panic::catch_unwind(|| must(new_version("version number"))).unwrap_err();
-    assert_eq!(panic.downcast_ref::<String>().unwrap(), "version number is not in dotted-tri format");
+    assert_eq!(
+        panic.downcast_ref::<String>().unwrap(),
+        "version number is not in dotted-tri format"
+    );
 }
 
 /// Go `TestJSON`: marshalling the versions gives the fixture strings, and
@@ -158,7 +172,10 @@ fn test_json() {
     let mut v = new("1.2.3");
     v.unmarshal_json(b"\"\"").unwrap();
     assert_eq!(v, new("1.2.3"));
-    assert_eq!(v.unmarshal_json(b"1.2.3").unwrap_err(), "invalid semver string");
+    assert_eq!(
+        v.unmarshal_json(b"1.2.3").unwrap_err(),
+        "invalid semver string"
+    );
 }
 
 /// Go `TestBadInput`, with Go's error texts.
@@ -167,11 +184,23 @@ fn test_bad_input() {
     for (bad, err) in [
         ("1.2", "1.2 is not in dotted-tri format"),
         ("1.2.3x", "strconv.ParseInt: parsing \"3x\": invalid syntax"),
-        ("0x1.3.4", "strconv.ParseInt: parsing \"0x1\": invalid syntax"),
+        (
+            "0x1.3.4",
+            "strconv.ParseInt: parsing \"0x1\": invalid syntax",
+        ),
         ("-1.2.3", " is not in dotted-tri format"),
-        ("1.2.3.4", "strconv.ParseInt: parsing \"3.4\": invalid syntax"),
-        ("0.88.0-11_e4e5dcabb", "failed to validate pre-release: 11_e4e5dcabb is not a valid semver identifier"),
-        ("0.88.0+11_e4e5dcabb", "failed to validate metadata: 11_e4e5dcabb is not a valid semver identifier"),
+        (
+            "1.2.3.4",
+            "strconv.ParseInt: parsing \"3.4\": invalid syntax",
+        ),
+        (
+            "0.88.0-11_e4e5dcabb",
+            "failed to validate pre-release: 11_e4e5dcabb is not a valid semver identifier",
+        ),
+        (
+            "0.88.0+11_e4e5dcabb",
+            "failed to validate metadata: 11_e4e5dcabb is not a valid semver identifier",
+        ),
     ] {
         assert_eq!(new_version(bad).unwrap_err(), err, "{bad}");
     }
@@ -181,5 +210,8 @@ fn test_bad_input() {
 #[test]
 fn example_version_less_than() {
     let (a, b) = (new("1.2.3"), new("3.2.1"));
-    assert_eq!(format!("{a} < {b} == {}", a.less_than(&b)), "1.2.3 < 3.2.1 == true");
+    assert_eq!(
+        format!("{a} < {b} == {}", a.less_than(&b)),
+        "1.2.3 < 3.2.1 == true"
+    );
 }

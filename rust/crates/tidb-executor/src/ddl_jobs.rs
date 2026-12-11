@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `ShowDDLJobsExec.appendJobToChunk` and `showCommentsFromJob`: the
 //! rows `ADMIN SHOW DDL JOBS` and `information_schema.DDL_JOBS` share.
 
@@ -48,7 +47,11 @@ pub fn ts_2_time(timestamp: u64) -> Time {
 ///
 /// A job that records neither name gets them from `catalog`, the session's
 /// info schema, by its schema and table IDs.
-pub fn ddl_job_rows(job: &Job, in_show_stmt: bool, catalog: &SessionExtendedInfoSchema) -> Vec<Vec<Datum>> {
+pub fn ddl_job_rows(
+    job: &Job,
+    in_show_stmt: bool,
+    catalog: &SessionExtendedInfoSchema,
+) -> Vec<Vec<Datum>> {
     let history = job.binlog_info.as_ref().map(|info| info.read().clone());
     let mut schema_name = job.schema_name.to_utf8_lossy_go();
     let mut table_name = String::new();

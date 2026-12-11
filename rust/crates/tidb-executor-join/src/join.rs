@@ -152,14 +152,14 @@
 //! The check fires INSIDE both loops, never after: after the loop there is
 //! nothing left to save.
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_driver_error::ExecError;
 use crate::hash_join::{
     equi_keys_equal_chunk_rows, equi_keys_equal_row, exact_int_key_chunk, exact_int_keys_chunk,
-    hash_chunk_selected, row_hash_chunk, row_hash_chunk_batched, row_key, row_key_by, BuildError, BuildTable,
-    Chain, EquiKey, KeyClass, KeyError,
+    hash_chunk_selected, row_hash_chunk, row_hash_chunk_batched, row_key, row_key_by, BuildError,
+    BuildTable, Chain, EquiKey, KeyClass, KeyError,
 };
+use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::fast_bytes_map::FastBytesMap;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_variable::mem_quota::StatementMemory;
 mod index_lookup_hash_join;
 mod index_lookup_join;
@@ -547,7 +547,10 @@ impl MergeInnerGroup {
         self.read_back = Chunk::default();
         // Go `MergeJoinTable.finish`'s `testMergeJoinRowContainerSpill`
         // waits for the asynchronous spill; this spill is synchronous.
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill", |_| {});
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill",
+            |_| {},
+        );
         self.rows.close();
     }
 
@@ -742,7 +745,10 @@ impl OuterBatch {
     /// `index`-th visited row, `None` for a row that looks nothing up.
     fn encoded_look_up_key(&self, index: usize) -> Option<Vec<u8>> {
         let ptr = self.ptrs[index];
-        let row = self.encoded_look_up_keys.get(ptr.chk_idx as usize)?.get_row(ptr.row_idx as usize);
+        let row = self
+            .encoded_look_up_keys
+            .get(ptr.chk_idx as usize)?
+            .get_row(ptr.row_idx as usize);
         (!row.is_null(0)).then(|| row.get_bytes(0).to_vec())
     }
 
@@ -750,7 +756,11 @@ impl OuterBatch {
     /// fork already did; `forked` records that the next reader is a fork.
     fn take_kv_range_tracker(&mut self, forked: bool) -> Option<Arc<Tracker>> {
         let tracker = (!self.kv_ranges_charged)
-            .then(|| self.inner_worker_tracker.as_ref().map(|tracker| Arc::clone(&tracker.0)))
+            .then(|| {
+                self.inner_worker_tracker
+                    .as_ref()
+                    .map(|tracker| Arc::clone(&tracker.0))
+            })
             .flatten();
         self.kv_ranges_charged |= forked;
         tracker
@@ -786,7 +796,11 @@ impl OuterBatch {
         self.bytes = (0..self.rows.num_chunks())
             .map(|index| self.rows.get_chunk(index).memory_usage())
             .sum::<i64>()
-            + self.outer_match.iter().map(|matched| matched.len() as i64).sum::<i64>();
+            + self
+                .outer_match
+                .iter()
+                .map(|matched| matched.len() as i64)
+                .sum::<i64>();
         self.bytes
     }
 }
@@ -854,7 +868,9 @@ fn build_outer_task<C: Columns>(
     // Go: commit converts the reservation to the actual fetched row count on
     // every exit path, releasing unused capacity after EOF or an error.
     if let Some(adaptive) = adaptive {
-        adaptive.controller.commit_outer(reserved_rows, outer.rows.len());
+        adaptive
+            .controller
+            .commit_outer(reserved_rows, outer.rows.len());
     }
     filled?;
     if !outer_filter.is_empty() {
@@ -862,8 +878,14 @@ fn build_outer_task<C: Columns>(
             .map(|chk_idx| {
                 let chunk = outer.rows.get_chunk(chk_idx);
                 let selected = Vec::with_capacity(chunk.num_rows());
-                tidb_expr::evaluator::vectorized_filter(ctx, vectorized, outer_filter, chunk, selected)
-                    .map_err(ExecError::Eval)
+                tidb_expr::evaluator::vectorized_filter(
+                    ctx,
+                    vectorized,
+                    outer_filter,
+                    chunk,
+                    selected,
+                )
+                .map_err(ExecError::Eval)
             })
             .collect::<Result<_, _>>()?;
     }
@@ -875,7 +897,8 @@ fn build_outer_task<C: Columns>(
 /// rows from, the worker context a blocked reservation listens on, and
 /// `pendingOuterChunk` / `pendingOuterRow`.
 pub(crate) struct AdaptiveOuter {
-    pub(crate) controller: Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>,
+    pub(crate) controller:
+        Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>,
     pub(crate) ctx: tidb_gocontext::Context,
     /// Go `parentMemTracker`, which a pending chunk is charged to.
     pub(crate) tracker: Arc<Tracker>,
@@ -886,11 +909,18 @@ pub(crate) struct AdaptiveOuter {
 
 impl AdaptiveOuter {
     pub(crate) fn new(
-        controller: Arc<tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController>,
+        controller: Arc<
+            tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitController,
+        >,
         ctx: tidb_gocontext::Context,
         tracker: Arc<Tracker>,
     ) -> Self {
-        Self { controller, ctx, tracker, pending: None }
+        Self {
+            controller,
+            ctx,
+            tracker,
+            pending: None,
+        }
     }
 
     /// Go `appendPendingOuterRows`.
@@ -945,7 +975,13 @@ fn fill_outer_rows(
                 if let Some(error) = adaptive.ctx.err() {
                     return Err(ExecError::internal(error.to_string()));
                 }
-                adaptive.append_pending_outer_rows(outer, outer_types, outer_not_null, fetch_required_rows, max_chunk_size)?;
+                adaptive.append_pending_outer_rows(
+                    outer,
+                    outer_types,
+                    outer_not_null,
+                    fetch_required_rows,
+                    max_chunk_size,
+                )?;
                 continue;
             }
         }
@@ -964,7 +1000,13 @@ fn fill_outer_rows(
             Some(adaptive) if rows > fetch_required_rows => {
                 let charge = TrackerCharge::new(&adaptive.tracker, chk.memory_usage())?;
                 adaptive.pending = Some((chk, 0, charge));
-                adaptive.append_pending_outer_rows(outer, outer_types, outer_not_null, fetch_required_rows, max_chunk_size)?;
+                adaptive.append_pending_outer_rows(
+                    outer,
+                    outer_types,
+                    outer_not_null,
+                    fetch_required_rows,
+                    max_chunk_size,
+                )?;
             }
             _ => outer.add_chunk(chk, outer_not_null)?,
         }
@@ -1020,8 +1062,7 @@ impl IndexProbePlan {
                     "a lookup probe bound has no comparable encoding",
                 ));
             };
-            let Some(class) =
-                KeyClass::of(field_type, field_type, tidb_charset::Collation::Binary)
+            let Some(class) = KeyClass::of(field_type, field_type, tidb_charset::Collation::Binary)
             else {
                 return Err(ExecError::unsupported(
                     "a lookup probe bound has no comparable encoding",
@@ -1145,7 +1186,11 @@ fn index_task_probes<C: Columns>(
             }
             // Go `constructDatumLookupKey`: an outer row failing the filter
             // looks nothing up.
-            if outer.outer_match.get(chk_idx).is_some_and(|matched| !matched[row_idx]) {
+            if outer
+                .outer_match
+                .get(chk_idx)
+                .is_some_and(|matched| !matched[row_idx])
+            {
                 encoded.append_null(0);
                 continue;
             }
@@ -1172,12 +1217,18 @@ fn index_task_probes<C: Columns>(
                 encoded.append_null(0);
                 continue;
             };
-            let mut probe: Vec<Datum> = plan.probe_keys.iter().map(|at| hash_key[*at].clone()).collect();
+            let mut probe: Vec<Datum> = plan
+                .probe_keys
+                .iter()
+                .map(|at| hash_key[*at].clone())
+                .collect();
             // Go `innerWorker.constructLookupContent`.
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
             if row_idx == 0 {
                 if let Some(inner_worker) = &inner_worker {
-                    inner_worker.0.consume(tidb_datatype::estimated_mem_usage(&probe, num_rows))?;
+                    inner_worker
+                        .0
+                        .consume(tidb_datatype::estimated_mem_usage(&probe, num_rows))?;
                 }
             }
             let key = tidb_codec::encode_key(&hash_key).map_err(|_| {
@@ -1188,7 +1239,11 @@ fn index_task_probes<C: Columns>(
             encoded.append_bytes(0, &key);
             for (value, domain) in probe.iter_mut().zip(&plan.probe_key_domains) {
                 if !value.is_null() {
-                    tidb_tablecodec::cut_datum_by_prefix_len(value, domain.prefix_length, &domain.field_type);
+                    tidb_tablecodec::cut_datum_by_prefix_len(
+                        value,
+                        domain.prefix_length,
+                        &domain.field_type,
+                    );
                 }
             }
             // Evaluate this row's bounds. A NULL result is Go's empty range:
@@ -1327,7 +1382,9 @@ fn convert_lookup_key<C: Columns>(
     };
     let converted = value
         .convert_to_in_context(target, &context, &zone)
-        .map_err(|error| ExecError::internal(format!("index join lookup key conversion: {error}")))?;
+        .map_err(|error| {
+            ExecError::internal(format!("index join lookup key conversion: {error}"))
+        })?;
     if let Some(error) = &converted.error {
         let enum_or_set = matches!(
             inner_type.code(),
@@ -1339,7 +1396,9 @@ fn convert_lookup_key<C: Columns>(
             if ERR_OVERFLOW.equal(Some(error)) || ERR_WARN_DATA_OUT_OF_RANGE.equal(Some(error)) {
                 return Ok(None);
             }
-            return Err(ExecError::Eval(tidb_exprctx::EvalError::Conversion(error.clone())));
+            return Err(ExecError::Eval(tidb_exprctx::EvalError::Conversion(
+                error.clone(),
+            )));
         }
     }
     let inner_value = converted.value;
@@ -1348,7 +1407,9 @@ fn convert_lookup_key<C: Columns>(
     match value.compare(&inner_value, inner_type.collation()) {
         Ok(std::cmp::Ordering::Equal) => Ok(Some(inner_value)),
         Ok(_) => Ok(None),
-        Err(error) => Err(ExecError::internal(format!("index join lookup key compare: {error}"))),
+        Err(error) => Err(ExecError::internal(format!(
+            "index join lookup key compare: {error}"
+        ))),
     }
 }
 
@@ -1423,7 +1484,6 @@ impl PreparedIndexInner {
         }
         self.account(&shared.memory)
     }
-
 }
 
 impl Drop for PreparedIndexInner {
@@ -1469,7 +1529,10 @@ fn fetch_index_inner<C: Columns>(
     // Go `fetchInnerResults` (a2fb1922c5d): the inner executor is closed on
     // errors and panics, including an OOM while the results are collected;
     // only a bounded window that stopped short of EOF keeps it.
-    let mut inner_exec = CloseInnerOnExit { source, need_close: true };
+    let mut inner_exec = CloseInnerOnExit {
+        source,
+        need_close: true,
+    };
     let fetched = (|| {
         let source = &mut *inner_exec.source;
         let mut inner = match reuse {
@@ -1556,11 +1619,17 @@ fn build_index_lookup_map(
             let row = inner.get_row(ptr);
             let offset = |key: &EquiKey| if outer_is_left { key.right } else { key.left };
             // Go `hasNullInJoinKey`.
-            if keys.iter().any(|key| !key.null_safe && row.is_null(offset(key))) {
+            if keys
+                .iter()
+                .any(|key| !key.null_safe && row.is_null(offset(key)))
+            {
                 continue;
             }
             key_datums.clear();
-            key_datums.extend(keys.iter().map(|key| row.get_datum(offset(key), &inner_types[offset(key)])));
+            key_datums.extend(
+                keys.iter()
+                    .map(|key| row.get_datum(offset(key), &inner_types[offset(key)])),
+            );
             let key = tidb_codec::encode_key(&key_datums).map_err(|_| {
                 ExecError::unsupported("a join key column has no comparable encoding")
             })?;
@@ -1902,7 +1971,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             // into OtherConditions (`builder.go:2778`): EvalBool's NULL
             // reaches the miss marker, so the answers stay null-aware.
             None => {
-                self.residual_conditions.extend(na_conditions.iter().cloned());
+                self.residual_conditions
+                    .extend(na_conditions.iter().cloned());
                 self.conditions.extend(na_conditions);
             }
         }
@@ -2040,7 +2110,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         let mut interrupted = false;
         tidb_failpoint::inject(name, |value| interrupted = value.bool());
         if interrupted {
-            return Err(ExecError::from(tidb_exeerrors::ERR_QUERY_INTERRUPTED.fast_gen_by_args(&[])));
+            return Err(ExecError::from(
+                tidb_exeerrors::ERR_QUERY_INTERRUPTED.fast_gen_by_args(&[]),
+            ));
         }
         Ok(())
     }
@@ -2207,7 +2279,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             }
             matched = true;
             match self.kind {
-                JoinKind::Full => unreachable!("a full outer join takes the hash join's preserved-build path"),
+                JoinKind::Full => {
+                    unreachable!("a full outer join takes the hash join's preserved-build path")
+                }
                 JoinKind::Inner | JoinKind::Left | JoinKind::Right => {
                     self.append_joined_parts(req, outer_row, inner_row);
                 }
@@ -2230,7 +2304,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         }
         if !matched {
             match self.kind {
-                JoinKind::Full => unreachable!("a full outer join takes the hash join's preserved-build path"),
+                JoinKind::Full => {
+                    unreachable!("a full outer join takes the hash join's preserved-build path")
+                }
                 JoinKind::Left | JoinKind::Right => {
                     self.append(req, &self.padded_row(outer_row));
                 }
@@ -2415,7 +2491,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         has_null: bool,
     ) {
         match self.kind {
-            JoinKind::Full => unreachable!("a full outer join takes the hash join's preserved-build path"),
+            JoinKind::Full => {
+                unreachable!("a full outer join takes the hash join's preserved-build path")
+            }
             JoinKind::Left | JoinKind::Right | JoinKind::AntiSemi => {
                 self.output.unmatched(req, outer_left, outer_row, 0);
             }
@@ -2631,7 +2709,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 // takes `ActionSpillForTest`, whose only difference is a wait
                 // group for the asynchronous spill; this spill is synchronous,
                 // so the action is the same.
-                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill", |_| {});
+                tidb_failpoint::inject(
+                    "github.com/pingcap/tidb/pkg/executor/join/testMergeJoinRowContainerSpill",
+                    |_| {},
+                );
                 let action: ArcAction = inner_group.rows.action_spill();
                 self.memory
                     .session_tracker()
@@ -2969,7 +3050,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             self.fill_probe_chunk()?;
             if !self.hash.as_ref().is_some_and(|hash| hash.probe_done) {
                 // Go `ProbeWorkerV1.runJoinWorker`.
-                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic",
+                );
                 self.check_probe_chunk_kill()?;
             }
             self.drain_probe_chunk(req)?;
@@ -3718,7 +3801,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                                 }
                             }
                             match kind {
-                                JoinKind::Full => unreachable!("a full outer join takes the hash join's preserved-build path"),
+                                JoinKind::Full => unreachable!(
+                                    "a full outer join takes the hash join's preserved-build path"
+                                ),
                                 JoinKind::Inner | JoinKind::Left | JoinKind::Right => {
                                     output_layout.chunks(
                                         &mut output,
@@ -3769,7 +3854,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             }
             if !matched && !builds_preserved {
                 match kind {
-                    JoinKind::Full => unreachable!("a full outer join takes the hash join's preserved-build path"),
+                    JoinKind::Full => {
+                        unreachable!("a full outer join takes the hash join's preserved-build path")
+                    }
                     JoinKind::Left | JoinKind::Right => output_layout.unmatched(
                         &mut output,
                         probe_is_left,
@@ -4142,9 +4229,13 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         // Go `BuildHashTableForList`: the row container's trackers attach
         // under the join's and take `LabelForBuildSideResult`.
         table.mem_tracker().attach_to(&self.tracker);
-        table.mem_tracker().set_label(tidb_memory::LABEL_FOR_BUILD_SIDE_RESULT);
+        table
+            .mem_tracker()
+            .set_label(tidb_memory::LABEL_FOR_BUILD_SIDE_RESULT);
         table.disk_tracker().attach_to(&self.disk_tracker);
-        table.disk_tracker().set_label(tidb_memory::LABEL_FOR_BUILD_SIDE_RESULT);
+        table
+            .disk_tracker()
+            .set_label(tidb_memory::LABEL_FOR_BUILD_SIDE_RESULT);
         // Go: `if vardef.EnableTmpStorageOnOOM.Load() { ...
         // MemTracker.FallbackOldAndSetNewAction(actionSpill) }`. With the
         // variable OFF no spill action exists, so an overrun goes straight to
@@ -4154,7 +4245,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
             // Go `testRowContainerSpill` takes `ActionSpillForTest` and waits
             // for its asynchronous spill; this spill is synchronous, so the
             // action is the same.
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testRowContainerSpill", |_| {});
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/join/testRowContainerSpill",
+                |_| {},
+            );
             let action: ArcAction = table.action_spill();
             self.memory
                 .session_tracker()
@@ -4177,42 +4271,64 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         let max_chunk_size = self.meta.max_chunk_size();
         let mut next_chunk_cap = self.meta.init_cap().max(1);
         let mut injected = Ok(());
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
-            if value.bool() {
-                injected = Err(ExecError::internal("issue30289 build return error"));
-            }
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/join/issue30289",
+            |value| {
+                if value.bool() {
+                    injected = Err(ExecError::internal("issue30289 build return error"));
+                }
+            },
+        );
         injected?;
         let mut stop = false;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue42662_1", |value| {
-            if value.bool() {
-                if self.memory.session_tracker().session_id.load(std::sync::atomic::Ordering::SeqCst) != 0 {
-                    // consume 170MB memory, this sql should be tracked into MemoryTop1Tracker
-                    let _ = self.tracker.consume(170 * 1024 * 1024);
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/join/issue42662_1",
+            |value| {
+                if value.bool() {
+                    if self
+                        .memory
+                        .session_tracker()
+                        .session_id
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != 0
+                    {
+                        // consume 170MB memory, this sql should be tracked into MemoryTop1Tracker
+                        let _ = self.tracker.consume(170 * 1024 * 1024);
+                    }
+                    stop = true;
                 }
-                stop = true;
-            }
-        });
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
-            if value.bool() {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
-        });
+            },
+        );
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/join/issue51998",
+            |value| {
+                if value.bool() {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+            },
+        );
         while !stop {
             crate::issue59377_intest()?;
             crate::trigger_intest(2)?;
             let chunk_cap = next_chunk_cap.min(max_chunk_size);
-            let mut chunk =
-                self.meta
-                    .new_chunk_with_capacity(build.ret_field_types(), chunk_cap, max_chunk_size);
+            let mut chunk = self.meta.new_chunk_with_capacity(
+                build.ret_field_types(),
+                chunk_cap,
+                max_chunk_size,
+            );
             let mut fetched = build.next(&mut chunk);
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
-                if value.bool() {
-                    fetched = Err(ExecError::internal("issue51998 build return error"));
-                }
-            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/executor/join/issue51998",
+                |value| {
+                    if value.bool() {
+                        fetched = Err(ExecError::internal("issue51998 build return error"));
+                    }
+                },
+            );
             fetched?;
-            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/errorFetchBuildSideRowsMockOOMPanic");
+            tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/executor/join/errorFetchBuildSideRowsMockOOMPanic",
+            );
             tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
             let rows = chunk.num_rows();
             if rows == 0 {
@@ -4254,7 +4370,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                     na_mode,
                 );
                 // Go `BuildHashTableForList`.
-                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic",
+                );
                 put.map_err(build_error)?;
             } else {
                 let put = table.put_chunk_selected(
@@ -4266,7 +4384,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                     na_mode,
                 );
                 // Go `BuildHashTableForList`.
-                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic",
+                );
                 put.map_err(build_error)?;
             }
             self.memory.check().map_err(ExecError::from)?;
@@ -4340,7 +4460,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         }
         // Move the chunk out so the probe child can be borrowed mutably
         // alongside it; it goes straight back below.
-        let mut chunk = std::mem::replace(&mut hash.probe_chunk, Chunk::new_chunk_with_capacity(&[], 0));
+        let mut chunk = std::mem::replace(
+            &mut hash.probe_chunk,
+            Chunk::new_chunk_with_capacity(&[], 0),
+        );
         let probe: &mut dyn Executor = if !self.hash_build_is_left() {
             self.left_exec_mut()
         } else {
@@ -4552,7 +4675,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                         }
                         matched = true;
                         match self.kind {
-                            JoinKind::Full => unreachable!("a full outer join takes the hash join's preserved-build path"),
+                            JoinKind::Full => unreachable!(
+                                "a full outer join takes the hash join's preserved-build path"
+                            ),
                             JoinKind::Inner | JoinKind::Left | JoinKind::Right => {
                                 self.append(req, &joined);
                             }
@@ -4575,7 +4700,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                     }
                     if !matched {
                         match self.kind {
-                            JoinKind::Full => unreachable!("a full outer join takes the hash join's preserved-build path"),
+                            JoinKind::Full => unreachable!(
+                                "a full outer join takes the hash join's preserved-build path"
+                            ),
                             JoinKind::Left | JoinKind::Right => {
                                 self.append(req, &self.padded_row(&probe_row));
                             }
@@ -4641,7 +4768,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 }
                 if !matched {
                     match self.kind {
-                        JoinKind::Full => unreachable!("a full outer join takes the hash join's preserved-build path"),
+                        JoinKind::Full => unreachable!(
+                            "a full outer join takes the hash join's preserved-build path"
+                        ),
                         JoinKind::Left | JoinKind::Right => {
                             self.append(req, &self.padded_row(&probe_row));
                         }
@@ -4741,7 +4870,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         // LeftOuterSemiJoin): the same-key bucket FIRST, since a real match
         // fixes the scalar (`1` for IN, `0` for NOT IN) over an unrelated
         // NULL in the null bucket (`NULL`); neither is a miss.
-        if matches!(self.kind, JoinKind::AntiLeftOuterSemi | JoinKind::LeftOuterSemi) {
+        if matches!(
+            self.kind,
+            JoinKind::AntiLeftOuterSemi | JoinKind::LeftOuterSemi
+        ) {
             let matched = Datum::Int(i64::from(self.kind == JoinKind::LeftOuterSemi));
             if self.naaj_same_key_matches(probe_row, probe_is_left)? {
                 self.append(req, probe_row);
@@ -4780,7 +4912,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         probe_is_left: bool,
     ) -> Result<bool, ExecError> {
         let offset = |key: &EquiKey| if probe_is_left { key.left } else { key.right };
-        let Some(probe_key) = hash_chunk_selected(&self.na_keys, probe_row, offset).map_err(key_error)? else {
+        let Some(probe_key) =
+            hash_chunk_selected(&self.na_keys, probe_row, offset).map_err(key_error)?
+        else {
             // A NaN key: Go's own hash never buckets one either, so there is
             // nothing here to find -- the same fallback an ordinary equi-key
             // NaN already gets.
@@ -5046,82 +5180,82 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 // without changing output order. Spilled or selected chunks
                 // retain the guarded row path below because their RowPtr
                 // indexes are logical rows, not direct physical indexes.
-                let batch_result =
-                    if matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full)
-                        && req.sel().is_none()
-                        && !hash.table.already_spilled()
+                let batch_result = if matches!(
+                    kind,
+                    JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full
+                ) && req.sel().is_none()
+                    && !hash.table.already_spilled()
+                {
+                    let start = hash.probe_candidate_idx;
+                    let remaining = req.required_rows().saturating_sub(req.num_rows());
+                    let first = hash.probe_candidates[start];
+                    let mut end = start + 1;
+                    while end < hash.probe_candidates.len()
+                        && end - start < remaining
+                        && hash.probe_candidates[end].chk_idx == first.chk_idx
+                        && hash.probe_candidates[end].row_idx
+                            > hash.probe_candidates[end - 1].row_idx
                     {
-                        let start = hash.probe_candidate_idx;
-                        let remaining = req.required_rows().saturating_sub(req.num_rows());
-                        let first = hash.probe_candidates[start];
-                        let mut end = start + 1;
-                        while end < hash.probe_candidates.len()
-                            && end - start < remaining
-                            && hash.probe_candidates[end].chk_idx == first.chk_idx
-                            && hash.probe_candidates[end].row_idx
-                                > hash.probe_candidates[end - 1].row_idx
-                        {
-                            end += 1;
-                        }
-                        let ptrs = &hash.probe_candidates[start..end];
-                        let build_types = hash.build_types.as_slice();
-                        let batch = hash
-                            .table
-                            .with_chunk(first.chk_idx as usize, |build| -> Result<_, ExecError> {
-                                if build.sel().is_some() {
-                                    return Ok(None);
-                                }
-                                hash.probe_batch_rows.clear();
-                                for &candidate in ptrs {
-                                    let row_idx = candidate.row_idx as usize;
-                                    if exact_int.is_none() {
-                                        let build_row = build.get_row(row_idx);
-                                        let (left, left_types, right, right_types) =
-                                            if probe_is_left {
-                                                (probe_row, probe_types, build_row, build_types)
-                                            } else {
-                                                (build_row, build_types, probe_row, probe_types)
-                                            };
-                                        if !equi_keys_equal_chunk_rows(
-                                            keys,
-                                            left,
-                                            left_types,
-                                            right,
-                                            right_types,
-                                        )
-                                        .map_err(key_error)?
-                                        {
-                                            continue;
-                                        }
-                                    }
-                                    hash.probe_batch_rows.push(row_idx);
-                                }
-                                let accepted = self.output.selected_chunk_matches(
-                                    req,
-                                    probe_is_left,
-                                    probe_row,
-                                    build,
-                                    &hash.probe_batch_rows,
-                                );
-                                Ok(Some(accepted))
-                            })
-                            .map_err(|error| ExecError::SpillFailed(error.to_string()))??;
-                        if let Some(accepted) = batch {
-                            if builds_preserved {
-                                for &row_idx in &hash.probe_batch_rows {
-                                    hash.table.mark_matched(RowPtr {
-                                        chk_idx: first.chk_idx,
-                                        row_idx: row_idx as u32,
-                                    });
-                                }
+                        end += 1;
+                    }
+                    let ptrs = &hash.probe_candidates[start..end];
+                    let build_types = hash.build_types.as_slice();
+                    let batch = hash
+                        .table
+                        .with_chunk(first.chk_idx as usize, |build| -> Result<_, ExecError> {
+                            if build.sel().is_some() {
+                                return Ok(None);
                             }
-                            hash.probe_matched |= accepted != 0;
-                            hash.probe_candidate_idx = end;
+                            hash.probe_batch_rows.clear();
+                            for &candidate in ptrs {
+                                let row_idx = candidate.row_idx as usize;
+                                if exact_int.is_none() {
+                                    let build_row = build.get_row(row_idx);
+                                    let (left, left_types, right, right_types) = if probe_is_left {
+                                        (probe_row, probe_types, build_row, build_types)
+                                    } else {
+                                        (build_row, build_types, probe_row, probe_types)
+                                    };
+                                    if !equi_keys_equal_chunk_rows(
+                                        keys,
+                                        left,
+                                        left_types,
+                                        right,
+                                        right_types,
+                                    )
+                                    .map_err(key_error)?
+                                    {
+                                        continue;
+                                    }
+                                }
+                                hash.probe_batch_rows.push(row_idx);
+                            }
+                            let accepted = self.output.selected_chunk_matches(
+                                req,
+                                probe_is_left,
+                                probe_row,
+                                build,
+                                &hash.probe_batch_rows,
+                            );
+                            Ok(Some(accepted))
+                        })
+                        .map_err(|error| ExecError::SpillFailed(error.to_string()))??;
+                    if let Some(accepted) = batch {
+                        if builds_preserved {
+                            for &row_idx in &hash.probe_batch_rows {
+                                hash.table.mark_matched(RowPtr {
+                                    chk_idx: first.chk_idx,
+                                    row_idx: row_idx as u32,
+                                });
+                            }
                         }
-                        batch
-                    } else {
-                        None
-                    };
+                        hash.probe_matched |= accepted != 0;
+                        hash.probe_candidate_idx = end;
+                    }
+                    batch
+                } else {
+                    None
+                };
                 if batch_result.is_none() {
                     let accepted = hash
                         .table
@@ -5153,7 +5287,10 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                                 return Ok(false);
                             }
                             match kind {
-                                JoinKind::Inner | JoinKind::Left | JoinKind::Right | JoinKind::Full => {
+                                JoinKind::Inner
+                                | JoinKind::Left
+                                | JoinKind::Right
+                                | JoinKind::Full => {
                                     self.output.chunks(req, probe_is_left, probe_row, build_row);
                                 }
                                 JoinKind::Semi if !builds_preserved => {
@@ -5193,7 +5330,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
                 // that matched nothing (or failed the probe filter, or holds
                 // a NULL key) survives padded on the build side.
                 if !hash.probe_matched && kind == JoinKind::Full {
-                    self.output.unmatched(req, probe_is_left, probe_row, hash.build_types.len());
+                    self.output
+                        .unmatched(req, probe_is_left, probe_row, hash.build_types.len());
                 }
                 if !hash.probe_matched && !builds_preserved {
                     match kind {
@@ -5560,7 +5698,9 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         self.parallel_probe = None;
         self.build_spilled = false;
         self.spilled_bytes = 0;
-        let _ = self.tracker.consume(-std::mem::take(&mut self.matched_status_bytes));
+        let _ = self
+            .tracker
+            .consume(-std::mem::take(&mut self.matched_status_bytes));
         self.merge_state = None;
         self.condition_evals.set(0);
     }

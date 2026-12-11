@@ -22,9 +22,9 @@
 //! the client's bytes to [`crate::Session::set_local_infile_data`] and runs
 //! the statement, whose dispatch arm takes them.
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_ast::{LoadDataOnDuplicate, LoadDataStmt, Stmt};
 use tidb_executor::load_data::LoadDataExec;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
 use crate::{DriverError, StmtOutput};
 
@@ -37,7 +37,9 @@ impl LoadDataExec for crate::Session {
     ) -> Result<tidb_executor::load_data::PreparedLoadData, DriverError> {
         // Go `Compile`'s preprocessor refuses a read-only target
         // (bf712cf67f6) before `buildLoadData` checks the input.
-        let mut statement = Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::LoadData(Box::new(load.clone()))));
+        let mut statement = Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::LoadData(
+            Box::new(load.clone()),
+        )));
         tidb_planner::preprocess::schema_read_only_checker(&mut statement, &*self)
             .map_err(tidb_executor::driver::planner_error_to_driver)?;
         let current_db = self.vars.current_db.clone();
@@ -50,12 +52,14 @@ impl LoadDataExec for crate::Session {
             _ => Ok(()),
         };
         let checks = privileges.and_then(|()| {
-            self.check_table_mode(&Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::LoadData(Box::new(load.clone())))))
+            self.check_table_mode(&Stmt::Dml(tidb_ast::NodeBox::new(
+                tidb_ast::DmlStmt::LoadData(Box::new(load.clone())),
+            )))
         });
         self.with_catalog_mut(|catalog| {
-            tidb_executor::load_data::build_load_data(
-                load, catalog, &current_db, &env, |_, _| checks,
-            )
+            tidb_executor::load_data::build_load_data(load, catalog, &current_db, &env, |_, _| {
+                checks
+            })
         })
     }
 }

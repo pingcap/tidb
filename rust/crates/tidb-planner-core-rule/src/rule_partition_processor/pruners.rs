@@ -40,12 +40,12 @@
 //! that could be in the lowest partition, a bound this tier cannot compare.
 //! Reading a superset costs time; reading a subset costs correctness.
 //!
-use tidb_ranger::types::Range;
-use tidb_model::partition::PartitionInfo;
-use tidb_table::partition_routing::{PartitionKind, PartitionExpr, RangeBound};
 use std::collections::{BTreeMap, BTreeSet};
 use tidb_datatype::Datum;
 use tidb_hack::GoCaseCompare;
+use tidb_model::partition::PartitionInfo;
+use tidb_ranger::types::Range;
+use tidb_table::partition_routing::{PartitionExpr, PartitionKind, RangeBound};
 
 /// Go `FindByName` over an explicit `PARTITION (p, ...)` list: the physical
 /// ids those partitions occupy, in the table's own definition order.
@@ -71,7 +71,11 @@ pub fn ids_for_selected_partitions(
     }
     Ok(definitions
         .iter()
-        .filter(|def| names.iter().any(|name| name.go_lower_eq(def.name.original())))
+        .filter(|def| {
+            names
+                .iter()
+                .any(|name| name.go_lower_eq(def.name.original()))
+        })
         .map(|def| def.id)
         .collect())
 }
@@ -129,12 +133,7 @@ fn pruned_ids_impl(
         PartitionKind::RangeColumns {
             less_than,
             field_types,
-        } => Some(prune_range_columns_ids(
-            pi,
-            ranges,
-            less_than,
-            field_types,
-        )),
+        } => Some(prune_range_columns_ids(pi, ranges, less_than, field_types)),
         PartitionKind::List {
             values,
             null_partition,
@@ -168,27 +167,22 @@ fn prune_key_ids(spec: &PartitionExpr, pi: &PartitionInfo, ranges: &[Range]) -> 
     let mut used = vec![false; ids.len()];
     for range in ranges {
         if range.is_point(true) && range.low_val.len() == spec.dependencies.len() {
-            let Ok(ordinal) =
-                tidb_table::partition_routing::key_partition_index_for_tuple(&range.low_val, ids.len() as u64)
-            else {
-                return ids
-                    .iter()
-                    .copied()
-                    .collect();
+            let Ok(ordinal) = tidb_table::partition_routing::key_partition_index_for_tuple(
+                &range.low_val,
+                ids.len() as u64,
+            ) else {
+                return ids.iter().copied().collect();
             };
             used[ordinal] = true;
             continue;
         }
-        if spec.dependencies.len() == 1 && mark_short_key_range(range, ids.len() as u64, &mut used) {
+        if spec.dependencies.len() == 1 && mark_short_key_range(range, ids.len() as u64, &mut used)
+        {
             continue;
         }
-        return ids
-            .iter()
-            .copied()
-            .collect();
+        return ids.iter().copied().collect();
     }
-    ids
-        .iter()
+    ids.iter()
         .zip(used)
         .filter_map(|(id, used)| used.then_some(*id))
         .collect()
@@ -273,26 +267,17 @@ fn prune_range_columns_ids(
             .iter()
             .any(|bound| bound.len() != field_types.len())
     {
-        return ids
-            .iter()
-            .copied()
-            .collect();
+        return ids.iter().copied().collect();
     }
 
     let mut used = vec![false; ids.len()];
     for range in ranges {
         if range.low_val.len() > field_types.len() || range.high_val.len() > field_types.len() {
-            return ids
-                .iter()
-                .copied()
-                .collect();
+            return ids.iter().copied().collect();
         }
         let collations = &range.collators;
         if collations.len() < range.low_val.len().max(range.high_val.len()) {
-            return ids
-                .iter()
-                .copied()
-                .collect();
+            return ids.iter().copied().collect();
         }
 
         let Ok(start) = first_range_columns_bound(less_than, |bound| {
@@ -304,10 +289,7 @@ fn prune_range_columns_ids(
                 range.low_exclude,
             )
         }) else {
-            return ids
-                .iter()
-                .copied()
-                .collect();
+            return ids.iter().copied().collect();
         };
         let Ok(mut end) = first_range_columns_bound(less_than, |bound| {
             range_columns_max_cmp(
@@ -317,10 +299,7 @@ fn prune_range_columns_ids(
                 range.high_exclude,
             )
         }) else {
-            return ids
-                .iter()
-                .copied()
-                .collect();
+            return ids.iter().copied().collect();
         };
         if end < less_than.len() {
             end += 1;
@@ -329,8 +308,7 @@ fn prune_range_columns_ids(
             *slot = true;
         }
     }
-    ids
-        .iter()
+    ids.iter()
         .zip(used)
         .filter_map(|(id, used)| used.then_some(*id))
         .collect()
@@ -570,7 +548,11 @@ fn tuple_in_range(
     range: &Range,
     field_types: &[tidb_datatype::FieldType],
 ) -> Result<bool, tidb_exprctx::EvalError> {
-    let width = range.low_val.len().min(range.high_val.len()).min(tuple.len());
+    let width = range
+        .low_val
+        .len()
+        .min(range.high_val.len())
+        .min(tuple.len());
     if width == 0 {
         return Ok(true);
     }
@@ -579,8 +561,16 @@ fn tuple_in_range(
             "LIST COLUMNS range wider than its field types",
         ));
     }
-    let low = tuple_endpoint_order(&tuple[..width], &range.low_val[..width], &field_types[..width])?;
-    let high = tuple_endpoint_order(&tuple[..width], &range.high_val[..width], &field_types[..width])?;
+    let low = tuple_endpoint_order(
+        &tuple[..width],
+        &range.low_val[..width],
+        &field_types[..width],
+    )?;
+    let high = tuple_endpoint_order(
+        &tuple[..width],
+        &range.high_val[..width],
+        &field_types[..width],
+    )?;
     let lower_ok = if range.low_exclude {
         low == Ordering::Greater
     } else {
@@ -632,12 +622,7 @@ fn prune_list_ids(
     ctx: &dyn tidb_exprctx::Columns,
 ) -> Result<Vec<i64>, tidb_exprctx::EvalError> {
     let ids = pi.definitions.map_visible(|definition| definition.id);
-    let full = || {
-        ids
-            .iter()
-            .copied()
-            .collect::<Vec<_>>()
-    };
+    let full = || ids.iter().copied().collect::<Vec<_>>();
     let mut used = vec![false; ids.len()];
     for range in ranges {
         // `[NULL, +inf]`, the full scan's interval.
@@ -837,7 +822,8 @@ fn prune_hash_ids(
                 // be evaluated; another ranger point may still be usable.
                 continue;
             };
-            let Ok(index) = tidb_table::partition_routing::locate_hash_partition(&value, ids.len() as u64)
+            let Ok(index) =
+                tidb_table::partition_routing::locate_hash_partition(&value, ids.len() as u64)
             else {
                 continue;
             };
@@ -868,8 +854,7 @@ fn prune_hash_ids(
         return None;
     }
     Some(
-        ids
-            .iter()
+        ids.iter()
             .zip(used)
             .filter_map(|(id, used)| used.then_some(*id))
             .collect(),
@@ -1011,8 +996,13 @@ mod tests {
                 }
             })
             .collect::<Vec<_>>();
-        super::pruned_ids_from_ranger(&spec.spec, &spec.pi, &ranger_ranges, &tidb_exprctx::NoColumns)
-            .expect("partition pruning")
+        super::pruned_ids_from_ranger(
+            &spec.spec,
+            &spec.pi,
+            &ranger_ranges,
+            &tidb_exprctx::NoColumns,
+        )
+        .expect("partition pruning")
     }
 
     fn range_table() -> Table {
@@ -1036,7 +1026,11 @@ mod tests {
                 },
                 dependencies: vec!["a".to_owned()],
             },
-            pi: partition_info([(101, "p0".to_owned()), (102, "p1".to_owned()), (103, "pm".to_owned())]),
+            pi: partition_info([
+                (101, "p0".to_owned()),
+                (102, "p1".to_owned()),
+                (103, "pm".to_owned()),
+            ]),
         }
     }
 
@@ -1053,7 +1047,9 @@ mod tests {
                 expr: tidb_expr::expression::Expression::Column(column),
                 dependencies: vec!["a".to_owned()],
             },
-            pi: partition_info((0..bounds.len()).map(|ordinal| (ordinal as i64, format!("p{ordinal}")))),
+            pi: partition_info(
+                (0..bounds.len()).map(|ordinal| (ordinal as i64, format!("p{ordinal}"))),
+            ),
         }
     }
 
@@ -1074,7 +1070,11 @@ mod tests {
                 ),
                 dependencies: vec!["a".to_owned()],
             },
-            pi: partition_info([(201, "p0".to_owned()), (202, "pn".to_owned()), (203, "pd".to_owned())]),
+            pi: partition_info([
+                (201, "p0".to_owned()),
+                (202, "pn".to_owned()),
+                (203, "pd".to_owned()),
+            ]),
         }
     }
 
@@ -1213,10 +1213,15 @@ mod tests {
             name,
             tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
             args,
-        ).unwrap()
+        )
+        .unwrap()
     }
 
-    fn cond(name: &str, column: &tidb_expr::column::Column, value: i64) -> tidb_expr::expression::Expression {
+    fn cond(
+        name: &str,
+        column: &tidb_expr::column::Column,
+        value: i64,
+    ) -> tidb_expr::expression::Expression {
         condition(name, column, Datum::Int(value), false)
     }
 
@@ -1227,18 +1232,27 @@ mod tests {
                 "isnull",
                 tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
                 vec![tidb_expr::expression::Expression::Column(column.clone())],
-            ).unwrap().into_scalar_function().unwrap(),
+            )
+            .unwrap()
+            .into_scalar_function()
+            .unwrap(),
         )
     }
 
-    fn logic(name: &str, args: Vec<tidb_expr::expression::Expression>) -> tidb_expr::expression::Expression {
+    fn logic(
+        name: &str,
+        args: Vec<tidb_expr::expression::Expression>,
+    ) -> tidb_expr::expression::Expression {
         tidb_expr::expression::Expression::ScalarFunction(
             tidb_expr::new_function_base(
                 &tidb_exprctx::NoColumns,
                 name,
                 tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
                 args,
-            ).unwrap().into_scalar_function().unwrap(),
+            )
+            .unwrap()
+            .into_scalar_function()
+            .unwrap(),
         )
     }
 
@@ -1247,7 +1261,13 @@ mod tests {
         column: &tidb_expr::column::Column,
         conditions: &[tidb_expr::expression::Expression],
     ) -> Option<Vec<i64>> {
-        scalar_range_pruned_ids(&spec.spec, &spec.pi, conditions, column, &tidb_exprctx::NoColumns)
+        scalar_range_pruned_ids(
+            &spec.spec,
+            &spec.pi,
+            conditions,
+            column,
+            &tidb_exprctx::NoColumns,
+        )
     }
 
     /// The captured queries, as the partitions each must read: `a < 10` is
@@ -1256,9 +1276,18 @@ mod tests {
     fn range_pruning_keeps_exactly_the_partitions_the_predicate_can_match() {
         let spec = range_table();
         let a = part_column(tidb_datatype::FieldTypeCode::LongLong);
-        assert_eq!(range_pruned(&spec, &a, &[cond("lt", &a, 10)]), Some(vec![101]));
-        assert_eq!(range_pruned(&spec, &a, &[cond("eq", &a, 10)]), Some(vec![102]));
-        assert_eq!(range_pruned(&spec, &a, &[cond("ge", &a, 20)]), Some(vec![103]));
+        assert_eq!(
+            range_pruned(&spec, &a, &[cond("lt", &a, 10)]),
+            Some(vec![101])
+        );
+        assert_eq!(
+            range_pruned(&spec, &a, &[cond("eq", &a, 10)]),
+            Some(vec![102])
+        );
+        assert_eq!(
+            range_pruned(&spec, &a, &[cond("ge", &a, 20)]),
+            Some(vec![103])
+        );
         // a >= 9 AND a <= 20 spans all three.
         assert_eq!(
             range_pruned(&spec, &a, &[cond("ge", &a, 9), cond("le", &a, 20)]),
@@ -1325,7 +1354,8 @@ mod tests {
                 Expression::Column(a.clone()),
                 Expression::Constant(Constant::new(Datum::Int(1), field_type.clone())),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(
             range_pruned(&spec, &a, &[cond("eq", &a, 9)]),
             Some(vec![102]),
@@ -1345,7 +1375,8 @@ mod tests {
                 Expression::Column(a.clone()),
                 Expression::Constant(Constant::new(Datum::Int(2), field_type)),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(
             range_pruned(&spec, &a, &[cond("eq", &a, 21)]),
             Some(vec![101]),
@@ -1371,7 +1402,8 @@ mod tests {
             "year",
             FieldType::new(FieldTypeCode::LongLong),
             vec![Expression::Column(datetime.clone())],
-        ).unwrap();
+        )
+        .unwrap();
         let march_2007 = Datum::Time(
             tidb_datatype::Time::new(
                 tidb_datatype::CoreTime::from_date(2007, 3, 8, 0, 0, 0, 0),
@@ -1406,7 +1438,8 @@ mod tests {
             "to_days",
             FieldType::new(FieldTypeCode::LongLong),
             vec![Expression::Column(datetime_column.clone())],
-        ).unwrap();
+        )
+        .unwrap();
         datetime_spec.dependencies = vec!["d".to_owned()];
         let datetime = |year, month, day| {
             Datum::Time(
@@ -1422,7 +1455,12 @@ mod tests {
             range_pruned(
                 &datetime_spec,
                 &datetime_column,
-                &[condition("lt", &datetime_column, datetime(2000, 3, 8), false)],
+                &[condition(
+                    "lt",
+                    &datetime_column,
+                    datetime(2000, 3, 8),
+                    false
+                )],
             ),
             Some(vec![0])
         );
@@ -1430,7 +1468,12 @@ mod tests {
             range_pruned(
                 &datetime_spec,
                 &datetime_column,
-                &[condition("gt", &datetime_column, datetime(2018, 3, 8), false)],
+                &[condition(
+                    "gt",
+                    &datetime_column,
+                    datetime(2018, 3, 8),
+                    false
+                )],
             ),
             Some(Vec::new())
         );
@@ -1451,7 +1494,8 @@ mod tests {
             "unix_timestamp",
             FieldType::new(FieldTypeCode::LongLong),
             vec![Expression::Column(timestamp_column.clone())],
-        ).unwrap();
+        )
+        .unwrap();
         timestamp_spec.dependencies = vec!["report_updated".to_owned()];
         let may_2008 = Datum::Time(
             Time::new(
@@ -1484,7 +1528,11 @@ mod tests {
         ]);
         let a = part_column(tidb_datatype::FieldTypeCode::LongLong);
         let cases: Vec<(&str, Vec<tidb_expr::expression::Expression>, Vec<i64>)> = vec![
-            ("a < 2 and a > 10", vec![cond("lt", &a, 2), cond("gt", &a, 10)], vec![]),
+            (
+                "a < 2 and a > 10",
+                vec![cond("lt", &a, 2), cond("gt", &a, 10)],
+                vec![],
+            ),
             ("a > 3", vec![cond("gt", &a, 3)], vec![1, 2, 3, 4, 5]),
             ("a < 3", vec![cond("lt", &a, 3)], vec![0]),
             ("a >= 11", vec![cond("ge", &a, 11)], vec![3, 4, 5]),
@@ -1515,7 +1563,11 @@ mod tests {
             ),
         ];
         for (predicate, conditions, expected) in cases {
-            assert_eq!(range_pruned(&spec, &a, &conditions), Some(expected), "{predicate}");
+            assert_eq!(
+                range_pruned(&spec, &a, &conditions),
+                Some(expected),
+                "{predicate}"
+            );
         }
     }
 
@@ -1587,9 +1639,9 @@ mod tests {
 
     #[test]
     fn range_columns_pruning_uses_each_partition_columns_collation() {
-        use tidb_table::partition_routing::RangeColumnBound::{MaxValue, Value};
+        use tidb_charset::Collation;
         use tidb_datatype::{FieldType, FieldTypeCode, StringDatum};
-use tidb_charset::Collation;
+        use tidb_table::partition_routing::RangeColumnBound::{MaxValue, Value};
 
         let string = |text: &str, collation| {
             Datum::String(StringDatum::new(text.as_bytes().to_vec(), collation))
@@ -1672,9 +1724,9 @@ use tidb_charset::Collation;
 
     #[test]
     fn range_columns_pruning_uses_the_ranger_interval_collator() {
-        use tidb_table::partition_routing::RangeColumnBound::{MaxValue, Value};
+        use tidb_charset::Collation;
         use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_charset::Collation;
+        use tidb_table::partition_routing::RangeColumnBound::{MaxValue, Value};
 
         let field_type =
             FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::Utf8Mb4GeneralCi);
@@ -1693,7 +1745,8 @@ use tidb_charset::Collation;
         };
 
         assert_eq!(
-            pruned_ids_from_ranger(&spec.spec, &spec.pi, &[range], &tidb_exprctx::NoColumns).unwrap(),
+            pruned_ids_from_ranger(&spec.spec, &spec.pi, &[range], &tidb_exprctx::NoColumns)
+                .unwrap(),
             Some(vec![301]),
             "Go minCmp/maxCmp compare this binary-collation point before the lowercase bound"
         );
@@ -1764,7 +1817,8 @@ use tidb_charset::Collation;
                 Expression::Column(column),
                 Expression::Constant(Constant::new(Datum::Int(1), field_type)),
             ],
-        ).unwrap();
+        )
+        .unwrap();
 
         assert_eq!(
             pruned_ids(
@@ -1894,7 +1948,8 @@ use tidb_charset::Collation;
                 Expression::Column(column),
                 Expression::Constant(Constant::new(Datum::Int(1), field_type)),
             ],
-        ).unwrap();
+        )
+        .unwrap();
 
         assert_eq!(
             pruned_ids(
@@ -2213,11 +2268,18 @@ where
             };
             // "for safety, only support string,int and datetime now"
             match &constant.value {
-                Datum::Int(_) | Datum::UInt(_) | Datum::Time(_) | Datum::Bytes(_) | Datum::String(_) => {}
+                Datum::Int(_)
+                | Datum::UInt(_)
+                | Datum::Time(_)
+                | Datum::Bytes(_)
+                | Datum::String(_) => {}
                 Datum::Null => continue,
                 _ => return self.full(),
             }
-            let Ok(eq) = self.builder.new_function("eq", None, vec![column.clone(), arg.clone()]) else {
+            let Ok(eq) = self
+                .builder
+                .new_function("eq", None, vec![column.clone(), arg.clone()])
+            else {
                 return self.full();
             };
             let Some((start, end)) = self.partition_range_for_expr(&eq) else {
@@ -2242,7 +2304,11 @@ where
             name @ ("eq" | "lt" | "gt" | "le" | "ge" | "nulleq") => name,
             "isnull" => {
                 // NULL sorts before every value: the first partition.
-                return op.args.first().filter(|arg| self.is_part_col(arg)).map(|_| (0, 1));
+                return op
+                    .args
+                    .first()
+                    .filter(|arg| self.is_part_col(arg))
+                    .map(|_| (0, 1));
             }
             _ => return None,
         };
@@ -2250,8 +2316,14 @@ where
             return None;
         };
         let constant = match (left, right) {
-            (tidb_expr::expression::Expression::Column(_), tidb_expr::expression::Expression::Constant(constant)) => constant,
-            (tidb_expr::expression::Expression::Constant(constant), tidb_expr::expression::Expression::Column(_)) => {
+            (
+                tidb_expr::expression::Expression::Column(_),
+                tidb_expr::expression::Expression::Constant(constant),
+            ) => constant,
+            (
+                tidb_expr::expression::Expression::Constant(constant),
+                tidb_expr::expression::Expression::Column(_),
+            ) => {
                 // Go `opposite`.
                 op_name = match op_name {
                     "lt" => "gt",
@@ -2264,7 +2336,11 @@ where
             }
             _ => return Some((0, length)),
         };
-        let column = if matches!(left, tidb_expr::expression::Expression::Column(_)) { left } else { right };
+        let column = if matches!(left, tidb_expr::expression::Expression::Column(_)) {
+            left
+        } else {
+            right
+        };
         if !self.is_part_col(column) {
             return None;
         }
@@ -2303,7 +2379,8 @@ where
         let mut failed = false;
         let mut is_null = false;
         let mut compare = |ith: usize, op: &str| -> bool {
-            let tidb_table::partition_routing::RangeColumnBound::Value(bound) = &self.less_than[ith][0]
+            let tidb_table::partition_routing::RangeColumnBound::Value(bound) =
+                &self.less_than[ith][0]
             else {
                 return true;
             };
@@ -2319,17 +2396,22 @@ where
                 &tidb_exprctx::NoColumns,
                 op,
                 tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                vec![bound, tidb_expr::expression::Expression::Constant(constant.clone())],
+                vec![
+                    bound,
+                    tidb_expr::expression::Expression::Constant(constant.clone()),
+                ],
             );
-            let Ok(Some(mut function)) = built
-            .map(tidb_expr::expression::Expression::into_scalar_function) else {
+            let Ok(Some(mut function)) =
+                built.map(tidb_expr::expression::Expression::into_scalar_function)
+            else {
                 failed = true;
                 return true;
             };
             if let Some(column_type) = self.column.ret_type.as_ref() {
-                function
-                    .collation
-                    .set_charset_and_collation(column_type.charset_name(), column_type.collation_name());
+                function.collation.set_charset_and_collation(
+                    column_type.charset_name(),
+                    column_type.collation_name(),
+                );
             }
             let function = tidb_expr::expression::Expression::ScalarFunction(function);
             match tidb_expr::eval_expression_once(&function, self.ctx) {
@@ -2339,7 +2421,8 @@ where
                 }
                 Ok(value) => {
                     is_null = false;
-                    matches!(value, Datum::Int(v) if v > 0) || matches!(value, Datum::UInt(v) if v > 0)
+                    matches!(value, Datum::Int(v) if v > 0)
+                        || matches!(value, Datum::UInt(v) if v > 0)
                 }
                 Err(_) => {
                     failed = true;
@@ -2598,7 +2681,8 @@ impl ScalarRangePruner<'_> {
         };
         let (start, end) = match data.op {
             "eq" => {
-                let position = go_sort_search(length, |i| compare(i, data.value) == Ordering::Greater);
+                let position =
+                    go_sort_search(length, |i| compare(i, data.value) == Ordering::Greater);
                 (position, position + 1)
             }
             "lt" => {
@@ -2617,7 +2701,8 @@ impl ScalarRangePruner<'_> {
                 length,
             ),
             "le" => {
-                let position = go_sort_search(length, |i| compare(i, data.value) == Ordering::Greater);
+                let position =
+                    go_sort_search(length, |i| compare(i, data.value) == Ordering::Greater);
                 (0, position + 1)
             }
             "isnull" => (0, 1),
@@ -2676,7 +2761,10 @@ fn is_time_as_duration_cast(function: &tidb_expr::scalar_function::ScalarFunctio
 /// `None` is Go's `col == nil` (no pruning).
 fn partition_fn_of_column(
     spec: &PartitionExpr,
-) -> Option<(Option<&tidb_expr::expression::Expression>, Option<RangeMonotoneMode>)> {
+) -> Option<(
+    Option<&tidb_expr::expression::Expression>,
+    Option<RangeMonotoneMode>,
+)> {
     use tidb_expr::expression::Expression;
     let function = match &spec.expr {
         Expression::Column(_) => return Some((None, None)),
@@ -2800,7 +2888,10 @@ fn range_columns_bound_constant(
     literal_type.set_charset_name("utf8mb4");
     literal_type.set_collation_name("utf8mb4_bin");
     tidb_expr::constant::Constant::new(
-        Datum::new_collation_string_datum(text.bytes().to_vec(), tidb_charset::Collation::Utf8Mb4Bin),
+        Datum::new_collation_string_datum(
+            text.bytes().to_vec(),
+            tidb_charset::Collation::Utf8Mb4Bin,
+        ),
         literal_type,
     )
 }

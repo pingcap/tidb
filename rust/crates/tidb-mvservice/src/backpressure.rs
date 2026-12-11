@@ -55,7 +55,9 @@ impl CpuMemBackpressureController {
             mem_threshold,
             delay,
             get_cpu_usage: Box::new(tidb_cpu::get_cpu_usage),
-            get_mem_used: Box::new(|| Ok(u64::try_from(tidb_memory::read_mem_stats().heap_inuse).unwrap_or(0))),
+            get_mem_used: Box::new(|| {
+                Ok(u64::try_from(tidb_memory::read_mem_stats().heap_inuse).unwrap_or(0))
+            }),
             get_mem_total: Box::new(tidb_memory::get_mem_total_ignore_err),
         }
     }

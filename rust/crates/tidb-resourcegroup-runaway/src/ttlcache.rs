@@ -85,7 +85,12 @@ impl<V: Clone> Cache<V> {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            items: Mutex::new(Items { values: HashMap::new(), lru: BTreeMap::new(), next_lru: 0, stopped: false }),
+            items: Mutex::new(Items {
+                values: HashMap::new(),
+                lru: BTreeMap::new(),
+                next_lru: 0,
+                stopped: false,
+            }),
             timer: Condvar::new(),
             insertion: Mutex::new(Vec::new()),
             eviction: Mutex::new(Vec::new()),
@@ -94,21 +99,35 @@ impl<V: Clone> Cache<V> {
 
     /// `OnInsertion`.
     pub(crate) fn on_insertion(&self, callback: impl Fn(&V) + Send + Sync + 'static) {
-        self.insertion.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Box::new(callback));
+        self.insertion
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Box::new(callback));
     }
 
     /// `OnEviction`.
-    pub(crate) fn on_eviction(&self, callback: impl Fn(EvictionReason, &V) + Send + Sync + 'static) {
-        self.eviction.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Box::new(callback));
+    pub(crate) fn on_eviction(
+        &self,
+        callback: impl Fn(EvictionReason, &V) + Send + Sync + 'static,
+    ) {
+        self.eviction
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Box::new(callback));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Items<V>> {
-        self.items.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn deliver(&self, events: Events<V>) {
         if !events.inserted.is_empty() {
-            let callbacks = self.insertion.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let callbacks = self
+                .insertion
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for value in &events.inserted {
                 for callback in callbacks.iter() {
                     callback(value);
@@ -116,7 +135,10 @@ impl<V: Clone> Cache<V> {
             }
         }
         if !events.evicted.is_empty() {
-            let callbacks = self.eviction.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let callbacks = self
+                .eviction
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for (reason, value) in &events.evicted {
                 for callback in callbacks.iter() {
                     callback(*reason, value);
@@ -134,14 +156,20 @@ impl<V: Clone> Cache<V> {
 
     /// `Set`: `ttl` zero is the default TTL, which is `NoTTL`.
     pub(crate) fn set(&self, key: &str, value: V, ttl: Duration) {
-        let mut events = Events { inserted: Vec::new(), evicted: Vec::new() };
+        let mut events = Events {
+            inserted: Vec::new(),
+            evicted: Vec::new(),
+        };
         {
             let mut items = self.lock();
             let now = Instant::now();
             let expires_at = (!ttl.is_zero()).then(|| now + ttl);
             items.next_lru += 1;
             let lru = items.next_lru;
-            let live = items.values.get(key).is_some_and(|item| !item.is_expired(now));
+            let live = items
+                .values
+                .get(key)
+                .is_some_and(|item| !item.is_expired(now));
             if live {
                 // update/overwrite an existing item
                 let item = items.values.get_mut(key).expect("checked above");
@@ -156,11 +184,23 @@ impl<V: Clone> Cache<V> {
                     // delete the oldest item
                     if let Some((_, oldest)) = items.lru.first_key_value() {
                         let oldest = oldest.clone();
-                        Self::evict(&mut items, &oldest, EvictionReason::CapacityReached, &mut events);
+                        Self::evict(
+                            &mut items,
+                            &oldest,
+                            EvictionReason::CapacityReached,
+                            &mut events,
+                        );
                     }
                 }
                 events.inserted.push(value.clone());
-                items.values.insert(key.to_owned(), Item { value, expires_at, lru });
+                items.values.insert(
+                    key.to_owned(),
+                    Item {
+                        value,
+                        expires_at,
+                        lru,
+                    },
+                );
                 items.lru.insert(lru, key.to_owned());
             }
         }
@@ -184,7 +224,10 @@ impl<V: Clone> Cache<V> {
 
     /// `Delete`.
     pub(crate) fn delete(&self, key: &str) {
-        let mut events = Events { inserted: Vec::new(), evicted: Vec::new() };
+        let mut events = Events {
+            inserted: Vec::new(),
+            evicted: Vec::new(),
+        };
         Self::evict(&mut self.lock(), key, EvictionReason::Deleted, &mut events);
         self.deliver(events);
     }
@@ -193,12 +236,20 @@ impl<V: Clone> Cache<V> {
     pub(crate) fn items(&self) -> Vec<V> {
         let items = self.lock();
         let now = Instant::now();
-        items.values.values().filter(|item| !item.is_expired(now)).map(|item| item.value.clone()).collect()
+        items
+            .values
+            .values()
+            .filter(|item| !item.is_expired(now))
+            .map(|item| item.value.clone())
+            .collect()
     }
 
     /// `DeleteExpired`.
     pub(crate) fn delete_expired(&self) {
-        let mut events = Events { inserted: Vec::new(), evicted: Vec::new() };
+        let mut events = Events {
+            inserted: Vec::new(),
+            evicted: Vec::new(),
+        };
         {
             let mut items = self.lock();
             let now = Instant::now();
@@ -206,7 +257,12 @@ impl<V: Clone> Cache<V> {
                 .values
                 .iter()
                 .filter(|(_, item)| item.is_expired(now))
-                .map(|(key, item)| (item.expires_at.expect("expired items have a TTL"), key.clone()))
+                .map(|(key, item)| {
+                    (
+                        item.expires_at.expect("expired items have a TTL"),
+                        key.clone(),
+                    )
+                })
                 .collect();
             expired.sort();
             for (_, key) in expired {
@@ -230,10 +286,13 @@ impl<V: Clone> Cache<V> {
                 .filter_map(|item| item.expires_at)
                 .min()
                 .map_or(Duration::from_secs(3600), |at| {
-                    at.saturating_duration_since(Instant::now()).max(Duration::from_micros(1))
+                    at.saturating_duration_since(Instant::now())
+                        .max(Duration::from_micros(1))
                 });
-            let (items, timeout) =
-                self.timer.wait_timeout(items, wait).unwrap_or_else(std::sync::PoisonError::into_inner);
+            let (items, timeout) = self
+                .timer
+                .wait_timeout(items, wait)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if items.stopped {
                 return;
             }
@@ -267,7 +326,10 @@ mod tests {
         // `a` becomes the most recent.
         assert_eq!(cache.get("a"), Some(1));
         cache.set("c", 3, Duration::ZERO);
-        assert_eq!(*evicted.lock().unwrap(), [(EvictionReason::CapacityReached, 2)]);
+        assert_eq!(
+            *evicted.lock().unwrap(),
+            [(EvictionReason::CapacityReached, 2)]
+        );
         assert_eq!(cache.get("b"), None);
         // Overwriting is no insertion and no eviction.
         cache.set("a", 10, Duration::ZERO);

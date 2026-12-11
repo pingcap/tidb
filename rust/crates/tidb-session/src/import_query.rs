@@ -6,9 +6,9 @@
 //! worker (`ImportStepQuery`).
 
 use tidb_driver_error::DriverError;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
 use tidb_executor_importer::chunk_process::QueryChunk;
 use tidb_executor_importer::query_source::{self, QuerySource, SourceTable};
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
 use tidb_gocontext::Context;
 use tidb_terror::MysqlError;
 
@@ -20,7 +20,11 @@ fn unknown(error: impl std::fmt::Display) -> DriverError {
 
 impl tidb_executor_importer::query_source::QueryStatesSession for Session {
     fn status(&self) -> u32 {
-        if self.is_autocommit() { 2 } else { 0 }
+        if self.is_autocommit() {
+            2
+        } else {
+            0
+        }
     }
 
     fn decode_states(&mut self, states: &tidb_sessionstates::SessionStates) -> Result<(), String> {
@@ -36,8 +40,14 @@ impl Session {
         &self,
         sql: &str,
     ) -> Result<(tidb_ast::ImportIntoStmt, tidb_ast::QueryStmt), DriverError> {
-        let charset = self.vars.get_system("character_set_connection").unwrap_or_else(|_| "utf8mb4".to_owned());
-        let collation = self.vars.get_system("collation_connection").unwrap_or_else(|_| "utf8mb4_bin".to_owned());
+        let charset = self
+            .vars
+            .get_system("character_set_connection")
+            .unwrap_or_else(|_| "utf8mb4".to_owned());
+        let collation = self
+            .vars
+            .get_system("collation_connection")
+            .unwrap_or_else(|_| "utf8mb4_bin".to_owned());
         let node = tidb_parser::parse_with_sql_mode_config_and_connection(
             sql,
             tidb_sessionctx::scanner_sql_mode(self.vars.sql_mode()),
@@ -75,7 +85,9 @@ impl Session {
     ) -> Result<QuerySource, DriverError> {
         self.parse_import_query(sql)?;
         if stmt_ctx.is_staleness() || self.txn_is_stale_read() {
-            return Err(DriverError::from(query_source::not_supported("stale reads")));
+            return Err(DriverError::from(query_source::not_supported(
+                "stale reads",
+            )));
         }
         // Like the plan cache, take the tables that the planner resolved for
         // the statement, including those in the views it expands.
@@ -88,7 +100,9 @@ impl Session {
             .collect();
         // Go `TxnManager.GetTxnInfoSchema()`: the transaction's schema with
         // the session's local temporary tables.
-        let tables = self.with_planning_catalog(|is| ids.iter().map(|&id| query_source_table(is, id)).collect())?;
+        let tables = self.with_planning_catalog(|is| {
+            ids.iter().map(|&id| query_source_table(is, id)).collect()
+        })?;
         let read_ts = stmt_ctx
             .txn_store()
             .map(|store| store.start_ts())
@@ -125,16 +139,26 @@ impl Session {
     /// INTO statement `sql` like the statement does, so that
     /// [`Self::capture_query_source`] can capture it; answers the
     /// statement's context.
-    pub fn plan_import_query_for_test(&mut self, sql: &str) -> Result<tidb_sessionctx::StmtContext, DriverError> {
+    pub fn plan_import_query_for_test(
+        &mut self,
+        sql: &str,
+    ) -> Result<tidb_sessionctx::StmtContext, DriverError> {
         let (import_stmt, node) = self.parse_import_query(sql)?;
         // Preprocess the IMPORT INTO statement as it is, then plan its SELECT.
         tidb_planner::preprocess::check_param_marker(&import_stmt).map_err(DriverError::from)?;
         // Each statement starts with no related tables.
-        self.stmt_related_table_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
-        let stmt = tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::ImportInto(Box::new(import_stmt))));
+        self.stmt_related_table_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let stmt = tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::ImportInto(
+            Box::new(import_stmt),
+        )));
         // Go's preprocessor (`staleReadProcessor.OnSelectTable`) marks a
         // statement whose SELECT reads a table AS OF a time stale.
-        let ctx = self.statement_context_for_stmt(&stmt, false).with_staleness(has_stale_read(&node));
+        let ctx = self
+            .statement_context_for_stmt(&stmt, false)
+            .with_staleness(has_stale_read(&node));
         let current_db = self.current_database().to_owned();
         self.with_planning_catalog(|catalog| {
             tidb_executor::driver::plan_import_query(&node, catalog, &current_db, &ctx, self)
@@ -146,7 +170,10 @@ impl Session {
     /// worker.
     fn store_query_states(&self) -> Result<tidb_sessionstates::SessionStates, DriverError> {
         let mut states = self.encode_session_states()?;
-        let timestamp = self.vars.get_system("timestamp").map_err(crate::variables::var_error)?;
+        let timestamp = self
+            .vars
+            .get_system("timestamp")
+            .map_err(crate::variables::var_error)?;
         states.system_vars.insert("timestamp".to_owned(), timestamp);
         Ok(states)
     }
@@ -165,7 +192,8 @@ impl Session {
         output: &crossbeam_channel::Sender<QueryChunk>,
     ) -> Result<(), DriverError> {
         let (import_stmt, node) = self.prepare_import_query(q, import_sql)?;
-        let result = self.run_prepared_import_query(ctx, &import_stmt, &node, column_cnt, mem_quota, output);
+        let result =
+            self.run_prepared_import_query(ctx, &import_stmt, &node, column_cnt, mem_quota, output);
         // The stale transaction ends with the query, so the session is no
         // longer in a transaction.
         self.discard_stale_statement_transaction();
@@ -196,9 +224,15 @@ impl Session {
         let domain = self
             .domain_services()
             .and_then(|services| services.domain.upgrade())
-            .ok_or_else(|| DriverError::unsupported("the session has no domain to read the import query schema from"))?;
+            .ok_or_else(|| {
+                DriverError::unsupported(
+                    "the session has no domain to read the import query schema from",
+                )
+            })?;
         let parent = self.lock_catalog()?.clone();
-        let is = crate::domain::cluster_session_node::build_import_query_info_schema(&domain, q, &parent)?;
+        let is = crate::domain::cluster_session_node::build_import_query_info_schema(
+            &domain, q, &parent,
+        )?;
         let (import_stmt, node) = self.parse_import_query(import_sql)?;
         // Go `Compile`'s preprocessor over the SELECT.
         tidb_planner::preprocess::check_param_marker(&node).map_err(DriverError::from)?;
@@ -209,7 +243,12 @@ impl Session {
         self.vars.restore_snapshot_ts(q.read_ts);
         self.snapshot_schema = Some((q.read_ts, is));
         self.open_stale_transaction(q.read_ts, false)?;
-        Ok((tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::ImportInto(Box::new(import_stmt)))), node))
+        Ok((
+            tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::ImportInto(
+                Box::new(import_stmt),
+            ))),
+            node,
+        ))
     }
 
     /// Go `buildImportQueryExecutor` and the rest of `RunImportQuery`.
@@ -244,11 +283,18 @@ impl Session {
         // Apply the quota after compilation, which may apply a
         // SET_VAR(tidb_mem_quota_query) hint.
         self.vars.mem_quota_query = mem_quota;
-        stmt_ctx.statement_memory().session_tracker().set_bytes_limit(mem_quota);
+        stmt_ctx
+            .statement_memory()
+            .session_tracker()
+            .set_bytes_limit(mem_quota);
         // Go passes the physical plan, whose `SCtx()` is this session.
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/afterImportQueryOptimize", self);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/executor/afterImportQueryOptimize",
+            self,
+        );
         let sent = self.with_planning_catalog(|catalog| {
-            let mut source = tidb_executor::ImportSelectSource::open(&mut physical, catalog, &stmt_ctx)?;
+            let mut source =
+                tidb_executor::ImportSelectSource::open(&mut physical, catalog, &stmt_ctx)?;
             send_query_chunks(ctx, &mut source, output)
         });
         self.drain_eval_warnings(&stmt_ctx);
@@ -264,7 +310,10 @@ fn has_stale_read(node: &tidb_ast::QueryStmt) -> bool {
     }
     impl tidb_ast::Visitor for Finder {
         fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            if node.downcast_ref::<tidb_ast::TableRef>().is_some_and(|table| table.as_of.is_some()) {
+            if node
+                .downcast_ref::<tidb_ast::TableRef>()
+                .is_some_and(|table| table.as_of.is_some())
+            {
                 self.found = true;
             }
             self.found
@@ -281,17 +330,26 @@ fn has_stale_read(node: &tidb_ast::QueryStmt) -> bool {
 
 /// Go `CaptureQuerySource`'s loop body for a related table: memory schema
 /// ids, `is.TableByID` and `checkSourceTable`.
-fn query_source_table(is: &tidb_infoschema::SessionExtendedInfoSchema, id: i64) -> Result<SourceTable, DriverError> {
+fn query_source_table(
+    is: &tidb_infoschema::SessionExtendedInfoSchema,
+    id: i64,
+) -> Result<SourceTable, DriverError> {
     query_source::check_not_virtual_source_table(id).map_err(DriverError::from)?;
     let info = if let Some((_, table)) = is.table_by_id(id) {
         table.meta().read().clone()
     } else if let Some(info) = is.table_info_by_id(id) {
         info.read().clone()
     } else {
-        return Err(unknown(format!("source table {id} not found in the info schema")));
+        return Err(unknown(format!(
+            "source table {id} not found in the info schema"
+        )));
     };
     query_source::check_source_table(&info).map_err(DriverError::from)?;
-    Ok(SourceTable { db_id: info.db_id, id: info.id, revision: info.revision })
+    Ok(SourceTable {
+        db_id: info.db_id,
+        id: info.id,
+        revision: info.revision,
+    })
 }
 
 /// Go `sendQueryChunks`: sends the rows of `source` to `output` in chunks,
@@ -307,7 +365,10 @@ fn send_query_chunks(
             return Ok(());
         }
         let count = rows.len() as i64;
-        let mut chunk = QueryChunk { rows, row_id_offset: row_id };
+        let mut chunk = QueryChunk {
+            rows,
+            row_id_offset: row_id,
+        };
         loop {
             if let Some(e) = ctx.err() {
                 return Err(unknown(e));
@@ -315,7 +376,9 @@ fn send_query_chunks(
             match output.send_timeout(chunk, std::time::Duration::from_millis(50)) {
                 Ok(()) => break,
                 Err(crossbeam_channel::SendTimeoutError::Timeout(back)) => chunk = back,
-                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return Err(unknown("context canceled")),
+                Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
+                    return Err(unknown("context canceled"))
+                }
             }
         }
         row_id += count;
@@ -327,5 +390,7 @@ fn send_query_chunks(
 /// as this instance's import query runner, next to `importinto`'s task type
 /// registration.
 pub fn register_import_query_runner() {
-    tidb_dxf_importinto::set_import_query_runner(crate::domain::cluster_session_node::run_import_query_on_worker);
+    tidb_dxf_importinto::set_import_query_runner(
+        crate::domain::cluster_session_node::run_import_query_on_worker,
+    );
 }

@@ -768,7 +768,9 @@ impl Request {
     #[must_use]
     #[inline]
     pub fn partition_table_ranges(&self) -> &[PartitionIdAndRanges] {
-        self.partition_id_and_ranges.as_deref().map_or(&[], Vec::as_slice)
+        self.partition_id_and_ranges
+            .as_deref()
+            .map_or(&[], Vec::as_slice)
     }
 }
 
@@ -800,7 +802,10 @@ pub trait RunawayChecker: Send + Sync {
     ///
     /// # Errors
     /// The interruption error of a KILL group.
-    fn before_cop_request(&self, req: &mut tidb_proto::kvrpcpb::Context) -> Result<(), tidb_terror::TerrorError>;
+    fn before_cop_request(
+        &self,
+        req: &mut tidb_proto::kvrpcpb::Context,
+    ) -> Result<(), tidb_terror::TerrorError>;
     /// Go `CheckThresholds`: checks the response's error (`err`, its text)
     /// against the thresholds; the error that replaces it, `None` to keep it.
     fn check_thresholds(

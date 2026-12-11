@@ -10,8 +10,12 @@ fn setup(session: &mut Session) {
     session
         .run("create table pt (id int primary key, v int) partition by hash(id) partitions 2")
         .unwrap();
-    session.run("create view vp as select id, v from pt where v > 5").unwrap();
-    session.run("insert into pt values (1, 10), (2, 3), (3, 7)").unwrap();
+    session
+        .run("create view vp as select id, v from pt where v > 5")
+        .unwrap();
+    session
+        .run("insert into pt values (1, 10), (2, 3), (3, 7)")
+        .unwrap();
 }
 
 #[test]
@@ -20,9 +24,15 @@ fn view_tracks_partition_rerouting() {
     setup(&mut session);
 
     // v > 5: rows 1 and 3 (across different partitions).
-    assert_eq!(rows(&mut session, "select id, v from vp order by id"), "i:1|i:10;i:3|i:7");
+    assert_eq!(
+        rows(&mut session, "select id, v from vp order by id"),
+        "i:1|i:10;i:3|i:7"
+    );
 
     // Moving row 3's value below the filter removes it from the view.
     session.run("update pt set v = 1 where id = 3").unwrap();
-    assert_eq!(rows(&mut session, "select id, v from vp order by id"), "i:1|i:10");
+    assert_eq!(
+        rows(&mut session, "select id, v from vp order by id"),
+        "i:1|i:10"
+    );
 }

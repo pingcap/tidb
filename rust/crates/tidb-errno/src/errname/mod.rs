@@ -83,7 +83,12 @@ mod tests {
             }
             let verbs = verbs(message.raw);
             for &pos in message.redact_arg_pos {
-                assert!(pos < verbs.len(), "ErrCode {}: redacted argument {pos} out of range in {:?}", entry.code, message.raw);
+                assert!(
+                    pos < verbs.len(),
+                    "ErrCode {}: redacted argument {pos} out of range in {:?}",
+                    entry.code,
+                    message.raw
+                );
                 assert!(
                     matches!(verbs[pos], 's' | 'v' | 'q'),
                     "ErrCode {}: redacted argument {pos} uses %{} in {:?}",

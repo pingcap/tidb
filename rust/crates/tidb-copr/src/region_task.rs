@@ -34,13 +34,13 @@ use tidb_proto::{
     StoreBatchTask,
 };
 
-use tidb_kv::KvRequestMetadata;
+use crate::key_ranges::KeyRanges;
+use crate::range_diagnostics::{compare_range_order, range_issues};
 use crate::read_bytes_ema::ReadBytesEma;
 use tidb_kv::Key;
 use tidb_kv::KeyRange;
+use tidb_kv::KvRequestMetadata;
 use tidb_kv::PartitionedKeyRanges;
-use crate::key_ranges::KeyRanges;
-use crate::range_diagnostics::{compare_range_order, range_issues};
 
 /// Region epoch metadata copied from `metapb.RegionEpoch`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -341,11 +341,14 @@ fn build_sorted_region_tasks(
     // Go `rangesPerTaskLimit`: TiKV refuses a too large message, so one task
     // carries at most this many ranges.
     let mut ranges_per_task_limit = RANGES_PER_TASK;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/store/copr/setRangesPerTask", |val| {
-        if let Some(v) = val.as_int() {
-            ranges_per_task_limit = usize::try_from(v).unwrap_or(RANGES_PER_TASK);
-        }
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/store/copr/setRangesPerTask",
+        |val| {
+            if let Some(v) = val.as_int() {
+                ranges_per_task_limit = usize::try_from(v).unwrap_or(RANGES_PER_TASK);
+            }
+        },
+    );
     for region in topology {
         let bounds = [region.start_key.as_slice(), region.end_key.as_slice()];
         let bucket_keys;
@@ -363,7 +366,11 @@ fn build_sorted_region_tasks(
             }
             // If this is a paging request, the paging size starts at
             // minPagingSize and grows every task.
-            let mut paging_size = if metadata.paging.enabled { metadata.paging.min_size } else { 0 };
+            let mut paging_size = if metadata.paging.enabled {
+                metadata.paging.min_size
+            } else {
+                0
+            };
             let response_channel_capacity = if metadata.keep_order {
                 if metadata.paging.enabled || metadata.paging.size_bytes > 0 {
                     18
@@ -394,7 +401,8 @@ fn build_sorted_region_tasks(
                         paging = false;
                         task_paging_size = 0;
                     } else {
-                        paging_size = tidb_paging::grow_paging_size(paging_size, metadata.paging.max_size);
+                        paging_size =
+                            tidb_paging::grow_paging_size(paging_size, metadata.paging.max_size);
                     }
                 }
                 tasks.push(RegionTaskEnvelope {
@@ -544,7 +552,8 @@ fn clip_shared_ranges(
     let mut end = if bucket.end.is_empty() {
         ranges.len()
     } else {
-        start + ranges[start..].partition_point(|range| !starts_at_or_after_bucket_end(range, bucket))
+        start
+            + ranges[start..].partition_point(|range| !starts_at_or_after_bucket_end(range, bucket))
     };
     if start == end {
         return KeyRanges::default();
@@ -606,7 +615,8 @@ fn row_count_hint(
 ) -> i64 {
     // move to the previous range if startKey of current range is lower than
     // endKey of previous location.
-    if *orig_range_idx > 0 && originals[*orig_range_idx - 1].borrow().end_key.as_bytes() > start_key {
+    if *orig_range_idx > 0 && originals[*orig_range_idx - 1].borrow().end_key.as_bytes() > start_key
+    {
         *orig_range_idx -= 1;
     }
     let mut hint = 0i64;
@@ -722,7 +732,10 @@ mod tests {
         let tasks = build_region_tasks(&metadata, &topology).unwrap();
         assert_eq!(tasks.len(), 3);
         assert_eq!(tasks[1].ranges[0], range(b"b", b"c"));
-        assert!(std::ptr::eq(&tasks[1].ranges[1], &input.first_partition_ranges()[1]));
+        assert!(std::ptr::eq(
+            &tasks[1].ranges[1],
+            &input.first_partition_ranges()[1]
+        ));
         assert_eq!(tasks[1].ranges[2], range(b"g", b"m"));
     }
 
@@ -775,7 +788,11 @@ mod tests {
         let mut partitioned = sorted.clone();
         partitioned.key_ranges = Some(
             tidb_kv::PartitionedKeyRanges::new_partitioned_with_hints(
-                vec![vec![range(10, 11)], vec![], vec![range(20, 21), range(40, 41)]],
+                vec![
+                    vec![range(10, 11)],
+                    vec![],
+                    vec![range(20, 21), range(40, 41)],
+                ],
                 vec![vec![3], vec![], vec![5, 7]],
             )
             .into(),

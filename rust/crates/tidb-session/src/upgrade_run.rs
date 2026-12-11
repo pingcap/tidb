@@ -90,7 +90,10 @@ pub enum LegacyMdlMigration {
 /// absent; ignored under [`MdlInitPolicy::ForceEnable`]), answers
 /// `(enable, isNull, value to write)`.
 #[must_use]
-pub fn apply_mdl_init_policy(stored: Option<bool>, policy: MdlInitPolicy) -> (bool, bool, Option<bool>) {
+pub fn apply_mdl_init_policy(
+    stored: Option<bool>,
+    policy: MdlInitPolicy,
+) -> (bool, bool, Option<bool>) {
     match (policy, stored) {
         (MdlInitPolicy::ForceEnable, _) => (true, false, Some(true)),
         (_, Some(enable)) => (enable, false, None),
@@ -121,7 +124,9 @@ pub fn init_mdl_for_bootstrap(
 ) -> Result<LegacyMdlMigration, String> {
     let is_null = match start_mode {
         tidb_ddl::StartMode::Bootstrap => init_mdl_variable(store, MdlInitPolicy::ForceEnable)?,
-        tidb_ddl::StartMode::Upgrade => init_mdl_variable(store, MdlInitPolicy::KeepDisabledOnNull)?,
+        tidb_ddl::StartMode::Upgrade => {
+            init_mdl_variable(store, MdlInitPolicy::KeepDisabledOnNull)?
+        }
         // Another TiDB can complete the upgrade before this instance acquires
         // the upgrade lock. See https://github.com/pingcap/tidb/issues/64539.
         tidb_ddl::StartMode::Normal => {
@@ -129,15 +134,25 @@ pub fn init_mdl_for_bootstrap(
             false
         }
         tidb_ddl::StartMode::Br => {
-            return Err(format!("unknown start mode {:?} when initializing metadata lock", start_mode.as_str()))
+            return Err(format!(
+                "unknown start mode {:?} when initializing metadata lock",
+                start_mode.as_str()
+            ))
         }
     };
-    Ok(if is_null { LegacyMdlMigration::Require } else { LegacyMdlMigration::Skip })
+    Ok(if is_null {
+        LegacyMdlMigration::Require
+    } else {
+        LegacyMdlMigration::Skip
+    })
 }
 
 /// Go `upgradeWithMDLMigration`: the upgrade work with the legacy MDL
 /// migration selected before the temporary upgrade domain started.
-pub fn upgrade_with_mdl_migration(s: &mut dyn UpgradeSession, migration: LegacyMdlMigration) -> UpgradeResult {
+pub fn upgrade_with_mdl_migration(
+    s: &mut dyn UpgradeSession,
+    migration: LegacyMdlMigration,
+) -> UpgradeResult {
     // Do upgrade works then update bootstrap version.
     let ver = get_bootstrap_version(s)?;
     if ver >= CURRENT_BOOTSTRAP_VERSION {
@@ -160,8 +175,14 @@ pub fn upgrade_with_mdl_migration(s: &mut dyn UpgradeSession, migration: LegacyM
                 "upgrade to bootstrap version.",
                 &[
                     tidb_log::Field::new("old-start-version", tidb_log::Value::I64(ver)),
-                    tidb_log::Field::new("in-progress-version", tidb_log::Value::I64(ver_fn.version)),
-                    tidb_log::Field::new("target-version", tidb_log::Value::I64(CURRENT_BOOTSTRAP_VERSION)),
+                    tidb_log::Field::new(
+                        "in-progress-version",
+                        tidb_log::Value::I64(ver_fn.version),
+                    ),
+                    tidb_log::Field::new(
+                        "target-version",
+                        tidb_log::Value::I64(CURRENT_BOOTSTRAP_VERSION),
+                    ),
                 ],
             );
         }
@@ -203,7 +224,12 @@ fn print_cluster_state(s: &mut dyn UpgradeSession, ver: i64) {
     // After SupportUpgradeHTTPOpVer version, the upgrade by paused user DDL can be notified through the HTTP API.
     // We check the global state see if we are upgrading by paused the user DDL.
     if ver >= SUPPORT_UPGRADE_HTTP_OP_VER {
-        is_upgrading_cluster_state_with_retry(s, ver, CURRENT_BOOTSTRAP_VERSION, internal_sql_timeout());
+        is_upgrading_cluster_state_with_retry(
+            s,
+            ver,
+            CURRENT_BOOTSTRAP_VERSION,
+            internal_sql_timeout(),
+        );
     }
 }
 
@@ -217,7 +243,8 @@ fn is_upgrading_cluster_state_with_retry(
     let now = Instant::now();
     let interval = Duration::from_millis(200);
     let logger = tidb_logutil::bg_logger();
-    let category = || tidb_log::Field::new("category", tidb_log::Value::Str("upgrading".to_owned()));
+    let category =
+        || tidb_log::Field::new("category", tidb_log::Value::Str("upgrading".to_owned()));
     let versions = || {
         [
             tidb_log::Field::new("old version", tidb_log::Value::I64(old_ver)),
@@ -234,7 +261,10 @@ fn is_upgrading_cluster_state_with_retry(
                         category(),
                         old,
                         latest,
-                        tidb_log::Field::new("is upgrading state", tidb_log::Value::Bool(is_upgrading)),
+                        tidb_log::Field::new(
+                            "is upgrading state",
+                            tidb_log::Value::Bool(is_upgrading),
+                        ),
                     ],
                 );
                 return;
@@ -275,14 +305,27 @@ mod mdl_policy_tests {
             ("upgrade", MdlInitPolicy::KeepDisabledOnNull),
             ("BR", MdlInitPolicy::KeepDisabledOnNull),
         ] {
-            for (state, stored) in [("missing", None), ("enabled", Some(true)), ("disabled", Some(false))] {
-                let expected_enabled =
-                    state == "enabled" || name == "bootstrap" || (state == "missing" && name == "normal");
+            for (state, stored) in [
+                ("missing", None),
+                ("enabled", Some(true)),
+                ("disabled", Some(false)),
+            ] {
+                let expected_enabled = state == "enabled"
+                    || name == "bootstrap"
+                    || (state == "missing" && name == "normal");
                 let (enable, _, write) = apply_mdl_init_policy(stored, policy);
                 assert_eq!(enable, expected_enabled, "{name}/{state}");
                 let persisted = write.or(stored);
-                assert_eq!(persisted.unwrap_or(false), expected_enabled, "{name}/{state}");
-                assert_eq!(persisted.is_none(), state == "missing" && !expected_enabled, "{name}/{state}");
+                assert_eq!(
+                    persisted.unwrap_or(false),
+                    expected_enabled,
+                    "{name}/{state}"
+                );
+                assert_eq!(
+                    persisted.is_none(),
+                    state == "missing" && !expected_enabled,
+                    "{name}/{state}"
+                );
             }
         }
     }

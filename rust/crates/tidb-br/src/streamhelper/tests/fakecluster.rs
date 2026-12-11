@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `br/pkg/utiltest/fakecluster`: an in-memory cluster of stores and
 //! regions with checkpoints, serving the log backup RPCs. Go mutates the
 //! regions shared between stores without locks; here the whole cluster
@@ -35,14 +34,19 @@ use crate::streamhelper::regioniter::{RegionWithLeader, Store as MetaStore, TiKV
 pub type StoreHook = Arc<dyn Fn(u64) -> Result<()> + Send + Sync>;
 
 /// Go `Store.OnGetRegionCheckpoint`.
-pub type CheckpointHook = Arc<dyn Fn(&logbackup::GetLastFlushTsOfRegionRequest) -> Result<()> + Send + Sync>;
+pub type CheckpointHook =
+    Arc<dyn Fn(&logbackup::GetLastFlushTsOfRegionRequest) -> Result<()> + Send + Sync>;
 
 /// Go `rand`: a small xorshift, seeded per process.
 pub fn rand_u64() -> u64 {
     static STATE: AtomicU64 = AtomicU64::new(0);
     let mut x = STATE.load(Ordering::Relaxed);
     if x == 0 {
-        x = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos() as u64 | 1;
+        x = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64
+            | 1;
     }
     x ^= x << 13;
     x ^= x >> 7;
@@ -80,16 +84,25 @@ impl FlushSimulator {
             return None;
         }
         if self.flushed_epoch == 0 {
-            return Some(errorpb::Error { message: "not flushed".into(), ..Default::default() });
+            return Some(errorpb::Error {
+                message: "not flushed".into(),
+                ..Default::default()
+            });
         }
         if self.flushed_epoch != requested_epoch {
-            return Some(errorpb::Error { message: "flushed epoch not match".into(), ..Default::default() });
+            return Some(errorpb::Error {
+                message: "flushed epoch not match".into(),
+                ..Default::default()
+            });
         }
         None
     }
 
     fn fork(&self) -> Self {
-        Self { flushed_epoch: 0, enabled: self.enabled }
+        Self {
+            flushed_epoch: 0,
+            enabled: self.enabled,
+        }
     }
 }
 
@@ -114,7 +127,10 @@ impl Region {
     /// Go `Region.SplitAt`.
     fn split_at(&mut self, new_id: u64, key: &str) -> Self {
         let new_region = Self {
-            range: Span { start_key: key.as_bytes().to_vec(), end_key: self.range.end_key.clone() },
+            range: Span {
+                start_key: key.as_bytes().to_vec(),
+                end_key: self.range.end_key.clone(),
+            },
             leader: self.leader,
             epoch: self.epoch + 1,
             id: new_id,
@@ -200,7 +216,10 @@ impl State {
     fn find_region_by_key(&mut self, key: &[u8]) -> &mut Region {
         self.regions
             .iter_mut()
-            .find(|r| key >= r.range.start_key.as_slice() && (r.range.end_key.is_empty() || key < r.range.end_key.as_slice()))
+            .find(|r| {
+                key >= r.range.start_key.as_slice()
+                    && (r.range.end_key.is_empty() || key < r.range.end_key.as_slice())
+            })
             .unwrap_or_else(|| panic!("inconsistent key space; key = {}", hex::encode(key)))
     }
 
@@ -224,7 +243,11 @@ impl State {
 
     /// Go `FindPeers`.
     pub fn find_peers(&self, rid: u64) -> Vec<u64> {
-        self.store_map.values().filter(|s| s.region_ids.contains(&rid)).map(|s| s.id).collect()
+        self.store_map
+            .values()
+            .filter(|s| s.region_ids.contains(&rid))
+            .map(|s| s.id)
+            .collect()
     }
 
     /// Go `TransferRegionTo`.
@@ -240,11 +263,15 @@ impl State {
 
     /// Go `FlushExcept` of one store.
     fn store_flush_except(&mut self, store_id: u64, keys: &[&str]) {
-        let Some(store) = self.store_map.get(&store_id) else { return };
+        let Some(store) = self.store_map.get(&store_id) else {
+            return;
+        };
         let ids: Vec<u64> = store.region_ids.iter().copied().collect();
         let mut resp = Vec::new();
         'outer: for id in ids {
-            let Some(r) = self.find_region_by_id(id) else { continue };
+            let Some(r) = self.find_region_by_id(id) else {
+                continue;
+            };
             if r.leader != store_id {
                 continue;
             }
@@ -265,7 +292,12 @@ impl State {
         }
         let resp = logbackup::SubscribeFlushEventResponse { events: resp };
         if let Some(store) = self.store_map.get_mut(&store_id) {
-            store.subscribers.retain(|ch| !matches!(ch.try_send(resp.clone()), Err(crossbeam_channel::TrySendError::Disconnected(_))));
+            store.subscribers.retain(|ch| {
+                !matches!(
+                    ch.try_send(resp.clone()),
+                    Err(crossbeam_channel::TrySendError::Disconnected(_))
+                )
+            });
         }
     }
 }
@@ -281,7 +313,9 @@ pub struct Cluster {
 impl Cluster {
     /// The cluster's state.
     pub fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `NewBasicCluster`: `n` stores, one region over everything on the
@@ -295,11 +329,17 @@ impl Cluster {
             let region = Region {
                 id: rid,
                 leader: ids[0],
-                flush_sim: FlushSimulator { enabled: sim_enabled, flushed_epoch: 0 },
+                flush_sim: FlushSimulator {
+                    enabled: sim_enabled,
+                    flushed_epoch: 0,
+                },
                 ..Default::default()
             };
             for (i, id) in ids.iter().enumerate() {
-                let mut s = Store { id: *id, ..Default::default() };
+                let mut s = Store {
+                    id: *id,
+                    ..Default::default()
+                };
                 if i < 3 {
                     s.region_ids.insert(rid);
                 }
@@ -468,19 +508,35 @@ impl LogBackupClient for StoreClient {
         _ctx: &Context,
         req: logbackup::GetLastFlushTsOfRegionRequest,
     ) -> Result<logbackup::GetLastFlushTsOfRegionResponse> {
-        let hook = self.cluster.lock().store_map.get(&self.id).and_then(|s| s.on_get_region_checkpoint.clone());
+        let hook = self
+            .cluster
+            .lock()
+            .store_map
+            .get(&self.id)
+            .and_then(|s| s.on_get_region_checkpoint.clone());
         if let Some(hook) = hook {
             hook(&req)?;
         }
         let mut st = self.cluster.lock();
-        let region_ids = st.store_map.get(&self.id).map(|s| s.region_ids.clone()).unwrap_or_default();
+        let region_ids = st
+            .store_map
+            .get(&self.id)
+            .map(|s| s.region_ids.clone())
+            .unwrap_or_default();
         let mut resp = logbackup::GetLastFlushTsOfRegionResponse::default();
         let identity = |id, epoch_version| Some(logbackup::RegionIdentity { id, epoch_version });
         for r in req.regions {
-            let region = region_ids.contains(&r.id).then(|| st.find_region_by_id(r.id)).flatten().filter(|reg| reg.leader == self.id);
+            let region = region_ids
+                .contains(&r.id)
+                .then(|| st.find_region_by_id(r.id))
+                .flatten()
+                .filter(|reg| reg.leader == self.id);
             let Some(region) = region else {
                 resp.checkpoints.push(logbackup::RegionCheckpoint {
-                    err: Some(errorpb::Error { message: "not found".into(), ..Default::default() }),
+                    err: Some(errorpb::Error {
+                        message: "not found".into(),
+                        ..Default::default()
+                    }),
                     region: identity(r.id, r.epoch_version),
                     ..Default::default()
                 });
@@ -496,7 +552,10 @@ impl LogBackupClient for StoreClient {
             }
             if region.epoch != r.epoch_version {
                 resp.checkpoints.push(logbackup::RegionCheckpoint {
-                    err: Some(errorpb::Error { message: "epoch not match".into(), ..Default::default() }),
+                    err: Some(errorpb::Error {
+                        message: "epoch not match".into(),
+                        ..Default::default()
+                    }),
                     region: identity(region.id, region.epoch),
                     ..Default::default()
                 });
@@ -517,21 +576,36 @@ impl LogBackupClient for StoreClient {
         _req: logbackup::SubscribeFlushEventRequest,
     ) -> Result<Box<dyn FlushEventStream>> {
         let mut st = self.cluster.lock();
-        let store = st.store_map.get_mut(&self.id).ok_or_else(|| errors::errorf("store not found"))?;
+        let store = st
+            .store_map
+            .get_mut(&self.id)
+            .ok_or_else(|| errors::errorf("store not found"))?;
         if !store.supports_sub {
             return Err(errors::grpc(tonic::Status::unimplemented("meow?")));
         }
         let (tx, rx) = crossbeam_channel::bounded(1024);
         store.subscribers.push(tx);
-        Ok(Box::new(TrivialFlushStream { c: rx, cx: ctx.clone() }))
+        Ok(Box::new(TrivialFlushStream {
+            c: rx,
+            cx: ctx.clone(),
+        }))
     }
 }
 
 impl TiKVClusterMeta for Arc<Cluster> {
     /// Go `RegionScan`.
-    fn region_scan(&self, _ctx: &Context, key: &[u8], end_key: &[u8], limit: usize) -> Result<Vec<RegionWithLeader>> {
+    fn region_scan(
+        &self,
+        _ctx: &Context,
+        key: &[u8],
+        end_key: &[u8],
+        limit: usize,
+    ) -> Result<Vec<RegionWithLeader>> {
         let regions = self.lock().region_list();
-        let want = Span { start_key: key.to_vec(), end_key: end_key.to_vec() };
+        let want = Span {
+            start_key: key.to_vec(),
+            end_key: end_key.to_vec(),
+        };
         let mut result = Vec::new();
         for region in regions {
             if crate::spans::overlaps(&want, &region.range) && result.len() < limit {
@@ -540,10 +614,16 @@ impl TiKVClusterMeta for Arc<Cluster> {
                         id: region.id,
                         start_key: region.range.start_key.clone(),
                         end_key: region.range.end_key.clone(),
-                        region_epoch: Some(metapb::RegionEpoch { version: region.epoch, ..Default::default() }),
+                        region_epoch: Some(metapb::RegionEpoch {
+                            version: region.epoch,
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     },
-                    leader: metapb::Peer { store_id: region.leader, ..Default::default() },
+                    leader: metapb::Peer {
+                        store_id: region.leader,
+                        ..Default::default()
+                    },
                 });
             } else if region.range.start_key.as_slice() > key {
                 break;
@@ -553,7 +633,15 @@ impl TiKVClusterMeta for Arc<Cluster> {
     }
 
     fn stores(&self, _ctx: &Context) -> Result<Vec<MetaStore>> {
-        Ok(self.lock().store_map.values().map(|s| MetaStore { id: s.id, boot_at: s.bootstrap_at }).collect())
+        Ok(self
+            .lock()
+            .store_map
+            .values()
+            .map(|s| MetaStore {
+                id: s.id,
+                boot_at: s.bootstrap_at,
+            })
+            .collect())
     }
 
     fn block_gc_until(&self, _ctx: &Context, at: u64) -> Result<u64> {
@@ -580,15 +668,24 @@ impl TiKVClusterMeta for Arc<Cluster> {
 }
 
 impl LogBackupService for Arc<Cluster> {
-    fn get_log_backup_client(&self, _ctx: &Context, store_id: u64) -> Result<Arc<dyn LogBackupClient>> {
+    fn get_log_backup_client(
+        &self,
+        _ctx: &Context,
+        store_id: u64,
+    ) -> Result<Arc<dyn LogBackupClient>> {
         let hook = self.on_get_client.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook(store_id)?;
         }
         if !self.lock().store_map.contains_key(&store_id) {
-            return Err(errors::errorf(format!("the store {store_id} doesn't exist")));
+            return Err(errors::errorf(format!(
+                "the store {store_id} doesn't exist"
+            )));
         }
-        Ok(Arc::new(StoreClient { cluster: Arc::clone(self), id: store_id }))
+        Ok(Arc::new(StoreClient {
+            cluster: Arc::clone(self),
+            id: store_id,
+        }))
     }
 
     fn clear_cache(&self, _ctx: &Context, store_id: u64) -> Result<()> {

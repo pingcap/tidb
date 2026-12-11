@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/planner/indexadvisor`: the index advisor behind
 //! `RECOMMEND INDEX`.
 //!
@@ -110,8 +109,14 @@ pub fn get_options(sctx: &mut impl AdvisorSession) -> Result<BTreeMap<String, St
     let rows = sctx.option_rows(&sql)?;
     let mut values = BTreeMap::new();
     for row in rows {
-        let name = row.first().and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default();
-        let value = row.get(1).and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default();
+        let name = row
+            .first()
+            .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+            .unwrap_or_default();
+        let value = row
+            .get(1)
+            .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+            .unwrap_or_default();
         values.insert(name, value);
     }
     for name in ALL_OPTIONS {
@@ -123,7 +128,11 @@ pub fn get_options(sctx: &mut impl AdvisorSession) -> Result<BTreeMap<String, St
 }
 
 /// Go `SetOption`.
-pub fn set_option(sctx: &mut impl AdvisorSession, name: &str, value: &tidb_ast::Expr) -> Result<()> {
+pub fn set_option(
+    sctx: &mut impl AdvisorSession,
+    name: &str,
+    value: &tidb_ast::Expr,
+) -> Result<()> {
     let value = options::option_val(name, value)?;
     let description = options::description(name);
     let sql = escape(
@@ -200,7 +209,11 @@ fn advise_indexes_for_sqls<S: AdvisorSession + Optimizer>(
             all_candidates.size(),
             candidates
         );
-        sctx.append_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105, explanation));
+        sctx.append_warning(tidb_context::SqlWarn::with_code(
+            tidb_context::WarningLevel::Warning,
+            1105,
+            explanation,
+        ));
     }
     Ok(results)
 }
@@ -266,8 +279,14 @@ fn load_query_set_from_stmt_summary(
     let rows = sctx.stmt_summary_rows(&sql)?;
     let mut query_set = QuerySet::new();
     for row in rows {
-        let schema_name = row.first().and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default();
-        let text = row.get(1).and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default();
+        let schema_name = row
+            .first()
+            .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+            .unwrap_or_default();
+        let text = row
+            .get(1)
+            .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+            .unwrap_or_default();
         let frequency = match row.get(2) {
             Some(Datum::Real(count)) => *count as i64,
             Some(other) => tidb_datatype::datum_text::sysvar_datum_text(other)

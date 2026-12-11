@@ -72,14 +72,22 @@ fn get_server_info_for_ttl_job(ctx: &Context) -> Result<Option<ServerInfo>, Stri
 }
 
 /// Go `getAllServerInfoForTTLJob`.
-fn get_all_server_info_for_ttl_job(ctx: &Context) -> Result<HashMap<String, Option<ServerInfo>>, String> {
+fn get_all_server_info_for_ttl_job(
+    ctx: &Context,
+) -> Result<HashMap<String, Option<ServerInfo>>, String> {
     if in_test() {
-        if let Some(getter) = ctx.value::<GetAllServerInfoForTestContextKey, GetAllServerInfoForTest>() {
+        if let Some(getter) =
+            ctx.value::<GetAllServerInfoForTestContextKey, GetAllServerInfoForTest>()
+        {
             return getter(ctx);
         }
     }
-    tidb_domain_serverinfo::serverinfo_syncer::get_all_server_info_global()
-        .map(|infos| infos.into_iter().map(|(id, info)| (id, Some(info))).collect())
+    tidb_domain_serverinfo::serverinfo_syncer::get_all_server_info_global().map(|infos| {
+        infos
+            .into_iter()
+            .map(|(id, info)| (id, Some(info)))
+            .collect()
+    })
 }
 
 /// Go `ttlJobVersionChecker`: enables TTL index scans only while all TiDB
@@ -103,7 +111,11 @@ impl TtlJobVersionChecker {
     }
 
     /// Go `cacheResult`.
-    fn cache_result(&mut self, now: Instant, result: TtlJobVersionCheckResult) -> TtlJobVersionCheckResult {
+    fn cache_result(
+        &mut self,
+        now: Instant,
+        result: TtlJobVersionCheckResult,
+    ) -> TtlJobVersionCheckResult {
         self.last_check_time = Some(now);
         self.last_check_result = result;
         result
@@ -124,7 +136,10 @@ impl TtlJobVersionChecker {
         let local_info = match get_server_info_for_ttl_job(ctx) {
             Ok(Some(info)) => info,
             Ok(None) => {
-                bg_logger().warn("current TiDB server info is nil, create TTL job with PK scan", &[]);
+                bg_logger().warn(
+                    "current TiDB server info is nil, create TTL job with PK scan",
+                    &[],
+                );
                 return self.cache_result(now, TtlJobVersionCheckResult::FallbackToPk);
             }
             Err(err) => {
@@ -138,11 +153,17 @@ impl TtlJobVersionChecker {
         let server_infos = match get_all_server_info_for_ttl_job(ctx) {
             Ok(infos) => infos,
             Err(err) => {
-                bg_logger().warn("failed to get TiDB server versions, create TTL job with PK scan", &[field("error", err)]);
+                bg_logger().warn(
+                    "failed to get TiDB server versions, create TTL job with PK scan",
+                    &[field("error", err)],
+                );
                 return self.cache_result(now, TtlJobVersionCheckResult::FallbackToPk);
             }
         };
-        match tidb_server_version_infos_consistent(&local_info.static_info.version_info, &server_infos) {
+        match tidb_server_version_infos_consistent(
+            &local_info.static_info.version_info,
+            &server_infos,
+        ) {
             Err(err) => {
                 bg_logger().warn(
                     "failed to check TiDB server build versions, create TTL job with PK scan",
@@ -155,8 +176,14 @@ impl TtlJobVersionChecker {
                 bg_logger().warn(
                     "skip creating TTL job because TiDB server build versions are inconsistent",
                     &[
-                        field("currentVersion", local_info.static_info.version_info.version.clone()),
-                        field("currentGitHash", local_info.static_info.version_info.git_hash.clone()),
+                        field(
+                            "currentVersion",
+                            local_info.static_info.version_info.version.clone(),
+                        ),
+                        field(
+                            "currentGitHash",
+                            local_info.static_info.version_info.git_hash.clone(),
+                        ),
                     ],
                 );
                 self.cache_result(now, TtlJobVersionCheckResult::BlockJob)
@@ -201,7 +228,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn version(version: &str, git_hash: &str) -> VersionInfo {
-        VersionInfo { version: version.to_owned(), git_hash: git_hash.to_owned() }
+        VersionInfo {
+            version: version.to_owned(),
+            git_hash: git_hash.to_owned(),
+        }
     }
 
     fn server_info(id: &str, version: VersionInfo) -> ServerInfo {
@@ -215,12 +245,20 @@ mod tests {
         versions
             .iter()
             .enumerate()
-            .map(|(i, version)| (i.to_string(), Some(server_info(&i.to_string(), version.clone()))))
+            .map(|(i, version)| {
+                (
+                    i.to_string(),
+                    Some(server_info(&i.to_string(), version.clone())),
+                )
+            })
             .collect()
     }
 
     fn getters_context(local: GetServerInfoForTest, all: GetAllServerInfoForTest) -> Context {
-        let ctx = Context::with_value::<GetServerInfoForTestContextKey, GetServerInfoForTest>(&Context::background(), local);
+        let ctx = Context::with_value::<GetServerInfoForTestContextKey, GetServerInfoForTest>(
+            &Context::background(),
+            local,
+        );
         Context::with_value::<GetAllServerInfoForTestContextKey, GetAllServerInfoForTest>(&ctx, all)
     }
 
@@ -229,7 +267,13 @@ mod tests {
     fn tidb_server_version_infos_consistent_follows_go() {
         let current = version("8.0.11-TiDB-v9.0.0-alpha-123-g1111111", "1111111");
         for (name, current_version, infos, consistent, err) in [
-            ("same build", current.clone(), server_infos(&[current.clone(), current.clone()]), true, false),
+            (
+                "same build",
+                current.clone(),
+                server_infos(&[current.clone(), current.clone()]),
+                true,
+                false,
+            ),
             (
                 "same version with different Git hash",
                 current.clone(),
@@ -240,7 +284,10 @@ mod tests {
             (
                 "different prerelease",
                 current.clone(),
-                server_infos(&[version("8.0.11-TiDB-v9.0.0-alpha-456-g2222222-dirty", &current.git_hash)]),
+                server_infos(&[version(
+                    "8.0.11-TiDB-v9.0.0-alpha-456-g2222222-dirty",
+                    &current.git_hash,
+                )]),
                 false,
                 false,
             ),
@@ -251,7 +298,13 @@ mod tests {
                 false,
                 false,
             ),
-            ("empty server info", current.clone(), HashMap::new(), false, true),
+            (
+                "empty server info",
+                current.clone(),
+                HashMap::new(),
+                false,
+                true,
+            ),
             (
                 "opaque version strings match",
                 version("custom-build", &current.git_hash),
@@ -266,7 +319,13 @@ mod tests {
                 false,
                 false,
             ),
-            ("nil remote server info", current.clone(), HashMap::from([("nil".to_owned(), None)]), false, true),
+            (
+                "nil remote server info",
+                current.clone(),
+                HashMap::from([("nil".to_owned(), None)]),
+                false,
+                true,
+            ),
         ] {
             let result = tidb_server_version_infos_consistent(&current_version, &infos);
             if err {
@@ -284,10 +343,16 @@ mod tests {
         br.static_info.disable_rpc = true;
         for ignored in [assumed.clone(), br.clone()] {
             let infos = HashMap::from([
-                ("real".to_owned(), Some(server_info("real", current.clone()))),
+                (
+                    "real".to_owned(),
+                    Some(server_info("real", current.clone())),
+                ),
                 ("other".to_owned(), Some(ignored.clone())),
             ]);
-            assert_eq!(tidb_server_version_infos_consistent(&current, &infos), Ok(true));
+            assert_eq!(
+                tidb_server_version_infos_consistent(&current, &infos),
+                Ok(true)
+            );
             let mut only = ignored;
             only.static_info.version_info = current.clone();
             let infos = HashMap::from([("only".to_owned(), Some(only))]);
@@ -317,12 +382,21 @@ mod tests {
         );
         let mut checker = TtlJobVersionChecker::default();
         let calls_now = || calls.load(Ordering::SeqCst);
-        assert_eq!(checker.check(&ctx), TtlJobVersionCheckResult::AllowIndexScan);
-        assert_eq!(checker.check(&ctx), TtlJobVersionCheckResult::AllowIndexScan);
+        assert_eq!(
+            checker.check(&ctx),
+            TtlJobVersionCheckResult::AllowIndexScan
+        );
+        assert_eq!(
+            checker.check(&ctx),
+            TtlJobVersionCheckResult::AllowIndexScan
+        );
         assert_eq!(calls_now(), 1);
 
         checker.last_check_time = Some(Instant::now() - SERVER_VERSION_ALLOW_CACHE_INTERVAL);
-        assert_eq!(checker.check(&ctx), TtlJobVersionCheckResult::AllowIndexScan);
+        assert_eq!(
+            checker.check(&ctx),
+            TtlJobVersionCheckResult::AllowIndexScan
+        );
         assert_eq!(calls_now(), 2);
 
         *remote.lock().unwrap() = version("8.0.11-TiDB-v10.0.0", "2222222");
@@ -337,7 +411,10 @@ mod tests {
         assert_eq!(calls_now(), 3);
 
         checker.last_check_time = Some(Instant::now() - SERVER_VERSION_MISMATCH_CACHE_INTERVAL);
-        assert_eq!(checker.check(&ctx), TtlJobVersionCheckResult::AllowIndexScan);
+        assert_eq!(
+            checker.check(&ctx),
+            TtlJobVersionCheckResult::AllowIndexScan
+        );
         assert_eq!(calls_now(), 4);
     }
 
@@ -350,13 +427,29 @@ mod tests {
         for (name, local, all, expected_all_calls) in [
             (
                 "current server lookup fails",
-                Err::<Option<ServerInfo>, String>("mock current server info error".to_owned()) as Local,
+                Err::<Option<ServerInfo>, String>("mock current server info error".to_owned())
+                    as Local,
                 Ok(server_infos(&[valid.clone()])) as All,
                 0,
             ),
-            ("server list lookup fails", Ok(Some(server_info("local", valid.clone()))), Err("mock server info error".to_owned()), 1),
-            ("versions cannot be compared", Ok(Some(server_info("local", valid.clone()))), Ok(HashMap::new()), 1),
-            ("current server info is nil", Ok(None), Ok(server_infos(&[valid.clone()])), 0),
+            (
+                "server list lookup fails",
+                Ok(Some(server_info("local", valid.clone()))),
+                Err("mock server info error".to_owned()),
+                1,
+            ),
+            (
+                "versions cannot be compared",
+                Ok(Some(server_info("local", valid.clone()))),
+                Ok(HashMap::new()),
+                1,
+            ),
+            (
+                "current server info is nil",
+                Ok(None),
+                Ok(server_infos(&[valid.clone()])),
+                0,
+            ),
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
             let ctx = getters_context(
@@ -370,8 +463,16 @@ mod tests {
                 }),
             );
             let mut checker = TtlJobVersionChecker::default();
-            assert_eq!(checker.check(&ctx), TtlJobVersionCheckResult::FallbackToPk, "{name}");
-            assert_eq!(checker.check(&ctx), TtlJobVersionCheckResult::FallbackToPk, "{name}");
+            assert_eq!(
+                checker.check(&ctx),
+                TtlJobVersionCheckResult::FallbackToPk,
+                "{name}"
+            );
+            assert_eq!(
+                checker.check(&ctx),
+                TtlJobVersionCheckResult::FallbackToPk,
+                "{name}"
+            );
             assert_eq!(calls.load(Ordering::SeqCst), expected_all_calls, "{name}");
         }
     }

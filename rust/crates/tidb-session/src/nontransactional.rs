@@ -24,12 +24,15 @@
 
 use std::any::Any;
 
-use tidb_ast::{Assignment, BatchDml, BatchDmlDryRun, BatchDmlStmt, BinaryOp, DeleteKind, Expr, Join, JoinNode, QueryStmt, TableRef, UpdateKind, Visitable, Visitor};
-use tidb_parser_format::RestoreFlags;
+use tidb_ast::{
+    Assignment, BatchDml, BatchDmlDryRun, BatchDmlStmt, BinaryOp, DeleteKind, Expr, Join, JoinNode,
+    QueryStmt, TableRef, UpdateKind, Visitable, Visitor,
+};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::DriverError;
-use tidb_infoschema::TableEntry;
 use tidb_hack::GoCaseCompare;
+use tidb_infoschema::TableEntry;
+use tidb_parser_format::RestoreFlags;
 
 use crate::{Session, StmtOutput};
 
@@ -253,7 +256,8 @@ impl Session {
         let read_staleness = self.override_system_var("tidb_read_staleness", "0");
         // Go `HandleNonTransactionalDML`: the statement and its internal
         // statements are non-transactional DML.
-        let in_non_transactional_dml = std::mem::replace(&mut self.vars.in_non_transactional_dml, true);
+        let in_non_transactional_dml =
+            std::mem::replace(&mut self.vars.in_non_transactional_dml, true);
         NonTransactionalDml {
             stmt: stmt.clone(),
             read_staleness,
@@ -302,11 +306,15 @@ impl Session {
                     build_shard_jobs(&dml.stmt, rows, shard_column_info.as_ref(), max_chunk_size)
                 });
                 if jobs.is_ok() {
-                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/CheckMaxExecutionTime", |value| {
-                        if value.bool() && self.vars.max_execution_time() > 0 {
-                            jobs = Err(plain_error("injected max execution time exceeded error"));
-                        }
-                    });
+                    tidb_failpoint::inject(
+                        "github.com/pingcap/tidb/pkg/session/CheckMaxExecutionTime",
+                        |value| {
+                            if value.bool() && self.vars.max_execution_time() > 0 {
+                                jobs =
+                                    Err(plain_error("injected max execution time exceeded error"));
+                            }
+                        },
+                    );
                 }
                 if let Some(max_execution_time) = max_execution_time {
                     self.restore_system_var("max_execution_time", max_execution_time);
@@ -319,11 +327,15 @@ impl Session {
                 let index = run.next;
                 // collect errors
                 let mut outcome = outcome;
-                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/batchDMLError", |value| {
-                    if value.bool() {
-                        outcome = Err(plain_error("injected batch(non-transactional) DML error"));
-                    }
-                });
+                tidb_failpoint::inject(
+                    "github.com/pingcap/tidb/pkg/session/batchDMLError",
+                    |value| {
+                        if value.bool() {
+                            outcome =
+                                Err(plain_error("injected batch(non-transactional) DML error"));
+                        }
+                    },
+                );
                 if let Err(error) = outcome {
                     run.jobs[index].err = Some(error);
                 }
@@ -1248,7 +1260,6 @@ fn value_expr(datum: &Datum, field_type: &FieldType) -> Option<Expr> {
         | Datum::VectorFloat32(_) => return None,
     })
 }
-
 
 /// Go `buildDryRunResults`.
 fn dry_run_results(dry_run: BatchDmlDryRun, results: Vec<String>) -> StmtOutput {

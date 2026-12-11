@@ -85,7 +85,12 @@ impl FlatOrigin<'_> {
         match self {
             Self::Plan(plan) => plan.id(),
             Self::CteDefinition(plan) => match plan {
-                PhysicalPlan::CTE(cte) => cte.cte.read().unwrap_or_else(std::sync::PoisonError::into_inner).id_for_storage,
+                PhysicalPlan::CTE(cte) => {
+                    cte.cte
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .id_for_storage
+                }
                 other => other.id(),
             },
             Self::ScalarSubquery(subquery) => subquery.plan_id,
@@ -253,7 +258,9 @@ pub fn flatten_physical_plan<'a>(
 /// Go `FlattenPhysicalPlan` over an `Analyze` statement plan: its single
 /// operator.
 #[must_use]
-pub fn flatten_analyze_plan(analyze: &crate::plan_builder::analyze::Analyze) -> FlatPhysicalPlan<'_> {
+pub fn flatten_analyze_plan(
+    analyze: &crate::plan_builder::analyze::Analyze,
+) -> FlatPhysicalPlan<'_> {
     let mut res = FlatPhysicalPlan::default();
     let mut main = Vec::new();
     res.flatten_recursively(FlatOrigin::Analyze(analyze), OperatorCtx::init(), &mut main);
@@ -280,13 +287,21 @@ impl<'a> FlatPhysicalPlan<'a> {
             // Go: every origin but `ScalarSubqueryEvalCtx` is a
             // `base.PhysicalPlan` (`CTEDefinition` is a `PhysicalCTE`, and
             // `FKCheck` / `FKCascade` embed `BasePhysicalPlan`).
-            is_physical_plan: !matches!(origin, FlatOrigin::ScalarSubquery(_) | FlatOrigin::Analyze(_)),
+            is_physical_plan: !matches!(
+                origin,
+                FlatOrigin::ScalarSubquery(_) | FlatOrigin::Analyze(_)
+            ),
         }
     }
 
     /// Go `flattenRecursively`: appends `origin`'s subtree to `target` and
     /// answers the operator's index.
-    fn flatten_recursively(&mut self, origin: FlatOrigin<'a>, info: OperatorCtx, target: &mut FlatPlanTree<'a>) -> usize {
+    fn flatten_recursively(
+        &mut self,
+        origin: FlatOrigin<'a>,
+        info: OperatorCtx,
+        target: &mut FlatPlanTree<'a>,
+    ) -> usize {
         target.push(Self::flatten_single(origin, &info));
         let idx = target.len() - 1;
         let mut child_idxs = Vec::new();
@@ -298,16 +313,24 @@ impl<'a> FlatPhysicalPlan<'a> {
             ..info.clone()
         };
         match origin {
-            FlatOrigin::Plan(plan) => self.flatten_plan_children(plan, &info, child_ctx, idx, target, &mut child_idxs),
+            FlatOrigin::Plan(plan) => {
+                self.flatten_plan_children(plan, &info, child_ctx, idx, target, &mut child_idxs)
+            }
             FlatOrigin::FkTrigger(trigger) => {
                 // Go `physicalop.FKCascade`: its `CascadePlans`.
                 for (i, child) in trigger.cascade_plans.iter().enumerate() {
                     child_ctx.label = FlatOperatorLabel::Empty;
                     child_ctx.is_last_child = i == trigger.cascade_plans.len() - 1;
-                    child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx.clone(), target));
+                    child_idxs.push(self.flatten_recursively(
+                        FlatOrigin::Plan(child),
+                        child_ctx.clone(),
+                        target,
+                    ));
                 }
             }
-            FlatOrigin::CteDefinition(_) | FlatOrigin::ScalarSubquery(_) | FlatOrigin::Analyze(_) => {}
+            FlatOrigin::CteDefinition(_)
+            | FlatOrigin::ScalarSubquery(_)
+            | FlatOrigin::Analyze(_) => {}
         }
         target[idx].children_idx = child_idxs;
         target[idx].children_end_idx = target.len() - 1;
@@ -347,7 +370,9 @@ impl<'a> FlatPhysicalPlan<'a> {
                 }
             };
             match plan {
-                PhysicalPlan::Apply(apply) => sides(apply.hash_join.inner_child_idx, ProbeSide, BuildSide),
+                PhysicalPlan::Apply(apply) => {
+                    sides(apply.hash_join.inner_child_idx, ProbeSide, BuildSide)
+                }
                 PhysicalPlan::HashJoin(join) => {
                     if join.use_outer_to_build {
                         sides(join.inner_child_idx, ProbeSide, BuildSide);
@@ -367,7 +392,11 @@ impl<'a> FlatPhysicalPlan<'a> {
                     }
                 }
                 PhysicalPlan::IndexJoin(join) => sides(join.inner_child_idx, ProbeSide, BuildSide),
-                PhysicalPlan::IndexHashJoin(join) => sides(join.physical_index_join.inner_child_idx, ProbeSide, BuildSide),
+                PhysicalPlan::IndexHashJoin(join) => sides(
+                    join.physical_index_join.inner_child_idx,
+                    ProbeSide,
+                    BuildSide,
+                ),
                 PhysicalPlan::LocalIndexLookUp(_) => {
                     if label.len() == 2 {
                         label[0] = BuildSide;
@@ -390,8 +419,13 @@ impl<'a> FlatPhysicalPlan<'a> {
             for (i, child) in children.into_iter().enumerate() {
                 child_ctx.label = label[i];
                 child_ctx.is_last_child = i == len - 1;
-                child_ctx.is_inl_probe_child = child_ctx.is_inl_probe_child || index_of_inl_probe_child == Some(i);
-                child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx.clone(), target));
+                child_ctx.is_inl_probe_child =
+                    child_ctx.is_inl_probe_child || index_of_inl_probe_child == Some(i);
+                child_idxs.push(self.flatten_recursively(
+                    FlatOrigin::Plan(child),
+                    child_ctx.clone(),
+                    target,
+                ));
             }
         }
 
@@ -404,7 +438,11 @@ impl<'a> FlatPhysicalPlan<'a> {
                 child_ctx.label = Empty;
                 child_ctx.is_last_child = true;
                 if let Some(child) = reader.table_plan.as_deref() {
-                    child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx, target));
+                    child_idxs.push(self.flatten_recursively(
+                        FlatOrigin::Plan(child),
+                        child_ctx,
+                        target,
+                    ));
                 }
             }
             PhysicalPlan::IndexReader(reader) => {
@@ -414,7 +452,11 @@ impl<'a> FlatPhysicalPlan<'a> {
                 child_ctx.label = Empty;
                 child_ctx.is_last_child = true;
                 if let Some(child) = reader.index_plan.as_deref() {
-                    child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx, target));
+                    child_idxs.push(self.flatten_recursively(
+                        FlatOrigin::Plan(child),
+                        child_ctx,
+                        target,
+                    ));
                 }
             }
             PhysicalPlan::IndexLookUpReader(reader) => {
@@ -424,14 +466,22 @@ impl<'a> FlatPhysicalPlan<'a> {
                 child_ctx.label = BuildSide;
                 child_ctx.is_last_child = false;
                 if let Some(child) = reader.index_plan.as_deref() {
-                    child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx.clone(), target));
+                    child_idxs.push(self.flatten_recursively(
+                        FlatOrigin::Plan(child),
+                        child_ctx.clone(),
+                        target,
+                    ));
                 }
                 child_ctx.label = ProbeSide;
                 child_ctx.is_last_child = true;
                 // The index lookup child signal.
                 child_ctx.is_inl_probe_child = true;
                 if let Some(child) = reader.table_plan.as_deref() {
-                    child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx, target));
+                    child_idxs.push(self.flatten_recursively(
+                        FlatOrigin::Plan(child),
+                        child_ctx,
+                        target,
+                    ));
                 }
             }
             PhysicalPlan::IndexMergeReader(reader) => {
@@ -442,21 +492,33 @@ impl<'a> FlatPhysicalPlan<'a> {
                 for (i, child) in reader.partial_plans_raw.iter().enumerate() {
                     child_ctx.label = BuildSide;
                     child_ctx.is_last_child = !has_probe && i == reader.partial_plans_raw.len() - 1;
-                    child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx.clone(), target));
+                    child_idxs.push(self.flatten_recursively(
+                        FlatOrigin::Plan(child),
+                        child_ctx.clone(),
+                        target,
+                    ));
                 }
                 if let Some(child) = reader.table_plan.as_deref() {
                     child_ctx.label = ProbeSide;
                     child_ctx.is_last_child = true;
                     // The index merge child signal.
                     child_ctx.is_inl_probe_child = true;
-                    child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx, target));
+                    child_idxs.push(self.flatten_recursively(
+                        FlatOrigin::Plan(child),
+                        child_ctx,
+                        target,
+                    ));
                 }
             }
             PhysicalPlan::ShuffleReceiver(receiver) => {
                 child_ctx.is_root = true;
                 child_ctx.label = Empty;
                 child_ctx.is_last_child = true;
-                child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(&receiver.data_source), child_ctx, target));
+                child_idxs.push(self.flatten_recursively(
+                    FlatOrigin::Plan(&receiver.data_source),
+                    child_ctx,
+                    target,
+                ));
             }
             PhysicalPlan::CTE(_) => {
                 // A CTE executed in TiDB has no producer and consumer of its
@@ -477,17 +539,29 @@ impl<'a> FlatPhysicalPlan<'a> {
                 let no_triggers = root.fk_triggers.is_empty();
                 if let Some(child) = root.select_plan.as_deref() {
                     child_ctx.is_last_child = root.full_update_inner.is_none() && no_triggers;
-                    child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx.clone(), target));
+                    child_idxs.push(self.flatten_recursively(
+                        FlatOrigin::Plan(child),
+                        child_ctx.clone(),
+                        target,
+                    ));
                 }
                 if let Some(child) = root.full_update_inner.as_deref() {
                     child_ctx.is_last_child = no_triggers;
-                    child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(child), child_ctx.clone(), target));
+                    child_idxs.push(self.flatten_recursively(
+                        FlatOrigin::Plan(child),
+                        child_ctx.clone(),
+                        target,
+                    ));
                 }
                 for (i, trigger) in root.fk_triggers.iter().enumerate() {
                     child_ctx.is_root = true;
                     child_ctx.label = Empty;
                     child_ctx.is_last_child = i == root.fk_triggers.len() - 1;
-                    child_idxs.push(self.flatten_recursively(FlatOrigin::FkTrigger(trigger), child_ctx.clone(), target));
+                    child_idxs.push(self.flatten_recursively(
+                        FlatOrigin::FkTrigger(trigger),
+                        child_ctx.clone(),
+                        target,
+                    ));
                 }
             }
             _ => {}
@@ -495,11 +569,19 @@ impl<'a> FlatPhysicalPlan<'a> {
     }
 
     /// Go `flattenCTERecursively`.
-    fn flatten_cte_recursively(&mut self, cte_plan: &'a PhysicalPlan, info: OperatorCtx, target: &mut FlatPlanTree<'a>) {
+    fn flatten_cte_recursively(
+        &mut self,
+        cte_plan: &'a PhysicalPlan,
+        info: OperatorCtx,
+        target: &mut FlatPlanTree<'a>,
+    ) {
         let PhysicalPlan::CTE(cte) = cte_plan else {
             return;
         };
-        target.push(Self::flatten_single(FlatOrigin::CteDefinition(cte_plan), &info));
+        target.push(Self::flatten_single(
+            FlatOrigin::CteDefinition(cte_plan),
+            &info,
+        ));
         let idx = target.len() - 1;
         let mut child_info = OperatorCtx {
             depth: info.depth + 1,
@@ -511,11 +593,19 @@ impl<'a> FlatPhysicalPlan<'a> {
             is_last_child: cte.recur_plan.is_none(),
             is_inl_probe_child: false,
         };
-        let mut child_idxs = vec![self.flatten_recursively(FlatOrigin::Plan(&cte.seed_plan), child_info.clone(), target)];
+        let mut child_idxs = vec![self.flatten_recursively(
+            FlatOrigin::Plan(&cte.seed_plan),
+            child_info.clone(),
+            target,
+        )];
         if let Some(recursive) = cte.recur_plan.as_deref() {
             child_info.label = FlatOperatorLabel::RecursivePart;
             child_info.is_last_child = true;
-            child_idxs.push(self.flatten_recursively(FlatOrigin::Plan(recursive), child_info, target));
+            child_idxs.push(self.flatten_recursively(
+                FlatOrigin::Plan(recursive),
+                child_info,
+                target,
+            ));
         }
         target[idx].children_idx = child_idxs;
     }
@@ -527,7 +617,10 @@ impl<'a> FlatPhysicalPlan<'a> {
         info: OperatorCtx,
         target: &mut FlatPlanTree<'a>,
     ) {
-        target.push(Self::flatten_single(FlatOrigin::ScalarSubquery(subquery), &info));
+        target.push(Self::flatten_single(
+            FlatOrigin::ScalarSubquery(subquery),
+            &info,
+        ));
         let idx = target.len() - 1;
         let child_info = OperatorCtx {
             depth: info.depth + 1,
@@ -539,7 +632,8 @@ impl<'a> FlatPhysicalPlan<'a> {
             is_last_child: true,
             is_inl_probe_child: false,
         };
-        let child = self.flatten_recursively(FlatOrigin::Plan(&subquery.physical), child_info, target);
+        let child =
+            self.flatten_recursively(FlatOrigin::Plan(&subquery.physical), child_info, target);
         target[idx].children_idx = vec![child];
     }
 }

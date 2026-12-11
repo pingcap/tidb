@@ -18,7 +18,9 @@ fn setup(session: &mut Session) {
              b int as (a * 2) stored, check (b >= 0))",
         )
         .unwrap();
-    session.run("insert into t (id, a) values (1, 5), (2, 3)").unwrap();
+    session
+        .run("insert into t (id, a) values (1, 5), (2, 3)")
+        .unwrap();
 }
 
 #[test]

@@ -32,13 +32,13 @@ use tidb_domain::ru_stats::{
     Consumption, DailyRuStats, GroupRuStats, ResourceGroupInfo, ResourceGroupWithRuStats, RuStats,
     RuStatsDeps, RuStatsError, RuStatsWriter,
 };
-use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
-use tidb_meta::transaction::Mutator;
-use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
 use tidb_kv::{
     run_in_new_txn, NewTxnStorage, NewTxnTransaction, RequestSource, RunInNewTxnContext,
     INTERNAL_TXN_OTHERS,
 };
+use tidb_meta::transaction::Mutator;
+use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
+use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
 
 use super::{Domain, UsageWorkerStop};
 
@@ -194,16 +194,11 @@ where
                 explicit_source_type: String::new(),
             }),
         };
-        run_in_new_txn(
-            &context,
-            &mut storage,
-            true,
-            |transaction| {
-                Mutator::new(&mut *transaction)
-                    .set_ru_stats(Some(&stored))
-                    .map_err(MetaTxnError::from)
-            },
-        )
+        run_in_new_txn(&context, &mut storage, true, |transaction| {
+            Mutator::new(&mut *transaction)
+                .set_ru_stats(Some(&stored))
+                .map_err(MetaTxnError::from)
+        })
         .map_err(|error| RuStatsError::Other(error.to_string()))
     }
 
@@ -280,8 +275,10 @@ fn domain_to_meta(stats: &RuStats) -> tidb_meta::transaction::RuStats {
                                 sql_layer_cpu_time_ms: consumption.sql_layer_cpu_time_ms,
                                 kv_read_rpc_count: consumption.kv_read_rpc_count,
                                 kv_write_rpc_count: consumption.kv_write_rpc_count,
-                                read_cross_az_traffic_bytes: consumption.read_cross_az_traffic_bytes,
-                                write_cross_az_traffic_bytes: consumption.write_cross_az_traffic_bytes,
+                                read_cross_az_traffic_bytes: consumption
+                                    .read_cross_az_traffic_bytes,
+                                write_cross_az_traffic_bytes: consumption
+                                    .write_cross_az_traffic_bytes,
                                 tikv_ru_v2: consumption.tikv_ru_v2,
                                 tidb_ru_v2: consumption.tidb_ru_v2,
                                 tiflash_ru_v2: consumption.tiflash_ru_v2,
@@ -409,10 +406,16 @@ mod tests {
             "the instants survive"
         );
         let offsets = |stats: &RuStats| {
-            [&stats.latest, &stats.previous]
-                .map(|day| day.as_ref().map(|day| day.end_time.offset().local_minus_utc()))
+            [&stats.latest, &stats.previous].map(|day| {
+                day.as_ref()
+                    .map(|day| day.end_time.offset().local_minus_utc())
+            })
         };
-        assert_eq!(offsets(&restored), [Some(-7 * 3600), Some(-7 * 3600)], "the offsets survive");
+        assert_eq!(
+            offsets(&restored),
+            [Some(-7 * 3600), Some(-7 * 3600)],
+            "the offsets survive"
+        );
         let groups = |stats: &RuStats| {
             [&stats.latest, &stats.previous].map(|day| day.as_ref().unwrap().stats.clone())
         };

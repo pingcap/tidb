@@ -14,9 +14,7 @@
 
 //! `pkg/expression/builtin_math.go`: the math function classes.
 
-use crate::builtin::{
-    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass,
-};
+use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
 use crate::expression::Expression;
 use crate::wrap_cast::type_of;
 use crate::EvalError;
@@ -168,8 +166,13 @@ impl FunctionClass for RoundFunctionClass {
         let arg_tp = int_decimal_or_real(&args[0]);
         let arg_tps = [arg_tp, EvalType::Int];
         let with_frac = args.len() > 1;
-        let mut bf =
-            new_base_builtin_func_with_tp(ctx, "round", args, arg_tp, &arg_tps[..=usize::from(with_frac)])?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            "round",
+            args,
+            arg_tp,
+            &arg_tps[..=usize::from(with_frac)],
+        )?;
         // Go reads `args[0]` after `newBaseBuiltinFuncWithTp` cast it in place.
         let arg_field_tp = type_of(&bf.args[0]);
         if arg_field_tp.has_flag(FieldTypeFlags::UNSIGNED) {
@@ -178,13 +181,17 @@ impl FunctionClass for RoundFunctionClass {
         if arg_tp == EvalType::Decimal {
             bf.tp.set_flen_under_limit(arg_field_tp.flen());
             bf.tp
-                .set_decimal_under_limit(calculate_decimal_4_round_and_truncate(ctx, &bf.args, arg_tp));
+                .set_decimal_under_limit(calculate_decimal_4_round_and_truncate(
+                    ctx, &bf.args, arg_tp,
+                ));
             if bf.tp.decimal() != UNSPECIFIED_LENGTH {
                 if arg_field_tp.decimal() != UNSPECIFIED_LENGTH {
                     let decimal_delta = bf.tp.decimal() - arg_field_tp.decimal();
-                    bf.tp.set_flen_under_limit(bf.tp.flen() + decimal_delta.max(0));
+                    bf.tp
+                        .set_flen_under_limit(bf.tp.flen() + decimal_delta.max(0));
                 } else {
-                    bf.tp.set_flen_under_limit(arg_field_tp.flen() + bf.tp.decimal());
+                    bf.tp
+                        .set_flen_under_limit(arg_field_tp.flen() + bf.tp.decimal());
                 }
             }
         }
@@ -296,7 +303,13 @@ impl FunctionClass for CeilFunctionClass {
         args: Vec<Expression>,
     ) -> Result<BaseBuiltinFunc, EvalError> {
         use ScalarFuncSig::{CeilDecToDec, CeilDecToInt, CeilIntToDec, CeilIntToInt, CeilReal};
-        let sigs = [CeilIntToInt, CeilIntToDec, CeilDecToInt, CeilDecToDec, CeilReal];
+        let sigs = [
+            CeilIntToInt,
+            CeilIntToDec,
+            CeilDecToInt,
+            CeilDecToDec,
+            CeilReal,
+        ];
         floor_or_ceil(ctx, self.func_name, args, sigs)
     }
 }
@@ -310,8 +323,16 @@ impl FunctionClass for FloorFunctionClass {
         ctx: &dyn BuildContext,
         args: Vec<Expression>,
     ) -> Result<BaseBuiltinFunc, EvalError> {
-        use ScalarFuncSig::{FloorDecToDec, FloorDecToInt, FloorIntToDec, FloorIntToInt, FloorReal};
-        let sigs = [FloorIntToInt, FloorIntToDec, FloorDecToInt, FloorDecToDec, FloorReal];
+        use ScalarFuncSig::{
+            FloorDecToDec, FloorDecToInt, FloorIntToDec, FloorIntToInt, FloorReal,
+        };
+        let sigs = [
+            FloorIntToInt,
+            FloorIntToDec,
+            FloorDecToInt,
+            FloorDecToDec,
+            FloorReal,
+        ];
         floor_or_ceil(ctx, "floor", args, sigs)
     }
 }
@@ -329,8 +350,13 @@ impl FunctionClass for LogFunctionClass {
     ) -> Result<BaseBuiltinFunc, EvalError> {
         let arg_tps = [EvalType::Real; 2];
         let args_len = args.len();
-        let mut bf =
-            new_base_builtin_func_with_tp(ctx, self.func_name, args, EvalType::Real, &arg_tps[..args_len])?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.func_name,
+            args,
+            EvalType::Real,
+            &arg_tps[..args_len],
+        )?;
         bf.pb_code = if args_len == 1 {
             ScalarFuncSig::Log1Arg
         } else {
@@ -356,13 +382,16 @@ impl FunctionClass for RandFunctionClass {
         // Go checks `args[0].(*Constant)` after `newBaseBuiltinFuncWithTp`
         // wrapped it in place with its cast to INT.
         let constant_seed = matches!(bf.args.first(), Some(Expression::Constant(_)));
-        bf.pb_code = if args_len == 0 { ScalarFuncSig::Rand }
-            else if constant_seed {
-                let value = ctx.eval_constant(&bf.args[0])?;
-                let seed = crate::arg_eval_type::eval_int(&value)?.unwrap_or(0);
-                bf.sig = crate::builtin::SigFields::Rand { seed };
-                ScalarFuncSig::Rand
-            } else { ScalarFuncSig::RandWithSeedFirstGen };
+        bf.pb_code = if args_len == 0 {
+            ScalarFuncSig::Rand
+        } else if constant_seed {
+            let value = ctx.eval_constant(&bf.args[0])?;
+            let seed = crate::arg_eval_type::eval_int(&value)?.unwrap_or(0);
+            bf.sig = crate::builtin::SigFields::Rand { seed };
+            ScalarFuncSig::Rand
+        } else {
+            ScalarFuncSig::RandWithSeedFirstGen
+        };
         Ok(bf)
     }
 }
@@ -418,8 +447,13 @@ impl FunctionClass for AtanFunctionClass {
     ) -> Result<BaseBuiltinFunc, EvalError> {
         let arg_tps = [EvalType::Real; 2];
         let args_len = args.len();
-        let mut bf =
-            new_base_builtin_func_with_tp(ctx, self.func_name, args, EvalType::Real, &arg_tps[..args_len])?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.func_name,
+            args,
+            EvalType::Real,
+            &arg_tps[..args_len],
+        )?;
         bf.pb_code = if args_len == 1 {
             ScalarFuncSig::Atan1Arg
         } else {
@@ -465,9 +499,12 @@ impl FunctionClass for TruncateFunctionClass {
         let arg_field_tp = type_of(&bf.args[0]);
         if arg_tp == EvalType::Decimal {
             bf.tp
-                .set_decimal_under_limit(calculate_decimal_4_round_and_truncate(ctx, &bf.args, arg_tp));
-            bf.tp
-                .set_flen_under_limit(arg_field_tp.flen() - arg_field_tp.decimal() + bf.tp.decimal());
+                .set_decimal_under_limit(calculate_decimal_4_round_and_truncate(
+                    ctx, &bf.args, arg_tp,
+                ));
+            bf.tp.set_flen_under_limit(
+                arg_field_tp.flen() - arg_field_tp.decimal() + bf.tp.decimal(),
+            );
         }
         let unsigned = arg_field_tp.has_flag(FieldTypeFlags::UNSIGNED);
         if unsigned {

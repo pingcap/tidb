@@ -29,7 +29,10 @@ fn table_id(session: &mut Session, name: &str) -> i64 {
 }
 
 /// `(is_index, hist_id) -> version` of the table's statistics.
-fn stats_versions(session: &mut Session, table_id: i64) -> std::collections::BTreeMap<(String, String), String> {
+fn stats_versions(
+    session: &mut Session,
+    table_id: i64,
+) -> std::collections::BTreeMap<(String, String), String> {
     displayed(rows(
         session,
         &format!("select is_index, hist_id, version from mysql.stats_histograms where table_id = {table_id}"),
@@ -62,7 +65,10 @@ fn add_index_and_modify_column_analyze_the_table_like_go() {
     rows(&mut tk, "CREATE DATABASE IF NOT EXISTS test");
     rows(&mut tk, "use test");
     rows(&mut tk, "set @@tidb_stats_update_during_ddl = 1");
-    rows(&mut tk, "create table t(a int NOT NULL DEFAULT 10, b int, index idx_b(b))");
+    rows(
+        &mut tk,
+        "create table t(a int NOT NULL DEFAULT 10, b int, index idx_b(b))",
+    );
     for i in 0..50 {
         rows(&mut tk, &format!("insert into t values ({i}, {i})"));
     }
@@ -72,7 +78,9 @@ fn add_index_and_modify_column_analyze_the_table_like_go() {
     let idx_b = index_id(&mut tk, "t", "idx_b");
     let (a, b) = (column_id(&mut tk, t, 1), column_id(&mut tk, t, 2));
     let versions = stats_versions(&mut tk, t);
-    let version = |versions: &std::collections::BTreeMap<(String, String), String>, is_index: &str, id: &str| {
+    let version = |versions: &std::collections::BTreeMap<(String, String), String>,
+                   is_index: &str,
+                   id: &str| {
         versions
             .get(&(is_index.to_owned(), id.to_owned()))
             .cloned()
@@ -106,7 +114,10 @@ fn add_index_and_modify_column_analyze_the_table_like_go() {
         .clone();
     assert_eq!(a2, "1");
     let col_b_stats_ver2 = version(&versions, "0", &b);
-    assert_ne!(col_b_stats_ver2, col_a_stats_ver, "MODIFY COLUMN analyzed the table again");
+    assert_ne!(
+        col_b_stats_ver2, col_a_stats_ver,
+        "MODIFY COLUMN analyzed the table again"
+    );
     assert_eq!(version(&versions, "1", &idx), col_b_stats_ver2);
     assert_eq!(version(&versions, "1", &idx_b), col_b_stats_ver2);
 
@@ -165,10 +176,19 @@ fn analyze_after_add_index_quotes_identifiers_like_go() {
     let (db_name, table_name) = ("db`name", "table`name");
     let (quoted_db, quoted_table) = (quote_ident(db_name), quote_ident(table_name));
     rows(&mut tk, &format!("create database {quoted_db}"));
-    rows(&mut tk, &format!("create table {quoted_db}.{quoted_table} (id int)"));
-    rows(&mut tk, &format!("insert into {quoted_db}.{quoted_table} values (1)"));
+    rows(
+        &mut tk,
+        &format!("create table {quoted_db}.{quoted_table} (id int)"),
+    );
+    rows(
+        &mut tk,
+        &format!("insert into {quoted_db}.{quoted_table} values (1)"),
+    );
     rows(&mut tk, "delete from mysql.analyze_jobs");
-    rows(&mut tk, &format!("alter table {quoted_db}.{quoted_table} add index idx_id (id)"));
+    rows(
+        &mut tk,
+        &format!("alter table {quoted_db}.{quoted_table} add index idx_id (id)"),
+    );
     assert_eq!(
         displayed(rows(
             &mut tk,

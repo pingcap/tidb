@@ -105,7 +105,10 @@ pub fn default_backup_config(config: Config) -> BackupConfig {
         use_checkpoint: true,
         replica_read_label: BTreeMap::new(),
         table_concurrency: crate::backup::schema::DEFAULT_SCHEMA_CONCURRENCY,
-        compression_config: CompressionConfig { compression_type: CompressionType::Zstd, compression_level: 0 },
+        compression_config: CompressionConfig {
+            compression_type: CompressionType::Zstd,
+            compression_level: 0,
+        },
     }
 }
 
@@ -210,7 +213,10 @@ impl BackupConfig {
             cipher.push(format!("\"cipher_type\":{}", c.cipher_info.cipher_type));
         }
         if !c.cipher_info.cipher_key.is_empty() {
-            cipher.push(format!("\"cipher_key\":{}", gojson::bytes(&c.cipher_info.cipher_key)));
+            cipher.push(format!(
+                "\"cipher_key\":{}",
+                gojson::bytes(&c.cipher_info.cipher_key)
+            ));
         }
         format!(
             "{{\"last-backup-ts\":{},\"ignore-stats\":{},\"use-checkpoint\":{},\"s3\":{s3_json},\"gcs\":{gcs_json},\"azblob\":{az_json},\"storage\":{},\"pd\":{},\"send-credentials-to-tikv\":{},\"no-credentials\":{},\"filter-strings\":{},\"cipher\":{{{}}},\"keyspace-name\":{}}}",
@@ -238,16 +244,24 @@ const BR_REQUEST_SOURCE: &str = "internal_br_br";
 
 /// Go `getProgressCountOfRanges`: the regions of the ranges, or the ranges
 /// themselves past a thousand of them.
-fn get_progress_count_of_ranges(ctx: &Context, mgr: &Mgr, ranges: &[KeyRange]) -> Result<(i64, ProgressUnit)> {
+fn get_progress_count_of_ranges(
+    ctx: &Context,
+    mgr: &Mgr,
+    ranges: &[KeyRange],
+) -> Result<(i64, ProgressUnit)> {
     if ranges.len() > 1000 {
         return Ok((ranges.len() as i64, ProgressUnit::Range));
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/task/progress-call-back").is_some() && ranges.len() > 100 {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/task/progress-call-back").is_some()
+        && ranges.len() > 100
+    {
         return Ok((ranges.len() as i64, ProgressUnit::Range));
     }
     let mut approximate_regions = 0;
     for r in ranges {
-        approximate_regions += mgr.pd_controller.get_region_count(ctx, &r.start_key, &r.end_key)?;
+        approximate_regions += mgr
+            .pd_controller
+            .get_region_count(ctx, &r.start_key, &r.end_key)?;
     }
     crate::summary::collect_int("backup total regions", approximate_regions);
     Ok((approximate_regions, ProgressUnit::Region))
@@ -289,7 +303,12 @@ pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupCon
 }
 
 #[allow(clippy::too_many_lines)]
-fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupConfig) -> Result<()> {
+fn run_backup_inner(
+    c: &Context,
+    g: &dyn Glue,
+    cmd_name: &str,
+    cfg: &mut BackupConfig,
+) -> Result<()> {
     let mut defers = Defers::default();
     let (ctx, cancel) = Context::with_cancel_cause(c);
     {
@@ -299,15 +318,28 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
 
     let is_incremental_backup = cfg.last_backup_ts > 0;
     let skip_checksum = !cfg.config.checksum || is_incremental_backup;
-    let u = tidb_objstore::parse_backend(&cfg.config.storage, Some(&cfg.config.backend_options)).map_err(errors::errorf)?;
-    if matches!(u.backend, Some(tidb_proto::backup::storage_backend::Backend::Noop(_))) {
-        tidb_log::info("since noop external storage is used, turn off checkpoint mode", &[]);
+    let u = tidb_objstore::parse_backend(&cfg.config.storage, Some(&cfg.config.backend_options))
+        .map_err(errors::errorf)?;
+    if matches!(
+        u.backend,
+        Some(tidb_proto::backup::storage_backend::Backend::Noop(_))
+    ) {
+        tidb_log::info(
+            "since noop external storage is used, turn off checkpoint mode",
+            &[],
+        );
         cfg.use_checkpoint = false;
     }
     let skip_stats = cfg.ignore_stats;
     // The domain is needed only for the statistics.
     let need_domain = !skip_stats;
-    let mgr = Arc::new(super::common::new_mgr(&ctx, g, &cfg.config, need_domain, VersionCheckerType::Normal)?);
+    let mgr = Arc::new(super::common::new_mgr(
+        &ctx,
+        g,
+        &cfg.config,
+        need_domain,
+        VersionCheckerType::Normal,
+    )?);
     {
         let mgr = Arc::clone(&mgr);
         defers.push(move || mgr.close());
@@ -321,14 +353,25 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
             cfg.use_checkpoint = false;
         }
     }
-    let stats_handle = if skip_stats { None } else { mgr.get_domain().cloned() };
+    let stats_handle = if skip_stats {
+        None
+    } else {
+        mgr.get_domain().cloned()
+    };
 
     let mut new_collation_enable = String::new();
     g.use_one_shot_session(!need_domain, &mut |se| {
-        new_collation_enable = se.get_global_variable(crate::utils::misc::TIDB_NEW_COLLATION_ENABLED)?;
+        new_collation_enable =
+            se.get_global_variable(crate::utils::misc::TIDB_NEW_COLLATION_ENABLED)?;
         tidb_log::info(
-            &format!("get {} config from mysql.tidb table", crate::utils::misc::TIDB_NEW_COLLATION_ENABLED),
-            &[Field::new(crate::utils::misc::TIDB_NEW_COLLATION_ENABLED, Value::Str(new_collation_enable.clone()))],
+            &format!(
+                "get {} config from mysql.tidb table",
+                crate::utils::misc::TIDB_NEW_COLLATION_ENABLED
+            ),
+            &[Field::new(
+                crate::utils::misc::TIDB_NEW_COLLATION_ENABLED,
+                Value::Str(new_collation_enable.clone()),
+            )],
         );
         Ok(())
     })?;
@@ -352,14 +395,21 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
     client.set_lock_file(&ctx)?;
     if cfg.use_checkpoint && cfg.gc_ttl == gc::DEFAULT_BR_GC_SAFE_POINT_TTL {
         cfg.gc_ttl = gc::DEFAULT_CHECKPOINT_GC_SAFE_POINT_TTL;
-        tidb_log::info("use checkpoint's default GC TTL", &[Field::new("GC TTL", Value::I64(cfg.gc_ttl))]);
+        tidb_log::info(
+            "use checkpoint's default GC TTL",
+            &[Field::new("GC TTL", Value::I64(cfg.gc_ttl))],
+        );
     }
     client.set_gc_ttl(cfg.gc_ttl);
 
     let backup_ts = client.get_ts(&ctx, cfg.time_ago, cfg.backup_ts)?;
     g.record("BackupTS", backup_ts);
     let safe_point_id = client.get_safe_point_id();
-    let mut sp = BrServiceSafePoint { backup_ts, ttl: client.get_gc_ttl(), id: safe_point_id.clone() };
+    let mut sp = BrServiceSafePoint {
+        backup_ts,
+        ttl: client.get_gc_ttl(),
+        id: safe_point_id.clone(),
+    };
     // An incremental backup keeps the last backup's TS.
     if is_incremental_backup {
         sp.backup_ts = cfg.last_backup_ts;
@@ -380,7 +430,10 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
             // A checkpoint backup that did not finish keeps its safe point
             // for the next attempt.
             if use_checkpoint && !removable.load(Ordering::SeqCst) {
-                tidb_log::info("skip removing gc-safepoint keeper for next retry", &[Field::new("gc-id", Value::Str(sp.id.clone()))]);
+                tidb_log::info(
+                    "skip removing gc-safepoint keeper for next retry",
+                    &[Field::new("gc-id", Value::Str(sp.id.clone()))],
+                );
                 return;
             }
             tidb_log::info("start to remove gc-safepoint keeper", &[]);
@@ -397,7 +450,8 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
             tidb_log::info("finish removing gc-safepoint keeper", &[]);
         });
     }
-    let keeper = gc::start_service_safe_point_keeper(&cctx, sp.clone(), Arc::clone(mgr.get_gc_manager()))?;
+    let keeper =
+        gc::start_service_safe_point_keeper(&cctx, sp.clone(), Arc::clone(mgr.get_gc_manager()))?;
     {
         // Go's keeper panics the process when the GC safe point passes the
         // backup; here the task is cancelled with that error.
@@ -415,7 +469,10 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
         let ctx = ctx.clone();
         defers.push(move || {
             let ctx = if ctx.err().is_some() {
-                tidb_log::warn("context canceled, doing clean work with background context", &[]);
+                tidb_log::warn(
+                    "context canceled, doing clean work with background context",
+                    &[],
+                );
                 Context::background()
             } else {
                 ctx
@@ -476,7 +533,10 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
         m.new_collations_enabled = new_collation_enable.clone();
         m.api_version = api_version;
     });
-    tidb_log::info("get placement policies", &[Field::new("count", Value::I64(policies.len() as i64))]);
+    tidb_log::info(
+        "get placement policies",
+        &[Field::new("count", Value::I64(policies.len() as i64))],
+    );
     if !policies.is_empty() {
         metawriter.update(|m| m.policies = policies);
     }
@@ -484,7 +544,10 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
     if ranges.is_empty() && schemas.as_ref().is_none_or(|s| s.is_empty()) {
         tidb_log::warn(
             "Nothing to backup, maybe connected to cluster for restoring",
-            &[Field::new("PD address", Value::Str(cfg.config.pd.join(",")))],
+            &[Field::new(
+                "PD address",
+                Value::Str(cfg.config.pd.join(",")),
+            )],
         );
         metawriter.flush_backup_meta(&ctx).map_err(errors::errorf)?;
         keeper_removable.store(true, Ordering::SeqCst);
@@ -495,43 +558,79 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
     if is_incremental_backup {
         if backup_ts <= cfg.last_backup_ts {
             tidb_log::error("LastBackupTS is larger or equal to current TS", &[]);
-            return Err(errors::annotate(errors::new(&ERR_INVALID_ARGUMENT), "LastBackupTS is larger or equal to current TS"));
+            return Err(errors::annotate(
+                errors::new(&ERR_INVALID_ARGUMENT),
+                "LastBackupTS is larger or equal to current TS",
+            ));
         }
-        gc::check_gc_safe_point(&ctx, mgr.get_gc_manager().as_ref(), cfg.last_backup_ts).inspect_err(|err| {
-            tidb_log::error("Check gc safepoint for last backup ts failed", &[Field::new("error", Value::Str(err.to_string()))]);
-        })?;
+        gc::check_gc_safe_point(&ctx, mgr.get_gc_manager().as_ref(), cfg.last_backup_ts)
+            .inspect_err(|err| {
+                tidb_log::error(
+                    "Check gc safepoint for last backup ts failed",
+                    &[Field::new("error", Value::Str(err.to_string()))],
+                );
+            })?;
         mw(&mut metawriter).start_write_metas_async(&ctx, AppendOp::Ddl);
-        crate::backup::client::write_backup_ddl_jobs(&metawriter, g, mgr.get_storage(), cfg.last_backup_ts, backup_ts, need_domain)?;
-        mw(&mut metawriter).finish_write_metas(&ctx, AppendOp::Ddl).map_err(errors::errorf)?;
+        crate::backup::client::write_backup_ddl_jobs(
+            &metawriter,
+            g,
+            mgr.get_storage(),
+            cfg.last_backup_ts,
+            backup_ts,
+            need_domain,
+        )?;
+        mw(&mut metawriter)
+            .finish_write_metas(&ctx, AppendOp::Ddl)
+            .map_err(errors::errorf)?;
     }
 
     crate::summary::collect_int("backup total ranges", ranges.len() as i64);
     let (progress_total_count, progress_unit) = get_progress_count_of_ranges(&ctx, &mgr, &ranges)?;
-    let update_ch = g.start_progress(&ctx, cmd_name, progress_total_count, !cfg.config.log_progress);
+    let update_ch = g.start_progress(
+        &ctx,
+        cmd_name,
+        progress_total_count,
+        !cfg.config.log_progress,
+    );
     let progress_call_back: Arc<dyn Fn(ProgressUnit) + Send + Sync> = {
         let update_ch = Arc::clone(&update_ch);
         let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
         Arc::new(move |unit: ProgressUnit| {
             if unit == progress_unit {
                 update_ch.inc();
-                tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/task/progress-call-back", |v| {
-                    tidb_log::info("failpoint progress-call-back injected", &[]);
-                    let n = count.fetch_add(1, Ordering::SeqCst) + 1;
-                    let file = v.string();
-                    if !file.is_empty() {
-                        use std::io::Write as _;
-                        match std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&file) {
-                            Ok(mut f) => {
-                                if let Err(err) = writeln!(f, "{}:{n}", progress_unit.as_str()) {
-                                    tidb_log::warn("failed to write data to file", &[Field::new("error", Value::Str(err.to_string()))]);
+                tidb_failpoint::inject(
+                    "github.com/pingcap/tidb/br/pkg/task/progress-call-back",
+                    |v| {
+                        tidb_log::info("failpoint progress-call-back injected", &[]);
+                        let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+                        let file = v.string();
+                        if !file.is_empty() {
+                            use std::io::Write as _;
+                            match std::fs::OpenOptions::new()
+                                .create(true)
+                                .write(true)
+                                .truncate(false)
+                                .open(&file)
+                            {
+                                Ok(mut f) => {
+                                    if let Err(err) = writeln!(f, "{}:{n}", progress_unit.as_str())
+                                    {
+                                        tidb_log::warn(
+                                            "failed to write data to file",
+                                            &[Field::new("error", Value::Str(err.to_string()))],
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    tidb_log::warn(
+                                        "failed to create file",
+                                        &[Field::new("error", Value::Str(err.to_string()))],
+                                    );
                                 }
                             }
-                            Err(err) => {
-                                tidb_log::warn("failed to create file", &[Field::new("error", Value::Str(err.to_string()))]);
-                            }
                         }
-                    }
-                });
+                    },
+                );
             }
         })
     };
@@ -542,17 +641,20 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
     // The checkpoint cleanup runs first of the deferred steps, as Go's last
     // `defer`; the client is borrowed until then.
     let result = (|| -> Result<()> {
-        tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/task/s3-outage-during-writing-file", |v| {
-            tidb_log::info(
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/br/pkg/task/s3-outage-during-writing-file",
+            |v| {
+                tidb_log::info(
                 "failpoint s3-outage-during-writing-file injected, process will sleep for 5s and notify the shell to kill s3 service.",
                 &[],
             );
-            let file = v.string();
-            if !file.is_empty() {
-                let _ = std::fs::File::create(file);
-            }
-            std::thread::sleep(Duration::from_secs(5));
-        });
+                let file = v.string();
+                if !file.is_empty() {
+                    let _ = std::fs::File::create(file);
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            },
+        );
 
         mw(&mut metawriter).start_write_metas_async(&ctx, AppendOp::DataFile);
         let checksum_map = client.backup_ranges(
@@ -567,9 +669,15 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
         )?;
         // The backup has finished.
         update_ch.close();
-        mw(&mut metawriter).finish_write_metas(&ctx, AppendOp::DataFile).map_err(errors::errorf)?;
+        mw(&mut metawriter)
+            .finish_write_metas(&ctx, AppendOp::DataFile)
+            .map_err(errors::errorf)?;
 
-        let checksum_progress = if checksum_map.is_empty() { 0 } else { schemas.as_ref().map_or(0, |s| s.len() as i64) };
+        let checksum_progress = if checksum_map.is_empty() {
+            0
+        } else {
+            schemas.as_ref().map_or(0, |s| s.len() as i64)
+        };
         if skip_checksum {
             if is_incremental_backup {
                 tidb_log::info("Skip fast checksum in incremental backup", &[]);
@@ -577,7 +685,12 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
                 tidb_log::info("Skip fast checksum", &[]);
             }
         }
-        let update_ch = g.start_progress(&ctx, "Checksum", checksum_progress, !cfg.config.log_progress);
+        let update_ch = g.start_progress(
+            &ctx,
+            "Checksum",
+            checksum_progress,
+            !cfg.config.log_progress,
+        );
         if let Some(schemas) = schemas.as_ref().filter(|s| !s.is_empty()) {
             let schemas_concurrency = cfg.table_concurrency.min(schemas.len());
             let domain = mgr.get_domain().cloned().or_else(|| g.get_domain().ok());
@@ -615,7 +728,10 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
         if keeper_removable.load(Ordering::SeqCst) {
             tidb_log::info("start to remove checkpoint data for backup", &[]);
             client.wait_for_finish_checkpoint(&ctx, false);
-            match crate::checkpoint::backup::remove_checkpoint_data_for_backup(&ctx, client.get_storage()) {
+            match crate::checkpoint::backup::remove_checkpoint_data_for_backup(
+                &ctx,
+                client.get_storage(),
+            ) {
                 Ok(()) => tidb_log::info("the checkpoint data for backup is removed.", &[]),
                 Err(err) => tidb_log::warn(
                     "failed to remove checkpoint data for backup",

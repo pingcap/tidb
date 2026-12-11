@@ -28,7 +28,6 @@
 use tidb_jemalloc as _;
 mod admin;
 mod analyze;
-pub mod parser_errors;
 pub mod arena;
 pub mod auth;
 mod binding;
@@ -44,6 +43,7 @@ mod load_data;
 mod masking;
 mod misc;
 mod mview;
+pub mod parser_errors;
 mod placement;
 mod prec;
 mod privilege;
@@ -65,8 +65,8 @@ use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 
 use tidb_ast::{
-    AdminStmt, DdlStmt, ExplainForStmt, ExplainStmt, ExplainTarget, Expr,
-    PlanReplayerStmt, PlanReplayerTarget, StatsLockStmt, StatsLockTable, Stmt, Visitable, Visitor,
+    AdminStmt, DdlStmt, ExplainForStmt, ExplainStmt, ExplainTarget, Expr, PlanReplayerStmt,
+    PlanReplayerTarget, StatsLockStmt, StatsLockTable, Stmt, Visitable, Visitor,
 };
 
 #[allow(deprecated)]
@@ -99,9 +99,7 @@ pub enum ParseParam {
 use tidb_charset::{Encoding, TransformOp};
 use tidb_hack::raw_bytes;
 use tidb_lexer::SqlMode;
-use tidb_lexer::{
-    is_builtin_function_keyword, is_reserved, BorrowedToken, Lexer, TokenKind,
-};
+use tidb_lexer::{is_builtin_function_keyword, is_reserved, BorrowedToken, Lexer, TokenKind};
 
 /// A parse failure with a human-readable reason and the byte offset at which it
 /// occurred.
@@ -177,7 +175,11 @@ impl ParseError {
         }
         // Go's `Scanner.Errorf(format)` writes a grammar action's message
         // right after the excerpt: `near "..."msg `.
-        let message = if self.message_follows_near { self.message.as_str() } else { "" };
+        let message = if self.message_follows_near {
+            self.message.as_str()
+        } else {
+            ""
+        };
         format!(
             "line {line} column {column} near \"{}\"{message} ",
             &sql[near_offset..near_end]
@@ -285,7 +287,12 @@ pub fn parse_with_sql_mode(sql: &str, sql_mode: SqlMode) -> PResult<Stmt> {
 
 /// Go `parser.New()`, `SetSQLMode(sql_mode)`, then `ParseOneStmt(sql,
 /// charset, collation)`.
-pub fn parse_with_sql_mode_and_connection(sql: &str, sql_mode: SqlMode, charset: &str, collation: &str) -> PResult<Stmt> {
+pub fn parse_with_sql_mode_and_connection(
+    sql: &str,
+    sql_mode: SqlMode,
+    charset: &str,
+    collation: &str,
+) -> PResult<Stmt> {
     parse_with_full_configuration(sql, false, sql_mode, charset, collation)
 }
 
@@ -831,11 +838,17 @@ impl StatementSourceBoundary {
             }
         }
         self.scanned = base;
-        if self.last_open.is_some_and(|open| self.last_close.is_none_or(|close| open > close)) {
+        if self
+            .last_open
+            .is_some_and(|open| self.last_close.is_none_or(|close| open > close))
+        {
             return base;
         }
         let mut start = base;
-        while bytes.get(start).is_some_and(|byte| byte.is_ascii_whitespace()) {
+        while bytes
+            .get(start)
+            .is_some_and(|byte| byte.is_ascii_whitespace())
+        {
             start += 1;
         }
         start
@@ -1166,7 +1179,10 @@ impl<'sql> Parser<'sql> {
         let converted = self
             .charset_connection
             .transform(&utf8_lit, TransformOp::REPLACE_NO_ERR);
-        (raw_bytes::bytes_to_str(converted.bytes()).into_owned(), error)
+        (
+            raw_bytes::bytes_to_str(converted.bytes()).into_owned(),
+            error,
+        )
     }
 
     /// The conversions Go's `Scanner.Lex` applies as it scans each token, in
@@ -1228,7 +1244,9 @@ impl<'sql> Parser<'sql> {
                             message: conversion.error.to_string(),
                             offset,
                             near_offset: offset,
-                            terror: Some(&tidb_charset::charset_errors::ERR_INVALID_CHARACTER_STRING),
+                            terror: Some(
+                                &tidb_charset::charset_errors::ERR_INVALID_CHARACTER_STRING,
+                            ),
                             message_follows_near: false,
                         };
                         self.scanner_error = Some((offset, error));
@@ -1747,7 +1765,11 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here("legacy EXPLAIN PARTITIONS is not supported"));
         }
         // Go: "Format is empty for EXPLORE".
-        let mut format = if explore { String::new() } else { "row".to_string() };
+        let mut format = if explore {
+            String::new()
+        } else {
+            "row".to_string()
+        };
         if self.is_kw("FORMAT") {
             self.advance();
             self.expect_op("=")?;
@@ -1800,9 +1822,12 @@ impl<'sql> Parser<'sql> {
         // explainable tokens; any other name is the DESCRIBE form, and any
         // other token (a reserved word included) is a syntax error there.
         let explainable = self.is_op("(")
-            || ["SELECT", "INSERT", "REPLACE", "UPDATE", "DELETE", "ALTER", "WITH", "TABLE", "VALUES", "IMPORT"]
-                .iter()
-                .any(|keyword| self.is_kw(keyword));
+            || [
+                "SELECT", "INSERT", "REPLACE", "UPDATE", "DELETE", "ALTER", "WITH", "TABLE",
+                "VALUES", "IMPORT",
+            ]
+            .iter()
+            .any(|keyword| self.is_kw(keyword));
         if !explainable {
             if !explore && is_name_or_keyword(self.peek()) {
                 return self.parse_describe_table();
@@ -2026,15 +2051,15 @@ impl<'sql> Parser<'sql> {
         let mut show = tidb_ast::ShowStmt::new(tidb_ast::ShowStmtType::Columns);
         show.table = Some(table);
         show.column = column;
-        Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Explain(Box::new(
-            ExplainStmt {
+        Ok(Stmt::Admin(tidb_ast::NodeBox::new(AdminStmt::Explain(
+            Box::new(ExplainStmt {
                 analyze: false,
                 format: String::new(),
                 target: ExplainTarget::Statement(Box::new(Stmt::Admin(tidb_ast::NodeBox::new(
                     AdminStmt::Show(Box::new(show)),
                 )))),
-            },
-        )))))
+            }),
+        ))))
     }
 
     /// Parses a dotted name path from Go's wider `isIdentLike` slots. This

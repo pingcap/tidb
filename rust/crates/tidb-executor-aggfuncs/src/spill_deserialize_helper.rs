@@ -103,7 +103,9 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     /// Go `deserializePartialResult4AvgDecimal`: the sum and its count.
-    pub(crate) fn deserialize_partial_result_4_avg_decimal(&mut self) -> Option<(tidb_datatype::MyDecimal, i64)> {
+    pub(crate) fn deserialize_partial_result_4_avg_decimal(
+        &mut self,
+    ) -> Option<(tidb_datatype::MyDecimal, i64)> {
         self.next_row(|pab| (pab.read_my_decimal(), pab.read_i64()))
     }
 
@@ -125,23 +127,36 @@ impl<'a> DeserializeHelper<'a> {
 
     /// Go `deserializePartialResult4JsonArrayagg`: interface values to the
     /// end of the cell.
-    pub(crate) fn deserialize_partial_result_4_json_arrayagg(&mut self, dst: &mut crate::func_json_arrayagg::PartialResult4JsonArrayagg) -> Option<()> {
+    pub(crate) fn deserialize_partial_result_4_json_arrayagg(
+        &mut self,
+        dst: &mut crate::func_json_arrayagg::PartialResult4JsonArrayagg,
+    ) -> Option<()> {
         self.next_row(|pab| {
             while pab.position() < pab.len() {
-                dst.entries.push(crate::func_json_objectagg::RealJSONValue(Some(pab.read_interface())));
+                dst.entries
+                    .push(crate::func_json_objectagg::RealJSONValue(Some(
+                        pab.read_interface(),
+                    )));
             }
         })
     }
 
     /// Go `deserializePartialResult4JsonObjectAgg`: key and value pairs to
     /// the end of the cell, charged as the update charges them.
-    pub(crate) fn deserialize_partial_result_4_json_object_agg(&mut self, dst: &mut crate::func_json_objectagg::PartialResult4JsonObjectAgg) -> Option<i64> {
+    pub(crate) fn deserialize_partial_result_4_json_object_agg(
+        &mut self,
+        dst: &mut crate::func_json_objectagg::PartialResult4JsonObjectAgg,
+    ) -> Option<i64> {
         self.next_row(|pab| {
             let mut mem_delta = 0;
             while pab.position() < pab.len() {
                 let key = pab.read_string();
-                let real_val = crate::func_json_objectagg::RealJSONValue(Some(pab.read_interface()));
-                let (key_len, val_delta) = (key.len() as i64, crate::func_json_objectagg::get_val_mem_delta(&real_val));
+                let real_val =
+                    crate::func_json_objectagg::RealJSONValue(Some(pab.read_interface()));
+                let (key_len, val_delta) = (
+                    key.len() as i64,
+                    crate::func_json_objectagg::get_val_mem_delta(&real_val),
+                );
                 let (delta, insert) = dst.entries.set_ext(key, real_val);
                 if insert {
                     mem_delta += key_len + val_delta + delta;
@@ -153,7 +168,10 @@ impl<'a> DeserializeHelper<'a> {
 
     /// Go `deserializeInt64Set`: each value inserted, answering the memory
     /// the inserts report.
-    pub(crate) fn deserialize_int64_set(&mut self, mut insert: impl FnMut(i64) -> i64) -> Option<i64> {
+    pub(crate) fn deserialize_int64_set(
+        &mut self,
+        mut insert: impl FnMut(i64) -> i64,
+    ) -> Option<i64> {
         self.next_row(|pab| {
             let mut mem_delta = 0;
             for _ in 0..pab.read_int() {
@@ -164,7 +182,10 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     /// Go `deserializeFloat64Set`.
-    pub(crate) fn deserialize_float64_set(&mut self, mut insert: impl FnMut(f64) -> i64) -> Option<i64> {
+    pub(crate) fn deserialize_float64_set(
+        &mut self,
+        mut insert: impl FnMut(f64) -> i64,
+    ) -> Option<i64> {
         self.next_row(|pab| {
             let mut mem_delta = 0;
             for _ in 0..pab.read_int() {
@@ -192,7 +213,9 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     /// Go `deserializePartialResult4VarPopFloat64`.
-    pub(crate) fn deserialize_partial_result_4_var_pop_float64(&mut self) -> Option<crate::func_varpop::PartialResult4VarPopFloat64> {
+    pub(crate) fn deserialize_partial_result_4_var_pop_float64(
+        &mut self,
+    ) -> Option<crate::func_varpop::PartialResult4VarPopFloat64> {
         self.next_row(|pab| crate::func_varpop::PartialResult4VarPopFloat64 {
             count: pab.read_i64(),
             sum: pab.read_f64(),
@@ -217,7 +240,10 @@ impl<'a> DeserializeHelper<'a> {
     }
 
     /// Go `deserializeStringSet`.
-    pub(crate) fn deserialize_string_set(&mut self, mut insert: impl FnMut(tidb_goruntime::GoString) -> i64) -> Option<i64> {
+    pub(crate) fn deserialize_string_set(
+        &mut self,
+        mut insert: impl FnMut(tidb_goruntime::GoString) -> i64,
+    ) -> Option<i64> {
         self.next_row(|pab| {
             let mut mem_delta = 0;
             for _ in 0..pab.read_int() {

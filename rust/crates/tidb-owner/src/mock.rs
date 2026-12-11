@@ -199,7 +199,9 @@ impl Manager for MockManager {
     }
 
     fn set_owner_op_value(&self, _context: &Context, op: OpType) -> Result<(), String> {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/owner/MockNotSetOwnerOp").is_some_and(|val| val.bool()) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/owner/MockNotSetOwnerOp")
+            .is_some_and(|val| val.bool())
+        {
             return Ok(());
         }
         MOCK_OWNER_OP_VALUE.store(op.as_byte(), Ordering::Release);
@@ -258,7 +260,9 @@ impl Manager for MockManager {
     /// taken the resign, at its next tick. A loop that stops first ends the
     /// wait (Go's send would block forever).
     fn resign_owner(&self, _context: &Context) -> Result<(), String> {
-        let resign = lock(&self.inner.campaign).as_ref().map(|campaign| campaign.resign.clone());
+        let resign = lock(&self.inner.campaign)
+            .as_ref()
+            .map(|campaign| campaign.resign.clone());
         if let Some(resign) = resign {
             let _ = resign.send(());
         }
@@ -305,7 +309,12 @@ mod tests {
     /// call the manager is no longer the owner.
     #[test]
     fn a_resign_returns_once_the_campaign_loop_takes_it() {
-        let manager = MockManager::new(Context::background(), "resigner", Some("resign_store"), "resign_key");
+        let manager = MockManager::new(
+            Context::background(),
+            "resigner",
+            Some("resign_store"),
+            "resign_key",
+        );
         manager.campaign_owner(&[]).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !manager.is_owner() && std::time::Instant::now() < deadline {
@@ -317,7 +326,10 @@ mod tests {
         while manager.is_owner() && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(!manager.is_owner(), "still the owner after the resign returned");
+        assert!(
+            !manager.is_owner(),
+            "still the owner after the resign returned"
+        );
         manager.close();
     }
 }

@@ -6,7 +6,8 @@ use tidb_ingestor_ingestctrl::local::BackendConfig;
 
 /// Go `ImporterRangeConcurrencyForTest`: when set, the backend's worker
 /// concurrency is twice it, whatever the job's concurrency.
-pub static IMPORTER_RANGE_CONCURRENCY_FOR_TEST: std::sync::RwLock<Option<usize>> = std::sync::RwLock::new(None);
+pub static IMPORTER_RANGE_CONCURRENCY_FOR_TEST: std::sync::RwLock<Option<usize>> =
+    std::sync::RwLock::new(None);
 
 /// Go `genConfig`, DDL's local-sort backend settings.
 pub fn gen_config(
@@ -18,7 +19,10 @@ pub fn gen_config(
     global_sort: bool,
 ) -> BackendConfig {
     let mut worker_concurrency = concurrency * 2;
-    if let Some(range_concurrency) = *IMPORTER_RANGE_CONCURRENCY_FOR_TEST.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+    if let Some(range_concurrency) = *IMPORTER_RANGE_CONCURRENCY_FOR_TEST
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
         worker_concurrency = range_concurrency * 2;
     }
     let mut cfg = BackendConfig {
@@ -32,7 +36,8 @@ pub fn gen_config(
         kv_write_batch_size: 16 << 10,
         should_check_write_stall: true,
         checkpoint_enabled: true,
-        pause_pd_scheduler_scope: tidb_ingestor_ingestctrl::local::PAUSE_PD_SCHEDULER_SCOPE_TABLE.into(),
+        pause_pd_scheduler_scope: tidb_ingestor_ingestctrl::local::PAUSE_PD_SCHEDULER_SCOPE_TABLE
+            .into(),
         raft_kv2_switch_mode_duration: std::time::Duration::ZERO,
     };
     adjust_import_memory(mem_root, &mut cfg);

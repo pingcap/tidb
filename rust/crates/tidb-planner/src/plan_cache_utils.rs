@@ -430,7 +430,8 @@ impl PreparedPlanCacheEnvironment {
             stats_handle: StatsHandleRef::default(),
             enable_no_backslash_escapes_in_like: true,
             foreign_key_checks: true,
-            enable_alternative_logical_plans: tidb_vardef::defaults::DEF_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS,
+            enable_alternative_logical_plans:
+                tidb_vardef::defaults::DEF_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS,
             time_zone,
             pushdown_blacklist_generation,
             connection_charset: String::new(),
@@ -753,21 +754,37 @@ impl PhysicalPlanCacheKeyRef<'_> {
 
 impl PhysicalPlanCacheKeyView for PhysicalPlanCacheKeyRef<'_> {
     #[inline]
-    fn statement(&self) -> &str { self.statement }
+    fn statement(&self) -> &str {
+        self.statement
+    }
     #[inline]
-    fn schema_version(&self) -> u64 { self.schema_version }
+    fn schema_version(&self) -> u64 {
+        self.schema_version
+    }
     #[inline]
-    fn stats_version_hash(&self) -> u64 { self.stats_version_hash }
+    fn stats_version_hash(&self) -> u64 {
+        self.stats_version_hash
+    }
     #[inline]
-    fn environment(&self) -> &PreparedPlanCacheEnvironment { self.environment }
+    fn environment(&self) -> &PreparedPlanCacheEnvironment {
+        self.environment
+    }
     #[inline]
-    fn limit_values(&self) -> &[u64] { self.limit_values }
+    fn limit_values(&self) -> &[u64] {
+        self.limit_values
+    }
     #[inline]
-    fn dirty_tables(&self) -> &[i64] { self.dirty_tables }
+    fn dirty_tables(&self) -> &[i64] {
+        self.dirty_tables
+    }
     #[inline]
-    fn relate_version(&self) -> &[(i64, u64)] { self.relate_version }
+    fn relate_version(&self) -> &[(i64, u64)] {
+        self.relate_version
+    }
     #[inline]
-    fn snapshot_version(&self) -> Option<&[(i64, u64)]> { self.snapshot_version }
+    fn snapshot_version(&self) -> Option<&[(i64, u64)]> {
+        self.snapshot_version
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -802,21 +819,37 @@ pub struct PhysicalPlanCacheKey {
 
 impl PhysicalPlanCacheKeyView for PhysicalPlanCacheKey {
     #[inline]
-    fn statement(&self) -> &str { &self.statement }
+    fn statement(&self) -> &str {
+        &self.statement
+    }
     #[inline]
-    fn schema_version(&self) -> u64 { self.schema_version }
+    fn schema_version(&self) -> u64 {
+        self.schema_version
+    }
     #[inline]
-    fn stats_version_hash(&self) -> u64 { self.stats_version_hash }
+    fn stats_version_hash(&self) -> u64 {
+        self.stats_version_hash
+    }
     #[inline]
-    fn environment(&self) -> &PreparedPlanCacheEnvironment { &self.environment }
+    fn environment(&self) -> &PreparedPlanCacheEnvironment {
+        &self.environment
+    }
     #[inline]
-    fn limit_values(&self) -> &[u64] { &self.limit_values }
+    fn limit_values(&self) -> &[u64] {
+        &self.limit_values
+    }
     #[inline]
-    fn dirty_tables(&self) -> &[i64] { &self.dirty_tables }
+    fn dirty_tables(&self) -> &[i64] {
+        &self.dirty_tables
+    }
     #[inline]
-    fn relate_version(&self) -> &[(i64, u64)] { &self.relate_version }
+    fn relate_version(&self) -> &[(i64, u64)] {
+        &self.relate_version
+    }
     #[inline]
-    fn snapshot_version(&self) -> Option<&[(i64, u64)]> { self.snapshot_version.as_deref() }
+    fn snapshot_version(&self) -> Option<&[(i64, u64)]> {
+        self.snapshot_version.as_deref()
+    }
 }
 
 impl std::hash::Hash for PhysicalPlanCacheKey {
@@ -840,8 +873,9 @@ impl crate::plan_cache_lru::PlanCacheKey for PhysicalPlanCacheKey {
             + self.limit_values.capacity() * std::mem::size_of::<u64>()
             + self.dirty_tables.capacity() * std::mem::size_of::<i64>()
             + self.relate_version.capacity() * std::mem::size_of::<(i64, u64)>()
-            + self.snapshot_version.as_ref().map_or(0, |versions| versions.capacity() * std::mem::size_of::<(i64, u64)>()))
-            as i64
+            + self.snapshot_version.as_ref().map_or(0, |versions| {
+                versions.capacity() * std::mem::size_of::<(i64, u64)>()
+            })) as i64
     }
 }
 
@@ -1336,11 +1370,18 @@ pub fn prepared_plan_cache_environment<S: PlanCacheSessionContext + ?Sized>(
             )
             .with_pessimistic_transaction(pessimistic_transaction)
             .with_repeatable_read(
-                session.get_session_vars().isolation_level_for_new_txn(in_transaction) == "REPEATABLE-READ",
+                session
+                    .get_session_vars()
+                    .isolation_level_for_new_txn(in_transaction)
+                    == "REPEATABLE-READ",
             )
             .with_shared_lock_promotion(session.get_session_vars().shared_lock_promotion())
             .with_foreign_key_checks(session.fk_checks_enabled())
-            .with_enable_alternative_logical_plans(session.get_session_vars().enable_alternative_logical_plans())
+            .with_enable_alternative_logical_plans(
+                session
+                    .get_session_vars()
+                    .enable_alternative_logical_plans(),
+            )
             .with_session_state(
                 session
                     .get_session_vars()

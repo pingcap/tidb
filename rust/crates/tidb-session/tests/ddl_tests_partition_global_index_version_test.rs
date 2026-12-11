@@ -51,34 +51,48 @@ fn test_global_index_truncate_partition_mv_index_keep_takeover_entry() {
     let tk1 = Mutex::new(tk1);
     *tidb_ddl::index::MOCK_DML_EXECUTION.lock().unwrap() = Some(Box::new(move || {
         ran.store(true, Ordering::SeqCst);
-        tk1.lock().unwrap().must_exec("INSERT INTO t VALUES (21, '[7]')");
+        tk1.lock()
+            .unwrap()
+            .must_exec("INSERT INTO t VALUES (21, '[7]')");
     }));
     struct ClearHook;
     impl Drop for ClearHook {
         fn drop(&mut self) {
-            *tidb_ddl::index::MOCK_DML_EXECUTION.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            *tidb_ddl::index::MOCK_DML_EXECUTION
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
     }
     let clear = ClearHook;
-    let failpoint = enable_failpoint("github.com/pingcap/tidb/pkg/ddl/mockDMLExecution", "1*return(true)->return(false)");
+    let failpoint = enable_failpoint(
+        "github.com/pingcap/tidb/pkg/ddl/mockDMLExecution",
+        "1*return(true)->return(false)",
+    );
     tk.must_exec("ALTER TABLE t TRUNCATE PARTITION p0, p1");
     drop(failpoint);
     drop(clear);
-    assert!(hook_ran.load(Ordering::SeqCst), "mockDMLExecution never fired, the test premise is broken");
+    assert!(
+        hook_ran.load(Ordering::SeqCst),
+        "mockDMLExecution never fired, the test premise is broken"
+    );
 
     // The row inserted during the DDL must keep its global index entry.
     tk.must_query("SELECT p FROM t ORDER BY p").check(["21"]);
     tk.must_exec("ADMIN CHECK TABLE t");
-    tk.must_query("SELECT p FROM t WHERE 7 MEMBER OF (j)").check(["21"]);
+    tk.must_query("SELECT p FROM t WHERE 7 MEMBER OF (j)")
+        .check(["21"]);
 
     // The UNIQUE constraint must still hold for the taken-over element.
-    let error = tk.exec_to_err("INSERT INTO t VALUES (22, '[7]')").expect("a duplicate element");
+    let error = tk
+        .exec_to_err("INSERT INTO t VALUES (22, '[7]')")
+        .expect("a duplicate element");
     assert!(error.message.contains("Duplicate entry"), "{error:?}");
 
     // Element 8 was owned only by the truncated partition, so it must be
     // reusable.
     tk.must_exec("INSERT INTO t VALUES (23, '[8]')");
-    tk.must_query("SELECT p FROM t WHERE 8 MEMBER OF (j)").check(["23"]);
+    tk.must_query("SELECT p FROM t WHERE 8 MEMBER OF (j)")
+        .check(["23"]);
     tk.must_exec("ADMIN CHECK TABLE t");
 
     // Empty arrays must not shift the record-to-index mapping. A composite MV
@@ -97,9 +111,11 @@ fn test_global_index_truncate_partition_mv_index_keep_takeover_entry() {
     tk.must_exec("INSERT INTO t_cleanup VALUES (1, 1, '[]'), (2, 2, NULL), (3, 3, '[7, 7, 8]'), (11, 4, '[9]')");
     tk.must_exec("ALTER TABLE t_cleanup TRUNCATE PARTITION p0");
     tk.must_exec("ADMIN CHECK TABLE t_cleanup");
-    tk.must_query("SELECT p FROM t_cleanup USE INDEX(g)").check(["11"]);
+    tk.must_query("SELECT p FROM t_cleanup USE INDEX(g)")
+        .check(["11"]);
     tk.must_exec("INSERT INTO t_cleanup VALUES (12, 1, '[]'), (13, 2, NULL), (14, 3, '[7, 8]')");
-    tk.must_query("SELECT p FROM t_cleanup WHERE c = 3 AND 7 MEMBER OF (j)").check(["14"]);
+    tk.must_query("SELECT p FROM t_cleanup WHERE c = 3 AND 7 MEMBER OF (j)")
+        .check(["14"]);
     tk.must_exec("ADMIN CHECK TABLE t_cleanup");
 }
 
@@ -140,46 +156,80 @@ fn test_global_index_version0() {
 	)",
     );
     tk.must_exec("CREATE TABLE t (a INT, b INT,PRIMARY KEY (a) NONCLUSTERED)");
-    tk.must_exec("insert into tp (a,b) values (1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8),(9,9)");
+    tk.must_exec(
+        "insert into tp (a,b) values (1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,8),(9,9)",
+    );
     tk.must_exec("insert into t (a,b) values (101,1),(102,2),(103,3),(104,4),(105,15),(106,16),(107,17),(108,18),(109,19)");
     tk.must_exec("ALTER TABLE tp EXCHANGE PARTITION p1 WITH TABLE t");
     tk.must_exec("delete from tp where a in (2,103,4,105)");
     let all = [
-        "1 1 1", "101 1 1", "102 2 2", "104 4 4", "106 16 6", "107 17 7", "108 18 8", "109 19 9", "3 3 3", "5 5 5",
-        "6 6 6", "7 7 7", "8 8 8", "9 9 9",
+        "1 1 1", "101 1 1", "102 2 2", "104 4 4", "106 16 6", "107 17 7", "108 18 8", "109 19 9",
+        "3 3 3", "5 5 5", "6 6 6", "7 7 7", "8 8 8", "9 9 9",
     ];
-    tk.must_query("select *,_tidb_rowid from tp").sort().check(all);
+    tk.must_query("select *,_tidb_rowid from tp")
+        .sort()
+        .check(all);
 
     {
-        let _v0 = enable_failpoint("github.com/pingcap/tidb/pkg/ddl/SetGlobalIndexVersion", "return(0)");
+        let _v0 = enable_failpoint(
+            "github.com/pingcap/tidb/pkg/ddl/SetGlobalIndexVersion",
+            "return(0)",
+        );
         tk.must_exec("create index idx_b on tp(b) global");
     }
-    tk.must_query("select count(*) from tp use index(idx_b)").check(["13"]);
-    tk.must_query("select count(*) from tp ignore index(idx_b)").check(["14"]);
-    tk.must_contain_err_msg("admin check table tp", "data inconsistency in table: tp, index: idx_b, handle:");
+    tk.must_query("select count(*) from tp use index(idx_b)")
+        .check(["13"]);
+    tk.must_query("select count(*) from tp ignore index(idx_b)")
+        .check(["14"]);
+    tk.must_contain_err_msg(
+        "admin check table tp",
+        "data inconsistency in table: tp, index: idx_b, handle:",
+    );
 
-    tk.must_contain_err_msg("update tp set b = 16 where a = 6", "assertion failed: key: ");
-    tk.must_contain_err_msg("update tp set b = 7 where b = 17", "assertion failed: key: ");
-    tk.must_query("select b,_tidb_rowid from tp where b in (7,16)").sort().check(["16 6", "7 7"]);
-    tk.must_query("select a,b,_tidb_rowid from tp use index(idx_b) where b = 1").sort().check(["101 1 1"]);
-    tk.must_query("select a,b,_tidb_rowid from tp ignore index(idx_b) where b = 1").sort().check(["1 1 1", "101 1 1"]);
+    tk.must_contain_err_msg(
+        "update tp set b = 16 where a = 6",
+        "assertion failed: key: ",
+    );
+    tk.must_contain_err_msg(
+        "update tp set b = 7 where b = 17",
+        "assertion failed: key: ",
+    );
+    tk.must_query("select b,_tidb_rowid from tp where b in (7,16)")
+        .sort()
+        .check(["16 6", "7 7"]);
+    tk.must_query("select a,b,_tidb_rowid from tp use index(idx_b) where b = 1")
+        .sort()
+        .check(["101 1 1"]);
+    tk.must_query("select a,b,_tidb_rowid from tp ignore index(idx_b) where b = 1")
+        .sort()
+        .check(["1 1 1", "101 1 1"]);
     tk.must_exec("update tp set b = 22 where a = 1");
     tk.must_exec("update tp set b = 1 where a = 1");
-    tk.must_query("select a,b,_tidb_rowid from tp use index(idx_b) where b = 1").sort().check(["1 1 1"]);
+    tk.must_query("select a,b,_tidb_rowid from tp use index(idx_b) where b = 1")
+        .sort()
+        .check(["1 1 1"]);
 
     tk.must_exec("delete from tp where a = 101");
-    tk.must_query("select a,b,_tidb_rowid from tp use index(idx_b) where b = 1").check(Vec::<&str>::new());
-    tk.must_query("select a,b,_tidb_rowid from tp ignore index(idx_b) where b = 1").check(["1 1 1"]);
+    tk.must_query("select a,b,_tidb_rowid from tp use index(idx_b) where b = 1")
+        .check(Vec::<&str>::new());
+    tk.must_query("select a,b,_tidb_rowid from tp ignore index(idx_b) where b = 1")
+        .check(["1 1 1"]);
     tk.must_contain_err_msg("delete from tp where a = 1", "assertion failed: key: ");
 
-    assert_eq!(index_version(&tk, "tp", "idx_b"), (true, tidb_model::index::GLOBAL_INDEX_VERSION_LEGACY));
+    assert_eq!(
+        index_version(&tk, "tp", "idx_b"),
+        (true, tidb_model::index::GLOBAL_INDEX_VERSION_LEGACY)
+    );
 
     // A non-global index and a unique global index.
     tk.must_exec("CREATE INDEX idx_a ON tp(a)");
     tk.must_exec("CREATE UNIQUE INDEX idx_ab ON tp(a,b) GLOBAL");
     assert_eq!(index_version(&tk, "tp", "idx_a"), (false, 0));
     // Version V1 is now default for unique nullable indexes.
-    assert_eq!(index_version(&tk, "tp", "idx_ab"), (true, tidb_model::index::GLOBAL_INDEX_VERSION_V1));
+    assert_eq!(
+        index_version(&tk, "tp", "idx_ab"),
+        (true, tidb_model::index::GLOBAL_INDEX_VERSION_V1)
+    );
 
     // Clustered tables get V0 global indexes.
     tk.must_exec(
@@ -193,5 +243,8 @@ fn test_global_index_version0() {
 	)",
     );
     tk.must_exec("CREATE INDEX idx_b ON tpc(b) GLOBAL");
-    assert_eq!(index_version(&tk, "tpc", "idx_b"), (true, tidb_model::index::GLOBAL_INDEX_VERSION_LEGACY));
+    assert_eq!(
+        index_version(&tk, "tpc", "idx_b"),
+        (true, tidb_model::index::GLOBAL_INDEX_VERSION_LEGACY)
+    );
 }

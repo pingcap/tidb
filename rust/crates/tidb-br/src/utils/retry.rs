@@ -165,7 +165,12 @@ impl<B: BackoffStrategy> BackoffStrategy for VerboseBackoff<B> {
         tidb_log::warn(
             "Encountered err, retrying.",
             &[
-                Field::new("nextBackoff", Value::Str(tidb_model::go_duration::format_go_duration(next.as_nanos() as i64))),
+                Field::new(
+                    "nextBackoff",
+                    Value::Str(tidb_model::go_duration::format_go_duration(
+                        next.as_nanos() as i64
+                    )),
+                ),
                 Field::new("err", Value::Str(err.to_string())),
                 Field::new("gid", Value::Str(self.group_id.clone())),
             ],
@@ -178,10 +183,16 @@ impl<B: BackoffStrategy> BackoffStrategy for VerboseBackoff<B> {
         if attempt > 0 {
             tidb_log::debug(
                 "Retry attempt hint.",
-                &[Field::new("attempt", Value::I64(i64::from(attempt))), Field::new("gid", Value::Str(self.group_id.clone()))],
+                &[
+                    Field::new("attempt", Value::I64(i64::from(attempt))),
+                    Field::new("gid", Value::Str(self.group_id.clone())),
+                ],
             );
         } else {
-            tidb_log::warn("Retry limit exceeded.", &[Field::new("gid", Value::Str(self.group_id.clone()))]);
+            tidb_log::warn(
+                "Retry limit exceeded.",
+                &[Field::new("gid", Value::Str(self.group_id.clone()))],
+            );
         }
         attempt
     }
@@ -189,7 +200,10 @@ impl<B: BackoffStrategy> BackoffStrategy for VerboseBackoff<B> {
 
 /// Go `VerboseRetry`.
 pub fn verbose_retry<B: BackoffStrategy + 'static>(bo: B) -> impl BackoffStrategy {
-    VerboseBackoff { inner: bo, group_id: uuid::Uuid::new_v4().to_string() }
+    VerboseBackoff {
+        inner: bo,
+        group_id: uuid::Uuid::new_v4().to_string(),
+    }
 }
 
 /// Go `failedOnErr`.
@@ -222,6 +236,13 @@ impl<B: BackoffStrategy> BackoffStrategy for FailedOnErr<B> {
 }
 
 /// Go `GiveUpRetryOn`.
-pub fn give_up_retry_on<B: BackoffStrategy + 'static>(bo: B, errs: Vec<Sentinel>) -> impl BackoffStrategy {
-    FailedOnErr { inner: bo, failed: false, failed_on: errs }
+pub fn give_up_retry_on<B: BackoffStrategy + 'static>(
+    bo: B,
+    errs: Vec<Sentinel>,
+) -> impl BackoffStrategy {
+    FailedOnErr {
+        inner: bo,
+        failed: false,
+        failed_on: errs,
+    }
 }

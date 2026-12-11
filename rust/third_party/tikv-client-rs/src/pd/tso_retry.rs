@@ -83,11 +83,21 @@ where
         }
         retry_count += 1;
         match attempt(err).await {
-            Ok(timestamp) => return RetryOutcome { result: Ok(timestamp), retry_count, canceled: false },
+            Ok(timestamp) => {
+                return RetryOutcome {
+                    result: Ok(timestamp),
+                    retry_count,
+                    canceled: false,
+                }
+            }
             Err(next) => err = next,
         }
     }
-    RetryOutcome { result: Err(err), retry_count, canceled: false }
+    RetryOutcome {
+        result: Err(err),
+        retry_count,
+        canceled: false,
+    }
 }
 
 /// Go `getTSWithRetry`: `GetTS` makes up to `max_attempts` attempts, the
@@ -197,12 +207,17 @@ where
                     Some(Err(error)) => {
                         // Keep the last actual error for logging, even when
                         // it cannot drive a retry.
-                        *last_dispatch_err.lock().unwrap_or_else(|e| e.into_inner()) = error.to_string();
+                        *last_dispatch_err.lock().unwrap_or_else(|e| e.into_inner()) =
+                            error.to_string();
                         Some(error)
                     }
                     _ => None,
                 };
-                Err(if try_again { previous_err } else { wait_err.unwrap_or(previous_err) })
+                Err(if try_again {
+                    previous_err
+                } else {
+                    wait_err.unwrap_or(previous_err)
+                })
             }
         },
     )

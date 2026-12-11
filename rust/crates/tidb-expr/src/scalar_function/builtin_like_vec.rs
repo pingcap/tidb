@@ -2,10 +2,10 @@
 
 //! Go `builtin_like_vec.go`: complete argument evaluation and batch-local patterns.
 
-use super::{ScalarFunction, vec_eval};
+use super::{vec_eval, ScalarFunction};
 use crate::{
-    Columns, Datum, EvalError,
     expression::{ConstLevel, Expression},
+    Columns, Datum, EvalError,
 };
 use tidb_chunk::{chunk::Chunk, column::Column, row::Row};
 use tidb_datatype::EvalType;

@@ -752,10 +752,19 @@ impl FdSet {
             // value one column at a time.
             right_equiv.for_each(|right| {
                 left_equiv.for_each(|left| {
-                    self.add_lax_functional_dependency(FastIntSet::new([right]), FastIntSet::new([left]));
+                    self.add_lax_functional_dependency(
+                        FastIntSet::new([right]),
+                        FastIntSet::new([left]),
+                    );
                 });
             });
-            self.add_nc_functional_dependency(left_equiv, right_equiv, inner_cols.clone(), true, true);
+            self.add_nc_functional_dependency(
+                left_equiv,
+                right_equiv,
+                inner_cols.clone(),
+                true,
+                true,
+            );
         }
 
         if !options.skip_rule_331 {
@@ -892,7 +901,10 @@ mod tests {
             let mut fd = FdSet::new();
             for which in order {
                 let (from, to) = &inputs[which];
-                fd.add_strict_functional_dependency(FastIntSet::new(from.clone()), FastIntSet::new(to.clone()));
+                fd.add_strict_functional_dependency(
+                    FastIntSet::new(from.clone()),
+                    FastIntSet::new(to.clone()),
+                );
             }
             assert_eq!(fd.edges.len(), 1);
             assert_eq!(sorted(&fd.edges[0].from), vec![1, 2]);
@@ -1120,13 +1132,17 @@ mod tests {
         transitive.add_strict_functional_dependency(FastIntSet::new([1]), FastIntSet::new([2]));
         transitive.add_strict_functional_dependency(FastIntSet::new([2]), FastIntSet::new([3]));
         transitive.project_cols(&FastIntSet::new([1, 3]));
-        assert!(FastIntSet::new([3]).subset_of(&transitive.closure_of_strict(&FastIntSet::new([1]))));
+        assert!(
+            FastIntSet::new([3]).subset_of(&transitive.closure_of_strict(&FastIntSet::new([1])))
+        );
 
         let mut substituted = FdSet::new();
         substituted.add_strict_functional_dependency(FastIntSet::new([1]), FastIntSet::new([3]));
         substituted.add_equivalence_union(FastIntSet::new([1, 2]));
         substituted.project_cols(&FastIntSet::new([2, 3]));
-        assert!(FastIntSet::new([3]).subset_of(&substituted.closure_of_strict(&FastIntSet::new([2]))));
+        assert!(
+            FastIntSet::new([3]).subset_of(&substituted.closure_of_strict(&FastIntSet::new([2])))
+        );
         assert!(!substituted.all_cols().has(1));
     }
 

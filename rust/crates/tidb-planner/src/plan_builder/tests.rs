@@ -30,18 +30,18 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::{Columns, EvalError, ZonedNoColumns};
 
-use tidb_infoschema::table_source::{SourceColumn, SourceTable, TableSource};
 use super::marker::{MarkerKind, PlanMarker};
 use super::{
     constant_is_always_false, snapshot_schema_and_names, PlanBuilder, PlanScopeResolver,
     EXTRA_COMMIT_TS_ID, EXTRA_COMMIT_TS_NAME,
 };
-use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_core_rule::flags;
 use crate::rule::logical_optimize;
 use crate::rule::rule_tests::test_context;
-use tidb_planner_core_operator_logicalop::LogicalPlan;
+use tidb_infoschema::table_source::{SourceColumn, SourceTable, TableSource};
+use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_base::PlanIdAllocator;
+use tidb_planner_core_operator_logicalop::LogicalPlan;
+use tidb_planner_core_rule::flags;
 
 // ***** a TableSource implementation, which is what a downstream crate writes *****
 
@@ -99,45 +99,76 @@ fn catalog() -> TestCatalog {
     let mut catalog = TestCatalog {
         current_database: "test".to_owned(),
         tables: vec![
-            { let mut fixture = SourceTable {
-            table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, indices: tidb_model::GoSharedPointerSlice::from_handles((vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("idx_b"),
-                    columns: vec![tidb_model::IndexColumn {
-                        name: tidb_ast::CiString::new("b"),
-                        offset: 1,
-                        length: -1,
-                        ..tidb_model::IndexColumn::default()
-                    }].into(),
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::IndexInfo::default()
-                })]).into_iter().map(Some).collect()), ..tidb_model::TableInfo::default() })),
-                db_name: "test".to_owned(),
-                physical_table_id: 100,
-                columns: std::sync::Arc::new(vec![column(0, "a", true), column(1, "b", false)]),
-                ..SourceTable::default()
-            }; fixture.set_table_id(100); fixture.set_table_name("t".to_owned()); fixture },
-            { let mut fixture = SourceTable {
-            table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, ..tidb_model::TableInfo::default() })),
-                db_name: "test".to_owned(),
-                physical_table_id: 200,
-                columns: std::sync::Arc::new(vec![column(0, "a", true), column(1, "y", false)]),
-                ..SourceTable::default()
-            }; fixture.set_table_id(200); fixture.set_table_name("hs".to_owned()); fixture },
+            {
+                let mut fixture = SourceTable {
+                    table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo {
+                        pk_is_handle: true,
+                        indices: tidb_model::GoSharedPointerSlice::from_handles(
+                            (vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
+                                id: 1,
+                                name: tidb_ast::CiString::new("idx_b"),
+                                columns: vec![tidb_model::IndexColumn {
+                                    name: tidb_ast::CiString::new("b"),
+                                    offset: 1,
+                                    length: -1,
+                                    ..tidb_model::IndexColumn::default()
+                                }]
+                                .into(),
+                                state: tidb_model::SchemaState::PUBLIC,
+                                ..tidb_model::IndexInfo::default()
+                            })])
+                            .into_iter()
+                            .map(Some)
+                            .collect(),
+                        ),
+                        ..tidb_model::TableInfo::default()
+                    })),
+                    db_name: "test".to_owned(),
+                    physical_table_id: 100,
+                    columns: std::sync::Arc::new(vec![column(0, "a", true), column(1, "b", false)]),
+                    ..SourceTable::default()
+                };
+                fixture.set_table_id(100);
+                fixture.set_table_name("t".to_owned());
+                fixture
+            },
+            {
+                let mut fixture = SourceTable {
+                    table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo {
+                        pk_is_handle: true,
+                        ..tidb_model::TableInfo::default()
+                    })),
+                    db_name: "test".to_owned(),
+                    physical_table_id: 200,
+                    columns: std::sync::Arc::new(vec![column(0, "a", true), column(1, "y", false)]),
+                    ..SourceTable::default()
+                };
+                fixture.set_table_id(200);
+                fixture.set_table_name("hs".to_owned());
+                fixture
+            },
             // Go's mock `t`, 12 columns wide, for the projection name index.
-            { let mut fixture = SourceTable {
-            table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, ..tidb_model::TableInfo::default() })),
-                db_name: "test".to_owned(),
-                physical_table_id: 300,
-                columns: std::sync::Arc::new(
-                    ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"]
-                        .iter()
-                        .enumerate()
-                        .map(|(offset, name)| column(offset, name, offset == 0))
-                        .collect(),
-                ),
-                ..SourceTable::default()
-            }; fixture.set_table_id(300); fixture.set_table_name("w".to_owned()); fixture },
+            {
+                let mut fixture = SourceTable {
+                    table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo {
+                        pk_is_handle: true,
+                        ..tidb_model::TableInfo::default()
+                    })),
+                    db_name: "test".to_owned(),
+                    physical_table_id: 300,
+                    columns: std::sync::Arc::new(
+                        ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"]
+                            .iter()
+                            .enumerate()
+                            .map(|(offset, name)| column(offset, name, offset == 0))
+                            .collect(),
+                    ),
+                    ..SourceTable::default()
+                };
+                fixture.set_table_id(300);
+                fixture.set_table_name("w".to_owned());
+                fixture
+            },
         ],
     };
     // Go hands the planner each table's `TableInfo`, as `planner_view` does.
@@ -410,7 +441,10 @@ fn test_table_source_drives_data_source_construction() {
     // int handle already.
     assert_eq!(data_source.columns.len(), 3);
     assert_eq!(data_source.columns[2].read().id, EXTRA_COMMIT_TS_ID);
-    assert_eq!(data_source.columns[2].read().name.original(), EXTRA_COMMIT_TS_NAME);
+    assert_eq!(
+        data_source.columns[2].read().name.original(),
+        EXTRA_COMMIT_TS_NAME
+    );
     assert_eq!(data_source.handle_cols.len(), 1);
     assert!(data_source.handle_is_int);
     assert_eq!(plan.schema().expect("a schema").len(), 3);
@@ -684,7 +718,10 @@ fn test_no_from_clause_builds_a_one_row_dual() {
 #[test]
 fn test_generated_column_index_sets_the_gc_substitute_flag() {
     let mut harness = Harness::new();
-    harness.tables_mut()[0].columns[1].info.write().generated_expr_string = "`a` + 1".to_owned();
+    harness.tables_mut()[0].columns[1]
+        .info
+        .write()
+        .generated_expr_string = "`a` + 1".to_owned();
     let mut builder = harness.builder();
     builder
         .build_select(&parse_select("SELECT a FROM t"))
@@ -706,8 +743,14 @@ fn indexed_virtual_generated_expression_is_substituted_by_the_ordinary_rule() {
         panic!("expected generated expression")
     };
     let columns = &harness.tables_mut()[0].columns;
-    let names: Vec<String> = columns.iter().map(|column| column.read().name.original().to_owned()).collect();
-    let types: Vec<FieldType> = columns.iter().map(|column| column.read().field_type.clone()).collect();
+    let names: Vec<String> = columns
+        .iter()
+        .map(|column| column.read().name.original().to_owned())
+        .collect();
+    let types: Vec<FieldType> = columns
+        .iter()
+        .map(|column| column.read().field_type.clone())
+        .collect();
     let built = tidb_table::generated_column::build_generated_expr(
         generated_expr,
         false,
@@ -778,9 +821,9 @@ fn test_dynamic_partition_pruning_retains_global_index_paths() {
         panic!("expected data source");
     };
     assert_eq!(flags & flags::PARTITION_PROCESSOR, 0);
-    assert!(source
-        .all_possible_access_paths
-        .contains(&tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())));
+    assert!(source.all_possible_access_paths.contains(
+        &tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())
+    ));
 
     let mut builder = harness.builder();
     let (plan, flags) = builder
@@ -793,9 +836,9 @@ fn test_dynamic_partition_pruning_retains_global_index_paths() {
         panic!("expected data source");
     };
     assert_ne!(flags & flags::PARTITION_PROCESSOR, 0);
-    assert!(!source
-        .all_possible_access_paths
-        .contains(&tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())));
+    assert!(!source.all_possible_access_paths.contains(
+        &tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())
+    ));
 }
 
 #[test]
@@ -837,7 +880,9 @@ fn test_table_index_hints_filter_ordinary_planner_paths() {
     };
     assert_eq!(
         source.all_possible_access_paths,
-        vec![tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())]
+        vec![tidb_planner_util::path::AccessPath::index_path(
+            source.table_indices()[0].clone()
+        )]
     );
     assert!(source.all_possible_access_paths[0].forced);
 
@@ -853,7 +898,9 @@ fn test_table_index_hints_filter_ordinary_planner_paths() {
     };
     assert_eq!(
         source.all_possible_access_paths,
-        vec![tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())]
+        vec![tidb_planner_util::path::AccessPath::index_path(
+            source.table_indices()[0].clone()
+        )]
     );
     assert!(source.all_possible_access_paths[0].forced);
 
@@ -1073,7 +1120,11 @@ fn test_index_hints_respect_tikv_isolation_like_go() {
         source
             .expect("the SELECT contains a DataSource")
             .all_possible_access_paths,
-        vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None)]
+        vec![AccessPath::table_path(
+            tidb_kv::store_type::StoreType::TiFlash,
+            false,
+            None
+        )]
     );
 
     let error = build("SELECT a FROM t USE INDEX (idx_b)")
@@ -1095,7 +1146,11 @@ fn test_index_hints_respect_tikv_isolation_like_go() {
         source
             .expect("the SELECT contains a DataSource")
             .all_possible_access_paths,
-        vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiFlash, false, None)]
+        vec![AccessPath::table_path(
+            tidb_kv::store_type::StoreType::TiFlash,
+            false,
+            None
+        )]
     );
     assert_eq!(
         *warnings
@@ -1133,7 +1188,11 @@ fn test_no_index_lookup_pushdown_matches_and_overrides_positive_hint() {
         panic!("expected data source");
     };
     assert!(source.force_no_index_lookup_push_down);
-    assert!(source.all_possible_access_paths.iter().all(|path| path.index_lookup_push_down_by == tidb_planner_util::path::IndexLookUpPushDownByType::None));
+    assert!(source
+        .all_possible_access_paths
+        .iter()
+        .all(|path| path.index_lookup_push_down_by
+            == tidb_planner_util::path::IndexLookUpPushDownByType::None));
     assert!(matches!(
         source.all_possible_access_paths.as_slice(),
         [path] if path.is_tikv_table_path()
@@ -1183,7 +1242,11 @@ fn test_lookup_pushdown_rejects_go_unsupported_index_metadata() {
         let LogicalPlan::DataSource(source) = &projection.base.children()[0] else {
             panic!("expected data source");
         };
-        assert!(source.all_possible_access_paths.iter().all(|path| path.index_lookup_push_down_by == tidb_planner_util::path::IndexLookUpPushDownByType::None));
+        assert!(source
+            .all_possible_access_paths
+            .iter()
+            .all(|path| path.index_lookup_push_down_by
+                == tidb_planner_util::path::IndexLookUpPushDownByType::None));
         assert!(matches!(
             source.all_possible_access_paths.as_slice(),
             [path] if path.is_tikv_table_path()
@@ -1203,10 +1266,10 @@ fn test_lookup_pushdown_rejects_go_unsupported_index_metadata() {
 
 #[test]
 fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
-    use tidb_sessionctx::{IndexLookUpPushDownPolicy, IndexLookupPushDownSession};
     use crate::access_path::{apply_table_index_hints, get_possible_access_paths};
-    use tidb_planner_util::path::{IndexLookUpPushDownByType};
     use tidb_planner_core_operator_logicalop::data_source::DataSourceIndexHint;
+    use tidb_planner_util::path::IndexLookUpPushDownByType;
+    use tidb_sessionctx::{IndexLookUpPushDownPolicy, IndexLookupPushDownSession};
 
     let hint = DataSourceIndexHint {
         kind: tidb_ast::IndexHintKind::Use,
@@ -1218,7 +1281,8 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
         restored: "INDEX_LOOKUP_PUSHDOWN(t, idx_b)".to_owned(),
     };
     let resolve = |table: &SourceTable, session| {
-        let paths = get_possible_access_paths(table, false, None, None, true, false, &[], false).unwrap();
+        let paths =
+            get_possible_access_paths(table, false, None, None, true, false, &[], false).unwrap();
         let mut warnings = Vec::new();
         let paths = apply_table_index_hints(
             table,
@@ -1286,12 +1350,14 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
         let mut session = IndexLookupPushDownSession::default();
         mutate(&mut table, &mut session);
         let (result, warnings) = resolve(&table, session);
-        assert!(result.iter().all(|path| path.index_lookup_push_down_by == tidb_planner_util::path::IndexLookUpPushDownByType::None));
+        assert!(result.iter().all(|path| path.index_lookup_push_down_by
+            == tidb_planner_util::path::IndexLookUpPushDownByType::None));
         assert_eq!(
             warnings,
-            vec![(1815, format!(
-                "hint INDEX_LOOKUP_PUSHDOWN is inapplicable, {reason}"
-            ))]
+            vec![(
+                1815,
+                format!("hint INDEX_LOOKUP_PUSHDOWN is inapplicable, {reason}")
+            )]
         );
     }
 
@@ -1304,12 +1370,16 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
         },
     );
     assert_eq!(
-        forced.iter().find(|path| path.index_info().is_some_and(|index| index.read().id == 1)).map(|path| path.index_lookup_push_down_by),
+        forced
+            .iter()
+            .find(|path| path.index_info().is_some_and(|index| index.read().id == 1))
+            .map(|path| path.index_lookup_push_down_by),
         Some(IndexLookUpPushDownByType::Hint),
         "an explicit hint overrides the system-policy origin"
     );
 
-    let paths = get_possible_access_paths(&table, false, None, None, true, false, &[], false).unwrap();
+    let paths =
+        get_possible_access_paths(&table, false, None, None, true, false, &[], false).unwrap();
     let auto = apply_table_index_hints(
         &table,
         &paths,
@@ -1327,7 +1397,9 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
     )
     .unwrap();
     assert_eq!(
-        auto.iter().find(|path| path.index_info().is_some_and(|index| index.read().id == 1)).map(|path| path.index_lookup_push_down_by),
+        auto.iter()
+            .find(|path| path.index_info().is_some_and(|index| index.read().id == 1))
+            .map(|path| path.index_lookup_push_down_by),
         Some(IndexLookUpPushDownByType::SysVar)
     );
     let affinity_only = apply_table_index_hints(
@@ -1346,7 +1418,10 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
         &mut |_, _| {},
     )
     .unwrap();
-    assert!(affinity_only.iter().all(|path| path.index_lookup_push_down_by == tidb_planner_util::path::IndexLookUpPushDownByType::None));
+    assert!(affinity_only
+        .iter()
+        .all(|path| path.index_lookup_push_down_by
+            == tidb_planner_util::path::IndexLookUpPushDownByType::None));
 }
 
 #[test]
@@ -1580,9 +1655,11 @@ fn plan_scope_resolver_uses_the_statement_connection_collation() {
     let markers = BTreeMap::new();
     let resolver = PlanScopeResolver::new(&schema, &names, &markers, SessionTimeZone::utc())
         .with_connection_charset_info(("utf8mb4", "utf8mb4_general_ci"));
-    let expression =
-        crate::expression_rewriter::leave::rewrite_expr_resolved(&Expr::String("a".to_owned()), &resolver)
-            .expect("literal rewrite");
+    let expression = crate::expression_rewriter::leave::rewrite_expr_resolved(
+        &Expr::String("a".to_owned()),
+        &resolver,
+    )
+    .expect("literal rewrite");
     assert_eq!(
         expression
             .static_type()
@@ -1603,8 +1680,8 @@ fn plan_scope_resolver_uses_no_unsigned_subtraction_mode() {
     let markers = BTreeMap::new();
     let resolver = PlanScopeResolver::new(&schema, &names, &markers, SessionTimeZone::utc())
         .with_no_unsigned_subtraction(true);
-    let rewritten =
-        crate::expression_rewriter::leave::rewrite_expr_resolved(expr, &resolver).expect("subtraction rewrite");
+    let rewritten = crate::expression_rewriter::leave::rewrite_expr_resolved(expr, &resolver)
+        .expect("subtraction rewrite");
     let Expression::ScalarFunction(function) = rewritten else {
         panic!("subtraction should remain a scalar function")
     };
@@ -1653,8 +1730,8 @@ fn plan_scope_resolver_refines_integer_string_with_live_warning_context() {
     let tidb_ast::SelectField::Expr { expr, .. } = &select.fields.fields()[0] else {
         panic!("expected comparison expression")
     };
-    let rewritten =
-        crate::expression_rewriter::leave::rewrite_expr_resolved(expr, &resolver).expect("comparison rewrite");
+    let rewritten = crate::expression_rewriter::leave::rewrite_expr_resolved(expr, &resolver)
+        .expect("comparison rewrite");
     let Expression::ScalarFunction(function) = rewritten else {
         panic!("comparison should remain a scalar function")
     };
@@ -1796,23 +1873,59 @@ fn test_import_into_plan_fields() {
         };
         assert_eq!(plan.path, fields[1]);
         assert_eq!(plan.format.as_deref().unwrap_or_default(), fields[2]);
-        assert_eq!(plan.names.iter().map(|name| name.names.column.original.as_str()).collect::<Vec<_>>().join(","), fields[3]);
-        assert_eq!(plan.options.iter().map(|opt| opt.name.as_str()).collect::<Vec<_>>().join(","), fields[4]);
+        assert_eq!(
+            plan.names
+                .iter()
+                .map(|name| name.names.column.original.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            fields[3]
+        );
+        assert_eq!(
+            plan.options
+                .iter()
+                .map(|opt| opt.name.as_str())
+                .collect::<Vec<_>>()
+                .join(","),
+            fields[4]
+        );
         assert_eq!(plan.select_plan.is_some(), fields[5] == "true");
-        assert_eq!(plan.column_assignments.len(), fields[6].parse::<usize>().unwrap());
-        assert_eq!(plan.columns_and_user_vars.len(), fields[7].parse::<usize>().unwrap());
+        assert_eq!(
+            plan.column_assignments.len(),
+            fields[6].parse::<usize>().unwrap()
+        );
+        assert_eq!(
+            plan.columns_and_user_vars.len(),
+            fields[7].parse::<usize>().unwrap()
+        );
         assert_eq!(plan.table.table_info.as_ref().unwrap().read().id, 100);
         assert_eq!(plan.table.table_name.name, ["test", "t"]);
         if let Some(option) = plan.options.first() {
-            let Some(Expression::Constant(value)) = &option.value else { panic!("rewritten constant") };
+            let Some(Expression::Constant(value)) = &option.value else {
+                panic!("rewritten constant")
+            };
             assert_eq!(value.eval().unwrap(), Datum::Int(2));
         }
         let expected = if plan.select_plan.is_some() { 5 } else { 6 };
         assert_eq!(builder.visit_info.len(), expected);
-        assert_eq!(builder.visit_info.iter().take(5).map(|visit| visit.privilege).collect::<Vec<_>>(),
-            [tidb_mysql::SelectPriv, tidb_mysql::UpdatePriv, tidb_mysql::InsertPriv,
-             tidb_mysql::DeletePriv, tidb_mysql::AlterPriv]);
-        if expected == 6 { assert_eq!(builder.visit_info[5].privilege, tidb_mysql::FilePriv); }
+        assert_eq!(
+            builder
+                .visit_info
+                .iter()
+                .take(5)
+                .map(|visit| visit.privilege)
+                .collect::<Vec<_>>(),
+            [
+                tidb_mysql::SelectPriv,
+                tidb_mysql::UpdatePriv,
+                tidb_mysql::InsertPriv,
+                tidb_mysql::DeletePriv,
+                tidb_mysql::AlterPriv
+            ]
+        );
+        if expected == 6 {
+            assert_eq!(builder.visit_info[5].privilege, tidb_mysql::FilePriv);
+        }
     }
 }
 
@@ -1829,27 +1942,44 @@ fn build_refresh_observe_plan(observe: &str) -> crate::common_plans::Plan {
     let context = LikeEscapeColumns(0);
     let plan_ids = PlanIdAllocator::default();
     let column_ids = ColumnIdAllocator::new();
-    let mut builder = PlanBuilder::new(&catalog, &context, &plan_ids, &column_ids, SessionTimeZone::utc());
-    let stmt = tidb_parser::parse(&format!("REFRESH MATERIALIZED VIEW test.mv FAST {observe}")).expect("the refresh parses");
+    let mut builder = PlanBuilder::new(
+        &catalog,
+        &context,
+        &plan_ids,
+        &column_ids,
+        SessionTimeZone::utc(),
+    );
+    let stmt = tidb_parser::parse(&format!("REFRESH MATERIALIZED VIEW test.mv FAST {observe}"))
+        .expect("the refresh parses");
     builder.build_stmt(&stmt).expect("the refresh plan builds")
 }
 
 #[test]
 fn test_build_dry_run_refresh_materialized_view_plan() {
-    let crate::common_plans::Plan::DryRunRefreshMaterializedView(dry_run_plan) = build_refresh_observe_plan("DRY RUN") else {
+    let crate::common_plans::Plan::DryRunRefreshMaterializedView(dry_run_plan) =
+        build_refresh_observe_plan("DRY RUN")
+    else {
         panic!("expected a DryRunRefreshMaterializedView plan");
     };
     assert_eq!(1, dry_run_plan.schema.columns.len());
-    assert_eq!("refresh steps", dry_run_plan.names[0].names.column.original.to_lowercase());
+    assert_eq!(
+        "refresh steps",
+        dry_run_plan.names[0].names.column.original.to_lowercase()
+    );
 }
 
 #[test]
 fn test_build_profile_refresh_materialized_view_plan() {
-    let crate::common_plans::Plan::ProfileRefreshMaterializedView(profile_plan) = build_refresh_observe_plan("WITH PROFILE") else {
+    let crate::common_plans::Plan::ProfileRefreshMaterializedView(profile_plan) =
+        build_refresh_observe_plan("WITH PROFILE")
+    else {
         panic!("expected a ProfileRefreshMaterializedView plan");
     };
     assert_eq!(1, profile_plan.schema.columns.len());
-    assert_eq!("refresh steps", profile_plan.names[0].names.column.original.to_lowercase());
+    assert_eq!(
+        "refresh steps",
+        profile_plan.names[0].names.column.original.to_lowercase()
+    );
 }
 
 /// Go `TestProjectionNameIndex`'s cases (`logical_plans_test.go`,
@@ -1882,7 +2012,10 @@ fn test_projection_name_index() {
     }
     let _reset = Reset;
     let counts = |pairs: &[(&str, usize)]| -> HashMap<String, usize> {
-        pairs.iter().map(|(table, n)| ((*table).to_owned(), *n)).collect()
+        pairs
+            .iter()
+            .map(|(table, n)| ((*table).to_owned(), *n))
+            .collect()
     };
     let cases: [(&str, HashMap<String, usize>, HashMap<String, usize>, Option<&str>); 4] = [
         (
@@ -1923,7 +2056,11 @@ fn test_projection_name_index() {
         let mut got_indexed = HashMap::new();
         let mut got_scanned: HashMap<String, usize> = HashMap::new();
         for (table, was_indexed) in lookups.borrow().iter() {
-            let map = if *was_indexed { &mut got_indexed } else { &mut got_scanned };
+            let map = if *was_indexed {
+                &mut got_indexed
+            } else {
+                &mut got_scanned
+            };
             *map.entry(table.clone()).or_insert(0) += 1;
         }
         assert_eq!(got_indexed, indexed, "for {sql}; scanned {got_scanned:?}");
@@ -1933,7 +2070,8 @@ fn test_projection_name_index() {
         if let Some(error) = error {
             let built_error = built.expect_err(sql);
             assert!(
-                built_error.equal(&tidb_plannererrors::ERR_AMBIGUOUS) && built_error.message() == error,
+                built_error.equal(&tidb_plannererrors::ERR_AMBIGUOUS)
+                    && built_error.message() == error,
                 "for {sql}: {built_error:?}"
             );
             continue;
@@ -1956,8 +2094,14 @@ fn test_projection_name_index() {
             let j = child.schema().expect("a schema").column_index(column);
             assert!(j >= 0, "for {sql} field {i}");
             let input = &child.output_names()[j as usize];
-            assert_eq!(output_names[i].names.table.lower, input.names.table.lower, "for {sql} field {i}");
-            assert_eq!(output_names[i].names.column.lower, input.names.column.lower, "for {sql} field {i}");
+            assert_eq!(
+                output_names[i].names.table.lower, input.names.table.lower,
+                "for {sql} field {i}"
+            );
+            assert_eq!(
+                output_names[i].names.column.lower, input.names.column.lower,
+                "for {sql} field {i}"
+            );
         }
     }
 }

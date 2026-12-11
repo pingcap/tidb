@@ -28,10 +28,15 @@ fn check_violation_rolls_back_the_whole_multi_table_update() {
         .run("update t, u set t.b = case t.a when 1 then 50 when 2 then -5 end where t.a = u.a")
         .expect_err("the violating row must fail the statement");
     assert!(
-        error.to_string().contains("Check constraint 't_chk_1' is violated."),
+        error
+            .to_string()
+            .contains("Check constraint 't_chk_1' is violated."),
         "{error}"
     );
 
     // Rolled back: NEITHER row changed.
-    assert_eq!(rows(&mut session, "select a, b from t order by a"), "1|1;2|2");
+    assert_eq!(
+        rows(&mut session, "select a, b from t order by a"),
+        "1|1;2|2"
+    );
 }

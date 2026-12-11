@@ -131,7 +131,11 @@ impl Column {
     }
 
     pub fn item_id(&self) -> i64 {
-        self.info.as_ref().expect("column has no metadata").read().id
+        self.info
+            .as_ref()
+            .expect("column has no metadata")
+            .read()
+            .id
     }
 
     pub const fn is_all_evicted(&self) -> bool {

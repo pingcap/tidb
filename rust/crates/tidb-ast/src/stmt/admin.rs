@@ -4,15 +4,16 @@
 
 use crate::util::{back_quote, escape_string_literal, push_name_path};
 use crate::{
-    AlterInstanceStmt, AlterRangeStmt, CompactTableStmt, CreateUserCommentOrAttribute, CreateUserPasswordOption,
-    CreateProcedureStmt, CreateUserSpec, DropProcedureStmt, RenameUserPair, RoleIdentity,
+    AddQueryWatchStmt, AnalyzeIncrementalStmt, AnalyzeTableStmt, BinlogStmt, BrieStmt,
+    CalibrateResourceStmt, CreateBindingStmt, CreateStatisticsStmt, DropBindingStmt,
+    DropQueryWatchStmt, ExplainForStmt, ExplainStmt, Expr, FlushStmt, KillStmt, RecommendIndexStmt,
+    RefreshStatsStmt, ServerControlStmt, SetBindingStmt, SetConfigStmt, SplitRegionStmt,
+    StatsLockStmt, Stmt, TrafficStmt, UserSpec,
 };
 use crate::{
-    AddQueryWatchStmt, AnalyzeIncrementalStmt, AnalyzeTableStmt, BinlogStmt, BrieStmt,
-    CalibrateResourceStmt, CreateBindingStmt, CreateStatisticsStmt, DropBindingStmt, DropQueryWatchStmt, ExplainForStmt, ExplainStmt, Expr, FlushStmt, KillStmt,
-    RecommendIndexStmt, RefreshStatsStmt, ServerControlStmt, SetBindingStmt, SetConfigStmt,
-    SplitRegionStmt,
-    StatsLockStmt, Stmt, TrafficStmt, UserSpec,
+    AlterInstanceStmt, AlterRangeStmt, CompactTableStmt, CreateProcedureStmt,
+    CreateUserCommentOrAttribute, CreateUserPasswordOption, CreateUserSpec, DropProcedureStmt,
+    RenameUserPair, RoleIdentity,
 };
 
 #[path = "admin/check.rs"]
@@ -35,21 +36,21 @@ mod show;
 mod stats;
 
 pub use check::{
-    AdminCheckHandleRange, AdminCheckStmt, AdminChecksumStmt, CleanupTableLockStmt,
-    AdminRecoverIndexStmt,
+    AdminCheckHandleRange, AdminCheckStmt, AdminChecksumStmt, AdminRecoverIndexStmt,
+    CleanupTableLockStmt,
 };
 pub use ddl_job_alter::{AdminAlterDdlJobOption, AdminAlterDdlJobsStmt};
 pub use ddl_job_control::{AdminDdlJobControlKind, AdminDdlJobControlStmt};
 pub use flush_plan_cache::AdminPlanCacheScope;
 pub use grant::{
-    GrantLevel, ObjectTypeType, GrantPrivilege, GrantProxyStmt, GrantStmt, RevokeStmt,
-    };
+    GrantLevel, GrantPrivilege, GrantProxyStmt, GrantStmt, ObjectTypeType, RevokeStmt,
+};
 pub use plan_replayer::{PlanReplayerStmt, PlanReplayerTarget};
 pub use role_grant::{GrantRoleStmt, RevokeRoleStmt};
 pub use show::{
     AdminBindingControlKind, AdminReloadKind, AdminShowDdlJobQueriesStmt, AdminShowDdlJobsStmt,
     AdminShowNextRowIdStmt, AdminShowSlowMode, AdminShowSlowStmt, AdminShowSlowTopScope,
-    };
+};
 pub use stats::{DropStatsStmt, LoadStatsStmt};
 
 /// Administrative, inspection, and diagnostics statements behind

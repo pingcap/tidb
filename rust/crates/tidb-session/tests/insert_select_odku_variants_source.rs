@@ -9,9 +9,15 @@ use crate::support::tagged_integer_rows as rows;
 use crate::support::execute as try_sql;
 
 fn setup(session: &mut Session) {
-    session.run("create table src (id int primary key, v int)").unwrap();
-    session.run("create table dst (id int primary key, v int)").unwrap();
-    session.run("insert into src values (1, 10), (2, 20), (3, 30)").unwrap();
+    session
+        .run("create table src (id int primary key, v int)")
+        .unwrap();
+    session
+        .run("create table dst (id int primary key, v int)")
+        .unwrap();
+    session
+        .run("insert into src values (1, 10), (2, 20), (3, 30)")
+        .unwrap();
     session.run("insert into dst values (1, 99)").unwrap();
 }
 
@@ -28,5 +34,8 @@ fn insert_select_odku_composes() {
         ),
         "affected 4"
     );
-    assert_eq!(rows(&mut session, "select id, v from dst order by id"), "i:1|i:10;i:2|i:20;i:3|i:30");
+    assert_eq!(
+        rows(&mut session, "select id, v from dst order by id"),
+        "i:1|i:10;i:2|i:20;i:3|i:30"
+    );
 }

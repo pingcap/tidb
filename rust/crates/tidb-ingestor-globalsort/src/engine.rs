@@ -10,7 +10,8 @@ use std::time::Instant;
 
 use tidb_gocontext::Context;
 use tidb_ingestor_engineapi::{
-    ConflictInfo, DataAndRanges, Error as EngineError, ForwardIter, IngestData, OnDuplicateKey, Range,
+    ConflictInfo, DataAndRanges, Error as EngineError, ForwardIter, IngestData, OnDuplicateKey,
+    Range,
 };
 use tidb_ingestor_simplesst::{KVPair, KeyValueStore, MIN_UPLOAD_PART_SIZE};
 use tidb_objstore::objectio::Writer as ObjWriter;
@@ -42,7 +43,10 @@ impl MemKVsAndBuffers {
         self.dropped_size = self.dropped_size_per_file.drain(..).sum();
         tidb_log::info(
             "building memKVsAndBuffers",
-            &[int_field("sumKVCnt", sum_kv_cnt as i64), int_field("droppedSize", self.dropped_size as i64)],
+            &[
+                int_field("sumKVCnt", sum_kv_cnt as i64),
+                int_field("droppedSize", self.dropped_size as i64),
+            ],
         );
         let mut kvs = Vec::with_capacity(sum_kv_cnt);
         for file in self.kvs_per_file.drain(..) {
@@ -118,7 +122,10 @@ impl Engine {
         tidb_log::info(
             "create external engine",
             &[
-                str_field("memLimitForLoadRange", &tidb_config_configtypes::bytes_size(mem_limit as f64)),
+                str_field(
+                    "memLimitForLoadRange",
+                    &tidb_config_configtypes::bytes_size(mem_limit as f64),
+                ),
                 int_field("dataFileCount", cfg.data_files.len() as i64),
                 int_field("jobKeysCount", cfg.job_keys.len() as i64),
                 int_field("splitKeysCount", cfg.split_keys.len() as i64),
@@ -196,23 +203,35 @@ impl Engine {
         )?;
         self.mem_kvs_and_buffers.build();
         let read_dur = read_start.elapsed();
-        let hist = |name: &str| tidb_metrics::globalsort::READ_FROM_CLOUD_STORAGE_DURATION.with_label_values(&[name]);
-        let rate = |name: &str| tidb_metrics::globalsort::READ_FROM_CLOUD_STORAGE_RATE.with_label_values(&[name]);
+        let hist = |name: &str| {
+            tidb_metrics::globalsort::READ_FROM_CLOUD_STORAGE_DURATION.with_label_values(&[name])
+        };
+        let rate = |name: &str| {
+            tidb_metrics::globalsort::READ_FROM_CLOUD_STORAGE_RATE.with_label_values(&[name])
+        };
         hist("read").observe(read_dur.as_secs_f64());
 
         let sort_start = Instant::now();
         let kvs = &mut self.mem_kvs_and_buffers.kvs;
         kvs.sort_by(|a, b| a.key.cmp(&b.key));
-        let dup = kvs.windows(2).find(|w| w[0].key == w[1].key).map(|w| (w[0].key.clone(), w[0].value.clone()));
+        let dup = kvs
+            .windows(2)
+            .find(|w| w[0].key == w[1].key)
+            .map(|w| (w[0].key.clone(), w[0].value.clone()));
         let sort_dur = sort_start.elapsed();
         hist("sort").observe(sort_dur.as_secs_f64());
         if let Some((k, v)) = &dup {
             match self.on_dup {
                 OnDuplicateKey::Ignore => {
-                    return Err(crate::other(format!("duplicate key found: {}", hex::encode(k))));
+                    return Err(crate::other(format!(
+                        "duplicate key found: {}",
+                        hex::encode(k)
+                    )));
                 }
                 OnDuplicateKey::Error => {
-                    return Err(Box::new(tidb_ingestor_simplesst::found_duplicate_keys(k, v)));
+                    return Err(Box::new(tidb_ingestor_simplesst::found_duplicate_keys(
+                        k, v,
+                    )));
                 }
                 OnDuplicateKey::Record | OnDuplicateKey::Remove => {}
             }
@@ -232,14 +251,18 @@ impl Engine {
             match self.on_dup {
                 OnDuplicateKey::Record => {
                     self.lazy_init_dup_writer(ctx)?;
-                    let (kept, dups, total) =
-                        tidb_ingestor_simplesst::remove_duplicates(deduplicated, |p: &KVPair| p.key.clone(), true);
+                    let (kept, dups, total) = tidb_ingestor_simplesst::remove_duplicates(
+                        deduplicated,
+                        |p: &KVPair| p.key.clone(),
+                        true,
+                    );
                     deduplicated = kept;
                     dup_count = total;
                     recorded = dups.len();
                     self.recorded_dup_cnt += dups.len();
                     let writer = self.dup_writer.as_mut().expect("initialized");
-                    let mut store = KeyValueStore::resume(ctx, writer.as_mut(), None, self.dup_offset);
+                    let mut store =
+                        KeyValueStore::resume(ctx, writer.as_mut(), None, self.dup_offset);
                     let mut result = Ok(());
                     for p in &dups {
                         self.recorded_dup_size += (p.key.len() + p.value.len()) as i64;
@@ -252,8 +275,11 @@ impl Engine {
                     result?;
                 }
                 OnDuplicateKey::Remove => {
-                    let (kept, _, total) =
-                        tidb_ingestor_simplesst::remove_duplicates(deduplicated, |p: &KVPair| p.key.clone(), false);
+                    let (kept, _, total) = tidb_ingestor_simplesst::remove_duplicates(
+                        deduplicated,
+                        |p: &KVPair| p.key.clone(),
+                        false,
+                    );
                     deduplicated = kept;
                     dup_count = total;
                 }
@@ -282,10 +308,16 @@ impl Engine {
         let mut ranges = Vec::with_capacity(job_keys.len() - 1);
         let mut prev = job_keys[0].clone();
         for key in &job_keys[1..job_keys.len() - 1] {
-            ranges.push(Range { start: prev, end: key.clone() });
+            ranges.push(Range {
+                start: prev,
+                end: key.clone(),
+            });
             prev = key.clone();
         }
-        ranges.push(Range { start: prev, end: job_keys[job_keys.len() - 1].clone() });
+        ranges.push(Range {
+            start: prev,
+            end: job_keys[job_keys.len() - 1].clone(),
+        });
         if let Some(e) = ctx.err() {
             return Err(crate::other(e.to_string()));
         }
@@ -295,7 +327,10 @@ impl Engine {
             imported_kv_size: Arc::clone(&self.imported_kv_size),
             imported_kv_count: Arc::clone(&self.imported_kv_count),
         });
-        out(DataAndRanges { data, sorted_ranges: ranges })
+        out(DataAndRanges {
+            data,
+            sorted_ranges: ranges,
+        })
     }
 
     /// Go `lazyInitDupWriter`.
@@ -306,9 +341,19 @@ impl Engine {
         let dup_file = tidb_objstore::gopath::join(&[&self.file_prefix, "dup"]);
         let writer = self
             .storage
-            .create(ctx, &dup_file, Some(&WriterOption { concurrency: 1, part_size: 3 * MIN_UPLOAD_PART_SIZE }))
+            .create(
+                ctx,
+                &dup_file,
+                Some(&WriterOption {
+                    concurrency: 1,
+                    part_size: 3 * MIN_UPLOAD_PART_SIZE,
+                }),
+            )
             .map_err(|e| {
-                tidb_log::error("create dup writer failed", &[str_field("error", &e.to_string())]);
+                tidb_log::error(
+                    "create dup writer failed",
+                    &[str_field("error", &e.to_string())],
+                );
                 crate::sst(e.into())
             })?;
         self.dup_file = dup_file;
@@ -323,7 +368,10 @@ impl Engine {
             return Ok(());
         };
         writer.close(ctx).map_err(|e| {
-            tidb_log::error("close dup writer failed", &[str_field("error", &e.to_string())]);
+            tidb_log::error(
+                "close dup writer failed",
+                &[str_field("error", &e.to_string())],
+            );
             crate::sst(e.into())
         })
     }
@@ -334,7 +382,10 @@ impl Engine {
         out: &mut dyn FnMut(DataAndRanges) -> std::result::Result<(), EngineError>,
     ) -> Result<()> {
         let batch_size = self.worker_concurrency;
-        tidb_log::info("load ingest data", &[int_field("current batchSize", batch_size as i64)]);
+        tidb_log::info(
+            "load ingest data",
+            &[int_field("current batchSize", batch_size as i64)],
+        );
         let read_ranges_per_key = tidb_ingestor_simplesst::get_read_range_from_props(
             ctx,
             &self.job_keys,
@@ -384,14 +435,20 @@ impl tidb_ingestor_engineapi::Engine for Engine {
     }
 
     fn imported_statistics(&self) -> (i64, i64) {
-        (self.imported_kv_size.load(Ordering::SeqCst), self.imported_kv_count.load(Ordering::SeqCst))
+        (
+            self.imported_kv_size.load(Ordering::SeqCst),
+            self.imported_kv_count.load(Ordering::SeqCst),
+        )
     }
 
     fn conflict_info(&self) -> ConflictInfo {
         if self.recorded_dup_cnt == 0 {
             return ConflictInfo::default();
         }
-        ConflictInfo { count: self.recorded_dup_cnt as u64, files: vec![self.dup_file.clone()] }
+        ConflictInfo {
+            count: self.recorded_dup_cnt as u64,
+            files: vec![self.dup_file.clone()],
+        }
     }
 
     fn get_key_range(&self) -> std::result::Result<(Vec<u8>, Vec<u8>), EngineError> {
@@ -474,12 +531,20 @@ impl IngestData for MemoryIngestData {
             .map(|(f, l)| (self.kvs[f].key.clone(), self.kvs[l].key.clone())))
     }
 
-    fn new_iter<'a>(&'a self, lower: &[u8], upper: &[u8]) -> std::result::Result<Box<dyn ForwardIter + 'a>, EngineError> {
+    fn new_iter<'a>(
+        &'a self,
+        lower: &[u8],
+        upper: &[u8],
+    ) -> std::result::Result<Box<dyn ForwardIter + 'a>, EngineError> {
         let (cur, last) = match self.first_and_last_key_index(lower, upper) {
             Some((f, l)) => (f, Some(l)),
             None => (0, None),
         };
-        Ok(Box::new(MemoryDataIter { kvs: &self.kvs, cur, last }))
+        Ok(Box::new(MemoryDataIter {
+            kvs: &self.kvs,
+            cur,
+            last,
+        }))
     }
 
     fn get_ts(&self) -> u64 {
@@ -487,7 +552,9 @@ impl IngestData for MemoryIngestData {
     }
 
     fn finish(&self, total_bytes: i64, total_count: i64) {
-        self.imported_kv_size.fetch_add(total_bytes, Ordering::SeqCst);
-        self.imported_kv_count.fetch_add(total_count, Ordering::SeqCst);
+        self.imported_kv_size
+            .fetch_add(total_bytes, Ordering::SeqCst);
+        self.imported_kv_count
+            .fetch_add(total_count, Ordering::SeqCst);
     }
 }

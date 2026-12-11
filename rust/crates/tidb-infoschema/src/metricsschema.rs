@@ -64,7 +64,9 @@ pub fn tables() -> HashMap<String, Arc<TableEntry>> {
                     .expect("every numbered metric table has a definition");
                 let mut info = go_table_info(name, def);
                 info.id = id;
-                let table = tidb_table::table_from_meta::cluster_table(&info, &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+                let table = tidb_table::table_from_meta::cluster_table(
+                    &info,
+                    &tidb_table::table_from_meta::AutoIdSource::Unavailable,
                 )
                 .unwrap_or_else(|error| panic!("metrics_schema.{name} cannot load: {error}"));
                 scratch
@@ -75,7 +77,11 @@ pub fn tables() -> HashMap<String, Arc<TableEntry>> {
                 .tables_of(METRICS_SCHEMA)
                 .map(|(name, entry)| (name.to_owned(), Arc::clone(entry)))
                 .collect();
-            SessionExtendedInfoSchema::register_virtual_schema(METRICS_SCHEMA_DB_ID, "METRICS_SCHEMA", &tables);
+            SessionExtendedInfoSchema::register_virtual_schema(
+                METRICS_SCHEMA_DB_ID,
+                "METRICS_SCHEMA",
+                &tables,
+            );
             tables
         })
         .clone()
@@ -83,7 +89,10 @@ pub fn tables() -> HashMap<String, Arc<TableEntry>> {
 
 /// Go `MetricTableDef.genColumnInfos` + `buildTableMeta` + the comment and
 /// counters `metrics_schema.go`'s `init` sets.
-fn go_table_info(name: &str, def: &crate::metric_table_def::MetricTableDef) -> tidb_model::TableInfo {
+fn go_table_info(
+    name: &str,
+    def: &crate::metric_table_def::MetricTableDef,
+) -> tidb_model::TableInfo {
     use crate::infoschema_meta::{build_table_meta, Deflt, InfoColumn};
     use tidb_datatype::FieldTypeCode;
     let column = |name: &'static str, tp, size, deflt| InfoColumn {
@@ -95,13 +104,23 @@ fn go_table_info(name: &str, def: &crate::metric_table_def::MetricTableDef) -> t
         deflt,
         comment: None,
     };
-    let mut columns = vec![column("time", FieldTypeCode::Datetime, 19, Some(Deflt::Str("CURRENT_TIMESTAMP")))];
+    let mut columns = vec![column(
+        "time",
+        FieldTypeCode::Datetime,
+        19,
+        Some(Deflt::Str("CURRENT_TIMESTAMP")),
+    )];
     for label in def.labels {
         columns.push(column(label, FieldTypeCode::Varchar, 512, None));
     }
     if def.quantile > 0.0 {
         let default: &'static str = Box::leak(def.quantile_default().into_boxed_str());
-        columns.push(column("quantile", FieldTypeCode::Double, 22, Some(Deflt::Str(default))));
+        columns.push(column(
+            "quantile",
+            FieldTypeCode::Double,
+            22,
+            Some(Deflt::Str(default)),
+        ));
     }
     columns.push(column("value", FieldTypeCode::Double, 22, None));
     let refs: Vec<&InfoColumn> = columns.iter().collect();

@@ -180,8 +180,14 @@ fn test_common_handles_fit_int_handle_range() {
             "range_min_max_int",
             vec![Datum::new_int(i64::MIN), Datum::new_int(i64::MAX)],
         ),
-        ("range_bytes_ff", vec![Datum::new_bytes_datum(vec![0xff, 0xff])]),
-        ("range_bytes_00", vec![Datum::new_bytes_datum(vec![0x00, 0x00])]),
+        (
+            "range_bytes_ff",
+            vec![Datum::new_bytes_datum(vec![0xff, 0xff])],
+        ),
+        (
+            "range_bytes_00",
+            vec![Datum::new_bytes_datum(vec![0x00, 0x00])],
+        ),
     ];
 
     for (name, values) in production_cases {
@@ -212,9 +218,18 @@ fn assert_common_between_int_bounds(min: &[u8], max: &[u8], encoded: Vec<u8>) {
 /// Complete translation of `TestHandleMapWithPartialHandle`.
 #[test]
 fn test_handle_map_with_partition_handle() {
-    let partition_one = Handle::from(PartitionHandle::new(1, Some(Handle::from(IntHandle::new(1)))));
-    let partition_two = Handle::from(PartitionHandle::new(2, Some(Handle::from(IntHandle::new(1)))));
-    let partition_three = Handle::from(PartitionHandle::new(1, Some(Handle::from(IntHandle::new(3)))));
+    let partition_one = Handle::from(PartitionHandle::new(
+        1,
+        Some(Handle::from(IntHandle::new(1))),
+    ));
+    let partition_two = Handle::from(PartitionHandle::new(
+        2,
+        Some(Handle::from(IntHandle::new(1))),
+    ));
+    let partition_three = Handle::from(PartitionHandle::new(
+        1,
+        Some(Handle::from(IntHandle::new(3))),
+    ));
     let int = Handle::from(IntHandle::new(1));
     let common = Handle::from(CommonHandle::new(fixture("decimal_1")).unwrap());
 
@@ -238,7 +253,10 @@ fn test_handle_map_with_partition_handle() {
     assert_eq!(map.len(), 4);
     assert_eq!(map.mem_usage(), usage - 24);
 
-    let missing = Handle::from(PartitionHandle::new(3, Some(Handle::from(IntHandle::new(1)))));
+    let missing = Handle::from(PartitionHandle::new(
+        3,
+        Some(Handle::from(IntHandle::new(1))),
+    ));
     assert_eq!(map.delete(&missing), None);
     assert_eq!(map.len(), 4);
 

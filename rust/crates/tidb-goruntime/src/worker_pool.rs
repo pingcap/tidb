@@ -411,7 +411,8 @@ fn spawn_lane_detached_with_keep_alive(
     keep_alive: std::time::Duration,
     task: LaneTask,
 ) {
-    try_spawn_lane_detached_with_keep_alive(name, keep_alive, task).expect("spawn exec lane thread");
+    try_spawn_lane_detached_with_keep_alive(name, keep_alive, task)
+        .expect("spawn exec lane thread");
 }
 
 fn try_spawn_lane_detached_with_keep_alive(
@@ -730,7 +731,11 @@ mod tests {
         }
         pool.wait();
         assert_eq!(done.load(Ordering::SeqCst), 8);
-        assert!(peak.load(Ordering::SeqCst) <= 2, "peak {}", peak.load(Ordering::SeqCst));
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "peak {}",
+            peak.load(Ordering::SeqCst)
+        );
     }
 
     /// Waits until a thread of lane `name` has finished its lane and parked.

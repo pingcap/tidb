@@ -87,7 +87,11 @@ pub trait ResultWriter {
     ///
     /// # Errors
     /// The write failed.
-    fn write_chunk(&mut self, result: &ChunkResult, stats: &mut MergeWriterStats) -> Result<(), ExecError>;
+    fn write_chunk(
+        &mut self,
+        result: &ChunkResult,
+        stats: &mut MergeWriterStats,
+    ) -> Result<(), ExecError>;
 }
 
 /// Go `noopWriter`.
@@ -115,7 +119,8 @@ impl MergeWorkerData {
         if mapping_cnt == 0 {
             return;
         }
-        self.min_max_mapping_idx_to_rows.resize_with(mapping_cnt, Vec::new);
+        self.min_max_mapping_idx_to_rows
+            .resize_with(mapping_cnt, Vec::new);
         self.min_max_mapping_idx_to_rows.truncate(mapping_cnt);
         for rows in &mut self.min_max_mapping_idx_to_rows {
             rows.clear();
@@ -160,7 +165,10 @@ impl MergeWriterStats {
     /// Go `stmtMessage`.
     #[must_use]
     pub fn stmt_message(&self) -> String {
-        format!("Rows inserted: {}  Updated: {}  Deleted: {}", self.insert_rows, self.update_rows, self.delete_rows)
+        format!(
+            "Rows inserted: {}  Updated: {}  Deleted: {}",
+            self.insert_rows, self.update_rows, self.delete_rows
+        )
     }
 }
 
@@ -181,7 +189,10 @@ impl MergeRuntimeStats {
     /// Go `newMergeRuntimeStats`.
     #[must_use]
     pub fn new(worker_cnt: i64) -> Self {
-        Self { merge_worker_time: vec![Duration::ZERO; worker_cnt.max(0) as usize], ..Self::default() }
+        Self {
+            merge_worker_time: vec![Duration::ZERO; worker_cnt.max(0) as usize],
+            ..Self::default()
+        }
     }
 
     /// Go `reset`.
@@ -190,7 +201,8 @@ impl MergeRuntimeStats {
         self.writer_time = Duration::ZERO;
         self.writer_detail = MergeWriterStats::default();
         self.merge_worker_time.clear();
-        self.merge_worker_time.resize(worker_cnt.max(0) as usize, Duration::ZERO);
+        self.merge_worker_time
+            .resize(worker_cnt.max(0) as usize, Duration::ZERO);
     }
 
     /// Go `Merge`.
@@ -199,7 +211,8 @@ impl MergeRuntimeStats {
         self.writer_time += other.writer_time;
         self.writer_detail.merge(other.writer_detail);
         if self.merge_worker_time.len() < other.merge_worker_time.len() {
-            self.merge_worker_time.resize(other.merge_worker_time.len(), Duration::ZERO);
+            self.merge_worker_time
+                .resize(other.merge_worker_time.len(), Duration::ZERO);
         }
         for (idx, d) in other.merge_worker_time.iter().enumerate() {
             self.merge_worker_time[idx] += *d;
@@ -211,8 +224,17 @@ impl std::fmt::Display for MergeRuntimeStats {
     /// Go `String`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use tidb_execdetails::format_duration;
-        write!(f, "mview_delta_merge_agg:{{merge_worker:{{total:{}", self.merge_worker_time.len())?;
-        let active: Vec<Duration> = self.merge_worker_time.iter().copied().filter(|d| !d.is_zero()).collect();
+        write!(
+            f,
+            "mview_delta_merge_agg:{{merge_worker:{{total:{}",
+            self.merge_worker_time.len()
+        )?;
+        let active: Vec<Duration> = self
+            .merge_worker_time
+            .iter()
+            .copied()
+            .filter(|d| !d.is_zero())
+            .collect();
         write!(f, ", active:{}", active.len())?;
         if !active.is_empty() {
             let min = active.iter().min().copied().unwrap_or_default();
@@ -275,7 +297,8 @@ pub struct Exec<'a> {
 
 /// Go `isFirstAggCountAllRows`.
 fn is_first_agg_count_all_rows(agg_func: &AggFuncDesc) -> bool {
-    if agg_func.base.name != names::COUNT || agg_func.has_distinct || agg_func.base.args.len() != 1 {
+    if agg_func.base.name != names::COUNT || agg_func.has_distinct || agg_func.base.args.len() != 1
+    {
         return false;
     }
     let Expression::Constant(con) = &agg_func.base.args[0] else {
@@ -297,7 +320,11 @@ fn agg_func_for_err(agg_func: &AggFuncDesc) -> String {
         },
         other => format!("{other:?}"),
     };
-    let distinct = if agg_func.has_distinct { "distinct " } else { "" };
+    let distinct = if agg_func.has_distinct {
+        "distinct "
+    } else {
+        ""
+    };
     let args: Vec<String> = agg_func.base.args.iter().map(arg).collect();
     format!("{}({distinct}{})", agg_func.base.name, args.join(", "))
 }
@@ -341,7 +368,11 @@ impl<'a> Exec<'a> {
             return Ok(());
         }
         if self.worker_cnt <= 0 {
-            self.worker_cnt = if executor_concurrency <= 0 { 1 } else { executor_concurrency };
+            self.worker_cnt = if executor_concurrency <= 0 {
+                1
+            } else {
+                executor_concurrency
+            };
         }
         self.prepare_mergers()?;
         if self.writer.is_none() {
@@ -434,8 +465,13 @@ impl<'a> Exec<'a> {
             self.worker_cnt,
             &child_types,
         )?;
-        let mut col_id_to_computed_idx: HashMap<i64, usize> = HashMap::with_capacity(self.agg_mappings.len());
-        let mut core = MergeCore { child_types: child_types.clone(), key_types, ..MergeCore::default() };
+        let mut col_id_to_computed_idx: HashMap<i64, usize> =
+            HashMap::with_capacity(self.agg_mappings.len());
+        let mut core = MergeCore {
+            child_types: child_types.clone(),
+            key_types,
+            ..MergeCore::default()
+        };
 
         let Some(first_agg) = &self.agg_mappings[0].agg_func else {
             return Err(err("MViewDeltaMergeAgg mapping requires AggFunc"));
@@ -455,7 +491,12 @@ impl<'a> Exec<'a> {
         let min_max_output_cols: HashSet<i64> = self
             .agg_mappings
             .iter()
-            .filter(|mapping| mapping.agg_func.as_ref().is_some_and(|agg| is_min_max_agg(&agg.base.name)))
+            .filter(|mapping| {
+                mapping
+                    .agg_func
+                    .as_ref()
+                    .is_some_and(|agg| is_min_max_agg(&agg.base.name))
+            })
             .flat_map(|mapping| mapping.col_id.iter().copied())
             .collect();
         if !min_max_output_cols.is_empty() {
@@ -477,16 +518,29 @@ impl<'a> Exec<'a> {
             };
             let agg_name = agg_func.base.name.as_str();
             if mapping.col_id.is_empty() {
-                return Err(err(format!("mapping for agg={agg_name} must output at least 1 column")));
+                return Err(err(format!(
+                    "mapping for agg={agg_name} must output at least 1 column"
+                )));
             }
             let merger = match agg_name {
-                names::COUNT => self.build_count_merger(mapping, &col_id_to_computed_idx, &child_types)?,
-                names::SUM => self.build_sum_merger(mapping, &col_id_to_computed_idx, &child_types)?,
+                names::COUNT => {
+                    self.build_count_merger(mapping, &col_id_to_computed_idx, &child_types)?
+                }
+                names::SUM => {
+                    self.build_sum_merger(mapping, &col_id_to_computed_idx, &child_types)?
+                }
                 names::MIN | names::MAX => {
                     if self.min_max_recompute.is_none() {
-                        return Err(err(format!("{agg_name} merge requires MinMaxRecompute metadata")));
+                        return Err(err(format!(
+                            "{agg_name} merge requires MinMaxRecompute metadata"
+                        )));
                     }
-                    self.build_min_max_merger(mapping_idx, mapping, &col_id_to_computed_idx, &child_types)?
+                    self.build_min_max_merger(
+                        mapping_idx,
+                        mapping,
+                        &col_id_to_computed_idx,
+                        &child_types,
+                    )?
                 }
                 other => return Err(err(format!("unsupported agg function in Exec: {other}"))),
             };
@@ -506,7 +560,9 @@ impl<'a> Exec<'a> {
                     )));
                 }
                 if col_id_to_computed_idx.contains_key(&output_col_id) {
-                    return Err(err(format!("duplicate output col id {output_col_id} in AggMappings")));
+                    return Err(err(format!(
+                        "duplicate output col id {output_col_id} in AggMappings"
+                    )));
                 }
                 col_id_to_computed_idx.insert(output_col_id, core.compiled_output_col_cnt);
                 core.compiled_output_col_cnt += 1;
@@ -536,7 +592,6 @@ pub(crate) struct MergeCore {
 }
 
 impl MergeCore {
-
     /// Go `mergeOneChunk`.
     pub(crate) fn merge_one_chunk(
         &self,
@@ -547,7 +602,8 @@ impl MergeCore {
     ) -> Result<ChunkResult, ExecError> {
         worker_data.prepare_min_max_recompute(self.mapping_cnt);
         let mut computed_by_order: Vec<Column> = Vec::with_capacity(self.compiled_output_col_cnt);
-        let mut computed_by_col_id: Vec<Option<Column>> = (0..chk.num_cols()).map(|_| None).collect();
+        let mut computed_by_col_id: Vec<Option<Column>> =
+            (0..chk.num_cols()).map(|_| None).collect();
         for merger in &self.compiled_mergers {
             let output_col_ids = merger.output_col_ids();
             let output_cnt = output_col_ids.len();
@@ -565,7 +621,9 @@ impl MergeCore {
             merger.merge_chunk(&chk, &computed_by_order, &mut output_cols, worker_data)?;
             for (idx, col) in output_cols.into_iter().enumerate() {
                 let Some(col) = col else {
-                    return Err(err(format!("agg merger output column is nil at position {idx}")));
+                    return Err(err(format!(
+                        "agg merger output column is nil at position {idx}"
+                    )));
                 };
                 let output_col_id = output_col_ids[idx] as usize;
                 computed_by_col_id[output_col_id] = Some(col.clone());
@@ -579,7 +637,12 @@ impl MergeCore {
                 computed_by_order.len()
             )));
         }
-        recompute.recompute_min_max_rows(&chk, &mut computed_by_col_id, &worker_data.min_max_mapping_idx_to_rows, worker_idx)?;
+        recompute.recompute_min_max_rows(
+            &chk,
+            &mut computed_by_col_id,
+            &worker_data.min_max_mapping_idx_to_rows,
+            worker_idx,
+        )?;
         let (row_ops, update_touched_bitmap, update_touched_stride, update_touched_bit_cnt) =
             self.build_row_ops(&chk, &computed_by_col_id, worker_data)?;
         Ok(ChunkResult {
@@ -604,7 +667,9 @@ impl MergeCore {
             return Err(err("no aggregate outputs in Exec"));
         };
         if count_star_output_col_id < 0 || count_star_output_col_id >= input.num_cols() as i64 {
-            return Err(err(format!("count(*) output col {count_star_output_col_id} out of input chunk range")));
+            return Err(err(format!(
+                "count(*) output col {count_star_output_col_id} out of input chunk range"
+            )));
         }
         if count_star_output_col_id >= computed_by_col_id.len() as i64 {
             return Err(err(format!(
@@ -612,8 +677,11 @@ impl MergeCore {
                 computed_by_col_id.len()
             )));
         }
-        let Some(new_count_star_col) = &computed_by_col_id[count_star_output_col_id as usize] else {
-            return Err(err(format!("count(*) output col {count_star_output_col_id} is missing in computed columns")));
+        let Some(new_count_star_col) = &computed_by_col_id[count_star_output_col_id as usize]
+        else {
+            return Err(err(format!(
+                "count(*) output col {count_star_output_col_id} is missing in computed columns"
+            )));
         };
         let old_count_star_col = input.column(count_star_output_col_id as usize);
         let mut row_ops = Vec::with_capacity(input.num_rows());
@@ -627,12 +695,24 @@ impl MergeCore {
             let old_exists = !old_count_star_col.is_null(row_idx);
             if new_count == 0 {
                 if old_exists {
-                    row_ops.push(RowOp { row_idx, tp: RowOpType::Delete, update_ordinal: -1 });
+                    row_ops.push(RowOp {
+                        row_idx,
+                        tp: RowOpType::Delete,
+                        update_ordinal: -1,
+                    });
                 }
             } else if !old_exists {
-                row_ops.push(RowOp { row_idx, tp: RowOpType::Insert, update_ordinal: -1 });
+                row_ops.push(RowOp {
+                    row_idx,
+                    tp: RowOpType::Insert,
+                    update_ordinal: -1,
+                });
             } else {
-                row_ops.push(RowOp { row_idx, tp: RowOpType::Update, update_ordinal: update_rows.len() as i32 });
+                row_ops.push(RowOp {
+                    row_idx,
+                    tp: RowOpType::Update,
+                    update_ordinal: update_rows.len() as i32,
+                });
                 update_rows.push(row_idx);
             }
         }
@@ -640,13 +720,20 @@ impl MergeCore {
         let update_touched_bit_cnt = self.agg_output_col_ids.len();
         let update_touched_stride = (update_touched_bit_cnt + 7) >> 3;
         if update_rows.is_empty() {
-            return Ok((row_ops, Vec::new(), update_touched_stride, update_touched_bit_cnt));
+            return Ok((
+                row_ops,
+                Vec::new(),
+                update_touched_stride,
+                update_touched_bit_cnt,
+            ));
         }
         let mut update_touched_bitmap = vec![0_u8; update_rows.len() * update_touched_stride];
         let field_types: &[FieldType] = &self.child_types;
         for (bit_pos, &col_id) in self.agg_output_col_ids.iter().enumerate() {
             if col_id < 0 || col_id >= input.num_cols() as i64 {
-                return Err(err(format!("agg output col {col_id} out of input chunk range")));
+                return Err(err(format!(
+                    "agg output col {col_id} out of input chunk range"
+                )));
             }
             if col_id >= computed_by_col_id.len() as i64 {
                 return Err(err(format!(
@@ -655,7 +742,10 @@ impl MergeCore {
                 )));
             }
             if col_id >= field_types.len() as i64 {
-                return Err(err(format!("agg output col {col_id} out of field type range [0,{})", field_types.len())));
+                return Err(err(format!(
+                    "agg output col {col_id} out of field type range [0,{})",
+                    field_types.len()
+                )));
             }
             let old_col = input.column(col_id as usize);
             let Some(new_col) = &computed_by_col_id[col_id as usize] else {
@@ -675,9 +765,13 @@ impl MergeCore {
                 "aggregate change",
             )?;
         }
-        Ok((row_ops, update_touched_bitmap, update_touched_stride, update_touched_bit_cnt))
+        Ok((
+            row_ops,
+            update_touched_bitmap,
+            update_touched_stride,
+            update_touched_bit_cnt,
+        ))
     }
-
 }
 
 impl Exec<'_> {
@@ -694,7 +788,9 @@ impl Exec<'_> {
         let (free_tx, free_rx) = crossbeam_channel::bounded::<Chunk>(input_buf_size);
         let (result_tx, result_rx) = crossbeam_channel::bounded::<ChunkResult>(worker_cnt);
         for _ in 0..input_buf_size {
-            free_tx.send(self.child.new_first_chunk()).expect("the free list has room");
+            free_tx
+                .send(self.child.new_first_chunk())
+                .expect("the free list has room");
         }
         let failed = AtomicBool::new(false);
         let mut writer = self.writer.take().unwrap_or_else(|| Box::new(NoopWriter));
@@ -741,7 +837,12 @@ impl Exec<'_> {
                                 break;
                             }
                             let start = Instant::now();
-                            let result = match core.merge_one_chunk(chk, &mut worker_data, worker_idx, recompute) {
+                            let result = match core.merge_one_chunk(
+                                chk,
+                                &mut worker_data,
+                                worker_idx,
+                                recompute,
+                            ) {
                                 Ok(result) => result,
                                 Err(error) => {
                                     failed.store(true, Ordering::SeqCst);
@@ -784,8 +885,10 @@ impl Exec<'_> {
             drop(result_rx);
             drop(free_tx);
             let reader_result = reader.join().expect("the reader does not panic");
-            let worker_results: Vec<_> =
-                workers.into_iter().map(|worker| worker.join().expect("a merge worker does not panic")).collect();
+            let worker_results: Vec<_> = workers
+                .into_iter()
+                .map(|worker| worker.join().expect("a merge worker does not panic"))
+                .collect();
             (reader_result, worker_results, writer_result)
         });
         self.writer = Some(writer);

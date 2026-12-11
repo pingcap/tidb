@@ -24,25 +24,11 @@ use tidb_jemalloc as _;
 
 mod assertion;
 // Go `pkg/kv` modules folded in from tidb-kv (ExecPlan B2).
-pub mod pessimistic_lock_cache;
-pub mod tikv_region_store;
-pub mod lock_waits;
-pub mod tiflash_system_table;
-pub mod kv_errors;
-pub mod region_map;
-pub mod mvcc_json;
-pub mod storage;
-pub mod store_type;
-pub mod mpp_query;
-pub mod staged_writes;
-pub mod keys_read;
-pub mod mem_buffer;
-pub mod cluster_storage;
 pub mod batch_getter;
 mod cache_db;
 mod checker;
 mod client;
-pub mod tikv_errors;
+pub mod cluster_storage;
 mod counter;
 pub mod driver;
 mod error;
@@ -54,20 +40,34 @@ pub mod inner_txn;
 mod iteration;
 pub mod key;
 pub mod key_flags;
-pub mod kv_storage;
+pub mod keys_read;
 mod keyspace;
 mod kv_api;
 mod kv_contract;
+pub mod kv_errors;
 mod kv_request;
 mod kv_response;
+pub mod kv_storage;
 pub mod lock;
+pub mod lock_waits;
+pub mod mem_buffer;
 mod mem_storage;
 mod mpp;
+pub mod mpp_query;
+pub mod mvcc_json;
 pub mod new_txn;
 mod option;
+pub mod pessimistic_lock_cache;
+pub mod region_map;
 mod resource_group;
 pub mod retry;
 pub mod rpc;
+pub mod staged_writes;
+pub mod storage;
+pub mod store_type;
+pub mod tiflash_system_table;
+pub mod tikv_errors;
+pub mod tikv_region_store;
 pub mod transaction;
 mod txn_scope;
 mod txn_source;
@@ -79,8 +79,6 @@ mod version;
 /// driver's `ToTiDBErr`, or the error itself.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// Go `kv.LockCtx` (`type LockCtx = tikvstore.LockCtx`).
-pub use tikv_client::kv::LockContext as LockCtx;
 pub use assertion::AssertionOp;
 pub use batch_getter::{
     batch_get_to_get_options, with_return_commit_ts, BatchGetError, BatchGetOption,
@@ -126,54 +124,59 @@ pub use key::{key_range_slice_mem_usage, Entry, Key, KeyRange};
 pub use key_flags::{AssertionState, FlagsOp, KeyFlags};
 pub use keyspace::{is_system_keyspace, is_user_keyspace, KernelType, SYSTEM_KEYSPACE};
 pub use kv_api::{
-    CopErrorResponse,
-    batch_get_value, get_value, Client, ClientSendOption, Driver, EmptyIterator, EmptyRetriever,
-    EmptyRetrieverError, EtcdBackend, FairLockingController, MemBuffer, Mutator, Response,
-    ResultSubset, Retriever, RetrieverMutator, Snapshot, SnapshotInterceptor, SplittableStore,
-    StagingHandle, Storage, StorageWithPd, Transaction,
+    batch_get_value, get_value, Client, ClientSendOption, CopErrorResponse, Driver, EmptyIterator,
+    EmptyRetriever, EmptyRetrieverError, EtcdBackend, FairLockingController, MemBuffer, Mutator,
+    Response, ResultSubset, Retriever, RetrieverMutator, Snapshot, SnapshotInterceptor,
+    SplittableStore, StagingHandle, Storage, StorageWithPd, Transaction,
 };
 pub use kv_contract::{
     find_keys_in_stage, new_copr_request_limiter, new_query_cop_store_limiter,
     set_txn_entry_size_limit, set_txn_total_size_limit, txn_entry_size_limit, txn_total_size_limit,
     CoprRequestLimiter, CoprocessorRequestAdjuster, IsolationLevel, Paging, PartitionIdAndRanges,
-    PartitionedKeyRanges, Priority, QueryCopStoreLimiter, Request, RequestType, RunawayChecker, StoreLabel, StoreType, DEFAULT_TXN_ENTRY_SIZE_LIMIT,
-    DEFAULT_TXN_TOTAL_SIZE_LIMIT, GLOBAL_REPLICA_SCOPE, UNCOMMITTED_INDEX_KV_FLAG,
+    PartitionedKeyRanges, Priority, QueryCopStoreLimiter, Request, RequestType, RunawayChecker,
+    StoreLabel, StoreType, DEFAULT_TXN_ENTRY_SIZE_LIMIT, DEFAULT_TXN_TOTAL_SIZE_LIMIT,
+    GLOBAL_REPLICA_SCOPE, UNCOMMITTED_INDEX_KV_FLAG,
 };
 pub use kv_request::{
     AppendWarning, KvRequestMetadata, TransportBinding, TransportRequest, TransportRequestError,
 };
 pub use kv_response::{
-    CopInfo, LimiterWaitStats, StoreBatchCounts, QueryResponseError, QueryResultSubset, RequestStatsSample,
-    ResponseRuntimeStats,
+    CopInfo, LimiterWaitStats, QueryResponseError, QueryResultSubset, RequestStatsSample,
+    ResponseRuntimeStats, StoreBatchCounts,
 };
 pub use mem_storage::{MemIterator, MemStorage, MemStorageError};
-pub use mpp::{CancelMppTasksParam, MppBuildTasksRequest, MppClient, MppCoordinator, MppDispatchRequest, MppError, MppQueryId, MppRpcError, MppStoreTask, MppStreamResponse, MppTask, MppTaskLocation, MppTaskState, MppVersion};
+pub use mpp::{
+    CancelMppTasksParam, MppBuildTasksRequest, MppClient, MppCoordinator, MppDispatchRequest,
+    MppError, MppQueryId, MppRpcError, MppStoreTask, MppStreamResponse, MppTask, MppTaskLocation,
+    MppTaskState, MppVersion,
+};
 pub use new_txn::{
-    run_in_new_txn, run_in_new_txn_with, set_txn_resource_group, NewTxnError,
-    NewTxnStorage, NewTxnTransaction, RunInNewTxnContext, TxnOptionValue, TxnResourceGroup,
-    MAX_RETRY_COUNT,
+    run_in_new_txn, run_in_new_txn_with, set_txn_resource_group, NewTxnError, NewTxnStorage,
+    NewTxnTransaction, RunInNewTxnContext, TxnOptionValue, TxnResourceGroup, MAX_RETRY_COUNT,
 };
 pub use option::{
-    get_internal_source_type, OptionKey, PessimisticLockResourceGroupTagger, ReplicaReadType,
-    RequestSource, RpcInterceptorOption, SnapshotReadOptions, SnapshotRuntimeStatsHandle, StatementKvContext,
-    StatementKvContextCell, StatementResourceGroupTagger, TxnSizeLimits, INTERNAL_DDL_NOTIFIER,
+    get_internal_source_type, trace_context, with_internal_source_type, OptionKey,
+    PessimisticLockResourceGroupTagger, ReplicaReadType, RequestSource, RpcInterceptorOption,
+    SnapshotReadOptions, SnapshotRuntimeStatsHandle, StatementKvContext, StatementKvContextCell,
+    StatementResourceGroupTagger, TraceContextKey, TxnSizeLimits, INTERNAL_DDL_NOTIFIER,
     INTERNAL_DIST_TASK, INTERNAL_IMPORT_INTO, INTERNAL_LOAD_DATA, INTERNAL_TIMER,
     INTERNAL_TXN_ADMIN, INTERNAL_TXN_BACKFILL_DDL_PREFIX, INTERNAL_TXN_BIND_INFO,
     INTERNAL_TXN_BOOTSTRAP, INTERNAL_TXN_BR, INTERNAL_TXN_CACHE_TABLE, INTERNAL_TXN_DDL,
-    INTERNAL_TXN_GC, INTERNAL_TXN_LIGHTNING, INTERNAL_TXN_META, INTERNAL_TXN_OTHERS,
-    INTERNAL_TXN_PRIVILEGE, INTERNAL_TXN_STATS, INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
-    INTERNAL_TXN_SYS_VAR, INTERNAL_TXN_TELEMETRY, INTERNAL_TXN_TOOLS, INTERNAL_TXN_TRACE,
-    INTERNAL_TXN_MVIEW_MAINTENANCE, INTERNAL_TXN_TTL, INTERNAL_TXN_WORKLOAD_LEARNING, trace_context, with_internal_source_type,
-    TraceContextKey,
+    INTERNAL_TXN_GC, INTERNAL_TXN_LIGHTNING, INTERNAL_TXN_META, INTERNAL_TXN_MVIEW_MAINTENANCE,
+    INTERNAL_TXN_OTHERS, INTERNAL_TXN_PRIVILEGE, INTERNAL_TXN_STATS,
+    INTERNAL_TXN_STATS_FOREGROUND_PRIORITY, INTERNAL_TXN_SYS_VAR, INTERNAL_TXN_TELEMETRY,
+    INTERNAL_TXN_TOOLS, INTERNAL_TXN_TRACE, INTERNAL_TXN_TTL, INTERNAL_TXN_WORKLOAD_LEARNING,
 };
 pub use resource_group::{
     set_decode_table_id_func, ClientRequest, ResourceGroupTagBuilder, ResourceGroupTaggedRequest,
 };
 pub use retry::{
-    back_off, back_off_duration, jitter_below, retry_backoff_upper_bound_ms, should_retry_after_failure,
-    RETRY_BACKOFF_BASE_MS, RETRY_BACKOFF_CAP_MS,
+    back_off, back_off_duration, jitter_below, retry_backoff_upper_bound_ms,
+    should_retry_after_failure, RETRY_BACKOFF_BASE_MS, RETRY_BACKOFF_CAP_MS,
 };
 pub use rpc::CancelHandle;
+/// Go `kv.LockCtx` (`type LockCtx = tikvstore.LockCtx`).
+pub use tikv_client::kv::LockContext as LockCtx;
 pub use txn_scope::{TxnScopeVar, GLOBAL_TXN_SCOPE, LOCAL_TXN_SCOPE};
 pub use txn_source::{
     get_cdc_write_source, get_lossy_ddl_reorg_source, is_cdc_write_source_set,

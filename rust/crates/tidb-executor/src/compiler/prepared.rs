@@ -60,10 +60,9 @@ use crate::compiler::PlanCacheableChecker;
 use std::collections::HashMap;
 use tidb_variable::user_vars::UserVarsReader;
 
+use crate::DriverError;
 use tidb_ast::{Expr, PrepareSource, QueryStmt, SelectField, Stmt};
 use tidb_datatype::Datum;
-use crate::DriverError;
-
 
 /// One prepared statement of a session: Go's retained `PlanCacheStmt` input
 /// plus the cache-owned physical SELECT descriptor.
@@ -421,11 +420,7 @@ pub trait PrepareExec: super::CompilerSession {
     /// The text is PARSED here, which is why a syntax error is reported by
     /// `PREPARE` and not by the `EXECUTE` that would have run it. A text that
     /// parses into more than one statement is Go's `ErrPrepareMulti`.
-    fn prepare_statement(
-        &mut self,
-        name: &str,
-        source: &PrepareSource,
-    ) -> Result<(), DriverError> {
+    fn prepare_statement(&mut self, name: &str, source: &PrepareSource) -> Result<(), DriverError> {
         let text = match source {
             PrepareSource::Sql(sql) => sql.clone(),
             // Go evaluates the variable and parses its VALUE as SQL, so a
@@ -452,7 +447,11 @@ pub trait PrepareExec: super::CompilerSession {
             // (the positional text, under the generic 1105) at the parse
             // site; the classified 1064 lands afterwards from the
             // statement error return -- SHOW WARNINGS carries both rows.
-            self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Error, 1105, raw.clone()));
+            self.append_sql_warning(tidb_context::SqlWarn::with_code(
+                tidb_context::WarningLevel::Error,
+                1105,
+                raw.clone(),
+            ));
             match e.terror {
                 Some(proto) => DriverError::from(proto.gen_with_stack(e.message)),
                 None => DriverError::from(tidb_util::misc::syntax_error(raw)),
@@ -473,9 +472,11 @@ pub trait PrepareExec: super::CompilerSession {
         // Go `Preprocess` at PREPARE (`handleTableName`): the retained
         // statement names its tables by the database current NOW, so its
         // requests below and every EXECUTE after a `USE` agree.
-        let preprocessed =
-            tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
-                .map_err(crate::driver::planner_error_to_driver)?;
+        let preprocessed = tidb_planner::preprocess::preprocess_in_prepare(
+            &mut statement,
+            self.preprocess_context(),
+        )
+        .map_err(crate::driver::planner_error_to_driver)?;
         let (snapshot_ts_evaluator, stale_info_schema) =
             self.prepare_stale_read(&statement, &preprocessed)?;
         let param_count = crate::parsed_parameter_count(&statement);
@@ -495,7 +496,12 @@ pub trait PrepareExec: super::CompilerSession {
         };
         let (cacheable, select_plan, dml_plan, skip_reason) = {
             let cacheable = self.prepared_statement_cacheable(&mut statement, &catalog);
-            self.check_prepare_plan(validated_query.as_ref(), param_count, &catalog, &planner_context)?;
+            self.check_prepare_plan(
+                validated_query.as_ref(),
+                param_count,
+                &catalog,
+                &planner_context,
+            )?;
             // go's plan cache records the refusal as a statement warning at
             // PREPARE too (oracle m21: PREPARE st3 FROM 'CREATE TABLE ...'
             // answers (ok) with `skip prepared plan-cache: not a
@@ -534,7 +540,11 @@ pub trait PrepareExec: super::CompilerSession {
         // answers (ok) with `skip prepared plan-cache: not a
         // SELECT/UPDATE/INSERT/DELETE/SET statement`).
         if let Some(reason) = skip_reason {
-            self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105, reason));
+            self.append_sql_warning(tidb_context::SqlWarn::with_code(
+                tidb_context::WarningLevel::Warning,
+                1105,
+                reason,
+            ));
         }
         // Only a statement that CARRIES markers is ever restored (that is what
         // binding does), so only that statement needs its column names pinned
@@ -564,7 +574,9 @@ pub trait PrepareExec: super::CompilerSession {
             self.with_catalog_mut(|catalog| Ok(catalog.schema_version()))?
         };
         // Go `PrepareExec`'s `vars.AddPreparedStmt`.
-        self.session_vars_mut().add_prepared_stmt().map_err(DriverError::from)?;
+        self.session_vars_mut()
+            .add_prepared_stmt()
+            .map_err(DriverError::from)?;
         let database = self.session_vars().current_db.clone();
         let (normalized_sql, sql_digest) = tidb_parser::normalize_digest(&original_sql);
         self.prepared_statements_mut().insert(

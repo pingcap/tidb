@@ -53,7 +53,9 @@ impl TxnWriteThroughputSli {
             self.report_metric();
 
             #[cfg(feature = "failpoints")]
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/sli/CheckTxnWriteThroughput").is_some() {
+            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/sli/CheckTxnWriteThroughput")
+                .is_some()
+            {
                 return;
             }
 

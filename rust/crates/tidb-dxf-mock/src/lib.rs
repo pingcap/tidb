@@ -42,22 +42,31 @@ impl MockTaskExecutorExtension {
     /// Go `mock.NewMockExtension`.
     #[must_use]
     pub fn new(ctrl: &Arc<Controller>) -> Arc<Self> {
-        Arc::new(Self { ctrl: Receiver::new(ctrl) })
+        Arc::new(Self {
+            ctrl: Receiver::new(ctrl),
+        })
     }
 }
 
 impl tidb_dxf_taskexecutor::Extension for MockTaskExecutorExtension {
     /// `IsIdempotent|{subtask id}`, answered with the subtask.
     fn is_idempotent(&self, subtask: &Subtask) -> bool {
-        self.ctrl.call(&format!("IsIdempotent|{}", subtask.base.id), &subtask.clone())
+        self.ctrl.call(
+            &format!("IsIdempotent|{}", subtask.base.id),
+            &subtask.clone(),
+        )
     }
     /// `GetStepExecutor`, answered with the task.
-    fn get_step_executor(&self, task: &Task) -> Result<Arc<dyn StepExecutor>, tidb_dxf_taskexecutor::Error> {
+    fn get_step_executor(
+        &self,
+        task: &Task,
+    ) -> Result<Arc<dyn StepExecutor>, tidb_dxf_taskexecutor::Error> {
         self.ctrl.call("GetStepExecutor", &task.clone())
     }
     /// `IsRetryableError|{err}`, answered with the error's text.
     fn is_retryable_error(&self, err: &(dyn StdError + 'static)) -> bool {
-        self.ctrl.call(&format!("IsRetryableError|{err}"), &err.to_string())
+        self.ctrl
+            .call(&format!("IsRetryableError|{err}"), &err.to_string())
     }
 }
 
@@ -73,7 +82,10 @@ impl MockStepExecutor {
     /// Go `mockexecute.NewMockStepExecutor`.
     #[must_use]
     pub fn new(ctrl: &Arc<Controller>) -> Arc<Self> {
-        Arc::new(Self { ctrl: Receiver::new(ctrl), framework_info: FrameworkInfoSlot::default() })
+        Arc::new(Self {
+            ctrl: Receiver::new(ctrl),
+            framework_info: FrameworkInfoSlot::default(),
+        })
     }
 }
 
@@ -118,7 +130,10 @@ impl StepExecutor for MockStepExecutor {
     /// `RunSubtask|{subtask id}`, answered with `(ctx, subtask)`; returns a
     /// [`StepResult`].
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> tidb_dxf_execute::Result<()> {
-        boxed(self.ctrl.call(&format!("RunSubtask|{}", subtask.base.id), &(ctx.clone(), subtask.clone())))
+        boxed(self.ctrl.call(
+            &format!("RunSubtask|{}", subtask.base.id),
+            &(ctx.clone(), subtask.clone()),
+        ))
     }
     /// `RealtimeSummary`.
     fn realtime_summary(&self) -> Option<Arc<SubtaskSummary>> {
@@ -139,8 +154,15 @@ impl StepExecutor for MockStepExecutor {
     }
     /// `ResourceModified`, answered with the new resource's CPU and memory;
     /// returns a [`StepResult`].
-    fn resource_modified(&self, _: &Context, new_resource: &StepResource) -> tidb_dxf_execute::Result<()> {
-        boxed(self.ctrl.call("ResourceModified", &(new_resource.cpu.capacity(), new_resource.mem.capacity())))
+    fn resource_modified(
+        &self,
+        _: &Context,
+        new_resource: &StepResource,
+    ) -> tidb_dxf_execute::Result<()> {
+        boxed(self.ctrl.call(
+            "ResourceModified",
+            &(new_resource.cpu.capacity(), new_resource.mem.capacity()),
+        ))
     }
 }
 
@@ -153,7 +175,9 @@ impl MockCleaner {
     /// Go `mock.NewMockCleaner`.
     #[must_use]
     pub fn new(ctrl: &Arc<Controller>) -> Arc<Self> {
-        Arc::new(Self { ctrl: Receiver::new(ctrl) })
+        Arc::new(Self {
+            ctrl: Receiver::new(ctrl),
+        })
     }
 }
 
@@ -169,7 +193,9 @@ impl tidb_dxf_scheduler::Cleaner for MockCleaner {
 fn mutable_task_call<T: 'static>(ctrl: &Receiver, key: &str, task: &mut Task) -> T {
     let cell = Mutex::new(task.clone());
     let result = ctrl.call(key, &cell);
-    *task = cell.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *task = cell
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     result
 }
 
@@ -182,7 +208,9 @@ impl MockSchedulerExtension {
     /// Go `mockScheduler.NewMockExtension`.
     #[must_use]
     pub fn new(ctrl: &Arc<Controller>) -> Arc<Self> {
-        Arc::new(Self { ctrl: Receiver::new(ctrl) })
+        Arc::new(Self {
+            ctrl: Receiver::new(ctrl),
+        })
     }
 }
 
@@ -203,15 +231,27 @@ impl tidb_dxf_scheduler::Extension for MockSchedulerExtension {
     ) -> Result<Vec<Vec<u8>>, tidb_dxf_scheduler::Error> {
         let input = (Mutex::new(task.clone()), node_cnt, next_step);
         let result = self.ctrl.call("OnNextSubtasksBatch", &input);
-        *task = input.0.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *task = input
+            .0
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         result
     }
     /// `OnDone`, answered with the task, which the answer may change.
-    fn on_done(&self, _: &Context, _: &dyn TaskHandle, task: &mut Task) -> Result<(), tidb_dxf_scheduler::Error> {
+    fn on_done(
+        &self,
+        _: &Context,
+        _: &dyn TaskHandle,
+        task: &mut Task,
+    ) -> Result<(), tidb_dxf_scheduler::Error> {
         mutable_task_call(&self.ctrl, "OnDone", task)
     }
     /// `GetEligibleInstances`, answered with the task.
-    fn get_eligible_instances(&self, _: &Context, task: &Task) -> Result<Vec<String>, tidb_dxf_scheduler::Error> {
+    fn get_eligible_instances(
+        &self,
+        _: &Context,
+        task: &Task,
+    ) -> Result<Vec<String>, tidb_dxf_scheduler::Error> {
         self.ctrl.call("GetEligibleInstances", &task.clone())
     }
     /// `IsRetryableErr`, answered with the error's text.
@@ -223,12 +263,22 @@ impl tidb_dxf_scheduler::Extension for MockSchedulerExtension {
         self.ctrl.call("GetNextStep", &task.clone())
     }
     /// `OnPrepare`, answered with the task, which the answer may change.
-    fn on_prepare(&self, _: &Context, _: &dyn TaskHandle, task: &mut Task) -> Result<(), tidb_dxf_scheduler::Error> {
+    fn on_prepare(
+        &self,
+        _: &Context,
+        _: &dyn TaskHandle,
+        task: &mut Task,
+    ) -> Result<(), tidb_dxf_scheduler::Error> {
         mutable_task_call(&self.ctrl, "OnPrepare", task)
     }
     /// `ModifyMeta`, answered with `(old_meta, modifies)`.
-    fn modify_meta(&self, old_meta: &[u8], modifies: &[Modification]) -> Result<Vec<u8>, tidb_dxf_scheduler::Error> {
-        self.ctrl.call("ModifyMeta", &(old_meta.to_vec(), modifies.to_vec()))
+    fn modify_meta(
+        &self,
+        old_meta: &[u8],
+        modifies: &[Modification],
+    ) -> Result<Vec<u8>, tidb_dxf_scheduler::Error> {
+        self.ctrl
+            .call("ModifyMeta", &(old_meta.to_vec(), modifies.to_vec()))
     }
 }
 
@@ -242,7 +292,11 @@ impl MockScheduler {
     /// Go `mock.NewMockScheduler`.
     #[must_use]
     pub fn new(ctrl: &Arc<Controller>) -> Arc<Self> {
-        Arc::new(Self { ext: MockSchedulerExtension { ctrl: Receiver::new(ctrl) } })
+        Arc::new(Self {
+            ext: MockSchedulerExtension {
+                ctrl: Receiver::new(ctrl),
+            },
+        })
     }
 }
 
@@ -258,12 +312,22 @@ impl tidb_dxf_scheduler::Extension for MockScheduler {
         node_cnt: usize,
         next_step: Step,
     ) -> Result<Vec<Vec<u8>>, tidb_dxf_scheduler::Error> {
-        self.ext.on_next_subtasks_batch(ctx, task_handle, task, node_cnt, next_step)
+        self.ext
+            .on_next_subtasks_batch(ctx, task_handle, task, node_cnt, next_step)
     }
-    fn on_done(&self, ctx: &Context, task_handle: &dyn TaskHandle, task: &mut Task) -> Result<(), tidb_dxf_scheduler::Error> {
+    fn on_done(
+        &self,
+        ctx: &Context,
+        task_handle: &dyn TaskHandle,
+        task: &mut Task,
+    ) -> Result<(), tidb_dxf_scheduler::Error> {
         self.ext.on_done(ctx, task_handle, task)
     }
-    fn get_eligible_instances(&self, ctx: &Context, task: &Task) -> Result<Vec<String>, tidb_dxf_scheduler::Error> {
+    fn get_eligible_instances(
+        &self,
+        ctx: &Context,
+        task: &Task,
+    ) -> Result<Vec<String>, tidb_dxf_scheduler::Error> {
         self.ext.get_eligible_instances(ctx, task)
     }
     fn is_retryable_err(&self, err: &(dyn StdError + 'static)) -> bool {
@@ -272,10 +336,19 @@ impl tidb_dxf_scheduler::Extension for MockScheduler {
     fn get_next_step(&self, task: &TaskBase) -> Step {
         self.ext.get_next_step(task)
     }
-    fn on_prepare(&self, ctx: &Context, task_handle: &dyn TaskHandle, task: &mut Task) -> Result<(), tidb_dxf_scheduler::Error> {
+    fn on_prepare(
+        &self,
+        ctx: &Context,
+        task_handle: &dyn TaskHandle,
+        task: &mut Task,
+    ) -> Result<(), tidb_dxf_scheduler::Error> {
         self.ext.on_prepare(ctx, task_handle, task)
     }
-    fn modify_meta(&self, old_meta: &[u8], modifies: &[Modification]) -> Result<Vec<u8>, tidb_dxf_scheduler::Error> {
+    fn modify_meta(
+        &self,
+        old_meta: &[u8],
+        modifies: &[Modification],
+    ) -> Result<Vec<u8>, tidb_dxf_scheduler::Error> {
         self.ext.modify_meta(old_meta, modifies)
     }
 }
@@ -319,4 +392,9 @@ macro_rules! receiver {
     )*};
 }
 
-receiver!(MockTaskExecutorExtension, MockStepExecutor, MockCleaner, MockSchedulerExtension);
+receiver!(
+    MockTaskExecutorExtension,
+    MockStepExecutor,
+    MockCleaner,
+    MockSchedulerExtension
+);

@@ -23,16 +23,15 @@
 //!
 //! Fixture: `generate_index_prefix_truncation.go` beside the `.tsv`.
 
-use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
+use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_tablecodec::{
     clone_datum_by_prefix_len, cut_datum_by_prefix_len, reach_prefix_len, truncate_index_value,
     IndexColumn, TableColumn,
 };
 
-const FIXTURE: &str = include_str!(
-    "../../../difftests/transaction-tests/fixtures/index_prefix_truncation.tsv"
-);
+const FIXTURE: &str =
+    include_str!("../../../difftests/transaction-tests/fixtures/index_prefix_truncation.tsv");
 
 /// The generator's cases, keyed by its own label.
 fn case_bytes(name: &str) -> Vec<u8> {

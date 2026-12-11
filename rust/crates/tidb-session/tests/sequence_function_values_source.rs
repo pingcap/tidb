@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! SQL nextval/lastval/setval value cases from Go `TestSequenceFunction`
 //! (`pkg/ddl/sequence_test.go:95`), each `tk` a session over one mock store
 //! through the Go testkit port.
@@ -83,7 +82,8 @@ fn nextval_resolves_unqualified_names_against_the_current_database() {
         "Table 'test2.seq' doesn't exist"
     );
     assert_eq!(
-        tk.must_get_err_code("select next value for seq", 1146).message,
+        tk.must_get_err_code("select next value for seq", 1146)
+            .message,
         "Table 'test2.seq' doesn't exist"
     );
     tk.must_exec("use test");
@@ -97,7 +97,10 @@ fn sequence_option_ladders_match_go() {
     let ladders: [(&str, [&str; 3]); 3] = [
         ("create sequence seq nocache", ["1", "2", "3"]),
         ("create sequence seq increment = 5", ["1", "6", "11"]),
-        ("create sequence seq increment = 5 start = 3", ["3", "8", "13"]),
+        (
+            "create sequence seq increment = 5 start = 3",
+            ["3", "8", "13"],
+        ),
     ];
     for (create, expected) in ladders {
         let mut tk = seq_kit(create);
@@ -474,7 +477,10 @@ fn i64_boundary_seek_does_not_overflow() {
         &mut tk,
         &[
             ("select nextval(seq)", "-9223372036854775807"),
-            ("select setval(seq, 9223372036854775800)", "9223372036854775800"),
+            (
+                "select setval(seq, 9223372036854775800)",
+                "9223372036854775800",
+            ),
             ("select nextval(seq)", "9223372036854775801"),
         ],
     );
@@ -486,7 +492,10 @@ fn i64_boundary_seek_does_not_overflow() {
         &mut tk,
         &[
             ("select nextval(seq)", "9223372036854775806"),
-            ("select setval(seq, -9223372036854775800)", "-9223372036854775800"),
+            (
+                "select setval(seq, -9223372036854775800)",
+                "-9223372036854775800",
+            ),
             ("select nextval(seq)", "-9223372036854775802"),
         ],
     );
@@ -554,7 +563,8 @@ fn nextval_in_a_projection_consumes_one_value_per_row() {
     tk.must_exec("create sequence seq");
     tk.must_exec("create table t(a int)");
     tk.must_exec("insert into t values(1),(2)");
-    tk.must_query("select nextval(seq), t.a from t").check(["1 1", "2 2"]);
+    tk.must_query("select nextval(seq), t.a from t")
+        .check(["1 1", "2 2"]);
     // A statement that ERRORS over `nextval(t)` fails before producing rows.
     tk.must_exec_to_err("select nextval(t), t.a from t");
     tk.must_exec_to_err("select nextval(seq), nextval(t), t.a from t");
@@ -572,10 +582,12 @@ fn an_errored_projection_consumes_no_sequence_values() {
     tk.must_exec("create table t(a int)");
     tk.must_exec("insert into t values(1),(2)");
 
-    tk.must_query("select nextval(seq), t.a from t").check(["1 1", "2 2"]);
+    tk.must_query("select nextval(seq), t.a from t")
+        .check(["1 1", "2 2"]);
 
     assert_eq!(
-        tk.must_get_err_code("select nextval(seq), nextval(t), t.a from t", 1347).message,
+        tk.must_get_err_code("select nextval(seq), nextval(t), t.a from t", 1347)
+            .message,
         "'test.t' is not SEQUENCE"
     );
     tk.must_query("select nextval(seq)").check(["3"]);
@@ -592,13 +604,15 @@ fn sequence_functions_over_a_table_or_view_report_1347() {
     for name in ["seq", "seq1"] {
         for function in ["nextval", "lastval"] {
             assert_eq!(
-                tk.must_get_err_code(&format!("select {function}({name})"), 1347).message,
+                tk.must_get_err_code(&format!("select {function}({name})"), 1347)
+                    .message,
                 format!("'test.{name}' is not SEQUENCE"),
                 "{function} over {name}"
             );
         }
         assert_eq!(
-            tk.must_get_err_code(&format!("select setval({name}, 10)"), 1347).message,
+            tk.must_get_err_code(&format!("select setval({name}, 10)"), 1347)
+                .message,
             format!("'test.{name}' is not SEQUENCE"),
             "setval over {name}"
         );
@@ -627,5 +641,6 @@ fn insert_with_a_sequence_default_consumes_the_allocator_per_row() {
         assert_eq!(tk.affected_rows(), 1);
     }
     // count 1000; the first row drew 1, the last row drew 1000.
-    tk.must_query("select count(*), min(a), max(a) from t").check(["1000 1 1000"]);
+    tk.must_query("select count(*), min(a), max(a) from t")
+        .check(["1000 1 1000"]);
 }

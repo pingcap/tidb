@@ -21,7 +21,6 @@
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 
-
 /// Go `util.AccessPath`: one candidate way of reading a `DataSource`, born
 /// at enumeration (`getPossibleAccessPaths`) with its store, index and handle
 /// kind, and grown in place by plan building and statistics derivation.
@@ -96,9 +95,11 @@ pub struct AccessPath {
     pub index_lookup_push_down_by: IndexLookUpPushDownByType,
     /// Go `NoncacheableReason`: why a plan reading this path may not enter
     /// the plan cache.
-    pub noncacheable_reason: Option<String>,    /// Go `KeepIndexMergeORSourceFilter`: an OR-branch alternative holding
+    pub noncacheable_reason: Option<String>,
+    /// Go `KeepIndexMergeORSourceFilter`: an OR-branch alternative holding
     /// this path still needs the source OR filter above the merge.
-    pub keep_index_merge_or_source_filter: bool,    /// Go `PartialIndexPaths`: a finished index merge's partial paths -- the
+    pub keep_index_merge_or_source_filter: bool,
+    /// Go `PartialIndexPaths`: a finished index merge's partial paths -- the
     /// hinted normal intersection and the multi-valued index paths.
     pub partial_index_paths: Vec<AccessPath>,
     /// Go `PartialAlternativeIndexPaths`: a union index merge's OR branches,
@@ -139,7 +140,11 @@ impl AccessPath {
         primary_index: Option<tidb_model::GoShared<tidb_model::IndexInfo>>,
     ) -> Self {
         Self {
-            index: if is_common_handle { primary_index } else { None },
+            index: if is_common_handle {
+                primary_index
+            } else {
+                None
+            },
             store_type,
             is_int_handle_path: !is_common_handle,
             is_common_handle_path: is_common_handle,

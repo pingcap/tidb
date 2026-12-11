@@ -17,9 +17,7 @@
 //! rewriter's `JSON_SUM_CRC32` arm, as Go's
 //! `BuildJSONSumCrc32FunctionWithCheck` builds it.
 
-use crate::builtin::{
-    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass,
-};
+use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
 use crate::builtin_ext::json::{verify_json_args_type, verify_json_schema_valid_constants};
 use crate::builtin_miscellaneous::set_connection_charset;
 use crate::expr_util::disable_parse_json_flag_4_expr;

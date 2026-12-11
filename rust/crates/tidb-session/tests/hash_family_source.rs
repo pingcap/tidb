@@ -25,7 +25,10 @@ fn reference_digest_vectors() {
 
     // The standard CRC-32 check value for "abc"; Go `crc32FunctionClass`
     // adds the unsigned flag to the result.
-    assert_eq!(try_sql(&mut session, "select crc32('abc')"), "UInt(891568578)");
+    assert_eq!(
+        try_sql(&mut session, "select crc32('abc')"),
+        "UInt(891568578)"
+    );
 
     // NULL in, NULL out.
     assert_eq!(try_sql(&mut session, "select md5(null)"), "Null");

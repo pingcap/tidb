@@ -21,7 +21,9 @@ use tidb_terror::MysqlError;
 
 /// Go `checkOperateSameColAndIdx`: a multi-schema change names one column
 /// or index at most once among its actions.
-pub fn check_operate_same_col_and_idx(info: &tidb_model::MultiSchemaInfo) -> Result<(), MysqlError> {
+pub fn check_operate_same_col_and_idx(
+    info: &tidb_model::MultiSchemaInfo,
+) -> Result<(), MysqlError> {
     fn check_names(
         names: &[tidb_ast::CiString],
         add_to_seen: bool,
@@ -37,9 +39,9 @@ pub fn check_operate_same_col_and_idx(info: &tidb_model::MultiSchemaInfo) -> Res
                 } else {
                     &tidb_dbterror::ERR_OPERATE_SAME_COLUMN
                 };
-                return Err(MysqlError::from_terror(&proto.gen_with_stack(
-                    format!("Unsupported operate same {kind} '{canonical}'"),
-                )));
+                return Err(MysqlError::from_terror(&proto.gen_with_stack(format!(
+                    "Unsupported operate same {kind} '{canonical}'"
+                ))));
             }
             if add_to_seen {
                 seen.insert(canonical);

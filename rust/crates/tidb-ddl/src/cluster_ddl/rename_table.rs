@@ -37,7 +37,9 @@ fn extract_tbl_infos(
         .get(&key(schema, table))
     {
         Some(id) => *id,
-        None => catalog.table_info_by_name(schema, table).map(|(_, table)| table.read().id),
+        None => catalog
+            .table_info_by_name(schema, table)
+            .map(|(_, table)| table.read().id),
     };
     let source_id = table_id(tables, &pair.from_schema, &pair.from_table);
     let target_exists = table_id(tables, &pair.to_schema, &pair.to_table).is_some();
@@ -111,9 +113,10 @@ fn check_renamable(
 /// `mysql` table.
 fn check_rename_system_table(schema: &str, table: &str, source: &str) -> Result<(), DdlPlanError> {
     if tidb_ddl_build::ddl_executor::is_system_table_in_next_gen(schema, table) {
-        return Err(DdlPlanError::from(tidb_dbterror::ERR_FORBIDDEN_DDL.fast_gen_by_args(&[
-            format!("Rename system table '{schema}.{source}'").into(),
-        ])));
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_FORBIDDEN_DDL
+                .fast_gen_by_args(&[format!("Rename system table '{schema}.{source}'").into()]),
+        ));
     }
     Ok(())
 }
@@ -304,7 +307,8 @@ impl EvolvingTables {
 
     /// Go `CreateTableOrView`.
     fn create(&mut self, schema_id: i64, table: TableInfo) {
-        self.writes.push(TableWrite::Create(schema_id, table.clone_like_go()));
+        self.writes
+            .push(TableWrite::Create(schema_id, table.clone_like_go()));
         self.tables.insert(table.id, (schema_id, table));
     }
 
@@ -317,7 +321,8 @@ impl EvolvingTables {
     /// Go `UpdateTable`: what it stores, and a later `GetTable` reads, has
     /// the revision advanced.
     fn update(&mut self, schema_id: i64, mut table: TableInfo) {
-        self.writes.push(TableWrite::Update(schema_id, table.clone_like_go()));
+        self.writes
+            .push(TableWrite::Update(schema_id, table.clone_like_go()));
         table.revision = table.revision.wrapping_add(1);
         self.tables.insert(table.id, (schema_id, table));
     }
@@ -329,13 +334,16 @@ impl EvolvingTables {
         for write in &self.writes {
             match write {
                 TableWrite::Drop(schema_id, table_id) => {
-                    meta.drop_table_or_view(*schema_id, *table_id).map_err(meta_error)?;
+                    meta.drop_table_or_view(*schema_id, *table_id)
+                        .map_err(meta_error)?;
                 }
                 TableWrite::Create(schema_id, table) => {
-                    meta.create_table_or_view(*schema_id, &table.clone_like_go()).map_err(meta_error)?;
+                    meta.create_table_or_view(*schema_id, &table.clone_like_go())
+                        .map_err(meta_error)?;
                 }
                 TableWrite::Update(schema_id, table) => {
-                    meta.update_table(*schema_id, &mut table.clone_like_go()).map_err(meta_error)?;
+                    meta.update_table(*schema_id, &mut table.clone_like_go())
+                        .map_err(meta_error)?;
                 }
             }
         }
@@ -354,7 +362,13 @@ struct ForeignKeyHelper {
 
 impl ForeignKeyHelper {
     /// Go `addLoadedTable`.
-    fn add_loaded_table(&mut self, schema_name: &str, table_name: &str, schema_id: i64, table_id: i64) {
+    fn add_loaded_table(
+        &mut self,
+        schema_name: &str,
+        table_name: &str,
+        schema_id: i64,
+        table_id: i64,
+    ) {
         let key = format!("{schema_name}.{table_name}");
         match self.loaded.iter_mut().find(|(loaded, ..)| *loaded == key) {
             Some(entry) => *entry = (key, schema_id, table_id),
@@ -372,7 +386,9 @@ impl ForeignKeyHelper {
         table: &str,
     ) -> Option<(i64, i64)> {
         let key = format!("{schema}.{table}");
-        if let Some((_, schema_id, table_id)) = self.loaded.iter().find(|(loaded, ..)| *loaded == key) {
+        if let Some((_, schema_id, table_id)) =
+            self.loaded.iter().find(|(loaded, ..)| *loaded == key)
+        {
             return Some((*schema_id, *table_id));
         }
         let (database, info) = catalog.table_info_by_name(schema, table)?;
@@ -445,8 +461,14 @@ fn rename_one(
     }
     tables.drop_table(info.old_schema_id, table.id);
     if let Some(val) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/renameTableErr") {
-        if val.as_string().is_some_and(|name| info.new_table_name.lowercase() == name) {
-            return Err(cancel_ddl_job(active, DdlPlanError::plain_refusal("occur an error after renaming table")));
+        if val
+            .as_string()
+            .is_some_and(|name| info.new_table_name.lowercase() == name)
+        {
+            return Err(cancel_ddl_job(
+                active,
+                DdlPlanError::plain_refusal("occur an error after renaming table"),
+            ));
         }
     }
     let old_table_name = table.name.clone();
@@ -473,9 +495,7 @@ fn rename_one(
     // revision to invalidate cached plans that depend on the previous
     // name-to-ID binding."
     table.revision += 1;
-    let Some(new_database) = catalog
-        .schema_by_id(new_schema_id)
-    else {
+    let Some(new_database) = catalog.schema_by_id(new_schema_id) else {
         return Err(cancel_ddl_job(
             active,
             DdlPlanError::from(
@@ -522,7 +542,11 @@ fn adjust_foreign_key_child_table_info_after_rename_table(
     let Some(new_database) = catalog.schema_by_id(new_schema_id) else {
         return Err(cancel_ddl_job(active, unknown_schema_id(new_schema_id)));
     };
-    let referred = referred_foreign_keys(catalog, info.old_schema_name.lowercase(), old_table_name.lowercase());
+    let referred = referred_foreign_keys(
+        catalog,
+        info.old_schema_name.lowercase(),
+        old_table_name.lowercase(),
+    );
     if referred.is_empty() {
         return Ok(());
     }
@@ -612,7 +636,9 @@ fn adjust_referred_foreign_keys_after_rename(
     new_table_name: &CiString,
 ) -> Result<(), DdlPlanError> {
     for (child_schema, child_table, child_fk) in referred {
-        let Some((schema_id, table_id)) = helper.get_table_from_storage(catalog, child_schema, child_table) else {
+        let Some((schema_id, table_id)) =
+            helper.get_table_from_storage(catalog, child_schema, child_table)
+        else {
             continue;
         };
         let Some(child) = tables.get(txn, schema_id, table_id)? else {
@@ -750,9 +776,7 @@ pub(super) fn on_rename_table(
     if single {
         // Go `checkTableNotExists(newSchemaID, tableName)`.
         let info = &infos[0];
-        let Some(database) = catalog
-            .schema_by_id(info.new_schema_id)
-        else {
+        let Some(database) = catalog.schema_by_id(info.new_schema_id) else {
             return Err(cancel_ddl_job(
                 active,
                 DdlPlanError::from(
@@ -765,7 +789,10 @@ pub(super) fn on_rename_table(
                 ),
             ));
         };
-        if catalog.table_exists(database.read().name.original(), info.new_table_name.original()) {
+        if catalog.table_exists(
+            database.read().name.original(),
+            info.new_table_name.original(),
+        ) {
             return Err(cancel_ddl_job(
                 active,
                 DdlPlanError::from(
@@ -809,7 +836,10 @@ pub(super) fn on_rename_table(
                 info.new_schema_id,
             )?;
         } else {
-            if !first_rename_by_table_id.iter().any(|(table_id, _)| *table_id == info.table_id) {
+            if !first_rename_by_table_id
+                .iter()
+                .any(|(table_id, _)| *table_id == info.table_id)
+            {
                 first_rename_by_table_id.push((info.table_id, info));
             }
             final_rename_by_table_id.insert(info.table_id, info);
@@ -829,8 +859,11 @@ pub(super) fn on_rename_table(
     // than once in one statement; policy rows are keyed by table ID, so each
     // table's final schema and table name is written once. `rename_one`
     // already cancelled the job over a missing target database.
-    let final_renames: Vec<&tidb_model::RenameTableArgs> =
-        if single { vec![&infos[0]] } else { final_rename_by_table_id.values().copied().collect() };
+    let final_renames: Vec<&tidb_model::RenameTableArgs> = if single {
+        vec![&infos[0]]
+    } else {
+        final_rename_by_table_id.values().copied().collect()
+    };
     for info in final_renames {
         if let Some(new_database) = catalog.schema_by_id(info.new_schema_id) {
             super::masking_policy::update_masking_policy_names_after_rename(

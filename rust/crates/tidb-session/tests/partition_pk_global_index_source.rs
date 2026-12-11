@@ -25,13 +25,28 @@ use tidb_infoschema::TableEntry;
 /// `TableCommon::pk_handle_offset`/`common_handle_offsets` and the `Index`
 /// fields; `Global` is false on every index this tier can build, and a
 /// nonclustered PRIMARY is identified by name exactly as Go names it.
-fn check_global_and_pk(tk: &TestKit, name: &str, indexes: usize, pk_is_handle: bool, is_common_handle: bool, global: bool) {
+fn check_global_and_pk(
+    tk: &TestKit,
+    name: &str,
+    indexes: usize,
+    pk_is_handle: bool,
+    is_common_handle: bool,
+    global: bool,
+) {
     let TableEntry::Kv(table) = tk.get_table_by_name("test", name) else {
         panic!("table {name} is not a KV table");
     };
     assert_eq!(table.indexes().len(), indexes, "{name} index count");
-    assert_eq!(table.pk_handle_offset().is_some(), pk_is_handle, "{name} PKIsHandle");
-    assert_eq!(!table.common_handle_offsets().is_empty(), is_common_handle, "{name} IsCommonHandle");
+    assert_eq!(
+        table.pk_handle_offset().is_some(),
+        pk_is_handle,
+        "{name} PKIsHandle"
+    );
+    assert_eq!(
+        !table.common_handle_offsets().is_empty(),
+        is_common_handle,
+        "{name} IsCommonHandle"
+    );
     if indexes > 0 {
         let index = table
             .indexes()
@@ -41,7 +56,10 @@ fn check_global_and_pk(tk: &TestKit, name: &str, indexes: usize, pk_is_handle: b
         assert_eq!(index.read().global, global, "{name} primary.Global");
         // Go `idxInfo.Primary` — the tier stores the PRIMARY entry under the
         // conventional name; Go sets `Primary` for it at build time.
-        assert!(index.read().name.original().eq_ignore_ascii_case("primary"), "{name} primary.Primary");
+        assert!(
+            index.read().name.original().eq_ignore_ascii_case("primary"),
+            "{name} primary.Primary"
+        );
     }
 }
 
@@ -82,7 +100,9 @@ fn primary_global_index_create_refusals_and_table_metadata() {
     tk.must_exec("drop table t");
 
     // :3757 — clustered composite (a,c): IsCommonHandle, one PRIMARY entry.
-    tk.must_exec("create table t (a varchar(255), b varchar(255), c int, primary key (a,c) clustered)");
+    tk.must_exec(
+        "create table t (a varchar(255), b varchar(255), c int, primary key (a,c) clustered)",
+    );
     check_global_and_pk(&tk, "t", 1, false, true, false);
     // Go :3759-:3760 re-asserts the metadata and refuses the key
     // re-partition; the refusal is the gap test below.
@@ -101,7 +121,9 @@ fn primary_global_index_create_refusals_and_table_metadata() {
     tk.must_exec("drop table t");
 
     // :3801 — composite nonclustered PK, still one non-global PRIMARY entry.
-    tk.must_exec("create table t (a varchar(255), b varchar(255), primary key (a, b) nonclustered)");
+    tk.must_exec(
+        "create table t (a varchar(255), b varchar(255), primary key (a, b) nonclustered)",
+    );
     check_global_and_pk(&tk, "t", 1, false, false, false);
 }
 /// Go `db_partition_test.go:3805::TestPrimaryNoGlobalIndex`, the create-time
@@ -159,6 +181,8 @@ fn primary_no_global_index_create_refusals_and_table_metadata() {
 
     // :3834 + :3838 — composite nonclustered PK covers nothing extra at
     // create time; one non-global PRIMARY entry.
-    tk.must_exec("create table t (a varchar(255), b varchar(255), primary key (a, b) nonclustered)");
+    tk.must_exec(
+        "create table t (a varchar(255), b varchar(255), primary key (a, b) nonclustered)",
+    );
     check_global_and_pk(&tk, "t", 1, false, false, false);
 }

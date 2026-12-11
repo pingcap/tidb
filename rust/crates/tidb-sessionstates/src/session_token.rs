@@ -130,7 +130,11 @@ pub fn create_session_token(username: &str, hostname: &str) -> Result<SessionTok
 /// The token does not decode, its signature does not verify against a
 /// current certificate, it expired, its lifetime is too long, or it names
 /// another account.
-pub fn validate_session_token(token_bytes: &[u8], username: &str, hostname: &str) -> Result<(), String> {
+pub fn validate_session_token(
+    token_bytes: &[u8],
+    username: &str,
+    hostname: &str,
+) -> Result<(), String> {
     let mut token: SessionToken =
         serde_json::from_slice(token_bytes).map_err(|error| error.to_string())?;
     let signature = std::mem::take(&mut token.signature);
@@ -143,8 +147,9 @@ pub fn validate_session_token(token_bytes: &[u8], username: &str, hostname: &str
         .map_err(|error| cannot_migrate(&[error.as_str()]).to_string())?;
     let now = get_now();
     if now > token.expire_time {
-        return Err(cannot_migrate(&["token expired", &go_time_string(&token.expire_time)])
-            .to_string());
+        return Err(
+            cannot_migrate(&["token expired", &go_time_string(&token.expire_time)]).to_string(),
+        );
     }
     // An attacker may forge a very long lifetime to brute force, so the sign
     // time is checked too, tolerating a lifetime that changed between
@@ -197,7 +202,10 @@ pub fn reload_signing_cert() {
 }
 
 fn cannot_migrate(arguments: &[&str]) -> TerrorError {
-    let arguments: Vec<FormatArg> = arguments.iter().map(|argument| FormatArg::from(*argument)).collect();
+    let arguments: Vec<FormatArg> = arguments
+        .iter()
+        .map(|argument| FormatArg::from(*argument))
+        .collect();
     crate::ERR_CANNOT_MIGRATE_SESSION.gen_with_stack_by_args(&arguments)
 }
 
@@ -272,7 +280,10 @@ impl SigningCert {
             cert,
             algorithm,
             priv_key,
-            expire_time: add(now, get_load_cert_interval() + current_old_cert_valid_time()),
+            expire_time: add(
+                now,
+                get_load_cert_interval() + current_old_cert_valid_time(),
+            ),
         });
         // Discard the certs that are already expired.
         certs.extend(
@@ -289,8 +300,12 @@ impl SigningCert {
         let Some(info) = self.certs.first() else {
             return Err("no certificate or key file to sign the data".to_owned());
         };
-        let unsupported =
-            || format!("not supported private key type '{}' for signing", info.algorithm.name());
+        let unsupported = || {
+            format!(
+                "not supported private key type '{}' for signing",
+                info.algorithm.name()
+            )
+        };
         let key = &info.priv_key;
         let openssl = |error: openssl::error::ErrorStack| error.to_string();
         match key.id() {
@@ -309,7 +324,9 @@ impl SigningCert {
                 };
                 let mut signer = Signer::new(digest, key).map_err(openssl)?;
                 if pss {
-                    signer.set_rsa_padding(Padding::PKCS1_PSS).map_err(openssl)?;
+                    signer
+                        .set_rsa_padding(Padding::PKCS1_PSS)
+                        .map_err(openssl)?;
                     signer
                         .set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH)
                         .map_err(openssl)?;
@@ -348,8 +365,8 @@ impl SigningCert {
                 Id::EC => (verify_ecdsa(&info.cert, &openssl::sha::sha256(content), signature)
                     || (!tidb_vardef::is_legacy_ecdsa_session_token_disabled()
                         && verify_ecdsa(&info.cert, content, signature)))
-                    .then_some(())
-                    .ok_or_else(|| "x509: ECDSA verification failure".to_owned()),
+                .then_some(())
+                .ok_or_else(|| "x509: ECDSA verification failure".to_owned()),
                 _ => check_certificate_signature(&info.cert, info.algorithm, content, signature),
             };
             match result {
@@ -444,7 +461,9 @@ fn check_certificate_signature(
         Some(digest) => {
             let mut verifier = Verifier::new(digest, &public).map_err(openssl)?;
             if pss {
-                verifier.set_rsa_padding(Padding::PKCS1_PSS).map_err(openssl)?;
+                verifier
+                    .set_rsa_padding(Padding::PKCS1_PSS)
+                    .map_err(openssl)?;
                 verifier
                     .set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH)
                     .map_err(openssl)?;
@@ -610,12 +629,14 @@ impl SignatureAlgorithm {
     /// has the default value.
     fn rsa_pss(ai: &x509_parser::x509::AlgorithmIdentifier<'_>) -> Self {
         use x509_parser::der_parser::asn1_rs::{Any, FromDer, Oid, Tag};
-        let null_or_absent =
-            |parameters: Option<&Any<'_>>| parameters.is_none_or(|any| any.tag() == Tag::Null && any.data.is_empty());
+        let null_or_absent = |parameters: Option<&Any<'_>>| {
+            parameters.is_none_or(|any| any.tag() == Tag::Null && any.data.is_empty())
+        };
         let Some(parameters) = ai.parameters.as_ref() else {
             return Self::Unknown;
         };
-        let Ok(params) = x509_parser::signature_algorithm::RsaSsaPssParams::try_from(parameters.clone())
+        let Ok(params) =
+            x509_parser::signature_algorithm::RsaSsaPssParams::try_from(parameters.clone())
         else {
             return Self::Unknown;
         };
@@ -656,8 +677,10 @@ fn get_now() -> DateTime<FixedOffset> {
     let now = chrono::Local::now().fixed_offset();
     #[cfg(feature = "failpoints")]
     {
-        let offset = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessionctx/sessionstates/mockNowOffset")
-            .map(|value| u64::try_from(value.int()).unwrap_or(0));
+        let offset = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/sessionctx/sessionstates/mockNowOffset",
+        )
+        .map(|value| u64::try_from(value.int()).unwrap_or(0));
         if let Some(offset) = offset.filter(|offset| *offset != 0) {
             return add(now, Duration::from_nanos(offset));
         }
@@ -679,7 +702,11 @@ fn go_time_string(time: &DateTime<FixedOffset>) -> String {
     let fraction = format!("{:09}", time.timestamp_subsec_nanos());
     let fraction = fraction.trim_end_matches('0');
     let dot = if fraction.is_empty() { "" } else { "." };
-    format!("{}{dot}{fraction} {}", time.format("%Y-%m-%d %H:%M:%S"), time.format("%z"))
+    format!(
+        "{}{dot}{fraction} {}",
+        time.format("%Y-%m-%d %H:%M:%S"),
+        time.format("%z")
+    )
 }
 
 /// Go `time.Time`'s JSON: `time.RFC3339Nano`, trailing fraction zeros

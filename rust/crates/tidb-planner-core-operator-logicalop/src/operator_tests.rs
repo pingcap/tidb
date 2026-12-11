@@ -23,25 +23,24 @@
 use tidb_planner_property::ColumnSortItem;
 
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
-use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc, ByItems};
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
+use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc, ByItems};
 
 use super::aggregation::{
-    agg_func_result_matches_arg_for_non_empty_group, LogicalAggregation,
-    AGG_FUNC_FIRST_ROW, AGG_FUNC_MAX,
+    agg_func_result_matches_arg_for_non_empty_group, LogicalAggregation, AGG_FUNC_FIRST_ROW,
+    AGG_FUNC_MAX,
 };
 use super::apply::{find_child_full_schema, LogicalApply};
 use super::cte::{
     extract_correlated_cols_for_plan, get_has_tiflash, CteClass, CtePredicatePushDown, LogicalCTE,
     LogicalCTETable,
 };
-use super::data_source::{DataSource};
+use super::data_source::DataSource;
 use super::expand::{GroupingMode, LogicalExpand};
-use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
 use super::index_scan::{matches_indices_prop, LogicalIndexScan};
 use super::join::{is_eq_cond_from_in, LogicalJoin, OnConditionSplit};
 use super::limit::LogicalLimit;
@@ -76,6 +75,7 @@ use super::window::{
     BoundType, FrameBound, FrameType, LogicalWindow, RangeCmpDataType, WindowFrame,
 };
 use super::{BaseLogicalPlan, LogicalPlan};
+use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::{PlanIdAllocator, PossiblePropertiesInfo};
 use tidb_planner_property::stats_info::StatsInfo;
@@ -89,7 +89,10 @@ fn col_expr(unique_id: i64) -> Expression {
 }
 
 fn string_col_expr(unique_id: i64) -> Expression {
-    Expression::Column(Column::new(unique_id, FieldType::new(FieldTypeCode::VarString)))
+    Expression::Column(Column::new(
+        unique_id,
+        FieldType::new(FieldTypeCode::VarString),
+    ))
 }
 
 fn schema(ids: &[i64]) -> Schema {
@@ -101,7 +104,10 @@ fn tiny() -> FieldType {
 }
 
 fn call(name: &str, args: Vec<Expression>) -> ScalarFunction {
-    tidb_expr::new_function_base(&tidb_exprctx::NoColumns, name, tiny(), args).unwrap().into_scalar_function().unwrap()
+    tidb_expr::new_function_base(&tidb_exprctx::NoColumns, name, tiny(), args)
+        .unwrap()
+        .into_scalar_function()
+        .unwrap()
 }
 
 fn eq(left: Expression, right: Expression) -> Expression {
@@ -1128,7 +1134,8 @@ fn data_source_records_all_conds_and_returns_the_remainder() {
 fn data_source_prune_columns_separates_conds_from_output() {
     let mut source = DataSource::new(BaseLogicalPlan::default(), 7, "t");
     source.columns = (1..=3)
-        .map(|id| tidb_model::GoShared::new({
+        .map(|id| {
+            tidb_model::GoShared::new({
                 let info = tidb_model::ColumnInfo {
                     id: id,
                     name: tidb_ast::CiString::new(format!("c{id}")),
@@ -1136,7 +1143,8 @@ fn data_source_prune_columns_separates_conds_from_output() {
                     ..tidb_model::ColumnInfo::default()
                 };
                 info
-            }))
+            })
+        })
         .collect();
     source.all_conds = vec![eq(col_expr(2), one())];
     let mut output = schema(&[1, 2, 3]);
@@ -1169,7 +1177,9 @@ fn data_source_prune_columns_forgets_a_dropped_int_handle() {
     let mut source = DataSource::new(BaseLogicalPlan::default(), 7, "t");
     source.handle_cols = vec![column(3)];
     source.handle_is_int = true;
-    source.columns = (0..3).map(|_| tidb_model::GoShared::new(tidb_model::ColumnInfo::default())).collect();
+    source.columns = (0..3)
+        .map(|_| tidb_model::GoShared::new(tidb_model::ColumnInfo::default()))
+        .collect();
     let mut output = schema(&[1, 2, 3]);
     source.prune_columns_local(&[column(1)], &mut output);
     assert!(source.handle_cols.is_empty());
@@ -1184,25 +1194,25 @@ fn data_source_build_key_info_adds_the_int_primary_key() {
     source.set_pk_is_handle(true);
     source.columns = vec![
         tidb_model::GoShared::new({
-                let info = tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("a"),
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                };
-                info
-            }),
+            let info = tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("a"),
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            };
+            info
+        }),
         tidb_model::GoShared::new({
-                let mut info = tidb_model::ColumnInfo {
-                    id: 2,
-                    name: tidb_ast::CiString::new("id"),
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                };
-                info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
-                info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
-                info
-            }),
+            let mut info = tidb_model::ColumnInfo {
+                id: 2,
+                name: tidb_ast::CiString::new("id"),
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            };
+            info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
+            info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
+            info
+        }),
     ];
     let mut output = schema(&[1, 2]);
     source.build_key_info(&mut output, Vec::new());
@@ -1219,7 +1229,8 @@ fn data_source_build_key_info_adds_the_int_primary_key() {
             offset: 0,
             length: -1,
             ..tidb_model::IndexColumn::default()
-        }].into(),
+        }]
+        .into(),
         ..tidb_model::IndexInfo::default()
     });
     assert_eq!(
@@ -1256,25 +1267,25 @@ fn data_source_unique_index_keys_keep_nullability_and_pruning_semantics() {
     let mut source = DataSource::new(BaseLogicalPlan::default(), 7, "t");
     source.columns = vec![
         tidb_model::GoShared::new({
-                let mut info = tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("a"),
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                };
-                info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
-                info
-            }),
+            let mut info = tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("a"),
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            };
+            info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
+            info
+        }),
         tidb_model::GoShared::new({
-                let mut info = tidb_model::ColumnInfo {
-                    id: 2,
-                    name: tidb_ast::CiString::new("b"),
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                };
-                info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
-                info
-            }),
+            let mut info = tidb_model::ColumnInfo {
+                id: 2,
+                name: tidb_ast::CiString::new("b"),
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            };
+            info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
+            info
+        }),
     ];
     source.set_table_indices(vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
         columns: vec![
@@ -1286,7 +1297,8 @@ fn data_source_unique_index_keys_keep_nullability_and_pruning_semantics() {
                 name: tidb_ast::CiString::new("b"),
                 ..tidb_model::IndexColumn::default()
             },
-        ].into(),
+        ]
+        .into(),
         unique: true,
         state: tidb_model::SchemaState::PUBLIC,
         ..tidb_model::IndexInfo::default()
@@ -1309,7 +1321,9 @@ fn data_source_unique_index_keys_keep_nullability_and_pruning_semantics() {
     );
     assert!(nullable.is_empty());
 
-    source.columns[1].write().and_flag(!u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
+    source.columns[1]
+        .write()
+        .and_flag(!u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
     let (strong, nullable) = source.index_keys(&output);
     assert!(strong.is_empty());
     assert_eq!(nullable.len(), 1);
@@ -3048,21 +3062,28 @@ fn lock_type_support_covers_for_update_and_for_share_only() {
 fn lock_pruning_keeps_handles_only_for_a_supported_lock() {
     let mut op = LogicalLock::new(
         BaseLogicalPlan::with_id(1, LogicalLock::TYPE, 0),
-        crate::lock::SelectLockInfo { lock_type: SelectLockType::ForUpdate, ..Default::default() },
+        crate::lock::SelectLockInfo {
+            lock_type: SelectLockType::ForUpdate,
+            ..Default::default()
+        },
     );
     op.tbl_id2_handle.insert(
         7,
-        vec![tidb_planner_util::handle_cols::HandleCols::Common(tidb_planner_util::handle_cols::CommonHandleCols {
-            tbl_info: tidb_model::GoShared::new(tidb_model::TableInfo::default()),
-            idx_info: tidb_model::GoShared::new(tidb_model::IndexInfo::default()),
-            columns: vec![column(70), column(71)],
-        })],
+        vec![tidb_planner_util::handle_cols::HandleCols::Common(
+            tidb_planner_util::handle_cols::CommonHandleCols {
+                tbl_info: tidb_model::GoShared::new(tidb_model::TableInfo::default()),
+                idx_info: tidb_model::GoShared::new(tidb_model::IndexInfo::default()),
+                columns: vec![column(70), column(71)],
+            },
+        )],
     );
     op.tbl_id2_phys_tbl_id_col.insert(7, column(79));
     // A table with a handle but no partition column contributes only handles.
     op.tbl_id2_handle.insert(
         8,
-        vec![tidb_planner_util::handle_cols::HandleCols::Int(tidb_planner_util::handle_cols::IntHandleCols { col: column(80) })],
+        vec![tidb_planner_util::handle_cols::HandleCols::Int(
+            tidb_planner_util::handle_cols::IntHandleCols { col: column(80) },
+        )],
     );
 
     let used = op.prune_columns_local(&[column(1)]);
@@ -3232,9 +3253,13 @@ fn tikv_single_gather_is_transparent_to_order_and_names_its_index() {
     assert!(info.orders.is_empty());
     assert!(!info.has_tiflash);
 
-    op.source = Some(Box::new({ let mut fixture = DataSource {
-        ..DataSource::default()
-    }; fixture.set_table_name("t".to_owned()); fixture }));
+    op.source = Some(Box::new({
+        let mut fixture = DataSource {
+            ..DataSource::default()
+        };
+        fixture.set_table_name("t".to_owned());
+        fixture
+    }));
     let table_only = op.explain_info();
     op.is_index_gather = true;
     op.index_name = Some("idx_a".to_owned());
@@ -3252,7 +3277,10 @@ fn the_small_operators_are_wired_into_the_enum() {
         ))),
         LogicalPlan::Lock(LogicalLock::new(
             BaseLogicalPlan::with_id(2, LogicalLock::TYPE, 0),
-            crate::lock::SelectLockInfo { lock_type: SelectLockType::ForUpdate, ..Default::default() },
+            crate::lock::SelectLockInfo {
+                lock_type: SelectLockType::ForUpdate,
+                ..Default::default()
+            },
         )),
         LogicalPlan::Sequence(LogicalSequence::new(BaseLogicalPlan::with_id(
             3,
@@ -3308,9 +3336,13 @@ fn table_scan_offers_the_handle_order_and_gates_tiflash_on_mpp() {
 #[test]
 fn table_scan_delegates_keys_and_reports_every_explain_list() {
     let mut ts = LogicalTableScan::new(BaseLogicalPlan::with_id(1, LogicalTableScan::TYPE, 0));
-    ts.source = Some(Box::new({ let mut fixture = DataSource {
-        ..DataSource::default()
-    }; fixture.set_table_name("t".to_owned()); fixture }));
+    ts.source = Some(Box::new({
+        let mut fixture = DataSource {
+            ..DataSource::default()
+        };
+        fixture.set_table_name("t".to_owned());
+        fixture
+    }));
     let mut output = schema(&[1, 2]);
     ts.build_key_info(&mut output, vec![vec![column(1)]]);
     assert_eq!(output.pk_or_uk.len(), 1);
@@ -3364,7 +3396,10 @@ fn index_scan_offers_one_order_per_equality_pinned_prefix() {
 fn index_scan_finds_the_handle_in_its_own_schema() {
     let mut is = LogicalIndexScan::new(BaseLogicalPlan::with_id(1, LogicalIndexScan::TYPE, 0));
     is.source = Some(Box::new(DataSource {
-            table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, ..tidb_model::TableInfo::default() })),
+        table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo {
+            pk_is_handle: true,
+            ..tidb_model::TableInfo::default()
+        })),
         handle_cols: vec![column(1)],
         ..DataSource::default()
     }));
@@ -3419,9 +3454,13 @@ fn index_prop_matching_rejects_prefix_indexes_and_short_indexes() {
 #[test]
 fn index_scan_explain_names_its_index_columns() {
     let mut is = LogicalIndexScan::new(BaseLogicalPlan::with_id(1, LogicalIndexScan::TYPE, 0));
-    is.source = Some(Box::new({ let mut fixture = DataSource {
-        ..DataSource::default()
-    }; fixture.set_table_name("t".to_owned()); fixture }));
+    is.source = Some(Box::new({
+        let mut fixture = DataSource {
+            ..DataSource::default()
+        };
+        fixture.set_table_name("t".to_owned());
+        fixture
+    }));
     let table_only = is.explain_info();
     is.index_column_names = vec!["a".to_owned(), "b".to_owned()];
     is.access_conds = vec![eq(col_expr(1), one())];
@@ -3985,7 +4024,10 @@ fn show_extracts_eq_in_and_or_filters_on_a_named_column() {
     );
     let bad_or = Expression::ScalarFunction(call(
         "or",
-        vec![eq(string_col_expr(1), string_const("a")), eq(string_col_expr(2), one())],
+        vec![
+            eq(string_col_expr(1), string_const("a")),
+            eq(string_col_expr(2), one()),
+        ],
     ));
     assert_eq!(extract_stats_meta_filter_values(&bad_or, &ids), None);
     // A constant with no usable value refuses.
@@ -4067,7 +4109,11 @@ fn show_installs_an_extractor_only_when_it_claimed_a_predicate() {
     let Some(extractor) = claimed
         .extractor
         .as_deref()
-        .and_then(|extractor| extractor.as_any().downcast_ref::<crate::ShowStatsMetaPredicateExtractor>())
+        .and_then(|extractor| {
+            extractor
+                .as_any()
+                .downcast_ref::<crate::ShowStatsMetaPredicateExtractor>()
+        })
         .cloned()
     else {
         panic!("the stats-meta extractor installed");
@@ -4296,10 +4342,20 @@ fn possible_properties_take_the_session_tiflash_and_mpp_switches() {
         (info.has_tiflash, window.base.has_tiflash())
     };
     assert_eq!(has_tiflash(window_over(&source), true, true), (true, true));
-    assert_eq!(has_tiflash(window_over(&source), false, true), (false, false));
-    assert_eq!(has_tiflash(window_over(&source), true, false), (false, false));
+    assert_eq!(
+        has_tiflash(window_over(&source), false, true),
+        (false, false)
+    );
+    assert_eq!(
+        has_tiflash(window_over(&source), true, false),
+        (false, false)
+    );
 }
 
 fn grouping_set(ids: &[i64]) -> GroupingSet {
-    GroupingSet(vec![GroupingExprs(ids.iter().map(|id| Expression::Column(column(*id))).collect())])
+    GroupingSet(vec![GroupingExprs(
+        ids.iter()
+            .map(|id| Expression::Column(column(*id)))
+            .collect(),
+    )])
 }

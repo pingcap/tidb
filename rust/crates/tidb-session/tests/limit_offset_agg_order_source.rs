@@ -26,17 +26,32 @@ fn offset_forms_and_aggregate_ordering() {
 
     // `LIMIT 3 OFFSET 1` is the same skip semantics, other spelling.
     assert_eq!(
-        rows(&mut session, "select g, v from t order by v limit 3 offset 1"),
+        rows(
+            &mut session,
+            "select g, v from t order by v limit 3 offset 1"
+        ),
         "1|2;2|3;3|4"
     );
 
     // ORDER BY a folded aggregate with an explicit group tiebreaker. SUM
     // folds to a DECIMAL, so assert on the debug form's digit bytes:
     // group 3 holds "15" (bytes 49,53) and the tie groups hold "3" (49).
-    let ordered = rows(&mut session, "select g, sum(v) from t group by g order by sum(v) desc, g");
+    let ordered = rows(
+        &mut session,
+        "select g, sum(v) from t group by g order by sum(v) desc, g",
+    );
     let groups: Vec<&str> = ordered.split(';').collect();
     assert_eq!(groups.len(), 3);
-    assert!(groups[0].starts_with("3|") && groups[0].contains("49, 53"), "{ordered}");
-    assert!(groups[1].starts_with("1|") && groups[1].contains("51"), "{ordered}");
-    assert!(groups[2].starts_with("2|") && groups[2].contains("51"), "{ordered}");
+    assert!(
+        groups[0].starts_with("3|") && groups[0].contains("49, 53"),
+        "{ordered}"
+    );
+    assert!(
+        groups[1].starts_with("1|") && groups[1].contains("51"),
+        "{ordered}"
+    );
+    assert!(
+        groups[2].starts_with("2|") && groups[2].contains("51"),
+        "{ordered}"
+    );
 }

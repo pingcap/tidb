@@ -21,8 +21,8 @@
 //! `dropForeignKey`.
 
 use super::add_index::{
-    action_step, update_version_and_table_info, AddIndexReorg, AddIndexSubmission, ReorgOutcome, ReorgResult,
-    ReorgStageRequest,
+    action_step, update_version_and_table_info, AddIndexReorg, AddIndexSubmission, ReorgOutcome,
+    ReorgResult, ReorgStageRequest,
 };
 use super::*;
 
@@ -157,8 +157,10 @@ fn check_add_foreign_key_valid_in_owner(
     if !tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
-    crate::foreign_key_build::check_table_foreign_key_valid(catalog, schema, info, fk, fk_check, true)
-        .map_err(DdlPlanError::Admission)?;
+    crate::foreign_key_build::check_table_foreign_key_valid(
+        catalog, schema, info, fk, fk_check, true,
+    )
+    .map_err(DdlPlanError::Admission)?;
     // The key's columns need an index.
     let cols = fk.cols.snapshot();
     if cols.len() == 1 && info.pk_is_handle {
@@ -242,7 +244,8 @@ pub(super) fn on_create_foreign_key(
                 fk.id = info.max_foreign_key_id;
             }
             info.foreign_keys.push_go(fk.read().clone_like_go());
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             active.job.schema_state = SchemaState::WRITE_ONLY;
             Ok(action_step(write))
         }
@@ -266,12 +269,16 @@ pub(super) fn on_create_foreign_key(
                 }
             }
             // Go `onCreateForeignKey`, after the write-only constraint check.
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterCheckForeignKeyConstrain", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/afterCheckForeignKeyConstrain",
+                &mut (),
+            );
             if let Some(last) = last(&info) {
                 info.foreign_keys.get(last).expect("in range").write().state =
                     SchemaState::WRITE_REORGANIZATION;
             }
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             active.job.schema_state = SchemaState::WRITE_REORGANIZATION;
             Ok(action_step(write))
         }
@@ -279,7 +286,8 @@ pub(super) fn on_create_foreign_key(
             if let Some(last) = last(&info) {
                 info.foreign_keys.get(last).expect("in range").write().state = SchemaState::PUBLIC;
             }
-            let write = update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, database_id, &info, true, start_ts)?;
             active.job.schema_state = SchemaState::PUBLIC;
             active.job.finish_table_job(
                 JobState::DONE,
@@ -332,7 +340,11 @@ pub fn check_foreign_key_constrain(
         SqlArg::String(check.table.as_bytes()),
     ];
     for (i, col) in cols.iter().enumerate() {
-        sql.push_str(if i == 0 { "c.%n is not null" } else { " and c.%n is not null" });
+        sql.push_str(if i == 0 {
+            "c.%n is not null"
+        } else {
+            " and c.%n is not null"
+        });
         params.push(SqlArg::String(col.lowercase().as_bytes()));
     }
     // Use a correlated NOT EXISTS anti-join instead of NOT IN. If the

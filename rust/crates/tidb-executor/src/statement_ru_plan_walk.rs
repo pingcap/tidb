@@ -19,7 +19,9 @@ use tidb_execdetails::runtime_stats::RuntimeStatsColl;
 use tidb_execdetails::ruv2_metrics::RUV2Metrics;
 use tidb_kv::store_type::StoreType;
 use tidb_planner::common_plans::{ExplainRuOperatorResult, ExplainRuResult};
-use tidb_planner::flat_plan::{FlatOperator, FlatOperatorLabel, FlatOrigin, FlatPhysicalPlan, FlatPlanTree};
+use tidb_planner::flat_plan::{
+    FlatOperator, FlatOperatorLabel, FlatOrigin, FlatPhysicalPlan, FlatPlanTree,
+};
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 use tidb_planner_core_operator_physicalop::shuffle::PartitionSplitterType;
@@ -27,16 +29,18 @@ use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalShuffle, Physi
 use tidb_resourcegroup_ruv2::StmtUnits;
 
 use crate::statement_ru_mpp::{
-    collect_statement_ru_mpp_network, collect_statement_ru_mpp_scan_bytes, collect_statement_ru_operator_hash_state_rows,
-    statement_ru_operator_runs_at_mpp,
+    collect_statement_ru_mpp_network, collect_statement_ru_mpp_scan_bytes,
+    collect_statement_ru_operator_hash_state_rows, statement_ru_operator_runs_at_mpp,
 };
 use crate::statement_ru_reporting::{
-    statement_ru_failed, statement_ru_operator_for_plan, statement_ru_terminal_failure, StatementRuEngine,
-    StatementRuOperator, StatementRuOperatorState, STATEMENT_RU_TIFLASH_MULTIPLIER,
+    statement_ru_failed, statement_ru_operator_for_plan, statement_ru_terminal_failure,
+    StatementRuEngine, StatementRuOperator, StatementRuOperatorState,
+    STATEMENT_RU_TIFLASH_MULTIPLIER,
 };
 use crate::statement_ru_result::{
     classify_statement_ru_scan_evidence, current_statement_ru_weights, new_statement_ru_calculator,
-    StatementRuCalculationSetup, StatementRuCalculator, StatementRuFinalizedSnapshot, StatementRuScanEvidenceState,
+    StatementRuCalculationSetup, StatementRuCalculator, StatementRuFinalizedSnapshot,
+    StatementRuScanEvidenceState,
 };
 
 /// Go `statementRUWriteSnapshot`.
@@ -49,10 +53,14 @@ pub struct StatementRuWriteSnapshot {
 /// Go `snapshotStatementRUWrites`: the committed transaction's write keys
 /// and bytes.
 #[must_use]
-pub fn snapshot_statement_ru_writes(details: Option<&tidb_execdetails::exec_details::CommitDetails>) -> StatementRuWriteSnapshot {
-    details.map_or_else(StatementRuWriteSnapshot::default, |details| StatementRuWriteSnapshot {
-        keys: i64::try_from(details.write_keys).unwrap_or(i64::MAX),
-        bytes: i64::try_from(details.write_size).unwrap_or(i64::MAX),
+pub fn snapshot_statement_ru_writes(
+    details: Option<&tidb_execdetails::exec_details::CommitDetails>,
+) -> StatementRuWriteSnapshot {
+    details.map_or_else(StatementRuWriteSnapshot::default, |details| {
+        StatementRuWriteSnapshot {
+            keys: i64::try_from(details.write_keys).unwrap_or(i64::MAX),
+            bytes: i64::try_from(details.write_size).unwrap_or(i64::MAX),
+        }
     })
 }
 
@@ -78,7 +86,10 @@ pub(crate) struct StatementRuPlanInfo {
 
 impl Default for StatementRuPlanInfo {
     fn default() -> Self {
-        Self { kind: StatementRuPlanKind::Other, sql_type: "select" }
+        Self {
+            kind: StatementRuPlanKind::Other,
+            sql_type: "select",
+        }
     }
 }
 
@@ -90,7 +101,10 @@ pub(crate) struct StatementRuOperatorResult {
 }
 
 fn operator_state(state: StatementRuOperatorState) -> StatementRuOperatorResult {
-    StatementRuOperatorResult { state, output_rows: 0 }
+    StatementRuOperatorResult {
+        state,
+        output_rows: 0,
+    }
 }
 
 /// Go `calculateStatementRUPointLookup`.
@@ -102,13 +116,18 @@ pub(crate) fn calculate_statement_ru_point_lookup(
     root_eof: bool,
 ) -> (StatementRuFinalizedSnapshot, bool) {
     if plan_id <= 0 {
-        return (statement_ru_failed(StatementRuOperatorState::Invalid), false);
+        return (
+            statement_ru_failed(StatementRuOperatorState::Invalid),
+            false,
+        );
     }
-    let Some(mut calculator) = new_statement_ru_terminal_calculator(metrics, setup, root_eof) else {
+    let Some(mut calculator) = new_statement_ru_terminal_calculator(metrics, setup, root_eof)
+    else {
         return (statement_ru_terminal_failure(root_eof), false);
     };
     let before_point = calculator.units;
-    let state = collect_statement_ru_point_lookup_evidence(plan_id, runtime_stats_coll, &mut calculator);
+    let state =
+        collect_statement_ru_point_lookup_evidence(plan_id, runtime_stats_coll, &mut calculator);
     if state != StatementRuOperatorState::Complete {
         return (statement_ru_failed(state), false);
     }
@@ -117,7 +136,11 @@ pub(crate) fn calculate_statement_ru_point_lookup(
     if calculator.report.is_some() {
         let point_units = calculator.units.sub(before_point);
         if let Some(report) = &mut calculator.report {
-            report.add_operator(StatementRuEngine::TiDb, StatementRuOperator::PointLookup, point_units);
+            report.add_operator(
+                StatementRuEngine::TiDb,
+                StatementRuOperator::PointLookup,
+                point_units,
+            );
         }
     }
     calculator.finalize()
@@ -135,7 +158,16 @@ pub(crate) fn calculate_statement_ru(
     setup: StatementRuCalculationSetup,
     root_eof: bool,
 ) -> (StatementRuFinalizedSnapshot, bool) {
-    calculate_statement_ru_internal(flat, plan_info, runtime_stats_coll, metrics, writes, setup, root_eof, None)
+    calculate_statement_ru_internal(
+        flat,
+        plan_info,
+        runtime_stats_coll,
+        metrics,
+        writes,
+        setup,
+        root_eof,
+        None,
+    )
 }
 
 /// Go `calculateStatementRUWithOperators`: the formal result plus the
@@ -182,13 +214,20 @@ fn calculate_statement_ru_internal(
     mut operator_rus: Option<&mut ExplainRuResult>,
 ) -> (StatementRuFinalizedSnapshot, bool) {
     if flat.main.is_empty() {
-        return (statement_ru_failed(StatementRuOperatorState::Invalid), false);
+        return (
+            statement_ru_failed(StatementRuOperatorState::Invalid),
+            false,
+        );
     }
-    let Some(mut calculator) = new_statement_ru_terminal_calculator(metrics, setup, root_eof) else {
+    let Some(mut calculator) = new_statement_ru_terminal_calculator(metrics, setup, root_eof)
+    else {
         return (statement_ru_terminal_failure(root_eof), false);
     };
     #[allow(clippy::cast_precision_loss, reason = "Go float64(int64)")]
-    if matches!(plan_info.kind, StatementRuPlanKind::Write | StatementRuPlanKind::Commit) {
+    if matches!(
+        plan_info.kind,
+        StatementRuPlanKind::Write | StatementRuPlanKind::Commit
+    ) {
         calculator.units.write_keys = writes.keys as f64;
         calculator.units.write_bytes = writes.bytes as f64;
     }
@@ -205,7 +244,9 @@ fn calculate_statement_ru_internal(
         runtime_stats_coll,
         &mut calculator,
         main_root_units,
-        operator_rus.as_deref_mut().map(|rus| rus.main.as_mut_slice()),
+        operator_rus
+            .as_deref_mut()
+            .map(|rus| rus.main.as_mut_slice()),
     );
     if main_result.state != StatementRuOperatorState::Complete {
         return (statement_ru_failed(main_result.state), false);
@@ -219,7 +260,10 @@ fn calculate_statement_ru_internal(
             runtime_stats_coll,
             &mut calculator,
             StmtUnits::default(),
-            operator_rus.as_deref_mut().and_then(|rus| rus.ctes.get_mut(ordinal)).map(Vec::as_mut_slice),
+            operator_rus
+                .as_deref_mut()
+                .and_then(|rus| rus.ctes.get_mut(ordinal))
+                .map(Vec::as_mut_slice),
         );
         if result.state != StatementRuOperatorState::Complete {
             return (statement_ru_failed(result.state), false);
@@ -232,7 +276,10 @@ fn calculate_statement_ru_internal(
             runtime_stats_coll,
             &mut calculator,
             StmtUnits::default(),
-            operator_rus.as_deref_mut().and_then(|rus| rus.scalar_sub_queries.get_mut(ordinal)).map(Vec::as_mut_slice),
+            operator_rus
+                .as_deref_mut()
+                .and_then(|rus| rus.scalar_sub_queries.get_mut(ordinal))
+                .map(Vec::as_mut_slice),
         );
         if result.state != StatementRuOperatorState::Complete {
             return (statement_ru_failed(result.state), false);
@@ -269,7 +316,10 @@ fn new_statement_ru_terminal_calculator(
                 report.add(
                     StatementRuEngine::TiKv,
                     StatementRuOperator::CopTransport,
-                    StmtUnits { net_bytes: net_bytes as f64, ..StmtUnits::default() },
+                    StmtUnits {
+                        net_bytes: net_bytes as f64,
+                        ..StmtUnits::default()
+                    },
                 );
             }
         }
@@ -332,10 +382,13 @@ fn statement_ru_unused_probe(
             statement_ru_table_task_count(stats, i64::from(parent.origin.id())) == Some(0)
         }
         FlatOrigin::Plan(PhysicalPlan::IndexLookUpReader(reader)) => {
-            if let Some(tasks) = statement_ru_table_task_count(stats, i64::from(parent.origin.id())) {
+            if let Some(tasks) = statement_ru_table_task_count(stats, i64::from(parent.origin.id()))
+            {
                 return tasks == 0;
             }
-            let (Some(index_plan), Some(table_plan)) = (reader.index_plan.as_deref(), reader.table_plan.as_deref()) else {
+            let (Some(index_plan), Some(table_plan)) =
+                (reader.index_plan.as_deref(), reader.table_plan.as_deref())
+            else {
                 return false;
             };
             let build = stats.get_cop_rows_snapshot(i64::from(index_plan.id()));
@@ -345,7 +398,8 @@ fn statement_ru_unused_probe(
             // A recorded probe response is direct evidence of execution,
             // including an empty scan.
             let probe_id = i64::from(table_plan.id());
-            stats.get_cop_scan_detail(probe_id).is_none() && stats.get_cop_rows_snapshot(probe_id).expected_summaries == 0
+            stats.get_cop_scan_detail(probe_id).is_none()
+                && stats.get_cop_rows_snapshot(probe_id).expected_summaries == 0
         }
         _ => false,
     }
@@ -355,7 +409,9 @@ fn statement_ru_unused_probe(
 /// IndexMerge reader's runtime stats recorded.
 fn statement_ru_table_task_count(stats: &RuntimeStatsColl, reader_id: i64) -> Option<i64> {
     let root = stats.get_root_stats_if_exists(reader_id)?;
-    let root = root.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root = root
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_, groups) = root.merge_stats();
     groups.iter().find_map(|group| {
         let group = group.as_any();
@@ -381,7 +437,11 @@ pub(crate) fn validate_statement_ru_flat_tree(tree: &FlatPlanTree<'_>) -> bool {
 }
 
 /// Go `validateStatementRUFlatSubtree`.
-fn validate_statement_ru_flat_subtree(tree: &FlatPlanTree<'_>, operator_index: usize, remaining_depth: usize) -> Option<usize> {
+fn validate_statement_ru_flat_subtree(
+    tree: &FlatPlanTree<'_>,
+    operator_index: usize,
+    remaining_depth: usize,
+) -> Option<usize> {
     if operator_index >= tree.len() || remaining_depth == 0 {
         return None;
     }
@@ -457,7 +517,9 @@ fn calculate_statement_ru_plan_child_first(
             }
             output_rows = snapshot.rows;
         } else if statement_ru_operator_runs_at_mpp(operator) {
-            let snapshot = coll.get_tiflash_execution_units(plan_id).unwrap_or_default();
+            let snapshot = coll
+                .get_tiflash_execution_units(plan_id)
+                .unwrap_or_default();
             if snapshot.invalid || snapshot.rows > i64::MAX.unsigned_abs() {
                 return operator_state(Invalid);
             }
@@ -480,8 +542,18 @@ fn calculate_statement_ru_plan_child_first(
     let before_net = calculator.units.net_bytes;
     let before_cross_az = calculator.units.cross_az_net_bytes;
     let before_operator = calculator.units;
-    let before_operator_tiflash_ru = if operator_rus.is_some() { calculator.tiflash_ru(&weights) } else { 0.0 };
-    let child_rows = |ordinal: usize| children.get(ordinal).map_or(0.0, |child: &StatementRuOperatorResult| child.output_rows as f64);
+    let before_operator_tiflash_ru = if operator_rus.is_some() {
+        calculator.tiflash_ru(&weights)
+    } else {
+        0.0
+    };
+    let child_rows = |ordinal: usize| {
+        children
+            .get(ordinal)
+            .map_or(0.0, |child: &StatementRuOperatorResult| {
+                child.output_rows as f64
+            })
+    };
 
     match operator.origin {
         FlatOrigin::Analyze(_) => {
@@ -492,13 +564,17 @@ fn calculate_statement_ru_plan_child_first(
             if !operator.is_root || !operator.children_idx.is_empty() {
                 return operator_state(Unsupported);
             }
-            if let Some(scan_bytes) = runtime_stats_coll.and_then(|coll| coll.get_analyze_scan_bytes(plan_id)) {
+            if let Some(scan_bytes) =
+                runtime_stats_coll.and_then(|coll| coll.get_analyze_scan_bytes(plan_id))
+            {
                 if !add_statement_ru_scan_bytes(calculator, scan_bytes) {
                     return operator_state(Invalid);
                 }
             }
         }
-        FlatOrigin::Plan(PhysicalPlan::Dml(root)) if matches!(root.go_operator.as_str(), "Insert" | "Update" | "Delete") => {
+        FlatOrigin::Plan(PhysicalPlan::Dml(root))
+            if matches!(root.go_operator.as_str(), "Insert" | "Update" | "Delete") =>
+        {
             let Some(coll) = runtime_stats_coll.filter(|_| operator.is_root) else {
                 return operator_state(Unsupported);
             };
@@ -518,7 +594,12 @@ fn calculate_statement_ru_plan_child_first(
                 && reader.read_req_type == ReadReqType::Mpp
                 && children.len() == 1
             {
-                let state = collect_statement_ru_mpp_scan_bytes(tree, operator.children_idx[0], runtime_stats_coll, calculator);
+                let state = collect_statement_ru_mpp_scan_bytes(
+                    tree,
+                    operator.children_idx[0],
+                    runtime_stats_coll,
+                    calculator,
+                );
                 if state != Complete {
                     return operator_state(state);
                 }
@@ -535,7 +616,13 @@ fn calculate_statement_ru_plan_child_first(
                 {
                     return operator_state(Unsupported);
                 }
-                let state = collect_statement_ru_reader_scan_bytes(tree, operator, runtime_stats_coll, calculator, &[table_plan]);
+                let state = collect_statement_ru_reader_scan_bytes(
+                    tree,
+                    operator,
+                    runtime_stats_coll,
+                    calculator,
+                    &[table_plan],
+                );
                 if state != Complete {
                     return operator_state(state);
                 }
@@ -548,7 +635,13 @@ fn calculate_statement_ru_plan_child_first(
             if !operator.is_root || operator.children_idx.len() != 1 {
                 return operator_state(Unsupported);
             }
-            let state = collect_statement_ru_reader_scan_bytes(tree, operator, runtime_stats_coll, calculator, &[index_plan]);
+            let state = collect_statement_ru_reader_scan_bytes(
+                tree,
+                operator,
+                runtime_stats_coll,
+                calculator,
+                &[index_plan],
+            );
             if state != Complete {
                 return operator_state(state);
             }
@@ -557,7 +650,9 @@ fn calculate_statement_ru_plan_child_first(
         FlatOrigin::Plan(PhysicalPlan::IndexLookUpReader(reader)) => {
             // Distinct index/build and table/probe requests, each collected
             // once at this boundary.
-            let (Some(index_plan), Some(table_plan)) = (reader.index_plan.as_deref(), reader.table_plan.as_deref()) else {
+            let (Some(index_plan), Some(table_plan)) =
+                (reader.index_plan.as_deref(), reader.table_plan.as_deref())
+            else {
                 return operator_state(Unsupported);
             };
             if !operator.is_root
@@ -576,8 +671,13 @@ fn calculate_statement_ru_plan_child_first(
             {
                 return operator_state(Unsupported);
             }
-            let state =
-                collect_statement_ru_reader_scan_bytes(tree, operator, runtime_stats_coll, calculator, &[index_plan, table_plan]);
+            let state = collect_statement_ru_reader_scan_bytes(
+                tree,
+                operator,
+                runtime_stats_coll,
+                calculator,
+                &[index_plan, table_plan],
+            );
             if state != Complete {
                 return operator_state(state);
             }
@@ -595,7 +695,13 @@ fn calculate_statement_ru_plan_child_first(
             }
             let mut request_roots: Vec<&PhysicalPlan> = reader.partial_plans_raw.iter().collect();
             request_roots.push(table_plan);
-            let state = collect_statement_ru_reader_scan_bytes(tree, operator, runtime_stats_coll, calculator, &request_roots);
+            let state = collect_statement_ru_reader_scan_bytes(
+                tree,
+                operator,
+                runtime_stats_coll,
+                calculator,
+                &request_roots,
+            );
             if state != Complete {
                 return operator_state(state);
             }
@@ -609,7 +715,11 @@ fn calculate_statement_ru_plan_child_first(
             // DML lookup leaves do not yet own reliable point-response
             // evidence: keep their occurrence count only.
             if calculator.units.write_statement == 0.0 {
-                let state = collect_statement_ru_point_lookup_evidence(operator.origin.id(), runtime_stats_coll, calculator);
+                let state = collect_statement_ru_point_lookup_evidence(
+                    operator.origin.id(),
+                    runtime_stats_coll,
+                    calculator,
+                );
                 if state != Complete {
                     return operator_state(state);
                 }
@@ -622,12 +732,18 @@ fn calculate_statement_ru_plan_child_first(
                 || children.is_empty()
                 || children.len() > 2
                 || tree[operator.children_idx[0]].label != FlatOperatorLabel::SeedPart
-                || (children.len() == 2 && tree[operator.children_idx[1]].label != FlatOperatorLabel::RecursivePart)
+                || (children.len() == 2
+                    && tree[operator.children_idx[1]].label != FlatOperatorLabel::RecursivePart)
             {
                 return operator_state(Unsupported);
             }
         }
-        FlatOrigin::Plan(PhysicalPlan::CTE(_) | PhysicalPlan::CTETable(_) | PhysicalPlan::MemTable(_) | PhysicalPlan::TableDual(_)) => {
+        FlatOrigin::Plan(
+            PhysicalPlan::CTE(_)
+            | PhysicalPlan::CTETable(_)
+            | PhysicalPlan::MemTable(_)
+            | PhysicalPlan::TableDual(_),
+        ) => {
             // A consumer owns no producer work; a recursive CTE-table read,
             // a memory table and a table dual have zero modeled self RU.
             // Their observed rows still feed the parent.
@@ -647,7 +763,8 @@ fn calculate_statement_ru_plan_child_first(
             if !statement_ru_operator_runs_at_supported_site(operator) || children.len() != 1 {
                 return operator_state(Unsupported);
             }
-            if !add_statement_ru_cpu_work(calculator, child_rows(0) * projection.exprs.len() as f64) {
+            if !add_statement_ru_cpu_work(calculator, child_rows(0) * projection.exprs.len() as f64)
+            {
                 return operator_state(Invalid);
             }
         }
@@ -694,7 +811,10 @@ fn calculate_statement_ru_plan_child_first(
         }
         FlatOrigin::Plan(PhysicalPlan::Shuffle(shuffle)) => {
             if !operator.is_root
-                || !matches!(shuffle.splitter_type, PartitionSplitterType::Hash | PartitionSplitterType::Range)
+                || !matches!(
+                    shuffle.splitter_type,
+                    PartitionSplitterType::Hash | PartitionSplitterType::Range
+                )
             {
                 return operator_state(Unsupported);
             }
@@ -714,7 +834,10 @@ fn calculate_statement_ru_plan_child_first(
             if !statement_ru_operator_runs_at_supported_site(operator) || children.len() != 1 {
                 return operator_state(Unsupported);
             }
-            if !add_statement_ru_cpu_work(calculator, child_rows(0) * selection.conditions.len() as f64) {
+            if !add_statement_ru_cpu_work(
+                calculator,
+                child_rows(0) * selection.conditions.len() as f64,
+            ) {
                 return operator_state(Invalid);
             }
         }
@@ -732,11 +855,16 @@ fn calculate_statement_ru_plan_child_first(
         }
         FlatOrigin::Plan(PhysicalPlan::Sort(_)) => {
             // n * log2(max(n, 2)) for n child rows.
-            if (!operator.is_root && !statement_ru_operator_runs_at_mpp(operator)) || children.len() != 1 {
+            if (!operator.is_root && !statement_ru_operator_runs_at_mpp(operator))
+                || children.len() != 1
+            {
                 return operator_state(Unsupported);
             }
             let rows = children[0].output_rows;
-            if !add_statement_ru_cpu_work(calculator, statement_ru_sort_work(rows, rows.max(0).unsigned_abs())) {
+            if !add_statement_ru_cpu_work(
+                calculator,
+                statement_ru_sort_work(rows, rows.max(0).unsigned_abs()),
+            ) {
                 return operator_state(Invalid);
             }
         }
@@ -761,7 +889,10 @@ fn calculate_statement_ru_plan_child_first(
                 }
                 topn.count
             };
-            if !add_statement_ru_cpu_work(calculator, statement_ru_sort_work(children[0].output_rows, retained_rows)) {
+            if !add_statement_ru_cpu_work(
+                calculator,
+                statement_ru_sort_work(children[0].output_rows, retained_rows),
+            ) {
                 return operator_state(Invalid);
             }
         }
@@ -775,19 +906,37 @@ fn calculate_statement_ru_plan_child_first(
                 return operator_state(Invalid);
             }
         }
-        FlatOrigin::Plan(PhysicalPlan::HashJoin(_) | PhysicalPlan::MergeJoin(_) | PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_)) => {
-            let state = collect_statement_ru_join_units(operator, &children, runtime_stats_coll, calculator);
+        FlatOrigin::Plan(
+            PhysicalPlan::HashJoin(_)
+            | PhysicalPlan::MergeJoin(_)
+            | PhysicalPlan::IndexJoin(_)
+            | PhysicalPlan::IndexHashJoin(_),
+        ) => {
+            let state = collect_statement_ru_join_units(
+                operator,
+                &children,
+                runtime_stats_coll,
+                calculator,
+            );
             if state != Complete {
                 return operator_state(state);
             }
         }
         FlatOrigin::Plan(PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_)) => {
-            let state = collect_statement_ru_aggregation_units(operator, &children, output_rows, runtime_stats_coll, calculator);
+            let state = collect_statement_ru_aggregation_units(
+                operator,
+                &children,
+                output_rows,
+                runtime_stats_coll,
+                calculator,
+            );
             if state != Complete {
                 return operator_state(state);
             }
         }
-        FlatOrigin::Plan(plan @ (PhysicalPlan::ExchangeSender(_) | PhysicalPlan::ExchangeReceiver(_))) => {
+        FlatOrigin::Plan(
+            plan @ (PhysicalPlan::ExchangeSender(_) | PhysicalPlan::ExchangeReceiver(_)),
+        ) => {
             // Neither exchange adds CPU work; the sender adds its reported
             // send bytes, the receiver none (the sending occurrence owns
             // them).
@@ -795,7 +944,11 @@ fn calculate_statement_ru_plan_child_first(
                 return operator_state(Unsupported);
             }
             if matches!(plan, PhysicalPlan::ExchangeSender(_))
-                && !collect_statement_ru_mpp_network(operator.origin.id(), runtime_stats_coll, calculator)
+                && !collect_statement_ru_mpp_network(
+                    operator.origin.id(),
+                    runtime_stats_coll,
+                    calculator,
+                )
             {
                 return operator_state(Invalid);
             }
@@ -810,7 +963,11 @@ fn calculate_statement_ru_plan_child_first(
                 if !children.is_empty() || !scan.used_columnar_indexes.is_empty() {
                     return operator_state(Unsupported);
                 }
-                if !collect_statement_ru_mpp_network(operator.origin.id(), runtime_stats_coll, calculator) {
+                if !collect_statement_ru_mpp_network(
+                    operator.origin.id(),
+                    runtime_stats_coll,
+                    calculator,
+                ) {
                     return operator_state(Invalid);
                 }
             } else {
@@ -853,12 +1010,19 @@ fn calculate_statement_ru_plan_child_first(
                 report.add(
                     StatementRuEngine::TiFlash,
                     StatementRuOperator::Reader,
-                    StmtUnits { scan_bytes: report_units.scan_bytes, ..StmtUnits::default() },
+                    StmtUnits {
+                        scan_bytes: report_units.scan_bytes,
+                        ..StmtUnits::default()
+                    },
                 );
                 report_units.scan_bytes = 0.0;
             }
         }
-        report.add_operator(engine, statement_ru_operator_for_plan(&operator.origin), report_units);
+        report.add_operator(
+            engine,
+            statement_ru_operator_for_plan(&operator.origin),
+            report_units,
+        );
     }
     if let Some(rus) = operator_rus.as_deref_mut() {
         if rus.len() != tree.len() {
@@ -870,15 +1034,22 @@ fn calculate_statement_ru_plan_child_first(
             self_units = self_units.add(root_owned_units);
             cum_units = cum_units.add(root_owned_units);
         }
-        let mut self_result = tidb_resourcegroup_ruv2::calculate(self_units, weights).unwrap_or_default();
-        let mut cum_result = tidb_resourcegroup_ruv2::calculate(cum_units, weights).unwrap_or_default();
+        let mut self_result =
+            tidb_resourcegroup_ruv2::calculate(self_units, weights).unwrap_or_default();
+        let mut cum_result =
+            tidb_resourcegroup_ruv2::calculate(cum_units, weights).unwrap_or_default();
         let tiflash_ru = calculator.tiflash_ru(&weights);
-        self_result.total_ru += (tiflash_ru - before_operator_tiflash_ru) * (STATEMENT_RU_TIFLASH_MULTIPLIER - 1.0);
-        cum_result.total_ru += (tiflash_ru - before_subtree_tiflash_ru) * (STATEMENT_RU_TIFLASH_MULTIPLIER - 1.0);
+        self_result.total_ru +=
+            (tiflash_ru - before_operator_tiflash_ru) * (STATEMENT_RU_TIFLASH_MULTIPLIER - 1.0);
+        cum_result.total_ru +=
+            (tiflash_ru - before_subtree_tiflash_ru) * (STATEMENT_RU_TIFLASH_MULTIPLIER - 1.0);
         rus[operator_index].self_ru = self_result.total_ru;
         rus[operator_index].cum_ru = cum_result.total_ru;
     }
-    StatementRuOperatorResult { state: Complete, output_rows }
+    StatementRuOperatorResult {
+        state: Complete,
+        output_rows,
+    }
 }
 
 /// Go `statementRUJoinContract`.
@@ -897,9 +1068,12 @@ pub(crate) struct StatementRuJoinContract {
 /// - MergeJoin = CompareFuncs + Left/RightConditions
 /// - IndexJoin = OuterJoinKeys + Left/RightConditions + CompareFilters.OpType
 /// - IndexHashJoin = OuterHashKeys + Left/RightConditions + CompareFilters.OpType
-pub(crate) fn statement_ru_join_contract_for_plan(plan: &PhysicalPlan) -> Option<StatementRuJoinContract> {
-    let compare_filter_count =
-        |filters: &Option<tidb_planner_core_operator_physicalop::ColWithCmpFuncManager>| filters.as_ref().map_or(0, |f| f.ops.len());
+pub(crate) fn statement_ru_join_contract_for_plan(
+    plan: &PhysicalPlan,
+) -> Option<StatementRuJoinContract> {
+    let compare_filter_count = |filters: &Option<
+        tidb_planner_core_operator_physicalop::ColWithCmpFuncManager,
+    >| filters.as_ref().map_or(0, |f| f.ops.len());
     let (contract, join_type) = match plan {
         PhysicalPlan::HashJoin(join) => (
             StatementRuJoinContract {
@@ -916,7 +1090,9 @@ pub(crate) fn statement_ru_join_contract_for_plan(plan: &PhysicalPlan) -> Option
             StatementRuJoinContract {
                 other_condition_count: join.other_conditions.len(),
                 hash_state: false,
-                input_expression_count: join.compare_funcs.len() + join.left_conditions.len() + join.right_conditions.len(),
+                input_expression_count: join.compare_funcs.len()
+                    + join.left_conditions.len()
+                    + join.right_conditions.len(),
             },
             join.join_type,
         ),
@@ -989,7 +1165,9 @@ fn collect_statement_ru_join_units(
         if operator.is_root {
             joined_rows = coll.get_root_joined_rows(plan_id).unwrap_or_default() as f64;
         } else {
-            let units = coll.get_tiflash_execution_units(plan_id).unwrap_or_default();
+            let units = coll
+                .get_tiflash_execution_units(plan_id)
+                .unwrap_or_default();
             if units.invalid {
                 return StatementRuOperatorState::Invalid;
             }
@@ -997,12 +1175,16 @@ fn collect_statement_ru_join_units(
         }
     }
     let input_rows = children[0].output_rows as f64 + children[1].output_rows as f64;
-    let cpu_work = input_rows * contract.input_expression_count as f64 + joined_rows * contract.other_condition_count as f64;
-    if !add_statement_ru_cpu_work(&mut delta, cpu_work) || !add_statement_ru_join_output_rows(&mut delta, joined_rows) {
+    let cpu_work = input_rows * contract.input_expression_count as f64
+        + joined_rows * contract.other_condition_count as f64;
+    if !add_statement_ru_cpu_work(&mut delta, cpu_work)
+        || !add_statement_ru_join_output_rows(&mut delta, joined_rows)
+    {
         return StatementRuOperatorState::Invalid;
     }
     if contract.hash_state {
-        let state = collect_statement_ru_operator_hash_state_rows(operator, runtime_stats_coll, &mut delta);
+        let state =
+            collect_statement_ru_operator_hash_state_rows(operator, runtime_stats_coll, &mut delta);
         if state != StatementRuOperatorState::Complete {
             return state;
         }
@@ -1033,16 +1215,24 @@ fn collect_statement_ru_aggregation_units(
     }
     let (expression_count, hash_agg) = match operator.origin.plan() {
         Some(PhysicalPlan::HashAgg(agg)) => (agg.group_by_items.len() + agg.agg_funcs.len(), true),
-        Some(PhysicalPlan::StreamAgg(agg)) => (agg.group_by_items.len() + agg.agg_funcs.len(), false),
+        Some(PhysicalPlan::StreamAgg(agg)) => {
+            (agg.group_by_items.len() + agg.agg_funcs.len(), false)
+        }
         _ => return StatementRuOperatorState::Unsupported,
     };
-    let child_rows = children.first().map_or(0.0, |child| child.output_rows as f64);
+    let child_rows = children
+        .first()
+        .map_or(0.0, |child| child.output_rows as f64);
     if !add_statement_ru_cpu_work(&mut delta, child_rows * expression_count as f64) {
         return StatementRuOperatorState::Invalid;
     }
     if hash_agg {
         if operator.is_root || statement_ru_operator_runs_at_mpp(operator) {
-            let state = collect_statement_ru_operator_hash_state_rows(operator, runtime_stats_coll, &mut delta);
+            let state = collect_statement_ru_operator_hash_state_rows(
+                operator,
+                runtime_stats_coll,
+                &mut delta,
+            );
             if state != StatementRuOperatorState::Complete {
                 return state;
             }
@@ -1069,7 +1259,9 @@ pub(crate) fn collect_statement_ru_hash_state_rows(
     let Some(coll) = runtime_stats_coll else {
         return StatementRuOperatorState::Complete;
     };
-    let snapshot = coll.get_root_hash_state_rows_snapshot(i64::from(plan_id)).unwrap_or_default();
+    let snapshot = coll
+        .get_root_hash_state_rows_snapshot(i64::from(plan_id))
+        .unwrap_or_default();
     if snapshot.invalid() || !add_statement_ru_hash_state_rows(calculator, snapshot.rows as f64) {
         return StatementRuOperatorState::Invalid;
     }
@@ -1078,7 +1270,8 @@ pub(crate) fn collect_statement_ru_hash_state_rows(
 
 /// Go `statementRUWindowExpressionCount`.
 fn statement_ru_window_expression_count(window: &PhysicalWindow) -> usize {
-    let mut count = window.window_func_descs.len() + window.partition_by.len() + window.order_by.len();
+    let mut count =
+        window.window_func_descs.len() + window.partition_by.len() + window.order_by.len();
     if let Some(frame) = &window.frame {
         if let Some(start) = &frame.start {
             count += start.calc_funcs.len();
@@ -1200,7 +1393,9 @@ fn collect_statement_ru_point_lookup_evidence(
     };
     let mut aggregate = tikv_client::PointResponseStats::default();
     {
-        let root_stats = root_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root_stats = root_stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (_, groups) = root_stats.merge_stats();
         for group in groups {
             // Go `statementRUPointResponseStatsSnapshot`.
@@ -1230,8 +1425,12 @@ fn collect_statement_ru_point_lookup_evidence(
         return StatementRuOperatorState::Unsupported;
     }
     let scan = &aggregate.scan_detail;
-    let evidence =
-        classify_statement_ru_scan_evidence(scan.total_keys, scan.processed_keys, scan.processed_keys_size, scan.total_keys_size);
+    let evidence = classify_statement_ru_scan_evidence(
+        scan.total_keys,
+        scan.processed_keys,
+        scan.processed_keys_size,
+        scan.total_keys_size,
+    );
     match evidence.state {
         StatementRuScanEvidenceState::Valid => {
             if !add_statement_ru_scan_bytes(calculator, evidence.scan_bytes) {
@@ -1253,7 +1452,12 @@ fn merge_statement_ru_point_response_stats(
     stats: tikv_client::PointResponseStats,
 ) -> bool {
     let scan = &stats.scan_detail;
-    if !stats.is_valid() || scan.total_keys < 0 || scan.processed_keys < 0 || scan.processed_keys_size < 0 || scan.total_keys_size < 0 {
+    if !stats.is_valid()
+        || scan.total_keys < 0
+        || scan.processed_keys < 0
+        || scan.processed_keys_size < 0
+        || scan.total_keys_size < 0
+    {
         return false;
     }
     aggregate.merge(stats);
@@ -1280,7 +1484,10 @@ pub(crate) fn add_statement_ru_cpu_work(calculator: &mut StatementRuCalculator, 
 }
 
 /// Go `addStatementRUScanBytes`.
-pub(crate) fn add_statement_ru_scan_bytes(calculator: &mut StatementRuCalculator, scan_bytes: f64) -> bool {
+pub(crate) fn add_statement_ru_scan_bytes(
+    calculator: &mut StatementRuCalculator,
+    scan_bytes: f64,
+) -> bool {
     if scan_bytes < 0.0 || !scan_bytes.is_finite() {
         return false;
     }
@@ -1289,7 +1496,10 @@ pub(crate) fn add_statement_ru_scan_bytes(calculator: &mut StatementRuCalculator
 }
 
 /// Go `addStatementRUHashStateRows`.
-pub(crate) fn add_statement_ru_hash_state_rows(calculator: &mut StatementRuCalculator, rows: f64) -> bool {
+pub(crate) fn add_statement_ru_hash_state_rows(
+    calculator: &mut StatementRuCalculator,
+    rows: f64,
+) -> bool {
     if rows < 0.0 || !rows.is_finite() {
         return false;
     }
@@ -1298,7 +1508,10 @@ pub(crate) fn add_statement_ru_hash_state_rows(calculator: &mut StatementRuCalcu
 }
 
 /// Go `addStatementRUJoinOutputRows`.
-pub(crate) fn add_statement_ru_join_output_rows(calculator: &mut StatementRuCalculator, rows: f64) -> bool {
+pub(crate) fn add_statement_ru_join_output_rows(
+    calculator: &mut StatementRuCalculator,
+    rows: f64,
+) -> bool {
     if rows < 0.0 || !rows.is_finite() {
         return false;
     }
@@ -1308,7 +1521,10 @@ pub(crate) fn add_statement_ru_join_output_rows(calculator: &mut StatementRuCalc
 
 /// Go `mergeStatementRUUnitDelta`: commits one fully validated occurrence;
 /// a copy keeps a later field overflow from retaining a partial occurrence.
-pub(crate) fn merge_statement_ru_unit_delta(calculator: &mut StatementRuCalculator, delta: StmtUnits) -> bool {
+pub(crate) fn merge_statement_ru_unit_delta(
+    calculator: &mut StatementRuCalculator,
+    delta: StmtUnits,
+) -> bool {
     let mut merged = calculator.clone();
     if !add_statement_ru_cpu_work(&mut merged, delta.cpu_work)
         || !add_statement_ru_scan_bytes(&mut merged, delta.scan_bytes)
@@ -1375,7 +1591,9 @@ pub(crate) fn classify_statement_ru_plan(plan: &PhysicalPlan, label: &str) -> St
             "Delete" => info(StatementRuPlanKind::Write, "delete"),
             _ => StatementRuPlanInfo::default(),
         },
-        (PhysicalPlan::PointGet(_) | PhysicalPlan::BatchPointGet(_), _) => info(StatementRuPlanKind::PointLookup, "select"),
+        (PhysicalPlan::PointGet(_) | PhysicalPlan::BatchPointGet(_), _) => {
+            info(StatementRuPlanKind::PointLookup, "select")
+        }
         _ => StatementRuPlanInfo::default(),
     }
 }
@@ -1385,7 +1603,9 @@ pub(crate) fn classify_statement_ru_plan(plan: &PhysicalPlan, label: &str) -> St
 /// query info carry; zero when it is not calculated. Go's owner makes it
 /// first-call-wins; one statement observation reaches it once.
 pub fn finish_statement_ru(finish: &StatementRuFinish<'_>) -> f64 {
-    let full_report = tidb_config::config_tree::config::get_global_config().ru_v2.report_mode
+    let full_report = tidb_config::config_tree::config::get_global_config()
+        .ru_v2
+        .report_mode
         == tidb_config::config_tree::sections::RU_REPORT_MODE_FULL;
     // Go `newStatementRUCalculationSetup`: a plan-cache hit skips compiling.
     let frontend_compile_bytes = crate::statement_ru_result::statement_ru_frontend_compile_bytes(
@@ -1393,7 +1613,10 @@ pub fn finish_statement_ru(finish: &StatementRuFinish<'_>) -> f64 {
         finish.normalized_sql,
         finish.sql,
     );
-    let setup = StatementRuCalculationSetup { frontend_compile_bytes, full_report };
+    let setup = StatementRuCalculationSetup {
+        frontend_compile_bytes,
+        full_report,
+    };
     let mut publish = false;
     let mut finalized = StatementRuFinalizedSnapshot {
         failure: crate::statement_ru_reporting::StatementRuFailureReason::NotFinished,
@@ -1405,20 +1628,32 @@ pub fn finish_statement_ru(finish: &StatementRuFinish<'_>) -> f64 {
         // COMMIT and the other `Simple` statements run no physical plan here.
         let plan_info = match (finish.plan, finish.analyze_plan) {
             (Some(plan), _) => classify_statement_ru_plan(plan, finish.label),
-            (None, Some(_)) => StatementRuPlanInfo { kind: StatementRuPlanKind::Analyze, sql_type: "analyze" },
-            (None, None) if finish.label == "Commit" => StatementRuPlanInfo { kind: StatementRuPlanKind::Commit, sql_type: "commit" },
+            (None, Some(_)) => StatementRuPlanInfo {
+                kind: StatementRuPlanKind::Analyze,
+                sql_type: "analyze",
+            },
+            (None, None) if finish.label == "Commit" => StatementRuPlanInfo {
+                kind: StatementRuPlanKind::Commit,
+                sql_type: "commit",
+            },
             (None, None) => StatementRuPlanInfo::default(),
         };
         // Go `newStatementRUCalculationSetup`: an ineligible statement gets
         // no owner, so nothing else about it is reported.
         let eligible = finish.read_only_or_select
-            || matches!(plan_info.kind, StatementRuPlanKind::Analyze | StatementRuPlanKind::Write | StatementRuPlanKind::Commit);
+            || matches!(
+                plan_info.kind,
+                StatementRuPlanKind::Analyze
+                    | StatementRuPlanKind::Write
+                    | StatementRuPlanKind::Commit
+            );
         if !eligible || finish.ineligible {
             finalized.failure = crate::statement_ru_reporting::StatementRuFailureReason::Ineligible;
             return;
         }
         if !finish.succeeded {
-            finalized.failure = crate::statement_ru_reporting::StatementRuFailureReason::StatementError;
+            finalized.failure =
+                crate::statement_ru_reporting::StatementRuFailureReason::StatementError;
             return;
         }
         let writes = finish.writes;
@@ -1442,24 +1677,44 @@ pub fn finish_statement_ru(finish: &StatementRuFinish<'_>) -> f64 {
         }
         if let Some(analyze) = finish.analyze_plan {
             let flat = tidb_planner::flat_plan::flatten_analyze_plan(analyze);
-            (finalized, publish) =
-                calculate_statement_ru(&flat, plan_info, finish.runtime_stats_coll, finish.metrics, writes, setup, finish.root_eof);
+            (finalized, publish) = calculate_statement_ru(
+                &flat,
+                plan_info,
+                finish.runtime_stats_coll,
+                finish.metrics,
+                writes,
+                setup,
+                finish.root_eof,
+            );
             return;
         }
         // A read-only `Simple` or `Show` plan has no operator the walk
         // supports (Go `statementRUOperatorUnsupported`).
         let Some(plan) = finish.plan else {
-            finalized.failure = crate::statement_ru_reporting::StatementRuFailureReason::Unsupported;
+            finalized.failure =
+                crate::statement_ru_reporting::StatementRuFailureReason::Unsupported;
             return;
         };
         if plan_info.kind == StatementRuPlanKind::PointLookup {
-            (finalized, publish) =
-                calculate_statement_ru_point_lookup(plan.id(), finish.runtime_stats_coll, finish.metrics, setup, finish.root_eof);
+            (finalized, publish) = calculate_statement_ru_point_lookup(
+                plan.id(),
+                finish.runtime_stats_coll,
+                finish.metrics,
+                setup,
+                finish.root_eof,
+            );
             return;
         }
         let flat = tidb_planner::flat_plan::flatten_physical_plan(plan, false, &[]);
-        (finalized, publish) =
-            calculate_statement_ru(&flat, plan_info, finish.runtime_stats_coll, finish.metrics, writes, setup, finish.root_eof);
+        (finalized, publish) = calculate_statement_ru(
+            &flat,
+            plan_info,
+            finish.runtime_stats_coll,
+            finish.metrics,
+            writes,
+            setup,
+            finish.root_eof,
+        );
     }));
     if calculated.is_err() {
         publish = false;
@@ -1471,6 +1726,10 @@ pub fn finish_statement_ru(finish: &StatementRuFinish<'_>) -> f64 {
         }
         return 0.0;
     }
-    crate::statement_ru_result::publish_statement_ru_finalized_snapshot(None, finish.connection_id, &finalized);
+    crate::statement_ru_result::publish_statement_ru_finalized_snapshot(
+        None,
+        finish.connection_id,
+        &finalized,
+    );
     finalized.result.total_ru
 }

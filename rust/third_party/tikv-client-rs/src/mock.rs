@@ -462,8 +462,11 @@ impl PdClient for MockPdClient {
     }
 
     async fn invalidate_region_cache(&self, ver_id: crate::region::RegionVerId) {
-        self.invalidate_cached_region_with_reason(ver_id, crate::region_cache::InvalidReason::Other)
-            .await;
+        self.invalidate_cached_region_with_reason(
+            ver_id,
+            crate::region_cache::InvalidReason::Other,
+        )
+        .await;
     }
 
     async fn invalidate_cached_region_with_reason(

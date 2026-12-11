@@ -26,13 +26,19 @@ impl KeyFilter {
     /// Go `NewKeyFilter`.
     #[must_use]
     pub fn new(global_set: Arc<RwLock<BoundedKeySet>>, local_set: BoundedKeySet) -> Self {
-        Self { global_set, local_set }
+        Self {
+            global_set,
+            local_set,
+        }
     }
 
     /// Go `isHandledGlobally`: the row key was handled with another index KV
     /// group.
     pub(crate) fn is_handled_globally(&self, row_key: &[u8]) -> bool {
-        self.global_set.read().unwrap_or_else(std::sync::PoisonError::into_inner).contains(row_key)
+        self.global_set
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(row_key)
     }
 
     /// Go `isHandledLocally`.
@@ -65,8 +71,16 @@ impl BoundedKeySet {
     /// Go `NewBoundedKeySet`.
     #[must_use]
     pub fn new(shared_size: Arc<AtomicI64>, limit: i64) -> Self {
-        let size = if shared_size.load(Ordering::SeqCst) >= limit { 0 } else { INIT_MAP_SIZE_FOR_CONFLICTED_ROWS };
-        Self { shared_size, size_limit: limit, row_keys: HashSet::with_capacity(size) }
+        let size = if shared_size.load(Ordering::SeqCst) >= limit {
+            0
+        } else {
+            INIT_MAP_SIZE_FOR_CONFLICTED_ROWS
+        };
+        Self {
+            shared_size,
+            size_limit: limit,
+            row_keys: HashSet::with_capacity(size),
+        }
     }
 
     /// Go `Add` / `addStr`: nothing once the bound is exceeded. The key that
@@ -85,9 +99,14 @@ impl BoundedKeySet {
                 &[
                     Field::new(
                         "totalRowKeySize",
-                        Value::Str(tidb_config_configtypes::bytes_size(self.shared_size.load(Ordering::SeqCst) as f64)),
+                        Value::Str(tidb_config_configtypes::bytes_size(
+                            self.shared_size.load(Ordering::SeqCst) as f64,
+                        )),
                     ),
-                    Field::new("sizeLimit", Value::Str(tidb_config_configtypes::bytes_size(self.size_limit as f64))),
+                    Field::new(
+                        "sizeLimit",
+                        Value::Str(tidb_config_configtypes::bytes_size(self.size_limit as f64)),
+                    ),
                     Field::new("localRowKeyCount", Value::I64(self.row_keys.len() as i64)),
                 ],
             );

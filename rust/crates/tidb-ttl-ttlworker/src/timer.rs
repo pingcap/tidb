@@ -72,15 +72,22 @@ pub trait TtlJobAdapter: Send + Sync {
         watermark: &GoTime,
     ) -> Result<TtlJobTrace>;
     /// Go `GetJob`.
-    fn get_job(&self, ctx: &Context, table_id: i64, physical_id: i64, request_id: &str)
-        -> Result<Option<TtlJobTrace>>;
+    fn get_job(
+        &self,
+        ctx: &Context,
+        table_id: i64,
+        physical_id: i64,
+        request_id: &str,
+    ) -> Result<Option<TtlJobTrace>>;
 }
 
 /// Go `timeutil.WithinDayTimePeriod(TTLJobScheduleWindowStartTime,
 /// TTLJobScheduleWindowEndTime, now)`.
 pub fn within_ttl_job_schedule_window(now: &GoTime) -> bool {
     let read = |time: &std::sync::RwLock<tidb_vardef::DayTime>| {
-        *time.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *time
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     };
     // Go compares the UTC hour and minute only; any day carries them.
     let day = chrono::DateTime::<chrono::Utc>::from_timestamp(86_400, 0).expect("a valid instant");
@@ -106,7 +113,10 @@ pub struct TtlTimerHook {
 }
 
 /// Go `newTTLTimerHook`.
-pub fn new_ttl_timer_hook(adapter: Arc<dyn TtlJobAdapter>, cli: Arc<dyn TimerClient>) -> Arc<TtlTimerHook> {
+pub fn new_ttl_timer_hook(
+    adapter: Arc<dyn TtlJobAdapter>,
+    cli: Arc<dyn TimerClient>,
+) -> Arc<TtlTimerHook> {
     let (ctx, cancel) = Context::with_cancel(&Context::background());
     Arc::new(TtlTimerHook {
         adapter,
@@ -174,7 +184,11 @@ impl Hook for TtlTimerHook {
         Ok(r)
     }
 
-    fn on_sched_event(&self, _ctx: &tidb_timer::store::Context, event: &dyn TimerShedEvent) -> tidb_timer::error::Result<()> {
+    fn on_sched_event(
+        &self,
+        _ctx: &tidb_timer::store::Context,
+        event: &dyn TimerShedEvent,
+    ) -> tidb_timer::error::Result<()> {
         let timer = event.timer();
         let event_id = event.event_id().to_owned();
         let logger = bg_logger().with_fields(&[
@@ -186,7 +200,10 @@ impl Hook for TtlTimerHook {
 
         logger.info(
             "timer triggered to run TTL job",
-            &[field("manualRequest", timer.event_extra.event_manual_request_id.clone())],
+            &[field(
+                "manualRequest",
+                timer.event_extra.event_manual_request_id.clone(),
+            )],
         );
 
         if let Some(err) = self.ctx.err() {
@@ -198,7 +215,10 @@ impl Hook for TtlTimerHook {
             Err(err) => {
                 logger.error(
                     "invalid TTL timer data",
-                    &[Field::new("data", tidb_log::Value::ByteString(timer.spec.data.clone()))],
+                    &[Field::new(
+                        "data",
+                        tidb_log::Value::ByteString(timer.spec.data.clone()),
+                    )],
                 );
                 return Err(TimerError::message(err.to_string()));
             }
@@ -213,14 +233,20 @@ impl Hook for TtlTimerHook {
             let mut cancel = false;
             if !timer.spec.enable || !self.adapter.can_submit_job(data.table_id, data.physical_id) {
                 cancel = true;
-                logger.warn("cancel current TTL timer event because table's ttl is not enabled", &[]);
+                logger.warn(
+                    "cancel current TTL timer event because table's ttl is not enabled",
+                    &[],
+                );
             }
 
             let now = self.adapter.now().map_err(TimerError::message)?;
 
             if now.sub(&timer.event_start) > 10 * MINUTE {
                 cancel = true;
-                logger.warn("cancel current TTL timer event because job not submitted for a long time", &[]);
+                logger.warn(
+                    "cancel current TTL timer event because job not submitted for a long time",
+                    &[],
+                );
             }
 
             if cancel {
@@ -235,7 +261,13 @@ impl Hook for TtlTimerHook {
             logger.info("submit TTL job for current timer event", &[]);
             job = Some(
                 self.adapter
-                    .submit_job(&self.ctx, data.table_id, data.physical_id, &event_id, &timer.event_start)
+                    .submit_job(
+                        &self.ctx,
+                        data.table_id,
+                        data.physical_id,
+                        &event_id,
+                        &timer.event_start,
+                    )
                     .map_err(TimerError::message)?,
             );
         }
@@ -248,11 +280,16 @@ impl Hook for TtlTimerHook {
             adapter: Arc::clone(&self.adapter),
             cli: Arc::clone(&self.cli),
             ctx: self.ctx.clone(),
-            interval: *self.check_ttl_job_interval.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            interval: *self
+                .check_ttl_job_interval
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         };
         let timer_id = timer.id.clone();
         let event_start = timer.event_start.clone();
-        self.wg.run(move || waiter.wait_job_finished(&logger, &data, &timer_id, &event_id, &event_start));
+        self.wg.run(move || {
+            waiter.wait_job_finished(&logger, &data, &timer_id, &event_id, &event_start)
+        });
         Ok(())
     }
 }
@@ -267,7 +304,14 @@ struct JobWaiter {
 
 impl JobWaiter {
     /// Go `waitJobFinished`.
-    fn wait_job_finished(&self, logger: &Logger, data: &TtlTimerData, timer_id: &str, event_id: &str, event_start: &GoTime) {
+    fn wait_job_finished(
+        &self,
+        logger: &Logger,
+        data: &TtlTimerData,
+        timer_id: &str,
+        event_id: &str,
+        event_start: &GoTime,
+    ) {
         let ticker = crossbeam_channel::tick(self.interval);
         loop {
             crossbeam_channel::select! {
@@ -298,13 +342,17 @@ impl JobWaiter {
                 break;
             }
 
-            let job = match self.adapter.get_job(&self.ctx, data.table_id, data.physical_id, event_id) {
-                Ok(job) => job,
-                Err(err) => {
-                    logger.warn("GetJob error", &[field("error", err)]);
-                    continue;
-                }
-            };
+            let job =
+                match self
+                    .adapter
+                    .get_job(&self.ctx, data.table_id, data.physical_id, event_id)
+                {
+                    Ok(job) => job,
+                    Err(err) => {
+                        logger.warn("GetJob error", &[field("error", err)]);
+                        continue;
+                    }
+                };
 
             if job.as_ref().is_some_and(|job| !job.finished) {
                 continue;
@@ -333,7 +381,10 @@ impl JobWaiter {
                 &timer_ctx(),
                 timer_id,
                 event_id,
-                &[with_set_watermark(event_start.clone()), with_set_summary_data(summary_data)],
+                &[
+                    with_set_watermark(event_start.clone()),
+                    with_set_summary_data(summary_data),
+                ],
             ) {
                 logger.warn("CloseTimerEvent error", &[field("error", err.to_string())]);
                 continue;
@@ -353,7 +404,10 @@ pub struct TtlTimerRuntime {
 }
 
 /// Go `newTTLTimerRuntime`.
-pub fn new_ttl_timer_runtime(store: TimerStore, adapter: Arc<dyn TtlJobAdapter>) -> TtlTimerRuntime {
+pub fn new_ttl_timer_runtime(
+    store: TimerStore,
+    adapter: Arc<dyn TtlJobAdapter>,
+) -> TtlTimerRuntime {
     TtlTimerRuntime {
         rt: Mutex::new(None),
         store,
@@ -364,7 +418,10 @@ pub fn new_ttl_timer_runtime(store: TimerStore, adapter: Arc<dyn TtlJobAdapter>)
 impl TtlTimerRuntime {
     /// Go `Resume`.
     pub fn resume(&self) {
-        let mut rt = self.rt.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rt = self
+            .rt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if rt.is_some() {
             return;
         }
@@ -389,7 +446,11 @@ impl TtlTimerRuntime {
 
     /// Go `Pause`.
     pub fn pause(&self) {
-        let rt = self.rt.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let rt = self
+            .rt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if let Some(rt) = rt {
             rt.stop();
         }
@@ -397,6 +458,9 @@ impl TtlTimerRuntime {
 
     /// Whether the runtime is resumed (Go's `r.rt != nil`).
     pub fn is_resumed(&self) -> bool {
-        self.rt.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some()
+        self.rt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 }

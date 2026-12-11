@@ -19,8 +19,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_server_internal_dump::append_length_encoded_bytes;
 use tidb_format_textrow::result_encoder::ResultEncoder;
+use tidb_server_internal_dump::append_length_encoded_bytes;
 
 /// Maximum byte length advertised for a column name by TiDB's server.
 pub const MAX_COLUMN_NAME_SIZE: usize = 256;
@@ -134,11 +134,10 @@ impl ColumnInfo {
         // old-client compatibility.  Schema and table identifiers are sent
         // in full; applying the 256-byte alias limit to them changes the
         // metadata packet even though it looks superficially symmetric.
-        let append_meta = |buffer: &mut Vec<u8>, bytes: &[u8]| {
-            match encoder.encode_meta_cow(bytes) {
-                Ok(encoded) => append_length_encoded_bytes(buffer, Some(encoded.as_ref())),
-                Err(_) => append_length_encoded_bytes(buffer, Some(bytes)),
-            }
+        let append_meta = |buffer: &mut Vec<u8>, bytes: &[u8]| match encoder.encode_meta_cow(bytes)
+        {
+            Ok(encoded) => append_length_encoded_bytes(buffer, Some(encoded.as_ref())),
+            Err(_) => append_length_encoded_bytes(buffer, Some(bytes)),
         };
         // A name taken from the client's SQL (an alias, a literal) carries a
         // byte that is not UTF-8 as its `raw_bytes` escape; Go's names are

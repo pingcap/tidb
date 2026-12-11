@@ -18,10 +18,10 @@
 
 use tidb_datatype::{Datum, FieldType};
 use tidb_ddl_build::plan_error::DdlPlanError;
+use tidb_expr::EvalErrorSql as _;
 use tidb_kv::region_map::RegionStore;
 use tidb_log::{Field, Value};
 use tidb_model::{GoShared, IndexArg, IndexArgSplitOpt, IndexInfo, ModifyIndexArgs, TableInfo};
-use tidb_expr::EvalErrorSql as _;
 use tidb_terror::MysqlError;
 
 /// Go `splitArgs`.
@@ -46,11 +46,18 @@ pub(crate) fn pre_split_index_regions(
         .with_ddl_sql_mode(vars.sql_mode)
         .with_lazy_clock(None, vars.time_zone.clone())
         .for_reorg();
-    let split_on_temp_idx = reorg_tp == tidb_model::ReorgType::INGEST || reorg_tp == tidb_model::ReorgType::TXN_MERGE;
-    let index_args: Vec<IndexArg> = args.index_args.iter_deref().map(|arg| arg.read().clone()).collect();
+    let split_on_temp_idx =
+        reorg_tp == tidb_model::ReorgType::INGEST || reorg_tp == tidb_model::ReorgType::TXN_MERGE;
+    let index_args: Vec<IndexArg> = args
+        .index_args
+        .iter_deref()
+        .map(|arg| arg.read().clone())
+        .collect();
     for (i, idx_info) in all_index_infos.iter().enumerate() {
         let idx_info = idx_info.read();
-        let Some(split_args) = eval_split_datum_from_args(&expr_ctx, tbl_info, &idx_info, &index_args[i])? else {
+        let Some(split_args) =
+            eval_split_datum_from_args(&expr_ctx, tbl_info, &idx_info, &index_args[i])?
+        else {
             continue;
         };
         let mut split_keys = get_split_idx_keys(tbl_info, &idx_info, &split_args, &vars.time_zone)?;
@@ -60,7 +67,10 @@ pub(crate) fn pre_split_index_regions(
                     .map_err(|error| DdlPlanError::Encode(format!("{error:?}")))?;
             }
         }
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforePresplitIndex", &mut split_keys.clone());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/beforePresplitIndex",
+            &mut split_keys.clone(),
+        );
         split_index_region_and_wait(region_store, tbl_info, &idx_info, split_keys)?;
     }
     Ok(())
@@ -77,7 +87,14 @@ fn get_split_idx_keys(
     if !args.by_rows.is_empty() {
         return get_split_idx_keys_from_value_list(tbl_info, idx_info, &args.by_rows, zone);
     }
-    get_split_idx_keys_from_bound(tbl_info, idx_info, &args.between_lower, &args.between_upper, args.regions_cnt, zone)
+    get_split_idx_keys_from_bound(
+        tbl_info,
+        idx_info,
+        &args.between_lower,
+        &args.between_upper,
+        args.regions_cnt,
+        zone,
+    )
 }
 
 /// The physical tables an index's split keys go to: the table, or each
@@ -87,7 +104,13 @@ fn split_physical_ids(tbl_info: &TableInfo, idx_info: &IndexInfo, value_list: bo
         None => vec![tbl_info.id],
         // Go: only the value-list form special-cases a global index.
         Some(_) if value_list && idx_info.global => vec![tbl_info.id],
-        Some(pi) => pi.read().definitions.snapshot().iter().map(|p| p.id).collect(),
+        Some(pi) => pi
+            .read()
+            .definitions
+            .snapshot()
+            .iter()
+            .map(|p| p.id)
+            .collect(),
     }
 }
 
@@ -101,9 +124,20 @@ fn get_split_idx_keys_from_value_list(
     let mut dest_keys = Vec::new();
     for physical_id in split_physical_ids(tbl_info, idx_info, true) {
         // Go `getSplitIdxPhysicalKeysFromValueList`.
-        get_split_idx_physical_start_and_other_idx_keys(tbl_info, idx_info, physical_id, &mut dest_keys);
+        get_split_idx_physical_start_and_other_idx_keys(
+            tbl_info,
+            idx_info,
+            physical_id,
+            &mut dest_keys,
+        );
         for v in by_rows {
-            dest_keys.push(gen_index_key(tbl_info, idx_info, physical_id, v.clone(), zone)?);
+            dest_keys.push(gen_index_key(
+                tbl_info,
+                idx_info,
+                physical_id,
+                v.clone(),
+                zone,
+            )?);
         }
     }
     Ok(dest_keys)
@@ -118,11 +152,22 @@ fn get_split_idx_physical_start_and_other_idx_keys(
 ) {
     // 1. Split in the start key for the index if the index is not the first index.
     // For the first index, splitting the start key can produce the region [tid, tid_i_1), which is useless.
-    if tbl_info.indices.iter_deref().next().is_some_and(|first| first.read().id != idx_info.id) {
-        keys.push(tidb_tablecodec::table_key::encode_table_index_prefix(physical_id, idx_info.id));
+    if tbl_info
+        .indices
+        .iter_deref()
+        .next()
+        .is_some_and(|first| first.read().id != idx_info.id)
+    {
+        keys.push(tidb_tablecodec::table_key::encode_table_index_prefix(
+            physical_id,
+            idx_info.id,
+        ));
     }
     // 2. Split in the end key.
-    keys.push(tidb_tablecodec::table_key::encode_table_index_prefix(physical_id, idx_info.id + 1));
+    keys.push(tidb_tablecodec::table_key::encode_table_index_prefix(
+        physical_id,
+        idx_info.id + 1,
+    ));
 }
 
 /// Go `getSplitIdxKeysFromBound`.
@@ -150,7 +195,8 @@ fn get_split_idx_keys_from_bound(
                 datum_slice_to_string(upper)
             );
             return Err(DdlPlanError::from_mysql_error(MysqlError::from_terror(
-                &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES.gen_with_stack_by_args(&[err_msg.into()]),
+                &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES
+                    .gen_with_stack_by_args(&[err_msg.into()]),
             )));
         }
         tidb_util::split::get_values_list(&lower_idx_key, &upper_idx_key, split_num, &mut keys);
@@ -168,9 +214,16 @@ fn gen_index_key(
     zone: &tidb_datatype::SessionTimeZone,
 ) -> Result<Vec<u8>, DdlPlanError> {
     let encode = |error: String| DdlPlanError::Encode(error);
-    let table = tidb_table::table_from_meta::table_from_meta(tbl_info, &tidb_table::table_from_meta::AutoIdSource::Unavailable)
-        .map_err(encode)?;
-    let index = tidb_table::table_from_meta::kv_index(&GoShared::new(idx_info.clone()), table.deletable_columns()).map_err(encode)?;
+    let table = tidb_table::table_from_meta::table_from_meta(
+        tbl_info,
+        &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+    )
+    .map_err(encode)?;
+    let index = tidb_table::table_from_meta::kv_index(
+        &GoShared::new(idx_info.clone()),
+        table.deletable_columns(),
+    )
+    .map_err(encode)?;
     table
         .split_index_key(&index, values, physical_id, zone)
         .map_err(|error| encode(format!("{error:?}")))
@@ -211,10 +264,15 @@ fn split_index_region_and_wait(
         );
         return Err(DdlPlanError::from_mysql_error(MysqlError::unknown(error)));
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockSplitIndexRegionAndWaitErr").is_some() {
-        return Err(DdlPlanError::from_mysql_error(MysqlError::unknown(tidb_gocontext::CtxError::DeadlineExceeded.to_string())));
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockSplitIndexRegionAndWaitErr")
+        .is_some()
+    {
+        return Err(DdlPlanError::from_mysql_error(MysqlError::unknown(
+            tidb_gocontext::CtxError::DeadlineExceeded.to_string(),
+        )));
     }
-    let finish_scatter_regions = wait_scatter_region_finish(start, store, &region_ids, tbl_info, idx_info);
+    let finish_scatter_regions =
+        wait_scatter_region_finish(start, store, &region_ids, tbl_info, idx_info);
     tidb_ddl_logutil::ddl_logger().info(
         "split table index region finished",
         &[
@@ -244,7 +302,11 @@ fn wait_scatter_region_finish(
         let remain = SPLIT_REGION_TIMEOUT.saturating_sub(start_time.elapsed());
         // Do not break on a timeout: check the remaining regions with a
         // very short backoff.
-        let remain_millisecond = if remain.is_zero() { 50 } else { remain.as_millis() as i64 };
+        let remain_millisecond = if remain.is_zero() {
+            50
+        } else {
+            remain.as_millis() as i64
+        };
         match store.wait_scatter_region_finish(region_id, remain_millisecond) {
             Ok(()) => finish_scatter_num += 1,
             Err(error) => tidb_ddl_logutil::ddl_logger().warn(
@@ -278,12 +340,23 @@ fn eval_split_datum_from_args(
             let value_list: Vec<String> = value_list.snapshot();
             if value_list.len() > idx_info.columns.len() {
                 return Err(DdlPlanError::from_mysql_error(MysqlError::from_terror(
-                    &tidb_plannererrors::ERR_WRONG_VALUE_COUNT_ON_ROW.gen_with_stack_by_args(&[(i + 1).into()]),
+                    &tidb_plannererrors::ERR_WRONG_VALUE_COUNT_ON_ROW
+                        .gen_with_stack_by_args(&[(i + 1).into()]),
                 )));
             }
-            index_values.push(eval_const_expr_nodes(build_ctx, &value_list, tbl_info, idx_info)?);
+            index_values.push(eval_const_expr_nodes(
+                build_ctx,
+                &value_list,
+                tbl_info,
+                idx_info,
+            )?);
         }
-        return Ok(Some(SplitArgs { by_rows: index_values, between_lower: Vec::new(), between_upper: Vec::new(), regions_cnt: 0 }));
+        return Ok(Some(SplitArgs {
+            by_rows: index_values,
+            between_lower: Vec::new(),
+            between_upper: Vec::new(),
+            regions_cnt: 0,
+        }));
     }
 
     if opt.lower.is_empty() && opt.upper.is_empty() && opt.num > 0 {
@@ -298,21 +371,26 @@ fn eval_split_datum_from_args(
     }
 
     // Split index regions by lower, upper value.
-    let check_lower_upper_value = |values_item: Vec<String>, name: &str| -> Result<Vec<Datum>, DdlPlanError> {
-        if values_item.is_empty() {
-            return Err(DdlPlanError::from_mysql_error(MysqlError::unknown(format!(
-                "Split index `{}` region {name} value count should be greater than 0",
-                idx_info.name.original()
-            ))));
-        }
-        if values_item.len() > idx_info.columns.len() {
-            return Err(DdlPlanError::from_mysql_error(MysqlError::unknown(format!(
-                "Split index `{}` region column count doesn't match value count at {name}",
-                idx_info.name.original()
-            ))));
-        }
-        eval_const_expr_nodes(build_ctx, &values_item, tbl_info, idx_info)
-    };
+    let check_lower_upper_value =
+        |values_item: Vec<String>, name: &str| -> Result<Vec<Datum>, DdlPlanError> {
+            if values_item.is_empty() {
+                return Err(DdlPlanError::from_mysql_error(MysqlError::unknown(
+                    format!(
+                        "Split index `{}` region {name} value count should be greater than 0",
+                        idx_info.name.original()
+                    ),
+                )));
+            }
+            if values_item.len() > idx_info.columns.len() {
+                return Err(DdlPlanError::from_mysql_error(MysqlError::unknown(
+                    format!(
+                        "Split index `{}` region column count doesn't match value count at {name}",
+                        idx_info.name.original()
+                    ),
+                )));
+            }
+            eval_const_expr_nodes(build_ctx, &values_item, tbl_info, idx_info)
+        };
     let lower_values = check_lower_upper_value(opt.lower.snapshot(), "lower")?;
     let upper_values = check_lower_upper_value(opt.upper.snapshot(), "upper")?;
     Ok(Some(SplitArgs {
@@ -333,10 +411,24 @@ fn eval_const_expr_nodes(
 ) -> Result<Vec<Datum>, DdlPlanError> {
     let mut values = Vec::with_capacity(value_list.len());
     for (j, value) in value_list.iter().enumerate() {
-        let col_offset = idx_info.columns.get(j).expect("checked against the index's columns").read().offset;
-        let col = tbl_info.columns.get(col_offset as usize).expect("an index column's offset").read().clone();
-        let exp = tidb_expr::simple_expr::parse_simple_expr(&NoColumns, value, &tidb_expr::simple_expr::BuildOptions::default())
-            .map_err(|error| DdlPlanError::from_mysql_error(MysqlError::unknown(error.to_string())))?;
+        let col_offset = idx_info
+            .columns
+            .get(j)
+            .expect("checked against the index's columns")
+            .read()
+            .offset;
+        let col = tbl_info
+            .columns
+            .get(col_offset as usize)
+            .expect("an index column's offset")
+            .read()
+            .clone();
+        let exp = tidb_expr::simple_expr::parse_simple_expr(
+            &NoColumns,
+            value,
+            &tidb_expr::simple_expr::BuildOptions::default(),
+        )
+        .map_err(|error| DdlPlanError::from_mysql_error(MysqlError::unknown(error.to_string())))?;
         let evaluated_val = exp
             .eval(build_ctx, tidb_chunk::row::Row::empty())
             .map_err(|error| DdlPlanError::from_mysql_error(error.to_mysql_error()))?;

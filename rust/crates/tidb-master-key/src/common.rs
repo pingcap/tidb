@@ -98,7 +98,10 @@ mod tests {
         assert_eq!(gcm.as_slice().len(), GCM_IV_12);
 
         // Two draws must differ; a constant IV would be catastrophic for GCM.
-        assert_ne!(Iv::new_iv_gcm().unwrap().data, Iv::new_iv_gcm().unwrap().data);
+        assert_ne!(
+            Iv::new_iv_gcm().unwrap().data,
+            Iv::new_iv_gcm().unwrap().data
+        );
 
         let from_gcm = Iv::new_iv_from_slice(&[1u8; 12]).unwrap();
         assert_eq!(from_gcm.iv_type, IvType::Gcm);

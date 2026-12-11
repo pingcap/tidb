@@ -75,7 +75,6 @@ fn codec_encode_decode_round_trip() {
         assert_eq!(row.get_my_decimal(4), expected_decimal);
         assert_eq!(row.get_json(5), create_string_json(&text));
     }
-
 }
 
 /// Go `types.CreateBinaryJSON(str)`: a binary JSON string value.

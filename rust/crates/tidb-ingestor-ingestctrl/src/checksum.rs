@@ -3,8 +3,8 @@
 use crate::{Error, Result};
 use std::collections::BTreeMap;
 use std::sync::{
-    Arc, Mutex,
     atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
 };
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -166,7 +166,7 @@ impl GcTtlManager {
         let id = jobs.next_id;
         jobs.next_id += 1;
         jobs.jobs.insert((ts, id), table.into());
-        let new = jobs.jobs.first_key_value().unwrap().0.0;
+        let new = jobs.jobs.first_key_value().unwrap().0 .0;
         if old == 0 || new < old {
             self.inner.update(ctx, self.inner.ttl, new)?;
         }
@@ -266,8 +266,14 @@ mod tests {
     fn test_gc_ttl_manager_out_of_order_and_equal_timestamps() {
         let pd = Arc::new(Pd::default());
         let manager = GcTtlManager::new(pd.clone(), "lightning");
-        for (i, (ts, want)) in [5, 2, 4, 1, 3, 1].into_iter().zip([5, 2, 2, 1, 1, 1]).enumerate() {
-            manager.add_one_job(&Context::background(), &format!("test{i}"), ts).unwrap();
+        for (i, (ts, want)) in [5, 2, 4, 1, 3, 1]
+            .into_iter()
+            .zip([5, 2, 2, 1, 1, 1])
+            .enumerate()
+        {
+            manager
+                .add_one_job(&Context::background(), &format!("test{i}"), ts)
+                .unwrap();
             assert_eq!(manager.current_ts(), want, "add test{i}");
         }
         for (table, want) in [
@@ -896,11 +902,9 @@ impl TiKVChecksumManager {
                         if let Some(error) = ctx.err() {
                             return Err(Error::Source(Arc::new(error)));
                         }
-                        let request = tidb_kv::TransportRequest::new(
-                            request.clone(),
-                            cancellation.clone(),
-                        )
-                        .with_variables(variables.clone());
+                        let request =
+                            tidb_kv::TransportRequest::new(request.clone(), cancellation.clone())
+                                .with_variables(variables.clone());
                         let result = (|| {
                             let mut raw = tidb_distsql::checksum(self.client.as_ref(), &request)
                                 .map_err(Error::Other)?;
@@ -1029,10 +1033,8 @@ mod tikv_tests {
         /// Go `kv.Response.Next`.
         fn next(
             &mut self,
-        ) -> std::result::Result<
-            Option<tidb_kv::QueryResultSubset>,
-            tidb_kv::QueryResponseError,
-        > {
+        ) -> std::result::Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError>
+        {
             if self.error {
                 return Err(tidb_kv::QueryResponseError::Sql {
                     code: 9001,
@@ -1062,10 +1064,7 @@ mod tikv_tests {
     }
     impl tidb_kv::Client for Client {
         /// Go `kv.Client.Send`.
-        fn send(
-            &self,
-            request: &tidb_kv::TransportRequest,
-        ) -> Box<dyn tidb_kv::Response + Send> {
+        fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
             assert_eq!(request.metadata().priority, tidb_kv::Priority::Low);
             self.requests.lock().unwrap().push((
                 request.metadata().start_ts,
@@ -1134,11 +1133,9 @@ mod tikv_tests {
             let requests = client.requests.lock().unwrap();
             assert_eq!(requests.len(), errors + 1);
             assert_eq!(closes.load(Ordering::SeqCst), requests.len());
-            assert!(
-                requests
-                    .iter()
-                    .all(|request| request.0 == pd.point.load(Ordering::SeqCst) && request.2 == 30)
-            );
+            assert!(requests
+                .iter()
+                .all(|request| request.0 == pd.point.load(Ordering::SeqCst) && request.2 == 30));
             drop(requests);
             manager.close();
             assert!(!pd.present.load(Ordering::SeqCst));

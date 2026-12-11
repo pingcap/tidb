@@ -40,10 +40,16 @@ fn fractional_timestamp_scale() {
     );
 
     // A .5 fraction extends to DECIMAL scale 1; the base second is exact.
-    let half = try_sql(&mut session, "select unix_timestamp('2024-01-01 00:00:00.5')");
+    let half = try_sql(
+        &mut session,
+        "select unix_timestamp('2024-01-01 00:00:00.5')",
+    );
     assert!(half.contains("d:1704038400.5"), "{half}");
 
     // A .4 fraction truncates the base second with .4.
-    let point4 = try_sql(&mut session, "select unix_timestamp('2024-01-01 00:00:00.4')");
+    let point4 = try_sql(
+        &mut session,
+        "select unix_timestamp('2024-01-01 00:00:00.4')",
+    );
     assert!(point4.contains("d:1704038400.4"), "{point4}");
 }

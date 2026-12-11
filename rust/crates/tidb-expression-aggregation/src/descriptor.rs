@@ -21,13 +21,13 @@
 use super::names;
 use super::window_func::WindowFuncDesc;
 use super::{AggDescError, AggFunctionMode, BaseFuncDesc};
+use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
-use tidb_exprctx::context::Columns;
 use tidb_expr::expr_util::{evaluate_expr_with_null, RealFunctionBuilder, SubstituteOptions};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
-use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
+use tidb_exprctx::context::Columns;
 
 /// Go `pkg/planner/util.ByItems`: one aggregate-local `ORDER BY` term.
 ///
@@ -109,7 +109,11 @@ impl AggFuncDesc {
         self.base.memory_usage()
             + tidb_size::SIZE_OF_INT
             + tidb_size::SIZE_OF_BOOL
-            + self.order_by_items.iter().map(ByItems::memory_usage).sum::<i64>()
+            + self
+                .order_by_items
+                .iter()
+                .map(ByItems::memory_usage)
+                .sum::<i64>()
     }
 
     /// Go `NewAggFuncDesc` (`descriptor.go:47`).

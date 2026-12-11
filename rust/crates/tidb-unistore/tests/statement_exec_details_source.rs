@@ -31,8 +31,8 @@ use std::time::Duration;
 
 use tidb_copr::cop_store::NativeCopStore;
 use tidb_kv::driver::tikv_store::TikvStore;
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 use tidb_kv::{StatementKvContext, StatementKvContextCell};
+use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 fn unistore_store() -> TikvStore<tidb_unistore::mock::StorePdClient> {
     let (rpc, pd, cluster) = tidb_unistore::mock::new(Vec::new()).unwrap();
@@ -61,7 +61,11 @@ fn transaction_reads_charge_the_statement_exec_details() {
     let cell = StatementKvContextCell::default();
     cell.publish(statement_context(&exec_details));
     transaction.set_statement_kv_context(cell);
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(10)).0;
+    let call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(10),
+    )
+    .0;
     transaction.snapshot_get(b"absent", &call).unwrap();
     let charged = exec_details.snapshot();
     assert!(charged.wait_kv_response_duration_ns > 0, "{charged:?}");

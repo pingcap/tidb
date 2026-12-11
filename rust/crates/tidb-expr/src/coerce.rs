@@ -182,10 +182,13 @@ pub fn truthy_in(value: &Datum, ctx: &dyn crate::Columns) -> Result<Option<bool>
         // empty string is a truncated DOUBLE.
         let text = String::from_utf8_lossy(bytes);
         if tidb_datatype::str_to_float(&text, false).event.is_some() {
-            crate::expression_errors::handle_truncate(ctx, &format!(
-                "Truncated incorrect DOUBLE value: '{}'",
-                tidb_datatype::float_warning_input(&text)
-            ))?;
+            crate::expression_errors::handle_truncate(
+                ctx,
+                &format!(
+                    "Truncated incorrect DOUBLE value: '{}'",
+                    tidb_datatype::float_warning_input(&text)
+                ),
+            )?;
         }
     }
     truthy_of(value)
@@ -197,18 +200,16 @@ pub fn truthy_in(value: &Datum, ctx: &dyn crate::Columns) -> Result<Option<bool>
 /// accepts) instead of aborting the statement.
 pub(crate) fn coerce_str(value: &Datum) -> Result<Option<String>, EvalError> {
     match value {
-        Datum::String(value) => Ok(Some(
-            String::from_utf8_lossy(value.bytes()).into_owned(),
-        )),
+        Datum::String(value) => Ok(Some(String::from_utf8_lossy(value.bytes()).into_owned())),
         Datum::Bytes(value) => Ok(Some(String::from_utf8_lossy(value).into_owned())),
         Datum::Int(value) => Ok(Some(value.to_string())),
         Datum::UInt(value) => Ok(Some(value.to_string())),
         Datum::Decimal(value) => Ok(Some(value.to_string())),
         Datum::Real(value) => Ok(Some(value.to_string())),
         Datum::Float32(value) => Ok(Some((*value as f32).to_string())),
-        Datum::BinaryLiteral(value) | Datum::Bit(value) => Ok(Some(
-            String::from_utf8_lossy(value.as_bytes()).into_owned(),
-        )),
+        Datum::BinaryLiteral(value) | Datum::Bit(value) => {
+            Ok(Some(String::from_utf8_lossy(value.as_bytes()).into_owned()))
+        }
         Datum::Duration(value) => Ok(Some(value.to_string())),
         Datum::Enum(value, _) => value
             .name()

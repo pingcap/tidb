@@ -19,11 +19,7 @@
 //! commands stay in their semantic parser modules rather than becoming
 //! keyword-shaped exceptions here.
 
-use tidb_ast::{
-    AdminStmt, ShowStmt, ShowStmtType, 
-    
-    ShowProfileType,
-    };
+use tidb_ast::{AdminStmt, ShowProfileType, ShowStmt, ShowStmtType};
 use tidb_lexer::TokenKind;
 
 use crate::{prec, PResult, Parser};
@@ -71,11 +67,15 @@ impl<'sql> Parser<'sql> {
         if self.is_kw("MASTER") {
             self.advance();
             self.expect_keyword_or_ident("STATUS")?;
-            return Ok(AdminStmt::Show(Box::new(show_stmt(ShowStmtType::MasterStatus))));
+            return Ok(AdminStmt::Show(Box::new(show_stmt(
+                ShowStmtType::MasterStatus,
+            ))));
         }
         if self.is_kw("PRIVILEGES") {
             self.advance();
-            return Ok(AdminStmt::Show(Box::new(show_stmt(ShowStmtType::Privileges))));
+            return Ok(AdminStmt::Show(Box::new(show_stmt(
+                ShowStmtType::Privileges,
+            ))));
         }
         if self.is_kw("BUILTINS") {
             self.advance();
@@ -207,15 +207,18 @@ impl<'sql> Parser<'sql> {
         match head.as_str() {
             "DATABASES" => {
                 self.advance();
-                self.show_with_like_or_where(ShowStmtType::Databases).map(Some)
+                self.show_with_like_or_where(ShowStmtType::Databases)
+                    .map(Some)
             }
             "ENGINES" => {
                 self.advance();
-                self.show_with_like_or_where(ShowStmtType::Engines).map(Some)
+                self.show_with_like_or_where(ShowStmtType::Engines)
+                    .map(Some)
             }
             "COLLATION" => {
                 self.advance();
-                self.show_with_like_or_where(ShowStmtType::Collation).map(Some)
+                self.show_with_like_or_where(ShowStmtType::Collation)
+                    .map(Some)
             }
             "ERRORS" => {
                 self.advance();
@@ -223,7 +226,8 @@ impl<'sql> Parser<'sql> {
             }
             "CHARSET" => {
                 self.advance();
-                self.show_with_like_or_where(ShowStmtType::Charset).map(Some)
+                self.show_with_like_or_where(ShowStmtType::Charset)
+                    .map(Some)
             }
             "PRIVILEGES" => {
                 self.advance();
@@ -239,30 +243,38 @@ impl<'sql> Parser<'sql> {
             }
             "STATS_LOCKED" => {
                 self.advance();
-                self.show_with_like_or_where(ShowStmtType::StatsLocked).map(Some)
+                self.show_with_like_or_where(ShowStmtType::StatsLocked)
+                    .map(Some)
             }
             "STATS_BUCKETS" => {
                 self.advance();
-                self.show_with_like_or_where(ShowStmtType::StatsBuckets).map(Some)
+                self.show_with_like_or_where(ShowStmtType::StatsBuckets)
+                    .map(Some)
             }
             "STATS_HISTOGRAMS" => {
                 self.advance();
-                self.show_with_like_or_where(ShowStmtType::StatsHistograms).map(Some)
+                self.show_with_like_or_where(ShowStmtType::StatsHistograms)
+                    .map(Some)
             }
             "STATS_TOPN" => {
                 self.advance();
-                self.show_with_like_or_where(ShowStmtType::StatsTopN).map(Some)
+                self.show_with_like_or_where(ShowStmtType::StatsTopN)
+                    .map(Some)
             }
             "OPEN" => {
                 self.advance();
                 self.expect_kw("TABLES")?;
-                self.show_with_database_name_opt(ShowStmtType::OpenTables).map(Some)
+                self.show_with_database_name_opt(ShowStmtType::OpenTables)
+                    .map(Some)
             }
-            "MATERIALIZED" if self.is_word_at(0, "MATERIALIZED") => self.parse_show_materialized_view().map(Some),
+            "MATERIALIZED" if self.is_word_at(0, "MATERIALIZED") => {
+                self.parse_show_materialized_view().map(Some)
+            }
             "TABLE" if self.keyword_or_ident_is_at(1, "STATUS") => {
                 self.advance();
                 self.advance();
-                self.show_with_database_name_opt(ShowStmtType::TableStatus).map(Some)
+                self.show_with_database_name_opt(ShowStmtType::TableStatus)
+                    .map(Some)
             }
             "PLACEMENT" => {
                 self.advance();
@@ -324,7 +336,8 @@ impl<'sql> Parser<'sql> {
         } else {
             return Ok(None);
         }
-        self.show_with_like_or_where(ShowStmtType::Charset).map(Some)
+        self.show_with_like_or_where(ShowStmtType::Charset)
+            .map(Some)
     }
 
     /// Go `ShowLikeOrWhereOpt`: `LIKE` sets `Pattern` (Go's
@@ -346,7 +359,6 @@ impl<'sql> Parser<'sql> {
         self.parse_show_like_or_where(&mut show)?;
         Ok(AdminStmt::Show(Box::new(show)))
     }
-
 
     /// Go master `SHOW MATERIALIZED VIEWS`, `SHOW MATERIALIZED VIEW LOGS`
     /// (each with `ShowDatabaseNameOpt ShowLikeOrWhereOpt`), `SHOW
@@ -375,7 +387,10 @@ impl<'sql> Parser<'sql> {
         // the parser has read past it.
         let word = self.parse_name_or_keyword()?;
         if !word.eq_ignore_ascii_case(suffix) {
-            return Err(self.err_action(&format!("syntax error: expected {}", suffix.to_ascii_uppercase())));
+            return Err(self.err_action(&format!(
+                "syntax error: expected {}",
+                suffix.to_ascii_uppercase()
+            )));
         }
         let mut show = show_stmt(tp);
         show.table = Some(table);
@@ -389,7 +404,8 @@ impl<'sql> Parser<'sql> {
         }
         self.advance();
         self.expect_kw("TABLES")?;
-        self.show_with_database_name_opt(ShowStmtType::OpenTables).map(Some)
+        self.show_with_database_name_opt(ShowStmtType::OpenTables)
+            .map(Some)
     }
 
     /// A `ShowStmt` of type `tp` followed by Go's `ShowDatabaseNameOpt` and
@@ -803,7 +819,6 @@ impl<'sql> Parser<'sql> {
         Ok(AdminStmt::Show(Box::new(show)))
     }
 
-
     /// Go `"SHOW" ShowIndexKwd ShowTableAliasOpt ShowDatabaseNameOpt
     /// ShowLikeOrWhereOpt`: a separate database becomes the table's schema.
     fn parse_show_index(&mut self) -> PResult<AdminStmt> {
@@ -863,7 +878,8 @@ impl<'sql> Parser<'sql> {
             self.advance();
             self.expect_op("(")?;
             loop {
-                show.table_partitions.push(self.parse_non_string_ident_like_name()?);
+                show.table_partitions
+                    .push(self.parse_non_string_ident_like_name()?);
                 if self.is_op(",") {
                     self.advance();
                 } else {
@@ -890,8 +906,6 @@ impl<'sql> Parser<'sql> {
         }
         Ok(AdminStmt::Show(Box::new(show)))
     }
-
-
 
     fn parse_show_columns(&mut self) -> PResult<AdminStmt> {
         let mut full = false;
@@ -920,11 +934,7 @@ impl<'sql> Parser<'sql> {
 
     /// Go `"SHOW" OptFull FieldsOrColumns ShowTableAliasOpt ShowDatabaseNameOpt
     /// ShowLikeOrWhereOpt` after its head.
-    fn parse_show_columns_after_head(
-        &mut self,
-        full: bool,
-        extended: bool,
-    ) -> PResult<AdminStmt> {
+    fn parse_show_columns_after_head(&mut self, full: bool, extended: bool) -> PResult<AdminStmt> {
         if self.is_kw("FROM") || self.is_kw("IN") {
             self.advance();
         } else {

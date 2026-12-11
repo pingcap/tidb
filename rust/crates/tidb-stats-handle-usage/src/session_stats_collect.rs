@@ -25,7 +25,6 @@ use tidb_stats_handle_util::{exec_rows, StatsSessionContext};
 
 use tidb_model::TableItemID;
 
-
 /// One SQL statement in pinned Go `storage.UpdateStatsMeta`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StatsDeltaStatement {

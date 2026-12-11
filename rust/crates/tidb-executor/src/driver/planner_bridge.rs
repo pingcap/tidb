@@ -21,9 +21,9 @@
 //! column identities understood by the executor's physical source builder.
 
 pub(crate) use tidb_planner::dml_optimize::update_target_columns;
-pub(crate) use tidb_planner::plan_cache::{CachedPlan, cached_query_plan};
+pub(crate) use tidb_planner::plan_cache::{cached_query_plan, CachedPlan};
 pub(crate) use tidb_planner::plan_cache_rebuild::{
-    CachedPlanBindFailure, deferred_rebuild_context, rebuild_evaluate,
+    deferred_rebuild_context, rebuild_evaluate, CachedPlanBindFailure,
 };
 pub(crate) use tidb_planner::statement_plan::*;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;

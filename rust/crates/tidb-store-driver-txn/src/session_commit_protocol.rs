@@ -170,9 +170,7 @@ impl Eq for CommitTsUpperBoundCheck {}
 /// infoschema changes; read by the commit's filter when it runs. Equal when
 /// they are the same session's set.
 #[derive(Clone, Debug, Default)]
-pub struct TemporaryTableIds(
-    pub std::sync::Arc<std::sync::RwLock<std::collections::HashSet<i64>>>,
-);
+pub struct TemporaryTableIds(pub std::sync::Arc<std::sync::RwLock<std::collections::HashSet<i64>>>);
 
 impl PartialEq for TemporaryTableIds {
     fn eq(&self, other: &Self) -> bool {
@@ -192,9 +190,9 @@ impl SessionTransactionOptions {
         // `session.doCommit` replaces with `temporaryTableKVFilter` for a
         // transaction that may hold temporary rows.
         match self.temporary_tables {
-            Some(tables) => transaction.set_kv_filter(std::sync::Arc::new(
-                TemporaryTableKVFilter { tables },
-            )),
+            Some(tables) => {
+                transaction.set_kv_filter(std::sync::Arc::new(TemporaryTableKVFilter { tables }))
+            }
             None => transaction.set_kv_filter(std::sync::Arc::new(TiDBKVFilter)),
         }
         transaction.set_commit_protocol(self.commit_protocol);
@@ -230,7 +228,10 @@ impl SessionTransactionOptions {
     /// Go `txn.SetOption(kv.BackgroundGoroutineLifecycleHooks, ...)` over the
     /// session's commit wait group (`GetCommitWaitGroup`).
     #[must_use]
-    pub fn with_commit_wait_group(mut self, group: &std::sync::Arc<tidb_goruntime::wait_group::WaitGroup>) -> Self {
+    pub fn with_commit_wait_group(
+        mut self,
+        group: &std::sync::Arc<tidb_goruntime::wait_group::WaitGroup>,
+    ) -> Self {
         let (pre, post) = (std::sync::Arc::clone(group), std::sync::Arc::clone(group));
         self.background_goroutine_lifecycle_hooks = Some(BackgroundGoroutineLifecycleHooks(
             tikv_client::transaction::LifecycleHooks {
@@ -257,10 +258,7 @@ impl SessionTransactionOptions {
 
     /// Binds the session's statement ctx values to the transaction.
     #[must_use]
-    pub fn with_statement_kv_context(
-        mut self,
-        context: tidb_kv::StatementKvContextCell,
-    ) -> Self {
+    pub fn with_statement_kv_context(mut self, context: tidb_kv::StatementKvContextCell) -> Self {
         self.kv_context = Some(context);
         self
     }
@@ -397,7 +395,9 @@ impl From<CommitProtocol> for SessionTransactionOptions {
 #[must_use]
 pub fn bootstrap_commit_protocol() -> CommitProtocol {
     let environment = GlobalSysvarEnvironment {
-        store_is_tikv: tidb_config::config_tree::config::get_global_config().store.0
+        store_is_tikv: tidb_config::config_tree::config::get_global_config()
+            .store
+            .0
             == tidb_config::store::STORE_TYPE_TIKV,
         in_test: false,
         next_gen: tidb_config_kerneltype::is_next_gen(),
@@ -442,7 +442,9 @@ mod tests {
         use tikv_client::KvFilter;
         let ids = TemporaryTableIds::default();
         ids.0.write().unwrap().insert(5);
-        let filter = TemporaryTableKVFilter { tables: ids.clone() };
+        let filter = TemporaryTableKVFilter {
+            tables: ids.clone(),
+        };
         let record = |id: i64| {
             tidb_tablecodec::table_key::encode_row_key_with_handle(
                 id,
@@ -450,10 +452,16 @@ mod tests {
             )
         };
         let flags = tikv_client::MutationFlags::default();
-        assert!(filter.is_unnecessary_key_value(&record(5), b"row", flags).unwrap());
-        assert!(!filter.is_unnecessary_key_value(&record(6), b"row", flags).unwrap());
+        assert!(filter
+            .is_unnecessary_key_value(&record(5), b"row", flags)
+            .unwrap());
+        assert!(!filter
+            .is_unnecessary_key_value(&record(6), b"row", flags)
+            .unwrap());
         ids.0.write().unwrap().insert(6);
-        assert!(filter.is_unnecessary_key_value(&record(6), b"row", flags).unwrap());
+        assert!(filter
+            .is_unnecessary_key_value(&record(6), b"row", flags)
+            .unwrap());
     }
 
     /// A TiKV-backed node runs with both protocols on, and the registry default
@@ -463,13 +471,15 @@ mod tests {
     fn a_tikv_backed_node_enables_both_faster_commit_protocols() {
         let restore = tidb_config::config_tree::config::restore_func();
         tidb_config::config_tree::config::update_global(|config| {
-            config.store = tidb_config::store::StoreType(tidb_config::store::STORE_TYPE_TIKV.to_owned());
+            config.store =
+                tidb_config::store::StoreType(tidb_config::store::STORE_TYPE_TIKV.to_owned());
         });
         let protocol = bootstrap_commit_protocol();
         assert!(protocol.async_commit);
         assert!(protocol.one_pc);
         tidb_config::config_tree::config::update_global(|config| {
-            config.store = tidb_config::store::StoreType(tidb_config::store::STORE_TYPE_UNISTORE.to_owned());
+            config.store =
+                tidb_config::store::StoreType(tidb_config::store::STORE_TYPE_UNISTORE.to_owned());
         });
         let protocol = bootstrap_commit_protocol();
         assert!(!protocol.async_commit);

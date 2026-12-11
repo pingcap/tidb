@@ -13,15 +13,15 @@
 // limitations under the License.
 
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_executor::expand::ExpandExec;
 use tidb_executor::projection::ProjectionExec;
 use tidb_executor::table_dual::TableDualExec;
-use tidb_exprctx::NoColumns;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
+use tidb_exprctx::NoColumns;
 
 fn long() -> FieldType {
     FieldType::new(FieldTypeCode::Long)

@@ -16,9 +16,7 @@ use tokio::sync::mpsc;
 
 use super::config::{default_ru_config, RUConfig};
 use super::global_controller::ResourceGroupProvider;
-use super::group_controller::{
-    new_group_cost_controller, GroupCostController,
-};
+use super::group_controller::{new_group_cost_controller, GroupCostController};
 use super::limiter::NotifyMsg;
 use crate::pd::errs::ClientGetResourceGroupError;
 use crate::pd::metastorage::{self, WatchResponse};

@@ -53,8 +53,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, FixedOffset};
 use tidb_log::{Entry, Field, Level, LoggerOptions, WriteSyncer};
 
-use tidb_hack::go_to_lower;
 use file_sink::{RotatingFile, SharedSink, Sink};
+use tidb_hack::go_to_lower;
 
 /// Default size of log files in MB (Go `DefaultLogMaxSize`).
 pub const DEFAULT_LOG_MAX_SIZE: i64 = 300;
@@ -178,8 +178,14 @@ impl tidb_log::Core for SlowLogCore {
         Arc::new(self.clone())
     }
     fn write(&self, entry: &Entry, _fields: &[Field]) -> Result<(), String> {
-        let encoded = format!("# Time: {}\n{}\n", format_slow_log_time(&entry.time), entry.message);
-        self.output.write(encoded.as_bytes()).map_err(|error| error.to_string())?;
+        let encoded = format!(
+            "# Time: {}\n{}\n",
+            format_slow_log_time(&entry.time),
+            entry.message
+        );
+        self.output
+            .write(encoded.as_bytes())
+            .map_err(|error| error.to_string())?;
         if entry.level > Level::Error {
             let _ = self.output.sync();
         }
@@ -214,7 +220,10 @@ struct Globals {
 }
 
 #[derive(Clone)]
-#[cfg_attr(not(test), allow(dead_code, reason = "read by the syncer-identity tests"))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "read by the syncer-identity tests")
+)]
 struct Sinks {
     global: SharedSink,
     slow_query: SharedSink,
@@ -439,14 +448,13 @@ pub fn init_logger_with_core_fields(cfg: &LogConfig, core_fields: &[Field]) -> R
             let (sink, logger, props) = init_dedicated(&sub_log_config(cfg, &cfg.slow_query_file))?;
             (sink, slow_log_logger(&logger, &props))
         };
-    let (general_sink, general) = if cfg.general_log_file.is_empty()
-        || cfg.general_log_file == cfg.config.file.filename
-    {
-        (Arc::clone(&global_sink), global)
-    } else {
-        let (sink, logger, _) = init_dedicated(&sub_log_config(cfg, &cfg.general_log_file))?;
-        (sink, logger)
-    };
+    let (general_sink, general) =
+        if cfg.general_log_file.is_empty() || cfg.general_log_file == cfg.config.file.filename {
+            (Arc::clone(&global_sink), global)
+        } else {
+            let (sink, logger, _) = init_dedicated(&sub_log_config(cfg, &cfg.general_log_file))?;
+            (sink, logger)
+        };
 
     *GLOBALS.write().unwrap() = Some(Globals {
         slow_query,
@@ -712,7 +720,9 @@ impl From<Logger> for SampledLogger {
             inner: logger,
             tick: Duration::from_secs(1),
             first: u64::MAX,
-            state: Arc::new(Mutex::new(SamplerState { windows: HashMap::new() })),
+            state: Arc::new(Mutex::new(SamplerState {
+                windows: HashMap::new(),
+            })),
         }
     }
 }

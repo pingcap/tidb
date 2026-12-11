@@ -72,9 +72,12 @@ impl Subscriber<'_> {
             // Go master: an out-of-place refresh's cutover replaces the view,
             // and its own log, like a truncate.
             ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => {
-                let (new_table_info, dropped_table_info) = change.get_mview_refresh_out_of_place_cutover_info();
+                let (new_table_info, dropped_table_info) =
+                    change.get_mview_refresh_out_of_place_cutover_info();
                 self.handle_truncate_like_event(sctx, new_table_info, dropped_table_info)?;
-                if let (Some(new_mlog), old_mlog) = change.get_mview_refresh_out_of_place_cutover_mlog_info() {
+                if let (Some(new_mlog), old_mlog) =
+                    change.get_mview_refresh_out_of_place_cutover_mlog_info()
+                {
                     let old_mlog = old_mlog.expect("a replacement log retires the old one");
                     self.handle_truncate_like_event(sctx, new_mlog, old_mlog)?;
                 }
@@ -187,7 +190,9 @@ impl Subscriber<'_> {
                     // Partition stats are keyed by partition IDs; each is
                     // re-versioned for stats GC, best effort.
                     for partition in &table.partitions {
-                        if let Err(error) = self.delayed_delete_stats_4_physical_id(sctx, partition.id) {
+                        if let Err(error) =
+                            self.delayed_delete_stats_4_physical_id(sctx, partition.id)
+                        {
                             tidb_stats_handle_logutil::stats_logger().error(
                                 "Failed to update stats meta version for gc",
                                 &[
@@ -201,7 +206,10 @@ impl Subscriber<'_> {
                     if let Err(error) = self.delayed_delete_stats_4_physical_id(sctx, table.id) {
                         tidb_stats_handle_logutil::stats_logger().error(
                             "Failed to update stats meta version for gc",
-                            &[Field::new("tableID", Value::I64(table.id)), zap_error(&error)],
+                            &[
+                                Field::new("tableID", Value::I64(table.id)),
+                                zap_error(&error),
+                            ],
                         );
                     }
                 }
@@ -276,14 +284,18 @@ impl Subscriber<'_> {
         let (table_count, table_modify_count, _) =
             read::stats_meta_count_and_modify_count(sctx, original_table_info.id, false)?;
         let count_delta = table_count - part_count;
-        let modify_count_delta = (table_count + part_count) - part_modify_count + table_modify_count;
+        let modify_count_delta =
+            (table_count + part_count) - part_modify_count + table_modify_count;
         if modify_count_delta == 0 && count_delta == 0 {
             return Ok(());
         }
         let global_table_schema_name = self.schema_name(global_table_info);
         let fields = || {
             vec![
-                Field::new("globalTableSchema", Value::Str(global_table_schema_name.clone())),
+                Field::new(
+                    "globalTableSchema",
+                    Value::Str(global_table_schema_name.clone()),
+                ),
                 Field::new("globalTableID", Value::I64(global_table_info.id)),
                 Field::new(
                     "globalTableName",
@@ -292,7 +304,10 @@ impl Subscriber<'_> {
                 Field::new("countDelta", Value::I64(count_delta)),
                 Field::new("modifyCountDelta", Value::I64(modify_count_delta)),
                 Field::new("partitionID", Value::I64(part_def.id)),
-                Field::new("partitionName", Value::Str(part_def.name.original().to_owned())),
+                Field::new(
+                    "partitionName",
+                    Value::Str(part_def.name.original().to_owned()),
+                ),
                 Field::new("partitionCount", Value::I64(part_count)),
                 Field::new("partitionModifyCount", Value::I64(part_modify_count)),
                 Field::new("tableID", Value::I64(original_table_info.id)),
@@ -312,8 +327,10 @@ impl Subscriber<'_> {
         ) {
             let mut fields = fields();
             fields.push(zap_error(&error));
-            tidb_stats_handle_logutil::stats_logger()
-                .error("Update global stats after exchange partition failed", &fields);
+            tidb_stats_handle_logutil::stats_logger().error(
+                "Update global stats after exchange partition failed",
+                &fields,
+            );
             return Err(error);
         }
         tidb_stats_handle_logutil::stats_logger()
@@ -350,13 +367,19 @@ impl Subscriber<'_> {
                 ),
                 Field::new(
                     "partitionIDs",
-                    Value::Str(format!("{:?}", dropped.iter().map(|def| def.id).collect::<Vec<_>>())),
+                    Value::Str(format!(
+                        "{:?}",
+                        dropped.iter().map(|def| def.id).collect::<Vec<_>>()
+                    )),
                 ),
                 Field::new(
                     "partitionNames",
                     Value::Str(format!(
                         "{:?}",
-                        dropped.iter().map(|def| def.name.original().to_owned()).collect::<Vec<_>>()
+                        dropped
+                            .iter()
+                            .map(|def| def.name.original().to_owned())
+                            .collect::<Vec<_>>()
                     )),
                 ),
                 Field::new("count", Value::I64(count)),
@@ -372,8 +395,10 @@ impl Subscriber<'_> {
         ) {
             let mut fields = fields();
             fields.push(zap_error(&error));
-            tidb_stats_handle_logutil::stats_logger()
-                .error("Update global stats after truncate partition failed", &fields);
+            tidb_stats_handle_logutil::stats_logger().error(
+                "Update global stats after truncate partition failed",
+                &fields,
+            );
             return Err(error);
         }
         tidb_stats_handle_logutil::stats_logger()
@@ -420,8 +445,14 @@ fn global_delta(table_id: i64, count: i64, is_locked: bool) -> update::DeltaUpda
 }
 
 /// Whether `lockstats.QueryLockedTables` names the table.
-fn is_table_locked<C: StatsSessionContext + ?Sized>(sctx: &C, table_id: i64) -> Result<bool, SqlExecError> {
-    Ok(tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx)?.contains(&table_id))
+fn is_table_locked<C: StatsSessionContext + ?Sized>(
+    sctx: &C,
+    table_id: i64,
+) -> Result<bool, SqlExecError> {
+    Ok(
+        tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx)?
+            .contains(&table_id),
+    )
 }
 
 /// Go `updateStatsWithCountDeltaAndModifyCountDelta`: a locked table's
@@ -485,7 +516,10 @@ fn get_physical_ids<C: StatsSessionContext + ?Sized>(
     let Some(pi) = tbl_info.get_partition_info() else {
         return Ok(vec![tbl_info.id]);
     };
-    let mut ids = definitions(&pi.read()).into_iter().map(|def| def.id).collect::<Vec<_>>();
+    let mut ids = definitions(&pi.read())
+        .into_iter()
+        .map(|def| def.id)
+        .collect::<Vec<_>>();
     if get_current_prune_mode(sctx)? == "dynamic" {
         ids.push(tbl_info.id);
     }
@@ -493,7 +527,9 @@ fn get_physical_ids<C: StatsSessionContext + ?Sized>(
 }
 
 /// Go `getCurrentPruneMode`.
-fn get_current_prune_mode<C: StatsSessionContext + ?Sized>(sctx: &C) -> Result<String, SqlExecError> {
+fn get_current_prune_mode<C: StatsSessionContext + ?Sized>(
+    sctx: &C,
+) -> Result<String, SqlExecError> {
     sctx.global_system_var(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE)
 }
 

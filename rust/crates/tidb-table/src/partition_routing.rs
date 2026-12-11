@@ -345,11 +345,11 @@ impl PartitionExpr {
         {
             return Ok(None);
         }
-        let offset = crate::generated_column::offset_of(columns, name).ok_or(
-            RoutingError::Eval(tidb_exprctx::EvalError::Unsupported(
+        let offset =
+            crate::generated_column::offset_of(columns, name)
+                .ok_or(RoutingError::Eval(tidb_exprctx::EvalError::Unsupported(
                 "a generated or partition expression names a column the table no longer defines",
-            )),
-        )?;
+            )))?;
         let value = row.get(offset).unwrap_or(&Datum::Null);
         Ok(matches!(value, Datum::Int(_) | Datum::UInt(_) | Datum::Null).then_some(value))
     }
@@ -398,10 +398,7 @@ fn key_partition_index<S: crate::generated_column::GeneratedColumnSlot>(
 }
 
 /// The pure KEY router is shared by write routing and exact point pruning.
-pub fn key_partition_index_for_tuple(
-    tuple: &[Datum],
-    num: u64,
-) -> Result<usize, RoutingError> {
+pub fn key_partition_index_for_tuple(tuple: &[Datum], num: u64) -> Result<usize, RoutingError> {
     debug_assert!(num > 0, "DDL rejects PARTITIONS 0 before routing");
     let mut hash = crc32fast::Hasher::new();
     for value in tuple {
@@ -782,17 +779,26 @@ mod tests {
         let mut meta = tidb_model::TableInfo::default();
         meta.name = tidb_ast::CiString::new("Tp");
         meta.partition = Some(tidb_model::GoShared::new(tidb_model::PartitionInfo {
-            definitions: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(vec![definition(7, "P0"), definition(8, "p1")]),
+            definitions: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(vec![
+                definition(7, "P0"),
+                definition(8, "p1"),
+            ]),
             ..Default::default()
         }));
         for name in ["p0", "P0"] {
-            assert_eq!(super::find_partition_by_name(&meta, name).unwrap(), 7, "{name}");
+            assert_eq!(
+                super::find_partition_by_name(&meta, name).unwrap(),
+                7,
+                "{name}"
+            );
         }
         assert_eq!(super::find_partition_by_name(&meta, "P1").unwrap(), 8);
         let error = super::find_partition_by_name(&meta, "P9").unwrap_err();
-        assert_eq!(error.to_string(), "[table:1735]Unknown partition 'p9' in table 'Tp'");
+        assert_eq!(
+            error.to_string(),
+            "[table:1735]Unknown partition 'p9' in table 'Tp'"
+        );
     }
-
 
     /// Scalar LIST reaches routing through Go's `Column.EvalInt`, whose
     /// HYBRID arm converts a `KindMysqlBit` datum with `BinaryLiteral.ToInt`
@@ -1156,9 +1162,9 @@ pub fn partition_expr_build_ctx() -> tidb_exprstatic::EvalContext {
                 .with_ignore_zero_in_date_err(true)
                 .with_ignore_invalid_date_err(true),
         ),
-        with_err_level_map(tidb_errctx::LevelMap::strict().with_level(
-            tidb_errctx::ErrGroup::Truncate,
-            tidb_errctx::Level::Ignore,
-        )),
+        with_err_level_map(
+            tidb_errctx::LevelMap::strict()
+                .with_level(tidb_errctx::ErrGroup::Truncate, tidb_errctx::Level::Ignore),
+        ),
     ])
 }

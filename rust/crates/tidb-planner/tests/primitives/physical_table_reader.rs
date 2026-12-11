@@ -20,12 +20,14 @@
 //!   `pkg/planner/core/planbuilder_test.go:312`
 
 use tidb_kv::store_type::StoreType;
-use tidb_planner_core_operator_physicalop::{
-        BasePhysicalPlan, PhysicalHashJoin, PhysicalPlan, PhysicalTableReader, PhysicalTableScan,
-    };
-use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
-use tidb_planner_core_operator_logicalop::data_source_paths::{ResolvedTableDescriptor, ResolvedTableScanKind, TableScanExplainIdSuffix};
+use tidb_planner_core_operator_logicalop::data_source_paths::{
+    ResolvedTableDescriptor, ResolvedTableScanKind, TableScanExplainIdSuffix,
+};
 use tidb_planner_core_operator_logicalop::tikv_scan_spec::TiKvTableScanSpec;
+use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
+use tidb_planner_core_operator_physicalop::{
+    BasePhysicalPlan, PhysicalHashJoin, PhysicalPlan, PhysicalTableReader, PhysicalTableScan,
+};
 
 fn table_scan(id: i32) -> PhysicalTableScan {
     let mut scan = PhysicalTableScan::init(id, 0, TiKvTableScanSpec::new(i64::from(id), vec![]));
@@ -42,7 +44,10 @@ fn table_scan(id: i32) -> PhysicalTableScan {
 fn request_type_supported_off_keeps_wired_table_reader_shape() {
     let plan = PhysicalTableReader::from_table_scan(table_scan(1)).expect("resolved table scan");
     assert_eq!(plan.plan_type(), "TableReader");
-    assert_eq!(plan.explain_info(false, tidb_kv::MppVersion::NEWEST), "data:TableFullScan");
+    assert_eq!(
+        plan.explain_info(false, tidb_kv::MppVersion::NEWEST),
+        "data:TableFullScan"
+    );
     assert_eq!(plan.operator_info(false), "data:TableFullScan");
     assert_eq!(plan.read_req_name(), "cop");
 }

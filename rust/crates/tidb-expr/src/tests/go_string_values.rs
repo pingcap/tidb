@@ -19,8 +19,8 @@
 //! row, results presented as the function's declared type.
 
 use super::*;
-use tidb_datatype::{FieldType, FieldTypeCode as C, FieldTypeFlags, StringDatum};
 use tidb_charset::Collation;
+use tidb_datatype::{FieldType, FieldTypeCode as C, FieldTypeFlags, StringDatum};
 
 use crate::expression::Expression;
 use crate::scalar_function::ScalarFunction;
@@ -49,7 +49,10 @@ fn eval_string_sig(name: &str, args: Vec<Datum>) -> Result<Datum, crate::EvalErr
         name,
         ret,
         args.into_iter().map(const_arg).collect(),
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     let cols = tidb_exprctx::context::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let empty = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[], 1);
     function.eval(&cols, empty.get_row(0))
@@ -61,7 +64,10 @@ fn eval_int_sig(name: &str, args: Vec<Datum>) -> Result<Datum, crate::EvalError>
         name,
         FieldType::new(C::LongLong),
         args.into_iter().map(const_arg).collect(),
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
     let cols = tidb_exprctx::context::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let empty = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[], 1);
     function.eval(&cols, empty.get_row(0))
@@ -175,7 +181,10 @@ fn go_test_repeat() {
             "repeat",
             FieldType::new(C::VarString),
             vec![const_arg(s("a")), const_arg(i(10_001))],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         let empty = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[], 1);
         let value = function
             .eval(&SmallPacket, empty.get_row(0))

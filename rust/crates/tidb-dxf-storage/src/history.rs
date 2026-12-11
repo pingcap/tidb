@@ -21,11 +21,13 @@ use chrono::{DateTime, FixedOffset};
 use tidb_dxf::{Task, TaskBase, TaskState, TaskType, TASK_STATE_FAILED, TASK_STATE_REVERTED};
 use tidb_sqlescape::SqlArg;
 
-use crate::converter::{get_int64, get_local_time, get_string, is_null, row2_task_basic, row2_task_error, zero_time};
+use crate::converter::{
+    get_int64, get_local_time, get_string, is_null, row2_task_basic, row2_task_error, zero_time,
+};
 use crate::task_table::{sql_args, Arg};
 use crate::{
-    exec_sql, is_cancelled_err, task_id_to_key, Result, SessionContext, StorageError, TaskManager, BASIC_TASK_COLUMNS,
-    DEFAULT_SUBTASK_KEEP_DAYS,
+    exec_sql, is_cancelled_err, task_id_to_key, Result, SessionContext, StorageError, TaskManager,
+    BASIC_TASK_COLUMNS, DEFAULT_SUBTASK_KEEP_DAYS,
 };
 
 /// Go `DefaultHistoryTaskPageSize`: the default page size for history task
@@ -42,7 +44,11 @@ const TASK_ERROR_CATEGORY_DATA_ERROR: &str = "data-error";
 
 /// Go `historyTaskSummaryColumns`.
 fn history_task_summary_columns() -> String {
-    [BASIC_TASK_COLUMNS, ", t.error, t.start_time, t.state_update_time, t.end_time"].concat()
+    [
+        BASIC_TASK_COLUMNS,
+        ", t.error, t.start_time, t.state_update_time, t.end_time",
+    ]
+    .concat()
 }
 
 /// Go `HistoryTaskSummary`: the summary fields of one history task.
@@ -138,11 +144,16 @@ impl TaskManager {
     ///
     /// # Errors
     /// A statement failed.
-    pub fn transfer_subtasks2_history_with_session(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, task_id: i64) -> Result<()> {
+    pub fn transfer_subtasks2_history_with_session(
+        ctx: &tidb_gocontext::Context,
+        se: &dyn SessionContext,
+        task_id: i64,
+    ) -> Result<()> {
         let args = [Arg::Str(task_id_to_key(task_id))];
         exec_sql(ctx, se, "insert into mysql.tidb_background_subtask_history select * from mysql.tidb_background_subtask where task_key = %?", &sql_args(&args))?;
         // delete taskID subtask
-        exec_sql(ctx,
+        exec_sql(
+            ctx,
             se,
             "delete from mysql.tidb_background_subtask where task_key = %?",
             &sql_args(&args),
@@ -155,16 +166,22 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or a statement failed.
-    pub fn transfer_tasks2_history(&self, ctx: &tidb_gocontext::Context, tasks: &[Task]) -> Result<()> {
+    pub fn transfer_tasks2_history(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        tasks: &[Task],
+    ) -> Result<()> {
         if tasks.is_empty() {
             return Ok(());
         }
         let mut task_id_strs = Vec::with_capacity(tasks.len());
         let mut task_key_strs = Vec::with_capacity(tasks.len());
         let mut update_meta_args = Vec::with_capacity(tasks.len() * 2);
-        let mut update_meta_sql = String::from("
+        let mut update_meta_sql = String::from(
+            "
 		update mysql.tidb_global_task
-		set meta = case id");
+		set meta = case id",
+        );
         for task in tasks {
             task_id_strs.push(format!("{}", task.base.id));
             task_key_strs.push(format!("'{}'", task.base.id));
@@ -173,26 +190,73 @@ impl TaskManager {
         }
         let task_id_list = task_id_strs.join(", ");
         let task_key_list = task_key_strs.join(", ");
-        update_meta_sql.push_str(&["
+        update_meta_sql.push_str(
+            &[
+                "
 			end, state_update_time = CURRENT_TIMESTAMP()
-		where id in(", &task_id_list, ")"].concat());
+		where id in(",
+                &task_id_list,
+                ")",
+            ]
+            .concat(),
+        );
         self.with_new_txn(ctx, &mut |se| {
             // sensitive data in meta might be redacted, need update first.
             exec_sql(ctx, se, &update_meta_sql, &sql_args(&update_meta_args))?;
-            exec_sql(ctx, se, &["
+            exec_sql(
+                ctx,
+                se,
+                &[
+                    "
 			insert into mysql.tidb_global_task_history
 			select * from mysql.tidb_global_task
-			where id in(", &task_id_list, ")"].concat(), &[])?;
-            exec_sql(ctx, se, &["
+			where id in(",
+                    &task_id_list,
+                    ")",
+                ]
+                .concat(),
+                &[],
+            )?;
+            exec_sql(
+                ctx,
+                se,
+                &[
+                    "
 			delete from mysql.tidb_global_task
-			where id in(", &task_id_list, ")"].concat(), &[])?;
-            exec_sql(ctx, se, &["
+			where id in(",
+                    &task_id_list,
+                    ")",
+                ]
+                .concat(),
+                &[],
+            )?;
+            exec_sql(
+                ctx,
+                se,
+                &[
+                    "
 			insert into mysql.tidb_background_subtask_history
 			select * from mysql.tidb_background_subtask
-			where task_key in(", &task_key_list, ")"].concat(), &[])?;
-            exec_sql(ctx, se, &["
+			where task_key in(",
+                    &task_key_list,
+                    ")",
+                ]
+                .concat(),
+                &[],
+            )?;
+            exec_sql(
+                ctx,
+                se,
+                &[
+                    "
 			delete from mysql.tidb_background_subtask
-			where task_key in(", &task_key_list, ")"].concat(), &[])?;
+			where task_key in(",
+                    &task_key_list,
+                    ")",
+                ]
+                .concat(),
+                &[],
+            )?;
             Ok(())
         })
     }
@@ -202,7 +266,13 @@ impl TaskManager {
     ///
     /// # Errors
     /// The page size is out of bounds, or the session or a statement failed.
-    pub fn list_history_tasks(&self, ctx: &tidb_gocontext::Context, page_size: isize, page_token: i64, keyspace: &str) -> Result<HistoryTaskPage> {
+    pub fn list_history_tasks(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        page_size: isize,
+        page_token: i64,
+        keyspace: &str,
+    ) -> Result<HistoryTaskPage> {
         validate_history_task_page_size(page_size)?;
 
         let mut where_parts = Vec::with_capacity(2);
@@ -216,19 +286,40 @@ impl TaskManager {
             where_parts.push("t.id < %?");
             data_args.push(SqlArg::Signed(page_token));
         }
-        let where_sql = if where_parts.is_empty() { String::new() } else { format!(" where {}", where_parts.join(" and ")) };
+        let where_sql = if where_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" where {}", where_parts.join(" and "))
+        };
         data_args.push(SqlArg::Signed(page_size as i64 + 1));
 
-        let mut rows = self.execute_sql_with_new_session(ctx, 
-            &["select ", &history_task_summary_columns(), " from mysql.tidb_global_task_history t", &where_sql, " order by t.id desc limit %?"].concat(),
+        let mut rows = self.execute_sql_with_new_session(
+            ctx,
+            &[
+                "select ",
+                &history_task_summary_columns(),
+                " from mysql.tidb_global_task_history t",
+                &where_sql,
+                " order by t.id desc limit %?",
+            ]
+            .concat(),
             &data_args,
         )?;
         // Intentionally keep this as a separate best-effort read.
         // Under concurrent task transfers, Items and ApproxTotalCount may observe slightly
         // different snapshots, which is acceptable for this observability API.
         // Pagination correctness relies on page rows + HasMore/NextPageToken from the page query.
-        let count_rows = self.execute_sql_with_new_session(ctx, 
-            &["select count(1) from mysql.tidb_global_task_history", if keyspace.is_empty() { "" } else { " where keyspace = %?" }].concat(),
+        let count_rows = self.execute_sql_with_new_session(
+            ctx,
+            &[
+                "select count(1) from mysql.tidb_global_task_history",
+                if keyspace.is_empty() {
+                    ""
+                } else {
+                    " where keyspace = %?"
+                },
+            ]
+            .concat(),
             &count_args,
         )?;
 
@@ -238,7 +329,10 @@ impl TaskManager {
             rows.truncate(page_size);
         }
         let mut page = HistoryTaskPage {
-            items: rows.iter().map(|row| row2_history_task_summary(row)).collect(),
+            items: rows
+                .iter()
+                .map(|row| row2_history_task_summary(row))
+                .collect(),
             has_more,
             next_page_token: 0,
             approx_total_count: count_rows.first().map_or(0, |row| get_int64(row, 0)),
@@ -264,7 +358,11 @@ impl TaskManager {
             return Ok(result);
         }
         let placeholders = vec!["%?"; task_ids.len()].join(",");
-        let args: Vec<SqlArg<'_>> = task_ids.iter().chain(task_ids).map(|id| SqlArg::Signed(*id)).collect();
+        let args: Vec<SqlArg<'_>> = task_ids
+            .iter()
+            .chain(task_ids)
+            .map(|id| SqlArg::Signed(*id))
+            .collect();
         let rows = self.execute_sql_with_new_session(
             ctx,
             &format!(
@@ -287,7 +385,8 @@ impl TaskManager {
                 end_time: None,
             };
             if !is_null(row, 3) && get_int64(row, 3) > 0 {
-                info.end_time = DateTime::from_timestamp(get_int64(row, 3), 0).map(|t| t.fixed_offset());
+                info.end_time =
+                    DateTime::from_timestamp(get_int64(row, 3), 0).map(|t| t.fixed_offset());
             }
             result.insert(info.id, info);
         }
@@ -307,7 +406,7 @@ impl TaskManager {
             "github.com/pingcap/tidb/pkg/dxf/framework/storage/subtaskHistoryKeepSeconds",
             &mut subtask_history_keep_seconds,
         );
-        self.execute_sql_with_new_session(ctx, 
+        self.execute_sql_with_new_session(ctx,
             &format!(
                 "DELETE FROM mysql.tidb_background_subtask_history WHERE state_update_time < UNIX_TIMESTAMP() - {subtask_history_keep_seconds} ;"
             ),
@@ -386,9 +485,12 @@ fn is_data_error(task_err: &(dyn Error + 'static)) -> bool {
         && (err_msg.contains("Value conversion failed for column")
             || (err_msg.contains("Check constraint '") && err_msg.contains("' is violated"))
             || err_msg.contains("Table has no partition for value"));
-    let is_import_conflict_err = (err_msg.contains("[executor:8167]") && err_msg.contains("Duplicate key conflict found"))
-        || (err_msg.contains("ErrFoundDataConflictRecords") && err_msg.contains("found data conflict records"))
-        || (err_msg.contains("ErrFoundIndexConflictRecords") && err_msg.contains("found index conflict records"));
+    let is_import_conflict_err = (err_msg.contains("[executor:8167]")
+        && err_msg.contains("Duplicate key conflict found"))
+        || (err_msg.contains("ErrFoundDataConflictRecords")
+            && err_msg.contains("found data conflict records"))
+        || (err_msg.contains("ErrFoundIndexConflictRecords")
+            && err_msg.contains("found index conflict records"));
     let is_uk_dup_entry_err = err_msg.contains("[kv:1062]") && err_msg.contains("Duplicate entry");
     is_import_data_err || is_import_conflict_err || is_uk_dup_entry_err
 }
@@ -402,7 +504,11 @@ fn task_error_code(task_err: &(dyn Error + 'static)) -> String {
             let code = normalized_err.id();
             // errors.Normalize without RFCCodeText or MySQLErrorCode leaves a zero-value
             // numeric code, which RFCCode returns as "0".
-            return if code == "0" { String::new() } else { code.into_owned() };
+            return if code == "0" {
+                String::new()
+            } else {
+                code.into_owned()
+            };
         }
         cause = error.source();
     }
@@ -411,7 +517,9 @@ fn task_error_code(task_err: &(dyn Error + 'static)) -> String {
 
 #[cfg(test)]
 mod tests {
-    use tidb_dxf::{TASK_STATE_FAILED, TASK_STATE_REVERTED, TASK_STATE_RUNNING, TASK_STATE_SUCCEED};
+    use tidb_dxf::{
+        TASK_STATE_FAILED, TASK_STATE_REVERTED, TASK_STATE_RUNNING, TASK_STATE_SUCCEED,
+    };
 
     use super::{classify_task_error, task_error_code};
     use crate::converter::TaskError;
@@ -423,16 +531,26 @@ mod tests {
         let page = super::HistoryTaskPage {
             items: vec![super::HistoryTaskSummary {
                 task_base: tidb_dxf::TaskBase {
-                    id: 7, key: "fixture".into(), tp: tidb_dxf::IMPORT_INTO,
-                    state: TASK_STATE_SUCCEED, step: tidb_dxf::STEP_DONE,
-                    priority: 0, required_slots: 4,
-                    create_time: chrono::DateTime::parse_from_rfc3339("1970-01-01T00:02:00Z").unwrap(),
+                    id: 7,
+                    key: "fixture".into(),
+                    tp: tidb_dxf::IMPORT_INTO,
+                    state: TASK_STATE_SUCCEED,
+                    step: tidb_dxf::STEP_DONE,
+                    priority: 0,
+                    required_slots: 4,
+                    create_time: chrono::DateTime::parse_from_rfc3339("1970-01-01T00:02:00Z")
+                        .unwrap(),
                     ..Default::default()
                 },
-                error_code: String::new(), error_category: String::new(),
-                start_time: zero, state_update_time: zero, end_time: zero,
+                error_code: String::new(),
+                error_category: String::new(),
+                start_time: zero,
+                state_update_time: zero,
+                end_time: zero,
             }],
-            has_more: false, next_page_token: 7, approx_total_count: 1,
+            has_more: false,
+            next_page_token: 7,
+            approx_total_count: 1,
         };
         let expected = r#"{"Items":[{"ID":7,"Key":"fixture","Type":"ImportInto","State":"succeed","Step":-2,"Priority":0,"RequiredSlots":4,"TargetScope":"","CreateTime":"1970-01-01T00:02:00Z","MaxNodeCount":0,"ExtraParams":{},"Keyspace":"","ErrorCode":"","ErrorCategory":"","StartTime":"0001-01-01T00:00:00Z","StateUpdateTime":"0001-01-01T00:00:00Z","EndTime":"0001-01-01T00:00:00Z"}],"HasMore":false,"NextPageToken":7,"ApproxTotalCount":1}"#;
         assert_eq!(serde_json::to_string(&page).unwrap(), expected);
@@ -449,10 +567,22 @@ mod tests {
 
         assert!(classify_task_error(&TASK_STATE_SUCCEED, None).is_empty());
         assert!(classify_task_error(&TASK_STATE_FAILED, None).is_empty());
-        assert_eq!(classify_task_error(&TASK_STATE_FAILED, Some(&err("fatal"))), TASK_STATE_FAILED.to_string());
-        assert_eq!(classify_task_error(&TASK_STATE_REVERTED, Some(&err("cancelled by user"))), "cancelled");
-        assert_eq!(classify_task_error(&TASK_STATE_REVERTED, Some(&data_err)), "data-error");
-        assert_eq!(classify_task_error(&TASK_STATE_REVERTED, Some(&err("fatal"))), TASK_STATE_FAILED.to_string());
+        assert_eq!(
+            classify_task_error(&TASK_STATE_FAILED, Some(&err("fatal"))),
+            TASK_STATE_FAILED.to_string()
+        );
+        assert_eq!(
+            classify_task_error(&TASK_STATE_REVERTED, Some(&err("cancelled by user"))),
+            "cancelled"
+        );
+        assert_eq!(
+            classify_task_error(&TASK_STATE_REVERTED, Some(&data_err)),
+            "data-error"
+        );
+        assert_eq!(
+            classify_task_error(&TASK_STATE_REVERTED, Some(&err("fatal"))),
+            TASK_STATE_FAILED.to_string()
+        );
         assert!(classify_task_error(&TASK_STATE_RUNNING, Some(&err("fatal"))).is_empty());
     }
 
@@ -463,10 +593,17 @@ mod tests {
     fn task_error_code_reads_the_stored_rfc_code() {
         let stored = |json: &str| serde_json::from_str::<tidb_terror::TerrorError>(json).unwrap();
         assert_eq!(
-            task_error_code(&stored(r#"{"class":21,"code":2,"message":"m","rfccode":"global:2"}"#)),
+            task_error_code(&stored(
+                r#"{"class":21,"code":2,"message":"m","rfccode":"global:2"}"#
+            )),
             "global:2"
         );
-        assert_eq!(task_error_code(&stored(r#"{"class":0,"code":0,"message":"m","rfccode":""}"#)), "");
+        assert_eq!(
+            task_error_code(&stored(
+                r#"{"class":0,"code":0,"message":"m","rfccode":""}"#
+            )),
+            ""
+        );
         assert_eq!(task_error_code(&err("not json")), "");
     }
 }

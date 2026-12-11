@@ -127,19 +127,23 @@ impl DomainSessions for Domain {
         // Apart from client connections and the advanced pool's range.
         static NEXT_SYSTEM_CONNECTION_ID: AtomicU64 = AtomicU64::new(1_u64 << 62);
         let connection_id = NEXT_SYSTEM_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
-        let mut session = self.open_session_over(SessionContext {
-            connection_id,
-            peer_addr: crate::domain::peer_address::PeerAddress::Tcp(
-                "127.0.0.1:0".parse().expect("loopback socket address"),
-            ),
-            identity: crate::domain::configured_user_store::AuthenticatedIdentity::internal(),
-            client_capability: 0,
-            tls_state: None,
-            compression_algorithm: tidb_mysql::consts::CompressionNone,
-            compression_level: 0,
-            cancellation: crate::domain::session_api::ConnectionCancellation::default(),
-            close: crate::domain::session_api::ConnectionClose::default(),
-        }, transactions, buffer)?;
+        let mut session = self.open_session_over(
+            SessionContext {
+                connection_id,
+                peer_addr: crate::domain::peer_address::PeerAddress::Tcp(
+                    "127.0.0.1:0".parse().expect("loopback socket address"),
+                ),
+                identity: crate::domain::configured_user_store::AuthenticatedIdentity::internal(),
+                client_capability: 0,
+                tls_state: None,
+                compression_algorithm: tidb_mysql::consts::CompressionNone,
+                compression_level: 0,
+                cancellation: crate::domain::session_api::ConnectionCancellation::default(),
+                close: crate::domain::session_api::ConnectionClose::default(),
+            },
+            transactions,
+            buffer,
+        )?;
         // Go `getSessionFactoryInternal`: what a pooled internal session is
         // given in place of the global tier.
         for (name, value) in [
@@ -150,7 +154,10 @@ impl DomainSessions for Domain {
                 "max_allowed_packet",
                 tidb_config::config_tree::config::get_max_allowed_packet().to_string(),
             ),
-            ("tidb_constraint_check_in_place_pessimistic", "ON".to_owned()),
+            (
+                "tidb_constraint_check_in_place_pessimistic",
+                "ON".to_owned(),
+            ),
             // Internal session uses default format to prevent memory leak
             // problem (Go `EnableChunkRPC = false`).
             ("tidb_enable_chunk_rpc", "OFF".to_owned()),
@@ -166,7 +173,11 @@ impl DomainSessions for Domain {
     }
 
     fn open_session(&self, context: SessionContext) -> Result<Session, SqlQueryError> {
-        self.open_session_over(context, Arc::clone(&self.transactions), MutationBuffer::new())
+        self.open_session_over(
+            context,
+            Arc::clone(&self.transactions),
+            MutationBuffer::new(),
+        )
     }
 
     fn open_session_over(
@@ -175,7 +186,8 @@ impl DomainSessions for Domain {
         transactions: Arc<dyn ClusterTransactions>,
         buffer: MutationBuffer,
     ) -> Result<Session, SqlQueryError> {
-        let mut opened = self.open_storage_session_over(context.connection_id, transactions, buffer)?;
+        let mut opened =
+            self.open_storage_session_over(context.connection_id, transactions, buffer)?;
         let session = &mut opened;
         let identity = &context.identity;
         session.set_restricted_sql(identity.is_internal());
@@ -219,7 +231,8 @@ impl DomainSessions for Domain {
         self.processes
             .set_client_capability(context.connection_id, context.client_capability);
         // Go `Server.GetConAttrs` matches `clientConn.peerHost`.
-        self.processes.set_peer_host(context.connection_id, context.peer_addr.host());
+        self.processes
+            .set_peer_host(context.connection_id, context.peer_addr.host());
         // Go `Server.GetStatusVars` reads `clientConn.getTLSState()`.
         if let Some(state) = &context.tls_state {
             self.processes.set_tls_status(
@@ -236,7 +249,11 @@ impl DomainSessions for Domain {
     // copied into internal storage work. Its MDL holds nest in the caller's
     // connection scope, while its storage and transaction are independent.
     fn open_storage_session(&self, connection_id: u64) -> Result<Session, SqlQueryError> {
-        self.open_storage_session_over(connection_id, Arc::clone(&self.transactions), MutationBuffer::new())
+        self.open_storage_session_over(
+            connection_id,
+            Arc::clone(&self.transactions),
+            MutationBuffer::new(),
+        )
     }
 
     fn open_storage_session_over(
@@ -252,7 +269,8 @@ impl DomainSessions for Domain {
         let read_slot = Arc::new(SwappableSnapshot::new());
         let slot = Arc::new(SwappableSnapshot::with_read_view(Arc::clone(&read_slot)));
         let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&slot) as _;
-        let mut storage = ClusterTableStorage::new(buffer.clone(), handle).with_read_view_slot(read_slot);
+        let mut storage =
+            ClusterTableStorage::new(buffer.clone(), handle).with_read_view_slot(read_slot);
         if let Some(mpp) = self.mpp_client.as_ref() {
             storage = storage.with_mpp_client(Arc::clone(mpp));
         }
@@ -260,7 +278,9 @@ impl DomainSessions for Domain {
             storage = storage.with_client(Arc::clone(client));
         }
         storage = storage.with_kv_storage(Arc::new(
-            tidb_domain_core::cluster_transactions::ClusterKvStorage(Arc::clone(&self.transactions)),
+            tidb_domain_core::cluster_transactions::ClusterKvStorage(Arc::clone(
+                &self.transactions,
+            )),
         ));
         // Go's one infoschema per schema version: the node builds it once
         // and every session takes a clone.
@@ -281,10 +301,11 @@ impl DomainSessions for Domain {
         let stats_handle = statistics_loading.handle();
         // Go `session` owns its store half from birth.
         let node = Box::new(NodeConn {
-            domain: Some(self
-                .binding_session_factory
-                .upgrade()
-                .expect("a domain opens sessions from behind its shared Arc")),
+            domain: Some(
+                self.binding_session_factory
+                    .upgrade()
+                    .expect("a domain opens sessions from behind its shared Arc"),
+            ),
             transactions: Arc::clone(&transactions),
             catalog: Arc::clone(&self.catalog),
             cross_ks_store: None,
@@ -343,9 +364,7 @@ impl DomainSessions for Domain {
             // start ts (`StatementReadTs`).
             let activation_slot = Arc::clone(&slot);
             session.set_statement_txn_activator(Arc::new(move || {
-                activation_slot
-
-                    .start_ts();
+                activation_slot.start_ts();
             }));
         }
         {
@@ -354,8 +373,9 @@ impl DomainSessions for Domain {
             let historical_storage = storage.snapshot_only();
             let historical_slot = Arc::clone(&slot);
             let auto_ids = Arc::clone(&self.auto_ids);
-            let cached_table_session: Arc<tidb_domain_core::cluster_session::CachedTableSessionFactory> =
-                Arc::from(self.cached_table_session_factory());
+            let cached_table_session: Arc<
+                tidb_domain_core::cluster_session::CachedTableSessionFactory,
+            > = Arc::from(self.cached_table_session_factory());
             let globals = self.global_vars.clone();
             // Go plans a stale read from the domain's current statistics.
             let statistics_view = Arc::clone(&self.statistics_view);
@@ -386,11 +406,7 @@ impl DomainSessions for Domain {
                     (built.catalog, metadata.into_snapshot())
                 };
                 // SET retains schema only; each read binds its own native snapshot.
-                drop(
-                    historical_slot
-
-                        .bind(snapshot),
-                );
+                drop(historical_slot.bind(snapshot));
                 Ok(crate::HistoricalRead {
                     catalog,
                     store: Box::new(historical_storage.clone()),
@@ -402,8 +418,9 @@ impl DomainSessions for Domain {
             let transactions = Arc::clone(&self.transactions);
             let catalogs = Arc::clone(&self.catalog);
             let auto_ids = Arc::clone(&self.auto_ids);
-            let cached_table_session: Arc<tidb_domain_core::cluster_session::CachedTableSessionFactory> =
-                Arc::from(self.cached_table_session_factory());
+            let cached_table_session: Arc<
+                tidb_domain_core::cluster_session::CachedTableSessionFactory,
+            > = Arc::from(self.cached_table_session_factory());
             let globals = self.global_vars.clone();
             let statistics_view = Arc::clone(&self.statistics_view);
             let restricted_sql = Arc::new(NodeRestrictedSql::of_issuer(
@@ -416,7 +433,9 @@ impl DomainSessions for Domain {
                 safe_ts_transactions.min_safe_ts(txn_scope)
             }));
             let stale_ts_transactions = Arc::clone(&transactions);
-            session.set_stale_timestamp_provider(Arc::new(move || stale_ts_transactions.stale_timestamp()));
+            session.set_stale_timestamp_provider(Arc::new(move || {
+                stale_ts_transactions.stale_timestamp()
+            }));
             session.set_snapshot_schema_provider(Arc::new(move |ts, resource_group, validate| {
                 let _hold = tidb_kv::ACTIVE_START_TS.hold(ts);
                 let snapshot = transactions
@@ -471,7 +490,7 @@ impl DomainSessions for Domain {
             domain: self.binding_session_factory.clone(),
         }));
         session.set_approximate_table_count_provider(
-            Arc::clone(&self.approximate_table_counts) as Arc<_>,
+            Arc::clone(&self.approximate_table_counts) as Arc<_>
         );
         session.set_analyze_status_provider(Arc::new(ClusterAnalyzeStatusProvider {
             domain: self.binding_session_factory.clone(),
@@ -551,7 +570,6 @@ impl DomainSessions for Domain {
     }
 }
 
-
 /// Go `GetSnapshotInfoSchema`'s failure as the statement sees it: a meta
 /// read's storage error with a SQL identity (`ErrTxnAbortedByGC` for a
 /// timestamp behind the txn safe point) is returned unwrapped.
@@ -571,7 +589,6 @@ pub(crate) struct ClusterStatsSessionState {
     global_vars: GlobalSysvars,
     registered: std::sync::atomic::AtomicBool,
 }
-
 
 pub(crate) struct SystemSessionExecution<'a, 's> {
     session: &'a mut ClusterServerSession<'s>,
@@ -690,7 +707,13 @@ impl ClusterStatsSessionState {
                     session.session.restricted_sql_issuer(),
                 ))
             })?;
-            let result = tidb_sqlexec::RestrictedSqlExecutor::exec_restricted_sql(&internal, context, options, sql, &[]);
+            let result = tidb_sqlexec::RestrictedSqlExecutor::exec_restricted_sql(
+                &internal,
+                context,
+                options,
+                sql,
+                &[],
+            );
             self.with_session(|session| {
                 session.session.append_restricted_sql_warnings();
                 Ok(())
@@ -752,7 +775,10 @@ fn materialize_on(
     ),
     tidb_sqlexec::SqlExecError,
 > {
-    let mut result = session.reborrow().execute(sql).map_err(super::boxed_sql_query_error)?;
+    let mut result = session
+        .reborrow()
+        .execute(sql)
+        .map_err(super::boxed_sql_query_error)?;
     let source = result.source();
     let fields = source.fields()?;
     let mut rows = Vec::new();
@@ -886,7 +912,8 @@ impl tidb_sqlexec::RestrictedSqlExecutor for ClusterStatsSqlExecutor {
         ),
         tidb_sqlexec::SqlExecError,
     > {
-        self.state.restricted(context, options, &super::sql_with_params(sql, arguments)?)
+        self.state
+            .restricted(context, options, &super::sql_with_params(sql, arguments)?)
     }
 }
 
@@ -932,7 +959,8 @@ impl ClusterStatsSessionContext {
 
     /// The session's value of `name` (empty when unreadable).
     fn var_text(&self, name: &str) -> String {
-        <Self as tidb_stats_handle_util::StatsSessionContext>::system_var(self, name).unwrap_or_default()
+        <Self as tidb_stats_handle_util::StatsSessionContext>::system_var(self, name)
+            .unwrap_or_default()
     }
 
     pub(super) fn set_var(&self, name: &str, value: impl Into<String>) {
@@ -948,7 +976,6 @@ impl ClusterStatsSessionContext {
         )
         .expect("validated global variable must be valid in an internal session");
     }
-
 }
 
 impl Drop for ClusterStatsSessionContext {
@@ -1024,7 +1051,11 @@ impl tidb_syssession::SessionContext for ClusterStatsSessionContext {
 
     fn register_internal_session(&self) {
         let _ = self.with_session(|session| {
-            if let Some(target)=&session.node.cross_ks_store {target.coordinator.store_internal_session(session.node.connection_id);}
+            if let Some(target) = &session.node.cross_ks_store {
+                target
+                    .coordinator
+                    .store_internal_session(session.node.connection_id);
+            }
             Ok(())
         });
         self.state
@@ -1034,7 +1065,11 @@ impl tidb_syssession::SessionContext for ClusterStatsSessionContext {
 
     fn unregister_internal_session(&self) {
         let _ = self.with_session(|session| {
-            if let Some(target)=&session.node.cross_ks_store {target.coordinator.delete_internal_session(session.node.connection_id);}
+            if let Some(target) = &session.node.cross_ks_store {
+                target
+                    .coordinator
+                    .delete_internal_session(session.node.connection_id);
+            }
             Ok(())
         });
         self.state
@@ -1118,7 +1153,7 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
 
     fn partition_prune_mode(&self) -> String {
         self.with_session(|session| Ok(session.session.vars().partition_prune_mode().to_owned()))
-        .unwrap_or_default()
+            .unwrap_or_default()
     }
 
     fn set_enable_analyze_snapshot(&self, enabled: bool) {
@@ -1197,27 +1232,40 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
     }
 
     fn enable_analyze_snapshot(&self) -> bool {
-        tidb_vardef::option_values::tidb_opt_on(&self.var_text(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT))
+        tidb_vardef::option_values::tidb_opt_on(
+            &self.var_text(tidb_vardef::tidb_vars::TIDB_ENABLE_ANALYZE_SNAPSHOT),
+        )
     }
 
     fn skip_missing_partition_stats(&self) -> bool {
-        tidb_vardef::option_values::tidb_opt_on(&self.var_text(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS))
+        tidb_vardef::option_values::tidb_opt_on(
+            &self.var_text(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS),
+        )
     }
 
     fn analyze_partition_concurrency(&self) -> i64 {
-        self.var_text(tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY).parse().unwrap_or_default()
+        self.var_text(tidb_vardef::tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY)
+            .parse()
+            .unwrap_or_default()
     }
 
     fn analyze_version(&self) -> i64 {
-        self.var_text(tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION).parse().unwrap_or_default()
+        self.var_text(tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION)
+            .parse()
+            .unwrap_or_default()
     }
 
     fn analyze_store_batch_size(&self) -> i64 {
-        self.var_text(tidb_vardef::tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE).parse().unwrap_or_default()
+        self.var_text(tidb_vardef::tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE)
+            .parse()
+            .unwrap_or_default()
     }
 
     fn lock_wait_timeout(&self) -> i64 {
-        self.var_text("innodb_lock_wait_timeout").parse::<i64>().unwrap_or_default().wrapping_mul(1_000)
+        self.var_text("innodb_lock_wait_timeout")
+            .parse::<i64>()
+            .unwrap_or_default()
+            .wrapping_mul(1_000)
     }
 
     fn transaction_start_ts(&self, active: bool) -> Result<u64, tidb_sqlexec::SqlExecError> {
@@ -1245,7 +1293,6 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
     }
 }
 
-
 pub(crate) struct InternalBindingWriter {
     pub(crate) factory: Weak<Domain>,
     pub(crate) bindings: Arc<dyn tidb_bindinfo::cluster_binding_seam::ClusterBindings>,
@@ -1263,17 +1310,22 @@ impl tidb_bindinfo::binding_auto::PlanExploreSessionPool for InternalBindingWrit
         let factory = self.factory.upgrade().ok_or_else(|| {
             tidb_driver_error::DriverError::unsupported("global binding session factory is stopped")
         })?;
-        let mut internal_session = factory.open_storage_session(self.connection_id).map_err(|error| {
-            tidb_driver_error::DriverError::Mysql(
-                tidb_terror::MysqlError::from_parts(error.code, error.state, error.message)
-                    .with_identity_opt(error.identity),
-            )
-        })?;
+        let mut internal_session =
+            factory
+                .open_storage_session(self.connection_id)
+                .map_err(|error| {
+                    tidb_driver_error::DriverError::Mysql(
+                        tidb_terror::MysqlError::from_parts(error.code, error.state, error.message)
+                            .with_identity_opt(error.identity),
+                    )
+                })?;
         // Go bindinfo's `kv.WithInternalSourceType(ctx, kv.InternalTxnBindInfo)`.
         internal_session.set_internal_request_source(tidb_kv::INTERNAL_TXN_BIND_INFO);
         internal_session.set_global_binding_cache(self.bindings.cache());
         internal_session.enable_privilege_bypass();
-        let mut sctx = super::binding_maintenance::BindingRunner(super::SystemSqlExecutor::new(internal_session));
+        let mut sctx = super::binding_maintenance::BindingRunner(super::SystemSqlExecutor::new(
+            internal_session,
+        ));
         body(&mut sctx)
     }
 }
@@ -1287,14 +1339,23 @@ impl crate::binding_arm::GlobalBindingWriter for InternalBindingWriter {
         sql_or_digest: &str,
         analyze: bool,
         redact_log: &str,
-    ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, tidb_driver_error::DriverError> {
-        tidb_bindinfo::binding_auto::explore_plans_for_sql(self, current_db, charset, collation, sql_or_digest, analyze, redact_log)
+    ) -> Result<Vec<tidb_bindinfo::binding_auto::BindingPlanInfo>, tidb_driver_error::DriverError>
+    {
+        tidb_bindinfo::binding_auto::explore_plans_for_sql(
+            self,
+            current_db,
+            charset,
+            collation,
+            sql_or_digest,
+            analyze,
+            redact_log,
+        )
     }
 
     fn reload(&self) -> Result<(), tidb_driver_error::DriverError> {
-        self.bindings
-            .reload(true)
-            .map_err(|error| tidb_driver_error::DriverError::Mysql(tidb_terror::MysqlError::unknown(error)))
+        self.bindings.reload(true).map_err(|error| {
+            tidb_driver_error::DriverError::Mysql(tidb_terror::MysqlError::unknown(error))
+        })
     }
 
     /// Go `bindingOperator`'s `callWithSCtx(sPool, true, ...)`: one pooled
@@ -1323,7 +1384,9 @@ impl crate::binding_arm::GlobalBindingWriter for InternalBindingWriter {
         internal_session.set_internal_request_source(tidb_kv::INTERNAL_TXN_BIND_INFO);
         internal_session.set_global_binding_cache(self.bindings.cache());
         internal_session.enable_privilege_bypass();
-        let sctx = super::binding_maintenance::BindingRunner(super::SystemSqlExecutor::new(internal_session));
+        let sctx = super::binding_maintenance::BindingRunner(super::SystemSqlExecutor::new(
+            internal_session,
+        ));
         let run = |sql: &str| {
             sctx.0
                 .with_session(|session| session.node_conn().execute_internal(sql).map(drop))
@@ -1362,7 +1425,10 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
         &self.executor
     }
 
-    fn new_txn(&self, context: &dyn tidb_sqlexec::ExecutionContext) -> tidb_ddl_session::Result<()> {
+    fn new_txn(
+        &self,
+        context: &dyn tidb_sqlexec::ExecutionContext,
+    ) -> tidb_ddl_session::Result<()> {
         // Go activates the transaction on the first statement, after its
         // context's source type reached the session.
         self.state.adopt_request_source(context);
@@ -1396,13 +1462,12 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
     /// the transaction's buffer when it finished.
     fn stmt_commit(&self, _context: &dyn tidb_sqlexec::ExecutionContext) {}
 
-    fn commit_txn(&self, _context: &dyn tidb_sqlexec::ExecutionContext) -> tidb_ddl_session::Result<()> {
-        self.with_session(|session| {
-            session
-                .commit_txn()
-                .map_err(super::boxed_sql_query_error)
-        })
-        .map_err(tidb_ddl_session::Error::from_source)
+    fn commit_txn(
+        &self,
+        _context: &dyn tidb_sqlexec::ExecutionContext,
+    ) -> tidb_ddl_session::Result<()> {
+        self.with_session(|session| session.commit_txn().map_err(super::boxed_sql_query_error))
+            .map_err(tidb_ddl_session::Error::from_source)
     }
 
     fn txn(
@@ -1421,7 +1486,12 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
 
     /// Go `StmtRollback`: a failed statement here already dropped its own
     /// writes from the transaction's buffer.
-    fn stmt_rollback(&self, _context: &dyn tidb_sqlexec::ExecutionContext, _is_pessimistic_retry: bool) {}
+    fn stmt_rollback(
+        &self,
+        _context: &dyn tidb_sqlexec::ExecutionContext,
+        _is_pessimistic_retry: bool,
+    ) {
+    }
 
     fn rollback_txn(&self, context: &dyn tidb_sqlexec::ExecutionContext) {
         <Self as tidb_syssession::SessionContext>::rollback_txn(self, context);
@@ -1454,8 +1524,13 @@ impl tidb_ddl_session::SessionContext for ClusterStatsSessionContext {
     }
 
     fn swap_in_mview_maintenance(&self, enabled: bool) -> bool {
-        self.with_session(|session| Ok(std::mem::replace(&mut session.session.vars.in_mview_maintenance, enabled)))
-            .unwrap_or_default()
+        self.with_session(|session| {
+            Ok(std::mem::replace(
+                &mut session.session.vars.in_mview_maintenance,
+                enabled,
+            ))
+        })
+        .unwrap_or_default()
     }
 
     fn with_session_vars(&self, f: &mut dyn FnMut(&mut tidb_variable::SessionVars)) -> bool {
@@ -1508,8 +1583,9 @@ impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionCont
     fn mv_service_session(&self) -> &dyn tidb_mvservice::MVServiceSessionContext {
         self
     }
-    fn ddl_statement_context(&self)->Result<tidb_sessionctx::StmtContext,String> {
-        self.with_session(|session|Ok(session.session.ddl_statement_context())).map_err(|error|error.to_string())
+    fn ddl_statement_context(&self) -> Result<tidb_sessionctx::StmtContext, String> {
+        self.with_session(|session| Ok(session.session.ddl_statement_context()))
+            .map_err(|error| error.to_string())
     }
     fn into_dxf_session(self: Arc<Self>) -> Arc<dyn tidb_dxf_storage::SessionContext> {
         self
@@ -1587,7 +1663,9 @@ impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionCont
                         .schema_by_id(table.db_id)
                         .map(|schema| schema.read().name.original().to_owned())
                 } else {
-                    catalog.table_by_id(table.id).map(|(schema, _)| schema.to_owned())
+                    catalog
+                        .table_by_id(table.id)
+                        .map(|(schema, _)| schema.to_owned())
                 }
             },
         }
@@ -1635,7 +1713,10 @@ pub fn open_pool_session(
         })
         .map_err(|error| error.message)?;
     session.vars.mark_common_global_loaded();
-    Ok(Arc::new(ClusterStatsSessionContext::new(session, global_vars)))
+    Ok(Arc::new(ClusterStatsSessionContext::new(
+        session,
+        global_vars,
+    )))
 }
 
 /// Go `BootstrapSession`'s `SetupPlanReplayerHandle` + `StartPlanReplayerHandle`
@@ -1643,14 +1724,20 @@ pub fn open_pool_session(
 /// run `DumpPlanReplayerInfo` on the domain's system sessions.
 pub fn start_plan_replayer_handle(domain: &Arc<Domain>) {
     let sessions = Arc::downgrade(domain);
-    domain.start_plan_replayer_handle(Arc::new(crate::plan_replayer::PlanReplayerWorkerDumper::new(move || {
-        let domain = sessions.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
-        let mut session = domain.open_system_session().map_err(|error| error.error_string())?;
-        // Go's `kv.WithInternalSourceType(ctx,
-        // kv.InternalTxnStatsForegroundPriority)` around the dump.
-        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
-        Ok(session)
-    })));
+    domain.start_plan_replayer_handle(Arc::new(
+        crate::plan_replayer::PlanReplayerWorkerDumper::new(move || {
+            let domain = sessions
+                .upgrade()
+                .ok_or_else(|| "the domain is closed".to_owned())?;
+            let mut session = domain
+                .open_system_session()
+                .map_err(|error| error.error_string())?;
+            // Go's `kv.WithInternalSourceType(ctx,
+            // kv.InternalTxnStatsForegroundPriority)` around the dump.
+            session.set_internal_request_source(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
+            Ok(session)
+        }),
+    ));
 }
 
 /// Go `BootstrapSession`'s `executor.LoadExprPushdownBlacklist` and
@@ -1658,23 +1745,35 @@ pub fn start_plan_replayer_handle(domain: &Arc<Domain>) {
 /// `mysql.*` at start, before any connection plans.
 pub fn load_pushdown_blacklists(domain: &Arc<Domain>) -> Result<(), String> {
     use tidb_executor::admin::AdminExec as _;
-    let mut session = domain.open_system_session().map_err(|error| error.error_string())?;
-    session.reload_expr_pushdown_blacklist().map_err(|error| error.to_string())?;
-    session.reload_opt_rule_blacklist().map_err(|error| error.to_string())
+    let mut session = domain
+        .open_system_session()
+        .map_err(|error| error.error_string())?;
+    session
+        .reload_expr_pushdown_blacklist()
+        .map_err(|error| error.to_string())?;
+    session
+        .reload_opt_rule_blacklist()
+        .map_err(|error| error.to_string())
 }
 
 /// Go `SetupExtractHandle(sctxs)` in `BootstrapSession`: the extract
 /// worker runs on system sessions.
 pub fn setup_extract_handle(domain: &Arc<Domain>) {
     let sessions = Arc::downgrade(domain);
-    domain.setup_extract_handle(Box::new(crate::plan_replayer::ExtractWorkerSession::new(move || {
-        let domain = sessions.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
-        let mut session = domain.open_system_session().map_err(|error| error.error_string())?;
-        // Go's `kv.WithInternalSourceType(ctx,
-        // kv.InternalTxnStatsForegroundPriority)` around the dump.
-        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
-        Ok(session)
-    })));
+    domain.setup_extract_handle(Box::new(crate::plan_replayer::ExtractWorkerSession::new(
+        move || {
+            let domain = sessions
+                .upgrade()
+                .ok_or_else(|| "the domain is closed".to_owned())?;
+            let mut session = domain
+                .open_system_session()
+                .map_err(|error| error.error_string())?;
+            // Go's `kv.WithInternalSourceType(ctx,
+            // kv.InternalTxnStatsForegroundPriority)` around the dump.
+            session.set_internal_request_source(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
+            Ok(session)
+        },
+    )));
 }
 
 /// The schema image of `snapshot`: the info cache's `load_with_ts` over its
@@ -1794,11 +1893,14 @@ pub fn build_import_query_info_schema(
 
 /// Go `ctx.Value(kv.RequestSourceKey)`: the request source a caller's
 /// context carries.
-pub(super) fn context_request_source(context: &dyn tidb_sqlexec::ExecutionContext) -> Option<&tikv_client::util::RequestSource> {
+pub(super) fn context_request_source(
+    context: &dyn tidb_sqlexec::ExecutionContext,
+) -> Option<&tikv_client::util::RequestSource> {
     let any = context.as_any();
     any.downcast_ref::<tikv_client::trace::TraceContext>()
         .or_else(|| {
-            any.downcast_ref::<tidb_gocontext::Context>().and_then(tidb_kv::trace_context)
+            any.downcast_ref::<tidb_gocontext::Context>()
+                .and_then(tidb_kv::trace_context)
         })
         .and_then(tikv_client::util::request_source_value)
 }
@@ -1809,7 +1911,11 @@ pub(super) fn context_request_source(context: &dyn tidb_sqlexec::ExecutionContex
 pub(super) fn honor_canceled_caller(
     context: &dyn tidb_sqlexec::ExecutionContext,
 ) -> Result<(), tidb_sqlexec::SqlExecError> {
-    match context.as_any().downcast_ref::<tidb_gocontext::Context>().and_then(tidb_gocontext::Context::err) {
+    match context
+        .as_any()
+        .downcast_ref::<tidb_gocontext::Context>()
+        .and_then(tidb_gocontext::Context::err)
+    {
         Some(err) => Err(Box::new(err)),
         None => Ok(()),
     }

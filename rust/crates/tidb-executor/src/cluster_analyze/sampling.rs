@@ -13,15 +13,15 @@
 // limitations under the License.
 
 //! Schema projection for Go master buildAnalyzeSamplingPushdown.
+use super::{AnalyzeError, AnalyzeOptions, AnalyzePlan};
+use crate::dag_request::{begin_embedded_message, delimited_field_size, end_embedded_message};
 use prost::encoding::{encode_varint, WireType};
 use prost::Message;
 use tidb_datatype::{CollationCollator, Datum};
-use super::{AnalyzeError, AnalyzeOptions, AnalyzePlan};
 use tidb_distsql::remote_scan::PushdownScanColumn;
 use tidb_model::table_info::TableInfo;
 use tidb_proto::{analyze_input, tipb};
 use tidb_util::misc::{column_label_size, encode_column_labels};
-use crate::dag_request::{begin_embedded_message, delimited_field_size, end_embedded_message};
 
 pub(super) struct EncodedColumnRequest {
     pub(super) data: Vec<u8>,
@@ -47,9 +47,9 @@ pub fn encode_columns_request(
         use tidb_datatype::FieldTypeCode::{Enum, Set};
         if column.origin_default.is_none()
             && matches!(column.field_type.code(), Enum | Set)
-            && column.field_type.with_elems_visible(|labels| {
-                (1..=MAX_SINGLE_COLUMN_LABELS).contains(&labels.len())
-            })
+            && column
+                .field_type
+                .with_elems_visible(|labels| (1..=MAX_SINGLE_COLUMN_LABELS).contains(&labels.len()))
         {
             return encode_single_labeled_column(build(Vec::new()), column);
         }
@@ -67,9 +67,7 @@ pub fn encode_columns_request(
         encode_columns_with_shared_labels(build(Vec::new()), columns)
     } else if let Some(default_lengths) = small_column_default_lengths(columns) {
         encode_small_columns(build(Vec::new()), columns, &default_lengths)
-    } else if columns.len() >= 32
-        || (!columns.is_empty() && columns.iter().all(is_scalar_column))
-    {
+    } else if columns.len() >= 32 || (!columns.is_empty() && columns.iter().all(is_scalar_column)) {
         encode_columns_in_one_pass(build(Vec::new()), columns)
     } else {
         let mut fields = Vec::with_capacity(columns.len());
@@ -126,7 +124,8 @@ fn encode_columns_in_one_pass(
     // Most fixed column descriptors occupy about 32 bytes on the wire.
     // Patch the enclosing length after writing the columns.
     let columns_length = col_req.encoded_len() + 32 * columns.len();
-    let mut output = Vec::with_capacity(request.encoded_len() + delimited_field_size(columns_length));
+    let mut output =
+        Vec::with_capacity(request.encoded_len() + delimited_field_size(columns_length));
     request.encode_raw(&mut output);
     let body = begin_embedded_message(6, columns_length, &mut output); // AnalyzeReq.col_req
 
@@ -302,8 +301,12 @@ fn scalar_column_wire(
     body = write_column_varint(body, 40, fields.decimal as u64);
     body = write_column_varint(body, 48, fields.flag as u64);
     body[..SCALAR_COLUMN_BOOL_FIELDS_SIZE].copy_from_slice(&[
-        0xa8, 1, u8::from(fields.pk_handle), // ColumnInfo.pk_handle
-        0xb0, 1, u8::from(fields.array), // ColumnInfo.array
+        0xa8,
+        1,
+        u8::from(fields.pk_handle), // ColumnInfo.pk_handle
+        0xb0,
+        1,
+        u8::from(fields.array), // ColumnInfo.array
     ]);
     let length = SCALAR_COLUMN_WIRE_CAPACITY - 2 - body.len() + SCALAR_COLUMN_BOOL_FIELDS_SIZE;
     scratch[0] = (4 << 3) | WireType::LengthDelimited as u8; // AnalyzeColumnsReq.columns_info
@@ -322,8 +325,17 @@ fn write_column_varint(output: &mut [u8], key: u8, value: u64) -> &mut [u8] {
     } else if value >= u64::MAX - 127 {
         // Negative values in -128..=-1 have eight sign-extension groups.
         output[..11].copy_from_slice(&[
-            key, value as u8, 0xff, 0xff, 0xff, 0xff,
-            0xff, 0xff, 0xff, 0xff, 1,
+            key,
+            value as u8,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            0xff,
+            1,
         ]);
         &mut output[11..]
     } else {
@@ -356,7 +368,8 @@ fn encode_columns_with_shared_labels(
         prefix.encoded_len() + tail.encoded_len(),
         |length, (_, _, column, _)| length + delimited_field_size(*column),
     );
-    let mut output = Vec::with_capacity(request.encoded_len() + delimited_field_size(columns_length));
+    let mut output =
+        Vec::with_capacity(request.encoded_len() + delimited_field_size(columns_length));
     request.encode_raw(&mut output);
     let request_length = begin_embedded_message(6, columns_length, &mut output); // AnalyzeReq.col_req
     prefix.encode_raw(&mut output);
@@ -494,8 +507,8 @@ impl SamplingSchema {
         row: &mut Vec<tidb_datatype::Datum>,
         timezone: &tidb_datatype::SessionTimeZone,
     ) -> Result<tidb_kv::Handle, crate::analyze::AnalyzeError> {
-        use tidb_datatype::Datum;
         use crate::analyze::AnalyzeError as Error;
+        use tidb_datatype::Datum;
         if row.len() != self.columns.len() {
             return Err(Error::Unsupported(
                 "ANALYZE sample column count mismatch".to_owned(),
@@ -652,10 +665,7 @@ impl SamplingSchema {
             }),
             ..Default::default()
         })?;
-        Ok(EncodedColumnRequest {
-            data,
-            sample_rate,
-        })
+        Ok(EncodedColumnRequest { data, sample_rate })
     }
 }
 
@@ -794,15 +804,22 @@ pub(crate) fn analyze_table<S>(
     killer: &tidb_sqlkiller::SqlKiller,
     resource_group: &str,
     progress: &(dyn Fn(i64) + Sync),
-    ndv_jobs: Option<(&dyn crate::real_tikv_analyze::AnalyzeJobLifecycle, &crate::real_tikv_analyze::AnalyzeJobSpec)>,
+    ndv_jobs: Option<(
+        &dyn crate::real_tikv_analyze::AnalyzeJobLifecycle,
+        &crate::real_tikv_analyze::AnalyzeJobSpec,
+    )>,
 ) -> Result<super::AnalyzeReport, AnalyzeError>
 where
     S: tidb_store_driver_txn::transaction::StoreClient,
 {
     let cancellation = std::sync::Arc::new(tidb_kv::CancelHandle::default());
     let _cancel_guard = SamplingCancellation::start(killer, cancellation.clone())?;
-    let plan = super::cluster_analyze_plan(table, selected_columns, statement.enable_ddl_analyze_exec_opt)?
-        .with_time_zone(statement.eval_context.session_zone());
+    let plan = super::cluster_analyze_plan(
+        table,
+        selected_columns,
+        statement.enable_ddl_analyze_exec_opt,
+    )?
+    .with_time_zone(statement.eval_context.session_zone());
     let virtuals =
         super::virtual_samples::VirtualSamples::new(table, &plan, &statement.eval_context)?;
     let schema = SamplingSchema::new(table, &plan)?;
@@ -885,7 +902,8 @@ where
         snapshot,
         &plan,
         &schema,
-        collector,        Some(&mem_tracker),
+        collector,
+        Some(&mem_tracker),
     )
 }
 
@@ -904,7 +922,10 @@ fn handle_ndv_for_special_indexes<S>(
     timeout: std::time::Duration,
     cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     resource_group: &str,
-    ndv_jobs: Option<(&dyn crate::real_tikv_analyze::AnalyzeJobLifecycle, &crate::real_tikv_analyze::AnalyzeJobSpec)>,
+    ndv_jobs: Option<(
+        &dyn crate::real_tikv_analyze::AnalyzeJobLifecycle,
+        &crate::real_tikv_analyze::AnalyzeJobSpec,
+    )>,
 ) -> Result<Vec<(usize, i64, tidb_stats::FmSketch)>, AnalyzeError>
 where
     S: tidb_store_driver_txn::transaction::StoreClient,
@@ -940,15 +961,23 @@ where
             })
         })
         .collect::<Vec<_>>();
-    let finished = (0..special_indexes.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect::<Vec<_>>();
+    let finished = (0..special_indexes.len())
+        .map(|_| std::sync::atomic::AtomicBool::new(false))
+        .collect::<Vec<_>>();
     let finish = |task: usize, failure: Option<&str>| {
         if let (Some(job), Some((lifecycle, _))) = (&jobs[task], ndv_jobs) {
             if !finished[task].swap(true, std::sync::atomic::Ordering::SeqCst) {
-                job.finish(lifecycle, failure, crate::real_tikv_analyze::AnalyzeJobKind::Table);
+                job.finish(
+                    lifecycle,
+                    failure,
+                    crate::real_tikv_analyze::AnalyzeJobKind::Table,
+                );
             }
         }
     };
-    let workers = statement.sampling_stats_concurrency.clamp(1, special_indexes.len());
+    let workers = statement
+        .sampling_stats_concurrency
+        .clamp(1, special_indexes.len());
     let (task_tx, task_rx) = crossbeam_channel::bounded::<usize>(special_indexes.len());
     for task in 0..special_indexes.len() {
         let _ = task_tx.send(task);
@@ -959,7 +988,8 @@ where
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let task_rx = task_rx.clone();
-            let (results, failure, cancellation, jobs, finish) = (&results, &failure, cancellation.clone(), &jobs, &finish);
+            let (results, failure, cancellation, jobs, finish) =
+                (&results, &failure, cancellation.clone(), &jobs, &finish);
             scope.spawn(tidb_cpuprofile::labels::inherit(move || {
                 // Go `subIndexWorkerForNDV`.
                 for task in task_rx.iter() {
@@ -968,7 +998,9 @@ where
                     }
                     let (position, index) = special_indexes[task];
                     let primary = table.is_common_handle
-                        && table.get_primary_key().is_some_and(|primary| primary.read().id == index.id);
+                        && table
+                            .get_primary_key()
+                            .is_some_and(|primary| primary.read().id == index.id);
                     // Go `buildSubIndexJobForSpecialIndex`.
                     let exec = crate::analyze_idx::AnalyzeIndexExec {
                         opener,
@@ -1003,7 +1035,10 @@ where
                         }
                         Err(error) => {
                             finish(task, Some(&error.to_string()));
-                            failure.lock().expect("special index NDV failure").get_or_insert(error);
+                            failure
+                                .lock()
+                                .expect("special index NDV failure")
+                                .get_or_insert(error);
                             return;
                         }
                     }
@@ -1035,11 +1070,16 @@ pub(super) fn finish_samples(
 ) -> Result<super::AnalyzeReport, AnalyzeError> {
     let run = crate::analyze::AnalyzeRun::start(plan, &statement.options, realtime_count)?;
     let timezone = statement.eval_context.session_zone();
-    let analyzed = run.finish_collector(collector, statement.sampling_stats_concurrency, mem_tracker, |row| {
-        let handle = schema.decode_handle(row, &timezone)?;
-        virtuals.materialize(row, &statement.eval_context)?;
-        Ok(handle)
-    })?;
+    let analyzed = run.finish_collector(
+        collector,
+        statement.sampling_stats_concurrency,
+        mem_tracker,
+        |row| {
+            let handle = schema.decode_handle(row, &timezone)?;
+            virtuals.materialize(row, &statement.eval_context)?;
+            Ok(handle)
+        },
+    )?;
     Ok(super::report_from_analyzed(analyzed, physical_id, snapshot))
 }
 
@@ -1185,9 +1225,21 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
             let task_canceled = &task_canceled;
             scope.spawn(tidb_cpuprofile::labels::inherit(move || {
                 let merged = crate::analyze::panic_recovery::recover_analyze_panic(|| {
-                    sub_merge_worker(&merge_task_rx, schema, plan, policy, progress, mem_tracker, index)
+                    sub_merge_worker(
+                        &merge_task_rx,
+                        schema,
+                        plan,
+                        policy,
+                        progress,
+                        mem_tracker,
+                        index,
+                    )
                 })
-                .unwrap_or_else(|panic| Err(AnalyzeError::unsupported(panic.rendered_message().to_owned())));
+                .unwrap_or_else(|panic| {
+                    Err(AnalyzeError::unsupported(
+                        panic.rendered_message().to_owned(),
+                    ))
+                });
                 if merged.is_err() {
                     task_canceled.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -1206,14 +1258,16 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
                         let old_root_size = root.go_mem_size();
                         let collector_size = collector.go_mem_size();
                         root.merge(collector);
-                        let _ = mem_tracker.consume(root.go_mem_size() - old_root_size - collector_size);
+                        let _ = mem_tracker
+                            .consume(root.go_mem_size() - old_root_size - collector_size);
                     }
                     Err(error) => err = Some(error),
                 }
             }
             err.map_or(Ok(root), Err)
         }));
-        let read = read_data_and_send_task(result, &merge_task_tx, &task_canceled, killer, mem_tracker);
+        let read =
+            read_data_and_send_task(result, &merge_task_tx, &task_canceled, killer, mem_tracker);
         drop(merge_task_tx);
         let merged = root_merge
             .join()
@@ -1242,14 +1296,19 @@ fn read_data_and_send_task<R: tidb_distsql::query_runtime::QueryResponse>(
 ) -> Result<(), AnalyzeError> {
     loop {
         if let Some(error) = killer.handle_signal() {
-            return Err(AnalyzeError::Compute(crate::analyze::AnalyzeError::Execution(Box::new(
-                crate::DriverError::Mysql(tidb_terror::MysqlError::from_terror(&error)),
-            ))));
+            return Err(AnalyzeError::Compute(
+                crate::analyze::AnalyzeError::Execution(Box::new(crate::DriverError::Mysql(
+                    tidb_terror::MysqlError::from_terror(&error),
+                ))),
+            ));
         }
         if task_canceled.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
-        let Some(data) = result.next_raw().map_err(|e| AnalyzeError::unsupported(e.to_string()))? else {
+        let Some(data) = result
+            .next_raw()
+            .map_err(|e| AnalyzeError::unsupported(e.to_string()))?
+        else {
             return Ok(());
         };
         let data_size = data.capacity() as i64;
@@ -1275,7 +1334,11 @@ fn sub_merge_worker(
 ) -> Result<tidb_stats::row_sample_collector::RowSampleCollector, AnalyzeError> {
     use prost::Message;
     use tidb_stats::row_sample_collector::RowSampleCollector;
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockAnalyzeSamplingMergeWorkerPanic").is_some() {
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/executor/mockAnalyzeSamplingMergeWorkerPanic",
+    )
+    .is_some()
+    {
         panic!("failpoint triggered");
     }
     let error = |e: String| AnalyzeError::unsupported(e);
@@ -1300,7 +1363,9 @@ fn sub_merge_worker(
         let release_inflight = || mem_tracker.release(inflight_data_size + inflight_resp_size);
         let Some(raw) = response.row_collector else {
             release_inflight();
-            return Err(error("TiKV ANALYZE response has no row collector".to_owned()));
+            return Err(error(
+                "TiKV ANALYZE response has no row collector".to_owned(),
+            ));
         };
         let projected = match schema.project_collector(plan, raw) {
             Ok(projected) => projected,
@@ -1315,7 +1380,6 @@ fn sub_merge_worker(
     }
     Ok(ret_collector)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -1373,7 +1437,19 @@ mod tests {
     fn wide_column_request_preserves_field_variants_and_repairs_the_envelope_length() {
         use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 
-        let boundaries = [i64::MIN, -16_385, -129, -128, -1, 0, 127, 128, 16_383, 16_384, i64::MAX];
+        let boundaries = [
+            i64::MIN,
+            -16_385,
+            -129,
+            -128,
+            -1,
+            0,
+            127,
+            128,
+            16_383,
+            16_384,
+            i64::MAX,
+        ];
         let mut columns: Vec<_> = (0..64)
             .map(|index| PushdownScanColumn {
                 id: boundaries[index % boundaries.len()],
@@ -1451,7 +1527,9 @@ mod tests {
             .unwrap()
             .columns_info
             .extend(columns.iter().map(|column| {
-                crate::dag_request::column_into_pb(crate::cop_reader::column_to_proto(column).unwrap())
+                crate::dag_request::column_into_pb(
+                    crate::cop_reader::column_to_proto(column).unwrap(),
+                )
             }));
         let encoded = encode_columns_request(columns, |additional| {
             let mut request = template;
@@ -1462,9 +1540,13 @@ mod tests {
                 .columns_info
                 .extend(additional);
             request
-        }).unwrap();
+        })
+        .unwrap();
         assert_eq!(encoded, expected.encode_to_vec());
-        assert_eq!(tipb::AnalyzeReq::decode(encoded.as_slice()).unwrap(), expected);
+        assert_eq!(
+            tipb::AnalyzeReq::decode(encoded.as_slice()).unwrap(),
+            expected
+        );
     }
 
     /// Go `EncodeIndexKey` over `FullNotNullRange`/`NullRange` (single

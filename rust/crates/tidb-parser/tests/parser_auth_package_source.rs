@@ -15,7 +15,6 @@
 //! Behavioral cases from `pkg/parser/auth`. Benchmark timing obligations
 //! are separate from these correctness tests.
 
-use tidb_parser_format::{RestoreCtx, RestoreFlags};
 use tidb_mysql::{AuthCachingSha2Password, AuthTiDBSM3Password};
 use tidb_parser::auth::{
     check_hashing_password, check_hashing_password_bytes, check_scrambled_password,
@@ -23,6 +22,7 @@ use tidb_parser::auth::{
     new_hash_password_bytes, sha1_hash, sm3_hash, AuthError, RoleIdentity, Sm3, UserIdentity,
     HOST_NAME_MAX_LENGTH, USER_NAME_MAX_LENGTH,
 };
+use tidb_parser_format::{RestoreCtx, RestoreFlags};
 
 fn hex_decode(text: &str) -> Vec<u8> {
     let encoded = format!("*{text}");
@@ -126,11 +126,7 @@ fn test_check_sha_password_short() {
     let mut zero_iterations = b"$A$000$".to_vec();
     zero_iterations.extend_from_slice(&[b'x'; 63]);
     assert_eq!(
-        check_hashing_password(
-            &zero_iterations,
-            "not_foobar",
-            AuthCachingSha2Password,
-        ),
+        check_hashing_password(&zero_iterations, "not_foobar", AuthCachingSha2Password,),
         Err(AuthError::Iterations)
     );
 }

@@ -20,9 +20,9 @@
 
 use tidb_terror::MysqlError;
 
+use tidb_expr::EvalErrorSql;
 use tidb_hack::GoToLower;
 use tidb_model::RegionSplitPolicy;
-use tidb_expr::EvalErrorSql;
 
 /// Which keyspace a split clause names.
 #[derive(Clone, Copy, Debug)]
@@ -60,9 +60,8 @@ pub fn normalize_split_policy(
     let table_level = matches!(target, SplitPolicyTarget::Table);
     if tb_info.has_clustered_index() && primary_key {
         return Err(MysqlError::from_terror(
-            &tidb_dbterror::ERR_FORBIDDEN_DDL.gen_with_stack_by_args(&[
-                "SPLIT PRIMARY is only for non-clustered table".into(),
-            ]),
+            &tidb_dbterror::ERR_FORBIDDEN_DDL
+                .gen_with_stack_by_args(&["SPLIT PRIMARY is only for non-clustered table".into()]),
         ));
     }
     let (lower, upper, regions) = match option {
@@ -98,20 +97,27 @@ pub fn normalize_split_policy(
     };
     if bound_cols.len() != upper.len() || bound_cols.len() != lower.len() {
         return Err(MysqlError::from_terror(
-            &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES
-                .gen_with_stack_by_args(&[
-                    "length of index columns and split values differ".into()
-                ]),
+            &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES.gen_with_stack_by_args(&[
+                "length of index columns and split values differ".into(),
+            ]),
         ));
     }
     let loc = timeutil_location(location);
     let expr_ctx = split_policy_expr_ctx(&loc);
     let policy = RegionSplitPolicy {
         lower: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(normalize_split_policy_bounds(
-            &expr_ctx, location, lower, &bound_cols, table_level,
+            &expr_ctx,
+            location,
+            lower,
+            &bound_cols,
+            table_level,
         )?),
         upper: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(normalize_split_policy_bounds(
-            &expr_ctx, location, upper, &bound_cols, table_level,
+            &expr_ctx,
+            location,
+            upper,
+            &bound_cols,
+            table_level,
         )?),
         regions,
         time_zone: tidb_timeutil::zone_name(&loc),
@@ -149,8 +155,11 @@ fn normalize_split_policy_bounds(
             let converted = convert_in(expr_ctx, location, &value, &bound_col)?;
             if reject_null && converted.is_null() {
                 return Err(MysqlError::from_terror(
-                    &tidb_plannererrors::ERR_BAD_NULL
-                        .gen_with_stack_by_args(&[bound_col.name.original().to_owned().into()]),
+                    &tidb_plannererrors::ERR_BAD_NULL.gen_with_stack_by_args(&[bound_col
+                        .name
+                        .original()
+                        .to_owned()
+                        .into()]),
                 ));
             }
             Ok(expr.restore_with_flags(tidb_parser_format::RestoreFlags::DEFAULT))
@@ -273,10 +282,12 @@ fn timeutil_location(zone: &tidb_datatype::SessionTimeZone) -> tidb_timeutil::Ti
     match zone {
         tidb_datatype::SessionTimeZone::Local => tidb_timeutil::TimeZone::Local,
         tidb_datatype::SessionTimeZone::Named(zone) => tidb_timeutil::TimeZone::Named(*zone),
-        tidb_datatype::SessionTimeZone::Fixed { name, offset_secs } => tidb_timeutil::TimeZone::Fixed {
-            name: name.clone(),
-            offset_secs: *offset_secs,
-        },
+        tidb_datatype::SessionTimeZone::Fixed { name, offset_secs } => {
+            tidb_timeutil::TimeZone::Fixed {
+                name: name.clone(),
+                offset_secs: *offset_secs,
+            }
+        }
     }
 }
 

@@ -29,8 +29,8 @@ use tidb_expr::simple_expr::{extract_columns_from_expressions, extract_cor_colum
 use crate::BaseLogicalPlan;
 use tidb_planner_property::stats_info::StatsInfo;
 
-pub use tidb_planner_core_cost::SELECTION_FACTOR;
 use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+pub use tidb_planner_core_cost::SELECTION_FACTOR;
 
 /// Go `logicalop.LogicalSelection` (`logical_selection.go:38`).
 #[derive(Clone, Debug, Default)]
@@ -154,7 +154,10 @@ impl LogicalSelection {
             .map(|column| column.unique_id)
             .collect::<std::collections::BTreeSet<_>>();
         self.base
-            .set_max_one_row(tidb_planner_core_rule_util::check_max_one_row_cond(&eq_col_ids, child));
+            .set_max_one_row(tidb_planner_core_rule_util::check_max_one_row_cond(
+                &eq_col_ids,
+                child,
+            ));
     }
 
     /// The columns this filter equates to a constant or a correlated column,
@@ -241,7 +244,9 @@ pub fn is_valid_compare_constant_predicate(candidate: &Expression) -> bool {
     let Expression::ScalarFunction(function) = candidate else {
         return false;
     };
-    let collation = |field_type: Option<&tidb_datatype::FieldType>| field_type.map(|field_type| field_type.collation_name().to_owned());
+    let collation = |field_type: Option<&tidb_datatype::FieldType>| {
+        field_type.map(|field_type| field_type.collation_name().to_owned())
+    };
     let args = function.get_args();
     match function.func_name.lowercase() {
         "in" => {

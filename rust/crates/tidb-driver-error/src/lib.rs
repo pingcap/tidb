@@ -30,7 +30,6 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-
 mod driver_error;
 mod exec;
 pub mod panic_recovery;
@@ -89,20 +88,20 @@ impl DriverError {
     #[must_use]
     pub fn to_mysql_error(self) -> MysqlError {
         match self {
-        DriverError::Mysql(error) => error,
+            DriverError::Mysql(error) => error,
 
-        DriverError::Unsupported(message) => MysqlError::unknown(message),
+            DriverError::Unsupported(message) => MysqlError::unknown(message),
 
-        // Every execution and evaluation failure, one arm each, in `exec`.
-        DriverError::Exec(error) => exec::to_mysql_error(error),
+            // Every execution and evaluation failure, one arm each, in `exec`.
+            DriverError::Exec(error) => exec::to_mysql_error(error),
 
             DriverError::MemTableRetrievalNeeded => MysqlError::unknown(
                 "a memory table was read without its rows being retrieved".to_owned(),
             ),
 
-DriverError::CatalogPoisoned => {
-            MysqlError::unknown("the shared catalog is unusable after a failed statement")
-        }
+            DriverError::CatalogPoisoned => {
+                MysqlError::unknown("the shared catalog is unusable after a failed statement")
+            }
         }
     }
 }
@@ -119,7 +118,10 @@ mod source_tests {
 
     #[test]
     fn region_unavailable_uses_tidb_error_code() {
-        let error = DriverError::from(tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE.gen_with_stack_by_args(&[])).to_mysql_error();
+        let error = DriverError::from(
+            tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE.gen_with_stack_by_args(&[]),
+        )
+        .to_mysql_error();
         assert_eq!(error.code, tidb_errno::errcode::ErrRegionUnavailable);
         assert_eq!(error.state, *b"HY000");
         assert_eq!(error.message, "Region is unavailable");
@@ -132,14 +134,13 @@ mod source_tests {
     }
 }
 
-
 // The lower layers' errors, lifted into the executor's.
 
-use tidb_variable::mem_quota::KillStop;
 use tidb_kv::storage::StorageError;
 use tidb_table::column::{CastError, ColumnError};
 use tidb_table::generated_column::GenerationError;
 use tidb_table::tables::KvTableError;
+use tidb_variable::mem_quota::KillStop;
 
 /// The SQL layer's view of a storage failure (Go `ToSQLError`): an error
 /// with a TiDB identity keeps it; any other is a 1105 carrying its text.
@@ -187,9 +188,11 @@ impl From<CastError> for DriverError {
 impl From<ColumnError> for DriverError {
     fn from(error: ColumnError) -> Self {
         match error {
-            ColumnError::ColumnCannotBeNull(column) => tidb_table::table_errors::ERR_COLUMN_CANT_NULL
-                .gen_with_stack_by_args(&[column.into()])
-                .into(),
+            ColumnError::ColumnCannotBeNull(column) => {
+                tidb_table::table_errors::ERR_COLUMN_CANT_NULL
+                    .gen_with_stack_by_args(&[column.into()])
+                    .into()
+            }
             ColumnError::NoDefaultForField(field) => tidb_table::table_errors::ERR_NO_DEFAULT_VALUE
                 .gen_with_stack_by_args(&[field.into()])
                 .into(),
@@ -228,5 +231,7 @@ mod go_error_identity_tests;
 /// A SQL executor's failure as the statement error it carries, or Go's
 /// unknown error naming any other.
 pub fn sql_exec_driver_error(error: tidb_sqlexec::SqlExecError) -> DriverError {
-    DriverError::Mysql(tidb_store_driver_error::sql_query_error::mysql_error_of(error))
+    DriverError::Mysql(tidb_store_driver_error::sql_query_error::mysql_error_of(
+        error,
+    ))
 }

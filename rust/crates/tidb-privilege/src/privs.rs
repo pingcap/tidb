@@ -202,8 +202,9 @@ impl PrivilegeTypeExt for PrivilegeType {
 /// expands itself. `GRANT OPTION` resolves like any other privilege.
 #[must_use]
 pub fn privilege_from_grant_name(name: &str) -> Option<PrivilegeType> {
-    tidb_mysql::privilege_from_grant_name(name)
-        .filter(|privilege| *privilege != tidb_mysql::AllPriv && *privilege != tidb_mysql::UsagePriv)
+    tidb_mysql::privilege_from_grant_name(name).filter(|privilege| {
+        *privilege != tidb_mysql::AllPriv && *privilege != tidb_mysql::UsagePriv
+    })
 }
 
 /// The mask with every privilege in [`tidb_mysql::ALL_DB_PRIVS`] set -- what
@@ -271,7 +272,12 @@ fn dynamic_privs() -> &'static std::sync::Mutex<Vec<String>> {
     static DYNAMIC_PRIVS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
         std::sync::OnceLock::new();
     DYNAMIC_PRIVS.get_or_init(|| {
-        std::sync::Mutex::new(BUILTIN_DYNAMIC_PRIVS.iter().map(|name| (*name).to_owned()).collect())
+        std::sync::Mutex::new(
+            BUILTIN_DYNAMIC_PRIVS
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect(),
+        )
     })
 }
 
@@ -334,4 +340,3 @@ pub fn remove_dynamic_privilege(priv_name: &str) -> bool {
         None => false,
     }
 }
-

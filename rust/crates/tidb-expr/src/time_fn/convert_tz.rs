@@ -41,7 +41,7 @@ use chrono::{
 };
 use chrono_tz::Tz;
 use regex::Regex;
-use tidb_datatype::{Time, TimeType, core_time_from_datetime};
+use tidb_datatype::{core_time_from_datetime, Time, TimeType};
 
 use super::calendar::{parse_date_ymd, parse_time_with_fraction};
 use crate::coerce::coerce_str;

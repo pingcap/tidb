@@ -15,9 +15,9 @@
 //! Go `pkg/server/internal/column/convert.go`: `ConvertColumnInfo`, the wire
 //! column definition of a resolved result field.
 
-use tidb_datatype::FieldTypeCode;
 use tidb_charset::Charset;
 use tidb_charset::Collation;
+use tidb_datatype::FieldTypeCode;
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata, NOT_FIXED_DEC};
 use tidb_server_internal_column::ColumnInfo;
 use tidb_server_internal_column::TYPE_VAR_STRING;
@@ -165,9 +165,11 @@ fn default_field_length(code: FieldTypeCode) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use tidb_charset::Collation;
     use tidb_datatype::FieldTypeCode;
-use tidb_charset::Collation;
-    use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata, NOT_FIXED_DEC, UNSIGNED_FLAG};
+    use tidb_executor::adapter::{
+        ResultFieldMetadata, ResultFieldTypeMetadata, NOT_FIXED_DEC, UNSIGNED_FLAG,
+    };
     use tidb_server_internal_column::TYPE_VAR_STRING;
 
     use super::convert_column_info;

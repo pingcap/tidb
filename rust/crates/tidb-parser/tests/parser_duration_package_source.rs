@@ -31,10 +31,7 @@ fn test_parse_duration() {
         ("1d100h", DAY_NANOS + 100 * HOUR_NANOS),
         ("1.5d", 36 * HOUR_NANOS),
         ("1d1.5h", DAY_NANOS + HOUR_NANOS + 30 * MINUTE_NANOS),
-        (
-            "1d3.555h",
-            DAY_NANOS + (3.555 * HOUR_NANOS as f64) as i64,
-        ),
+        ("1d3.555h", DAY_NANOS + (3.555 * HOUR_NANOS as f64) as i64),
     ] {
         assert_eq!(parse_config_duration(source).unwrap(), expected, "{source}");
     }

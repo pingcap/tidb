@@ -105,13 +105,16 @@ impl Filter {
             let ([schema], [table]) = (rules.do_dbs.as_slice(), rules.do_tables.as_slice()) else {
                 return false;
             };
-            !schema.starts_with('~') && *schema == table.schema
-                && rules.ignore_dbs.is_empty() && rules.ignore_tables.is_empty()
+            !schema.starts_with('~')
+                && *schema == table.schema
+                && rules.ignore_dbs.is_empty()
+                && rules.ignore_tables.is_empty()
         });
         let literal_schema_allow = rules.as_ref().is_some_and(|rules| {
-            let [schema] = rules.do_dbs.as_slice() else { return false };
-            schema.is_ascii() && !schema.starts_with('~')
-                && !schema.contains(['*', '?', '[', '`'])
+            let [schema] = rules.do_dbs.as_slice() else {
+                return false;
+            };
+            schema.is_ascii() && !schema.starts_with('~') && !schema.contains(['*', '?', '[', '`'])
         });
         Ok(Filter {
             selector,
@@ -205,7 +208,9 @@ impl Filter {
 
     fn normalize_name<'a>(&self, name: &'a str) -> Cow<'a, str> {
         if self.case_sensitive
-            || name.bytes().all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
+            || name
+                .bytes()
+                .all(|byte| byte.is_ascii() && !byte.is_ascii_uppercase())
         {
             Cow::Borrowed(name)
         } else {
@@ -219,9 +224,7 @@ impl Filter {
             if !self.match_db(&rules.do_dbs, schema, true) {
                 return false;
             }
-        } else if !rules.ignore_dbs.is_empty()
-            && self.match_db(&rules.ignore_dbs, schema, false)
-        {
+        } else if !rules.ignore_dbs.is_empty() && self.match_db(&rules.ignore_dbs, schema, false) {
             return false;
         }
         true
@@ -296,10 +299,7 @@ impl Filter {
                     return true;
                 }
             }
-            let rule_set = self
-                .selector
-                .match_rules(schema, "")
-                .unwrap_or_default();
+            let rule_set = self.selector.match_rules(schema, "").unwrap_or_default();
             for r in &rule_set {
                 if r.kind == RuleKind::TblOnlyDbPart
                     && r.is_allow_list == is_allow_check

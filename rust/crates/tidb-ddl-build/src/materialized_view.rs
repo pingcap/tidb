@@ -17,13 +17,13 @@
 //! schedule and alert clauses it stores.
 
 use tidb_ast::{
-    ColumnDef, ColumnType, CreateMaterializedViewLogStmt, CreateTableStmt, CreateTableTemporary, Expr,
-    MLogAccumulationAlertClause, MLogPurgeClause,
+    ColumnDef, ColumnType, CreateMaterializedViewLogStmt, CreateTableStmt, CreateTableTemporary,
+    Expr, MLogAccumulationAlertClause, MLogPurgeClause,
 };
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_model::table::{
-    materialized_view_log_table_name, MaterializedViewLogInfo, MATERIALIZED_VIEW_LOG_DML_TYPE_COLUMN_NAME,
-    MATERIALIZED_VIEW_LOG_OLD_NEW_COLUMN_NAME,
+    materialized_view_log_table_name, MaterializedViewLogInfo,
+    MATERIALIZED_VIEW_LOG_DML_TYPE_COLUMN_NAME, MATERIALIZED_VIEW_LOG_OLD_NEW_COLUMN_NAME,
 };
 use tidb_model::{ColumnInfo, GoShared, TableInfo};
 use tidb_terror::MysqlError;
@@ -111,7 +111,8 @@ pub fn set_mlog_added_column_origin_default(col: &mut ColumnInfo) -> Result<(), 
     if !col.get_origin_default_value().is_nil() {
         return Ok(());
     }
-    crate::table_info_build::stamp_origin_default_without_session(col).map_err(|error| error.to_mysql_error())
+    crate::table_info_build::stamp_origin_default_without_session(col)
+        .map_err(|error| error.to_mysql_error())
 }
 
 /// Go `useSingleSpaceDefaultForMLogStringColumn`.
@@ -140,8 +141,9 @@ pub fn sync_mlog_columns_after_add_column(info: &mut TableInfo) {
         .iter_deref()
         .filter_map(|column| {
             let column = column.read();
-            (column.state == tidb_model::SchemaState::PUBLIC && !is_mlog_meta_column_name(column.name.lowercase()))
-                .then(|| column.name.clone())
+            (column.state == tidb_model::SchemaState::PUBLIC
+                && !is_mlog_meta_column_name(column.name.lowercase()))
+            .then(|| column.name.clone())
         })
         .collect();
     log.write().columns = tracked.into();
@@ -150,7 +152,8 @@ pub fn sync_mlog_columns_after_add_column(info: &mut TableInfo) {
 /// Go `isMLogMetaColumnName`.
 fn is_mlog_meta_column_name(name: &str) -> bool {
     name == tidb_hack::go_to_lower(tidb_model::table::MATERIALIZED_VIEW_LOG_DML_TYPE_COLUMN_NAME)
-        || name == tidb_hack::go_to_lower(tidb_model::table::MATERIALIZED_VIEW_LOG_OLD_NEW_COLUMN_NAME)
+        || name
+            == tidb_hack::go_to_lower(tidb_model::table::MATERIALIZED_VIEW_LOG_OLD_NEW_COLUMN_NAME)
 }
 
 /// Go `checkMaterializedViewLogColumnSupportedForOp`.
@@ -158,13 +161,22 @@ fn is_mlog_meta_column_name(name: &str) -> bool {
 /// # Errors
 ///
 /// A JSON column, or a BLOB column of the binary charset.
-pub fn check_materialized_view_log_column_supported_for_op(operation: &str, col: &ColumnInfo) -> Result<(), MysqlError> {
+pub fn check_materialized_view_log_column_supported_for_op(
+    operation: &str,
+    col: &ColumnInfo,
+) -> Result<(), MysqlError> {
     let code = col.field_type.code();
     if code == FieldTypeCode::Json {
-        return Err(unsupported(format!("{operation} does not support JSON column {}", col.name.original())));
+        return Err(unsupported(format!(
+            "{operation} does not support JSON column {}",
+            col.name.original()
+        )));
     }
     if code.is_type_blob() && col.field_type.charset_name() == "binary" {
-        return Err(unsupported(format!("{operation} does not support BLOB column {}", col.name.original())));
+        return Err(unsupported(format!(
+            "{operation} does not support BLOB column {}",
+            col.name.original()
+        )));
     }
     Ok(())
 }
@@ -183,7 +195,8 @@ pub fn check_materialized_view_log_column_supported(col: &ColumnInfo) -> Result<
 #[must_use]
 pub fn restore_node_to_canonical_sql(expr: &Expr) -> String {
     expr.restore_with_flags(
-        tidb_parser_format::RestoreFlags::DEFAULT | tidb_parser_format::RestoreFlags::STRING_WITHOUT_CHARSET,
+        tidb_parser_format::RestoreFlags::DEFAULT
+            | tidb_parser_format::RestoreFlags::STRING_WITHOUT_CHARSET,
     )
 }
 
@@ -200,13 +213,22 @@ pub fn build_and_validate_mview_schedule_expr(
     clause: &str,
 ) -> Result<String, MysqlError> {
     let sql = restore_node_to_canonical_sql(expr);
-    let built = tidb_expr::simple_expr::build_simple_expr(ctx, expr, &tidb_expr::simple_expr::BuildOptions::default())
-        .map_err(|error| MysqlError::unknown(error.to_string()))?;
+    let built = tidb_expr::simple_expr::build_simple_expr(
+        ctx,
+        expr,
+        &tidb_expr::simple_expr::BuildOptions::default(),
+    )
+    .map_err(|error| MysqlError::unknown(error.to_string()))?;
     let Some(field_type) = built.static_type() else {
-        return Err(MysqlError::unknown(format!("failed to infer expression type for {clause}")));
+        return Err(MysqlError::unknown(format!(
+            "failed to infer expression type for {clause}"
+        )));
     };
     let code = field_type.code();
-    if !matches!(code, FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp) {
+    if !matches!(
+        code,
+        FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp
+    ) {
         return Err(unsupported(format!(
             "{clause} expression must return DATE/DATETIME/TIMESTAMP, but got {}",
             tidb_datatype::type_str(code)
@@ -221,13 +243,18 @@ pub fn build_and_validate_mview_schedule_expr(
 /// # Errors
 ///
 /// A negative row count.
-pub fn build_mlog_accumulation_alert_rows(alert: Option<&MLogAccumulationAlertClause>) -> Result<Option<u64>, MysqlError> {
+pub fn build_mlog_accumulation_alert_rows(
+    alert: Option<&MLogAccumulationAlertClause>,
+) -> Result<Option<u64>, MysqlError> {
     let Some(alert) = alert else {
         return Ok(None);
     };
-    u64::try_from(alert.rows)
-        .map(Some)
-        .map_err(|_| MysqlError::unknown(format!("invalid ALERT ROWS value: {} (must be non-negative)", alert.rows)))
+    u64::try_from(alert.rows).map(Some).map_err(|_| {
+        MysqlError::unknown(format!(
+            "invalid ALERT ROWS value: {} (must be non-negative)",
+            alert.rows
+        ))
+    })
 }
 
 /// Go `buildMLogPurgeMeta`: the purge method and schedule an ALTER
@@ -244,7 +271,9 @@ pub fn build_mlog_purge_meta(
         return Ok(Default::default());
     };
     if purge.immediate {
-        return Err(unsupported("PURGE IMMEDIATE is not supported for ALTER MATERIALIZED VIEW LOG".to_owned()));
+        return Err(unsupported(
+            "PURGE IMMEDIATE is not supported for ALTER MATERIALIZED VIEW LOG".to_owned(),
+        ));
     }
     let start_with = match &purge.start_with {
         Some(expr) => build_and_validate_mview_schedule_expr(ctx, expr, "PURGE START WITH")?,
@@ -273,7 +302,9 @@ pub fn build_mview_refresh_meta(
     match refresh.method {
         tidb_ast::MViewRefreshMethod::Fast => {
             let start_with = match &refresh.start_with {
-                Some(expr) => build_and_validate_mview_schedule_expr(ctx, expr, "REFRESH START WITH")?,
+                Some(expr) => {
+                    build_and_validate_mview_schedule_expr(ctx, expr, "REFRESH START WITH")?
+                }
                 None => String::new(),
             };
             let next = match &refresh.next {
@@ -300,7 +331,9 @@ fn go_quote(text: &str) -> String {
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
             '\u{b}' => out.push_str("\\v"),
-            ch if (ch as u32) < 0x20 || ch as u32 == 0x7f => out.push_str(&format!("\\x{:02x}", ch as u32)),
+            ch if (ch as u32) < 0x20 || ch as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", ch as u32))
+            }
             ch => out.push(ch),
         }
     }
@@ -333,16 +366,24 @@ pub fn parse_mview_attributes(attrs: &str) -> Result<(i64, i64, bool), MysqlErro
     for raw in attrs.split(',') {
         let kv = raw.trim();
         if kv.is_empty() {
-            return Err(plain("invalid ATTRIBUTES format: empty key-value pair".to_owned()));
+            return Err(plain(
+                "invalid ATTRIBUTES format: empty key-value pair".to_owned(),
+            ));
         }
         let pos = kv.find('=');
         let Some(pos) = pos.filter(|&pos| pos > 0 && pos < kv.len() - 1) else {
-            return Err(plain(format!("invalid ATTRIBUTES format: {}", go_quote(kv))));
+            return Err(plain(format!(
+                "invalid ATTRIBUTES format: {}",
+                go_quote(kv)
+            )));
         };
         let key = tidb_hack::go_to_lower(kv[..pos].trim());
         let value = kv[pos + 1..].trim();
         if key.is_empty() || value.is_empty() {
-            return Err(plain(format!("invalid ATTRIBUTES format: {}", go_quote(kv))));
+            return Err(plain(format!(
+                "invalid ATTRIBUTES format: {}",
+                go_quote(kv)
+            )));
         }
         if seen.contains(&key) {
             return Err(plain(format!("duplicate ATTRIBUTES key: {key}")));
@@ -396,8 +437,11 @@ pub fn build_mview_import_into_options(
     }
     if !import_disk_quota.is_empty() {
         options.push(
-            tidb_sqlescape::escape_sql_text("disk_quota=%?", &[tidb_sqlescape::SqlArg::String(import_disk_quota.as_bytes())])
-                .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?,
+            tidb_sqlescape::escape_sql_text(
+                "disk_quota=%?",
+                &[tidb_sqlescape::SqlArg::String(import_disk_quota.as_bytes())],
+            )
+            .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?,
         );
     }
     Ok(options)
@@ -424,7 +468,8 @@ pub fn build_materialized_view_log_table_info(
     enable_check_constraint: bool,
 ) -> Refusal<TableInfo> {
     let mlog_name = materialized_view_log_table_name(&base.name);
-    crate::check_too_long_identifier(mlog_name.original()).map_err(DdlAdmissionError::from_mysql_error)?;
+    crate::check_too_long_identifier(mlog_name.original())
+        .map_err(DdlAdmissionError::from_mysql_error)?;
 
     let base_name = stmt.table.last().map_or("", String::as_str);
     let mut seen = std::collections::HashSet::new();
@@ -435,7 +480,8 @@ pub fn build_materialized_view_log_table_info(
         let lower = tidb_hack::go_to_lower(col);
         let column_exists = || {
             DdlAdmissionError::from_terror(
-                &tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS.gen_with_stack_by_args(&[col.clone().into()]),
+                &tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
+                    .gen_with_stack_by_args(&[col.clone().into()]),
             )
         };
         if !seen.insert(lower.clone()) {
@@ -446,20 +492,33 @@ pub fn build_materialized_view_log_table_info(
         {
             return Err(column_exists());
         }
-        let Some(base_col) = base.columns.iter_deref().find(|c| c.read().name.lowercase() == lower) else {
+        let Some(base_col) = base
+            .columns
+            .iter_deref()
+            .find(|c| c.read().name.lowercase() == lower)
+        else {
             return Err(DdlAdmissionError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
                     .gen_with_stack_by_args(&[col.clone().into(), base_name.to_owned().into()]),
             ));
         };
         let base_col = base_col.read();
-        check_materialized_view_log_column_supported(&base_col).map_err(DdlAdmissionError::from_mysql_error)?;
+        check_materialized_view_log_column_supported(&base_col)
+            .map_err(DdlAdmissionError::from_mysql_error)?;
         field_types.push(field_type_for_materialized_view_log_column(&base_col));
         columns.push(column_def(col));
     }
     for (name, code, flen) in [
-        (MATERIALIZED_VIEW_LOG_DML_TYPE_COLUMN_NAME, FieldTypeCode::Varchar, 1),
-        (MATERIALIZED_VIEW_LOG_OLD_NEW_COLUMN_NAME, FieldTypeCode::Tiny, 4),
+        (
+            MATERIALIZED_VIEW_LOG_DML_TYPE_COLUMN_NAME,
+            FieldTypeCode::Varchar,
+            1,
+        ),
+        (
+            MATERIALIZED_VIEW_LOG_OLD_NEW_COLUMN_NAME,
+            FieldTypeCode::Tiny,
+            4,
+        ),
     ] {
         let mut field_type = FieldType::new(code);
         field_type.set_flen(flen);
@@ -492,8 +551,9 @@ pub fn build_materialized_view_log_table_info(
     )?;
     crate::table_info_build::inherit_database_placement(&mut info, placement_policy_ref);
 
-    let log_accumulation_alert_rows = build_mlog_accumulation_alert_rows(stmt.accumulation_alert.as_ref())
-        .map_err(DdlAdmissionError::from_mysql_error)?;
+    let log_accumulation_alert_rows =
+        build_mlog_accumulation_alert_rows(stmt.accumulation_alert.as_ref())
+            .map_err(DdlAdmissionError::from_mysql_error)?;
     let (mut purge_method, mut purge_start_with, mut purge_next) = Default::default();
     if let Some(purge) = &stmt.purge {
         if purge.immediate {
@@ -503,8 +563,9 @@ pub fn build_materialized_view_log_table_info(
         }
         purge_method = "DEFERRED".to_owned();
         if let Some(start_with) = &purge.start_with {
-            purge_start_with = build_and_validate_mview_schedule_expr(expr_ctx, start_with, "PURGE START WITH")
-                .map_err(DdlAdmissionError::from_mysql_error)?;
+            purge_start_with =
+                build_and_validate_mview_schedule_expr(expr_ctx, start_with, "PURGE START WITH")
+                    .map_err(DdlAdmissionError::from_mysql_error)?;
         }
         let Some(next) = &purge.next else {
             return Err(DdlAdmissionError::from_mysql_error(unsupported(
@@ -516,7 +577,12 @@ pub fn build_materialized_view_log_table_info(
     }
     info.materialized_view_log = Some(GoShared::new(MaterializedViewLogInfo {
         base_table_id: base.id,
-        columns: stmt.cols.iter().map(|col| tidb_ast::CiString::from(col.as_str())).collect::<Vec<_>>().into(),
+        columns: stmt
+            .cols
+            .iter()
+            .map(|col| tidb_ast::CiString::from(col.as_str()))
+            .collect::<Vec<_>>()
+            .into(),
         purge_method,
         purge_start_with,
         purge_next,
@@ -611,7 +677,9 @@ impl tidb_exprctx::context::Columns for ScheduleEvalContext {
 /// # Errors
 ///
 /// A time Go's `GoTime` cannot build.
-pub fn materialized_schedule_time_to_unix_seconds(time: tidb_datatype::Time) -> Result<i64, MysqlError> {
+pub fn materialized_schedule_time_to_unix_seconds(
+    time: tidb_datatype::Time,
+) -> Result<i64, MysqlError> {
     time.go_time(&chrono::Utc)
         .map(|time| time.timestamp())
         .map_err(|error| MysqlError::unknown(error.to_string()))
@@ -637,9 +705,15 @@ pub fn eval_materialized_schedule_expr(
         tidb_sessionctx::scanner_sql_mode(sql_mode),
     )
     .map_err(|error| MysqlError::unknown(error.compatibility_message(expr_sql)))?;
-    let built = tidb_expr::simple_expr::build_simple_expr(&ctx, &expr, &tidb_expr::simple_expr::BuildOptions::default())
-        .map_err(|error| MysqlError::unknown(error.to_string()))?;
-    let value = built.eval(&ctx, tidb_chunk::row::Row::empty()).map_err(|error| tidb_expr::EvalErrorSql::to_mysql_error(&error))?;
+    let built = tidb_expr::simple_expr::build_simple_expr(
+        &ctx,
+        &expr,
+        &tidb_expr::simple_expr::BuildOptions::default(),
+    )
+    .map_err(|error| MysqlError::unknown(error.to_string()))?;
+    let value = built
+        .eval(&ctx, tidb_chunk::row::Row::empty())
+        .map_err(|error| tidb_expr::EvalErrorSql::to_mysql_error(&error))?;
     let wrong = |what: &str| {
         MysqlError::unknown(format!(
             "materialized schedule expression evaluated to {what}, expected DATE/DATETIME/TIMESTAMP"
@@ -673,7 +747,10 @@ pub fn derive_materialized_schedule_next_unix_seconds(
         return Ok((None, true));
     }
     let eval = |expr: &str| eval_materialized_schedule_expr(expr, schedule_sql_mode, now);
-    let unix = |time: Option<tidb_datatype::Time>| time.map(materialized_schedule_time_to_unix_seconds).transpose();
+    let unix = |time: Option<tidb_datatype::Time>| {
+        time.map(materialized_schedule_time_to_unix_seconds)
+            .transpose()
+    };
     if !start_expr.is_empty() {
         let Some(start_at) = eval(start_expr)? else {
             return Ok((None, true));
@@ -682,7 +759,11 @@ pub fn derive_materialized_schedule_next_unix_seconds(
             return Ok((unix(Some(start_at))?, true));
         }
         let near_now = now + chrono::Duration::seconds(10);
-        if start_at.go_time(&chrono::Utc).map_err(|error| MysqlError::unknown(error.to_string()))? < near_now {
+        if start_at
+            .go_time(&chrono::Utc)
+            .map_err(|error| MysqlError::unknown(error.to_string()))?
+            < near_now
+        {
             return Ok((unix(eval(next_expr)?)?, true));
         }
         return Ok((unix(Some(start_at))?, true));
@@ -761,21 +842,65 @@ mod tests {
         let base = table(include_str!("testdata/mview_go_base_t.json"));
         let context = tidb_metabuild::Context::new([]);
         for (sql, code, message) in [
-            ("create materialized view log on t (a, a)", 1060, "Duplicate column name 'a'"),
-            ("create materialized view log on t (_MLOG$_DML_TYPE)", 1060, "Duplicate column name '_MLOG$_DML_TYPE'"),
-            ("create materialized view log on t (nosuch)", 1054, "Unknown column 'nosuch' in 't'"),
-            ("create materialized view log on t (g)", 8200, "CREATE MATERIALIZED VIEW LOG does not support BLOB column g"),
-            ("create materialized view log on t (a) purge next 5", 8200, "PURGE NEXT expression must return DATE/DATETIME/TIMESTAMP, but got bigint"),
-            ("create materialized view log on t (a) purge next 'abc'", 8200, "PURGE NEXT expression must return DATE/DATETIME/TIMESTAMP, but got var_string"),
-            ("create materialized view log on t (a) purge immediate", 8200, "PURGE IMMEDIATE is not supported for CREATE MATERIALIZED VIEW LOG"),
-            ("create materialized view log on t (a) alert rows -1", 1105, "invalid ALERT ROWS value: -1 (must be non-negative)"),
+            (
+                "create materialized view log on t (a, a)",
+                1060,
+                "Duplicate column name 'a'",
+            ),
+            (
+                "create materialized view log on t (_MLOG$_DML_TYPE)",
+                1060,
+                "Duplicate column name '_MLOG$_DML_TYPE'",
+            ),
+            (
+                "create materialized view log on t (nosuch)",
+                1054,
+                "Unknown column 'nosuch' in 't'",
+            ),
+            (
+                "create materialized view log on t (g)",
+                8200,
+                "CREATE MATERIALIZED VIEW LOG does not support BLOB column g",
+            ),
+            (
+                "create materialized view log on t (a) purge next 5",
+                8200,
+                "PURGE NEXT expression must return DATE/DATETIME/TIMESTAMP, but got bigint",
+            ),
+            (
+                "create materialized view log on t (a) purge next 'abc'",
+                8200,
+                "PURGE NEXT expression must return DATE/DATETIME/TIMESTAMP, but got var_string",
+            ),
+            (
+                "create materialized view log on t (a) purge immediate",
+                8200,
+                "PURGE IMMEDIATE is not supported for CREATE MATERIALIZED VIEW LOG",
+            ),
+            (
+                "create materialized view log on t (a) alert rows -1",
+                1105,
+                "invalid ALERT ROWS value: -1 (must be non-negative)",
+            ),
         ] {
             let error = build_materialized_view_log_table_info(
-                &context, &NoColumns, "e29", "utf8mb4", "utf8mb4_bin", None, &base, &create_log(sql), false,
+                &context,
+                &NoColumns,
+                "e29",
+                "utf8mb4",
+                "utf8mb4_bin",
+                None,
+                &base,
+                &create_log(sql),
+                false,
             )
             .expect_err(sql)
             .to_mysql_error();
-            assert_eq!((error.code, error.message.as_str()), (code, message), "{sql}");
+            assert_eq!(
+                (error.code, error.message.as_str()),
+                (code, message),
+                "{sql}"
+            );
         }
     }
 
@@ -789,7 +914,9 @@ mod tests {
         use chrono::TimeZone as _;
         let now = chrono::Utc.with_ymd_and_hms(2026, 11, 18, 3, 4, 5).unwrap();
         let mode = 1_436_549_152; // Go's default SQL mode.
-        let derive = |start: &str, next: &str| derive_materialized_schedule_next_unix_seconds(start, next, mode, now);
+        let derive = |start: &str, next: &str| {
+            derive_materialized_schedule_next_unix_seconds(start, next, mode, now)
+        };
         assert_eq!(derive("", "").unwrap(), (None, true));
         assert_eq!(
             derive("NOW()", "DATE_ADD(NOW(), INTERVAL 1 HOUR)").unwrap(),
@@ -797,12 +924,33 @@ mod tests {
         );
         assert_eq!(derive("NOW()", "").unwrap(), (Some(now.timestamp()), true));
         assert_eq!(
-            derive("TIMESTAMP('2030-01-02 03:04:05')", "DATE_ADD(NOW(), INTERVAL 1 HOUR)").unwrap(),
-            (Some(chrono::Utc.with_ymd_and_hms(2030, 1, 2, 3, 4, 5).unwrap().timestamp()), true)
+            derive(
+                "TIMESTAMP('2030-01-02 03:04:05')",
+                "DATE_ADD(NOW(), INTERVAL 1 HOUR)"
+            )
+            .unwrap(),
+            (
+                Some(
+                    chrono::Utc
+                        .with_ymd_and_hms(2030, 1, 2, 3, 4, 5)
+                        .unwrap()
+                        .timestamp()
+                ),
+                true
+            )
         );
-        assert_eq!(derive("", "DATE_ADD(NOW(), INTERVAL 2 DAY)").unwrap(), (Some(now.timestamp() + 2 * 86400), true));
+        assert_eq!(
+            derive("", "DATE_ADD(NOW(), INTERVAL 2 DAY)").unwrap(),
+            (Some(now.timestamp() + 2 * 86400), true)
+        );
         assert_eq!(derive("NULL", "NOW()").unwrap(), (None, true));
         let error = derive("", "5").unwrap_err();
-        assert!(error.message.contains("evaluated to bigint, expected DATE/DATETIME/TIMESTAMP"), "{}", error.message);
+        assert!(
+            error
+                .message
+                .contains("evaluated to bigint, expected DATE/DATETIME/TIMESTAMP"),
+            "{}",
+            error.message
+        );
     }
 }

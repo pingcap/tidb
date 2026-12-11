@@ -20,43 +20,43 @@
 
 use std::borrow::Cow;
 
-use tidb_param::PreparedValue;
-use tidb_server_internal_dump::append_length_encoded_bytes;
-use tidb_server_internal_dump::append_length_encoded_int;
+use crate::binary_params::TYPE_UNSPECIFIED;
 use crate::resultset::encode_eof_packet;
-use tidb_server_internal_column::ColumnInfo;
 use crate::resultset::EofPacket;
 use crate::resultset::ResultSetOptions;
 use crate::resultset_stream::finish_cell_prefix;
-use tidb_server_internal_column::DEFAULT_COLLATION_ID;
-use tidb_server_internal_column::TYPE_BIT;
-use tidb_server_internal_column::TYPE_BLOB;
+use tidb_datatype::{BinaryJSON, Decimal, PackedTime};
 use tidb_format_textrow::TYPE_DATE;
 use tidb_format_textrow::TYPE_DATETIME;
 use tidb_format_textrow::TYPE_DOUBLE;
 use tidb_format_textrow::TYPE_DURATION;
-use tidb_server_internal_column::TYPE_ENUM;
 use tidb_format_textrow::TYPE_FLOAT;
 use tidb_format_textrow::TYPE_GEOMETRY;
 use tidb_format_textrow::TYPE_INT24;
-use tidb_server_internal_column::TYPE_JSON;
 use tidb_format_textrow::TYPE_LONG;
 use tidb_format_textrow::TYPE_LONGLONG;
-use tidb_server_internal_column::TYPE_LONG_BLOB;
-use tidb_server_internal_column::TYPE_MEDIUM_BLOB;
 use tidb_format_textrow::TYPE_NEW_DECIMAL;
-use tidb_server_internal_column::TYPE_SET;
 use tidb_format_textrow::TYPE_SHORT;
-use tidb_server_internal_column::TYPE_STRING;
-use tidb_server_internal_column::TYPE_TIDB_VECTOR_FLOAT32;
 use tidb_format_textrow::TYPE_TIMESTAMP;
 use tidb_format_textrow::TYPE_TINY;
+use tidb_format_textrow::TYPE_YEAR;
+use tidb_param::PreparedValue;
+use tidb_server_internal_column::ColumnInfo;
+use tidb_server_internal_column::DEFAULT_COLLATION_ID;
+use tidb_server_internal_column::TYPE_BIT;
+use tidb_server_internal_column::TYPE_BLOB;
+use tidb_server_internal_column::TYPE_ENUM;
+use tidb_server_internal_column::TYPE_JSON;
+use tidb_server_internal_column::TYPE_LONG_BLOB;
+use tidb_server_internal_column::TYPE_MEDIUM_BLOB;
+use tidb_server_internal_column::TYPE_SET;
+use tidb_server_internal_column::TYPE_STRING;
+use tidb_server_internal_column::TYPE_TIDB_VECTOR_FLOAT32;
 use tidb_server_internal_column::TYPE_TINY_BLOB;
-use crate::binary_params::TYPE_UNSPECIFIED;
 use tidb_server_internal_column::TYPE_VARCHAR;
 use tidb_server_internal_column::TYPE_VAR_STRING;
-use tidb_format_textrow::TYPE_YEAR;
-use tidb_datatype::{BinaryJSON, Decimal, PackedTime};
+use tidb_server_internal_dump::append_length_encoded_bytes;
+use tidb_server_internal_dump::append_length_encoded_int;
 
 /// MySQL binary-protocol type tag for a signed or unsigned 64-bit integer.
 pub const MYSQL_TYPE_LONGLONG: u8 = 0x08;
@@ -106,7 +106,6 @@ impl PreparedParameterType {
         }
     }
 }
-
 
 /// Whether an execute packet supplied a new parameter type vector.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -316,7 +315,9 @@ impl<'a> PreparedStatementExecutePacket<'a> {
         input_charset: &str,
     ) -> Result<PreparedStatementExecute, PreparedStatementError> {
         self.decode_with_bound_params(
-            bound_params.iter().map(|bound| bound.as_deref().map(Cow::Borrowed)),
+            bound_params
+                .iter()
+                .map(|bound| bound.as_deref().map(Cow::Borrowed)),
             input_charset,
         )
     }
@@ -535,7 +536,9 @@ fn prepared_value_from_binary_param(
         TYPE_UNSPECIFIED | TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_STRING | TYPE_ENUM | TYPE_SET
         | TYPE_GEOMETRY | TYPE_BIT => PreparedValue::String(parameter.val.into_owned()),
         type_code => {
-            return Err(crate::binary_params::BinaryParamError::UnknownFieldType { type_code }.into());
+            return Err(
+                crate::binary_params::BinaryParamError::UnknownFieldType { type_code }.into(),
+            );
         }
     };
     Ok(value)
@@ -870,7 +873,10 @@ pub fn encode_binary_result_row(cells: &[BinaryResultCell]) -> Vec<u8> {
 
 fn encode_binary_result_row_inner(
     cells: &[BinaryResultCell],
-    mut column_encoding: Option<(&[ColumnInfo], tidb_format_textrow::result_encoder::ResultEncoder)>,
+    mut column_encoding: Option<(
+        &[ColumnInfo],
+        tidb_format_textrow::result_encoder::ResultEncoder,
+    )>,
 ) -> Vec<u8> {
     let null_bitmap_len = (cells.len() + 7 + 2) / 8;
     let mut encoded = Vec::with_capacity(1 + null_bitmap_len + cells.len() * 8);
@@ -1153,7 +1159,9 @@ impl BinaryResultSetStream {
             })
             .collect();
         let bulk_bigints = columns.len() >= 16
-            && columns.iter().all(|column| column.type_code == TYPE_LONGLONG);
+            && columns
+                .iter()
+                .all(|column| column.type_code == TYPE_LONGLONG);
         Ok(Self {
             columns,
             options,
@@ -1394,17 +1402,19 @@ impl BinaryResultSetStream {
                 TYPE_INT24 | TYPE_LONG => {
                     encoded.extend_from_slice(&(values.get_int64(row_index) as u32).to_le_bytes())
                 }
-                TYPE_LONGLONG => encoded.extend_from_slice(&values.get_uint64(row_index).to_le_bytes()),
-                TYPE_FLOAT => {
-                    encoded.extend_from_slice(&values.get_float32(row_index).to_bits().to_le_bytes())
+                TYPE_LONGLONG => {
+                    encoded.extend_from_slice(&values.get_uint64(row_index).to_le_bytes())
                 }
-                TYPE_DOUBLE => {
-                    encoded.extend_from_slice(&values.get_float64(row_index).to_bits().to_le_bytes())
-                }
+                TYPE_FLOAT => encoded
+                    .extend_from_slice(&values.get_float32(row_index).to_bits().to_le_bytes()),
+                TYPE_DOUBLE => encoded
+                    .extend_from_slice(&values.get_float64(row_index).to_bits().to_le_bytes()),
                 TYPE_NEW_DECIMAL => {
                     let start = encoded.len();
                     encoded.push(0);
-                    values.get_my_decimal(row_index).append_result_string_bytes(encoded);
+                    values
+                        .get_my_decimal(row_index)
+                        .append_result_string_bytes(encoded);
                     finish_cell_prefix(encoded, start, start + 1);
                 }
                 TYPE_DATE | TYPE_DATETIME | TYPE_TIMESTAMP => {
@@ -1422,8 +1432,15 @@ impl BinaryResultSetStream {
                     })?;
                     append_binary_datetime(encoded, PackedTime::from_raw(packed), kind);
                 }
-                TYPE_DURATION => append_binary_time(encoded, values.get_duration(row_index, 0).nanoseconds()),
-                TYPE_JSON if self.options.result_encoder.can_skip_data_encoding(DEFAULT_COLLATION_ID) => {
+                TYPE_DURATION => {
+                    append_binary_time(encoded, values.get_duration(row_index, 0).nanoseconds())
+                }
+                TYPE_JSON
+                    if self
+                        .options
+                        .result_encoder
+                        .can_skip_data_encoding(DEFAULT_COLLATION_ID) =>
+                {
                     let start = encoded.len();
                     encoded.push(0);
                     BinaryJSON::append_encoded_text(values.get_bytes(row_index).as_ref(), encoded)
@@ -1443,7 +1460,9 @@ impl BinaryResultSetStream {
                     match column.type_code {
                         TYPE_ENUM => append(values.get_enum(row_index).name_bytes(), encoded),
                         TYPE_SET => append(values.get_set(row_index).name_bytes(), encoded),
-                        TYPE_JSON => append(values.get_json(row_index).to_string().as_bytes(), encoded),
+                        TYPE_JSON => {
+                            append(values.get_json(row_index).to_string().as_bytes(), encoded)
+                        }
                         TYPE_TIDB_VECTOR_FLOAT32 => append(
                             values.get_vector_float32(row_index).to_string().as_bytes(),
                             encoded,

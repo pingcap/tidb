@@ -23,16 +23,16 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod table_size_stats;
+pub mod cluster_load_stats;
 pub mod cluster_stats_load;
 pub mod cluster_stats_write;
-pub mod cluster_load_stats;
 pub mod gc;
 pub mod json;
-pub mod real_tikv_load_stats;
 pub mod read;
+pub mod real_tikv_load_stats;
 pub mod save;
 pub mod stats_read_writer;
+pub mod table_size_stats;
 pub mod update;
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.

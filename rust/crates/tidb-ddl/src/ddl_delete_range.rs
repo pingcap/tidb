@@ -95,10 +95,12 @@ pub fn job_need_gc(job: &Job) -> bool {
         // removes those rules, even if the log contains no data."
         if job.type_ == ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER {
             let mut job = job.clone();
-            return tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut job)
-                .ok()
-                .flatten()
-                .is_some_and(|args| args.read().new_mlog_id != 0);
+            return tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(
+                &mut job,
+            )
+            .ok()
+            .flatten()
+            .is_some_and(|args| args.read().new_mlog_id != 0);
         }
         return false;
     }
@@ -228,7 +230,10 @@ fn insert_job_into_delete_range_table(
             }
         }
         ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => {
-            let args = tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut job)
+            let args =
+                tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(
+                    &mut job,
+                )
                 .map_err(args_error)?
                 .ok_or_else(|| missing_args(&job))?;
             let args = args.read();
@@ -337,11 +342,14 @@ fn insert_job_into_delete_range_table(
             if partition_ids.is_empty() {
                 batch_delete_indices_range(wrapper, job_id, job.table_id, &[index_id], alloc)?;
             } else {
-                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/checkDropGlobalIndex", |val| {
-                    if val.bool() {
-                        panic!("drop global index must not delete partition index range");
-                    }
-                });
+                tidb_failpoint::inject(
+                    "github.com/pingcap/tidb/pkg/ddl/checkDropGlobalIndex",
+                    |val| {
+                        if val.bool() {
+                            panic!("drop global index must not delete partition index range");
+                        }
+                    },
+                );
                 for physical_id in partition_ids {
                     batch_delete_indices_range(wrapper, job_id, physical_id, &[index_id], alloc)?;
                 }
@@ -842,4 +850,3 @@ pub fn add_del_range_job(
     let mut wrapper = SessionDelRangeExecWrapper::new(sess_pool);
     add_del_range_job_internal(&mut wrapper, job)
 }
-

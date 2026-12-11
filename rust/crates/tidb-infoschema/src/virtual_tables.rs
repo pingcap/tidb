@@ -33,7 +33,9 @@ fn drivers() -> &'static Mutex<Vec<GoShared<DBInfo>>> {
 /// `Deprecated.Tables` are its tables, to every infoschema. A schema
 /// registered again (by name) keeps its first registration.
 pub fn register_virtual_table(db_info: DBInfo) {
-    let mut drivers = drivers().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut drivers = drivers()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let name = db_info.name.lowercase().to_owned();
     if drivers
         .iter()
@@ -50,7 +52,9 @@ pub fn register_virtual_table(db_info: DBInfo) {
 #[must_use]
 pub fn virtual_schema(schema: &str) -> Option<GoShared<DBInfo>> {
     let schema = schema.go_to_lower();
-    let drivers = drivers().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let drivers = drivers()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     drivers
         .iter()
         .find(|registered| registered.read().name.lowercase() == schema)

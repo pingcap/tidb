@@ -229,7 +229,9 @@ impl<'sql> Parser<'sql> {
     /// AST data rather than accepting them and then losing them before
     /// canonical restore. Go's parser test proves `CREATE SCHEMA` maps to the
     /// same `CreateDatabaseStmt` and restores as `CREATE DATABASE`.
-    pub(crate) fn parse_create_database_stmt(&mut self) -> PResult<(bool, String, Vec<DatabaseOption>)> {
+    pub(crate) fn parse_create_database_stmt(
+        &mut self,
+    ) -> PResult<(bool, String, Vec<DatabaseOption>)> {
         self.expect_kw("CREATE")?;
         if self.is_kw("DATABASE") || self.is_kw("SCHEMA") {
             self.advance();
@@ -785,7 +787,9 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Go `CreateViewSelectOpt`: the view query with its source text.
-    pub(crate) fn parse_create_view_select(&mut self) -> PResult<tidb_ast::NodeBox<tidb_ast::QueryStmt>> {
+    pub(crate) fn parse_create_view_select(
+        &mut self,
+    ) -> PResult<tidb_ast::NodeBox<tidb_ast::QueryStmt>> {
         let query_start = self.peek().offset;
         // Go `parseCreateViewStmt`: `parseSubquery` then `maybeParseUnion`,
         // the path a statement-level query takes, so a parenthesized body
@@ -1038,13 +1042,13 @@ impl<'sql> Parser<'sql> {
         } else {
             CompactReplicaKind::All
         };
-        Ok(Stmt::Admin(tidb_ast::NodeBox::new(tidb_ast::AdminStmt::CompactTable(
-            Box::new(tidb_ast::CompactTableStmt {
+        Ok(Stmt::Admin(tidb_ast::NodeBox::new(
+            tidb_ast::AdminStmt::CompactTable(Box::new(tidb_ast::CompactTableStmt {
                 table: name,
                 partition_names: partitions,
                 replica_kind,
-            }),
-        ))))
+            })),
+        )))
     }
 
     fn parse_alter_table_after_name(&mut self, name: Vec<String>) -> PResult<AlterTableStmt> {

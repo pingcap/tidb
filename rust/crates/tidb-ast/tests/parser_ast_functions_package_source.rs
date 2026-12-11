@@ -15,8 +15,8 @@
 //! Behavioral tests retained from the Go source inventory.
 
 use tidb_ast::{
-    CastExpr, CastStyle, CastType, Expr, GetFormatSelector, OrderItem, TrimDirection,
-    TypedString, WeightStringType, WindowDef, WindowOver, WindowSpec,
+    CastExpr, CastStyle, CastType, Expr, GetFormatSelector, OrderItem, TrimDirection, TypedString,
+    WeightStringType, WindowDef, WindowOver, WindowSpec,
 };
 
 fn column(path: &[&str]) -> Expr {
@@ -500,12 +500,14 @@ fn collated(expr: Expr, collation: &str) -> Expr {
 /// `pkg/parser/ast/functions_test.go::TestFuncCastExprRestore`.
 #[test]
 fn func_cast_expr_restore() {
-    let cast_expr = |expr: Expr, style: CastStyle, ty: CastType| Expr::Cast(CastExpr {
-        expr: Box::new(expr),
-        cast_type: ty,
-        style,
-        array: false,
-    });
+    let cast_expr = |expr: Expr, style: CastStyle, ty: CastType| {
+        Expr::Cast(CastExpr {
+            expr: Box::new(expr),
+            cast_type: ty,
+            style,
+            array: false,
+        })
+    };
     let cases: [(Expr, &str); 5] = [
         (
             Expr::ConvertUsing {
@@ -569,10 +571,19 @@ fn aggregate_func_expr_restore() {
     let score = || column(&["test_score"]);
     let cases: [(Expr, &str); 22] = [
         (agg("AVG", false, vec![score()]), "AVG(`test_score`)"),
-        (agg("AVG", true, vec![score()]), "AVG(DISTINCT `test_score`)"),
-        (agg("BIT_AND", false, vec![score()]), "BIT_AND(`test_score`)"),
+        (
+            agg("AVG", true, vec![score()]),
+            "AVG(DISTINCT `test_score`)",
+        ),
+        (
+            agg("BIT_AND", false, vec![score()]),
+            "BIT_AND(`test_score`)",
+        ),
         (agg("BIT_OR", false, vec![score()]), "BIT_OR(`test_score`)"),
-        (agg("BIT_XOR", false, vec![score()]), "BIT_XOR(`test_score`)"),
+        (
+            agg("BIT_XOR", false, vec![score()]),
+            "BIT_XOR(`test_score`)",
+        ),
         (agg("COUNT", false, vec![score()]), "COUNT(`test_score`)"),
         // COUNT(*) is modelled as COUNT(1).
         (agg("COUNT", false, vec![int("1")]), "COUNT(1)"),
@@ -585,18 +596,48 @@ fn aggregate_func_expr_restore() {
             "COUNT(DISTINCT `scores`, `results`)",
         ),
         (agg("MIN", false, vec![score()]), "MIN(`test_score`)"),
-        (agg("MIN", true, vec![score()]), "MIN(DISTINCT `test_score`)"),
+        (
+            agg("MIN", true, vec![score()]),
+            "MIN(DISTINCT `test_score`)",
+        ),
         (agg("MAX", false, vec![score()]), "MAX(`test_score`)"),
-        (agg("MAX", true, vec![score()]), "MAX(DISTINCT `test_score`)"),
-        (agg("STDDEV_POP", false, vec![score()]), "STDDEV_POP(`test_score`)"),
-        (agg("STDDEV_POP", false, vec![score()]), "STDDEV_POP(`test_score`)"),
-        (agg("STDDEV_POP", false, vec![score()]), "STDDEV_POP(`test_score`)"),
-        (agg("STDDEV_SAMP", false, vec![score()]), "STDDEV_SAMP(`test_score`)"),
+        (
+            agg("MAX", true, vec![score()]),
+            "MAX(DISTINCT `test_score`)",
+        ),
+        (
+            agg("STDDEV_POP", false, vec![score()]),
+            "STDDEV_POP(`test_score`)",
+        ),
+        (
+            agg("STDDEV_POP", false, vec![score()]),
+            "STDDEV_POP(`test_score`)",
+        ),
+        (
+            agg("STDDEV_POP", false, vec![score()]),
+            "STDDEV_POP(`test_score`)",
+        ),
+        (
+            agg("STDDEV_SAMP", false, vec![score()]),
+            "STDDEV_SAMP(`test_score`)",
+        ),
         (agg("SUM", false, vec![score()]), "SUM(`test_score`)"),
-        (agg("SUM", true, vec![score()]), "SUM(DISTINCT `test_score`)"),
-        (agg("VAR_POP", false, vec![score()]), "VAR_POP(`test_score`)"),
-        (agg("VAR_SAMP", false, vec![score()]), "VAR_SAMP(`test_score`)"),
-        (agg("VAR_POP", false, vec![score()]), "VAR_POP(`test_score`)"),
+        (
+            agg("SUM", true, vec![score()]),
+            "SUM(DISTINCT `test_score`)",
+        ),
+        (
+            agg("VAR_POP", false, vec![score()]),
+            "VAR_POP(`test_score`)",
+        ),
+        (
+            agg("VAR_SAMP", false, vec![score()]),
+            "VAR_SAMP(`test_score`)",
+        ),
+        (
+            agg("VAR_POP", false, vec![score()]),
+            "VAR_POP(`test_score`)",
+        ),
         (
             agg(
                 "JSON_OBJECTAGG",
@@ -659,18 +700,26 @@ fn window_func_expr_restore() {
         order_by: Vec::new(),
         frame: None,
     };
-    let named_base_w =
-        || WindowOver::Def(WindowDef {
+    let named_base_w = || {
+        WindowOver::Def(WindowDef {
             base: Some("w".to_string()),
             spec: WindowSpec {
                 partition_by: Vec::new(),
                 order_by: Vec::new(),
                 frame: None,
             },
-        });
+        })
+    };
     let cases: [(Expr, &str); 10] = [
         (
-            window("RANK", Vec::new(), false, false, false, WindowOver::Name("w".to_string())),
+            window(
+                "RANK",
+                Vec::new(),
+                false,
+                false,
+                false,
+                WindowOver::Name("w".to_string()),
+            ),
             "RANK() OVER `w`",
         ),
         (
@@ -689,20 +738,60 @@ fn window_func_expr_restore() {
         ),
         // DISTINCT / DISTINCTROW / DISTINCT ALL store the same flag.
         (
-            window("MAX", vec![column(&["a"])], true, false, false, WindowOver::Def(WindowDef { base: None, spec: partition_a_spec() })),
+            window(
+                "MAX",
+                vec![column(&["a"])],
+                true,
+                false,
+                false,
+                WindowOver::Def(WindowDef {
+                    base: None,
+                    spec: partition_a_spec(),
+                }),
+            ),
             "MAX(DISTINCT `a`) OVER (PARTITION BY `a`)",
         ),
         (
-            window("MAX", vec![column(&["a"])], true, false, false, WindowOver::Def(WindowDef { base: None, spec: partition_a_spec() })),
+            window(
+                "MAX",
+                vec![column(&["a"])],
+                true,
+                false,
+                false,
+                WindowOver::Def(WindowDef {
+                    base: None,
+                    spec: partition_a_spec(),
+                }),
+            ),
             "MAX(DISTINCT `a`) OVER (PARTITION BY `a`)",
         ),
         (
-            window("MAX", vec![column(&["a"])], true, false, false, WindowOver::Def(WindowDef { base: None, spec: partition_a_spec() })),
+            window(
+                "MAX",
+                vec![column(&["a"])],
+                true,
+                false,
+                false,
+                WindowOver::Def(WindowDef {
+                    base: None,
+                    spec: partition_a_spec(),
+                }),
+            ),
             "MAX(DISTINCT `a`) OVER (PARTITION BY `a`)",
         ),
         // A bare ALL collapses away entirely.
         (
-            window("MAX", vec![column(&["a"])], false, false, false, WindowOver::Def(WindowDef { base: None, spec: partition_a_spec() })),
+            window(
+                "MAX",
+                vec![column(&["a"])],
+                false,
+                false,
+                false,
+                WindowOver::Def(WindowDef {
+                    base: None,
+                    spec: partition_a_spec(),
+                }),
+            ),
             "MAX(`a`) OVER (PARTITION BY `a`)",
         ),
         (
@@ -729,12 +818,26 @@ fn window_func_expr_restore() {
             "FIRST_VALUE(`val`) OVER `w`",
         ),
         (
-            window("NTH_VALUE", vec![column(&["val"]), int("233")], false, true, true, WindowOver::Name("w".to_string())),
+            window(
+                "NTH_VALUE",
+                vec![column(&["val"]), int("233")],
+                false,
+                true,
+                true,
+                WindowOver::Name("w".to_string()),
+            ),
             "NTH_VALUE(`val`, 233) FROM LAST IGNORE NULLS OVER `w`",
         ),
         // `FROM FIRST` is the silent default.
         (
-            window("NTH_VALUE", vec![column(&["val"]), int("233")], false, true, false, named_base_w()),
+            window(
+                "NTH_VALUE",
+                vec![column(&["val"]), int("233")],
+                false,
+                true,
+                false,
+                named_base_w(),
+            ),
             "NTH_VALUE(`val`, 233) IGNORE NULLS OVER (`w`)",
         ),
     ];
@@ -756,7 +859,10 @@ fn generic_func_restore() {
         (generic("s", "a", Vec::new()), "`s`.`a`()"),
         (func("NOW", Vec::new()), "NOW()"),
         (generic("s", "now", Vec::new()), "`s`.`now`()"),
-        (generic("ident.1", "ident.2", Vec::new()), "`ident.1`.`ident.2`()"),
+        (
+            generic("ident.1", "ident.2", Vec::new()),
+            "`ident.1`.`ident.2`()",
+        ),
     ];
     for (expr, want) in cases {
         assert_eq!(expr.restore(), want);

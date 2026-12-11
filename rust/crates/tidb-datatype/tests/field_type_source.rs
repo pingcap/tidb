@@ -27,13 +27,13 @@ use tidb_datatype::FieldType;
 use tidb_datatype::FieldTypeCode as C;
 use tidb_datatype::FieldTypeFlags as F;
 use tidb_datatype::FieldTypeValue as V;
+use tidb_datatype::UNSPECIFIED_LENGTH;
+use tidb_datatype::VAR_STORAGE_LEN;
+use tidb_mysql::errors::{errcode, errname};
 use tidb_parser_types::parser_types_errors::ERR_DATA_OUT_OF_RANGE;
 use tidb_parser_types::parser_types_errors::ERR_ILLEGAL_VALUE_FOR_TYPE;
 use tidb_parser_types::parser_types_errors::ERR_INVALID_DEFAULT;
 use tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE;
-use tidb_datatype::UNSPECIFIED_LENGTH;
-use tidb_datatype::VAR_STORAGE_LEN;
-use tidb_mysql::errors::{errcode, errname};
 use tidb_terror::TerrorClass;
 
 fn all_types() -> Vec<FieldType> {
@@ -400,9 +400,7 @@ fn test_field_type() {
             format!("{name}('a','b')")
         );
         assert_eq!(
-            FieldType::new(code)
-                .with_elems(["'a'", "'b'"])
-                .to_string(),
+            FieldType::new(code).with_elems(["'a'", "'b'"]).to_string(),
             format!("{name}('''a''','''b''')")
         );
         assert_eq!(

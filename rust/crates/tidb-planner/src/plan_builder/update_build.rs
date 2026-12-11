@@ -24,16 +24,16 @@ use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 use tidb_hack::go_to_lower;
 
-use tidb_infoschema::table_source::TableSource;
 use super::marker::MarkerKind;
 use super::update_targets::{assignment_column, collect_tables, path_column, UpdateTarget};
 use super::{
     check_not_multi_column_row, snapshot_schema_and_names, ClauseCode, PlanBuilder,
     EXTRA_COMMIT_TS_ID,
 };
+use tidb_infoschema::table_source::TableSource;
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalProjection};
 use tidb_planner_core_operator_physicalop::{DeleteHandle, UpdateAssign, UpdateTablePos};
-use tidb_planner_core_base::PlanError;
 
 /// Go's message for writing `_tidb_rowid` without `tidb_opt_write_row_id`,
 /// raised as a plain error and so reaching the client as 1105.
@@ -89,21 +89,18 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let position = tidb_expr::find_field_name(&frozen_names, &column)
                         .map_err(|_| {
                             PlanError::from(
-                                tidb_plannererrors::ERR_AMBIGUOUS
-                                    .gen_with_stack_by_args(&[
-                                        (column.display_name()).into(),
-                                        "field list".into(),
-                                    ]),
+                                tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
+                                    (column.display_name()).into(),
+                                    "field list".into(),
+                                ]),
                             )
                         })?
                         .ok_or_else(|| {
                             PlanError::from(
-                                tidb_plannererrors::ERR_UNKNOWN_COLUMN
-                                    .gen_with_stack_by_args(&[
-                                        tidb_hack::go_to_lower(column.column.original.clone())
-                                            .into(),
-                                        "field list".into(),
-                                    ]),
+                                tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                                    tidb_hack::go_to_lower(column.column.original.clone()).into(),
+                                    "field list".into(),
+                                ]),
                             )
                         })?;
                     let target = builder.updatable_table_of(
@@ -135,7 +132,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                             )
                         })?;
                     let id = frozen_schema.columns[assigned.position].id;
-                    let Some(offset) = table.columns.iter().position(|column| column.read().id == id)
+                    let Some(offset) = table
+                        .columns
+                        .iter()
+                        .position(|column| column.read().id == id)
                     else {
                         continue;
                     };
@@ -155,11 +155,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     };
                     if !same {
                         return Err(PlanError::from(
-                            tidb_plannererrors::ERR_BAD_GENERATED_COLUMN
-                                .gen_with_stack_by_args(&[
-                                    (table.columns[offset].read().name.original().to_owned()).into(),
-                                    (table.table_name()).into(),
-                                ]),
+                            tidb_plannererrors::ERR_BAD_GENERATED_COLUMN.gen_with_stack_by_args(&[
+                                (table.columns[offset].read().name.original().to_owned()).into(),
+                                (table.table_name()).into(),
+                            ]),
                         ));
                     }
                     assigned.own_default = true;
@@ -265,7 +264,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         if id == EXTRA_COMMIT_TS_ID {
                             continue;
                         }
-                        let Some(offset) = table.columns.iter().position(|column| column.read().id == id)
+                        let Some(offset) = table
+                            .columns
+                            .iter()
+                            .position(|column| column.read().id == id)
                         else {
                             return Err(PlanError::internal(
                                 "an updated column is not in its table",
@@ -378,7 +380,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 column
             })
             .collect();
-        let output_names: Vec<_> = kept.iter().map(|position| names[*position].clone()).collect();
+        let output_names: Vec<_> = kept
+            .iter()
+            .map(|position| names[*position].clone())
+            .collect();
         match plan {
             LogicalPlan::Projection(mut projection) => {
                 projection.exprs = kept

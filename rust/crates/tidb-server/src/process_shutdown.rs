@@ -140,7 +140,9 @@ mod tests {
             FactoryEvent(Arc::clone(&events)),
             AuthorityEvent {
                 events: Arc::clone(&events),
-                result: Err(ReadProcessShutdownError::StoreClose("close failed".to_owned())),
+                result: Err(ReadProcessShutdownError::StoreClose(
+                    "close failed".to_owned(),
+                )),
             },
             |factory| {
                 drop(factory);

@@ -235,9 +235,6 @@ pub fn save_stats_item_sql(
     Ok(statements)
 }
 
-
-
-
 /// One SQL statement from pinned Go `InsertTableStats2KV`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InsertTableStatsStatement {
@@ -293,11 +290,18 @@ pub fn predicate_time_value(
         .field_type
         .clone();
     Datum::Time(value)
-        .convert_to_in_context(&field_type, &tidb_datatype::ConversionContext::strict(), &tidb_datatype::SessionTimeZone::utc())
+        .convert_to_in_context(
+            &field_type,
+            &tidb_datatype::ConversionContext::strict(),
+            &tidb_datatype::SessionTimeZone::utc(),
+        )
         .map_err(|error| StatsWriteError::PredicateTime(format!("{value:?}: {error}")))
         .and_then(|converted| match converted.error {
             None => Ok(converted.value),
-            Some(error) => Err(StatsWriteError::PredicateTime(format!("{value:?}: {}", error.message()))),
+            Some(error) => Err(StatsWriteError::PredicateTime(format!(
+                "{value:?}: {}",
+                error.message()
+            ))),
         })
 }
 
@@ -403,7 +407,11 @@ pub fn convert_bound_to_blob(bound: &Datum) -> Result<Datum, StatsWriteError> {
     }
     let blob = FieldType::new(FieldTypeCode::Blob).with_flen(UNSPECIFIED_LENGTH);
     bound
-        .convert_to_in_context(&blob, &tidb_datatype::ConversionContext::strict(), &tidb_datatype::SessionTimeZone::utc())
+        .convert_to_in_context(
+            &blob,
+            &tidb_datatype::ConversionContext::strict(),
+            &tidb_datatype::SessionTimeZone::utc(),
+        )
         .map_err(|error| StatsWriteError::Bound(error.to_string()))
         .and_then(|converted| match converted.error {
             None => Ok(converted.value),
@@ -414,4 +422,3 @@ pub fn convert_bound_to_blob(bound: &Datum) -> Result<Datum, StatsWriteError> {
             other => other,
         })
 }
-

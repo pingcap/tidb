@@ -97,9 +97,7 @@ mod go_class_code_tests {
             "parser_types::ERR_TRUNCATED_WRONG_VALUE"
         );
         assert_eq!(
-            super::ERR_TRUNCATED_WRONG_VALUE
-                .code()
-                .value(),
+            super::ERR_TRUNCATED_WRONG_VALUE.code().value(),
             errcode::ErrTruncatedWrongValue as isize,
             "parser_types::ERR_TRUNCATED_WRONG_VALUE"
         );
@@ -109,9 +107,7 @@ mod go_class_code_tests {
             "parser_types::ERR_ILLEGAL_VALUE_FOR_TYPE"
         );
         assert_eq!(
-            super::ERR_ILLEGAL_VALUE_FOR_TYPE
-                .code()
-                .value(),
+            super::ERR_ILLEGAL_VALUE_FOR_TYPE.code().value(),
             errcode::ErrIllegalValueForType as isize,
             "parser_types::ERR_ILLEGAL_VALUE_FOR_TYPE"
         );

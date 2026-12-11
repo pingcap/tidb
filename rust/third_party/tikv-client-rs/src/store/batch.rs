@@ -1247,10 +1247,8 @@ impl BatchCommandsWorker {
         priority: u64,
         forwarded_host: impl Into<String>,
         stage_metrics: Arc<BatchRequestStageMetrics>,
-    ) -> std::result::Result<
-        BatchCommandSubmission,
-        (Box<BatchCommandEntry>, BatchCommandSubmission),
-    > {
+    ) -> std::result::Result<BatchCommandSubmission, (Box<BatchCommandEntry>, BatchCommandSubmission)>
+    {
         let (entry, submission) = BatchCommandsBuilder::entry_with_stage_metrics(
             request,
             priority,
@@ -1923,13 +1921,8 @@ impl BatchCommandsStream {
             // direct/forwarded streams cannot simultaneously run independent
             // transport retry loops. They still each reopen their own stream
             // once the shared channel is available.
-            let _reconnect_guard = begin_batch_recovery(
-                reconnect_gate.clone(),
-                &state,
-                &outbound_ready,
-                &ready,
-            )
-            .await;
+            let _reconnect_guard =
+                begin_batch_recovery(reconnect_gate.clone(), &state, &outbound_ready, &ready).await;
             let unavailable_started = Instant::now();
 
             let recovery_leader =
@@ -2400,9 +2393,7 @@ impl BatchCommandsDispatcher {
                     .or_default()
                     .entry(String::new());
                 match entry {
-                    std::collections::hash_map::Entry::Occupied(entry) => {
-                        Arc::clone(entry.get())
-                    }
+                    std::collections::hash_map::Entry::Occupied(entry) => Arc::clone(entry.get()),
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         match BatchCommandsStream::open_on(
                             &self.client,
@@ -2464,7 +2455,9 @@ impl BatchCommandsDispatcher {
                     .or_default()
                     .entry(forwarded_host.clone())
                 {
-                    std::collections::hash_map::Entry::Occupied(entry) => Ok(Arc::clone(entry.get())),
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        Ok(Arc::clone(entry.get()))
+                    }
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         match BatchCommandsStream::open_on(
                             &self.client,
@@ -3017,8 +3010,7 @@ mod tests {
                 "/tikvpb.Tikv/BatchCommands" => {
                     let service = self.service.clone();
                     Box::pin(async move {
-                        let mut grpc =
-                            tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                        let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
                         Ok(grpc.streaming(service, request).await)
                     })
                 }

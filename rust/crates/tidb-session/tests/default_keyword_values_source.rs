@@ -11,6 +11,8 @@ fn default_keyword_takes_column_default() {
         .run("create table t (a int primary key, b int default 7)")
         .unwrap();
 
-    session.run("insert into t (a, b) values (1, default)").unwrap();
+    session
+        .run("insert into t (a, b) values (1, default)")
+        .unwrap();
     assert_eq!(rows(&mut session, "select b from t"), "7");
 }

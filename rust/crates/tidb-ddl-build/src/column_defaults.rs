@@ -19,7 +19,6 @@ use tidb_datatype::RuntimeCollator;
 use tidb_datatype::{Datum, FieldType};
 use tidb_terror::MysqlError;
 
-
 /// Go `checkColumnDefaultValue` (`pkg/ddl/add_column.go:1212`), the BLOB /
 /// TEXT / JSON arm, shared by every entry point that Go's `SetDefaultValue`
 /// serves: CREATE TABLE, ADD COLUMN, MODIFY/CHANGE COLUMN and
@@ -277,7 +276,10 @@ pub fn get_default_value(
             }
             outcome.value().to_string().into_bytes()
         };
-        return Ok(Datum::new_collation_string_datum(bytes, field_type.collation()));
+        return Ok(Datum::new_collation_string_datum(
+            bytes,
+            field_type.collation(),
+        ));
     }
 
     let normalized = match field_type.code() {
@@ -291,11 +293,15 @@ pub fn get_default_value(
             // Go adopts the converted value only when the conversion itself
             // succeeded (`if temp, err := v.ConvertTo(...); err == nil`), and
             // otherwise keeps the original for the check below to report.
-            match value.convert_to_in_context(field_type, &tidb_datatype::ConversionContext::new(
-                flags,
-                tidb_datatype::ConversionLocation::from_time_zone(zone),
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
-            ), zone) {
+            match value.convert_to_in_context(
+                field_type,
+                &tidb_datatype::ConversionContext::new(
+                    flags,
+                    tidb_datatype::ConversionLocation::from_time_zone(zone),
+                    &tidb_context::IGNORE_CONVERSION_WARNINGS,
+                ),
+                zone,
+            ) {
                 Ok(converted) if converted.error.is_none() => converted.value,
                 _ => value.clone(),
             }
@@ -341,7 +347,10 @@ pub fn get_default_value(
         _ => value.clone(),
     };
     let bytes = normalized.sql_bytes().map_err(|_| invalid())?;
-    Ok(Datum::new_collation_string_datum(bytes, field_type.collation()))
+    Ok(Datum::new_collation_string_datum(
+        bytes,
+        field_type.collation(),
+    ))
 }
 
 /// Go `convertTimestampDefaultValToUTC`: a literal TIMESTAMP is persisted as
@@ -364,11 +373,15 @@ pub fn convert_timestamp_default_val_to_utc(
         )
     };
     let converted = stored
-        .convert_to_in_context(field_type, &tidb_datatype::ConversionContext::new(
+        .convert_to_in_context(
+            field_type,
+            &tidb_datatype::ConversionContext::new(
                 flags,
                 tidb_datatype::ConversionLocation::from_time_zone(zone),
                 &tidb_context::IGNORE_CONVERSION_WARNINGS,
-            ), zone)
+            ),
+            zone,
+        )
         .map_err(|_| invalid())?;
     if converted.error.is_some() {
         return Err(invalid());
@@ -382,7 +395,10 @@ pub fn convert_timestamp_default_val_to_utc(
     time.convert_time_zone(zone, &tidb_datatype::SessionTimeZone::utc())
         .map_err(|_| invalid())?;
     let bytes = Datum::new_time(time).sql_bytes().map_err(|_| invalid())?;
-    Ok(Datum::new_collation_string_datum(bytes, field_type.collation()))
+    Ok(Datum::new_collation_string_datum(
+        bytes,
+        field_type.collation(),
+    ))
 }
 
 /// An `ENUM`/`SET` column's written `DEFAULT`, resolved to a MEMBER of the
@@ -594,7 +610,7 @@ pub fn normalize_column_default(
 mod normalize_default_tests {
     use super::{enum_set_column_default, normalize_column_default};
     use tidb_datatype::{BinaryLiteral, Datum, FieldType, FieldTypeCode, SessionTimeZone};
-use tidb_goruntime::GoString;
+    use tidb_goruntime::GoString;
 
     #[test]
     fn enum_set_defaults_preserve_raw_member_bytes() {

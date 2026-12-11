@@ -36,8 +36,8 @@ use super::tikv_util::{
     exceed_end_key, keys_to_hash_vals, mutations_to_hash_vals, safe_copy, sort_and_dedup_hash_vals,
     user_keys_to_hash_vals,
 };
-use tidb_proto::KvrpcMutation;
 use tidb_kv::Key;
+use tidb_proto::KvrpcMutation;
 
 /// Go `TestExceedEndKey` (`tikv/util_test.go:24`), all 7 table cases, each
 /// asserted against Go's expected boolean:

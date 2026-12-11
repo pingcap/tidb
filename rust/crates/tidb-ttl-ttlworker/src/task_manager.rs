@@ -69,7 +69,8 @@ pub const RESIGN_OWNER_SQL_TEMPLATE: &str = "UPDATE mysql.tidb_ttl_task
     WHERE job_id = %? AND scan_id = %? AND owner_id = %?";
 
 /// Go `countRunningTasks`.
-pub const COUNT_RUNNING_TASKS: &str = "SELECT count(1) FROM mysql.tidb_ttl_task WHERE status = 'running'";
+pub const COUNT_RUNNING_TASKS: &str =
+    "SELECT count(1) FROM mysql.tidb_ttl_task WHERE status = 'running'";
 
 /// Go `waitTaskProcessRowsTimeout`: how long a finished scan task waits for
 /// its rows to be processed before it is marked finished anyway.
@@ -88,7 +89,10 @@ pub fn marshal_task_state(state: &TTLTaskState) -> String {
     let prev_owner = if state.previous_owner.is_empty() {
         String::new()
     } else {
-        format!(",\"prev_owner\":{}", serde_json::to_string(&state.previous_owner).expect("a string marshals"))
+        format!(
+            ",\"prev_owner\":{}",
+            serde_json::to_string(&state.previous_owner).expect("a string marshals")
+        )
     };
     format!(
         "{{\"total_rows\":{},\"success_rows\":{},\"error_rows\":{},\"scan_task_err\":{}{prev_owner}}}",
@@ -100,7 +104,12 @@ pub fn marshal_task_state(state: &TTLTaskState) -> String {
 }
 
 /// Go `setTTLTaskOwnerSQL`.
-pub fn set_ttl_task_owner_sql(job_id: &str, scan_id: i64, id: &str, now: &GoTime) -> (&'static str, Vec<Datum>) {
+pub fn set_ttl_task_owner_sql(
+    job_id: &str,
+    scan_id: i64,
+    id: &str,
+    now: &GoTime,
+) -> (&'static str, Vec<Datum>) {
     (
         SET_TTL_TASK_OWNER_TEMPLATE,
         vec![
@@ -267,14 +276,20 @@ impl RunningScanTask {
         fields.push(uint_field("errorRows", err_rows));
         if processed_rows == total_rows {
             // All rows are processed.
-            logger.info("will mark TTL task finished because all scanned rows are processed", &fields);
+            logger.info(
+                "will mark TTL task finished because all scanned rows are processed",
+                &fields,
+            );
             return true;
         }
 
         if processed_rows > total_rows {
             // All rows are processed but processed rows are more than total rows.
             // We still think it is finished.
-            logger.warn("will mark TTL task finished but processed rows are more than total rows", &fields);
+            logger.warn(
+                "will mark TTL task finished but processed rows are more than total rows",
+                &fields,
+            );
             return true;
         }
 
@@ -362,20 +377,31 @@ pub fn new_task_manager(
 
 impl TaskManager {
     fn exec(&self, se: &Session, sql: &str, args: &[Datum]) -> Result<Vec<crate::Row>> {
-        se.execute_sql(&self.ctx, sql, args).map_err(|err| wrap_execute_sql(err, sql))
+        se.execute_sql(&self.ctx, sql, args)
+            .map_err(|err| wrap_execute_sql(err, sql))
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, InfoSchemaCache> {
-        self.info_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.info_schema_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `resizeWorkersWithSysVar`.
     pub fn resize_workers_with_sys_var(&mut self) {
-        if let Err(err) = self.resize_scan_workers(tidb_vardef::TTL_SCAN_WORKER_COUNT.load(Ordering::SeqCst) as usize) {
-            self.logger.warn("fail to resize scan workers", &[field("error", err)]);
+        if let Err(err) = self
+            .resize_scan_workers(tidb_vardef::TTL_SCAN_WORKER_COUNT.load(Ordering::SeqCst) as usize)
+        {
+            self.logger
+                .warn("fail to resize scan workers", &[field("error", err)]);
         }
-        if let Err(err) = self.resize_del_workers(tidb_vardef::TTL_DELETE_WORKER_COUNT.load(Ordering::SeqCst) as usize) {
-            self.logger.warn("fail to resize delete workers", &[field("error", err)]);
+        if let Err(err) =
+            self.resize_del_workers(
+                tidb_vardef::TTL_DELETE_WORKER_COUNT.load(Ordering::SeqCst) as usize
+            )
+        {
+            self.logger
+                .warn("fail to resize delete workers", &[field("error", err)]);
         }
     }
 
@@ -386,7 +412,8 @@ impl TaskManager {
         let pool = Arc::clone(&self.sess_pool);
         let workers = std::mem::take(&mut self.scan_workers);
         let (workers, canceled_workers, err) = self.resize_workers(workers, count, &|| {
-            new_scan_worker(del_tx.clone(), Some(notify_tx.clone()), Arc::clone(&pool)) as Arc<dyn ScanWorker>
+            new_scan_worker(del_tx.clone(), Some(notify_tx.clone()), Arc::clone(&pool))
+                as Arc<dyn ScanWorker>
         });
         self.scan_workers = workers;
 
@@ -399,7 +426,8 @@ impl TaskManager {
                     let Some(cur_task) = s.current_task() else {
                         continue;
                     };
-                    let mut result = cur_task.result(Some("timeout to cancel scan task".to_owned()));
+                    let mut result =
+                        cur_task.result(Some("timeout to cancel scan task".to_owned()));
                     result.reason = TaskTerminateReason::WorkerStop;
                     result
                 }
@@ -417,7 +445,11 @@ impl TaskManager {
             };
             logger.debug(
                 "scan task finished",
-                &[field("jobID", job_id), int_field("taskID", scan_id), field("error", scan_err)],
+                &[
+                    field("jobID", job_id),
+                    int_field("taskID", scan_id),
+                    field("error", scan_err),
+                ],
             );
             task.result = Some(result);
         }
@@ -447,7 +479,10 @@ impl TaskManager {
         if count < workers.len() {
             self.logger.info(
                 "shrink ttl worker",
-                &[int_field("originalCount", workers.len() as i64), int_field("newCount", count as i64)],
+                &[
+                    int_field("originalCount", workers.len() as i64),
+                    int_field("newCount", count as i64),
+                ],
             );
 
             for w in &workers[count..] {
@@ -456,10 +491,14 @@ impl TaskManager {
 
             let mut errs: Vec<String> = Vec::new();
             // don't use `m.ctx` here, because when shutdown the server, `m.ctx` has already been cancelled
-            let (ctx, cancel) = Context::with_timeout(&Context::background(), WAIT_WORKER_STOP_TIMEOUT);
+            let (ctx, cancel) =
+                Context::with_timeout(&Context::background(), WAIT_WORKER_STOP_TIMEOUT);
             for w in &workers[count..] {
                 if let Err(err) = w.wait_stopped(&ctx, WAIT_WORKER_STOP_TIMEOUT) {
-                    self.logger.warn("fail to stop ttl worker", &[field("error", err.to_string())]);
+                    self.logger.warn(
+                        "fail to stop ttl worker",
+                        &[field("error", err.to_string())],
+                    );
                     errs.push(err.to_string());
                 }
             }
@@ -467,14 +506,21 @@ impl TaskManager {
 
             // remove the existing workers, and keep the left workers
             let stopped = workers.split_off(count);
-            let err = if errs.is_empty() { Ok(()) } else { Err(errs.join("; ")) };
+            let err = if errs.is_empty() {
+                Ok(())
+            } else {
+                Err(errs.join("; "))
+            };
             return (workers, stopped, err);
         }
 
         if count > workers.len() {
             self.logger.info(
                 "scale ttl worker",
-                &[int_field("originalCount", workers.len() as i64), int_field("newCount", count as i64)],
+                &[
+                    int_field("originalCount", workers.len() as i64),
+                    int_field("newCount", count as i64),
+                ],
             );
             for _ in workers.len()..count {
                 let w = factory();
@@ -535,7 +581,8 @@ impl TaskManager {
         let tasks = match self.peek_waiting_scan_tasks(se, now) {
             Ok(tasks) => tasks,
             Err(err) => {
-                self.logger.warn("fail to peek scan task", &[field("error", err)]);
+                self.logger
+                    .warn("fail to peek scan task", &[field("error", err)]);
                 return;
             }
         };
@@ -545,7 +592,10 @@ impl TaskManager {
         }
 
         if let Err(err) = self.cache().update(se) {
-            self.logger.warn("fail to update infoSchemaCache", &[field("error", err.to_string())]);
+            self.logger.warn(
+                "fail to update infoSchemaCache",
+                &[field("error", err.to_string())],
+            );
             return;
         }
 
@@ -587,7 +637,9 @@ impl TaskManager {
                 .task
                 .state
                 .as_ref()
-                .map_or((0, 0, 0), |state| (state.total_rows, state.success_rows, state.error_rows));
+                .map_or((0, 0, 0), |state| {
+                    (state.total_rows, state.success_rows, state.error_rows)
+                });
             let mut fields = log_fields;
             fields.push(uint_field("prevTotalRows", prev_total_rows));
             fields.push(uint_field("prevSuccessRows", prev_success_rows));
@@ -608,7 +660,9 @@ impl TaskManager {
         let (sql, args) = cache_task::peek_waiting_ttl_task(&hb_expire.format_date_time());
         let rows = self.exec(se, &sql, &cache_args(args))?;
         let location = se.get_session_vars().location();
-        rows.iter().map(|row| Task::from_row(&location, row)).collect()
+        rows.iter()
+            .map(|row| Task::from_row(&location, row))
+            .collect()
     }
 
     /// Go `lockScanTask`.
@@ -618,21 +672,30 @@ impl TaskManager {
         };
 
         let hb_interval = get_task_manager_heart_beat_interval().as_nanos() as i64;
-        se.run_in_txn(&self.ctx, 
+        se.run_in_txn(
+            &self.ctx,
             &mut || {
                 // The `for update` here ensures two things:
                 // 1. The instance which will update this row has committed, and we can get the newest information.
                 // 2. There is only one successful transaction concurrently.
                 //    If it's a `for update nowait`, we cannot avoid the situation that multiple transactions fetched the tasks
                 //    at the same time, and the task limitation doesn't work.
-                let task = self.sync_task_from_table(se, task.job_id(), task.scan_id(), true).map_err(SessionError)?;
-                if !task.task.owner_id.is_empty() && !task.owner_hb_time.add(2 * hb_interval).before(now) {
+                let task = self
+                    .sync_task_from_table(se, task.job_id(), task.scan_id(), true)
+                    .map_err(SessionError)?;
+                if !task.task.owner_id.is_empty()
+                    && !task.owner_hb_time.add(2 * hb_interval).before(now)
+                {
                     return Err(SessionError(ERR_ALREADY_SCHEDULED.to_owned()));
                 }
 
                 // check the count of running task is smaller or equal than the limit
-                let rows = self.exec(se, COUNT_RUNNING_TASKS, &[]).map_err(SessionError)?;
-                let count = rows.first().map_or(0, |row| tidb_ttl::session::ResultRow::get_int64(row, 0));
+                let rows = self
+                    .exec(se, COUNT_RUNNING_TASKS, &[])
+                    .map_err(SessionError)?;
+                let count = rows
+                    .first()
+                    .map_or(0, |row| tidb_ttl::session::ResultRow::get_int64(row, 0));
                 if !self.meet_ttl_running_task(count, &task.task.status) {
                     return Err(SessionError(ERR_TOO_MANY_RUNNING_TASKS.to_owned()));
                 }
@@ -647,7 +710,12 @@ impl TaskManager {
                             field("lastHeartbeat", task.owner_hb_time.format_date_time()),
                         ],
                     );
-                } else if let Some(state) = task.task.state.as_ref().filter(|state| !state.previous_owner.is_empty()) {
+                } else if let Some(state) = task
+                    .task
+                    .state
+                    .as_ref()
+                    .filter(|state| !state.previous_owner.is_empty())
+                {
                     self.logger.info(
                         "try to lock a task resigned from another instance",
                         &[
@@ -659,7 +727,8 @@ impl TaskManager {
                 }
 
                 debug_assert_eq!(se.get_session_vars().location(), *now.location());
-                let (sql, args) = set_ttl_task_owner_sql(task.job_id(), task.scan_id(), &self.id, now);
+                let (sql, args) =
+                    set_ttl_task_owner_sql(task.job_id(), task.scan_id(), &self.id, now);
                 self.exec(se, sql, &args).map(drop).map_err(SessionError)
             },
             TxnMode::PESSIMISTIC,
@@ -686,14 +755,22 @@ impl TaskManager {
     }
 
     /// Go `syncTaskFromTable`.
-    fn sync_task_from_table(&self, se: &Session, job_id: &str, scan_id: i64, wait_lock: bool) -> Result<Task> {
+    fn sync_task_from_table(
+        &self,
+        se: &Session,
+        job_id: &str,
+        scan_id: i64,
+        wait_lock: bool,
+    ) -> Result<Task> {
         let (mut sql, args) = cache_task::select_from_ttl_task_with_id(job_id, scan_id);
         if wait_lock {
             sql.push_str(" FOR UPDATE");
         }
         let rows = self.exec(se, &sql, &cache_args(args))?;
         let Some(row) = rows.first() else {
-            return Err(format!("didn't find task with jobID: {job_id}, scanID: {scan_id}"));
+            return Err(format!(
+                "didn't find task with jobID: {job_id}, scanID: {scan_id}"
+            ));
         };
         Task::from_row(&se.get_session_vars().location(), row)
     }
@@ -726,7 +803,8 @@ impl TaskManager {
         } else {
             update_ttl_task_heart_beat_sql(task.job_id(), task.scan_id(), now, &state, &self.id)
         };
-        se.execute_sql(ctx, sql, &args).map_err(|err| wrap_execute_sql(err, sql))?;
+        se.execute_sql(ctx, sql, &args)
+            .map_err(|err| wrap_execute_sql(err, sql))?;
         let affected_rows = se.get_session_vars().affected_rows();
         if affected_rows != 1 {
             return Err(format!(
@@ -738,14 +816,23 @@ impl TaskManager {
     }
 
     /// Go `tryResignTaskOwner`: whether the owner was resigned.
-    fn try_resign_task_owner(&self, se: &Session, task: &RunningScanTask, reason: &str, now: &GoTime) -> bool {
+    fn try_resign_task_owner(
+        &self,
+        se: &Session,
+        task: &RunningScanTask,
+        reason: &str,
+        now: &GoTime,
+    ) -> bool {
         let statistics = &task.scan_task.statistics;
         let total_rows = statistics.total_rows.load(Ordering::SeqCst);
         let success_rows = statistics.success_rows.load(Ordering::SeqCst);
         let err_rows = statistics.error_rows.load(Ordering::SeqCst);
         let processed_rows = success_rows + err_rows;
 
-        let task_end_time = task.result.as_ref().map_or_else(GoTime::zero, |result| result.time.clone());
+        let task_end_time = task
+            .result
+            .as_ref()
+            .map_or_else(GoTime::zero, |result| result.time.clone());
 
         let mut fields = task.scan_task.task_log_fields();
         fields.push(field("taskEndTime", task_end_time.format_date_time()));
@@ -757,17 +844,29 @@ impl TaskManager {
 
         let since_task_end = now.sub(&task_end_time);
         if since_task_end < 0 {
-            self.logger.warn("task end time is after current time, something may goes wrong", &fields);
+            self.logger.warn(
+                "task end time is after current time, something may goes wrong",
+                &fields,
+            );
         }
 
         let ten_seconds = 10 * tidb_timer::go_time::SECOND;
-        if total_rows > processed_rows && since_task_end < ten_seconds && since_task_end > -ten_seconds {
-            self.logger.info("wait all rows processed before resign the owner of a TTL task", &fields);
+        if total_rows > processed_rows
+            && since_task_end < ten_seconds
+            && since_task_end > -ten_seconds
+        {
+            self.logger.info(
+                "wait all rows processed before resign the owner of a TTL task",
+                &fields,
+            );
             return false;
         }
 
         if total_rows > processed_rows {
-            self.logger.info("wait all rows processed timeout, force to resign the owner of a TTL task", &fields);
+            self.logger.info(
+                "wait all rows processed timeout, force to resign the owner of a TTL task",
+                &fields,
+            );
         } else {
             self.logger.info("resign the owner of a TTL task", &fields);
         }
@@ -777,7 +876,10 @@ impl TaskManager {
         // The task will be taken over by another instance after timeout.
         if let Err(err) = self.task_heartbeat_or_resign_owner(&self.ctx, se, now, task, true) {
             fields.push(field("error", err));
-            self.logger.warn("fail to update the state before resign the task owner", &fields);
+            self.logger.warn(
+                "fail to update the state before resign the task owner",
+                &fields,
+            );
         }
 
         true
@@ -821,10 +923,16 @@ impl TaskManager {
     /// Go also sets the in-memory `task.Status = cache.TaskStatusFinished`;
     /// nothing reads the field of a task leaving `runningTasks`, so that
     /// write has no counterpart.
-    fn report_task_finished(&self, se: &Session, now: &GoTime, task: &RunningScanTask) -> Result<()> {
+    fn report_task_finished(
+        &self,
+        se: &Session,
+        now: &GoTime,
+        task: &RunningScanTask,
+    ) -> Result<()> {
         let state = task.dump_new_task_state();
         debug_assert_eq!(se.get_session_vars().location(), *now.location());
-        let (sql, args) = set_ttl_task_finished_sql(task.job_id(), task.scan_id(), &state, now, &self.id);
+        let (sql, args) =
+            set_ttl_task_finished_sql(task.job_id(), task.scan_id(), &state, now, &self.id);
         let (timeout_ctx, cancel) = Context::with_timeout(&self.ctx, TTL_INTERNAL_SQL_TIMEOUT);
         let result = se.execute_sql(&timeout_ctx, sql, &args);
         cancel.cancel();
@@ -855,7 +963,8 @@ impl TaskManager {
         let running_tasks = std::mem::take(&mut self.running_tasks);
         let mut own_running_task = Vec::with_capacity(running_tasks.len());
         for task in running_tasks {
-            let (sql, args) = cache_task::select_from_ttl_task_with_id(task.job_id(), task.scan_id());
+            let (sql, args) =
+                cache_task::select_from_ttl_task_with_id(task.job_id(), task.scan_id());
             let mut fields = task.scan_task.task_log_fields();
             let (timeout_ctx, cancel) = Context::with_timeout(&self.ctx, TTL_INTERNAL_SQL_TIMEOUT);
             let rows = se.execute_sql(&timeout_ctx, &sql, &cache_args(args));

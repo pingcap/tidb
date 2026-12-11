@@ -38,7 +38,9 @@ static GLOBAL_EXT_STORAGE: Mutex<Option<ExtStorage>> = Mutex::new(None);
 
 /// Go `GetGlobalExtStorage`: created once, then shared.
 pub fn get_global_ext_storage() -> Result<ExtStorage, String> {
-    let mut global = GLOBAL_EXT_STORAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut global = GLOBAL_EXT_STORAGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(storage) = global.as_ref() {
         return Ok(Arc::clone(storage));
     }
@@ -49,13 +51,18 @@ pub fn get_global_ext_storage() -> Result<ExtStorage, String> {
 
 /// Go `SetGlobalExtStorageForTest`.
 pub fn set_global_ext_storage_for_test(storage: Option<ExtStorage>) {
-    *GLOBAL_EXT_STORAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = storage;
+    *GLOBAL_EXT_STORAGE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = storage;
 }
 
 /// Go `createGlobalExtStorage`.
 fn create_global_ext_storage(ctx: &Context) -> Result<ExtStorage, String> {
     let keyspace_name = tidb_keyspace::get_keyspace_name_by_settings();
-    let mut uri = tidb_vardef::CLOUD_STORAGE_URI.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let mut uri = tidb_vardef::CLOUD_STORAGE_URI
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     // When classic kernel or cloud storage URI is not set, use local directory.
     if tidb_config_kerneltype::is_classic() || uri.is_empty() {
         let local_path = get_local_path_dir_name();
@@ -64,7 +71,10 @@ fn create_global_ext_storage(ctx: &Context) -> Result<ExtStorage, String> {
             "using default local storage",
             &[
                 tidb_log::Field::new("category", tidb_log::Value::Str("extstore".to_owned())),
-                tidb_log::Field::new("localPath", tidb_log::Value::Str(local_path.display().to_string())),
+                tidb_log::Field::new(
+                    "localPath",
+                    tidb_log::Value::Str(local_path.display().to_string()),
+                ),
                 tidb_log::Field::new("keyspaceName", tidb_log::Value::Str(keyspace_name.clone())),
             ],
         );
@@ -93,7 +103,11 @@ fn create_global_ext_storage(ctx: &Context) -> Result<ExtStorage, String> {
 
 /// Go `NewExtStorage`: `objstore.ParseRawURL`, the namespace joined to the
 /// URL's path (`filepath.Join`), `ParseBackendFromURL` and `objstore.New`.
-pub fn new_ext_storage(ctx: &Context, raw_url: &str, namespace: &str) -> Result<ExtStorage, String> {
+pub fn new_ext_storage(
+    ctx: &Context,
+    raw_url: &str,
+    namespace: &str,
+) -> Result<ExtStorage, String> {
     let mut u = tidb_objstore::parse_raw_url(raw_url)?;
     if !namespace.is_empty() {
         let path = String::from_utf8_lossy(&u.path).into_owned();
@@ -118,13 +132,19 @@ pub fn get_local_path_dir_name() -> PathBuf {
     if can_write_to_replayer_dir_file(&log_dir) {
         tidb_logutil::bg_logger().info(
             "use log dir as local path",
-            &[tidb_log::Field::new("dir", tidb_log::Value::Str(log_dir.display().to_string()))],
+            &[tidb_log::Field::new(
+                "dir",
+                tidb_log::Value::Str(log_dir.display().to_string()),
+            )],
         );
         return log_dir;
     }
     tidb_logutil::bg_logger().info(
         "use temp dir as local path",
-        &[tidb_log::Field::new("dir", tidb_log::Value::Str(config.temp_dir.clone()))],
+        &[tidb_log::Field::new(
+            "dir",
+            tidb_log::Value::Str(config.temp_dir.clone()),
+        )],
     );
     PathBuf::from(&config.temp_dir)
 }
@@ -144,7 +164,10 @@ fn can_write_to_replayer_dir_file(dir: &Path) -> bool {
     if written.is_err() {
         tidb_logutil::bg_logger().warn(
             "cannot write to file",
-            &[tidb_log::Field::new("path", tidb_log::Value::Str(path.display().to_string()))],
+            &[tidb_log::Field::new(
+                "path",
+                tidb_log::Value::Str(path.display().to_string()),
+            )],
         );
     }
     let _ = std::fs::remove_file(&path);

@@ -4,7 +4,7 @@
 //! concurrently.
 
 use std::io::{Read, Seek, SeekFrom};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
@@ -279,7 +279,9 @@ impl ByteReader {
         let file_size = self.storage_reader.get_file_size()?;
         let c = &mut self.concurrent;
         let unread = file_size.saturating_sub(curr_offset as i64).max(0) as usize;
-        let useful_lanes = c.concurrency.min(unread.div_ceil(c.buf_size_per_conc.max(1)));
+        let useful_lanes = c
+            .concurrency
+            .min(unread.div_ceil(c.buf_size_per_conc.max(1)));
         c.reader = Some(ConcurrentFileReader {
             ctx: self.ctx.clone(),
             concurrency: c.concurrency,
@@ -288,7 +290,8 @@ impl ByteReader {
             name: c.filename.as_str().into(),
             offset: curr_offset as i64,
             file_size,
-            lanes: (useful_lanes > 1).then(|| LanePool::new_dedicated("sst-range-read", useful_lanes)),
+            lanes: (useful_lanes > 1)
+                .then(|| LanePool::new_dedicated("sst-range-read", useful_lanes)),
         });
         c.large_buf = (0..c.concurrency)
             .map(|_| vec![0; c.buf_size_per_conc])

@@ -127,8 +127,10 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Go `mvcc.Lock.String()` over the lock's kvrpcpb shape.
 fn lock_text(lock: &KvrpcLockInfo) -> String {
-    let op = tidb_proto::KvrpcOp::try_from(lock.lock_type)
-        .map_or_else(|_| lock.lock_type.to_string(), |op| op.as_str_name().to_owned());
+    let op = tidb_proto::KvrpcOp::try_from(lock.lock_type).map_or_else(
+        |_| lock.lock_type.to_string(),
+        |op| op.as_str_name().to_owned(),
+    );
     format!(
         "Lock {{ Type: {op}, StartTS: {},  ForUpdateTS: {}, Primary: {}, UseAsyncCommit: {} }}",
         lock.lock_version,

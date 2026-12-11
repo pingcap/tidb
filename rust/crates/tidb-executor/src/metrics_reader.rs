@@ -57,13 +57,17 @@ pub mod mock {
     /// Go `context.WithValue(ctx, "__mockMetricsTableData", data)` with the
     /// `mockMetricsTableData` failpoint on: each named table's rows.
     pub fn set_metrics_table_data(data: Option<HashMap<String, Vec<Vec<Datum>>>>) {
-        *METRICS_TABLE_DATA.lock().unwrap_or_else(PoisonError::into_inner) = data;
+        *METRICS_TABLE_DATA
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = data;
     }
 
     /// Go `context.WithValue(ctx, MockMetricsPromDataKey{}, matrix)` with the
     /// `mockMetricsPromData` failpoint on: every query's answer.
     pub fn set_metrics_prom_data(data: Option<Matrix>) {
-        *METRICS_PROM_DATA.lock().unwrap_or_else(PoisonError::into_inner) = data;
+        *METRICS_PROM_DATA
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = data;
     }
 
     pub(super) fn metrics_table_data(table: &str) -> Option<Vec<Vec<Datum>>> {
@@ -75,7 +79,10 @@ pub mod mock {
     }
 
     pub(super) fn metrics_prom_data() -> Option<Matrix> {
-        METRICS_PROM_DATA.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        METRICS_PROM_DATA
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -97,7 +104,10 @@ pub fn column_names(table: &str) -> Vec<String> {
 #[derive(Debug, PartialEq)]
 enum QueryError {
     /// Go `*promv1.Error`'s `Msg` and `Detail`.
-    Prom { msg: String, detail: String },
+    Prom {
+        msg: String,
+        detail: String,
+    },
     Other(String),
 }
 
@@ -119,7 +129,9 @@ impl MetricRetriever<'_> {
         if self.extractor.skip_request {
             return Ok(Vec::new());
         }
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockMetricsTableData").is_some() {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockMetricsTableData")
+            .is_some()
+        {
             if let Some(rows) = mock::metrics_table_data(self.table) {
                 return Ok(rows);
             }
@@ -134,12 +146,14 @@ impl MetricRetriever<'_> {
             &self.extractor.quantiles[..]
         };
         for quantile in quantiles {
-            let matrix = self.query_metric(tbl_def, *quantile).map_err(|error| match error {
-                QueryError::Prom { msg, detail } => {
-                    format!("query metric error, msg: {msg}, detail: {detail}")
-                }
-                QueryError::Other(error) => format!("query metric error: {error}"),
-            })?;
+            let matrix = self
+                .query_metric(tbl_def, *quantile)
+                .map_err(|error| match error {
+                    QueryError::Prom { msg, detail } => {
+                        format!("query metric error, msg: {msg}, detail: {detail}")
+                    }
+                    QueryError::Other(error) => format!("query metric error: {error}"),
+                })?;
             total_rows.extend(self.gen_rows(tbl_def, &matrix, *quantile));
         }
         Ok(total_rows)
@@ -147,7 +161,9 @@ impl MetricRetriever<'_> {
 
     /// Go `MetricRetriever.queryMetric`.
     fn query_metric(&self, tbl_def: &MetricTableDef, quantile: f64) -> Result<Matrix, QueryError> {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockMetricsPromData").is_some() {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockMetricsPromData")
+            .is_some()
+        {
             return Ok(mock::metrics_prom_data().unwrap_or_default());
         }
         // Add retry to avoid network error.
@@ -159,7 +175,8 @@ impl MetricRetriever<'_> {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        let prometheus_addr = prometheus_addr.map_err(|error| QueryError::Other(error.to_string()))?;
+        let prometheus_addr =
+            prometheus_addr.map_err(|error| QueryError::Other(error.to_string()))?;
         let deadline = Instant::now() + PROM_READ_TIMEOUT;
         let prom_ql = tbl_def.gen_prom_ql(
             self.metric_schema_range_duration,
@@ -186,7 +203,12 @@ impl MetricRetriever<'_> {
     }
 
     /// Go `MetricRetriever.genRows`.
-    fn gen_rows(&self, tbl_def: &MetricTableDef, matrix: &Matrix, quantile: f64) -> Vec<Vec<Datum>> {
+    fn gen_rows(
+        &self,
+        tbl_def: &MetricTableDef,
+        matrix: &Matrix,
+        quantile: f64,
+    ) -> Vec<Vec<Datum>> {
         let mut rows = Vec::new();
         for m in matrix {
             for v in &m.values {
@@ -294,7 +316,11 @@ fn query_range(
         .send()
         .map_err(other)?;
     let response = if matches!(response.status().as_u16(), 405 | 501) {
-        client.get(format!("{url}?{encoded}")).timeout(remaining()).send().map_err(other)?
+        client
+            .get(format!("{url}?{encoded}"))
+            .timeout(remaining())
+            .send()
+            .map_err(other)?
     } else {
         response
     };
@@ -322,13 +348,18 @@ fn api_response_data(code: u16, body: &[u8]) -> Result<Vec<u8>, QueryError> {
             detail: String::from_utf8_lossy(body).into_owned(),
         });
     }
-    let prom = |msg: String| QueryError::Prom { msg, detail: String::new() };
+    let prom = |msg: String| QueryError::Prom {
+        msg,
+        detail: String::new(),
+    };
     let mut result = serde_json::Value::Null;
     if code != 204 {
         result = serde_json::from_slice(body).map_err(|error| prom(error.to_string()))?;
     }
     if result["status"] == "error" {
-        return Err(prom(result["error"].as_str().unwrap_or_default().to_owned()));
+        return Err(prom(
+            result["error"].as_str().unwrap_or_default().to_owned(),
+        ));
     }
     if api_error && result["status"] == "success" {
         return Err(prom("inconsistent body for response code".to_owned()));
@@ -357,7 +388,9 @@ fn query_result(data: &[u8]) -> Result<Matrix, QueryError> {
                     .as_object()
                     .into_iter()
                     .flatten()
-                    .map(|(name, value)| (name.clone(), value.as_str().unwrap_or_default().to_owned()))
+                    .map(|(name, value)| {
+                        (name.clone(), value.as_str().unwrap_or_default().to_owned())
+                    })
                     .collect();
                 let values = stream["values"]
                     .as_array()
@@ -383,7 +416,9 @@ fn sample_time(value: &serde_json::Value) -> Result<i64, String> {
         return Ok(text.parse::<i64>().map_err(invalid)? * 1000);
     };
     let v = seconds.parse::<i64>().map_err(invalid)? * 1000;
-    let va = format!("{fraction:0<3.3}").parse::<i64>().map_err(invalid)?;
+    let va = format!("{fraction:0<3.3}")
+        .parse::<i64>()
+        .map_err(invalid)?;
     // If the value was something like -0.1 the negative is lost in the
     // parsing because of the leading zero, this ensures that we capture it.
     if seconds.starts_with('-') && v + va > 0 {
@@ -430,9 +465,10 @@ mod tests {
     #[test]
     fn a_record_is_time_labels_quantile_and_value_like_go() {
         let mut extractor = extractor();
-        extractor
-            .label_conditions
-            .insert("sql_type".to_owned(), ["select", "insert"].map(str::to_owned).into());
+        extractor.label_conditions.insert(
+            "sql_type".to_owned(),
+            ["select", "insert"].map(str::to_owned).into(),
+        );
         let retriever = retriever("tidb_query_duration", &extractor);
         let def = get_metric_table_def("tidb_query_duration").unwrap();
         assert_eq!(def.labels, ["instance", "sql_type"]);
@@ -452,11 +488,18 @@ mod tests {
             ]
         );
         assert_eq!(rows[1][4], Datum::Null);
-        let Datum::Time(time) = &rows[0][0] else { panic!("{:?}", rows[0][0]) };
+        let Datum::Time(time) = &rows[0][0] else {
+            panic!("{:?}", rows[0][0])
+        };
         assert_eq!(time.fsp(), 6);
         use chrono::TimeZone;
-        let local = chrono::Local.timestamp_millis_opt(1_577_103_095_250).unwrap();
-        assert_eq!(time.to_string(), local.format("%Y-%m-%d %H:%M:%S%.6f").to_string());
+        let local = chrono::Local
+            .timestamp_millis_opt(1_577_103_095_250)
+            .unwrap();
+        assert_eq!(
+            time.to_string(),
+            local.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+        );
         // A table without a quantile has no quantile column.
         let def = get_metric_table_def("up").unwrap();
         assert_eq!(def.quantile, 0.0);
@@ -468,7 +511,10 @@ mod tests {
     fn a_skipped_request_reads_nothing_like_go() {
         let mut extractor = extractor();
         extractor.skip_request = true;
-        assert_eq!(retriever("no_such_table", &extractor).retrieve(), Ok(Vec::new()));
+        assert_eq!(
+            retriever("no_such_table", &extractor).retrieve(),
+            Ok(Vec::new())
+        );
         extractor.skip_request = false;
         assert_eq!(
             retriever("no_such_table", &extractor).retrieve(),
@@ -488,39 +534,71 @@ mod tests {
         assert_eq!(value(r#""0.1""#), Ok(0.1));
         assert_eq!(value(r#""+Inf""#), Ok(f64::INFINITY));
         assert!(value(r#""NaN""#).unwrap().is_nan());
-        assert_eq!(value("0.1"), Err("sample value must be a quoted string".to_owned()));
+        assert_eq!(
+            value("0.1"),
+            Err("sample value must be a quoted string".to_owned())
+        );
     }
 
     /// Go `apiClientImpl.Do`'s reading of a response's code and body.
     #[test]
     fn a_response_is_its_data_or_its_error_like_client_golang() {
         let prom = |msg: &str, detail: &str| {
-            Err(QueryError::Prom { msg: msg.to_owned(), detail: detail.to_owned() })
+            Err(QueryError::Prom {
+                msg: msg.to_owned(),
+                detail: detail.to_owned(),
+            })
         };
-        assert_eq!(api_response_data(404, b"gone"), prom("client error: 404", "gone"));
-        assert_eq!(api_response_data(503, b"busy"), prom("server error: 503", "busy"));
-        assert_eq!(api_response_data(302, b""), prom("bad response code 302", ""));
         assert_eq!(
-            api_response_data(400, br#"{"status":"error","errorType":"bad_data","error":"parse error"}"#),
+            api_response_data(404, b"gone"),
+            prom("client error: 404", "gone")
+        );
+        assert_eq!(
+            api_response_data(503, b"busy"),
+            prom("server error: 503", "busy")
+        );
+        assert_eq!(
+            api_response_data(302, b""),
+            prom("bad response code 302", "")
+        );
+        assert_eq!(
+            api_response_data(
+                400,
+                br#"{"status":"error","errorType":"bad_data","error":"parse error"}"#
+            ),
             prom("parse error", "")
         );
         assert_eq!(
             api_response_data(422, br#"{"status":"success"}"#),
             prom("inconsistent body for response code", "")
         );
-        assert!(matches!(api_response_data(200, b"<html>"), Err(QueryError::Prom { .. })));
+        assert!(matches!(
+            api_response_data(200, b"<html>"),
+            Err(QueryError::Prom { .. })
+        ));
         assert_eq!(api_response_data(204, b""), Ok(Vec::new()));
-        let data = api_response_data(200, br#"{"status":"success","data":{"resultType":"matrix","result":[]}}"#).unwrap();
+        let data = api_response_data(
+            200,
+            br#"{"status":"success","data":{"resultType":"matrix","result":[]}}"#,
+        )
+        .unwrap();
         assert_eq!(query_result(&data), Ok(Vec::new()));
         assert_eq!(
             query_result(br#"{"resultType":"string","result":[]}"#),
-            Err(QueryError::Other(r#"unexpected value type "string""#.to_owned()))
+            Err(QueryError::Other(
+                r#"unexpected value type "string""#.to_owned()
+            ))
         );
-        assert_eq!(query_result(br#"{"resultType":"vector","result":[]}"#), Ok(Vec::new()));
+        assert_eq!(
+            query_result(br#"{"resultType":"vector","result":[]}"#),
+            Ok(Vec::new())
+        );
     }
 
     /// One Prometheus answering `responses` in order, and the requests it saw.
-    fn prometheus(responses: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    fn prometheus(
+        responses: Vec<(u16, &'static str)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -533,10 +611,16 @@ mod tests {
                     let read = stream.read(&mut buffer).unwrap();
                     request.extend_from_slice(&buffer[..read]);
                     let text = String::from_utf8_lossy(&request).into_owned();
-                    let Some((head, sent)) = text.split_once("\r\n\r\n") else { continue };
+                    let Some((head, sent)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
                     let length = head
                         .lines()
-                        .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length: ").map(str::to_owned))
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(str::to_owned)
+                        })
                         .map_or(0, |length| length.parse::<usize>().unwrap());
                     if sent.len() >= length {
                         requests.push(format!("{} {sent}", head.lines().next().unwrap()));
@@ -594,10 +678,24 @@ mod tests {
         use chrono::TimeZone;
         let (address, server) = prometheus(vec![(405, ""), (200, MATRIX)]);
         let time = chrono::Utc.timestamp_opt(10, 0).unwrap();
-        let matrix = query_range(&address, "up", time, time, 30, Instant::now() + PROM_READ_TIMEOUT).unwrap();
+        let matrix = query_range(
+            &address,
+            "up",
+            time,
+            time,
+            30,
+            Instant::now() + PROM_READ_TIMEOUT,
+        )
+        .unwrap();
         assert_eq!(matrix.len(), 1);
         let requests = server.join().unwrap();
-        assert_eq!(requests[0], "POST /api/v1/query_range HTTP/1.1 end=10&query=up&start=10&step=30");
-        assert_eq!(requests[1], "GET /api/v1/query_range?end=10&query=up&start=10&step=30 HTTP/1.1 ");
+        assert_eq!(
+            requests[0],
+            "POST /api/v1/query_range HTTP/1.1 end=10&query=up&start=10&step=30"
+        );
+        assert_eq!(
+            requests[1],
+            "GET /api/v1/query_range?end=10&query=up&start=10&step=30 HTTP/1.1 "
+        );
     }
 }

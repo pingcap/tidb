@@ -34,8 +34,19 @@ pub(crate) struct BaseHashAggWorker {
 
 impl BaseHashAggWorker {
     /// Go `newBaseHashAggWorker`.
-    pub(crate) fn new(finish_ch: Receiver<()>, agg_funcs: Arc<Vec<Box<dyn AggFunc>>>, max_chunk_size: usize, mem_tracker: Arc<Tracker>) -> Self {
-        Self { finish_ch, agg_funcs, max_chunk_size, stats: None, mem_tracker }
+    pub(crate) fn new(
+        finish_ch: Receiver<()>,
+        agg_funcs: Arc<Vec<Box<dyn AggFunc>>>,
+        max_chunk_size: usize,
+        mem_tracker: Arc<Tracker>,
+    ) -> Self {
+        Self {
+            finish_ch,
+            agg_funcs,
+            max_chunk_size,
+            stats: None,
+            mem_tracker,
+        }
     }
 
     /// Go `getPartialResultSliceLenConsiderByteAlign`.
@@ -49,7 +60,10 @@ impl BaseHashAggWorker {
 
     /// Go `checkFinishChClosed`.
     pub(crate) fn check_finish_ch_closed(&self) -> bool {
-        matches!(self.finish_ch.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected))
+        matches!(
+            self.finish_ch.try_recv(),
+            Err(crossbeam_channel::TryRecvError::Disconnected)
+        )
     }
 
     pub(crate) fn update_wait_time(&self, since: std::time::Instant) {

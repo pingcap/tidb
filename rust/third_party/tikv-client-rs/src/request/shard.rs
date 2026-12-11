@@ -727,7 +727,8 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
     }
 
     fn observe_grouping(&self, region_groups: usize, batches: usize, regroup: bool) {
-        self.request.observe_grouping(region_groups, batches, regroup);
+        self.request
+            .observe_grouping(region_groups, batches, regroup);
     }
 
     fn observe_batch_backoff(&self, sleep_ms: u64, types: &[&'static str]) {
@@ -1274,7 +1275,10 @@ macro_rules! region_pinned {
             ) -> BoxStream<'static, $crate::Result<(Self::Shard, $crate::region::RegionWithLeader)>>
             {
                 let region_id = self.context.as_ref().map_or(0, |context| context.region_id);
-                let region_epoch = self.context.as_ref().and_then(|context| context.region_epoch.clone());
+                let region_epoch = self
+                    .context
+                    .as_ref()
+                    .and_then(|context| context.region_epoch.clone());
                 let pd_client = pd_client.clone();
                 futures::stream::once(async move {
                     let region = pd_client.region_for_id(region_id).await?;
@@ -1396,11 +1400,17 @@ mod test {
         dispatch.record_replica_attempt(1);
         dispatch.record_replica_attempt(2);
         dispatch.mark_replica_deadline_exceeded(1);
-        assert_ne!(dispatch.replica_selector_state(), ReplicaSelectorState::default());
+        assert_ne!(
+            dispatch.replica_selector_state(),
+            ReplicaSelectorState::default()
+        );
 
         dispatch.reset_replica_selector_state();
 
-        assert_eq!(dispatch.replica_selector_state(), ReplicaSelectorState::default());
+        assert_eq!(
+            dispatch.replica_selector_state(),
+            ReplicaSelectorState::default()
+        );
         // Only attempt state is per-sender; the read configuration stays.
         assert!(dispatch.replica_read_config().stale_read);
     }
@@ -1543,7 +1553,10 @@ mod test {
         assert_eq!(dispatch.forwarded_host, "leader:20160");
         assert_eq!(dispatch.store_token_store_id, 3);
         assert!(Arc::ptr_eq(
-            dispatch.store_token_count.as_ref().expect("store_token_count set"),
+            dispatch
+                .store_token_count
+                .as_ref()
+                .expect("store_token_count set"),
             &store.store_token_count
         ));
         assert!(dispatch.replica_selector_state.is_leader_selectable(2));

@@ -70,7 +70,15 @@ impl BatchPointGetExec {
         output_columns: Vec<HandleOutputColumn>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
-        Self::new(meta, table, store, handles, None, output_columns, decode_context)
+        Self::new(
+            meta,
+            table,
+            store,
+            handles,
+            None,
+            output_columns,
+            decode_context,
+        )
     }
 
     /// Go `buildBatchPointGet` over a unique-index plan.
@@ -84,7 +92,15 @@ impl BatchPointGetExec {
         output_columns: Vec<HandleOutputColumn>,
         decode_context: tidb_table::tables::RowDecodeContext,
     ) -> Self {
-        Self::new(meta, table, store, Vec::new(), Some((index_id, index_values)), output_columns, decode_context)
+        Self::new(
+            meta,
+            table,
+            store,
+            Vec::new(),
+            Some((index_id, index_values)),
+            output_columns,
+            decode_context,
+        )
     }
 
     fn new(
@@ -139,7 +155,10 @@ impl BatchPointGetExec {
 
     /// Go `!StmtCtx.WeakConsistency`: the reporter a missing row answers.
     #[must_use]
-    pub(crate) fn with_consistency_report(mut self, report: Option<crate::admin_check::ReportContext>) -> Self {
+    pub(crate) fn with_consistency_report(
+        mut self,
+        report: Option<crate::admin_check::ReportContext>,
+    ) -> Self {
         self.consistency_report = report;
         self
     }
@@ -157,7 +176,14 @@ impl BatchPointGetExec {
         &mut self,
         index_id: i64,
         index_values: &[Vec<Datum>],
-    ) -> Result<(Vec<TableHandle>, Vec<Option<tidb_kv::Key>>, Vec<tidb_kv::Key>), ExecError> {
+    ) -> Result<
+        (
+            Vec<TableHandle>,
+            Vec<Option<tidb_kv::Key>>,
+            Vec<tidb_kv::Key>,
+        ),
+        ExecError,
+    > {
         let zone = self.decode_context.zone().clone();
         if is_common_handle_read(&self.table, index_id) {
             let handles = index_values
@@ -166,19 +192,32 @@ impl BatchPointGetExec {
                 .map(|values| {
                     self.table
                         .common_handle_from_values(values, &zone)
-                        .map_err(|error| ExecError::unsupported(format!("common primary key encoding failed: {error:?}")))
+                        .map_err(|error| {
+                            ExecError::unsupported(format!(
+                                "common primary key encoding failed: {error:?}"
+                            ))
+                        })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok((handles, Vec::new(), Vec::new()));
         }
         let keys = self
             .table
-            .unique_batch_index_keys(index_id, index_values, &zone, Some(self.decode_context.expression()))
-            .map_err(|error| ExecError::unsupported(format!("unique index batch lookup failed: {error:?}")))?;
+            .unique_batch_index_keys(
+                index_id,
+                index_values,
+                &zone,
+                Some(self.decode_context.expression()),
+            )
+            .map_err(|error| {
+                ExecError::unsupported(format!("unique index batch lookup failed: {error:?}"))
+            })?;
         let looked_up = self
             .table
             .lookup_unique_index_keys(&mut *self.store, &keys)
-            .map_err(|error| ExecError::unsupported(format!("unique index batch lookup failed: {error:?}")))?;
+            .map_err(|error| {
+                ExecError::unsupported(format!("unique index batch lookup failed: {error:?}"))
+            })?;
         // Go: a global index's entries for partitions the running DDL hides
         // (`IDsInDDLToIgnore`) name no row.
         let ignored_partition_ids = if crate::point_get::index_is_global(&self.table, index_id) {
@@ -193,7 +232,9 @@ impl BatchPointGetExec {
             let key = key.map(|(key, _)| key);
             match entry {
                 Some((_, Some(partition))) if ignored_partition_ids.contains(&partition) => {}
-                Some((handle, partition)) if match_partition_names(self.partition_names.as_deref(), partition) => {
+                Some((handle, partition))
+                    if match_partition_names(self.partition_names.as_deref(), partition) =>
+                {
                     found.push((handle, partition));
                     index_keys.push(key);
                 }
@@ -202,10 +243,16 @@ impl BatchPointGetExec {
         }
         // Each row reads from the partition its key routed to (or its global
         // entry recorded), as Go's second BatchGet does.
-        if self.table.partition().is_some() && found.iter().all(|(_, partition)| partition.is_some()) {
+        if self.table.partition().is_some()
+            && found.iter().all(|(_, partition)| partition.is_some())
+        {
             self.partition_ids = Some(found.iter().filter_map(|(_, id)| *id).collect());
         }
-        Ok((found.into_iter().map(|(handle, _)| handle).collect(), index_keys, missing_index_keys))
+        Ok((
+            found.into_iter().map(|(handle, _)| handle).collect(),
+            index_keys,
+            missing_index_keys,
+        ))
     }
 
     /// The record keys of the handles at `positions`, then their index keys.
@@ -214,9 +261,15 @@ impl BatchPointGetExec {
         index_keys: &[Option<tidb_kv::Key>],
         positions: &[usize],
     ) -> Vec<tidb_kv::Key> {
-        let mut keys: Vec<tidb_kv::Key> =
-            positions.iter().filter_map(|position| record_keys.get(*position).cloned()).collect();
-        keys.extend(positions.iter().filter_map(|position| index_keys.get(*position).cloned().flatten()));
+        let mut keys: Vec<tidb_kv::Key> = positions
+            .iter()
+            .filter_map(|position| record_keys.get(*position).cloned())
+            .collect();
+        keys.extend(
+            positions
+                .iter()
+                .filter_map(|position| index_keys.get(*position).cloned().flatten()),
+        );
         keys
     }
 
@@ -239,14 +292,17 @@ impl BatchPointGetExec {
                 // point get retrieve data from backend after step 2 finished".
                 // Go closes the channel the statement's ctx carries; here the
                 // test registers that signal as step1's call.
-                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/batchPointGetRepeatableReadTest-step1", |_| {
-                    tidb_failpoint::inject_call(
+                tidb_failpoint::inject(
+                    "github.com/pingcap/tidb/pkg/executor/batchPointGetRepeatableReadTest-step1",
+                    |_| {
+                        tidb_failpoint::inject_call(
                         "github.com/pingcap/tidb/pkg/executor/batchPointGetRepeatableReadTest-step1",
                         &mut (),
                     );
-                    // Go: "Wait `UPDATE` finished".
-                    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/batchPointGetRepeatableReadTest-step2", |_| {});
-                });
+                        // Go: "Wait `UPDATE` finished".
+                        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/batchPointGetRepeatableReadTest-step2", |_| {});
+                    },
+                );
             }
             if self.handles.is_empty() {
                 // Go: with no row found, repeatable read still locks every
@@ -257,12 +313,21 @@ impl BatchPointGetExec {
                 return Ok(());
             }
         }
-        if self.partition_ids.as_ref().is_some_and(|ids| ids.len() != self.handles.len()) {
-            return Err(ExecError::unsupported("batch point partition routes lost alignment"));
+        if self
+            .partition_ids
+            .as_ref()
+            .is_some_and(|ids| ids.len() != self.handles.len())
+        {
+            return Err(ExecError::unsupported(
+                "batch point partition routes lost alignment",
+            ));
         }
         // Go: "Lock all keys in repeatable read isolation. For read
         // consistency, only lock exist keys", after reading them.
-        let record_keys = self.lock.as_ref().and_then(|_| self.table.record_lock_keys(&self.handles, self.partition_ids.as_deref()));
+        let record_keys = self.lock.as_ref().and_then(|_| {
+            self.table
+                .record_lock_keys(&self.handles, self.partition_ids.as_deref())
+        });
         let mut locked_before_read = false;
         if let (Some(lock), Some(record_keys)) = (self.lock.clone(), record_keys.as_ref()) {
             if !lock.read_committed {
@@ -277,26 +342,44 @@ impl BatchPointGetExec {
         // layer can schedule regions concurrently.
         let rows = self
             .table
-            .stored_records_batched(&mut *self.store, &self.handles, self.partition_ids.as_deref())
+            .stored_records_batched(
+                &mut *self.store,
+                &self.handles,
+                self.partition_ids.as_deref(),
+            )
             .map_err(ExecError::from)?;
-        let tidb_table::tables::PointReadValues::Batch { keys: found_keys, values } = &rows else {
-            return Err(ExecError::internal("a batch point read answered a single row"));
+        let tidb_table::tables::PointReadValues::Batch {
+            keys: found_keys,
+            values,
+        } = &rows
+        else {
+            return Err(ExecError::internal(
+                "a batch point read answered a single row",
+            ));
         };
         // Go: the first handle a unique index (not a clustered PRIMARY) named
         // whose row is empty is a lookup inconsistency. A handle's key is
         // kept only when its row was found.
-        if let (Some((index_id, _)), Some(report), false) = (&self.idx, &self.consistency_report, common_handle_read) {
+        if let (Some((index_id, _)), Some(report), false) =
+            (&self.idx, &self.consistency_report, common_handle_read)
+        {
             if let Some(i) = found_keys.iter().position(Option::is_none) {
                 let record_key = self
                     .table
                     .record_lock_keys(&self.handles, self.partition_ids.as_deref())
                     .and_then(|keys| keys.into_iter().nth(i))
                     .map(|key| key.as_bytes().to_vec());
-                let idx_key = index_keys.get(i).cloned().flatten().map(|key| key.as_bytes().to_vec());
+                let idx_key = index_keys
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .map(|key| key.as_bytes().to_vec());
                 return Err(self.report_missing_row(report, *index_id, i, record_key, idx_key));
             }
         }
-        self.table.note_keys_read(values.len() as u64).map_err(ExecError::from)?;
+        self.table
+            .note_keys_read(values.len() as u64)
+            .map_err(ExecError::from)?;
         // Go `initialize` under read committed: "Lock exists keys only", the
         // found rows and their index keys. A partitioned read whose handles
         // were not routed to one partition could name no key before reading
@@ -328,12 +411,20 @@ impl BatchPointGetExec {
         record_key: Option<Vec<u8>>,
         idx_key: Option<Vec<u8>>,
     ) -> ExecError {
-        let handles: Vec<tidb_kv::Handle> =
-            match self.handles.iter().map(crate::admin_check::kv_handle_of).collect() {
-                Ok(handles) => handles,
-                Err(error) => return ExecError::unsupported(format!("{error:?}")),
-            };
-        let Some(index) = self.table.plan_indexes().find(|index| index.read().id == index_id) else {
+        let handles: Vec<tidb_kv::Handle> = match self
+            .handles
+            .iter()
+            .map(crate::admin_check::kv_handle_of)
+            .collect()
+        {
+            Ok(handles) => handles,
+            Err(error) => return ExecError::unsupported(format!("{error:?}")),
+        };
+        let Some(index) = self
+            .table
+            .plan_indexes()
+            .find(|index| index.read().id == index_id)
+        else {
             return ExecError::internal("a unique-index batch point get lost its index");
         };
         let tbl = self.table.meta().read().clone();
@@ -348,8 +439,17 @@ impl BatchPointGetExec {
             enable_redact_log: report.enable_redact_log.clone(),
             storage: report.storage.clone(),
         };
-        let empty = tidb_logutil_consistency::RecordData { handle: handles[i].clone(), values: Vec::new() };
-        ExecError::from(reporter.report_lookup_inconsistent(1, 0, &handles[i..=i], &handles, &[empty]))
+        let empty = tidb_logutil_consistency::RecordData {
+            handle: handles[i].clone(),
+            values: Vec::new(),
+        };
+        ExecError::from(reporter.report_lookup_inconsistent(
+            1,
+            0,
+            &handles[i..=i],
+            &handles,
+            &[empty],
+        ))
     }
 }
 
@@ -385,8 +485,21 @@ impl Executor for BatchPointGetExec {
                     .expect("initialized batch point reader")
                     .decode(&self.table, handle, value, &self.decode_context)
                     .map_err(ExecError::from)?;
-                let physical_id = self.partition_ids.as_ref().and_then(|ids| ids.get(index)).copied();
-                append_point_row(&self.table, &self.output_columns, physical_id, &self.decode_context, req, handle, &row, value)?;
+                let physical_id = self
+                    .partition_ids
+                    .as_ref()
+                    .and_then(|ids| ids.get(index))
+                    .copied();
+                append_point_row(
+                    &self.table,
+                    &self.output_columns,
+                    physical_id,
+                    &self.decode_context,
+                    req,
+                    handle,
+                    &row,
+                    value,
+                )?;
                 self.produced.set(self.produced.get() + 1);
             }
             // Go advances only after successfully decoding the current value.
@@ -423,7 +536,9 @@ impl Executor for BatchPointGetExec {
         self.meta.new_chunk()
     }
 
-    fn table_access(&mut self) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
+    fn table_access(
+        &mut self,
+    ) -> Option<&mut dyn tidb_executor_internal_exec::table_access::TableAccess> {
         Some(self)
     }
 }

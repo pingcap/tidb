@@ -9,9 +9,13 @@ use crate::support::integer_rows_with_sql as rows;
 #[test]
 fn target_and_source_refs_compose() {
     let mut session = Session::new();
-    session.run("create table src (a int primary key, d int)").unwrap();
+    session
+        .run("create table src (a int primary key, d int)")
+        .unwrap();
     session.run("insert into src values (1, 40)").unwrap();
-    session.run("create table t (a int primary key, v int)").unwrap();
+    session
+        .run("create table t (a int primary key, v int)")
+        .unwrap();
     session.run("insert into t values (1, 7)").unwrap();
 
     let affected = match session

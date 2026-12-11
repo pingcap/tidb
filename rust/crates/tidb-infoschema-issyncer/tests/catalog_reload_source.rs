@@ -26,16 +26,17 @@ use tidb_jemalloc as _;
 
 use std::collections::BTreeMap;
 
+use tidb_infoschema::cluster_catalog::{
+    load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot,
+};
+use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::catalog_reload::{
     reload_cluster_catalog, FullReloadReason, ReloadedCatalog,
     LOAD_SCHEMA_DIFF_VERSION_GAP_THRESHOLD,
 };
-use tidb_infoschema::cluster_catalog::{load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot};
-use tidb_infoschema::SessionExtendedInfoSchema;
 
 use tidb_meta::{key, value};
 use tidb_model::action_type::ActionType;
-
 
 /// Go `DBInfo.Deprecated.Tables`, as values.
 fn tables(database: &tidb_model::db::DBInfo) -> Vec<tidb_model::table_info::TableInfo> {
@@ -219,7 +220,9 @@ fn a_truncate_table_diff_swaps_the_old_table_id_for_the_new_one() {
     let reloaded = reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs");
     let next = reloaded.catalog().expect("published catalog");
     assert_eq!(tables(&next.stored_schemas()[0].read()).len(), 1);
-    let (_, table) = next.table_info_by_name("campaign", "rows").expect("table survives");
+    let (_, table) = next
+        .table_info_by_name("campaign", "rows")
+        .expect("table survives");
     let table = table.read();
     assert_eq!(table.id, 90);
 }
@@ -293,14 +296,14 @@ fn a_rename_table_diff_across_databases_moves_the_table() {
         panic!("expected an incremental diff reload, got {reloaded:?}");
     };
     assert_eq!(applied, 1);
-    let campaign = next
-        .schema_by_name("campaign")
-        .expect("campaign database");
+    let campaign = next.schema_by_name("campaign").expect("campaign database");
     assert!(
         tables(&campaign.read()).is_empty(),
         "the old database keeps no stale copy"
     );
-    let (db, table) = next.table_info_by_name("ledger", "rows").expect("moved table");
+    let (db, table) = next
+        .table_info_by_name("ledger", "rows")
+        .expect("moved table");
     let table = table.read();
     assert_eq!(db.read().id, 4);
     assert_eq!(table.id, 77);
@@ -347,9 +350,7 @@ fn a_rename_tables_diff_moves_every_affected_table() {
         panic!("expected an incremental diff reload, got {reloaded:?}");
     };
     assert_eq!(applied, 1);
-    let campaign = next
-        .schema_by_name("campaign")
-        .expect("campaign database");
+    let campaign = next.schema_by_name("campaign").expect("campaign database");
     assert_eq!(
         tables(&campaign.read()).len(),
         1,
@@ -361,7 +362,9 @@ fn a_rename_tables_diff_moves_every_affected_table() {
         .expect("renamed table");
     let entries = entries.read();
     assert_eq!(entries.id, 77);
-    let (notes_db, notes) = next.table_info_by_name("ledger", "notes").expect("moved table");
+    let (notes_db, notes) = next
+        .table_info_by_name("ledger", "notes")
+        .expect("moved table");
     let notes = notes.read();
     assert_eq!(notes_db.read().id, 4);
     assert_eq!(notes.id, 78);
@@ -435,7 +438,10 @@ fn create_and_drop_schema_diffs_add_and_remove_a_database() {
     let created = reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs");
     let created = created.catalog().expect("published catalog").clone();
     // Loading also installs system schemas; check the diff's delta.
-    assert_eq!(created.stored_schemas().len(), catalog.stored_schemas().len() + 1);
+    assert_eq!(
+        created.stored_schemas().len(),
+        catalog.stored_schemas().len() + 1
+    );
     assert!(created
         .stored_schemas()
         .iter()
@@ -446,7 +452,10 @@ fn create_and_drop_schema_diffs_add_and_remove_a_database() {
     let dropped = reload_cluster_catalog(&mut snapshot, &created, None).expect("reload runs");
     let dropped = dropped.catalog().expect("published catalog");
     assert_eq!(dropped.schema_meta_version(), 102);
-    assert_eq!(dropped.stored_schemas().len(), catalog.stored_schemas().len());
+    assert_eq!(
+        dropped.stored_schemas().len(),
+        catalog.stored_schemas().len()
+    );
     assert!(dropped.stored_schemas().iter().all(|db| db.read().id != 4));
 }
 
@@ -804,7 +813,9 @@ fn a_multi_schema_change_diff_reloads_the_table_in_place_like_gos_default() {
         reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs"),
         "multi schema change",
     );
-    let (_, table) = next.table_info_by_name("campaign", "rows").expect("table survives");
+    let (_, table) = next
+        .table_info_by_name("campaign", "rows")
+        .expect("table survives");
     let table = table.read();
     assert_eq!(table.cols().len(), 3);
 }
@@ -843,7 +854,9 @@ fn a_drop_table_diff_keeps_a_table_the_store_still_holds_in_a_non_none_state() {
         reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs"),
         "write-only drop step",
     );
-    let (_, table) = kept.table_info_by_name("campaign", "rows").expect("table kept");
+    let (_, table) = kept
+        .table_info_by_name("campaign", "rows")
+        .expect("table kept");
     let table = table.read();
     assert_eq!(
         table.state,
@@ -873,7 +886,10 @@ fn drop_view_and_drop_sequence_diffs_drop_like_drop_table() {
             reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs"),
             "drop view/sequence",
         );
-        assert!(tables(&next.stored_schemas()[0].read()).is_empty(), "{action}");
+        assert!(
+            tables(&next.stored_schemas()[0].read()).is_empty(),
+            "{action}"
+        );
     }
 }
 
@@ -947,7 +963,10 @@ fn a_recover_schema_diff_reads_the_databases_tables_from_the_store() {
         reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs"),
         "recover schema",
     );
-    assert_eq!(next.stored_schemas().len(), catalog.stored_schemas().len() + 1);
+    assert_eq!(
+        next.stored_schemas().len(),
+        catalog.stored_schemas().len() + 1
+    );
     assert!(next.table_info_by_name("ledger", "a").is_some());
     assert!(next.table_info_by_name("ledger", "b").is_some());
 
@@ -1011,8 +1030,16 @@ fn policy_diffs_change_nothing_and_stay_incremental() {
             "policy diff",
         );
         assert_eq!(next.schema_meta_version(), 101, "{action}");
-        assert_eq!(next.stored_schemas().len(), catalog.stored_schemas().len(), "{action}");
-        assert_eq!(tables(&next.stored_schemas()[0].read()).len(), 1, "{action}");
+        assert_eq!(
+            next.stored_schemas().len(),
+            catalog.stored_schemas().len(),
+            "{action}"
+        );
+        assert_eq!(
+            tables(&next.stored_schemas()[0].read()).len(),
+            1,
+            "{action}"
+        );
     }
 }
 
@@ -1074,7 +1101,12 @@ fn an_exchange_partition_diff_reloads_the_normal_and_the_partitioned_table() {
         reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs"),
         "exchange partition",
     );
-    let mut ids: Vec<i64> = next.stored_schemas()[0].read().deprecated_tables.iter_deref().map(|t| t.read().id).collect();
+    let mut ids: Vec<i64> = next.stored_schemas()[0]
+        .read()
+        .deprecated_tables
+        .iter_deref()
+        .map(|t| t.read().id)
+        .collect();
     ids.sort_unstable();
     assert_eq!(ids, vec![90, 95]);
 }
@@ -1099,7 +1131,11 @@ fn a_failed_diff_load_falls_back_to_a_full_load() {
     let seen = std::sync::Arc::clone(&loaded);
     let _after = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/infoschema/issyncer/afterLoadSchemaDiffs",
-        move |version: &mut dyn std::any::Any| seen.lock().unwrap().push(*version.downcast_mut::<i64>().unwrap()),
+        move |version: &mut dyn std::any::Any| {
+            seen.lock()
+                .unwrap()
+                .push(*version.downcast_mut::<i64>().unwrap())
+        },
     );
     {
         let _mock = tidb_failpoint::enable_for_test(
@@ -1107,14 +1143,26 @@ fn a_failed_diff_load_falls_back_to_a_full_load() {
             r#"return("exchangepartition")"#,
         );
         let reloaded = reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs");
-        let ReloadedCatalog::Full { catalog: full, reason } = reloaded else {
+        let ReloadedCatalog::Full {
+            catalog: full,
+            reason,
+        } = reloaded
+        else {
             panic!("expected a full reload, got {reloaded:?}");
         };
-        assert_eq!(reason, FullReloadReason::DiffLoadFailed { detail: "mock error".to_owned() });
+        assert_eq!(
+            reason,
+            FullReloadReason::DiffLoadFailed {
+                detail: "mock error".to_owned()
+            }
+        );
         assert_eq!(full.schema_meta_version(), 101);
         assert!(loaded.lock().unwrap().is_empty());
     }
-    diffs_reload(reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs"), "exchange partition");
+    diffs_reload(
+        reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs"),
+        "exchange partition",
+    );
     assert_eq!(*loaded.lock().unwrap(), [101]);
 }
 
@@ -1161,7 +1209,10 @@ fn refresh_meta_diffs_follow_the_store() {
         reload_cluster_catalog(&mut snapshot, &next, None).expect("reload runs"),
         "refresh meta add database",
     );
-    assert_eq!(next.stored_schemas().len(), catalog.stored_schemas().len() + 1);
+    assert_eq!(
+        next.stored_schemas().len(),
+        catalog.stored_schemas().len() + 1
+    );
 }
 
 /// A flashback diff that does not demand a rebuilt map is a no-op in Go
@@ -1243,7 +1294,11 @@ fn common_alter_table_diffs_reload_only_the_changed_table_incrementally() {
         // the count -- the diff reloaded table 77 in place, it did not walk
         // the whole catalog; the catalog the node was already serving is
         // untouched too.
-        assert_eq!(tables(&next.stored_schemas()[0].read()).len(), 2, "action {action}");
+        assert_eq!(
+            tables(&next.stored_schemas()[0].read()).len(),
+            2,
+            "action {action}"
+        );
         let (_, notes) = next
             .table_info_by_name("campaign", "notes")
             .expect("table 78 survives untouched");
@@ -1253,7 +1308,11 @@ fn common_alter_table_diffs_reload_only_the_changed_table_incrementally() {
             2,
             "action {action} does not touch table 78"
         );
-        assert_eq!(tables(&catalog.stored_schemas()[0].read()).len(), 2, "action {action}");
+        assert_eq!(
+            tables(&catalog.stored_schemas()[0].read()).len(),
+            2,
+            "action {action}"
+        );
     }
 }
 
@@ -1588,8 +1647,8 @@ fn test_repair_table_worker_and_reload_share_one_loader() {
 #[test]
 fn test_masking_policy_reorganizing_column_cache() {
     use std::sync::{
-        Arc,
         atomic::{AtomicUsize, Ordering},
+        Arc,
     };
     use tidb_infoschema::masking_policy::{MaskingPolicySession, MaskingPolicySessionFactory};
     struct EmptySession;
@@ -1629,7 +1688,12 @@ fn test_masking_policy_reorganizing_column_cache() {
             &diff_json(102, ActionType::ACTION_ALTER_MASKING_POLICY, 3, 77),
         );
         let changed = reload_cluster_catalog(&mut snapshot, next, None).unwrap();
-        assert!(changed.catalog().unwrap().all_masking_policies(&ctx).unwrap().is_empty());
+        assert!(changed
+            .catalog()
+            .unwrap()
+            .all_masking_policies(&ctx)
+            .unwrap()
+            .is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), expected + 1);
         assert!(catalog.all_masking_policies(&ctx).unwrap().is_empty());
         assert_eq!(
@@ -1694,18 +1758,42 @@ fn test_load_from_ts_for_cross_ks() {
         // Go: "cross-keyspace schema loading requires NextGen".
         return;
     }
-    use tidb_infoschema_issyncer::{cross_ks, catalog_reload::reload_cross_ks_catalog};
+    use tidb_infoschema_issyncer::{catalog_reload::reload_cross_ks_catalog, cross_ks};
     for (name, system, table) in [
-        ("nextgen", tidb_metadef::system::SYSTEM_DATABASE_ID, tidb_metadef::system::TI_DBDDLREORG_TABLE_ID),
+        (
+            "nextgen",
+            tidb_metadef::system::SYSTEM_DATABASE_ID,
+            tidb_metadef::system::TI_DBDDLREORG_TABLE_ID,
+        ),
         ("classic", 1, 100),
     ] {
         let legacy = name == "classic";
         let mut snapshot = RecordedSnapshot::default();
-        assert!(cross_ks::load_info_schema(&mut snapshot).err().unwrap().to_string().contains("system database not found"));
-        snapshot.put(key::database_kv_key(system), format!(r#"{{"id":{system},"db_name":{{"O":"mysql","L":"mysql"}},"state":5}}"#));
-        snapshot.put(key::table_kv_key(system, table), go_table(table, "user", "user"));
-        snapshot.commit_diff(1, &diff_json(1, ActionType::ACTION_CREATE_TABLE, system, table));
-        let cache = tidb_infoschema_issyncer::catalog_watch::InfoCache::new_for_cross_ks(tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos_for_cross_ks(vec![], vec![], vec![], 0));
+        assert!(cross_ks::load_info_schema(&mut snapshot)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("system database not found"));
+        snapshot.put(
+            key::database_kv_key(system),
+            format!(r#"{{"id":{system},"db_name":{{"O":"mysql","L":"mysql"}},"state":5}}"#),
+        );
+        snapshot.put(
+            key::table_kv_key(system, table),
+            go_table(table, "user", "user"),
+        );
+        snapshot.commit_diff(
+            1,
+            &diff_json(1, ActionType::ACTION_CREATE_TABLE, system, table),
+        );
+        let cache = tidb_infoschema_issyncer::catalog_watch::InfoCache::new_for_cross_ks(
+            tidb_infoschema::SessionExtendedInfoSchema::init_with_db_infos_for_cross_ks(
+                vec![],
+                vec![],
+                vec![],
+                0,
+            ),
+        );
         cross_ks::init_legacy_next_gen(&mut snapshot, cache.legacy_next_gen_cell()).unwrap();
         let initial = cross_ks::load_info_schema(&mut snapshot).unwrap();
         assert!(cache.legacy_next_gen_cell().get().is_some(), "{name}");
@@ -1715,33 +1803,73 @@ fn test_load_from_ts_for_cross_ks() {
         assert_eq!(initial.stored_schemas()[0].read().id, system);
         assert!(initial.schema_by_name("information_schema").is_none());
         assert_eq!(
-            tables(&initial.stored_schemas()[0].read()).iter().map(|t| t.name.lowercase().to_owned()).collect::<Vec<_>>(),
+            tables(&initial.stored_schemas()[0].read())
+                .iter()
+                .map(|t| t.name.lowercase().to_owned())
+                .collect::<Vec<_>>(),
             vec!["user"]
         );
 
         // "Load new built-in mysql tables, including those with legacy IDs."
-        snapshot.put(key::table_kv_key(system, table + 1), go_table(table + 1, "global_priv", "global_priv"));
-        snapshot.commit_diff(2, &diff_json(2, ActionType::ACTION_CREATE_TABLE, system, table + 1));
+        snapshot.put(
+            key::table_kv_key(system, table + 1),
+            go_table(table + 1, "global_priv", "global_priv"),
+        );
+        snapshot.commit_diff(
+            2,
+            &diff_json(2, ActionType::ACTION_CREATE_TABLE, system, table + 1),
+        );
         // "Both diffs must be recognized while the cached schema still lacks
         // this table, including the ALTER after its CREATE."
         snapshot.put(
             key::table_kv_key(system, table + 1),
-            go_table(table + 1, "global_priv", "global_priv")
-                .replacen("\"charset\"", "\"comment\":\"updated after creation\",\"charset\"", 1),
+            go_table(table + 1, "global_priv", "global_priv").replacen(
+                "\"charset\"",
+                "\"comment\":\"updated after creation\",\"charset\"",
+                1,
+            ),
         );
-        snapshot.commit_diff(3, &diff_json(3, ActionType::ACTION_MODIFY_TABLE_COMMENT, system, table + 1));
-        snapshot.put(key::table_kv_key(system, 200), go_table(200, "t200", "t200"));
-        snapshot.commit_diff(4, &diff_json(4, ActionType::ACTION_CREATE_TABLE, system, 200));
-        snapshot.put(key::database_kv_key(8000), r#"{"id":8000,"db_name":{"O":"userdb","L":"userdb"},"state":5}"#);
-        snapshot.put(key::table_kv_key(8000, 8001), go_table(8001, "user_table", "user_table"));
-        snapshot.commit_diff(5, &diff_json(5, ActionType::ACTION_CREATE_TABLE, 8000, 8001));
+        snapshot.commit_diff(
+            3,
+            &diff_json(
+                3,
+                ActionType::ACTION_MODIFY_TABLE_COMMENT,
+                system,
+                table + 1,
+            ),
+        );
+        snapshot.put(
+            key::table_kv_key(system, 200),
+            go_table(200, "t200", "t200"),
+        );
+        snapshot.commit_diff(
+            4,
+            &diff_json(4, ActionType::ACTION_CREATE_TABLE, system, 200),
+        );
+        snapshot.put(
+            key::database_kv_key(8000),
+            r#"{"id":8000,"db_name":{"O":"userdb","L":"userdb"},"state":5}"#,
+        );
+        snapshot.put(
+            key::table_kv_key(8000, 8001),
+            go_table(8001, "user_table", "user_table"),
+        );
+        snapshot.commit_diff(
+            5,
+            &diff_json(5, ActionType::ACTION_CREATE_TABLE, 8000, 8001),
+        );
 
         // "The owner can observe the new table before the assumed server."
-        let owner = tidb_infoschema_issyncer::catalog_reload::load_info_schema(&mut snapshot).unwrap();
-        assert!(tidb_infoschema::is_system_table_in_next_gen(&owner, legacy, table + 1), "{name}");
+        let owner =
+            tidb_infoschema_issyncer::catalog_reload::load_info_schema(&mut snapshot).unwrap();
+        assert!(
+            tidb_infoschema::is_system_table_in_next_gen(&owner, legacy, table + 1),
+            "{name}"
+        );
         assert!(initial.table_item_by_id(table + 1).is_none());
-        let ReloadedCatalog::Diffs { catalog, changes, .. } =
-            reload_cross_ks_catalog(&mut snapshot, &initial, cache.legacy_next_gen_cell()).unwrap()
+        let ReloadedCatalog::Diffs {
+            catalog, changes, ..
+        } = reload_cross_ks_catalog(&mut snapshot, &initial, cache.legacy_next_gen_cell()).unwrap()
         else {
             panic!("Go takes the diff load")
         };
@@ -1749,7 +1877,10 @@ fn test_load_from_ts_for_cross_ks() {
         assert_eq!(catalog.stored_schemas().len(), 1);
         assert_eq!(catalog.stored_schemas()[0].read().id, system);
         assert_eq!(changes.phy_tbl_ids, vec![table + 1, table + 1], "{name}");
-        let mut names = tables(&catalog.stored_schemas()[0].read()).iter().map(|t| t.name.lowercase().to_owned()).collect::<Vec<_>>();
+        let mut names = tables(&catalog.stored_schemas()[0].read())
+            .iter()
+            .map(|t| t.name.lowercase().to_owned())
+            .collect::<Vec<_>>();
         names.sort();
         assert_eq!(names, vec!["global_priv", "user"], "{name}");
         let (_, created) = catalog.table_info_by_name("mysql", "global_priv").unwrap();
@@ -1778,14 +1909,23 @@ fn materialized_view_drop_diffs_drop_like_drop_table() {
         ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW,
     ] {
         let (mut snapshot, catalog) = started_cluster();
-        snapshot.put(key::table_kv_key(3, 77), go_table_in_state(77, "Rows", "rows", 2));
+        snapshot.put(
+            key::table_kv_key(3, 77),
+            go_table_in_state(77, "Rows", "rows", 2),
+        );
         snapshot.commit_diff(101, &diff_json(101, action, 3, 77));
         let kept = diffs_reload(
             reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs"),
             "write-only mview drop step",
         );
-        let (_, table) = kept.table_info_by_name("campaign", "rows").expect("table kept");
-        assert_eq!(table.read().state, tidb_model::schema_state::SchemaState::WRITE_ONLY, "{action}");
+        let (_, table) = kept
+            .table_info_by_name("campaign", "rows")
+            .expect("table kept");
+        assert_eq!(
+            table.read().state,
+            tidb_model::schema_state::SchemaState::WRITE_ONLY,
+            "{action}"
+        );
 
         // The affected table 78 (the drop rewrote it) is reloaded; the
         // schema-less option 79 is a bundle ID.
@@ -1796,7 +1936,10 @@ fn materialized_view_drop_diffs_drop_like_drop_table() {
             "create table 78",
         );
         snapshot.remove(&key::table_kv_key(3, 77));
-        snapshot.put(key::table_kv_key(3, 78), go_table_with_extra_column(78, "Notes", "notes", 3, "note"));
+        snapshot.put(
+            key::table_kv_key(3, 78),
+            go_table_with_extra_column(78, "Notes", "notes", 3, "note"),
+        );
         snapshot.commit_diff(
             103,
             &format!(
@@ -1805,12 +1948,22 @@ fn materialized_view_drop_diffs_drop_like_drop_table() {
             ),
         );
         let reloaded = reload_cluster_catalog(&mut snapshot, &kept, None).expect("reload runs");
-        let ReloadedCatalog::Diffs { catalog: gone, changes, .. } = reloaded else {
+        let ReloadedCatalog::Diffs {
+            catalog: gone,
+            changes,
+            ..
+        } = reloaded
+        else {
             panic!("expected an incremental diff reload, got {reloaded:?}");
         };
-        let ids: Vec<i64> = tables(&gone.stored_schemas()[0].read()).iter().map(|t| t.id).collect();
+        let ids: Vec<i64> = tables(&gone.stored_schemas()[0].read())
+            .iter()
+            .map(|t| t.id)
+            .collect();
         assert_eq!(ids, vec![78], "{action}");
-        let (_, notes) = gone.table_info_by_name("campaign", "notes").expect("table 78 reloaded");
+        let (_, notes) = gone
+            .table_info_by_name("campaign", "notes")
+            .expect("table 78 reloaded");
         assert_eq!(notes.read().cols().len(), 3, "{action}");
         // The in-place reload of 78 answers it once (Go `dropTableForUpdate`).
         assert_eq!(changes.phy_tbl_ids, vec![77, 78], "{action}");
@@ -1840,7 +1993,10 @@ fn materialized_view_create_diffs_create_like_create_table() {
             reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs"),
             "create mview",
         );
-        let ids: Vec<i64> = tables(&next.stored_schemas()[0].read()).iter().map(|t| t.id).collect();
+        let ids: Vec<i64> = tables(&next.stored_schemas()[0].read())
+            .iter()
+            .map(|t| t.id)
+            .collect();
         assert_eq!(ids, vec![90], "{action}");
     }
 }
@@ -1853,7 +2009,15 @@ fn materialized_view_create_diffs_create_like_create_table() {
 fn an_mview_refresh_cutover_diff_replaces_the_view_with_its_shadow() {
     let (mut snapshot, catalog) = started_cluster();
     snapshot.put(key::table_kv_key(3, 90), go_table(90, "Shadow", "shadow"));
-    snapshot.commit_diff(101, &diff_json(101, ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW, 3, 90));
+    snapshot.commit_diff(
+        101,
+        &diff_json(
+            101,
+            ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW,
+            3,
+            90,
+        ),
+    );
     let with_shadow = diffs_reload(
         reload_cluster_catalog(&mut snapshot, &catalog, None).expect("reload runs"),
         "create shadow",
@@ -1870,13 +2034,23 @@ fn an_mview_refresh_cutover_diff_replaces_the_view_with_its_shadow() {
         ),
     );
     let reloaded = reload_cluster_catalog(&mut snapshot, &with_shadow, None).expect("reload runs");
-    let ReloadedCatalog::Diffs { catalog: next, changes, .. } = reloaded else {
+    let ReloadedCatalog::Diffs {
+        catalog: next,
+        changes,
+        ..
+    } = reloaded
+    else {
         panic!("expected an incremental diff reload, got {reloaded:?}");
     };
     assert_eq!(changes.phy_tbl_ids, vec![77, 90, 90]);
-    let ids: Vec<i64> = tables(&next.stored_schemas()[0].read()).iter().map(|t| t.id).collect();
+    let ids: Vec<i64> = tables(&next.stored_schemas()[0].read())
+        .iter()
+        .map(|t| t.id)
+        .collect();
     assert_eq!(ids, vec![90]);
-    let (_, table) = next.table_info_by_name("campaign", "rows").expect("the view's name serves the shadow");
+    let (_, table) = next
+        .table_info_by_name("campaign", "rows")
+        .expect("the view's name serves the shadow");
     assert_eq!(table.read().id, 90);
     assert!(next.table_info_by_name("campaign", "shadow").is_none());
 }

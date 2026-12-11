@@ -21,20 +21,20 @@
 //! workload repository and the session factory. The server binds its
 //! listeners over the [`ClusterStack`] it returns.
 
-use tidb_session::domain::cluster_session_node::DomainLoginPolicy as _;
 use std::sync::Arc;
 use std::time::Duration;
+use tidb_session::domain::cluster_session_node::DomainLoginPolicy as _;
 
 use tidb_ddl_systable::MinJobIdRefresher;
 use tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at;
 use tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority;
 
 use tidb_domain_core::cluster_account_seam::RealClusterAccountWriter;
-use tidb_executor::cluster_analyze_seam::RealClusterAnalyze;
 use tidb_domain_core::cluster_session::SkippedTable;
-use tidb_session::cluster_sysvar_writer::RealClusterSysvarWriter;
 use tidb_domain_core::cluster_sysvar_seam::SysvarPublicationFence;
 use tidb_domain_core::node_config::NodeConfig;
+use tidb_executor::cluster_analyze_seam::RealClusterAnalyze;
+use tidb_session::cluster_sysvar_writer::RealClusterSysvarWriter;
 use tidb_session::domain::real_tikv_node::{
     node_accounts, spawn_catalog_reloader, spawn_privilege_watch, RunConfiguredNodeError,
 };
@@ -49,8 +49,10 @@ use tidb_session::domain::real_tikv_node::{
 const TRANSACTION_RPC_TIMEOUT: Duration = Duration::from_secs(60);
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
-use tidb_session::domain::cluster_session_node::{RealClusterDdl, RealClusterTransactions, CONTROL_PLANE_TIMEOUT};
 use tidb_domain_core::domain::Domain;
+use tidb_session::domain::cluster_session_node::{
+    RealClusterDdl, RealClusterTransactions, CONTROL_PLANE_TIMEOUT,
+};
 
 /// The coprocessor read deadline is a statement-runtime budget, not the
 /// five-second boot/catalog control-plane deadline. TPC-H partial aggregates
@@ -92,7 +94,10 @@ impl ClusterStack {
     /// the authority closes the store it runs on.
     pub fn stop_resource_groups(&mut self) {
         if let Some((store, controller)) = self.resource_groups.take() {
-            tidb_session::domain::resource_groups_controller::stop_resource_groups_controller(&store, &controller);
+            tidb_session::domain::resource_groups_controller::stop_resource_groups_controller(
+                &store,
+                &controller,
+            );
         }
     }
 }
@@ -114,11 +119,9 @@ pub fn cluster_session_stack(
     if !config.global_config.keyspace_name.is_empty() {
         store_config = store_config.with_keyspace(&config.global_config.keyspace_name);
     }
-    let tikv_store = tidb_kv::driver::tikv_store::TikvStore::connect(
-        config.pd_endpoints.clone(),
-        store_config,
-    )
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    let tikv_store =
+        tidb_kv::driver::tikv_store::TikvStore::connect(config.pd_endpoints.clone(), store_config)
+            .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
     // Go `InfoSyncer.initResourceManagerClient(pdCli)`, which
     // `domain.Init` runs before `BootstrapSession` reaches `bootstrap`: the
     // resource-group jobs -- the bootstrap's own `ALTER RESOURCE GROUP
@@ -152,10 +155,8 @@ pub fn cluster_session_stack(
     // domain's campaign the DDL owner through this one manager, over its own
     // etcd client; its ID is each domain's DDL and server-info ID.
     let keyspace = tikv_store.get_keyspace().to_owned();
-    tidb_ddl::owner_mgr::start_owner_manager(&keyspace, || {
-        new_etcd_cli(config, &tikv_store)
-    })
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    tidb_ddl::owner_mgr::start_owner_manager(&keyspace, || new_etcd_cli(config, &tikv_store))
+        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
     let ddl_owner = tidb_ddl::owner_mgr::get_owner_manager(&keyspace)
         .expect("the DDL owner manager was just started");
     let owner_manager_guard = OwnerManagerGuard(keyspace);
@@ -236,8 +237,10 @@ pub fn cluster_session_stack(
         sysvar_publication_fence.clone(),
     )
     .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
-    let sysvar_watcher =
-        tidb_session::domain::real_tikv_node::spawn_sysvar_watch(etcd.as_deref(), Some(&sysvar_reloader));
+    let sysvar_watcher = tidb_session::domain::real_tikv_node::spawn_sysvar_watch(
+        etcd.as_deref(),
+        Some(&sysvar_reloader),
+    );
     // The reloader's tick is what makes a peer's `GRANT` reach this node at
     // all, and this watch is what makes it arrive in a round trip instead of
     // an interval.
@@ -277,12 +280,14 @@ pub fn cluster_session_stack(
     // runs on the domain's sessions.
     let (stats_reloader, async_stats_loader) =
         tidb_session::domain::real_tikv_node::spawn_node_stats(
-        Arc::clone(&stats),
-        Arc::clone(&factory.catalog),
-        config.stats_lease,
-        factory.advanced_sys_session_pool(),
-    )
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+            Arc::clone(&stats),
+            Arc::clone(&factory.catalog),
+            config.stats_lease,
+            factory.advanced_sys_session_pool(),
+        )
+        .map_err(|error| {
+            RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string()))
+        })?;
     factory.attach_login_storage(&users);
     if let Some(runner) = &mut server_info_runner {
         let processes = factory.processes();
@@ -293,7 +298,9 @@ pub fn cluster_session_stack(
             .start_min_start_ts_reporter(move || {
                 let active = tidb_kv::ACTIVE_START_TS.snapshot();
                 let pl = tidb_sessmgr::processinfo::SessionManager::show_process_list(&processes);
-                let internal = processes.internal_session_start_ts(|id| tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id));
+                let internal = processes.internal_session_start_ts(|id| {
+                    tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id)
+                });
                 // Go `ReportMinStartTS`: `store.CurrentVersion(kv.GlobalTxnScope)`.
                 let version = opener.store().get_timestamp_async().wait()?;
                 let max_wait = globals
@@ -328,13 +335,14 @@ pub fn cluster_session_stack(
             })?;
     }
     factory.start_stats_usage_workers(config.stats_lease);
-    let stats_maintenance = tidb_domain_core::domain::stats_maintenance::StatsMaintenanceWorker::start(
-        &factory,
-        config.stats_lease,
-        config.schema_lease,
-        async_stats_loader.initialization(),
-    )
-    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    let stats_maintenance =
+        tidb_domain_core::domain::stats_maintenance::StatsMaintenanceWorker::start(
+            &factory,
+            config.stats_lease,
+            config.schema_lease,
+            async_stats_loader.initialization(),
+        )
+        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
     factory.start_auto_analyze_worker(config.stats_lease);
     factory.start_analyze_jobs_cleanup_worker(config.stats_lease);
     // Go `BootstrapSession`: the expression push-down and optimizer rule
@@ -384,8 +392,10 @@ pub fn cluster_session_stack(
     // first worker retired.
     // Go `Domain.Start`: load SYSTEM only after normal user-keyspace startup;
     // the serving domain starts in normal mode.
-    if tidb_config_kerneltype::is_next_gen() && factory.store_keyspace()!=tidb_keyspace::SYSTEM {
-        factory.load_sys_ks_info_schema().map_err(|error|RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    if tidb_config_kerneltype::is_next_gen() && factory.store_keyspace() != tidb_keyspace::SYSTEM {
+        factory
+            .load_sys_ks_info_schema()
+            .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
     }
     let ttl_job_manager = factory.start_ttl_job_manager();
     // Go master `BootstrapSession`'s `dom.StartMVService()` (outside tests).
@@ -398,42 +408,45 @@ pub fn cluster_session_stack(
     // store it runs on.
     let tikv_store_for_shutdown = authority.tikv_store().clone();
 
-    Ok((ClusterStack {
-        factory,
-        users,
-        schema_version,
-        skipped,
-        stats_receipt,
-        ddl_session_pool: Arc::clone(&ddl_session_pool) as _,
-        workers: vec![
-            Box::new(ttl_job_manager),
-            Box::new(mv_service),
-            replica_read_checker,
-            log_backup_advancer,
-            Box::new(stats_maintenance),
-            replica_poll,
-            global_config_keeper,
-            reloader,
-            Box::new(privilege_watcher),
-            Box::new(privilege_reloader),
-            Box::new(sysvar_watcher),
-            Box::new(sysvar_reloader),
-            Box::new(stats_reloader),
-            Box::new(binding_reloader),
-            Box::new(async_stats_loader),
-        ],
-        // Dropped last: once the registration is gone nobody waits on this
-        // node, so the acknowledger has nothing left to say.
-        leases: vec![
-            // Go `closeDomainAndStorage`'s `ddl.CloseOwnerManager`, right
-            // after `dom.Close`.
-            Box::new(owner_manager_guard),
-            server_id_keeper,
-            Box::new(server_info_runner),
-            schema_sync_ack,
-        ],
-        resource_groups: Some((tikv_store_for_shutdown, resource_groups_controller)),
-    }, authority))
+    Ok((
+        ClusterStack {
+            factory,
+            users,
+            schema_version,
+            skipped,
+            stats_receipt,
+            ddl_session_pool: Arc::clone(&ddl_session_pool) as _,
+            workers: vec![
+                Box::new(ttl_job_manager),
+                Box::new(mv_service),
+                replica_read_checker,
+                log_backup_advancer,
+                Box::new(stats_maintenance),
+                replica_poll,
+                global_config_keeper,
+                reloader,
+                Box::new(privilege_watcher),
+                Box::new(privilege_reloader),
+                Box::new(sysvar_watcher),
+                Box::new(sysvar_reloader),
+                Box::new(stats_reloader),
+                Box::new(binding_reloader),
+                Box::new(async_stats_loader),
+            ],
+            // Dropped last: once the registration is gone nobody waits on this
+            // node, so the acknowledger has nothing left to say.
+            leases: vec![
+                // Go `closeDomainAndStorage`'s `ddl.CloseOwnerManager`, right
+                // after `dom.Close`.
+                Box::new(owner_manager_guard),
+                server_id_keeper,
+                Box::new(server_info_runner),
+                schema_sync_ack,
+            ],
+            resource_groups: Some((tikv_store_for_shutdown, resource_groups_controller)),
+        },
+        authority,
+    ))
 }
 
 /// What the node's two domains share, opened once by [`cluster_session_stack`]:
@@ -470,7 +483,8 @@ struct ClusterDomain {
     server_info_runner: Option<tidb_domain_serverinfo::serverinfo_syncer::SyncerRunner>,
     server_id_keeper: Box<dyn std::any::Any>,
     schema_sync_ack: Box<dyn std::any::Any>,
-    resource_groups_controller: Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
+    resource_groups_controller:
+        Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
     ddl_session_pool: Arc<tidb_session::ddl_session_pool::NodeDdlSessionPool>,
     sysvar_publication_fence: SysvarPublicationFence,
     reloader: Box<dyn std::any::Any>,
@@ -523,7 +537,10 @@ fn engine_error(error: impl std::fmt::Display) -> RunConfiguredNodeError {
 
 /// Go `EnableSplitTableRegion` (config `split-table`): the bootstrap's tables
 /// get their own regions once their meta is committed.
-fn split_bootstrap_tables(process: &NodeProcess<'_>, splits: &tidb_ddl::pre_split::BootstrapSplits) {
+fn split_bootstrap_tables(
+    process: &NodeProcess<'_>,
+    splits: &tidb_ddl::pre_split::BootstrapSplits,
+) {
     if tidb_ddl::ENABLE_SPLIT_TABLE_REGION.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         tidb_ddl::pre_split::split_bootstrap_tables(process.region_store.as_ref(), splits);
     }
@@ -542,8 +559,9 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
         false,
     )
     .map_err(engine_error)?;
-    let splits = tidb_session::bootstrap_publish::init_system_tables(&opener, COPROCESSOR_QUERY_TIMEOUT)
-        .map_err(engine_error)?;
+    let splits =
+        tidb_session::bootstrap_publish::init_system_tables(&opener, COPROCESSOR_QUERY_TIMEOUT)
+            .map_err(engine_error)?;
     split_bootstrap_tables(process, &splits);
     // Go `getStoreBootstrapVersionWithCache`.
     let upgrade_store =
@@ -571,7 +589,10 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
     if tidb_config_deploymode::is_starter() {
         tidb_session::starter_bootstrap_file::upgrade_starter_bootstrap(&ServerStarterStore {
             process,
-            upgrade_store: tidb_session::bootstrap::TxnUpgradeStore::new(&opener, CONTROL_PLANE_TIMEOUT),
+            upgrade_store: tidb_session::bootstrap::TxnUpgradeStore::new(
+                &opener,
+                CONTROL_PLANE_TIMEOUT,
+            ),
         })
         .map_err(engine_error)?;
     }
@@ -590,8 +611,15 @@ impl tidb_session::starter_bootstrap_file::StarterBootstrapStore for ServerStart
         &self.upgrade_store
     }
 
-    fn codec_keyspace_meta(&self) -> Option<tidb_session::starter_bootstrap_file::KeyspaceMetaView> {
-        self.process.authority.tikv_store().store().keyspace_meta().map(keyspace_meta_view)
+    fn codec_keyspace_meta(
+        &self,
+    ) -> Option<tidb_session::starter_bootstrap_file::KeyspaceMetaView> {
+        self.process
+            .authority
+            .tikv_store()
+            .store()
+            .keyspace_meta()
+            .map(keyspace_meta_view)
     }
 
     fn load_keyspace(
@@ -606,7 +634,9 @@ impl tidb_session::starter_bootstrap_file::StarterBootstrapStore for ServerStart
         store
             .block_on(async move { tikv_client::PdClient::load_keyspace(pd.as_ref(), name).await })
             .map(|meta| Some(keyspace_meta_view(&meta)))
-            .map_err(|error| tidb_session::starter_bootstrap_file::PdKeyspaceLoadError::Load(error.to_string()))
+            .map_err(|error| {
+                tidb_session::starter_bootstrap_file::PdKeyspaceLoadError::Load(error.to_string())
+            })
     }
 
     fn set_keyspace_config(
@@ -617,7 +647,9 @@ impl tidb_session::starter_bootstrap_file::StarterBootstrapStore for ServerStart
         let store = self.process.authority.tikv_store();
         let Some(client) = store.pd_http_client() else {
             // Go `errs.ErrClientGetLeader.FastGenByArgs("pd http cli is nil")`.
-            return Err("[PD:client:ErrClientGetLeader]get leader failed, pd http cli is nil".to_owned());
+            return Err(
+                "[PD:client:ErrClientGetLeader]get leader failed, pd http cli is nil".to_owned(),
+            );
         };
         let client = tidb_domain_infosync::pd_http::info_syncer_pd_http_client(&client);
         store
@@ -628,7 +660,10 @@ impl tidb_session::starter_bootstrap_file::StarterBootstrapStore for ServerStart
 
     fn acquire_lock(&self) -> Result<Box<dyn FnOnce() + Send>, String> {
         tidb_session::bootstrap::acquire_lock(
-            self.process.etcd.clone().map(|client| client as Arc<dyn tidb_owner::OwnerStore>),
+            self.process
+                .etcd
+                .clone()
+                .map(|client| client as Arc<dyn tidb_owner::OwnerStore>),
         )
     }
 
@@ -636,7 +671,8 @@ impl tidb_session::starter_bootstrap_file::StarterBootstrapStore for ServerStart
         &self,
         f: &mut dyn FnMut(&mut dyn tidb_session::bootstrap::UpgradeSession) -> Result<(), String>,
     ) -> Result<(), String> {
-        let domain = new_cluster_domain(self.process, tidb_ddl::StartMode::Normal).map_err(|error| error.to_string())?;
+        let domain = new_cluster_domain(self.process, tidb_ddl::StartMode::Normal)
+            .map_err(|error| error.to_string())?;
         let state_syncer = domain
             .factory
             .ddl
@@ -667,7 +703,10 @@ fn keyspace_meta_view(
 /// start mode runs the bootstrap or the upgrade and `finishBootstrap`, and
 /// is closed before the serving domain is created. An upgrade holds the
 /// owner lock until the bootstrap domain is closed.
-fn run_in_bootstrap_session(process: &NodeProcess<'_>, ver: i64) -> Result<(), RunConfiguredNodeError> {
+fn run_in_bootstrap_session(
+    process: &NodeProcess<'_>,
+    ver: i64,
+) -> Result<(), RunConfiguredNodeError> {
     let mut start_mode = tidb_session::upgrade_run::get_start_mode(ver);
     let start_time = std::time::Instant::now();
     let opener = process.authority.transaction_opener();
@@ -678,7 +717,10 @@ fn run_in_bootstrap_session(process: &NodeProcess<'_>, ver: i64) -> Result<(), R
         tidb_logutil::bg_logger().info("[upgrade] get owner lock to upgrade", &[]);
         release_lock = Some(
             tidb_session::bootstrap::acquire_lock(
-                process.etcd.clone().map(|client| client as Arc<dyn tidb_owner::OwnerStore>),
+                process
+                    .etcd
+                    .clone()
+                    .map(|client| client as Arc<dyn tidb_owner::OwnerStore>),
             )
             .map_err(|error| engine_error(format!("[upgrade] get owner lock failed: {error}")))?,
         );
@@ -752,7 +794,8 @@ fn run_bootstrap_mode(
     mdl_migration: tidb_session::upgrade_run::LegacyMdlMigration,
 ) -> Result<(), RunConfiguredNodeError> {
     let opener = process.authority.transaction_opener();
-    let upgrade_store = tidb_session::bootstrap::TxnUpgradeStore::new(&opener, CONTROL_PLANE_TIMEOUT);
+    let upgrade_store =
+        tidb_session::bootstrap::TxnUpgradeStore::new(&opener, CONTROL_PLANE_TIMEOUT);
     match start_mode {
         tidb_ddl::StartMode::Bootstrap => bootstrap(process, domain, &upgrade_store)?,
         tidb_ddl::StartMode::Upgrade => {
@@ -782,8 +825,12 @@ fn check_bootstrapped(
         .ddl
         .state_syncer()
         .expect("a started DDL has its state syncer");
-    tidb_session::domain::cluster_session_node::check_bootstrapped(&domain.factory, store, state_syncer.as_ref())
-        .map_err(engine_error)
+    tidb_session::domain::cluster_session_node::check_bootstrapped(
+        &domain.factory,
+        store,
+        state_syncer.as_ref(),
+    )
+    .map_err(engine_error)
 }
 
 /// Go `upgrade(s)` on a new internal session of the bootstrap domain.
@@ -798,8 +845,13 @@ fn upgrade(
         .ddl
         .state_syncer()
         .expect("a started DDL has its state syncer");
-    tidb_session::domain::cluster_session_node::run_upgrade(&domain.factory, store, state_syncer.as_ref(), mdl_migration)
-        .map_err(engine_error)
+    tidb_session::domain::cluster_session_node::run_upgrade(
+        &domain.factory,
+        store,
+        state_syncer.as_ref(),
+        mdl_migration,
+    )
+    .map_err(engine_error)
 }
 
 /// Go `bootstrap(s)`: only the DDL owner bootstraps; every other node polls
@@ -821,7 +873,11 @@ fn bootstrap(
         if b {
             // Bootstrap initialization has already persisted and enabled MDL
             // before the domain started, so no legacy MDL migration is needed.
-            upgrade(domain, upgrade_store, tidb_session::upgrade_run::LegacyMdlMigration::Skip)?;
+            upgrade(
+                domain,
+                upgrade_store,
+                tidb_session::upgrade_run::LegacyMdlMigration::Skip,
+            )?;
             tidb_logutil::bg_logger().info(
                 "upgrade successful in bootstrap",
                 &[tidb_log::Field::new(
@@ -937,8 +993,9 @@ fn new_cluster_domain(
     // Statistics always resolve targets from this published catalog, so the
     // reload loop follows DDL-added tables and changed column types instead of
     // freezing the boot image.
-    let stats = tidb_session::domain::real_tikv_node::new_node_stats()
-        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+    let stats = tidb_session::domain::real_tikv_node::new_node_stats().map_err(|error| {
+        RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string()))
+    })?;
     // The sysvar half of the same division: a Go peer's `SET GLOBAL` is
     // durable in `mysql.global_variables` the instant it commits, and this
     // reloader is what makes THIS node notice it -- one tick, or one round
@@ -955,10 +1012,9 @@ fn new_cluster_domain(
     // canonical region-cache capabilities (Go MPPClient.ConstructMPPTasks).
     let mpp_client: Arc<dyn tidb_kv::MppClient> = {
         let catalog = Arc::clone(&catalog);
-        Arc::new(build_mpp_client(
-            &authority,
-            move || catalog.get_latest().schema_meta_version(),
-        ))
+        Arc::new(build_mpp_client(&authority, move || {
+            catalog.get_latest().schema_meta_version()
+        }))
     };
     // This node's identity in the cluster: `/tidb/server/info/<uuid>` under
     // a lease, plus the `/topology/tidb/<host:port>` pair, refreshed for as
@@ -1004,27 +1060,38 @@ fn new_cluster_domain(
             info,
             server_etcd,
             config.report_status,
-        ).with_min_start_ts_etcd(if authority.tikv_store().store().is_keyspace_using_keyspace_level_gc() {
-            etcd.clone().map(|client| Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client)) as _)
-        } else {
-            unprefixed_etcd.clone().map(|client| Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client)) as _)
-        }),
+        )
+        .with_min_start_ts_etcd(
+            if authority
+                .tikv_store()
+                .store()
+                .is_keyspace_using_keyspace_level_gc()
+            {
+                etcd.clone()
+                    .map(|client| Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client)) as _)
+            } else {
+                unprefixed_etcd
+                    .clone()
+                    .map(|client| Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(client)) as _)
+            },
+        ),
     );
     // Go `GlobalInfoSyncerInit`: the process's global info syncer.
     tidb_domain_serverinfo::serverinfo_syncer::set_global_syncer(Some(Arc::clone(&server_info)));
-    let mut server_info_runner = match tidb_domain_serverinfo::serverinfo_syncer::SyncerRunner::start(
-        Arc::clone(&server_info),
-        tidb_domain_serverinfo::serverinfo_syncer::SyncIntervals::default(),
-    ) {
-        Ok(runner) => Some(runner),
-        Err(error) => {
-            // Go GlobalInfoSyncerInit fails startup if initial leased
-            // publication fails; serving invisibly also hides GC protection.
-            return Err(RunConfiguredNodeError::Engine(SqlQueryError::unknown(
-                error,
-            )));
-        }
-    };
+    let mut server_info_runner =
+        match tidb_domain_serverinfo::serverinfo_syncer::SyncerRunner::start(
+            Arc::clone(&server_info),
+            tidb_domain_serverinfo::serverinfo_syncer::SyncIntervals::default(),
+        ) {
+            Ok(runner) => Some(runner),
+            Err(error) => {
+                // Go GlobalInfoSyncerInit fails startup if initial leased
+                // publication fails; serving invisibly also hides GC protection.
+                return Err(RunConfiguredNodeError::Engine(SqlQueryError::unknown(
+                    error,
+                )));
+            }
+        };
     let server_id_keeper = server_identity
         .as_ref()
         .map(|identity| {
@@ -1037,10 +1104,11 @@ fn new_cluster_domain(
         .transpose()
         .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
     // Go `initResourceGroupsController`, after the server ID is fetched.
-    let resource_groups_controller = tidb_session::domain::resource_groups_controller::init_resource_groups_controller(
-        authority.tikv_store(),
-        server_identity.as_ref().map_or(0, |identity| identity.id()),
-    )?;
+    let resource_groups_controller =
+        tidb_session::domain::resource_groups_controller::init_resource_groups_controller(
+            authority.tikv_store(),
+            server_identity.as_ref().map_or(0, |identity| identity.id()),
+        )?;
     let discovery = Some(tidb_domain::cluster_discovery::PdClusterDiscovery::new(
         authority.tikv_store().clone(),
         &config.cluster_security,
@@ -1066,8 +1134,12 @@ fn new_cluster_domain(
     let log_backup_advancer = if start_mode == tidb_ddl::StartMode::Br {
         None
     } else {
-        crate::log_backup::init_log_backup(authority.tikv_store(), etcd.clone(), &config.cluster_security)
-            .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?
+        crate::log_backup::init_log_backup(
+            authority.tikv_store(),
+            etcd.clone(),
+            &config.cluster_security,
+        )
+        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?
     };
     let stats_owner: Arc<dyn tidb_owner::Manager> = match etcd.clone() {
         Some(client) => Arc::new(tidb_owner::OwnerManager::new(
@@ -1166,57 +1238,66 @@ fn new_cluster_domain(
     // Go `InfoSyncer` init's `affinity.InitManager(is.pdHTTPCli)`: the DDL
     // job workers create and delete PD affinity groups through it.
     tidb_domain_affinity::init_manager(pd_http_client.as_ref().map(|client| {
-        Arc::new(tidb_domain_infosync::pd_affinity_client::PdHttpAffinityClient::new(
-            client,
-        )) as Arc<dyn tidb_domain_affinity::PdAffinityClient>
+        Arc::new(tidb_domain_infosync::pd_affinity_client::PdHttpAffinityClient::new(client))
+            as Arc<dyn tidb_domain_affinity::PdAffinityClient>
     }));
     // Go `InfoSyncer.initLabelRuleManager`: PD's region-label rules, which
     // the DDL job workers write and `information_schema.attributes` reads.
-    tidb_domain_infosync::label_manager::init_label_rule_manager(pd_http_client.as_ref().map(|client| {
-        Arc::new(tidb_domain_infosync::label_delivery::PdLabelManager::new(client))
-            as Arc<dyn tidb_domain_infosync::label_manager::LabelRuleManager>
-    }));
+    tidb_domain_infosync::label_manager::init_label_rule_manager(pd_http_client.as_ref().map(
+        |client| {
+            Arc::new(tidb_domain_infosync::label_delivery::PdLabelManager::new(
+                client,
+            )) as Arc<dyn tidb_domain_infosync::label_manager::LabelRuleManager>
+        },
+    ));
     // Go `GlobalInfoSyncerInit`'s `pdHTTPCli`.
     tidb_domain_infosync::region::init_pd_http_cli(pd_http_client.as_ref());
     // Go `InfoSyncer.initPlacementManager`: PD's placement rule bundles.
-    tidb_domain_infosync::placement_manager::init_placement_manager(pd_http_client.as_ref().map(|client| {
-        Arc::new(tidb_domain_infosync::placement_manager::PdPlacementManager::new(client))
-            as Arc<dyn tidb_domain_infosync::placement_manager::PlacementManager>
-    }));
+    tidb_domain_infosync::placement_manager::init_placement_manager(pd_http_client.as_ref().map(
+        |client| {
+            Arc::new(tidb_domain_infosync::placement_manager::PdPlacementManager::new(client))
+                as Arc<dyn tidb_domain_infosync::placement_manager::PlacementManager>
+        },
+    ));
     // Go `GlobalInfoSyncerInit`'s `etcdCli`, which `GetPrometheusAddr` finds
     // the `metrics_schema` tables' Prometheus through.
     tidb_domain_infosync::prometheus_addr::init_prometheus_addr(
-        etcd.clone().map(|client| client as Arc<dyn tidb_domain_infosync::prometheus_addr::PrometheusEtcd>),
+        etcd.clone()
+            .map(|client| client as Arc<dyn tidb_domain_infosync::prometheus_addr::PrometheusEtcd>),
         &config.cluster_security,
     );
     // Go `InfoSyncer.initScheduleManager`: PD's schedule configuration, which
     // FLASHBACK CLUSTER closes and restores.
-    tidb_domain_infosync::schedule_manager::init_schedule_manager(pd_http_client.as_ref().map(|client| {
-        Arc::new(tidb_domain_infosync::schedule_manager::PdScheduleManager::new(client))
-            as Arc<dyn tidb_domain_infosync::schedule_manager::ScheduleManager>
-    }));
+    tidb_domain_infosync::schedule_manager::init_schedule_manager(pd_http_client.as_ref().map(
+        |client| {
+            Arc::new(tidb_domain_infosync::schedule_manager::PdScheduleManager::new(client))
+                as Arc<dyn tidb_domain_infosync::schedule_manager::ScheduleManager>
+        },
+    ));
     // Go `InfoSyncer.initTiFlashReplicaManager`: the TiFlash placement rules
     // DDL jobs set and the GC worker deletes.
-    tidb_domain_infosync::tiflash_manager::init_tiflash_replica_manager(pd_http_client.as_ref().map(|client| {
-        Arc::new(tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(
-            client,
-            &config.cluster_security,
-        ))
-            as Arc<dyn tidb_domain_infosync::tiflash_manager::TiFlashReplicaManager>
-    }));
+    tidb_domain_infosync::tiflash_manager::init_tiflash_replica_manager(
+        pd_http_client.as_ref().map(|client| {
+            Arc::new(
+                tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(
+                    client,
+                    &config.cluster_security,
+                ),
+            ) as Arc<dyn tidb_domain_infosync::tiflash_manager::TiFlashReplicaManager>
+        }),
+    );
     // One DDL-gated worker. Its guard joins before the node releases DDL/PD.
     let replica_poll = tidb_session::domain::cluster_session_node::build_tiflash_replica_poll(
         Arc::clone(&catalog),
         pd_http_client,
         cluster_ddl.clone(),
     );
-    let global_config_keeper =
-        tidb_session::domain::global_config_sync::GlobalConfigKeeper::start(Some(authority.tikv_store().clone()))
-            .map_err(|error| {
-                RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string()))
-            })?;
-    let analyze: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze> = Arc::new(
-        RealClusterAnalyze::new(
+    let global_config_keeper = tidb_session::domain::global_config_sync::GlobalConfigKeeper::start(
+        Some(authority.tikv_store().clone()),
+    )
+    .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error.to_string())))?;
+    let analyze: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze> =
+        Arc::new(RealClusterAnalyze::new(
             Arc::new(authority.transaction_opener()),
             Arc::clone(&stats),
             // Go's ANALYZE reads rows and stats tables through the same
@@ -1227,8 +1308,7 @@ fn new_cluster_domain(
             // data-plane deadline.
             COPROCESSOR_QUERY_TIMEOUT,
             config.stats_lease.slow_save_interval(),
-        ),
-    );
+        ));
     let factory = Domain::new(
         // Row reads and writes are DATA-plane traffic: a statement's snapshot
         // gets queue behind concurrent coprocessor scans on the same store,
@@ -1243,7 +1323,7 @@ fn new_cluster_domain(
         cluster_ddl,
         Arc::new(
             RealClusterAccountWriter::new(users.accounts(), etcd.clone())
-            .with_server_id(Arc::clone(&server_id)),
+                .with_server_id(Arc::clone(&server_id)),
         ),
         Arc::new(RealClusterSysvarWriter::new(
             Arc::new(authority.transaction_opener()),
@@ -1267,10 +1347,12 @@ fn new_cluster_domain(
     )))
     .with_region_store(Arc::clone(region_store))
     .with_server_info(Arc::clone(&server_info))
-    .with_connection_ids(tidb_domain_core::connection_ids::new_connection_id_allocator(
-        &config.global_config,
-        server_identity.clone(),
-    ))
+    .with_connection_ids(
+        tidb_domain_core::connection_ids::new_connection_id_allocator(
+            &config.global_config,
+            server_identity.clone(),
+        ),
+    )
     .with_server_identity(server_identity)
     .with_cluster_topology(cluster_topology)
     .with_stats_owner(stats_owner)
@@ -1287,26 +1369,31 @@ fn new_cluster_domain(
     }
     factory.set_stats_lease(config.stats_lease.slow_save_interval());
     let factory = factory.shared();
-    tidb_session::domain::cross_ks::install_cross_ks_runtime_factory(&factory,config)
-        .map_err(|error|RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
+    tidb_session::domain::cross_ks::install_cross_ks_runtime_factory(&factory, config)
+        .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
     tidb_session::domain::cluster_session_node::NodeServices::new(analyze)
-    .with_cluster_peer_client(Arc::new(tidb_executor::cluster_peer::ClusterPeerClient::new(
-        authority.tikv_store().clone(),
-    )))
-    .with_cluster_config_client(Arc::new(
-        tidb_executor::cluster_config::ClusterConfigClient::new(&config.cluster_security)
+        .with_cluster_peer_client(Arc::new(
+            tidb_executor::cluster_peer::ClusterPeerClient::new(authority.tikv_store().clone()),
+        ))
+        .with_cluster_config_client(Arc::new(
+            tidb_executor::cluster_config::ClusterConfigClient::new(&config.cluster_security)
+                .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?,
+        ))
+        .with_cluster_diagnostics_client(Arc::new(
+            tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(
+                &config.cluster_security,
+            )
             .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?,
-    ))
-    .with_cluster_diagnostics_client(Arc::new(
-        tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(&config.cluster_security)
-            .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?,
-    ))
-    .bind(&factory);
+        ))
+        .bind(&factory);
     // The pool's sessions are the node's, so it is bound once the node's
     // session services are: the job scheduler takes one as soon as it can.
     ddl_session_pool.bind(&factory);
     let schema_sync_ack = start_mdl_check_loop(schema_sync_ack)?;
-    tidb_session::domain::real_tikv_node::new_privilege_handle(&users, factory.advanced_sys_session_pool());
+    tidb_session::domain::real_tikv_node::new_privilege_handle(
+        &users,
+        factory.advanced_sys_session_pool(),
+    );
     Ok(ClusterDomain {
         factory,
         schema_version,
@@ -1412,7 +1499,9 @@ struct PdResourceManagerClient {
     store: tidb_kv::driver::tikv_store::TikvStore,
 }
 
-impl tidb_domain_infosync::resource_manager_client::ResourceManagerClient for PdResourceManagerClient {
+impl tidb_domain_infosync::resource_manager_client::ResourceManagerClient
+    for PdResourceManagerClient
+{
     fn add_resource_group(
         &self,
         group: tidb_proto::resource_manager::ResourceGroup,
@@ -1448,10 +1537,7 @@ pub fn build_mpp_client(
     authority: &ProductionReadProcessAuthority,
     schema_version: impl Fn() -> i64 + Send + Sync + 'static,
 ) -> tidb_copr::mpp_client::MPPClient {
-    tidb_copr::mpp_client::MPPClient::new(
-        authority.tikv_store().clone(),
-        schema_version,
-    )
+    tidb_copr::mpp_client::MPPClient::new(authority.tikv_store().clone(), schema_version)
 }
 
 /// Go `InfoSyncer.infoCache`, the domain's `InfoCache` as `infoschemaMinTS`.
@@ -1462,4 +1548,3 @@ impl tidb_domain_infosync::min_start_ts::InfoschemaMinTs for InfoCacheMinTs {
         self.0.get_and_reset_recent_info_schema_ts(now)
     }
 }
-

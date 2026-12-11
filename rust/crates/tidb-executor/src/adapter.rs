@@ -23,7 +23,9 @@ pub use result_fields::*;
 
 /// Go `TelemetryInfo`, `PartitionTelemetryInfo` and
 /// `AccountLockTelemetryInfo`, carried on the statement context.
-pub use tidb_sessionctx::telemetry_info::{AccountLockTelemetryInfo, PartitionTelemetryInfo, TelemetryInfo};
+pub use tidb_sessionctx::telemetry_info::{
+    AccountLockTelemetryInfo, PartitionTelemetryInfo, TelemetryInfo,
+};
 
 /// The statement kinds `SummaryStmt` special-cases.
 ///
@@ -262,7 +264,10 @@ pub fn is_write_executor(stmt: &tidb_ast::Stmt) -> bool {
 /// keeps (`hasLock`), which `PessimisticLockEligible` allows only inside a
 /// transaction or with autocommit off, and which a `FOR SHARE` the no-op
 /// switch admitted never takes.
-pub fn is_select_for_update(session: &impl crate::stmt_ctx_build::StmtCtxSession, stmt: &tidb_ast::Stmt) -> bool {
+pub fn is_select_for_update(
+    session: &impl crate::stmt_ctx_build::StmtCtxSession,
+    stmt: &tidb_ast::Stmt,
+) -> bool {
     let tidb_ast::Stmt::Query(query) = stmt else {
         return false;
     };
@@ -298,7 +303,9 @@ pub fn check_no_delay_snapshot_writes(
     let vars = crate::sessionctx::SessionContext::session_vars(session);
     let writes = is_write_executor(stmt);
     if vars.snapshot_ts() != 0
-        && (writes || (is_select_for_update(session, stmt) && session.statement_txn_mode().is_pessimistic()))
+        && (writes
+            || (is_select_for_update(session, stmt)
+                && session.statement_txn_mode().is_pessimistic()))
     {
         return Err(crate::DriverError::unsupported(
             "can not execute write statement when 'tidb_snapshot' is set",
@@ -408,7 +415,11 @@ pub trait PessimisticDmlSession {
                 }
                 // A key written by this transaction must not be protected
                 // only by a shared lock: prewrite would put over it.
-                if self.statement_buffer().get(&tidb_kv::Key::from(key.clone())).is_some() {
+                if self
+                    .statement_buffer()
+                    .get(&tidb_kv::Key::from(key.clone()))
+                    .is_some()
+                {
                     keys.push(key);
                 } else {
                     shared_keys.push(key);
@@ -464,7 +475,10 @@ pub trait PessimisticDmlSession {
         use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
         // Go `tryLockKeys`' `filterTemporaryTableKeys`: a temporary table's
         // rows are never locked in the store.
-        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(self.statement_temporary_tables(), keys);
+        let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(
+            self.statement_temporary_tables(),
+            keys,
+        );
         if self.statement_txn_pessimistic().is_none() {
             return Ok(PessimisticStep::Done);
         }
@@ -482,7 +496,8 @@ pub trait PessimisticDmlSession {
         let Some((for_update_ts, kv_context)) = self.lock_ctx_inputs() else {
             return Ok(PessimisticStep::Done);
         };
-        let mut lock_ctx = crate::select_lock::new_lock_ctx(for_update_ts, Some(&kv_context), wait, shared);
+        let mut lock_ctx =
+            crate::select_lock::new_lock_ctx(for_update_ts, Some(&kv_context), wait, shared);
         self.publish_lock_waiting(true);
         let lock_result = self.lock_txn_keys(&mut lock_ctx, keys, duplicate_hints);
         self.publish_lock_waiting(false);
@@ -491,7 +506,9 @@ pub trait PessimisticDmlSession {
             Some(Ok(outcome)) => outcome,
             Some(Err(error)) => {
                 self.statement_buffer().restore(*savepoint);
-                return Err(tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(error));
+                return Err(
+                    tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(error),
+                );
             }
         };
         match outcome {
@@ -505,14 +522,18 @@ pub trait PessimisticDmlSession {
                 // Statement-scoped, Go's 1205/1213 family: this statement's
                 // writes go, the transaction stays open.
                 self.statement_buffer().restore(*savepoint);
-                Err(tidb_store_driver_error::sql_query_error::lock_sql_error(&error))
+                Err(tidb_store_driver_error::sql_query_error::lock_sql_error(
+                    &error,
+                ))
             }
             LockKeysOutcome::TransactionError(error) => {
                 self.record_lock_error(error.code);
                 // The transaction is no longer usable; later statements and
                 // `ROLLBACK` report that state on their own.
                 self.statement_buffer().restore(*savepoint);
-                Err(tidb_store_driver_error::sql_query_error::lock_sql_error(&error))
+                Err(tidb_store_driver_error::sql_query_error::lock_sql_error(
+                    &error,
+                ))
             }
         }
     }
@@ -546,7 +567,10 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// # Errors
     ///
     /// The provider's.
-    fn provider_stmt_event(&mut self, retry: bool) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    fn provider_stmt_event(
+        &mut self,
+        retry: bool,
+    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
     /// The attempt's fresh lock state: the selected rows and an explicit
     /// transaction's statement lock failure belong to this attempt only.
     fn begin_execution_attempt(&mut self);
@@ -587,13 +611,17 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// # Errors
     ///
     /// Finishing the snapshot's read side failed.
-    fn finish_statement_snapshot(&self) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    fn finish_statement_snapshot(
+        &self,
+    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
     /// Go `OnPessimisticStmtStart` on the transaction's provider.
     ///
     /// # Errors
     ///
     /// The provider's.
-    fn provider_pessimistic_stmt_start(&mut self) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    fn provider_pessimistic_stmt_start(
+        &mut self,
+    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
     /// Go `OnPessimisticStmtEnd` on the transaction's provider.
     ///
     /// # Errors
@@ -610,7 +638,10 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// The executor's.
     fn run_execution<T>(
         &mut self,
-        run: &mut impl FnMut(&mut Self::Sctx) -> Result<T, tidb_store_driver_error::sql_query_error::SqlQueryError>,
+        run: &mut impl FnMut(
+            &mut Self::Sctx,
+        )
+            -> Result<T, tidb_store_driver_error::sql_query_error::SqlQueryError>,
     ) -> Result<T, tidb_store_driver_error::sql_query_error::SqlQueryError>;
     /// What a run leaves the session: an autocommit statement's activated
     /// transaction's start (`setLastTxnInfoBeforeTxnEnd`), an explicit one's
@@ -637,7 +668,9 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     fn lock_error_retry_breakpoint(&self);
     /// The outcome of a lock the run took inside execution (a locking point
     /// read), which the statement owner consumes.
-    fn take_execution_lock_failure(&self) -> Option<tidb_store_driver_txn::cluster_table_storage::StatementLockFailure>;
+    fn take_execution_lock_failure(
+        &self,
+    ) -> Option<tidb_store_driver_txn::cluster_table_storage::StatementLockFailure>;
     /// Withdraws the storage error a lock raised: what the client sees is the
     /// lock's outcome.
     fn retract_statement_failure(&mut self, code: u16, message: &str);
@@ -646,7 +679,9 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// Go `finishStmt`'s timeout check before the commit: a pending
     /// `MaxExecTimeExceeded` kill signal is honored even when the execution
     /// did not see it yet.
-    fn pending_max_exec_time_error(&self) -> Option<tidb_store_driver_error::sql_query_error::SqlQueryError> {
+    fn pending_max_exec_time_error(
+        &self,
+    ) -> Option<tidb_store_driver_error::sql_query_error::SqlQueryError> {
         None
     }
     /// Go `finishStmt`: the statement's commit outside a transaction
@@ -655,7 +690,9 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     /// # Errors
     ///
     /// The commit's.
-    fn finish_stmt(&mut self) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
+    fn finish_stmt(
+        &mut self,
+    ) -> Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>;
     /// Go `autoCommitAfterStmt` / `StmtRollback` after the statement failed
     /// (`committing`: in its commit).
     fn rollback_failed_statement(
@@ -685,7 +722,9 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         // client connection; re-running it would send another
         // LOCAL_INFILE_REQUEST in the same command. The lock error stands.
         if self.is_load_data_local() {
-            return Err(tidb_store_driver_error::sql_query_error::lock_sql_error(&lock_error));
+            return Err(tidb_store_driver_error::sql_query_error::lock_sql_error(
+                &lock_error,
+            ));
         }
         retries
             .retry()
@@ -719,7 +758,10 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         resource_group: &str,
         retrying: bool,
         is_dml: bool,
-        run: &mut impl FnMut(&mut Self::Sctx) -> Result<T, tidb_store_driver_error::sql_query_error::SqlQueryError>,
+        run: &mut impl FnMut(
+            &mut Self::Sctx,
+        )
+            -> Result<T, tidb_store_driver_error::sql_query_error::SqlQueryError>,
         read_ts: &Self::ReadTs,
     ) -> Result<T, tidb_store_driver_error::sql_query_error::SqlQueryError> {
         use tidb_store_driver_txn::cluster_table_storage::StatementLockFailure;
@@ -727,7 +769,8 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
             self.set_explicit_txn_statement_options(resource_group)?;
         }
         self.provider_stmt_event(false)?;
-        let mut retries = tidb_store_driver_error::pessimistic_lock_error::PessimisticStatementRetry::default();
+        let mut retries =
+            tidb_store_driver_error::pessimistic_lock_error::PessimisticStatementRetry::default();
         // Whether the statement reached `finishStmt`'s commit: a failure
         // there is the commit's own, not one `autoCommitAfterStmt` rolls
         // back.
@@ -741,15 +784,19 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
             // transaction's `TxnCtx.IsPessimistic`, so the statement plans its
             // point source with `Lock` (`tryUpdatePointPlan`) and locks it
             // inside execution with the session's `LockWaitTimeout`.
-            let autocommit_write =
-                !self.explicit_txn_open() && shape == crate::access_path::StatementReadShape::AutocommitWrite;
-            let autocommit_pessimistic = autocommit_write && self.decide_autocommit_pessimistic(retrying);
+            let autocommit_write = !self.explicit_txn_open()
+                && shape == crate::access_path::StatementReadShape::AutocommitWrite;
+            let autocommit_pessimistic =
+                autocommit_write && self.decide_autocommit_pessimistic(retrying);
             if autocommit_write {
                 self.begin_autocommit_locks(autocommit_pessimistic);
             }
-            if let Err(error) =
-                self.enter_statement_implicit_txn(autocommit_write, autocommit_pessimistic, resource_group, read_ts)
-            {
+            if let Err(error) = self.enter_statement_implicit_txn(
+                autocommit_write,
+                autocommit_pessimistic,
+                resource_group,
+                read_ts,
+            ) {
                 break Err(error);
             }
             if let Err(error) = self.bind_statement_snapshot(shape, is_dml) {
@@ -777,7 +824,12 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                             }
                         }
                         Ok(PessimisticStep::Retry { lock_error }) => {
-                            match self.handle_pessimistic_lock_error(lock_error, &mut retries, savepoint, is_dml) {
+                            match self.handle_pessimistic_lock_error(
+                                lock_error,
+                                &mut retries,
+                                savepoint,
+                                is_dml,
+                            ) {
                                 Ok(()) => continue,
                                 Err(error) => break Err(error),
                             }
@@ -816,14 +868,23 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                         None => break Err(error),
                         Some(StatementLockFailure::Retry { lock_error }) => {
                             self.record_lock_error(tidb_errno::errcode::ErrWriteConflict);
-                            match self.handle_pessimistic_lock_error(lock_error, &mut retries, savepoint, is_dml) {
+                            match self.handle_pessimistic_lock_error(
+                                lock_error,
+                                &mut retries,
+                                savepoint,
+                                is_dml,
+                            ) {
                                 Ok(()) => continue,
                                 Err(error) => break Err(error),
                             }
                         }
-                        Some(StatementLockFailure::Statement(error) | StatementLockFailure::Transaction(error)) => {
+                        Some(
+                            StatementLockFailure::Statement(error)
+                            | StatementLockFailure::Transaction(error),
+                        ) => {
                             self.record_lock_error(error.code);
-                            let error = tidb_store_driver_error::sql_query_error::lock_sql_error(&error);
+                            let error =
+                                tidb_store_driver_error::sql_query_error::lock_sql_error(&error);
                             self.rerecord_last_query_error(&error.error_string());
                             break Err(error);
                         }

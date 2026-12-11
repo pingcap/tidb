@@ -48,7 +48,12 @@ pub trait KvSnapshot: Send {
     ///
     /// # Errors
     /// The read error.
-    fn scan(&mut self, start: &[u8], end: &[u8], limit: Option<usize>) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
+    fn scan(
+        &mut self,
+        start: &[u8],
+        end: &[u8],
+        limit: Option<usize>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
 }
 
 /// Go `kv.Storage` and `tikv.Storage` of the cluster BR works on.
@@ -303,7 +308,13 @@ pub trait Glue: Send + Sync {
     /// Go `OwnsStorage`.
     fn owns_storage(&self) -> bool;
     /// Go `StartProgress`.
-    fn start_progress(&self, ctx: &Context, cmd_name: &str, total: i64, redirect_log: bool) -> Arc<dyn Progress>;
+    fn start_progress(
+        &self,
+        ctx: &Context,
+        cmd_name: &str,
+        total: i64,
+        redirect_log: bool,
+    ) -> Arc<dyn Progress>;
     /// Go `Record`.
     fn record(&self, name: &str, value: u64);
     /// Go `GetVersion`.
@@ -312,7 +323,11 @@ pub trait Glue: Send + Sync {
     ///
     /// # Errors
     /// A session cannot be created, or `f`'s error.
-    fn use_one_shot_session(&self, close_domain: bool, f: &mut dyn FnMut(&dyn Session) -> Result<()>) -> Result<()>;
+    fn use_one_shot_session(
+        &self,
+        close_domain: bool,
+        f: &mut dyn FnMut(&dyn Session) -> Result<()>,
+    ) -> Result<()>;
     /// Go `GetClient`.
     fn get_client(&self) -> GlueClient;
 }
@@ -347,7 +362,13 @@ pub trait Session: Send {
     ///
     /// # Errors
     /// The DDL error.
-    fn create_table(&self, ctx: &Context, db_name: &str, table: &TableInfo, cfg: CreateTableConfig) -> Result<()>;
+    fn create_table(
+        &self,
+        ctx: &Context,
+        db_name: &str,
+        table: &TableInfo,
+        cfg: CreateTableConfig,
+    ) -> Result<()>;
     /// Go `BatchCreateTableSession.CreateTables`: `None` when the session
     /// cannot create tables in batches.
     ///
@@ -383,7 +404,13 @@ pub trait Session: Send {
     ///
     /// # Errors
     /// The DDL error.
-    fn alter_table_mode(&self, ctx: &Context, schema_id: i64, table_id: i64, mode: tidb_model::TableMode) -> Result<()>;
+    fn alter_table_mode(
+        &self,
+        ctx: &Context,
+        schema_id: i64,
+        table_id: i64,
+        mode: tidb_model::TableMode,
+    ) -> Result<()>;
     /// Go `GetSessionCtx().GetRestrictedSQLExecutor().ExecRestrictedSQL`:
     /// the rows of `sql` with `%?` / `%n` arguments, under
     /// `kv.InternalTxnBR`.

@@ -120,8 +120,7 @@ pub(crate) fn create_cross_ks_session_over(
     session.set_plan_cache_schema_version(loaded.schema_meta_version() as u64);
     session.set_global_vars_accessor(Arc::new(target.global_vars.clone()));
     session.set_statement_txn_activator(Arc::new(move || {
-        slot
-            .start_ts();
+        slot.start_ts();
     }));
     session.set_mdl_related_table_sink(Arc::new(schema_sync::ConnectionMdlSink::new(
         target.schema_pins.clone(),

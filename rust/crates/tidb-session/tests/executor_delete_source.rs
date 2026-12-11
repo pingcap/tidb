@@ -33,7 +33,8 @@ fn test_issue_71946_multi_table_delete_shared_rowid() {
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     exchanged(&mut tk, "(1, 1)", "(11, 1)");
-    tk.must_query("select *, _tidb_rowid from t order by a").check(["1 1 1", "11 1 1"]);
+    tk.must_query("select *, _tidb_rowid from t order by a")
+        .check(["1 1 1", "11 1 1"]);
     tk.must_exec("create table t2 (b int)");
     tk.must_exec("insert into t2 values (1)");
     tk.must_exec("delete t from t join t2 on t.b = t2.b");
@@ -57,7 +58,8 @@ fn test_issue_71946_multi_table_delete_shared_rowid() {
     tk.must_exec("insert into t2 values (1), (1)");
     tk.must_exec("delete t from t join t2 on t.b = t2.b");
     tk.check_exec_result(2, 0);
-    tk.must_query("select *, _tidb_rowid from t order by a").check(["2 2 2", "12 2 2"]);
+    tk.must_query("select *, _tidb_rowid from t order by a")
+        .check(["2 2 2", "12 2 2"]);
     tk.must_exec("insert into t2 values (2), (2)");
     tk.must_exec("delete t, t2 from t join t2 on t.b = t2.b");
     tk.check_exec_result(4, 0);

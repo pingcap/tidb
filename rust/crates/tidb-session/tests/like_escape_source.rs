@@ -16,7 +16,10 @@ fn like_escape_forms() {
     assert_eq!(first(&mut session, r"select 'axb' like 'a%b'"), "Int(1)");
 
     // Custom ESCAPE character.
-    assert_eq!(first(&mut session, r"select 'a%b' like 'a=%b' escape '='"), "Int(1)");
+    assert_eq!(
+        first(&mut session, r"select 'a%b' like 'a=%b' escape '='"),
+        "Int(1)"
+    );
 
     // Underscore: wildcard vs escaped literal.
     assert_eq!(first(&mut session, r"select 'axb' like 'a_b'"), "Int(1)");

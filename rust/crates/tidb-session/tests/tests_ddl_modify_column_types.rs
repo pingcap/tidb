@@ -44,7 +44,8 @@ fn modify_column_between_string_types_shrinks_expands_and_remaps_enum_set_member
     assert_eq!(column_flen(&tk, "tt", "a"), 5, "Go: GetFlen == 5");
     tk.must_query("SELECT * FROM tt").check(["111", "10000"]);
     assert_eq!(
-        tk.must_get_err_code("ALTER TABLE tt CHANGE a a VARCHAR(4)", 1265).message,
+        tk.must_get_err_code("ALTER TABLE tt CHANGE a a VARCHAR(4)", 1265)
+            .message,
         "Data truncated for column 'a', value is '10000'"
     );
     tk.must_exec("ALTER TABLE tt CHANGE a a VARCHAR(100)");
@@ -58,7 +59,8 @@ fn modify_column_between_string_types_shrinks_expands_and_remaps_enum_set_member
     assert_eq!(column_flen(&tk, "tt", "a"), 5);
     tk.must_query("SELECT * FROM tt").check(["111", "10000"]);
     assert_eq!(
-        tk.must_get_err_code("ALTER TABLE tt CHANGE a a CHAR(4)", 1265).message,
+        tk.must_get_err_code("ALTER TABLE tt CHANGE a a CHAR(4)", 1265)
+            .message,
         "Data truncated for column 'a', value is '10000'"
     );
     tk.must_exec("ALTER TABLE tt CHANGE a a CHAR(100)");
@@ -70,15 +72,19 @@ fn modify_column_between_string_types_shrinks_expands_and_remaps_enum_set_member
     tk.must_exec("CREATE TABLE tt (a BINARY(10))");
     tk.must_exec("INSERT INTO tt VALUES ('111'),('10000')");
     assert_eq!(
-        tk.must_get_err_code("ALTER TABLE tt CHANGE a a BINARY(5)", 1265).message,
+        tk.must_get_err_code("ALTER TABLE tt CHANGE a a BINARY(5)", 1265)
+            .message,
         "Data truncated for column 'a', value is '111\0\0\0\0\0\0\0'"
     );
     assert_eq!(column_flen(&tk, "tt", "a"), 10, "Go: the type is unchanged");
-    tk.must_query("SELECT * FROM tt").check(["111\0\0\0\0\0\0\0", "10000\0\0\0\0\0"]);
+    tk.must_query("SELECT * FROM tt")
+        .check(["111\0\0\0\0\0\0\0", "10000\0\0\0\0\0"]);
     tk.must_get_err_code("ALTER TABLE tt CHANGE a a BINARY(4)", 1265);
     tk.must_exec("ALTER TABLE tt CHANGE a a BINARY(12)");
-    tk.must_query("SELECT * FROM tt").check(["111\0\0\0\0\0\0\0\0\0", "10000\0\0\0\0\0\0\0"]);
-    tk.must_query("SELECT length(a) FROM tt").check(["12", "12"]);
+    tk.must_query("SELECT * FROM tt")
+        .check(["111\0\0\0\0\0\0\0\0\0", "10000\0\0\0\0\0\0\0"]);
+    tk.must_query("SELECT length(a) FROM tt")
+        .check(["12", "12"]);
 
     // varbinary to varbinary
     tk.must_exec("DROP TABLE IF EXISTS tt");
@@ -125,7 +131,8 @@ fn modify_column_between_string_types_shrinks_expands_and_remaps_enum_set_member
     tk.must_exec("ALTER TABLE tt CHANGE a a ENUM('10000', '111')");
     // Go: the numeric filter addresses the enum INDEX, so the re-map moves
     // values.
-    tk.must_query("SELECT * FROM tt WHERE a = 1").check(["10000"]);
+    tk.must_query("SELECT * FROM tt WHERE a = 1")
+        .check(["10000"]);
     tk.must_query("SELECT * FROM tt WHERE a = 2").check(["111"]);
 
     // no-strict mode: the refusal becomes a warning.
@@ -156,11 +163,13 @@ fn modify_column_null_to_not_null_rejects_rows_holding_nulls() {
     tk.must_exec("INSERT INTO tt VALUES (NULL, NULL)");
 
     assert_eq!(
-        tk.must_get_err_code("ALTER TABLE tt MODIFY a INT NOT NULL", 1265).message,
+        tk.must_get_err_code("ALTER TABLE tt MODIFY a INT NOT NULL", 1265)
+            .message,
         "Data truncated for column 'a' at row 1"
     );
     // The rows survive the refused alteration.
-    tk.must_query("SELECT * FROM tt").check(["1 1", "2 2", "3 3", "<nil> <nil>"]);
+    tk.must_query("SELECT * FROM tt")
+        .check(["1 1", "2 2", "3 3", "<nil> <nil>"]);
 }
 
 // Go `modify_column_test.go::TestModifyIntegerColumn`, value halves.
@@ -202,7 +211,8 @@ fn modify_integer_column_boundary_values_are_refused_or_converted_exactly() {
     tk.must_exec("CREATE TABLE t (a INT)");
     tk.must_exec("INSERT INTO t VALUES (2147483647), (-2147483648), (0)");
     tk.must_exec("ALTER TABLE t MODIFY COLUMN a BIGINT");
-    tk.must_query("SELECT * FROM t").check(["2147483647", "-2147483648", "0"]);
+    tk.must_query("SELECT * FROM t")
+        .check(["2147483647", "-2147483648", "0"]);
 
     // signed -> unsigned: the negative half of the old range is refused
     // ([minValOfOldCol, -1] fail).
@@ -297,8 +307,14 @@ fn modify_string_column_pass_fail_matrix_follows_char_spacing_semantics() {
 fn modify_column_charset_columns_follow_the_table_default_when_unset() {
     let mut tk = TestKit::new();
     tk.must_exec("CREATE TABLE t_mcc (a VARCHAR(8) CHARSET utf8, b VARCHAR(8) CHARSET utf8)");
-    assert_eq!(column_charset(&tk, "t_mcc", "a"), ("utf8".to_owned(), "utf8_bin".to_owned()));
-    assert_eq!(column_charset(&tk, "t_mcc", "b"), ("utf8".to_owned(), "utf8_bin".to_owned()));
+    assert_eq!(
+        column_charset(&tk, "t_mcc", "a"),
+        ("utf8".to_owned(), "utf8_bin".to_owned())
+    );
+    assert_eq!(
+        column_charset(&tk, "t_mcc", "b"),
+        ("utf8".to_owned(), "utf8_bin".to_owned())
+    );
 
     tk.must_exec("ALTER TABLE t_mcc MODIFY COLUMN a VARCHAR(8)");
     assert_eq!(
@@ -368,7 +384,8 @@ fn clustered_handle_integer_type_changes_are_refused() {
 
     // Go: [ddl:8200]Unsupported modify column: this column has primary key flag
     assert_eq!(
-        tk.must_get_err_code("ALTER TABLE t MODIFY COLUMN id MEDIUMINT", 8200).message,
+        tk.must_get_err_code("ALTER TABLE t MODIFY COLUMN id MEDIUMINT", 8200)
+            .message,
         "Unsupported modify column: this column has primary key flag"
     );
 
@@ -386,7 +403,13 @@ fn column_of(tk: &TestKit, table: &str, column: &str) -> tidb_table::column::Col
     table
         .columns()
         .iter()
-        .find(|candidate| candidate.read().name.original().eq_ignore_ascii_case(column))
+        .find(|candidate| {
+            candidate
+                .read()
+                .name
+                .original()
+                .eq_ignore_ascii_case(column)
+        })
         .expect("column exists")
         .clone()
 }
@@ -413,14 +436,22 @@ fn column_ids(tk: &TestKit, table: &str) -> Vec<i64> {
     let TableEntry::Kv(table) = tk.get_table_by_name("test", table) else {
         panic!("table {table} is not a KV table");
     };
-    table.columns().iter().map(|column| column.read().id).collect()
+    table
+        .columns()
+        .iter()
+        .map(|column| column.read().id)
+        .collect()
 }
 
 fn column_names(tk: &TestKit, table: &str) -> Vec<String> {
     let TableEntry::Kv(table) = tk.get_table_by_name("test", table) else {
         panic!("table {table} is not a KV table");
     };
-    table.columns().iter().map(|column| column.read().name.original().to_owned()).collect()
+    table
+        .columns()
+        .iter()
+        .map(|column| column.read().name.original().to_owned())
+        .collect()
 }
 
 /// Go `TestModifyColumnCrossCharsetRequiresReorg` (`pkg/ddl/column_modify_test.go`):
@@ -444,11 +475,17 @@ fn modify_column_cross_charset_requires_reorg() {
 
     tk.must_exec("create table t2 (id int primary key, c char(4) character set utf8mb4)");
     tk.must_exec("insert into t2 values (1, 'é')");
-    tk.must_get_err_code("alter table t2 modify column c varchar(10) character set ascii", ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD);
+    tk.must_get_err_code(
+        "alter table t2 modify column c varchar(10) character set ascii",
+        ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD,
+    );
 
     tk.must_exec("create table t3 (id int primary key, c char(4) character set utf8mb4)");
     tk.must_exec("insert into t3 values (1, 'éééé')");
-    tk.must_get_err_code("alter table t3 modify column c varbinary(4)", WARN_DATA_TRUNCATED);
+    tk.must_get_err_code(
+        "alter table t3 modify column c varbinary(4)",
+        WARN_DATA_TRUNCATED,
+    );
 
     tk.must_exec("create table t4 (id int primary key, c varchar(4) character set utf8mb4 collate utf8mb4_bin)");
     tk.must_exec("insert into t4 values (1, 'éééé')");
@@ -456,10 +493,14 @@ fn modify_column_cross_charset_requires_reorg() {
 
     tk.must_exec("create table t5 (id int primary key, c varchar(10) character set utf8 collate utf8_bin, key idx_c(c))");
     tk.must_exec("insert into t5 values (1, 'abc')");
-    tk.must_exec("alter table t5 modify column c varchar(10) character set utf8mb4 collate utf8mb4_bin");
+    tk.must_exec(
+        "alter table t5 modify column c varchar(10) character set utf8mb4 collate utf8mb4_bin",
+    );
     tk.must_query("select row_count from information_schema.ddl_jobs where table_name = 't5' order by job_id desc limit 1")
         .check(["0"]);
-    tk.must_exec("alter table t5 modify column c varchar(5) character set utf8mb4 collate utf8mb4_bin");
+    tk.must_exec(
+        "alter table t5 modify column c varchar(5) character set utf8mb4 collate utf8mb4_bin",
+    );
     tk.must_query("select row_count from information_schema.ddl_jobs where table_name = 't5' order by job_id desc limit 1")
         .check(["0"]);
     tk.must_exec("admin check table t5");
@@ -494,27 +535,55 @@ fn test_modify_column_charset_classification() {
     tk.must_exec("use test");
     tk.must_exec("set sql_mode = 'STRICT_ALL_TABLES'");
     for (name, old_type, new_type, value) in [
-        ("binary", "binary(2)", "varchar(10) character set utf8mb4", "x'FFFE'"),
-        ("utf8", "char(4) character set utf8mb4 collate utf8mb4_bin", "varchar(10) character set utf8 collate utf8_bin", "'😀'"),
-        ("ascii", "char(4) character set utf8mb4", "varchar(10) character set ascii", "'é'"),
-        ("bytes", "char(4) character set utf8mb4", "varbinary(4)", "'éééé'"),
+        (
+            "binary",
+            "binary(2)",
+            "varchar(10) character set utf8mb4",
+            "x'FFFE'",
+        ),
+        (
+            "utf8",
+            "char(4) character set utf8mb4 collate utf8mb4_bin",
+            "varchar(10) character set utf8 collate utf8_bin",
+            "'😀'",
+        ),
+        (
+            "ascii",
+            "char(4) character set utf8mb4",
+            "varchar(10) character set ascii",
+            "'é'",
+        ),
+        (
+            "bytes",
+            "char(4) character set utf8mb4",
+            "varbinary(4)",
+            "'éééé'",
+        ),
     ] {
         tk.must_exec("drop table if exists t");
         tk.must_exec(&format!("create table t (c {old_type})"));
         tk.must_exec(&format!("insert into t values ({value})"));
         let before = tk.must_query("select hex(c) from t").rows().to_vec();
         tk.must_exec_to_err(&format!("alter table t modify c {new_type}"));
-        assert_eq!(tk.must_query("select hex(c) from t").rows().to_vec(), before, "{name}");
+        assert_eq!(
+            tk.must_query("select hex(c) from t").rows().to_vec(),
+            before,
+            "{name}"
+        );
     }
 
     // textByteLimit
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t (c varchar(255) collate utf8mb4_bin)");
     tk.must_exec("insert into t values (repeat(convert(x'C385' using utf8mb4), 128))");
-    tk.must_get_err_code("alter table t modify c tinytext collate utf8mb4_bin", WARN_DATA_TRUNCATED);
+    tk.must_get_err_code(
+        "alter table t modify c tinytext collate utf8mb4_bin",
+        WARN_DATA_TRUNCATED,
+    );
     tk.must_query("select data_type from information_schema.columns where table_schema = 'test' and table_name = 't'")
         .check(["varchar"]);
-    tk.must_query("select char_length(c), length(c) from t").check(["128 256"]);
+    tk.must_query("select char_length(c), length(c) from t")
+        .check(["128 256"]);
     let column_id = column_ids(&tk, "t")[0];
     tk.must_exec("delete from t");
     tk.must_exec("insert into t values (concat(repeat(convert(x'C385' using utf8mb4), 127), 'x'))");
@@ -541,7 +610,8 @@ fn test_modify_column_charset_classification() {
     tk.must_exec("create table t (c text character set utf8mb4)");
     tk.must_exec("insert into t values ('hello')");
     tk.must_exec("alter table t modify c blob");
-    tk.must_query("select cast(c as char) from t").check(["hello"]);
+    tk.must_query("select cast(c as char) from t")
+        .check(["hello"]);
     tk.must_exec("admin check table t");
     tk.must_exec("drop table t");
     tk.must_exec("create table t (c varchar(10) collate utf8_bin, index idx(c))");
@@ -571,7 +641,8 @@ fn test_modify_column_preserve_origin_default() {
     tk.must_exec("alter table t modify column c tinytext");
     assert_eq!(column_ids(&tk, "t")[1], column_id);
     tk.must_exec("insert into t (id) values (2)");
-    tk.must_query("select id, c from t order by id").check(["1 saved", "2 <nil>"]);
+    tk.must_query("select id, c from t order by id")
+        .check(["1 saved", "2 <nil>"]);
     tk.must_exec("admin check table t");
 
     // varcharNarrowingKeepsNullAndValueOriginDefault
@@ -583,7 +654,8 @@ fn test_modify_column_preserve_origin_default() {
     tk.must_exec("alter table t modify column c1 varchar(100)");
     tk.must_exec("alter table t modify column c2 varchar(100) default 'new'");
     tk.must_exec("insert into t (id) values (2)");
-    tk.must_query("select id, c1, c2 from t order by id").check(["1 saved <nil>", "2 <nil> new"]);
+    tk.must_query("select id, c1, c2 from t order by id")
+        .check(["1 saved <nil>", "2 <nil> new"]);
     tk.must_exec("admin check table t");
 
     // indexReorgPreservesOriginDefault
@@ -594,7 +666,8 @@ fn test_modify_column_preserve_origin_default() {
     tk.must_exec("alter table t add index idx(c)");
     tk.must_exec("alter table t modify column c varchar(20) collate utf8mb4_bin");
     tk.must_exec("insert into t (id) values (2)");
-    tk.must_query("select id, c from t order by id").check(["1 saved", "2 <nil>"]);
+    tk.must_query("select id, c from t order by id")
+        .check(["1 saved", "2 <nil>"]);
     tk.must_exec("admin check table t");
 
     // emptyTableClearsOutOfRangeOriginDefault
@@ -602,7 +675,10 @@ fn test_modify_column_preserve_origin_default() {
     tk.must_exec("create table t (id int)");
     tk.must_exec("alter table t add column c int default 1000");
     tk.must_exec("alter table t modify column c tinyint");
-    assert!(column_of(&tk, "t", "c").read().get_origin_default_value().is_nil());
+    assert!(column_of(&tk, "t", "c")
+        .read()
+        .get_origin_default_value()
+        .is_nil());
     tk.must_query("select * from t").check(Vec::<&str>::new());
     tk.must_query("show warnings").check(Vec::<&str>::new());
 }
@@ -626,9 +702,17 @@ fn test_modify_column_check_quoted_identifiers() {
     // Values exceeding TINYTEXT's 255-byte limit are refused on quoted
     // identifiers too.
     tk.must_exec("create table `t``2` (`c``2` varchar(255) charset utf8mb4)");
-    tk.must_exec(&format!("insert into `t``2` values ('{}')", "é".repeat(128)));
-    let error = tk.must_exec_to_err("alter table `t``2` modify column `c``2` tinytext charset utf8mb4");
-    assert!(error.message.contains("Data truncated"), "{}", error.message);
+    tk.must_exec(&format!(
+        "insert into `t``2` values ('{}')",
+        "é".repeat(128)
+    ));
+    let error =
+        tk.must_exec_to_err("alter table `t``2` modify column `c``2` tinytext charset utf8mb4");
+    assert!(
+        error.message.contains("Data truncated"),
+        "{}",
+        error.message
+    );
 
     // integerNarrowingAndNotNull
     tk.must_exec("create table `t``int` (`c``int` int)");
@@ -656,8 +740,14 @@ fn test_modify_column_reorg_scheduling_metadata_without_fast_reorg() {
     tk.must_exec("set global tidb_enable_dist_task = on");
     tk.must_exec("set global tidb_ddl_enable_fast_reorg = off");
     for (sql, row) in [
-        ("alter table t modify column a decimal(10,2) comment 'new'", "1.23"),
-        ("alter table t modify column a decimal(10,2) comment 'new', add column b int", "1.23 <nil>"),
+        (
+            "alter table t modify column a decimal(10,2) comment 'new'",
+            "1.23",
+        ),
+        (
+            "alter table t modify column a decimal(10,2) comment 'new', add column b int",
+            "1.23 <nil>",
+        ),
     ] {
         tk.must_exec("drop table if exists t");
         tk.must_exec("create table t (a decimal(10,2), key(a))");

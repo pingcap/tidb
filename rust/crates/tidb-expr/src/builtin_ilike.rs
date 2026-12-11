@@ -14,9 +14,7 @@
 
 //! `pkg/expression/builtin_ilike.go`: the `ILIKE` function class.
 
-use crate::builtin::{
-    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass,
-};
+use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass};
 use crate::expression::Expression;
 use crate::EvalError;
 use tidb_datatype::EvalType;

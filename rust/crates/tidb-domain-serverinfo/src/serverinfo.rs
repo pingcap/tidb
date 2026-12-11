@@ -369,7 +369,8 @@ mod tests {
     #[test]
     fn unmarshal_leaves_missing_fields_zero() {
         let mut info = ServerInfo::default();
-        info.unmarshal(br#"{"storage_class_interval":true}"#).unwrap();
+        info.unmarshal(br#"{"storage_class_interval":true}"#)
+            .unwrap();
         assert!(info.static_info.storage_class_interval);
         assert!(info.static_info.id.is_empty());
         let mut info = ServerInfo::default();
@@ -377,4 +378,3 @@ mod tests {
         assert!(!info.static_info.storage_class_interval);
     }
 }
-

@@ -20,8 +20,8 @@
 //! logical range into TiDB's half-open table-record key interval.
 
 use tidb_codec::encode_int;
-use tidb_tablecodec::table_key::encode_row_key;
 use tidb_kv::Key;
+use tidb_tablecodec::table_key::encode_row_key;
 
 use crate::KvRequestBuildError;
 use tidb_kv::KeyRange;

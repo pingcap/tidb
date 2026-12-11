@@ -52,7 +52,11 @@ impl<'a> Optimizer<'a> {
     pub fn new(lp: &'a LogicalPlan, allocator: &'a PlanIdAllocator) -> Result<Self, PlanError> {
         let mut ctx = Context::new(allocator);
         let ge = ctx.mm.init(lp)?;
-        let group = ctx.mm.ge(ge).get_group().expect("the root expression has a group");
+        let group = ctx
+            .mm
+            .ge(ge)
+            .get_group()
+            .expect("the root expression has a group");
         ctx.scheduler.push_task(OptGroupTask::new(group));
         Ok(Self { logic: lp, ctx })
     }

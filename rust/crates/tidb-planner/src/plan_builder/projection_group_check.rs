@@ -19,8 +19,8 @@ use tidb_expr::simple_expr::extract_columns;
 use tidb_intset::FastIntSet;
 
 use super::ProjectionField;
-use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalProjection};
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalProjection};
 
 fn contains_any_value(expr: &Expression) -> bool {
     match expr {
@@ -96,9 +96,11 @@ pub(super) fn check(
             )
         } else {
             PlanError::from(
-                tidb_plannererrors::ERR_FIELD_NOT_IN_GROUP_BY.gen_with_stack_by_args(
-                    &[(offset + 1).into(), "SELECT list".into(), name.into()],
-                ),
+                tidb_plannererrors::ERR_FIELD_NOT_IN_GROUP_BY.gen_with_stack_by_args(&[
+                    (offset + 1).into(),
+                    "SELECT list".into(),
+                    name.into(),
+                ]),
             )
         });
     }

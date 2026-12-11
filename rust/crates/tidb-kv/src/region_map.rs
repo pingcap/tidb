@@ -140,7 +140,10 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let mut regions = self.load_regions_in_key_range(start, end)?;
         regions.truncate(limit);
-        Ok(regions.into_iter().map(|region| (region.start_key, region.end_key)).collect())
+        Ok(regions
+            .into_iter()
+            .map(|region| (region.start_key, region.end_key))
+            .collect())
     }
 
     /// Go `helper.Storage.GetPDHTTPClient()`: the store's PD HTTP client,
@@ -195,7 +198,9 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
     /// meta and leader. Only asked of a store whose
     /// [`Self::tikv_store_count`] answered.
     fn pd_region_by_id(&self, region_id: u64) -> Result<PdRegion, String> {
-        Err(format!("region cache unavailable: cannot get region {region_id}"))
+        Err(format!(
+            "region cache unavailable: cannot get region {region_id}"
+        ))
     }
 
     /// Go `kv.EtcdBackend.GetPDAddrs`: the PD addresses the store was opened
@@ -252,7 +257,14 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
         end_key: &[u8],
         concurrency: usize,
     ) -> Result<u64, String> {
-        let _ = (flashback_ts, start_ts, commit_ts, start_key, end_key, concurrency);
+        let _ = (
+            flashback_ts,
+            start_ts,
+            commit_ts,
+            start_key,
+            end_key,
+            concurrency,
+        );
         Err("region cache unavailable".to_owned())
     }
 
@@ -275,7 +287,14 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
         start_ts: u64,
         start_key: &[u8],
         end_key: &[u8],
-    ) -> Result<Option<(Vec<u8>, u64, tikv_client::proto::kvrpcpb::MvccGetByKeyResponse)>, String> {
+    ) -> Result<
+        Option<(
+            Vec<u8>,
+            u64,
+            tikv_client::proto::kvrpcpb::MvccGetByKeyResponse,
+        )>,
+        String,
+    > {
         let _ = (start_ts, start_key, end_key);
         Err("region cache unavailable".to_owned())
     }
@@ -290,7 +309,11 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
     /// client-go `RegionCache.LocateKeyRange(bo, start, end)`: the `[start,
     /// end)` bounds of each region covering the range, in key order. Only
     /// asked of a store whose [`Self::tikv_store_count`] answered.
-    fn locate_key_range(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+    fn locate_key_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let _ = (start, end);
         Err("region cache unavailable".to_owned())
     }

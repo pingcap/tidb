@@ -276,7 +276,10 @@ impl ArtTree {
         prev_node: ArtNode,
         current_node: ArtNode,
     ) -> ArenaAddress {
-        assert!(depth != 0, "Invalid expandLeafIfNeeded input with zero depth");
+        assert!(
+            depth != 0,
+            "Invalid expandLeafIfNeeded input with zero depth"
+        );
         let l1_key = self.allocator.leaf_key(current_node.addr);
         if leaf::matches(self.allocator.node_data(current_node.addr), depth - 1, key) {
             // same key, return the artLeaf and overwrite the value.
@@ -648,7 +651,10 @@ impl ArtTree {
 
     /// Go `ART.getSnapshotCheckpoint`.
     pub(crate) fn get_snapshot_checkpoint(&self) -> MemdbCheckpoint {
-        self.stages.first().copied().unwrap_or_else(|| self.checkpoint())
+        self.stages
+            .first()
+            .copied()
+            .unwrap_or_else(|| self.checkpoint())
     }
 }
 

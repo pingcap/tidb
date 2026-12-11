@@ -22,8 +22,8 @@ use std::collections::HashSet;
 
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_expr::schema::Schema;
-pub use tidb_planner::pb_to_plan::{PBPlanBuilder, PbMemTable, PbPlan, PbPlanNode};
 use tidb_planner::pb_to_plan::validate_pb_expr;
+pub use tidb_planner::pb_to_plan::{PBPlanBuilder, PbMemTable, PbPlan, PbPlanNode};
 use tidb_proto::tipb;
 
 /// Go `kv.ReqTypeDAG`.
@@ -119,7 +119,9 @@ pub fn execute_pb_plan(
 ) -> Result<(Vec<Vec<Datum>>, Vec<FieldType>), String> {
     let child = || -> Result<(Vec<Vec<Datum>>, Vec<FieldType>), String> {
         execute_pb_plan(
-            plan.child.as_deref().ok_or("a coprocessor executor has no child")?,
+            plan.child
+                .as_deref()
+                .ok_or("a coprocessor executor has no child")?,
             source,
             ctx,
             tps,
@@ -244,8 +246,10 @@ fn pb_aggregate(
     }
     let mut row = tidb_chunk::mutrow::MutRow::mut_row_from_types(fields);
     let mut index: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
-    let mut groups: Vec<(Vec<u8>, Vec<tidb_expression_aggregation::DistAggregateState>)> =
-        Vec::new();
+    let mut groups: Vec<(
+        Vec<u8>,
+        Vec<tidb_expression_aggregation::DistAggregateState>,
+    )> = Vec::new();
     let new_states = || -> Vec<_> { functions.iter().map(|f| f.create_state()).collect() };
     for values in &rows {
         if values.len() != fields.len() {
@@ -420,7 +424,9 @@ pub fn required_columns(table: &PbMemTable) -> HashSet<String> {
 }
 
 /// Go `CoprocessorDAGHandler` over its session (`h.sctx`).
-pub trait CoprocessorDagHandler: crate::show::exec::ShowExec + crate::compiler::CompilerSession {
+pub trait CoprocessorDagHandler:
+    crate::show::exec::ShowExec + crate::compiler::CompilerSession
+{
     /// Go `CoprocessorDAGHandler.HandleRequest` for a cluster memory-table
     /// `plan` (`PBPlanBuilder.Build` of `dag`): the request's zone is the
     /// statement's (Go `InitFromPBFlagAndTz`), and its rows come from this
@@ -436,7 +442,8 @@ pub trait CoprocessorDagHandler: crate::show::exec::ShowExec + crate::compiler::
         registry: Option<&tidb_sessmgr::ProcessRegistry>,
         zone: &tidb_datatype::SessionTimeZone,
     ) -> Result<tidb_proto::tipb::SelectResponse, String> {
-        let ctx = crate::stmt_ctx_build::ResetContextOfStmt::statement_context(self, false).with_time_zone(zone.clone());
+        let ctx = crate::stmt_ctx_build::ResetContextOfStmt::statement_context(self, false)
+            .with_time_zone(zone.clone());
         let viewer = crate::show::exec::ShowExec::viewer_state(self);
         let response = crate::compiler::CompilerSession::with_staged_catalog(self, |catalog| {
             Ok(viewer.handle_cop_plan(&ctx, catalog, registry, dag, plan))
@@ -446,7 +453,10 @@ pub trait CoprocessorDagHandler: crate::show::exec::ShowExec + crate::compiler::
     }
 }
 
-impl<T: crate::show::exec::ShowExec + crate::compiler::CompilerSession> CoprocessorDagHandler for T {}
+impl<T: crate::show::exec::ShowExec + crate::compiler::CompilerSession> CoprocessorDagHandler
+    for T
+{
+}
 
 #[cfg(test)]
 mod close_on_every_exit_tests {
@@ -471,15 +481,27 @@ mod close_on_every_exit_tests {
 
     impl Executor for FailingExec {
         fn open(&mut self) -> Result<(), ExecError> {
-            if self.fail_open { Err(ExecError::internal("open failed")) } else { Ok(()) }
+            if self.fail_open {
+                Err(ExecError::internal("open failed"))
+            } else {
+                Ok(())
+            }
         }
         fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
             req.reset();
-            if self.fail_next { Err(ExecError::internal("next failed")) } else { Ok(()) }
+            if self.fail_next {
+                Err(ExecError::internal("next failed"))
+            } else {
+                Ok(())
+            }
         }
         fn close(&mut self) -> Result<(), ExecError> {
             self.closes.fetch_add(1, Ordering::SeqCst);
-            if self.fail_close { Err(ExecError::internal("close failed")) } else { Ok(()) }
+            if self.fail_close {
+                Err(ExecError::internal("close failed"))
+            } else {
+                Ok(())
+            }
         }
         fn schema(&self) -> &tidb_expr::schema::Schema {
             self.meta.schema()

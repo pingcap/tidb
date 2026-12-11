@@ -18,17 +18,17 @@
 use std::collections::BTreeMap;
 
 use prost::Message;
-use tidb_distsql::KvRequestBuilder;
 use tidb_copr::read_bytes_ema::ReadBytesEma;
 use tidb_copr::region_task::RegionTaskEnvelope;
-use tidb_distsql::RegionTaskRequest;
 use tidb_copr::region_task::RegionTaskPeer;
 use tidb_copr::region_task::RegionTaskTopology;
+use tidb_distsql::KvRequestBuilder;
+use tidb_distsql::RegionTaskRequest;
 use tidb_kv::KeyRange;
-use tidb_kv::PartitionedKeyRanges;
 use tidb_kv::KvRequestMetadata;
-use tidb_kv::TransportRequest;
+use tidb_kv::PartitionedKeyRanges;
 use tidb_kv::StoreType;
+use tidb_kv::TransportRequest;
 
 fn transport_request(metadata: KvRequestMetadata) -> TransportRequest {
     TransportRequest::new(
@@ -516,10 +516,7 @@ fn byte_paging_budget_enlarges_channel_and_survives_row_paging_downgrade() {
         .unwrap();
     assert!(!tasks[0].paging);
     assert_eq!(tasks[0].response_channel_capacity, 18);
-    assert_eq!(
-        request.metadata().paging.size_bytes,
-        4 * 1024 * 1024
-    );
+    assert_eq!(request.metadata().paging.size_bytes, 4 * 1024 * 1024);
     assert_eq!(
         tasks[0].predicted_read_bytes(request.metadata().paging.size_bytes, &ema),
         4 * 1024 * 1024
@@ -664,12 +661,9 @@ fn store_batching_requires_a_leader_selected_peer() {
 #[test]
 fn unhinted_store_batching_requires_explicit_merge_opt_in() {
     let topo = topology(&["", "g", "n", "t", ""]);
-    let mut metadata = request(
-        &["a", "c", "d", "e", "h", "x", "y", "z"],
-        None,
-    )
-    .metadata()
-    .clone();
+    let mut metadata = request(&["a", "c", "d", "e", "h", "x", "y", "z"], None)
+        .metadata()
+        .clone();
     metadata.store_batch_size = 3;
 
     let unhinted = transport_request(metadata.clone())
@@ -746,16 +740,35 @@ fn store_batch_children_preserve_each_region_bucket_version_on_wire() {
 /// size that grows task by task.
 #[test]
 fn ranges_per_task_splits_a_region_into_tasks() {
-    let _limit =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/setRangesPerTask", "return(2)");
+    let _limit = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/copr/setRangesPerTask",
+        "return(2)",
+    );
     let topo = topology(&["", ""]);
     let request = request(&["a", "b", "c", "d", "e", "f"], Some(vec![1, 2, 3]));
     let mut metadata = request.metadata().clone();
     metadata.paging.enabled = true;
     metadata.paging.min_size = 128;
     metadata.paging.max_size = 50000;
-    let tasks = transport_request(metadata).build_region_tasks(&topo).unwrap();
-    assert_tasks(&tasks, &[(1, &[("a", "b"), ("c", "d")]), (1, &[("e", "f")])]);
-    assert_eq!(tasks.iter().map(|task| task.row_count_hint).collect::<Vec<_>>(), [3, 3]);
-    assert_eq!(tasks.iter().map(|task| task.paging_size).collect::<Vec<_>>(), [128, 256]);
+    let tasks = transport_request(metadata)
+        .build_region_tasks(&topo)
+        .unwrap();
+    assert_tasks(
+        &tasks,
+        &[(1, &[("a", "b"), ("c", "d")]), (1, &[("e", "f")])],
+    );
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| task.row_count_hint)
+            .collect::<Vec<_>>(),
+        [3, 3]
+    );
+    assert_eq!(
+        tasks
+            .iter()
+            .map(|task| task.paging_size)
+            .collect::<Vec<_>>(),
+        [128, 256]
+    );
 }

@@ -449,6 +449,10 @@ fn check_table_existence_names_existing() {
 /// replayed.
 #[test]
 fn block_list_skips_storage_class_interval_recalculation() {
-    assert!(ddl_job_block_list_rule(&job(ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL)));
-    assert!(!ddl_job_block_list_rule(&job(ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE)));
+    assert!(ddl_job_block_list_rule(&job(
+        ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL
+    )));
+    assert!(!ddl_job_block_list_rule(&job(
+        ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE
+    )));
 }

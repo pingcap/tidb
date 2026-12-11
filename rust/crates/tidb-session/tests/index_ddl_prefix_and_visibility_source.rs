@@ -43,7 +43,8 @@ fn an_index_added_invisible_is_maintained_but_never_planned() {
         .check_at(&[2, 13], ["idx_b YES", "idx_c NO", "idx_d NO"]);
     tk.must_get_err_code("select * from t use index(idx_c)", 1176);
     tk.must_get_err_code("select * from t use index(idx_d)", 1176);
-    tk.must_query("select * from t use index(idx_b)").check(Vec::<&str>::new());
+    tk.must_query("select * from t use index(idx_b)")
+        .check(Vec::<&str>::new());
 }
 
 /// `CREATE INDEX` reaches the same prefix rules as `CREATE TABLE`, so a
@@ -92,10 +93,16 @@ fn create_index_backfills_cut_entries() {
 fn modify_column_clears_a_prefix_the_new_type_cannot_carry() {
     for (create, modify) in [
         ("CREATE TABLE t (a TEXT, UNIQUE INDEX idx (a(2)))", "a INT"),
-        ("CREATE TABLE t (a CHAR(255), UNIQUE INDEX idx (a(2)))", "a FLOAT"),
+        (
+            "CREATE TABLE t (a CHAR(255), UNIQUE INDEX idx (a(2)))",
+            "a FLOAT",
+        ),
         // The new width is no wider than the prefix, so the key part covers
         // the whole column even though the type is still prefixable.
-        ("CREATE TABLE t (a CHAR(250), UNIQUE KEY idx (a(10)))", "a CHAR(9)"),
+        (
+            "CREATE TABLE t (a CHAR(250), UNIQUE KEY idx (a(10)))",
+            "a CHAR(9)",
+        ),
     ] {
         let mut tk = TestKit::new();
         tk.must_exec(create);

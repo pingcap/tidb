@@ -72,7 +72,11 @@ fn tiflash_execution_units(summary: &ExecutorExecutionSummary) -> TiFlashExecuti
         units.rows = rows;
         units.observed |= TIFLASH_UNIT_ROWS;
     }
-    if let Some(joined_rows) = summary.tiflash_join_stats.as_ref().and_then(|stats| stats.joined_rows) {
+    if let Some(joined_rows) = summary
+        .tiflash_join_stats
+        .as_ref()
+        .and_then(|stats| stats.joined_rows)
+    {
         units.joined_rows = joined_rows;
         units.observed |= TIFLASH_UNIT_JOIN;
     }
@@ -182,7 +186,10 @@ impl RuntimeStatsColl {
     /// though both contribute zero units.
     #[must_use]
     pub fn get_tiflash_execution_units(&self, plan_id: i64) -> Option<TiFlashExecutionUnits> {
-        self.lock_inner().tiflash_execution_units.get(&plan_id).copied()
+        self.lock_inner()
+            .tiflash_execution_units
+            .get(&plan_id)
+            .copied()
     }
 }
 

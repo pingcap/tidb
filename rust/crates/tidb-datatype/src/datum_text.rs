@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! A datum's stored text, as Go reads a string column or a system
 //! variable value (`chunk.Row.GetString`, `Datum.ToString`).
 
@@ -51,9 +50,7 @@ pub fn sysvar_datum_text(value: &Datum) -> Option<String> {
             Some(String::from_utf8_lossy(literal.as_bytes()).into_owned())
         }
         // Go `strconv.FormatFloat(float64(f), 'f', -1, 32)`.
-        Datum::Float32(value) => Some(crate::go_strconv::format_float(
-            *value, b'f', -1, 32,
-        )),
+        Datum::Float32(value) => Some(crate::go_strconv::format_float(*value, b'f', -1, 32)),
         _ => None,
     }
 }

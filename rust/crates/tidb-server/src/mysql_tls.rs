@@ -96,8 +96,8 @@ impl MysqlServerTls {
             .certificates
             .first()
             .ok_or_else(|| "no certificate".to_owned())?;
-        let (_, certificate) =
-            x509_parser::parse_x509_certificate(leaf.as_ref()).map_err(|error| error.to_string())?;
+        let (_, certificate) = x509_parser::parse_x509_certificate(leaf.as_ref())
+            .map_err(|error| error.to_string())?;
         let validity = certificate.validity();
         Ok((
             validity.not_before.timestamp(),
@@ -617,16 +617,16 @@ impl ClientStream {
                 .map(|attr| Some((attr.attr_type().to_id_string(), x509_name_value(attr)?)))
                 .collect::<Option<Vec<_>>>()?;
             Some(tidb_privilege::x509_name_online(
-                attributes.iter().map(|(oid, value)| (oid.as_str(), value.as_str())),
+                attributes
+                    .iter()
+                    .map(|(oid, value)| (oid.as_str(), value.as_str())),
             ))
         };
         let mut sans = std::collections::BTreeMap::<String, Vec<String>>::new();
         if let Some(extension) = cert.subject_alternative_name().ok()? {
             for value in &extension.value.general_names {
                 let (kind, value) = match value {
-                    GeneralName::URI(value) => {
-                        ("URI", tidb_privilege::certificate_uri(value)?)
-                    }
+                    GeneralName::URI(value) => ("URI", tidb_privilege::certificate_uri(value)?),
                     GeneralName::DNSName(value) => ("DNS", (*value).to_owned()),
                     GeneralName::IPAddress(value) if value.len() == 4 => (
                         "IP",
@@ -834,7 +834,13 @@ mod tiflash_cluster_http_tests {
         fn update_replica_status(&self, _: i64, _: bool) -> Result<(), (u16, String)> {
             Ok(())
         }
-        fn reset_tiflash_replica(&self, _: &str, _: &str, _: u64, _: Vec<String>) -> Result<(), (u16, String)> {
+        fn reset_tiflash_replica(
+            &self,
+            _: &str,
+            _: &str,
+            _: u64,
+            _: Vec<String>,
+        ) -> Result<(), (u16, String)> {
             Ok(())
         }
     }
@@ -932,7 +938,10 @@ mod tiflash_cluster_http_tests {
             .unwrap();
         // Go `initTiFlashReplicaManager` over the store's PD HTTP client.
         tidb_domain_infosync::tiflash_manager::init_tiflash_replica_manager(Some(Arc::new(
-            tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(&pd_http_client, &security),
+            tidb_domain_infosync::tiflash_manager::TiFlashReplicaManagerCtx::new(
+                &pd_http_client,
+                &security,
+            ),
         )));
         let manager = TiFlashReplicaManager::new(catalog, Arc::new(Owner));
         let mut poller = manager.spawn();
@@ -971,9 +980,7 @@ mod account_tls_batch_tests {
     use super::*;
 
     fn generated_config() -> crate::NodeConfig {
-        let mut config =
-            crate::parse_node_config(["tidb-server", "--store", "unistore"])
-                .unwrap();
+        let mut config = crate::parse_node_config(["tidb-server", "--store", "unistore"]).unwrap();
         config.auto_tls = true;
         config.global_config.security.rsa_key_size = 2048;
         config.spill_storage.path = std::env::temp_dir().join(format!(
@@ -1201,7 +1208,9 @@ mod account_tls_batch_handshake_tests {
                     unreachable!()
                 };
                 assert!(
-                    peer.conn.peer_certificates().is_none_or(|certs| certs.is_empty()),
+                    peer.conn
+                        .peer_certificates()
+                        .is_none_or(|certs| certs.is_empty()),
                     "NoClientCert must not request the peer certificate"
                 );
                 drop(guard);
@@ -1209,7 +1218,10 @@ mod account_tls_batch_handshake_tests {
             }
             // Go AuthenticateRequest.ConnState.PeerCertificates (x01_extension Go probe).
             let state = stream.tls_connection_state().unwrap();
-            assert_eq!(state.peer_certificates.is_empty(), !trust_clients || client_kind == 0);
+            assert_eq!(
+                state.peer_certificates.is_empty(),
+                !trust_clients || client_kind == 0
+            );
             for cert in &state.peer_certificates {
                 assert!(x509_parser::parse_x509_certificate(cert).is_ok());
             }
@@ -1313,7 +1325,8 @@ mod account_tls_batch_handshake_tests {
     /// `require_secure_transport` is turned on and the TLS config is rebuilt.
     #[test]
     fn require_secure_transport_keeps_client_certificates_optional() {
-        let previous = tidb_tls::REQUIRE_SECURE_TRANSPORT.swap(true, std::sync::atomic::Ordering::SeqCst);
+        let previous =
+            tidb_tls::REQUIRE_SECURE_TRANSPORT.swap(true, std::sync::atomic::Ordering::SeqCst);
         let outcome = handshake_client_policy(0, false, "", Some("{}"), true);
         tidb_tls::REQUIRE_SECURE_TRANSPORT.store(previous, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(outcome, (true, false, true));

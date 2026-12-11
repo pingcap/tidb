@@ -21,8 +21,8 @@ pub mod builder;
 use tidb_driver_error::ExecError;
 
 use tidb_charset::Collation;
-use tidb_datatype::CollationCollator;
 use tidb_codec::encode_compact_bytes;
+use tidb_datatype::CollationCollator;
 use tidb_datatype::{Datum, FieldType, TimeType};
 use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
@@ -42,7 +42,10 @@ impl ApproxCountDistinctSig {
     /// Go's choice by the descriptor's mode and result type: a BIGINT result
     /// selects by mode alone; a string result (a partial state column) is
     /// Partial1 for Complete/Partial1 and Partial2 for Partial2/Final.
-    pub fn of(mode: tidb_expression_aggregation::AggFunctionMode, string_result: bool) -> Option<Self> {
+    pub fn of(
+        mode: tidb_expression_aggregation::AggFunctionMode,
+        string_result: bool,
+    ) -> Option<Self> {
         use tidb_expression_aggregation::AggFunctionMode as Mode;
         let (merge_input, sketch_output) = match (mode, string_result) {
             (Mode::Complete, false) => (false, false),

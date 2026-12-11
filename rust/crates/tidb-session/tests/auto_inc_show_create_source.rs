@@ -46,7 +46,8 @@ fn alter_auto_increment_rebases_and_shows() {
             .collect::<Vec<_>>(),
         [(
             1105,
-            "Can't reset AUTO_INCREMENT to 100 without FORCE option, using 30001 instead".to_owned()
+            "Can't reset AUTO_INCREMENT to 100 without FORCE option, using 30001 instead"
+                .to_owned()
         )]
     );
     let shown = strings(&mut session, "show create table t");

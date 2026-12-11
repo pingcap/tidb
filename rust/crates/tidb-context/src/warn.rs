@@ -154,7 +154,8 @@ impl SqlWarn {
     pub fn code(&self) -> u16 {
         match &self.err {
             WarnErr::Terror(error) if error.rfc_code().is_empty() => {
-                u16::try_from(error.code().value()).unwrap_or(tidb_mysql::errors::errcode::ErrUnknown)
+                u16::try_from(error.code().value())
+                    .unwrap_or(tidb_mysql::errors::errcode::ErrUnknown)
             }
             WarnErr::Terror(error) => error.to_sql_error().code,
             WarnErr::Message(_) => tidb_mysql::errors::errcode::ErrUnknown,

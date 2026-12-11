@@ -267,7 +267,11 @@ pub trait PdClient: Send + Sync + 'static {
 
     /// pd-client `GetGCStatesClient(keyspaceID).DeleteGCBarrier` for the
     /// keyspace `keyspace_id`, which need not be the client's.
-    async fn delete_keyspace_gc_barrier(self: Arc<Self>, _keyspace_id: u32, _barrier_id: &str) -> Result<()> {
+    async fn delete_keyspace_gc_barrier(
+        self: Arc<Self>,
+        _keyspace_id: u32,
+        _barrier_id: &str,
+    ) -> Result<()> {
         Err(crate::Error::Unimplemented)
     }
 
@@ -290,7 +294,10 @@ pub trait PdClient: Send + Sync + 'static {
     }
 
     /// pd-client `GetRegionByID` answered by PD, not the region cache.
-    async fn pd_get_region_by_id(self: Arc<Self>, _region_id: u64) -> Result<Option<RegionWithLeader>> {
+    async fn pd_get_region_by_id(
+        self: Arc<Self>,
+        _region_id: u64,
+    ) -> Result<Option<RegionWithLeader>> {
         Err(crate::Error::Unimplemented)
     }
 
@@ -318,7 +325,10 @@ pub trait PdClient: Send + Sync + 'static {
     }
 
     /// pd-client `ScatterRegion(regionID)`.
-    async fn pd_scatter_region(self: Arc<Self>, _region_id: u64) -> Result<pdpb::ScatterRegionResponse> {
+    async fn pd_scatter_region(
+        self: Arc<Self>,
+        _region_id: u64,
+    ) -> Result<pdpb::ScatterRegionResponse> {
         Err(crate::Error::Unimplemented)
     }
 
@@ -725,7 +735,9 @@ fn recycle_idle_kv_client<C: KvClient>(
     address: &str,
 ) {
     let retired = {
-        let mut cache = cache.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match cache.get(address) {
             Some(cached) if cached.client.is_idle() => cache.remove(address),
             _ => None,
@@ -1929,10 +1941,15 @@ where
 
     async fn delete_gc_barrier(self: Arc<Self>, barrier_id: &str) -> Result<()> {
         let keyspace_id = self.gc_keyspace_id()?;
-        self.delete_keyspace_gc_barrier(keyspace_id, barrier_id).await
+        self.delete_keyspace_gc_barrier(keyspace_id, barrier_id)
+            .await
     }
 
-    async fn delete_keyspace_gc_barrier(self: Arc<Self>, keyspace_id: u32, barrier_id: &str) -> Result<()> {
+    async fn delete_keyspace_gc_barrier(
+        self: Arc<Self>,
+        keyspace_id: u32,
+        barrier_id: &str,
+    ) -> Result<()> {
         self.pd
             .clone()
             .delete_gc_barrier(keyspace_id, barrier_id.to_owned())
@@ -1963,7 +1980,10 @@ where
         }
     }
 
-    async fn pd_get_region_by_id(self: Arc<Self>, region_id: u64) -> Result<Option<RegionWithLeader>> {
+    async fn pd_get_region_by_id(
+        self: Arc<Self>,
+        region_id: u64,
+    ) -> Result<Option<RegionWithLeader>> {
         match self.pd.clone().get_region_by_id(region_id).await {
             Ok(region) => Ok(Some(region)),
             Err(crate::Error::RegionNotFoundInResponse { .. }) => Ok(None),
@@ -1977,7 +1997,10 @@ where
         end_key: Vec<u8>,
         limit: usize,
     ) -> Result<Vec<RegionWithLeader>> {
-        self.pd.clone().scan_regions(start_key, end_key, limit).await
+        self.pd
+            .clone()
+            .scan_regions(start_key, end_key, limit)
+            .await
     }
 
     async fn pd_get_store(self: Arc<Self>, store_id: u64) -> Result<Option<metapb::Store>> {
@@ -1988,10 +2011,16 @@ where
         self: Arc<Self>,
         region_ids: Vec<u64>,
     ) -> Result<pdpb::ScatterRegionResponse> {
-        self.pd.clone().scatter_regions_skip_store_limit(region_ids).await
+        self.pd
+            .clone()
+            .scatter_regions_skip_store_limit(region_ids)
+            .await
     }
 
-    async fn pd_scatter_region(self: Arc<Self>, region_id: u64) -> Result<pdpb::ScatterRegionResponse> {
+    async fn pd_scatter_region(
+        self: Arc<Self>,
+        region_id: u64,
+    ) -> Result<pdpb::ScatterRegionResponse> {
         self.pd.clone().scatter_region(region_id).await
     }
 
@@ -2711,11 +2740,13 @@ impl<KvC: KvConnect + Send + Sync + 'static, P> PdRpcClient<KvC, P> {
         let store_token_counts = Default::default();
         crate::kv::STORE_LIMIT.store(config.tikv_client.store_limit, Ordering::Relaxed);
         let codec_pd = Arc::new(CodecPdClient::new(pd.clone(), region_codec));
-        let region_cache = Arc::new(RegionCache::new(codec_pd).with_keyspace(
-            keyspace_meta
-                .as_ref()
-                .map_or_else(String::new, |meta| meta.name.clone()),
-        ));
+        let region_cache = Arc::new(
+            RegionCache::new(codec_pd).with_keyspace(
+                keyspace_meta
+                    .as_ref()
+                    .map_or_else(String::new, |meta| meta.name.clone()),
+            ),
+        );
         let client = PdRpcClient {
             pd: pd.clone(),
             kv_client_cache,

@@ -64,7 +64,9 @@ impl tidb_domain_infosync::region::PdHttpClient for MockDistributePdCli {
             state.count += 1;
             return Ok(Value::Null);
         }
-        Ok(Value::Array(state.jobs.iter().cloned().map(Value::Object).collect()))
+        Ok(Value::Array(
+            state.jobs.iter().cloned().map(Value::Object).collect(),
+        ))
     }
 
     fn create_scheduler_with_input(
@@ -85,7 +87,11 @@ impl tidb_domain_infosync::region::PdHttpClient for MockDistributePdCli {
     fn cancel_scheduler_job(&self, scheduler_name: &str, job_id: u64) -> Result<(), String> {
         assert_eq!(scheduler_name, SCHEDULER_NAME);
         let state = self.state.lock().unwrap();
-        if state.jobs.iter().any(|job| job.get("job-id").and_then(Value::as_f64) == Some(job_id as f64)) {
+        if state
+            .jobs
+            .iter()
+            .any(|job| job.get("job-id").and_then(Value::as_f64) == Some(job_id as f64))
+        {
             return Ok(());
         }
         Err("job not found".to_owned())
@@ -93,7 +99,9 @@ impl tidb_domain_infosync::region::PdHttpClient for MockDistributePdCli {
 }
 
 fn install(cli: &Arc<MockDistributePdCli>) -> impl FnOnce() {
-    tidb_domain_infosync::region::set_pd_http_cli_for_test(Arc::clone(cli) as Arc<dyn tidb_domain_infosync::region::PdHttpClient>)
+    tidb_domain_infosync::region::set_pd_http_cli_for_test(
+        Arc::clone(cli) as Arc<dyn tidb_domain_infosync::region::PdHttpClient>
+    )
 }
 
 fn table_key(pid: i64) -> Vec<u8> {
@@ -156,11 +164,23 @@ fn test_show_distribution_jobs() {
     )]);
 
     let all = tk.must_query("show distribution jobs").rows().to_vec();
-    assert_eq!(tk.must_query("show distribution jobs where `job_id`=1").rows(), all.as_slice());
+    assert_eq!(
+        tk.must_query("show distribution jobs where `job_id`=1")
+            .rows(),
+        all.as_slice()
+    );
     let one = tk.must_query("show distribution job 1").rows().to_vec();
-    assert_eq!(tk.must_query("show distribution jobs where `job_id`=1").rows(), one.as_slice());
+    assert_eq!(
+        tk.must_query("show distribution jobs where `job_id`=1")
+            .rows(),
+        one.as_slice()
+    );
     let zero = tk.must_query("show distribution job 0").rows().to_vec();
-    assert_eq!(tk.must_query("show distribution jobs where `job_id`=0").rows(), zero.as_slice());
+    assert_eq!(
+        tk.must_query("show distribution jobs where `job_id`=0")
+            .rows(),
+        zero.as_slice()
+    );
     recover_cli();
 }
 
@@ -175,30 +195,36 @@ fn test_distribute_table() {
     cli.state.lock().unwrap().skip = 1;
     let recover_cli = install(&cli);
     // The input Go's `mockCreateSchedulerWithInput` expects.
-    let expected = |tk: &mut TestKit, table: &str, config: &HashMap<String, Value>, partitions: &[&str]| {
-        let pids = physical_ids(tk, table, partitions);
-        let mut starts: Vec<String> = Vec::new();
-        let mut ends: Vec<String> = Vec::new();
-        for (i, pid) in pids.iter().enumerate() {
-            let (start, end) = pd_http::KeyRange::new(table_key(*pid), table_key(pid + 1)).escape_as_utf8_str();
-            if i == 0 || *pid != pids[i - 1] + 1 {
-                starts.push(start);
-                ends.push(end);
-            } else {
-                *ends.last_mut().unwrap() = end;
+    let expected =
+        |tk: &mut TestKit, table: &str, config: &HashMap<String, Value>, partitions: &[&str]| {
+            let pids = physical_ids(tk, table, partitions);
+            let mut starts: Vec<String> = Vec::new();
+            let mut ends: Vec<String> = Vec::new();
+            for (i, pid) in pids.iter().enumerate() {
+                let (start, end) = pd_http::KeyRange::new(table_key(*pid), table_key(pid + 1))
+                    .escape_as_utf8_str();
+                if i == 0 || *pid != pids[i - 1] + 1 {
+                    starts.push(start);
+                    ends.push(end);
+                } else {
+                    *ends.last_mut().unwrap() = end;
+                }
             }
-        }
-        let mut config = config.clone();
-        config.insert("start-key".to_owned(), json!(starts.join(",")));
-        config.insert("end-key".to_owned(), json!(ends.join(",")));
-        config
-    };
-    let last_created = |cli: &MockDistributePdCli| cli.state.lock().unwrap().created.last().cloned().unwrap();
+            let mut config = config.clone();
+            config.insert("start-key".to_owned(), json!(starts.join(",")));
+            config.insert("end-key".to_owned(), json!(ends.join(",")));
+            config
+        };
+    let last_created =
+        |cli: &MockDistributePdCli| cli.state.lock().unwrap().created.last().cloned().unwrap();
     let table = "t1";
     let mut partition = "";
 
     let mut config: HashMap<String, Value> = HashMap::from([
-        ("alias".to_owned(), json!([database, table, partition].join("."))),
+        (
+            "alias".to_owned(),
+            json!([database, table, partition].join(".")),
+        ),
         ("engine".to_owned(), json!("tikv")),
         ("rule".to_owned(), json!("leader-scatter")),
     ]);
@@ -212,37 +238,65 @@ fn test_distribute_table() {
 		partition p2 values less than (3072)
 	   );",
     );
-    tk.must_query(&format!("distribute table {table} rule='leader-scatter' engine='tikv'")).check(["1"]);
+    tk.must_query(&format!(
+        "distribute table {table} rule='leader-scatter' engine='tikv'"
+    ))
+    .check(["1"]);
     assert_eq!(last_created(&cli), expected(&mut tk, table, &config, &[]));
     // test for multi partitions
     partition = "partition(p1,p2)";
-    config.insert("alias".to_owned(), json!([database, table, partition].join(".")));
-    tk.must_query(&format!("distribute table {table} partition (p1,p2) rule='leader-scatter' engine='tikv'"))
-        .check(["2"]);
-    assert_eq!(last_created(&cli), expected(&mut tk, table, &config, &["p1", "p2"]));
+    config.insert(
+        "alias".to_owned(),
+        json!([database, table, partition].join(".")),
+    );
+    tk.must_query(&format!(
+        "distribute table {table} partition (p1,p2) rule='leader-scatter' engine='tikv'"
+    ))
+    .check(["2"]);
+    assert_eq!(
+        last_created(&cli),
+        expected(&mut tk, table, &config, &["p1", "p2"])
+    );
     // test for unordered partitions
-    tk.must_query(&format!("distribute table {table} partition (p2,p1) rule='leader-scatter' engine='tikv'"))
-        .check(["3"]);
-    assert_eq!(last_created(&cli), expected(&mut tk, table, &config, &["p1", "p2"]));
+    tk.must_query(&format!(
+        "distribute table {table} partition (p2,p1) rule='leader-scatter' engine='tikv'"
+    ))
+    .check(["3"]);
+    assert_eq!(
+        last_created(&cli),
+        expected(&mut tk, table, &config, &["p1", "p2"])
+    );
 
     // test for timeout
     partition = "partition(p0)";
-    config.insert("alias".to_owned(), json!([database, table, partition].join(".")));
+    config.insert(
+        "alias".to_owned(),
+        json!([database, table, partition].join(".")),
+    );
     config.insert("timeout".to_owned(), json!("30m"));
     tk.must_query(&format!(
         "distribute table {table} partition(p0) rule='leader-scatter' engine='tikv' timeout='30m'"
     ))
     .check(["4"]);
-    assert_eq!(last_created(&cli), expected(&mut tk, table, &config, &["p0"]));
+    assert_eq!(
+        last_created(&cli),
+        expected(&mut tk, table, &config, &["p0"])
+    );
 
     partition = "partition(p0,p2)";
-    config.insert("alias".to_owned(), json!([database, table, partition].join(".")));
+    config.insert(
+        "alias".to_owned(),
+        json!([database, table, partition].join(".")),
+    );
     config.insert("timeout".to_owned(), json!("30m"));
     tk.must_query(&format!(
         "distribute table {table} partition(p0,p2) rule='leader-scatter' engine='tikv' timeout='30m'"
     ))
     .check(["5"]);
-    assert_eq!(last_created(&cli), expected(&mut tk, table, &config, &["p0", "p2"]));
+    assert_eq!(
+        last_created(&cli),
+        expected(&mut tk, table, &config, &["p0", "p2"])
+    );
 
     // test for incorrect arguments
     tk.must_get_err_msg(
@@ -288,7 +342,15 @@ fn test_show_table_distributions() {
         region_distributions: vec![mock_distribution(1), mock_distribution(2)],
     };
     let mock_get_distributions = |tk: &mut TestKit, table: &str, partition: &str| {
-        let ids = physical_ids(tk, table, if partition.is_empty() { &[] } else { std::slice::from_ref(&partition) });
+        let ids = physical_ids(
+            tk,
+            table,
+            if partition.is_empty() {
+                &[]
+            } else {
+                std::slice::from_ref(&partition)
+            },
+        );
         let id = ids[0];
         cli.state
             .lock()
@@ -313,16 +375,18 @@ fn test_show_table_distributions() {
     );
     mock_get_distributions(&mut tk, "tp1", "p0");
     mock_get_distributions(&mut tk, "tp1", "p1");
-    tk.must_query("show table tp1 partition(p0) distributions").check([
-        "p0 1 tikv 1 3 100 10 1 1000 100 10 1000 10000 100",
-        "p0 2 tikv 1 3 100 10 1 1000 100 10 1000 10000 100",
-    ]);
-    tk.must_query("show table tp1 partition(p0,p1) distributions").check([
-        "p0 1 tikv 1 3 100 10 1 1000 100 10 1000 10000 100",
-        "p0 2 tikv 1 3 100 10 1 1000 100 10 1000 10000 100",
-        "p1 1 tikv 1 3 100 10 1 1000 100 10 1000 10000 100",
-        "p1 2 tikv 1 3 100 10 1 1000 100 10 1000 10000 100",
-    ]);
+    tk.must_query("show table tp1 partition(p0) distributions")
+        .check([
+            "p0 1 tikv 1 3 100 10 1 1000 100 10 1000 10000 100",
+            "p0 2 tikv 1 3 100 10 1 1000 100 10 1000 10000 100",
+        ]);
+    tk.must_query("show table tp1 partition(p0,p1) distributions")
+        .check([
+            "p0 1 tikv 1 3 100 10 1 1000 100 10 1000 10000 100",
+            "p0 2 tikv 1 3 100 10 1 1000 100 10 1000 10000 100",
+            "p1 1 tikv 1 3 100 10 1 1000 100 10 1000 10000 100",
+            "p1 2 tikv 1 3 100 10 1 1000 100 10 1000 10000 100",
+        ]);
     recover_cli();
 }
 
@@ -334,11 +398,21 @@ fn test_cancel_distribution_job() {
     let cli = Arc::new(MockDistributePdCli::default());
     let recover_cli = install(&cli);
     // cancel job failed because job not found
-    let err = tk.exec_to_err("cancel distribution job 1").expect("the job is unknown");
-    assert!(err.error_string().contains("job not found"), "{}", err.error_string());
+    let err = tk
+        .exec_to_err("cancel distribution job 1")
+        .expect("the job is unknown");
+    assert!(
+        err.error_string().contains("job not found"),
+        "{}",
+        err.error_string()
+    );
 
     // cancel job successfully
-    cli.state.lock().unwrap().jobs.push(json!({"job-id": 1.0}).as_object().unwrap().clone());
+    cli.state
+        .lock()
+        .unwrap()
+        .jobs
+        .push(json!({"job-id": 1.0}).as_object().unwrap().clone());
     assert!(tk.exec_to_err("cancel distribution job 1").is_none());
     recover_cli();
 }

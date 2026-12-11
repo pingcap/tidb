@@ -22,7 +22,6 @@ use tidb_model::Job;
 use crate::Session;
 
 impl Session {
-
     /// Go `DDLJobRetriever.initial`: the running jobs (`GetAllDDLJobs`),
     /// then the meta history newest first (`GetLastHistoryDDLJobsIterator`),
     /// read from the session's store.
@@ -34,7 +33,9 @@ impl Session {
     pub(crate) fn all_ddl_jobs(&mut self) -> Result<(Vec<Job>, Vec<Job>), DriverError> {
         self.ddl_job_history_store
             .clone()
-            .ok_or_else(|| DriverError::unsupported("this session has no store to read DDL jobs from"))?
+            .ok_or_else(|| {
+                DriverError::unsupported("this session has no store to read DDL jobs from")
+            })?
             .all_ddl_jobs()
             .map_err(|message| DriverError::unsupported(message))
     }

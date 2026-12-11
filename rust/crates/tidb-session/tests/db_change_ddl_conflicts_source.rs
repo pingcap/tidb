@@ -53,7 +53,10 @@ fn parallel_drop_column_twice_second_1091() {
     create_fixture_tables(&mut tk);
     tk.must_exec("ALTER TABLE t drop COLUMN c");
     let error = tk.must_get_err_code("ALTER TABLE t drop COLUMN c", 1091);
-    assert_eq!(error.message, "Can't DROP 'c'; check that column/key exists");
+    assert_eq!(
+        error.message,
+        "Can't DROP 'c'; check that column/key exists"
+    );
 }
 
 // --- TestParallelDropColumns (pkg/ddl/db_change_test.go:1341) ---
@@ -66,7 +69,10 @@ fn parallel_drop_columns_twice_second_1091_names_first() {
     create_fixture_tables(&mut tk);
     tk.must_exec("ALTER TABLE t drop COLUMN b, drop COLUMN c");
     let error = tk.must_get_err_code("ALTER TABLE t drop COLUMN b, drop COLUMN c", 1091);
-    assert_eq!(error.message, "Can't DROP 'b'; check that column/key exists");
+    assert_eq!(
+        error.message,
+        "Can't DROP 'b'; check that column/key exists"
+    );
 }
 
 // --- TestParallelDropIfExistsColumns (pkg/ddl/db_change_test.go:1353) ---
@@ -87,7 +93,11 @@ fn parallel_drop_if_exists_columns_succeed_with_1091_notes() {
     // The second run's notes, as `show warnings` lists them.
     let warnings = tk.must_query("show warnings");
     assert_eq!(
-        warnings.rows().iter().filter(|row| row[1] == "1091").count(),
+        warnings
+            .rows()
+            .iter()
+            .filter(|row| row[1] == "1091")
+            .count(),
         2,
         "each guarded column files exactly one note: {:?}",
         warnings.rows()
@@ -249,11 +259,17 @@ fn ddl_if_exists_each_statement_survives_a_second_run() {
     // Go's DROP INDEX sub-case first adds `idx_c (c)` (the column the CHANGE
     // above produced), then races two guarded drops.
     tk.must_exec("alter table test_exists add index idx_c (c)");
-    run_twice(&mut tk, "alter table test_exists drop index if exists idx_c");
+    run_twice(
+        &mut tk,
+        "alter table test_exists drop index if exists idx_c",
+    );
     // Go's final sub-case drops a partition twice under IF EXISTS. The
     // preceding `add index idx_c (c)` from the Go flow is skipped here
     // because this statement list already consumed `c`'s table above.
-    run_twice(&mut tk, "alter table test_exists_2 drop partition if exists p1");
+    run_twice(
+        &mut tk,
+        "alter table test_exists_2 drop partition if exists p1",
+    );
 }
 
 // --- TestCreateExpressionIndex (pkg/ddl/db_change_test.go:1715) ---

@@ -62,7 +62,10 @@ enum InterceptBuffer {
 impl InterceptBuffer {
     fn new(chunk_size: usize, compress_type: CompressType) -> Self {
         if compress_type == CompressType::NoCompression {
-            Self::Plain { buf: Vec::with_capacity(chunk_size), cap: chunk_size }
+            Self::Plain {
+                buf: Vec::with_capacity(chunk_size),
+                cap: chunk_size,
+            }
         } else {
             Self::Compressed(compressedio::Buffer::new(chunk_size, compress_type))
         }
@@ -134,11 +137,19 @@ impl BufferedWriter {
         compress_type: CompressType,
         access_rec: Option<std::sync::Arc<tidb_objstore_recording::AccessStats>>,
     ) -> Self {
-        Self { buf: InterceptBuffer::new(chunk_size, compress_type), writer, access_rec }
+        Self {
+            buf: InterceptBuffer::new(chunk_size, compress_type),
+            writer,
+            access_rec,
+        }
     }
 
     /// Go `NewUploaderWriter`.
-    pub fn new_uploader_writer(writer: Box<dyn Writer>, chunk_size: usize, compress_type: CompressType) -> Self {
+    pub fn new_uploader_writer(
+        writer: Box<dyn Writer>,
+        chunk_size: usize,
+        compress_type: CompressType,
+    ) -> Self {
         Self::new(writer, chunk_size, compress_type, None)
     }
 

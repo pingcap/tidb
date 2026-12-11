@@ -20,16 +20,16 @@
 //! narrowing.
 
 use super::names;
+use tidb_datatype::{
+    Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_SCALE,
+    MAX_DECIMAL_WIDTH, UNSPECIFIED_LENGTH,
+};
+use tidb_expr::expression::{ConstLevel, Expression};
 use tidb_expr::wrap_cast::{
     self, set_bin_chs_cln_flag, type_of, MAX_BLOB_WIDTH, MAX_FIELD_CHAR_LENGTH, MAX_REAL_WIDTH,
     NOT_FIXED_DEC,
 };
 use tidb_exprctx::context::{Columns, EvalError};
-use tidb_expr::expression::{ConstLevel, Expression};
-use tidb_datatype::{
-    Datum, EvalType, FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_SCALE,
-    MAX_DECIMAL_WIDTH, UNSPECIFIED_LENGTH,
-};
 
 /// The errors Go's `baseFuncDesc`/`AggFuncDesc` methods return through
 /// `errors.Errorf`/`errors.New`.
@@ -269,7 +269,8 @@ impl BaseFuncDesc {
                 &mut self.args[0],
                 Expression::Constant(tidb_expr::constant::Constant::default()),
             );
-            self.args[0] = wrap_cast::wrap_with_cast_as_real(&wrap_cast::ColumnsBuildContext(ctx), literal)?;
+            self.args[0] =
+                wrap_cast::wrap_with_cast_as_real(&wrap_cast::ColumnsBuildContext(ctx), literal)?;
         }
         Ok(())
     }
@@ -527,7 +528,8 @@ impl BaseFuncDesc {
                     &mut self.args[i],
                     Expression::Constant(tidb_expr::constant::Constant::default()),
                 );
-                self.args[i] = wrap_cast::build_cast_to(&wrap_cast::ColumnsBuildContext(ctx), arg, tp)?;
+                self.args[i] =
+                    wrap_cast::build_cast_to(&wrap_cast::ColumnsBuildContext(ctx), arg, tp)?;
             }
         }
         Ok(())
@@ -592,7 +594,8 @@ impl BaseFuncDesc {
             &mut self.args[0],
             Expression::Constant(tidb_expr::constant::Constant::default()),
         );
-        self.args[0] = wrap_cast::wrap_with_cast_as_int(&wrap_cast::ColumnsBuildContext(ctx), old, None)?;
+        self.args[0] =
+            wrap_cast::wrap_with_cast_as_int(&wrap_cast::ColumnsBuildContext(ctx), old, None)?;
         Ok(())
     }
 
@@ -773,7 +776,9 @@ impl BaseFuncDesc {
                 }
                 EvalType::Duration => wrap_cast::wrap_with_cast_as_duration(&build, old)?,
                 EvalType::Json => wrap_cast::wrap_with_cast_as_json(&build, old)?,
-                EvalType::VectorFloat32 => wrap_cast::wrap_with_cast_as_vector_float32(&build, old)?,
+                EvalType::VectorFloat32 => {
+                    wrap_cast::wrap_with_cast_as_vector_float32(&build, old)?
+                }
             };
         }
         Ok(())

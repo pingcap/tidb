@@ -20,8 +20,8 @@
 use std::any::Any;
 
 use tidb_ast::{
-    AdminStmt, DdlStmt, DmlStmt, Expr, OrderItem, PlanReplayerStmt, PlanReplayerTarget,
-    QueryStmt, SelectStmt, SetOprStmt, SetOprTermBody, Stmt, Visitable, Visitor,
+    AdminStmt, DdlStmt, DmlStmt, Expr, OrderItem, PlanReplayerStmt, PlanReplayerTarget, QueryStmt,
+    SelectStmt, SetOprStmt, SetOprTermBody, Stmt, Visitable, Visitor,
 };
 use tidb_planner_core_base::PlanError;
 use tidb_variable::set_hooks::NoopFuncsMode;
@@ -56,12 +56,15 @@ pub(crate) fn handle_unsupported_calc_found_rows(
 }
 
 fn not_supported_yet(reason: &str) -> PlanError {
-    PlanError::from(tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[reason.into()]))
+    PlanError::from(
+        tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[reason.into()]),
+    )
 }
 
 fn cant_use_option_here() -> PlanError {
     PlanError::from(
-        tidb_plannererrors::ERR_CANT_USE_OPTION_HERE.gen_with_stack_by_args(&["SQL_CALC_FOUND_ROWS".into()]),
+        tidb_plannererrors::ERR_CANT_USE_OPTION_HERE
+            .gen_with_stack_by_args(&["SQL_CALC_FOUND_ROWS".into()]),
     )
 }
 
@@ -151,11 +154,15 @@ fn find_sql_calc_found_rows_allowed_select(stmt: &Stmt) -> Option<&SelectStmt> {
     match stmt {
         Stmt::Query(q) => query(q),
         Stmt::Admin(admin) => match &**admin {
-            AdminStmt::Explain(explain) => find_sql_calc_found_rows_allowed_select(explain.statement()?),
+            AdminStmt::Explain(explain) => {
+                find_sql_calc_found_rows_allowed_select(explain.statement()?)
+            }
             AdminStmt::Trace(trace) => find_sql_calc_found_rows_allowed_select(&trace.statement),
             AdminStmt::PlanReplayer(replayer) => match &**replayer {
                 PlanReplayerStmt::Dump { target, .. } => match &**target {
-                    PlanReplayerTarget::Statement(inner) => find_sql_calc_found_rows_allowed_select(inner),
+                    PlanReplayerTarget::Statement(inner) => {
+                        find_sql_calc_found_rows_allowed_select(inner)
+                    }
                     _ => None,
                 },
                 _ => None,
@@ -214,7 +221,9 @@ fn check_found_rows_ast<N: Visitable>(
     node.accept(&mut checker);
     match checker.err {
         None => Ok(None),
-        Some(Checked::NotSupportedYet(err)) => handle_unsupported_calc_found_rows(mode, err).map(Some),
+        Some(Checked::NotSupportedYet(err)) => {
+            handle_unsupported_calc_found_rows(mode, err).map(Some)
+        }
         Some(Checked::Other(err)) => Err(err),
     }
 }
@@ -259,8 +268,10 @@ impl Visitor for FoundRowsChecker {
             let is_outer = self.outer_select == Some(std::ptr::from_ref(select));
             if is_outer {
                 let start = select.order_by.as_ptr() as usize;
-                self.outer_order_by =
-                    Some((start, start + select.order_by.len() * std::mem::size_of::<OrderItem>()));
+                self.outer_order_by = Some((
+                    start,
+                    start + select.order_by.len() * std::mem::size_of::<OrderItem>(),
+                ));
             }
             if self.outer_select.is_some() && !is_outer && select.calc_found_rows {
                 self.err = Some(Checked::Other(cant_use_option_here()));
@@ -277,16 +288,19 @@ impl Visitor for FoundRowsChecker {
         } else if let Some(expr) = node.downcast_ref::<Expr>() {
             match expr {
                 Expr::Window { .. } => reason = Some("SQL_CALC_FOUND_ROWS with window functions"),
-                Expr::Assign { .. } => reason = Some("SQL_CALC_FOUND_ROWS with variable assignments"),
+                Expr::Assign { .. } => {
+                    reason = Some("SQL_CALC_FOUND_ROWS with variable assignments")
+                }
                 Expr::Func { name, args, .. } => match name.to_ascii_lowercase().as_str() {
                     "rand" => {
                         if !self.outer_order || self.depth != 1 {
                             reason = Some("SQL_CALC_FOUND_ROWS with random expressions outside outer ORDER BY");
                         }
                     }
-                    "uuid" | "uuid_v4" | "uuid_v7" | "uuid_short" | "sysdate" | "sleep" | "benchmark"
-                    | "get_lock" | "is_free_lock" | "is_used_lock" | "release_lock" | "release_all_locks"
-                    | "nextval" | "lastval" | "setval" | "setvar" | "random_bytes" | "embed_text" => {
+                    "uuid" | "uuid_v4" | "uuid_v7" | "uuid_short" | "sysdate" | "sleep"
+                    | "benchmark" | "get_lock" | "is_free_lock" | "is_used_lock"
+                    | "release_lock" | "release_all_locks" | "nextval" | "lastval" | "setval"
+                    | "setvar" | "random_bytes" | "embed_text" => {
                         reason = Some("SQL_CALC_FOUND_ROWS with non-repeatable expressions");
                     }
                     "last_insert_id" if !args.is_empty() => {
@@ -349,7 +363,9 @@ pub fn revalidate_sql_calc_found_rows(
         ctx.set_ignore_calc_found_rows();
         if let Some(warning) = warning {
             ctx.append_warning_once_parts(
-                tidb_expr::expression_errors::ERR_FUNCTIONS_NOOP_IMPL.code().value() as u16,
+                tidb_expr::expression_errors::ERR_FUNCTIONS_NOOP_IMPL
+                    .code()
+                    .value() as u16,
                 warning.message(),
             );
         }

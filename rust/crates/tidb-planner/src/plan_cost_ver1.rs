@@ -64,24 +64,40 @@ impl Ver1Factors {
     /// Go `GetNetworkFactor(tbl)`: a temporary table's reads cost nothing.
     #[must_use]
     pub fn network(&self, is_temporary: bool) -> f64 {
-        if is_temporary { 0.0 } else { self.network }
+        if is_temporary {
+            0.0
+        } else {
+            self.network
+        }
     }
 
     /// Go `GetScanFactor(tbl)`.
     #[must_use]
     pub fn scan(&self, is_temporary: bool) -> f64 {
-        if is_temporary { 0.0 } else { self.scan }
+        if is_temporary {
+            0.0
+        } else {
+            self.scan
+        }
     }
 
     /// Go `GetDescScanFactor(tbl)`.
     #[must_use]
     pub fn desc_scan(&self, is_temporary: bool) -> f64 {
-        if is_temporary { 0.0 } else { self.desc_scan }
+        if is_temporary {
+            0.0
+        } else {
+            self.desc_scan
+        }
     }
 
     /// Go `GetSeekFactor(tbl)`.
     #[must_use]
     pub fn seek(&self, is_temporary: bool) -> f64 {
-        if is_temporary { 0.0 } else { self.seek }
+        if is_temporary {
+            0.0
+        } else {
+            self.seek
+        }
     }
 }

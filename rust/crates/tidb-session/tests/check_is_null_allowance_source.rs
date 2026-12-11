@@ -26,7 +26,10 @@ fn check_with_null_allowance() {
     let error = session
         .run("insert into t values (2, -5)")
         .expect_err("a negative fails the allowance");
-    assert!(error.to_string().contains("'t_chk_1' is violated"), "{error}");
+    assert!(
+        error.to_string().contains("'t_chk_1' is violated"),
+        "{error}"
+    );
     // A positive passes.
     session.run("insert into t values (3, 7)").unwrap();
 

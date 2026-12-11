@@ -27,8 +27,9 @@ use std::sync::LazyLock;
 macro_rules! ignore_counter {
     ($name:ident, $label:literal, $doc:literal) => {
         #[doc = $doc]
-        pub static $name: LazyLock<Counter> =
-            LazyLock::new(|| tidb_metrics::topsql::TOPSQL_IGNORED_TOTAL.with_label_values(&[$label]));
+        pub static $name: LazyLock<Counter> = LazyLock::new(|| {
+            tidb_metrics::topsql::TOPSQL_IGNORED_TOTAL.with_label_values(&[$label])
+        });
     };
 }
 
@@ -91,8 +92,9 @@ ignore_counter!(
 macro_rules! duration_histogram {
     ($name:ident, $kind:literal, $result:literal, $doc:literal) => {
         #[doc = $doc]
-        pub static $name: LazyLock<Histogram> =
-            LazyLock::new(|| tidb_metrics::topsql::TOPSQL_REPORT_DURATION.with_label_values(&[$kind, $result]));
+        pub static $name: LazyLock<Histogram> = LazyLock::new(|| {
+            tidb_metrics::topsql::TOPSQL_REPORT_DURATION.with_label_values(&[$kind, $result])
+        });
     };
 }
 

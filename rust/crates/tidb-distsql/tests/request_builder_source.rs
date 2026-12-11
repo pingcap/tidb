@@ -15,23 +15,28 @@
 //! Request-builder behavior selected from `pkg/distsql/request_builder_test.go`.
 //! A passing subset does not accept the complete upstream package.
 
-use tidb_ranger::types::Range;
 use prost::Message;
 use tidb_codec::{encode_int, encode_key};
-use tidb_tablecodec::table_key::encode_row_key;
 use tidb_datatype::Datum;
-use tidb_distsql::{build_table_ranges, index_ranges_to_kv_ranges, table_handles_to_kv_ranges, table_ranges_to_kv_ranges, DistSqlContext, ExecutorKind, ExecutorShape, PagingConfig, RequestBuilder, RequestEnvelope, TableRangeSpec, DC_LABEL_KEY, DEFAULT_DIST_SQL_CONCURRENCY, GLOBAL_REPLICA_SCOPE};
-use tidb_kv::KeyRange;
-use tidb_kv::Priority;
-use tidb_kv::KvRequestMetadata;
-use tidb_kv::StoreType;
-use tidb_kv::StoreLabel;
-use tidb_kv::RequestType;
-use tidb_kv::RequestSource;
-use tidb_kv::ReplicaReadType;
+use tidb_distsql::{
+    build_table_ranges, index_ranges_to_kv_ranges, table_handles_to_kv_ranges,
+    table_ranges_to_kv_ranges, DistSqlContext, ExecutorKind, ExecutorShape, PagingConfig,
+    RequestBuilder, RequestEnvelope, TableRangeSpec, DC_LABEL_KEY, DEFAULT_DIST_SQL_CONCURRENCY,
+    GLOBAL_REPLICA_SCOPE,
+};
 use tidb_kv::IsolationLevel;
-use tidb_proto::ResourceGroupTag;
+use tidb_kv::KeyRange;
+use tidb_kv::KvRequestMetadata;
+use tidb_kv::Priority;
+use tidb_kv::ReplicaReadType;
+use tidb_kv::RequestSource;
+use tidb_kv::RequestType;
+use tidb_kv::StoreLabel;
+use tidb_kv::StoreType;
 use tidb_kv::{Handle, IntHandle, Key, ResourceGroupTagBuilder};
+use tidb_proto::ResourceGroupTag;
+use tidb_ranger::types::Range;
+use tidb_tablecodec::table_key::encode_row_key;
 
 const DAG_BYTES: &[u8] = &[0x18, 0, 0x20, 0, 0x40, 0, 0x5a, 0];
 
@@ -152,10 +157,7 @@ fn test_request_builder_2() {
     let mut builder = RequestBuilder::new();
     builder.set_index_ranges(None, 12, 15, &source_ranges());
     let request = finish_default_dag_request(&mut builder);
-    assert_eq!(
-        request.key_ranges.as_ref().unwrap().partitions(),
-        expected
-    );
+    assert_eq!(request.key_ranges.as_ref().unwrap().partitions(), expected);
 }
 
 // Go pkg/distsql/request_builder_test.go::TestRequestBuilder3.
@@ -194,10 +196,7 @@ fn test_request_builder_5() {
         .set_concurrency(15);
     let analyze = analyze.build().expect("analyze");
     assert_eq!(analyze.request_type, RequestType::Analyze);
-    assert_eq!(
-        analyze.isolation_level,
-        IsolationLevel::ReadCommitted
-    );
+    assert_eq!(analyze.isolation_level, IsolationLevel::ReadCommitted);
     assert_eq!(analyze.priority, Priority::Low);
     assert!(analyze.not_fill_cache);
     assert!(analyze.keep_order);
@@ -353,10 +352,7 @@ fn test_index_look_up_push_down_scan_concurrency() {
         builder
             .set_dag_request(dag, DAG_BYTES)
             .set_from_context(&DistSqlContext::new());
-        assert_eq!(
-            builder.build().expect("lookup").concurrency,
-            expected
-        );
+        assert_eq!(builder.build().expect("lookup").concurrency, expected);
     }
 }
 
@@ -371,14 +367,25 @@ fn test_scan_limit_concurrency_with_row_count_upper_bound() {
         ("BoundEqualsLimit", Some(100), default_concurrency),
         ("BoundAboveLimit", Some(101), 1),
     ] {
-        let dag = RequestEnvelope::new(vec![ExecutorShape::new(ExecutorKind::IndexScan), ExecutorShape::limit(100, None)]);
+        let dag = RequestEnvelope::new(vec![
+            ExecutorShape::new(ExecutorKind::IndexScan),
+            ExecutorShape::limit(100, None),
+        ]);
         let mut builder = RequestBuilder::new();
         match bound {
-            Some(bound) => builder.set_dag_request_bytes_with_row_count_upper_bound(&dag, DAG_BYTES.to_vec().into(), bound),
+            Some(bound) => builder.set_dag_request_bytes_with_row_count_upper_bound(
+                &dag,
+                DAG_BYTES.to_vec().into(),
+                bound,
+            ),
             None => builder.set_dag_request(dag, DAG_BYTES),
         };
         builder.set_from_context(&context);
-        assert_eq!(builder.build().expect(name).concurrency, concurrency, "{name}");
+        assert_eq!(
+            builder.build().expect(name).concurrency,
+            concurrency,
+            "{name}"
+        );
     }
 
     // The bound only relaxes the plain Scan -> Limit case, not the
@@ -400,31 +407,67 @@ fn test_scan_limit_concurrency_with_row_count_upper_bound() {
 #[test]
 fn test_scan_limit_with_minimal_concurrency() {
     use tidb_proto::tipb::{DagRequest, ExecType, Executor, Limit};
-    let scan = || Executor { tp: Some(ExecType::TypeIndexScan as i32), ..Executor::default() };
+    let scan = || Executor {
+        tp: Some(ExecType::TypeIndexScan as i32),
+        ..Executor::default()
+    };
     let limit_of = |n: u64, parent_idx: Option<u32>| Executor {
         tp: Some(ExecType::TypeLimit as i32),
-        limit: Some(Box::new(Limit { limit: Some(n), ..Limit::default() })),
+        limit: Some(Box::new(Limit {
+            limit: Some(n),
+            ..Limit::default()
+        })),
         parent_idx,
         ..Executor::default()
     };
     for (name, executors, expected) in [
         ("ScanLimit", vec![scan(), limit_of(100, None)], Some(100)),
-        ("LargeLimit", vec![scan(), limit_of(tidb_distsql::ESTIMATED_REGION_ROW_COUNT, None)], None),
+        (
+            "LargeLimit",
+            vec![
+                scan(),
+                limit_of(tidb_distsql::ESTIMATED_REGION_ROW_COUNT, None),
+            ],
+            None,
+        ),
         ("ScanOnly", vec![scan()], None),
-        ("ScanSelection", vec![scan(), Executor { tp: Some(ExecType::TypeSelection as i32), ..Executor::default() }], None),
+        (
+            "ScanSelection",
+            vec![
+                scan(),
+                Executor {
+                    tp: Some(ExecType::TypeSelection as i32),
+                    ..Executor::default()
+                },
+            ],
+            None,
+        ),
         (
             "IndexLookUp",
             vec![
                 scan(),
                 limit_of(100, Some(3)),
-                Executor { tp: Some(ExecType::TypeTableScan as i32), ..Executor::default() },
-                Executor { tp: Some(ExecType::TypeIndexLookUp as i32), ..Executor::default() },
+                Executor {
+                    tp: Some(ExecType::TypeTableScan as i32),
+                    ..Executor::default()
+                },
+                Executor {
+                    tp: Some(ExecType::TypeIndexLookUp as i32),
+                    ..Executor::default()
+                },
             ],
             None,
         ),
     ] {
-        let dag = DagRequest { executors, ..DagRequest::default() };
-        assert_eq!(tidb_distsql::scan_limit_with_minimal_concurrency(&dag), expected, "{name}");
+        let dag = DagRequest {
+            executors,
+            ..DagRequest::default()
+        };
+        assert_eq!(
+            tidb_distsql::scan_limit_with_minimal_concurrency(&dag),
+            expected,
+            "{name}"
+        );
     }
 }
 
@@ -538,16 +581,10 @@ fn complete_metadata_setters_and_read_consistency_reach_transport_snapshot() {
     assert_eq!(request.resource_group_name, "rg");
     assert!(request.request_source.internal);
     assert_eq!(request.request_source.source_type, "internal");
-    assert_eq!(
-        request.request_source.explicit_source_type,
-        "explicit"
-    );
+    assert_eq!(request.request_source.explicit_source_type, "explicit");
     assert!(!request.paging.enabled);
     assert_eq!(request.paging.size_bytes, 4096);
-    assert_eq!(
-        request.isolation_level,
-        IsolationLevel::ReadCommitted
-    );
+    assert_eq!(request.isolation_level, IsolationLevel::ReadCommitted);
     assert_eq!(
         request.match_store_labels,
         vec![StoreLabel {
@@ -633,8 +670,8 @@ fn test_build_table_range_common_handle() {
 // table and is only read for a partitioned table.
 #[test]
 fn build_table_ranges_reads_indexes_over_gos_full_range() {
-    use tidb_tablecodec::table_key::encode_index_seek_key;
     use tidb_distsql::TableIndexRangeSpec;
+    use tidb_tablecodec::table_key::encode_index_seek_key;
 
     let null_low = encode_key(&[Datum::Null]).expect("NULL datum");
     let max_high = Key::from_bytes(encode_key(&[Datum::MaxValue]).expect("max datum"))

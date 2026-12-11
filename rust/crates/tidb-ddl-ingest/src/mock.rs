@@ -1,10 +1,10 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ddl/ingest/mock.go`: transactional backend used only by test injection.
 use crate::{
-    Error, Result,
     backend::{BackendCtx, UnregisterOpt},
     checkpoint::CheckpointManager,
     engine::{IngestEngine, IngestWriter},
+    Error, Result,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -158,7 +158,11 @@ impl MockEngineInfo {
     /// transaction).
     #[must_use]
     pub fn new(buffer: MutationBuffer) -> Self {
-        Self { buffer, lock: Arc::new(Mutex::new(())), on_write: Mutex::new(None) }
+        Self {
+            buffer,
+            lock: Arc::new(Mutex::new(())),
+            on_write: Mutex::new(None),
+        }
     }
 
     /// Go `MockEngineInfo.SetHook`: each written row goes to `on_write`

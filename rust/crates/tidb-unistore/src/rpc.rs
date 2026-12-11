@@ -90,7 +90,10 @@ fn gen_region_error_resp(
         kvrpcpb::FlushRequest => kvrpcpb::FlushResponse,
         kvrpcpb::BufferBatchGetRequest => kvrpcpb::BufferBatchGetResponse,
     );
-    Err(Error::StringError(format!("invalid request type {}", req.label())))
+    Err(Error::StringError(format!(
+        "invalid request type {}",
+        req.label()
+    )))
 }
 
 /// Go `UnistoreRPCClientSendHook`: a test's look at every request before the
@@ -180,9 +183,11 @@ impl RpcClient {
     /// this store calls `hook` on each request first; `None` removes it and
     /// disables the failpoint.
     pub fn set_send_hook(&self, hook: Option<UnistoreRPCClientSendHook>) {
-        const SEND_HOOK: &str = "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook";
+        const SEND_HOOK: &str =
+            "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook";
         if hook.is_some() {
-            tidb_failpoint::enable(SEND_HOOK, "return(true)").expect("the send hook failpoint enables");
+            tidb_failpoint::enable(SEND_HOOK, "return(true)")
+                .expect("the send hook failpoint enables");
         } else {
             tidb_failpoint::disable(SEND_HOOK);
         }
@@ -197,9 +202,11 @@ impl RpcClient {
     /// this store hands each served response to `hook`; `None` removes it
     /// and disables the failpoint.
     pub fn set_response_hook(&self, hook: Option<UnistoreRPCClientResponseHook>) {
-        const RESPONSE_HOOK: &str = "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientResponseHook";
+        const RESPONSE_HOOK: &str =
+            "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientResponseHook";
         if hook.is_some() {
-            tidb_failpoint::enable(RESPONSE_HOOK, "return(true)").expect("the response hook failpoint enables");
+            tidb_failpoint::enable(RESPONSE_HOOK, "return(true)")
+                .expect("the response hook failpoint enables");
         } else {
             tidb_failpoint::disable(RESPONSE_HOOK);
         }
@@ -362,7 +369,9 @@ impl RpcClient {
         let max_retry_time = 5;
         let mut mpp_handler = None;
         for _ in 0..max_retry_time {
-            mpp_handler = self.handler.get_mpp_task_handler(sender_task_id, store_id)?;
+            mpp_handler = self
+                .handler
+                .get_mpp_task_handler(sender_task_id, store_id)?;
             if mpp_handler.is_some() {
                 break;
             }
@@ -435,7 +444,11 @@ impl tikv_client::tikv::Client for RpcClient {
             return response;
         }
         use tikv_client::proto::errorpb;
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcServerBusy").is_some_and(|val| val.bool()) {
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcServerBusy",
+        )
+        .is_some_and(|val| val.bool())
+        {
             return gen_region_error_resp(
                 req,
                 errorpb::Error {
@@ -444,13 +457,24 @@ impl tikv_client::tikv::Client for RpcClient {
                 },
             );
         }
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/epochNotMatch").is_some_and(|val| val.bool()) {
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/store/mockstore/unistore/epochNotMatch",
+        )
+        .is_some_and(|val| val.bool())
+        {
             return gen_region_error_resp(
                 req,
-                errorpb::Error { epoch_not_match: Some(errorpb::EpochNotMatch::default()), ..errorpb::Error::default() },
+                errorpb::Error {
+                    epoch_not_match: Some(errorpb::EpochNotMatch::default()),
+                    ..errorpb::Error::default()
+                },
             );
         }
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook").is_some_and(|val| val.bool()) {
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientSendHook",
+        )
+        .is_some_and(|val| val.bool())
+        {
             let hook = self
                 .send_hook
                 .lock()
@@ -460,18 +484,30 @@ impl tikv_client::tikv::Client for RpcClient {
                 hook(req);
             }
         }
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcTiKVAllowedOnAlmostFull").is_some_and(|val| val.bool()) {
-            let context = if let Some(request) = req.as_any().downcast_ref::<kvrpcpb::PrewriteRequest>() {
-                Some(request.context.as_ref())
-            } else {
-                req.as_any().downcast_ref::<kvrpcpb::CommitRequest>().map(|request| request.context.as_ref())
-            };
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcTiKVAllowedOnAlmostFull",
+        )
+        .is_some_and(|val| val.bool())
+        {
+            let context =
+                if let Some(request) = req.as_any().downcast_ref::<kvrpcpb::PrewriteRequest>() {
+                    Some(request.context.as_ref())
+                } else {
+                    req.as_any()
+                        .downcast_ref::<kvrpcpb::CommitRequest>()
+                        .map(|request| request.context.as_ref())
+                };
             if let Some(context) = context {
-                if context.map_or(0, |context| context.disk_full_opt) != kvrpcpb::DiskFullOpt::AllowedOnAlmostFull as i32 {
+                if context.map_or(0, |context| context.disk_full_opt)
+                    != kvrpcpb::DiskFullOpt::AllowedOnAlmostFull as i32
+                {
                     return gen_region_error_resp(
                         req,
                         errorpb::Error {
-                            disk_full: Some(errorpb::DiskFull { store_id: vec![1], reason: "disk full".to_owned() }),
+                            disk_full: Some(errorpb::DiskFull {
+                                store_id: vec![1],
+                                reason: "disk full".to_owned(),
+                            }),
                             ..errorpb::Error::default()
                         },
                     );
@@ -480,24 +516,38 @@ impl tikv_client::tikv::Client for RpcClient {
         }
         // Go's `timeout` argument, which the client carries as the request's
         // `MaxExecutionDurationMs`.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCDeadlineExceeded").is_some_and(|val| val.bool())
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCDeadlineExceeded",
+        )
+        .is_some_and(|val| val.bool())
             && req.max_execution_duration_ms() < 1000
         {
             return gen_region_error_resp(
                 req,
-                errorpb::Error { message: "Deadline is exceeded".to_owned(), ..errorpb::Error::default() },
+                errorpb::Error {
+                    message: "Deadline is exceeded".to_owned(),
+                    ..errorpb::Error::default()
+                },
             );
         }
-        if let Some(millis) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCSlowByInjestSleep") {
+        if let Some(millis) = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCSlowByInjestSleep",
+        ) {
             tokio::time::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64)).await;
             return gen_region_error_resp(
                 req,
-                errorpb::Error { message: "Deadline is exceeded".to_owned(), ..errorpb::Error::default() },
+                errorpb::Error {
+                    message: "Deadline is exceeded".to_owned(),
+                    ..errorpb::Error::default()
+                },
             );
         }
         if req.as_any().is::<coprocessor::Request>() {
-            if let Some(millis) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCSlowCop") {
-                tokio::time::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64)).await;
+            if let Some(millis) = tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCSlowCop",
+            ) {
+                tokio::time::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64))
+                    .await;
             }
         }
         // Go `select { case <-ctx.Done(): return nil, ctx.Err() }`: the
@@ -510,7 +560,11 @@ impl tikv_client::tikv::Client for RpcClient {
             return Err(Error::ContextCanceled);
         }
         let mut response = self.serve(req).await?;
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientResponseHook").is_some_and(|val| val.bool()) {
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientResponseHook",
+        )
+        .is_some_and(|val| val.bool())
+        {
             let hook = self
                 .response_hook
                 .lock()
@@ -546,16 +600,27 @@ impl RpcClient {
 
         serve!(kvrpcpb::GetRequest, kv_get);
         if let Some(request) = any.downcast_ref::<kvrpcpb::ScanRequest>() {
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcScanResult").is_some_and(|val| val.string() == "keyError") {
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcScanResult",
+            )
+            .is_some_and(|val| val.string() == "keyError")
+            {
                 return Ok(Box::new(kvrpcpb::ScanResponse {
-                    error: Some(Box::new(locked_key_error(&request.start_key, request.version))),
+                    error: Some(Box::new(locked_key_error(
+                        &request.start_key,
+                        request.version,
+                    ))),
                     ..kvrpcpb::ScanResponse::default()
                 }));
             }
             return Ok(Box::new(serve_blocking(|| self.handler.kv_scan(request))));
         }
         if let Some(request) = any.downcast_ref::<kvrpcpb::PrewriteRequest>() {
-            if let Some(result) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcPrewriteResult").and_then(|val| val.as_string()) {
+            if let Some(result) = tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcPrewriteResult",
+            )
+            .and_then(|val| val.as_string())
+            {
                 match result.as_str() {
                     "timeout" => return Err(Error::StringError("timeout".to_owned())),
                     "notLeader" => {
@@ -582,7 +647,11 @@ impl RpcClient {
             self.handle_delay(request.start_version, request.context.as_ref())
                 .await;
             let response = serve_blocking(|| self.handler.kv_prewrite(request));
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcPrewriteTimeout").is_some_and(|val| val.bool()) {
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcPrewriteTimeout",
+            )
+            .is_some_and(|val| val.bool())
+            {
                 return Err(undetermined_error());
             }
             return Ok(Box::new(response));
@@ -592,7 +661,8 @@ impl RpcClient {
                 .await;
             // Go `Server.KvPessimisticLock`: a conflicting lock is waited for
             // with the store released, so its holder can finish.
-            let (response, wait) = serve_blocking(|| self.handler.kv_pessimistic_lock_begin(request));
+            let (response, wait) =
+                serve_blocking(|| self.handler.kv_pessimistic_lock_begin(request));
             let Some(wait) = wait else {
                 return Ok(Box::new(response));
             };
@@ -607,10 +677,16 @@ impl RpcClient {
         }
         serve!(kvrpcpb::PessimisticRollbackRequest, kv_pessimistic_rollback);
         if let Some(request) = any.downcast_ref::<kvrpcpb::CommitRequest>() {
-            if let Some(result) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcCommitResult").map(|val| val.string()) {
+            if let Some(result) = tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcCommitResult",
+            )
+            .map(|val| val.string())
+            {
                 let region_error = |error: errorpb::Error| {
-                    Ok(Box::new(kvrpcpb::CommitResponse { region_error: Some(Box::new(error)), ..kvrpcpb::CommitResponse::default() })
-                        as Box<dyn Any>)
+                    Ok(Box::new(kvrpcpb::CommitResponse {
+                        region_error: Some(Box::new(error)),
+                        ..kvrpcpb::CommitResponse::default()
+                    }) as Box<dyn Any>)
                 };
                 match result.as_str() {
                     "timeout" => return Err(Error::StringError("timeout".to_owned())),
@@ -636,7 +712,11 @@ impl RpcClient {
                 }
             }
             let response = serve_blocking(|| self.handler.kv_commit(request));
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcCommitTimeout").is_some_and(|val| val.bool()) {
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcCommitTimeout",
+            )
+            .is_some_and(|val| val.bool())
+            {
                 return Err(undetermined_error());
             }
             return Ok(Box::new(response));
@@ -649,14 +729,20 @@ impl RpcClient {
         );
         serve!(kvrpcpb::TxnHeartBeatRequest, kv_txn_heart_beat);
         if let Some(request) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcBatchGetResult").is_some_and(|val| val.string() == "keyError") {
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcBatchGetResult",
+            )
+            .is_some_and(|val| val.string() == "keyError")
+            {
                 let key = request.keys.first().cloned().unwrap_or_default();
                 return Ok(Box::new(kvrpcpb::BatchGetResponse {
                     error: Some(Box::new(locked_key_error(&key, request.version))),
                     ..kvrpcpb::BatchGetResponse::default()
                 }));
             }
-            return Ok(Box::new(serve_blocking(|| self.handler.kv_batch_get(request))));
+            return Ok(Box::new(serve_blocking(|| {
+                self.handler.kv_batch_get(request)
+            })));
         }
         serve!(kvrpcpb::BatchRollbackRequest, kv_batch_rollback);
         serve!(kvrpcpb::ScanLockRequest, kv_scan_lock);
@@ -680,11 +766,18 @@ impl RpcClient {
         serve!(kvrpcpb::FlushRequest, kv_flush);
         serve!(kvrpcpb::BufferBatchGetRequest, kv_buffer_batch_get);
         if let Some(request) = any.downcast_ref::<BatchCoprocessorStreamRequest>() {
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/BatchCopCancelled").is_some_and(|val| val.bool()) {
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/mockstore/unistore/BatchCopCancelled",
+            )
+            .is_some_and(|val| val.bool())
+            {
                 return Err(Error::ContextCanceled);
             }
-            if tidb_failpoint::eval(&format!("github.com/pingcap/tidb/pkg/store/mockstore/unistore/BatchCopRpcErr{}", self.addr))
-                .is_some_and(|value| value.string() == self.addr)
+            if tidb_failpoint::eval(&format!(
+                "github.com/pingcap/tidb/pkg/store/mockstore/unistore/BatchCopRpcErr{}",
+                self.addr
+            ))
+            .is_some_and(|value| value.string() == self.addr)
             {
                 return Err(Error::StringError("rpc error".to_owned()));
             }
@@ -699,23 +792,40 @@ impl RpcClient {
                 return Err(Error::StringError("EOF".to_owned()));
             }
             let mut response = BatchCoprocessorStreamResponse::from_responses(batch_responses);
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/batchCopRecvTimeout").is_some_and(|val| val.bool()) {
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/mockstore/unistore/batchCopRecvTimeout",
+            )
+            .is_some_and(|val| val.bool())
+            {
                 response = response.with_recv_err(Error::ContextCanceled);
             }
             return Ok(Box::new(response));
         }
         if let Some(request) = any.downcast_ref::<MppStreamRequest>() {
             {
-                let version = |meta: &Option<mpp::TaskMeta>| meta.as_ref().map_or(0, |meta| meta.mpp_version);
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppConnTimeout").is_some_and(|val| val.bool()) {
+                let version =
+                    |meta: &Option<mpp::TaskMeta>| meta.as_ref().map_or(0, |meta| meta.mpp_version);
+                if tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppConnTimeout",
+                )
+                .is_some_and(|val| val.bool())
+                {
                     return Err(Error::StringError("rpc error".to_owned()));
                 }
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/MppVersionError").is_some_and(|val| {
-                    val.int() > version(&request.0.receiver_meta) || val.int() > version(&request.0.sender_meta)
+                if tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/store/mockstore/unistore/MppVersionError",
+                )
+                .is_some_and(|val| {
+                    val.int() > version(&request.0.receiver_meta)
+                        || val.int() > version(&request.0.sender_meta)
                 }) {
                     return Err(Error::ContextCanceled);
                 }
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppRecvHang").is_some_and(|val| val.bool()) {
+                if tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppRecvHang",
+                )
+                .is_some_and(|val| val.bool())
+                {
                     // Go loops until `ctx.Done()`: the caller dropping this
                     // send is the context's end.
                     return std::future::pending().await;
@@ -732,30 +842,46 @@ impl RpcClient {
             .await
             .map_err(|error| Error::StringError(error.to_string()))?
             .map_err(Error::StringError)?;
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/establishMppConnectionErr").is_some_and(|val| val.bool()) {
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/mockstore/unistore/establishMppConnectionErr",
+            )
+            .is_some_and(|val| val.bool())
+            {
                 return Err(Error::StringError("rpc error".to_owned()));
             }
             let mut response = MppStreamResponse::from_packets(packets);
             // Go `mockMPPConnectionClient.Recv`: once the packets are read.
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppRecvTimeout")
-                .is_some_and(|val| val.int() == request.sender_meta.as_ref().map_or(0, |meta| meta.task_id))
-            {
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppRecvTimeout",
+            )
+            .is_some_and(|val| {
+                val.int() == request.sender_meta.as_ref().map_or(0, |meta| meta.task_id)
+            }) {
                 response = response.with_recv_err(Error::ContextCanceled);
             }
             return Ok(Box::new(response));
         }
         if let Some(request) = any.downcast_ref::<mpp::DispatchTaskRequest>() {
             {
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppDispatchTimeout").is_some_and(|val| val.bool()) {
+                if tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppDispatchTimeout",
+                )
+                .is_some_and(|val| val.bool())
+                {
                     return Err(Error::StringError("rpc error".to_owned()));
                 }
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/MppVersionError")
-                    .is_some_and(|val| val.int() > request.meta.as_ref().map_or(0, |meta| meta.mpp_version))
-                {
+                if tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/store/mockstore/unistore/MppVersionError",
+                )
+                .is_some_and(|val| {
+                    val.int() > request.meta.as_ref().map_or(0, |meta| meta.mpp_version)
+                }) {
                     return Err(Error::ContextCanceled);
                 }
             }
-            return Ok(Box::new(self.dispatch_mpp_task_with_store_id(request, store_id)?));
+            return Ok(Box::new(
+                self.dispatch_mpp_task_with_store_id(request, store_id)?,
+            ));
         }
         serve!(mpp::IsAliveRequest, is_alive);
         Err(Error::StringError(format!(
@@ -867,7 +993,8 @@ mod tests {
             data: data.to_vec(),
             ..mpp::MppDataPacket::default()
         };
-        let mut stream = MppStreamResponse::from_packets(vec![packet(b"a"), packet(b"b"), packet(b"c")]);
+        let mut stream =
+            MppStreamResponse::from_packets(vec![packet(b"a"), packet(b"b"), packet(b"c")]);
         assert_eq!(stream.first, Some(packet(b"a")));
         assert_eq!(stream.message().await.unwrap(), Some(packet(b"b")));
         assert_eq!(stream.message().await.unwrap(), Some(packet(b"c")));
@@ -939,8 +1066,11 @@ mod tests {
                 mutations: vec![tidb_proto::KvrpcMutation {
                     op: tidb_proto::KvrpcOp::Put as i32,
                     key: locked.clone(),
-                    value: tidb_codec::encode_value(&[tidb_datatype::Datum::Int(2), tidb_datatype::Datum::Int(70)])
-                        .unwrap(),
+                    value: tidb_codec::encode_value(&[
+                        tidb_datatype::Datum::Int(2),
+                        tidb_datatype::Datum::Int(70),
+                    ])
+                    .unwrap(),
                     ..Default::default()
                 }],
                 primary_lock: locked,
@@ -994,7 +1124,10 @@ mod tests {
             regions: vec![coprocessor::RegionInfo {
                 region_id: region.id,
                 region_epoch: region.region_epoch.clone(),
-                ranges: vec![coprocessor::KeyRange { start: start.into(), end: end.into() }],
+                ranges: vec![coprocessor::KeyRange {
+                    start: start.into(),
+                    end: end.into(),
+                }],
                 ..coprocessor::RegionInfo::default()
             }],
             ..mpp::DispatchTaskRequest::default()
@@ -1006,7 +1139,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("cannot find mpp task set for store"),
+            error
+                .to_string()
+                .contains("cannot find mpp task set for store"),
             "{error}"
         );
 
@@ -1016,7 +1151,10 @@ mod tests {
         assert_eq!(resp.error, None);
         // The task waits for TiDB's connection, so its id is still taken.
         let error = tiflash.dispatch(&dispatch).await.unwrap_err();
-        assert!(error.to_string().contains("Task 1 has been created"), "{error}");
+        assert!(
+            error.to_string().contains("Task 1 has been created"),
+            "{error}"
+        );
 
         let conn = MppStreamRequest(mpp::EstablishMppConnectionRequest {
             sender_meta: Some(scan_task.clone()),
@@ -1033,7 +1171,10 @@ mod tests {
         for packet in packets {
             assert_eq!(packet.error, None);
             let select = tipb::SelectResponse::decode(packet.data.as_slice()).unwrap();
-            assert_eq!(select.encode_type, Some(tipb::EncodeType::TypeDefault as i32));
+            assert_eq!(
+                select.encode_type,
+                Some(tipb::EncodeType::TypeDefault as i32)
+            );
             for chunk in select.chunks {
                 let mut rest = chunk.rows_data.as_deref().unwrap_or_default();
                 while !rest.is_empty() {
@@ -1044,16 +1185,29 @@ mod tests {
             }
         }
         let expected: Vec<tidb_datatype::Datum> = (1..=6)
-            .flat_map(|h| [tidb_datatype::Datum::Int(h), tidb_datatype::Datum::Int(h * 10)])
+            .flat_map(|h| {
+                [
+                    tidb_datatype::Datum::Int(h),
+                    tidb_datatype::Datum::Int(h * 10),
+                ]
+            })
             .collect();
         assert_eq!(datums, expected);
 
-        let alive = tiflash.dispatch(&mpp::IsAliveRequest::default()).await.unwrap();
+        let alive = tiflash
+            .dispatch(&mpp::IsAliveRequest::default())
+            .await
+            .unwrap();
         assert!(alive.downcast::<mpp::IsAliveResponse>().unwrap().available);
 
         // The ended task leaves the store's task set.
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while rpc.handler.get_mpp_task_handler(1, tiflash_id).unwrap().is_some() {
+        while rpc
+            .handler
+            .get_mpp_task_handler(1, tiflash_id)
+            .unwrap()
+            .is_some()
+        {
             assert!(std::time::Instant::now() < deadline, "the task stayed");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

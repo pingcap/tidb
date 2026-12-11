@@ -75,8 +75,19 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
         let count = built
             .histogram
             .null_count
-            .wrapping_add(built.histogram.buckets.last().map_or(0, |bucket| bucket.count))
-            .wrapping_add(built.topn.as_ref().map_or(0, |topn| topn.total_count() as i64));
+            .wrapping_add(
+                built
+                    .histogram
+                    .buckets
+                    .last()
+                    .map_or(0, |bucket| bucket.count),
+            )
+            .wrapping_add(
+                built
+                    .topn
+                    .as_ref()
+                    .map_or(0, |topn| topn.total_count() as i64),
+            );
         Ok((built, count))
     }
 
@@ -99,13 +110,20 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
 
     /// Go `buildSimpleStats`: the FM sketch of the keys and the NULL count
     /// of a single-column index.
-    fn build_simple_stats(&self, consider_null: bool) -> Result<(tidb_stats::FmSketch, i64), AnalyzeError> {
+    fn build_simple_stats(
+        &self,
+        consider_null: bool,
+    ) -> Result<(tidb_stats::FmSketch, i64), AnalyzeError> {
         let mut sketch = tidb_stats::FmSketch::new(tidb_stats::MAX_SKETCH_SIZE);
         self.read_responses(false, |response| {
             let fm = response
                 .collector
                 .and_then(|collector| collector.fm_sketch)
-                .ok_or_else(|| AnalyzeError::unsupported("TiKV index ANALYZE response has no FM sketch".to_owned()))?;
+                .ok_or_else(|| {
+                    AnalyzeError::unsupported(
+                        "TiKV index ANALYZE response has no FM sketch".to_owned(),
+                    )
+                })?;
             sketch.merge(&tidb_stats::FmSketch::from_raw_parts(
                 fm.mask.unwrap_or_default(),
                 tidb_stats::MAX_SKETCH_SIZE,
@@ -129,7 +147,9 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
 
     /// Go `analyzeIndexNDVPushDown`: the NULL count and FM sketch of a
     /// special index's keys.
-    pub(crate) fn analyze_index_ndv_push_down(&self) -> Result<(i64, tidb_stats::FmSketch), AnalyzeError> {
+    pub(crate) fn analyze_index_ndv_push_down(
+        &self,
+    ) -> Result<(i64, tidb_stats::FmSketch), AnalyzeError> {
         let (sketch, null_count) = self.build_simple_stats(self.num_columns == 1)?;
         Ok((null_count, sketch))
     }
@@ -141,9 +161,12 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
         need_cms: bool,
         progress: &dyn Fn(i64),
     ) -> Result<IndexResult, AnalyzeError> {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/buildStatsFromResult").is_some_and(|value| value.bool())
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/buildStatsFromResult")
+            .is_some_and(|value| value.bool())
         {
-            return Err(AnalyzeError::unsupported("mock buildStatsFromResult error".to_owned()));
+            return Err(AnalyzeError::unsupported(
+                "mock buildStatsFromResult error".to_owned(),
+            ));
         }
         let mut result = tidb_stats::AnalyzeIndexResult::new(
             need_cms,
@@ -152,7 +175,9 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
             self.num_buckets,
             self.num_topn,
         );
-        self.read_responses(is_null_range, |response| update_index_result(response, &mut result, progress))?;
+        self.read_responses(is_null_range, |response| {
+            update_index_result(response, &mut result, progress)
+        })?;
         let built = result
             .finish()
             .map_err(|error| AnalyzeError::unsupported(error.to_string()))?;
@@ -207,7 +232,8 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
             .map_err(|e| error(e.to_string()))?;
         let outcome = (|| {
             while let Some(bytes) = result.next_raw().map_err(|e| error(e.to_string()))? {
-                let response = tipb::AnalyzeIndexResp::decode(bytes.as_slice()).map_err(|e| error(e.to_string()))?;
+                let response = tipb::AnalyzeIndexResp::decode(bytes.as_slice())
+                    .map_err(|e| error(e.to_string()))?;
                 handle(response)?;
             }
             Ok(())
@@ -220,7 +246,8 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
 /// Go `CMSketchAndTopNFromProto` over the decoded index response.
 fn decode_index_cmsketch(
     cms: Option<tipb::CmSketch>,
-) -> Result<Option<(Option<tidb_stats::CmsSketch>, Option<tidb_stats::TopN>)>, tidb_stats::CodecError> {
+) -> Result<Option<(Option<tidb_stats::CmsSketch>, Option<tidb_stats::TopN>)>, tidb_stats::CodecError>
+{
     cms.map(|cms| {
         if cms.rows.is_empty() && cms.top_n.is_empty() {
             return Ok((None, None));
@@ -247,11 +274,17 @@ fn update_index_result(
     let error = |e: String| AnalyzeError::unsupported(e);
     let histogram = histogram_from_proto(response.hist.as_ref());
     progress(histogram.buckets.last().map_or(0, |bucket| bucket.count));
-    let cms_and_topn = decode_index_cmsketch(response.cms)
-        .map_err(|e| error(format!("{e:?}")))?;
-    let fm_sketch = response.collector.and_then(|collector| collector.fm_sketch).map(|fm| {
-        tidb_stats::FmSketch::from_raw_parts(fm.mask.unwrap_or_default(), tidb_stats::MAX_SKETCH_SIZE, fm.hashset)
-    });
+    let cms_and_topn = decode_index_cmsketch(response.cms).map_err(|e| error(format!("{e:?}")))?;
+    let fm_sketch = response
+        .collector
+        .and_then(|collector| collector.fm_sketch)
+        .map(|fm| {
+            tidb_stats::FmSketch::from_raw_parts(
+                fm.mask.unwrap_or_default(),
+                tidb_stats::MAX_SKETCH_SIZE,
+                fm.hashset,
+            )
+        });
     result
         .update(histogram, cms_and_topn, fm_sketch)
         .map_err(|e| error(e.to_string()))
@@ -319,7 +352,10 @@ pub(crate) fn analyze_index_ndv_req(
 /// index reads `FullRange`, `[NULL, MaxValue]`. The high bound is
 /// `PrefixNext` of the inclusive high key. Each entry is `(is_null_range,
 /// start, end)` in Go's request order.
-pub(crate) fn index_key_ranges(prefix: &[u8], single_column: bool) -> Vec<(bool, Vec<u8>, Vec<u8>)> {
+pub(crate) fn index_key_ranges(
+    prefix: &[u8],
+    single_column: bool,
+) -> Vec<(bool, Vec<u8>, Vec<u8>)> {
     const NIL_FLAG: u8 = 0;
     const BYTES_FLAG: u8 = 1;
     const MAX_FLAG: u8 = 250;
@@ -352,7 +388,13 @@ fn histogram_from_proto(proto: Option<&tipb::Histogram>) -> tidb_stats::Histogra
         let lower = tidb_datatype::Datum::Bytes(bucket.lower_bound().to_vec());
         let upper = tidb_datatype::Datum::Bytes(bucket.upper_bound().to_vec());
         match bucket.ndv {
-            Some(ndv) => histogram.append_bucket_with_ndv(lower, upper, bucket.count(), bucket.repeats(), ndv),
+            Some(ndv) => histogram.append_bucket_with_ndv(
+                lower,
+                upper,
+                bucket.count(),
+                bucket.repeats(),
+                ndv,
+            ),
             None => histogram.append_bucket(lower, upper, bucket.count(), bucket.repeats()),
         }
     }
@@ -375,7 +417,9 @@ mod tests {
         let key_ptr = key.as_ptr();
         let cms = tipb::CmSketch {
             rows: vec![
-                tipb::CmSketchRow { counters: vec![4, 5] },
+                tipb::CmSketchRow {
+                    counters: vec![4, 5],
+                },
                 tipb::CmSketchRow { counters: vec![7] },
             ],
             top_n: vec![
@@ -411,6 +455,9 @@ mod tests {
             super::index_key_ranges(prefix, true),
             vec![(false, key(0x01), key(0xfb)), (true, key(0x00), key(0x01))]
         );
-        assert_eq!(super::index_key_ranges(prefix, false), vec![(false, key(0x00), key(0xfb))]);
+        assert_eq!(
+            super::index_key_ranges(prefix, false),
+            vec![(false, key(0x00), key(0xfb))]
+        );
     }
 }

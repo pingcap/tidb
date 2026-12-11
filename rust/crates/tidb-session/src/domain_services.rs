@@ -21,11 +21,11 @@
 
 use std::sync::Arc;
 
+use crate::stored_state_service::{AccountService, SysvarService};
+use crate::Session;
 use tidb_executor::analyze::exec::AnalyzeService;
 use tidb_executor::ddl_exec::DdlService;
 use tidb_executor::stats_exec::StatsStatementService;
-use crate::stored_state_service::{AccountService, SysvarService};
-use crate::Session;
 
 /// A service that carries the running statement's own state (its resource
 /// group, its memory), built for each statement from the session it runs
@@ -62,10 +62,18 @@ pub trait AnalyzePlanService {
     /// # Errors
     ///
     /// The statistics read's failure.
-    fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, crate::DriverError>;
+    fn get_predicate_columns(
+        &self,
+        table: &tidb_model::TableInfo,
+    ) -> Result<Vec<i64>, crate::DriverError>;
     /// Go `statistics.AnalyzeVersionMatchesForTableStats(
     /// statsHandle.GetPhysicalTableStats(physicalID, tblInfo), version)`.
-    fn analyze_version_matches(&self, physical_id: i64, table: &tidb_model::TableInfo, version: i64) -> bool;
+    fn analyze_version_matches(
+        &self,
+        physical_id: i64,
+        table: &tidb_model::TableInfo,
+        version: i64,
+    ) -> bool;
 }
 
 impl Session {

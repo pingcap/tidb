@@ -31,7 +31,8 @@ pub(crate) struct S(ExtStorage, Context);
 
 impl S {
     pub(crate) fn new(raw_url: &str, namespace: &str) -> Result<Self, String> {
-        new_ext_storage(&Context::background(), raw_url, namespace).map(|storage| Self(storage, Context::background()))
+        new_ext_storage(&Context::background(), raw_url, namespace)
+            .map(|storage| Self(storage, Context::background()))
     }
     pub(crate) fn uri(&self) -> String {
         self.0.uri()
@@ -50,7 +51,9 @@ impl S {
     }
     pub(crate) fn delete_files(&self, names: &[&str]) -> Result<(), String> {
         let names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
-        self.0.delete_files(&self.1, &names).map_err(|e| e.to_string())
+        self.0
+            .delete_files(&self.1, &names)
+            .map_err(|e| e.to_string())
     }
     pub(crate) fn open(&self, name: &str) -> tidb_objstore::error::Result<Box<dyn Reader>> {
         self.0.open(&self.1, name, None)
@@ -67,7 +70,10 @@ impl S {
     /// Go `WalkDir` with `SubDir`: the names it calls back with.
     pub(crate) fn walk_dir(&self, sub_dir: &str) -> tidb_objstore::error::Result<Vec<String>> {
         let mut names = Vec::new();
-        let option = tidb_objstore::storeapi::WalkOption { sub_dir: sub_dir.to_owned(), ..Default::default() };
+        let option = tidb_objstore::storeapi::WalkOption {
+            sub_dir: sub_dir.to_owned(),
+            ..Default::default()
+        };
         self.0.walk_dir(&self.1, Some(&option), &mut |name, _| {
             names.push(name.to_owned());
             Ok(())
@@ -75,13 +81,14 @@ impl S {
         Ok(names)
     }
     pub(crate) fn presign_file(&self, path: &str, expire: Duration) -> Result<String, String> {
-        self.0.presign_file(&self.1, path, expire).map_err(|e| e.to_string())
+        self.0
+            .presign_file(&self.1, path, expire)
+            .map_err(|e| e.to_string())
     }
     pub(crate) fn close(&self) {
         self.0.close();
     }
 }
-
 
 mod cloud_tests {
     #[allow(unused_imports)]
@@ -202,9 +209,7 @@ mod cloud_tests {
             ("/base/./old/..", "/tenant//x/../y", "/base/tenant/y"),
             ("/base", "", "/base"),
         ] {
-            let storage =
-                S::new(&format!("file://{}{path}", root.display()), namespace)
-                    .unwrap();
+            let storage = S::new(&format!("file://{}{path}", root.display()), namespace).unwrap();
             assert_eq!(
                 storage.uri(),
                 format!("file://{}{expected}", root.display())
@@ -803,7 +808,11 @@ mod hdfs_tests {
         for mode in ["run", "missing"] {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
-                .args(["--exact", "tests::hdfs_tests::test_hdfs_storage", "--nocapture"])
+                .args([
+                    "--exact",
+                    "tests::hdfs_tests::test_hdfs_storage",
+                    "--nocapture",
+                ])
                 .env("O15_HDFS_TEST_CHILD", mode)
                 .env_remove("HADOOP_LINUX_USER");
             if mode == "run" {
@@ -941,7 +950,10 @@ mod permission_tests {
                 assert!(!error.contains("private-fixture"));
                 // Go `NewS3Storage`: "check permission failed due to %v" of
                 // `s3like.CheckPermissions`' "permission %s" annotation.
-                assert!(error.starts_with("check permission failed due to permission GetObject:"), "{error}");
+                assert!(
+                    error.starts_with("check permission failed due to permission GetObject:"),
+                    "{error}"
+                );
             }
             server.join().unwrap();
         }
@@ -1010,7 +1022,6 @@ mod permission_tests {
             }
         }
     }
-
 }
 
 mod go_tests {
@@ -1045,16 +1056,11 @@ mod go_tests {
         for raw in ["relative%zz", "relative%"] {
             assert!(S::new(raw, "").is_err());
         }
-        assert!(
-            S::new("s3:bucket", "tenant")
-                .err()
-                .unwrap()
-                .contains("please specify the bucket")
-        );
-        assert_eq!(
-            S::new("noop:opaque", "tenant").unwrap().uri(),
-            "noop:///"
-        );
+        assert!(S::new("s3:bucket", "tenant")
+            .err()
+            .unwrap()
+            .contains("please specify the bucket"));
+        assert_eq!(S::new("noop:opaque", "tenant").unwrap().uri(), "noop:///");
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1062,8 +1068,7 @@ mod go_tests {
     #[test]
     fn test_ext_storage() {
         let base = std::env::temp_dir().join(format!("o15-extstore-{}", uuid::Uuid::new_v4()));
-        let storage =
-            S::new(&format!("file://{}", base.display()), "test_namespace").unwrap();
+        let storage = S::new(&format!("file://{}", base.display()), "test_namespace").unwrap();
         assert!(storage.uri().contains(base.to_str().unwrap()));
         assert!(storage.uri().contains("test_namespace"));
         storage.write_file("test_file.txt", b"hello world").unwrap();
@@ -1121,26 +1126,40 @@ mod go_tests {
 
     /// Go `TestGetLocalPathDirNameWithWritePerm`.
     #[test]
-    fn test_get_local_path_dir_name_with_write_perm() {test_local_path(true);}
+    fn test_get_local_path_dir_name_with_write_perm() {
+        test_local_path(true);
+    }
 
     /// Go `TestGetLocalPathDirNameWithoutWritePerm`.
     #[test]
-    fn test_get_local_path_dir_name_without_write_perm() {test_local_path(false);}
+    fn test_get_local_path_dir_name_without_write_perm() {
+        test_local_path(false);
+    }
 
     /// Go extstore local-directory fixtures, using isolated native directories.
-    fn test_local_path(writable:bool) {
-        use tidb_config::config_tree::config::{get_global_config,update_global};
+    fn test_local_path(writable: bool) {
         use std::os::unix::fs::PermissionsExt;
-        let _restore=RestoreConfig(get_global_config(),tidb_vardef::CLOUD_STORAGE_URI.read().unwrap().clone());
-        let base=std::env::temp_dir().join(format!("o15-local-path-{}",uuid::Uuid::new_v4()));
-        let log=base.join("log");let temp=base.join("tmp");let replayer=log.join("replayer");
+        use tidb_config::config_tree::config::{get_global_config, update_global};
+        let _restore = RestoreConfig(
+            get_global_config(),
+            tidb_vardef::CLOUD_STORAGE_URI.read().unwrap().clone(),
+        );
+        let base = std::env::temp_dir().join(format!("o15-local-path-{}", uuid::Uuid::new_v4()));
+        let log = base.join("log");
+        let temp = base.join("tmp");
+        let replayer = log.join("replayer");
         std::fs::create_dir_all(&replayer).unwrap();
-        if !writable {std::fs::set_permissions(&replayer,std::fs::Permissions::from_mode(0o555)).unwrap();}
-        update_global(|config|{config.log.file.filename=log.join("tidb.log").to_string_lossy().into_owned();config.temp_dir=temp.to_string_lossy().into_owned();});
-        let actual=get_local_path_dir_name();
-        std::fs::set_permissions(&replayer,std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !writable {
+            std::fs::set_permissions(&replayer, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        update_global(|config| {
+            config.log.file.filename = log.join("tidb.log").to_string_lossy().into_owned();
+            config.temp_dir = temp.to_string_lossy().into_owned();
+        });
+        let actual = get_local_path_dir_name();
+        std::fs::set_permissions(&replayer, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(base).unwrap();
-        assert_eq!(actual,if writable{log}else{temp});
+        assert_eq!(actual, if writable { log } else { temp });
     }
 
     /// Go `TestGetGlobalExtStorageWithWritePerm`.
@@ -1184,8 +1203,6 @@ mod go_tests {
     }
 }
 
-
-
 mod local_tests {
     use super::*;
 
@@ -1198,7 +1215,10 @@ mod local_tests {
         assert!(!can_write_to_replayer_dir_file(&base));
         std::fs::create_dir_all(base.join("replayer")).unwrap();
         assert!(can_write_to_replayer_dir_file(&base));
-        assert!(std::fs::read_dir(base.join("replayer")).unwrap().next().is_none());
+        assert!(std::fs::read_dir(base.join("replayer"))
+            .unwrap()
+            .next()
+            .is_none());
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

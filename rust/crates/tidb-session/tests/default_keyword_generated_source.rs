@@ -18,5 +18,8 @@ fn default_keyword_yields_generated_value() {
         .run("insert into t (id, a, b) values (1, 5, default)")
         .unwrap();
 
-    assert_eq!(rows(&mut session, "select id, a, b from t"), "Int(1)|Int(5)|Int(10)");
+    assert_eq!(
+        rows(&mut session, "select id, a, b from t"),
+        "Int(1)|Int(5)|Int(10)"
+    );
 }

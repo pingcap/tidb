@@ -155,7 +155,8 @@ fn a_send_long_data_bound_param_is_used_directly() {
     // A value delivered earlier via COM_STMT_SEND_LONG_DATA: declared String
     // (0xfe) keeps its type and passes through the utf8-identity decoder.
     let bound: &[u8] = b"xyz";
-    let parsed = parse_binary_params(1, &[Some(bound)], &[0x0], &[0xfe, 0], &[], "utf8mb4").unwrap();
+    let parsed =
+        parse_binary_params(1, &[Some(bound)], &[0x0], &[0xfe, 0], &[], "utf8mb4").unwrap();
     assert_eq!(parsed, vec![param(0xfe, false, false, b"xyz")]);
 }
 
@@ -181,9 +182,15 @@ fn borrowed_binary_params_keep_packet_and_bound_storage() {
 fn positions_advance_across_multiple_params() {
     // Two params share one value buffer; the second must start where the first
     // ended: Tiny(1 byte) then Short(2 bytes).
-    let parsed =
-        parse_binary_params(2, &[None, None], &[0x0], &[1, 0, 2, 0], &[0x05, 0x06, 0x07], "utf8mb4")
-        .unwrap();
+    let parsed = parse_binary_params(
+        2,
+        &[None, None],
+        &[0x0],
+        &[1, 0, 2, 0],
+        &[0x05, 0x06, 0x07],
+        "utf8mb4",
+    )
+    .unwrap();
     assert_eq!(
         parsed,
         vec![

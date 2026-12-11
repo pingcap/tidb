@@ -27,7 +27,6 @@ use std::time::Duration;
 use tidb_proto::CoprocessorResponse;
 
 use super::{CopPagingError, CopPagingOutcome, CopPagingState, ReadEngineGeneration};
-use crate::region_task::build_region_tasks;
 use crate::copr_cache::CoprCache;
 use crate::copr_cache::CoprCacheError;
 use crate::copr_cache::CoprCacheLookup;
@@ -36,14 +35,15 @@ use crate::copr_cache::CoprCacheResponseContext;
 use crate::copr_cache::CoprCacheResponseOutcome;
 use crate::coprocessor_request::CoprocessorRequestEnvelope;
 use crate::key_ranges::KeyRanges;
-use tidb_kv::KvRequestMetadata;
 use crate::read_bytes_ema::ReadBytesEma;
+use crate::region_task::build_region_tasks;
 use crate::region_task::RegionTaskEnvelope;
 use crate::region_task::RegionTaskTopology;
+use crate::response_channel::ResponseChannelEvent;
 use tidb_kv::KeyRange;
+use tidb_kv::KvRequestMetadata;
 use tidb_kv::PartitionedKeyRanges;
 use tidb_kv::RequestType;
-use crate::response_channel::ResponseChannelEvent;
 use tidb_kv::StoreType;
 
 /// One immutable request attempt prepared before a transport owner exists.
@@ -643,7 +643,10 @@ impl CopReadTaskRuntime {
     }
 
     pub(super) fn small_task_count(&self) -> usize {
-        self.tasks.iter().filter(|task| task.task.is_small()).count()
+        self.tasks
+            .iter()
+            .filter(|task| task.task.is_small())
+            .count()
     }
 
     /// Returns all immutable attempts in source preparation order.
@@ -757,8 +760,15 @@ impl CopReadTaskRuntime {
     /// prediction is sent even when row-count paging is off.
     #[must_use]
     pub fn task_predicted_read_bytes(&self, logical_task_id: u64) -> Option<u64> {
-        let task = self.tasks.iter().find(|task| task.task.task_id == logical_task_id)?;
-        Some(if self.metadata.paging.size_bytes == 0 { 0 } else { task.paging.predicted_read_bytes() })
+        let task = self
+            .tasks
+            .iter()
+            .find(|task| task.task.task_id == logical_task_id)?;
+        Some(if self.metadata.paging.size_bytes == 0 {
+            0
+        } else {
+            task.paging.predicted_read_bytes()
+        })
     }
 
     /// Returns the bounded cache owner for exact-key inspection.
@@ -1464,9 +1474,13 @@ pub(super) fn build_cop_iterator_request(metadata: &mut KvRequestMetadata) {
         metadata.paging.enabled = false;
         metadata.paging.size_bytes = 0;
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/checkKeyRangeSortedForPaging").is_some()
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/checkKeyRangeSortedForPaging")
+        .is_some()
         && (metadata.paging.enabled || metadata.paging.size_bytes > 0)
-        && !metadata.key_ranges.as_ref().is_none_or(|ranges| ranges.is_fully_sorted())
+        && !metadata
+            .key_ranges
+            .as_ref()
+            .is_none_or(|ranges| ranges.is_fully_sorted())
     {
         tidb_logutil::bg_logger().fatal("distsql request key range not sorted!", &[]);
     }

@@ -31,11 +31,12 @@ mod writer;
 mod exec_test;
 
 pub use exec::{
-    ChunkResult, Exec, Mapping, MergeRuntimeStats, MergeWorkerData, MergeWriterStats, NoopWriter, ResultWriter, RowOp,
-    RowOpType,
+    ChunkResult, Exec, Mapping, MergeRuntimeStats, MergeWorkerData, MergeWriterStats, NoopWriter,
+    ResultWriter, RowOp, RowOpType,
 };
-pub use writer::{TargetColumn, TargetTable};
 pub use recompute::{
     MinMaxBatchBuildRequest, MinMaxBatchExecBuilder, MinMaxBatchLookupContent, MinMaxRecomputeExec,
-    MinMaxRecomputeSingleRowExec, MinMaxRecomputeSingleRowWorker, MinMaxRecomputeSpec, MinMaxRecomputeStrategy,
+    MinMaxRecomputeSingleRowExec, MinMaxRecomputeSingleRowWorker, MinMaxRecomputeSpec,
+    MinMaxRecomputeStrategy,
 };
+pub use writer::{TargetColumn, TargetTable};

@@ -838,7 +838,12 @@ fn test_joiner_joined_rows_before_residual_filtering() {
                 while iter.current().is_some() {
                     result.reset();
                     joiner
-                        .try_to_match_inners(outer, &mut iter, &mut result, NAAJType::LeftNotNullRightNotNull)
+                        .try_to_match_inners(
+                            outer,
+                            &mut iter,
+                            &mut result,
+                            NAAJType::LeftNotNullRightNotNull,
+                        )
                         .expect(&case);
                 }
                 // Null-extension and anti/semi output must not add candidate
@@ -847,7 +852,10 @@ fn test_joiner_joined_rows_before_residual_filtering() {
                 joiner.on_miss_match(false, outer, &mut result);
                 let stats = tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None);
                 joiner.register_joined_rows(Some(&stats), 1);
-                let want = if matches!(join_type, JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter) {
+                let want = if matches!(
+                    join_type,
+                    JoinType::Inner | JoinType::LeftOuter | JoinType::RightOuter
+                ) {
                     4
                 } else {
                     // Semi joins stop after the first matching candidate.
@@ -870,7 +878,9 @@ fn test_joiner_joined_rows_before_residual_filtering() {
                     let mut status = Vec::new();
                     while iter.current().is_some() {
                         result.reset();
-                        joiner.try_to_match_outers(&mut iter, outer, &mut result, &mut status).expect(&case);
+                        joiner
+                            .try_to_match_outers(&mut iter, outer, &mut result, &mut status)
+                            .expect(&case);
                     }
                     joiner.register_joined_rows(Some(&stats), 2);
                     assert_eq!(stats.get_root_joined_rows(2), Some(4), "{case}");

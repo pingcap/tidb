@@ -29,13 +29,13 @@ use tidb_kv::driver::tikv_store::{store_runtime, TikvStore};
 use tikv_client::proto::keyspacepb::KeyspaceMeta;
 
 use crate::cluster::Cluster;
+use crate::pd::PdClient;
+use crate::redirector::ClientRedirector;
+use crate::rpc::{RpcClient, RpcConnect};
 use tidb_unistore_tikv::kv_handler::KvHandler;
 use tidb_unistore_tikv::mock_pd::MockPd;
 use tidb_unistore_tikv::mvcc_store::MvccStore;
-use crate::pd::PdClient;
-use crate::redirector::ClientRedirector;
 use tidb_unistore_tikv::region_manager::MockRegionManager;
-use crate::rpc::{RpcClient, RpcConnect};
 use tidb_unistore_tikv::tso::Tso;
 
 /// client-rust's PD client over the embedded store: its region cache, store

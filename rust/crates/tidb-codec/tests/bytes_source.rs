@@ -159,8 +159,16 @@ fn bytes_codec_source_error_rows_and_descending_twins_fail() {
 #[test]
 fn bulk_byte_decode_checks_the_first_terminal_group() {
     for reverse in [false, true] {
-        let encode = if reverse { encode_bytes_desc } else { encode_bytes };
-        let decode = if reverse { decode_bytes_desc } else { decode_bytes };
+        let encode = if reverse {
+            encode_bytes_desc
+        } else {
+            encode_bytes
+        };
+        let decode = if reverse {
+            decode_bytes_desc
+        } else {
+            decode_bytes
+        };
         for groups in 7..12 {
             let data = vec![0xa5; groups * 8 + 3];
             let mut encoded = Vec::new();
@@ -181,7 +189,10 @@ fn bulk_byte_decode_checks_the_first_terminal_group() {
                 decode(&encoded),
                 Err(CodecError::InvalidEncoding("invalid bytes marker"))
             );
-            assert_eq!(decode(&encoded[..end - 1]), Err(CodecError::InsufficientBytes));
+            assert_eq!(
+                decode(&encoded[..end - 1]),
+                Err(CodecError::InsufficientBytes)
+            );
         }
     }
 }

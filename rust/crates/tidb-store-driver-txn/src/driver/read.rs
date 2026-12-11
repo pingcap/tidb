@@ -26,8 +26,8 @@ use std::marker::PhantomData;
 use crate::batch_getter::{batch_get_from_layers, BatchBufferGetter};
 use crate::union_iter::UnionIter;
 use tidb_kv::{
-    BatchGetError, BatchGetOptions, BatchGetter, GetOptions, Getter, Key, KvIterator,
-    Mutator, Retriever, ValueEntry, ERR_NOT_EXIST,
+    BatchGetError, BatchGetOptions, BatchGetter, GetOptions, Getter, Key, KvIterator, Mutator,
+    Retriever, ValueEntry, ERR_NOT_EXIST,
 };
 
 /// Error behavior required by the transaction read path.

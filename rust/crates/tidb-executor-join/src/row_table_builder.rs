@@ -53,8 +53,8 @@ use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::column::RawCells;
 use tidb_codec::{JoinKeyColumns, SerializedJoinKeys};
-use tidb_serialization::{INT_LEN, UINT64_LEN};
 use tidb_memory::Tracker;
+use tidb_serialization::{INT_LEN, UINT64_LEN};
 use tidb_sqlkiller::SqlKiller;
 
 use crate::join_row_table::{

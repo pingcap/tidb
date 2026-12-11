@@ -384,7 +384,10 @@ impl UserRuCollecting {
 
         // "others SQL" path.
         if is_others_key(key) {
-            let mut others = self.others_rec.take().unwrap_or_else(RuRecord::new_others_ru_record);
+            let mut others = self
+                .others_rec
+                .take()
+                .unwrap_or_else(RuRecord::new_others_ru_record);
             Self::merge_record_into(&mut others, src_rec, target_ts, rewrite_ts);
             self.others_rec = Some(others);
             self.total_ru += src_rec.total_ru;
@@ -395,7 +398,10 @@ impl UserRuCollecting {
         if !self.records.contains_key(key) {
             // Check the pre-Top-N cap before adding a new SQL.
             if self.records.len() >= self.pre_top_n_sqls_per_user {
-                let mut others = self.others_rec.take().unwrap_or_else(RuRecord::new_others_ru_record);
+                let mut others = self
+                    .others_rec
+                    .take()
+                    .unwrap_or_else(RuRecord::new_others_ru_record);
                 Self::merge_record_into(&mut others, src_rec, target_ts, rewrite_ts);
                 self.others_rec = Some(others);
                 self.total_ru += src_rec.total_ru;
@@ -497,7 +503,10 @@ impl RuCollecting {
     }
 
     /// Go `newRUCollectingWithCaps`.
-    pub fn new_ru_collecting_with_caps(pre_top_n_users: usize, pre_top_n_sqls_per_user: usize) -> Self {
+    pub fn new_ru_collecting_with_caps(
+        pre_top_n_users: usize,
+        pre_top_n_sqls_per_user: usize,
+    ) -> Self {
         let pre_top_n_users = if pre_top_n_users == 0 {
             MAX_PRE_TOP_N_USERS
         } else {
@@ -525,8 +534,10 @@ impl RuCollecting {
                 self.get_or_create_others_user().add_others(timestamp, incr);
                 return;
             }
-            let user_collecting =
-                UserRuCollecting::new_user_ru_collecting_with_cap(&key.user, self.pre_top_n_sqls_per_user);
+            let user_collecting = UserRuCollecting::new_user_ru_collecting_with_cap(
+                &key.user,
+                self.pre_top_n_sqls_per_user,
+            );
             self.users.insert(key.user.clone(), user_collecting);
         }
         if let Some(user_collecting) = self.users.get_mut(&key.user) {
@@ -672,7 +683,8 @@ impl RuCollecting {
         for user_collecting in top_users {
             let user = user_collecting.user.clone();
             let user_records = user_collecting.get_report_records_with_limit(max_sqls_per_user);
-            let mut compacted_user = UserRuCollecting::new_user_ru_collecting_with_cap(&user, max_sqls_per_user);
+            let mut compacted_user =
+                UserRuCollecting::new_user_ru_collecting_with_cap(&user, max_sqls_per_user);
             for rec in user_records {
                 let total_ru = rec.total_ru;
                 if rec.sql_digest.0.is_empty() && rec.plan_digest.0.is_empty() {
@@ -696,13 +708,15 @@ impl RuCollecting {
         // Merge evicted users into "others user".
         let mut others_user = None;
         if let Some(src_others_user) = self.others_user.as_ref() {
-            let mut dst = UserRuCollecting::new_others_user_ru_collecting_with_cap(max_sqls_per_user);
+            let mut dst =
+                UserRuCollecting::new_others_user_ru_collecting_with_cap(max_sqls_per_user);
             merge_user_into_others(&mut dst, src_others_user);
             others_user = Some(dst);
         }
         if !evicted_users.is_empty() {
-            let dst = others_user
-                .get_or_insert_with(|| UserRuCollecting::new_others_user_ru_collecting_with_cap(max_sqls_per_user));
+            let dst = others_user.get_or_insert_with(|| {
+                UserRuCollecting::new_others_user_ru_collecting_with_cap(max_sqls_per_user)
+            });
             for evicted_user in &evicted_users {
                 merge_user_into_others(dst, evicted_user);
             }
@@ -723,7 +737,10 @@ impl RuCollecting {
             if self.users.len() >= self.pre_top_n_users {
                 return false;
             }
-            let collecting = UserRuCollecting::new_user_ru_collecting_with_cap(user, self.pre_top_n_sqls_per_user);
+            let collecting = UserRuCollecting::new_user_ru_collecting_with_cap(
+                user,
+                self.pre_top_n_sqls_per_user,
+            );
             self.users.insert(user.to_owned(), collecting);
         }
         true
@@ -732,8 +749,9 @@ impl RuCollecting {
     /// Go `ruCollecting.getOrCreateOthersUser`.
     pub fn get_or_create_others_user(&mut self) -> &mut UserRuCollecting {
         let pre_top_n_sqls_per_user = self.pre_top_n_sqls_per_user;
-        self.others_user
-            .get_or_insert_with(|| UserRuCollecting::new_others_user_ru_collecting_with_cap(pre_top_n_sqls_per_user))
+        self.others_user.get_or_insert_with(|| {
+            UserRuCollecting::new_others_user_ru_collecting_with_cap(pre_top_n_sqls_per_user)
+        })
     }
 
     /// Go `ruCollecting.mergeFrom`: merges `src` into `self`, rewriting every

@@ -26,8 +26,8 @@ use tidb_distsql::select_response::SelectResponseIter;
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::schema::Schema;
-use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalTableReader};
 use tidb_kv::{KeyRange, MppClient, MppQueryId, QueryResponseError};
+use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalTableReader};
 
 use crate::local_mpp_coordinator::LocalMppCoordinator;
 use crate::mpp_coordinator::{ExecutorWithRetry, MppGatherResponse};
@@ -40,7 +40,10 @@ pub fn use_mpp_execution(ctx: &crate::StmtContext, tr: &PhysicalTableReader) -> 
     if !ctx.cost_session().mpp_allowed {
         return false;
     }
-    matches!(tr.table_plan.as_deref(), Some(PhysicalPlan::ExchangeSender(_)))
+    matches!(
+        tr.table_plan.as_deref(),
+        Some(PhysicalPlan::ExchangeSender(_))
+    )
 }
 
 /// Go `collectPlanIDs`.
@@ -74,7 +77,10 @@ pub struct MppGather {
 }
 
 /// Go `PhysicalTableReader.GetTableScans`: the table scans below the plan.
-pub(crate) fn get_table_scans<'p>(plan: &'p PhysicalPlan, scans: &mut Vec<&'p tidb_planner_core_operator_physicalop::PhysicalTableScan>) {
+pub(crate) fn get_table_scans<'p>(
+    plan: &'p PhysicalPlan,
+    scans: &mut Vec<&'p tidb_planner_core_operator_physicalop::PhysicalTableScan>,
+) {
     if let PhysicalPlan::TableScan(scan) = plan {
         scans.push(scan);
     }
@@ -89,8 +95,13 @@ pub(crate) fn build_virtual_column_info(
     schema: &Schema,
     cols: &[tidb_model::GoShared<tidb_model::ColumnInfo>],
 ) -> (Vec<usize>, Vec<FieldType>) {
-    let mut virtual_column_index: Vec<usize> =
-        schema.columns.iter().enumerate().filter(|(_, col)| col.virtual_expr.is_some()).map(|(i, _)| i).collect();
+    let mut virtual_column_index: Vec<usize> = schema
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, col)| col.virtual_expr.is_some())
+        .map(|(i, _)| i)
+        .collect();
     // Go `FindColumnInfoByID(cols, schema.Columns[i].ID).Offset`.
     let offset = |i: usize| {
         cols.iter()
@@ -148,7 +159,9 @@ impl MppGather {
         //    no other operators in the MPP fragment.
         // 2. UnionScan: there won't be any operators like Join between UnionScan
         //    and TableScan.
-        let (columns, virtual_column_index, virtual_column_ret_field_types) = if table_scans.len() == 1 {
+        let (columns, virtual_column_index, virtual_column_ret_field_types) = if table_scans.len()
+            == 1
+        {
             let columns = table_scans[0].columns.clone();
             let (index, ret_types) = if has_virtual_col {
                 build_virtual_column_info(meta.schema(), &columns)
@@ -224,14 +237,14 @@ pub(crate) fn fill_virtual_column_value(
     if virtual_column_index.is_empty() {
         return Ok(());
     }
-    let mut vir_cols = Chunk::new_chunk_with_capacity(virtual_column_ret_field_types, req.capacity());
+    let mut vir_cols =
+        Chunk::new_chunk_with_capacity(virtual_column_ret_field_types, req.capacity());
     let flags = tidb_exprctx::Columns::type_flags(ctx);
     for (i, &idx) in virtual_column_index.iter().enumerate() {
         let exp_col = &schema.columns[idx];
-        let virtual_expr = exp_col
-            .virtual_expr
-            .as_ref()
-            .ok_or_else(|| ExecError::internal("mpp gather: virtual column has no generating expression"))?;
+        let virtual_expr = exp_col.virtual_expr.as_ref().ok_or_else(|| {
+            ExecError::internal("mpp gather: virtual column has no generating expression")
+        })?;
         let col_info = columns[idx].read();
         for row_idx in 0..req.num_rows() {
             let datum = virtual_expr.eval(ctx, req.get_row(row_idx))?;
@@ -267,13 +280,24 @@ fn setup_mpp_coordinator(
     // Make sure gatherID is updated before build coord.
     let gather_id = ctx.mpp_query_info().alloc_gather_id();
     let (_, server_addr) = INSTANCE_MPP_COORDINATOR_MANAGER.get_server_addr();
-    let mut coord =
-        LocalMppCoordinator::new(ctx, plan, plan_ids.to_vec(), start_ts, mpp_query_id, gather_id, server_addr);
+    let mut coord = LocalMppCoordinator::new(
+        ctx,
+        plan,
+        plan_ids.to_vec(),
+        start_ts,
+        mpp_query_id,
+        gather_id,
+        server_addr,
+    );
     INSTANCE_MPP_COORDINATOR_MANAGER
         .register(coord.unique_id(), coord.reports())
         .map_err(|err| ExecError::Internal(err.into()))?;
     let executed = coord.execute(ctx, is, client, plan);
-    let executed = if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/mpp_coordinator_execute_err").is_some() {
+    let executed = if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/executor/internal/mpp/mpp_coordinator_execute_err",
+    )
+    .is_some()
+    {
         Err(ExecError::Internal("mock mpp error".into()))
     } else {
         executed
@@ -328,19 +352,29 @@ impl Executor for MppGather {
             statement.allow_tiflash_fallback,
             statement.memory.clone(),
             Box::new(move || {
-                setup_mpp_coordinator(&ctx, &is, &client, &plan, &reopen_plan_ids, start_ts, mpp_query_id)
-                    .map(|(coord, _)| Box::new(coord) as Box<dyn MppGatherResponse>)
-                    .map_err(|err| {
-                        let err = tidb_driver_error::DriverError::from(err).to_mysql_error();
-                        QueryResponseError::Sql {
-                            code: err.code,
-                            message: err.message,
-                        }
-                    })
+                setup_mpp_coordinator(
+                    &ctx,
+                    &is,
+                    &client,
+                    &plan,
+                    &reopen_plan_ids,
+                    start_ts,
+                    mpp_query_id,
+                )
+                .map(|(coord, _)| Box::new(coord) as Box<dyn MppGatherResponse>)
+                .map_err(|err| {
+                    let err = tidb_driver_error::DriverError::from(err).to_mysql_error();
+                    QueryResponseError::Sql {
+                        code: err.code,
+                        message: err.message,
+                    }
+                })
             }),
             Box::new(|node_count| {
                 tidb_tiflashcompute::global_topo_fetcher()
-                    .ok_or_else(|| "TiFlash compute topology fetcher is not initialized".to_owned())?
+                    .ok_or_else(|| {
+                        "TiFlash compute topology fetcher is not initialized".to_owned()
+                    })?
                     .recovery_and_get_topo(
                         tidb_tiflashcompute::RecoveryType::MEM_LIMIT,
                         node_count as i64,
@@ -349,20 +383,22 @@ impl Executor for MppGather {
                     .map_err(|error| error.to_string())
             }),
         );
-        self.resp_iter = Some(SelectResponseIter::from_query_response(
-            Box::new(response),
-            self.meta.ret_field_types().to_vec(),
-            Vec::new(),
-            statement.time_zone.clone(),
-            statement.warnings.clone(),
-            mpp_result_metadata(
-                self.meta.ret_field_types().len(),
-                plan_ids,
-                self.meta.id() as isize,
-            ),
-            None,
-        )
-        .with_runtime_stats_coll(self.ctx.executor_runtime_stats_source().cloned()));
+        self.resp_iter = Some(
+            SelectResponseIter::from_query_response(
+                Box::new(response),
+                self.meta.ret_field_types().to_vec(),
+                Vec::new(),
+                statement.time_zone.clone(),
+                statement.warnings.clone(),
+                mpp_result_metadata(
+                    self.meta.ret_field_types().len(),
+                    plan_ids,
+                    self.meta.id() as isize,
+                ),
+                None,
+            )
+            .with_runtime_stats_coll(self.ctx.executor_runtime_stats_source().cloned()),
+        );
         self.exhausted = false;
         Ok(())
     }

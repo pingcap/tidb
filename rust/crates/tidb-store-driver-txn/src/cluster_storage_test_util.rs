@@ -117,11 +117,7 @@ pub fn key(bytes: &[u8]) -> Key {
 
 pub fn storage(
     pairs: &[(&[u8], &[u8])],
-) -> (
-    ClusterTableStorage,
-    Arc<SharedMockSnapshot>,
-    MutationBuffer,
-) {
+) -> (ClusterTableStorage, Arc<SharedMockSnapshot>, MutationBuffer) {
     let snapshot = Arc::new(SharedMockSnapshot::new(MockSnapshot {
         data: pairs
             .iter()
@@ -142,7 +138,9 @@ pub fn storage(
 /// mock store's coprocessor (Go's `mockstore` over unistore) answering its
 /// requests from an empty region.
 pub fn empty_mock_store() -> ClusterTableStorage {
-    storage(&[]).0.with_client(Arc::new(UnistoreCoprocessor::new(|_| Vec::new())))
+    storage(&[])
+        .0
+        .with_client(Arc::new(UnistoreCoprocessor::new(|_| Vec::new())))
 }
 
 /// Go's mock store coprocessor (`mockstore` over unistore): each request's
@@ -157,7 +155,9 @@ pub struct UnistoreCoprocessor {
 impl UnistoreCoprocessor {
     /// A coprocessor over the pairs `rows` reads at a start ts.
     pub fn new(rows: impl Fn(u64) -> Vec<(Vec<u8>, Vec<u8>)> + Send + Sync + 'static) -> Self {
-        Self { rows: Box::new(rows) }
+        Self {
+            rows: Box::new(rows),
+        }
     }
 }
 
@@ -177,16 +177,24 @@ impl tidb_unistore_dbreader::DbReader for OneRegionStore<'_> {
         tidb_unistore_dbreader::DbReader::scan(self.0, req)
     }
 
-    fn extra_db_reader_provider(&self) -> Option<&dyn tidb_unistore_dbreader::ExtraDbReaderProvider> {
+    fn extra_db_reader_provider(
+        &self,
+    ) -> Option<&dyn tidb_unistore_dbreader::ExtraDbReaderProvider> {
         Some(self)
     }
 }
 
 impl tidb_unistore_dbreader::ExtraDbReaderProvider for OneRegionStore<'_> {
-    fn locate_extra_region(&self, _key: &[u8]) -> Result<tidb_unistore_dbreader::LocateExtraRegionResult, String> {
+    fn locate_extra_region(
+        &self,
+        _key: &[u8],
+    ) -> Result<tidb_unistore_dbreader::LocateExtraRegionResult, String> {
         Ok(tidb_unistore_dbreader::LocateExtraRegionResult {
             found: true,
-            region: Some(tidb_proto::metapb::Region { id: 1, ..tidb_proto::metapb::Region::default() }),
+            region: Some(tidb_proto::metapb::Region {
+                id: 1,
+                ..tidb_proto::metapb::Region::default()
+            }),
             peer: Some(tidb_proto::metapb::Peer::default()),
             is_leader: true,
         })
@@ -243,7 +251,10 @@ impl tidb_kv::Client for UnistoreCoprocessor {
             })
             .collect();
         if let Some(primary) = mutations.first().map(|mutation| mutation.key.clone()) {
-            let keys: Vec<Vec<u8>> = mutations.iter().map(|mutation| mutation.key.clone()).collect();
+            let keys: Vec<Vec<u8>> = mutations
+                .iter()
+                .map(|mutation| mutation.key.clone())
+                .collect();
             store
                 .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
                     mutations,
@@ -252,7 +263,9 @@ impl tidb_kv::Client for UnistoreCoprocessor {
                     ..tidb_unistore_tikv::mvcc_store::PrewriteReq::default()
                 })
                 .expect("the snapshot's rows prewrite");
-            store.commit(&keys, 1, 2).expect("the snapshot's rows commit");
+            store
+                .commit(&keys, 1, 2)
+                .expect("the snapshot's rows commit");
         }
         let response = tidb_unistore_cophandler::handle_cop_request(
             &OneRegionStore(&store),
@@ -276,7 +289,10 @@ impl tidb_kv::Client for UnistoreCoprocessor {
         if let Some(details) = &response.exec_details_v2 {
             scan.merge_from_pb(details.scan_detail_v2.as_ref());
         }
-        if let (Some(counter), Ok(keys)) = (&metadata.max_keys_read_counter, u64::try_from(scan.processed_keys)) {
+        if let (Some(counter), Ok(keys)) = (
+            &metadata.max_keys_read_counter,
+            u64::try_from(scan.processed_keys),
+        ) {
             counter.fetch_add(keys, std::sync::atomic::Ordering::Relaxed);
         }
         Box::new(UnistoreCopResponse(Some(tidb_kv::QueryResultSubset {
@@ -303,7 +319,9 @@ pub trait CommitMutations {
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>>;
 }
 
-impl<S: crate::transaction::StoreClient> CommitMutations for crate::transaction::client::TikvTxn<S> {
+impl<S: crate::transaction::StoreClient> CommitMutations
+    for crate::transaction::client::TikvTxn<S>
+{
     fn commit_mutations(
         mut self,
         mutations: Vec<tidb_kv::transaction::BufferMutation>,

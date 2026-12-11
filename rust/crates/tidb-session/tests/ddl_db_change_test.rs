@@ -58,7 +58,9 @@ fn test_parallel_ddl_before_run_ddl_job() {
             first_ddl_finished_tx.send(()).unwrap();
         });
         scope.spawn(move || {
-            let err = tk2.must_exec_to_err("alter table test_table add column c2 int").to_string();
+            let err = tk2
+                .must_exec_to_err("alter table test_table add column c2 int")
+                .to_string();
             assert!(err.contains("Information schema is changed"), "{err}");
         });
     });

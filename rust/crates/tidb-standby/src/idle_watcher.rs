@@ -43,7 +43,9 @@ pub trait IdleServer: Send + Sync {
 }
 
 fn now_unix() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs() as i64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
 }
 
 impl LoadKeyspaceController {
@@ -56,16 +58,20 @@ impl LoadKeyspaceController {
     /// Go `OnServerCreated`: watches `lastActive` and exits the process if
     /// it is not updated for a long time.
     pub fn on_server_created(self: &Arc<Self>, svr: Arc<dyn IdleServer>) {
-        let max_idle_secs = tidb_config::config_tree::config::get_global_config().standby.max_idle_seconds as i64;
+        let max_idle_secs = tidb_config::config_tree::config::get_global_config()
+            .standby
+            .max_idle_seconds as i64;
         if max_idle_secs <= 0 {
             return;
         }
         self.on_conn_active();
         let controller = Arc::clone(self);
-        let _ = std::thread::Builder::new().name("standby-idle-watcher".to_owned()).spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(10));
-            controller.check_idle(svr.as_ref(), max_idle_secs);
-        });
+        let _ = std::thread::Builder::new()
+            .name("standby-idle-watcher".to_owned())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(10));
+                controller.check_idle(svr.as_ref(), max_idle_secs);
+            });
     }
 
     /// One tick of Go `OnServerCreated`'s watcher.
@@ -85,8 +91,11 @@ impl LoadKeyspaceController {
                 in_trans_count += 1;
             }
         }
-        let client_interactive_count =
-            svr.get_client_capability_list().into_iter().filter(|capability| capability & CLIENT_INTERACTIVE > 0).count();
+        let client_interactive_count = svr
+            .get_client_capability_list()
+            .into_iter()
+            .filter(|capability| capability & CLIENT_INTERACTIVE > 0)
+            .count();
         bg_logger().info(
             "connection idle for too long",
             &[
@@ -94,7 +103,10 @@ impl LoadKeyspaceController {
                 Field::new("connection-count", Value::I64(conn_count as i64)),
                 Field::new("process-count", Value::I64(i64::from(process_count))),
                 Field::new("inTrans-count", Value::I64(i64::from(in_trans_count))),
-                Field::new("client-interactive-count", Value::I64(client_interactive_count as i64)),
+                Field::new(
+                    "client-interactive-count",
+                    Value::I64(client_interactive_count as i64),
+                ),
             ],
         );
         let idle = (conn_count == 0 || process_count == 0) && in_trans_count == 0;
@@ -102,7 +114,9 @@ impl LoadKeyspaceController {
         // wait for session migration. And clientInteractiveCount don't need
         // to be considered because session can be restored by gateway.
         if tidb_config_deploymode::is_starter()
-            && tidb_config::config_tree::config::get_global_config().standby.enable_zero_backend
+            && tidb_config::config_tree::config::get_global_config()
+                .standby
+                .enable_zero_backend
             && idle
         {
             save_tidb_normal_restart_info("connection idle for too long");

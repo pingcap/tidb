@@ -32,10 +32,10 @@ use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 
 use foldhash::fast::RandomState;
-use hashbrown::{HashTable, hash_table::Entry};
+use hashbrown::{hash_table::Entry, HashTable};
 use tidb_datatype::MyDecimal;
-use tidb_goruntime::GoString;
 use tidb_goruntime::go_bytes::equal as string_bytes_equal;
+use tidb_goruntime::GoString;
 use tidb_hack::{MapMemoryUsage, MapValueLayout, MemAwareMap};
 use tidb_memory::Tracker;
 use tidb_mysql::{to_lowercase, to_uppercase};
@@ -103,7 +103,10 @@ where
     pub fn to_list(&self) -> Vec<T> {
         let mut entries: Vec<_> = self.values.iter().collect();
         entries.sort_unstable_by_key(|(key, _)| *key);
-        entries.into_iter().map(|(_, value)| value.clone()).collect()
+        entries
+            .into_iter()
+            .map(|(_, value)| value.clone())
+            .collect()
     }
 
     /// Returns the number of distinct keys.
@@ -174,7 +177,10 @@ where
     let mut result = last.clone();
     for set in earlier.iter().rev() {
         for (key, value) in &set.values {
-            result.values.entry(key.clone()).or_insert_with(|| value.clone());
+            result
+                .values
+                .entry(key.clone())
+                .or_insert_with(|| value.clone());
         }
     }
     result
@@ -1107,9 +1113,18 @@ mod tests {
         let mut active = None;
         for i in 0..2100 {
             match i {
-                15 | 1000 => { set.set_tracker(Some(first.clone())); active = Some(0); }
-                31 | 2000 => { set.set_tracker(Some(second.clone())); active = Some(1); }
-                50 => { set.set_tracker(None); active = None; }
+                15 | 1000 => {
+                    set.set_tracker(Some(first.clone()));
+                    active = Some(0);
+                }
+                31 | 2000 => {
+                    set.set_tracker(Some(second.clone()));
+                    active = Some(1);
+                }
+                50 => {
+                    set.set_tracker(None);
+                    active = None;
+                }
                 _ => {}
             }
             let mut bytes = vec![0xff; 513];

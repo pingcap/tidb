@@ -19,10 +19,16 @@ use crate::realtikvtest::Tk;
 /// Go `addindextest1.checkTmpDDLDir`: no stale file under a `tmp_ddl-` dir.
 fn check_tmp_ddl_dir() {
     fn walk(dir: &std::path::Path, root: &std::path::Path) {
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
         for entry in entries {
             let path = entry.unwrap().path();
-            let rel = path.strip_prefix(root).unwrap().to_string_lossy().into_owned();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
             if path.is_dir() {
                 walk(&path, root);
             } else {
@@ -31,7 +37,8 @@ fn check_tmp_ddl_dir() {
             }
         }
     }
-    let tmp_dir = std::path::PathBuf::from(&tidb_config::config_tree::config::get_global_config().temp_dir);
+    let tmp_dir =
+        std::path::PathBuf::from(&tidb_config::config_tree::config::get_global_config().temp_dir);
     println!("{}", tmp_dir.display());
     walk(&tmp_dir, &tmp_dir);
 }
@@ -40,9 +47,14 @@ fn check_tmp_ddl_dir() {
 #[test]
 fn test_add_index_dist_basic() {
     // mock that we only have 1 cpu, add-index task can be scheduled as usual
-    let _num_cpu = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu", "return(1)");
-    let _last_task =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/dxf/framework/storage/testSetLastTaskID", "return(true)");
+    let _num_cpu = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu",
+        "return(1)",
+    );
+    let _last_task = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/dxf/framework/storage/testSetLastTaskID",
+        "return(true)",
+    );
     let store = realtikv!();
 
     let mut tk = store.new_tk();
@@ -55,7 +67,9 @@ fn test_add_index_dist_basic() {
     tk.must_exec("set global tidb_ddl_reorg_worker_cnt = 111");
     tk.must_exec("set @@tidb_ddl_reorg_worker_cnt = 111");
     assert_eq!(tidb_vardef::get_ddl_reorg_worker_counter(), 111);
-    tk.must_exec("create table t(a bigint auto_random primary key) partition by hash(a) partitions 20;");
+    tk.must_exec(
+        "create table t(a bigint auto_random primary key) partition by hash(a) partitions 20;",
+    );
     for _ in 0..5 {
         tk.must_exec("insert into t values (), (), (), (), (), ()");
     }
@@ -65,7 +79,10 @@ fn test_add_index_dist_basic() {
     let task_mgr = tidb_dxf_storage::get_task_manager().unwrap();
     let ctx = tidb_gocontext::Context::background();
     let task = task_mgr
-        .get_task_by_id_with_history(&ctx, tidb_dxf_storage::TEST_LAST_TASK_ID.load(std::sync::atomic::Ordering::SeqCst))
+        .get_task_by_id_with_history(
+            &ctx,
+            tidb_dxf_storage::TEST_LAST_TASK_ID.load(std::sync::atomic::Ordering::SeqCst),
+        )
         .unwrap();
     assert_eq!(task.base.required_slots, 1);
 
@@ -82,26 +99,33 @@ fn test_add_index_dist_basic() {
     tk.must_exec("admin check index t1 idx;");
 
     let counter = std::sync::atomic::AtomicI32::new(0);
-    let after_run = tidb_failpoint::enable_call_ref_for_test::<tidb_dxf_taskexecutor::AfterRunSubtask>(
-        "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/afterRunSubtask",
-        std::sync::Arc::new(move |_, err_p, _| {
-            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 1 {
-                *err_p = Some(std::sync::Arc::new(tidb_gocontext::CtxError::Canceled));
-            }
-        }),
-    );
+    let after_run =
+        tidb_failpoint::enable_call_ref_for_test::<tidb_dxf_taskexecutor::AfterRunSubtask>(
+            "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/afterRunSubtask",
+            std::sync::Arc::new(move |_, err_p, _| {
+                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 1 {
+                    *err_p = Some(std::sync::Arc::new(tidb_gocontext::CtxError::Canceled));
+                }
+            }),
+        );
     tk.must_exec("alter table t1 add index idx1(a);");
     tk.must_exec("admin check index t1 idx1;");
     drop(after_run);
 
     {
-        let _panic = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/injectPanicForTableScan", "return()");
+        let _panic = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/injectPanicForTableScan",
+            "return()",
+        );
         tk.exec_to_err("alter table t1 add index idx2(a);");
     }
 
-    let _fault = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/mockIndexIngestWorkerFault", |_| {
-        panic!("mock panic");
-    });
+    let _fault = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockIndexIngestWorkerFault",
+        |_| {
+            panic!("mock panic");
+        },
+    );
     tk.exec_to_err("alter table t1 add index idx2(a);");
 
     tk.must_exec("set global tidb_enable_dist_task=0;");
@@ -138,7 +162,10 @@ fn test_add_uk_error_message() {
     tk.must_exec("insert into t values (5, 1), (10005, 1), (20005, 1), (30005, 1);");
     tk.must_exec("split table t between (1) and (100001) regions 10;");
     let error = tk.exec_to_err("alter table t add unique index uk(b);");
-    assert!(error.contains("Duplicate entry '1' for key 't.uk'"), "{error}");
+    assert!(
+        error.contains("Duplicate entry '1' for key 't.uk'"),
+        "{error}"
+    );
 }
 
 /// Go `addindextest1.TestAddIndexInvalidDistTaskVariableSetting`.
@@ -184,27 +211,36 @@ fn test_add_index_dist_cancel() {
     let enable_trigger = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let target_job_id = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
     let running_done = {
-        let (enable_trigger, target_job_id) = (std::sync::Arc::clone(&enable_trigger), std::sync::Arc::clone(&target_job_id));
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterBackfillStateRunningDone", move |job| {
-            let job = job.downcast_ref::<tidb_model::Job>().unwrap();
-            // fail for one index when finish backfill, and check row count right
-            if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 1 {
-                target_job_id.store(job.id, std::sync::atomic::Ordering::SeqCst);
-                enable_trigger.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        })
+        let (enable_trigger, target_job_id) = (
+            std::sync::Arc::clone(&enable_trigger),
+            std::sync::Arc::clone(&target_job_id),
+        );
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterBackfillStateRunningDone",
+            move |job| {
+                let job = job.downcast_ref::<tidb_model::Job>().unwrap();
+                // fail for one index when finish backfill, and check row count right
+                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == 1 {
+                    target_job_id.store(job.id, std::sync::atomic::Ordering::SeqCst);
+                    enable_trigger.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        )
     };
-    let update_job = tidb_failpoint::enable_call_ref_for_test::<tidb_ddl::cluster_ddl::AfterUpdateJobToTable>(
-        "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable",
-        std::sync::Arc::new(move |job, err_p| {
-            if enable_trigger.load(std::sync::atomic::Ordering::SeqCst)
-                && job.id == target_job_id.load(std::sync::atomic::Ordering::SeqCst)
-            {
-                *err_p = Some(tidb_ddl_build::plan_error::DdlPlanError::Unsupported("mock error".to_owned()));
-                enable_trigger.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-        }),
-    );
+    let update_job =
+        tidb_failpoint::enable_call_ref_for_test::<tidb_ddl::cluster_ddl::AfterUpdateJobToTable>(
+            "github.com/pingcap/tidb/pkg/ddl/afterUpdateJobToTable",
+            std::sync::Arc::new(move |job, err_p| {
+                if enable_trigger.load(std::sync::atomic::Ordering::SeqCst)
+                    && job.id == target_job_id.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    *err_p = Some(tidb_ddl_build::plan_error::DdlPlanError::Unsupported(
+                        "mock error".to_owned(),
+                    ));
+                    enable_trigger.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+            }),
+        );
     std::thread::scope(|wg| {
         wg.spawn(|| tk.must_exec("alter table t add index idx(a);"));
         wg.spawn(|| tk2.must_exec("alter table t2 add index idx_b(b);"));
@@ -234,7 +270,10 @@ fn test_add_index_dist_cancel() {
         let job_id = tk.must_query("admin show ddl jobs 1;")[0][0].clone();
         let now = std::time::Instant::now();
         tk.must_exec(&format!("admin cancel ddl jobs {job_id}"));
-        let error = ddl.join().unwrap().expect_err("the cancelled ADD INDEX fails");
+        let error = ddl
+            .join()
+            .unwrap()
+            .expect_err("the cancelled ADD INDEX fails");
         assert!(error.contains("Cancelled DDL job"), "{error}");
         // cancel should be timely
         assert!(now.elapsed().as_secs_f64() < 20.0, "{:?}", now.elapsed());
@@ -254,7 +293,9 @@ fn test_add_index_dist_cancel_with_partition() {
     tk.must_exec("use test;");
     tk.must_exec("set global tidb_enable_dist_task=1;");
 
-    tk.must_exec("create table t(a bigint auto_random primary key) partition by hash(a) partitions 8;");
+    tk.must_exec(
+        "create table t(a bigint auto_random primary key) partition by hash(a) partitions 8;",
+    );
     for _ in 0..4 {
         tk.must_exec("insert into t values (), (), (), (), (), ()");
     }
@@ -281,13 +322,23 @@ fn test_add_index_dist_cancel_with_partition() {
 }
 
 /// Go `TestAddIndexDistAutoPauseOnKVDiskFull`'s `runAutoPauseCase`.
-fn run_auto_pause_case(tk: &mut Tk, alter_sql: &str, check_sql: &str, verify_job: impl Fn(&tidb_model::Job)) {
-    let failpoint_name = "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/WriteToTiKVNotEnoughDiskSpace";
+fn run_auto_pause_case(
+    tk: &mut Tk,
+    alter_sql: &str,
+    check_sql: &str,
+    verify_job: impl Fn(&tidb_model::Job),
+) {
+    let failpoint_name =
+        "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/WriteToTiKVNotEnoughDiskSpace";
     let fp = tidb_failpoint::enable_for_test(failpoint_name, "return()");
     match tk.exec_coded(alter_sql) {
         Ok(_) => panic!("{alter_sql}: expected an error"),
         Err((code, message)) => {
-            assert_eq!(code, tidb_errno::errcode::ErrDDLAutoPausedByKVDiskFull, "unexpected error: {message}");
+            assert_eq!(
+                code,
+                tidb_errno::errcode::ErrDDLAutoPausedByKVDiskFull,
+                "unexpected error: {message}"
+            );
         }
     }
     drop(fp);
@@ -298,7 +349,13 @@ fn run_auto_pause_case(tk: &mut Tk, alter_sql: &str, check_sql: &str, verify_job
     let mut job = tidb_model::Job::default();
     job.decode(rows[0][1].as_bytes()).unwrap();
     assert!(job.is_paused_by_system_for_kv_disk_full(), "job: {job:?}");
-    let reason = job.pause_reason.as_ref().expect("a pause reason").read().message.to_string();
+    let reason = job
+        .pause_reason
+        .as_ref()
+        .expect("a pause reason")
+        .read()
+        .message
+        .to_string();
     assert!(reason.contains("TiKV disk full"), "{reason}");
     assert_eq!(job.error_count, 0);
     verify_job(&job);
@@ -306,7 +363,10 @@ fn run_auto_pause_case(tk: &mut Tk, alter_sql: &str, check_sql: &str, verify_job
     tk.must_exec(&format!("admin resume ddl jobs {job_id}"));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while tk.exec(check_sql).is_err() {
-        assert!(std::time::Instant::now() < deadline, "{check_sql} never succeeded");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{check_sql} never succeeded"
+        );
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
 }
@@ -320,20 +380,30 @@ fn test_add_index_dist_auto_pause_on_kv_disk_full() {
     tk.must_exec("create database test;");
     tk.must_exec("use test;");
     tk.must_exec("set global tidb_enable_dist_task=1;");
-    let _run_step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", |job| {
-        let job = job.downcast_ref::<tidb_model::Job>().unwrap();
-        if job.state == tidb_model::JobState::PAUSING && job.has_pause_reason(tidb_model::job::JOB_PAUSE_REASON_KV_DISK_FULL) {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-        }
-    });
+    let _run_step = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        |job| {
+            let job = job.downcast_ref::<tidb_model::Job>().unwrap();
+            if job.state == tidb_model::JobState::PAUSING
+                && job.has_pause_reason(tidb_model::job::JOB_PAUSE_REASON_KV_DISK_FULL)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        },
+    );
 
     // single add index
     tk.must_exec("drop table if exists t;");
     tk.must_exec("create table t(a int, b int);");
     tk.must_exec("insert into t values (1, 1), (2, 2), (3, 3);");
-    run_auto_pause_case(&mut tk, "alter table t add index idx_b(b);", "admin check index t idx_b;", |job| {
-        assert_eq!(job.type_, tidb_model::ActionType::ACTION_ADD_INDEX);
-    });
+    run_auto_pause_case(
+        &mut tk,
+        "alter table t add index idx_b(b);",
+        "admin check index t idx_b;",
+        |job| {
+            assert_eq!(job.type_, tidb_model::ActionType::ACTION_ADD_INDEX);
+        },
+    );
 
     // multi-schema add index
     tk.must_exec("drop table if exists t_multi;");
@@ -344,14 +414,30 @@ fn test_add_index_dist_auto_pause_on_kv_disk_full() {
         "alter table t_multi add column d int default 0, add index idx_b(b);",
         "admin check index t_multi idx_b;",
         |job| {
-            assert_eq!(job.type_, tidb_model::ActionType::ACTION_MULTI_SCHEMA_CHANGE);
-            let info = job.multi_schema_info.as_ref().expect("multi-schema info").read();
+            assert_eq!(
+                job.type_,
+                tidb_model::ActionType::ACTION_MULTI_SCHEMA_CHANGE
+            );
+            let info = job
+                .multi_schema_info
+                .as_ref()
+                .expect("multi-schema info")
+                .read();
             assert_eq!(info.sub_jobs.len(), 2);
-            assert_eq!(info.sub_jobs.get(0).unwrap().read().type_, tidb_model::ActionType::ACTION_ADD_COLUMN);
-            assert_eq!(info.sub_jobs.get(1).unwrap().read().type_, tidb_model::ActionType::ACTION_ADD_INDEX);
+            assert_eq!(
+                info.sub_jobs.get(0).unwrap().read().type_,
+                tidb_model::ActionType::ACTION_ADD_COLUMN
+            );
+            assert_eq!(
+                info.sub_jobs.get(1).unwrap().read().type_,
+                tidb_model::ActionType::ACTION_ADD_INDEX
+            );
         },
     );
-    assert_eq!(tk.must_query("select d from t_multi order by a;"), vec![vec!["0".to_owned()]; 3]);
+    assert_eq!(
+        tk.must_query("select d from t_multi order by a;"),
+        vec![vec!["0".to_owned()]; 3]
+    );
     tk.must_exec("set global tidb_enable_dist_task=0;");
 }
 
@@ -366,7 +452,9 @@ fn test_add_index_dist_pause_and_resume() {
     tk.must_exec("create database test;");
     tk.must_exec("use test;");
 
-    tk.must_exec("create table t(a bigint auto_random primary key) partition by hash(a) partitions 8;");
+    tk.must_exec(
+        "create table t(a bigint auto_random primary key) partition by hash(a) partitions 8;",
+    );
     for _ in 0..4 {
         tk.must_exec("insert into t values (), (), (), (), (), ()");
     }
@@ -405,10 +493,13 @@ fn test_add_index_dist_pause_and_resume() {
             },
         )
     };
-    let sync_pause = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/syncDDLTaskPause", move |_| {
-        // make sure the task is paused.
-        let _ = sync_tx.send(());
-    });
+    let sync_pause = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/syncDDLTaskPause",
+        move |_| {
+            // make sure the task is paused.
+            let _ = sync_tx.send(());
+        },
+    );
     tk.must_exec("set global tidb_enable_dist_task=1;");
     tk.must_exec("alter table t add index idx1(a);");
     tk.must_exec("admin check table t;");
@@ -418,24 +509,30 @@ fn test_add_index_dist_pause_and_resume() {
     // dist task succeed, job paused and resumed.
     let _schema_synced = {
         let tk1 = std::sync::Arc::clone(&tk1);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", move |job| {
-            if job.downcast_ref::<tidb_model::Job>().unwrap().is_paused() {
-                let mut tk1 = tk1.lock().unwrap();
-                let job_id = only_job_id(&mut tk1);
-                tk1.must_exec(&format!("admin resume ddl jobs {job_id}"));
-            }
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+            move |job| {
+                if job.downcast_ref::<tidb_model::Job>().unwrap().is_paused() {
+                    let mut tk1 = tk1.lock().unwrap();
+                    let job_id = only_job_id(&mut tk1);
+                    tk1.must_exec(&format!("admin resume ddl jobs {job_id}"));
+                }
+            },
+        )
     };
     let once = std::sync::Once::new();
     let pause_after = {
         let tk1 = std::sync::Arc::clone(&tk1);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/pauseAfterDistTaskFinished", move |_| {
-            once.call_once(|| {
-                let mut tk1 = tk1.lock().unwrap();
-                let job_id = only_job_id(&mut tk1);
-                tk1.must_exec(&format!("admin pause ddl jobs {job_id}"));
-            });
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/pauseAfterDistTaskFinished",
+            move |_| {
+                once.call_once(|| {
+                    let mut tk1 = tk1.lock().unwrap();
+                    let job_id = only_job_id(&mut tk1);
+                    tk1.must_exec(&format!("admin pause ddl jobs {job_id}"));
+                });
+            },
+        )
     };
     tk.must_exec("alter table t add index idx3(a);");
     tk.must_exec("admin check table t;");
@@ -451,17 +548,23 @@ fn test_add_index_dist_lock_acquire_failed() {
     let mut tk = store.new_tk();
     tk.must_exec("use test");
     tk.must_exec("set global tidb_enable_dist_task = on;");
-    let retryable_errs = ["requested lease not found", "mvcc: required revision has been compacted"];
+    let retryable_errs = [
+        "requested lease not found",
+        "mvcc: required revision has been compacted",
+    ];
     for err_str in retryable_errs {
         tk.must_exec("drop table if exists t;");
         tk.must_exec("create table t (a int, b int);");
         tk.must_exec("insert into t values (1, 1);");
         let once = std::sync::Once::new();
-        let _fp = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/owner/mockAcquireDistLockFailed", move |err_p| {
-            once.call_once(|| {
-                *err_p.downcast_mut::<Option<String>>().unwrap() = Some(err_str.to_owned());
-            });
-        });
+        let _fp = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/owner/mockAcquireDistLockFailed",
+            move |err_p| {
+                once.call_once(|| {
+                    *err_p.downcast_mut::<Option<String>>().unwrap() = Some(err_str.to_owned());
+                });
+            },
+        );
         tk.must_exec("alter table t add index idx(b);");
     }
     tk.must_exec("set global tidb_enable_dist_task = off;");
@@ -482,15 +585,21 @@ fn test_add_index_schedule_away() {
     // Acquire the job ID.
     let _run_step = {
         let job_id = std::sync::Arc::clone(&job_id);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
-            let job = job.downcast_ref::<tidb_model::Job>().unwrap();
-            if job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX {
-                job_id.store(job.id, std::sync::atomic::Ordering::SeqCst);
-            }
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+            move |job| {
+                let job = job.downcast_ref::<tidb_model::Job>().unwrap();
+                if job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX {
+                    job_id.store(job.id, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        )
     };
     // Do not balance subtasks automatically.
-    let _no_slots = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockNoEnoughSlots", "return");
+    let _no_slots = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockNoEnoughSlots",
+        "return",
+    );
     let (after_cancel_tx, after_cancel) = std::sync::mpsc::sync_channel::<()>(1);
     // Capture the cancel operation from checkBalanceLoop.
     let _after_cancel = tidb_failpoint::enable_call_for_test(
@@ -543,7 +652,8 @@ fn test_add_index_schedule_away() {
                 canceled.lock().unwrap().push((
                     ctx.err().is_some(),
                     cause.is_some_and(|cause| {
-                        cause.downcast_ref::<tidb_gocontext::CtxError>() == Some(&tidb_gocontext::CtxError::Canceled)
+                        cause.downcast_ref::<tidb_gocontext::CtxError>()
+                            == Some(&tidb_gocontext::CtxError::Canceled)
                     }),
                 ));
             }),
@@ -553,7 +663,12 @@ fn test_add_index_schedule_away() {
     assert_ne!(job_id.load(std::sync::atomic::Ordering::SeqCst), 0);
     let canceled = canceled.lock().unwrap();
     assert!(!canceled.is_empty());
-    assert!(canceled.iter().all(|&(err, cause_canceled)| err && cause_canceled), "{canceled:?}");
+    assert!(
+        canceled
+            .iter()
+            .all(|&(err, cause_canceled)| err && cause_canceled),
+        "{canceled:?}"
+    );
     tk.must_exec("set global tidb_enable_dist_task = off;");
 }
 
@@ -561,7 +676,10 @@ fn test_add_index_schedule_away() {
 #[test]
 fn test_add_index_dist_clean_up_block() {
     let restore = tidb_dxf::set_max_concurrent_task_for_test(1);
-    let _num_cpu = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu", "return(1)");
+    let _num_cpu = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu",
+        "return(1)",
+    );
     let (ch_tx, ch) = crossbeam_channel::bounded::<()>(0);
     let _clean_up = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/doCleanupTask",

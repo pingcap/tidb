@@ -142,7 +142,9 @@ pub(crate) fn materialize_generated_for_write_selected(
                 ctx,
                 convert,
             ),
-            None => tidb_table::generated_column::materialize_with(columns, row, false, ctx, convert),
+            None => {
+                tidb_table::generated_column::materialize_with(columns, row, false, ctx, convert)
+            }
         },
     };
     result.map_err(|failure| match failure {
@@ -221,7 +223,8 @@ fn complete_func_index_error(
         .unwrap_or_else(|| "expression_index".to_owned());
     let completed = |code: u16, args: &[FormatArg]| {
         tidb_exprctx::EvalError::Conversion(
-            tidb_dbterror::ErrClass(TerrorClass::Expression).new_std(code)
+            tidb_dbterror::ErrClass(TerrorClass::Expression)
+                .new_std(code)
                 .gen_with_stack_by_args(args),
         )
     };
@@ -248,7 +251,6 @@ fn complete_func_index_error(
         error
     }
 }
-
 
 use tidb_table::column::*;
 
@@ -405,7 +407,14 @@ impl CastCompletion for CastShape {
         column: &str,
         row_index: usize,
     ) -> MysqlError {
-        complete_typed_cast(error, source, field_type, column, row_index, self.error_shape())
+        complete_typed_cast(
+            error,
+            source,
+            field_type,
+            column,
+            row_index,
+            self.error_shape(),
+        )
     }
 
     fn complete_warning(
@@ -416,7 +425,14 @@ impl CastCompletion for CastShape {
         column: &str,
         row_index: usize,
     ) -> MysqlError {
-        complete_typed_cast(error, source, field_type, column, row_index, self.warning_shape())
+        complete_typed_cast(
+            error,
+            source,
+            field_type,
+            column,
+            row_index,
+            self.warning_shape(),
+        )
     }
 
     /// ODKU preserves raw errors but completes warnings using the converted
@@ -476,23 +492,23 @@ fn complete_typed_cast(
             ) =>
         {
             MysqlError::from_terror(
-                &tidb_exeerrors::ERR_TRUNCATE_WRONG_INSERT_VALUE
-                    .gen_with_stack_by_args(&[
-                        tidb_datatype::type_str(field.code()).into(),
-                        datum_error_text(source).into(),
-                        column.into(),
-                        row.into(),
-                    ]),
-            )
-        }
-        1292 if insert => MysqlError::from_terror(
-            &tidb_table::table_errors::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD
-                .gen_with_stack_by_args(&[
+                &tidb_exeerrors::ERR_TRUNCATE_WRONG_INSERT_VALUE.gen_with_stack_by_args(&[
                     tidb_datatype::type_str(field.code()).into(),
                     datum_error_text(source).into(),
                     column.into(),
                     row.into(),
                 ]),
+            )
+        }
+        1292 if insert => MysqlError::from_terror(
+            &tidb_table::table_errors::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD.gen_with_stack_by_args(
+                &[
+                    tidb_datatype::type_str(field.code()).into(),
+                    datum_error_text(source).into(),
+                    column.into(),
+                    row.into(),
+                ],
+            ),
         ),
         _ => MysqlError::from_sql_error(error),
     }
@@ -577,8 +593,8 @@ pub fn cast_value_for_assignment(
 #[cfg(test)]
 mod source_tests {
     use super::*;
+    use tidb_charset::Collation;
     use tidb_datatype::{BinaryLiteral, FieldTypeCode, FieldTypeFlags};
-use tidb_charset::Collation;
 
     #[test]
     fn ordinal_owner_batch_table_callers_keep_json_warning_and_ordinal_value() {
@@ -922,9 +938,14 @@ use tidb_charset::Collation;
         assert!(cast_value(Datum::new_string_datum("test"), &integer, "", &ctx, false).is_err());
 
         let plain_string = FieldType::new(FieldTypeCode::String);
-        assert!(
-            cast_value(Datum::new_string_datum("test"), &plain_string, "", &ctx, false).is_ok()
-        );
+        assert!(cast_value(
+            Datum::new_string_datum("test"),
+            &plain_string,
+            "",
+            &ctx,
+            false
+        )
+        .is_ok());
 
         let utf8 = FieldType::new(FieldTypeCode::String).with_charset_name("utf8");
         let mb4_rune = Datum::new_bytes_datum([0xf0, 0x9f, 0x8c, 0x80]);
@@ -1083,17 +1104,21 @@ pub(crate) fn update_generated_offsets(
         .collect();
     let infos: Vec<_> = columns.iter().map(|column| column.info.clone()).collect();
     let listed = if on_duplicate {
-        tidb_planner::plan_builder::generated_assignments::on_duplicate_generated_columns(&infos, &names)
+        tidb_planner::plan_builder::generated_assignments::on_duplicate_generated_columns(
+            &infos, &names,
+        )
     } else {
-        tidb_planner::plan_builder::generated_assignments::update_list_generated_columns(&infos, &names)
+        tidb_planner::plan_builder::generated_assignments::update_list_generated_columns(
+            &infos, &names,
+        )
     };
     columns
         .iter()
         .enumerate()
         .filter(|(_, column)| {
-            listed
-                .iter()
-                .any(|name| tidb_hack::GoCaseCompare::go_lower_eq(name.as_str(), column.read().name.original()))
+            listed.iter().any(|name| {
+                tidb_hack::GoCaseCompare::go_lower_eq(name.as_str(), column.read().name.original())
+            })
         })
         .map(|(offset, _)| offset)
         .collect()

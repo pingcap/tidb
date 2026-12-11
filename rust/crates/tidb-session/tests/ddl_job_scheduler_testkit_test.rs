@@ -42,7 +42,9 @@ fn test_ddl_scheduling() {
         "ALTER TABLE e EXCHANGE PARTITION p1 WITH TABLE e3;",
     ];
 
-    let sessions = Mutex::new(Some((0..ddl_jobs.len()).map(|_| tk.new_tk()).collect::<Vec<_>>()));
+    let sessions = Mutex::new(Some(
+        (0..ddl_jobs.len()).map(|_| tk.new_tk()).collect::<Vec<_>>(),
+    ));
     let counter = Mutex::new(tk.new_tk());
     let runs = Arc::new(Mutex::new(Vec::new()));
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
@@ -63,7 +65,10 @@ fn test_ddl_scheduling() {
                 }));
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(100));
-                    let jobs = counter.lock().unwrap().must_query("select count(*) from mysql.tidb_ddl_job");
+                    let jobs = counter
+                        .lock()
+                        .unwrap()
+                        .must_query("select count(*) from mysql.tidb_ddl_job");
                     if jobs.rows()[0][0] == (i + 1).to_string() {
                         break;
                     }
@@ -75,13 +80,24 @@ fn test_ddl_scheduling() {
 
     let record = Arc::new(Mutex::new(Vec::new()));
     let recorded = record.clone();
-    let _delivery = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeDeliveryJob", move |job| {
-        // Record the job schedule order.
-        recorded.lock().unwrap().push(job.downcast_mut::<tidb_model::Job>().unwrap().id);
-    });
-    let _run_time = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockRunJobTime", "return(true)");
+    let _delivery = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeDeliveryJob",
+        move |job| {
+            // Record the job schedule order.
+            recorded
+                .lock()
+                .unwrap()
+                .push(job.downcast_mut::<tidb_model::Job>().unwrap().id);
+        },
+    );
+    let _run_time = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockRunJobTime",
+        "return(true)",
+    );
 
-    done_rx.recv_timeout(std::time::Duration::from_secs(300)).expect("every job is submitted");
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(300))
+        .expect("every job is submitted");
     for run in std::mem::take(&mut *runs.lock().unwrap()) {
         run.join().unwrap();
     }

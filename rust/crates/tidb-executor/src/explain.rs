@@ -18,102 +18,26 @@
 //! `EXPLAIN ANALYZE` attaches row counters while draining that executor tree;
 //! plain `EXPLAIN` only renders it and never executes the target statement.
 
-
 mod exec;
 pub use exec::*;
-use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_planner::explain::{
     Explain as PlannerExplain, ExplainContext as PlannerExplainContext, ExplainOperator,
 };
+use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 
 use tidb_planner::find_best_task::coster::Ver2Coster;
 
-use crate::driver::{run_delete_stmt_with_physical, run_insert_stmt_with_physical_and_visits, run_update_stmt_with_physical, DriverError, SelectMeta};
+use crate::driver::{
+    run_delete_stmt_with_physical, run_insert_stmt_with_physical_and_visits,
+    run_update_stmt_with_physical, DriverError, SelectMeta,
+};
 use tidb_infoschema::SessionExtendedInfoSchema;
-use tidb_sessionctx::explain_format::ExplainFormat;
 #[allow(unused_imports)]
 use tidb_planner::flat_plan::*;
 pub use tidb_planner::flat_plan::{brief_binary_plan, normalize_flat_plan};
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+use tidb_sessionctx::explain_format::ExplainFormat;
 
 /// The plan-derived fields Go publishes while the ordinary executor is
 /// constructed.
@@ -184,30 +108,33 @@ fn plan_encodings(
 /// its foreign-key checks and cascades) gets the failpoint's row count. Go
 /// sets it on the plans themselves, so the binary plan carries it too.
 fn mock_plan_row_count(physical: &PhysicalPlan, roots: &mut [ExplainOperator]) {
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/mockPlanRowCount", |value| {
-        fn set(operator: &mut ExplainOperator, rows: f64) {
-            operator.estimated_rows = Some(rows);
-            for child in &mut operator.children {
-                set(child, rows);
-            }
-        }
-        let rows = value.int() as f64;
-        let Some(main) = roots.first_mut() else {
-            return;
-        };
-        match physical {
-            PhysicalPlan::Dml(_) => {
-                for child in main
-                    .children
-                    .iter_mut()
-                    .take_while(|child| !child.operator.starts_with("Foreign_Key_"))
-                {
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/planner/core/mockPlanRowCount",
+        |value| {
+            fn set(operator: &mut ExplainOperator, rows: f64) {
+                operator.estimated_rows = Some(rows);
+                for child in &mut operator.children {
                     set(child, rows);
                 }
             }
-            _ => set(main, rows),
-        }
-    });
+            let rows = value.int() as f64;
+            let Some(main) = roots.first_mut() else {
+                return;
+            };
+            match physical {
+                PhysicalPlan::Dml(_) => {
+                    for child in main
+                        .children
+                        .iter_mut()
+                        .take_while(|child| !child.operator.starts_with("Foreign_Key_"))
+                    {
+                        set(child, rows);
+                    }
+                }
+                _ => set(main, rows),
+            }
+        },
+    );
 }
 
 /// Derives and publishes the process-info fields for `physical`, rendering
@@ -225,12 +152,8 @@ pub fn publish_physical_process_info(
     let Some(execution_started) = ctx.begin_physical_process_info() else {
         return Ok(());
     };
-    let plan = process_plan_info_with_brief(
-        ctx,
-        physical,
-        catalog,
-        ctx.publishes_brief_binary_plan(),
-    );
+    let plan =
+        process_plan_info_with_brief(ctx, physical, catalog, ctx.publishes_brief_binary_plan());
     ctx.check_runaway_before_executor(&plan.plan_digest)?;
     ctx.finish_physical_process_info(plan, Some(execution_started));
     Ok(())
@@ -269,50 +192,55 @@ pub fn process_plan_info_with_brief(
         }
         _ => physical,
     };
-    let mut info = crate::ProcessPlanInfo {
-        // The process list reads the brief binary plan while the statement
-        // runs (Go `SetProcessInfo` before `ExecStmt.Exec`).
-        brief_binary_plan: if with_brief {
-            brief_binary_plan(statement_context, physical, catalog)
-        } else {
-            String::new()
-        },
-        brief_plan_source: with_brief.then(|| {
-            let ctx = statement_context.clone().without_process_plan_info();
-            let catalog = catalog.clone();
-            let plan = std::sync::Arc::clone(&stored);
-            tidb_stmtctx::BriefPlanSource(std::sync::Arc::new(move || {
-                brief_binary_plan(&ctx, &plan, &catalog)
-            }))
-        }),
-        normalized_plan,
-        plan_digest,
-        plan_hints: tidb_planner::plan_hint::gen_hints_from_physical_plan(
-            physical,
-            &CatalogHints(catalog),
-            &statement_context.block_as_names(),
-        ),
-        is_fast_plan: matches!(
-            fast_candidate,
-            PhysicalPlan::PointGet(_) | PhysicalPlan::TableDual(_)
-        ),
-        // Go `runStmt`: a binary-protocol EXECUTE's `currentPlan` is nil, so
-        // its process info publishes no plan.
-        stmt_plan: Some(crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
-        plan: with_brief.then(|| crate::StoredPlan::new(stored)),
-        // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`.
-        runtime_stats_coll: statement_context
-            .executor_runtime_stats_source()
-            .filter(|_| with_brief)
-            .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))),
-        stmt_runtime_stats_coll: statement_context
-            .executor_runtime_stats_source()
-            .map(|source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))),
-        statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(statement_context.statement_memory()))),
-        plan_source: Some(plan_source),
-        in_execute: statement_context.in_execute(),
-        ..crate::ProcessPlanInfo::default()
-    };
+    let mut info =
+        crate::ProcessPlanInfo {
+            // The process list reads the brief binary plan while the statement
+            // runs (Go `SetProcessInfo` before `ExecStmt.Exec`).
+            brief_binary_plan: if with_brief {
+                brief_binary_plan(statement_context, physical, catalog)
+            } else {
+                String::new()
+            },
+            brief_plan_source: with_brief.then(|| {
+                let ctx = statement_context.clone().without_process_plan_info();
+                let catalog = catalog.clone();
+                let plan = std::sync::Arc::clone(&stored);
+                tidb_stmtctx::BriefPlanSource(std::sync::Arc::new(move || {
+                    brief_binary_plan(&ctx, &plan, &catalog)
+                }))
+            }),
+            normalized_plan,
+            plan_digest,
+            plan_hints: tidb_planner::plan_hint::gen_hints_from_physical_plan(
+                physical,
+                &CatalogHints(catalog),
+                &statement_context.block_as_names(),
+            ),
+            is_fast_plan: matches!(
+                fast_candidate,
+                PhysicalPlan::PointGet(_) | PhysicalPlan::TableDual(_)
+            ),
+            // Go `runStmt`: a binary-protocol EXECUTE's `currentPlan` is nil, so
+            // its process info publishes no plan.
+            stmt_plan: Some(crate::StoredPlan::new(std::sync::Arc::clone(&stored))),
+            plan: with_brief.then(|| crate::StoredPlan::new(stored)),
+            // Go `SetProcessInfo`'s `RuntimeStatsColl: sc.RuntimeStatsColl`.
+            runtime_stats_coll: statement_context
+                .executor_runtime_stats_source()
+                .filter(|_| with_brief)
+                .map(|source| {
+                    crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source)))
+                }),
+            stmt_runtime_stats_coll: statement_context.executor_runtime_stats_source().map(
+                |source| crate::StoredPlan::new(std::sync::Arc::new(std::sync::Arc::clone(source))),
+            ),
+            statement_memory: Some(crate::StoredPlan::new(std::sync::Arc::new(
+                statement_context.statement_memory(),
+            ))),
+            plan_source: Some(plan_source),
+            in_execute: statement_context.in_execute(),
+            ..crate::ProcessPlanInfo::default()
+        };
     collect_executor_process_fields(
         physical,
         catalog,
@@ -322,8 +250,6 @@ pub fn process_plan_info_with_brief(
     collect_stats_info(physical, statement_context, catalog, &mut info.stats_info);
     info
 }
-
-
 
 /// Go `ExplainExec.executeAnalyzeExec`'s `RegisterStats(targetPlan.ID(),
 /// ruRuntimeStats)`: the statement's RU, registered on the analyzed plan
@@ -345,7 +271,9 @@ pub(crate) fn register_ru_runtime_stats(statement_context: &crate::StmtContext, 
         if tidb_topsql_stmtstats::bound_ru_version() != tidb_pd_client::rm_client::RuVersion::V2 {
             source.register_stats(
                 plan_id,
-                Box::new(tidb_execdetails::runtime_stats::RuRuntimeStats { ru_details: Some(ru_details.cloned()) }),
+                Box::new(tidb_execdetails::runtime_stats::RuRuntimeStats {
+                    ru_details: Some(ru_details.cloned()),
+                }),
             );
         }
     }
@@ -366,38 +294,42 @@ fn explain_ru_rows(
     let source = statement_context.executor_runtime_stats_source();
     // Go: without a collector nothing is registered, and RenderResult falls
     // back to the legacy rendering.
-    let ru_result = source.and_then(|source| source.runtime_stats_coll()).map(|coll| {
-        let setup = crate::statement_ru_result::StatementRuCalculationSetup {
-            // Go `statementRUFrontendCompileBytes` of the EXPLAIN statement:
-            // its normalized SQL without the `explain analyze format = ?`
-            // prefix. RU EXPLAIN never runs a cached plan.
-            frontend_compile_bytes: crate::statement_ru_result::statement_ru_frontend_compile_bytes(
-                false,
-                statement_context.normalized_sql(),
-                "",
-            ),
-            full_report: false,
-        };
-        let metrics = statement_context.ruv2_metrics();
-        // Go `SyncRUV2MetricsFromContext(ctx)`.
-        if let Some(metrics) = metrics {
-            tidb_execdetails::ruv2_metrics::sync_ruv_2_metrics_from_ru_details(
-                Some(metrics.as_ref()),
-                statement_context.ru_details().as_deref(),
-            );
-        }
-        let (_, result, _) = crate::statement_ru_plan_walk::calculate_statement_ru_with_operators(
-            &flat,
-            crate::statement_ru_plan_walk::classify_statement_ru_plan(physical, ""),
-            Some(coll),
-            metrics.map(std::convert::AsRef::as_ref),
-            writes,
-            setup,
-            // Go `err == nil`: the analyzed statement ran to completion.
-            true,
-        );
-        result
-    });
+    let ru_result = source
+        .and_then(|source| source.runtime_stats_coll())
+        .map(|coll| {
+            let setup = crate::statement_ru_result::StatementRuCalculationSetup {
+                // Go `statementRUFrontendCompileBytes` of the EXPLAIN statement:
+                // its normalized SQL without the `explain analyze format = ?`
+                // prefix. RU EXPLAIN never runs a cached plan.
+                frontend_compile_bytes:
+                    crate::statement_ru_result::statement_ru_frontend_compile_bytes(
+                        false,
+                        statement_context.normalized_sql(),
+                        "",
+                    ),
+                full_report: false,
+            };
+            let metrics = statement_context.ruv2_metrics();
+            // Go `SyncRUV2MetricsFromContext(ctx)`.
+            if let Some(metrics) = metrics {
+                tidb_execdetails::ruv2_metrics::sync_ruv_2_metrics_from_ru_details(
+                    Some(metrics.as_ref()),
+                    statement_context.ru_details().as_deref(),
+                );
+            }
+            let (_, result, _) =
+                crate::statement_ru_plan_walk::calculate_statement_ru_with_operators(
+                    &flat,
+                    crate::statement_ru_plan_walk::classify_statement_ru_plan(physical, ""),
+                    Some(coll),
+                    metrics.map(std::convert::AsRef::as_ref),
+                    writes,
+                    setup,
+                    // Go `err == nil`: the analyzed statement ran to completion.
+                    true,
+                );
+            result
+        });
     let rows = tidb_planner::common_plans::explain_ru_format_rows(
         statement_context,
         &flat,
@@ -409,7 +341,9 @@ fn explain_ru_rows(
             .iter()
             .map(|name| ((*name).to_owned(), field_type.clone()))
             .collect(),
-        rows.iter().map(|row| row.iter().map(|value| text(value)).collect()).collect(),
+        rows.iter()
+            .map(|row| row.iter().map(|value| text(value)).collect())
+            .collect(),
     )
 }
 
@@ -484,11 +418,7 @@ fn render_physical_plan(
         ));
     }
     let ignore_explain_id_suffix = matches!(format, ExplainFormat::Brief | ExplainFormat::PlanTree);
-    let coster = (matches!(
-        format,
-        ExplainFormat::Verbose | ExplainFormat::CostTrace
-    ))
-    .then(|| {
+    let coster = (matches!(format, ExplainFormat::Verbose | ExplainFormat::CostTrace)).then(|| {
         let coster = Ver2Coster::from_env(statement_context.optimizer_cost_env())
             .with_scan_penalty_vars(
                 statement_context.allow_prefer_range_scan(),
@@ -547,12 +477,6 @@ fn render_physical_plan(
     Ok((columns, rows))
 }
 
-
-
-
-
-
-
 /// go `Explain.prepareDotInfo` (`pkg/planner/core/common_plans.go:1341`): the
 /// plan rendered as one GraphViz `digraph` document in a single TEXT cell.
 /// Each task opens a `cluster<N>` subgraph labelled with its task type, then
@@ -609,7 +533,16 @@ fn render_built_plan(
     // is published (and runaway-checked) before the executor is built.
     publish_physical_process_info(ctx, physical, catalog)?;
     crate::driver::physical_builder::build_for_explain(physical, catalog, ctx)?;
-    render_physical_plan(ctx, ctx, physical, catalog, format, false, false, scalar_subqueries)
+    render_physical_plan(
+        ctx,
+        ctx,
+        physical,
+        catalog,
+        format,
+        false,
+        false,
+        scalar_subqueries,
+    )
 }
 
 fn render_physical_query(
@@ -659,10 +592,11 @@ pub fn explain_mview_complete_delta_apply(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<SelectMeta, DriverError> {
-    let mut physical = plan
-        .root
-        .clone()
-        .ok_or_else(|| DriverError::from(tidb_terror::MysqlError::unknown("MViewCompleteDeltaApply: the plan is not optimized")))?;
+    let mut physical = plan.root.clone().ok_or_else(|| {
+        DriverError::from(tidb_terror::MysqlError::unknown(
+            "MViewCompleteDeltaApply: the plan is not optimized",
+        ))
+    })?;
     crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     render_built_plan(ctx, &physical, catalog, format, &[])
 }
@@ -676,7 +610,9 @@ pub fn explain_mview_delta_merge(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<SelectMeta, DriverError> {
-    let mut physical = crate::driver::mview_delta_merge::planned(plan)?.root.clone();
+    let mut physical = crate::driver::mview_delta_merge::planned(plan)?
+        .root
+        .clone();
     crate::driver::physical_builder::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
     render_built_plan(ctx, &physical, catalog, format, &[])
 }
@@ -732,22 +668,6 @@ pub fn explain_ddl_plan(
     format: ExplainFormat,
     analyze: bool,
 ) -> Result<SelectMeta, DriverError> {
-    let explain = PlannerExplain::new(planner_explain_format(format), analyze, ExplainOperator::new(String::new(), 0));
-    let schema = explain
-        .prepare_schema(&mut PlannerExplainContext::default())
-        .map_err(|error| DriverError::unsupported(error.to_string()))?;
-    let field_type = FieldType::new(FieldTypeCode::VarString);
-    let columns = schema.field_names.into_iter().map(|name| (name.to_owned(), field_type.clone())).collect();
-    let rows = match format {
-        ExplainFormat::Hint => vec![vec![text(&tidb_hint::restore_optimizer_hints(statement_context.explain_table_hints()))]],
-        ExplainFormat::Binary => vec![vec![text("")]],
-        ExplainFormat::TidbJson => vec![vec![text("null\n")]],
-        _ => Vec::new(),
-    };
-    Ok((columns, rows))
-}
-
-fn explain_field_types(format: ExplainFormat, analyze: bool) -> Result<Vec<FieldType>, DriverError> {
     let explain = PlannerExplain::new(
         planner_explain_format(format),
         analyze,
@@ -756,7 +676,39 @@ fn explain_field_types(format: ExplainFormat, analyze: bool) -> Result<Vec<Field
     let schema = explain
         .prepare_schema(&mut PlannerExplainContext::default())
         .map_err(|error| DriverError::unsupported(error.to_string()))?;
-    Ok(vec![FieldType::new(FieldTypeCode::VarString); schema.field_names.len()])
+    let field_type = FieldType::new(FieldTypeCode::VarString);
+    let columns = schema
+        .field_names
+        .into_iter()
+        .map(|name| (name.to_owned(), field_type.clone()))
+        .collect();
+    let rows = match format {
+        ExplainFormat::Hint => vec![vec![text(&tidb_hint::restore_optimizer_hints(
+            statement_context.explain_table_hints(),
+        ))]],
+        ExplainFormat::Binary => vec![vec![text("")]],
+        ExplainFormat::TidbJson => vec![vec![text("null\n")]],
+        _ => Vec::new(),
+    };
+    Ok((columns, rows))
+}
+
+fn explain_field_types(
+    format: ExplainFormat,
+    analyze: bool,
+) -> Result<Vec<FieldType>, DriverError> {
+    let explain = PlannerExplain::new(
+        planner_explain_format(format),
+        analyze,
+        ExplainOperator::new(String::new(), 0),
+    );
+    let schema = explain
+        .prepare_schema(&mut PlannerExplainContext::default())
+        .map_err(|error| DriverError::unsupported(error.to_string()))?;
+    Ok(vec![
+        FieldType::new(FieldTypeCode::VarString);
+        schema.field_names.len()
+    ])
 }
 
 /// # Errors
@@ -801,12 +753,11 @@ pub(crate) fn explain_analyze_context(ctx: &crate::StmtContext) -> crate::StmtCo
         return ctx.clone();
     }
     let coll = std::sync::Arc::new(tidb_execdetails::runtime_stats::RuntimeStatsColl::new(None));
-    let sink: std::sync::Arc<dyn crate::CopResponseSink> = std::sync::Arc::new(
-        crate::statement_cop_stats::RuntimeStatsCollSink::new(
+    let sink: std::sync::Arc<dyn crate::CopResponseSink> =
+        std::sync::Arc::new(crate::statement_cop_stats::RuntimeStatsCollSink::new(
             std::sync::Arc::clone(&coll),
             ctx.cop_response_sink(),
-        ),
-    );
+        ));
     ctx.clone()
         .with_executor_runtime_stats_source(Some(coll))
         .with_cop_response_sink(Some(sink))
@@ -870,9 +821,6 @@ pub fn query_plan_cost(
         ctx,
     )
 }
-
-
-
 
 /// Plain `EXPLAIN` over a supported set operation.
 pub fn explain_set_opr_stmt(
@@ -991,7 +939,10 @@ impl AnalyzedWrite {
     ///
     /// # Errors
     /// A plan that does not render.
-    pub fn render(self, commit_details: Option<&tidb_execdetails::exec_details::CommitDetails>) -> Result<SelectMeta, DriverError> {
+    pub fn render(
+        self,
+        commit_details: Option<&tidb_execdetails::exec_details::CommitDetails>,
+    ) -> Result<SelectMeta, DriverError> {
         register_ru_runtime_stats(&self.ctx, i64::from(self.physical.id()));
         if matches!(self.format, ExplainFormat::Ru) {
             // Go `snapshotStatementRUWrites(StmtCtx...CommitDetail)`: the
@@ -1070,18 +1021,21 @@ pub fn explain_update_stmt(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<SelectMeta, DriverError> {
-    if let Some((physical, scalar_subqueries)) = crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Update(update),
+    if let Some((physical, scalar_subqueries)) = crate::driver::multi_dml_explain_plan(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        crate::driver::MultiDmlRef::Update(update),
         catalog,
         current_db,
         ctx,
     )? {
         return render_built_plan(ctx, &physical, catalog, format, &scalar_subqueries);
     }
-    let source = crate::driver::update_source_query(update).ok_or_else(|| {
-        DriverError::unsupported("UPDATE has no single-table source")
-    })?;
+    let source = crate::driver::update_source_query(update)
+        .ok_or_else(|| DriverError::unsupported("UPDATE has no single-table source"))?;
     let fk_spec = crate::driver::build_tbl_2_update_columns(update, current_db)?;
-    let (physical, scalar_subqueries) = crate::driver::physical_dml_plan_and_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), "Update",
+    let (physical, scalar_subqueries) = crate::driver::physical_dml_plan_and_scalar_subqueries(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        "Update",
         Some(&source),
         crate::driver::MultiDmlRef::Update(update),
         catalog,
@@ -1101,18 +1055,21 @@ pub fn explain_delete_stmt(
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<SelectMeta, DriverError> {
-    if let Some((physical, scalar_subqueries)) = crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Delete(delete),
+    if let Some((physical, scalar_subqueries)) = crate::driver::multi_dml_explain_plan(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        crate::driver::MultiDmlRef::Delete(delete),
         catalog,
         current_db,
         ctx,
     )? {
         return render_built_plan(ctx, &physical, catalog, format, &scalar_subqueries);
     }
-    let source = crate::driver::delete_source_query(delete).ok_or_else(|| {
-        DriverError::unsupported("DELETE has no single-table source")
-    })?;
+    let source = crate::driver::delete_source_query(delete)
+        .ok_or_else(|| DriverError::unsupported("DELETE has no single-table source"))?;
     let fk_spec = crate::driver::fk_spec_for_delete(delete, current_db)?;
-    let (physical, scalar_subqueries) = crate::driver::physical_dml_plan_and_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), "Delete",
+    let (physical, scalar_subqueries) = crate::driver::physical_dml_plan_and_scalar_subqueries(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        "Delete",
         Some(&source),
         crate::driver::MultiDmlRef::Delete(delete),
         catalog,
@@ -1140,17 +1097,20 @@ pub fn explain_analyze_update_stmt(
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    let (mut physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Update(update),
+    let (mut physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        crate::driver::MultiDmlRef::Update(update),
         catalog,
         current_db,
         ctx,
     )? {
         Some(planned) => planned,
         None => {
-            let source = crate::driver::update_source_query(update).ok_or_else(|| {
-                DriverError::unsupported("UPDATE has no single-table source")
-            })?;
-            crate::driver::physical_dml_plan_and_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), "Update",
+            let source = crate::driver::update_source_query(update)
+                .ok_or_else(|| DriverError::unsupported("UPDATE has no single-table source"))?;
+            crate::driver::physical_dml_plan_and_scalar_subqueries(
+                &crate::driver::planner_bridge::driver_hooks(catalog),
+                "Update",
                 Some(&source),
                 crate::driver::MultiDmlRef::Update(update),
                 catalog,
@@ -1161,13 +1121,7 @@ pub fn explain_analyze_update_stmt(
         }
     };
     // The writes add their affected rows to the statement (Go `AddAffectedRows`).
-    run_update_stmt_with_physical(
-        update,
-        catalog,
-        current_db,
-        ctx,
-        Some(&mut physical),
-    )?;
+    run_update_stmt_with_physical(update, catalog, current_db, ctx, Some(&mut physical))?;
     // The write ran and closed (Go `handleNoDelayExecutor`).
     Ok(AnalyzedWrite {
         ctx: analyzed.clone(),
@@ -1189,17 +1143,20 @@ pub fn explain_analyze_delete_stmt(
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    let (mut physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(&crate::driver::planner_bridge::driver_hooks(catalog), crate::driver::MultiDmlRef::Delete(delete),
+    let (mut physical, scalar_subqueries) = match crate::driver::multi_dml_explain_plan(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        crate::driver::MultiDmlRef::Delete(delete),
         catalog,
         current_db,
         ctx,
     )? {
         Some(planned) => planned,
         None => {
-            let source = crate::driver::delete_source_query(delete).ok_or_else(|| {
-                DriverError::unsupported("DELETE has no single-table source")
-            })?;
-            crate::driver::physical_dml_plan_and_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), "Delete",
+            let source = crate::driver::delete_source_query(delete)
+                .ok_or_else(|| DriverError::unsupported("DELETE has no single-table source"))?;
+            crate::driver::physical_dml_plan_and_scalar_subqueries(
+                &crate::driver::planner_bridge::driver_hooks(catalog),
+                "Delete",
                 Some(&source),
                 crate::driver::MultiDmlRef::Delete(delete),
                 catalog,
@@ -1210,13 +1167,7 @@ pub fn explain_analyze_delete_stmt(
         }
     };
     // The writes add their affected rows to the statement (Go `AddAffectedRows`).
-    run_delete_stmt_with_physical(
-        delete,
-        catalog,
-        current_db,
-        ctx,
-        Some(&mut physical),
-    )?;
+    run_delete_stmt_with_physical(delete, catalog, current_db, ctx, Some(&mut physical))?;
     // The write ran and closed (Go `handleNoDelayExecutor`).
     Ok(AnalyzedWrite {
         ctx: analyzed.clone(),
@@ -1240,7 +1191,13 @@ pub fn gen_brief_plan(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<(String, String, Vec<Vec<String>>), DriverError> {
-    tidb_planner::optimize::gen_brief_plan(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx)
+    tidb_planner::optimize::gen_brief_plan(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        query,
+        catalog,
+        current_db,
+        ctx,
+    )
 }
 
 /// Go `calculatePlanDigestFunc` (`pkg/planner/optimize.go`): the digest of
@@ -1251,7 +1208,13 @@ pub fn calculate_plan_digest(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<String, DriverError> {
-    tidb_planner::optimize::calculate_plan_digest(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx)
+    tidb_planner::optimize::calculate_plan_digest(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        query,
+        catalog,
+        current_db,
+        ctx,
+    )
 }
 
 /// Go `recordRelevantOptVarsAndFixes` (`pkg/planner/optimize.go`): the
@@ -1262,5 +1225,11 @@ pub fn record_relevant_opt_vars_and_fixes(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<(Vec<String>, Vec<u64>), DriverError> {
-    tidb_planner::optimize::record_relevant_opt_vars_and_fixes(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx)
+    tidb_planner::optimize::record_relevant_opt_vars_and_fixes(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        query,
+        catalog,
+        current_db,
+        ctx,
+    )
 }

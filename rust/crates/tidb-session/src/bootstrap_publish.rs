@@ -21,10 +21,10 @@
 use std::time::Duration;
 
 use crate::mysql_bootstrap::{get_ddl_table_version, BootstrapEnvironment, BootstrapLayout};
-use tidb_ddl::pre_split::BootstrapSplits;
 use tidb_datatype::current_time::utc_now_timestamp;
-use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
+use tidb_ddl::pre_split::BootstrapSplits;
 use tidb_ddl::real_tikv_ddl::{notify_schema_version, SchemaVersionNotifier};
+use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
 use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
 use tidb_timeutil::infer_system_tz;
 
@@ -61,7 +61,10 @@ fn layout_from_test_environment() -> Option<BootstrapLayout> {
     if !cfg!(debug_assertions) {
         return None;
     }
-    match std::env::var("TIDB_RS_TEST_BOOTSTRAP_LAYOUT").ok()?.as_str() {
+    match std::env::var("TIDB_RS_TEST_BOOTSTRAP_LAYOUT")
+        .ok()?
+        .as_str()
+    {
         "nextgen" => Some(BootstrapLayout::NextGen),
         "classic" => Some(BootstrapLayout::Classic),
         _ => None,
@@ -73,7 +76,8 @@ pub fn publish_bootstrap<S: StoreClient>(
     opener: &RealOptimisticTransactionOpener<S>,
     timeout: Duration,
 ) -> Result<(u64, i64), String> {
-    publish_bootstrap_with_splits(opener, timeout).map(|(commit_ts, version, _)| (commit_ts, version))
+    publish_bootstrap_with_splits(opener, timeout)
+        .map(|(commit_ts, version, _)| (commit_ts, version))
 }
 
 /// [`publish_bootstrap`], also naming the region splits the new tables owe
@@ -83,8 +87,13 @@ pub fn publish_bootstrap_with_splits<S: StoreClient>(
     opener: &RealOptimisticTransactionOpener<S>,
     timeout: Duration,
 ) -> Result<(u64, i64, BootstrapSplits), String> {
-    publish_bootstrap_with_effects(opener, timeout)
-        .map(|published| (published.commit_ts, published.schema_version, published.splits))
+    publish_bootstrap_with_effects(opener, timeout).map(|published| {
+        (
+            published.commit_ts,
+            published.schema_version,
+            published.splits,
+        )
+    })
 }
 
 /// What a published bootstrap left outside its own transaction: the region
@@ -134,9 +143,13 @@ pub fn init_system_tables<S: StoreClient>(
     let layout = layout();
     let mut global_batches = Vec::new();
     if layout == BootstrapLayout::NextGen {
-        global_batches.extend(crate::mysql_bootstrap::bootstrap_next_gen_schemas(opener, timeout)?);
+        global_batches.extend(crate::mysql_bootstrap::bootstrap_next_gen_schemas(
+            opener, timeout,
+        )?);
     }
-    global_batches.extend(crate::mysql_bootstrap::init_ddl_tables(opener, timeout, layout)?);
+    global_batches.extend(crate::mysql_bootstrap::init_ddl_tables(
+        opener, timeout, layout,
+    )?);
     Ok(BootstrapSplits {
         global_batches,
         table_ids: Vec::new(),
@@ -158,28 +171,36 @@ fn publish<S: StoreClient>(
         ddl_table_version: 0,
     };
     let mut transaction = opener.begin().map_err(|error| error.to_string())?;
-    environment.ddl_table_version = get_ddl_table_version(
-        &mut TransactionMetaSnapshot::new(&mut transaction, timeout),
-    ).map_err(|error| error.to_string())?;
-    let _ = transaction.rollback_statement_and_txn(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0);
-    let (write, bootstrap_pool) = crate::mysql_bootstrap::jobs::execute_on(opener, timeout, &environment, layout(), domain)
-        .map_err(|error| error.to_string())?;
+    environment.ddl_table_version =
+        get_ddl_table_version(&mut TransactionMetaSnapshot::new(&mut transaction, timeout))
+            .map_err(|error| error.to_string())?;
+    let _ = transaction.rollback_statement_and_txn(
+        &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0,
+    );
+    let (write, bootstrap_pool) =
+        crate::mysql_bootstrap::jobs::execute_on(opener, timeout, &environment, layout(), domain)
+            .map_err(|error| error.to_string())?;
     let mut transaction = opener.begin().map_err(|error| error.to_string())?;
     let schema_version = write.schema_version;
     let splits = write.splits.clone();
     // The DML commit starts after all DDL jobs have completed.
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0;
+    let call =
+        tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0;
     let resource_group_update = write.resource_group_update.clone();
     // Go `ToSQLError` of the commit's error, as `bootstrap(s)` reports it.
-    transaction.stage_mutations(write.mutations).map_err(|error| error.to_string())?;
-    let commit_ts = transaction
-        .commit(&call)
-        .map_err(|error| tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error).message)?;
+    transaction
+        .stage_mutations(write.mutations)
+        .map_err(|error| error.to_string())?;
+    let commit_ts = transaction.commit(&call).map_err(|error| {
+        tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error).message
+    })?;
     // Go `bootstrap(s)`'s `doDMLWorks(s)` on the bootstrap domain the DDL ran
     // on; a caller that brought its own domain runs it on that domain's
     // session itself.
     if let Some(pool) = bootstrap_pool {
-        let bootstrap_domain = pool.store_domain().ok_or_else(|| "the bootstrap pool has no domain".to_owned())?;
+        let bootstrap_domain = pool
+            .store_domain()
+            .ok_or_else(|| "the bootstrap pool has no domain".to_owned())?;
         crate::domain::cluster_session_node::do_dml_works(
             &bootstrap_domain,
             &crate::bootstrap::TxnUpgradeStore::new(opener, timeout),
@@ -234,33 +255,69 @@ mod tests {
         // before BootstrapSession; tests/integrationtest/config.toml uses it.
         let restore_config = tidb_config::config_tree::config::restore_func();
         tidb_config::config_tree::config::update_global(|config| config.lease = "0".to_owned());
-        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
         use std::time::Duration;
         use tidb_ddl_build::session_pool::DdlSessionPool;
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         let refreshes = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&refreshes);
         let _refresh = tidb_failpoint::enable_call_for_test(
-            "github.com/pingcap/tidb/pkg/ddl/mockGetJobByIDFail", move |arg| {
+            "github.com/pingcap/tidb/pkg/ddl/mockGetJobByIDFail",
+            move |arg| {
                 if observed.fetch_add(1, Ordering::SeqCst) == 0 {
-                    *arg.downcast_mut::<Option<tidb_ddl_systable::SystemTableManagerError>>().unwrap() =
-                        Some(tidb_ddl_systable::SystemTableManagerError::Sql("mock get job by ID failed".to_owned()));
+                    *arg.downcast_mut::<Option<tidb_ddl_systable::SystemTableManagerError>>()
+                        .unwrap() = Some(tidb_ddl_systable::SystemTableManagerError::Sql(
+                        "mock get job by ID failed".to_owned(),
+                    ));
                 }
             },
         );
         super::publish_bootstrap(&opener, Duration::from_secs(20)).unwrap();
-        assert!(refreshes.load(Ordering::SeqCst) >= 2, "bootstrap must use deliveryJob and retry GetJobByID");
+        assert!(
+            refreshes.load(Ordering::SeqCst) >= 2,
+            "bootstrap must use deliveryJob and retry GetJobByID"
+        );
         let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_store(
-            opener, Duration::from_secs(20), Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
-            true, Duration::from_millis(500),
-        ).unwrap();
+            opener,
+            Duration::from_secs(20),
+            Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
+            true,
+            Duration::from_millis(500),
+        )
+        .unwrap();
         let se = pool.open_sql_session().unwrap();
-        let root = tidb_ddl_build::session_pool::execute(&se, "select Host, User from mysql.user", "test", &[]).unwrap();
+        let root = tidb_ddl_build::session_pool::execute(
+            &se,
+            "select Host, User from mysql.user",
+            "test",
+            &[],
+        )
+        .unwrap();
         assert_eq!(root.len(), 1);
         assert_eq!(root[0][0].go_bytes(), b"%");
         assert_eq!(root[0][1].go_bytes(), b"root");
-        assert!(tidb_ddl_build::session_pool::execute(&se, "select variable_name from mysql.global_variables", "test", &[]).unwrap().len() > 1);
-        assert!(tidb_ddl_build::session_pool::execute(&se, "select job_id from mysql.tidb_ddl_job", "test", &[]).unwrap().is_empty());
+        assert!(
+            tidb_ddl_build::session_pool::execute(
+                &se,
+                "select variable_name from mysql.global_variables",
+                "test",
+                &[]
+            )
+            .unwrap()
+            .len()
+                > 1
+        );
+        assert!(tidb_ddl_build::session_pool::execute(
+            &se,
+            "select job_id from mysql.tidb_ddl_job",
+            "test",
+            &[]
+        )
+        .unwrap()
+        .is_empty());
         restore_config();
     }
 
@@ -273,21 +330,38 @@ mod tests {
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         let timeout = Duration::from_secs(20);
         let environment = crate::mysql_bootstrap::BootstrapEnvironment {
-            system_tz: tidb_timeutil::infer_system_tz(), new_collation_enabled: true,
-            cluster_id: opener.cluster_id(), current_timestamp: tidb_datatype::current_time::utc_now_timestamp(),
+            system_tz: tidb_timeutil::infer_system_tz(),
+            new_collation_enabled: true,
+            cluster_id: opener.cluster_id(),
+            current_timestamp: tidb_datatype::current_time::utc_now_timestamp(),
             ddl_table_version: 0,
         };
         // Stop after the DDL jobs, as Go's test stops after doDDLWorks.
         let _ddl_only = crate::mysql_bootstrap::jobs::execute_on(
-            &opener, timeout, &environment, super::layout(), None,
-        ).unwrap();
+            &opener,
+            timeout,
+            &environment,
+            super::layout(),
+            None,
+        )
+        .unwrap();
         super::publish_bootstrap(&opener, timeout).unwrap();
         let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_store(
-            opener, timeout, Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
-            true, Duration::from_millis(500),
-        ).unwrap();
+            opener,
+            timeout,
+            Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
+            true,
+            Duration::from_millis(500),
+        )
+        .unwrap();
         let se = pool.open_sql_session().unwrap();
-        let rows = tidb_ddl_build::session_pool::execute(&se, "select Host, User from mysql.user", "test", &[]).unwrap();
+        let rows = tidb_ddl_build::session_pool::execute(
+            &se,
+            "select Host, User from mysql.user",
+            "test",
+            &[],
+        )
+        .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0].go_bytes(), b"%");
         assert_eq!(rows[0][1].go_bytes(), b"root");
@@ -298,9 +372,13 @@ mod tests {
         use std::{sync::Arc, time::Duration};
         use tidb_ddl_build::session_pool::DdlSessionPool;
         let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_store(
-            opener, Duration::from_secs(20), Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
-            true, Duration::from_millis(500),
-        ).unwrap();
+            opener,
+            Duration::from_secs(20),
+            Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
+            true,
+            Duration::from_millis(500),
+        )
+        .unwrap();
         let se = pool.open_sql_session().unwrap();
         let mut rendered = Vec::new();
         for sql in [
@@ -344,14 +422,18 @@ mod tests {
         bootstrap_on_domain_matches_one_step_publish(BootstrapLayout::NextGen, 5);
     }
 
-    fn bootstrap_on_domain_matches_one_step_publish(layout: BootstrapLayout, schema_batches: usize) {
+    fn bootstrap_on_domain_matches_one_step_publish(
+        layout: BootstrapLayout,
+        schema_batches: usize,
+    ) {
         use std::time::Duration;
         super::override_layout_on_this_thread(Some(layout));
         let timeout = Duration::from_secs(20);
         let (_pd_one_step, one_step) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         super::publish_bootstrap(&one_step, timeout).unwrap();
 
-        let (_pd_on_domain, on_domain) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
+        let (_pd_on_domain, on_domain) =
+            tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         let splits = super::init_system_tables(&on_domain, timeout).unwrap();
         assert_eq!(
             splits.global_batches.len(),
@@ -359,16 +441,27 @@ mod tests {
         );
         assert!(splits.table_ids.is_empty());
         assert!(
-            super::init_system_tables(&on_domain, timeout).unwrap().global_batches.is_empty(),
+            super::init_system_tables(&on_domain, timeout)
+                .unwrap()
+                .global_batches
+                .is_empty(),
             "a second InitDDLTables finds every DDL table version"
         );
-        let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(on_domain.clone(), timeout).unwrap();
+        let pool =
+            crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(on_domain.clone(), timeout)
+                .unwrap();
         let domain = pool.store_domain().unwrap();
         let published = super::publish_bootstrap_on(&domain, &on_domain, timeout).unwrap();
         assert!(published.commit_ts > 0);
-        assert!(published.splits.global_batches.is_empty(), "InitDDLTables already cut its tables");
+        assert!(
+            published.splits.global_batches.is_empty(),
+            "InitDDLTables already cut its tables"
+        );
         // Only the classic layout's `mysql.*` tables are `CREATE TABLE` jobs.
-        assert_eq!(published.splits.table_ids.is_empty(), layout == BootstrapLayout::NextGen);
+        assert_eq!(
+            published.splits.table_ids.is_empty(),
+            layout == BootstrapLayout::NextGen
+        );
         // Go `bootstrap(s)`'s `doDMLWorks(s)`, on the bootstrap domain's
         // session as a server runs it.
         crate::domain::cluster_session_node::do_dml_works(
@@ -381,7 +474,10 @@ mod tests {
         drop(pool);
 
         let expected = bootstrapped_rows(one_step);
-        assert!(expected.iter().any(|row| row.contains("tidb_ddl_job")), "{expected:?}");
+        assert!(
+            expected.iter().any(|row| row.contains("tidb_ddl_job")),
+            "{expected:?}"
+        );
         assert_eq!(bootstrapped_rows(on_domain), expected);
         super::override_layout_on_this_thread(None);
     }
@@ -401,5 +497,4 @@ mod tests {
         assert_eq!(notify_committed_bootstrap(61, Some(&notifier)).unwrap(), 61);
         assert_eq!(notifier.0.get(), 1);
     }
-
 }

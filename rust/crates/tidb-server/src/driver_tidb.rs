@@ -20,15 +20,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_ast::Stmt;
+use tidb_domain_core::domain::Domain;
 use tidb_executor::compiler::prepared::PrepareExec as _;
 use tidb_executor::ddl_exec::map_error;
+use tidb_globalconn::Allocator;
 use tidb_session::domain::cluster_session_node::DomainSessions;
-use tidb_domain_core::domain::Domain;
-use tidb_session::domain::session_api::{ActiveQueryCancellation, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext};
+use tidb_session::domain::session_api::{
+    ActiveQueryCancellation, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext,
+};
+use tidb_session::Session;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use tidb_variable::wire_status::WireStatus;
-use tidb_session::Session;
-use tidb_globalconn::Allocator;
 
 use crate::driver::{should_install_connection_alive, QuerySession, QuerySessionFactory};
 
@@ -199,9 +201,7 @@ impl QuerySession for Session {
 
     fn should_install_connection_alive(&self, stmt: &Stmt) -> bool {
         let session = self;
-        should_install_connection_alive(stmt, |name| {
-            session.prepared_statement_node(name)
-        })
+        should_install_connection_alive(stmt, |name| session.prepared_statement_node(name))
     }
 
     fn wait_timeout(&self) -> Duration {
@@ -238,7 +238,11 @@ impl QuerySession for Session {
         self.vars().in_multi_stmts
     }
 
-    fn prefetch_point_plan_keys(&mut self, statements: &[String], sql: &str) -> Result<(), SqlQueryError> {
+    fn prefetch_point_plan_keys(
+        &mut self,
+        statements: &[String],
+        sql: &str,
+    ) -> Result<(), SqlQueryError> {
         self.node_conn().prefetch_point_plan_keys(statements, sql)
     }
 

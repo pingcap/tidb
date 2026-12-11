@@ -46,8 +46,8 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 
 use crate::BaseLogicalPlan;
-use tidb_planner_property::stats_info::StatsInfo;
 use tidb_hack::go_to_lower;
+use tidb_planner_property::stats_info::StatsInfo;
 
 /// Go `logicalop.ShowStatsMetaPredicateExtractor` (`logical_show.go:43`): the
 /// db and table filters `SHOW STATS_META ... WHERE ...` gave up to the plan.

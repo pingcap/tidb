@@ -2,8 +2,8 @@
 
 //! Packed DOUBLE kernels from pkg/expression/builtin_math_vec.go.
 
-use super::{ScalarFunction, vec_eval};
-use crate::math_fn::{GO_MATH_FMA, go_exp_log, go_trig};
+use super::{vec_eval, ScalarFunction};
+use crate::math_fn::{go_exp_log, go_trig, GO_MATH_FMA};
 use crate::{Columns, EvalError};
 use std::f64::consts::{FRAC_PI_2, PI};
 use tidb_chunk::{chunk::Chunk, column::Column};
@@ -290,11 +290,11 @@ fn binary<const REUSE_RIGHT: bool>(
 mod tests {
     use super::*;
     use crate::{
-        NoColumns,
         column::Column as ExpressionColumn,
         evaluator::{EvaluatorError, EvaluatorSuite},
         expression::Expression,
         new_function::new_function_base,
+        NoColumns,
     };
     use tidb_datatype::{FieldType, FieldTypeCode};
 

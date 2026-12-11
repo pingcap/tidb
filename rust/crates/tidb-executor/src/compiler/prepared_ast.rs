@@ -23,12 +23,9 @@ use super::*;
 use crate::compiler::PlanCacheableChecker;
 use std::sync::Arc;
 
+use crate::{DriverError, PlanCacheStmt};
 use tidb_ast::Stmt;
 use tidb_datatype::Datum;
-use crate::{
-    DriverError, PlanCacheStmt,
-};
-
 
 /// One statement parsed under the SQL mode in force at PREPARE time.
 #[derive(Clone, Debug)]
@@ -80,7 +77,9 @@ impl PreparedAst {
 
     /// Go `PlanCacheStmt.SnapshotTSEvaluator`.
     #[must_use]
-    pub fn snapshot_ts_evaluator(&self) -> Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator> {
+    pub fn snapshot_ts_evaluator(
+        &self,
+    ) -> Option<tidb_planner::plan_cache_utils::SnapshotTsEvaluator> {
         self.snapshot_ts_evaluator
     }
 
@@ -120,7 +119,8 @@ impl PreparedAst {
     /// Go `PlanCacheStmt.SchemaVersion`.
     #[must_use]
     pub fn schema_version(&self) -> u64 {
-        self.schema_version.load(std::sync::atomic::Ordering::Relaxed)
+        self.schema_version
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Go `planCachePreprocess`: retain the schema version after successful preprocessing.
@@ -152,7 +152,6 @@ impl PreparedAst {
         &self.statement
     }
 
-
     /// The immutable DML plan compiled while the statement was prepared.
     #[must_use]
     pub fn dml_plan(&self) -> Option<Arc<PlanCacheStmt>> {
@@ -176,7 +175,6 @@ impl PreparedAst {
 
 pub use tidb_planner::plan_cache::GenerateNewPlanError;
 
-
 /// Go `GetPlanFromPlanCache` over the session's prepared statements.
 pub trait PreparedAstCompile: super::CompilerSession {
     /// Go `TblInfo2UnionScan`'s dirty tables
@@ -197,7 +195,10 @@ pub trait PreparedAstCompile: super::CompilerSession {
         &self,
         binding_sql: Option<&str>,
     ) -> Option<crate::PreparedPlanCacheEnvironment> {
-        tidb_planner::plan_cache_utils::prepared_plan_cache_environment_for_binding(self, binding_sql)
+        tidb_planner::plan_cache_utils::prepared_plan_cache_environment_for_binding(
+            self,
+            binding_sql,
+        )
     }
 
     /// Go `GeneratePlanCacheStmtWithAST`'s refusal note for a protocol-level
@@ -207,12 +208,15 @@ pub trait PreparedAstCompile: super::CompilerSession {
         let refusal = {
             let catalog = self.lock_catalog()?;
             let mut candidate = statement.clone();
-            self.prepared_statement_cacheable(&mut candidate, &catalog).err()
+            self.prepared_statement_cacheable(&mut candidate, &catalog)
+                .err()
         };
         if let Some(reason) = refusal {
-            self.append_sql_warning(tidb_context::SqlWarn::with_code(tidb_context::WarningLevel::Warning, 1105,
-                format!("skip prepared plan-cache: {reason}")),
-            );
+            self.append_sql_warning(tidb_context::SqlWarn::with_code(
+                tidb_context::WarningLevel::Warning,
+                1105,
+                format!("skip prepared plan-cache: {reason}"),
+            ));
         }
         Ok(())
     }
@@ -234,9 +238,11 @@ pub trait PreparedAstCompile: super::CompilerSession {
         // (`handleTableName` pins every unqualified name to the current
         // database), then collects the `VisitInfos` from it -- so the retained
         // statement, its requests and every EXECUTE name the same tables.
-        let preprocessed =
-            tidb_planner::preprocess::preprocess_in_prepare(&mut statement, self.preprocess_context())
-                .map_err(crate::driver::planner_error_to_driver)?;
+        let preprocessed = tidb_planner::preprocess::preprocess_in_prepare(
+            &mut statement,
+            self.preprocess_context(),
+        )
+        .map_err(crate::driver::planner_error_to_driver)?;
         let (snapshot_ts_evaluator, stale_info_schema) =
             self.prepare_stale_read(&statement, &preprocessed)?;
         let parameter_count = crate::parsed_parameter_count(&statement);
@@ -251,7 +257,12 @@ pub trait PreparedAstCompile: super::CompilerSession {
                 Some(catalog) => catalog.clone(),
                 None => self.with_catalog_scope(true, |catalog| Ok(catalog.clone()))?,
             };
-            self.check_prepare_plan(validated_query.as_ref(), parameter_count, &catalog, &planner_context)?;
+            self.check_prepare_plan(
+                validated_query.as_ref(),
+                parameter_count,
+                &catalog,
+                &planner_context,
+            )?;
         }
         let (dml_plan, select_plan, cacheable) = {
             let guard;
@@ -313,12 +324,6 @@ pub trait PreparedAstCompile: super::CompilerSession {
             snapshot_ts_evaluator,
         ))
     }
-
-
-
-
-
-
 }
 
 impl<T: super::CompilerSession> PreparedAstCompile for T {}

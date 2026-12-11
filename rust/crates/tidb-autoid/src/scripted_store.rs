@@ -33,7 +33,10 @@ pub(crate) struct ScriptedStore {
 
 impl ScriptedStore {
     pub(crate) fn new(commits: impl IntoIterator<Item = Result<(), CommitError>>) -> Arc<Self> {
-        Arc::new(Self { commits: Mutex::new(commits.into_iter().collect()), begun: AtomicUsize::new(0) })
+        Arc::new(Self {
+            commits: Mutex::new(commits.into_iter().collect()),
+            begun: AtomicUsize::new(0),
+        })
     }
 
     pub(crate) fn storage(self: &Arc<Self>) -> Arc<dyn Storage> {
@@ -48,7 +51,9 @@ impl ScriptedStore {
 
 /// Go `newWriteConflictError`'s `ErrWriteConflict`: retryable.
 pub(crate) fn write_conflict() -> Result<(), CommitError> {
-    Err(Box::new(tidb_kv::ERR_WRITE_CONFLICT.gen_with_stack("Write conflict, scripted [try again later]".to_owned())))
+    Err(Box::new(tidb_kv::ERR_WRITE_CONFLICT.gen_with_stack(
+        "Write conflict, scripted [try again later]".to_owned(),
+    )))
 }
 
 /// An error `kv.IsTxnRetryableError` refuses.
@@ -61,7 +66,10 @@ struct Handle(Arc<ScriptedStore>);
 impl Storage for Handle {
     fn begin(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
         let ts = self.0.begun.fetch_add(1, Ordering::SeqCst) as u64 + 1;
-        Ok(Box::new(Txn { store: Arc::clone(&self.0), start_ts: ts }))
+        Ok(Box::new(Txn {
+            store: Arc::clone(&self.0),
+            start_ts: ts,
+        }))
     }
     fn begin_read_only(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
         self.begin()
@@ -84,7 +92,11 @@ impl Transaction for Txn {
     fn set_request_source(&mut self, _: &tidb_kv::RequestSource) {}
     fn set_snapshot_runtime_stats(&mut self, _: tidb_kv::SnapshotRuntimeStatsHandle) {}
     fn set_commit_details(&mut self, _: tikv_client::util::SharedCommitDetails) {}
-    fn get(&mut self, _: &[u8], _: &tidb_gocontext::Context) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
+    fn get(
+        &mut self,
+        _: &[u8],
+        _: &tidb_gocontext::Context,
+    ) -> Result<Option<Vec<u8>>, tidb_kv::Error> {
         Ok(None)
     }
     fn scan(
@@ -108,7 +120,13 @@ impl Transaction for Txn {
         Ok(())
     }
     fn commit(self: Box<Self>, _: &tidb_gocontext::Context) -> Result<u64, CommitError> {
-        let next = self.store.commits.lock().unwrap().pop_front().expect("a scripted commit");
+        let next = self
+            .store
+            .commits
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("a scripted commit");
         next.map(|()| self.start_ts + 1)
     }
     fn rollback(self: Box<Self>) -> Result<(), tidb_kv::Error> {

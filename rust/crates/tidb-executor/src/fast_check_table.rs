@@ -43,8 +43,7 @@ fn query_to_row(
     se: &dyn SqlExecutor,
     sql: &str,
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
-    tidb_sqlexec::exec_sql(ctx, se, sql, &[])
-        .map_err(tidb_driver_error::sql_exec_driver_error)
+    tidb_sqlexec::exec_sql(ctx, se, sql, &[]).map_err(tidb_driver_error::sql_exec_driver_error)
 }
 
 /// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnAdmin)`.
@@ -86,7 +85,15 @@ pub fn fast_check_table(
     zone: &tidb_datatype::SessionTimeZone,
 ) -> Result<(), DriverError> {
     for idx_info in index_infos {
-        handle_task(get_sys_session, vars, db_name, table, &idx_info.read(), report, zone)?;
+        handle_task(
+            get_sys_session,
+            vars,
+            db_name,
+            table,
+            &idx_info.read(),
+            report,
+            zone,
+        )?;
     }
     Ok(())
 }
@@ -101,12 +108,23 @@ pub type AfterInitSessCtxFn = dyn Fn(&dyn SqlExecutor, &mut Option<DriverError>)
 fn init_sess_ctx(se: &dyn SqlExecutor, vars: &FastCheckSessionVars) -> Result<(), DriverError> {
     // Go `w.e.contextCtx`: the statement's context, no internal source.
     let ctx = TraceContext::new();
-    query_to_row(&ctx, se, &format!("set @@session.{} = 1", tidb_vardef::tidb_vars::TIDB_OPT_USE_INVISIBLE_INDEXES))?;
+    query_to_row(
+        &ctx,
+        se,
+        &format!(
+            "set @@session.{} = 1",
+            tidb_vardef::tidb_vars::TIDB_OPT_USE_INVISIBLE_INDEXES
+        ),
+    )?;
     for (name, value) in &vars.copied {
         query_to_row(&ctx, se, &format!("set @@session.{name} = {value}"))?;
     }
     if vars.snapshot_ts != 0 {
-        if let Err(error) = query_to_row(&ctx, se, &format!("set session tidb_snapshot = {}", vars.snapshot_ts)) {
+        if let Err(error) = query_to_row(
+            &ctx,
+            se,
+            &format!("set session tidb_snapshot = {}", vars.snapshot_ts),
+        ) {
             tidb_logutil::bg_logger().error(
                 "fail to set tidb_snapshot",
                 &[
@@ -208,10 +226,13 @@ fn handle_task(
     report_ctx: &ReportContext,
     zone: &tidb_datatype::SessionTimeZone,
 ) -> Result<(), DriverError> {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockFastCheckTableError").is_some() {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockFastCheckTableError")
+        .is_some()
+    {
         return Err(DriverError::unsupported("mock fast check table error"));
     }
-    let bucket_size = CHECK_TABLE_FAST_BUCKET_SIZE.load(std::sync::atomic::Ordering::Relaxed) as i64;
+    let bucket_size =
+        CHECK_TABLE_FAST_BUCKET_SIZE.load(std::sync::atomic::Ordering::Relaxed) as i64;
     let se = get_sys_session()?;
     let se = se.as_ref();
     init_sess_ctx(se, vars)?;
@@ -224,12 +245,20 @@ fn handle_task(
         return Err(error);
     }
     let tbl_name = table_name(db_name, tbl_meta.name.original());
-    let column = |offset: i64| tbl_meta.columns.get(offset as usize).expect("index column offset").clone();
+    let column = |offset: i64| {
+        tbl_meta
+            .columns
+            .get(offset as usize)
+            .expect("index column offset")
+            .clone()
+    };
 
     let mut pk_cols = Vec::new();
     let mut pk_types = Vec::new();
     if tbl_meta.is_common_handle {
-        let pk = tbl_meta.get_primary_key().expect("a clustered table has a primary key");
+        let pk = tbl_meta
+            .get_primary_key()
+            .expect("a clustered table has a primary key");
         for col_info in pk.read().columns.iter_deref() {
             let col_info = col_info.read();
             pk_cols.push(column_name(col_info.name.original()));
@@ -243,7 +272,11 @@ fn handle_task(
     }
     let handle_columns = pk_cols.join(",");
 
-    let idx_columns: Vec<_> = idx_info.columns.iter_deref().map(|col| col.read().clone()).collect();
+    let idx_columns: Vec<_> = idx_info
+        .columns
+        .iter_deref()
+        .map(|col| col.read().clone())
+        .collect();
     let index_col_names: Vec<String> = idx_columns
         .iter()
         .map(|col| {
@@ -259,7 +292,8 @@ fn handle_task(
     let index_columns = index_col_names.join(",");
 
     // CheckSum of (handle + index columns).
-    let md5_handle_and_index_col = format!("crc32(md5(concat_ws(0x2, {handle_columns}, {index_columns})))");
+    let md5_handle_and_index_col =
+        format!("crc32(md5(concat_ws(0x2, {handle_columns}, {index_columns})))");
     // Used to group by and order.
     let md5_handle = format!("crc32(md5(concat_ws(0x2, {handle_columns})))");
 
@@ -290,15 +324,22 @@ fn handle_task(
     );
     let (table_global_checksum, table_global_cnt) = get_global_check_sum(se, &table_global_query)?;
     let (index_global_checksum, index_global_cnt) = get_global_check_sum(se, &index_global_query)?;
-    let mut matched = table_global_cnt == index_global_cnt && table_global_checksum == index_global_checksum;
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/forceAdminCheckBucketed").is_some() {
+    let mut matched =
+        table_global_cnt == index_global_cnt && table_global_checksum == index_global_checksum;
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/forceAdminCheckBucketed")
+        .is_some()
+    {
         matched = false;
     }
     if matched {
         return Ok(());
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockFastCheckTableBucketedCalled").is_some() {
-        return Err(DriverError::unsupported("mock fast check table bucketed called"));
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockFastCheckTableBucketedCalled")
+        .is_some()
+    {
+        return Err(DriverError::unsupported(
+            "mock fast check table bucketed called",
+        ));
     }
 
     let mut times = 0;
@@ -308,12 +349,16 @@ fn handle_task(
         if times == MAX_TIMES {
             tidb_logutil::bg_logger().warn(
                 "compare checksum by group reaches time limit",
-                &[tidb_log::Field::new("times", tidb_log::Value::I64(i64::from(times)))],
+                &[tidb_log::Field::new(
+                    "times",
+                    tidb_log::Value::I64(i64::from(times)),
+                )],
             );
             break;
         }
         let mut where_key = format!("((cast({md5_handle} as signed) - {offset}) % {modulus})");
-        let group_by_key = format!("((cast({md5_handle} as signed) - {offset}) div {modulus} % {bucket_size})");
+        let group_by_key =
+            format!("((cast({md5_handle} as signed) - {offset}) div {modulus} % {bucket_size})");
         if !check_once {
             where_key = "0".to_owned();
         }
@@ -328,7 +373,10 @@ fn handle_task(
         tidb_logutil::bg_logger().info(
             "fast check table by group",
             &[
-                tidb_log::Field::new("table name", tidb_log::Value::Str(tbl_meta.name.original().to_owned())),
+                tidb_log::Field::new(
+                    "table name",
+                    tidb_log::Value::Str(tbl_meta.name.original().to_owned()),
+                ),
                 tidb_log::Field::new("index name", tidb_log::Value::Str(idx_name.to_owned())),
                 tidb_log::Field::new("times", tidb_log::Value::I64(i64::from(times))),
                 tidb_log::Field::new("current offset", tidb_log::Value::I64(offset)),
@@ -346,20 +394,35 @@ fn handle_task(
         let mut index_checksum = get_check_sum(se, &idx_query)?;
         index_checksum.sort_by_key(|checksum| checksum.bucket);
 
-        let table_checksum_map: HashMap<u64, GroupByChecksum> =
-            table_checksum.iter().map(|checksum| (checksum.bucket, *checksum)).collect();
-        let index_checksum_map: HashMap<u64, GroupByChecksum> =
-            index_checksum.iter().map(|checksum| (checksum.bucket, *checksum)).collect();
+        let table_checksum_map: HashMap<u64, GroupByChecksum> = table_checksum
+            .iter()
+            .map(|checksum| (checksum.bucket, *checksum))
+            .collect();
+        let index_checksum_map: HashMap<u64, GroupByChecksum> = index_checksum
+            .iter()
+            .map(|checksum| (checksum.bucket, *checksum))
+            .collect();
         for bkt_idx in 0..bucket_size as u64 {
-            let message = match (table_checksum_map.get(&bkt_idx), index_checksum_map.get(&bkt_idx)) {
-                (Some(tbl), Some(idx)) if tbl.checksum != idx.checksum || tbl.count != idx.count => {
+            let message = match (
+                table_checksum_map.get(&bkt_idx),
+                index_checksum_map.get(&bkt_idx),
+            ) {
+                (Some(tbl), Some(idx))
+                    if tbl.checksum != idx.checksum || tbl.count != idx.count =>
+                {
                     "found different checksum in the same bucket"
                 }
                 (Some(_), None) => "found bucket only exists in table side",
                 (None, Some(_)) => "found bucket only exists in index side",
                 _ => continue,
             };
-            tidb_logutil::bg_logger().info(message, &[tidb_log::Field::new("bucket", tidb_log::Value::U64(bkt_idx))]);
+            tidb_logutil::bg_logger().info(
+                message,
+                &[tidb_log::Field::new(
+                    "bucket",
+                    tidb_log::Value::U64(bkt_idx),
+                )],
+            );
         }
 
         let mut current_offset = 0_i64;
@@ -436,23 +499,37 @@ fn handle_task(
         }
         Ok(TableHandle::Int(row_i64(&row[0])))
     };
-    let get_value_from_row = |row: &[Datum]| row[pk_cols.len()..pk_cols.len() + idx_columns.len()].to_vec();
+    let get_value_from_row =
+        |row: &[Datum]| row[pk_cols.len()..pk_cols.len() + idx_columns.len()].to_vec();
     let get_check_sum = |row: &[Datum]| row_u64(&row[pk_cols.len() + idx_columns.len()]);
     // Go `ir()`: the reporter over the table's record keys and the index's
     // keys of a record's values (`w.table.Indices()`' `GenIndexKey`).
-    let report = |handle: &TableHandle, index: Option<&RecordData>, table: Option<&RecordData>| -> DriverError {
-        let kv = |record: &RecordData| -> Result<tidb_logutil_consistency::RecordData, DriverError> {
-            Ok(tidb_logutil_consistency::RecordData {
-                handle: kv_handle_of(&record.handle).map_err(crate::admin::admin_check_error)?,
-                values: record.values.clone(),
-            })
-        };
-        let (handle, idx_row, tbl_row) = match (kv_handle_of(handle), index.map(kv).transpose(), table.map(kv).transpose()) {
+    let report = |handle: &TableHandle,
+                  index: Option<&RecordData>,
+                  table: Option<&RecordData>|
+     -> DriverError {
+        let kv =
+            |record: &RecordData| -> Result<tidb_logutil_consistency::RecordData, DriverError> {
+                Ok(tidb_logutil_consistency::RecordData {
+                    handle: kv_handle_of(&record.handle)
+                        .map_err(crate::admin::admin_check_error)?,
+                    values: record.values.clone(),
+                })
+            };
+        let (handle, idx_row, tbl_row) = match (
+            kv_handle_of(handle),
+            index.map(kv).transpose(),
+            table.map(kv).transpose(),
+        ) {
             (Ok(handle), Ok(idx_row), Ok(tbl_row)) => (handle, idx_row, tbl_row),
             (Err(error), _, _) => return crate::admin::admin_check_error(error),
             (_, Err(error), _) | (_, _, Err(error)) => return error,
         };
-        let w_table = tidb_table::table_from_meta::table_from_meta(tbl_meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).ok();
+        let w_table = tidb_table::table_from_meta::table_from_meta(
+            tbl_meta,
+            &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+        )
+        .ok();
         let handle_encode = |handle: &tidb_kv::Handle| {
             Some(tidb_tablecodec::table_key::encode_row_key_with_handle(
                 tbl_meta.id,
@@ -461,9 +538,16 @@ fn handle_task(
         };
         let index_encode = |idx_row: &tidb_logutil_consistency::RecordData| {
             let w_table = w_table.as_ref()?;
-            let values = idx_row.values[..idx_info.columns.len().min(idx_row.values.len())].to_vec();
+            let values =
+                idx_row.values[..idx_info.columns.len().min(idx_row.values.len())].to_vec();
             w_table
-                .gen_index_key(idx_info.id, values, Some(&crate::admin_check::table_handle_of(&idx_row.handle)), tbl_meta.id, zone)
+                .gen_index_key(
+                    idx_info.id,
+                    values,
+                    Some(&crate::admin_check::table_handle_of(&idx_row.handle)),
+                    tbl_meta.id,
+                    zone,
+                )
                 .ok()
                 .map(|(key, _)| key)
         };
@@ -475,11 +559,9 @@ fn handle_task(
             enable_redact_log: report_ctx.enable_redact_log.clone(),
             storage: report_ctx.storage.clone(),
         };
-        crate::admin::admin_check_error(AdminCheckError::Report(reporter.report_admin_check_inconsistent(
-            &handle,
-            idx_row.as_ref(),
-            tbl_row.as_ref(),
-        )))
+        crate::admin::admin_check_error(AdminCheckError::Report(
+            reporter.report_admin_check_inconsistent(&handle, idx_row.as_ref(), tbl_row.as_ref()),
+        ))
     };
 
     let mut last_table_record: Option<RecordData> = None;
@@ -506,24 +588,36 @@ fn handle_task(
 
         match (&table_record, &index_record) {
             (None, Some(index_record)) => {
-                let table_record = last_table_record
-                    .as_ref()
-                    .filter(|last| compare_handle(&last.handle, &index_record.handle) == Ordering::Equal);
-                return Err(report(&index_record.handle, Some(index_record), table_record));
+                let table_record = last_table_record.as_ref().filter(|last| {
+                    compare_handle(&last.handle, &index_record.handle) == Ordering::Equal
+                });
+                return Err(report(
+                    &index_record.handle,
+                    Some(index_record),
+                    table_record,
+                ));
             }
-            (Some(table_record), None) => return Err(report(&table_record.handle, None, Some(table_record))),
+            (Some(table_record), None) => {
+                return Err(report(&table_record.handle, None, Some(table_record)))
+            }
             (Some(table_record), Some(index_record)) => {
                 let order = compare_handle(&table_record.handle, &index_record.handle);
-                if order == Ordering::Equal && get_check_sum(&tbl_row[i]) != get_check_sum(&idx_row[i]) {
-                    return Err(report(&table_record.handle, Some(index_record), Some(table_record)));
+                if order == Ordering::Equal
+                    && get_check_sum(&tbl_row[i]) != get_check_sum(&idx_row[i])
+                {
+                    return Err(report(
+                        &table_record.handle,
+                        Some(index_record),
+                        Some(table_record),
+                    ));
                 }
                 if order == Ordering::Less {
                     return Err(report(&table_record.handle, None, Some(table_record)));
                 }
                 if order == Ordering::Greater {
-                    let last = last_table_record
-                        .as_ref()
-                        .filter(|last| compare_handle(&last.handle, &index_record.handle) == Ordering::Equal);
+                    let last = last_table_record.as_ref().filter(|last| {
+                        compare_handle(&last.handle, &index_record.handle) == Ordering::Equal
+                    });
                     return Err(report(&index_record.handle, Some(index_record), last));
                 }
             }

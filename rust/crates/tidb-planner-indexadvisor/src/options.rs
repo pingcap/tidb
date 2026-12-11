@@ -156,8 +156,7 @@ pub(crate) fn fill_option(
         .get(OPT_TIMEOUT)
         .map_or("", String::as_str)
         .to_owned();
-    let nanos =
-        tidb_config_configtypes::parse_duration(&timeout_text).map_err(advisor_error)?;
+    let nanos = tidb_config_configtypes::parse_duration(&timeout_text).map_err(advisor_error)?;
     Ok(AdvisorOption {
         max_num_indexes: number(OPT_MAX_NUM_INDEX),
         max_index_width: number(OPT_MAX_INDEX_COLUMNS),

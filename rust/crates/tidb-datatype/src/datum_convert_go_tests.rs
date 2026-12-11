@@ -142,7 +142,12 @@ fn test_convert_type() {
     let blob4 = FieldType::new(FieldTypeCode::Blob)
         .with_flen(4)
         .with_collation(Collation::Utf8Bin);
-    let value = convert_err(&Datum::new_string_datum("123456"), &blob4, "blob(4) '123456'").unwrap();
+    let value = convert_err(
+        &Datum::new_string_datum("123456"),
+        &blob4,
+        "blob(4) '123456'",
+    )
+    .unwrap();
     assert_eq!(value.as_raw_bytes(), Some(&b"1234"[..]));
 
     let binary_string4 = FieldType::new(FieldTypeCode::String)
@@ -192,7 +197,12 @@ fn test_convert_type() {
     // For TypeString: flen counts characters, and a binary charset returns
     // bytes rather than a collated string.
     let string3 = FieldType::new(FieldTypeCode::String).with_flen(3);
-    let value = convert_err(&Datum::new_string_datum("12345"), &string3, "char(3) '12345'").unwrap();
+    let value = convert_err(
+        &Datum::new_string_datum("12345"),
+        &string3,
+        "char(3) '12345'",
+    )
+    .unwrap();
     assert_eq!(value.as_raw_bytes(), Some(&b"123"[..]));
     let binary_string3 = FieldType::new(FieldTypeCode::String)
         .with_flen(3)

@@ -37,26 +37,47 @@ pub const LBL_CTE_TYPE: &str = "cte_type";
 pub const LBL_ACCOUNT_LOCK: &str = "account_lock";
 
 /// Go `TelemetrySQLCTECnt`.
-pub static TELEMETRY_SQL_CTE_CNT: LazyLock<CounterVec> =
-    LazyLock::new(|| counter_vec("non_recursive_cte_usage", "Counter of usage of CTE", LBL_CTE_TYPE));
+pub static TELEMETRY_SQL_CTE_CNT: LazyLock<CounterVec> = LazyLock::new(|| {
+    counter_vec(
+        "non_recursive_cte_usage",
+        "Counter of usage of CTE",
+        LBL_CTE_TYPE,
+    )
+});
 /// Go `TelemetryMultiSchemaChangeCnt`.
-pub static TELEMETRY_MULTI_SCHEMA_CHANGE_CNT: LazyLock<Counter> =
-    LazyLock::new(|| counter("multi_schema_change_usage", "Counter of usage of multi-schema change"));
+pub static TELEMETRY_MULTI_SCHEMA_CHANGE_CNT: LazyLock<Counter> = LazyLock::new(|| {
+    counter(
+        "multi_schema_change_usage",
+        "Counter of usage of multi-schema change",
+    )
+});
 /// Go `TelemetryTablePartitionCnt`.
 pub static TELEMETRY_TABLE_PARTITION_CNT: LazyLock<Counter> = LazyLock::new(|| {
-    counter("table_partition_usage", "Counter of CREATE TABLE which includes of table partitioning")
+    counter(
+        "table_partition_usage",
+        "Counter of CREATE TABLE which includes of table partitioning",
+    )
 });
 /// Go `TelemetryTablePartitionListCnt`.
 pub static TELEMETRY_TABLE_PARTITION_LIST_CNT: LazyLock<Counter> = LazyLock::new(|| {
-    counter("table_partition_list_usage", "Counter of CREATE TABLE which includes LIST partitioning")
+    counter(
+        "table_partition_list_usage",
+        "Counter of CREATE TABLE which includes LIST partitioning",
+    )
 });
 /// Go `TelemetryTablePartitionRangeCnt`.
 pub static TELEMETRY_TABLE_PARTITION_RANGE_CNT: LazyLock<Counter> = LazyLock::new(|| {
-    counter("table_partition_range_usage", "Counter of CREATE TABLE which includes RANGE partitioning")
+    counter(
+        "table_partition_range_usage",
+        "Counter of CREATE TABLE which includes RANGE partitioning",
+    )
 });
 /// Go `TelemetryTablePartitionHashCnt`.
 pub static TELEMETRY_TABLE_PARTITION_HASH_CNT: LazyLock<Counter> = LazyLock::new(|| {
-    counter("table_partition_hash_usage", "Counter of CREATE TABLE which includes HASH partitioning")
+    counter(
+        "table_partition_hash_usage",
+        "Counter of CREATE TABLE which includes HASH partitioning",
+    )
 });
 /// Go `TelemetryTablePartitionRangeColumnsCnt`.
 pub static TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_CNT: LazyLock<Counter> = LazyLock::new(|| {
@@ -66,26 +87,32 @@ pub static TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_CNT: LazyLock<Counter> = Lazy
     )
 });
 /// Go `TelemetryTablePartitionRangeColumnsGt1Cnt`.
-pub static TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT1_CNT: LazyLock<Counter> = LazyLock::new(|| {
-    counter(
+pub static TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT1_CNT: LazyLock<Counter> = LazyLock::new(
+    || {
+        counter(
         "table_partition_range_multi_columns_usage",
         "Counter of CREATE TABLE which includes RANGE COLUMNS partitioning with more than one partitioning column",
     )
-});
+    },
+);
 /// Go `TelemetryTablePartitionRangeColumnsGt2Cnt`.
-pub static TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT2_CNT: LazyLock<Counter> = LazyLock::new(|| {
-    counter(
+pub static TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT2_CNT: LazyLock<Counter> = LazyLock::new(
+    || {
+        counter(
         "table_partition_range_multi_columns_usage",
         "Counter of CREATE TABLE which includes RANGE COLUMNS partitioning with more than two partitioning columns",
     )
-});
+    },
+);
 /// Go `TelemetryTablePartitionRangeColumnsGt3Cnt`.
-pub static TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT3_CNT: LazyLock<Counter> = LazyLock::new(|| {
-    counter(
+pub static TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT3_CNT: LazyLock<Counter> = LazyLock::new(
+    || {
+        counter(
         "table_partition_range_multi_columns_usage",
         "Counter of CREATE TABLE which includes RANGE COLUMNS partitioning with more than three partitioning columns",
     )
-});
+    },
+);
 /// Go `TelemetryTablePartitionListColumnsCnt`.
 pub static TELEMETRY_TABLE_PARTITION_LIST_COLUMNS_CNT: LazyLock<Counter> = LazyLock::new(|| {
     counter(
@@ -95,69 +122,122 @@ pub static TELEMETRY_TABLE_PARTITION_LIST_COLUMNS_CNT: LazyLock<Counter> = LazyL
 });
 /// Go `TelemetryTablePartitionMaxPartitionsCnt`.
 pub static TELEMETRY_TABLE_PARTITION_MAX_PARTITIONS_CNT: LazyLock<Counter> = LazyLock::new(|| {
-    counter("table_partition_max_partition_usage", "Counter of partitions created by CREATE TABLE statements")
+    counter(
+        "table_partition_max_partition_usage",
+        "Counter of partitions created by CREATE TABLE statements",
+    )
 });
 /// Go `TelemetryAccountLockCnt`.
-pub static TELEMETRY_ACCOUNT_LOCK_CNT: LazyLock<CounterVec> =
-    LazyLock::new(|| counter_vec("account_lock_usage", "Counter of locked/unlocked users", LBL_ACCOUNT_LOCK));
+pub static TELEMETRY_ACCOUNT_LOCK_CNT: LazyLock<CounterVec> = LazyLock::new(|| {
+    counter_vec(
+        "account_lock_usage",
+        "Counter of locked/unlocked users",
+        LBL_ACCOUNT_LOCK,
+    )
+});
 /// Go `TelemetryTablePartitionCreateIntervalPartitionsCnt`.
-pub static TELEMETRY_TABLE_PARTITION_CREATE_INTERVAL_PARTITIONS_CNT: LazyLock<Counter> = LazyLock::new(|| {
-    counter(
-        "table_partition_create_interval_partition_usage",
-        "Counter of partitions created by CREATE TABLE INTERVAL statements",
-    )
-});
+pub static TELEMETRY_TABLE_PARTITION_CREATE_INTERVAL_PARTITIONS_CNT: LazyLock<Counter> =
+    LazyLock::new(|| {
+        counter(
+            "table_partition_create_interval_partition_usage",
+            "Counter of partitions created by CREATE TABLE INTERVAL statements",
+        )
+    });
 /// Go `TelemetryTablePartitionAddIntervalPartitionsCnt`.
-pub static TELEMETRY_TABLE_PARTITION_ADD_INTERVAL_PARTITIONS_CNT: LazyLock<Counter> = LazyLock::new(|| {
-    counter(
-        "table_partition_add_interval_partition_usage",
-        "Counter of partitions added by ALTER TABLE LAST PARTITION statements",
-    )
-});
+pub static TELEMETRY_TABLE_PARTITION_ADD_INTERVAL_PARTITIONS_CNT: LazyLock<Counter> =
+    LazyLock::new(|| {
+        counter(
+            "table_partition_add_interval_partition_usage",
+            "Counter of partitions added by ALTER TABLE LAST PARTITION statements",
+        )
+    });
 /// Go `TelemetryTablePartitionDropIntervalPartitionsCnt`.
-pub static TELEMETRY_TABLE_PARTITION_DROP_INTERVAL_PARTITIONS_CNT: LazyLock<Counter> = LazyLock::new(|| {
+pub static TELEMETRY_TABLE_PARTITION_DROP_INTERVAL_PARTITIONS_CNT: LazyLock<Counter> =
+    LazyLock::new(|| {
+        counter(
+            "table_partition_drop_interval_partition_usage",
+            "Counter of partitions added by ALTER TABLE FIRST PARTITION statements",
+        )
+    });
+/// Go `TelemetryExchangePartitionCnt`.
+pub static TELEMETRY_EXCHANGE_PARTITION_CNT: LazyLock<Counter> = LazyLock::new(|| {
     counter(
-        "table_partition_drop_interval_partition_usage",
-        "Counter of partitions added by ALTER TABLE FIRST PARTITION statements",
+        "exchange_partition_usage",
+        "Counter of usage of exchange partition statements",
     )
 });
-/// Go `TelemetryExchangePartitionCnt`.
-pub static TELEMETRY_EXCHANGE_PARTITION_CNT: LazyLock<Counter> =
-    LazyLock::new(|| counter("exchange_partition_usage", "Counter of usage of exchange partition statements"));
 /// Go `TelemetryAddIndexIngestCnt`.
-pub static TELEMETRY_ADD_INDEX_INGEST_CNT: LazyLock<Counter> =
-    LazyLock::new(|| counter("add_index_ingest_usage", "Counter of usage of add index acceleration solution"));
+pub static TELEMETRY_ADD_INDEX_INGEST_CNT: LazyLock<Counter> = LazyLock::new(|| {
+    counter(
+        "add_index_ingest_usage",
+        "Counter of usage of add index acceleration solution",
+    )
+});
 /// Go `TelemetryFlashbackClusterCnt`.
-pub static TELEMETRY_FLASHBACK_CLUSTER_CNT: LazyLock<Counter> =
-    LazyLock::new(|| counter("flashback_cluster_usage", "Counter of usage of flashback cluster"));
+pub static TELEMETRY_FLASHBACK_CLUSTER_CNT: LazyLock<Counter> = LazyLock::new(|| {
+    counter(
+        "flashback_cluster_usage",
+        "Counter of usage of flashback cluster",
+    )
+});
 /// Go `TelemetryIndexMergeUsage`.
 pub static TELEMETRY_INDEX_MERGE_USAGE: LazyLock<Counter> =
     LazyLock::new(|| counter("index_merge_usage", "Counter of usage of index merge"));
 /// Go `TelemetryCompactPartitionCnt`.
-pub static TELEMETRY_COMPACT_PARTITION_CNT: LazyLock<Counter> =
-    LazyLock::new(|| counter("compact_partition_usage", "Counter of compact table partition"));
+pub static TELEMETRY_COMPACT_PARTITION_CNT: LazyLock<Counter> = LazyLock::new(|| {
+    counter(
+        "compact_partition_usage",
+        "Counter of compact table partition",
+    )
+});
 /// Go `TelemetryReorganizePartitionCnt`.
-pub static TELEMETRY_REORGANIZE_PARTITION_CNT: LazyLock<Counter> =
-    LazyLock::new(|| counter("reorganize_partition_usage", "Counter of alter table reorganize partition"));
+pub static TELEMETRY_REORGANIZE_PARTITION_CNT: LazyLock<Counter> = LazyLock::new(|| {
+    counter(
+        "reorganize_partition_usage",
+        "Counter of alter table reorganize partition",
+    )
+});
 /// Go `TelemetryDistReorgCnt`.
-pub static TELEMETRY_DIST_REORG_CNT: LazyLock<Counter> =
-    LazyLock::new(|| counter("distributed_reorg_count", "Counter of usage of distributed reorg DDL tasks count"));
+pub static TELEMETRY_DIST_REORG_CNT: LazyLock<Counter> = LazyLock::new(|| {
+    counter(
+        "distributed_reorg_count",
+        "Counter of usage of distributed reorg DDL tasks count",
+    )
+});
 /// Go `TelemetryStoreBatchedQueryCnt`.
 pub static TELEMETRY_STORE_BATCHED_QUERY_CNT: LazyLock<Counter> = LazyLock::new(|| {
-    counter("store_batched_query", "Counter of queries which use store batched coprocessor tasks")
+    counter(
+        "store_batched_query",
+        "Counter of queries which use store batched coprocessor tasks",
+    )
 });
 /// Go `TelemetryBatchedQueryTaskCnt`.
-pub static TELEMETRY_BATCHED_QUERY_TASK_CNT: LazyLock<Counter> =
-    LazyLock::new(|| counter("batched_query_task", "Counter of coprocessor tasks in batched queries"));
+pub static TELEMETRY_BATCHED_QUERY_TASK_CNT: LazyLock<Counter> = LazyLock::new(|| {
+    counter(
+        "batched_query_task",
+        "Counter of coprocessor tasks in batched queries",
+    )
+});
 /// Go `TelemetryStoreBatchedCnt`.
-pub static TELEMETRY_STORE_BATCHED_CNT: LazyLock<Counter> =
-    LazyLock::new(|| counter("store_batched", "Counter of store batched coprocessor tasks"));
+pub static TELEMETRY_STORE_BATCHED_CNT: LazyLock<Counter> = LazyLock::new(|| {
+    counter(
+        "store_batched",
+        "Counter of store batched coprocessor tasks",
+    )
+});
 /// Go `TelemetryStoreBatchedFallbackCnt`.
-pub static TELEMETRY_STORE_BATCHED_FALLBACK_CNT: LazyLock<Counter> =
-    LazyLock::new(|| counter("store_batched_fallback", "Counter of store batched fallback coprocessor tasks"));
+pub static TELEMETRY_STORE_BATCHED_FALLBACK_CNT: LazyLock<Counter> = LazyLock::new(|| {
+    counter(
+        "store_batched_fallback",
+        "Counter of store batched fallback coprocessor tasks",
+    )
+});
 
 /// Go `readCounter`: the counter's value, as Go's `int64(float64)`.
-#[expect(clippy::cast_possible_truncation, reason = "Go int64(pb.GetCounter().GetValue())")]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Go int64(pb.GetCounter().GetValue())"
+)]
 fn read_counter(counter: &Counter) -> i64 {
     counter.get() as i64
 }
@@ -189,7 +269,9 @@ impl CteUsageCounter {
 #[must_use]
 pub fn get_cte_counter() -> CteUsageCounter {
     CteUsageCounter {
-        non_recursive_cte_used: read_counter(&TELEMETRY_SQL_CTE_CNT.with_label_values(&["nonRecurCTE"])),
+        non_recursive_cte_used: read_counter(
+            &TELEMETRY_SQL_CTE_CNT.with_label_values(&["nonRecurCTE"]),
+        ),
         recursive_used: read_counter(&TELEMETRY_SQL_CTE_CNT.with_label_values(&["recurCTE"])),
         non_cte_used: read_counter(&TELEMETRY_SQL_CTE_CNT.with_label_values(&["notCTE"])),
     }
@@ -224,7 +306,9 @@ pub fn get_account_lock_counter() -> AccountLockCounter {
     AccountLockCounter {
         lock_user: read_counter(&TELEMETRY_ACCOUNT_LOCK_CNT.with_label_values(&["lockUser"])),
         unlock_user: read_counter(&TELEMETRY_ACCOUNT_LOCK_CNT.with_label_values(&["unlockUser"])),
-        create_or_alter_user: read_counter(&TELEMETRY_ACCOUNT_LOCK_CNT.with_label_values(&["createOrAlterUser"])),
+        create_or_alter_user: read_counter(
+            &TELEMETRY_ACCOUNT_LOCK_CNT.with_label_values(&["createOrAlterUser"]),
+        ),
     }
 }
 
@@ -285,7 +369,8 @@ impl TablePartitionUsageCounter {
         Self {
             table_partition_cnt: self.table_partition_cnt - rhs.table_partition_cnt,
             table_partition_list_cnt: self.table_partition_list_cnt - rhs.table_partition_list_cnt,
-            table_partition_range_cnt: self.table_partition_range_cnt - rhs.table_partition_range_cnt,
+            table_partition_range_cnt: self.table_partition_range_cnt
+                - rhs.table_partition_range_cnt,
             table_partition_hash_cnt: self.table_partition_hash_cnt - rhs.table_partition_hash_cnt,
             table_partition_range_columns_cnt: self.table_partition_range_columns_cnt
                 - rhs.table_partition_range_columns_cnt,
@@ -300,13 +385,17 @@ impl TablePartitionUsageCounter {
             table_partition_max_partitions_cnt: (self.table_partition_max_partitions_cnt
                 - rhs.table_partition_max_partitions_cnt)
                 .max(rhs.table_partition_max_partitions_cnt),
-            table_partition_create_interval_partitions_cnt: self.table_partition_create_interval_partitions_cnt
+            table_partition_create_interval_partitions_cnt: self
+                .table_partition_create_interval_partitions_cnt
                 - rhs.table_partition_create_interval_partitions_cnt,
-            table_partition_add_interval_partitions_cnt: self.table_partition_add_interval_partitions_cnt
+            table_partition_add_interval_partitions_cnt: self
+                .table_partition_add_interval_partitions_cnt
                 - rhs.table_partition_add_interval_partitions_cnt,
-            table_partition_drop_interval_partitions_cnt: self.table_partition_drop_interval_partitions_cnt
+            table_partition_drop_interval_partitions_cnt: self
+                .table_partition_drop_interval_partitions_cnt
                 - rhs.table_partition_drop_interval_partitions_cnt,
-            table_partition_comact_cnt: self.table_partition_comact_cnt - rhs.table_partition_comact_cnt,
+            table_partition_comact_cnt: self.table_partition_comact_cnt
+                - rhs.table_partition_comact_cnt,
             table_partition_reorganize_partition_cnt: self.table_partition_reorganize_partition_cnt
                 - rhs.table_partition_reorganize_partition_cnt,
         }
@@ -316,19 +405,30 @@ impl TablePartitionUsageCounter {
 /// Go `ResetTablePartitionCounter`: the interval, compact and add/drop
 /// interval counters are left zero, as Go leaves them.
 #[must_use]
-pub fn reset_table_partition_counter(pre: TablePartitionUsageCounter) -> TablePartitionUsageCounter {
+pub fn reset_table_partition_counter(
+    pre: TablePartitionUsageCounter,
+) -> TablePartitionUsageCounter {
     TablePartitionUsageCounter {
         table_partition_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_CNT),
         table_partition_list_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_LIST_CNT),
         table_partition_range_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_RANGE_CNT),
         table_partition_hash_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_HASH_CNT),
-        table_partition_range_columns_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_CNT),
-        table_partition_range_columns_gt1_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT1_CNT),
-        table_partition_range_columns_gt2_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT2_CNT),
-        table_partition_range_columns_gt3_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT3_CNT),
+        table_partition_range_columns_cnt: read_counter(
+            &TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_CNT,
+        ),
+        table_partition_range_columns_gt1_cnt: read_counter(
+            &TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT1_CNT,
+        ),
+        table_partition_range_columns_gt2_cnt: read_counter(
+            &TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT2_CNT,
+        ),
+        table_partition_range_columns_gt3_cnt: read_counter(
+            &TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT3_CNT,
+        ),
         table_partition_list_columns_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_LIST_COLUMNS_CNT),
-        table_partition_max_partitions_cnt: (read_counter(&TELEMETRY_TABLE_PARTITION_MAX_PARTITIONS_CNT)
-            - pre.table_partition_max_partitions_cnt)
+        table_partition_max_partitions_cnt: (read_counter(
+            &TELEMETRY_TABLE_PARTITION_MAX_PARTITIONS_CNT,
+        ) - pre.table_partition_max_partitions_cnt)
             .max(pre.table_partition_max_partitions_cnt),
         table_partition_reorganize_partition_cnt: read_counter(&TELEMETRY_REORGANIZE_PARTITION_CNT),
         ..TablePartitionUsageCounter::default()
@@ -343,12 +443,22 @@ pub fn get_table_partition_counter() -> TablePartitionUsageCounter {
         table_partition_list_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_LIST_CNT),
         table_partition_range_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_RANGE_CNT),
         table_partition_hash_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_HASH_CNT),
-        table_partition_range_columns_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_CNT),
-        table_partition_range_columns_gt1_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT1_CNT),
-        table_partition_range_columns_gt2_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT2_CNT),
-        table_partition_range_columns_gt3_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT3_CNT),
+        table_partition_range_columns_cnt: read_counter(
+            &TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_CNT,
+        ),
+        table_partition_range_columns_gt1_cnt: read_counter(
+            &TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT1_CNT,
+        ),
+        table_partition_range_columns_gt2_cnt: read_counter(
+            &TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT2_CNT,
+        ),
+        table_partition_range_columns_gt3_cnt: read_counter(
+            &TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_GT3_CNT,
+        ),
         table_partition_list_columns_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_LIST_COLUMNS_CNT),
-        table_partition_max_partitions_cnt: read_counter(&TELEMETRY_TABLE_PARTITION_MAX_PARTITIONS_CNT),
+        table_partition_max_partitions_cnt: read_counter(
+            &TELEMETRY_TABLE_PARTITION_MAX_PARTITIONS_CNT,
+        ),
         table_partition_create_interval_partitions_cnt: read_counter(
             &TELEMETRY_TABLE_PARTITION_CREATE_INTERVAL_PARTITIONS_CNT,
         ),
@@ -545,7 +655,8 @@ impl FairLockingUsageCounter {
     pub const fn sub(self, rhs: Self) -> Self {
         Self {
             txn_fair_locking_used: self.txn_fair_locking_used - rhs.txn_fair_locking_used,
-            txn_fair_locking_effective: self.txn_fair_locking_effective - rhs.txn_fair_locking_effective,
+            txn_fair_locking_effective: self.txn_fair_locking_effective
+                - rhs.txn_fair_locking_effective,
         }
     }
 }
@@ -582,7 +693,13 @@ mod tests {
         assert_eq!(diff.table_partition_cnt, 3);
         assert_eq!(diff.table_partition_max_partitions_cnt, 10);
         let json = serde_json::to_string(&diff).unwrap();
-        assert!(json.contains("\"table_TablePartitionComactCnt\":0"), "{json}");
-        assert!(json.contains("\"table_partition_range_columns_gt_1_cnt\":0"), "{json}");
+        assert!(
+            json.contains("\"table_TablePartitionComactCnt\":0"),
+            "{json}"
+        );
+        assert!(
+            json.contains("\"table_partition_range_columns_gt_1_cnt\":0"),
+            "{json}"
+        );
     }
 }

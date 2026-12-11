@@ -104,7 +104,11 @@ impl ServerConsistentHash {
     }
 
     pub(crate) fn rebuild_locked(state: &mut HashState, servers: HashMap<String, ServerInfo>) {
-        state.server_ids = servers.keys().filter(|id| !id.is_empty()).cloned().collect();
+        state.server_ids = servers
+            .keys()
+            .filter(|id| !id.is_empty())
+            .cloned()
+            .collect();
         state.server_ids.sort();
         state.chash.rebuild(&servers);
         state.servers = servers;
@@ -174,7 +178,12 @@ impl ServerConsistentHash {
                         Field::new("old_server_count", Value::I64(old_srv_cnt as i64)),
                         Field::new(
                             "context_error",
-                            Value::Str(self.ctx.err().map(|err| err.to_string()).unwrap_or_default()),
+                            Value::Str(
+                                self.ctx
+                                    .err()
+                                    .map(|err| err.to_string())
+                                    .unwrap_or_default(),
+                            ),
                         ),
                         Field::new("error", Value::Str(err.clone())),
                     ],
@@ -187,8 +196,8 @@ impl ServerConsistentHash {
         {
             // Return early when there is no membership change.
             let state = self.mu.read().unwrap();
-            let unchanged =
-                state.servers.len() == new_infos.len() && new_infos.keys().all(|id| state.servers.contains_key(id));
+            let unchanged = state.servers.len() == new_infos.len()
+                && new_infos.keys().all(|id| state.servers.contains_key(id));
             if unchanged {
                 return Ok(false);
             }

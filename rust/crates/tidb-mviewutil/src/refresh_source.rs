@@ -23,7 +23,8 @@ use tidb_model::MViewRefreshSource;
 use tidb_sqlescape::SqlArg;
 
 /// Go `RefreshSourceInfoTableName`.
-pub const REFRESH_SOURCE_INFO_TABLE_NAME: &str = tidb_metadef::system_tables_def::TIDB_MVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_NAME;
+pub const REFRESH_SOURCE_INFO_TABLE_NAME: &str =
+    tidb_metadef::system_tables_def::TIDB_MVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_NAME;
 
 /// Go `sqlexec.ExecSQL` on the caller's `sqlexec.SQLExecutor`: `sql` with
 /// its `%?` arguments, answering its rows.
@@ -56,12 +57,18 @@ pub fn read_refresh_source_ids<E>(exec: &mut ExecSql<'_, E>, mview_id: i64) -> R
 /// # Errors
 ///
 /// The executor's.
-pub fn insert_refresh_source_ids<E>(exec: &mut ExecSql<'_, E>, mview_id: i64, mlog_ids: &[i64]) -> Result<(), E> {
+pub fn insert_refresh_source_ids<E>(
+    exec: &mut ExecSql<'_, E>,
+    mview_id: i64,
+    mlog_ids: &[i64],
+) -> Result<(), E> {
     if mlog_ids.is_empty() {
         return Ok(());
     }
-    let arguments: Vec<SqlArg<'_>> =
-        mlog_ids.iter().flat_map(|&mlog_id| [SqlArg::Signed(mview_id), SqlArg::Signed(mlog_id)]).collect();
+    let arguments: Vec<SqlArg<'_>> = mlog_ids
+        .iter()
+        .flat_map(|&mlog_id| [SqlArg::Signed(mview_id), SqlArg::Signed(mlog_id)])
+        .collect();
     // "Only placeholder counts are dynamic; values are escaped by
     // ExecuteInternal."
     exec(
@@ -80,7 +87,10 @@ pub fn insert_refresh_source_ids<E>(exec: &mut ExecSql<'_, E>, mview_id: i64, ml
 /// # Errors
 ///
 /// The executor's.
-pub fn delete_refresh_source_info<E>(exec: &mut ExecSql<'_, E>, mview_ids: &[i64]) -> Result<(), E> {
+pub fn delete_refresh_source_info<E>(
+    exec: &mut ExecSql<'_, E>,
+    mview_ids: &[i64],
+) -> Result<(), E> {
     const BATCH_SIZE: usize = 1000;
     for batch in mview_ids.chunks(BATCH_SIZE) {
         let arguments: Vec<SqlArg<'_>> = batch.iter().map(|&id| SqlArg::Signed(id)).collect();
@@ -110,7 +120,11 @@ pub fn refresh_source_log_ids(sources: &[MViewRefreshSource]) -> Vec<i64> {
 /// # Errors
 ///
 /// The executor's.
-pub fn replace_refresh_source_ids<E>(exec: &mut ExecSql<'_, E>, mview_id: i64, mlog_ids: &[i64]) -> Result<(), E> {
+pub fn replace_refresh_source_ids<E>(
+    exec: &mut ExecSql<'_, E>,
+    mview_id: i64,
+    mlog_ids: &[i64],
+) -> Result<(), E> {
     delete_refresh_source_info(exec, &[mview_id])?;
     insert_refresh_source_ids(exec, mview_id, mlog_ids)
 }

@@ -114,7 +114,11 @@ fn skip_field(
 pub fn fm_sketch_to_proto(sketch: Option<&FmSketch>) -> FmSketchProto {
     sketch.map_or_else(FmSketchProto::default, |sketch| {
         let (hashset, multi_hashset) = sketch.sorted_hashes_by_repeat();
-        FmSketchProto { mask: sketch.mask(), hashset, multi_hashset }
+        FmSketchProto {
+            mask: sketch.mask(),
+            hashset,
+            multi_hashset,
+        }
     })
 }
 
@@ -368,14 +372,19 @@ fn decode_sampled_fm_sketch(data: &[u8]) -> Result<FmSketch, FmSketchCodecError>
     }
     // Protobuf decoding can succeed with missing fields. This envelope
     // requires exactly one sketch and its sample and NULL counts.
-    let (Some(samples), [sketch], [nulls]) = (samples, sketches.as_slice(), null_counts.as_slice()) else {
+    let (Some(samples), [sketch], [nulls]) = (samples, sketches.as_slice(), null_counts.as_slice())
+    else {
         return Err(FmSketchCodecError::InvalidSampledPayload);
     };
     Ok(FmSketch::new_sampled(
         sketch.mask,
         &sketch.hashset,
         &sketch.multi_hashset,
-        NdvCounts { rows: count, samples, nulls: *nulls as i64 },
+        NdvCounts {
+            rows: count,
+            samples,
+            nulls: *nulls as i64,
+        },
     ))
 }
 

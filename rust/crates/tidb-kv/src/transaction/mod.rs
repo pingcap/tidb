@@ -21,8 +21,5 @@ mod schema_lease;
 
 pub use mutation::{BufferMutation, BufferMutationOp, MutationSetError};
 pub use mutation_plan::MutationPlan;
-pub use pessimistic::{
-    AcquiredLocks, LockWaitTime,
-};
+pub use pessimistic::{AcquiredLocks, LockWaitTime};
 pub use schema_lease::{SchemaLease, SchemaLeaseChecker, SchemaLeaseError};
-

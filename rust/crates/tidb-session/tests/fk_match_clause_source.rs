@@ -34,5 +34,8 @@ fn match_partial_is_parsed_but_ignored() {
     ]);
     tk.must_exec("create table ch2 (a int)");
     tk.must_exec("alter table ch2 add foreign key (a) references p(a) match partial");
-    tk.must_query("select count(*) from information_schema.referential_constraints where table_name = 'ch2'").check(["1"]);
+    tk.must_query(
+        "select count(*) from information_schema.referential_constraints where table_name = 'ch2'",
+    )
+    .check(["1"]);
 }

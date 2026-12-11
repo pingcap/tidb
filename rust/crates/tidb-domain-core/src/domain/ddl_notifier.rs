@@ -66,9 +66,10 @@ impl ClusterNotifierSession {
     }
 
     fn query(&self, sql: &str) -> Result<Vec<Vec<Datum>>, NotifierError> {
-        self.with_context(|context| crate::sys_session::exec_sql(context, tidb_kv::INTERNAL_DDL_NOTIFIER, sql, &[]))
+        self.with_context(|context| {
+            crate::sys_session::exec_sql(context, tidb_kv::INTERNAL_DDL_NOTIFIER, sql, &[])
+        })
     }
-
 }
 
 impl NotifierSession for ClusterNotifierSession {
@@ -210,10 +211,15 @@ fn build_notifier_with(
             // a panic would stop the DDL notifier and a new stats owner would
             // replay the same event, so it is logged and the event skipped.
             let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                context.handle_stats_ddl_event(event).map_err(notifier_error)
+                context
+                    .handle_stats_ddl_event(event)
+                    .map_err(notifier_error)
             }))
             .map_err(|payload| {
-                tidb_logutil::log_recovered_panic("ddlHandlerImpl.HandleDDLEvent", payload.as_ref());
+                tidb_logutil::log_recovered_panic(
+                    "ddlHandlerImpl.HandleDDLEvent",
+                    payload.as_ref(),
+                );
             }) else {
                 return Ok(());
             };

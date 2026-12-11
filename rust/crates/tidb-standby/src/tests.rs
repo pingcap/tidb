@@ -26,7 +26,9 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Go `resetStandbyTestState`.
 fn reset_standby_test_state() -> MutexGuard<'static, ()> {
-    let guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut shared = shared();
     shared.state = STANDBY_STATE;
     shared.activate_request = ActivateRequest::default();
@@ -73,11 +75,19 @@ fn never_closed() -> bool {
 }
 
 fn request<'a>(path: &'a str, query: &'a [(String, String)], body: &'a [u8]) -> Request<'a> {
-    Request { path, query, body, client_closed: &never_closed }
+    Request {
+        path,
+        query,
+        body,
+        client_closed: &never_closed,
+    }
 }
 
 fn query(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
-    pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
 }
 
 #[test]
@@ -92,21 +102,29 @@ fn test_activate_request_metadata() {
 	}"#,
     )
     .unwrap();
-    assert_eq!(req.metadata, BTreeMap::from([("meta_a".to_owned(), "value_a".to_owned())]));
+    assert_eq!(
+        req.metadata,
+        BTreeMap::from([("meta_a".to_owned(), "value_a".to_owned())])
+    );
     shared().activate_request = req.clone();
 
     let controller = LoadKeyspaceController::new(None);
     let mut metadata = controller.activation_metadata().unwrap();
     assert_eq!(req.metadata, metadata);
     metadata.insert("meta_a".to_owned(), "changed".to_owned());
-    assert_eq!("value_a", controller.activation_metadata().unwrap()["meta_a"]);
+    assert_eq!(
+        "value_a",
+        controller.activation_metadata().unwrap()["meta_a"]
+    );
 }
 
 #[test]
 fn test_activate_requires_keyspace_name() {
     let _guard = reset_standby_test_state();
     let controller = LoadKeyspaceController::new(None);
-    let resp = controller.serve(None, &request("/tidb-pool/activate", &[], b"{}")).unwrap();
+    let resp = controller
+        .serve(None, &request("/tidb-pool/activate", &[], b"{}"))
+        .unwrap();
     assert_eq!(400, resp.status);
 }
 
@@ -116,17 +134,27 @@ fn test_activate_waits_until_server_ready() {
     let controller = Arc::new(LoadKeyspaceController::new(None));
     let serving = Arc::clone(&controller);
     let handle = std::thread::spawn(move || {
-        serving.serve(None, &request("/tidb-pool/activate", &[], br#"{"keyspace_name":"ks"}"#)).unwrap()
+        serving
+            .serve(
+                None,
+                &request("/tidb-pool/activate", &[], br#"{"keyspace_name":"ks"}"#),
+            )
+            .unwrap()
     });
     let deadline = Instant::now() + Duration::from_secs(1);
     while shared().state != ACTIVATED_STATE {
         assert!(Instant::now() < deadline, "the request did not activate");
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(!handle.is_finished(), "activate request returned before server ready");
+    assert!(
+        !handle.is_finished(),
+        "activate request returned before server ready"
+    );
 
     let mut ready_server = MockReadyServer::default();
-    controller.prepare_for_activation(&mut ready_server).unwrap();
+    controller
+        .prepare_for_activation(&mut ready_server)
+        .unwrap();
     let resp = handle.join().unwrap();
 
     assert!(ready_server.called);
@@ -160,7 +188,9 @@ fn test_on_server_shutdown_noop_outside_starter() {
     }
     let mgr_cli = Arc::new(MockManagerClient::default());
     let controller = LoadKeyspaceController::new(Some(Box::new(Mgr(Arc::clone(&mgr_cli)))));
-    let svr: Arc<dyn StandbyShutdownServer> = Arc::new(TestServer { need_mgr_free: true });
+    let svr: Arc<dyn StandbyShutdownServer> = Arc::new(TestServer {
+        need_mgr_free: true,
+    });
     controller.on_server_shutdown(&svr);
     assert_eq!(0, mgr_cli.calls.load(Ordering::SeqCst));
 }
@@ -171,8 +201,11 @@ fn test_status_does_not_return_export_id_outside_starter() {
     if tidb_config_deploymode::is_starter() {
         return;
     }
-    shared().activate_request =
-        ActivateRequest { keyspace_name: "ks1".to_owned(), export_id: "export-1".to_owned(), ..Default::default() };
+    shared().activate_request = ActivateRequest {
+        keyspace_name: "ks1".to_owned(),
+        export_id: "export-1".to_owned(),
+        ..Default::default()
+    };
     let resp = status_handler();
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap(),
@@ -185,17 +218,26 @@ fn test_status_does_not_return_export_id_outside_starter() {
 #[test]
 fn test_report_manager_free_retries() {
     let _guard = reset_standby_test_state();
-    let mgr_cli = Arc::new(MockManagerClient { failures: 2, ..Default::default() });
+    let mgr_cli = Arc::new(MockManagerClient {
+        failures: 2,
+        ..Default::default()
+    });
     let controller = LoadKeyspaceController::new(Some(Box::new(Mgr(Arc::clone(&mgr_cli)))));
     assert!(controller.report_manager_free("idle"));
     assert_eq!(3, mgr_cli.calls.load(Ordering::SeqCst));
     assert_eq!("idle", *mgr_cli.got_reason.lock().unwrap());
 
     // "returns false after exhausting retries"
-    let mgr_cli = Arc::new(MockManagerClient { failures: MANAGER_FREE_MAX_ATTEMPTS, ..Default::default() });
+    let mgr_cli = Arc::new(MockManagerClient {
+        failures: MANAGER_FREE_MAX_ATTEMPTS,
+        ..Default::default()
+    });
     let controller = LoadKeyspaceController::new(Some(Box::new(Mgr(Arc::clone(&mgr_cli)))));
     assert!(!controller.report_manager_free("manager free failed"));
-    assert_eq!(MANAGER_FREE_MAX_ATTEMPTS, mgr_cli.calls.load(Ordering::SeqCst));
+    assert_eq!(
+        MANAGER_FREE_MAX_ATTEMPTS,
+        mgr_cli.calls.load(Ordering::SeqCst)
+    );
     assert!(!LoadKeyspaceController::new(None).report_manager_free(""));
 }
 
@@ -207,21 +249,35 @@ fn test_exit_rejects_invalid_query_params() {
     for (pairs, want) in [
         (vec![("graceful", "maybe")], "invalid graceful\n"),
         (vec![("graceful", "true"), ("wait", "-1")], "invalid wait\n"),
-        (vec![("graceful", "true"), ("wait", "9223372036854775807")], "invalid wait\n"),
-        (vec![("graceful", "true"), ("wait", "24h1s")], "invalid wait\n"),
-        (vec![("skip_auto_id_owner", "maybe")], "invalid skip_auto_id_owner\n"),
+        (
+            vec![("graceful", "true"), ("wait", "9223372036854775807")],
+            "invalid wait\n",
+        ),
+        (
+            vec![("graceful", "true"), ("wait", "24h1s")],
+            "invalid wait\n",
+        ),
+        (
+            vec![("skip_auto_id_owner", "maybe")],
+            "invalid skip_auto_id_owner\n",
+        ),
         (vec![("need_mgr_free", "maybe")], "invalid need_mgr_free\n"),
     ] {
         let mut pairs = pairs;
         pairs.push(("keyspace", keyspace.as_str()));
-        let resp = controller.serve(None, &request("/tidb-pool/exit", &query(&pairs), b"")).unwrap();
+        let resp = controller
+            .serve(None, &request("/tidb-pool/exit", &query(&pairs), b""))
+            .unwrap();
         assert_eq!(400, resp.status, "{want}");
         assert_eq!(want, String::from_utf8(resp.body).unwrap());
     }
     // "close connection wait is instance scoped"
     controller.set_close_conn_wait(Duration::from_secs(3));
     assert_eq!(Duration::from_secs(3), controller.get_close_conn_wait());
-    assert_eq!(Duration::ZERO, LoadKeyspaceController::new(None).get_close_conn_wait());
+    assert_eq!(
+        Duration::ZERO,
+        LoadKeyspaceController::new(None).get_close_conn_wait()
+    );
 }
 
 /// Go `keyspaceValidateMiddleware`.
@@ -230,7 +286,14 @@ fn exit_refuses_another_keyspace() {
     let _guard = reset_standby_test_state();
     let controller = LoadKeyspaceController::new(None);
     let resp = controller
-        .serve(None, &request("/tidb-pool/exit", &query(&[("keyspace", "not-this-node")]), b""))
+        .serve(
+            None,
+            &request(
+                "/tidb-pool/exit",
+                &query(&[("keyspace", "not-this-node")]),
+                b"",
+            ),
+        )
         .unwrap();
     assert_eq!(412, resp.status);
     let local = tidb_config::config_tree::config::get_global_keyspace_name();
@@ -262,13 +325,25 @@ fn test_parse_exit_wait() {
 fn checkconn_answers_as_go() {
     let _guard = reset_standby_test_state();
     let controller = LoadKeyspaceController::new(None);
-    let resp = controller.serve(None, &request("/tidb-pool/checkconn", &[], b"")).unwrap();
-    assert_eq!((400, "keyspace_name or conn_id is empty"), (resp.status, std::str::from_utf8(&resp.body).unwrap()));
+    let resp = controller
+        .serve(None, &request("/tidb-pool/checkconn", &[], b""))
+        .unwrap();
+    assert_eq!(
+        (400, "keyspace_name or conn_id is empty"),
+        (resp.status, std::str::from_utf8(&resp.body).unwrap())
+    );
     let pairs = query(&[("keyspace_name", "ks"), ("conn_id", "1")]);
-    let resp = controller.serve(None, &request("/tidb-pool/checkconn", &pairs, b"")).unwrap();
+    let resp = controller
+        .serve(None, &request("/tidb-pool/checkconn", &pairs, b""))
+        .unwrap();
     assert_eq!("unconfirmed", std::str::from_utf8(&resp.body).unwrap());
-    assert!(controller.serve(None, &request("/tidb-pool/nope", &[], b"")).is_none());
-    assert_eq!(standby_probe("/health").unwrap().body, br#"{"status":"standby"}"#);
+    assert!(controller
+        .serve(None, &request("/tidb-pool/nope", &[], b""))
+        .is_none());
+    assert_eq!(
+        standby_probe("/health").unwrap().body,
+        br#"{"status":"standby"}"#
+    );
 }
 
 struct IdleMock {
@@ -305,14 +380,34 @@ fn idle_watcher_exits_only_an_idle_node() {
     EXITS.lock().unwrap().clear();
     let controller = LoadKeyspaceController::new(None);
     controller.on_conn_active();
-    let idle = IdleMock { conns: 0, processes: Vec::new(), capabilities: Vec::new() };
+    let idle = IdleMock {
+        conns: 0,
+        processes: Vec::new(),
+        capabilities: Vec::new(),
+    };
     // Active within the window: nothing happens.
     controller.check_idle(&idle, 3600);
     assert!(EXITS.lock().unwrap().is_empty());
-    controller.last_active.store(0, std::sync::atomic::Ordering::SeqCst);
+    controller
+        .last_active
+        .store(0, std::sync::atomic::Ordering::SeqCst);
     // In a transaction, or an interactive client: stays.
-    controller.check_idle(&IdleMock { conns: 1, processes: vec![(0, 1)], capabilities: Vec::new() }, 1);
-    controller.check_idle(&IdleMock { conns: 1, processes: vec![(0, 0)], capabilities: vec![1 << 10] }, 1);
+    controller.check_idle(
+        &IdleMock {
+            conns: 1,
+            processes: vec![(0, 1)],
+            capabilities: Vec::new(),
+        },
+        1,
+    );
+    controller.check_idle(
+        &IdleMock {
+            conns: 1,
+            processes: vec![(0, 0)],
+            capabilities: vec![1 << 10],
+        },
+        1,
+    );
     assert!(EXITS.lock().unwrap().is_empty());
     if !tidb_config_deploymode::is_starter() {
         controller.check_idle(&idle, 1);

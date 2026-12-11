@@ -50,9 +50,7 @@ pub(crate) fn admit_add_column(
     schema: &str,
     options: &[tidb_ast::ColumnOption],
 ) -> Result<(), DdlPlanError> {
-    if tidb_ddl_bdr::is_add_column_denied(role_of(stored), options)
-        && !is_system_schema(schema)
-    {
+    if tidb_ddl_bdr::is_add_column_denied(role_of(stored), options) && !is_system_schema(schema) {
         return Err(restricted(stored));
     }
     Ok(())

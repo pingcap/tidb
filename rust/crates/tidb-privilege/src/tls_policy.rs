@@ -45,7 +45,10 @@ const PKIX_ATTRIBUTE_TYPE_NAMES: [(&str, &str); 10] = [
 pub fn x509_name_online<'a>(names: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
     let mut oneline = String::new();
     for (oid, value) in names {
-        if let Some((_, name)) = PKIX_ATTRIBUTE_TYPE_NAMES.iter().find(|(known, _)| *known == oid) {
+        if let Some((_, name)) = PKIX_ATTRIBUTE_TYPE_NAMES
+            .iter()
+            .find(|(known, _)| *known == oid)
+        {
             oneline.push('/');
             oneline.push_str(name);
             oneline.push('=');
@@ -63,8 +66,14 @@ pub fn check_support_x509_name_oneline(oneline: &str) -> Result<(), String> {
         if kvs.len() != 2 {
             return Err(format!("invalid X509_NAME input: {oneline}"));
         }
-        if !PKIX_ATTRIBUTE_TYPE_NAMES.iter().any(|(_, name)| *name == kvs[0]) {
-            return Err(format!("Unsupport check '{}' in current version TiDB", kvs[0]));
+        if !PKIX_ATTRIBUTE_TYPE_NAMES
+            .iter()
+            .any(|(_, name)| *name == kvs[0])
+        {
+            return Err(format!(
+                "Unsupport check '{}' in current version TiDB",
+                kvs[0]
+            ));
         }
     }
     Ok(())

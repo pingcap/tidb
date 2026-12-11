@@ -164,7 +164,11 @@ impl FieldNameIndex {
         names: &[FieldName],
         column: &QualifiedColumnName,
     ) -> Result<Option<usize>, NonUniqueFieldName> {
-        debug_assert_eq!(names.len(), self.len, "a FieldNameIndex answers only for the slice it indexed");
+        debug_assert_eq!(
+            names.len(),
+            self.len,
+            "a FieldNameIndex answers only for the slice it indexed"
+        );
         find_field_name_in(names, column, self.positions(&column.column.lower))
     }
 }
@@ -277,7 +281,11 @@ mod tests {
             name.not_explicit_usable = true;
             name
         };
-        let cases: Vec<(Vec<FieldName>, QualifiedColumnName, Result<Option<usize>, &str>)> = vec![
+        let cases: Vec<(
+            Vec<FieldName>,
+            QualifiedColumnName,
+            Result<Option<usize>, &str>,
+        )> = vec![
             (
                 vec![
                     field_name("db", "t1", "a"),
@@ -289,12 +297,20 @@ mod tests {
                 Ok(Some(3)),
             ),
             (
-                vec![field_name("db", "t1", "col"), field_name("db", "t1", "b"), field_name("db", "t2", "col")],
+                vec![
+                    field_name("db", "t1", "col"),
+                    field_name("db", "t1", "b"),
+                    field_name("db", "t2", "col"),
+                ],
                 qualified_column("", "", "col"),
                 Err("Column 'col' in field list is ambiguous"),
             ),
             (
-                vec![not_explicit("db", "tbl", "col"), field_name("db", "tbl", "b"), field_name("db", "tbl", "col")],
+                vec![
+                    not_explicit("db", "tbl", "col"),
+                    field_name("db", "tbl", "b"),
+                    field_name("db", "tbl", "col"),
+                ],
                 qualified_column("", "", "col"),
                 Ok(Some(2)),
             ),
@@ -305,12 +321,20 @@ mod tests {
             let indexed = FieldNameIndex::new(&names).find_field_name(&names, &column);
             match expected {
                 Ok(expected) => assert_eq!(scanned.as_ref().ok(), Some(&expected)),
-                Err(message) => assert_eq!(scanned.as_ref().unwrap_err().sql_error.message, message),
+                Err(message) => {
+                    assert_eq!(scanned.as_ref().unwrap_err().sql_error.message, message)
+                }
             }
             assert_eq!(scanned.as_ref().ok(), indexed.as_ref().ok());
             assert_eq!(
-                scanned.as_ref().err().map(|error| error.sql_error.message.clone()),
-                indexed.as_ref().err().map(|error| error.sql_error.message.clone())
+                scanned
+                    .as_ref()
+                    .err()
+                    .map(|error| error.sql_error.message.clone()),
+                indexed
+                    .as_ref()
+                    .err()
+                    .map(|error| error.sql_error.message.clone())
             );
         }
     }
@@ -320,7 +344,9 @@ mod tests {
     /// or not, resolves through it as by the full scan.
     #[test]
     fn a_field_name_index_covers_its_slice_and_resolves_a_wide_one() {
-        let names: Vec<FieldName> = (0..4).map(|i| field_name("db", "tbl", &format!("c{i}"))).collect();
+        let names: Vec<FieldName> = (0..4)
+            .map(|i| field_name("db", "tbl", &format!("c{i}")))
+            .collect();
         let index = FieldNameIndex::new(&names);
         assert!(index.covers(&names));
         let copy = names.clone();
@@ -343,11 +369,20 @@ mod tests {
             for column in [
                 qualified_column("", "", &names.column.original),
                 qualified_column("", &names.table.original, &names.column.original),
-                qualified_column(&names.database.original, &names.table.original, &names.column.original),
+                qualified_column(
+                    &names.database.original,
+                    &names.table.original,
+                    &names.column.original,
+                ),
             ] {
                 let want = find_field_name(&wide, &column);
                 let got = wide_index.find_field_name(&wide, &column);
-                assert_eq!(want.as_ref().ok(), got.as_ref().ok(), "{}", column.display_name());
+                assert_eq!(
+                    want.as_ref().ok(),
+                    got.as_ref().ok(),
+                    "{}",
+                    column.display_name()
+                );
                 assert_eq!(want.is_err(), got.is_err(), "{}", column.display_name());
             }
         }

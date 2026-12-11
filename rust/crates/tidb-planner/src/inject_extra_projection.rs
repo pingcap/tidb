@@ -43,16 +43,16 @@
 //! `TurnNominalSortIntoProj` has nothing to add; the conversion still builds
 //! the two pass-through projections for the non-column shape.
 
-use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::NoColumns;
+use tidb_expression_aggregation::ByItems;
 
-use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalPlan, PhysicalProjection};
-use tidb_planner_core_base::PlanIdAllocator;
 use tidb_planner_cardinality::derive_stats::StatsInfoScale;
+use tidb_planner_core_base::ColumnIdAllocator;
+use tidb_planner_core_base::PlanIdAllocator;
+use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalPlan, PhysicalProjection};
 
 /// The allocators and stats context Go reaches through `plan.SCtx()`.
 pub struct InjectContext<'a> {
@@ -80,7 +80,10 @@ pub fn inject_extra_projection(
     column_ids: &ColumnIdAllocator,
 ) -> PhysicalPlan {
     let mut disabled = false;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/DisableProjectionPostOptimization", |value| disabled = value.bool());
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/planner/core/DisableProjectionPostOptimization",
+        |value| disabled = value.bool(),
+    );
     if disabled {
         return plan;
     }
@@ -134,7 +137,12 @@ fn inject_proj_below_union(
     if !union_all.mpp {
         return PhysicalPlan::UnionAll(union_all);
     }
-    let union_schema = union_all.base.base.schema().cloned().expect("a union has a schema");
+    let union_schema = union_all
+        .base
+        .base
+        .schema()
+        .cloned()
+        .expect("a union has a schema");
     let children = union_all.base.take_children();
     let children = children
         .into_iter()
@@ -143,16 +151,28 @@ fn inject_proj_below_union(
             let mut exprs = Vec::with_capacity(ch_schema.columns.len());
             let mut need_change = false;
             for (i, dst_col) in union_schema.columns.iter().enumerate() {
-                let dst_type = dst_col.ret_type.as_ref().expect("a union column has a type");
+                let dst_type = dst_col
+                    .ret_type
+                    .as_ref()
+                    .expect("a union column has a type");
                 let mut src_col = ch_schema.columns[i].clone();
                 src_col.index = i as i64;
-                let src_type = src_col.ret_type.as_ref().expect("a union child column has a type");
-                let not_null = |ft: &tidb_datatype::FieldType| ft.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
+                let src_type = src_col
+                    .ret_type
+                    .as_ref()
+                    .expect("a union child column has a type");
+                let not_null = |ft: &tidb_datatype::FieldType| {
+                    ft.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
+                };
                 if !src_type.equal(dst_type) || not_null(dst_type) != not_null(src_type) {
                     // Go's `BuildCastFunction4Union` cannot fail.
                     exprs.push(
-                        tidb_expr::wrap_cast::build_cast_function_4_union(&tidb_expr::wrap_cast::ColumnsBuildContext(ctx.expr_ctx), Expression::Column(src_col), dst_type.clone())
-                            .expect("BuildCastFunction4Union builds the cast"),
+                        tidb_expr::wrap_cast::build_cast_function_4_union(
+                            &tidb_expr::wrap_cast::ColumnsBuildContext(ctx.expr_ctx),
+                            Expression::Column(src_col),
+                            dst_type.clone(),
+                        )
+                        .expect("BuildCastFunction4Union builds the cast"),
                     );
                     need_change = true;
                 } else {
@@ -162,7 +182,11 @@ fn inject_proj_below_union(
             if !need_change {
                 return ch;
             }
-            let mut base = BasePhysicalPlan::new(ctx.plan_ids, tidb_planner_core_operator_logicalop::LogicalProjection::TYPE, 0);
+            let mut base = BasePhysicalPlan::new(
+                ctx.plan_ids,
+                tidb_planner_core_operator_logicalop::LogicalProjection::TYPE,
+                0,
+            );
             base.base.set_stats(ch.stats_info().cloned());
             base.base.set_schema(Some(union_schema.clone()));
             base.set_children(vec![ch]);
@@ -516,8 +540,11 @@ fn turn_nominal_sort_into_proj(
             new_col
         })
         .collect();
-    let mut bottom_proj_exprs: Vec<Expression> =
-        bottom_proj_schema_cols.iter().cloned().map(Expression::Column).collect();
+    let mut bottom_proj_exprs: Vec<Expression> = bottom_proj_schema_cols
+        .iter()
+        .cloned()
+        .map(Expression::Column)
+        .collect();
     for item in &nominal.by_items {
         if !matches!(item.expr, Expression::ScalarFunction(_)) {
             continue;
@@ -668,12 +695,12 @@ impl DisjointSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalTableDual};
-    use tidb_planner_core_base::PlanIdAllocator;
     use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};
-    use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode};
     use tidb_expr::expression::ScalarFunction;
+    use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode};
+    use tidb_planner_core_base::PlanIdAllocator;
+    use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalTableDual};
 
     fn column(id: i64) -> Column {
         Column::new(id, FieldType::new(FieldTypeCode::LongLong))
@@ -689,7 +716,8 @@ mod tests {
             "plus",
             FieldType::new(FieldTypeCode::LongLong),
             vec![col_expr(a), col_expr(b)],
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     fn dual(allocator: &PlanIdAllocator, schema_columns: Vec<Column>) -> PhysicalPlan {
@@ -896,7 +924,10 @@ mod tests {
         )]);
         let plan = PhysicalPlan::NominalSort(tidb_planner_core_operator_physicalop::NominalSort {
             base,
-            by_items: vec![tidb_expression_aggregation::ByItems { expr: Expression::Column(column(1)), desc: false }],
+            by_items: vec![tidb_expression_aggregation::ByItems {
+                expr: Expression::Column(column(1)),
+                desc: false,
+            }],
             only_column: true,
         });
 
@@ -919,7 +950,10 @@ mod tests {
         )]);
         let plan = PhysicalPlan::NominalSort(tidb_planner_core_operator_physicalop::NominalSort {
             base,
-            by_items: vec![tidb_expression_aggregation::ByItems { expr: Expression::Column(column(1)), desc: false }],
+            by_items: vec![tidb_expression_aggregation::ByItems {
+                expr: Expression::Column(column(1)),
+                desc: false,
+            }],
             only_column: false,
         });
 
@@ -937,7 +971,11 @@ mod tests {
         base.base
             .set_schema(Some(child.schema().cloned().unwrap_or_default()));
         base.set_children(vec![child.clone(), child]);
-        let plan = PhysicalPlan::UnionAll(tidb_planner_core_operator_physicalop::PhysicalUnionAll { base, mpp: false });
+        let plan =
+            PhysicalPlan::UnionAll(tidb_planner_core_operator_physicalop::PhysicalUnionAll {
+                base,
+                mpp: false,
+            });
 
         let injected = inject(&ctx, plan);
         assert_eq!(shape(&injected), "Union(2 children)");
@@ -955,11 +993,12 @@ mod tests {
         base.set_children_req_props(vec![Some(
             tidb_planner_property::PhysicalProperty::default(),
         )]);
-        let plan = PhysicalPlan::StreamAgg(tidb_planner_core_operator_physicalop::PhysicalStreamAgg {
-            base,
-            agg_funcs: vec![sum(plus(1, 1))],
-            group_by_items: Vec::new(),
-        });
+        let plan =
+            PhysicalPlan::StreamAgg(tidb_planner_core_operator_physicalop::PhysicalStreamAgg {
+                base,
+                agg_funcs: vec![sum(plus(1, 1))],
+                group_by_items: Vec::new(),
+            });
 
         let injected = inject(&ctx, plan);
         assert_eq!(shape(&injected), "StreamAgg(Proj(dual))");

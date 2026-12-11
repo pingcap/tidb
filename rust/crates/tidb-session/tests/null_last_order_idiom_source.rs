@@ -30,7 +30,9 @@ fn rows(session: &mut Session, sql: &str) -> String {
 fn boolean_expression_orders_nulls_last() {
     let mut session = Session::new();
     session.run("create table t (s varchar(4))").unwrap();
-    session.run("insert into t values ('b'), (NULL), ('a'), (NULL)").unwrap();
+    session
+        .run("insert into t values ('b'), (NULL), ('a'), (NULL)")
+        .unwrap();
 
     assert_eq!(
         rows(&mut session, "select s from t order by (s is null), s"),

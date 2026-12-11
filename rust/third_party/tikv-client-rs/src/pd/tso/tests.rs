@@ -190,18 +190,14 @@ where
                 .await)
             }),
             "/pdpb.PD/Tso" => Box::pin(async move {
-                Ok(
-                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
-                        .streaming(service, request)
-                        .await,
-                )
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                    .streaming(service, request)
+                    .await)
             }),
             "/pdpb.PD/QueryRegion" => Box::pin(async move {
-                Ok(
-                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
-                        .streaming(QueryRegionServer(service), request)
-                        .await,
-                )
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                    .streaming(QueryRegionServer(service), request)
+                    .await)
             }),
             _ => Box::pin(async move {
                 Ok(http::Response::builder()
@@ -556,11 +552,9 @@ where
     fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let service = self.clone();
         Box::pin(async move {
-            Ok(
-                tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
-                    .unary(service, request)
-                    .await,
-            )
+            Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                .unary(service, request)
+                .await)
         })
     }
 }
@@ -1430,7 +1424,12 @@ async fn source_connectionctx_release_cancels_retained_pending_stream_and_joins(
 async fn source_connectionctx_evicted_stream_fails_pending_as_stream_closed() {
     for evict in [true, false] {
         let server = Server::start(Reply::StallBody).await;
-        let cli = test_cli(&server, Duration::from_secs(100), crate::pd::opt::Options::new()).await;
+        let cli = test_cli(
+            &server,
+            Duration::from_secs(100),
+            crate::pd::opt::Options::new(),
+        )
+        .await;
         let pending = tokio::spawn({
             let cli = cli.clone();
             async move { cli.get_timestamp().await }
@@ -1455,7 +1454,9 @@ async fn source_connectionctx_evicted_stream_fails_pending_as_stream_closed() {
         let stream_closed = matches!(&error, Error::Pd(pd)
             if pd.definition() == crate::pd::errs::ERR_CLIENT_TSO_STREAM_CLOSED);
         assert_eq!(stream_closed, evict, "{error:?}");
-        tokio::time::timeout(Duration::from_secs(1), cli.close()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), cli.close())
+            .await
+            .unwrap();
     }
 }
 
@@ -2062,18 +2063,14 @@ where
         let service = self.clone();
         match request.uri().path() {
             "/tsopb.TSO/FindGroupByKeyspaceID" => Box::pin(async move {
-                Ok(
-                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
-                        .unary(service, request)
-                        .await,
-                )
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                    .unary(service, request)
+                    .await)
             }),
             "/tsopb.TSO/Tso" => Box::pin(async move {
-                Ok(
-                    tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
-                        .streaming(service, request)
-                        .await,
-                )
+                Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                    .streaming(service, request)
+                    .await)
             }),
             _ => unreachable!(),
         }
@@ -2416,11 +2413,9 @@ where
         let service = self.clone();
         assert_eq!(request.uri().path(), "/keyspacepb.Keyspace/LoadKeyspace");
         Box::pin(async move {
-            Ok(
-                tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
-                    .unary(service, request)
-                    .await,
-            )
+            Ok(tonic::server::Grpc::new(tonic_prost::ProstCodec::default())
+                .unary(service, request)
+                .await)
         })
     }
 }

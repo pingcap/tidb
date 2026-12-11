@@ -35,16 +35,17 @@ pub use data_window::{
     CURRENT_COPR_CACHE_HIT_RATIO_GTE100_COUNT, CURRENT_COPR_CACHE_HIT_RATIO_GTE10_COUNT,
     CURRENT_COPR_CACHE_HIT_RATIO_GTE1_COUNT, CURRENT_COPR_CACHE_HIT_RATIO_GTE20_COUNT,
     CURRENT_COPR_CACHE_HIT_RATIO_GTE40_COUNT, CURRENT_COPR_CACHE_HIT_RATIO_GTE80_COUNT,
-    CURRENT_EXECUTE_COUNT, CURRENT_TIFLASH_EXCHANGE_PUSH_DOWN_COUNT, CURRENT_TIFLASH_PUSH_DOWN_COUNT,
-    CURRENT_TIFLASH_TABLE_SCAN_COUNT, CURRENT_TIFLASH_TABLE_SCAN_WITH_FAST_SCAN_COUNT,
-    GLOBAL_BUILTIN_FUNCTIONS_USAGE, SUB_WINDOW_SIZE, WINDOW_SIZE,
+    CURRENT_EXECUTE_COUNT, CURRENT_TIFLASH_EXCHANGE_PUSH_DOWN_COUNT,
+    CURRENT_TIFLASH_PUSH_DOWN_COUNT, CURRENT_TIFLASH_TABLE_SCAN_COUNT,
+    CURRENT_TIFLASH_TABLE_SCAN_WITH_FAST_SCAN_COUNT, GLOBAL_BUILTIN_FUNCTIONS_USAGE,
+    SUB_WINDOW_SIZE, WINDOW_SIZE,
 };
 
 // Go's `export_test.go` exports these to the package tests.
 #[doc(hidden)]
 pub use data_feature_usage::{
-    get_feature_usage, get_txn_usage_info, FeatureUsage, NewClusterIndexUsage, PlacementPolicyUsage,
-    ResourceControlUsage, TxnUsage,
+    get_feature_usage, get_txn_usage_info, FeatureUsage, NewClusterIndexUsage,
+    PlacementPolicyUsage, ResourceControlUsage, TxnUsage,
 };
 #[doc(hidden)]
 pub use ttl::{TtlHistItem, TtlUsageCounter};
@@ -90,7 +91,9 @@ pub trait Session {
 fn get_telemetry_global_variable(ctx: &dyn Session) -> Result<bool, String> {
     let value = ctx.get_global_sys_var(tidb_vardef::tidb_vars::TIDB_ENABLE_TELEMETRY);
     // Go returns `TiDBOptOn(val)` beside the error.
-    let enabled = value.as_deref().is_ok_and(tidb_vardef::option_values::tidb_opt_on);
+    let enabled = value
+        .as_deref()
+        .is_ok_and(tidb_vardef::option_values::tidb_opt_on);
     value.map(|_| enabled)
 }
 

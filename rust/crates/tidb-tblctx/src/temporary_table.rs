@@ -47,7 +47,10 @@ impl TempTable {
             size: AtomicI64::new(0),
             modified: AtomicBool::new(false),
             auto_id_allocator: (has_row_id || has_auto_inc_id).then(|| {
-                tidb_autoid::AutoIdAllocator::temporary(table.is_auto_inc_col_unsigned(), table.auto_inc_id)
+                tidb_autoid::AutoIdAllocator::temporary(
+                    table.is_auto_inc_col_unsigned(),
+                    table.auto_inc_id,
+                )
             }),
         }
     }
@@ -86,7 +89,8 @@ pub type TemporaryTables = Arc<Mutex<HashMap<i64, Arc<TempTable>>>>;
 /// Go `TxnCtx.CachedTables`: the cached tables this transaction wrote, by id
 /// (Go `map[int64]any`, the table's handle), built fresh for each
 /// transaction.
-pub type CachedTables = Arc<Mutex<std::collections::BTreeMap<i64, Arc<dyn std::any::Any + Send + Sync>>>>;
+pub type CachedTables =
+    Arc<Mutex<std::collections::BTreeMap<i64, Arc<dyn std::any::Any + Send + Sync>>>>;
 
 /// Go `TemporaryTableHandler`.
 #[derive(Clone, Debug)]
@@ -136,20 +140,30 @@ impl TemporaryTableHandler {
 /// temporary tables this transaction uses, which are never locked in the
 /// store.
 #[must_use]
-pub fn filter_temporary_table_keys<K: AsRef<[u8]>>(tables: &TemporaryTables, keys: Vec<K>) -> Vec<K> {
-    let tables = tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+pub fn filter_temporary_table_keys<K: AsRef<[u8]>>(
+    tables: &TemporaryTables,
+    keys: Vec<K>,
+) -> Vec<K> {
+    let tables = tables
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if tables.is_empty() {
         return keys;
     }
     keys.into_iter()
-        .filter(|key| !tables.contains_key(&tidb_tablecodec::table_key::decode_table_id(key.as_ref())))
+        .filter(|key| {
+            !tables.contains_key(&tidb_tablecodec::table_key::decode_table_id(key.as_ref()))
+        })
         .collect()
 }
 
 /// Go `SessionVars.GetTemporaryTable`: the transaction's entry for a
 /// temporary table, created from its `TableInfo` on first use.
 #[must_use]
-pub fn get_temporary_table(tables: &TemporaryTables, table: &tidb_model::TableInfo) -> Arc<TempTable> {
+pub fn get_temporary_table(
+    tables: &TemporaryTables,
+    table: &tidb_model::TableInfo,
+) -> Arc<TempTable> {
     Arc::clone(
         tables
             .lock()

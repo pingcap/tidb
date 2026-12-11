@@ -1,7 +1,7 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ingestor/ingestctrl/engine_mgr.go`. Engine storage uses extsort
 //! generations in place of Pebble; management preserves Go's lifecycle.
-use crate::{Error, Result, engine::Engine, local::BackendConfig};
+use crate::{engine::Engine, local::BackendConfig, Error, Result};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -20,7 +20,10 @@ pub struct EngineManager {
 }
 impl EngineManager {
     /// Go `newEngineManager`.
-    pub fn new(cfg: BackendConfig, tikv_codec: Option<tidb_ingestor_simplesst::KeyCodec>) -> Result<Self> {
+    pub fn new(
+        cfg: BackendConfig,
+        tikv_codec: Option<tidb_ingestor_simplesst::KeyCodec>,
+    ) -> Result<Self> {
         prepare_sort_dir(&cfg)?;
         Ok(Self {
             cfg,
@@ -35,15 +38,17 @@ impl EngineManager {
         if let Some(engine) = engines.get(&id) {
             return Ok(engine.clone());
         }
-        let engine = Arc::new(Engine::open(
-            self.cfg
-                .local_store_dir
-                .join(uuid::Uuid::from_bytes(id).to_string()),
-            ts,
-            self.cfg.dupe_detect_enabled,
-            self.cfg.local_writer_mem_cache_size,
-        )?
-        .with_tikv_codec(self.tikv_codec.clone()));
+        let engine = Arc::new(
+            Engine::open(
+                self.cfg
+                    .local_store_dir
+                    .join(uuid::Uuid::from_bytes(id).to_string()),
+                ts,
+                self.cfg.dupe_detect_enabled,
+                self.cfg.local_writer_mem_cache_size,
+            )?
+            .with_tikv_codec(self.tikv_codec.clone()),
+        );
         engines.insert(id, engine.clone());
         Ok(engine)
     }
@@ -125,11 +130,15 @@ impl EngineManager {
     /// Go `engineManager.getExternalEngineKVStatistics`: the imported size
     /// and count.
     pub fn get_external_engine_kv_statistics(&self, id: [u8; 16]) -> (i64, i64) {
-        self.get_external_engine(id)
-            .map_or((0, 0), |engine| engine.lock().unwrap().imported_statistics())
+        self.get_external_engine(id).map_or((0, 0), |engine| {
+            engine.lock().unwrap().imported_statistics()
+        })
     }
     /// Go `engineManager.getExternalEngineConflictInfo`.
-    pub fn get_external_engine_conflict_info(&self, id: [u8; 16]) -> tidb_ingestor_engineapi::ConflictInfo {
+    pub fn get_external_engine_conflict_info(
+        &self,
+        id: [u8; 16],
+    ) -> tidb_ingestor_engineapi::ConflictInfo {
         self.get_external_engine(id)
             .map(|engine| engine.lock().unwrap().conflict_info())
             .unwrap_or_default()
@@ -158,11 +167,18 @@ impl EngineManager {
         let engine = self.engines.lock().unwrap().remove(&id);
         let Some(engine) = engine else {
             if let Some(external) = self.external_engines.lock().unwrap().remove(&id) {
-                return external.lock().unwrap().close().map_err(crate::region_job::engine_error);
+                return external
+                    .lock()
+                    .unwrap()
+                    .close()
+                    .map_err(crate::region_job::engine_error);
             }
             tidb_log::warn(
                 "could not find engine in cleanupEngine",
-                &[tidb_log::Field::new("uuid", tidb_log::Value::Str(uuid::Uuid::from_bytes(id).to_string()))],
+                &[tidb_log::Field::new(
+                    "uuid",
+                    tidb_log::Value::Str(uuid::Uuid::from_bytes(id).to_string()),
+                )],
             );
             return Ok(());
         };
@@ -229,7 +245,10 @@ impl EngineManager {
                 tidb_log::warn(
                     "close external engine failed",
                     &[
-                        tidb_log::Field::new("id", tidb_log::Value::Str(uuid::Uuid::from_bytes(id).to_string())),
+                        tidb_log::Field::new(
+                            "id",
+                            tidb_log::Value::Str(uuid::Uuid::from_bytes(id).to_string()),
+                        ),
                         tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
                     ],
                 );
@@ -301,23 +320,19 @@ mod tests {
             .append_rows(0, &[(b"key".to_vec(), b"value".to_vec(), vec![])])
             .unwrap();
         manager.close_engine(id).unwrap();
-        assert!(
-            engine
-                .new_iter(&[], &[])
-                .unwrap()
-                .next_pair()
-                .unwrap()
-                .is_some()
-        );
+        assert!(engine
+            .new_iter(&[], &[])
+            .unwrap()
+            .next_pair()
+            .unwrap()
+            .is_some());
         assert!(engine.append_rows(0, &[]).is_err());
         assert_eq!(manager.get_imported_kv_count(id), 0);
-        assert!(
-            manager
-                .close_engine([0; 16])
-                .unwrap_err()
-                .to_string()
-                .contains("does not exist")
-        );
+        assert!(manager
+            .close_engine([0; 16])
+            .unwrap_err()
+            .to_string()
+            .contains("does not exist"));
         manager.reset_engine([0; 16], 0).unwrap();
         manager.reset_engine(id, 456).unwrap();
         assert_eq!(engine.get_ts(), 456);

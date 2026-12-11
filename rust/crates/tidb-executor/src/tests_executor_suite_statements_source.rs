@@ -71,4 +71,3 @@ fn session_root_tracker_fallback_detaches_after_the_statement() {
         "Go: after rs.Close() GetFallbackForTest(false) is nil"
     );
 }
-

@@ -47,7 +47,9 @@ fn aliased_view_columns_and_show_create_view() {
     // SHOW CREATE VIEW round-trips the column list.
     let shown = strings(&mut session, "show create view v");
     assert!(
-        shown.iter().any(|row| row.contains("VIEW `v` (`key_a`, `label`)")),
+        shown
+            .iter()
+            .any(|row| row.contains("VIEW `v` (`key_a`, `label`)")),
         "{shown:?}"
     );
 }

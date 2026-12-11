@@ -75,4 +75,3 @@ impl MppQueryInfo {
             .wrapping_add(1)
     }
 }
-

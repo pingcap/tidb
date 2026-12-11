@@ -25,8 +25,8 @@ use std::collections::HashSet;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::Datum;
-use tidb_expr::expression::Expression;
 use tidb_expr::expr_to_pb::{PbConverter, PbConverterContext};
+use tidb_expr::expression::Expression;
 use tidb_expr::truthy_of;
 use tidb_exprctx::Columns;
 
@@ -249,7 +249,10 @@ pub fn condition_to_pb(
 
 /// Whether `expression` converts to TiPB under `context` (Go `ExprToPB`
 /// answering a condition rather than nil).
-pub fn pb_condition_exists(expression: &Expression, context: &tidb_sessionctx::StmtContext) -> bool {
+pub fn pb_condition_exists(
+    expression: &Expression,
+    context: &tidb_sessionctx::StmtContext,
+) -> bool {
     condition_to_pb(expression, Some(context), &context.time_zone()).is_some()
 }
 
@@ -398,7 +401,9 @@ pub fn remap_index_expression(
                 remap_index_expression(argument, keep, null_only)?;
             }
         }
-        Expression::Constant(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {}
+        Expression::Constant(_)
+        | Expression::CorrelatedColumn(_)
+        | Expression::ScalarSubQuery(_) => {}
     }
     Some(())
 }
@@ -418,7 +423,9 @@ pub fn remap_expression(expression: &mut Expression, keep: &[usize]) -> Option<(
         }
         // A correlated column reads the outer row, not a scan column, so
         // pruning the scan's columns leaves it as it is.
-        Expression::Constant(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {}
+        Expression::Constant(_)
+        | Expression::CorrelatedColumn(_)
+        | Expression::ScalarSubQuery(_) => {}
     }
     Some(())
 }
@@ -447,7 +454,11 @@ impl ScanFilterProbe {
     }
 
     /// A probe evaluating `filter` under `ctx` over the one-row `scratch`.
-    pub fn new(filter: PushedScanFilter, ctx: tidb_sessionctx::StmtContext, scratch: Chunk) -> Self {
+    pub fn new(
+        filter: PushedScanFilter,
+        ctx: tidb_sessionctx::StmtContext,
+        scratch: Chunk,
+    ) -> Self {
         Self {
             filter,
             ctx,

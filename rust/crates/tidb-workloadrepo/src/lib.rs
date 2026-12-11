@@ -18,8 +18,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod workloadrepo_errors;
 pub mod node;
+pub mod workloadrepo_errors;
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -558,11 +558,15 @@ impl Worker {
     pub fn change_sampling_interval(&self, value: &str) -> Result<(), String> {
         // Go's `errWrongValueForVar.GenWithStackByArgs(name, value)` renders
         // errno 1231 with both arguments.
-        let value = value.parse::<u64>().ok().filter(|_| !fake_interval_error()).ok_or_else(|| {
-            format!(
+        let value = value
+            .parse::<u64>()
+            .ok()
+            .filter(|_| !fake_interval_error())
+            .ok_or_else(|| {
+                format!(
                 "Variable '{REPOSITORY_SAMPLING_INTERVAL}' can't be set to the value of '{value}'"
             )
-        })?;
+            })?;
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -572,11 +576,15 @@ impl Worker {
 
     /// Go `changeSnapshotInterval`.
     pub fn change_snapshot_interval(&self, value: &str) -> Result<(), String> {
-        let value = value.parse::<u64>().ok().filter(|_| !fake_interval_error()).ok_or_else(|| {
-            format!(
+        let value = value
+            .parse::<u64>()
+            .ok()
+            .filter(|_| !fake_interval_error())
+            .ok_or_else(|| {
+                format!(
                 "Variable '{REPOSITORY_SNAPSHOT_INTERVAL}' can't be set to the value of '{value}'"
             )
-        })?;
+            })?;
         self.state
             .lock()
             .unwrap_or_else(|error| error.into_inner())

@@ -33,17 +33,14 @@ pub use sampling::encode_columns_request;
 
 use std::collections::{BTreeMap, HashSet};
 
-use tidb_datatype::UNSPECIFIED_LENGTH;
 use crate::analyze::AnalyzeError as ComputeError;
-use crate::analyze::{
-    AnalyzePlan, AnalyzedColumn, AnalyzedHistogram, AnalyzedIndex,
-};
+use crate::analyze::{AnalyzePlan, AnalyzedColumn, AnalyzedHistogram, AnalyzedIndex};
+use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_model::index::IndexInfo;
 use tidb_model::table_info::TableInfo;
 use tidb_model::SchemaState;
 
 use tidb_infoschema::cluster_catalog::PagedMetaSnapshot;
-
 
 use tidb_stats_handle_storage::cluster_stats_load::{ClusterStatsItem, ClusterTableStats};
 use tidb_syssession::mysql_system_tables::SystemTableError;
@@ -199,8 +196,10 @@ where
     S: tidb_store_driver_txn::transaction::StoreClient,
 {
     let error = |e: String| AnalyzeError::unsupported(e);
-    let num_buckets = usize::try_from(options.num_buckets).map_err(|_| error("invalid ANALYZE bucket count".to_owned()))?;
-    let num_topn = u32::try_from(options.num_topn).map_err(|_| error("invalid ANALYZE TopN count".to_owned()))?;
+    let num_buckets = usize::try_from(options.num_buckets)
+        .map_err(|_| error("invalid ANALYZE bucket count".to_owned()))?;
+    let num_topn = u32::try_from(options.num_topn)
+        .map_err(|_| error("invalid ANALYZE TopN count".to_owned()))?;
     let cancellation = std::sync::Arc::new(tidb_kv::CancelHandle::default());
     let _cancel_guard = sampling::SamplingCancellation::start(killer, cancellation.clone())?;
     // Go `buildAnalyzeIndexPushdown`.
@@ -585,8 +584,7 @@ mod tests {
         virtuals.materialize(&mut row, &context).unwrap();
         assert_eq!(row, [Datum::Int(2), Datum::Int(4), Datum::Int(8)]);
         let mut run =
-            crate::analyze::AnalyzeRun::start(&plan, &AnalyzeOptions::default(), None)
-                .unwrap();
+            crate::analyze::AnalyzeRun::start(&plan, &AnalyzeOptions::default(), None).unwrap();
         run.push(&row).unwrap();
         assert_eq!(
             run.finish()

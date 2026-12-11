@@ -2,8 +2,8 @@
 //! `TIDB_ENCODE_SQL_DIGEST`.
 
 use tidb_datatype::{Datum, FieldTypeCode, UNSPECIFIED_LENGTH};
-use tidb_session::Session;
 use tidb_executor::StmtOutput;
+use tidb_session::Session;
 
 fn digest(sql: &str) -> Datum {
     Datum::new_string_datum(tidb_parser::normalize_digest(sql).1.to_string())

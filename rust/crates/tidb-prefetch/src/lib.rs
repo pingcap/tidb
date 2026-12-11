@@ -24,9 +24,9 @@
 use tidb_jemalloc as _;
 
 use std::io::{self, Cursor, Read};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -370,10 +370,10 @@ impl Read for PrefetchReader {
 
 #[cfg(test)]
 mod tests {
-    use super::{PrefetchReader, new_reader};
+    use super::{new_reader, PrefetchReader};
     use std::io::{Cursor, ErrorKind, Read};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::time::{Duration, Instant};
 
     fn eventually(cond: impl Fn() -> bool) {

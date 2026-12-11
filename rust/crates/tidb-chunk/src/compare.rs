@@ -39,13 +39,13 @@
 //! `TiDBVectorFloat32` uses the datatype layer's source-compatible
 //! lexicographic vector comparison over serialized variable-length cells.
 
-use crate::column::{Column, name_value_parts};
+use crate::column::{name_value_parts, Column};
 use crate::column_slot::ColumnSlot;
 use crate::row::Row;
 use std::cmp::Ordering;
 use tidb_datatype::{
-    compare_binary_json, get_collator, BinaryJSON, BinaryLiteral, Collator, Datum, Decimal, FieldType,
-    FieldTypeCode, MYDECIMAL_STRUCT_SIZE, MyDecimal, VectorFloat32Ref,
+    compare_binary_json, get_collator, BinaryJSON, BinaryLiteral, Collator, Datum, Decimal,
+    FieldType, FieldTypeCode, MyDecimal, VectorFloat32Ref, MYDECIMAL_STRUCT_SIZE,
 };
 
 /// Go `chunk.CompareFunc`: compares column `l_col` of `l` with column `r_col`
@@ -370,11 +370,16 @@ fn cmp_my_decimal_column(left: &Column, l_row: usize, right: &Column, r_row: usi
 #[inline]
 fn decimal_cell(data: &[u8], row: usize) -> &[u8; MYDECIMAL_STRUCT_SIZE] {
     let start = row * MYDECIMAL_STRUCT_SIZE;
-    data[start..start + MYDECIMAL_STRUCT_SIZE].try_into().expect("fixed element")
+    data[start..start + MYDECIMAL_STRUCT_SIZE]
+        .try_into()
+        .expect("fixed element")
 }
 
 #[inline]
-fn cmp_decimal_cells(left: &[u8; MYDECIMAL_STRUCT_SIZE], right: &[u8; MYDECIMAL_STRUCT_SIZE]) -> Ordering {
+fn cmp_decimal_cells(
+    left: &[u8; MYDECIMAL_STRUCT_SIZE],
+    right: &[u8; MYDECIMAL_STRUCT_SIZE],
+) -> Ordering {
     MyDecimal::compare_packed(left, right).expect("chunk decimal cell holds a valid MyDecimal")
 }
 
@@ -643,7 +648,8 @@ pub(crate) fn search_column_datum<const UPPER: bool>(
             let target = decimal_for_comparison(value);
             column.with_my_decimal_data(|data| {
                 search_bound::<UPPER>(rows, |row| {
-                    target.compare_with_packed(decimal_cell(data, physical_row(row)))
+                    target
+                        .compare_with_packed(decimal_cell(data, physical_row(row)))
                         .expect("chunk decimal cell holds a valid MyDecimal")
                         .reverse()
                 })
@@ -687,7 +693,9 @@ fn search_name_value_bound<const UPPER: bool>(
     let offsets = column.offsets.as_slice();
     let data = column.data.read();
     search_bound::<UPPER>(rows, |row| {
-        name_value_parts(&data[offsets.cell_range(physical_row(row))]).1.cmp(&target)
+        name_value_parts(&data[offsets.cell_range(physical_row(row))])
+            .1
+            .cmp(&target)
     })
 }
 
@@ -788,10 +796,9 @@ fn compare_column_datum(column: &Column, row: usize, ad: &Datum) -> Ordering {
         Datum::Int(value) => column.get_int64(row).cmp(value),
         Datum::UInt(value) => column.get_uint64(row).cmp(value),
         // Go rounds the datum through float32 before widening both operands.
-        Datum::Float32(value) => cmp_float(
-            f64::from(column.get_float32(row)),
-            f64::from(*value as f32),
-        ),
+        Datum::Float32(value) => {
+            cmp_float(f64::from(column.get_float32(row)), f64::from(*value as f32))
+        }
         Datum::Real(value) => cmp_float(column.get_float64(row), *value),
         Datum::String(value) => {
             let bytes = column.get_bytes(row);
@@ -802,7 +809,8 @@ fn compare_column_datum(column: &Column, row: usize, ad: &Datum) -> Ordering {
             compare_cell_bytes(column, row, value.as_bytes())
         }
         Datum::Decimal(value) => column.with_my_decimal_data(|data| {
-            value.compare_chunk_decimal(decimal_cell(data, row))
+            value
+                .compare_chunk_decimal(decimal_cell(data, row))
                 .expect("chunk decimal cell holds a valid MyDecimal")
                 .reverse()
         }),
@@ -871,14 +879,29 @@ mod tests {
 
         let padded = get_collator_with_mode(true, "utf8mb4_bin");
         let binary = get_collator_with_mode(true, "binary");
-        assert_eq!(compare_column_strings(padded, &source, 0, &alias, 0), Ordering::Equal);
-        assert_eq!(compare_column_strings(padded, &source, 1, &alias, 0), Ordering::Greater);
-        assert_eq!(compare_column_strings(binary, &source, 1, &alias, 0), Ordering::Less);
+        assert_eq!(
+            compare_column_strings(padded, &source, 0, &alias, 0),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_column_strings(padded, &source, 1, &alias, 0),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_column_strings(binary, &source, 1, &alias, 0),
+            Ordering::Less
+        );
 
         let mut owned = Column::new_column(&field_type, 1);
         owned.append_bytes(b"abcdefghi");
-        assert_eq!(compare_column_strings(padded, &owned, 0, &alias, 0), Ordering::Equal);
-        assert_eq!(compare_column_strings(binary, &alias, 0, &owned, 0), Ordering::Greater);
+        assert_eq!(
+            compare_column_strings(padded, &owned, 0, &alias, 0),
+            Ordering::Equal
+        );
+        assert_eq!(
+            compare_column_strings(binary, &alias, 0, &owned, 0),
+            Ordering::Greater
+        );
     }
 
     /// Go `chunk_test.go`'s `newAllTypes`: one field type per chunk column
@@ -1277,7 +1300,10 @@ mod tests {
                 (1, 2, Ordering::Less),
                 (2, 1, Ordering::Greater),
             ] {
-                assert_eq!(compare_cells(chunk.get_row(left), 1, chunk.get_row(right), 2), order);
+                assert_eq!(
+                    compare_cells(chunk.get_row(left), 1, chunk.get_row(right), 2),
+                    order
+                );
             }
         };
         chunk.make_ref(1, 3);
@@ -1307,10 +1333,7 @@ mod tests {
         let (visible, _) = MyDecimal::from_string(decimal.to_string().as_bytes());
         chunk.append_my_decimal(0, &visible);
         let target = Datum::Decimal(decimal);
-        assert_eq!(
-            compare(chunk.get_row(0), 0, &target),
-            Ordering::Equal
-        );
+        assert_eq!(compare(chunk.get_row(0), 0, &target), Ordering::Equal);
         assert_eq!(chunk.lower_bound(0, &target), (0, true));
         assert_eq!(chunk.upper_bound(0, &target), 1);
     }

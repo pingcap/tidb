@@ -11,7 +11,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go stdlib `container/heap`, which both `topn_chunk_heap.go` and
 //! `multi_way_merge.go` import.
 //!
@@ -21,12 +20,7 @@
 //! state (evaluated keys, a captured comparison error) outside `data`.
 
 /// Go `container/heap.down`. Returns whether the element moved.
-pub fn down<T>(
-    data: &mut [T],
-    i0: usize,
-    n: usize,
-    less: &mut dyn FnMut(&T, &T) -> bool,
-) -> bool {
+pub fn down<T>(data: &mut [T], i0: usize, n: usize, less: &mut dyn FnMut(&T, &T) -> bool) -> bool {
     let mut i = i0;
     loop {
         let j1 = 2 * i + 1;
@@ -89,11 +83,7 @@ pub fn pop<T>(data: &mut Vec<T>, less: &mut dyn FnMut(&T, &T) -> bool) -> Option
 }
 
 /// Go `container/heap.Remove`.
-pub fn remove<T>(
-    data: &mut Vec<T>,
-    i: usize,
-    less: &mut dyn FnMut(&T, &T) -> bool,
-) -> Option<T> {
+pub fn remove<T>(data: &mut Vec<T>, i: usize, less: &mut dyn FnMut(&T, &T) -> bool) -> Option<T> {
     let n = data.len().checked_sub(1)?;
     if n != i {
         data.swap(i, n);

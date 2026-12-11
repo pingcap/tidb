@@ -27,8 +27,8 @@ use tidb_datatype::Datum;
 
 use super::account::{tls_policy_of, PasswordOrLockOptions};
 use crate::DriverError;
-use tidb_hack::GoToLower;
 use tidb_hack::go_to_lower;
+use tidb_hack::GoToLower;
 
 /// The `mysql.user` columns Go `fetchShowCreateUser` reads, in its order.
 pub struct ShowCreateUserRow {
@@ -72,58 +72,64 @@ pub trait AccountPasswordExec: super::account::AccountExec {
         };
         let spec_dual_requested = spec_retain || spec_discard;
         let current_plugin = registry.plugin(user, host).unwrap_or_default();
-            let alter_current_user = spec.user.current_user || self.is_own_account(user, host);
-            // Go's `alterPassword`: a bare self password change --
-            // `IDENTIFIED BY` with no plugin change and no statement-level
-            // option -- which MySQL allows without CREATE USER.
-            let alter_password = matches!(spec.auth, Some(tidb_ast::CreateUserAuth::By(_)))
-                && !has_other_stmt_options;
-            // Go reads the target row BEFORE the privilege gate (the
-            // "no plugin change" classification needs the current plugin);
-            // the missing-user outcome still surfaces only after the checks.
-            let same_or_unspecified_plugin = match &spec.auth {
-                None | Some(tidb_ast::CreateUserAuth::By(_)) => true,
-                Some(tidb_ast::CreateUserAuth::With { plugin, .. }) => {
-                    effective(plugin) == effective(&current_plugin)
-                }
-            };
-            // Go's `selfServiceDualPwd`: a dual-password change to the
-            // caller's OWN account with no other privileged option and no
-            // plugin change is governed by APPLICATION_PASSWORD_ADMIN, not
-            // the CREATE USER admin check.
-            let self_service_dual = alter_current_user
-                && spec_dual_requested
-                && !has_other_stmt_options
-                && same_or_unspecified_plugin;
-            let need_admin_check = !(alter_current_user && alter_password) && !self_service_dual;
-            if need_admin_check {
-                // Static half of Go's gate (CREATE USER, or UPDATE on the
-                // mysql schema); the SYSTEM_USER half runs after the exists
-                // test below, in Go's own order.
-                if !(self.has_scoped_privilege("", "", tidb_mysql::CreateUserPriv)
-                    || self.has_scoped_privilege(
-                        tidb_mysql::consts::SystemDB,
-                        tidb_mysql::consts::UserTable,
-                        tidb_mysql::UpdatePriv,
-                    ))
-                {
-                    return Err(DriverError::from(tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&["CREATE USER".into()])));
-                }
+        let alter_current_user = spec.user.current_user || self.is_own_account(user, host);
+        // Go's `alterPassword`: a bare self password change --
+        // `IDENTIFIED BY` with no plugin change and no statement-level
+        // option -- which MySQL allows without CREATE USER.
+        let alter_password =
+            matches!(spec.auth, Some(tidb_ast::CreateUserAuth::By(_))) && !has_other_stmt_options;
+        // Go reads the target row BEFORE the privilege gate (the
+        // "no plugin change" classification needs the current plugin);
+        // the missing-user outcome still surfaces only after the checks.
+        let same_or_unspecified_plugin = match &spec.auth {
+            None | Some(tidb_ast::CreateUserAuth::By(_)) => true,
+            Some(tidb_ast::CreateUserAuth::With { plugin, .. }) => {
+                effective(plugin) == effective(&current_plugin)
             }
-            // Go: self-service dual-password additionally requires
-            // APPLICATION_PASSWORD_ADMIN (CREATE USER / UPDATE-mysql being
-            // accepted as supersets).
-            if self_service_dual
-                && !(self.has_scoped_privilege("", "", tidb_mysql::CreateUserPriv)
-                    || self.has_scoped_privilege(
-                        tidb_mysql::consts::SystemDB,
-                        tidb_mysql::consts::UserTable,
-                        tidb_mysql::UpdatePriv,
-                    )
-                    || self.has_dynamic_privilege("APPLICATION_PASSWORD_ADMIN", false))
+        };
+        // Go's `selfServiceDualPwd`: a dual-password change to the
+        // caller's OWN account with no other privileged option and no
+        // plugin change is governed by APPLICATION_PASSWORD_ADMIN, not
+        // the CREATE USER admin check.
+        let self_service_dual = alter_current_user
+            && spec_dual_requested
+            && !has_other_stmt_options
+            && same_or_unspecified_plugin;
+        let need_admin_check = !(alter_current_user && alter_password) && !self_service_dual;
+        if need_admin_check {
+            // Static half of Go's gate (CREATE USER, or UPDATE on the
+            // mysql schema); the SYSTEM_USER half runs after the exists
+            // test below, in Go's own order.
+            if !(self.has_scoped_privilege("", "", tidb_mysql::CreateUserPriv)
+                || self.has_scoped_privilege(
+                    tidb_mysql::consts::SystemDB,
+                    tidb_mysql::consts::UserTable,
+                    tidb_mysql::UpdatePriv,
+                ))
             {
-                return Err(DriverError::from(tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&["APPLICATION_PASSWORD_ADMIN".into()])));
+                return Err(DriverError::from(
+                    tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
+                        .gen_with_stack_by_args(&["CREATE USER".into()]),
+                ));
             }
+        }
+        // Go: self-service dual-password additionally requires
+        // APPLICATION_PASSWORD_ADMIN (CREATE USER / UPDATE-mysql being
+        // accepted as supersets).
+        if self_service_dual
+            && !(self.has_scoped_privilege("", "", tidb_mysql::CreateUserPriv)
+                || self.has_scoped_privilege(
+                    tidb_mysql::consts::SystemDB,
+                    tidb_mysql::consts::UserTable,
+                    tidb_mysql::UpdatePriv,
+                )
+                || self.has_dynamic_privilege("APPLICATION_PASSWORD_ADMIN", false))
+        {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
+                    .gen_with_stack_by_args(&["APPLICATION_PASSWORD_ADMIN".into()]),
+            ));
+        }
         Ok(need_admin_check)
     }
 
@@ -137,10 +143,7 @@ pub trait AccountPasswordExec: super::account::AccountExec {
     /// `$.metadata`, and RESOURCE GROUP records `$.resource_group`. Resource
     /// limits and the `PASSWORD HISTORY`/`REUSE`/`REQUIRE CURRENT` policies
     /// remain unsupported.
-    fn alter_user_stmt(
-        &mut self,
-        alter: &tidb_ast::AlterUserStmt,
-    ) -> Result<(), DriverError> {
+    fn alter_user_stmt(&mut self, alter: &tidb_ast::AlterUserStmt) -> Result<(), DriverError> {
         let options = PasswordOrLockOptions::load(&alter.password_options)?;
         let tls_policy = tls_policy_of(&alter.tls_options)?;
         let Some(registry) = self.privilege_registry().cloned() else {
@@ -223,14 +226,25 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 0 => {}
                 1 => {
                     let (user, host) = missing.remove(0);
-                    return Err(DriverError::from(tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&["ALTER USER".into(), format!("'{}'@'{}'", user, host).into()])));
+                    return Err(DriverError::from(
+                        tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[
+                            "ALTER USER".into(),
+                            format!("'{}'@'{}'", user, host).into(),
+                        ]),
+                    ));
                 }
                 _ => {
-                    return Err(DriverError::from(tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&["ALTER USER".into(), (missing
-                            .iter()
-                            .map(|(user, host)| format!("'{user}'@'{host}'"))
-                            .collect::<Vec<_>>()
-                            .join(",")).into()])));
+                    return Err(DriverError::from(
+                        tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[
+                            "ALTER USER".into(),
+                            (missing
+                                .iter()
+                                .map(|(user, host)| format!("'{user}'@'{host}'"))
+                                .collect::<Vec<_>>()
+                                .join(","))
+                            .into(),
+                        ]),
+                    ));
                 }
             }
         }
@@ -266,7 +280,12 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                     skipped.push(format!("'{user}'@'{host}'"));
                     continue;
                 }
-                return Err(DriverError::from(tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&["ALTER USER".into(), format!("'{}'@'{}'", user, host).into()])));
+                return Err(DriverError::from(
+                    tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[
+                        "ALTER USER".into(),
+                        format!("'{}'@'{}'", user, host).into(),
+                    ]),
+                ));
             }
             if need_admin_check {
                 self.require_system_user_privilege_over(&user, &host, privileges)?;
@@ -274,9 +293,14 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             // Go `executeAlterUser` refuses, while composing the account's
             // UPDATE (before any write), to expire the anonymous account.
             if user.is_empty()
-                && matches!(options.expire, Some(tidb_privilege::PasswordExpireSetting::Now))
+                && matches!(
+                    options.expire,
+                    Some(tidb_privilege::PasswordExpireSetting::Now)
+                )
             {
-                return Err(DriverError::from(tidb_exeerrors::ERR_PASSWORD_EXPIRE_ANONYMOUS_USER.gen_with_stack_by_args(&[])));
+                return Err(DriverError::from(
+                    tidb_exeerrors::ERR_PASSWORD_EXPIRE_ANONYMOUS_USER.gen_with_stack_by_args(&[]),
+                ));
             }
             // Go's RETAIN CURRENT PASSWORD validation, in its order: plugin
             // capability, then "a new password must be set", then "same
@@ -288,11 +312,17 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 }
                 match &spec.auth {
                     None => {
-                        return Err(DriverError::from(tidb_exeerrors::ERR_CURRENT_PASSWORD_CANNOT_BE_RETAINED.gen_with_stack_by_args(&[user.into(), host.into()])));
+                        return Err(DriverError::from(
+                            tidb_exeerrors::ERR_CURRENT_PASSWORD_CANNOT_BE_RETAINED
+                                .gen_with_stack_by_args(&[user.into(), host.into()]),
+                        ));
                     }
                     Some(tidb_ast::CreateUserAuth::By(password)) => {
                         if password.is_empty() {
-                            return Err(DriverError::from(tidb_exeerrors::ERR_CURRENT_PASSWORD_CANNOT_BE_RETAINED.gen_with_stack_by_args(&[user.into(), host.into()])));
+                            return Err(DriverError::from(
+                                tidb_exeerrors::ERR_CURRENT_PASSWORD_CANNOT_BE_RETAINED
+                                    .gen_with_stack_by_args(&[user.into(), host.into()]),
+                            ));
                         }
                     }
                     Some(tidb_ast::CreateUserAuth::With { plugin, credential }) => {
@@ -300,17 +330,26 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                             // `IDENTIFIED WITH p` alone carries no new
                             // password (Go: neither ByAuthString nor
                             // ByHashString).
-                            return Err(DriverError::from(tidb_exeerrors::ERR_CURRENT_PASSWORD_CANNOT_BE_RETAINED.gen_with_stack_by_args(&[user.into(), host.into()])));
+                            return Err(DriverError::from(
+                                tidb_exeerrors::ERR_CURRENT_PASSWORD_CANNOT_BE_RETAINED
+                                    .gen_with_stack_by_args(&[user.into(), host.into()]),
+                            ));
                         };
                         if !plugin.is_empty() && effective(plugin) != resolved {
-                            return Err(DriverError::from(tidb_exeerrors::ERR_PASSWORD_CANNOT_BE_RETAINED_ON_PLUGIN_CHANGE.gen_with_stack_by_args(&[user.into(), host.into()])));
+                            return Err(DriverError::from(
+                                tidb_exeerrors::ERR_PASSWORD_CANNOT_BE_RETAINED_ON_PLUGIN_CHANGE
+                                    .gen_with_stack_by_args(&[user.into(), host.into()]),
+                            ));
                         }
                         let text = match credential {
                             tidb_ast::CreateUserCredential::By(text)
                             | tidb_ast::CreateUserCredential::As(text) => text,
                         };
                         if text.is_empty() {
-                            return Err(DriverError::from(tidb_exeerrors::ERR_CURRENT_PASSWORD_CANNOT_BE_RETAINED.gen_with_stack_by_args(&[user.into(), host.into()])));
+                            return Err(DriverError::from(
+                                tidb_exeerrors::ERR_CURRENT_PASSWORD_CANNOT_BE_RETAINED
+                                    .gen_with_stack_by_args(&[user.into(), host.into()]),
+                            ));
                         }
                     }
                 }
@@ -320,10 +359,14 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             let mut mirror_fields: Vec<String> = Vec::new();
             // Go: MAX_USER_CONNECTIONS needs CREATE USER even on one's own
             // account.
-            let max_user_connections = super::account::max_user_connections_option(&alter.resource_options);
+            let max_user_connections =
+                super::account::max_user_connections_option(&alter.resource_options);
             if max_user_connections.is_some() {
                 if !self.has_scoped_privilege("", "", tidb_mysql::CreateUserPriv) {
-                    return Err(DriverError::from(tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&["CREATE USER".into()])));
+                    return Err(DriverError::from(
+                        tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
+                            .gen_with_stack_by_args(&["CREATE USER".into()]),
+                    ));
                 }
             }
             let mut plugin_changed = false;
@@ -369,7 +412,10 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 // touched: an empty current primary cannot become the
                 // secondary.
                 if spec_retain && current_auth_string.is_empty() {
-                    return Err(DriverError::from(tidb_exeerrors::ERR_SECOND_PASSWORD_CANNOT_BE_EMPTY.gen_with_stack_by_args(&[user.into(), host.into()])));
+                    return Err(DriverError::from(
+                        tidb_exeerrors::ERR_SECOND_PASSWORD_CANNOT_BE_EMPTY
+                            .gen_with_stack_by_args(&[user.into(), host.into()]),
+                    ));
                 }
                 // changing the auth method prunes history.
                 if plugin_changed {
@@ -396,7 +442,10 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                     "authentication_string={}",
                     super::account_tables::sql_str(&auth_string)
                 ));
-                mirror_fields.push(format!("plugin={}", super::account_tables::sql_str(&plugin)));
+                mirror_fields.push(format!(
+                    "plugin={}",
+                    super::account_tables::sql_str(&plugin)
+                ));
             }
             let lock_account = match options.locked {
                 Some(true) => "Y",
@@ -425,8 +474,10 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 options.failed_login_attempts,
                 options.password_lock_time_days,
             )?;
-            let password_locking_str =
-                super::account_tables::alter_user_failed_login_json(&password_locking_info, lock_account);
+            let password_locking_str = super::account_tables::alter_user_failed_login_json(
+                &password_locking_info,
+                lock_account,
+            );
             // Go's `plOptions.passwordExpired`: `'Y'` for a bare `PASSWORD
             // EXPIRE`, `'N'` backfilled when the spec stores a new password
             // (BY or AS) and no expire clause was written; the lifetime
@@ -434,7 +485,10 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             let stores_password = matches!(
                 spec.auth,
                 Some(tidb_ast::CreateUserAuth::By(_))
-                    | Some(tidb_ast::CreateUserAuth::With { credential: Some(_), .. })
+                    | Some(tidb_ast::CreateUserAuth::With {
+                        credential: Some(_),
+                        ..
+                    })
             );
             match options.expire {
                 Some(tidb_privilege::PasswordExpireSetting::Now) => {
@@ -524,11 +578,12 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                 Optional,
                 Require,
             }
-            let mut auth_token_option_handler = if effective(&current_plugin) == tidb_mysql::consts::AuthTiDBAuthToken {
-                AuthTokenOptionHandler::Optional
-            } else {
-                AuthTokenOptionHandler::NoNeed
-            };
+            let mut auth_token_option_handler =
+                if effective(&current_plugin) == tidb_mysql::consts::AuthTiDBAuthToken {
+                    AuthTokenOptionHandler::Optional
+                } else {
+                    AuthTokenOptionHandler::NoNeed
+                };
             if let Some(tidb_ast::CreateUserAuth::With { plugin, .. }) = spec.auth.as_ref() {
                 let plugin = plugin.as_str();
                 if [
@@ -577,7 +632,10 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                         }
                     }
                     for value in &auth_token_options {
-                        mirror_fields.push(format!("token_issuer={}", super::account_tables::sql_str(value)));
+                        mirror_fields.push(format!(
+                            "token_issuer={}",
+                            super::account_tables::sql_str(value)
+                        ));
                     }
                 }
             }
@@ -666,11 +724,23 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             )
         {
             let (caller, caller_host) = self.own_account()?;
-            return Err(DriverError::from(tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&["SELECT".into(), caller.into(), caller_host.into(), (tidb_mysql::consts::UserTable.to_owned()).into()])));
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
+                    "SELECT".into(),
+                    caller.into(),
+                    caller_host.into(),
+                    (tidb_mysql::consts::UserTable.to_owned()).into(),
+                ]),
+            ));
         }
         let row = self.show_create_user_row(&user, &host)?;
         let Some(row) = row else {
-            return Err(DriverError::from(tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&["SHOW CREATE USER".into(), (format!("'{user}'@'{host}'")).into()])));
+            return Err(DriverError::from(
+                tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[
+                    "SHOW CREATE USER".into(),
+                    (format!("'{user}'@'{host}'")).into(),
+                ]),
+            ));
         };
         // Go starts from the global `default_authentication_plugin` and takes
         // the row's plugin only when it is non-empty.
@@ -742,7 +812,9 @@ pub trait AccountPasswordExec: super::account::AccountExec {
             ),
         )?;
         let require_clause = match require_rows.as_slice() {
-            [row] => tidb_privilege::global_priv_require_str(&super::account_tables::datum_text(&row[0])),
+            [row] => {
+                tidb_privilege::global_priv_require_str(&super::account_tables::datum_text(&row[0]))
+            }
             _ => "NONE".to_owned(),
         };
         // Go: the account's user and host are escaped as identifiers.
@@ -836,7 +908,13 @@ pub trait AccountPasswordExec: super::account::AccountExec {
         // check (the corpus's `dpsetap` case: 1044, not success).
         if !set_for_self && !self.has_scoped_privilege("", "", tidb_mysql::SuperPriv) {
             let (caller, caller_host) = self.own_account()?;
-            return Err(DriverError::from(tidb_plannererrors::ERR_DBACCESS_DENIED.gen_with_stack_by_args(&[caller.into(), caller_host.into(), (tidb_mysql::consts::SystemDB.to_owned()).into()])));
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_DBACCESS_DENIED.gen_with_stack_by_args(&[
+                    caller.into(),
+                    caller_host.into(),
+                    (tidb_mysql::consts::SystemDB.to_owned()).into(),
+                ]),
+            ));
         }
         // Go: self-service `SET PASSWORD ... RETAIN CURRENT PASSWORD`
         // requires APPLICATION_PASSWORD_ADMIN (CREATE USER / UPDATE on the
@@ -852,10 +930,15 @@ pub trait AccountPasswordExec: super::account::AccountExec {
                     tidb_mysql::UpdatePriv,
                 ))
         {
-            return Err(DriverError::from(tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED.gen_with_stack_by_args(&["APPLICATION_PASSWORD_ADMIN".into()])));
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
+                    .gen_with_stack_by_args(&["APPLICATION_PASSWORD_ADMIN".into()]),
+            ));
         }
         let Some(plugin) = registry.plugin(&user, &host) else {
-            return Err(DriverError::from(tidb_exeerrors::ERR_PASSWORD_NO_MATCH.gen_with_stack_by_args(&[])));
+            return Err(DriverError::from(
+                tidb_exeerrors::ERR_PASSWORD_NO_MATCH.gen_with_stack_by_args(&[]),
+            ));
         };
         let current_auth_string = registry.auth_string(&user, &host).unwrap_or_default();
         // Go's RETAIN validation for SET PASSWORD: plugin capability, then
@@ -864,10 +947,18 @@ pub trait AccountPasswordExec: super::account::AccountExec {
         // resolution has nothing to resolve here.
         if set_password.retain_current_password {
             if !tidb_mysql::is_auth_plugin_clear_text(&plugin) {
-                return Err(DriverError::from(tidb_terror::MysqlError::unknown(format!("Dual password is not supported for users authenticating with plugin '{}'", plugin))));
+                return Err(DriverError::from(tidb_terror::MysqlError::unknown(
+                    format!(
+                        "Dual password is not supported for users authenticating with plugin '{}'",
+                        plugin
+                    ),
+                )));
             }
             if set_password.password.is_empty() {
-                return Err(DriverError::from(tidb_exeerrors::ERR_CURRENT_PASSWORD_CANNOT_BE_RETAINED.gen_with_stack_by_args(&[user.into(), host.into()])));
+                return Err(DriverError::from(
+                    tidb_exeerrors::ERR_CURRENT_PASSWORD_CANNOT_BE_RETAINED
+                        .gen_with_stack_by_args(&[user.into(), host.into()]),
+                ));
             }
         }
         self.validate_password_if_enabled(&set_password.password)?;
@@ -878,7 +969,10 @@ pub trait AccountPasswordExec: super::account::AccountExec {
         // Go `buildAdditionalPasswordEntry`'s gate, before the UPDATE runs:
         // an empty current primary cannot be retained as the secondary.
         if set_password.retain_current_password && current_auth_string.is_empty() {
-            return Err(DriverError::from(tidb_exeerrors::ERR_SECOND_PASSWORD_CANNOT_BE_EMPTY.gen_with_stack_by_args(&[user.into(), host.into()])));
+            return Err(DriverError::from(
+                tidb_exeerrors::ERR_SECOND_PASSWORD_CANNOT_BE_EMPTY
+                    .gen_with_stack_by_args(&[user.into(), host.into()]),
+            ));
         }
         // for Support Password Reuse Policy.
         // The empty password does not count in the password history and is subject to reuse at any time.
@@ -924,4 +1018,4 @@ pub trait AccountPasswordExec: super::account::AccountExec {
     }
 }
 
-impl<S: super::account_tables::AccountSession > AccountPasswordExec for S {}
+impl<S: super::account_tables::AccountSession> AccountPasswordExec for S {}

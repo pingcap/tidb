@@ -64,17 +64,27 @@ impl ObservedLogs {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(LoggedEntry { level, message: message.to_owned(), context });
+            .push(LoggedEntry {
+                level,
+                message: message.to_owned(),
+                context,
+            });
     }
 
     /// zap `All`.
     pub fn all(&self) -> Vec<LoggedEntry> {
-        self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// zap `FilterMessage(msg).All()`.
     pub fn filter_message(&self, message: &str) -> Vec<LoggedEntry> {
-        self.all().into_iter().filter(|entry| entry.message == message).collect()
+        self.all()
+            .into_iter()
+            .filter(|entry| entry.message == message)
+            .collect()
     }
 }
 
@@ -93,7 +103,11 @@ impl tidb_log::Core for ObserverCore {
     }
     fn with(&self, fields: &[Field]) -> Arc<dyn tidb_log::Core> {
         let mut context = self.context.clone();
-        context.extend(fields.iter().map(|field| (field.key.clone(), render_value(&field.value))));
+        context.extend(
+            fields
+                .iter()
+                .map(|field| (field.key.clone(), render_value(&field.value))),
+        );
         Arc::new(ObserverCore {
             level: self.level.clone(),
             logs: Arc::clone(&self.logs),
@@ -102,7 +116,11 @@ impl tidb_log::Core for ObserverCore {
     }
     fn write(&self, entry: &Entry, fields: &[Field]) -> Result<(), String> {
         let mut context = self.context.clone();
-        context.extend(fields.iter().map(|field| (field.key.clone(), render_value(&field.value))));
+        context.extend(
+            fields
+                .iter()
+                .map(|field| (field.key.clone(), render_value(&field.value))),
+        );
         self.logs.add(entry.level, &entry.message, context);
         Ok(())
     }
@@ -137,8 +155,16 @@ mod tests {
         assert_eq!(
             logs.filter_message("kept"),
             vec![
-                LoggedEntry { level: Level::Info, message: "kept".to_owned(), context: Vec::new() },
-                LoggedEntry { level: Level::Warn, message: "kept".to_owned(), context: Vec::new() },
+                LoggedEntry {
+                    level: Level::Info,
+                    message: "kept".to_owned(),
+                    context: Vec::new()
+                },
+                LoggedEntry {
+                    level: Level::Warn,
+                    message: "kept".to_owned(),
+                    context: Vec::new()
+                },
             ]
         );
     }

@@ -56,8 +56,7 @@ pub fn fold_range_column_value(
         // allowed value forms, even though the evaluator can otherwise pass
         // the string through unchanged.
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_PARTITION_FUNCTION_IS_NOT_ALLOWED
-                .gen_with_stack_by_args(&[]),
+            &tidb_dbterror::ERR_PARTITION_FUNCTION_IS_NOT_ALLOWED.gen_with_stack_by_args(&[]),
         ));
     }
     let value = eval_column_value(expr, ctx)?;
@@ -86,7 +85,10 @@ pub fn partition_value_resolver(
 /// Go's `EvalSimpleAst` hands the rewriter's own error back, so a partition
 /// bound naming a column is 1054 ("Unknown column 'a' in 'expression'"), not
 /// the value-type refusal the other failures keep.
-pub fn partition_value_failure(error: tidb_exprctx::EvalError, otherwise: MysqlError) -> MysqlError {
+pub fn partition_value_failure(
+    error: tidb_exprctx::EvalError,
+    otherwise: MysqlError,
+) -> MysqlError {
     match error {
         tidb_exprctx::EvalError::UnknownColumnInClause(column, clause) => {
             tidb_terror::MysqlError::from_terror(
@@ -102,19 +104,14 @@ pub fn partition_value_failure(error: tidb_exprctx::EvalError, otherwise: MysqlE
 
 /// A partition value evaluated as a constant under `ctx` (Go
 /// `EvalSimpleAst`).
-pub fn eval_column_value(
-    expr: &Expr,
-    ctx: &tidb_metabuild::Context,
-) -> Result<Datum, MysqlError> {
-    let rewritten = tidb_expr::column_resolver::rewrite_expr_resolved(
-        expr,
-        &partition_value_resolver(ctx),
-    )
-    .map_err(|_| {
-        tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[]),
-        )
-    })?;
+pub fn eval_column_value(expr: &Expr, ctx: &tidb_metabuild::Context) -> Result<Datum, MysqlError> {
+    let rewritten =
+        tidb_expr::column_resolver::rewrite_expr_resolved(expr, &partition_value_resolver(ctx))
+            .map_err(|_| {
+                tidb_terror::MysqlError::from_terror(
+                    &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[]),
+                )
+            })?;
     let mut dual = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     dual.set_num_virtual_rows(1);
     rewritten
@@ -258,10 +255,9 @@ pub fn build_list_values_with_unsigned(
                     };
                     let PartitionValue::Expr(expr) = item else {
                         return Err(tidb_terror::MysqlError::from_terror(
-                            &tidb_dbterror::ERR_VALUES_IS_NOT_INT_TYPE
-                                .gen_with_stack_by_args(&[(definition.name.clone())
-                                    .to_string()
-                                    .into()]),
+                            &tidb_dbterror::ERR_VALUES_IS_NOT_INT_TYPE.gen_with_stack_by_args(&[
+                                (definition.name.clone()).to_string().into(),
+                            ]),
                         ));
                     };
                     let value = fold_list_value(expr, &definition.name, unsigned, ctx)?;
@@ -324,8 +320,8 @@ fn fold_list_value(
     ctx: &tidb_metabuild::Context,
 ) -> Result<Option<i64>, MysqlError> {
     let rewritten =
-        tidb_expr::column_resolver::rewrite_expr_resolved(expr, &partition_value_resolver(ctx)).map_err(
-            |error| {
+        tidb_expr::column_resolver::rewrite_expr_resolved(expr, &partition_value_resolver(ctx))
+            .map_err(|error| {
                 partition_value_failure(
                     error,
                     tidb_terror::MysqlError::from_terror(
@@ -333,8 +329,7 @@ fn fold_list_value(
                             .gen_with_stack_by_args(&[partition.to_owned().into()]),
                     ),
                 )
-            },
-        )?;
+            })?;
     let mut dual = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     dual.set_num_virtual_rows(1);
     match rewritten
@@ -348,8 +343,7 @@ fn fold_list_value(
         Datum::Int(value) => {
             if unsigned && value < 0 {
                 Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_PARTITION_CONST_DOMAIN
-                        .gen_with_stack_by_args(&[]),
+                    &tidb_dbterror::ERR_PARTITION_CONST_DOMAIN.gen_with_stack_by_args(&[]),
                 ))
             } else {
                 Ok(Some(value))
@@ -420,8 +414,8 @@ pub fn fold_range_bound(
     ctx: &tidb_metabuild::Context,
 ) -> Result<FoldedRangeBound, MysqlError> {
     let rewritten =
-        tidb_expr::column_resolver::rewrite_expr_resolved(expr, &partition_value_resolver(ctx)).map_err(
-            |error| {
+        tidb_expr::column_resolver::rewrite_expr_resolved(expr, &partition_value_resolver(ctx))
+            .map_err(|error| {
                 partition_value_failure(
                     error,
                     tidb_terror::MysqlError::from_terror(
@@ -429,8 +423,7 @@ pub fn fold_range_bound(
                             .gen_with_stack_by_args(&[partition.to_owned().into()]),
                     ),
                 )
-            },
-        )?;
+            })?;
     let mut dual = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
     dual.set_num_virtual_rows(1);
     let value = rewritten

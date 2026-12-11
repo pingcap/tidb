@@ -24,7 +24,8 @@ use crate::support::testkit::TestKit;
 fn test_switch_fast_create_table() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
     let mut tk = TestKit::new();
-    tk.must_query("show global variables like 'tidb_enable_fast_create_table'").check(["tidb_enable_fast_create_table ON"]);
+    tk.must_query("show global variables like 'tidb_enable_fast_create_table'")
+        .check(["tidb_enable_fast_create_table ON"]);
 
     tk.must_exec("create database db1;");
     tk.must_exec("create database db2;");
@@ -33,10 +34,12 @@ fn test_switch_fast_create_table() {
     tk.must_exec("create table db2.tb1(id int);");
 
     tk.must_exec("set global tidb_enable_fast_create_table=ON");
-    tk.must_query("show global variables like 'tidb_enable_fast_create_table'").check(["tidb_enable_fast_create_table ON"]);
+    tk.must_query("show global variables like 'tidb_enable_fast_create_table'")
+        .check(["tidb_enable_fast_create_table ON"]);
 
     tk.must_exec("set global tidb_enable_fast_create_table=0");
-    tk.must_query("show global variables like 'tidb_enable_fast_create_table'").check(["tidb_enable_fast_create_table OFF"]);
+    tk.must_query("show global variables like 'tidb_enable_fast_create_table'")
+        .check(["tidb_enable_fast_create_table OFF"]);
 
     tk.must_get_err_msg(
         "set global tidb_enable_fast_create_table='wrong'",
@@ -56,7 +59,10 @@ fn test_ddl() {
     tk.must_exec("create table db.tb1(id int)");
     tk.must_exec("create table db.tb2(id int)");
     // create table twice
-    tk.must_get_err_msg("create table db.tb1(id int)", "[schema:1050]Table 'db.tb1' already exists");
+    tk.must_get_err_msg(
+        "create table db.tb1(id int)",
+        "[schema:1050]Table 'db.tb1' already exists",
+    );
 
     // Truncate Table
     tk.must_exec("truncate table db.tb1");
@@ -94,7 +100,10 @@ fn all_ddl_job_types(tk: &mut TestKit) -> Vec<tidb_model::ActionType> {
 fn eventually(mut condition: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !condition() {
-        assert!(std::time::Instant::now() < deadline, "the condition never held");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the condition never held"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -110,10 +119,13 @@ fn test_merged_job() {
 
     let (start_tx, start_rx) = std::sync::mpsc::channel::<()>();
     let start_rx = Mutex::new(start_rx);
-    let _schedule = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs", move |_| {
-        // Go `<-startSchedule`: blocks until the channel is closed.
-        let _ = start_rx.lock().unwrap().recv();
-    });
+    let _schedule = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs",
+        move |_| {
+            // Go `<-startSchedule`: blocks until the channel is closed.
+            let _ = start_rx.lock().unwrap().recv();
+        },
+    );
 
     std::thread::scope(|scope| {
         // this job will be run first.
@@ -125,18 +137,28 @@ fn test_merged_job() {
         eventually(|| all_ddl_job_types(&mut tk).len() == 1);
 
         // below 2 jobs are merged into 1, they will fail together.
-        let got_job = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", |ch| {
-            let ch = ch.downcast_mut::<tidb_ddl::LimitJobCh>().expect("the submit channel");
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while ch.len() != 1 {
-                assert!(std::time::Instant::now() < deadline, "the second job never queued");
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        });
+        let got_job = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh",
+            |ch| {
+                let ch = ch
+                    .downcast_mut::<tidb_ddl::LimitJobCh>()
+                    .expect("the submit channel");
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while ch.len() != 1 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the second job never queued"
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            },
+        );
         let mut tk1 = tk.new_tk();
         scope.spawn(move || {
             tk1.must_exec("use test");
-            tk1.must_exec_to_err("create table t1(id int AUTO_INCREMENT, c int) AUTO_INCREMENT 1000");
+            tk1.must_exec_to_err(
+                "create table t1(id int AUTO_INCREMENT, c int) AUTO_INCREMENT 1000",
+            );
         });
         let mut tk1 = tk.new_tk();
         scope.spawn(move || {
@@ -150,14 +172,22 @@ fn test_merged_job() {
         drop(got_job);
 
         // below 2 jobs are merged into the third group, they will succeed together.
-        let got_job = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", |ch| {
-            let ch = ch.downcast_mut::<tidb_ddl::LimitJobCh>().expect("the submit channel");
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while ch.len() != 1 {
-                assert!(std::time::Instant::now() < deadline, "the second job never queued");
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        });
+        let got_job = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh",
+            |ch| {
+                let ch = ch
+                    .downcast_mut::<tidb_ddl::LimitJobCh>()
+                    .expect("the submit channel");
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while ch.len() != 1 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the second job never queued"
+                    );
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            },
+        );
         let mut tk1 = tk.new_tk();
         scope.spawn(move || {
             tk1.must_exec("use test");

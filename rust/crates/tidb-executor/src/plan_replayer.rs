@@ -19,9 +19,9 @@
 //! file. The archive itself is `tidb_domain::plan_replayer`'s
 //! `DumpPlanReplayerInfo`, which the session runs as Go's `sctx`.
 
+use std::collections::BTreeSet;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_domain::plan_replayer as replayer;
-use std::collections::BTreeSet;
 
 use tidb_driver_error::DriverError;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
@@ -58,8 +58,9 @@ impl PlanReplayerDumpInfo {
 fn create_file() -> Result<(Box<dyn tidb_replayer::WriteCloser + Send>, String), DriverError> {
     let unknown = |message: String| DriverError::Mysql(tidb_terror::MysqlError::unknown(message));
     let storage = tidb_planner_extstore::get_global_ext_storage().map_err(unknown)?;
-    let (file, file_name) = tidb_replayer::generate_plan_replayer_file(storage.as_ref(), false, false)
-        .map_err(|error| unknown(error.to_string()))?;
+    let (file, file_name) =
+        tidb_replayer::generate_plan_replayer_file(storage.as_ref(), false, false)
+            .map_err(|error| unknown(error.to_string()))?;
     Ok((Box::new(file), file_name))
 }
 
@@ -104,7 +105,11 @@ pub trait PlanReplayerSession {
     /// # Errors
     ///
     /// The statement's failure.
-    fn exec_restricted_sql(&mut self, source: &str, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError>;
+    fn exec_restricted_sql(
+        &mut self,
+        source: &str,
+        sql: &str,
+    ) -> Result<Vec<Vec<Datum>>, DriverError>;
     /// Go `GetPlanReplayerHandle().CollectPlanReplayerTask()`.
     ///
     /// # Errors
@@ -128,7 +133,11 @@ pub trait PlanReplayerExec: PlanReplayerSession {
         stmt: &tidb_ast::PlanReplayerStmt,
     ) -> Result<Option<StmtOutput>, DriverError> {
         match stmt {
-            tidb_ast::PlanReplayerStmt::Capture { remove, sql_digest, plan_digest } => {
+            tidb_ast::PlanReplayerStmt::Capture {
+                remove,
+                sql_digest,
+                plan_digest,
+            } => {
                 // Go `buildPlanReplayer`.
                 if !valid_plan_replayer_digest(sql_digest) {
                     return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown(
@@ -145,7 +154,10 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                 } else {
                     self.register_capture_task(sql_digest, plan_digest)?;
                 }
-                Ok(Some(StmtOutput::Rows { columns: item_value_columns(), rows: Vec::new() }))
+                Ok(Some(StmtOutput::Rows {
+                    columns: item_value_columns(),
+                    rows: Vec::new(),
+                }))
             }
             // Go `PlanReplayerLoadExec.Next`: the load waits on the session
             // (Go's `PlanReplayerLoadVarKey`) for the client's file.
@@ -163,7 +175,11 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                 *self.plan_replayer_load_info() = Some(path.clone());
                 Ok(None)
             }
-            tidb_ast::PlanReplayerStmt::Dump { historical_stats, analyze, target } => {
+            tidb_ast::PlanReplayerStmt::Dump {
+                historical_stats,
+                analyze,
+                target,
+            } => {
                 // Go `buildPlanReplayer` and `executorBuilder.buildPlanReplayer`.
                 if historical_stats.is_some() {
                     return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown(
@@ -174,12 +190,19 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                     // Go `execStmt.Text()`: the statement's own source text.
                     tidb_ast::PlanReplayerTarget::Statement(statement) => {
                         let text = String::from_utf8_lossy(statement.text()).into_owned();
-                        Some(vec![if text.is_empty() { statement.restore() } else { text }])
+                        Some(vec![if text.is_empty() {
+                            statement.restore()
+                        } else {
+                            text
+                        }])
                     }
-                    tidb_ast::PlanReplayerTarget::Statements(statements) => Some(statements.clone()),
+                    tidb_ast::PlanReplayerTarget::Statements(statements) => {
+                        Some(statements.clone())
+                    }
                     // A file's statements arrive with the client's file; Go's
                     // builder ignores the slow-query selector.
-                    tidb_ast::PlanReplayerTarget::File(_) | tidb_ast::PlanReplayerTarget::SlowQuery { .. } => None,
+                    tidb_ast::PlanReplayerTarget::File(_)
+                    | tidb_ast::PlanReplayerTarget::SlowQuery { .. } => None,
                 };
 
                 // Go `PlanReplayerExec.Next`.
@@ -202,14 +225,22 @@ pub trait PlanReplayerExec: PlanReplayerSession {
                 }
                 let Some(exec_stmts) = exec_stmts else {
                     dump_info.close_file();
-                    return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown("plan replayer: sql is empty")));
+                    return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown(
+                        "plan replayer: sql is empty",
+                    )));
                 };
                 let token = self.plan_replayer_dump(&mut dump_info, exec_stmts)?;
                 Ok(Some(StmtOutput::Rows {
                     columns: item_value_columns(),
                     rows: vec![vec![
-                        Datum::String(tidb_datatype::StringDatum::new("File token", tidb_charset::Collation::Utf8Mb4Bin)),
-                        Datum::String(tidb_datatype::StringDatum::new(token.as_str(), tidb_charset::Collation::Utf8Mb4Bin)),
+                        Datum::String(tidb_datatype::StringDatum::new(
+                            "File token",
+                            tidb_charset::Collation::Utf8Mb4Bin,
+                        )),
+                        Datum::String(tidb_datatype::StringDatum::new(
+                            token.as_str(),
+                            tidb_charset::Collation::Utf8Mb4Bin,
+                        )),
                     ]],
                 }))
             }
@@ -218,7 +249,10 @@ pub trait PlanReplayerExec: PlanReplayerSession {
 
     /// Go `PlanReplayerExec.prepare`: the dump waits on the session (Go's
     /// `PlanReplayerDumpVarKey`) until the connection reads the client's file.
-    fn prepare_plan_replayer_dump(&mut self, dump_info: PlanReplayerDumpInfo) -> Result<(), DriverError> {
+    fn prepare_plan_replayer_dump(
+        &mut self,
+        dump_info: PlanReplayerDumpInfo,
+    ) -> Result<(), DriverError> {
         if let Some(mut previous) = self.plan_replayer_dump_info().take() {
             previous.close_file();
             dump_info.into_closed();
@@ -233,9 +267,11 @@ pub trait PlanReplayerExec: PlanReplayerSession {
     /// Go `handlePlanReplayerLoad`'s info: the load's file path, taken once
     /// the connection read the client's file.
     fn take_plan_replayer_load_info(&mut self) -> Result<String, DriverError> {
-        self.plan_replayer_load_info()
-            .take()
-            .ok_or_else(|| DriverError::Mysql(tidb_terror::MysqlError::unknown("plan replayer load: info is empty")))
+        self.plan_replayer_load_info().take().ok_or_else(|| {
+            DriverError::Mysql(tidb_terror::MysqlError::unknown(
+                "plan replayer load: info is empty",
+            ))
+        })
     }
 
     /// Go `clientConn.handlePlanReplayerDump` once the connection read the
@@ -254,7 +290,11 @@ pub trait PlanReplayerExec: PlanReplayerSession {
 
     /// Go `PlanReplayerDumpInfo.DumpSQLsFromFile` dumps plan replayer results
     /// for sqls from file.
-    fn dump_sqls_from_file(&mut self, dump_info: &mut PlanReplayerDumpInfo, b: &[u8]) -> Result<(), DriverError> {
+    fn dump_sqls_from_file(
+        &mut self,
+        dump_info: &mut PlanReplayerDumpInfo,
+        b: &[u8],
+    ) -> Result<(), DriverError> {
         let text = String::from_utf8_lossy(b).into_owned();
         let mut exec_stmts = Vec::new();
         for sql in text.split(';') {
@@ -264,10 +304,9 @@ pub trait PlanReplayerExec: PlanReplayerSession {
             }
             // Go `GetRestrictedSQLExecutor().ParseWithParams`.
             if let Err(error) = self.parse_plan_replayer_sql(s) {
-                return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown(format!(
-                    "parse sql error, sql:{s}, err:{}",
-                    error
-                ))));
+                return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown(
+                    format!("parse sql error, sql:{s}, err:{}", error),
+                )));
             }
             exec_stmts.push(s.to_owned());
         }
@@ -283,7 +322,8 @@ pub trait PlanReplayerExec: PlanReplayerSession {
         dump_info: &mut PlanReplayerDumpInfo,
         exec_stmts: Vec<String>,
     ) -> Result<String, DriverError> {
-        let unknown = |message: String| DriverError::Mysql(tidb_terror::MysqlError::unknown(message));
+        let unknown =
+            |message: String| DriverError::Mysql(tidb_terror::MysqlError::unknown(message));
         let mut task = replayer::PlanReplayerDumpTask {
             file_name: Some(dump_info.file_name.clone()),
             start_ts: dump_info.start_ts,
@@ -293,15 +333,26 @@ pub trait PlanReplayerExec: PlanReplayerSession {
             ..replayer::PlanReplayerDumpTask::default()
         };
         let mut file = dump_info.file.take().expect("the dump's file is open");
-        self.dump_plan_replayer_info(&mut task, file.as_mut()).map_err(|error| unknown(error.to_string()))?;
-        let token = task.presigned_url.filter(|url| !url.is_empty()).unwrap_or_else(|| dump_info.file_name.clone());
+        self.dump_plan_replayer_info(&mut task, file.as_mut())
+            .map_err(|error| unknown(error.to_string()))?;
+        let token = task
+            .presigned_url
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| dump_info.file_name.clone());
         self.set_last_plan_replayer_token(token.clone());
         Ok(token)
     }
 
     /// Go `PlanReplayerExec.registerCaptureTask`.
-    fn register_capture_task(&mut self, sql_digest: &str, plan_digest: &str) -> Result<(), DriverError> {
-        let exists = self.exec_restricted_sql(tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY, &replayer::check_plan_replayer_task_exists_sql(sql_digest, plan_digest))?;
+    fn register_capture_task(
+        &mut self,
+        sql_digest: &str,
+        plan_digest: &str,
+    ) -> Result<(), DriverError> {
+        let exists = self.exec_restricted_sql(
+            tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+            &replayer::check_plan_replayer_task_exists_sql(sql_digest, plan_digest),
+        )?;
         if !exists.is_empty() {
             return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown(
                 "plan replayer capture task already exists",
@@ -321,7 +372,11 @@ pub trait PlanReplayerExec: PlanReplayerSession {
     }
 
     /// Go `PlanReplayerExec.removeCaptureTask`.
-    fn remove_capture_task(&mut self, sql_digest: &str, plan_digest: &str) -> Result<(), DriverError> {
+    fn remove_capture_task(
+        &mut self,
+        sql_digest: &str,
+        plan_digest: &str,
+    ) -> Result<(), DriverError> {
         self.exec_restricted_sql(
             tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
             &tidb_sqlescape::must_escape_sql_text(
@@ -352,7 +407,6 @@ const PLAN_REPLAYER_GLOBAL_BINDING_FILE: &str = "global_bindings.sql";
 fn unknown(message: impl Into<String>) -> SqlQueryError {
     SqlQueryError::unknown(message)
 }
-
 
 /// The session state Go's `PlanReplayerLoadInfo.Update` reaches through `sctx`.
 pub trait PlanReplayerLoadSession {
@@ -388,12 +442,18 @@ pub trait PlanReplayerLoadSession {
 pub trait PlanReplayerLoad: PlanReplayerLoadSession {
     /// Go `loadPlanReplayerForExplainExplore`: the replayer file's
     /// environment loaded into this session, and its target SQL.
-    fn load_plan_replayer_for_explain_explore(&mut self, path: &str) -> Result<String, SqlQueryError> {
+    fn load_plan_replayer_for_explain_explore(
+        &mut self,
+        path: &str,
+    ) -> Result<String, SqlQueryError> {
         if path.trim().is_empty() {
             return Err(unknown("plan replayer: file path is empty"));
         }
         let data = std::fs::read(path).map_err(|error| {
-            unknown(format!("open {path}: {}", crate::select_into::go_errno_text(&error)))
+            unknown(format!(
+                "open {path}: {}",
+                crate::select_into::go_errno_text(&error)
+            ))
         })?;
         let target_sql = extract_plan_replayer_target_sql(&data)?;
         self.plan_replayer_load_update(&data)?;
@@ -466,21 +526,38 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
     /// recorded statistics, which an auto-analyze right after the restore
     /// would overwrite.
     fn disable_auto_analyze_for_plan_replayer_load(&mut self) -> Result<(), SqlQueryError> {
-        self.set_load_global_sys_var(tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE, "OFF".to_owned())
+        self.set_load_global_sys_var(
+            tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE,
+            "OFF".to_owned(),
+        )
     }
 
     /// Go `PlanReplayerLoadInfo.createTable`: the dumped schemas, with
     /// foreign key checks off and placement ignored, since their order is not
     /// guaranteed; answers the dump's databases.
     fn create_table(&mut self, z: &[(String, Vec<u8>)]) -> Result<BTreeSet<String>, SqlQueryError> {
-        let read = |vars: &tidb_variable::vars::SessionVars, name: &str| vars.get_system(name).unwrap_or_default();
-        let origin_foreign_key_checks = read(self.load_session_vars(), tidb_vardef::FOREIGN_KEY_CHECKS);
-        let origin_placement_mode = read(self.load_session_vars(), tidb_vardef::tidb_vars::TIDB_PLACEMENT_MODE);
+        let read = |vars: &tidb_variable::vars::SessionVars, name: &str| {
+            vars.get_system(name).unwrap_or_default()
+        };
+        let origin_foreign_key_checks =
+            read(self.load_session_vars(), tidb_vardef::FOREIGN_KEY_CHECKS);
+        let origin_placement_mode = read(
+            self.load_session_vars(),
+            tidb_vardef::tidb_vars::TIDB_PLACEMENT_MODE,
+        );
         let set = |vars: &mut tidb_variable::vars::SessionVars, name: &str, value: String| {
             let _ = vars.set_system(name, value);
         };
-        set(self.load_session_vars_mut(), tidb_vardef::FOREIGN_KEY_CHECKS, "OFF".to_owned());
-        set(self.load_session_vars_mut(), tidb_vardef::tidb_vars::TIDB_PLACEMENT_MODE, "IGNORE".to_owned());
+        set(
+            self.load_session_vars_mut(),
+            tidb_vardef::FOREIGN_KEY_CHECKS,
+            "OFF".to_owned(),
+        );
+        set(
+            self.load_session_vars_mut(),
+            tidb_vardef::tidb_vars::TIDB_PLACEMENT_MODE,
+            "IGNORE".to_owned(),
+        );
         let outcome = (|| {
             let mut database_sets = BTreeSet::new();
             for (name, contents) in z {
@@ -504,8 +581,16 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
             }
             Ok(database_sets)
         })();
-        set(self.load_session_vars_mut(), tidb_vardef::FOREIGN_KEY_CHECKS, origin_foreign_key_checks);
-        set(self.load_session_vars_mut(), tidb_vardef::tidb_vars::TIDB_PLACEMENT_MODE, origin_placement_mode);
+        set(
+            self.load_session_vars_mut(),
+            tidb_vardef::FOREIGN_KEY_CHECKS,
+            origin_foreign_key_checks,
+        );
+        set(
+            self.load_session_vars_mut(),
+            tidb_vardef::tidb_vars::TIDB_PLACEMENT_MODE,
+            origin_placement_mode,
+        );
         outcome
     }
 
@@ -519,7 +604,9 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
         )
         .map_err(|error| {
             crate::ddl_exec::map_error(match error.terror {
-                Some(proto) => tidb_driver_error::DriverError::from(proto.gen_with_stack(error.message)),
+                Some(proto) => {
+                    tidb_driver_error::DriverError::from(proto.gen_with_stack(error.message))
+                }
                 None => tidb_driver_error::DriverError::from(tidb_util::misc::syntax_error(
                     error.compatibility_message(&origin_text),
                 )),
@@ -560,7 +647,6 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
         Ok(())
     }
 
-
     /// Go `loadSetTiFlashReplica`; every failure is skipped.
     fn load_set_tiflash_replica(&mut self, z: &[(String, Vec<u8>)]) {
         for (name, contents) in z {
@@ -577,12 +663,19 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
                     continue;
                 }
                 let (db_name, table_name, replica_count) = (r[0], r[1], r[2].trim());
-                let sql = format!("alter table {db_name}.{table_name} set tiflash replica {replica_count}");
+                let sql = format!(
+                    "alter table {db_name}.{table_name} set tiflash replica {replica_count}"
+                );
                 if let Err(error) = self.execute_nested(&sql) {
                     // Without TiFlash stores, use one hypothetical replica so
                     // the optimizer can still reproduce TiFlash access paths.
-                    if error.error_string().contains("total tiflash server count: 0") {
-                        let sql = format!("alter table {db_name}.{table_name} set hypo tiflash replica 1");
+                    if error
+                        .error_string()
+                        .contains("total tiflash server count: 0")
+                    {
+                        let sql = format!(
+                            "alter table {db_name}.{table_name} set hypo tiflash replica 1"
+                        );
                         let _ = self.execute_nested(&sql);
                     }
                 }
@@ -593,10 +686,14 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
     /// Go `loadStats`: a file that does not decode is a warning, a dump of
     /// a table without statistics is a no-op.
     fn load_stats(&mut self, name: &str, contents: &[u8]) -> Result<(), SqlQueryError> {
-        let json = match tidb_stats_handle_storage::json::parse_stats_json(&String::from_utf8_lossy(contents)) {
+        let json = match tidb_stats_handle_storage::json::parse_stats_json(
+            &String::from_utf8_lossy(contents),
+        ) {
             Ok(json) => json,
             Err(error) => {
-                self.append_load_warning(format!("fail to unmarshal stats JSON for file {name}\n{error}"));
+                self.append_load_warning(format!(
+                    "fail to unmarshal stats JSON for file {name}\n{error}"
+                ));
                 return Ok(());
             }
         };
@@ -621,7 +718,12 @@ pub trait PlanReplayerLoad: PlanReplayerLoadSession {
 
     /// Go `loadBindings`: the bindings recreated `USING` their bind SQL,
     /// since the original SQL is normalized and cannot run.
-    fn load_bindings(&mut self, contents: &[u8], database_sets: &BTreeSet<String>, is_session: bool) {
+    fn load_bindings(
+        &mut self,
+        contents: &[u8],
+        database_sets: &BTreeSet<String>,
+        is_session: bool,
+    ) {
         let text = String::from_utf8_lossy(contents).into_owned();
         if text.is_empty() {
             return;
@@ -674,5 +776,7 @@ fn extract_plan_replayer_target_sql(data: &[u8]) -> Result<String, SqlQueryError
         }
         return Ok(target_sql);
     }
-    Err(unknown("plan replayer: target SQL file sql/sql0.sql not found"))
+    Err(unknown(
+        "plan replayer: target SQL file sql/sql0.sql not found",
+    ))
 }

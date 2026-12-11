@@ -284,16 +284,17 @@ fn eval_function_into(
     }
     use tidb_proto::tipb::ScalarFuncSig;
     if matches!(function.pb_builtin.kernel, Kernel::String { .. })
-        || matches!(function.pb_code(), ScalarFuncSig::Ascii | ScalarFuncSig::BitLength)
+        || matches!(
+            function.pb_code(),
+            ScalarFuncSig::Ascii | ScalarFuncSig::BitLength
+        )
     {
         return super::builtin_string_vec::eval(function, ctx, input, result);
     }
     if function.pb_code() == ScalarFuncSig::DayName
         && matches!(target, EvalType::Int | EvalType::Real)
     {
-        return super::builtin_time_vec::dayname_index(
-            function, target, ctx, input, result,
-        );
+        return super::builtin_time_vec::dayname_index(function, target, ctx, input, result);
     }
     if super::builtin_vec_vec::supported(function) {
         return super::builtin_vec_vec::eval(function, ctx, input, result);
@@ -329,9 +330,7 @@ fn eval_function_into(
         return super::builtin_compare_vec::extremum(function, ctx, input, result);
     }
     match function.pb_builtin.kernel {
-        Kernel::Compare(..) => {
-            super::builtin_compare_vec::compare(function, ctx, input, result)
-        }
+        Kernel::Compare(..) => super::builtin_compare_vec::compare(function, ctx, input, result),
         Kernel::In(_) => super::builtin_compare_vec::in_list(function, ctx, input, result),
         Kernel::If(_) | Kernel::IfNull(_) | Kernel::Case(_) | Kernel::Coalesce(_) => {
             super::builtin_control_vec::eval(function, ctx, input, result)
@@ -515,9 +514,7 @@ pub(super) fn write_fixed_pair(
                 let inputs = first[start..].iter().zip(&second[start..]);
                 for (i, (output, (&a, &b))) in output.iter_mut().zip(inputs).enumerate() {
                     if present == u8::MAX || present & (1 << i) != 0 {
-                        if let Some(value) =
-                            map(i64::from_ne_bytes(a), i64::from_ne_bytes(b))?
-                        {
+                        if let Some(value) = map(i64::from_ne_bytes(a), i64::from_ne_bytes(b))? {
                             *output = value;
                         } else {
                             *mask &= !(1 << i);
@@ -619,7 +616,10 @@ pub(super) fn with_argument_column<T>(
     if let Some(source) = direct_argument_column(expression, target, input)? {
         let column = source.read();
         if !column.has_mutably_shared_bytes() {
-            return Ok(consume(&column, column.copy_reconstruct_selection(input.sel())));
+            return Ok(consume(
+                &column,
+                column.copy_reconstruct_selection(input.sel()),
+            ));
         }
     }
     let column = argument(expression, target, ctx, input)?;
@@ -681,7 +681,9 @@ pub(super) fn direct_argument_column<'a>(
     let index = usize::try_from(column.index)
         .ok()
         .filter(|&i| i < input.num_cols())
-        .ok_or(EvalError::Unsupported("column index is outside the input row"))?;
+        .ok_or(EvalError::Unsupported(
+            "column index is outside the input row",
+        ))?;
     Ok(Some(input.column_ref(index)))
 }
 

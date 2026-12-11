@@ -38,7 +38,7 @@ use tidb_datatype::Datum;
 use tidb_expr::expression::Expression;
 
 use tidb_planner_core_operator_physicalop::{PhysicalPlan, PhysicalTableScan};
-use tidb_ranger::types::{Ranges, has_full_range};
+use tidb_ranger::types::{has_full_range, Ranges};
 
 /// Session inputs read by Go's `isPlanCacheable` /
 /// `isPhysicalPlanCacheable` after physical optimization.

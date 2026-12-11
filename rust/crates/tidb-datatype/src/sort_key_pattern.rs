@@ -46,7 +46,9 @@ pub fn new_sort_key_pattern(collation: &str) -> Option<SortKeyPattern> {
     }
     // Go `GetCollator(collation).(*generalCICollator)`.
     match crate::collation::exact_new_collation(collation) {
-        Some(Collation::Utf8GeneralCi | Collation::Utf8Mb4GeneralCi) => Some(SortKeyPattern::default()),
+        Some(Collation::Utf8GeneralCi | Collation::Utf8Mb4GeneralCi) => {
+            Some(SortKeyPattern::default())
+        }
         _ => None,
     }
 }
@@ -68,9 +70,15 @@ impl SortKeyPattern {
         if key.len() % 2 != 0 {
             return false;
         }
-        tidb_stringutil::do_match_by_index(self.pat_weights.len(), key.len() / 2, &self.pat_types, |str_idx, pat_idx| {
-            u16::from_be_bytes([key[2 * str_idx], key[2 * str_idx + 1]]) == self.pat_weights[pat_idx]
-        })
+        tidb_stringutil::do_match_by_index(
+            self.pat_weights.len(),
+            key.len() / 2,
+            &self.pat_types,
+            |str_idx, pat_idx| {
+                u16::from_be_bytes([key[2 * str_idx], key[2 * str_idx + 1]])
+                    == self.pat_weights[pat_idx]
+            },
+        )
     }
 }
 
@@ -83,16 +91,37 @@ mod tests {
     #[test]
     fn test_sort_key_pattern() {
         crate::collation::set_new_collation_enabled_for_test(true);
-        for collation in ["utf8mb4_bin", "utf8mb4_unicode_ci", "utf8mb4_0900_ai_ci", "gbk_chinese_ci"] {
+        for collation in [
+            "utf8mb4_bin",
+            "utf8mb4_unicode_ci",
+            "utf8mb4_0900_ai_ci",
+            "gbk_chinese_ci",
+        ] {
             assert!(new_sort_key_pattern(collation).is_none(), "{collation}");
         }
         let values = [
-            "", "a", "Active", "ACTIVE", "inactive", "Straße", "strasse", "données", "DONNEES", "中文 text", "a_b",
-            "a%b", "50% off", "😀 smile", "x😀y", "tab\there", "quartz maple 42",
+            "",
+            "a",
+            "Active",
+            "ACTIVE",
+            "inactive",
+            "Straße",
+            "strasse",
+            "données",
+            "DONNEES",
+            "中文 text",
+            "a_b",
+            "a%b",
+            "50% off",
+            "😀 smile",
+            "x😀y",
+            "tab\there",
+            "quartz maple 42",
         ];
         let patterns = [
-            "", "%", "_", "a", "A", "%a%", "%ACT%", "act%", "%ive", "Act_ve", "_ctive", "%s_r%", "%é%", "%E%",
-            "%文%", "a\\_b", "a\\%b", "%\\%%", "%_%", "%😀%", "x_y", "%zzqxjw%", "%a%e%", "__",
+            "", "%", "_", "a", "A", "%a%", "%ACT%", "act%", "%ive", "Act_ve", "_ctive", "%s_r%",
+            "%é%", "%E%", "%文%", "a\\_b", "a\\%b", "%\\%%", "%_%", "%😀%", "x_y", "%zzqxjw%",
+            "%a%e%", "__",
         ];
         for collation in ["utf8mb4_general_ci", "utf8_general_ci"] {
             let collator = crate::collation::get_collator(collation);

@@ -25,9 +25,9 @@ use std::time::Instant;
 use chrono::Utc;
 use tidb_codec::encode_key;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_sqlkiller::SqlKiller;
 use tidb_stats::histogram::{merge_part_top_n_and_hist_to_global, Histogram};
 use tidb_stats::TopN;
-use tidb_sqlkiller::SqlKiller;
 
 const BENCHMARK_SIZES: [usize; 9] = [1, 2, 5, 10, 100, 1000, 2000, 5000, 8192];
 const PER_PART: i64 = 500;
@@ -99,7 +99,10 @@ fn prepare_skewed(partitions: usize) -> (Vec<TopN>, Vec<Histogram>, FieldType) {
 fn main() {
     let killer = SqlKiller::default();
     for (name, prepare) in [
-        ("BenchmarkGlobalStatsMerge", prepare_overlapping as fn(usize) -> _),
+        (
+            "BenchmarkGlobalStatsMerge",
+            prepare_overlapping as fn(usize) -> _,
+        ),
         ("BenchmarkGlobalStatsMergeSkewed", prepare_skewed),
     ] {
         for partitions in BENCHMARK_SIZES {
@@ -108,8 +111,17 @@ fn main() {
             let hist_refs = hists.iter().map(Some).collect::<Vec<_>>();
             let started = Instant::now();
             black_box(
-                merge_part_top_n_and_hist_to_global(Some(&Utc), &killer, &topn_refs, &hist_refs, &field_type, 100, 256, false)
-                    .expect("global stats merge"),
+                merge_part_top_n_and_hist_to_global(
+                    Some(&Utc),
+                    &killer,
+                    &topn_refs,
+                    &hist_refs,
+                    &field_type,
+                    100,
+                    256,
+                    false,
+                )
+                .expect("global stats merge"),
             );
             println!("{name}/Size{partitions}: {:?}", started.elapsed());
         }

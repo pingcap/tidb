@@ -3,8 +3,8 @@
 // Ported from Go 1.27.4 compress/flate/huffman_bit_writer.go.
 
 use super::{
-    HuffmanBitWriter, LENGTH_CODES_START, LENGTH_EXTRA_BITS, MAX_NUM_LIT, OFFSET_EXTRA_BITS, Token,
-    fixed_literal_encoding, fixed_offset_encoding, literal_token,
+    fixed_literal_encoding, fixed_offset_encoding, literal_token, HuffmanBitWriter, Token,
+    LENGTH_CODES_START, LENGTH_EXTRA_BITS, MAX_NUM_LIT, OFFSET_EXTRA_BITS,
 };
 
 const END_BLOCK: usize = 256;

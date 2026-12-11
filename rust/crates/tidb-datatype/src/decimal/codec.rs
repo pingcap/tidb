@@ -231,7 +231,11 @@ fn decode_small_coefficient(
     }
 
     let (words, _) = bin[leading_width..full_words_end].as_chunks::<CODEC_WORD_SIZE>();
-    let mut word_mask = if leading_width == 0 { mask ^ i32::MIN } else { mask };
+    let mut word_mask = if leading_width == 0 {
+        mask ^ i32::MIN
+    } else {
+        mask
+    };
     for &bytes in words {
         let word = (i32::from_be_bytes(bytes) ^ word_mask) as u32;
         word_mask = mask;
@@ -441,7 +445,11 @@ impl MyDecimalWords {
         let int_words = digits_to_words(int_len);
         let (int_buf, frac_buf) = self.word_buf[word_start_idx..].split_at(int_words);
         // The integer's leading partial word can be shorter than a full word.
-        for (&word, digits) in int_buf.iter().rev().zip(integer.rchunks_mut(DIGITS_PER_WORD)) {
+        for (&word, digits) in int_buf
+            .iter()
+            .rev()
+            .zip(integer.rchunks_mut(DIGITS_PER_WORD))
+        {
             if word > 0 {
                 let text = buffer.format(word as u32).as_bytes();
                 let count = text.len().min(digits.len());

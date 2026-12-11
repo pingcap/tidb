@@ -328,8 +328,8 @@ impl Detector {
 #[cfg(test)]
 mod tests {
     use super::{Detector, DiagnosticContext};
-    use tidb_unistore_lockwaiter::WaitForEntry;
     use std::time::Duration;
+    use tidb_unistore_lockwaiter::WaitForEntry;
 
     fn diag(key: &str, tag: &str) -> DiagnosticContext {
         DiagnosticContext {

@@ -87,13 +87,17 @@ fn check_masking_policy_name_characters(policy_name: &str) -> Result<(), MysqlEr
 /// Go master `dbterror.ErrMaskingPolicyNotExists.GenWithStackByArgs(name)`
 /// (ff28966df44).
 fn masking_policy_not_exists(name: &str) -> MysqlError {
-    MysqlError::from_terror(&tidb_dbterror::ERR_MASKING_POLICY_NOT_EXISTS.gen_with_stack_by_args(&[name.into()]))
+    MysqlError::from_terror(
+        &tidb_dbterror::ERR_MASKING_POLICY_NOT_EXISTS.gen_with_stack_by_args(&[name.into()]),
+    )
 }
 
 /// Go master `dbterror.ErrMaskingPolicyExists.GenWithStackByArgs(name)`
 /// (ff28966df44).
 fn masking_policy_exists(name: &str) -> MysqlError {
-    MysqlError::from_terror(&tidb_dbterror::ERR_MASKING_POLICY_EXISTS.gen_with_stack_by_args(&[name.into()]))
+    MysqlError::from_terror(
+        &tidb_dbterror::ERR_MASKING_POLICY_EXISTS.gen_with_stack_by_args(&[name.into()]),
+    )
 }
 
 /// Go `validateMaskingPolicyExpression`: the expression builds against the
@@ -111,7 +115,9 @@ impl tidb_ast::Visitor for MaskingPolicyColumnVisitor {
             // Simple-expression binding falls back to the source table
             // without checking the database qualifier. Match that lookup
             // without changing the AST.
-            Some(Expr::Column(path)) => self.names.push(path.iter().rev().take(2).rev().cloned().collect()),
+            Some(Expr::Column(path)) => self
+                .names
+                .push(path.iter().rev().take(2).rev().cloned().collect()),
             // DefaultExpr does not visit its name and uses strict field-name
             // lookup.
             Some(Expr::Default(Some(path))) => self.names.push(path.clone()),
@@ -254,7 +260,9 @@ impl MaskingExec<'_> {
         let Some(pool) = &self.pool else {
             return Ok(None);
         };
-        let se = pool.get().map_err(|error| MysqlError::unknown(error.to_string()))?;
+        let se = pool
+            .get()
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
         let rows = tidb_ddl_build::session_pool::execute(
             &tidb_ddl_session::DdlSession::new(std::sync::Arc::clone(&se)),
             "SELECT policy_id, policy_name, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by\nFROM mysql.tidb_masking_policy\nWHERE table_id = %? AND LOWER(policy_name) = %?\nORDER BY policy_id\nLIMIT 1",
@@ -495,7 +503,8 @@ impl MaskingExec<'_> {
             AlterMaskingPolicyAction::Add { .. } => unreachable!("returned above"),
             // Go `DropMaskingPolicy`.
             AlterMaskingPolicyAction::Drop(_) => {
-                let job = crate::cluster_ddl::masking_policy::drop_masking_policy(&new_policy, context);
+                let job =
+                    crate::cluster_ddl::masking_policy::drop_masking_policy(&new_policy, context);
                 tidb_failpoint::inject_call(
                     "github.com/pingcap/tidb/pkg/ddl/beforeSubmitMaskingPolicyDrop",
                     &mut (),

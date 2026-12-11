@@ -26,10 +26,18 @@ use crate::support::testkit::*;
 /// (the variables' minimums are higher).
 #[test]
 fn test_issue21441() {
-    let _issue = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/unionexec/issue21441", "return");
-    let _init_cap = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/internal/exec/initCap", "return(1)");
-    let _max_chunk_size =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/internal/exec/maxChunkSize", "return(1)");
+    let _issue = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/unionexec/issue21441",
+        "return",
+    );
+    let _init_cap = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/internal/exec/initCap",
+        "return(1)",
+    );
+    let _max_chunk_size = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/internal/exec/maxChunkSize",
+        "return(1)",
+    );
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("drop table if exists t");
@@ -52,11 +60,18 @@ fn test_shuffle_exit() {
     tk.must_exec("drop table if exists t1;");
     tk.must_exec("create table t1(i int, j int, k int);");
     tk.must_exec("insert into t1 VALUES (1,1,1),(2,2,2),(3,3,3),(4,4,4);");
-    let _error = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/shuffleError", "return(true)");
-    let _split =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/shuffleExecFetchDataAndSplit", "return(true)");
-    let _run =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/shuffleWorkerRun", r#"panic("ShufflePanic")"#);
+    let _error = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/shuffleError",
+        "return(true)",
+    );
+    let _split = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/shuffleExecFetchDataAndSplit",
+        "return(true)",
+    );
+    let _run = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/shuffleWorkerRun",
+        r#"panic("ShufflePanic")"#,
+    );
     let err = tk
         .must_exec_to_err("SELECT SUM(i) OVER W FROM t1 WINDOW w AS (PARTITION BY j ORDER BY i) ORDER BY 1+SUM(i) OVER w;")
         .to_string();
@@ -72,11 +87,17 @@ fn test_handle_foreign_key_cascade_panic() {
     tk.must_exec("create table t1 (id int key, a int, index (a));");
     tk.must_exec("create table t2 (id int key, a int, index (a), constraint fk_1 foreign key (a) references t1(a));");
     tk.must_exec("alter table t2 drop foreign key fk_1;");
-    tk.must_exec("alter table t2 add constraint fk_1 foreign key (a) references t1(a) on delete set null;");
+    tk.must_exec(
+        "alter table t2 add constraint fk_1 foreign key (a) references t1(a) on delete set null;",
+    );
     tk.must_exec("replace into t1 values (1, 1);");
-    let _fp =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/handleForeignKeyCascadeError", "return(true)");
-    let err = tk.must_exec_to_err("replace into t1 values (1, 2);").to_string();
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/handleForeignKeyCascadeError",
+        "return(true)",
+    );
+    let err = tk
+        .must_exec_to_err("replace into t1 values (1, 2);")
+        .to_string();
     assert!(err.contains("handleForeignKeyCascadeError"), "{err}");
 }
 
@@ -90,9 +111,13 @@ fn test_build_projection_for_index_join_panic() {
     tk.must_exec("insert into t1 values(1,'1');");
     tk.must_exec("create table t2(a int , b varchar(8) GENERATED ALWAYS AS (c) VIRTUAL, c varchar(8), PRIMARY KEY (a));");
     tk.must_exec("insert into t2(a) values(1);");
-    let _fp =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/buildProjectionForIndexJoinPanic", "return(true)");
-    let err = tk.must_exec_to_err("select /*+ tidb_inlj(t2) */ t2.b, t1.b from t1 join t2 ON t2.a=t1.a;").to_string();
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/buildProjectionForIndexJoinPanic",
+        "return(true)",
+    );
+    let err = tk
+        .must_exec_to_err("select /*+ tidb_inlj(t2) */ t2.b, t1.b from t1 join t2 ON t2.a=t1.a;")
+        .to_string();
     assert!(err.contains("buildProjectionForIndexJoinPanic"), "{err}");
 }
 
@@ -161,7 +186,10 @@ fn test_tso_fail() {
     tk.must_exec("use test");
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t(a int)");
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/mockGetTSFail", "return");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/session/mockGetTSFail",
+        "return",
+    );
     let err = tk.must_exec_to_err("select * from t").to_string();
     assert!(err.contains("mock get timestamp fail"), "{err}");
 }
@@ -185,12 +213,18 @@ fn test_tikv_client_read_timeout() {
     );
 
     let wait_until_read_ts_safe = |tk: &mut TestKit, read_time: &str| {
-        let unix_time: f64 = tk.must_query(&format!("select unix_timestamp({read_time})")).rows()[0][0].parse().unwrap();
+        let unix_time: f64 = tk
+            .must_query(&format!("select unix_timestamp({read_time})"))
+            .rows()[0][0]
+            .parse()
+            .unwrap();
         let expected_physical = (unix_time * 1000.0) as i64 + 1;
         let expected_ts = tikv_client::oracle::compose_ts(expected_physical, 0);
         loop {
             tk.must_exec("begin");
-            let current_ts: u64 = tk.must_query("select @@tidb_current_ts").rows()[0][0].parse().unwrap();
+            let current_ts: u64 = tk.must_query("select @@tidb_current_ts").rows()[0][0]
+                .parse()
+                .unwrap();
             tk.must_exec("rollback");
             if current_ts >= expected_ts {
                 return;
@@ -205,22 +239,39 @@ fn test_tikv_client_read_timeout() {
         rows[0].join(" ")
     };
     let check_point = |explain: String| {
-        assert!(explain.contains("Point_Get") && explain.contains(" Get:{num_rpc:2, total_time:"), "{explain}");
+        assert!(
+            explain.contains("Point_Get") && explain.contains(" Get:{num_rpc:2, total_time:"),
+            "{explain}"
+        );
     };
     let check_batch_point = |explain: String| {
-        assert!(explain.contains("Batch_Point_Get") && explain.contains(" BatchGet:{num_rpc:2, total_time:"), "{explain}");
+        assert!(
+            explain.contains("Batch_Point_Get")
+                && explain.contains(" BatchGet:{num_rpc:2, total_time:"),
+            "{explain}"
+        );
     };
     let check_cop = |explain: String| {
         assert!(
-            explain.contains("TableReader") && explain.contains("cop_task: {num: 1, ") && explain.contains("num_rpc:2"),
+            explain.contains("TableReader")
+                && explain.contains("cop_task: {num: 1, ")
+                && explain.contains("num_rpc:2"),
             "{explain}"
         );
     };
 
     // point_get, batch_point_get and cop requests.
-    check_point(explain_row(&mut tk, "explain analyze select /*+ set_var(tikv_client_read_timeout=1) */ * from t where a = 1", 1));
+    check_point(explain_row(
+        &mut tk,
+        "explain analyze select /*+ set_var(tikv_client_read_timeout=1) */ * from t where a = 1",
+        1,
+    ));
     check_batch_point(explain_row(&mut tk, "explain analyze select /*+ set_var(tikv_client_read_timeout=1) */ * from t where a in (1,2)", 1));
-    check_cop(explain_row(&mut tk, "explain analyze select /*+ set_var(tikv_client_read_timeout=1) */ * from t where b > 1", 3));
+    check_cop(explain_row(
+        &mut tk,
+        "explain analyze select /*+ set_var(tikv_client_read_timeout=1) */ * from t where b > 1",
+        3,
+    ));
 
     // Stale read.
     tk.must_exec("set @a=now(6);");
@@ -230,15 +281,31 @@ fn test_tikv_client_read_timeout() {
 
     // The tikv_client_read_timeout session variable.
     tk.must_exec("set @@tikv_client_read_timeout=1;");
-    check_point(explain_row(&mut tk, "explain analyze select * from t where a = 1", 1));
-    check_batch_point(explain_row(&mut tk, "explain analyze select * from t where a in (1,2)", 1));
-    check_cop(explain_row(&mut tk, "explain analyze select * from t where b > 1", 3));
+    check_point(explain_row(
+        &mut tk,
+        "explain analyze select * from t where a = 1",
+        1,
+    ));
+    check_batch_point(explain_row(
+        &mut tk,
+        "explain analyze select * from t where a in (1,2)",
+        1,
+    ));
+    check_cop(explain_row(
+        &mut tk,
+        "explain analyze select * from t where b > 1",
+        3,
+    ));
 
     // Stale read.
     tk.must_exec("set @a=now(6);");
     wait_until_read_ts_safe(&mut tk, "@a");
     tk.must_exec("set @@tidb_replica_read='closest-replicas';");
-    check_cop(explain_row(&mut tk, "explain analyze select * from t as of timestamp(@a) where b > 1", 3));
+    check_cop(explain_row(
+        &mut tk,
+        "explain analyze select * from t as of timestamp(@a) where b > 1",
+        3,
+    ));
 }
 
 /// Go `TestCoprocessorOOMTicase`: `ticase-4169` charges the request's
@@ -253,19 +320,25 @@ fn test_coprocessor_oom_ticase() {
     // create table for non keep-order case
     tk.must_exec("drop table if exists t5");
     tk.must_exec("create table t5(id int)");
-    tk.must_query("split table t5 between (0) and (10000) regions 10").check(["9 1"]);
+    tk.must_query("split table t5 between (0) and (10000) regions 10")
+        .check(["9 1"]);
     // create table for keep-order case
     tk.must_exec("drop table if exists t6");
     tk.must_exec("create table t6(id int, index(id))");
-    tk.must_query("split table t6 between (0) and (10000) regions 10").check(["10 1"]);
-    tk.must_query("split table t6 INDEX id between (0) and (10000) regions 10;").check(["10 1"]);
+    tk.must_query("split table t6 between (0) and (10000) regions 10")
+        .check(["10 1"]);
+    tk.must_query("split table t6 INDEX id between (0) and (10000) regions 10;")
+        .check(["10 1"]);
     let count = 10;
     for i in 0..count {
         tk.must_exec(&format!("insert into t5 (id) values ({i})"));
         tk.must_exec(&format!("insert into t6 (id) values ({i})"));
     }
     tk.must_exec("SET GLOBAL tidb_mem_oom_action='LOG'");
-    let testcases = [("keep Order", "select id from t6 order by id"), ("non keep Order", "select id from t5")];
+    let testcases = [
+        ("keep Order", "select id from t6 order by id"),
+        ("non keep Order", "select id from t5"),
+    ];
     let expect: Vec<String> = (0..count).map(|i| i.to_string()).collect();
     let mock = tidb_copr::cop_paging::MOCK_RESPONSE_SIZE_FOR_TEST;
     let f = |tk: &TestKit| {
@@ -277,14 +350,24 @@ fn test_coprocessor_oom_ticase() {
             se.must_exec(&format!("set @@tidb_mem_quota_query={quota};"));
             se.must_query(sql).sort().check(&expect);
             // assert oom action worked by max consumed > memory quota
-            let (memory, _) = se.session().stmt_ctx_trackers().expect("the statement's trackers");
-            assert!(memory.max_consumed() > quota, "{name}: {} <= {quota}", memory.max_consumed());
+            let (memory, _) = se
+                .session()
+                .stmt_ctx_trackers()
+                .expect("the statement's trackers");
+            assert!(
+                memory.max_consumed() > quota,
+                "{name}: {} <= {quota}",
+                memory.max_consumed()
+            );
         }
     };
 
     // ticase-4169, trigger oom action twice after workers consuming all the data
     {
-        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/ticase-4169", "return(true)");
+        let _fp = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/store/copr/ticase-4169",
+            "return(true)",
+        );
         f(&tk);
     }
     tk.must_exec("SET GLOBAL tidb_mem_oom_action = DEFAULT");

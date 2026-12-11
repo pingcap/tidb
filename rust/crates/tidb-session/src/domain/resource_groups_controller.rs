@@ -59,7 +59,11 @@ pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
             server_id,
             provider,
             None,
-            store.store().keyspace().context_keyspace_id().unwrap_or(tikv_client::tikv::NULLSPACE_ID),
+            store
+                .store()
+                .keyspace()
+                .context_keyspace_id()
+                .unwrap_or(tikv_client::tikv::NULLSPACE_ID),
             vec![rmclient::with_max_wait_duration(
                 RESOURCE_GROUP_MAX_WAIT_DURATION,
             )],
@@ -74,14 +78,18 @@ pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
     tikv_client::set_resource_control_interceptor(controller.clone());
     // Go `SetupTopProfiling(..., dom)` binds the domain as the RU-version
     // provider; its `GetRUVersion` asks this controller.
-    tidb_topsql_stmtstats::bind_ru_version_provider(Some(Arc::new(DomainRuVersion(
-        Arc::clone(&controller),
-    ))));
+    tidb_topsql_stmtstats::bind_ru_version_provider(Some(Arc::new(DomainRuVersion(Arc::clone(
+        &controller,
+    )))));
     // Go `dom.ResourceGroupsController()` as `GetDistSQLCtx` reads it.
     let runtime = Arc::clone(&controller);
-    tidb_executor::table_reader::bind_resource_group_runtime_state(Some(Arc::new(move |name: &str| {
-        runtime.get_resource_group_runtime_state(name).map(|state| state.has_limited_burst)
-    })));
+    tidb_executor::table_reader::bind_resource_group_runtime_state(Some(Arc::new(
+        move |name: &str| {
+            runtime
+                .get_resource_group_runtime_state(name)
+                .map(|state| state.has_limited_burst)
+        },
+    )));
     Ok(controller)
 }
 
@@ -127,8 +135,13 @@ struct RunawayResourceGroups<PdC: tikv_client::PdClient> {
     controller: Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
 }
 
-impl<PdC: tikv_client::PdClient> tidb_resourcegroup_runaway::ResourceGroupsController for RunawayResourceGroups<PdC> {
-    fn get_resource_group(&self, name: &str) -> Result<Option<tidb_proto::resource_manager::ResourceGroup>, String> {
+impl<PdC: tikv_client::PdClient> tidb_resourcegroup_runaway::ResourceGroupsController
+    for RunawayResourceGroups<PdC>
+{
+    fn get_resource_group(
+        &self,
+        name: &str,
+    ) -> Result<Option<tidb_proto::resource_manager::ResourceGroup>, String> {
         use futures::FutureExt as _;
         // Go's lookup is the controller's cache first, which resolves on the
         // first poll; only a miss waits for the resource manager.
@@ -137,7 +150,10 @@ impl<PdC: tikv_client::PdClient> tidb_resourcegroup_runaway::ResourceGroupsContr
             self.controller.get_resource_group(name).now_or_never()
         };
         cached
-            .unwrap_or_else(|| self.store.block_on(self.controller.get_resource_group(name)))
+            .unwrap_or_else(|| {
+                self.store
+                    .block_on(self.controller.get_resource_group(name))
+            })
             .map(|group| Some((*group).clone()))
             .map_err(|error| error.to_string())
     }
@@ -150,4 +166,3 @@ impl<PdC: tikv_client::PdClient> tidb_resourcegroup_runaway::ResourceGroupsContr
 #[cfg(test)]
 #[path = "resource_groups_keyspace_test.rs"]
 mod keyspace_tests;
-

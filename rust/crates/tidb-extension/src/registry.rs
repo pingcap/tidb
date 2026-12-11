@@ -44,10 +44,14 @@ impl Registry {
             ));
         }
         if name.is_empty() {
-            return Err(EvalError::Raw("extension name should not be empty".to_owned()));
+            return Err(EvalError::Raw(
+                "extension name should not be empty".to_owned(),
+            ));
         }
         if self.factories.contains_key(name) {
-            return Err(EvalError::Raw(format!("extension with name '{name}' already registered")));
+            return Err(EvalError::Raw(format!(
+                "extension with name '{name}' already registered"
+            )));
         }
         self.factories.insert(name.to_owned(), factory);
         self.extension_names.push(name.to_owned());
@@ -101,7 +105,9 @@ impl Registry {
 static GLOBAL_REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<T>(f: impl FnOnce(&mut Registry) -> T) -> T {
-    let mut registry = GLOBAL_REGISTRY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut registry = GLOBAL_REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     f(registry.get_or_insert_with(Registry::default))
 }
 

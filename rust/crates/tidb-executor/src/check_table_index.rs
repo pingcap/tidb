@@ -52,7 +52,10 @@ pub(crate) fn check_indices_count(
     };
     let tbl_cnt = sql(
         "SELECT COUNT(*) FROM %n.%n USE INDEX()",
-        &[tidb_sqlescape::SqlArg::from(db_name), tidb_sqlescape::SqlArg::from(table_name)],
+        &[
+            tidb_sqlescape::SqlArg::from(db_name),
+            tidb_sqlescape::SqlArg::from(table_name),
+        ],
     )
     .and_then(|sql| count(&sql))
     .map_err(|error| (None, 0, error))?;
@@ -70,13 +73,19 @@ pub(crate) fn check_indices_count(
         if tbl_cnt == idx_cnt {
             continue;
         }
-        let ret = if tbl_cnt > idx_cnt { CountGreater::TblCntGreater } else { CountGreater::IdxCntGreater };
+        let ret = if tbl_cnt > idx_cnt {
+            CountGreater::TblCntGreater
+        } else {
+            CountGreater::IdxCntGreater
+        };
         return Err((
             Some(ret),
             i,
-            DriverError::from(crate::admin_errors::ERR_ADMIN_CHECK_TABLE.gen_with_stack(format!(
-                "table count {tbl_cnt} != index({idx}) count {idx_cnt}"
-            ))),
+            DriverError::from(
+                crate::admin_errors::ERR_ADMIN_CHECK_TABLE.gen_with_stack(format!(
+                    "table count {tbl_cnt} != index({idx}) count {idx_cnt}"
+                )),
+            ),
         ));
     }
     Ok(())
@@ -117,7 +126,14 @@ impl CheckTableExec {
         srcs: Vec<IndexLookUpExecutor>,
         check_index: bool,
     ) -> Self {
-        Self { db_name, table_name, index_infos, srcs, done: false, check_index }
+        Self {
+            db_name,
+            table_name,
+            index_infos,
+            srcs,
+            done: false,
+            check_index,
+        }
     }
 
     /// Go `Open`: every lookup opened.
@@ -186,13 +202,16 @@ impl CheckTableExec {
             }
             if idx.has_condition() {
                 return Err(DriverError::from(
-                    crate::executor_errors::ERR_CHECK_PARTIAL_INDEX_WITHOUT_FAST_CHECK.gen_with_stack_by_args(&[]),
+                    crate::executor_errors::ERR_CHECK_PARTIAL_INDEX_WITHOUT_FAST_CHECK
+                        .gen_with_stack_by_args(&[]),
                 ));
             }
             idx_names.push(idx.name.original().to_owned());
         }
         if let Err((greater, idx_offset, err)) =
-            check_indices_count(&self.db_name, &self.table_name, &idx_names, &mut |sql| session.count(sql))
+            check_indices_count(&self.db_name, &self.table_name, &idx_names, &mut |sql| {
+                session.count(sql)
+            })
         {
             if self.check_index {
                 return Err(err);

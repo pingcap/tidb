@@ -38,7 +38,10 @@ fn path_exists(path: &str) -> Result<bool> {
 fn mkdir_all(base: &str) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
     let mask = rustix::process::umask(rustix::fs::Mode::empty());
-    let result = fs::DirBuilder::new().recursive(true).mode(0o777).create(base);
+    let result = fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o777)
+        .create(base);
     rustix::process::umask(mask);
     result.map_err(|e| gopath::path_error("mkdir", base, &e))
 }
@@ -49,7 +52,10 @@ impl LocalStorage {
         if !path_exists(base)? {
             mkdir_all(base)?;
         }
-        Ok(Self { base: base.to_owned(), ignore_enoent_for_delete: false })
+        Ok(Self {
+            base: base.to_owned(),
+            ignore_enoent_for_delete: false,
+        })
     }
 
     /// Go `Base`.
@@ -155,14 +161,19 @@ fn should_skip_local_subtree(dir: &str, start_after: &str) -> bool {
 
 impl Storage for LocalStorage {
     fn delete_file(&self, _ctx: &Context, name: &str) -> Result<()> {
-        if let Some(v) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/objstore/local_delete_file_err") {
+        if let Some(v) =
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/objstore/local_delete_file_err")
+        {
             return Err(Error::other(v.string()));
         }
         let path = self.path(name);
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
-            Err(e) if self.ignore_enoent_for_delete && e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(gopath::path_error("remove", &path, &e).annotate(format!("failed to delete file {name}"))),
+            Err(e) if self.ignore_enoent_for_delete && e.kind() == io::ErrorKind::NotFound => {
+                Ok(())
+            }
+            Err(e) => Err(gopath::path_error("remove", &path, &e)
+                .annotate(format!("failed to delete file {name}"))),
         }
     }
 
@@ -174,30 +185,42 @@ impl Storage for LocalStorage {
     }
 
     fn write_file(&self, _ctx: &Context, name: &str, data: &[u8]) -> Result<()> {
-        if let Some(v) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/objstore/local_write_file_err") {
+        if let Some(v) =
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/objstore/local_write_file_err")
+        {
             return Err(Error::other(v.string()));
         }
         let target = self.path(name);
         let tmp_path = format!("{target}.tmp.{}", uuid::Uuid::new_v4());
         let write = |p: &str| -> io::Result<()> {
             use std::os::unix::fs::OpenOptionsExt;
-            let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o644).open(p)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o644)
+                .open(p)?;
             file.write_all(data)
         };
         if let Err(err) = write(&tmp_path) {
             let err = gopath::path_error("open", &tmp_path, &err);
             let path = gopath::dir(&tmp_path);
             let exists = path_exists(&path).map_err(|e| {
-                err.clone().annotate(format!("after failed to write file, failed to check path exists : {e}"))
+                err.clone().annotate(format!(
+                    "after failed to write file, failed to check path exists : {e}"
+                ))
             })?;
             if exists {
                 return Err(err);
             }
-            mkdir_all(&path)
-                .map_err(|e| err.clone().annotate(format!("after failed to write file, failed to mkdir : {e}")))?;
+            mkdir_all(&path).map_err(|e| {
+                err.clone()
+                    .annotate(format!("after failed to write file, failed to mkdir : {e}"))
+            })?;
             write(&tmp_path).map_err(|e| gopath::path_error("open", &tmp_path, &e))?;
         }
-        fs::rename(&tmp_path, &target).map_err(|e| gopath::link_error("rename", &tmp_path, &target, &e))
+        fs::rename(&tmp_path, &target)
+            .map_err(|e| gopath::link_error("rename", &tmp_path, &target, &e))
     }
 
     fn read_file(&self, _ctx: &Context, name: &str) -> Result<Vec<u8>> {
@@ -209,7 +232,12 @@ impl Storage for LocalStorage {
         path_exists(&self.path(name))
     }
 
-    fn walk_dir(&self, _ctx: &Context, opt: Option<&WalkOption>, f: &mut dyn FnMut(&str, i64) -> Result<()>) -> Result<()> {
+    fn walk_dir(
+        &self,
+        _ctx: &Context,
+        opt: Option<&WalkOption>,
+        f: &mut dyn FnMut(&str, i64) -> Result<()>,
+    ) -> Result<()> {
         let default = WalkOption::default();
         let opt = opt.unwrap_or(&default);
         let base = gopath::join(&[&self.base, &opt.sub_dir]);
@@ -220,7 +248,12 @@ impl Storage for LocalStorage {
         format!("{LOCAL_URI_PREFIX}{}", self.base)
     }
 
-    fn open(&self, _ctx: &Context, path: &str, o: Option<&ReaderOption>) -> Result<Box<dyn Reader>> {
+    fn open(
+        &self,
+        _ctx: &Context,
+        path: &str,
+        o: Option<&ReaderOption>,
+    ) -> Result<Box<dyn Reader>> {
         let full = self.path(path);
         let mut file = fs::File::open(&full).map_err(|e| gopath::path_error("open", &full, &e))?;
         let mut pos = 0;
@@ -230,14 +263,20 @@ impl Storage for LocalStorage {
                 end_pos = end;
             }
             if let Some(start) = o.start_offset {
-                file.seek(SeekFrom::Start(start as u64)).map_err(|e| gopath::path_error("seek", &full, &e))?;
+                file.seek(SeekFrom::Start(start as u64))
+                    .map_err(|e| gopath::path_error("seek", &full, &e))?;
                 pos = start;
             }
         }
         Ok(Box::new(LocalFile { file, pos, end_pos }))
     }
 
-    fn create(&self, _ctx: &Context, name: &str, option: Option<&WriterOption>) -> Result<Box<dyn Writer>> {
+    fn create(
+        &self,
+        _ctx: &Context,
+        name: &str,
+        option: Option<&WriterOption>,
+    ) -> Result<Box<dyn Writer>> {
         let filename = self.path(name);
         let dir = gopath::dir(&filename);
         {
@@ -248,7 +287,8 @@ impl Storage for LocalStorage {
                 .create(&dir)
                 .map_err(|e| gopath::path_error("mkdir", &dir, &e))?;
         }
-        let file = fs::File::create(&filename).map_err(|e| gopath::path_error("open", &filename, &e))?;
+        let file =
+            fs::File::create(&filename).map_err(|e| gopath::path_error("open", &filename, &e))?;
         let buf = match option {
             Some(o) if o.part_size > 0 => BufWriter::with_capacity(o.part_size as usize, file),
             _ => BufWriter::with_capacity(4096, file),
@@ -338,7 +378,10 @@ struct FlushStorageWriter {
 
 impl Writer for FlushStorageWriter {
     fn write(&mut self, _ctx: &Context, p: &[u8]) -> Result<usize> {
-        let w = self.writer.as_mut().ok_or_else(|| Error::other("write to a closed file"))?;
+        let w = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| Error::other("write to a closed file"))?;
         w.write_all(p).map_err(Error::from)?;
         Ok(p.len())
     }

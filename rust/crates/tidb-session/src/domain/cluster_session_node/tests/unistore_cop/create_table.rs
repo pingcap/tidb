@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! `CREATE TABLE` through Go's DDL job (`BuildTableInfoWithStmt`): rows round
 //! trip, invisible indexes are kept but never planned, IF NOT EXISTS, the
 //! integer handle, per-column charset and collation resolution and BINARY
@@ -26,7 +25,10 @@ use super::*;
 fn create_insert_select_from_sql() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 800);
-    rows(&mut tk, "CREATE TABLE t (a BIGINT, b BIGINT UNSIGNED, s VARCHAR(10))");
+    rows(
+        &mut tk,
+        "CREATE TABLE t (a BIGINT, b BIGINT UNSIGNED, s VARCHAR(10))",
+    );
     assert_eq!(affected(&mut tk, "INSERT INTO t (a, s) VALUES (7, 'x')"), 1);
     assert_eq!(q(&mut tk, "SELECT a, s FROM t"), [["7", "x"]]);
 }
@@ -35,13 +37,23 @@ fn create_insert_select_from_sql() {
 fn an_index_declared_invisible_is_maintained_but_never_planned() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 801);
-    exec_all(&mut tk, &["CREATE TABLE t (a INT, b INT, KEY idx_a (a) INVISIBLE, KEY idx_b (b))", "INSERT INTO t VALUES (1, 2)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE t (a INT, b INT, KEY idx_a (a) INVISIBLE, KEY idx_b (b))",
+            "INSERT INTO t VALUES (1, 2)",
+        ],
+    );
     assert_eq!(
         q(&mut tk, "SELECT index_name, is_visible FROM information_schema.statistics WHERE table_schema = 'test' AND table_name = 't' ORDER BY index_name"),
         [["idx_a", "NO"], ["idx_b", "YES"]]
     );
-    assert!(plan_lines(&mut tk, "SELECT a FROM t WHERE a = 1").iter().all(|line| !line.contains("idx_a")));
-    assert!(plan_lines(&mut tk, "SELECT b FROM t WHERE b = 2").iter().any(|line| line.contains("idx_b")));
+    assert!(plan_lines(&mut tk, "SELECT a FROM t WHERE a = 1")
+        .iter()
+        .all(|line| !line.contains("idx_a")));
+    assert!(plan_lines(&mut tk, "SELECT b FROM t WHERE b = 2")
+        .iter()
+        .any(|line| line.contains("idx_b")));
     rows(&mut tk, "ADMIN CHECK INDEX t idx_a");
 }
 
@@ -61,7 +73,15 @@ fn if_not_exists_and_duplicates() {
 fn primary_key_sets_the_handle_flag_only_for_an_integer_column() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 803);
-    exec_all(&mut tk, &["CREATE TABLE t (a INT, PRIMARY KEY (a))", "CREATE TABLE s (a VARCHAR(4) PRIMARY KEY)", "CREATE TABLE h (a INT)", "INSERT INTO t VALUES (5)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE t (a INT, PRIMARY KEY (a))",
+            "CREATE TABLE s (a VARCHAR(4) PRIMARY KEY)",
+            "CREATE TABLE h (a INT)",
+            "INSERT INTO t VALUES (5)",
+        ],
+    );
     assert!(plan_lines(&mut tk, "SELECT a FROM t WHERE a = 5")[0].contains("handle:5"));
     assert!(tk.node_conn().execute("SELECT _tidb_rowid FROM t").is_err());
     rows(&mut tk, "SELECT _tidb_rowid FROM h");
@@ -105,8 +125,16 @@ fn ddl_column_charset_falls_back_to_the_table_default() {
     let mut tk = session(&stack, 805);
     rows(&mut tk, "CREATE TABLE t2 (a VARCHAR(10), b VARCHAR(10) CHARACTER SET utf8mb4, c VARCHAR(10) CHARACTER SET latin1, d VARCHAR(10) CHARACTER SET binary) DEFAULT CHARSET=latin1");
     assert_eq!(
-        charset_rows(&mut tk, "t2").into_iter().map(|row| row[..3].to_vec()).collect::<Vec<_>>(),
-        [["a", "latin1", "latin1_bin"], ["b", "utf8mb4", "utf8mb4_bin"], ["c", "latin1", "latin1_bin"], ["d", "NULL", "NULL"]]
+        charset_rows(&mut tk, "t2")
+            .into_iter()
+            .map(|row| row[..3].to_vec())
+            .collect::<Vec<_>>(),
+        [
+            ["a", "latin1", "latin1_bin"],
+            ["b", "utf8mb4", "utf8mb4_bin"],
+            ["c", "latin1", "latin1_bin"],
+            ["d", "NULL", "NULL"]
+        ]
     );
     assert_eq!(q(&mut tk, "SELECT table_collation FROM information_schema.tables WHERE table_schema = 'test' AND table_name = 't2'"), [["latin1_bin"]]);
 }
@@ -116,14 +144,29 @@ fn ddl_collate_alone_picks_the_charset_and_a_mismatched_pair_is_rejected() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 806);
     rows(&mut tk, "CREATE TABLE t (a VARCHAR(10) COLLATE latin1_bin)");
-    assert_eq!(charset_rows(&mut tk, "t")[0][1..3], ["latin1", "latin1_bin"]);
-    error(&mut tk, "CREATE TABLE bad (a VARCHAR(10) CHARACTER SET latin1 COLLATE utf8mb4_bin)");
+    assert_eq!(
+        charset_rows(&mut tk, "t")[0][1..3],
+        ["latin1", "latin1_bin"]
+    );
+    error(
+        &mut tk,
+        "CREATE TABLE bad (a VARCHAR(10) CHARACTER SET latin1 COLLATE utf8mb4_bin)",
+    );
 }
 
 #[test]
 fn binary_column_zero_pads_to_its_length() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 807);
-    exec_all(&mut tk, &["CREATE TABLE tb (b BINARY(3), vb VARBINARY(3))", "INSERT INTO tb VALUES ('ab','ab')"]);
-    assert_eq!(q(&mut tk, "SELECT HEX(b), HEX(vb) FROM tb"), [["616200", "6162"]]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE tb (b BINARY(3), vb VARBINARY(3))",
+            "INSERT INTO tb VALUES ('ab','ab')",
+        ],
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT HEX(b), HEX(vb) FROM tb"),
+        [["616200", "6162"]]
+    );
 }

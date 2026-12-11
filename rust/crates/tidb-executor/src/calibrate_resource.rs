@@ -122,9 +122,10 @@ pub fn get_cluster_server_info(
 ) -> Result<Vec<ClusterServer>, String> {
     // Go `infoschema.GetClusterServerInfo`'s `mockClusterInfo`: the servers,
     // each `type,address,statusAddr,version,gitHash,serverID`, joined by `;`.
-    if let Some(servers) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockClusterInfo")
-        .map(|value| value.string())
-        .filter(|servers| !servers.is_empty())
+    if let Some(servers) =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockClusterInfo")
+            .map(|value| value.string())
+            .filter(|servers| !servers.is_empty())
     {
         return Ok(servers
             .split(';')
@@ -165,8 +166,8 @@ pub fn static_calibrate(
 
     // The default workload to calculate the RU capacity.
     let workload = workload.unwrap_or(CalibrateWorkload::Tpcc);
-    let base_cost =
-        workload_base_ru_cost(workload).ok_or_else(|| "unknown workload 'ast.CalibrateResourceType'".to_owned())?;
+    let base_cost = workload_base_ru_cost(workload)
+        .ok_or_else(|| "unknown workload 'ast.CalibrateResourceType'".to_owned())?;
 
     if total_tidb_cpu_quota / base_cost.tidb_to_kv_cpu_ratio < total_kv_cpu_quota {
         total_kv_cpu_quota = total_tidb_cpu_quota / base_cost.tidb_to_kv_cpu_ratio;
@@ -181,12 +182,15 @@ pub fn static_calibrate(
 }
 
 /// Go `staticCalibrateTpch10`.
-fn static_calibrate_tpch10(cluster_info: &[ClusterServer], ru_cfg: &RUConfig) -> Result<u64, String> {
+fn static_calibrate_tpch10(
+    cluster_info: &[ClusterServer],
+    ru_cfg: &RUConfig,
+) -> Result<u64, String> {
     // Each TiFlash logical core's cpu time and read bytes per second.
     const CPU_TIME_PER_CPU_PER_SEC: f64 = 263.74;
     const READ_BYTES_PER_CPU_PER_SEC: f64 = 1_004_497_904.22;
-    let ru_per_cpu =
-        ru_cfg.cpu_ms_cost * CPU_TIME_PER_CPU_PER_SEC + ru_cfg.read_bytes_cost * READ_BYTES_PER_CPU_PER_SEC;
+    let ru_per_cpu = ru_cfg.cpu_ms_cost * CPU_TIME_PER_CPU_PER_SEC
+        + ru_cfg.read_bytes_cost * READ_BYTES_PER_CPU_PER_SEC;
     let total_tiflash_logical_cores = get_tiflash_logical_cores(cluster_info)?;
     let quota = total_tiflash_logical_cores * ru_per_cpu;
     Ok(quota as u64)
@@ -196,7 +200,11 @@ fn static_calibrate_tpch10(cluster_info: &[ClusterServer], ru_cfg: &RUConfig) ->
 #[must_use]
 pub fn get_tidb_total_cpu_quota(cluster_info: &[ClusterServer]) -> f64 {
     let mut cpu_quota = tidb_kv::rpc::go_max_procs();
-    if let Some(procs) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/calibrateresource/mockGOMAXPROCS").and_then(|value| value.as_int()) {
+    if let Some(procs) = tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/executor/internal/calibrateresource/mockGOMAXPROCS",
+    )
+    .and_then(|value| value.as_int())
+    {
         cpu_quota = procs as usize;
     }
     let instance_num = count(cluster_info, SERVER_TYPE_TIDB);
@@ -212,7 +220,11 @@ pub fn get_tikv_total_cpu_quota(cluster_info: &[ClusterServer]) -> Result<f64, S
     if instance_num == 0 {
         return Err("no server with type 'tikv' is found".to_owned());
     }
-    let cpu_quota = fetch_server_cpu_quota(cluster_info, SERVER_TYPE_TIKV, "tikv_server_cpu_cores_quota")?;
+    let cpu_quota = fetch_server_cpu_quota(
+        cluster_info,
+        SERVER_TYPE_TIKV,
+        "tikv_server_cpu_cores_quota",
+    )?;
     Ok(cpu_quota * instance_num as f64)
 }
 
@@ -225,14 +237,20 @@ pub fn get_tiflash_logical_cores(cluster_info: &[ClusterServer]) -> Result<f64, 
     if instance_num == 0 {
         return Ok(0.0);
     }
-    let cpu_quota =
-        fetch_server_cpu_quota(cluster_info, SERVER_TYPE_TIFLASH, "tiflash_proxy_tikv_server_cpu_cores_quota")?;
+    let cpu_quota = fetch_server_cpu_quota(
+        cluster_info,
+        SERVER_TYPE_TIFLASH,
+        "tiflash_proxy_tikv_server_cpu_cores_quota",
+    )?;
     Ok(cpu_quota * instance_num as f64)
 }
 
 /// Go `count`.
 fn count(cluster_info: &[ClusterServer], ty: &str) -> usize {
-    cluster_info.iter().filter(|server| server.server_type == ty).count()
+    cluster_info
+        .iter()
+        .filter(|server| server.server_type == ty)
+        .count()
 }
 
 /// Go `timePointValue`.
@@ -286,7 +304,8 @@ impl TimeSeriesValues {
 
     /// The points of the window, for Go's `mockMetricsDataFilter`.
     fn filter(&mut self, start_ts: DateTime<Utc>, end_ts: DateTime<Utc>) {
-        self.vals.retain(|point| !(point.tp > end_ts || point.tp < start_ts));
+        self.vals
+            .retain(|point| !(point.tp > end_ts || point.tp < start_ts));
     }
 }
 
@@ -312,7 +331,11 @@ pub fn get_tidb_quota(
     start_ts: DateTime<Utc>,
     end_ts: DateTime<Utc>,
 ) -> Result<f64, String> {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/calibrateresource/mockMetricsDataFilter").is_some() {
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/executor/internal/calibrateresource/mockMetricsDataFilter",
+    )
+    .is_some()
+    {
         tikv_cpus.filter(start_ts, end_ts);
         tidb_cpus.filter(start_ts, end_ts);
         rus.filter(start_ts, end_ts);
@@ -323,15 +346,21 @@ pub fn get_tidb_quota(
             break;
         }
         // make time point match
-        let max_time = rus.get_time().max(tikv_cpus.get_time()).max(tidb_cpus.get_time());
+        let max_time = rus
+            .get_time()
+            .max(tikv_cpus.get_time())
+            .max(tidb_cpus.get_time());
         if !rus.advance(max_time) || !tikv_cpus.advance(max_time) || !tidb_cpus.advance(max_time) {
             continue;
         }
-        let (tikv_quota, tidb_quota) =
-            (tikv_cpus.get_value() / total_kv_cpu_quota, tidb_cpus.get_value() / total_tidb_cpu);
+        let (tikv_quota, tidb_quota) = (
+            tikv_cpus.get_value() / total_kv_cpu_quota,
+            tidb_cpus.get_value() / total_tidb_cpu,
+        );
         // If one of the two cpu usage is greater than the `valuableUsageThreshold`, we can accept it.
         // And if both are greater than the `lowUsageThreshold`, we can also accept it.
-        let valuable = tikv_quota > VALUABLE_USAGE_THRESHOLD || tidb_quota > VALUABLE_USAGE_THRESHOLD;
+        let valuable =
+            tikv_quota > VALUABLE_USAGE_THRESHOLD || tidb_quota > VALUABLE_USAGE_THRESHOLD;
         let low = tikv_quota < LOW_USAGE_THRESHOLD || tidb_quota < LOW_USAGE_THRESHOLD;
         if valuable || !low {
             quotas.push(rus.get_value() / go_max(tikv_quota, tidb_quota));
@@ -395,7 +424,9 @@ fn fetch_server_cpu_quota(
     fetch_store_metrics(server_infos, server_type, |addr, response| {
         let body = match response {
             MetricsResponse::Ok(body) => body,
-            MetricsResponse::Status(status) => return Err(format!("request {addr} failed: {status}")),
+            MetricsResponse::Status(status) => {
+                return Err(format!("request {addr} failed: {status}"))
+            }
         };
         for line in body.lines() {
             if !line.starts_with(metric_name) {
@@ -410,7 +441,9 @@ fn fetch_server_cpu_quota(
                 format!("strconv.ParseFloat: parsing {value:?}: {cause}")
             });
         }
-        Err(format!("metrics '{metric_name}' not found from server '{addr}'"))
+        Err(format!(
+            "metrics '{metric_name}' not found from server '{addr}'"
+        ))
     })
 }
 
@@ -437,10 +470,19 @@ fn fetch_store_metrics(
             continue;
         }
         // Go: the failpoint's base64 value is the server's `/metrics` body.
-        if let Some(encoded) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/calibrateresource/mockMetricsResponse").and_then(|value| value.as_string()) {
+        if let Some(encoded) = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/executor/internal/calibrateresource/mockMetricsResponse",
+        )
+        .and_then(|value| value.as_string())
+        {
             use base64::Engine as _;
-            let data = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap_or_default();
-            return on_resp(&srv.address, MetricsResponse::Ok(String::from_utf8_lossy(&data).into_owned()));
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .unwrap_or_default();
+            return on_resp(
+                &srv.address,
+                MetricsResponse::Ok(String::from_utf8_lossy(&data).into_owned()),
+            );
         }
         let url = format!(
             "{}://{}/metrics",
@@ -474,7 +516,10 @@ fn internal_http_get(url: &str) -> Result<MetricsResponse, String> {
     if response.status() != reqwest::StatusCode::OK {
         return Ok(MetricsResponse::Status(response.status().to_string()));
     }
-    response.text().map(MetricsResponse::Ok).map_err(|error| error.to_string())
+    response
+        .text()
+        .map(MetricsResponse::Ok)
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -492,17 +537,26 @@ mod tests {
         }
 
         fn cluster_info(&mut self, servers: &str) {
-            self.set("github.com/pingcap/tidb/pkg/infoschema/mockClusterInfo", format!("return({servers:?})"));
+            self.set(
+                "github.com/pingcap/tidb/pkg/infoschema/mockClusterInfo",
+                format!("return({servers:?})"),
+            );
         }
 
         fn metrics_response(&mut self, body: &str) {
             use base64::Engine as _;
             let encoded = base64::engine::general_purpose::STANDARD.encode(body);
-            self.set(&format!("{FAILPOINT_PREFIX}mockMetricsResponse"), format!("return({encoded:?})"));
+            self.set(
+                &format!("{FAILPOINT_PREFIX}mockMetricsResponse"),
+                format!("return({encoded:?})"),
+            );
         }
 
         fn gomaxprocs(&mut self, procs: usize) {
-            self.set(&format!("{FAILPOINT_PREFIX}mockGOMAXPROCS"), format!("return({procs})"));
+            self.set(
+                &format!("{FAILPOINT_PREFIX}mockGOMAXPROCS"),
+                format!("return({procs})"),
+            );
         }
     }
 
@@ -514,7 +568,8 @@ mod tests {
         mocks
     }
 
-    const METRICS_DATA: &str = "# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.
+    const METRICS_DATA: &str =
+        "# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.
 # TYPE process_cpu_seconds_total counter
 process_cpu_seconds_total 49943
 # HELP tikv_server_cpu_cores_quota Total CPU cores quota for TiKV server
@@ -577,12 +632,16 @@ tiflash_proxy_tikv_server_cpu_cores_quota 20
         let _mocks = mocks(&instances, 40);
         let config = old_ru_config();
         // Go: uint64(20 * (CPUMsCost*263.74 + ReadBytesCost*1004497904.22)).
-        let ru_per_cpu = 0.333_333_333_333_333_3 * 263.74 + 0.000_015_258_789_062_5 * 1_004_497_904.22;
+        let ru_per_cpu =
+            0.333_333_333_333_333_3 * 263.74 + 0.000_015_258_789_062_5 * 1_004_497_904.22;
         assert_eq!(
             static_calibrate(&config, Some(CalibrateWorkload::Tpch10), &servers()),
             Ok((20.0 * ru_per_cpu) as u64)
         );
-        assert_eq!(static_calibrate(&config, Some(CalibrateWorkload::Tpch10), &servers()), Ok(308_306));
+        assert_eq!(
+            static_calibrate(&config, Some(CalibrateWorkload::Tpch10), &servers()),
+            Ok(308_306)
+        );
     }
 
     #[test]
@@ -629,7 +688,11 @@ tiflash_proxy_tikv_server_cpu_cores_quota 20
                 let mut request = [0_u8; 4096];
                 let read = stream.read(&mut request).unwrap();
                 assert!(request[..read].starts_with(b"GET /metrics HTTP/1.1\r\n"));
-                let status = if body.is_empty() { "404 Not Found" } else { "200 OK" };
+                let status = if body.is_empty() {
+                    "404 Not Found"
+                } else {
+                    "200 OK"
+                };
                 write!(
                     stream,
                     "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -638,7 +701,9 @@ tiflash_proxy_tikv_server_cpu_cores_quota 20
                 .unwrap();
             }
         });
-        mocks.cluster_info(&format!("tikv,127.0.0.1:1,{dead},v,h,0;tikv,127.0.0.1:2,{live},v,h,0"));
+        mocks.cluster_info(&format!(
+            "tikv,127.0.0.1:1,{dead},v,h,0;tikv,127.0.0.1:2,{live},v,h,0"
+        ));
         assert_eq!(get_tikv_total_cpu_quota(&servers()), Ok(12.0));
         assert_eq!(
             get_tikv_total_cpu_quota(&servers()),
@@ -710,7 +775,11 @@ tiflash_proxy_tikv_server_cpu_cores_quota 20
         assert_eq!(quota(1.5, 0.5), Err(ERR_LOW_USAGE.to_owned()));
         // TiFlash accepts a usage above 0.1 only.
         let tiflash = |cpu: f64| {
-            get_tiflash_quota(series(&[(0, 100.0), (60, 200.0)]), series(&[(0, cpu), (60, cpu)]), 10.0)
+            get_tiflash_quota(
+                series(&[(0, 100.0), (60, 200.0)]),
+                series(&[(0, cpu), (60, cpu)]),
+                10.0,
+            )
         };
         assert_eq!(tiflash(1.0), Err(ERR_LOW_USAGE.to_owned()));
         assert_eq!(tiflash(2.0), Ok(750.0));

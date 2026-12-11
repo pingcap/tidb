@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! INSERT, UPDATE and DELETE through Go's statement paths: set-operation
 //! sources, batch point deletes, IGNORE's warnings, duplicate keys in a
 //! batch, the readers a ranged write plans, positional ORDER BY, LIMIT 0
@@ -26,13 +25,25 @@ use super::*;
 fn insert_set_operation_source_uses_the_common_query_plan() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 690);
-    exec_all(&mut tk, &[
-        "CREATE TABLE insert_union_src (v BIGINT)",
-        "CREATE TABLE insert_union_dst (v BIGINT)",
-        "INSERT INTO insert_union_src VALUES (2), (1)",
-    ]);
-    assert_eq!(affected(&mut tk, "INSERT INTO insert_union_dst SELECT v FROM insert_union_src UNION ALL SELECT 3"), 3);
-    assert_eq!(q(&mut tk, "SELECT v FROM insert_union_dst ORDER BY v"), [["1"], ["2"], ["3"]]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE insert_union_src (v BIGINT)",
+            "CREATE TABLE insert_union_dst (v BIGINT)",
+            "INSERT INTO insert_union_src VALUES (2), (1)",
+        ],
+    );
+    assert_eq!(
+        affected(
+            &mut tk,
+            "INSERT INTO insert_union_dst SELECT v FROM insert_union_src UNION ALL SELECT 3"
+        ),
+        3
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT v FROM insert_union_dst ORDER BY v"),
+        [["1"], ["2"], ["3"]]
+    );
 }
 
 /// Go plans `DELETE ... WHERE pk IN (...)` over a Batch_Point_Get.
@@ -40,13 +51,22 @@ fn insert_set_operation_source_uses_the_common_query_plan() {
 fn batch_point_delete_reads_records_with_one_batch_get() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 691);
-    exec_all(&mut tk, &[
-        "CREATE TABLE batch_delete (id BIGINT PRIMARY KEY, value INT)",
-        "INSERT INTO batch_delete VALUES (1, 10), (2, 20), (3, 30)",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE batch_delete (id BIGINT PRIMARY KEY, value INT)",
+            "INSERT INTO batch_delete VALUES (1, 10), (2, 20), (3, 30)",
+        ],
+    );
     let plan = plan_lines(&mut tk, "DELETE FROM batch_delete WHERE id IN (1, 3, 9)");
-    assert!(plan[0].starts_with("Delete") && plan[1].contains("Batch_Point_Get"), "{plan:?}");
-    assert_eq!(affected(&mut tk, "DELETE FROM batch_delete WHERE id IN (1, 3, 9)"), 2);
+    assert!(
+        plan[0].starts_with("Delete") && plan[1].contains("Batch_Point_Get"),
+        "{plan:?}"
+    );
+    assert_eq!(
+        affected(&mut tk, "DELETE FROM batch_delete WHERE id IN (1, 3, 9)"),
+        2
+    );
     assert_eq!(q(&mut tk, "SELECT id FROM batch_delete"), [["2"]]);
 }
 
@@ -56,16 +76,35 @@ fn batch_point_delete_reads_records_with_one_batch_get() {
 fn ignore_uses_the_original_unique_conflict_without_reading_it_again() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 692);
-    exec_all(&mut tk, &[
-        "CREATE TABLE conflict_identity (id INT PRIMARY KEY, v INT, UNIQUE KEY unique_v(v))",
-        "INSERT INTO conflict_identity VALUES (1, 10), (2, 20)",
-    ]);
-    let duplicate = ["Warning".to_owned(), "1062".to_owned(), "Duplicate entry '20' for key 'conflict_identity.unique_v'".to_owned()];
-    assert_eq!(affected(&mut tk, "INSERT IGNORE INTO conflict_identity VALUES (3, 20)"), 0);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE conflict_identity (id INT PRIMARY KEY, v INT, UNIQUE KEY unique_v(v))",
+            "INSERT INTO conflict_identity VALUES (1, 10), (2, 20)",
+        ],
+    );
+    let duplicate = [
+        "Warning".to_owned(),
+        "1062".to_owned(),
+        "Duplicate entry '20' for key 'conflict_identity.unique_v'".to_owned(),
+    ];
+    assert_eq!(
+        affected(
+            &mut tk,
+            "INSERT IGNORE INTO conflict_identity VALUES (3, 20)"
+        ),
+        0
+    );
     assert_eq!(q(&mut tk, "SHOW WARNINGS"), [duplicate.clone()]);
-    rows(&mut tk, "UPDATE IGNORE conflict_identity SET v = 20 WHERE id = 1");
+    rows(
+        &mut tk,
+        "UPDATE IGNORE conflict_identity SET v = 20 WHERE id = 1",
+    );
     assert_eq!(q(&mut tk, "SHOW WARNINGS"), [duplicate]);
-    assert_eq!(q(&mut tk, "SELECT id, v FROM conflict_identity ORDER BY id"), [["1", "10"], ["2", "20"]]);
+    assert_eq!(
+        q(&mut tk, "SELECT id, v FROM conflict_identity ORDER BY id"),
+        [["1", "10"], ["2", "20"]]
+    );
 }
 
 /// An existing clustered key, and a key repeated inside one VALUES list, are
@@ -74,12 +113,21 @@ fn ignore_uses_the_original_unique_conflict_without_reading_it_again() {
 fn clustered_batch_insert_keeps_primary_duplicate_errors() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 693);
-    exec_all(&mut tk, &[
-        "CREATE TABLE batch_insert (id BIGINT PRIMARY KEY, value INT)",
-        "INSERT INTO batch_insert VALUES (1, 10), (2, 20), (3, 30)",
-    ]);
-    assert_eq!(error(&mut tk, "INSERT INTO batch_insert VALUES (2, 200)").code, 1062);
-    assert_eq!(error(&mut tk, "INSERT INTO batch_insert VALUES (5, 50), (5, 500)").code, 1062);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE batch_insert (id BIGINT PRIMARY KEY, value INT)",
+            "INSERT INTO batch_insert VALUES (1, 10), (2, 20), (3, 30)",
+        ],
+    );
+    assert_eq!(
+        error(&mut tk, "INSERT INTO batch_insert VALUES (2, 200)").code,
+        1062
+    );
+    assert_eq!(
+        error(&mut tk, "INSERT INTO batch_insert VALUES (5, 50), (5, 500)").code,
+        1062
+    );
     assert!(q(&mut tk, "SELECT id FROM batch_insert WHERE id = 5").is_empty());
 }
 
@@ -92,12 +140,32 @@ fn a_consumed_handle_range_update_keeps_its_table_reader() {
     }
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 694);
-    rows(&mut tk, "CREATE TABLE target (id INT PRIMARY KEY, value INT)");
-    let plan = explain_brief(&mut tk, "UPDATE target SET value = 1 WHERE id BETWEEN 10 AND 20");
+    rows(
+        &mut tk,
+        "CREATE TABLE target (id INT PRIMARY KEY, value INT)",
+    );
+    let plan = explain_brief(
+        &mut tk,
+        "UPDATE target SET value = 1 WHERE id BETWEEN 10 AND 20",
+    );
     assert_eq!(plan.len(), 3, "{plan:#?}");
     assert_eq!(plan[0][0], "Update");
-    assert_eq!((plan[1][0].as_str(), plan[1][2].as_str(), plan[1][4].as_str()), ("└─TableReader", "root", "data:TableRangeScan"));
-    assert_eq!((plan[2][0].as_str(), plan[2][2].as_str(), plan[2][3].as_str()), ("  └─TableRangeScan", "cop[tikv]", "table:target"));
+    assert_eq!(
+        (
+            plan[1][0].as_str(),
+            plan[1][2].as_str(),
+            plan[1][4].as_str()
+        ),
+        ("└─TableReader", "root", "data:TableRangeScan")
+    );
+    assert_eq!(
+        (
+            plan[2][0].as_str(),
+            plan[2][2].as_str(),
+            plan[2][3].as_str()
+        ),
+        ("  └─TableRangeScan", "cop[tikv]", "table:target")
+    );
     assert!(plan[2][4].contains("range:[10,20]"), "{plan:#?}");
 }
 
@@ -105,13 +173,23 @@ fn a_consumed_handle_range_update_keeps_its_table_reader() {
 fn a_delete_on_a_secondary_index_reads_through_it() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 695);
-    exec_all(&mut tk, &[
-        "CREATE TABLE t1 (c1 INT PRIMARY KEY, c2 INT, c3 INT, INDEX c2 (c2))",
-        "INSERT INTO t1 VALUES (1, 10, 100), (2, 20, 200), (3, 10, 300)",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE t1 (c1 INT PRIMARY KEY, c2 INT, c3 INT, INDEX c2 (c2))",
+            "INSERT INTO t1 VALUES (1, 10, 100), (2, 20, 200), (3, 10, 300)",
+        ],
+    );
     let plan = plan_lines(&mut tk, "DELETE FROM t1 WHERE c2 = 10");
-    assert!(plan.iter().any(|line| line.contains("IndexRangeScan") && line.contains("index:c2(c2)")), "{plan:?}");
-    assert!(!plan.iter().any(|line| line.contains("TableFullScan")), "{plan:?}");
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("IndexRangeScan") && line.contains("index:c2(c2)")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("TableFullScan")),
+        "{plan:?}"
+    );
     assert_eq!(affected(&mut tk, "DELETE FROM t1 WHERE c2 = 10"), 2);
     assert_eq!(q(&mut tk, "SELECT c1 FROM t1 ORDER BY c1"), [["2"]]);
 }
@@ -120,16 +198,28 @@ fn a_delete_on_a_secondary_index_reads_through_it() {
 fn dml_positional_order_by_resolves_to_column() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 696);
-    exec_all(&mut tk, &[
-        "CREATE TABLE t (a BIGINT, b BIGINT)",
-        "INSERT INTO t VALUES (1, 30), (2, 20), (3, 10)",
-        "CREATE TABLE t2 (a BIGINT, b BIGINT)",
-        "INSERT INTO t2 VALUES (1, 30), (2, 20), (3, 10)",
-    ]);
-    assert_eq!(affected(&mut tk, "UPDATE t SET a = a + 100 ORDER BY 2 LIMIT 1"), 1);
-    assert_eq!(q(&mut tk, "SELECT a, b FROM t ORDER BY b"), [["103", "10"], ["2", "20"], ["1", "30"]]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE t (a BIGINT, b BIGINT)",
+            "INSERT INTO t VALUES (1, 30), (2, 20), (3, 10)",
+            "CREATE TABLE t2 (a BIGINT, b BIGINT)",
+            "INSERT INTO t2 VALUES (1, 30), (2, 20), (3, 10)",
+        ],
+    );
+    assert_eq!(
+        affected(&mut tk, "UPDATE t SET a = a + 100 ORDER BY 2 LIMIT 1"),
+        1
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT a, b FROM t ORDER BY b"),
+        [["103", "10"], ["2", "20"], ["1", "30"]]
+    );
     assert_eq!(affected(&mut tk, "DELETE FROM t2 ORDER BY 2 LIMIT 1"), 1);
-    assert_eq!(q(&mut tk, "SELECT a, b FROM t2 ORDER BY b"), [["2", "20"], ["1", "30"]]);
+    assert_eq!(
+        q(&mut tk, "SELECT a, b FROM t2 ORDER BY b"),
+        [["2", "20"], ["1", "30"]]
+    );
 }
 
 /// LIMIT 0 still resolves ORDER BY columns and partition selections.
@@ -137,7 +227,13 @@ fn dml_positional_order_by_resolves_to_column() {
 fn limit_zero_dml_still_validates_the_statement() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 697);
-    exec_all(&mut tk, &["CREATE TABLE lz (a BIGINT, b BIGINT)", "INSERT INTO lz VALUES (1, 10), (2, 20)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE lz (a BIGINT, b BIGINT)",
+            "INSERT INTO lz VALUES (1, 10), (2, 20)",
+        ],
+    );
     assert_eq!(affected(&mut tk, "UPDATE lz SET b = 1 LIMIT 0"), 0);
     assert_eq!(affected(&mut tk, "DELETE FROM lz LIMIT 0"), 0);
     for sql in [
@@ -148,18 +244,33 @@ fn limit_zero_dml_still_validates_the_statement() {
     ] {
         error(&mut tk, sql);
     }
-    assert_eq!(q(&mut tk, "SELECT a, b FROM lz"), [["1", "10"], ["2", "20"]]);
+    assert_eq!(
+        q(&mut tk, "SELECT a, b FROM lz"),
+        [["1", "10"], ["2", "20"]]
+    );
 }
 
 #[test]
 fn update_and_delete_rows() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 698);
-    exec_all(&mut tk, &["CREATE TABLE w (a BIGINT, b BIGINT)", "INSERT INTO w VALUES (1, 10), (2, 20), (3, 30)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE w (a BIGINT, b BIGINT)",
+            "INSERT INTO w VALUES (1, 10), (2, 20), (3, 30)",
+        ],
+    );
     assert_eq!(affected(&mut tk, "UPDATE w SET b = b + 1 WHERE a >= 2"), 2);
-    assert_eq!(q(&mut tk, "SELECT a, b FROM w"), [["1", "10"], ["2", "21"], ["3", "31"]]);
+    assert_eq!(
+        q(&mut tk, "SELECT a, b FROM w"),
+        [["1", "10"], ["2", "21"], ["3", "31"]]
+    );
     assert_eq!(affected(&mut tk, "UPDATE w SET b = b WHERE a = 1"), 0);
-    assert_eq!(affected(&mut tk, "UPDATE w SET a = 7, b = a WHERE a = 1"), 1);
+    assert_eq!(
+        affected(&mut tk, "UPDATE w SET a = 7, b = a WHERE a = 1"),
+        1
+    );
     assert_eq!(q(&mut tk, "SELECT a, b FROM w WHERE a = 7"), [["7", "1"]]);
     assert_eq!(affected(&mut tk, "UPDATE w SET b = 0"), 3);
     assert_eq!(affected(&mut tk, "DELETE FROM w WHERE a >= 3"), 2);
@@ -178,23 +289,41 @@ fn update_and_delete_rows() {
 fn write_diagnostics_batch_single_update_reports_source_row() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 699);
-    exec_all(&mut tk, &["CREATE TABLE wr (id INT PRIMARY KEY, v TINYINT)", "INSERT INTO wr VALUES (1, 1), (2, 2)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE wr (id INT PRIMARY KEY, v TINYINT)",
+            "INSERT INTO wr VALUES (1, 1), (2, 2)",
+        ],
+    );
     let refused = error(&mut tk, "UPDATE wr SET v = id * 100 ORDER BY id");
-    assert_eq!((refused.code, refused.message.as_str()), (1264, "Out of range value for column 'v' at row 2"));
+    assert_eq!(
+        (refused.code, refused.message.as_str()),
+        (1264, "Out of range value for column 'v' at row 2")
+    );
 }
 
 #[test]
 fn write_diagnostics_batch_join_update_reports_source_row() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 700);
-    exec_all(&mut tk, &[
-        "CREATE TABLE wr (id INT PRIMARY KEY, v TINYINT)",
-        "CREATE TABLE ws (id INT PRIMARY KEY)",
-        "INSERT INTO wr VALUES (1, 1), (2, 2)",
-        "INSERT INTO ws VALUES (1), (2)",
-    ]);
-    let refused = error(&mut tk, "UPDATE wr JOIN ws ON wr.id = ws.id SET wr.v = ws.id * 100 ORDER BY wr.id");
-    assert_eq!((refused.code, refused.message.as_str()), (1264, "Out of range value for column 'v' at row 2"));
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE wr (id INT PRIMARY KEY, v TINYINT)",
+            "CREATE TABLE ws (id INT PRIMARY KEY)",
+            "INSERT INTO wr VALUES (1, 1), (2, 2)",
+            "INSERT INTO ws VALUES (1), (2)",
+        ],
+    );
+    let refused = error(
+        &mut tk,
+        "UPDATE wr JOIN ws ON wr.id = ws.id SET wr.v = ws.id * 100 ORDER BY wr.id",
+    );
+    assert_eq!(
+        (refused.code, refused.message.as_str()),
+        (1264, "Out of range value for column 'v' at row 2")
+    );
 }
 
 /// Go `commontest`'s `rpcCommitResult` `undeterminedResult`: the store's
@@ -212,7 +341,11 @@ fn an_undetermined_commit_result_closes_the_connection() {
         "github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcCommitResult",
         r#"return("undeterminedResult")"#,
     );
-    let error = session.node_conn().execute("commit").err().expect("the commit's verdict is unknown");
+    let error = session
+        .node_conn()
+        .execute("commit")
+        .err()
+        .expect("the commit's verdict is unknown");
     crate::domain::cluster_session_node::tests::node_fixture::assert_undetermined_closes_without_packet(&error);
 }
 
@@ -224,8 +357,10 @@ fn handle_task_once_error_fails_the_coprocessor_read() {
     let mut session = stack.factory.open_session(session_context(422)).unwrap();
     rows(&mut session, "create table test.cop_err (a int)");
     rows(&mut session, "insert into test.cop_err values (1), (2)");
-    let _guard =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/handleTaskOnceError", "return(true)");
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/copr/handleTaskOnceError",
+        "return(true)",
+    );
     let error: String = match session.node_conn().execute("select * from test.cop_err") {
         Err(error) => error.to_string(),
         Ok(mut result) => {
@@ -240,5 +375,8 @@ fn handle_task_once_error_fails_the_coprocessor_read() {
             }
         }
     };
-    assert!(error.to_string().contains("mock handleTaskOnce error"), "{error}");
+    assert!(
+        error.to_string().contains("mock handleTaskOnce error"),
+        "{error}"
+    );
 }

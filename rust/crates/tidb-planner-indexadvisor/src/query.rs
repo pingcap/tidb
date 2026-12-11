@@ -28,12 +28,12 @@ use tidb_ast::{
     Visitor, WithClause,
 };
 use tidb_datatype::FieldType;
-use tidb_hack::GoToLower;
 use tidb_hack::go_to_lower;
+use tidb_hack::GoToLower;
 
-use tidb_set::keyset::KeySet;
 use crate::model::{Column, Query};
 use crate::{advisor_error, Optimizer, Result};
+use tidb_set::keyset::KeySet;
 
 type ColumnSet = KeySet<Column>;
 type QuerySet = KeySet<Query>;

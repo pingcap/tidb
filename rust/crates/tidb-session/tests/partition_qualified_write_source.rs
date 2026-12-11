@@ -17,7 +17,10 @@ fn delete_partition_p0_spares_other_partitions() {
         .unwrap();
     session.run("insert into t values (1), (11), (12)").unwrap();
 
-    println!("sel p0 first: {}", rows(&mut session, "select a from t partition (p0)"));
+    println!(
+        "sel p0 first: {}",
+        rows(&mut session, "select a from t partition (p0)")
+    );
     let removed = match session.run("delete from t partition (p0)").unwrap() {
         tidb_session::StmtResult::Affected(count) => count,
         other => panic!("expected affected, got {other:?}"),

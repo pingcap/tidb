@@ -204,11 +204,11 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_expr::expression::Expression;
-use tidb_expr::infer_pushdown::{is_push_down_enabled};
-use tidb_kv::store_type::StoreType;
 use std::collections::HashMap;
 use tidb_datatype::FieldTypeCode;
+use tidb_expr::expression::Expression;
+use tidb_expr::infer_pushdown::is_push_down_enabled;
+use tidb_kv::store_type::StoreType;
 
 mod agg_to_pb;
 mod base_func;
@@ -221,7 +221,10 @@ mod window_func;
 #[cfg(test)]
 mod tests;
 
-pub use agg_to_pb::{agg_func_to_pb_expr, agg_function_mode_to_pb, pb_agg_func_mode_to_agg_func_mode, window_func_to_pb_expr};
+pub use agg_to_pb::{
+    agg_func_to_pb_expr, agg_function_mode_to_pb, pb_agg_func_mode_to_agg_func_mode,
+    window_func_to_pb_expr,
+};
 pub use base_func::{approx_percentile_percent, AggDescError, BaseFuncDesc};
 pub use descriptor::{AggFuncDesc, ByItems};
 pub use dist::{DistAggregate, DistAggregateError, DistAggregateState, DistAggregator};

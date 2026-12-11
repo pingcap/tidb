@@ -37,17 +37,17 @@
 use std::sync::Arc;
 use std::sync::RwLock;
 
-use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::builder::RealFunctionBuilder;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
+use tidb_expression_aggregation::ByItems;
 
+use tidb_planner_core_base::{PlanIdAllocator, PossiblePropertiesInfo};
 use tidb_planner_core_operator_logicalop::cte::{CteClass, LogicalCTE};
 use tidb_planner_core_operator_logicalop::plan_context::RuleContext;
 use tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual;
 use tidb_planner_core_operator_logicalop::topn::LogicalTopN;
-use tidb_planner_core_base::{PlanIdAllocator, PossiblePropertiesInfo};
 
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
 
@@ -125,7 +125,8 @@ fn test_context<'a>(allocator: &'a PlanIdAllocator) -> RuleContext<'a> {
         derive_stats_sink: None,
         mpp_enforced: false,
         data_source_stats: &tidb_planner::stats::CoreDataSourceStats,
-        predicate_simplifier: &tidb_planner_core_rule::rule_predicate_simplification::RulePredicateSimplifier,
+        predicate_simplifier:
+            &tidb_planner_core_rule::rule_predicate_simplification::RulePredicateSimplifier,
         access_path_resolver: &tidb_planner::access_path::CoreAccessPathResolver,
     }
 }

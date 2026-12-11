@@ -623,7 +623,11 @@ fn the_session_only_full_group_by_flag_reaches_the_planner() {
     tk.must_exec("set sql_mode = ''");
     let (rs, err) = tk.exec_rs("select 1 + c, count(*) from t");
     assert!(err.is_none(), "{err:?}");
-    let names: Vec<&str> = rs.fields().iter().map(|field| field.name.as_str()).collect();
+    let names: Vec<&str> = rs
+        .fields()
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect();
     assert_eq!(names, ["1 + c", "count(*)"]);
     tk.must_exec("set sql_mode = 'ONLY_FULL_GROUP_BY'");
     let error = tk.must_get_err_code("select 1 + c, count(*) from t", 8123);
@@ -643,7 +647,11 @@ fn test_tidb_last_txn_info() {
             .rows()
             .to_vec()
     };
-    let current_ts = |tk: &mut TestKit| -> u64 { tk.must_query("select @@tidb_current_ts").rows()[0][0].parse().unwrap() };
+    let current_ts = |tk: &mut TestKit| -> u64 {
+        tk.must_query("select @@tidb_current_ts").rows()[0][0]
+            .parse()
+            .unwrap()
+    };
     // prepare point get
     let (point_get_stmt_id, _, _, err) = tk.prepare_stmt("select a from t where a = 1024");
     assert!(err.is_none(), "{err:?}");
@@ -651,7 +659,8 @@ fn test_tidb_last_txn_info() {
     let (rs, err) = tk.execute_prepared_stmt(point_get_stmt_id, &[]);
     assert!(err.is_none(), "{err:?}");
     assert!(rs.rows().is_empty());
-    tk.must_query("select json_extract(@@tidb_last_txn_info, '$.start_ts')").check([u64::MAX.to_string()]);
+    tk.must_query("select json_extract(@@tidb_last_txn_info, '$.start_ts')")
+        .check([u64::MAX.to_string()]);
 
     // autocommit txn
     tk.must_exec("insert into t values (1)");
@@ -700,7 +709,9 @@ fn test_tidb_last_txn_info() {
     let start_ts5 = current_ts(&mut tk);
     assert!(start_ts4 < start_ts5);
     tk.must_exec("insert into t values (2)");
-    let err = tk.exec_to_err("commit").expect("the duplicate fails the commit");
+    let err = tk
+        .exec_to_err("commit")
+        .expect("the duplicate fails the commit");
     let rows7 = tk
         .must_query("select json_extract(@@tidb_last_txn_info, '$.start_ts'), json_extract(@@tidb_last_txn_info, '$.commit_ts'), json_extract(@@tidb_last_txn_info, '$.error')")
         .rows()
@@ -711,7 +722,10 @@ fn test_tidb_last_txn_info() {
     // client-go's `onCommitted` records the failure (`TxnInfo.ErrMsg`): the
     // key error's protobuf text, `key:"t\200..._r\200...\002" ` in Go.
     assert!(rows7[0][2].starts_with(r#""key:\"t\\200"#), "{rows7:?}");
-    assert!(rows7[0][2].ends_with(r#"_r\\200\\000\\000\\000\\000\\000\\000\\002\" ""#), "{rows7:?}");
+    assert!(
+        rows7[0][2].ends_with(r#"_r\\200\\000\\000\\000\\000\\000\\000\\002\" ""#),
+        "{rows7:?}"
+    );
 
     // autocommit=0
     tk.must_exec("set @@autocommit=0");
@@ -737,7 +751,8 @@ fn test_tidb_last_txn_info() {
     let (rs, err) = tk.execute_prepared_stmt(point_get_stmt_id, &[]);
     assert!(err.is_none(), "{err:?}");
     assert!(rs.rows().is_empty());
-    tk.must_query("select json_extract(@@tidb_last_txn_info, '$.start_ts')").check([u64::MAX.to_string()]);
+    tk.must_query("select json_extract(@@tidb_last_txn_info, '$.start_ts')")
+        .check([u64::MAX.to_string()]);
 
     // Go `variable.ErrIncorrectScope` (1238).
     tk.must_get_err_code("set @@tidb_last_txn_info = '{}'", 1238);
@@ -800,6 +815,9 @@ fn test_issue48756() {
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert_eq!(warnings[0][0], "Warning", "generates a warning");
         assert_eq!(warnings[0][1], "1292", "expected error code");
-        assert!(warnings[0][2].contains("Incorrect time value:"), "expected warning class");
+        assert!(
+            warnings[0][2].contains("Incorrect time value:"),
+            "expected warning class"
+        );
     }
 }

@@ -128,7 +128,11 @@ impl<T> Manager<T> {
         connections: &mut HashMap<String, Arc<ConnectionCtx<T>>>,
         mut condition: impl FnMut(&str) -> bool,
     ) {
-        let urls: Vec<String> = connections.keys().filter(|url| condition(url)).cloned().collect();
+        let urls: Vec<String> = connections
+            .keys()
+            .filter(|url| condition(url))
+            .cloned()
+            .collect();
         for url in urls {
             self.evict_locked(connections, &url);
         }

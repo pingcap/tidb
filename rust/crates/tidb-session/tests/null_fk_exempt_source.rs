@@ -21,7 +21,10 @@ fn null_fk_column_is_exempt() {
     setup(&mut session);
 
     // NULL pid: no referential obligation.
-    assert_eq!(try_sql(&mut session, "insert into c values (1, null)"), "affected 1");
+    assert_eq!(
+        try_sql(&mut session, "insert into c values (1, null)"),
+        "affected 1"
+    );
     assert_eq!(rows(&mut session, "select id, pid from c"), "i:1|Null");
 
     // A concrete unmatched value still refuses.

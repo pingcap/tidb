@@ -18,7 +18,8 @@ fn update_rebases_the_allocator() {
     tk.must_exec("update t set id = 300 where id = 1");
     tk.must_exec("insert into t (v) values (2)");
     // The next id lands past 300.
-    tk.must_query("select id from t order by id").check(["300", "301"]);
+    tk.must_query("select id from t order by id")
+        .check(["300", "301"]);
 }
 
 #[test]
@@ -32,5 +33,6 @@ fn no_auto_value_on_zero_stores_zero() {
     tk.must_exec("set @@sql_mode = default");
     tk.must_exec("insert into t (v) values (2)");
     // Allocation continues above 0.
-    tk.must_query("select id from t order by id").check(["0", "1"]);
+    tk.must_query("select id from t order by id")
+        .check(["0", "1"]);
 }

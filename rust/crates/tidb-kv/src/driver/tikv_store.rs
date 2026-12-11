@@ -33,7 +33,11 @@ use crate::gc_state::StoreVisibility;
 /// Go PD client `pbToGCState` without the barriers: a scope's keyspace ID
 /// (`GetKeyspaceId`, 0 for another scope kind), `NullKeyspaceID` without one.
 pub fn pb_to_gc_state(pb: &tikv_client::proto::pdpb::GcState) -> GcState {
-    let keyspace_id = match pb.keyspace_scope.as_ref().map(|scope| scope.keyspace.as_ref()) {
+    let keyspace_id = match pb
+        .keyspace_scope
+        .as_ref()
+        .map(|scope| scope.keyspace.as_ref())
+    {
         Some(Some(tikv_client::proto::pdpb::keyspace_scope::Keyspace::KeyspaceId(id))) => *id,
         Some(_) => 0,
         None => NULL_KEYSPACE_ID,
@@ -84,19 +88,27 @@ struct MetaServicePd<'a> {
 impl tidb_metaservice::etcd::PdClient for MetaServicePd<'_> {
     fn get_all_members(&self) -> Result<Vec<Vec<String>>, String> {
         block_on_runtime(self.runtime, self.pd.get_all_members())
-            .map(|response| response.members.into_iter().map(|member| member.client_urls).collect())
+            .map(|response| {
+                response
+                    .members
+                    .into_iter()
+                    .map(|member| member.client_urls)
+                    .collect()
+            })
             .map_err(|error| error.to_string())
     }
 }
 
 /// Go `store/driver.mc`: one storage authority per cluster and keyspace.
-static STORE_CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String, TikvStore>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+static STORE_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<String, TikvStore>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
 
 /// Go `storeCache.keyspaceLocks` (f40c81944cc): each keyspace name's
 /// lifecycle lock and its holders and waiters.
-static KEYSPACE_LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (Arc<KeyspaceLock>, usize)>>> =
-    std::sync::LazyLock::new(Default::default);
+static KEYSPACE_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, (Arc<KeyspaceLock>, usize)>>,
+> = std::sync::LazyLock::new(Default::default);
 
 /// Go `keyspaceLock`.
 #[derive(Default)]
@@ -117,26 +129,45 @@ pub(crate) struct KeyspaceLockGuard {
 /// conservatively serialized.
 pub(crate) fn lock_keyspace(name: &str) -> KeyspaceLockGuard {
     let lock = {
-        let mut locks = KEYSPACE_LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = locks.entry(name.to_owned()).or_insert_with(|| (Arc::default(), 0));
+        let mut locks = KEYSPACE_LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = locks
+            .entry(name.to_owned())
+            .or_insert_with(|| (Arc::default(), 0));
         entry.1 += 1;
         Arc::clone(&entry.0)
     };
     // Never wait for a keyspace while holding the cache mutex.
-    let mut held = lock.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut held = lock
+        .held
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     while *held {
-        held = lock.released.wait(held).unwrap_or_else(std::sync::PoisonError::into_inner);
+        held = lock
+            .released
+            .wait(held)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
     *held = true;
     drop(held);
-    KeyspaceLockGuard { name: name.to_owned(), lock }
+    KeyspaceLockGuard {
+        name: name.to_owned(),
+        lock,
+    }
 }
 
 impl Drop for KeyspaceLockGuard {
     fn drop(&mut self) {
-        *self.lock.held.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+        *self
+            .lock
+            .held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
         self.lock.released.notify_one();
-        let mut locks = KEYSPACE_LOCKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut locks = KEYSPACE_LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = locks.get_mut(&self.name) {
             entry.1 -= 1;
             if entry.1 == 0 {
@@ -214,15 +245,36 @@ impl TikvStore {
         // before another open can acquire the lock.
         let _keyspace = lock_keyspace(config.keyspace.as_deref().unwrap_or(""));
         let runtime = store_runtime()?;
-        let tls_config = config.security.to_tls_config().map_err(|error| error.to_string())?;
-        let pd = runtime.block_on(async {
-            match config.keyspace.as_ref() {
-                Some(name) => PdRpcClient::connect_with_keyspace(&pd_endpoints, config.clone(), tikv_client::request::KeyMode::Txn, name.clone()).await,
-                None => PdRpcClient::connect(&pd_endpoints, config.clone(), true).await,
-            }
-        }).map_err(|error| error.to_string())?;
-        let uuid = format!("tikv-{}/{}", runtime.block_on(pd.cluster_id()), config.keyspace.as_deref().unwrap_or(""));
-        let cached = STORE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&uuid).cloned();
+        let tls_config = config
+            .security
+            .to_tls_config()
+            .map_err(|error| error.to_string())?;
+        let pd = runtime
+            .block_on(async {
+                match config.keyspace.as_ref() {
+                    Some(name) => {
+                        PdRpcClient::connect_with_keyspace(
+                            &pd_endpoints,
+                            config.clone(),
+                            tikv_client::request::KeyMode::Txn,
+                            name.clone(),
+                        )
+                        .await
+                    }
+                    None => PdRpcClient::connect(&pd_endpoints, config.clone(), true).await,
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        let uuid = format!(
+            "tikv-{}/{}",
+            runtime.block_on(pd.cluster_id()),
+            config.keyspace.as_deref().unwrap_or("")
+        );
+        let cached = STORE_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&uuid)
+            .cloned();
         if let Some(cached) = cached {
             runtime.block_on(pd.close());
             return Ok(cached);
@@ -231,11 +283,19 @@ impl TikvStore {
         // service group (`tikv.NewEtcdSafePointKV(groupAddrs, tlsConfig)`),
         // which is PD's own members unless the keyspace has a dedicated one.
         let (meta_service_info, group_addrs) = tidb_metaservice::etcd::get_info_and_group_addrs(
-            Some(&MetaServicePd { runtime: &runtime, pd: &pd }),
+            Some(&MetaServicePd {
+                runtime: &runtime,
+                pd: &pd,
+            }),
             pd.keyspace_meta(),
         )
         .map_err(|error| error.to_string())?;
-        let store = runtime.block_on(KvStore::new_with_connected_pd(Arc::new(pd), group_addrs, config))
+        let store = runtime
+            .block_on(KvStore::new_with_connected_pd(
+                Arc::new(pd),
+                group_addrs,
+                config,
+            ))
             .map_err(|error| error.to_string())?;
         let mut opts = Vec::new();
         if let Some(tls_config) = tls_config {
@@ -250,7 +310,10 @@ impl TikvStore {
         let mut store = Self::new(runtime, store);
         store.pd_http_client = Some(pd_http_client);
         let _ = store.meta_service_info.set(meta_service_info);
-        STORE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(uuid, store.clone());
+        STORE_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(uuid, store.clone());
         Ok(store)
     }
 
@@ -262,8 +325,9 @@ impl TikvStore {
     ///
     /// [`Self::get_meta_service_info`]'s, annotated as Go's.
     pub fn etcd_addrs(&self) -> Result<Vec<String>, String> {
-        let meta_service_info =
-            self.get_meta_service_info().map_err(|error| format!("get meta service info: {error}"))?;
+        let meta_service_info = self
+            .get_meta_service_info()
+            .map_err(|error| format!("get meta service info: {error}"))?;
         Ok(meta_service_info.group_addrs().to_vec())
     }
 
@@ -274,8 +338,14 @@ impl TikvStore {
     /// `metaservice.GetPDAddrs`'s.
     pub fn get_pd_addrs(&self) -> Result<Vec<String>, String> {
         let pd = self.store.pd_client();
-        tidb_metaservice::etcd::get_pd_addrs(Some(&MetaServicePd { runtime: &self.runtime, pd: &pd }), false)
-            .map_err(|error| error.to_string())
+        tidb_metaservice::etcd::get_pd_addrs(
+            Some(&MetaServicePd {
+                runtime: &self.runtime,
+                pd: &pd,
+            }),
+            false,
+        )
+        .map_err(|error| error.to_string())
     }
 
     /// Go `tikvStore.getMetaServiceInfo` returns the cached or lazily built
@@ -286,11 +356,17 @@ impl TikvStore {
         }
         let pd = self.store.pd_client();
         let meta_service_info = tidb_metaservice::etcd::fetch_info(
-            Some(&MetaServicePd { runtime: &self.runtime, pd: &pd }),
+            Some(&MetaServicePd {
+                runtime: &self.runtime,
+                pd: &pd,
+            }),
             self.store.keyspace_meta(),
         )
         .map_err(|error| format!("build meta service info: {error}"))?;
-        Ok(self.meta_service_info.get_or_init(|| meta_service_info).clone())
+        Ok(self
+            .meta_service_info
+            .get_or_init(|| meta_service_info)
+            .clone())
     }
 
     /// [`Self::connect`] with the TLS settings the node's other cluster
@@ -325,12 +401,19 @@ impl<PdC: PdClient> tidb_keyspace::KeyspaceCodec for TikvStore<PdC> {
         self.store.keyspace().api_version() == tikv_client::proto::kvrpcpb::ApiVersion::V1
     }
     /// Go `tikvStore.GetCodec().GetKeyspaceID`.
-    fn keyspace_id(&self) -> u32 { self.store.keyspace().context_keyspace_id().unwrap_or(NULL_KEYSPACE_ID) }
+    fn keyspace_id(&self) -> u32 {
+        self.store
+            .keyspace()
+            .context_keyspace_id()
+            .unwrap_or(NULL_KEYSPACE_ID)
+    }
 }
 
 impl<PdC: PdClient> TikvStore<PdC> {
     /// Go `tikvStore.GetKeyspace`: the store identity, independent of config changes.
-    pub fn get_keyspace(&self) -> &str { self.store.keyspace_name().unwrap_or("") }
+    pub fn get_keyspace(&self) -> &str {
+        self.store.keyspace_name().unwrap_or("")
+    }
 
     /// A node store over a client-rust store already built on `runtime`.
     #[must_use]
@@ -357,7 +440,8 @@ impl<PdC: PdClient> TikvStore<PdC> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .retain(|_, store| store.authority_id != self.authority_id);
-        self.block_on(self.store.clone().close()).map_err(|error| error.to_string())
+        self.block_on(self.store.clone().close())
+            .map_err(|error| error.to_string())
     }
 
     /// The PD cluster the store serves, as PD names it.
@@ -446,7 +530,9 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// (`tikvrpc.GetStoreTypeByMeta`) is TiFlash.
     pub fn get_tiflash_store_count(&self) -> Result<u64, String> {
         #[cfg(feature = "failpoints")]
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount").is_some_and(|val| val.bool()) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount")
+            .is_some_and(|val| val.bool())
+        {
             return Ok(10);
         }
         let pd = self.store.pd_client();
@@ -549,8 +635,9 @@ impl<PdC: PdClient> TikvStore<PdC> {
                 };
                 match response.downcast::<tikv_client::proto::kvrpcpb::GetLockWaitInfoResponse>() {
                     Ok(response) => result.extend(response.entries),
-                    Err(_) => tidb_logutil::bg_logger()
-                        .warn("lock wait info from store is nil", &[]),
+                    Err(_) => {
+                        tidb_logutil::bg_logger().warn("lock wait info from store is nil", &[])
+                    }
                 }
             }
             Ok(result)
@@ -560,9 +647,16 @@ impl<PdC: PdClient> TikvStore<PdC> {
     /// Go `TiFlashSystemTableRetriever.dataForTiFlashSystemTables`'s request:
     /// a `tikvrpc.CmdGetTiFlashSystemTable` (`StoreTp: tikvrpc.TiFlash`) to
     /// the store at `address`, answering the response's JSON `Data`.
-    pub fn get_tiflash_system_table(&self, address: &str, sql: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    pub fn get_tiflash_system_table(
+        &self,
+        address: &str,
+        sql: &str,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, String> {
         self.block_on(async {
-            let mut request = tikv_client::proto::kvrpcpb::TiFlashSystemTableRequest { sql: sql.to_owned() };
+            let mut request = tikv_client::proto::kvrpcpb::TiFlashSystemTableRequest {
+                sql: sql.to_owned(),
+            };
             let response = self
                 .store
                 .send_request_with_store_type(
@@ -601,7 +695,10 @@ impl<PdC: PdClient> TikvStore<PdC> {
         let _runtime = self.runtime.enter();
         StoreTimestampFuture {
             runtime: Arc::clone(&self.runtime),
-            future: self.store.get_oracle().get_low_resolution_timestamp_async(&option),
+            future: self
+                .store
+                .get_oracle()
+                .get_low_resolution_timestamp_async(&option),
         }
     }
 
@@ -729,12 +826,22 @@ mod gc_state_tests {
     /// Go `pbToGCState`: no scope is `NullKeyspaceID`, a scope's ID is kept.
     #[test]
     fn pb_to_gc_state_takes_the_scope_keyspace_like_go() {
-        let mut pb = pdpb::GcState { txn_safe_point: 7, gc_safe_point: 5, ..Default::default() };
+        let mut pb = pdpb::GcState {
+            txn_safe_point: 7,
+            gc_safe_point: 5,
+            ..Default::default()
+        };
         assert_eq!(
             pb_to_gc_state(&pb),
-            GcState { keyspace_id: NULL_KEYSPACE_ID, txn_safe_point: 7, gc_safe_point: 5 }
+            GcState {
+                keyspace_id: NULL_KEYSPACE_ID,
+                txn_safe_point: 7,
+                gc_safe_point: 5
+            }
         );
-        pb.keyspace_scope = Some(pdpb::KeyspaceScope { keyspace: Some(pdpb::keyspace_scope::Keyspace::KeyspaceId(3)) });
+        pb.keyspace_scope = Some(pdpb::KeyspaceScope {
+            keyspace: Some(pdpb::keyspace_scope::Keyspace::KeyspaceId(3)),
+        });
         assert_eq!(pb_to_gc_state(&pb).keyspace_id, 3);
         pb.keyspace_scope = Some(pdpb::KeyspaceScope { keyspace: None });
         assert_eq!(pb_to_gc_state(&pb).keyspace_id, 0);
@@ -767,7 +874,10 @@ mod keyspace_lock_tests {
             })
         };
         std::thread::sleep(Duration::from_millis(100));
-        assert!(!acquired.load(Ordering::SeqCst), "the same keyspace must wait");
+        assert!(
+            !acquired.load(Ordering::SeqCst),
+            "the same keyspace must wait"
+        );
         drop(held);
         waiter.join().unwrap();
         assert!(acquired.load(Ordering::SeqCst));

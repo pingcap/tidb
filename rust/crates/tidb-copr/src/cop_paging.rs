@@ -35,18 +35,18 @@ pub use tikv_rpc_contract::{
 use std::sync::Arc;
 use std::time::Duration;
 
-use tidb_proto::{CoprocessorKeyRange, CoprocessorResponse};
 use crate::key_ranges::KeyRanges;
+use tidb_proto::{CoprocessorKeyRange, CoprocessorResponse};
 
-use tidb_paging::grow_paging_size;
 use crate::copr_cache::CoprCache;
-use tidb_kv::KvRequestMetadata;
 use crate::read_bytes_ema::ReadBytesEma;
 use crate::region_task::RegionTaskEnvelope;
 use crate::region_task::RegionTaskTopology;
 use crate::response_channel::ResponseChannel;
 use crate::response_channel::ResponseChannelError;
 use crate::response_channel::ResponseChannelEvent;
+use tidb_kv::KvRequestMetadata;
+use tidb_paging::grow_paging_size;
 
 /// Storage-engine generation controlling the billed MVCC-byte basis.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -233,7 +233,11 @@ const SIZEOF_EXEC_DETAILS: i64 = 160;
 /// Go `copResponse.MemSize`: the response's start key, its `CopRuntimeStats`
 /// when execution info is collected, and its protobuf size. Go counts the
 /// start key's capacity; this counts its length.
-pub fn cop_response_mem_size(response: &CoprocessorResponse, start_key_len: usize, has_detail: bool) -> i64 {
+pub fn cop_response_mem_size(
+    response: &CoprocessorResponse,
+    start_key_len: usize,
+    has_detail: bool,
+) -> i64 {
     use prost::Message;
     let mut size = start_key_len as i64;
     if has_detail {
@@ -370,7 +374,11 @@ impl CopPagingState {
             Some(range) => range.start.len(),
             None => self.ranges.get(0).map_or(0, |range| range.start_key.len()),
         };
-        self.check_resp_oom(cop_response_mem_size(response, start_key_len, runtime.is_some()));
+        self.check_resp_oom(cop_response_mem_size(
+            response,
+            start_key_len,
+            runtime.is_some(),
+        ));
         match runtime {
             Some(runtime) => self
                 .responses
@@ -470,8 +478,10 @@ impl CopPagingState {
             // Go: every response but `finCopResp` (which this queue never
             // holds) counts as `MockResponseSizeForTest`; the release when it
             // is taken (`memTrackerConsumeResp`) gives back what was charged.
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/testRateLimitActionMockConsumeAndAssert")
-                .is_some_and(|val| val.bool())
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/store/copr/testRateLimitActionMockConsumeAndAssert",
+            )
+            .is_some_and(|val| val.bool())
             {
                 consumed = MOCK_RESPONSE_SIZE_FOR_TEST;
             }
@@ -609,7 +619,8 @@ mod tests {
             ranges: vec![
                 KeyRange::new(b"t1_r".as_slice().into(), b"t1_s".as_slice().into()),
                 KeyRange::new(b"t1_s10".as_slice().into(), b"t1_s20".as_slice().into()),
-            ].into(),
+            ]
+            .into(),
             response_channel_capacity: 2,
             ..RegionTaskEnvelope::default()
         };
@@ -626,15 +637,26 @@ mod tests {
             ..CoprocessorResponse::default()
         };
         paging
-            .accept_response_with_runtime(&response, Some(tidb_kv::ResponseRuntimeStats::default()), Duration::ZERO)
+            .accept_response_with_runtime(
+                &response,
+                Some(tidb_kv::ResponseRuntimeStats::default()),
+                Duration::ZERO,
+            )
             .unwrap();
         // The task's start key (4), `sizeofExecDetails` and the protobuf.
         let mem_size = 4 + 160 + prost::Message::encoded_len(&response) as i64;
         assert_eq!(tracker.bytes_consumed(), mem_size);
         let (event, charge) = paging.next_response().expect("the queued response");
-        assert!(matches!(event, ResponseChannelEvent::ResultWithRuntime { .. }));
+        assert!(matches!(
+            event,
+            ResponseChannelEvent::ResultWithRuntime { .. }
+        ));
         assert_eq!(charge, mem_size);
-        assert_eq!(tracker.bytes_consumed(), mem_size, "still held until the consumer takes it");
+        assert_eq!(
+            tracker.bytes_consumed(),
+            mem_size,
+            "still held until the consumer takes it"
+        );
         assert_eq!(tracker.max_consumed(), mem_size);
     }
 }

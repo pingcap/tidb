@@ -28,8 +28,8 @@
 //! and `OCT` over a `BIT(8)` column at `r/expression/issues.result:80-84`.
 
 use super::*;
-use tidb_datatype::{BinaryLiteral, MysqlEnum, MysqlSet};
 use tidb_charset::Collation;
+use tidb_datatype::{BinaryLiteral, MysqlEnum, MysqlSet};
 
 /// Every value assertion is made through both entry points: the folded
 /// constant and the per-row chunk evaluation.
@@ -165,9 +165,21 @@ fn the_int_cast_raises_the_cast_s_own_1292() {
     }
 
     for (name, value, want) in [
-        ("ROUND", "abc", "1292 Truncated incorrect INTEGER value: 'abc'"),
-        ("MAKE_SET", "x", "1292 Truncated incorrect INTEGER value: 'x'"),
-        ("INSERT", "2x", "1292 Truncated incorrect INTEGER value: '2x'"),
+        (
+            "ROUND",
+            "abc",
+            "1292 Truncated incorrect INTEGER value: 'abc'",
+        ),
+        (
+            "MAKE_SET",
+            "x",
+            "1292 Truncated incorrect INTEGER value: 'x'",
+        ),
+        (
+            "INSERT",
+            "2x",
+            "1292 Truncated incorrect INTEGER value: '2x'",
+        ),
     ] {
         let sink = Sink::default();
         crate::cast::cast_arg_as_int(&Datum::new_string_datum(value.to_string()), None, &sink)

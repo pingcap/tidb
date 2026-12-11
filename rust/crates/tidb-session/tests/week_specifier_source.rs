@@ -13,7 +13,10 @@ fn week_mode_specifiers() {
     let mut session = Session::new();
 
     assert_eq!(
-        try_sql(&mut session, "select date_format('2024-01-04', '%U %u %V %v')"),
+        try_sql(
+            &mut session,
+            "select date_format('2024-01-04', '%U %u %V %v')"
+        ),
         "s:00 01 53 01"
     );
 

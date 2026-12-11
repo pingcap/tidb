@@ -19,11 +19,35 @@ use crate::test_util::{go_records, MockPdClient};
 #[test]
 fn handle_tikv_address_matches_go() {
     let stores = [
-        metapb::Store { id: 1, address: "127.0.0.1:20160".into(), status_address: "127.0.0.1:20180".into(), ..Default::default() },
-        metapb::Store { id: 2, address: "tikv-0:20160".into(), status_address: "0.0.0.0:20180".into(), ..Default::default() },
-        metapb::Store { id: 3, address: "[::1]:20160".into(), status_address: "[::2]:20180".into(), ..Default::default() },
-        metapb::Store { id: 4, address: "127.0.0.1:20160".into(), ..Default::default() },
-        metapb::Store { id: 5, address: "https://h1:20160".into(), status_address: "https://h2:20180".into(), ..Default::default() },
+        metapb::Store {
+            id: 1,
+            address: "127.0.0.1:20160".into(),
+            status_address: "127.0.0.1:20180".into(),
+            ..Default::default()
+        },
+        metapb::Store {
+            id: 2,
+            address: "tikv-0:20160".into(),
+            status_address: "0.0.0.0:20180".into(),
+            ..Default::default()
+        },
+        metapb::Store {
+            id: 3,
+            address: "[::1]:20160".into(),
+            status_address: "[::2]:20180".into(),
+            ..Default::default()
+        },
+        metapb::Store {
+            id: 4,
+            address: "127.0.0.1:20160".into(),
+            ..Default::default()
+        },
+        metapb::Store {
+            id: 5,
+            address: "https://h1:20160".into(),
+            status_address: "https://h2:20180".into(),
+            ..Default::default()
+        },
     ];
     for (s, r) in stores.iter().zip(go_records("tikv_addr")) {
         let (out, err) = match handle_tikv_address(s, "http://") {
@@ -38,23 +62,49 @@ fn handle_tikv_address_matches_go() {
 /// Go `util.GetAllTiKVStores` under each store behavior.
 #[test]
 fn get_all_tikv_stores_matches_go() {
-    let label = |v: &str| vec![metapb::StoreLabel { key: "engine".into(), value: v.into() }];
+    let label = |v: &str| {
+        vec![metapb::StoreLabel {
+            key: "engine".into(),
+            value: v.into(),
+        }]
+    };
     let stores = vec![
-        metapb::Store { id: 1, ..Default::default() },
-        metapb::Store { id: 2, address: "a".into(), labels: label("tiflash"), ..Default::default() },
-        metapb::Store { id: 3, labels: label("tiflash_compute"), ..Default::default() },
+        metapb::Store {
+            id: 1,
+            ..Default::default()
+        },
+        metapb::Store {
+            id: 2,
+            address: "a".into(),
+            labels: label("tiflash"),
+            ..Default::default()
+        },
+        metapb::Store {
+            id: 3,
+            labels: label("tiflash_compute"),
+            ..Default::default()
+        },
     ];
     let pd = MockPdClient::with_stores(stores);
     let ctx = Context::background();
-    for (b, r) in [StoreBehavior::ErrorOnTiFlash, StoreBehavior::SkipTiFlash, StoreBehavior::TiFlashOnly]
-        .into_iter()
-        .zip(go_records("all_stores"))
+    for (b, r) in [
+        StoreBehavior::ErrorOnTiFlash,
+        StoreBehavior::SkipTiFlash,
+        StoreBehavior::TiFlashOnly,
+    ]
+    .into_iter()
+    .zip(go_records("all_stores"))
     {
         let (ids, err) = match get_all_tikv_stores(&ctx, &pd, b) {
             Ok(s) => (s.iter().map(|s| s.id).collect::<Vec<_>>(), String::new()),
             Err(e) => (Vec::new(), e.to_string()),
         };
-        let want: Vec<u64> = r["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        let want: Vec<u64> = r["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .collect();
         assert_eq!(ids, want, "{r}");
         assert_eq!(err, r["err"].as_str().unwrap(), "{r}");
     }
@@ -66,13 +116,25 @@ fn kv_config_parsers_match_go() {
     for r in go_records("kvconfig") {
         let input = r["in"].as_str().unwrap().as_bytes();
         let threads = crate::config::parse_import_threads_from_config(input);
-        assert_eq!(threads.clone().unwrap_or(0), r["threads"].as_u64().unwrap(), "{r}");
+        assert_eq!(
+            threads.clone().unwrap_or(0),
+            r["threads"].as_u64().unwrap(),
+            "{r}"
+        );
         assert_eq!(threads.is_err(), r["e1"].as_bool().unwrap(), "{r}");
         let merge = crate::config::parse_merge_region_size_from_config(input);
-        assert_eq!(merge.clone().unwrap_or((0, 0)), (r["size"].as_u64().unwrap(), r["keys"].as_u64().unwrap()), "{r}");
+        assert_eq!(
+            merge.clone().unwrap_or((0, 0)),
+            (r["size"].as_u64().unwrap(), r["keys"].as_u64().unwrap()),
+            "{r}"
+        );
         assert_eq!(merge.is_err(), !r["e2"].as_str().unwrap().is_empty(), "{r}");
         let log = crate::config::parse_log_backup_enable_from_config(input);
-        assert_eq!(log.clone().unwrap_or(false), r["log"].as_bool().unwrap(), "{r}");
+        assert_eq!(
+            log.clone().unwrap_or(false),
+            r["log"].as_bool().unwrap(),
+            "{r}"
+        );
         assert_eq!(log.is_err(), r["e3"].as_bool().unwrap(), "{r}");
     }
 }

@@ -29,32 +29,33 @@
 //! `crate::memory_usage`; the remaining structural gap is per-signature
 //! collation.
 
-pub(crate) mod class_kernels;
-pub(crate) mod vec_eval;
 mod builtin_arithmetic_vec;
+mod builtin_cast_vec;
 mod builtin_compare_vec;
 mod builtin_control_vec;
-mod builtin_cast_vec;
-mod builtin_op_vec;
-mod builtin_math_vec;
-mod builtin_string_vec;
-mod builtin_json_vec;
-mod builtin_info_vec;
-mod builtin_vec_vec;
-mod builtin_like_vec;
 mod builtin_encryption_vec;
-mod builtin_time_vec;
+mod builtin_info_vec;
+mod builtin_json_vec;
+mod builtin_like_vec;
+mod builtin_math_vec;
 mod builtin_miscellaneous_vec;
+mod builtin_op_vec;
 mod builtin_other_vec;
+mod builtin_string_vec;
+mod builtin_time_vec;
+mod builtin_vec_vec;
+pub(crate) mod class_kernels;
 mod pb_builtin;
+pub(crate) mod vec_eval;
 
 pub use pb_builtin::string_column;
-pub(crate) use pb_builtin::{borrow_string_argument, greatest_method, least_method, Kernel, PbBuiltin};
+pub(crate) use pb_builtin::{
+    borrow_string_argument, greatest_method, least_method, Kernel, PbBuiltin,
+};
 
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 
-use tidb_exprctx::context::{Columns, EvalError};
 use crate::expr_collation::CollationInfo;
 use crate::expression::{ConstLevel, Expression, SCALAR_FUNCTION_FLAG};
 use crate::grouping::{GroupingMetadata, GroupingMetadataError, GroupingMode};
@@ -64,6 +65,7 @@ use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
 use tidb_codec::{encode_compact_bytes, encode_int};
 use tidb_datatype::{Datum, EvalType, FieldType, UNSPECIFIED_LENGTH};
+use tidb_exprctx::context::{Columns, EvalError};
 
 const MAX_ADVISORY_LOCK_TIMEOUT_SECS: i64 = 1_073_741_824;
 
@@ -190,8 +192,8 @@ fn same_eval_family(value: &Datum, ret_type: &tidb_datatype::FieldType) -> bool 
 #[must_use]
 pub fn is_unfoldable_function(name: &str) -> bool {
     matches!(
-            name,
-            "sysdate"
+        name,
+        "sysdate"
                 | "found_rows"
                 | "rand"
                 | "uuid"
@@ -227,7 +229,7 @@ pub fn is_unfoldable_function(name: &str) -> bool {
                 | "lastval"
                 | "setval"
                 | "any_value"
-        )
+    )
 }
 
 /// The Go scalar-function name for a binary operator (inverse of
@@ -271,7 +273,9 @@ fn append_canonical_args_reversed(output: &mut Vec<u8>, args: &[Vec<u8>]) {
 /// `from_binary` errors where the root-side one would warn.
 pub fn into_coprocessor_form(expr: &mut Expression) {
     if let Expression::ScalarFunction(function) = expr {
-        if let Some(extra) = function.extra.get_mut() { extra.cannot_convert_string_as_warning = false; }
+        if let Some(extra) = function.extra.get_mut() {
+            extra.cannot_convert_string_as_warning = false;
+        }
         function.args.iter_mut().for_each(into_coprocessor_form);
     }
 }
@@ -282,7 +286,8 @@ struct RandGenerator(std::sync::Arc<crate::MysqlRng>);
 
 impl std::fmt::Debug for RandGenerator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("builtinRandSig.mysqlRng").finish_non_exhaustive()
+        f.debug_struct("builtinRandSig.mysqlRng")
+            .finish_non_exhaustive()
     }
 }
 
@@ -306,7 +311,8 @@ pub(super) struct ScalarFunctionExtra {
         crate::builtin_ext::BuiltinFuncCache<Option<Vec<tidb_datatype::JSONPathExpression>>>,
     pub(super) find_in_set_cache:
         crate::builtin_ext::BuiltinFuncCache<crate::builtin_ext::FindInSetLookup>,
-    pub(super) regexp_cache: crate::builtin_ext::BuiltinFuncCache<crate::regexp::RegexpMemorizedSig>,
+    pub(super) regexp_cache:
+        crate::builtin_ext::BuiltinFuncCache<crate::regexp::RegexpMemorizedSig>,
     pub(super) regexp_like_cache: crate::builtin_ext::BuiltinFuncCache<
         crate::regexp::RegexpMemorizedSig<tidb_go_regexp::RegexpPredicate>,
     >,
@@ -359,7 +365,8 @@ impl LazyScalarFunctionExtra {
 
     #[inline]
     pub(super) fn get_or_init(&self) -> &ScalarFunctionExtra {
-        self.0.get_or_init(|| Box::new(ScalarFunctionExtra::default()))
+        self.0
+            .get_or_init(|| Box::new(ScalarFunctionExtra::default()))
     }
 
     #[inline]
@@ -642,7 +649,11 @@ impl ScalarFunction {
 
     /// Go `builtinInternalFromBinarySig.cannotConvertStringAsWarning`.
     pub(crate) fn set_cannot_convert_string_as_warning(&mut self, warning: bool) {
-        if warning || self.extra.get().is_some() { self.extra.get_mut_or_init().cannot_convert_string_as_warning = warning; }
+        if warning || self.extra.get().is_some() {
+            self.extra
+                .get_mut_or_init()
+                .cannot_convert_string_as_warning = warning;
+        }
     }
 
     /// Go `BuildJSONSumCrc32FunctionWithCheck`'s node: a `BIGINT` result over
@@ -695,7 +706,9 @@ impl ScalarFunction {
             f.collation,
             f.sig,
         );
-        if f.in_cache.is_some() { function.extra.get_mut_or_init().in_cache = f.in_cache; }
+        if f.in_cache.is_some() {
+            function.extra.get_mut_or_init().in_cache = f.in_cache;
+        }
         function
     }
 
@@ -768,7 +781,9 @@ impl ScalarFunction {
     }
 
     /// Go the concrete builtin signature's fields.
-    pub(crate) fn signature_fields(&self) -> crate::builtin::SigFields { self.sig }
+    pub(crate) fn signature_fields(&self) -> crate::builtin::SigFields {
+        self.sig
+    }
 
     /// Go `Function.PbCode()`.
     #[must_use]
@@ -789,9 +804,9 @@ impl ScalarFunction {
     /// A cast to JSON, as opposed to one to a typed array.
     fn is_cast_as_json(&self) -> bool {
         self.is_cast()
-            && self
-                .get_static_type()
-                .is_some_and(|field| field.code() == tidb_datatype::FieldTypeCode::Json && !field.is_array())
+            && self.get_static_type().is_some_and(|field| {
+                field.code() == tidb_datatype::FieldTypeCode::Json && !field.is_array()
+            })
     }
 
     /// Go `builtinValues*Sig.offset`.
@@ -852,7 +867,9 @@ impl ScalarFunction {
     /// Whether this function has completed the source `SetMetadata` step.
     #[must_use]
     pub fn has_grouping_metadata(&self) -> bool {
-        self.extra.get().is_some_and(|e| e.grouping_metadata.is_some())
+        self.extra
+            .get()
+            .is_some_and(|e| e.grouping_metadata.is_some())
     }
 
     /// Go `ScalarFunction.Decorrelate`: recursively decorrelate every
@@ -918,7 +935,9 @@ impl ScalarFunction {
         }
         if name == "grouping" {
             let metadata = self
-                .extra.get().and_then(|e| e.grouping_metadata.as_ref())
+                .extra
+                .get()
+                .and_then(|e| e.grouping_metadata.as_ref())
                 .expect("grouping metadata is not initialized");
             encode_int(&mut self.hashcode, metadata.mode() as u8 as i64);
             encode_int(
@@ -1350,21 +1369,34 @@ impl ScalarFunction {
         let signature = self.pb_code();
         if signature == JsonExtractSig {
             let Some(value) = crate::builtin_ext::json::json_extract_row(
-                &self.args, ctx, row, &self.extra.get_or_init().json_path_cache,
-            )? else {
+                &self.args,
+                ctx,
+                row,
+                &self.extra.get_or_init().json_path_cache,
+            )?
+            else {
                 return Ok(Datum::Null);
             };
             let value = Datum::Json(value);
-            if self.get_static_type().is_none_or(|field| field.eval_type() == EvalType::Json) {
+            if self
+                .get_static_type()
+                .is_none_or(|field| field.eval_type() == EvalType::Json)
+            {
                 return Ok(value);
             }
             return self.coerce_to_ret_type(value);
         }
         if matches!(signature, JsonLengthSig | JsonContainsPathSig) {
             let result = if signature == JsonLengthSig {
-                crate::builtin_ext::json::json_length_row(&self.args, ctx, row, &self.extra.get_or_init().json_path_cache)?
+                crate::builtin_ext::json::json_length_row(
+                    &self.args,
+                    ctx,
+                    row,
+                    &self.extra.get_or_init().json_path_cache,
+                )?
             } else {
-                crate::builtin_ext::json::json_contains_path_row(&self.args, ctx, row)?.map(usize::from)
+                crate::builtin_ext::json::json_contains_path_row(&self.args, ctx, row)?
+                    .map(usize::from)
             };
             let Some(count) = result else {
                 return Ok(Datum::Null);
@@ -1391,7 +1423,10 @@ impl ScalarFunction {
             Datum::Json(_) => Some(EvalType::Json),
             _ => None,
         };
-        if domain.is_some_and(|domain| self.get_static_type().is_none_or(|field| field.eval_type() == domain)) {
+        if domain.is_some_and(|domain| {
+            self.get_static_type()
+                .is_none_or(|field| field.eval_type() == domain)
+        }) {
             return Ok(value);
         }
         // Go ScalarFunction.Eval interprets an evalInt carrier through
@@ -1438,15 +1473,17 @@ impl ScalarFunction {
         let cache_escape = self.args[2].const_level() >= ConstLevel::ONLY_IN_CONTEXT;
         let matched = if case_insensitive {
             if cache_pattern && cache_escape {
-                let cached =
-                    self.extra.get_or_init().ilike_pattern_cache
-                        .get_or_init_cache(ctx.context_id(), || {
-                            Ok::<_, EvalError>(crate::like::CompiledIlikePattern::new(
-                                &pattern,
-                                escape,
-                                self.derived_collation(),
-                            ))
-                        })?;
+                let cached = self
+                    .extra
+                    .get_or_init()
+                    .ilike_pattern_cache
+                    .get_or_init_cache(ctx.context_id(), || {
+                        Ok::<_, EvalError>(crate::like::CompiledIlikePattern::new(
+                            &pattern,
+                            escape,
+                            self.derived_collation(),
+                        ))
+                    })?;
                 cached.is_match(&text)
             } else {
                 crate::like::ilike_match_with_collation(
@@ -1459,7 +1496,9 @@ impl ScalarFunction {
         } else {
             if cache_pattern && cache_escape {
                 let cached = self
-                    .extra.get_or_init().like_pattern_cache
+                    .extra
+                    .get_or_init()
+                    .like_pattern_cache
                     .get_or_init_cache(ctx.context_id(), || {
                         Ok::<_, EvalError>(crate::like::CompiledLikePattern::new(
                             &pattern,
@@ -1855,19 +1894,22 @@ impl ScalarFunction {
     /// another signature.
     #[must_use]
     pub fn fts_mysql_match_against_modifier(&self) -> Option<tidb_ast::MatchModifier> {
-        (self.pb_code() == tidb_proto::tipb::ScalarFuncSig::FtsMatchExpression)
-            .then(|| self.extra.get().map_or_else(Default::default, |e| e.fts_modifier))
+        (self.pb_code() == tidb_proto::tipb::ScalarFuncSig::FtsMatchExpression).then(|| {
+            self.extra
+                .get()
+                .map_or_else(Default::default, |e| e.fts_modifier)
+        })
     }
 
     /// The GREATEST/LEAST signature: the one chosen at construction, else
     /// the one the arguments select.
     pub(crate) fn extremum_signature(&self) -> Option<crate::builtin_ext::GlSignature> {
-        self.extra.get().and_then(|e| e.gl_signature)
+        self.extra
+            .get()
+            .and_then(|e| e.gl_signature)
             .or_else(|| crate::builtin_ext::GlSignature::of_signature(self.pb_code()))
             .or_else(|| crate::result_type::gl_signature(&self.args))
     }
-
-
 }
 
 /// Go typed GETVAR evaluation reads the live value through its already selected
@@ -2226,16 +2268,25 @@ fn cast_numeric_argument_in_mode(
         match error {
             Some(tidb_datatype::DecimalError::Overflow) => {
                 if ctx.truncate_level() == tidb_exprctx::context::ErrorLevel::Error {
-                    return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_OVERFLOW.clone()));
+                    return Err(EvalError::Conversion(
+                        tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
+                    ));
                 }
-                crate::expression_errors::handle_truncate(ctx, &format!(
-                    "Truncated incorrect DECIMAL value: '{}'",
-                    string_with_ctx(expression, ctx)
-                        .unwrap_or_else(|| tidb_datatype::format_float_g_shortest(*real))
-                ))?;
+                crate::expression_errors::handle_truncate(
+                    ctx,
+                    &format!(
+                        "Truncated incorrect DECIMAL value: '{}'",
+                        string_with_ctx(expression, ctx)
+                            .unwrap_or_else(|| tidb_datatype::format_float_g_shortest(*real))
+                    ),
+                )?;
             }
             Some(tidb_datatype::DecimalError::Truncated) | None => {}
-            Some(_) => return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone())),
+            Some(_) => {
+                return Err(EvalError::Conversion(
+                    tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
+                ))
+            }
         }
         Datum::Decimal(tidb_datatype::Decimal::from_my_decimal(&decimal))
     } else {
@@ -3092,7 +3143,9 @@ impl ScalarFunction {
                         let reverse = if flip { !reverse } else { reverse };
                         match &args[1] {
                             Expression::Column(column) => Some((column.clone(), reverse)),
-                            Expression::ScalarFunction(function) => function.get_single_column(reverse),
+                            Expression::ScalarFunction(function) => {
+                                function.get_single_column(reverse)
+                            }
                             _ => None,
                         }
                     }
@@ -3232,11 +3285,15 @@ mod tests {
                         expression.eval(&ctx, chunk.get_row(0))
                     };
                     let error = match case {
-                        3 | 6 => EvalError::Conversion(tidb_datatype::types_errors::ERR_OVERFLOW.clone()),
-                        5 => EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone()),
-                        2 | 4 if vectorized => {
-                            EvalError::Conversion(tidb_datatype::types_errors::ERR_TRUNCATED.clone())
+                        3 | 6 => {
+                            EvalError::Conversion(tidb_datatype::types_errors::ERR_OVERFLOW.clone())
                         }
+                        5 => EvalError::Conversion(
+                            tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
+                        ),
+                        2 | 4 if vectorized => EvalError::Conversion(
+                            tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
+                        ),
                         _ => EvalError::TruncatedWrongValue(format!(
                             "Truncated incorrect DECIMAL value: '{}'",
                             text.trim()
@@ -3338,7 +3395,8 @@ mod tests {
                         name,
                         output,
                         args,
-                    ).unwrap();
+                    )
+                    .unwrap();
                     let mut chunk = Chunk::new_chunk_with_capacity(&[field.clone(), field], 2);
                     let rows = match mode {
                         "warnings" => [[Some("1x"), Some("3z")], [Some("2y"), Some("4w")]],
@@ -3373,7 +3431,9 @@ mod tests {
                     };
                     // The decimal cast reports 1292 as the `types` terror.
                     let actual = actual.map_err(|error| match error {
-                        EvalError::Conversion(terror) if terror.code() == tidb_terror::TerrorCode::new(1292) => {
+                        EvalError::Conversion(terror)
+                            if terror.code() == tidb_terror::TerrorCode::new(1292) =>
+                        {
                             EvalError::TruncatedWrongValue(terror.message().to_owned())
                         }
                         error => error,
@@ -3386,7 +3446,9 @@ mod tests {
                     let message = |value| format!("Truncated incorrect {class} value: '{value}'");
                     let mut expected = if mode == "error" {
                         if name == "intdiv" && vectorized {
-                            Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_TRUNCATED.clone()))
+                            Err(EvalError::Conversion(
+                                tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
+                            ))
                         } else {
                             Err(EvalError::TruncatedWrongValue(message(
                                 if vectorized || selected { "2y" } else { "3z" },
@@ -3567,12 +3629,20 @@ mod tests {
                 "div",
                 decimal,
                 vec![integer(1), integer(0)],
-            ).unwrap()
+            )
+            .unwrap()
         };
 
         for (name, first, expected) in [("and", 0, 0), ("or", 1, 1)] {
-            let function =
-                crate::new_function::new_function_base(&crate::NoColumns, name, ft(), vec![integer(first), division()]).unwrap().into_scalar_function().unwrap();
+            let function = crate::new_function::new_function_base(
+                &crate::NoColumns,
+                name,
+                ft(),
+                vec![integer(first), division()],
+            )
+            .unwrap()
+            .into_scalar_function()
+            .unwrap();
             assert_eq!(
                 function.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap(),
                 Datum::Int(expected)
@@ -3585,7 +3655,10 @@ mod tests {
             "interval",
             ft(),
             vec![integer(1), integer(0), integer(1), integer(2), division()],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_eq!(
             interval.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap(),
             Datum::Int(2)
@@ -3604,13 +3677,17 @@ mod tests {
                 Expression::Constant(Constant::new(Datum::Int(i64::MAX), not_null_int.clone())),
                 Expression::Constant(Constant::new(Datum::Int(1), not_null_int.clone())),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let interval = crate::new_function::new_function_base(
             &crate::NoColumns,
             "interval",
             ft(),
             vec![integer(1), integer(0), integer(1), integer(2), unreachable],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_eq!(
             interval.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap(),
             Datum::Int(2)
@@ -3637,8 +3714,9 @@ mod tests {
             limit: 3,
             warnings: RefCell::new(Vec::new()),
         };
-        let string =
-            |value: &[u8]| Expression::Constant(Constant::new(Datum::new_string_datum(value), text_ft()));
+        let string = |value: &[u8]| {
+            Expression::Constant(Constant::new(Datum::new_string_datum(value), text_ft()))
+        };
         let unsupported = crate::new_function::new_function_base(
             &crate::NoColumns,
             "plus",
@@ -3647,13 +3725,17 @@ mod tests {
                 Expression::Constant(Constant::new(Datum::Int(i64::MAX), text_ft())),
                 Expression::Constant(Constant::new(Datum::Int(1), text_ft())),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let concat = crate::new_function::new_function_base(
             &crate::NoColumns,
             "concat",
             text_ft(),
             vec![string(b"abcd"), unsupported],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_eq!(
             concat.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap(),
             Datum::Null
@@ -3667,7 +3749,10 @@ mod tests {
             "concat_ws",
             text_ft(),
             vec![string(b"--"), string(b"a"), string(b"b")],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_eq!(
             concat_ws.eval(&ctx, tidb_chunk::row::Row::empty()).unwrap(),
             Datum::Null
@@ -3679,7 +3764,10 @@ mod tests {
         assert_eq!(
             crate::tests::eval_builtin_func(
                 "CONCAT",
-                &[Datum::new_string_datum("abcd"), Datum::new_string_datum("x")],
+                &[
+                    Datum::new_string_datum("abcd"),
+                    Datum::new_string_datum("x")
+                ],
                 &ctx,
             )
             .unwrap()
@@ -3708,9 +3796,15 @@ mod tests {
                 name,
                 decimal_type.clone(),
                 vec![decimal(), scale()],
-            ).unwrap().into_scalar_function().unwrap();
+            )
+            .unwrap()
+            .into_scalar_function()
+            .unwrap();
             let value = function
-                .eval(&tidb_exprctx::context::NoColumns, tidb_chunk::row::Row::empty())
+                .eval(
+                    &tidb_exprctx::context::NoColumns,
+                    tidb_chunk::row::Row::empty(),
+                )
                 .expect("decimal ROUND/TRUNCATE must evaluate");
             let Datum::Decimal(value) = value else {
                 panic!("{name} returned a non-decimal value")
@@ -3722,7 +3816,10 @@ mod tests {
     }
 
     fn plus(args: Vec<Expression>) -> ScalarFunction {
-        crate::new_function::new_function_base(&crate::NoColumns, "plus", ft(), args).unwrap().into_scalar_function().unwrap()
+        crate::new_function::new_function_base(&crate::NoColumns, "plus", ft(), args)
+            .unwrap()
+            .into_scalar_function()
+            .unwrap()
     }
 
     #[test]
@@ -3744,7 +3841,12 @@ mod tests {
             constant.param_marker = Some(crate::constant::ParamMarker { order: 0 });
             Expression::Constant(constant)
         };
-        let call = |name: &str, args| crate::new_function::new_function_base(&crate::NoColumns, name, ft(), args).unwrap().into_scalar_function().unwrap();
+        let call = |name: &str, args| {
+            crate::new_function::new_function_base(&crate::NoColumns, name, ft(), args)
+                .unwrap()
+                .into_scalar_function()
+                .unwrap()
+        };
 
         assert_eq!(
             call("abs", vec![literal()]).const_level(),
@@ -3782,9 +3884,13 @@ mod tests {
             assert_eq!(call(name, args).const_level(), ConstLevel::NONE, "{name}");
         }
         assert_eq!(
-            crate::builtin_other::new_values_func(&crate::builtin::ColumnsBuildContext(&crate::NoColumns), 0, ft())
-                .unwrap()
-                .const_level(),
+            crate::builtin_other::new_values_func(
+                &crate::builtin::ColumnsBuildContext(&crate::NoColumns),
+                0,
+                ft()
+            )
+            .unwrap()
+            .const_level(),
             ConstLevel::NONE
         );
     }
@@ -3825,7 +3931,10 @@ mod tests {
 
     #[test]
     fn cast_hash_code_includes_eval_type_byte() {
-        let mut sf = crate::builtin_cast::cast_function_for_test(Expression::Column(Column::new(1, ft())), FieldType::new(FieldTypeCode::Long));
+        let mut sf = crate::builtin_cast::cast_function_for_test(
+            Expression::Column(Column::new(1, ft())),
+            FieldType::new(FieldTypeCode::Long),
+        );
         let hc = sf.hash_code().to_vec();
         // Ends with the target EvalType byte (Long -> Int == 0).
         assert_eq!(*hc.last().unwrap(), tidb_datatype::EvalType::Int as u8);
@@ -3833,8 +3942,8 @@ mod tests {
 
     #[test]
     fn eval_bridges_values_only_builtins() {
-        use tidb_exprctx::context::NoColumns;
         use tidb_chunk::chunk::Chunk;
+        use tidb_exprctx::context::NoColumns;
 
         let chk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&ft()), 1);
         let mut chk = chk;
@@ -3843,7 +3952,15 @@ mod tests {
         let konst = |d: Datum| Expression::Constant(Constant::new(d, ft()));
 
         // ABS(-5) = 5 via math_fn's shared values-only dispatch.
-        let abs = crate::new_function::new_function_base(&crate::NoColumns, "abs", ft(), vec![konst(Datum::Int(-5))]).unwrap().into_scalar_function().unwrap();
+        let abs = crate::new_function::new_function_base(
+            &crate::NoColumns,
+            "abs",
+            ft(),
+            vec![konst(Datum::Int(-5))],
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_eq!(abs.eval(&NoColumns, row).unwrap(), Datum::Int(5));
 
         // CONCAT('a', 'b') = 'ab' via the shared string arm.
@@ -3855,7 +3972,10 @@ mod tests {
                 Expression::Constant(Constant::new(Datum::new_string_datum("a"), text_ft())),
                 Expression::Constant(Constant::new(Datum::new_string_datum("b"), text_ft())),
             ],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_eq!(
             concat.eval(&NoColumns, row).unwrap(),
             Datum::new_string_datum("ab")
@@ -3868,7 +3988,10 @@ mod tests {
             "coalesce",
             ft(),
             vec![konst(Datum::Null), konst(Datum::Int(7))],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_eq!(coalesce.eval(&NoColumns, row).unwrap(), Datum::Int(7));
 
         // `InferType4ControlFuncs` widens the result metadata to the widest
@@ -3886,7 +4009,10 @@ mod tests {
                 konst(Datum::Int(1)),
                 Expression::Constant(Constant::new(Datum::Null, decimal_four.clone())),
             ],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_eq!(
             decimal_coalesce.eval(&NoColumns, row).unwrap(),
             Datum::Decimal(tidb_datatype::Decimal::from_literal("1.0000"))
@@ -3897,8 +4023,15 @@ mod tests {
         col.index = 0;
         let mut chk2 = Chunk::new_chunk_with_capacity(std::slice::from_ref(&ft()), 1);
         chk2.append_int64(0, -9);
-        let abs_col =
-            crate::new_function::new_function_base(&crate::NoColumns, "abs", ft(), vec![Expression::Column(col)]).unwrap().into_scalar_function().unwrap();
+        let abs_col = crate::new_function::new_function_base(
+            &crate::NoColumns,
+            "abs",
+            ft(),
+            vec![Expression::Column(col)],
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_eq!(
             abs_col.eval(&NoColumns, chk2.get_row(0)).unwrap(),
             Datum::Int(9)
@@ -3916,7 +4049,10 @@ mod tests {
                 konst(Datum::Int(2)),
                 konst(Datum::Int(3)),
             ],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_eq!(iff.eval(&NoColumns, row).unwrap(), Datum::Int(2));
     }
 
@@ -3929,10 +4065,10 @@ mod tests {
     /// (`zz_dump_frozjson_test.go`, `TestZZDumpFrozJSONBinaryOpaque`).
     #[test]
     fn eval_renders_binary_charset_column_as_json_opaque() {
-        use tidb_exprctx::context::NoColumns;
+        use tidb_charset::Collation;
         use tidb_chunk::chunk::Chunk;
         use tidb_datatype::FieldTypeCode;
-use tidb_charset::Collation;
+        use tidb_exprctx::context::NoColumns;
 
         let varbinary_type =
             FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::Binary);
@@ -3949,13 +4085,19 @@ use tidb_charset::Collation;
             "json_array",
             json_text_type,
             vec![Expression::Column(col.clone())],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         let Datum::Json(json) = json_array.eval(&NoColumns, row).unwrap() else {
             panic!("JSON_ARRAY returns JSON")
         };
         assert_eq!(json.to_string(), r#"["base64:type15:YWI="]"#);
 
-        let cast_json = crate::builtin_cast::cast_function_for_test(Expression::Column(col), FieldType::new(FieldTypeCode::Json));
+        let cast_json = crate::builtin_cast::cast_function_for_test(
+            Expression::Column(col),
+            FieldType::new(FieldTypeCode::Json),
+        );
         let Datum::Json(got) = cast_json.eval(&NoColumns, row).unwrap() else {
             panic!("CAST AS JSON did not retain the JSON domain")
         };
@@ -3973,13 +4115,21 @@ use tidb_charset::Collation;
         let chk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&ft()), 1);
         let row = chk.get_row(0);
         let seed = Expression::Constant(Constant::new(Datum::Int(20160101), ft()));
-        let rand = crate::new_function::new_function_base(&crate::NoColumns, "rand", real_ft(), vec![seed])
-            .unwrap()
-            .into_scalar_function()
-            .unwrap();
+        let rand = crate::new_function::new_function_base(
+            &crate::NoColumns,
+            "rand",
+            real_ft(),
+            vec![seed],
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         let rand_gen = crate::MysqlRng::new_with_seed(20160101);
         for _ in 0..3 {
-            assert_eq!(rand.eval(&crate::NoColumns, row).unwrap(), Datum::Real(rand_gen.gen()));
+            assert_eq!(
+                rand.eval(&crate::NoColumns, row).unwrap(),
+                Datum::Real(rand_gen.gen())
+            );
         }
     }
 
@@ -4001,7 +4151,11 @@ use tidb_charset::Collation;
 
         let chk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&ft()), 1);
         let row = chk.get_row(0);
-        let rand = crate::new_function::new_function_base(&crate::NoColumns, "rand", real_ft(), vec![]).unwrap().into_scalar_function().unwrap();
+        let rand =
+            crate::new_function::new_function_base(&crate::NoColumns, "rand", real_ft(), vec![])
+                .unwrap()
+                .into_scalar_function()
+                .unwrap();
         let columns = SeqColumns {
             next: std::cell::Cell::new(0.75),
         };
@@ -4017,7 +4171,10 @@ use tidb_charset::Collation;
             "minus",
             ft(),
             vec![column(), column()],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_ne!(a.hash_code(), b.hash_code());
     }
 
@@ -4030,18 +4187,35 @@ use tidb_charset::Collation;
         string_type.set_charset_name("utf8mb4");
         string_type.set_collation_name("utf8mb4_general_ci");
         let string = |value: &str| {
-            Expression::Constant(Constant::new(Datum::new_string_datum(value), string_type.clone()))
+            Expression::Constant(Constant::new(
+                Datum::new_string_datum(value),
+                string_type.clone(),
+            ))
         };
         let mut function = crate::new_function::new_function_base(
             &crate::NoColumns,
             "in",
             result_type,
             vec![string("a"), string("A"), string("b")],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         function.prepare_in_string_hash_set();
 
-        assert_eq!(function.extra.get().and_then(|e| e.in_string_hash_set.as_ref()).unwrap().len(), 2);
-        assert!(function.extra.get().map_or(true, |e| e.in_string_non_const_args.is_empty()));
+        assert_eq!(
+            function
+                .extra
+                .get()
+                .and_then(|e| e.in_string_hash_set.as_ref())
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(function
+            .extra
+            .get()
+            .map_or(true, |e| e.in_string_non_const_args.is_empty()));
         let chunk = Chunk::new_chunk_with_capacity(&[], 1);
         assert_eq!(
             function.eval(&crate::NoColumns, chunk.get_row(0)).unwrap(),
@@ -4051,8 +4225,8 @@ use tidb_charset::Collation;
 
     #[test]
     fn string_in_raw_key_probe_preserves_go_collation_semantics() {
-        use tidb_chunk::chunk::Chunk;
         use tidb_charset::Collation;
+        use tidb_chunk::chunk::Chunk;
 
         let typed = |value: &str, field: &FieldType| {
             Expression::Constant(Constant::new(Datum::new_string_datum(value), field.clone()))
@@ -4070,7 +4244,10 @@ use tidb_charset::Collation;
             "in",
             ft(),
             vec![typed("a", &binary_type), typed("a", &binary_type)],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         binary.prepare_in_string_hash_set();
         assert_eq!(
             binary.eval(&crate::NoColumns, chunk.get_row(0)).unwrap(),
@@ -4085,7 +4262,10 @@ use tidb_charset::Collation;
             "in",
             ft(),
             vec![typed("a ", &pad_type), typed("a", &pad_type)],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         pad.prepare_in_string_hash_set();
         assert_eq!(
             pad.eval(&crate::NoColumns, chunk.get_row(0)).unwrap(),
@@ -4100,9 +4280,20 @@ use tidb_charset::Collation;
         for value in 0..1000 {
             many.push(string(&format!("maker-{value}")));
         }
-        let mut large = crate::new_function::new_function_base(&crate::NoColumns, "in", ft(), many).unwrap().into_scalar_function().unwrap();
+        let mut large = crate::new_function::new_function_base(&crate::NoColumns, "in", ft(), many)
+            .unwrap()
+            .into_scalar_function()
+            .unwrap();
         large.prepare_in_string_hash_set();
-        assert!(large.extra.get().and_then(|e| e.in_string_hash_set.as_ref()).unwrap().capacity() >= 1000);
+        assert!(
+            large
+                .extra
+                .get()
+                .and_then(|e| e.in_string_hash_set.as_ref())
+                .unwrap()
+                .capacity()
+                >= 1000
+        );
     }
     /// The stock-level shape: `ge(ol_o_id, minus(d_next_o_id, 20))` over a
     /// joined chunk row -- the exact residual predicate class jTPCC's
@@ -4111,8 +4302,8 @@ use tidb_charset::Collation;
     /// answers the composed tree.
     #[test]
     fn fast_integer_path_answers_the_join_residual_shape() {
-        use tidb_exprctx::context::NoColumns;
         use tidb_chunk::chunk::Chunk;
+        use tidb_exprctx::context::NoColumns;
 
         let probe_col = || {
             let mut col = Column::new(1, ft());
@@ -4134,13 +4325,19 @@ use tidb_charset::Collation;
             "minus",
             ft(),
             vec![build_col(), konst(Datum::Int(20))],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         let ge = crate::new_function::new_function_base(
             &crate::NoColumns,
             "ge",
             ft(),
             vec![probe_col(), Expression::ScalarFunction(inner)],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
 
         let mut above = Chunk::new_chunk_with_capacity(&[ft(), ft()], 1);
         above.append_int64(0, 100);
@@ -4164,8 +4361,8 @@ use tidb_charset::Collation;
     /// stay NULL (never false).
     #[test]
     fn fast_integer_path_propagates_null_like_the_ladder() {
-        use tidb_exprctx::context::NoColumns;
         use tidb_chunk::chunk::Chunk;
+        use tidb_exprctx::context::NoColumns;
 
         let chk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&ft()), 1);
         let mut chk = chk;
@@ -4179,7 +4376,10 @@ use tidb_charset::Collation;
                 name,
                 ft(),
                 vec![konst(Datum::Null, &ft()), konst(Datum::Int(3), &ft())],
-            ).unwrap().into_scalar_function().unwrap();
+            )
+            .unwrap()
+            .into_scalar_function()
+            .unwrap();
             assert_eq!(
                 function.eval(&NoColumns, row).unwrap(),
                 Datum::Null,
@@ -4190,7 +4390,10 @@ use tidb_charset::Collation;
                 name,
                 ft(),
                 vec![konst(Datum::Int(3), &ft()), konst(Datum::Null, &ft())],
-            ).unwrap().into_scalar_function().unwrap();
+            )
+            .unwrap()
+            .into_scalar_function()
+            .unwrap();
             assert_eq!(
                 function.eval(&NoColumns, row).unwrap(),
                 Datum::Null,
@@ -4205,8 +4408,8 @@ use tidb_charset::Collation;
     /// operand through its own argument field type before comparing.
     #[test]
     fn fast_integer_path_orders_mixed_signedness_by_value() {
-        use tidb_exprctx::context::NoColumns;
         use tidb_chunk::chunk::Chunk;
+        use tidb_exprctx::context::NoColumns;
 
         let signed_type = ft();
         let unsigned_type = FieldType::new(FieldTypeCode::LongLong).with_unsigned(true);
@@ -4254,7 +4457,10 @@ use tidb_charset::Collation;
                 op_name,
                 ft(),
                 vec![signed_col(), unsigned_col()],
-            ).unwrap().into_scalar_function().unwrap();
+            )
+            .unwrap()
+            .into_scalar_function()
+            .unwrap();
             assert_eq!(
                 function.eval(&NoColumns, joined_row).unwrap(),
                 Datum::Int(want as i64),
@@ -4267,8 +4473,8 @@ use tidb_charset::Collation;
     /// UNSIGNED wording (1690), not a wrapped value: `1u - 2` overflows.
     #[test]
     fn fast_integer_path_reports_unsigned_subtraction_overflow() {
-        use tidb_exprctx::context::NoColumns;
         use tidb_chunk::chunk::Chunk;
+        use tidb_exprctx::context::NoColumns;
 
         let unsigned_type = FieldType::new(FieldTypeCode::LongLong).with_unsigned(true);
 
@@ -4287,7 +4493,10 @@ use tidb_charset::Collation;
                 Expression::Column(col),
                 konst(Datum::Int(2), &unsigned_type),
             ],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         let error = function
             .eval(&NoColumns, row)
             .expect_err("1u - 2 must overflow");
@@ -4304,8 +4513,8 @@ use tidb_charset::Collation;
     /// semantics are untouched by the gate.
     #[test]
     fn fast_integer_gate_leaves_string_operands_on_the_ladder() {
-        use tidb_exprctx::context::NoColumns;
         use tidb_chunk::chunk::Chunk;
+        use tidb_exprctx::context::NoColumns;
 
         let string_type = text_ft();
         let chk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&string_type), 1);
@@ -4318,8 +4527,14 @@ use tidb_charset::Collation;
             &crate::NoColumns,
             "ge",
             ft(),
-            vec![konst(Datum::new_string_datum("a")), konst(Datum::new_string_datum("b"))],
-        ).unwrap().into_scalar_function().unwrap();
+            vec![
+                konst(Datum::new_string_datum("a")),
+                konst(Datum::new_string_datum("b")),
+            ],
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         assert_eq!(function.eval(&NoColumns, row).unwrap(), Datum::Int(0));
     }
 
@@ -4349,7 +4564,8 @@ use tidb_charset::Collation;
             "least",
             ret_ft.clone(),
             vec![Expression::Column(col_i), Expression::Column(col_d)],
-        ).unwrap();
+        )
+        .unwrap();
 
         let mut chunk =
             tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[int_ft.clone(), dec_ft.clone()], 1);
@@ -4378,7 +4594,8 @@ use tidb_charset::Collation;
                 Expression::Constant(Constant::new(Datum::Int(1), int_ft.clone())),
                 Expression::Column(col_d),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let mut chunk = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[dec_ft], 1);
         chunk.append_datum(
             0,
@@ -4415,7 +4632,8 @@ use tidb_charset::Collation;
             "tidb_is_ddl_owner",
             FieldType::new(FieldTypeCode::LongLong),
             vec![],
-        ).unwrap();
+        )
+        .unwrap();
         let error = function
             .eval(&tidb_exprctx::context::NoColumns, empty_row())
             .unwrap_err();

@@ -113,7 +113,10 @@ pub static STATEMENT_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
 /// Go `DbStmtNodeCounter`.
 pub static DB_STATEMENT_TOTAL: LazyLock<CounterVec> = LazyLock::new(|| {
     register(CounterVec::new(
-        Opts::new("tidb_executor_statement_db_total", "Counter of StmtNode by Database."),
+        Opts::new(
+            "tidb_executor_statement_db_total",
+            "Counter of StmtNode by Database.",
+        ),
         &["db", "type"],
     ))
 });

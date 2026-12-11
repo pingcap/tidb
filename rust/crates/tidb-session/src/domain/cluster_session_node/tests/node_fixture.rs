@@ -14,7 +14,6 @@ use super::mock_seams::*;
 use crate::domain::configured_user_store::ConfiguredUserStore;
 use crate::domain::resultset_source::ResultSetSource;
 use crate::domain::session_api::{ConnectionCancellation, ConnectionClose};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
 use sha1::{Digest, Sha1};
 use std::net::SocketAddr;
 use tidb_ast::CiString;
@@ -25,6 +24,7 @@ use tidb_model::column::ColumnInfo as ModelColumnInfo;
 use tidb_model::db::DBInfo;
 use tidb_model::index::{IndexColumn, IndexInfo};
 use tidb_model::{SchemaState, TableInfo};
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 pub(super) const ABC_HASH: &str = "*0D3CED9BEC10A777AEC23CCC353A8C08A633045E";
 pub(super) const SALT: [u8; 20] = [7; 20];
@@ -73,7 +73,9 @@ pub(super) fn commit_error_of(error: tikv_client::Error) -> SqlQueryError {
 }
 
 /// [`commit_error_of`] before the wire conversion.
-pub(super) fn commit_lock_error_of(error: tikv_client::Error) -> tidb_store_driver_error::pessimistic_lock_error::LockSqlError {
+pub(super) fn commit_lock_error_of(
+    error: tikv_client::Error,
+) -> tidb_store_driver_error::pessimistic_lock_error::LockSqlError {
     let error = tidb_store_driver_txn::txn_error::extract_key_err(Box::new(error));
     tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error)
 }
@@ -224,7 +226,11 @@ pub(super) fn loaded_catalog_with(extra: Vec<TableInfo>) -> SessionExtendedInfoS
         vec![tidb_model::GoShared::new(DBInfo {
             id: 5,
             name: CiString::new("app"),
-            deprecated_tables: [t, g, pending, acct, hnd, ai].into_iter().chain(extra).collect::<Vec<_>>().into(),
+            deprecated_tables: [t, g, pending, acct, hnd, ai]
+                .into_iter()
+                .chain(extra)
+                .collect::<Vec<_>>()
+                .into(),
             ..DBInfo::default()
         })],
         Vec::new(),
@@ -335,8 +341,12 @@ pub(super) fn open_session_with_tables(creates: &[&str]) -> (Session, MockNode) 
         .enumerate()
         .map(|(offset, sql)| {
             let statement = tidb_parser::parse(sql).expect("fixture CREATE TABLE parses");
-            let tidb_ast::Stmt::Ddl(ddl) = statement else { panic!("not DDL: {sql}") };
-            let tidb_ast::DdlStmt::CreateTable(create) = &*ddl else { panic!("not CREATE TABLE: {sql}") };
+            let tidb_ast::Stmt::Ddl(ddl) = statement else {
+                panic!("not DDL: {sql}")
+            };
+            let tidb_ast::DdlStmt::CreateTable(create) = &*ddl else {
+                panic!("not CREATE TABLE: {sql}")
+            };
             let mut info = tidb_ddl_build::table_info_build::build_table_info_with_stmt(
                 create,
                 "app",
@@ -372,7 +382,8 @@ pub(super) fn open_session_on(node: &MockNode) -> Session {
         node,
         Arc::clone(&node.ddl) as Arc<dyn ClusterDdl>,
         Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
-        Arc::clone(&node.sysvars) as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
+        Arc::clone(&node.sysvars)
+            as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
         Arc::new(MockAnalyze) as Arc<dyn ClusterAnalyze>,
     )
 }
@@ -386,7 +397,8 @@ pub(super) fn open_session_on_with_context(node: &MockNode, context: SessionCont
         node,
         Arc::clone(&node.ddl) as Arc<dyn ClusterDdl>,
         Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
-        Arc::clone(&node.sysvars) as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
+        Arc::clone(&node.sysvars)
+            as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
         Arc::new(MockAnalyze) as Arc<dyn ClusterAnalyze>,
         context,
     )
@@ -399,7 +411,8 @@ pub(super) fn open_session_on_with_ddl(node: &MockNode, ddl: Arc<dyn ClusterDdl>
         node,
         ddl,
         Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
-        Arc::clone(&node.sysvars) as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
+        Arc::clone(&node.sysvars)
+            as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
         Arc::new(MockAnalyze) as Arc<dyn ClusterAnalyze>,
     )
 }
@@ -425,7 +438,8 @@ pub(super) fn open_session_on_with_analyze(
         node,
         Arc::clone(&node.ddl) as Arc<dyn ClusterDdl>,
         Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
-        Arc::clone(&node.sysvars) as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
+        Arc::clone(&node.sysvars)
+            as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
         analyze,
     )
 }
@@ -462,10 +476,8 @@ fn open_session_on_with_context_and_seams(
     analyze: Arc<dyn ClusterAnalyze>,
     context: SessionContext,
 ) -> Session {
-    open_session_on_with_context_and_seams_and_usage(
-        node, ddl, accounts, sysvars, analyze, context,
-    )
-    .0
+    open_session_on_with_context_and_seams_and_usage(node, ddl, accounts, sysvars, analyze, context)
+        .0
 }
 
 pub(super) fn open_session_on_with_usage(
@@ -475,7 +487,8 @@ pub(super) fn open_session_on_with_usage(
         node,
         Arc::clone(&node.ddl) as Arc<dyn ClusterDdl>,
         Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
-        Arc::clone(&node.sysvars) as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
+        Arc::clone(&node.sysvars)
+            as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
         Arc::new(MockAnalyze) as Arc<dyn ClusterAnalyze>,
         session_context(1),
     );
@@ -514,9 +527,11 @@ fn open_session_on_with_context_and_seams_and_usage(
         // Go's mock store answers the node's DAGs with unistore's coprocessor
         // over the snapshot each request reads.
         let cluster = Arc::clone(&node.cluster);
-        Arc::new(tidb_store_driver_txn::cluster_storage_test_util::UnistoreCoprocessor::new(move |start_ts| {
-            cluster.rows_at(start_ts).into_iter().collect()
-        }))
+        Arc::new(
+            tidb_store_driver_txn::cluster_storage_test_util::UnistoreCoprocessor::new(
+                move |start_ts| cluster.rows_at(start_ts).into_iter().collect(),
+            ),
+        )
     })
     .shared();
     crate::domain::cluster_session_node::NodeServices::new(analyze).bind(&factory);

@@ -54,10 +54,9 @@ impl PdHttpClient for pd_http::Client {
     }
 
     fn get_scheduler_config(&self, scheduler_name: &str) -> Result<serde_json::Value, String> {
-        tidb_store_driver_txn::cluster_http::block_on_pd_http(pd_http::Client::get_scheduler_config(
-            self,
-            scheduler_name,
-        ))
+        tidb_store_driver_txn::cluster_http::block_on_pd_http(
+            pd_http::Client::get_scheduler_config(self, scheduler_name),
+        )
     }
 
     fn create_scheduler_with_input(
@@ -71,11 +70,9 @@ impl PdHttpClient for pd_http::Client {
     }
 
     fn cancel_scheduler_job(&self, scheduler_name: &str, job_id: u64) -> Result<(), String> {
-        tidb_store_driver_txn::cluster_http::block_on_pd_http(pd_http::Client::cancel_scheduler_job(
-            self,
-            scheduler_name,
-            job_id,
-        ))
+        tidb_store_driver_txn::cluster_http::block_on_pd_http(
+            pd_http::Client::cancel_scheduler_job(self, scheduler_name, job_id),
+        )
     }
 }
 

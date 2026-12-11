@@ -225,13 +225,21 @@ fn test_like_estimation_on_sort_keys_for_general_ci() {
         .run("create table t(a varchar(64) collate utf8mb4_general_ci, b varchar(64) collate utf8mb4_unicode_ci)")
         .unwrap();
     for _ in 0..5 {
-        session.run(r#"insert into t values ("Needle Target", "Needle Target")"#).unwrap();
+        session
+            .run(r#"insert into t values ("Needle Target", "Needle Target")"#)
+            .unwrap();
     }
     for _ in 0..95 {
-        session.run(r#"insert into t values ("other value", "other value")"#).unwrap();
+        session
+            .run(r#"insert into t values ("other value", "other value")"#)
+            .unwrap();
     }
-    session.run("analyze table t all columns with 2 topn").unwrap();
-    session.run("set @@tidb_default_string_match_selectivity = 0").unwrap();
+    session
+        .run("analyze table t all columns with 2 topn")
+        .unwrap();
+    session
+        .run("set @@tidb_default_string_match_selectivity = 0")
+        .unwrap();
     let mut est = |sql: &str| table_reader_est_rows(&mut session, sql);
     // The stats of a general_ci column hold sort keys; LIKE is matched
     // against them.
@@ -243,7 +251,10 @@ fn test_like_estimation_on_sort_keys_for_general_ci() {
     // sort keys, and neither is a collation without one fixed-width weight
     // per character. Both fall back to the guess from the pattern:
     // 0.8 * 0.3^2 = 0.072.
-    assert_eq!(est("select * from t where a like '%nee%' collate utf8mb4_bin"), 7.2);
+    assert_eq!(
+        est("select * from t where a like '%nee%' collate utf8mb4_bin"),
+        7.2
+    );
     assert_eq!(est("select * from t where b like '%nee%'"), 7.2);
     // ILIKE compares lower-cased ASCII under the binary collation, which the
     // sort keys cannot tell.
@@ -257,13 +268,21 @@ fn test_like_estimation_from_pattern_length() {
     let mut session = Session::new();
     set_new_collation_enabled_for_test(true);
     // The stats of a unicode_ci column cannot be used to evaluate a LIKE.
-    session.run("create table t(a varchar(64) collate utf8mb4_unicode_ci)").unwrap();
+    session
+        .run("create table t(a varchar(64) collate utf8mb4_unicode_ci)")
+        .unwrap();
     for _ in 0..100 {
-        session.run(r#"insert into t values ("some value")"#).unwrap();
+        session
+            .run(r#"insert into t values ("some value")"#)
+            .unwrap();
     }
     session.run("analyze table t all columns").unwrap();
-    session.run("set @@tidb_default_string_match_selectivity = 0").unwrap();
-    let est = |cond: &str, session: &mut Session| table_reader_est_rows(session, &format!("select * from t where {cond}"));
+    session
+        .run("set @@tidb_default_string_match_selectivity = 0")
+        .unwrap();
+    let est = |cond: &str, session: &mut Session| {
+        table_reader_est_rows(session, &format!("select * from t where {cond}"))
+    };
     for (cond, want) in [
         // A pattern without a literal character matches everything, apart
         // from 0.9 for each '_'.
@@ -294,9 +313,13 @@ fn test_like_estimation_from_pattern_length() {
         assert_eq!(est(cond, &mut session), want, "{cond}");
     }
     // Any other value of the variable is still used as is.
-    session.run("set @@tidb_default_string_match_selectivity = 0.8").unwrap();
+    session
+        .run("set @@tidb_default_string_match_selectivity = 0.8")
+        .unwrap();
     assert_eq!(est("a like '%abc%'", &mut session), 80.0);
-    session.run("set @@tidb_default_string_match_selectivity = 0.3").unwrap();
+    session
+        .run("set @@tidb_default_string_match_selectivity = 0.3")
+        .unwrap();
     assert_eq!(est("a like '%abc%'", &mut session), 30.0);
     assert_eq!(est("a not like '%abc%'", &mut session), 70.0);
 }

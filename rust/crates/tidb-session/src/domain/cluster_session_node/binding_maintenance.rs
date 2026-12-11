@@ -15,13 +15,13 @@
 //! Binding cache refresh and maintenance use the existing internal-session
 //! authority, including its transaction, record locks and SQL executor.
 use super::{Domain, DomainSessions as _, InternalBindingWriter};
-use tidb_bindinfo::binding::Binding;
 use crate::binding_arm::GlobalBindingWriter;
-use tidb_bindinfo::binding_utils::{InternalSqlRunner, BINDING_STORAGE_COLUMNS};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Weak,
 };
+use tidb_bindinfo::binding::Binding;
+use tidb_bindinfo::binding_utils::{InternalSqlRunner, BINDING_STORAGE_COLUMNS};
 use tidb_datatype::Datum;
 
 pub(super) struct BindingSessions {
@@ -95,7 +95,9 @@ impl tidb_bindinfo::cluster_binding_seam::BindingSessionPool for BindingSessions
             connection_id: self.next_id.fetch_add(2, Ordering::Relaxed),
         };
         writer
-            .execute(&mut |storage| tidb_bindinfo::binding_operator::gc_binding(storage).map(|()| 0))
+            .execute(&mut |storage| {
+                tidb_bindinfo::binding_operator::gc_binding(storage).map(|()| 0)
+            })
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -132,8 +134,13 @@ struct PooledBindingRunner<'a> {
 impl tidb_bindinfo::binding_operator::BindingOperatorSession for PooledBindingRunner<'_> {
     fn now_timestamp(&self, offset_micros: i64) -> String {
         let state = &super::sessions::cluster_stats_session(self.context).state;
-        let slot = state.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.as_ref().map_or_else(String::new, |session| session.binding_now_timestamp(offset_micros))
+        let slot = state
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.as_ref().map_or_else(String::new, |session| {
+            session.binding_now_timestamp(offset_micros)
+        })
     }
 }
 
@@ -156,7 +163,8 @@ pub(super) struct BindingRunner(pub(super) super::SystemSqlExecutor);
 
 impl tidb_bindinfo::binding_operator::BindingOperatorSession for BindingRunner {
     fn now_timestamp(&self, offset_micros: i64) -> String {
-        self.0.with_session(|session| session.binding_now_timestamp(offset_micros))
+        self.0
+            .with_session(|session| session.binding_now_timestamp(offset_micros))
     }
 }
 
@@ -200,35 +208,47 @@ pub fn init_binding_handle(
 /// storage session plans and runs the plan candidates of `EXPLAIN EXPLORE`.
 impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
     fn current_db(&self) -> String {
-        self.0.with_session(|session| session.vars.current_db.clone())
+        self.0
+            .with_session(|session| session.vars.current_db.clone())
     }
 
     fn set_current_db(&mut self, db: &str) {
-        self.0.with_session(|session| db.clone_into(&mut session.vars.current_db));
+        self.0
+            .with_session(|session| db.clone_into(&mut session.vars.current_db));
     }
 
     fn use_plan_baselines(&self) -> bool {
-        self.0.with_session(|session| session.session_bool(tidb_vardef::tidb_vars::TIDB_USE_PLAN_BASELINES, true))
+        self.0.with_session(|session| {
+            session.session_bool(tidb_vardef::tidb_vars::TIDB_USE_PLAN_BASELINES, true)
+        })
     }
 
     fn set_use_plan_baselines(&mut self, enabled: bool) {
         let value = if enabled { "ON" } else { "OFF" };
         let _ = self.0.with_session(|session| {
-            session.set_session_sys_var(tidb_vardef::tidb_vars::TIDB_USE_PLAN_BASELINES, value.to_owned())
+            session.set_session_sys_var(
+                tidb_vardef::tidb_vars::TIDB_USE_PLAN_BASELINES,
+                value.to_owned(),
+            )
         });
     }
 
     fn enable_redact_log(&self) -> String {
-        self.0.with_session(|session| session.vars.enable_redact_log().to_owned())
+        self.0
+            .with_session(|session| session.vars.enable_redact_log().to_owned())
     }
 
     fn set_enable_redact_log(&mut self, value: &str) {
-        self.0.with_session(|session| session.vars.set_enable_redact_log(value.to_owned()));
+        self.0
+            .with_session(|session| session.vars.set_enable_redact_log(value.to_owned()));
     }
 
     fn set_cost_model_version(&mut self, version: i64) {
         let _ = self.0.with_session(|session| {
-            session.set_session_sys_var(tidb_vardef::tidb_vars::TIDB_COST_MODEL_VERSION, version.to_string())
+            session.set_session_sys_var(
+                tidb_vardef::tidb_vars::TIDB_COST_MODEL_VERSION,
+                version.to_string(),
+            )
         });
     }
 
@@ -242,12 +262,19 @@ impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
             OptVarValue::Float(value) => value.to_string(),
             OptVarValue::Bool(value) => if value { "ON" } else { "OFF" }.to_owned(),
         };
-        self.0.with_session(|session| session.set_session_sys_var(var_name, text))
+        self.0
+            .with_session(|session| session.set_session_sys_var(var_name, text))
     }
 
-    fn set_optimizer_fix_control(&mut self, fixes: &str) -> Result<(), tidb_driver_error::DriverError> {
+    fn set_optimizer_fix_control(
+        &mut self,
+        fixes: &str,
+    ) -> Result<(), tidb_driver_error::DriverError> {
         self.0.with_session(|session| {
-            session.set_session_sys_var(tidb_vardef::tidb_vars::TIDB_OPT_FIX_CONTROL, fixes.to_owned())
+            session.set_session_sys_var(
+                tidb_vardef::tidb_vars::TIDB_OPT_FIX_CONTROL,
+                fixes.to_owned(),
+            )
         })
     }
 
@@ -257,9 +284,14 @@ impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
     ) -> Result<(Vec<String>, Vec<u64>), tidb_driver_error::DriverError> {
         let query = query_of(stmt)?;
         self.0.with_session(|session| {
-            session.plan_explore_query(|query, catalog, current_db, ctx| {
-                tidb_executor::record_relevant_opt_vars_and_fixes(query, catalog, current_db, ctx)
-            }, query)
+            session.plan_explore_query(
+                |query, catalog, current_db, ctx| {
+                    tidb_executor::record_relevant_opt_vars_and_fixes(
+                        query, catalog, current_db, ctx,
+                    )
+                },
+                query,
+            )
         })
     }
 
@@ -269,27 +301,42 @@ impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
     ) -> Result<(String, String, Vec<Vec<String>>), tidb_driver_error::DriverError> {
         let query = query_of(stmt)?;
         self.0.with_session(|session| {
-            session.plan_explore_query(|query, catalog, current_db, ctx| {
-                tidb_executor::gen_brief_plan(query, catalog, current_db, ctx)
-            }, query)
+            session.plan_explore_query(
+                |query, catalog, current_db, ctx| {
+                    tidb_executor::gen_brief_plan(query, catalog, current_db, ctx)
+                },
+                query,
+            )
         })
     }
 
-    fn calculate_plan_digest(&mut self, stmt: &tidb_ast::Stmt) -> Result<String, tidb_driver_error::DriverError> {
+    fn calculate_plan_digest(
+        &mut self,
+        stmt: &tidb_ast::Stmt,
+    ) -> Result<String, tidb_driver_error::DriverError> {
         let query = query_of(stmt)?;
         self.0.with_session(|session| {
-            session.plan_explore_query(|query, catalog, current_db, ctx| {
-                tidb_executor::calculate_plan_digest(query, catalog, current_db, ctx)
-            }, query)
+            session.plan_explore_query(
+                |query, catalog, current_db, ctx| {
+                    tidb_executor::calculate_plan_digest(query, catalog, current_db, ctx)
+                },
+                query,
+            )
         })
     }
 
-    fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), tidb_driver_error::DriverError> {
-        let hinted = tidb_parser::parse(bind_sql)
-            .map_err(|error| tidb_driver_error::DriverError::Mysql(tidb_terror::MysqlError::unknown(error.message)))?;
+    fn check_binding_validation(
+        &mut self,
+        bind_sql: &str,
+    ) -> Result<(), tidb_driver_error::DriverError> {
+        let hinted = tidb_parser::parse(bind_sql).map_err(|error| {
+            tidb_driver_error::DriverError::Mysql(tidb_terror::MysqlError::unknown(error.message))
+        })?;
         let original = self.use_plan_baselines();
         self.set_use_plan_baselines(false);
-        let result = self.0.with_session(|session| session.validate_binding_statement(&hinted));
+        let result = self
+            .0
+            .with_session(|session| session.validate_binding_statement(&hinted));
         self.set_use_plan_baselines(original);
         result
     }
@@ -299,21 +346,30 @@ impl tidb_bindinfo::binding_auto::PlanExploreSession for BindingRunner {
         schema: &str,
         table: &str,
     ) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        self.0.with_session(|session| session.latest_table_info_by_name(schema, table))
+        self.0
+            .with_session(|session| session.latest_table_info_by_name(schema, table))
     }
 
     fn optimizer_use_invisible_indexes(&self) -> bool {
         self.0.with_session(|session| {
-            session.session_bool(tidb_vardef::tidb_vars::TIDB_OPT_USE_INVISIBLE_INDEXES, false)
+            session.session_bool(
+                tidb_vardef::tidb_vars::TIDB_OPT_USE_INVISIBLE_INDEXES,
+                false,
+            )
         })
     }
 
-    fn exec_and_get_exec_info(&mut self, sql: &str) -> Result<(f64, Option<f64>, f64), tidb_driver_error::DriverError> {
+    fn exec_and_get_exec_info(
+        &mut self,
+        sql: &str,
+    ) -> Result<(f64, Option<f64>, f64), tidb_driver_error::DriverError> {
         let start = std::time::Instant::now();
         let rows = tidb_bindinfo::binding_utils::exec_rows(&*self, sql, &[])?;
         // Go `GetTotalCostDuration`: the statement's time since it started.
         let latency = start.elapsed().as_nanos() as f64;
-        let processed_keys = self.0.with_session(|session| session.statement_processed_keys());
+        let processed_keys = self
+            .0
+            .with_session(|session| session.statement_processed_keys());
         Ok((latency, Some(processed_keys as f64), rows.len() as f64))
     }
 }

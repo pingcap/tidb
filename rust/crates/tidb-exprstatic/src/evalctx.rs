@@ -23,16 +23,18 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
-use tidb_datatype::{str_to_float, ConversionContext, ConversionFlags, ConversionLocation, Datum, STRICT_FLAGS};
 use tidb_context::ConversionWarningAppender;
+use tidb_context::WarnHandler;
+use tidb_context::{gen_context_id, SqlWarn, StaticWarnHandler, WarnAppender, WarnErr};
+use tidb_datatype::{
+    str_to_float, ConversionContext, ConversionFlags, ConversionLocation, Datum, STRICT_FLAGS,
+};
 use tidb_errctx::{
     new_context_with_levels, Context as ErrCtxContext, LevelMap, SharedError,
     WarnAppender as ErrCtxWarnAppender,
 };
-use tidb_terror::TerrorError;
 use tidb_mysql::consts::{get_sql_mode, DefaultSQLMode, SqlMode};
-use tidb_context::WarnHandler;
-use tidb_context::{gen_context_id, SqlWarn, StaticWarnHandler, WarnAppender, WarnErr};
+use tidb_terror::TerrorError;
 use tidb_timeutil::{parse_time_zone, zone_name, TimeZone};
 use tidb_vardef::defaults::{
     DEF_DEFAULT_WEEK_FORMAT, DEF_DIV_PRECISION_INCREMENT, DEF_GROUP_CONCAT_MAX_LEN,
@@ -46,9 +48,9 @@ use tidb_exprctx::{
     OptionalEvalPropKey, OptionalEvalPropKeySet, ERR_PARAM_INDEX_EXCEED_PARAM_COUNTS,
 };
 use tidb_expropt::{DynOptionalEvalPropProvider, EvalPropContext, OptionalEvalPropProviders};
+use tidb_hack::go_to_lower;
 use tidb_variable::user_vars::{UserVars, UserVarsReader};
 use tidb_variable::vars::SessionVars;
-use tidb_hack::go_to_lower;
 
 /// boundary: Go `vardef.DefMaxAllowedPacket`, which is
 /// `config.DefMaxAllowedPacket` (`64 << 20`). `tidb-vardef` ports only
@@ -693,9 +695,12 @@ pub trait SessionVarsSnapshot {
 /// The registry default of a variable Go's `variable.NewSessionVars(nil)`
 /// starts from, unless `SetSystemVar` stored another value.
 fn session_value(vars: &SessionVars, name: &str) -> String {
-    vars.stored_session_value(name).map(str::to_owned).unwrap_or_else(|| {
-        tidb_variable::sysvar::get_sys_var(name).map_or_else(String::new, |def| def.value.to_owned())
-    })
+    vars.stored_session_value(name)
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            tidb_variable::sysvar::get_sys_var(name)
+                .map_or_else(String::new, |def| def.value.to_owned())
+        })
 }
 
 impl SessionVarsSnapshot for SessionVars {
@@ -718,7 +723,9 @@ impl SessionVarsSnapshot for SessionVars {
     }
 
     fn div_precision_increment(&self) -> i64 {
-        session_value(self, DIV_PRECISION_INCREMENT).parse().unwrap_or(DEF_DIV_PRECISION_INCREMENT)
+        session_value(self, DIV_PRECISION_INCREMENT)
+            .parse()
+            .unwrap_or(DEF_DIV_PRECISION_INCREMENT)
     }
 
     /// Go `SessionVars.GetCharsetInfo`: `character_set_connection` and
@@ -736,7 +743,8 @@ impl SessionVarsSnapshot for SessionVars {
 
     /// Go `SessionVars.GetSystemVar`: the value stored for the variable.
     fn get_system_var(&self, name: &str) -> Option<String> {
-        self.stored_session_value(&go_to_lower(name)).map(str::to_owned)
+        self.stored_session_value(&go_to_lower(name))
+            .map(str::to_owned)
     }
 
     fn sysdate_is_now(&self) -> bool {
@@ -752,7 +760,9 @@ impl SessionVarsSnapshot for SessionVars {
     }
 
     fn group_concat_max_len(&self) -> u64 {
-        session_value(self, GROUP_CONCAT_MAX_LEN).parse().unwrap_or(DEF_GROUP_CONCAT_MAX_LEN)
+        session_value(self, GROUP_CONCAT_MAX_LEN)
+            .parse()
+            .unwrap_or(DEF_GROUP_CONCAT_MAX_LEN)
     }
 }
 
@@ -783,14 +793,20 @@ pub fn new_session_vars_with_system_variables(
                     set_global(&mut session_vars, val).map_err(error)?;
                 }
             }
-            _ => session_vars.set_system_var(name, val.clone()).map_err(error)?,
+            _ => session_vars
+                .set_system_var(name, val.clone())
+                .map_err(error)?,
         }
     }
     if let Some((name, val)) = cs {
-        session_vars.set_system_var(name, val.to_owned()).map_err(error)?;
+        session_vars
+            .set_system_var(name, val.to_owned())
+            .map_err(error)?;
     }
     if let Some((name, val)) = col {
-        session_vars.set_system_var(name, val.to_owned()).map_err(error)?;
+        session_vars
+            .set_system_var(name, val.to_owned())
+            .map_err(error)?;
     }
     Ok(session_vars)
 }
@@ -916,18 +932,18 @@ pub fn make_eval_context_static(ctx: &dyn StaticConvertibleEvalContext) -> EvalC
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tidb_errctx::{ErrGroup, Level};
     use tidb_expropt::{
         CurrentUserPropProvider, CurrentUserPropReader, DdlOwnerInfoProvider, DdlOwnerPropReader,
         InfoSchemaPropProvider,
     };
     use tidb_infoschema_context::MetaOnlyInfoSchema;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use tidb_errctx::{ErrGroup, Level};
-    use tidb_terror::TerrorCode;
     use tidb_mysql::consts::{
         ModeAllowInvalidDates, ModeNoZeroDate, ModeOnlyFullGroupBy, ModeStrictTransTables,
     };
     use tidb_parser::auth::{RoleIdentity, UserIdentity};
+    use tidb_terror::TerrorCode;
 
     struct MockInfoSchema;
 
@@ -1697,7 +1713,10 @@ impl tidb_exprctx::Columns for EvalContext {
     }
 
     fn division_by_zero_level(&self) -> tidb_exprctx::ErrorLevel {
-        eval_error_level(self.err_level_map().get(tidb_errctx::ErrGroup::DividedByZero))
+        eval_error_level(
+            self.err_level_map()
+                .get(tidb_errctx::ErrGroup::DividedByZero),
+        )
     }
 
     fn append_warning(&self, code: u16, message: &str) {
@@ -1743,7 +1762,9 @@ impl tidb_exprctx::Columns for EvalContext {
     }
 
     fn default_week_format(&self) -> i64 {
-        self.get_default_week_format_mode().parse().unwrap_or_default()
+        self.get_default_week_format_mode()
+            .parse()
+            .unwrap_or_default()
     }
 }
 

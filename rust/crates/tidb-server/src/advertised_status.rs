@@ -89,10 +89,15 @@ impl Drop for EndpointCheck {
 /// available.
 pub(crate) fn start(options: &Options<'_>) -> Option<EndpointCheck> {
     let status_port = options.status_port?;
-    if !options.report_status || options.advertise_address.is_empty() || options.local_id.is_empty() {
+    if !options.report_status || options.advertise_address.is_empty() || options.local_id.is_empty()
+    {
         return None;
     }
-    let scheme = if options.security.is_tls_enabled() { "https" } else { "http" };
+    let scheme = if options.security.is_tls_enabled() {
+        "https"
+    } else {
+        "http"
+    };
     let input = EndpointCheckInput {
         endpoint: format!(
             "{scheme}://{}/info",
@@ -113,7 +118,9 @@ pub(crate) fn start(options: &Options<'_>) -> Option<EndpointCheck> {
         }
     };
     let cancelled = Arc::new(AtomicBool::new(false));
-    let check = EndpointCheck { cancelled: Arc::clone(&cancelled) };
+    let check = EndpointCheck {
+        cancelled: Arc::clone(&cancelled),
+    };
     std::thread::spawn(move || {
         let result = check_endpoint(&client, &input.endpoint, &input.local_id);
         if cancelled.load(Ordering::Acquire) || result.reason.is_none() {
@@ -148,7 +155,11 @@ struct ResponseInfo {
 }
 
 /// Go `checkEndpoint`.
-fn check_endpoint(client: &reqwest::blocking::Client, endpoint: &str, expected_id: &str) -> EndpointCheckResult {
+fn check_endpoint(
+    client: &reqwest::blocking::Client,
+    endpoint: &str,
+    expected_id: &str,
+) -> EndpointCheckResult {
     let request_failed = |error: String| EndpointCheckResult {
         err: Some(error),
         reason: Some(EndpointCheckReason::RequestFailed),
@@ -161,7 +172,11 @@ fn check_endpoint(client: &reqwest::blocking::Client, endpoint: &str, expected_i
     let status = response.status();
     let mut result = EndpointCheckResult {
         // Go `Response.Status`: "200 OK".
-        status: format!("{} {}", status.as_u16(), status.canonical_reason().unwrap_or_default()),
+        status: format!(
+            "{} {}",
+            status.as_u16(),
+            status.canonical_reason().unwrap_or_default()
+        ),
         ..EndpointCheckResult::default()
     };
     if !status.is_success() {
@@ -177,7 +192,9 @@ fn check_endpoint(client: &reqwest::blocking::Client, endpoint: &str, expected_i
     }
     if body.len() > ENDPOINT_RESPONSE_BODY_LIMIT {
         result.reason = Some(EndpointCheckReason::InvalidResponse);
-        result.err = Some(format!("response body exceeds {ENDPOINT_RESPONSE_BODY_LIMIT}-byte limit"));
+        result.err = Some(format!(
+            "response body exceeds {ENDPOINT_RESPONSE_BODY_LIMIT}-byte limit"
+        ));
         return result;
     }
     // Go `json.Unmarshal` leaves the struct unchanged for `null`.
@@ -225,15 +242,23 @@ const fn endpoint_warning_action(reason: EndpointCheckReason) -> &'static str {
 
 /// Go `logEndpointCheckWarning`.
 fn log_endpoint_check_warning(input: &EndpointCheckInput, result: &EndpointCheckResult) {
-    tidb_logutil::bg_logger().warn(ENDPOINT_WARNING_MESSAGE, &endpoint_warning_fields(input, result));
+    tidb_logutil::bg_logger().warn(
+        ENDPOINT_WARNING_MESSAGE,
+        &endpoint_warning_fields(input, result),
+    );
 }
 
-fn endpoint_warning_fields(input: &EndpointCheckInput, result: &EndpointCheckResult) -> Vec<tidb_log::Field> {
-    let string = |key: &str, value: &str| tidb_log::Field::new(key, tidb_log::Value::Str(value.to_owned()));
+fn endpoint_warning_fields(
+    input: &EndpointCheckInput,
+    result: &EndpointCheckResult,
+) -> Vec<tidb_log::Field> {
+    let string =
+        |key: &str, value: &str| tidb_log::Field::new(key, tidb_log::Value::Str(value.to_owned()));
     let reason = result.reason.map_or("", EndpointCheckReason::as_str);
-    let action = result
-        .reason
-        .map_or("inspect the error and advertised status endpoint", endpoint_warning_action);
+    let action = result.reason.map_or(
+        "inspect the error and advertised status endpoint",
+        endpoint_warning_action,
+    );
     let mut fields = vec![
         string("advertised-status-endpoint", &input.endpoint),
         string("local-tidb-id", &input.local_id),
@@ -290,8 +315,15 @@ mod tests {
     // Go TestCheckEndpoint: each reason of the check.
     #[test]
     fn check_endpoint_classifies_the_response() {
-        let ok = check(http("200 OK", "", br#"{"ddl_id":"local-id","version":"x"}"#));
-        assert_eq!((ok.reason, ok.remote_id.as_str(), ok.status.as_str()), (None, "local-id", "200 OK"));
+        let ok = check(http(
+            "200 OK",
+            "",
+            br#"{"ddl_id":"local-id","version":"x"}"#,
+        ));
+        assert_eq!(
+            (ok.reason, ok.remote_id.as_str(), ok.status.as_str()),
+            (None, "local-id", "200 OK")
+        );
 
         let mismatch = check(http("200 OK", "", br#"{"ddl_id":"other-id"}"#));
         assert_eq!(mismatch.reason, Some(EndpointCheckReason::IdentityMismatch));
@@ -302,7 +334,11 @@ mod tests {
         assert_eq!(status.status, "503 Service Unavailable");
 
         // A redirect is the redirecting endpoint's answer, never followed.
-        let redirect = check(http("302 Found", "Location: http://127.0.0.1:1/info\r\n", b""));
+        let redirect = check(http(
+            "302 Found",
+            "Location: http://127.0.0.1:1/info\r\n",
+            b"",
+        ));
         assert_eq!(redirect.reason, Some(EndpointCheckReason::UnexpectedStatus));
 
         let invalid = check(http("200 OK", "", b"not json"));
@@ -310,13 +346,27 @@ mod tests {
 
         for body in [&b"{}"[..], b"null", br#"{"ddl_id":""}"#] {
             let missing = check(http("200 OK", "", body));
-            assert_eq!(missing.reason, Some(EndpointCheckReason::MissingIdentity), "{body:?}");
-            assert_eq!(missing.err.as_deref(), Some("response does not contain ddl_id"));
+            assert_eq!(
+                missing.reason,
+                Some(EndpointCheckReason::MissingIdentity),
+                "{body:?}"
+            );
+            assert_eq!(
+                missing.err.as_deref(),
+                Some("response does not contain ddl_id")
+            );
         }
 
-        let oversized = check(http("200 OK", "", &vec![b' '; ENDPOINT_RESPONSE_BODY_LIMIT + 1]));
+        let oversized = check(http(
+            "200 OK",
+            "",
+            &vec![b' '; ENDPOINT_RESPONSE_BODY_LIMIT + 1],
+        ));
         assert_eq!(oversized.reason, Some(EndpointCheckReason::InvalidResponse));
-        assert_eq!(oversized.err.as_deref(), Some("response body exceeds 1048576-byte limit"));
+        assert_eq!(
+            oversized.err.as_deref(),
+            Some("response body exceeds 1048576-byte limit")
+        );
     }
 
     #[test]
@@ -350,17 +400,30 @@ mod tests {
     // Go logEndpointCheckWarning's fields.
     #[test]
     fn warning_fields_follow_go() {
-        let input = EndpointCheckInput { endpoint: "http://h:1/info".to_owned(), local_id: "a".to_owned() };
+        let input = EndpointCheckInput {
+            endpoint: "http://h:1/info".to_owned(),
+            local_id: "a".to_owned(),
+        };
         let result = EndpointCheckResult {
             err: None,
             remote_id: "b".to_owned(),
             reason: Some(EndpointCheckReason::IdentityMismatch),
             status: "200 OK".to_owned(),
         };
-        let keys: Vec<_> = endpoint_warning_fields(&input, &result).iter().map(|field| field.key.clone()).collect();
+        let keys: Vec<_> = endpoint_warning_fields(&input, &result)
+            .iter()
+            .map(|field| field.key.clone())
+            .collect();
         assert_eq!(
             keys,
-            ["advertised-status-endpoint", "local-tidb-id", "reason", "action", "remote-tidb-id", "http-status"]
+            [
+                "advertised-status-endpoint",
+                "local-tidb-id",
+                "reason",
+                "action",
+                "remote-tidb-id",
+                "http-status"
+            ]
         );
     }
 }

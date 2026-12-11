@@ -118,9 +118,10 @@ fn run_cases(cases: &[&[StmtCase]], vector: bool, partition: bool) {
         // Go zzprobe/y01_primary_name TestPrimaryName: CreatePrimaryKey
         // checks the supplied name before replacing it with PRIMARY.
         assert_eq!(
-            query_error(&mut tk, &format!(
-                "alter table t_user add primary key {} (id)", "x".repeat(65),
-            )),
+            query_error(
+                &mut tk,
+                &format!("alter table t_user add primary key {} (id)", "x".repeat(65),)
+            ),
             (1059, "Identifier name 'PRIMARY' is too long".to_owned()),
         );
         rows(&mut tk, "alter table t_user add primary key idx_id (id)");
@@ -201,21 +202,31 @@ fn test_pause_failed_on_commit() {
     rows(&mut tk1, "create table t(id int)");
     let pause_err = Arc::new(Mutex::new(None));
     let seen = Arc::clone(&pause_err);
-    let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
-        let job = arg.downcast_mut::<Job>().unwrap();
-        if job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX
-            && job.state == tidb_model::JobState::RUNNING
-            && job.schema_state == SchemaState::WRITE_REORGANIZATION
-        {
-            let _commit =
-                tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockCommitFailedOnDDLCommand", "return(true)");
-            *seen.lock().unwrap() =
-                Some(query_error(&mut tk2.lock().unwrap(), &format!("admin pause ddl jobs {}", job.id)));
-        }
-    });
+    let _step = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |arg| {
+            let job = arg.downcast_mut::<Job>().unwrap();
+            if job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX
+                && job.state == tidb_model::JobState::RUNNING
+                && job.schema_state == SchemaState::WRITE_REORGANIZATION
+            {
+                let _commit = tidb_failpoint::enable_for_test(
+                    "github.com/pingcap/tidb/pkg/ddl/mockCommitFailedOnDDLCommand",
+                    "return(true)",
+                );
+                *seen.lock().unwrap() = Some(query_error(
+                    &mut tk2.lock().unwrap(),
+                    &format!("admin pause ddl jobs {}", job.id),
+                ));
+            }
+        },
+    );
     rows(&mut tk1, "alter table t add index (id)");
     assert_eq!(
         pause_err.lock().unwrap().clone(),
-        Some((1105, "mock commit failed on admin command on ddl jobs".to_owned()))
+        Some((
+            1105,
+            "mock commit failed on admin command on ddl jobs".to_owned()
+        ))
     );
 }

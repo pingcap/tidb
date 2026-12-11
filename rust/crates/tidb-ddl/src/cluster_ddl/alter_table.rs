@@ -81,8 +81,10 @@ pub(crate) fn alter_table_engine_attribute<S: MetaSnapshot>(
         &stored.read(),
     )
     .map_err(DdlPlanError::from_mysql_error)?;
-    tidb_ddl_build::storage_class_interval::check_storage_class_interval_compatibility(engine_attribute)
-        .map_err(DdlPlanError::from_mysql_error)?;
+    tidb_ddl_build::storage_class_interval::check_storage_class_interval_compatibility(
+        engine_attribute,
+    )
+    .map_err(DdlPlanError::from_mysql_error)?;
     let (action, schema, table, args) = (
         ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE,
         schema,
@@ -168,8 +170,12 @@ pub(crate) fn alter_index_visibility<S: MetaSnapshot>(
                 return Ok(already_satisfied(detail));
             }
         }
-        super::materialized_view::check_index_operation_materialized_view_constraints(&stored, "ALTER INDEX", false)
-            .map_err(DdlPlanError::from_mysql_error)?;
+        super::materialized_view::check_index_operation_materialized_view_constraints(
+            &stored,
+            "ALTER INDEX",
+            false,
+        )
+        .map_err(DdlPlanError::from_mysql_error)?;
         if *invisible && !multi_schema {
             super::materialized_view::check_base_table_dependent_mview_min_max_index_constraints(
                 job_context,
@@ -698,7 +704,8 @@ pub(crate) fn alter_table_ttl_info<S: MetaSnapshot>(
         }
         if ttl_info.is_none() {
             if let Some(job_interval) = job_interval {
-                tidb_ddl_build::check_ttl_job_interval(job_interval).map_err(DdlPlanError::from_mysql_error)?;
+                tidb_ddl_build::check_ttl_job_interval(job_interval)
+                    .map_err(DdlPlanError::from_mysql_error)?;
             }
         }
         (
@@ -1056,14 +1063,13 @@ pub(crate) fn alter_table_set_region_split_policy<S: MetaSnapshot>(
                 tidb_ddl_build::split_region::SplitPolicyTarget::Index(name)
             }
         };
-        let (index_name, policy) =
-            tidb_ddl_build::split_region::normalize_split_policy(
-                target,
-                option,
-                &stored,
-                &job_context.session_zone(),
-            )
-                .map_err(driver_refusal)?;
+        let (index_name, policy) = tidb_ddl_build::split_region::normalize_split_policy(
+            target,
+            option,
+            &stored,
+            &job_context.session_zone(),
+        )
+        .map_err(driver_refusal)?;
         (
             ActionType::ACTION_ALTER_TABLE_SET_REGION_SPLIT_POLICY,
             schema,
@@ -1185,12 +1191,16 @@ pub(crate) fn update_table_replica_info<S: MetaSnapshot>(
     let mut shared_policy: Option<String> = None;
 
     // Go `is.TableByID`, else `FindTableByPartitionID`.
-    let Some((database, stored)) = catalog.physical_table_info_by_id(*table_id).and_then(|stored| {
-        let database = catalog
-            .schema_name_by_table_id(stored.read().id)
-            .and_then(|name| catalog.schema_by_name(&name))?;
-        Some((database, stored))
-    }) else {
+    let Some((database, stored)) =
+        catalog
+            .physical_table_info_by_id(*table_id)
+            .and_then(|stored| {
+                let database = catalog
+                    .schema_name_by_table_id(stored.read().id)
+                    .and_then(|name| catalog.schema_by_name(&name))?;
+                Some((database, stored))
+            })
+    else {
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
                 .gen_with_stack(format!("Table which ID = {table_id} does not exist.")),
@@ -1356,9 +1366,7 @@ fn invalid_attributes_spec(error: tidb_ddl_label::LabelError) -> DdlPlanError {
 }
 
 /// Go's `*pdhttp.LabelRule` as a job persists it.
-fn label_rule_json(
-    rule: &tidb_ddl_label::Rule,
-) -> Result<serde_json::Value, DdlPlanError> {
+fn label_rule_json(rule: &tidb_ddl_label::Rule) -> Result<serde_json::Value, DdlPlanError> {
     serde_json::to_value(rule).map_err(|error| DdlPlanError::Encode(error.to_string()))
 }
 
@@ -1414,8 +1422,7 @@ fn partition_of(table: &TableInfo, physical_id: i64) -> bool {
 fn find_partition_id(table: &TableInfo, partition: &str) -> Result<i64, DdlPlanError> {
     let Some(partitioning) = table.get_partition_info() else {
         return Err(driver_refusal(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED
-                .gen_with_stack_by_args(&[]),
+            &tidb_dbterror::ERR_PARTITION_MGMT_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
         )));
     };
     let name = partition.go_to_lower();
@@ -1475,7 +1482,9 @@ fn auto_increment_service<S: MetaSnapshot>(
     kind: AutoIdKind,
     db_id: i64,
     info: &TableInfo,
-) -> Option<tidb_autoid::cluster_auto_id::SinglePointAlloc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>> {
+) -> Option<
+    tidb_autoid::cluster_auto_id::SinglePointAlloc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>,
+> {
     if kind != AutoIdKind::Increment {
         return None;
     }
@@ -1680,7 +1689,8 @@ pub(super) fn plan_persisted_alter_table_job_step(
         // re-resolves the table's and every partition's class when it names
         // one. A recalculation job (74567244061) instead moves the partitions
         // that newly cross an interval selector's time from STANDARD to IA.
-        ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE | ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL => {
+        ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE
+        | ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL => {
             let args = tidb_model::get_modify_table_engine_attribute_args(&mut active.job)
                 .map_err(|error| args_error(active, error))?
                 .ok_or_else(|| nil_args(active))?;
@@ -1688,8 +1698,9 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 active.job.type_ == ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL;
             let engine_attribute = args.read().engine_attribute.get().to_string();
             if interval_recalculation {
-                tidb_model::parse_engine_attribute_from_string(&engine_attribute)
-                    .map_err(|error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())))?;
+                tidb_model::parse_engine_attribute_from_string(&engine_attribute).map_err(
+                    |error| cancel_ddl_job(active, DdlPlanError::Encode(error.to_string())),
+                )?;
                 let skipped = if info.engine_attribute != engine_attribute {
                     Some("storage class interval recalculation skipped, engine attribute changed")
                 } else if info.mode != tidb_model::TableMode::NORMAL {
@@ -1698,7 +1709,9 @@ pub(super) fn plan_persisted_alter_table_job_step(
                     // a table alone: a log restore replays schema changes onto
                     // it at a fixed timestamp, which a newer metadata write
                     // would hide.
-                    Some("storage class interval recalculation skipped, table is not in normal mode")
+                    Some(
+                        "storage class interval recalculation skipped, table is not in normal mode",
+                    )
                 } else {
                     None
                 };
@@ -1707,7 +1720,10 @@ pub(super) fn plan_persisted_alter_table_job_step(
                         message,
                         &[
                             tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
-                            tidb_log::Field::new("table", tidb_log::Value::Str(info.name.original().to_owned())),
+                            tidb_log::Field::new(
+                                "table",
+                                tidb_log::Value::Str(info.name.original().to_owned()),
+                            ),
                         ],
                     );
                     return Ok(finish_without_version(active, &info));
@@ -1720,29 +1736,41 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 // with the owner's time. Other partitions keep their tiers, so
                 // one the rules would move out of IA, for example after the
                 // clock moved back, neither moves nor blocks the others.
-                let changes = crate::storage_class_interval_recalc::eval_storage_class_interval_changes(
-                    &info,
-                    tidb_ddl_build::storage_class_interval::storage_class_interval_now(),
-                )
-                .map_err(|error| cancel_ddl_job(active, driver_refusal(error)))?;
+                let changes =
+                    crate::storage_class_interval_recalc::eval_storage_class_interval_changes(
+                        &info,
+                        tidb_ddl_build::storage_class_interval::storage_class_interval_now(),
+                    )
+                    .map_err(|error| cancel_ddl_job(active, driver_refusal(error)))?;
                 if changes.to_ia.is_empty() {
                     tidb_ddl_logutil::ddl_logger().info(
                         "storage class interval recalculation skipped, no partition changes",
                         &[
                             tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
-                            tidb_log::Field::new("table", tidb_log::Value::Str(info.name.original().to_owned())),
+                            tidb_log::Field::new(
+                                "table",
+                                tidb_log::Value::Str(info.name.original().to_owned()),
+                            ),
                         ],
                     );
                     return Ok(finish_without_version(active, &info));
                 }
                 let partitions =
-                    crate::storage_class_interval_recalc::apply_storage_class_interval_changes(&info, &changes);
+                    crate::storage_class_interval_recalc::apply_storage_class_interval_changes(
+                        &info, &changes,
+                    );
                 tidb_ddl_logutil::ddl_logger().info(
                     "storage class interval recalculation moves partitions to IA",
                     &[
                         tidb_log::Field::new("tableID", tidb_log::Value::I64(info.id)),
-                        tidb_log::Field::new("table", tidb_log::Value::Str(info.name.original().to_owned())),
-                        tidb_log::Field::new("partitions", tidb_log::Value::Str(format!("{partitions:?}"))),
+                        tidb_log::Field::new(
+                            "table",
+                            tidb_log::Value::Str(info.name.original().to_owned()),
+                        ),
+                        tidb_log::Field::new(
+                            "partitions",
+                            tidb_log::Value::Str(format!("{partitions:?}")),
+                        ),
                     ],
                 );
             } else {
@@ -1759,8 +1787,10 @@ pub(super) fn plan_persisted_alter_table_job_step(
                     &info,
                 )
                 .map_err(|error| cancel_ddl_job(active, driver_refusal(error)))?;
-                tidb_ddl_build::storage_class_interval::check_storage_class_interval_compatibility(&engine_attribute)
-                    .map_err(|error| cancel_ddl_job(active, driver_refusal(error)))?;
+                tidb_ddl_build::storage_class_interval::check_storage_class_interval_compatibility(
+                    &engine_attribute,
+                )
+                .map_err(|error| cancel_ddl_job(active, driver_refusal(error)))?;
                 if let Some(step) = revertible_point(active) {
                     return Ok(step);
                 }
@@ -2075,7 +2105,9 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 .map_err(|error| args_error(active, error))?
                 .ok_or_else(|| nil_args(active))?;
             let reference = args.read().placement_policy_ref.clone();
-            placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(txn, active, &reference)?;
+            placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(
+                txn, active, &reference,
+            )?;
             let old_enables_placement = info.placement_policy_ref.is_some();
             info.placement_policy_ref = reference;
             let policies = load_policies(txn)?;
@@ -2116,7 +2148,9 @@ pub(super) fn plan_persisted_alter_table_job_step(
                 definition = Some(def.clone());
             });
             let definition = definition.expect("the partition was found above");
-            placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(txn, active, &reference)?;
+            placement_policy::check_placement_policy_ref_valid_and_can_non_valid_job(
+                txn, active, &reference,
+            )?;
             let policies = load_policies(txn)?;
             match tidb_placement::new_partition_bundle(&policies, &definition)
                 .map_err(|error| cancel_ddl_job(active, placement_error(error)))?
@@ -2190,9 +2224,7 @@ pub(super) fn plan_persisted_alter_table_job_step(
                     // Older PD versions without the policy API only support
                     // the default behavior.
                     match crate::ddl_affinity::set_affinity_policy_in_pd(
-                        &info,
-                        &group_ids,
-                        // Go `ast.TableAffinityPolicyAuto`.
+                        &info, &group_ids, // Go `ast.TableAffinityPolicyAuto`.
                         "auto",
                     ) {
                         Err(error) if !error.is_policy_not_supported() => {
@@ -2230,7 +2262,9 @@ pub(super) fn plan_persisted_alter_table_job_step(
             // may have changed.
             let group_ids = crate::ddl_affinity::affinity_policy_group_ids(&info, &partition_names)
                 .map_err(|error| cancel_ddl_job(active, error))?;
-            if let Err(error) = crate::ddl_affinity::set_affinity_policy_in_pd(&info, &group_ids, &policy) {
+            if let Err(error) =
+                crate::ddl_affinity::set_affinity_policy_in_pd(&info, &group_ids, &policy)
+            {
                 return Err(if error.is_retryable() {
                     error.into_step_error()
                 } else {
@@ -2499,7 +2533,10 @@ pub(super) fn cleanup_alter_table_affinity_groups_after_commit(job: &mut tidb_mo
         .map(|info| info.read().clone_like_go());
     let args = tidb_model::get_alter_table_affinity_args(job);
     let (Some(new_info), Ok(Some(args))) = (new_info, &args) else {
-        let error = args.err().map(|error| error.to_string()).unwrap_or_default();
+        let error = args
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
         tidb_ddl_logutil::ddl_logger().warn(
             "failed to get alter table affinity args for post-commit affinity cleanup",
             &[
@@ -2528,7 +2565,9 @@ pub(super) fn cleanup_alter_table_affinity_groups_after_commit(job: &mut tidb_mo
         partition: new_info.partition.clone(),
         ..TableInfo::default()
     };
-    if let Err(error) = crate::ddl_affinity::delete_table_affinity_groups_with_timeout(&old_info, None) {
+    if let Err(error) =
+        crate::ddl_affinity::delete_table_affinity_groups_with_timeout(&old_info, None)
+    {
         tidb_ddl_logutil::ddl_logger().warn(
             "failed to delete old affinity groups from PD",
             &[

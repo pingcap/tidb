@@ -15,18 +15,17 @@
 //! Ordered-scan estimates using the distribution of a correlated filter
 //! column, from `pkg/planner/cardinality/cross_estimation.go`.
 
+use crate::row_count_estimator::IndexEstimationPins;
 use crate::row_count_estimator::{
-    ColumnRange, EstimatorOptions, get_index_row_count,
-    get_row_count_by_column_ranges,
+    get_index_row_count, get_row_count_by_column_ranges, ColumnRange, EstimatorOptions,
 };
-use tidb_planner_property::stats_info::HistCollExt as _;
-use tidb_ranger::types::Range;
-use tidb_planner_property::stats_info::HistColl;
-use tidb_datatype::Datum;
 use tidb_charset::Collation;
+use tidb_datatype::Datum;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
-use crate::row_count_estimator::IndexEstimationPins;
+use tidb_planner_property::stats_info::HistColl;
+use tidb_planner_property::stats_info::HistCollExt as _;
+use tidb_ranger::types::Range;
 
 /// Session controls for Go's correlation-adjusted scan estimates.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -279,8 +278,15 @@ fn estimate_correlation_range(
         let handle = pins.pin(stats, index_id, None);
         let guards = pins.read();
         let context = guards.stats(handle);
-        let estimate =
-            get_index_row_count(&context, &[], &[], std::slice::from_ref(range), &options, &|_| {}).ok()?;
+        let estimate = get_index_row_count(
+            &context,
+            &[],
+            &[],
+            std::slice::from_ref(range),
+            &options,
+            &|_| {},
+        )
+        .ok()?;
         return Some(estimate.est);
     }
     let low = range.low_val.first()?.clone();
@@ -332,18 +338,17 @@ mod tests {
     }
 
     use super::{
-        CountedRange, EstimatorOptions, convert_range_from_expected_cnt,
-        cross_estimate_row_count,
+        convert_range_from_expected_cnt, cross_estimate_row_count, CountedRange, EstimatorOptions,
     };
-    use tidb_ranger::types::Range;
-    use tidb_planner_property::stats_info::HistColl;
     use std::sync::Arc;
+    use tidb_charset::Collation;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_charset::Collation;
     use tidb_expr::column::Column;
     use tidb_expr::constant::Constant;
     use tidb_expr::expression::Expression;
     use tidb_expr::scalar_function::ScalarFunction;
+    use tidb_planner_property::stats_info::HistColl;
+    use tidb_ranger::types::Range;
     use tidb_stats::histogram::Histogram;
 
     fn counted(
@@ -430,29 +435,37 @@ use tidb_charset::Collation;
                 Expression::Column(column.clone()),
                 Expression::Constant(Constant::new(Datum::Int(50), field_type)),
             ],
-        ).unwrap();
-        let stats = loaded_hist_coll_for_test(false, 100, 0, [(
-            7,
-            tidb_stats::column::Column {
-                histogram: Histogram {
-                    id: 7,
-                    ndv: 100,
-                    correlation: 0.95,
-                    buckets: vec![tidb_stats::Bucket {
-                        count: 100,
-                        repeat: 1,
+        )
+        .unwrap();
+        let stats = loaded_hist_coll_for_test(
+            false,
+            100,
+            0,
+            [(
+                7,
+                tidb_stats::column::Column {
+                    histogram: Histogram {
+                        id: 7,
                         ndv: 100,
-                        lower_bound: Datum::Int(1),
-                        upper_bound: Datum::Int(100),
-                    }].into(),
-                    ..Histogram::default()
+                        correlation: 0.95,
+                        buckets: vec![tidb_stats::Bucket {
+                            count: 100,
+                            repeat: 1,
+                            ndv: 100,
+                            lower_bound: Datum::Int(1),
+                            upper_bound: Datum::Int(100),
+                        }]
+                        .into(),
+                        ..Histogram::default()
+                    },
+                    top_n: None,
+                    cmsketch: None,
+                    stats_version: 2,
+                    ..Default::default()
                 },
-                top_n: None,
-                cmsketch: None,
-                stats_version: 2,
-                ..Default::default()
-            },
-        )], []);
+            )],
+            [],
+        );
         (stats, column, vec![filter])
     }
 
@@ -496,18 +509,21 @@ use tidb_charset::Collation;
     fn table_cross_estimate_scales_for_filters_left_after_column_detachment() {
         let (stats, column, mut filters) = correlated_fixture();
         let other = Column::new(8, tidb_datatype::FieldType::new(FieldTypeCode::LongLong));
-        filters.push(tidb_expr::new_function_base(
-            &tidb_exprctx::NoColumns,
-            "eq",
-            FieldType::new(FieldTypeCode::LongLong),
-            vec![
-                Expression::Column(other),
-                Expression::Constant(Constant::new(
-                    Datum::Int(1),
-                    FieldType::new(FieldTypeCode::LongLong),
-                )),
-            ],
-        ).unwrap());
+        filters.push(
+            tidb_expr::new_function_base(
+                &tidb_exprctx::NoColumns,
+                "eq",
+                FieldType::new(FieldTypeCode::LongLong),
+                vec![
+                    Expression::Column(other),
+                    Expression::Constant(Constant::new(
+                        Datum::Int(1),
+                        FieldType::new(FieldTypeCode::LongLong),
+                    )),
+                ],
+            )
+            .unwrap(),
+        );
         let without_residual = cross_estimate_row_count(
             &stats,
             &stats,
@@ -573,7 +589,8 @@ use tidb_charset::Collation;
                     ndv: 100,
                     lower_bound: Datum::Bytes(b"a".to_vec()),
                     upper_bound: Datum::Bytes(b"z".to_vec()),
-                }].into(),
+                }]
+                .into(),
                 ..Histogram::default()
             },
             top_n: None,

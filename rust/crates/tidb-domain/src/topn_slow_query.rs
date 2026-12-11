@@ -293,7 +293,9 @@ impl TopNSlowQueries {
                     .chain(self.internal.data.iter())
                     .map(Box::as_ref)
                     .collect();
-                go_sort_func_by(&mut merged, |left, right| left.duration.cmp(&right.duration));
+                go_sort_func_by(&mut merged, |left, right| {
+                    left.duration.cmp(&right.duration)
+                });
                 merged.into_iter().rev().take(count).cloned().collect()
             }
         }

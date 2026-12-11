@@ -33,5 +33,6 @@ fn masking_policy_rename_table_without_a_policy_renames_and_reads_back() {
 
     // Verify no error and table works.
     tk.must_query("select c from new_table").check(["secret"]);
-    tk.must_query("select count(*) from mysql.tidb_masking_policy").check(["0"]);
+    tk.must_query("select count(*) from mysql.tidb_masking_policy")
+        .check(["0"]);
 }

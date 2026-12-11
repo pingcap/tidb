@@ -17,9 +17,8 @@
 //! whose equivalent here is the test runner itself).
 
 use tidb_parser::util_parser::{
-    any_char, any_punct, digit, get_default_db,
-    is_punct_byte, is_space_byte, number, one_char, restore_with_default_db,
-    simple_cases, space, space0, ErrPatternNotMatch,
+    any_char, any_punct, digit, get_default_db, is_punct_byte, is_space_byte, number, one_char,
+    restore_with_default_db, simple_cases, space, space0, ErrPatternNotMatch,
 };
 
 // Go `TestSimpleCases` (pkg/util/parser/ast_test.go:26).
@@ -193,7 +192,10 @@ fn get_default_db_checks_lock_and_delete_target_paths() {
         ("select * from db.t for update of db.t", ""),
         ("delete t from db.t join db.u on t.id=u.id", "MixedDb"),
         ("delete db.t from db.t join db.u on t.id=u.id", ""),
-        ("explain delete t from db.t join db.u on t.id=u.id", "MixedDb"),
+        (
+            "explain delete t from db.t join db.u on t.id=u.id",
+            "MixedDb",
+        ),
         (
             "select * from db.t where a in (select a from db.u for update of u)",
             "MixedDb",

@@ -1257,7 +1257,10 @@ pub struct CreateAffinityGroupInput {
     pub ranges: Vec<AffinityGroupKeyRange>,
     /// Go `InheritPolicyFrom`: a group whose balance policy the new group
     /// takes.
-    #[serde(rename = "inherit_policy_from", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "inherit_policy_from",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub inherit_policy_from: String,
 }
 

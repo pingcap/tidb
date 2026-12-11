@@ -28,23 +28,23 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, bounded};
+use crossbeam_channel::{bounded, Receiver};
 
 use tidb_timer::client::{new_default_timer_client, with_set_summary_data, with_set_watermark};
 use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
 use tidb_timer::hook::{Hook, PreSchedEventResult};
 use tidb_timer::mem_store::new_memory_timer_store;
-use tidb_timer_runtime::worker::{
-    new_hook_worker, new_hook_worker_with_retry, new_rendezvous_resp_channel, HookFn, HookWorker,
-    TriggerEventRequest, TriggerEventResponse, WORKER_EVENT_DEFAULT_RETRY_INTERVAL,
-};
-use tidb_timer_runtime::WaitGroup;
 use tidb_timer::store::{Context, OptionalVal, TimerStore, TimerUpdate};
 use tidb_timer::timer::{
     EventExtra, ManualRequest, SchedEventStatus, SchedPolicyType, TimerRecord, TimerSpec,
 };
 use tidb_timer::uuid::new_uuid_hex;
 use tidb_timer::TimerClient;
+use tidb_timer_runtime::worker::{
+    new_hook_worker, new_hook_worker_with_retry, new_rendezvous_resp_channel, HookFn, HookWorker,
+    TriggerEventRequest, TriggerEventResponse, WORKER_EVENT_DEFAULT_RETRY_INTERVAL,
+};
+use tidb_timer_runtime::WaitGroup;
 
 use common::{MockHook, MockStoreCore, Outcome};
 

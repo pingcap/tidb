@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `br/pkg/stream`, the part TiDB runs: appending a migration to a log
 //! backup storage, as the PITR collector of a SQL `RESTORE` does. The log
 //! restore, truncation and compaction halves run in the `br` command and

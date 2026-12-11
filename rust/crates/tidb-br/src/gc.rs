@@ -59,11 +59,20 @@ impl BrServiceSafePoint {
     pub fn log_fields(&self) -> Vec<Field> {
         let physical = crate::pdclient::extract_physical(self.backup_ts);
         let backup_time = chrono::DateTime::from_timestamp_millis(physical)
-            .map(|t| t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S%.3f %z %Z").to_string())
+            .map(|t| {
+                t.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S%.3f %z %Z")
+                    .to_string()
+            })
             .unwrap_or_default();
         vec![
             Field::new("ID", Value::Str(self.id.clone())),
-            Field::new("TTL", Value::Str(tidb_model::go_duration::format_go_duration(self.ttl * 1_000_000_000))),
+            Field::new(
+                "TTL",
+                Value::Str(tidb_model::go_duration::format_go_duration(
+                    self.ttl * 1_000_000_000,
+                )),
+            ),
             Field::new("BackupTime", Value::Str(backup_time)),
             Field::new("BackupTS", Value::U64(self.backup_ts)),
         ]
@@ -108,7 +117,10 @@ pub fn new_manager(pd_client: Arc<dyn PdClient>, keyspace_id: u32) -> Arc<dyn Ma
     if keyspace_id == NULLSPACE_ID {
         Arc::new(GlobalManager { pd_client })
     } else {
-        Arc::new(KeyspaceManager { pd_client, keyspace_id })
+        Arc::new(KeyspaceManager {
+            pd_client,
+            keyspace_id,
+        })
     }
 }
 
@@ -124,17 +136,25 @@ impl Manager for GlobalManager {
 
     fn set_service_safe_point(&self, ctx: &Context, sp: &BrServiceSafePoint) -> Result<()> {
         tidb_log::debug("update PD safePoint limit with TTL", &sp.log_fields());
-        let res = self.pd_client.update_service_gc_safe_point(ctx, &sp.id, sp.ttl, sp.backup_ts.wrapping_sub(1));
+        let res = self.pd_client.update_service_gc_safe_point(
+            ctx,
+            &sp.id,
+            sp.ttl,
+            sp.backup_ts.wrapping_sub(1),
+        );
         if res.is_ok() {
             // Integration tests use this to distinguish global vs keyspace GC protection.
-            tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/gc/hint-gc-global-set-safepoint", |v| {
-                if let Some(sig_file) = v.as_string() {
-                    // Write the service ID so the test can match PD output precisely.
-                    write_signal_file(&sig_file, &sp.id);
-                }
-                // Provide a small observation window for test scripts.
-                std::thread::sleep(Duration::from_secs(3));
-            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/br/pkg/gc/hint-gc-global-set-safepoint",
+                |v| {
+                    if let Some(sig_file) = v.as_string() {
+                        // Write the service ID so the test can match PD output precisely.
+                        write_signal_file(&sig_file, &sp.id);
+                    }
+                    // Provide a small observation window for test scripts.
+                    std::thread::sleep(Duration::from_secs(3));
+                },
+            );
         }
         let last = *res.as_ref().unwrap_or(&0);
         if last > sp.backup_ts.wrapping_sub(1) && sp.ttl > 0 {
@@ -147,13 +167,18 @@ impl Manager for GlobalManager {
 
     fn delete_service_safe_point(&self, ctx: &Context, sp: &BrServiceSafePoint) -> Result<()> {
         // Setting TTL to 0 effectively removes the service safe point
-        let res = self.pd_client.update_service_gc_safe_point(ctx, &sp.id, 0, 0);
+        let res = self
+            .pd_client
+            .update_service_gc_safe_point(ctx, &sp.id, 0, 0);
         if res.is_ok() {
-            tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/gc/hint-gc-global-delete-safepoint", |v| {
-                if let Some(sig_file) = v.as_string() {
-                    write_signal_file(&sig_file, &sp.id);
-                }
-            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/br/pkg/gc/hint-gc-global-delete-safepoint",
+                |v| {
+                    if let Some(sig_file) = v.as_string() {
+                        write_signal_file(&sig_file, &sp.id);
+                    }
+                },
+            );
         }
         res.map(|_| ())
     }
@@ -165,7 +190,10 @@ fn write_signal_file(sig_file: &str, content: &str) {
     if let Err(e) = std::fs::write(sig_file, content) {
         tidb_log::warn(
             "failed to write failpoint signal file",
-            &[Field::new("error", Value::Str(e.to_string())), Field::new("file", Value::Str(sig_file.to_owned()))],
+            &[
+                Field::new("error", Value::Str(e.to_string())),
+                Field::new("file", Value::Str(sig_file.to_owned())),
+            ],
         );
     }
 }
@@ -178,11 +206,15 @@ struct KeyspaceManager {
 
 impl Manager for KeyspaceManager {
     fn get_gc_safe_point(&self, ctx: &Context) -> Result<u64> {
-        self.pd_client.get_keyspace_gc_safe_point(ctx, self.keyspace_id)
+        self.pd_client
+            .get_keyspace_gc_safe_point(ctx, self.keyspace_id)
     }
 
     fn set_service_safe_point(&self, ctx: &Context, sp: &BrServiceSafePoint) -> Result<()> {
-        let mut fields = vec![Field::new("keyspaceID", Value::U64(u64::from(self.keyspace_id)))];
+        let mut fields = vec![Field::new(
+            "keyspaceID",
+            Value::U64(u64::from(self.keyspace_id)),
+        )];
         fields.extend(sp.log_fields());
         tidb_log::debug("set keyspace GC barrier", &fields);
         if sp.ttl <= 0 {
@@ -196,14 +228,20 @@ impl Manager for KeyspaceManager {
             Duration::from_secs(sp.ttl as u64),
         )?;
         // Integration tests use this to distinguish global vs keyspace GC protection.
-        tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/gc/hint-gc-keyspace-set-barrier", |v| {
-            if let Some(sig_file) = v.as_string() {
-                // Include keyspaceID so the test can sanity-check scope if needed.
-                write_signal_file(&sig_file, &format!("keyspace={}\nid={}\n", self.keyspace_id, sp.id));
-            }
-            // Provide a small observation window for test scripts.
-            std::thread::sleep(Duration::from_secs(3));
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/br/pkg/gc/hint-gc-keyspace-set-barrier",
+            |v| {
+                if let Some(sig_file) = v.as_string() {
+                    // Include keyspaceID so the test can sanity-check scope if needed.
+                    write_signal_file(
+                        &sig_file,
+                        &format!("keyspace={}\nid={}\n", self.keyspace_id, sp.id),
+                    );
+                }
+                // Provide a small observation window for test scripts.
+                std::thread::sleep(Duration::from_secs(3));
+            },
+        );
         tidb_log::debug(
             "set keyspace GC barrier succeeded",
             &[
@@ -217,12 +255,19 @@ impl Manager for KeyspaceManager {
     }
 
     fn delete_service_safe_point(&self, ctx: &Context, sp: &BrServiceSafePoint) -> Result<()> {
-        self.pd_client.delete_gc_barrier(ctx, self.keyspace_id, &sp.id)?;
-        tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/gc/hint-gc-keyspace-delete-barrier", |v| {
-            if let Some(sig_file) = v.as_string() {
-                write_signal_file(&sig_file, &format!("keyspace={}\nid={}\n", self.keyspace_id, sp.id));
-            }
-        });
+        self.pd_client
+            .delete_gc_barrier(ctx, self.keyspace_id, &sp.id)?;
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/br/pkg/gc/hint-gc-keyspace-delete-barrier",
+            |v| {
+                if let Some(sig_file) = v.as_string() {
+                    write_signal_file(
+                        &sig_file,
+                        &format!("keyspace={}\nid={}\n", self.keyspace_id, sp.id),
+                    );
+                }
+            },
+        );
         tidb_log::debug(
             "deleted keyspace GC barrier",
             &[
@@ -243,7 +288,10 @@ pub fn check_gc_safe_point(ctx: &Context, mgr: &dyn Manager, ts: u64) -> Result<
     let safe_point = match mgr.get_gc_safe_point(ctx) {
         Ok(sp) => sp,
         Err(err) => {
-            tidb_log::warn("fail to get GC safe point", &[Field::new("error", Value::Str(err.to_string()))]);
+            tidb_log::warn(
+                "fail to get GC safe point",
+                &[Field::new("error", Value::Str(err.to_string()))],
+            );
             return Ok(());
         }
     };
@@ -270,11 +318,15 @@ pub fn start_service_safe_point_keeper(
     mgr: Arc<dyn Manager>,
 ) -> Result<std::thread::JoinHandle<Option<errors::Error>>> {
     if sp.id.is_empty() || sp.ttl <= 0 {
-        return Err(errors::annotatef(&ERR_INVALID_ARGUMENT, format!("invalid service safe point {sp}")));
+        return Err(errors::annotatef(
+            &ERR_INVALID_ARGUMENT,
+            format!("invalid service safe point {sp}"),
+        ));
     }
     check_gc_safe_point(ctx, mgr.as_ref(), sp.backup_ts)?;
     mgr.set_service_safe_point(ctx, &sp)?;
-    let update_gap = Duration::from_secs(sp.ttl as u64) / PRE_UPDATE_SERVICE_SAFE_POINT_FACTOR as u32;
+    let update_gap =
+        Duration::from_secs(sp.ttl as u64) / PRE_UPDATE_SERVICE_SAFE_POINT_FACTOR as u32;
     let ctx = ctx.clone();
     std::thread::Builder::new()
         .name("br-gc-keeper".into())

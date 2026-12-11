@@ -36,7 +36,9 @@ fn unknown(message: impl Into<String>) -> DriverError {
 
 /// Go `time.DateTime`, in the session's time zone.
 fn format_date_time(time: DateTime<Utc>, location: &tidb_datatype::SessionTimeZone) -> String {
-    time.with_timezone(location).format("%Y-%m-%d %H:%M:%S").to_string()
+    time.with_timezone(location)
+        .format("%Y-%m-%d %H:%M:%S")
+        .to_string()
 }
 
 impl Session {
@@ -62,13 +64,19 @@ impl Session {
     }
 
     /// Go `infoschema.GetClusterServerInfo(e.Ctx())`.
-    fn calibrate_cluster_info(&mut self) -> Result<Vec<tidb_domain::cluster_topology::ClusterServer>, DriverError> {
+    fn calibrate_cluster_info(
+        &mut self,
+    ) -> Result<Vec<tidb_domain::cluster_topology::ClusterServer>, DriverError> {
         let mut warnings = Vec::new();
-        calibrate::get_cluster_server_info(self.cluster_topology.as_deref(), &mut warnings).map_err(unknown)
+        calibrate::get_cluster_server_info(self.cluster_topology.as_deref(), &mut warnings)
+            .map_err(unknown)
     }
 
     /// Go `staticCalibrate`.
-    fn static_calibrate(&mut self, stmt: &tidb_ast::CalibrateResourceStmt) -> Result<u64, DriverError> {
+    fn static_calibrate(
+        &mut self,
+        stmt: &tidb_ast::CalibrateResourceStmt,
+    ) -> Result<u64, DriverError> {
         let resource_group_ctl = self
             .domain_services()
             .and_then(|services| services.domain.upgrade())
@@ -82,7 +90,10 @@ impl Session {
 
     /// Go `dynamicCalibrate`: the TiDB and the TiFlash estimates of the
     /// window together; one of them failing is no quota of its own.
-    fn dynamic_calibrate(&mut self, stmt: &tidb_ast::CalibrateResourceStmt) -> Result<u64, DriverError> {
+    fn dynamic_calibrate(
+        &mut self,
+        stmt: &tidb_ast::CalibrateResourceStmt,
+    ) -> Result<u64, DriverError> {
         let (start_ts, end_ts) = self.parse_calibrate_duration(&stmt.options)?;
         let cluster_info = self.calibrate_cluster_info()?;
         let tidb_quota = self.get_tidb_quota(&cluster_info, start_ts, end_ts);
@@ -112,8 +123,16 @@ impl Session {
         let rus = self.get_ru_per_sec("resource_manager_resource_unit", &start_time, &end_time)?;
         let tikv_cpus = self.get_component_cpu_usage_per_sec("tikv", &start_time, &end_time)?;
         let tidb_cpus = self.get_component_cpu_usage_per_sec("tidb", &start_time, &end_time)?;
-        calibrate::get_tidb_quota(rus, tikv_cpus, tidb_cpus, total_kv_cpu_quota, total_tidb_cpu, start_ts, end_ts)
-            .map_err(unknown)
+        calibrate::get_tidb_quota(
+            rus,
+            tikv_cpus,
+            tidb_cpus,
+            total_kv_cpu_quota,
+            total_tidb_cpu,
+            start_ts,
+            end_ts,
+        )
+        .map_err(unknown)
     }
 
     /// Go `getTiFlashQuota`.
@@ -132,13 +151,22 @@ impl Session {
         // Go `getTiFlashCPUUsagePerSec`.
         let query = format!("SELECT time, sum(value) FROM METRICS_SCHEMA.tiflash_process_cpu_usage where time >= '{start_time}' and time <= '{end_time}' and job = 'tiflash' GROUP BY time ORDER BY time asc");
         let tiflash_cpus = self.get_values_from_metrics(&query)?;
-        let tiflash_rus =
-            self.get_ru_per_sec("tiflash_resource_manager_resource_unit", &start_time, &end_time)?;
-        calibrate::get_tiflash_quota(tiflash_rus, tiflash_cpus, total_tiflash_logical_cores).map_err(unknown)
+        let tiflash_rus = self.get_ru_per_sec(
+            "tiflash_resource_manager_resource_unit",
+            &start_time,
+            &end_time,
+        )?;
+        calibrate::get_tiflash_quota(tiflash_rus, tiflash_cpus, total_tiflash_logical_cores)
+            .map_err(unknown)
     }
 
     /// Go `getRUPerSec` and `getTiFlashRUPerSec`.
-    fn get_ru_per_sec(&mut self, table: &str, start_time: &str, end_time: &str) -> Result<TimeSeriesValues, DriverError> {
+    fn get_ru_per_sec(
+        &mut self,
+        table: &str,
+        start_time: &str,
+        end_time: &str,
+    ) -> Result<TimeSeriesValues, DriverError> {
         let query = format!("SELECT time, value FROM METRICS_SCHEMA.{table} where time >= '{start_time}' and time <= '{end_time}' ORDER BY time asc");
         self.get_values_from_metrics(&query)
     }
@@ -158,7 +186,8 @@ impl Session {
     /// (`ExecOptionUseCurSession`), a row whose time is no instant of the
     /// session's zone left out.
     fn get_values_from_metrics(&mut self, query: &str) -> Result<TimeSeriesValues, DriverError> {
-        let stmt = tidb_parser::parse(query).map_err(|error| unknown(error.compatibility_message(query)))?;
+        let stmt = tidb_parser::parse(query)
+            .map_err(|error| unknown(error.compatibility_message(query)))?;
         let StmtOutput::Rows { rows, .. } = self.execute_statement_owned(stmt, query)? else {
             return Ok(TimeSeriesValues::default());
         };
@@ -175,7 +204,10 @@ impl Session {
                 Datum::Real(val) => *val,
                 _ => 0.0,
             };
-            vals.push(TimePointValue { tp: tp.with_timezone(&Utc), val });
+            vals.push(TimePointValue {
+                tp: tp.with_timezone(&Utc),
+                val,
+            });
         }
         Ok(TimeSeriesValues::new(vals))
     }
@@ -184,13 +216,20 @@ impl Session {
     fn parse_ts_expr(&mut self, ts_expr: &tidb_ast::Expr) -> Result<DateTime<Utc>, DriverError> {
         let ts = self.calculate_as_of_ts_expr(ts_expr)?;
         // Go `oracle.GetTimeFromTS`.
-        Ok(DateTime::from_timestamp_millis(tikv_client::oracle::extract_physical(ts)).unwrap_or_default())
+        Ok(
+            DateTime::from_timestamp_millis(tikv_client::oracle::extract_physical(ts))
+                .unwrap_or_default(),
+        )
     }
 
     /// [`Self::parse_ts_expr`] of a `DATE_ADD` / `DATE_SUB` call. `DURATION
     /// <expr>` has no unit, which no SQL text can say: the call's date and
     /// interval are evaluated and `types.ParseDurationValue` refuses the unit.
-    fn parse_date_arith_ts(&mut self, call: &tidb_ast::Expr, unit: &str) -> Result<DateTime<Utc>, DriverError> {
+    fn parse_date_arith_ts(
+        &mut self,
+        call: &tidb_ast::Expr,
+        unit: &str,
+    ) -> Result<DateTime<Utc>, DriverError> {
         if !unit.is_empty() {
             return self.parse_ts_expr(call);
         }
@@ -236,14 +275,17 @@ impl Session {
         }
         for op in options {
             let (value, unit) = match op {
-                CalibrateResourceOption::StartTime(_) | CalibrateResourceOption::EndTime(_) => continue,
+                CalibrateResourceOption::StartTime(_) | CalibrateResourceOption::EndTime(_) => {
+                    continue
+                }
                 // string duration
                 CalibrateResourceOption::DurationString(value) => {
-                    let nanos =
-                        tidb_parser::parse_config_duration(value).map_err(|error| unknown(error.to_string()))?;
+                    let nanos = tidb_parser::parse_config_duration(value)
+                        .map_err(|error| unknown(error.to_string()))?;
                     let dur = Duration::nanoseconds(nanos);
                     // If startTime is not set, startTime will be now() - duration.
-                    let start = *start_time.get_or_insert_with(|| end_time.unwrap_or_else(Utc::now) - dur);
+                    let start =
+                        *start_time.get_or_insert_with(|| end_time.unwrap_or_else(Utc::now) - dur);
                     // If endTime is set, duration will be ignored.
                     end_time.get_or_insert(start + dur);
                     continue;
@@ -256,7 +298,10 @@ impl Session {
                 name: name.to_owned(),
                 args: vec![
                     date,
-                    tidb_ast::Expr::Interval { value: Box::new(value.clone()), unit: unit.to_owned() },
+                    tidb_ast::Expr::Interval {
+                        value: Box::new(value.clone()),
+                        unit: unit.to_owned(),
+                    },
                 ],
                 origin_position: 0,
             };
@@ -264,13 +309,14 @@ impl Session {
             let from_time_expr = match start_time_expr.take() {
                 Some(expr) => expr,
                 None => {
-                    let to_time_expr = end_time_expr.clone().filter(|_| end_time.is_some()).unwrap_or_else(|| {
-                        tidb_ast::Expr::Func {
+                    let to_time_expr = end_time_expr
+                        .clone()
+                        .filter(|_| end_time.is_some())
+                        .unwrap_or_else(|| tidb_ast::Expr::Func {
                             name: "CURRENT_TIMESTAMP".to_owned(),
                             args: Vec::new(),
                             origin_position: 0,
-                        }
-                    });
+                        });
                     let expr = date_arith("DATE_SUB", to_time_expr);
                     start_time = Some(self.parse_date_arith_ts(&expr, unit)?);
                     expr
@@ -278,7 +324,11 @@ impl Session {
             };
             // If endTime is set, duration will be ignored.
             if end_time.is_none() {
-                end_time = Some(self.parse_date_arith_ts(&date_arith("DATE_ADD", from_time_expr.clone()), unit)?);
+                end_time =
+                    Some(self.parse_date_arith_ts(
+                        &date_arith("DATE_ADD", from_time_expr.clone()),
+                        unit,
+                    )?);
             }
             start_time_expr = Some(from_time_expr);
         }

@@ -39,13 +39,19 @@ impl Session {
     }
 
     /// Go `AddExecutor.Next`: the watch's ID in `WATCH_ID`.
-    pub(crate) fn add_query_watch(&mut self, stmt: &tidb_ast::AddQueryWatchStmt) -> Result<StmtOutput, DriverError> {
+    pub(crate) fn add_query_watch(
+        &mut self,
+        stmt: &tidb_ast::AddQueryWatchStmt,
+    ) -> Result<StmtOutput, DriverError> {
         let manager = self.runaway_manager()?;
         let mut record = self.from_query_watch_option_list(&stmt.options)?;
         validate_watch_record(&mut record, manager.resource_group_ctl.as_ref())?;
         let id = manager.add_runaway_watch(&record).map_err(unknown)?;
         Ok(StmtOutput::Rows {
-            columns: vec![("WATCH_ID".to_owned(), FieldType::new(FieldTypeCode::LongLong))],
+            columns: vec![(
+                "WATCH_ID".to_owned(),
+                FieldType::new(FieldTypeCode::LongLong),
+            )],
             rows: vec![vec![Datum::UInt(id)]],
         })
     }
@@ -73,7 +79,10 @@ impl Session {
     fn eval_watch_string(&mut self, expr: &tidb_ast::Expr) -> Result<Option<String>, DriverError> {
         match self.eval_value(expr)? {
             Datum::Null => Ok(None),
-            datum => datum.sql_string().map(Some).map_err(|error| unknown(error.to_string())),
+            datum => datum
+                .sql_string()
+                .map(Some)
+                .map_err(|error| unknown(error.to_string())),
         }
     }
 
@@ -95,9 +104,15 @@ impl Session {
             }
             tidb_ast::QueryWatchOption::Action(action) => {
                 (record.action, record.switch_group_name) = match action {
-                    tidb_ast::ResourceGroupRunawayAction::DryRun => (rmpb::RunawayAction::DryRun, String::new()),
-                    tidb_ast::ResourceGroupRunawayAction::Cooldown => (rmpb::RunawayAction::CoolDown, String::new()),
-                    tidb_ast::ResourceGroupRunawayAction::Kill => (rmpb::RunawayAction::Kill, String::new()),
+                    tidb_ast::ResourceGroupRunawayAction::DryRun => {
+                        (rmpb::RunawayAction::DryRun, String::new())
+                    }
+                    tidb_ast::ResourceGroupRunawayAction::Cooldown => {
+                        (rmpb::RunawayAction::CoolDown, String::new())
+                    }
+                    tidb_ast::ResourceGroupRunawayAction::Kill => {
+                        (rmpb::RunawayAction::Kill, String::new())
+                    }
                     tidb_ast::ResourceGroupRunawayAction::SwitchGroup(name) => {
                         (rmpb::RunawayAction::SwitchGroup, name.clone())
                     }
@@ -128,7 +143,8 @@ impl Session {
                             tidb_parser::normalize_digest(&sql).1.as_str().to_owned()
                         }
                         tidb_ast::RunawayWatchType::Plan => self.plan_digest_of(&sql)?,
-                        tidb_ast::RunawayWatchType::None | tidb_ast::RunawayWatchType::Unknown(_) => {
+                        tidb_ast::RunawayWatchType::None
+                        | tidb_ast::RunawayWatchType::Unknown(_) => {
                             return Err(unknown("watch type must be specified"))
                         }
                     };
@@ -152,7 +168,9 @@ impl Session {
             .domain_services()
             .and_then(|services| services.domain.upgrade())
             .ok_or_else(|| unknown("no system session to explain the statement"))?;
-        let mut session = domain.open_system_session().map_err(|error| unknown(error.error_string()))?;
+        let mut session = domain
+            .open_system_session()
+            .map_err(|error| unknown(error.error_string()))?;
         session.run(&format!("explain {sql}"))?;
         let digest = session
             .process_plan_info
@@ -167,22 +185,33 @@ impl Session {
     }
 
     /// Go `ExecDropQueryWatch`.
-    pub(crate) fn drop_query_watch(&mut self, stmt: &tidb_ast::DropQueryWatchStmt) -> Result<(), DriverError> {
+    pub(crate) fn drop_query_watch(
+        &mut self,
+        stmt: &tidb_ast::DropQueryWatchStmt,
+    ) -> Result<(), DriverError> {
         let manager = self.runaway_manager()?;
         match &stmt.target {
-            tidb_ast::QueryWatchRemoveTarget::ResourceGroup(name) => {
-                manager.remove_runaway_resource_group_watch(name).map_err(unknown)
-            }
+            tidb_ast::QueryWatchRemoveTarget::ResourceGroup(name) => manager
+                .remove_runaway_resource_group_watch(name)
+                .map_err(unknown),
             tidb_ast::QueryWatchRemoveTarget::ResourceGroupExpr(expr) => {
                 let tidb_ast::Expr::UserVar(name) = expr else {
                     return Err(unknown("invalid group name variable"));
                 };
-                match self.user_vars.get_user_var_val(name).map(|value| value.sql_string()) {
-                    Some(Ok(group_name)) => manager.remove_runaway_resource_group_watch(&group_name).map_err(unknown),
+                match self
+                    .user_vars
+                    .get_user_var_val(name)
+                    .map(|value| value.sql_string())
+                {
+                    Some(Ok(group_name)) => manager
+                        .remove_runaway_resource_group_watch(&group_name)
+                        .map_err(unknown),
                     _ => Err(unknown("invalid group name variable")),
                 }
             }
-            tidb_ast::QueryWatchRemoveTarget::Id(id) => manager.remove_runaway_watch(*id).map_err(unknown),
+            tidb_ast::QueryWatchRemoveTarget::Id(id) => {
+                manager.remove_runaway_watch(*id).map_err(unknown)
+            }
         }
     }
 }
@@ -196,12 +225,15 @@ fn validate_watch_record(
     if record.resource_group_name.is_empty() {
         record.resource_group_name = tidb_model::DEFAULT_RESOURCE_GROUP_NAME.to_owned();
     }
-    let rg = client.get_resource_group(&record.resource_group_name).map_err(unknown)?.ok_or_else(|| {
-        DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_RESOURCE_GROUP_NOT_EXISTS
-                .gen_with_stack_by_args(&[record.resource_group_name.clone().into()]),
-        )
-    })?;
+    let rg = client
+        .get_resource_group(&record.resource_group_name)
+        .map_err(unknown)?
+        .ok_or_else(|| {
+            DriverError::from(
+                tidb_infoschema::infoschema_errors::ERR_RESOURCE_GROUP_NOT_EXISTS
+                    .gen_with_stack_by_args(&[record.resource_group_name.clone().into()]),
+            )
+        })?;
     if record.action == rmpb::RunawayAction::NoneAction {
         let Some(settings) = rg.runaway_settings else {
             return Err(unknown(format!(
@@ -209,7 +241,8 @@ fn validate_watch_record(
                 record.resource_group_name
             )));
         };
-        record.action = rmpb::RunawayAction::try_from(settings.action).unwrap_or(rmpb::RunawayAction::NoneAction);
+        record.action = rmpb::RunawayAction::try_from(settings.action)
+            .unwrap_or(rmpb::RunawayAction::NoneAction);
         record.switch_group_name = settings.switch_group_name;
     }
     if record.watch == rmpb::RunawayWatchType::NoneWatch {
@@ -225,7 +258,8 @@ pub(crate) struct RunawayWatchesRetriever(pub(crate) Option<std::sync::Arc<runaw
 impl tidb_executor::mem_table_retrieval::MemTableRetriever for RunawayWatchesRetriever {
     fn serves(&self, read: &tidb_executor::mem_table_retrieval::MemTableRead) -> bool {
         use tidb_hack::GoCaseCompare as _;
-        read.db_name.go_lower_eq(tidb_infoschema::infoschema_meta::INFORMATION_SCHEMA)
+        read.db_name
+            .go_lower_eq(tidb_infoschema::infoschema_meta::INFORMATION_SCHEMA)
             && read.table_name.go_lower_eq("RUNAWAY_WATCHES")
     }
 
@@ -244,9 +278,15 @@ impl tidb_executor::mem_table_retrieval::MemTableRetriever for RunawayWatchesRet
                 &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
             );
         }
-        let text = |value: String| Datum::String(tidb_datatype::StringDatum::new(value.as_str(), tidb_charset::Collation::Utf8Mb4Bin));
+        let text = |value: String| {
+            Datum::String(tidb_datatype::StringDatum::new(
+                value.as_str(),
+                tidb_charset::Collation::Utf8Mb4Bin,
+            ))
+        };
         // Go `time.DateTime`.
-        let date_time = |at: chrono::DateTime<chrono::Utc>| at.format("%Y-%m-%d %H:%M:%S").to_string();
+        let date_time =
+            |at: chrono::DateTime<chrono::Utc>| at.format("%Y-%m-%d %H:%M:%S").to_string();
         Ok(manager
             .get_watch_list()
             .into_iter()

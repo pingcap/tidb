@@ -49,8 +49,12 @@ impl ImportCleaner {
         task_info_getter: &dyn tidb_dxf_storage::TaskCleanupInfoGetter,
         cloud_storage_uri: &str,
     ) -> Result<(), Error> {
-        tidb_dxf_importinto_conflictrows::clean_conflict_row_files(ctx, task_info_getter, cloud_storage_uri)
-            .map_err(|e| plain(e.to_string()))
+        tidb_dxf_importinto_conflictrows::clean_conflict_row_files(
+            ctx,
+            task_info_getter,
+            cloud_storage_uri,
+        )
+        .map_err(|e| plain(e.to_string()))
     }
 }
 
@@ -73,18 +77,26 @@ impl BatchCleaner for ImportCleaner {
             let is_global_sort = meta.plan.is_global_sort();
             redact_sensitive_info(task, &mut meta);
             clean_table_mode(ctx, &meta)?;
-            if let Some(e) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/mockCleanupError") {
+            if let Some(e) =
+                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/mockCleanupError")
+            {
                 if e.bool() {
                     return Err(plain("mock cleanup error"));
                 }
             }
             if is_global_sort {
-                let group = file_groups
-                    .entry(cloud_storage_uri)
-                    .or_insert_with(|| CleanFileGroup { non_partitioned_dirs: Vec::new(), task_ids: Vec::new() });
+                let group =
+                    file_groups
+                        .entry(cloud_storage_uri)
+                        .or_insert_with(|| CleanFileGroup {
+                            non_partitioned_dirs: Vec::new(),
+                            task_ids: Vec::new(),
+                        });
                 group.non_partitioned_dirs.push(task.base.id.to_string());
                 group.task_ids.push(task.base.id);
-                if tidb_config_kerneltype::is_next_gen() && task.base.state == tidb_dxf::TASK_STATE_SUCCEED {
+                if tidb_config_kerneltype::is_next_gen()
+                    && task.base.state == tidb_dxf::TASK_STATE_SUCCEED
+                {
                     meter_tasks.push(index);
                 }
             }
@@ -98,7 +110,8 @@ impl BatchCleaner for ImportCleaner {
 }
 
 /// Go `sendMeterOnCleanFunc`.
-type SendMeterOnCleanFunc<'a> = &'a (dyn Fn(&Context, &Task, &tidb_logutil::Logger) -> Result<(), Error> + Sync);
+type SendMeterOnCleanFunc<'a> =
+    &'a (dyn Fn(&Context, &Task, &tidb_logutil::Logger) -> Result<(), Error> + Sync);
 
 /// Go `sendMeterOnCleanInParallel`: sends the tasks' metering data on
 /// `cleanMeteringConcurrency` workers. The first failure -- a panic
@@ -116,7 +129,10 @@ fn send_meter_on_clean_in_parallel(
     let (eg_ctx, cancel) = Context::with_cancel(ctx);
     let first_error: Mutex<Option<Error>> = Mutex::new(None);
     let fail = |error: Error| {
-        first_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_or_insert(error);
+        first_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(error);
         cancel.cancel();
     };
     let (task_tx, task_rx) = crossbeam_channel::bounded::<&Task>(0);
@@ -131,12 +147,18 @@ fn send_meter_on_clean_in_parallel(
             scope.spawn(move || {
                 let run = || -> Result<(), Error> {
                     for task in &task_rx {
-                        let logger = tidb_logutil::bg_logger()
-                            .with_fields(&[tidb_log::Field::new("task-id", tidb_log::Value::I64(task.base.id))]);
+                        let logger =
+                            tidb_logutil::bg_logger().with_fields(&[tidb_log::Field::new(
+                                "task-id",
+                                tidb_log::Value::I64(task.base.id),
+                            )]);
                         if let Err(error) = send_fn(eg_ctx, task, &logger) {
                             logger.warn(
                                 "failed to send metering data on cleanup",
-                                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                                &[tidb_log::Field::new(
+                                    "error",
+                                    tidb_log::Value::Str(error.to_string()),
+                                )],
                             );
                             return Err(error);
                         }
@@ -171,7 +193,10 @@ fn send_meter_on_clean_in_parallel(
         None
     });
     cancel.cancel();
-    if let Some(error) = first_error.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
+    if let Some(error) = first_error
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
         return Err(error);
     }
     cancel_err.map_or(Ok(()), |error| Err(Arc::new(error) as Error))
@@ -179,7 +204,11 @@ fn send_meter_on_clean_in_parallel(
 
 /// Go `sendMeterOnClean`: the row count and KV sizes of a succeeded
 /// global-sort import, from its post-process subtask's checksums.
-fn send_meter_on_clean(ctx: &Context, task: &Task, _logger: &tidb_logutil::Logger) -> Result<(), Error> {
+fn send_meter_on_clean(
+    ctx: &Context,
+    task: &Task,
+    _logger: &tidb_logutil::Logger,
+) -> Result<(), Error> {
     let task_manager = tidb_dxf_storage::get_task_manager().map_err(|e| Arc::new(e) as Error)?;
     let subtasks = task_manager
         .get_all_subtasks_by_step_and_state(
@@ -230,7 +259,9 @@ fn clean_table_mode(ctx: &Context, meta: &TaskMeta) -> Result<(), Error> {
     if tidb_config_kerneltype::is_next_gen() {
         return Ok(());
     }
-    let Some(table) = meta.plan.table_info.as_ref() else { return Ok(()) };
+    let Some(table) = meta.plan.table_info.as_ref() else {
+        return Ok(());
+    };
     let manager = tidb_dxf_storage::get_task_manager().map_err(|e| Arc::new(e) as Error)?;
     let target = tidb_model::AlterTableModeTarget {
         schema_id: meta.plan.db_id,
@@ -239,7 +270,10 @@ fn clean_table_mode(ctx: &Context, meta: &TaskMeta) -> Result<(), Error> {
         ..Default::default()
     };
     let result = manager.with_new_txn(ctx, &mut |se| {
-        se.sql_server().get_runtime().alter_table_mode(ctx, &target).map_err(tidb_dxf_storage::StorageError::Other)
+        se.sql_server()
+            .get_runtime()
+            .alter_table_mode(ctx, &target)
+            .map_err(tidb_dxf_storage::StorageError::Other)
     });
     match result {
         Ok(()) => Ok(()),
@@ -247,7 +281,10 @@ fn clean_table_mode(ctx: &Context, meta: &TaskMeta) -> Result<(), Error> {
         Err(e) if e.to_string().contains("doesn't exist") => {
             tidb_logutil::bg_logger().warn(
                 "table not found during import cleanup, skip altering table mode",
-                &[tidb_log::Field::new("tableID", tidb_log::Value::I64(table.id))],
+                &[tidb_log::Field::new(
+                    "tableID",
+                    tidb_log::Value::I64(table.id),
+                )],
             );
             Ok(())
         }
@@ -258,24 +295,39 @@ fn clean_table_mode(ctx: &Context, meta: &TaskMeta) -> Result<(), Error> {
 /// Go `cleanExternalFiles`.
 fn clean_external_files(ctx: &Context, uri: &str, group: &CleanFileGroup) -> Result<(), Error> {
     let task = tidb_lightning_log::begin_logutil_task(
-        tidb_logutil::bg_logger().with_fields(&[tidb_log::Field::new("task-ids", tidb_log::Value::Str(format!("{:?}", group.task_ids)))]),
+        tidb_logutil::bg_logger().with_fields(&[tidb_log::Field::new(
+            "task-ids",
+            tidb_log::Value::Str(format!("{:?}", group.task_ids)),
+        )]),
         "cleanup global sorted data",
     );
     let store = match tidb_executor_importer::get_sort_store(ctx, uri) {
         Ok(store) => store,
         Err(e) => {
-            tidb_logutil::bg_logger()
-                .warn("failed to create store", &[tidb_log::Field::new("error", tidb_log::Value::Str(e.to_string()))]);
+            tidb_logutil::bg_logger().warn(
+                "failed to create store",
+                &[tidb_log::Field::new(
+                    "error",
+                    tidb_log::Value::Str(e.to_string()),
+                )],
+            );
             return Err(crate::driver(e));
         }
     };
-    let dirs: Vec<&str> = group.non_partitioned_dirs.iter().map(String::as_str).collect();
+    let dirs: Vec<&str> = group
+        .non_partitioned_dirs
+        .iter()
+        .map(String::as_str)
+        .collect();
     let result = tidb_ingestor_globalsort::clean_up_files(ctx, store.as_ref(), &dirs);
     task.end(tidb_log::Level::Info, None, &[]);
     result.map_err(|e| {
         tidb_logutil::bg_logger().warn(
             "failed to clean up files of tasks",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str(e.to_string()))],
+            &[tidb_log::Field::new(
+                "error",
+                tidb_log::Value::Str(e.to_string()),
+            )],
         );
         crate::planner::global_sort_error(e)
     })
@@ -312,7 +364,10 @@ mod tests {
         };
 
         send_meter_on_clean_in_parallel(&Context::background(), &tasks, &send_fn).unwrap();
-        assert_eq!(processed_task_count.load(Ordering::SeqCst), tasks.len() as i32);
+        assert_eq!(
+            processed_task_count.load(Ordering::SeqCst),
+            tasks.len() as i32
+        );
     }
 
     /// Go `TestSendMeterOnCleanInParallelCancellation`.
@@ -320,29 +375,40 @@ mod tests {
     fn test_send_meter_on_clean_in_parallel_cancellation() {
         // send error stops starting pending tasks
         {
-            let (ctx, _cancel) = Context::with_timeout(&Context::background(), Duration::from_secs(3));
+            let (ctx, _cancel) =
+                Context::with_timeout(&Context::background(), Duration::from_secs(3));
             let tasks = succeeded_tasks(CLEAN_METERING_CONCURRENCY * 2);
             let tasks: Vec<&Task> = tasks.iter().collect();
-            let releases: Vec<_> =
-                tasks.iter().map(|_| crossbeam_channel::bounded::<Error>(1)).collect();
+            let releases: Vec<_> = tasks
+                .iter()
+                .map(|_| crossbeam_channel::bounded::<Error>(1))
+                .collect();
 
             let (started_tx, started_rx) = crossbeam_channel::bounded::<i64>(tasks.len());
-            let send_fn = |ctx: &Context, task: &Task, _: &tidb_logutil::Logger| -> Result<(), Error> {
-                started_tx.send(task.base.id).unwrap();
-                let done = ctx.done();
-                crossbeam_channel::select! {
-                    recv(releases[task.base.id as usize - 1].1) -> error => Err(error.unwrap()),
-                    recv(done) -> _ => Err(Arc::new(ctx.err().unwrap()) as Error),
-                }
-            };
+            let send_fn =
+                |ctx: &Context, task: &Task, _: &tidb_logutil::Logger| -> Result<(), Error> {
+                    started_tx.send(task.base.id).unwrap();
+                    let done = ctx.done();
+                    crossbeam_channel::select! {
+                        recv(releases[task.base.id as usize - 1].1) -> error => Err(error.unwrap()),
+                        recv(done) -> _ => Err(Arc::new(ctx.err().unwrap()) as Error),
+                    }
+                };
 
             let send_err: Error = plain("metering failed");
             let err = std::thread::scope(|scope| {
                 let done = scope.spawn(|| send_meter_on_clean_in_parallel(&ctx, &tasks, &send_fn));
                 let started_task_ids: Vec<i64> = (0..CLEAN_METERING_CONCURRENCY)
-                    .map(|_| started_rx.recv_timeout(Duration::from_secs(3)).expect("a worker started"))
+                    .map(|_| {
+                        started_rx
+                            .recv_timeout(Duration::from_secs(3))
+                            .expect("a worker started")
+                    })
                     .collect();
-                releases[started_task_ids[0] as usize - 1].0.send(Arc::clone(&send_err)).unwrap();
+                releases[started_task_ids[0] as usize - 1]
+                    .0
+                    .send(Arc::clone(&send_err))
+                    .unwrap();
                 done.join().unwrap().unwrap_err()
             });
             assert!(Arc::ptr_eq(&err, &send_err), "{err}");
@@ -365,7 +431,10 @@ mod tests {
                 },
             )
             .unwrap_err();
-            assert_eq!(err.to_string(), tidb_gocontext::CtxError::Canceled.to_string());
+            assert_eq!(
+                err.to_string(),
+                tidb_gocontext::CtxError::Canceled.to_string()
+            );
         }
     }
 
@@ -378,7 +447,8 @@ mod tests {
             panic!("metering panic")
         };
 
-        let err = send_meter_on_clean_in_parallel(&Context::background(), &tasks, &send_fn).unwrap_err();
+        let err =
+            send_meter_on_clean_in_parallel(&Context::background(), &tasks, &send_fn).unwrap_err();
         assert!(err.to_string().contains("metering panic"), "{err}");
     }
 }

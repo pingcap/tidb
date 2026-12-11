@@ -88,10 +88,15 @@ impl<K: Eq + Hash, V> BatchFlusher<K, V> {
 
     /// Go `add`.
     pub(crate) fn add(&mut self, key: K, value: V) {
-        tidb_metrics::server::TIDB_SERVER_RUNAWAY_FLUSHER_ADD_TOTAL.with_label_values(&[&self.name]).inc();
+        tidb_metrics::server::TIDB_SERVER_RUNAWAY_FLUSHER_ADD_TOTAL
+            .with_label_values(&[&self.name])
+            .inc();
         (self.merge_fn)(&mut self.buffer, key, value);
-        let should_flush =
-            self.buffer.len() >= self.threshold || tidb_failpoint::eval("github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC").is_some();
+        let should_flush = self.buffer.len() >= self.threshold
+            || tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/resourcegroup/runaway/FastRunawayGC",
+            )
+            .is_some();
         if should_flush {
             self.flush();
         }
@@ -99,7 +104,9 @@ impl<K: Eq + Hash, V> BatchFlusher<K, V> {
 
     /// Go `flush`.
     pub(crate) fn flush(&mut self) {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/resourcegroup/runaway/skipFlush").is_some() {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/resourcegroup/runaway/skipFlush")
+            .is_some()
+        {
             return;
         }
         let batch_size = self.buffer.len();
@@ -124,8 +131,14 @@ impl<K: Eq + Hash, V> BatchFlusher<K, V> {
         tidb_metrics::server::TIDB_SERVER_RUNAWAY_FLUSHER_DURATION_SECONDS
             .with_label_values(&[&self.name])
             .observe(duration.as_secs_f64());
-        let result = if succeeded { tidb_metrics::server::labels::OK } else { tidb_metrics::server::labels::ERROR };
-        tidb_metrics::server::TIDB_SERVER_RUNAWAY_FLUSHER_TOTAL.with_label_values(&[&self.name, result]).inc();
+        let result = if succeeded {
+            tidb_metrics::server::labels::OK
+        } else {
+            tidb_metrics::server::labels::ERROR
+        };
+        tidb_metrics::server::TIDB_SERVER_RUNAWAY_FLUSHER_TOTAL
+            .with_label_values(&[&self.name, result])
+            .inc();
         self.last_flush_time = Some(now);
         self.buffer = HashMap::with_capacity(self.threshold);
     }

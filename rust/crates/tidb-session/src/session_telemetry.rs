@@ -27,7 +27,10 @@ use crate::Session;
 /// Go's `sessionctx.Context` as telemetry reads it.
 impl tidb_telemetry::Session for Session {
     fn get_global_sys_var(&self, name: &str) -> Result<String, String> {
-        self.vars.global_sysvars().get(name).map_err(|error| format!("{error:?}"))
+        self.vars
+            .global_sysvars()
+            .get(name)
+            .map_err(|error| format!("{error:?}"))
     }
 
     fn cost_model_version(&self) -> i64 {
@@ -51,7 +54,7 @@ impl tidb_telemetry::Session for Session {
             sql,
             &[],
         )
-            .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())
     }
 
     fn refresh_txn_ctx(&mut self) -> Result<(), String> {
@@ -78,14 +81,20 @@ impl tidb_telemetry::Session for Session {
 impl Session {
     /// Go `Compile`'s `Ti: &TelemetryInfo{}`: a statement starts with none.
     pub(crate) fn reset_telemetry_info(&self) {
-        *self.telemetry_info.lock().unwrap_or_else(PoisonError::into_inner) = TelemetryInfo::default();
+        *self
+            .telemetry_info
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = TelemetryInfo::default();
     }
 
     /// The statement-level half of Go's executor build: `setTelemetryInfo`
     /// for a DDL and the account-lock count of CREATE/ALTER USER.
     pub(crate) fn set_statement_telemetry_info(&self, stmt: &tidb_ast::Stmt) {
         tidb_executor::builder_telemetry::set_telemetry_info(
-            &mut self.telemetry_info.lock().unwrap_or_else(PoisonError::into_inner),
+            &mut self
+                .telemetry_info
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
             stmt,
         );
     }
@@ -264,7 +273,11 @@ impl StatementTelemetry {
         if self.internal {
             return;
         }
-        let ti = self.info.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let ti = self
+            .info
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let cte = &m::TELEMETRY_SQL_CTE_CNT;
         if ti.use_recursive {
             cte.with_label_values(&["recurCTE"]).inc();
@@ -293,9 +306,18 @@ impl StatementTelemetry {
                     .inc_by(partition.table_partition_max_partitions_num as f64);
             }
             for (used, counter) in [
-                (partition.use_table_partition_list, &*m::TELEMETRY_TABLE_PARTITION_LIST_CNT),
-                (partition.use_table_partition_range, &*m::TELEMETRY_TABLE_PARTITION_RANGE_CNT),
-                (partition.use_table_partition_hash, &*m::TELEMETRY_TABLE_PARTITION_HASH_CNT),
+                (
+                    partition.use_table_partition_list,
+                    &*m::TELEMETRY_TABLE_PARTITION_LIST_CNT,
+                ),
+                (
+                    partition.use_table_partition_range,
+                    &*m::TELEMETRY_TABLE_PARTITION_RANGE_CNT,
+                ),
+                (
+                    partition.use_table_partition_hash,
+                    &*m::TELEMETRY_TABLE_PARTITION_HASH_CNT,
+                ),
                 (
                     partition.use_table_partition_range_columns,
                     &*m::TELEMETRY_TABLE_PARTITION_RANGE_COLUMNS_CNT,
@@ -328,8 +350,14 @@ impl StatementTelemetry {
                     partition.use_drop_interval_partition,
                     &*m::TELEMETRY_TABLE_PARTITION_DROP_INTERVAL_PARTITIONS_CNT,
                 ),
-                (partition.use_compact_table_partition, &*m::TELEMETRY_COMPACT_PARTITION_CNT),
-                (partition.use_reorganize_partition, &*m::TELEMETRY_REORGANIZE_PARTITION_CNT),
+                (
+                    partition.use_compact_table_partition,
+                    &*m::TELEMETRY_COMPACT_PARTITION_CNT,
+                ),
+                (
+                    partition.use_reorganize_partition,
+                    &*m::TELEMETRY_REORGANIZE_PARTITION_CNT,
+                ),
             ] {
                 if used {
                     counter.inc();
@@ -340,8 +368,12 @@ impl StatementTelemetry {
             let account = &m::TELEMETRY_ACCOUNT_LOCK_CNT;
             #[expect(clippy::cast_precision_loss, reason = "Go float64(int64)")]
             {
-                account.with_label_values(&["lockUser"]).inc_by(account_lock.lock_user as f64);
-                account.with_label_values(&["unlockUser"]).inc_by(account_lock.unlock_user as f64);
+                account
+                    .with_label_values(&["lockUser"])
+                    .inc_by(account_lock.lock_user as f64);
+                account
+                    .with_label_values(&["unlockUser"])
+                    .inc_by(account_lock.unlock_user as f64);
                 account
                     .with_label_values(&["createOrAlterUser"])
                     .inc_by(account_lock.create_or_alter_user as f64);
@@ -354,7 +386,8 @@ impl StatementTelemetry {
 
     /// Go `ExecuteStmt`'s count of a statement that ran without error.
     pub(crate) fn count_executed_statement(&self) {
-        if self.internal || !tidb_config::config_tree::config::get_global_config().enable_telemetry {
+        if self.internal || !tidb_config::config_tree::config::get_global_config().enable_telemetry
+        {
             return;
         }
         tidb_telemetry::CURRENT_EXECUTE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -363,7 +396,8 @@ impl StatementTelemetry {
             tidb_telemetry::CURRENT_TIFLASH_PUSH_DOWN_COUNT.fetch_add(1, Ordering::Relaxed);
         }
         if ti.tiflash_exchange_push_down {
-            tidb_telemetry::CURRENT_TIFLASH_EXCHANGE_PUSH_DOWN_COUNT.fetch_add(1, Ordering::Relaxed);
+            tidb_telemetry::CURRENT_TIFLASH_EXCHANGE_PUSH_DOWN_COUNT
+                .fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -374,7 +408,9 @@ impl StatementTelemetry {
 fn fair_locking_of(
     observation: &tidb_store_driver_txn::cluster_table_storage::PessimisticLockObservation,
 ) -> (bool, bool) {
-    let used = observation.aggressive_lock_new_count > 0 || observation.aggressive_lock_derived_count > 0;
-    let effective = observation.locked_with_conflict_count > 0 || observation.aggressive_lock_derived_count > 0;
+    let used =
+        observation.aggressive_lock_new_count > 0 || observation.aggressive_lock_derived_count > 0;
+    let effective =
+        observation.locked_with_conflict_count > 0 || observation.aggressive_lock_derived_count > 0;
     (used, used && effective)
 }

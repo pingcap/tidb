@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `domain/infosync.ErrHTTPServiceError` (`pkg/domain/infosync/error.go:24`).
 pub static ERR_HTTP_SERVICE_ERROR: LazyLock<TerrorError> =
@@ -59,9 +59,7 @@ mod go_class_code_tests {
             "infosync::ERR_PROMETHEUS_ADDR_IS_NOT_SET"
         );
         assert_eq!(
-            super::ERR_PROMETHEUS_ADDR_IS_NOT_SET
-                .code()
-                .value(),
+            super::ERR_PROMETHEUS_ADDR_IS_NOT_SET.code().value(),
             errcode::ErrPrometheusAddrIsNotSet as isize,
             "infosync::ERR_PROMETHEUS_ADDR_IS_NOT_SET"
         );

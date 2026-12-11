@@ -204,7 +204,9 @@ pub fn read_zip(bytes: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
         .find(|&at| bytes[at..at + 4] == 0x0605_4b50_u32.to_le_bytes())
         .ok_or_else(invalid)?;
     let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]) as usize;
-    let u32_at = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
+    let u32_at = |at: usize| {
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize
+    };
     let count = u16_at(end + 10);
     let mut at = u32_at(end + 16);
     let mut files = Vec::with_capacity(count);
@@ -219,10 +221,14 @@ pub fn read_zip(bytes: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
         let extra_len = u16_at(at + 30);
         let comment_len = u16_at(at + 32);
         let local = u32_at(at + 42);
-        let name = String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name_len).ok_or_else(invalid)?).into_owned();
+        let name =
+            String::from_utf8_lossy(bytes.get(at + 46..at + 46 + name_len).ok_or_else(invalid)?)
+                .into_owned();
         at += 46 + name_len + extra_len + comment_len;
         let data_start = local + 30 + u16_at(local + 26) + u16_at(local + 28);
-        let data = bytes.get(data_start..data_start + compressed).ok_or_else(invalid)?;
+        let data = bytes
+            .get(data_start..data_start + compressed)
+            .ok_or_else(invalid)?;
         let contents = match method {
             0 => data.to_vec(),
             8 => {
@@ -230,11 +236,19 @@ pub fn read_zip(bytes: &[u8]) -> io::Result<Vec<(String, Vec<u8>)>> {
                 std::io::Read::read_to_end(&mut flate2::read::DeflateDecoder::new(data), &mut out)?;
                 out
             }
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "zip: unsupported compression algorithm")),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "zip: unsupported compression algorithm",
+                ))
+            }
         };
         // Go `checksumReader`: `zip: checksum error`.
         if crc32fast::hash(&contents) != crc32 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "zip: checksum error"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "zip: checksum error",
+            ));
         }
         files.push((name, contents));
     }
@@ -254,7 +268,8 @@ mod tests {
         zip.create("explain.txt").unwrap();
         zip.write_current(b"TableDual_1\t1.00\n").unwrap();
         zip.write_current(b"second line\n").unwrap();
-        zip.create_file("debug_trace/debug_trace0.json", b"").unwrap();
+        zip.create_file("debug_trace/debug_trace0.json", b"")
+            .unwrap();
         zip.close().unwrap();
         assert!(zip.close().is_err());
         // A corrupted byte in the first entry's data fails its checksum.
@@ -266,7 +281,8 @@ mod tests {
         zip.create("explain.txt").unwrap();
         zip.write_current(b"TableDual_1\t1.00\n").unwrap();
         zip.write_current(b"second line\n").unwrap();
-        zip.create_file("debug_trace/debug_trace0.json", b"").unwrap();
+        zip.create_file("debug_trace/debug_trace0.json", b"")
+            .unwrap();
         zip.close().unwrap();
         let bytes = zip.into_inner();
         if let Ok(path) = std::env::var("TIDB_REPLAYER_ZIP_OUT") {
@@ -277,7 +293,10 @@ mod tests {
             read_zip(&bytes).unwrap(),
             [
                 ("sql/sql0.sql".to_owned(), b"select 1".to_vec()),
-                ("explain.txt".to_owned(), b"TableDual_1\t1.00\nsecond line\n".to_vec()),
+                (
+                    "explain.txt".to_owned(),
+                    b"TableDual_1\t1.00\nsecond line\n".to_vec()
+                ),
                 ("debug_trace/debug_trace0.json".to_owned(), Vec::new()),
             ]
         );

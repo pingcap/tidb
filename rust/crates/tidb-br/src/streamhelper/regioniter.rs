@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `streamhelper/regioniter.go`: paging through the regions of a range.
 
 use std::time::Duration;
@@ -51,7 +50,13 @@ pub trait TiKVClusterMeta: Send + Sync {
     ///
     /// # Errors
     /// PD's error.
-    fn region_scan(&self, ctx: &Context, key: &[u8], end_key: &[u8], limit: usize) -> Result<Vec<RegionWithLeader>>;
+    fn region_scan(
+        &self,
+        ctx: &Context,
+        key: &[u8],
+        end_key: &[u8],
+        limit: usize,
+    ) -> Result<Vec<RegionWithLeader>>;
     /// Go `Stores`.
     ///
     /// # Errors
@@ -85,10 +90,17 @@ fn key_next(key: &[u8]) -> Vec<u8> {
 ///
 /// # Errors
 /// PD's error, or no region holds the key.
-pub fn locate_key_of_region(ctx: &Context, cli: &dyn TiKVClusterMeta, key: &[u8]) -> Result<RegionWithLeader> {
+pub fn locate_key_of_region(
+    ctx: &Context,
+    cli: &dyn TiKVClusterMeta,
+    key: &[u8],
+) -> Result<RegionWithLeader> {
     let regions = cli.region_scan(ctx, key, &key_next(key), 1)?;
     regions.into_iter().next().ok_or_else(|| {
-        errors::annotatef(&ERR_PD_BATCH_SCAN_REGION, format!("scanning the key {} returns empty region", redact(key)))
+        errors::annotatef(
+            &ERR_PD_BATCH_SCAN_REGION,
+            format!("scanning the key {} returns empty region", redact(key)),
+        )
     })
 }
 
@@ -96,11 +108,19 @@ pub fn locate_key_of_region(ctx: &Context, cli: &dyn TiKVClusterMeta, key: &[u8]
 ///
 /// # Errors
 /// [`ERR_PD_BATCH_SCAN_REGION`] for a hole or an empty result.
-pub fn check_region_consistency(start_key: &[u8], end_key: &[u8], regions: &[RegionWithLeader]) -> Result<()> {
+pub fn check_region_consistency(
+    start_key: &[u8],
+    end_key: &[u8],
+    regions: &[RegionWithLeader],
+) -> Result<()> {
     let (Some(first), Some(last)) = (regions.first(), regions.last()) else {
         return Err(errors::annotatef(
             &ERR_PD_BATCH_SCAN_REGION,
-            format!("scan region return empty result, startKey: {}, endKey: {}", redact(start_key), redact(end_key)),
+            format!(
+                "scan region return empty result, startKey: {}, endKey: {}",
+                redact(start_key),
+                redact(end_key)
+            ),
         ));
     };
     if first.region.start_key.as_slice() > start_key {
@@ -151,7 +171,11 @@ pub struct RegionIter<'a> {
 
 /// Go `IterateRegion`.
 #[must_use]
-pub fn iterate_region<'a>(cli: &'a dyn TiKVClusterMeta, start_key: &[u8], end_key: &[u8]) -> RegionIter<'a> {
+pub fn iterate_region<'a>(
+    cli: &'a dyn TiKVClusterMeta,
+    start_key: &[u8],
+    end_key: &[u8],
+) -> RegionIter<'a> {
     RegionIter {
         cli,
         end_key: end_key.to_vec(),
@@ -173,9 +197,18 @@ impl RegionIter<'_> {
             ctx,
             || {
                 let res = (|| {
-                    let regions = self.cli.region_scan(ctx, &self.current_start_key, &self.end_key, self.page_size)?;
+                    let regions = self.cli.region_scan(
+                        ctx,
+                        &self.current_start_key,
+                        &self.end_key,
+                        self.page_size,
+                    )?;
                     if let Some(last) = regions.last() {
-                        check_region_consistency(&self.current_start_key, &last.region.end_key.clone(), &regions)?;
+                        check_region_consistency(
+                            &self.current_start_key,
+                            &last.region.end_key.clone(),
+                            &regions,
+                        )?;
                         rs = regions;
                         return Ok(());
                     }
@@ -201,7 +234,10 @@ impl RegionIter<'_> {
             },
             &mut state,
         )?;
-        let end_key = rs.last().map(|r| r.region.end_key.clone()).unwrap_or_default();
+        let end_key = rs
+            .last()
+            .map(|r| r.region.end_key.clone())
+            .unwrap_or_default();
         if end_key.is_empty() {
             self.inf_scan_finished = true;
         }

@@ -26,8 +26,8 @@ use tidb_ristretto::{Cache, Callback, Config, Item};
 
 use tidb_proto::{CoprocessorKeyRange, CoprocessorResponse};
 
-use tidb_copr_metrics::{record_evict, record_hit, record_miss};
 use crate::coprocessor_request::CoprocessorRequestEnvelope;
+use tidb_copr_metrics::{record_evict, record_hit, record_miss};
 
 const MEBIBYTE: f64 = 1024.0 * 1024.0;
 const MILLISECOND_NANOS: i64 = 1_000_000;

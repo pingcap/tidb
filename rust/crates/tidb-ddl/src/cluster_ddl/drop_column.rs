@@ -18,7 +18,9 @@
 //! indexes that go with it to the delete range. A rolling-back ADD COLUMN
 //! runs the same steps from delete-only.
 
-use super::add_index::{action_step, partition_ids, update_version_and_table_info, AddIndexSubmission};
+use super::add_index::{
+    action_step, partition_ids, update_version_and_table_info, AddIndexSubmission,
+};
 use super::*;
 
 /// Go `executor.DropColumn` with the prepared column/index definition.
@@ -96,12 +98,17 @@ fn check_drop_column_with_mlog_base_constraint(
     info: &TableInfo,
     column: &str,
 ) -> Result<(), DdlPlanError> {
-    let mlog_id = info.materialized_view_base.as_ref().map_or(0, |base| base.read().mlog_id);
+    let mlog_id = info
+        .materialized_view_base
+        .as_ref()
+        .map_or(0, |base| base.read().mlog_id);
     if mlog_id == 0 {
         return Ok(());
     }
     let unsupported = |message: String| {
-        DdlPlanError::from(tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[message.into()]))
+        DdlPlanError::from(
+            tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[message.into()]),
+        )
     };
     let meta = txn.meta();
     let log = match meta.table(schema_id, mlog_id) {
@@ -109,9 +116,16 @@ fn check_drop_column_with_mlog_base_constraint(
         _ => None,
     };
     let Some(log) = log else {
-        return Err(unsupported("ALTER TABLE on base table with invalid materialized view log metadata".to_owned()));
+        return Err(unsupported(
+            "ALTER TABLE on base table with invalid materialized view log metadata".to_owned(),
+        ));
     };
-    if log.read().columns.iter().any(|tracked| tracked.lowercase() == column) {
+    if log
+        .read()
+        .columns
+        .iter()
+        .any(|tracked| tracked.lowercase() == column)
+    {
         return Err(unsupported(format!(
             "ALTER TABLE on base table column {column} referenced by materialized view log"
         )));
@@ -153,8 +167,13 @@ fn check_drop_column_in_owner(
         )));
     };
     if column.read().state == SchemaState::PUBLIC {
-        check_drop_column_with_mlog_base_constraint(txn, active.job.schema_id, &info, name.lowercase())
-            .map_err(|error| cancel_ddl_job(active, error))?;
+        check_drop_column_with_mlog_base_constraint(
+            txn,
+            active.job.schema_id,
+            &info,
+            name.lowercase(),
+        )
+        .map_err(|error| cancel_ddl_job(active, error))?;
     }
     is_droppable_column(&info, name.original(), info.columns.len())
         .map_err(|error| cancel_ddl_job(active, error))?;
@@ -229,7 +248,8 @@ pub(super) fn on_drop_column(
         active.job.mark_non_revertible();
         active.job.schema_state = original_state;
         check_table_info_valid(&info)?;
-        let write = update_version_and_table_info(txn, active, database_id, &info, false, start_ts)?;
+        let write =
+            update_version_and_table_info(txn, active, database_id, &info, false, start_ts)?;
         return Ok(action_step(write));
     }
     let move_to_back = |info: &mut TableInfo| {
@@ -245,13 +265,18 @@ pub(super) fn on_drop_column(
                 index.write().state = SchemaState::WRITE_ONLY;
             }
             move_to_back(&mut info);
-            tidb_ddl_build::table_info_build::check_drop_column_for_state_public(&mut column.write())
-                .map_err(DdlPlanError::Admission)?;
+            tidb_ddl_build::table_info_build::check_drop_column_for_state_public(
+                &mut column.write(),
+            )
+            .map_err(DdlPlanError::Admission)?;
             check_table_info_valid(&info)?;
         }
         SchemaState::WRITE_ONLY => {
             // write only -> delete only
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onDropColumnStateWriteOnly", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/onDropColumnStateWriteOnly",
+                &mut (),
+            );
             column.write().state = SchemaState::DELETE_ONLY;
             move_to_back(&mut info);
             if !indexes.is_empty() {
@@ -293,7 +318,8 @@ pub(super) fn on_drop_column(
         }
     }
     let new_state = column.read().state;
-    let write = update_version_and_table_info(txn,
+    let write = update_version_and_table_info(
+        txn,
         active,
         database_id,
         &info,

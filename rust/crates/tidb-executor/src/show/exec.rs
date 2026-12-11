@@ -17,12 +17,12 @@
 //! provided methods over the session primitives Go's executor reads through
 //! `sctx` and its domain.
 
-use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 use tidb_datatype::Datum;
+use tidb_hack::go_to_lower;
+use tidb_hack::{GoCaseCompare, GoToLower};
+use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 use tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider;
 use tidb_stats_handle_usage_predicatecolumn::cluster_predicate_column::ColumnStatsUsageProvider;
-use tidb_hack::{GoCaseCompare, GoToLower};
-use tidb_hack::go_to_lower;
 
 use super::placement::*;
 use super::stats::*;
@@ -61,13 +61,18 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// Go `ErrNoDB` for an unqualified name with no current database.
     fn require_current_database(&self) -> Result<&str, DriverError>;
     /// Go `buildShow`'s SHOW CREATE privilege check.
-    fn require_show_create_privilege(&self, database: &str, table_name: &str)
-        -> Result<(), DriverError>;
+    fn require_show_create_privilege(
+        &self,
+        database: &str,
+        table_name: &str,
+    ) -> Result<(), DriverError>;
     /// Go `buildShow`'s SELECT check on the `mysql` stats table.
     fn require_show_stats_privilege(&self, table: &str) -> Result<(), DriverError>;
     /// Go `infoschema`'s `TableSizeStats` image: the statement's catalog
     /// with the table-size cache folded in.
-    fn table_storage_statistics_catalog(&mut self) -> Result<crate::SessionExtendedInfoSchema, DriverError>;
+    fn table_storage_statistics_catalog(
+        &mut self,
+    ) -> Result<crate::SessionExtendedInfoSchema, DriverError>;
     /// Go `ExecRestrictedSQL` with `options` on the session's restricted
     /// executor: the rows.
     ///
@@ -103,7 +108,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         );
         let options = [
             tidb_sqlexec::exec_option_with_snapshot(snapshot),
-            std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session) as tidb_sqlexec::OptionFuncAlias,
+            std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session)
+                as tidb_sqlexec::OptionFuncAlias,
         ];
         self.exec_restricted_sql_with_options(&context, &options,
             "SELECT table_name, engine, version, row_format, table_rows, avg_row_length, data_length, max_data_length, index_length, data_free, auto_increment, create_time, update_time, check_time, table_collation, IFNULL(checksum,''), create_options, table_comment FROM information_schema.tables WHERE lower(table_schema)=%? ORDER BY table_name",
@@ -136,7 +142,12 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 !(global && status.scope == tidb_variable::sysvar::SCOPE_SESSION)
                     && !self.sem_hides_status_var(name)
             })
-            .map(|(name, status)| vec![Datum::Bytes(name.into_bytes()), Datum::Bytes(status.value.into_bytes())])
+            .map(|(name, status)| {
+                vec![
+                    Datum::Bytes(name.into_bytes()),
+                    Datum::Bytes(status.value.into_bytes()),
+                ]
+            })
             .collect())
     }
     /// The warnings the previous statement reported.
@@ -145,10 +156,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// row per reported warning (errors only for SHOW ERRORS), or, for SHOW
     /// COUNT(*), the one count.
     fn warning_rows(&self, count_only: bool, errors_only: bool) -> Vec<Vec<Datum>> {
-        let reported = self
-            .statement_warnings()
-            .iter()
-            .filter(|warning| !errors_only || warning.warning_level() == tidb_context::WarningLevel::Error);
+        let reported = self.statement_warnings().iter().filter(|warning| {
+            !errors_only || warning.warning_level() == tidb_context::WarningLevel::Error
+        });
         if count_only {
             return vec![vec![Datum::Int(reported.count() as i64)]];
         }
@@ -160,7 +170,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     // A message quoting the client's SQL (a parse error's
                     // `near` text) carries a byte that is not UTF-8 as its
                     // `raw_bytes` escape; Go's message holds the byte.
-                    Datum::Bytes(tidb_hack::raw_bytes::str_to_bytes(&warning.message()).into_owned()),
+                    Datum::Bytes(
+                        tidb_hack::raw_bytes::str_to_bytes(&warning.message()).into_owned(),
+                    ),
                 ]
             })
             .collect()
@@ -208,8 +220,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             let mut infos = Vec::new();
             for database in catalog.database_names() {
                 for name in catalog.table_names(&database).unwrap_or_default() {
-                    let Some(crate::TableEntry::Kv(table)) =
-                        catalog.table_in(&database, &name)
+                    let Some(crate::TableEntry::Kv(table)) = catalog.table_in(&database, &name)
                     else {
                         continue;
                     };
@@ -270,9 +281,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         // Query only the groups of the tables the SHOW filters and the
         // privileges admit.
         let group_ids: Vec<String> = infos.iter().map(|info| info.group_id.clone()).collect();
-        let states = tidb_domain_affinity::get_group_states(&group_ids).map_err(|error| {
-            DriverError::Mysql(crate::MysqlError::unknown(error.to_string()))
-        })?;
+        let states = tidb_domain_affinity::get_group_states(&group_ids)
+            .map_err(|error| DriverError::Mysql(crate::MysqlError::unknown(error.to_string())))?;
         let rows = infos
             .into_iter()
             .map(|info| {
@@ -343,7 +353,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 let placement = catalog
                     .database_placement_policy(database)
                     .map(|reference| reference.name.original().to_owned());
-                let read_only = catalog.schema_by_name(database).is_some_and(|info| info.read().read_only);
+                let read_only = catalog
+                    .schema_by_name(database)
+                    .is_some_and(|info| info.read().read_only);
                 Ok((reported, charset, placement, read_only))
             })?;
             return Ok(crate::show::create_database::rows(
@@ -408,7 +420,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         )
                     })
             })?;
-            return Ok(crate::show::create_placement_policy::rows(&reported, &clause));
+            return Ok(crate::show::create_placement_policy::rows(
+                &reported, &clause,
+            ));
         }
         // `SHOW CREATE SEQUENCE` and `SHOW CREATE TABLE` take the
         // SAME path: Go's `buildShow` picks the column names from
@@ -420,9 +434,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         // same name does not shadow, and refuses anything that is not
         // a sequence (`fetchShowCreateSequence`'s ErrWrongObject).
         let want_view = match contents.tp {
-            tidb_ast::ShowStmtType::CreateTable | tidb_ast::ShowStmtType::CreateSequence => {
-                false
-            }
+            tidb_ast::ShowStmtType::CreateTable | tidb_ast::ShowStmtType::CreateSequence => false,
             tidb_ast::ShowStmtType::CreateView => true,
             other => {
                 return Err(DriverError::unsupported(format!(
@@ -431,8 +443,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             }
         };
         let want_sequence = contents.tp == tidb_ast::ShowStmtType::CreateSequence;
-        let (database, table_name) =
-            (contents.db_name.clone(), contents.table_name.clone().unwrap_or_default());
+        let (database, table_name) = (
+            contents.db_name.clone(),
+            contents.table_name.clone().unwrap_or_default(),
+        );
         self.require_show_create_privilege(&database, &table_name)?;
         let ctx = self.statement_context(false);
         // A view answers either spelling with the same row, which
@@ -462,9 +476,11 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     )),
                 )),
                 _ if want_view => Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT.gen_with_stack_by_args(
-                        &[(&database).into(), (&table_name).into(), "VIEW".into()],
-                    ),
+                    tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
+                        (&database).into(),
+                        (&table_name).into(),
+                        "VIEW".into(),
+                    ]),
                 )),
                 crate::TableEntry::Sequence(sequence) => Ok((
                     crate::show_create_sequence(sequence),
@@ -472,9 +488,11 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     None,
                 )),
                 _ if want_sequence => Err(DriverError::from(
-                    tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT.gen_with_stack_by_args(
-                        &[(&database).into(), (&table_name).into(), "SEQUENCE".into()],
-                    ),
+                    tidb_infoschema::infoschema_errors::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
+                        (&database).into(),
+                        (&table_name).into(),
+                        "SEQUENCE".into(),
+                    ]),
                 )),
                 crate::TableEntry::Kv(table) => {
                     let stored = match table.name() {
@@ -482,7 +500,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         name => name,
                     };
                     Ok((
-                        crate::show::create::construct_result_of_show_create_table(&database, &stored, table, &ctx, true)?,
+                        crate::show::create::construct_result_of_show_create_table(
+                            &database, &stored, table, &ctx, true,
+                        )?,
                         stored,
                         None,
                     ))
@@ -511,7 +531,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// through the domain's infoschema, which holds no local temporary table.
     fn show_next_row_id_rows(&mut self, path: &[String]) -> Result<Vec<Vec<Datum>>, DriverError> {
         let [database, table_name] = path else {
-            return Err(DriverError::unsupported("SHOW TABLE NEXT_ROW_ID without its table"));
+            return Err(DriverError::unsupported(
+                "SHOW TABLE NEXT_ROW_ID without its table",
+            ));
         };
         let ctx = self.statement_context(false);
         let ids = self.with_catalog_mut(|catalog| {
@@ -546,7 +568,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
 
     /// Go `ShowExec.fetchShowImportJobs`: the import jobs this user may
     /// see, or the one `job_id` names.
-    fn fetch_show_import_jobs(&mut self, _job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_import_jobs(
+        &mut self,
+        _job_id: Option<i64>,
+    ) -> Result<Vec<Vec<Datum>>, DriverError> {
         Ok(Vec::new())
     }
 
@@ -558,11 +583,17 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         contents: &tidb_planner_core_operator_logicalop::ShowContents,
         _extractor: crate::show::Extractor<'_>,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
-        Err(DriverError::unsupported(format!("SHOW {:?} on this tier", contents.tp)))
+        Err(DriverError::unsupported(format!(
+            "SHOW {:?} on this tier",
+            contents.tp
+        )))
     }
 
     /// Go `ShowExec.fetchShowImportGroups`.
-    fn fetch_show_import_groups(&mut self, _group_key: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_import_groups(
+        &mut self,
+        _group_key: &str,
+    ) -> Result<Vec<Vec<Datum>>, DriverError> {
         Ok(Vec::new())
     }
 
@@ -576,8 +607,11 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         use tidb_ast::ShowStmtType as T;
         let contents = &leaf.contents;
         let extractor = base_extractor(leaf);
-                let strings = |names: Vec<String>| -> Vec<Vec<Datum>> {
-            names.into_iter().map(|name| vec![Datum::new_string_datum(name)]).collect()
+        let strings = |names: Vec<String>| -> Vec<Vec<Datum>> {
+            names
+                .into_iter()
+                .map(|name| vec![Datum::new_string_datum(name)])
+                .collect()
         };
         Ok(match contents.tp {
             T::Charset => crate::show::fetch_show_charset(self),
@@ -598,7 +632,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             | T::MaterializedViewRemainLogs
             | T::MaterializedViewLogWaitPurge
             | T::CreateMaterializedView
-            | T::CreateMaterializedViewLog => self.fetch_show_materialized_view(contents, extractor)?,
+            | T::CreateMaterializedViewLog => {
+                self.fetch_show_materialized_view(contents, extractor)?
+            }
             T::ImportJobs => self.fetch_show_import_jobs(contents.import_job_id)?,
             T::ImportGroups => self.fetch_show_import_groups(&contents.import_group_key)?,
             T::ProcedureStatus
@@ -611,11 +647,11 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             T::Backups => {
                 crate::brie::require_brie_privilege(self, tidb_ast::BrieKind::Backup)?;
                 crate::brie::GLOBAL_BRIE_QUEUE.fetch_show_brie(tidb_ast::BrieKind::Backup)
-            },
+            }
             T::Restores => {
                 crate::brie::require_brie_privilege(self, tidb_ast::BrieKind::Restore)?;
                 crate::brie::GLOBAL_BRIE_QUEUE.fetch_show_brie(tidb_ast::BrieKind::Restore)
-            },
+            }
             T::Tables => {
                 // Go `fetchShowTables` reads `e.is`, the statement's
                 // infoschema (a `tidb_snapshot` one included), and lists no
@@ -668,8 +704,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             T::StatsHealthy => self.stats_healthy_rows(leaf.extractor.as_deref())?,
             T::ColumnStatsUsage => self.column_stats_usage_rows()?,
             T::HistogramsInFlight => {
-                let count =
-                    self.with_catalog_mut(|catalog| Ok(catalog.clean_needed_statistics_items(&stats_handle)))?;
+                let count = self.with_catalog_mut(|catalog| {
+                    Ok(catalog.clean_needed_statistics_items(&stats_handle))
+                })?;
                 vec![crate::show_stats::fetch_show_histograms_in_flight(count)]
             }
             T::AnalyzeStatus => self.analyze_status_rows()?,
@@ -722,7 +759,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 })?
             }
             // Go `fetchShowDistributionJobs`.
-            T::DistributionJobs => crate::distribute::fetch_show_distribution_jobs(contents.distribution_job_id)?,
+            T::DistributionJobs => {
+                crate::distribute::fetch_show_distribution_jobs(contents.distribution_job_id)?
+            }
             T::StatsTopN => self.stats_topn_rows()?,
             T::StatsBuckets => {
                 self.require_show_stats_privilege("stats_buckets")?;
@@ -769,8 +808,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         crate::TableEntry::Kv(table) => table,
                         // A view's `TableInfo` carries no indexes (Go answers
                         // the header and no rows).
-                        crate::TableEntry::View(_)
-                        | crate::TableEntry::Sequence(_) => return Ok(Vec::new()),
+                        crate::TableEntry::View(_) | crate::TableEntry::Sequence(_) => {
+                            return Ok(Vec::new())
+                        }
                         _ => {
                             return Err(DriverError::unsupported(
                                 "SHOW INDEX needs a storage-backed table",
@@ -779,18 +819,22 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     };
                     // Go `GetPhysicalTableStats(tb.Meta().ID, ...)`.
                     let statistics = catalog.table_statistics_in(&stats_handle, table.table_id());
-                    Ok(crate::show::index::show_index_rows(&table_name, table, |column_id| {
-                        statistics
-                            .as_ref()
-                            .and_then(|statistics| statistics.hist_coll.get_column(column_id))
-                            .map_or(0, |column| {
-                                column
-                                    .read()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .histogram
-                                    .ndv
-                            })
-                    }))
+                    Ok(crate::show::index::show_index_rows(
+                        &table_name,
+                        table,
+                        |column_id| {
+                            statistics
+                                .as_ref()
+                                .and_then(|statistics| statistics.hist_coll.get_column(column_id))
+                                .map_or(0, |column| {
+                                    column
+                                        .read()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .histogram
+                                        .ndv
+                                })
+                        },
+                    ))
                 })?
             }
             // Go `fetchShowColumns`.
@@ -825,7 +869,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 self.show_table_status_rows(&database)?
                     .into_iter()
                     .filter(|row| {
-                        let name = go_to_lower(tidb_datatype::datum_text::sysvar_datum_text(&row[0]).unwrap_or_default());
+                        let name = go_to_lower(
+                            tidb_datatype::datum_text::sysvar_datum_text(&row[0])
+                                .unwrap_or_default(),
+                        );
                         crate::show::extractor_admits(extractor, &name, &name)
                     })
                     .collect()
@@ -870,9 +917,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             .lock_catalog()?
             .table_in(&database, &table_name)
             .map(|entry| match entry {
-                crate::TableEntry::Kv(table) if !table.name().is_empty() => {
-                    table.name().to_owned()
-                }
+                crate::TableEntry::Kv(table) if !table.name().is_empty() => table.name().to_owned(),
                 crate::TableEntry::View(view) => view.name.clone(),
                 _ => table_name.clone(),
             });
@@ -884,14 +929,12 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 tidb_privilege::all_column_privs_mask(),
             ) {
                 return Err(DriverError::from(
-                    tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(
-                        &[
-                            "SELECT".into(),
-                            user.to_owned().into(),
-                            host.to_owned().into(),
-                            stored_name.into(),
-                        ],
-                    ),
+                    tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(&[
+                        "SELECT".into(),
+                        user.to_owned().into(),
+                        host.to_owned().into(),
+                        stored_name.into(),
+                    ]),
                 ));
             }
         }
@@ -913,7 +956,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 return Ok(columns
                     .iter()
                     .filter(|(candidate, _)| admits(candidate))
-                    .map(|(name, field_type)| crate::show::columns::view_column_description(name, field_type, full))
+                    .map(|(name, field_type)| {
+                        crate::show::columns::view_column_description(name, field_type, full)
+                    })
                     .collect::<Vec<_>>());
             }
             let crate::TableEntry::Kv(table) = entry else {
@@ -931,7 +976,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             listed
                 .into_iter()
                 .filter(|(_, candidate)| admits(candidate.read().name.original()))
-                .map(|(offset, candidate)| crate::show::columns::new_col_desc(candidate, offset, table, full, &ctx))
+                .map(|(offset, candidate)| {
+                    crate::show::columns::new_col_desc(candidate, offset, table, full, &ctx)
+                })
                 .collect::<Result<Vec<_>, _>>()
         })?;
         Ok(rows)
@@ -954,8 +1001,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     continue;
                 };
                 for name in names {
-                    let Some(crate::TableEntry::Kv(table)) =
-                        catalog.table_in(&database, &name)
+                    let Some(crate::TableEntry::Kv(table)) = catalog.table_in(&database, &name)
                     else {
                         continue;
                     };
@@ -1049,7 +1095,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         // so both servers on one host render identical strings.
         let dynamic_partition_prune = !self
             .session_vars()
-            .partition_prune_mode().eq_ignore_ascii_case("static");
+            .partition_prune_mode()
+            .eq_ignore_ascii_case("static");
         let rows = self.with_catalog_mut(|catalog| {
             let mut rows = Vec::new();
             for database in catalog.database_names() {
@@ -1069,8 +1116,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     .collect::<Vec<_>>();
                 named.sort_by_key(|(id, _)| *id);
                 for (_, name) in named {
-                    let Some(crate::TableEntry::Kv(table)) =
-                        catalog.table_in(&database, &name)
+                    let Some(crate::TableEntry::Kv(table)) = catalog.table_in(&database, &name)
                     else {
                         continue;
                     };
@@ -1089,7 +1135,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         &partitions,
                         dynamic_partition_prune,
                     ) {
-                        let Some(statistics) = catalog.table_statistics_in(&stats_handle, target.physical_id) else {
+                        let Some(statistics) =
+                            catalog.table_statistics_in(&stats_handle, target.physical_id)
+                        else {
                             continue;
                         };
                         if let Some(row) = crate::show_stats::append_table_for_stats_meta(
@@ -1118,21 +1166,20 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     fn stats_locked_rows(&mut self) -> Result<Vec<Vec<Datum>>, DriverError> {
         let dynamic_partition_prune = !self
             .session_vars()
-            .partition_prune_mode().eq_ignore_ascii_case("static");
+            .partition_prune_mode()
+            .eq_ignore_ascii_case("static");
         let context = self.statement_context(false);
         let rows = {
             let domain = self.domain_info_schema();
             let catalog = domain.lock().map_err(|_| DriverError::CatalogPoisoned)?;
-            let locked =
-                crate::stats_lock::query_locked_tables(&catalog, &context)?;
+            let locked = crate::stats_lock::query_locked_tables(&catalog, &context)?;
             let mut physical = std::collections::BTreeMap::new();
             for database in catalog.database_names() {
                 let Some(names) = catalog.table_names(&database) else {
                     continue;
                 };
                 for name in names {
-                    let Some(crate::TableEntry::Kv(table)) =
-                        catalog.table_in(&database, &name)
+                    let Some(crate::TableEntry::Kv(table)) = catalog.table_in(&database, &name)
                     else {
                         continue;
                     };
@@ -1178,7 +1225,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         let stats_handle = self.stats_handle();
         let dynamic_partition_prune = !self
             .session_vars()
-            .partition_prune_mode().eq_ignore_ascii_case("static");
+            .partition_prune_mode()
+            .eq_ignore_ascii_case("static");
         let rows = self.with_catalog_mut(|catalog| {
             let mut rows = Vec::new();
             for database in catalog.database_names() {
@@ -1195,8 +1243,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     .collect::<Vec<_>>();
                 named.sort_by_key(|(id, _)| *id);
                 for (_, name) in named {
-                    let Some(crate::TableEntry::Kv(table)) =
-                        catalog.table_in(&database, &name)
+                    let Some(crate::TableEntry::Kv(table)) = catalog.table_in(&database, &name)
                     else {
                         continue;
                     };
@@ -1215,7 +1262,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         &partitions,
                         dynamic_partition_prune,
                     ) {
-                        let Some(statistics) = catalog.table_statistics_in(&stats_handle, target.physical_id) else {
+                        let Some(statistics) =
+                            catalog.table_statistics_in(&stats_handle, target.physical_id)
+                        else {
                             continue;
                         };
                         if let Some(row) = crate::show_stats::append_table_for_stats_healthy(
@@ -1244,7 +1293,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         let stats_handle = self.stats_handle();
         let dynamic_partition_prune = !self
             .session_vars()
-            .partition_prune_mode().eq_ignore_ascii_case("static");
+            .partition_prune_mode()
+            .eq_ignore_ascii_case("static");
         let zone = chrono::Local;
         let rows = self.with_catalog_mut(|catalog| {
             let mut rows = Vec::new();
@@ -1366,7 +1416,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         let stats_handle = self.stats_handle();
         let dynamic_partition_prune = !self
             .session_vars()
-            .partition_prune_mode().eq_ignore_ascii_case("static");
+            .partition_prune_mode()
+            .eq_ignore_ascii_case("static");
         let zone = self.session_time_zone();
         let rows = self.with_catalog_mut(|catalog| {
             let mut rows = Vec::new();
@@ -1384,8 +1435,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     .collect::<Vec<_>>();
                 named.sort_by_key(|(id, _)| *id);
                 for (_, name) in named {
-                    let Some(crate::TableEntry::Kv(table)) =
-                        catalog.table_in(&database, &name)
+                    let Some(crate::TableEntry::Kv(table)) = catalog.table_in(&database, &name)
                     else {
                         continue;
                     };
@@ -1404,15 +1454,19 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         &partitions,
                         dynamic_partition_prune,
                     ) {
-                        let Some(statistics) = catalog.table_statistics_in(&stats_handle, target.physical_id) else {
+                        let Some(statistics) =
+                            catalog.table_statistics_in(&stats_handle, target.physical_id)
+                        else {
                             continue;
                         };
                         if statistics.hist_coll.pseudo {
                             continue;
                         }
                         for (id, column_stats) in &sorted_columns(&statistics) {
-                            let Some(column) =
-                                table.columns().iter().find(|column| column.read().id == *id)
+                            let Some(column) = table
+                                .columns()
+                                .iter()
+                                .find(|column| column.read().id == *id)
                             else {
                                 continue;
                             };
@@ -1445,7 +1499,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                             )?);
                         }
                         for (id, index_stats) in &sorted_indexes(&statistics) {
-                            let Some(index) = table.indexes().iter().find(|index| index.read().id == *id)
+                            let Some(index) =
+                                table.indexes().iter().find(|index| index.read().id == *id)
                             else {
                                 continue;
                             };
@@ -1496,7 +1551,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         let stats_handle = self.stats_handle();
         let dynamic_partition_prune = !self
             .session_vars()
-            .partition_prune_mode().eq_ignore_ascii_case("static");
+            .partition_prune_mode()
+            .eq_ignore_ascii_case("static");
         let zone = self.session_time_zone();
         let rows = self.with_catalog_mut(|catalog| {
             let mut rows = Vec::new();
@@ -1514,8 +1570,7 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     .collect::<Vec<_>>();
                 named.sort_by_key(|(id, _)| *id);
                 for (_, name) in named {
-                    let Some(crate::TableEntry::Kv(table)) =
-                        catalog.table_in(&database, &name)
+                    let Some(crate::TableEntry::Kv(table)) = catalog.table_in(&database, &name)
                     else {
                         continue;
                     };
@@ -1534,15 +1589,19 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         &partitions,
                         dynamic_partition_prune,
                     ) {
-                        let Some(statistics) = catalog.table_statistics_in(&stats_handle, target.physical_id) else {
+                        let Some(statistics) =
+                            catalog.table_statistics_in(&stats_handle, target.physical_id)
+                        else {
                             continue;
                         };
                         if statistics.hist_coll.pseudo {
                             continue;
                         }
                         for (id, column_stats) in &sorted_columns(&statistics) {
-                            let Some(column) =
-                                table.columns().iter().find(|column| column.read().id == *id)
+                            let Some(column) = table
+                                .columns()
+                                .iter()
+                                .find(|column| column.read().id == *id)
                             else {
                                 continue;
                             };
@@ -1573,7 +1632,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                             )?);
                         }
                         for (id, index_stats) in &sorted_indexes(&statistics) {
-                            let Some(index) = table.indexes().iter().find(|index| index.read().id == *id)
+                            let Some(index) =
+                                table.indexes().iter().find(|index| index.read().id == *id)
                             else {
                                 continue;
                             };
@@ -1644,7 +1704,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 })
             }
             tidb_ast::ShowStmtType::PlacementForTable => {
-                let path = [show.db_name.clone(), show.table_name.clone().unwrap_or_default()];
+                let path = [
+                    show.db_name.clone(),
+                    show.table_name.clone().unwrap_or_default(),
+                ];
                 let path = path.as_slice();
                 let (database, table_name) = self.placement_table_name(path)?;
                 self.require_show_create_privilege(&database, &table_name)?;
@@ -1656,7 +1719,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                 })
             }
             tidb_ast::ShowStmtType::PlacementForPartition => {
-                let table = [show.db_name.clone(), show.table_name.clone().unwrap_or_default()];
+                let table = [
+                    show.db_name.clone(),
+                    show.table_name.clone().unwrap_or_default(),
+                ];
                 let table = table.as_slice();
                 let partition = &show.partition;
                 let (database, table_name) = self.placement_table_name(table)?;
@@ -1666,11 +1732,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                         placement_table(catalog, &database, &table_name)?;
                     let unknown = || {
                         DriverError::from(
-                            tidb_table::table_errors::ERR_UNKNOWN_PARTITION
-                                .gen_with_stack_by_args(&[
-                                    partition.clone().into(),
-                                    entry_name.clone().into(),
-                                ]),
+                            tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(
+                                &[partition.clone().into(), entry_name.clone().into()],
+                            ),
                         )
                     };
                     let crate::TableEntry::Kv(table) = entry else {
@@ -1686,13 +1750,17 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
                     else {
                         return Err(unknown());
                     };
-                    let table_placement = crate::show_regions::get_policy_placement(catalog, table.placement_policy().as_ref())?;
+                    let table_placement = crate::show_regions::get_policy_placement(
+                        catalog,
+                        table.placement_policy().as_ref(),
+                    )?;
                     let policy = definition
                         .placement_policy_ref
                         .as_ref()
                         .map(|reference| reference.read().clone());
-                    let placement = crate::show_regions::get_policy_placement(catalog, policy.as_ref())?
-                        .or(table_placement);
+                    let placement =
+                        crate::show_regions::get_policy_placement(catalog, policy.as_ref())?
+                            .or(table_placement);
                     Ok(placement
                         .map(|placement| {
                             row(
@@ -1712,9 +1780,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             // the store-status retriever's plain error.
             tidb_ast::ShowStmtType::PlacementLabels => {
                 let store = self.region_store();
-                crate::memtable_retrievers::fetch_show_placement_labels(store.as_ref()).map_err(
-                    |message| DriverError::Mysql(crate::MysqlError::unknown(message)),
-                )
+                crate::memtable_retrievers::fetch_show_placement_labels(store.as_ref())
+                    .map_err(|message| DriverError::Mysql(crate::MysqlError::unknown(message)))
             }
             tp => unreachable!("placement_rows called for {tp:?}"),
         }
@@ -1810,7 +1877,10 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
             tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_GLOBAL,
             tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_META,
         ] {
-            let policy_name = tidb_ddl::cluster_ddl::placement_policy::get_range_placement_policy_name(range_bundle_id)
+            let policy_name =
+                tidb_ddl::cluster_ddl::placement_policy::get_range_placement_policy_name(
+                    range_bundle_id,
+                )
                 .map_err(|error| DriverError::Mysql(crate::MysqlError::unknown(error)))?;
             if policy_name.is_empty() {
                 continue;
@@ -1941,7 +2011,9 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
         // `TIMESTAMP(6)` for a global binding, Go `CreateSessionBinding`'s
         // fsp 3 for a session one.
         let time = |text: &str| {
-            let fsp = text.split_once('.').map_or(0, |(_, fraction)| fraction.len().min(6) as i64);
+            let fsp = text
+                .split_once('.')
+                .map_or(0, |(_, fraction)| fraction.len().min(6) as i64);
             tidb_datatype::parse_time(
                 text,
                 tidb_datatype::TimeType::DateTime,

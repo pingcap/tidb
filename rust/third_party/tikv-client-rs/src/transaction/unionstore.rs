@@ -455,10 +455,7 @@ impl MemDb {
 
     /// Source `BatchGet`: absent keys are omitted, and an empty buffer avoids
     /// per-key lookups entirely.
-    pub fn batch_get(
-        &self,
-        keys: &[Vec<u8>],
-    ) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, StaticError> {
+    pub fn batch_get(&self, keys: &[Vec<u8>]) -> Result<BTreeMap<Vec<u8>, Vec<u8>>, StaticError> {
         if self.len() == 0 && !self.is_managed_pipelined() {
             return Ok(BTreeMap::new());
         }
@@ -672,11 +669,7 @@ impl MemDb {
         self
     }
 
-    pub fn snapshot_iter(
-        &self,
-        lower: Option<&[u8]>,
-        upper: Option<&[u8]>,
-    ) -> Box<dyn KvIterator> {
+    pub fn snapshot_iter(&self, lower: Option<&[u8]>, upper: Option<&[u8]>) -> Box<dyn KvIterator> {
         if self.is_managed_pipelined() {
             return Box::new(ErrorIterator {
                 error: "SnapshotIter is not supported for PipelinedMemDB",
@@ -725,9 +718,7 @@ impl MemDb {
     }
 
     pub fn len(&self) -> usize {
-        self.pipelined()
-            .map_or(0, |state| state.accumulated_len)
-            + self.art.len()
+        self.pipelined().map_or(0, |state| state.accumulated_len) + self.art.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -735,9 +726,7 @@ impl MemDb {
     }
 
     pub fn size(&self) -> usize {
-        self.pipelined()
-            .map_or(0, |state| state.accumulated_size)
-            + self.art.size()
+        self.pipelined().map_or(0, |state| state.accumulated_size) + self.art.size()
     }
 
     pub fn dirty(&self) -> bool {
@@ -1716,10 +1705,12 @@ struct FlushOption {
 /// `pipelinedMemDBForceFlushSizeThreshold` failpoints override.
 fn new_flush_option() -> FlushOption {
     let int_failpoint = |name: &str| {
-        crate::util::eval_failpoint(name, |value| value.and_then(|value| value.trim().parse::<u64>().ok()))
-            .ok()
-            .flatten()
-            .flatten()
+        crate::util::eval_failpoint(name, |value| {
+            value.and_then(|value| value.trim().parse::<u64>().ok())
+        })
+        .ok()
+        .flatten()
+        .flatten()
     };
     let mut opt = FlushOption {
         min_flush_keys: MIN_FLUSH_KEYS,

@@ -271,19 +271,27 @@ impl BindingCache {
         };
         rows.sort_by_key(|row| {
             (
-                row.get(5).and_then(tidb_datatype::datum_text::sysvar_datum_text),
-                row.get(4).and_then(tidb_datatype::datum_text::sysvar_datum_text),
+                row.get(5)
+                    .and_then(tidb_datatype::datum_text::sysvar_datum_text),
+                row.get(4)
+                    .and_then(tidb_datatype::datum_text::sysvar_datum_text),
             )
         });
         let mut bindings = Vec::with_capacity(rows.len());
         for row in rows {
-            let updated = row.get(5).and_then(tidb_datatype::datum_text::sysvar_datum_text).unwrap_or_default();
+            let updated = row
+                .get(5)
+                .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+                .unwrap_or_default();
             if boundary.is_some_and(|boundary| {
                 binding_time(&updated).is_some_and(|value| value <= boundary)
             }) {
                 continue;
             }
-            if row.first().and_then(tidb_datatype::datum_text::sysvar_datum_text).as_deref()
+            if row
+                .first()
+                .and_then(tidb_datatype::datum_text::sysvar_datum_text)
+                .as_deref()
                 == Some(crate::binding_utils::BUILTIN_PSEUDO_SQL_4_BIND_LOCK)
             {
                 continue;
@@ -300,7 +308,8 @@ impl BindingCache {
         self.apply_bindings(bindings);
         tidb_metrics::bindinfo::BINDING_CACHE_MEM_USAGE.set(self.mem_usage() as f64);
         tidb_metrics::bindinfo::BINDING_CACHE_MEM_LIMIT.set(self.mem_capacity() as f64);
-        tidb_metrics::bindinfo::BINDING_CACHE_NUM_BINDINGS.set(self.get_all_bindings().len() as f64);
+        tidb_metrics::bindinfo::BINDING_CACHE_NUM_BINDINGS
+            .set(self.get_all_bindings().len() as f64);
     }
     /// Install the original Go test observer.
     pub fn set_evict_callback(&self, callback: EvictCallback) {
@@ -390,7 +399,8 @@ impl BindingCache {
             insertion: usize,
             needs_removal: bool,
         }
-        let mut selected: std::collections::HashMap<String, Update> = std::collections::HashMap::with_capacity(bindings.len());
+        let mut selected: std::collections::HashMap<String, Update> =
+            std::collections::HashMap::with_capacity(bindings.len());
         let mut digests: Vec<String> = Vec::with_capacity(bindings.len());
         let mut removed: Vec<String> = Vec::new();
         for binding in bindings {
@@ -501,25 +511,74 @@ mod tests {
             binding
         };
         use crate::binding::{STATUS_DELETED, STATUS_DISABLED, STATUS_ENABLED};
-        let (old, deleted, recreated) = (versioned(1, STATUS_ENABLED), versioned(2, STATUS_DELETED), versioned(3, STATUS_ENABLED));
-        let (equal_time_recreated, disabled) = (versioned(2, STATUS_ENABLED), versioned(3, STATUS_DISABLED));
+        let (old, deleted, recreated) = (
+            versioned(1, STATUS_ENABLED),
+            versioned(2, STATUS_DELETED),
+            versioned(3, STATUS_ENABLED),
+        );
+        let (equal_time_recreated, disabled) =
+            (versioned(2, STATUS_ENABLED), versioned(3, STATUS_DISABLED));
         let key = |binding: &Binding| (binding.update_time.clone(), binding.status);
         for (name, cached, loaded, expected) in [
-            ("cold recreation", None, vec![&deleted, &recreated], Some(&recreated)),
-            ("cached recreation", Some(&old), vec![&deleted, &recreated], Some(&recreated)),
-            ("equal time recreation", Some(&old), vec![&deleted, &equal_time_recreated], Some(&equal_time_recreated)),
-            ("cached newer than storage", Some(&recreated), vec![&old, &deleted], Some(&recreated)),
-            ("equal time cached wins", Some(&equal_time_recreated), vec![&deleted], Some(&equal_time_recreated)),
-            ("disabled retained", Some(&old), vec![&deleted, &disabled], Some(&disabled)),
-            ("final deletion", Some(&old), vec![&old, &deleted, &deleted], None),
+            (
+                "cold recreation",
+                None,
+                vec![&deleted, &recreated],
+                Some(&recreated),
+            ),
+            (
+                "cached recreation",
+                Some(&old),
+                vec![&deleted, &recreated],
+                Some(&recreated),
+            ),
+            (
+                "equal time recreation",
+                Some(&old),
+                vec![&deleted, &equal_time_recreated],
+                Some(&equal_time_recreated),
+            ),
+            (
+                "cached newer than storage",
+                Some(&recreated),
+                vec![&old, &deleted],
+                Some(&recreated),
+            ),
+            (
+                "equal time cached wins",
+                Some(&equal_time_recreated),
+                vec![&deleted],
+                Some(&equal_time_recreated),
+            ),
+            (
+                "disabled retained",
+                Some(&old),
+                vec![&deleted, &disabled],
+                Some(&disabled),
+            ),
+            (
+                "final deletion",
+                Some(&old),
+                vec![&old, &deleted, &deleted],
+                None,
+            ),
         ] {
             let cache = BindingCache::new(1_000_000_000);
             if let Some(cached) = cached {
                 cache.set_binding("digest", cached.clone()).unwrap();
             }
-            cache.apply_bindings(loaded.into_iter().map(|binding| Arc::new(binding.clone())).collect());
+            cache.apply_bindings(
+                loaded
+                    .into_iter()
+                    .map(|binding| Arc::new(binding.clone()))
+                    .collect(),
+            );
             cache.store.wait();
-            assert_eq!(cache.get_binding("digest").map(|binding| key(&binding)), expected.map(key), "{name}");
+            assert_eq!(
+                cache.get_binding("digest").map(|binding| key(&binding)),
+                expected.map(key),
+                "{name}"
+            );
         }
 
         // candidate order
@@ -534,7 +593,8 @@ mod tests {
                     cache.set_binding("a", a.clone()).unwrap();
                     cache.set_binding("b", b.clone()).unwrap();
                 }
-                let (mut first, mut latest) = (versioned(1, STATUS_ENABLED), versioned(3, STATUS_ENABLED));
+                let (mut first, mut latest) =
+                    (versioned(1, STATUS_ENABLED), versioned(3, STATUS_ENABLED));
                 (first.sql_digest, latest.sql_digest) = ("a".to_owned(), "a".to_owned());
                 let mut expected = ["a", "b"];
                 if deletion {
@@ -544,7 +604,9 @@ mod tests {
                 }
                 cache.apply_bindings(vec![Arc::new(first), Arc::new(b), Arc::new(latest)]);
                 assert_eq!(
-                    cache.digest_bi_map().no_db_digest_to_sql_digest(&a.no_db_digest),
+                    cache
+                        .digest_bi_map()
+                        .no_db_digest_to_sql_digest(&a.no_db_digest),
                     expected,
                     "cached={cached} deletion={deletion}"
                 );
@@ -982,9 +1044,18 @@ mod tests {
 
 /// Go `pickCachedBinding`: of the cached binding and the one from storage,
 /// the latest non-deleted one, the cached one first on a tie.
-fn pick_cached_binding(cached: Option<Arc<Binding>>, from_storage: Arc<Binding>) -> Option<Arc<Binding>> {
-    let bindings: Vec<Arc<Binding>> = cached.into_iter().chain(std::iter::once(from_storage)).collect();
-    let max_update_time = bindings.iter().map(|binding| binding_time(&binding.update_time)).max()?;
+fn pick_cached_binding(
+    cached: Option<Arc<Binding>>,
+    from_storage: Arc<Binding>,
+) -> Option<Arc<Binding>> {
+    let bindings: Vec<Arc<Binding>> = cached
+        .into_iter()
+        .chain(std::iter::once(from_storage))
+        .collect();
+    let max_update_time = bindings
+        .iter()
+        .map(|binding| binding_time(&binding.update_time))
+        .max()?;
     bindings
         .into_iter()
         .filter(|binding| binding_time(&binding.update_time) == max_update_time)

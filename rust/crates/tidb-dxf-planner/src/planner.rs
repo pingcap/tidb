@@ -34,7 +34,12 @@ impl Planner {
     /// # Errors
     /// The plan does not encode, the context has no session, or the task
     /// cannot be created.
-    pub fn run(&self, plan_ctx: &PlanCtx<'_>, plan: &dyn LogicalPlan, _task_mgr: &TaskManager) -> Result<i64, PlanError> {
+    pub fn run(
+        &self,
+        plan_ctx: &PlanCtx<'_>,
+        plan: &dyn LogicalPlan,
+        _task_mgr: &TaskManager,
+    ) -> Result<i64, PlanError> {
         let task_meta = plan.to_task_meta()?;
 
         let target_scope = tidb_dxf_handle::get_target_scope();

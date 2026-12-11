@@ -25,11 +25,10 @@ use std::{error::Error, fmt};
 use prost::encoding::{encode_key, encode_varint, encoded_len_varint, WireType};
 
 use tidb_distsql::{system_endian, EncodeType as DistSqlEncodeType, SystemEndian};
-use tidb_planner_core_operator_physicalop::{PhysicalIndexScan, PhysicalTableScan};
 use tidb_planner_core_operator_logicalop::tikv_scan_spec::{
-        check_cover_index, ScanColumnInfo, TiKvIndexScanSpec, TiKvTableScanSpec,
-        UnsupportedScanFeature,
-    };
+    check_cover_index, ScanColumnInfo, TiKvIndexScanSpec, TiKvTableScanSpec, UnsupportedScanFeature,
+};
+use tidb_planner_core_operator_physicalop::{PhysicalIndexScan, PhysicalTableScan};
 use tidb_proto::tipb::{
     Aggregation, ChunkMemoryLayout, ColumnInfo, DagRequest, EncodeType, Endian, EngineType,
     ExecType, Executor, Expr, IndexScan, Limit, Selection, TableScan,
@@ -74,7 +73,8 @@ impl DagRequestContext {
             collect_execution_summaries: false,
             div_precision_increment: DEFAULT_DIV_PRECISION_INCREMENT,
             encode_type,
-            fine_grained_shuffle_batch_size: tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64,
+            fine_grained_shuffle_batch_size:
+                tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64,
         }
     }
 }
@@ -449,7 +449,9 @@ fn construct_dag_req_assembled(
 
 /// Go `distsql.SetEncodeType`'s fields: `TypeChunk` with the system's
 /// `ChunkMemoryLayout`, or `TypeDefault` without one.
-pub(crate) fn encode_type_pb(encode_type: DistSqlEncodeType) -> (EncodeType, Option<ChunkMemoryLayout>) {
+pub(crate) fn encode_type_pb(
+    encode_type: DistSqlEncodeType,
+) -> (EncodeType, Option<ChunkMemoryLayout>) {
     match encode_type {
         DistSqlEncodeType::Default => (EncodeType::TypeDefault, None),
         DistSqlEncodeType::Chunk => {
@@ -508,30 +510,33 @@ fn aggregation_to_pb(
     if functions.is_empty() && group_by.is_empty() {
         return Err(DagRequestBuildError::EmptyAggregation);
     }
-    Ok(hash_agg_shuffle_batch_size(context, Executor {
-        tbl_scan: None,
-        idx_scan: None,
-        selection: None,
-        aggregation: Some(Box::new(Aggregation {
-            group_by: group_by.to_vec(),
-            agg_func: functions.to_vec(),
-            // Go's PhysicalHashAgg/PhysicalStreamAgg list-form protobuf does
-            // not set Aggregation.streamed, a non-nullable field encoded as
-            // `false`; the executor type is the mode discriminator.
-            streamed: Some(false),
-            ..Default::default()
-        })),
-        top_n: None,
-        limit: None,
-        executor_id: Some(String::new()),
-        parent_idx: None,
-        exchange_sender: None,
-        ..go_executor(if streamed {
-            ExecType::TypeStreamAgg
-        } else {
-            ExecType::TypeAggregation
-        })
-    }))
+    Ok(hash_agg_shuffle_batch_size(
+        context,
+        Executor {
+            tbl_scan: None,
+            idx_scan: None,
+            selection: None,
+            aggregation: Some(Box::new(Aggregation {
+                group_by: group_by.to_vec(),
+                agg_func: functions.to_vec(),
+                // Go's PhysicalHashAgg/PhysicalStreamAgg list-form protobuf does
+                // not set Aggregation.streamed, a non-nullable field encoded as
+                // `false`; the executor type is the mode discriminator.
+                streamed: Some(false),
+                ..Default::default()
+            })),
+            top_n: None,
+            limit: None,
+            executor_id: Some(String::new()),
+            parent_idx: None,
+            exchange_sender: None,
+            ..go_executor(if streamed {
+                ExecType::TypeStreamAgg
+            } else {
+                ExecType::TypeAggregation
+            })
+        },
+    ))
 }
 
 pub(crate) fn table_scan_to_pb(spec: &TiKvTableScanSpec) -> Result<Executor, DagRequestBuildError> {
@@ -620,7 +625,9 @@ pub fn column_to_pb(column: &ScanColumnInfo) -> ColumnInfo {
 /// Converts an owned scan descriptor, copying its labels into TiPB strings.
 #[inline]
 pub fn column_into_pb(column: ScanColumnInfo) -> ColumnInfo {
-    let elems = column.elems.with_visible(tidb_util::misc::column_elements_to_proto);
+    let elems = column
+        .elems
+        .with_visible(tidb_util::misc::column_elements_to_proto);
     column_pb_fields(column, elems)
 }
 
@@ -645,7 +652,11 @@ pub(crate) fn delimited_field_size(length: usize) -> usize {
     1 + encoded_len_varint(length as u64) + length
 }
 
-pub(crate) fn begin_embedded_message(tag: u32, length: usize, output: &mut Vec<u8>) -> (usize, usize, usize) {
+pub(crate) fn begin_embedded_message(
+    tag: u32,
+    length: usize,
+    output: &mut Vec<u8>,
+) -> (usize, usize, usize) {
     encode_key(tag, WireType::LengthDelimited, output);
     let length_offset = output.len();
     encode_varint(length as u64, output);
@@ -677,5 +688,8 @@ pub(crate) fn end_embedded_message(
         output.copy_within(body_offset..end, new_body_offset);
         output.truncate(new_body_offset + body_length);
     }
-    encode_varint(body_length as u64, &mut &mut output[length_offset..new_body_offset]);
+    encode_varint(
+        body_length as u64,
+        &mut &mut output[length_offset..new_body_offset],
+    );
 }

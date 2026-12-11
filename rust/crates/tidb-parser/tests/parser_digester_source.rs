@@ -261,7 +261,10 @@ fn identifier_lowercasing_uses_the_go_simple_case_mapping() {
     // (U+03A3) would become final sigma (U+03C2), changing the digest bytes
     // for non-ASCII identifiers. The digester must use the simple mapping
     // (`tidb_mysql::to_lowercase`, the `strings.ToLower` port).
-    let normalized = normalize("select * from \u{39F}\u{394}\u{39F}\u{3A3}", RedactMode::Enabled);
+    let normalized = normalize(
+        "select * from \u{39F}\u{394}\u{39F}\u{3A3}",
+        RedactMode::Enabled,
+    );
     // Simple-mapped: capital sigma U+03A3 -> sigma U+03C3.
     let expected = "select * from `\u{3BF}\u{3B4}\u{3BF}\u{3C3}`";
     assert_eq!(normalized, expected, "simple-mapped identifier expected");

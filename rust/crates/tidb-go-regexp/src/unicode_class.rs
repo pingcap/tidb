@@ -94,7 +94,12 @@ impl PrefixedClass {
         let (minimum, maximum) = repeat(suffix)?;
         Some(Self {
             prefix: prefix.into(),
-            run: ClassRun { minimum, maximum, class, negated: false },
+            run: ClassRun {
+                minimum,
+                maximum,
+                class,
+                negated: false,
+            },
             folded,
             folds_non_ascii,
         })
@@ -111,7 +116,9 @@ impl PrefixedClass {
         };
         if self.folds_non_ascii && !remainder.is_ascii() {
             return matches_extent(
-                remainder.chars().map(|ch| matches!(ch, 'K' | 'ſ') || self.run.contains(ch)),
+                remainder
+                    .chars()
+                    .map(|ch| matches!(ch, 'K' | 'ſ') || self.run.contains(ch)),
                 Anchor::Both,
                 self.run.minimum,
                 self.run.maximum,

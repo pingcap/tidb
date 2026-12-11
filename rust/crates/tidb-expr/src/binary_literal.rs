@@ -37,10 +37,7 @@
 //! therefore follow the same representation path; only an operation that
 //! explicitly needs character semantics performs checked decoding.
 
-
 use crate::Datum;
-
-
 
 /// Go's `WrapWithCastAsInt` over an ARITHMETIC operand that is a binary
 /// literal, which is where the one difference between the two literal forms

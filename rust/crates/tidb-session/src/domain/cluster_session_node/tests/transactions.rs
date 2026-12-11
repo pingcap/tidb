@@ -75,8 +75,15 @@ fn pessimistic_statement_retries_obey_config_and_preserve_prior_writes() {
                 .with_label_values(&[] as &[&str]);
             let (samples, sum) = (retry_count.get_sample_count(), retry_count.get_sample_sum());
             session.node_conn().execute_write(sql).unwrap();
-            let expected = if limit > 0 { (samples + 1, sum + limit as f64) } else { (samples, sum) };
-            assert_eq!((retry_count.get_sample_count(), retry_count.get_sample_sum()), expected);
+            let expected = if limit > 0 {
+                (samples + 1, sum + limit as f64)
+            } else {
+                (samples, sum)
+            };
+            assert_eq!(
+                (retry_count.get_sample_count(), retry_count.get_sample_sum()),
+                expected
+            );
             session.node_conn().control_transaction("COMMIT").unwrap();
             let second_value = if sql.contains("WHERE") { 20 } else { 21 };
             assert_eq!(
@@ -113,7 +120,9 @@ fn changing_session_lock_wait_reaches_an_open_transaction() {
             .unwrap();
         let waits = cluster.lock_waits.lock().unwrap();
         assert!(!waits.is_empty());
-        assert!(waits.iter().all(|wait| *wait == i64::try_from(seconds * 1000).unwrap()));
+        assert!(waits
+            .iter()
+            .all(|wait| *wait == i64::try_from(seconds * 1000).unwrap()));
     }
     session.node_conn().control_transaction("ROLLBACK").unwrap();
 }
@@ -371,7 +380,8 @@ fn table_delta_follows_commit_rollback_and_savepoint_lifecycle() {
         .table_info_by_name("app", "t")
         .map(|(_, table)| table)
         .expect("app.t exists")
-        .read().id;
+        .read()
+        .id;
 
     session
         .node_conn()
@@ -1462,7 +1472,8 @@ fn transaction_observation_batch_text_prepared_and_failed_commit_share_history()
             session.node_conn().control_transaction("BEGIN").unwrap();
             let executed = if let Some(prepared) = &prepared {
                 session
-                    .node_conn().execute_general(
+                    .node_conn()
+                    .execute_general(
                         prepared,
                         &[
                             tidb_param::PreparedValue::SignedLongLong(1),

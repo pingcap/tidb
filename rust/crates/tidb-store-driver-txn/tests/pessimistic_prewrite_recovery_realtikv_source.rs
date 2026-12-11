@@ -23,13 +23,13 @@
 use crate::realtikv_fixture::CommitMutations;
 use std::time::Duration;
 
+use tidb_kv::driver::tikv_store::TikvStore;
+use tidb_kv::transaction::BufferMutation;
 use tidb_proto::{
     KvrpcAssertionLevel, KvrpcCommitRequest, KvrpcCommitResponse, KvrpcCommitRole, KvrpcMutation,
     KvrpcOp, KvrpcPessimisticAction, KvrpcPessimisticLockRequest, KvrpcPessimisticLockResponse,
     KvrpcPrewriteRequest, KvrpcPrewriteResponse,
 };
-use tidb_kv::driver::tikv_store::TikvStore;
-use tidb_kv::transaction::BufferMutation;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 use crate::realtikv_fixture::{route, send, timestamp};
@@ -262,7 +262,11 @@ fn a_live_pessimistic_lock_survives_the_prewrite_and_still_commits() {
     assert!(writer.start_ts() > lock_start_ts);
     let writer_start_ts = writer.start_ts();
     let wait_started = std::time::Instant::now();
-    let writer_call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(5)).0;
+    let writer_call = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(5),
+    )
+    .0;
     let outcome = writer
         .commit_mutations(
             vec![BufferMutation::set_with_flags(
@@ -423,9 +427,7 @@ fn an_orphaned_secondary_prewrite_lock_is_recoverable_by_a_later_reader() {
             .unwrap()],
             &call(),
         )
-        .expect(
-            "an orphaned lock that was really resolved cannot block a later writer",
-        );
+        .expect("an orphaned lock that was really resolved cannot block a later writer");
     assert!(outcome > outcome_start_ts);
     assert_eq!(
         read_back(&cluster.opener, &secondary),

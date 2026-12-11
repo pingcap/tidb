@@ -20,16 +20,16 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod statement_pushdown;
 pub mod advisory_lock_state;
 pub mod explain_format;
 #[cfg(test)]
 mod explain_tests;
-pub mod show_retrieval;
 pub mod pushdown_blacklists;
 pub mod select_lock;
-pub mod telemetry_info;
+pub mod show_retrieval;
+pub mod statement_pushdown;
 mod stmt_context;
+pub mod telemetry_info;
 pub use stmt_context::*;
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.

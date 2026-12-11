@@ -155,7 +155,10 @@ mod tests {
 
     #[test]
     fn match_wildcards_with_valid_and_invalid_runes() {
-        assert_eq!(filepath_match(b"*[0-9].csv", "表7.csv".as_bytes()), Ok(true));
+        assert_eq!(
+            filepath_match(b"*[0-9].csv", "表7.csv".as_bytes()),
+            Ok(true)
+        );
         assert_eq!(filepath_match(b"??", b"\xf0\x9f"), Ok(true));
         assert_eq!(filepath_match("[�]".as_bytes(), b"\xff"), Ok(true));
         assert_eq!(filepath_match(b"[\xff]", b"x"), Err(BAD_PATTERN));

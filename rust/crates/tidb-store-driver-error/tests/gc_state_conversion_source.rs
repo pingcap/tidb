@@ -33,12 +33,14 @@ fn the_sql_error_carries_gos_local_times() {
     let expected = format!(
         "GC life time is shorter than transaction duration, transaction start ts is {start_ts} ({start_time}), txn safe point is {safe_point} ({safe_point_time})"
     );
-    let error = tikv_client::Error::TransactionAbortedByGc(tikv_client::error::TransactionAbortedByGcError {
-        transaction_start_timestamp: start_ts,
-        transaction_start_time: tikv_client::oracle::get_time_from_ts(start_ts),
-        transaction_safe_point: safe_point,
-        transaction_safe_point_time: tikv_client::oracle::get_time_from_ts(safe_point),
-    });
+    let error = tikv_client::Error::TransactionAbortedByGc(
+        tikv_client::error::TransactionAbortedByGcError {
+            transaction_start_timestamp: start_ts,
+            transaction_start_time: tikv_client::oracle::get_time_from_ts(start_ts),
+            transaction_safe_point: safe_point,
+            transaction_safe_point_time: tikv_client::oracle::get_time_from_ts(safe_point),
+        },
+    );
     let ConvertedDriverError::Terror(converted) = to_tidb_err(&error) else {
         panic!("a GC-aborted read must use the TiKV error catalog")
     };

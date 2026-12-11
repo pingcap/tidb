@@ -27,12 +27,15 @@ fn an_auto_id_cache_1_table_allocates_from_the_autoid_service() {
     tk.must_exec("use test");
     tk.must_exec("create table t (id int key auto_increment, v int) auto_id_cache 1");
     tk.must_exec("insert into t (v) values (1),(2),(3)");
-    tk.must_query("select id from t order by id").check(["1", "2", "3"]);
-    tk.must_query("show table t next_row_id").check(["test t id 4 AUTO_INCREMENT"]);
+    tk.must_query("select id from t order by id")
+        .check(["1", "2", "3"]);
+    tk.must_query("show table t next_row_id")
+        .check(["test t id 4 AUTO_INCREMENT"]);
     tk.must_exec("alter table t auto_increment = 100");
     tk.must_exec("insert into t (v) values (4)");
     tk.must_query("select max(id) from t").check(["100"]);
-    tk.must_query("show table t next_row_id").check(["test t id 101 AUTO_INCREMENT"]);
+    tk.must_query("show table t next_row_id")
+        .check(["test t id 101 AUTO_INCREMENT"]);
     tk.must_query("show create table t").check_with_sep(
         "|",
         ["t|CREATE TABLE `t` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `v` int DEFAULT NULL,\n  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin AUTO_INCREMENT=101 /*T![auto_id_cache] AUTO_ID_CACHE=1 */"],
@@ -40,7 +43,8 @@ fn an_auto_id_cache_1_table_allocates_from_the_autoid_service() {
     let mut tk2 = tk.new_tk();
     tk2.must_exec("use test");
     tk2.must_exec("insert into t (v) values (5)");
-    tk2.must_query("select id from t order by id").check(["1", "2", "3", "100", "101"]);
+    tk2.must_query("select id from t order by id")
+        .check(["1", "2", "3", "100", "101"]);
 }
 
 /// Go `executor/test/autoidtest.TestMockAutoIDServiceError`: the service's
@@ -51,6 +55,10 @@ fn test_mock_auto_id_service_error() {
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table t_mock_err (id int key auto_increment) auto_id_cache 1");
-    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/autoid_service/mockErr", "return(true)");
-    tk.exec_to_err("insert into t_mock_err values (),()").expect("the mock error, not a retry loop");
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/autoid_service/mockErr",
+        "return(true)",
+    );
+    tk.exec_to_err("insert into t_mock_err values (),()")
+        .expect("the mock error, not a retry loop");
 }

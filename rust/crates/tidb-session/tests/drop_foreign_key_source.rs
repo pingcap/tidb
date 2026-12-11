@@ -31,6 +31,9 @@ fn drop_foreign_key_re_enables_violations() {
     session.run("alter table c drop foreign key fk_c").unwrap();
 
     // After the drop: the same insert lands.
-    assert_eq!(try_sql(&mut session, "insert into c values (1, 99)"), "affected 1");
+    assert_eq!(
+        try_sql(&mut session, "insert into c values (1, 99)"),
+        "affected 1"
+    );
     assert_eq!(rows(&mut session, "select id, pid from c"), "i:1|i:99");
 }

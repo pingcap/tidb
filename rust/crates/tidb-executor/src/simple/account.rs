@@ -27,10 +27,12 @@ use tidb_datatype::Datum;
 use tidb_variable::{SessionVars, VarError};
 
 use crate::DriverError;
-use tidb_privilege::PrivilegeTypeExt;
-use tidb_hack::GoCaseCompare;
-use tidb_password_validation::{self as password_validation, GlobalVarAccessor, PasswordUser, PwdError};
 use tidb_expr::ToTerror;
+use tidb_hack::GoCaseCompare;
+use tidb_password_validation::{
+    self as password_validation, GlobalVarAccessor, PasswordUser, PwdError,
+};
+use tidb_privilege::PrivilegeTypeExt;
 
 struct SessionPasswordGlobals<'a>(&'a SessionVars);
 
@@ -83,13 +85,19 @@ const MATERIALIZED_VIEW_TABLE_PRIVS: [tidb_mysql::PrivilegeType; 5] = [
 /// `GRANT ALL` stores for the target.
 fn table_privs_for_grant_target(
     target: Option<&tidb_model::TableInfo>,
-) -> (Vec<tidb_mysql::PrivilegeType>, Vec<tidb_mysql::PrivilegeType>) {
+) -> (
+    Vec<tidb_mysql::PrivilegeType>,
+    Vec<tidb_mysql::PrivilegeType>,
+) {
     match target {
         Some(info) if info.materialized_view.is_some() || info.materialized_view_log.is_some() => {
             (MATERIALIZED_VIEW_TABLE_PRIVS.to_vec(), Vec::new())
         }
         Some(info) if info.materialized_view_shadow.is_some() => (Vec::new(), Vec::new()),
-        _ => (tidb_mysql::ALL_TABLE_PRIVS.to_vec(), tidb_mysql::ALL_COLUMN_PRIVS.to_vec()),
+        _ => (
+            tidb_mysql::ALL_TABLE_PRIVS.to_vec(),
+            tidb_mysql::ALL_COLUMN_PRIVS.to_vec(),
+        ),
     }
 }
 
@@ -100,32 +108,44 @@ fn validate_grant_on_special_mview_object(
     info: &tidb_model::TableInfo,
     privileges: &[tidb_ast::GrantPrivilege],
 ) -> Result<(), DriverError> {
-    if info.materialized_view.is_none() && info.materialized_view_log.is_none() && info.materialized_view_shadow.is_none() {
+    if info.materialized_view.is_none()
+        && info.materialized_view_log.is_none()
+        && info.materialized_view_shadow.is_none()
+    {
         return Ok(());
     }
     let name = info.name.original();
     if info.materialized_view_shadow.is_some() {
-        return Err(DriverError::from(tidb_terror::MysqlError::unknown(format!(
-            "cannot grant privileges on materialized view shadow table {name}"
-        ))));
+        return Err(DriverError::from(tidb_terror::MysqlError::unknown(
+            format!("cannot grant privileges on materialized view shadow table {name}"),
+        )));
     }
-    let object_type = if info.materialized_view_log.is_some() { "materialized view log" } else { "materialized view" };
+    let object_type = if info.materialized_view_log.is_some() {
+        "materialized view log"
+    } else {
+        "materialized view"
+    };
     for privilege in privileges {
         let Some(priv_) = tidb_mysql::privilege_from_grant_name(&privilege.name) else {
             continue;
         };
-        if !privilege.columns.is_empty() && priv_ != tidb_mysql::SelectPriv && priv_ != tidb_mysql::UsagePriv {
-            return Err(DriverError::from(tidb_terror::MysqlError::unknown(format!(
-                "cannot grant {priv_} column privilege on {object_type} {name}"
-            ))));
+        if !privilege.columns.is_empty()
+            && priv_ != tidb_mysql::SelectPriv
+            && priv_ != tidb_mysql::UsagePriv
+        {
+            return Err(DriverError::from(tidb_terror::MysqlError::unknown(
+                format!("cannot grant {priv_} column privilege on {object_type} {name}"),
+            )));
         }
         // Go `isSafeMViewObjectGrantPriv`.
-        let safe = matches!(priv_, tidb_mysql::AllPriv | tidb_mysql::UsagePriv | tidb_mysql::GrantPriv)
-            || MATERIALIZED_VIEW_TABLE_PRIVS.contains(&priv_);
+        let safe = matches!(
+            priv_,
+            tidb_mysql::AllPriv | tidb_mysql::UsagePriv | tidb_mysql::GrantPriv
+        ) || MATERIALIZED_VIEW_TABLE_PRIVS.contains(&priv_);
         if privilege.columns.is_empty() && !safe {
-            return Err(DriverError::from(tidb_terror::MysqlError::unknown(format!(
-                "cannot grant {priv_} privilege on {object_type} {name}"
-            ))));
+            return Err(DriverError::from(tidb_terror::MysqlError::unknown(
+                format!("cannot grant {priv_} privilege on {object_type} {name}"),
+            )));
         }
     }
     Ok(())
@@ -214,11 +234,9 @@ impl PasswordOrLockOptions {
                 Option_::Expire(Expire::Interval(days)) => {
                     if *days <= 0 || *days > MAX_PASSWORD_EXPIRE_INTERVAL_DAYS {
                         return Err(DriverError::from(
-                            tidb_datatype::types_errors::ERR_WRONG_VALUE2
-                                .gen_with_stack_by_args(&[
-                                    "DAY".into(),
-                                    (*days).to_string().into(),
-                                ]),
+                            tidb_datatype::types_errors::ERR_WRONG_VALUE2.gen_with_stack_by_args(
+                                &["DAY".into(), (*days).to_string().into()],
+                            ),
                         ));
                     }
                     loaded.expire = Some(tidb_privilege::PasswordExpireSetting::Interval(*days));
@@ -237,7 +255,6 @@ impl PasswordOrLockOptions {
         }
         Ok(loaded)
     }
-
 }
 
 /// Go `notSpecified`.
@@ -315,9 +332,7 @@ fn role_identity(spec: &tidb_ast::RoleIdentity) -> tidb_privilege::Account {
 /// clauses before publishing the complete REQUIRE image. An omitted clause
 /// produces the empty NONE policy (`{}`), a TOKEN_ISSUER-only one no policy at
 /// all (empty, Go's nil); specified properties retain their text.
-pub fn tls_policy_of(
-    options: &[tidb_ast::AlterUserTlsOption],
-) -> Result<String, DriverError> {
+pub fn tls_policy_of(options: &[tidb_ast::AlterUserTlsOption]) -> Result<String, DriverError> {
     use tidb_ast::AlterUserTlsOption as T;
     let invalid = |message: String| DriverError::Exec(crate::ExecError::internal(message));
     let mut fields = serde_json::Map::new();
@@ -355,8 +370,7 @@ pub fn tls_policy_of(
         if let (Some(key), Some(value)) = (key, value) {
             match option {
                 T::Cipher(_)
-                    if !value.is_empty()
-                        && !tidb_tls::SUPPORT_CIPHER.contains(value.as_str()) =>
+                    if !value.is_empty() && !tidb_tls::SUPPORT_CIPHER.contains(value.as_str()) =>
                 {
                     return Err(invalid(format!("Unsupported cipher suite: {value}")))
                 }
@@ -391,7 +405,11 @@ pub fn tls_policy_of(
     }
     // Go `tlsOption2GlobalPriv` answers nil (no `global_priv` value) when
     // options were given but none sets an SSL type: TOKEN_ISSUER only.
-    if !options.is_empty() && options.iter().all(|option| matches!(option, T::TokenIssuer(_))) {
+    if !options.is_empty()
+        && options
+            .iter()
+            .all(|option| matches!(option, T::TokenIssuer(_)))
+    {
         return Ok(String::new());
     }
     let policy = OrderedPolicy {
@@ -410,12 +428,9 @@ pub fn tls_policy_of(
         .replace('\u{2029}', "\\u2029"))
 }
 
-
 /// Go `resourceOptionsInfo.loadResourceOptions`' MAX_USER_CONNECTIONS: the
 /// last one written, capped at `math.MaxInt16`; `None` when absent.
-pub fn max_user_connections_option(
-    options: &[tidb_ast::AlterUserResourceOption],
-) -> Option<i64> {
+pub fn max_user_connections_option(options: &[tidb_ast::AlterUserResourceOption]) -> Option<i64> {
     options
         .iter()
         .rev()
@@ -434,8 +449,6 @@ pub fn invalid_user_attribute_json() -> DriverError {
 
 /// Go's executor arms, over the session [`super::account_tables::AccountSession`] gives them.
 pub trait AccountExec: super::account_tables::UserTableExec {
-
-
     /// Go `pwdValidator.ValidatePassword` when `validate_password.enable`
     /// is on; a no-op otherwise.
     fn validate_password_if_enabled(&self, password: &str) -> Result<(), DriverError> {
@@ -446,15 +459,20 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         if !enabled {
             return Ok(());
         }
-        let user = self.session_vars().current_user.as_deref().map(|current| PasswordUser {
-            auth_username: identity_username(current).into(),
-            username: self
-                .session_vars().login_user
-                .as_deref()
-                .map(identity_username)
-                .unwrap_or_else(|| identity_username(current))
-                .into(),
-        });
+        let user = self
+            .session_vars()
+            .current_user
+            .as_deref()
+            .map(|current| PasswordUser {
+                auth_username: identity_username(current).into(),
+                username: self
+                    .session_vars()
+                    .login_user
+                    .as_deref()
+                    .map(identity_username)
+                    .unwrap_or_else(|| identity_username(current))
+                    .into(),
+            });
         let password = tidb_goruntime::GoString::from(password);
         password_validation::validate_password(&password, user.as_ref(), &globals)
             .map_err(password_validation_error)
@@ -583,7 +601,14 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     ) -> Result<(), DriverError> {
         let specs: Vec<(&str, &str, Option<&tidb_ast::CreateUserAuth>, bool)> = users
             .iter()
-            .map(|spec| (spec.user.user.as_str(), spec.user.host.as_str(), spec.auth.as_ref(), spec.dual_password.is_some()))
+            .map(|spec| {
+                (
+                    spec.user.user.as_str(),
+                    spec.user.host.as_str(),
+                    spec.auth.as_ref(),
+                    spec.dual_password.is_some(),
+                )
+            })
             .collect();
         self.execute_create_user(
             false,
@@ -677,7 +702,8 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             .session_vars()
             .get_global("default_authentication_plugin")
             .map_err(DriverError::from)?;
-        let null_or = |value: Option<i64>| value.map_or_else(|| "NULL".to_owned(), |value| value.to_string());
+        let null_or =
+            |value: Option<i64>| value.map_or_else(|| "NULL".to_owned(), |value| value.to_string());
         let mut values = Vec::new();
         let mut history_values = Vec::new();
         let mut users: Vec<(&str, &str)> = Vec::with_capacity(specs.len());
@@ -707,20 +733,28 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             if self.user_exists(user, host)? {
                 let account = format!("'{user}'@'{host}'");
                 if !if_not_exists {
-                    let operation = if is_create_role { "CREATE ROLE" } else { "CREATE USER" };
+                    let operation = if is_create_role {
+                        "CREATE ROLE"
+                    } else {
+                        "CREATE USER"
+                    };
                     return Err(DriverError::from(
-                        tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[operation.into(), account.into()]),
+                        tidb_exeerrors::ERR_CANNOT_USER
+                            .gen_with_stack_by_args(&[operation.into(), account.into()]),
                     ));
                 }
                 self.append_sql_warning(tidb_context::SqlWarn::raised(
                     tidb_context::WarningLevel::Note,
-                    tidb_infoschema::infoschema_errors::ERR_USER_ALREADY_EXISTS.gen_with_stack_by_args(&[account.into()]),
+                    tidb_infoschema::infoschema_errors::ERR_USER_ALREADY_EXISTS
+                        .gen_with_stack_by_args(&[account.into()]),
                 ));
                 continue;
             }
             let (auth_plugin, password) = match auth {
                 None => (default_auth_plugin.as_str(), ""),
-                Some(tidb_ast::CreateUserAuth::By(password)) => (default_auth_plugin.as_str(), password.as_str()),
+                Some(tidb_ast::CreateUserAuth::By(password)) => {
+                    (default_auth_plugin.as_str(), password.as_str())
+                }
                 Some(tidb_ast::CreateUserAuth::With { plugin, credential }) => (
                     plugin.as_str(),
                     match credential {
@@ -734,16 +768,21 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             if !is_create_role && tidb_mysql::is_auth_plugin_clear_text(auth_plugin) {
                 self.validate_password_if_enabled(password)?;
             }
-            let (pwd, auth_plugin) = Self::resolve_auth_string_and_plugin(*auth, &default_auth_plugin)?;
+            let (pwd, auth_plugin) =
+                Self::resolve_auth_string_and_plugin(*auth, &default_auth_plugin)?;
             let mut record_token_issuer = token_issuer;
-            if !record_token_issuer.is_empty() && auth_plugin != tidb_mysql::consts::AuthTiDBAuthToken {
+            if !record_token_issuer.is_empty()
+                && auth_plugin != tidb_mysql::consts::AuthTiDBAuthToken
+            {
                 self.append_sql_warning(tidb_context::SqlWarn::with_code(
                     tidb_context::WarningLevel::Warning,
                     1105,
                     format!("TOKEN_ISSUER is not needed for '{auth_plugin}' user"),
                 ));
                 record_token_issuer = "";
-            } else if record_token_issuer.is_empty() && auth_plugin == tidb_mysql::consts::AuthTiDBAuthToken {
+            } else if record_token_issuer.is_empty()
+                && auth_plugin == tidb_mysql::consts::AuthTiDBAuthToken
+            {
                 self.append_sql_warning(tidb_context::SqlWarn::with_code(
                     tidb_context::WarningLevel::Warning,
                     1105,
@@ -754,7 +793,8 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             let reuse_time = (pl_options.password_reuse_interval_change
                 && pl_options.password_reuse_interval != NOT_SPECIFIED)
                 .then_some(pl_options.password_reuse_interval);
-            let history = (pl_options.password_history_change && pl_options.password_history != NOT_SPECIFIED)
+            let history = (pl_options.password_history_change
+                && pl_options.password_history != NOT_SPECIFIED)
                 .then_some(pl_options.password_history);
             values.push(format!(
                 "({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
@@ -772,8 +812,16 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 null_or(history),
             ));
             // The empty password does not count in the password history and is subject to reuse at any time.
-            if save_passwd_history && !pwd.is_empty() && !auth_plugin.eq_ignore_ascii_case(tidb_mysql::consts::AuthTiDBAuthToken) {
-                history_values.push(format!("({}, {}, {})", sql_str(&host_name), sql_str(user), sql_str(&pwd)));
+            if save_passwd_history
+                && !pwd.is_empty()
+                && !auth_plugin.eq_ignore_ascii_case(tidb_mysql::consts::AuthTiDBAuthToken)
+            {
+                history_values.push(format!(
+                    "({}, {}, {})",
+                    sql_str(&host_name),
+                    sql_str(user),
+                    sql_str(&pwd)
+                ));
             }
             users.push((user, host));
         }
@@ -795,7 +843,14 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         if !priv_data.is_empty() {
             let rows: Vec<String> = users
                 .iter()
-                .map(|(user, host)| format!("({}, {}, {})", sql_str(host), sql_str(user), sql_str(&priv_data)))
+                .map(|(user, host)| {
+                    format!(
+                        "({}, {}, {})",
+                        sql_str(host),
+                        sql_str(user),
+                        sql_str(&priv_data)
+                    )
+                })
                 .collect();
             self.run_user_table_write(&format!(
                 "INSERT IGNORE INTO mysql.global_priv (Host, User, Priv) VALUES {}",
@@ -808,26 +863,35 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     }
 
     /// Go `whetherSavePasswordHistory`.
-    fn whether_save_password_history(&self, pl_options: &PasswordOrLockOptionsInfo) -> Result<bool, DriverError> {
+    fn whether_save_password_history(
+        &self,
+        pl_options: &PasswordOrLockOptionsInfo,
+    ) -> Result<bool, DriverError> {
         let global = |name: &str| -> Result<i64, DriverError> {
             self.session_vars()
                 .get_global(name)
                 .map_err(DriverError::from)?
                 .parse::<i64>()
-                .map_err(|error| DriverError::Exec(crate::ExecError::internal(format!("invalid {name}: {error}"))))
+                .map_err(|error| {
+                    DriverError::Exec(crate::ExecError::internal(format!(
+                        "invalid {name}: {error}"
+                    )))
+                })
         };
         // If the user specifies a default, read the global variable.
-        let passwd_save_num = if pl_options.password_history_change && pl_options.password_history != NOT_SPECIFIED {
-            pl_options.password_history
-        } else {
-            global("password_history")?
-        };
-        let passwd_save_time =
-            if pl_options.password_reuse_interval_change && pl_options.password_reuse_interval != NOT_SPECIFIED {
-                pl_options.password_reuse_interval
+        let passwd_save_num =
+            if pl_options.password_history_change && pl_options.password_history != NOT_SPECIFIED {
+                pl_options.password_history
             } else {
-                global("password_reuse_interval")?
+                global("password_history")?
             };
+        let passwd_save_time = if pl_options.password_reuse_interval_change
+            && pl_options.password_reuse_interval != NOT_SPECIFIED
+        {
+            pl_options.password_reuse_interval
+        } else {
+            global("password_reuse_interval")?
+        };
         Ok(passwd_save_time > 0 || passwd_save_num > 0)
     }
 
@@ -839,16 +903,11 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     ///
     /// Nothing rejects a self-grant or a cycle: `GRANT r1 TO r1` reports OK
     /// (captured).
-    fn grant_role_stmt(
-        &mut self,
-        grant: &tidb_ast::GrantRoleStmt,
-    ) -> Result<(), DriverError> {
+    fn grant_role_stmt(&mut self, grant: &tidb_ast::GrantRoleStmt) -> Result<(), DriverError> {
         let roles = self.resolve_roles(&grant.roles, |role, host| {
-            DriverError::from(
-                tidb_exeerrors::ERR_GRANT_ROLE.gen_with_stack_by_args(&[
-                    format!("`{}`@`{}`", role.to_owned(), host.to_owned()).into(),
-                ]),
-            )
+            DriverError::from(tidb_exeerrors::ERR_GRANT_ROLE.gen_with_stack_by_args(&[
+                format!("`{}`@`{}`", role.to_owned(), host.to_owned()).into(),
+            ]))
         })?;
         let grantees = self.resolve_role_grantees(&grant.users, "GRANT ROLE")?;
         for grantee in &grantees {
@@ -863,17 +922,12 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     /// missing ROLE here reports `ErrCannotUser`/1396 -- backtick-quoted, as
     /// `auth.RoleIdentity.String` prints it -- rather than 3523. Revoking a
     /// role the account never held is a silent no-op (captured).
-    fn revoke_role_stmt(
-        &mut self,
-        revoke: &tidb_ast::RevokeRoleStmt,
-    ) -> Result<(), DriverError> {
+    fn revoke_role_stmt(&mut self, revoke: &tidb_ast::RevokeRoleStmt) -> Result<(), DriverError> {
         let roles = self.resolve_roles(&revoke.roles, |role, host| {
-            DriverError::from(
-                tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[
-                    "REVOKE ROLE".into(),
-                    (format!("`{role}`@`{host}`")).into(),
-                ]),
-            )
+            DriverError::from(tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[
+                "REVOKE ROLE".into(),
+                (format!("`{role}`@`{host}`")).into(),
+            ]))
         })?;
         let grantees = self.resolve_role_grantees(&revoke.users, "REVOKE ROLE")?;
         for grantee in &grantees {
@@ -887,7 +941,8 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         if let Some((user, host)) = self.current_identity() {
             let account = (user.to_owned(), host.to_owned());
             if grantees.contains(&account) {
-                Arc::make_mut(&mut self.session_vars_mut().active_roles).retain(|role| !roles.contains(role));
+                Arc::make_mut(&mut self.session_vars_mut().active_roles)
+                    .retain(|role| !roles.contains(role));
             }
         }
         Ok(())
@@ -958,11 +1013,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                         Ok((spec.user.clone(), spec.host.clone()))
                     } else {
                         Err(DriverError::from(
-                            tidb_exeerrors::ERR_CANNOT_USER
-                                .gen_with_stack_by_args(&[
-                                    "SET DEFAULT ROLE".into(),
-                                    (format!("{}@{}", spec.user, spec.host)).into(),
-                                ]),
+                            tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[
+                                "SET DEFAULT ROLE".into(),
+                                (format!("{}@{}", spec.user, spec.host)).into(),
+                            ]),
                         ))
                     }
                 })
@@ -980,11 +1034,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 let (role, host) = role_identity(role);
                 if !self.user_exists(&role, &host)? {
                     return Err(DriverError::from(
-                        tidb_exeerrors::ERR_CANNOT_USER
-                            .gen_with_stack_by_args(&[
-                                "SET DEFAULT ROLE".into(),
-                                (format!("`{role}`@`{host}`")).into(),
-                            ]),
+                        tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[
+                            "SET DEFAULT ROLE".into(),
+                            (format!("`{role}`@`{host}`")).into(),
+                        ]),
                     ));
                 }
             }
@@ -1008,11 +1061,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                             .map(role_identity)
                             .expect("the parser requires at least one explicit default role");
                         return Err(DriverError::from(
-                            tidb_exeerrors::ERR_ROLE_NOT_GRANTED
-                                .gen_with_stack_by_args(&[
-                                    format!("`{}`@`{}`", role.0, role.1).into(),
-                                    format!("{}@{}", account.0.clone(), account.1.clone()).into(),
-                                ]),
+                            tidb_exeerrors::ERR_ROLE_NOT_GRANTED.gen_with_stack_by_args(&[
+                                format!("`{}`@`{}`", role.0, role.1).into(),
+                                format!("{}@{}", account.0.clone(), account.1.clone()).into(),
+                            ]),
                         ));
                     }
                     self.granted_roles_or_error(&registry, account, roles)?
@@ -1079,11 +1131,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                     Ok((user, host))
                 } else {
                     Err(DriverError::from(
-                        tidb_exeerrors::ERR_CANNOT_USER
-                            .gen_with_stack_by_args(&[
-                                operation.into(),
-                                (format!("{user}@{host}")).into(),
-                            ]),
+                        tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[
+                            operation.into(),
+                            (format!("{user}@{host}")).into(),
+                        ]),
                     ))
                 }
             })
@@ -1110,11 +1161,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                     Ok(role)
                 } else {
                     Err(DriverError::from(
-                        tidb_exeerrors::ERR_ROLE_NOT_GRANTED
-                            .gen_with_stack_by_args(&[
-                                format!("`{}`@`{}`", role.0.clone(), role.1.clone()).into(),
-                                format!("{}@{}", account.0.clone(), account.1.clone()).into(),
-                            ]),
+                        tidb_exeerrors::ERR_ROLE_NOT_GRANTED.gen_with_stack_by_args(&[
+                            format!("`{}`@`{}`", role.0.clone(), role.1.clone()).into(),
+                            format!("{}@{}", account.0.clone(), account.1.clone()).into(),
+                        ]),
                     ))
                 }
             })
@@ -1170,10 +1220,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     /// (captured: after the rename the new account holds all three scoped
     /// grant lines and the old one reports `ErrNonexistingGrant`), and
     /// reports `ErrCannotUser` for a missing source or an occupied target.
-    fn rename_user_stmt(
-        &mut self,
-        pairs: &[tidb_ast::RenameUserPair],
-    ) -> Result<(), DriverError> {
+    fn rename_user_stmt(&mut self, pairs: &[tidb_ast::RenameUserPair]) -> Result<(), DriverError> {
         let Some(registry) = self.privilege_registry().cloned() else {
             return Err(DriverError::unsupported(
                 "RENAME USER requires a server front end with a privilege registry",
@@ -1208,35 +1255,36 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                         &new.0,
                         "user name",
                         tidb_parser::auth::USER_NAME_MAX_LENGTH,
-                    ).into());
+                    )
+                    .into());
                 }
                 if new.1.len() > tidb_parser::auth::HOST_NAME_MAX_LENGTH {
                     return Err(tidb_planner::preprocess::wrong_string_length_error(
                         &new.1,
                         "host name",
                         tidb_parser::auth::HOST_NAME_MAX_LENGTH,
-                    ).into());
+                    )
+                    .into());
                 }
                 let old_missing = !exists(old, &gone, &added);
                 if old_missing || exists(new, &gone, &added) {
                     return Err(DriverError::from(
-                        tidb_exeerrors::ERR_CANNOT_USER
-                            .gen_with_stack_by_args(&[
-                                "RENAME USER".into(),
-                                format!(
-                                    "{}@{} TO {}@{} {}",
-                                    old.0.clone(),
-                                    old.1.clone(),
-                                    new.0.clone(),
-                                    new.1.clone(),
-                                    if old_missing {
-                                        "old did not exist"
-                                    } else {
-                                        "new did exist"
-                                    }
-                                )
-                                .into(),
-                            ]),
+                        tidb_exeerrors::ERR_CANNOT_USER.gen_with_stack_by_args(&[
+                            "RENAME USER".into(),
+                            format!(
+                                "{}@{} TO {}@{} {}",
+                                old.0.clone(),
+                                old.1.clone(),
+                                new.0.clone(),
+                                new.1.clone(),
+                                if old_missing {
+                                    "old did not exist"
+                                } else {
+                                    "new did exist"
+                                }
+                            )
+                            .into(),
+                        ]),
                     ));
                 }
                 added.retain(|account| account != old);
@@ -1257,10 +1305,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
 
     /// Resolves one written account identity, expanding the `CURRENT_USER`
     /// pseudo-user to the session's own identity as Go does.
-    fn resolve_account(
-        &self,
-        spec: &tidb_ast::UserSpec,
-    ) -> Result<(String, String), DriverError> {
+    fn resolve_account(&self, spec: &tidb_ast::UserSpec) -> Result<(String, String), DriverError> {
         if spec.current_user {
             return self.own_account();
         }
@@ -1355,10 +1400,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     /// scope's privilege mask, which is why it works identically at all
     /// three scopes and why `REVOKE GRANT OPTION ON <level>` (an ordinary
     /// privilege name) clears exactly that scope's bit.
-    fn grant_stmt(
-        &mut self,
-        grant: &tidb_ast::GrantStmt,
-    ) -> Result<(), DriverError> {
+    fn grant_stmt(&mut self, grant: &tidb_ast::GrantStmt) -> Result<(), DriverError> {
         // Go's GrantExec / RevokeExec never read `ObjectType`: `ON TABLE`,
         // `ON FUNCTION` and `ON PROCEDURE` name the same table-level target.
         let with_grant = if grant.with_grant {
@@ -1389,7 +1431,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         // `INSERT INTO mysql.user (Host, User, authentication_string, plugin)`
         // with `default_authentication_plugin`. The accounts to create are
         // collected here and written only after every check has passed.
-        let no_auto_create_user = self.session_vars().sql_mode().has_no_auto_create_user_mode();
+        let no_auto_create_user = self
+            .session_vars()
+            .sql_mode()
+            .has_no_auto_create_user_mode();
         match &grant.level {
             tidb_ast::GrantLevel::Global => {
                 let (static_mask, dynamic) = self.split_global_privs(&grant.privileges, true)?;
@@ -1464,7 +1509,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                 // (A)` prints back as `SELECT(a)`.
                 let columns = self.resolve_grant_columns(&database, table, &columns)?;
                 // Go `GrantExec.Next`'s `validateGrantOnSpecialMViewObject`.
-                let target = self.lock_catalog()?.table_info_by_name(&database, table).map(|(_, info)| info.read().clone_like_go());
+                let target = self
+                    .lock_catalog()?
+                    .table_info_by_name(&database, table)
+                    .map(|(_, info)| info.read().clone_like_go());
                 if let Some(target) = &target {
                     validate_grant_on_special_mview_object(target, &grant.privileges)?;
                 }
@@ -1541,10 +1589,9 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     fn revokees_exist(&mut self, users: &[tidb_ast::CreateUserSpec]) -> Result<(), DriverError> {
         for spec in users {
             if !self.user_exists(&spec.user.user, &spec.user.host)? {
-                return Err(DriverError::from(tidb_terror::MysqlError::unknown(format!(
-                    "Unknown user: {}@{}",
-                    spec.user.user, spec.user.host
-                ))));
+                return Err(DriverError::from(tidb_terror::MysqlError::unknown(
+                    format!("Unknown user: {}@{}", spec.user.user, spec.user.host),
+                )));
             }
         }
         Ok(())
@@ -1580,10 +1627,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     /// `REVOKE <static privs> ON <level> FROM <user>...`. Go's `revoke.go`
     /// requires every named account to already exist (`errors.Errorf("Unknown
     /// user: %s", ...)`, captured); this tier does too.
-    fn revoke_stmt(
-        &mut self,
-        revoke: &tidb_ast::RevokeStmt,
-    ) -> Result<(), DriverError> {
+    fn revoke_stmt(&mut self, revoke: &tidb_ast::RevokeStmt) -> Result<(), DriverError> {
         // Go's RevokeExec never reads `ObjectType` (see `grant_stmt`).
         let Some(registry) = self.privilege_registry().cloned() else {
             return Err(DriverError::unsupported(
@@ -1650,8 +1694,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                             format!("Unknown user: {}@{}", user.to_owned(), host.to_owned()),
                         )));
                     }
-                    if revoke_all_dynamic {
-                    }
+                    if revoke_all_dynamic {}
                     // Go `revoke.go` `composeGlobalPrivUpdate(.., "N")`: the
                     // revoked bits flip the same `mysql.user` columns back.
                     let (user, host) = (user.to_owned(), host.to_owned());
@@ -1744,25 +1787,31 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         grant: &tidb_ast::GrantStmt,
         database: Option<&str>,
     ) -> Result<(), DriverError> {
-        if grant.privileges.iter().all(|privilege| privilege.columns.is_empty()) {
+        if grant
+            .privileges
+            .iter()
+            .all(|privilege| privilege.columns.is_empty())
+        {
             return Ok(());
         }
-        let database = database.map(str::to_owned).unwrap_or_else(|| self.session_vars().current_db.clone());
+        let database = database
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.session_vars().current_db.clone());
         if database.is_empty() {
-            return Err(DriverError::from(tidb_terror::MysqlError::unknown("miss DB name for grant privilege")));
+            return Err(DriverError::from(tidb_terror::MysqlError::unknown(
+                "miss DB name for grant privilege",
+            )));
         }
         Err(DriverError::from(
-            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[(&database).into(), "".into()]),
+            tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                .gen_with_stack_by_args(&[(&database).into(), "".into()]),
         ))
     }
 
     /// Resolves a DB/TABLE-scope `GRANT`/`REVOKE`'s database qualifier: the
     /// written name, or (Go's `getTargetSchemaName`) the session's current
     /// database when the statement wrote a bare `*`/table name.
-    fn resolve_grant_database(
-        &self,
-        database: Option<&str>,
-    ) -> Result<String, DriverError> {
+    fn resolve_grant_database(&self, database: Option<&str>) -> Result<String, DriverError> {
         match database {
             Some(database) => Ok(database.to_owned()),
             None if !self.session_vars().current_db.is_empty() => {
@@ -1806,11 +1855,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                     let priv_ = tidb_privilege::privilege_from_grant_name(&privilege.name)
                         .filter(|priv_| priv_.is_valid_at_column_scope())
                         .ok_or(DriverError::from(
-                            tidb_exeerrors::ERR_WRONG_USAGE
-                                .gen_with_stack_by_args(&[
-                                    "COLUMN GRANT".into(),
-                                    "NON-COLUMN PRIVILEGES".into(),
-                                ]),
+                            tidb_exeerrors::ERR_WRONG_USAGE.gen_with_stack_by_args(&[
+                                "COLUMN GRANT".into(),
+                                "NON-COLUMN PRIVILEGES".into(),
+                            ]),
                         ))?;
                     priv_.bit()
                 }
@@ -1921,16 +1969,13 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             };
             if !valid {
                 return Err(match scope {
-                    ScopeKind::Database => DriverError::from(
-                        tidb_exeerrors::ERR_WRONG_USAGE
-                            .gen_with_stack_by_args(&[
-                                "DB GRANT".into(),
-                                "GLOBAL PRIVILEGES".into(),
-                            ]),
-                    ),
+                    ScopeKind::Database => {
+                        DriverError::from(tidb_exeerrors::ERR_WRONG_USAGE.gen_with_stack_by_args(
+                            &["DB GRANT".into(), "GLOBAL PRIVILEGES".into()],
+                        ))
+                    }
                     ScopeKind::Table => DriverError::from(
-                        tidb_exeerrors::ERR_ILLEGAL_GRANT_FOR_TABLE
-                            .gen_with_stack_by_args(&[]),
+                        tidb_exeerrors::ERR_ILLEGAL_GRANT_FOR_TABLE.gen_with_stack_by_args(&[]),
                     ),
                 });
             }
@@ -2059,11 +2104,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
                     spec.host.clone()
                 };
                 return Err(DriverError::from(
-                    tidb_exeerrors::ERR_ROLE_NOT_GRANTED
-                        .gen_with_stack_by_args(&[
-                            format!("`{}`@`{}`", spec.user.clone(), role_host).into(),
-                            format!("{}@{}", user, host).into(),
-                        ]),
+                    tidb_exeerrors::ERR_ROLE_NOT_GRANTED.gen_with_stack_by_args(&[
+                        format!("`{}`@`{}`", spec.user.clone(), role_host).into(),
+                        format!("{}@{}", user, host).into(),
+                    ]),
                 ));
             }
             return Err(DriverError::from(
@@ -2077,11 +2121,7 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         // would need. Without it, one statement enumerates every account's
         // privileges.
         if !is_own
-            && !self.has_scoped_privilege(
-                tidb_mysql::consts::SystemDB,
-                "",
-                tidb_mysql::SelectPriv,
-            )
+            && !self.has_scoped_privilege(tidb_mysql::consts::SystemDB, "", tidb_mysql::SelectPriv)
         {
             let (caller, caller_host) = self.own_account()?;
             return Err(DriverError::from(
@@ -2098,7 +2138,9 @@ pub trait AccountExec: super::account_tables::UserTableExec {
             ));
         };
         // Go `UserPrivileges.ShowGrants`: `ensureActiveUser(ctx, u)`.
-        registry.ensure_active_user(&user).map_err(DriverError::unsupported)?;
+        registry
+            .ensure_active_user(&user)
+            .map_err(DriverError::unsupported)?;
         // Go `fetchShowGrants` merges the session's active roles only for a
         // bare SHOW GRANTS or FOR CURRENT_USER(); naming the account -- even
         // one's own -- shows its own grants.
@@ -2131,11 +2173,10 @@ pub trait AccountExec: super::account_tables::UserTableExec {
         for role in &roles {
             if !registry.find_role(&account, role) {
                 return Err(DriverError::from(
-                    tidb_exeerrors::ERR_ROLE_NOT_GRANTED
-                        .gen_with_stack_by_args(&[
-                            format!("`{}`@`{}`", role.0.clone(), role.1.clone()).into(),
-                            format!("{}@{}", user, host).into(),
-                        ]),
+                    tidb_exeerrors::ERR_ROLE_NOT_GRANTED.gen_with_stack_by_args(&[
+                        format!("`{}`@`{}`", role.0.clone(), role.1.clone()).into(),
+                        format!("{}@{}", user, host).into(),
+                    ]),
                 ));
             }
         }
@@ -2157,4 +2198,4 @@ pub trait AccountExec: super::account_tables::UserTableExec {
     }
 }
 
-impl<S: super::account_tables::AccountSession > AccountExec for S {}
+impl<S: super::account_tables::AccountSession> AccountExec for S {}

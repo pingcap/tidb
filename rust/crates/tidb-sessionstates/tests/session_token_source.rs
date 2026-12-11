@@ -30,8 +30,8 @@ use openssl::pkey::{PKey, Private};
 use openssl::rsa::Rsa;
 use openssl::x509::{X509Builder, X509NameBuilder};
 use tidb_sessionstates::{
-    create_session_token, reload_signing_cert, set_cert_path, set_key_path,
-    validate_session_token, SessionToken, LOAD_CERT_INTERVAL,
+    create_session_token, reload_signing_cert, set_cert_path, set_key_path, validate_session_token,
+    SessionToken, LOAD_CERT_INTERVAL,
 };
 
 const TOKEN_LIFETIME: Duration = Duration::from_secs(60);
@@ -58,7 +58,12 @@ enum KeyAlgorithm {
 }
 
 /// Go `util.CreateCertificates` for one key algorithm and signature digest.
-fn create_certificates(cert_path: &Path, key_path: &Path, key: &KeyAlgorithm, digest: MessageDigest) {
+fn create_certificates(
+    cert_path: &Path,
+    key_path: &Path,
+    key: &KeyAlgorithm,
+    digest: MessageDigest,
+) {
     let key: PKey<Private> = match key {
         KeyAlgorithm::Rsa(bits) => PKey::from_rsa(Rsa::generate(*bits).unwrap()).unwrap(),
         KeyAlgorithm::Ecdsa => PKey::from_ec_key(
@@ -68,7 +73,8 @@ fn create_certificates(cert_path: &Path, key_path: &Path, key: &KeyAlgorithm, di
         KeyAlgorithm::Ed25519 => PKey::generate_ed25519().unwrap(),
     };
     let mut name = X509NameBuilder::new().unwrap();
-    name.append_entry_by_nid(Nid::COMMONNAME, "TiDB_Server").unwrap();
+    name.append_entry_by_nid(Nid::COMMONNAME, "TiDB_Server")
+        .unwrap();
     let name = name.build();
     let mut builder = X509Builder::new().unwrap();
     builder.set_version(2).unwrap();
@@ -78,15 +84,24 @@ fn create_certificates(cert_path: &Path, key_path: &Path, key: &KeyAlgorithm, di
     builder.set_subject_name(&name).unwrap();
     builder.set_issuer_name(&name).unwrap();
     builder.set_pubkey(&key).unwrap();
-    builder.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
-    builder.set_not_after(&Asn1Time::days_from_now(90).unwrap()).unwrap();
+    builder
+        .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+        .unwrap();
+    builder
+        .set_not_after(&Asn1Time::days_from_now(90).unwrap())
+        .unwrap();
     builder.sign(&key, digest).unwrap();
     std::fs::write(cert_path, builder.build().to_pem().unwrap()).unwrap();
     std::fs::write(key_path, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
 }
 
 fn create_rsa_cert(cert_path: &Path, key_path: &Path) {
-    create_certificates(cert_path, key_path, &KeyAlgorithm::Rsa(2048), MessageDigest::sha256());
+    create_certificates(
+        cert_path,
+        key_path,
+        &KeyAlgorithm::Rsa(2048),
+        MessageDigest::sha256(),
+    );
 }
 
 fn create_new_token(username: &str) -> (SessionToken, Vec<u8>) {
@@ -105,7 +120,11 @@ fn setup_signing_cert_for_test(dir: &Path) {
 
 /// Go `failpoint.Enable(mockNowOffset, "return(...)")`.
 fn mock_now_offset(offset: Duration) {
-    tidb_failpoint::enable("github.com/pingcap/tidb/pkg/sessionctx/sessionstates/mockNowOffset", &format!("return({})", offset.as_nanos())).unwrap();
+    tidb_failpoint::enable(
+        "github.com/pingcap/tidb/pkg/sessionctx/sessionstates/mockNowOffset",
+        &format!("return({})", offset.as_nanos()),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -118,16 +137,25 @@ fn set_cert_and_key() {
 
     // no cert and no key
     let error = create_session_token("test_user", "%").unwrap_err();
-    assert!(error.to_string().contains("no certificate or key file"), "{error}");
+    assert!(
+        error.to_string().contains("no certificate or key file"),
+        "{error}"
+    );
     // no cert
     set_key_path(key_path.to_str().unwrap());
     let error = create_session_token("test_user", "%").unwrap_err();
-    assert!(error.to_string().contains("no certificate or key file"), "{error}");
+    assert!(
+        error.to_string().contains("no certificate or key file"),
+        "{error}"
+    );
     // no key
     set_key_path("");
     set_cert_path(cert_path.to_str().unwrap());
     let error = create_session_token("test_user", "%").unwrap_err();
-    assert!(error.to_string().contains("no certificate or key file"), "{error}");
+    assert!(
+        error.to_string().contains("no certificate or key file"),
+        "{error}"
+    );
     // both configured
     set_key_path(key_path.to_str().unwrap());
     create_session_token("test_user", "%").unwrap();
@@ -147,7 +175,13 @@ fn sign_algo() {
     let key_path = dir.path().join("test1_key.pem");
     set_key_path(key_path.to_str().unwrap());
     set_cert_path(cert_path.to_str().unwrap());
-    let digests = || [MessageDigest::sha256(), MessageDigest::sha384(), MessageDigest::sha512()];
+    let digests = || {
+        [
+            MessageDigest::sha256(),
+            MessageDigest::sha384(),
+            MessageDigest::sha512(),
+        ]
+    };
     let mut cases = Vec::new();
     for bits in [2048, 4096] {
         for digest in digests() {
@@ -169,7 +203,8 @@ fn sign_algo() {
         // first curve-order bytes that ECDSA takes from its digest input.
         token.hostname = "localhost".to_owned();
         let token_bytes = tidb_stringutil::go_json_marshal(&token);
-        let error = validate_session_token(token_bytes.as_bytes(), "test_user", "localhost").unwrap_err();
+        let error =
+            validate_session_token(token_bytes.as_bytes(), "test_user", "localhost").unwrap_err();
         assert!(error.contains("verification"), "{error}");
 
         token.hostname = "%".to_owned();
@@ -261,7 +296,12 @@ fn legacy_ecdsa_session_token() {
     let dir = tempfile::tempdir().unwrap();
     let cert_path = dir.path().join("cert.pem");
     let key_path = dir.path().join("key.pem");
-    create_certificates(&cert_path, &key_path, &KeyAlgorithm::Ecdsa, MessageDigest::sha256());
+    create_certificates(
+        &cert_path,
+        &key_path,
+        &KeyAlgorithm::Ecdsa,
+        MessageDigest::sha256(),
+    );
     set_key_path(key_path.to_str().unwrap());
     set_cert_path(cert_path.to_str().unwrap());
 
@@ -275,8 +315,14 @@ fn legacy_ecdsa_session_token() {
     };
     let payload = tidb_stringutil::go_json_marshal(&token);
     // Older TiDB versions pass the JSON directly to ECDSA instead of hashing it.
-    let key = PKey::private_key_from_pem(&std::fs::read(&key_path).unwrap()).unwrap().ec_key().unwrap();
-    token.signature = EcdsaSig::sign(payload.as_bytes(), &key).unwrap().to_der().unwrap();
+    let key = PKey::private_key_from_pem(&std::fs::read(&key_path).unwrap())
+        .unwrap()
+        .ec_key()
+        .unwrap();
+    token.signature = EcdsaSig::sign(payload.as_bytes(), &key)
+        .unwrap()
+        .to_der()
+        .unwrap();
     let token_bytes = tidb_stringutil::go_json_marshal(&token);
     validate_session_token(token_bytes.as_bytes(), &token.username, "%").unwrap();
 
@@ -298,7 +344,10 @@ fn legacy_ecdsa_session_token() {
         validate_session_token(&modern_bytes, &token.username, "%").unwrap();
         let signature = std::mem::take(&mut modern.signature);
         let payload = tidb_stringutil::go_json_marshal(&modern);
-        assert!(!EcdsaSig::from_der(&signature).unwrap().verify(payload.as_bytes(), &key).unwrap());
+        assert!(!EcdsaSig::from_der(&signature)
+            .unwrap()
+            .verify(payload.as_bytes(), &key)
+            .unwrap());
     }
 
     // Verification must try older certificates after the newest one fails,
@@ -306,7 +355,12 @@ fn legacy_ecdsa_session_token() {
     let (_, modern_bytes) = create_new_token(&token.username);
     let new_cert_path = dir.path().join("new_cert.pem");
     let new_key_path = dir.path().join("new_key.pem");
-    create_certificates(&new_cert_path, &new_key_path, &KeyAlgorithm::Ecdsa, MessageDigest::sha256());
+    create_certificates(
+        &new_cert_path,
+        &new_key_path,
+        &KeyAlgorithm::Ecdsa,
+        MessageDigest::sha256(),
+    );
     set_key_path(new_key_path.to_str().unwrap());
     set_cert_path(new_cert_path.to_str().unwrap());
     for disabled in [false, true] {

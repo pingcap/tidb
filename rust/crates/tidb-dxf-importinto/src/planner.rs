@@ -6,17 +6,20 @@
 use std::collections::BTreeMap;
 
 use tidb_dxf::{
-    ExtraParams, Step, IMPORT_STEP_COLLECT_CONFLICTS, IMPORT_STEP_CONFLICT_RESOLUTION, IMPORT_STEP_ENCODE_AND_SORT,
-    IMPORT_STEP_IMPORT, IMPORT_STEP_MERGE_SORT, IMPORT_STEP_POST_PROCESS, IMPORT_STEP_WRITE_AND_INGEST,
+    ExtraParams, Step, IMPORT_STEP_COLLECT_CONFLICTS, IMPORT_STEP_CONFLICT_RESOLUTION,
+    IMPORT_STEP_ENCODE_AND_SORT, IMPORT_STEP_IMPORT, IMPORT_STEP_MERGE_SORT,
+    IMPORT_STEP_POST_PROCESS, IMPORT_STEP_WRITE_AND_INGEST,
 };
-use tidb_dxf_planner::{LinkSpec, OutputSpec, PhysicalPlan, PipelineSpec, PlanCtx, PlanError, ProcessorSpec};
+use tidb_dxf_planner::{
+    LinkSpec, OutputSpec, PhysicalPlan, PipelineSpec, PlanCtx, PlanError, ProcessorSpec,
+};
 use tidb_executor_importer::chunk_process::Chunk;
 use tidb_executor_importer::job::StepSummary;
 use tidb_executor_importer::{ASTArgs, LoadDataController, Plan};
 
 use crate::proto::{
-    self, Checksum, CollectConflictsStepMeta, ConflictResolutionStepMeta, ImportStepMeta, KVGroupConflictInfos,
-    MergeSortStepMeta, PostProcessStepMeta, TaskMeta, WriteIngestStepMeta,
+    self, Checksum, CollectConflictsStepMeta, ConflictResolutionStepMeta, ImportStepMeta,
+    KVGroupConflictInfos, MergeSortStepMeta, PostProcessStepMeta, TaskMeta, WriteIngestStepMeta,
 };
 use crate::{plain, Error};
 
@@ -88,7 +91,11 @@ impl LogicalPlan {
 }
 impl tidb_dxf_planner::LogicalPlan for LogicalPlan {
     fn get_task_extra_params(&self) -> ExtraParams {
-        ExtraParams { manual_recovery: self.plan.manual_recovery, prepare_mode: self.prepare_mode, ..ExtraParams::default() }
+        ExtraParams {
+            manual_recovery: self.plan.manual_recovery,
+            prepare_mode: self.prepare_mode,
+            ..ExtraParams::default()
+        }
     }
 
     fn to_task_meta(&self) -> Result<Vec<u8>, PlanError> {
@@ -111,35 +118,56 @@ impl tidb_dxf_planner::LogicalPlan for LogicalPlan {
         let mut input_links = Vec::new();
         let specs = match ctx.next_task_step {
             // Go: one spec runs the whole query.
-            tidb_dxf::IMPORT_STEP_QUERY => Some(vec![StepSpec::Import(ImportStepMeta { id: 1, ..ImportStepMeta::default() })]),
-            IMPORT_STEP_IMPORT | IMPORT_STEP_ENCODE_AND_SORT => Some(generate_import_specs(ctx, self).map_err(boxed)?),
+            tidb_dxf::IMPORT_STEP_QUERY => Some(vec![StepSpec::Import(ImportStepMeta {
+                id: 1,
+                ..ImportStepMeta::default()
+            })]),
+            IMPORT_STEP_IMPORT | IMPORT_STEP_ENCODE_AND_SORT => {
+                Some(generate_import_specs(ctx, self).map_err(boxed)?)
+            }
             IMPORT_STEP_MERGE_SORT => Some(generate_merge_sort_specs(ctx, self).map_err(boxed)?),
-            IMPORT_STEP_WRITE_AND_INGEST => Some(generate_write_ingest_specs(ctx, self).map_err(boxed)?),
-            IMPORT_STEP_COLLECT_CONFLICTS => Some(generate_collect_conflicts_specs(ctx, self).map_err(boxed)?),
-            IMPORT_STEP_CONFLICT_RESOLUTION => Some(generate_conflict_resolution_specs(ctx, self).map_err(boxed)?),
+            IMPORT_STEP_WRITE_AND_INGEST => {
+                Some(generate_write_ingest_specs(ctx, self).map_err(boxed)?)
+            }
+            IMPORT_STEP_COLLECT_CONFLICTS => {
+                Some(generate_collect_conflicts_specs(ctx, self).map_err(boxed)?)
+            }
+            IMPORT_STEP_CONFLICT_RESOLUTION => {
+                Some(generate_conflict_resolution_specs(ctx, self).map_err(boxed)?)
+            }
             IMPORT_STEP_POST_PROCESS => None,
             step => return Err(boxed(plain(format!("unsupported import step {}", step.0)))),
         };
         match specs {
             Some(mut specs) => {
-                self.write_external_plan_meta(ctx, &mut specs).map_err(boxed)?;
+                self.write_external_plan_meta(ctx, &mut specs)
+                    .map_err(boxed)?;
                 let n = specs.len() as isize;
                 for (i, spec) in specs.into_iter().enumerate() {
                     physical.add_processor(ProcessorSpec {
                         id: i as isize,
                         input: Default::default(),
                         pipeline: Box::new(spec),
-                        output: OutputSpec { links: vec![LinkSpec { processor_id: n }] },
+                        output: OutputSpec {
+                            links: vec![LinkSpec { processor_id: n }],
+                        },
                         step: ctx.next_task_step,
                     });
-                    input_links.push(LinkSpec { processor_id: i as isize });
+                    input_links.push(LinkSpec {
+                        processor_id: i as isize,
+                    });
                 }
             }
             None => {
                 physical.add_processor(ProcessorSpec {
                     id: input_links.len() as isize,
-                    input: tidb_dxf_planner::InputSpec { column_types: Vec::new(), links: input_links },
-                    pipeline: Box::new(PostProcessSpec { encode_step: get_step_of_encode(&self.plan) }),
+                    input: tidb_dxf_planner::InputSpec {
+                        column_types: Vec::new(),
+                        links: input_links,
+                    },
+                    pipeline: Box::new(PostProcessSpec {
+                        encode_step: get_step_of_encode(&self.plan),
+                    }),
                     output: OutputSpec::default(),
                     step: ctx.next_task_step,
                 });
@@ -152,7 +180,11 @@ impl tidb_dxf_planner::LogicalPlan for LogicalPlan {
 impl LogicalPlan {
     /// Go `writeExternalPlanMeta`: with global sort, each spec's external
     /// fields go to `{task}/plan/{step}/{i+1}/meta.json`.
-    fn write_external_plan_meta(&self, ctx: &PlanCtx<'_>, specs: &mut [StepSpec]) -> Result<(), Error> {
+    fn write_external_plan_meta(
+        &self,
+        ctx: &PlanCtx<'_>,
+        specs: &mut [StepSpec],
+    ) -> Result<(), Error> {
         if !ctx.global_sort {
             return Ok(());
         }
@@ -189,7 +221,10 @@ impl LogicalPlan {
 }
 
 /// Go `importer.GetSortStore`.
-pub(crate) fn sort_store(ctx: &tidb_gocontext::Context, plan: &Plan) -> Result<std::sync::Arc<dyn tidb_objstore::storeapi::Storage>, Error> {
+pub(crate) fn sort_store(
+    ctx: &tidb_gocontext::Context,
+    plan: &Plan,
+) -> Result<std::sync::Arc<dyn tidb_objstore::storeapi::Storage>, Error> {
     tidb_executor_importer::get_sort_store(ctx, &plan.cloud_storage_uri).map_err(crate::driver)
 }
 
@@ -217,8 +252,14 @@ pub(crate) fn new_obj_store_with_recording(
     summary: &std::sync::Arc<tidb_dxf_execute::SubtaskSummary>,
     meter_rec: std::sync::Arc<tidb_dxf_metering::Recorder>,
 ) -> Result<RecordedObjStore, Error> {
-    let (rec, store) = tidb_dxf_handle::new_obj_store_with_recording(ctx, &plan.cloud_storage_uri).map_err(plain)?;
-    Ok(RecordedObjStore { store, rec, summary: std::sync::Arc::clone(summary), meter_rec })
+    let (rec, store) = tidb_dxf_handle::new_obj_store_with_recording(ctx, &plan.cloud_storage_uri)
+        .map_err(plain)?;
+    Ok(RecordedObjStore {
+        store,
+        rec,
+        summary: std::sync::Arc::clone(summary),
+        meter_rec,
+    })
 }
 
 /// Go `ImportSpec`, `MergeSortSpec`, `WriteIngestSpec`,
@@ -271,16 +312,24 @@ impl PipelineSpec for PostProcessSpec {
     /// merged, less the checksum of rows the conflict steps deleted.
     fn to_subtask_meta(&self, ctx: &PlanCtx<'_>) -> Result<Vec<u8>, PlanError> {
         let empty = Vec::new();
-        let metas = ctx.previous_subtask_metas.get(&self.encode_step).unwrap_or(&empty);
+        let metas = ctx
+            .previous_subtask_metas
+            .get(&self.encode_step)
+            .unwrap_or(&empty);
         let mut deleted = tidb_lightning_verification::KvChecksum::new();
         let mut too_many_conflicts_from_index = false;
-        for bs in ctx.previous_subtask_metas.get(&IMPORT_STEP_COLLECT_CONFLICTS).unwrap_or(&empty) {
+        for bs in ctx
+            .previous_subtask_metas
+            .get(&IMPORT_STEP_COLLECT_CONFLICTS)
+            .unwrap_or(&empty)
+        {
             let m: CollectConflictsStepMeta = proto::unmarshal(bs).map_err(boxed)?;
             let c = m.checksum.unwrap_or_default();
             deleted.add(&c.to_kv_checksum());
             too_many_conflicts_from_index |= m.too_many_conflicts_from_index;
         }
-        let mut local = tidb_lightning_verification::KvGroupChecksum::new_kv_group_checksum_for_add();
+        let mut local =
+            tidb_lightning_verification::KvGroupChecksum::new_kv_group_checksum_for_add();
         let mut max_ids: BTreeMap<i32, i64> = BTreeMap::new();
         for bs in metas {
             let m: ImportStepMeta = proto::unmarshal(bs).map_err(boxed)?;
@@ -332,11 +381,17 @@ pub fn ast_args_from_stmt(stmt: &str) -> Result<ASTArgs, Error> {
 /// # Errors
 /// The plan's table or statement is not usable.
 pub fn build_controller_for_plan(plan: &Plan, stmt: &str) -> Result<LoadDataController, Error> {
-    let meta = plan.table_info.clone().ok_or_else(|| plain("import plan has no table info"))?;
+    let meta = plan
+        .table_info
+        .clone()
+        .ok_or_else(|| plain("import plan has no table info"))?;
     let new_collate = plan.get_use_new_collate_or_default(tidb_datatype::new_collation_enabled());
-    let table = tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable)
-        .map_err(plain)?
-        .with_new_collation_mode(new_collate);
+    let table = tidb_table::table_from_meta::table_from_meta(
+        &meta,
+        &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+    )
+    .map_err(plain)?
+    .with_new_collation_mode(new_collate);
     let ast_args = ast_args_from_stmt(stmt)?;
     LoadDataController::new(plan.clone(), table, ast_args).map_err(crate::driver)
 }
@@ -351,10 +406,14 @@ fn generate_import_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec<StepS
         Some(m) if !m.is_empty() => m.clone(),
         _ => {
             let mut controller = build_controller_for_plan(&p.plan, &p.stmt)?;
-            let result = controller.init_data_files(&ctx.ctx).map_err(crate::driver).and_then(|()| {
-                controller.set_execute_node_cnt(usize::try_from(ctx.execute_nodes_cnt).unwrap_or(0));
-                controller.populate_chunks(&ctx.ctx).map_err(plain)
-            });
+            let result = controller
+                .init_data_files(&ctx.ctx)
+                .map_err(crate::driver)
+                .and_then(|()| {
+                    controller
+                        .set_execute_node_cnt(usize::try_from(ctx.execute_nodes_cnt).unwrap_or(0));
+                    controller.populate_chunks(&ctx.ctx).map_err(plain)
+                });
             controller.close();
             result?
         }
@@ -369,7 +428,11 @@ fn generate_import_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec<StepS
         for chunk in &chunks {
             summary.row_cnt = summary.row_cnt.max(chunk.row_id_max);
         }
-        specs.push(StepSpec::Import(ImportStepMeta { id, chunks: Some(chunks), ..ImportStepMeta::default() }));
+        specs.push(StepSpec::Import(ImportStepMeta {
+            id,
+            chunks: Some(chunks),
+            ..ImportStepMeta::default()
+        }));
     }
     p.summary.set(summary);
     Ok(specs)
@@ -382,7 +445,10 @@ fn read_prepared_chunk_map(
     external_path: &str,
 ) -> Result<BTreeMap<i32, Vec<Chunk>>, Error> {
     let store = sort_store(ctx, plan)?;
-    let mut meta = crate::proto::PreparedMeta { external_path: external_path.to_owned(), ..Default::default() };
+    let mut meta = crate::proto::PreparedMeta {
+        external_path: external_path.to_owned(),
+        ..Default::default()
+    };
     let result = meta.read_external(ctx, store.as_ref());
     store.close();
     result?;
@@ -394,8 +460,14 @@ const DEFAULT_BATCH_SIZE: i64 = 100 << 30;
 
 /// Go `skipMergeSort`: a group whose files overlap little enough is
 /// ingested without a merge sort.
-fn skip_merge_sort(kv_group: &str, stats: &[tidb_ingestor_simplesst::MultipleFilesStat], concurrency: isize) -> bool {
-    if let Some(v) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/forceMergeSort") {
+fn skip_merge_sort(
+    kv_group: &str,
+    stats: &[tidb_ingestor_simplesst::MultipleFilesStat],
+    concurrency: isize,
+) -> bool {
+    if let Some(v) =
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/forceMergeSort")
+    {
         let input = v.string();
         if input == kv_group || input == "*" {
             return false;
@@ -455,23 +527,38 @@ fn get_sorted_kv_metas_of_merge_step(
 }
 
 fn previous<'a>(ctx: &'a PlanCtx<'_>, step: Step) -> &'a [Vec<u8>] {
-    ctx.previous_subtask_metas.get(&step).map_or(&[], Vec::as_slice)
+    ctx.previous_subtask_metas
+        .get(&step)
+        .map_or(&[], Vec::as_slice)
 }
 
 /// Go `generateMergeSortSpecs`: the groups that overlap too much, their
 /// data files divided by `DivideMergeSortDataFiles`.
 fn generate_merge_sort_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec<StepSpec>, Error> {
     let store = sort_store(&ctx.ctx, &p.plan)?;
-    let kv_metas = get_sorted_kv_metas_of_encode_step(&ctx.ctx, previous(ctx, get_step_of_encode(&p.plan)), store.as_ref())?;
+    let kv_metas = get_sorted_kv_metas_of_encode_step(
+        &ctx.ctx,
+        previous(ctx, get_step_of_encode(&p.plan)),
+        store.as_ref(),
+    )?;
     let mut summary = StepSummary::default();
     let mut result = Vec::new();
     for (kv_group, kv_meta) in &kv_metas {
         if kv_meta.stats().is_empty() {
-            tidb_log::info("skip merge-sort for empty kv group", &[str_field("kv-group", kv_group)]);
+            tidb_log::info(
+                "skip merge-sort for empty kv group",
+                &[str_field("kv-group", kv_group)],
+            );
             continue;
         }
         if !p.plan.force_merge_step && skip_merge_sort(kv_group, kv_meta.stats(), ctx.thread_cnt) {
-            tidb_log::info("skip merge sort for kv group", &[int_field("task-id", ctx.task_id), str_field("kv-group", kv_group)]);
+            tidb_log::info(
+                "skip merge sort for kv group",
+                &[
+                    int_field("task-id", ctx.task_id),
+                    str_field("kv-group", kv_group),
+                ],
+            );
             continue;
         }
         summary.bytes += kv_meta.total_kv_size as i64;
@@ -502,8 +589,10 @@ pub(crate) fn global_sort_error(e: tidb_ingestor_globalsort::Error) -> Error {
     if let Some(t) = e.downcast_ref::<tidb_terror::TerrorError>() {
         return std::sync::Arc::new(t.clone());
     }
-    if let Some(tidb_ingestor_simplesst::Error::Terror(t) | tidb_ingestor_simplesst::Error::FoundDuplicateKeys { error: t, .. }) =
-        e.downcast_ref::<tidb_ingestor_simplesst::Error>()
+    if let Some(
+        tidb_ingestor_simplesst::Error::Terror(t)
+        | tidb_ingestor_simplesst::Error::FoundDuplicateKeys { error: t, .. },
+    ) = e.downcast_ref::<tidb_ingestor_simplesst::Error>()
     {
         return std::sync::Arc::new(t.clone());
     }
@@ -517,13 +606,20 @@ fn get_sorted_kv_metas_for_ingest(
     p: &LogicalPlan,
     store: &dyn tidb_objstore::storeapi::Storage,
 ) -> Result<BTreeMap<String, SortedKVMeta>, Error> {
-    let mut merged = get_sorted_kv_metas_of_merge_step(&ctx.ctx, previous(ctx, IMPORT_STEP_MERGE_SORT), store)?;
-    let encoded = get_sorted_kv_metas_of_encode_step(&ctx.ctx, previous(ctx, get_step_of_encode(&p.plan)), store)?;
+    let mut merged =
+        get_sorted_kv_metas_of_merge_step(&ctx.ctx, previous(ctx, IMPORT_STEP_MERGE_SORT), store)?;
+    let encoded = get_sorted_kv_metas_of_encode_step(
+        &ctx.ctx,
+        previous(ctx, get_step_of_encode(&p.plan)),
+        store,
+    )?;
     for (kv_group, kv_meta) in encoded {
         if !p.plan.force_merge_step && skip_merge_sort(&kv_group, kv_meta.stats(), ctx.thread_cnt) {
             if merged.contains_key(&kv_group) {
                 tidb_log::error("kv group of encode step conflict with merge sort step", &[]);
-                return Err(plain("kv group of encode step conflict with merge sort step"));
+                return Err(plain(
+                    "kv group of encode step conflict with merge sort step",
+                ));
             }
             merged.insert(kv_group, kv_meta);
         }
@@ -537,19 +633,33 @@ fn generate_write_ingest_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec
     let kv_metas = get_sorted_kv_metas_for_ingest(ctx, p, store.as_ref())?;
     // Go `planCtx.Store.CurrentVersion`.
     let import_store = crate::import_store()?;
-    let ts = import_store.import_client().map_err(plain)?.get_ts().map_err(|e| plain(e.to_string()))?;
+    let ts = import_store
+        .import_client()
+        .map_err(plain)?
+        .get_ts()
+        .map_err(|e| plain(e.to_string()))?;
     let mut summary = StepSummary::default();
     let mut specs = Vec::new();
     for (kv_group, kv_meta) in &kv_metas {
         if kv_meta.stats().is_empty() {
-            tidb_log::info("skip ingest for empty kv group", &[str_field("kv-group", kv_group)]);
+            tidb_log::info(
+                "skip ingest for empty kv group",
+                &[str_field("kv-group", kv_group)],
+            );
             continue;
         }
         summary.bytes += kv_meta.total_kv_size as i64;
         if kv_group == tidb_ingestor_globalsort::DATA_KV_GROUP {
             summary.row_cnt += kv_meta.total_kv_cnt as i64;
         }
-        specs.extend(split_for_one_subtask(&ctx.ctx, &store, kv_group, kv_meta, ts, import_store.as_ref())?);
+        specs.extend(split_for_one_subtask(
+            &ctx.ctx,
+            &store,
+            kv_group,
+            kv_meta,
+            ts,
+            import_store.as_ref(),
+        )?);
     }
     p.summary.set(summary);
     Ok(specs)
@@ -567,11 +677,18 @@ fn split_for_one_subtask(
     let mut splitter = get_range_splitter(ctx, store, kv_meta, import_store)?;
     let result = (|| {
         let mut ret = Vec::new();
-        let (mut subtasks, mut total_data_files, mut total_job_keys, mut total_region_keys) = (0, 0, 0, 0);
+        let (mut subtasks, mut total_data_files, mut total_job_keys, mut total_region_keys) =
+            (0, 0, 0, 0);
         let mut start_key = kv_meta.start_key.clone();
         loop {
-            let g = splitter.split_one_ranges_group().map_err(global_sort_error)?;
-            let end_key = if g.end_key_of_group.is_empty() { kv_meta.end_key.clone() } else { g.end_key_of_group.clone() };
+            let g = splitter
+                .split_one_ranges_group()
+                .map_err(global_sort_error)?;
+            let end_key = if g.end_key_of_group.is_empty() {
+                kv_meta.end_key.clone()
+            } else {
+                g.end_key_of_group.clone()
+            };
             if start_key >= end_key {
                 return Err(plain(format!(
                     "invalid kv range, startKey: {}, endKey: {}",
@@ -624,7 +741,10 @@ fn split_for_one_subtask(
         Ok(ret)
     })();
     if let Err(e) = splitter.close() {
-        tidb_log::warn("close range splitter failed", &[str_field("error", &e.to_string())]);
+        tidb_log::warn(
+            "close range splitter failed",
+            &[str_field("error", &e.to_string())],
+        );
     }
     result
 }
@@ -638,10 +758,14 @@ fn get_range_splitter(
     kv_meta: &SortedKVMeta,
     import_store: &dyn crate::ImportStore,
 ) -> Result<tidb_ingestor_globalsort::RangeSplitter, Error> {
-    let (mut region_split_size, mut region_split_keys) = import_store.region_split_size_keys().unwrap_or_else(|e| {
-        tidb_log::warn("fail to get region split size and keys", &[str_field("error", &e)]);
-        (0, 0)
-    });
+    let (mut region_split_size, mut region_split_keys) =
+        import_store.region_split_size_keys().unwrap_or_else(|e| {
+            tidb_log::warn(
+                "fail to get region split size and keys",
+                &[str_field("error", &e)],
+            );
+            (0, 0)
+        });
     let (def_size, def_keys) = tidb_dxf_handle::get_default_region_split_config();
     region_split_size = region_split_size.max(def_size);
     region_split_keys = region_split_keys.max(def_keys);
@@ -675,15 +799,23 @@ fn get_range_splitter(
 }
 
 /// Go `generateCollectConflictsSpecs`: no subtask when nothing conflicted.
-fn generate_collect_conflicts_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec<StepSpec>, Error> {
+fn generate_collect_conflicts_specs(
+    ctx: &PlanCtx<'_>,
+    p: &LogicalPlan,
+) -> Result<Vec<StepSpec>, Error> {
     let store = sort_store(&ctx.ctx, &p.plan)?;
     let infos = collect_conflict_infos(ctx, store.as_ref(), get_step_of_encode(&p.plan))?;
-    p.summary.set(StepSummary { row_cnt: total_conflicts(&infos), ..StepSummary::default() });
+    p.summary.set(StepSummary {
+        row_cnt: total_conflicts(&infos),
+        ..StepSummary::default()
+    });
     if infos.infos().is_empty() {
         return Ok(Vec::new());
     }
-    let recorded_data_kv_conflicts =
-        infos.infos().get(tidb_ingestor_globalsort::DATA_KV_GROUP).map_or(0, |i| i.count as i64);
+    let recorded_data_kv_conflicts = infos
+        .infos()
+        .get(tidb_ingestor_globalsort::DATA_KV_GROUP)
+        .map_or(0, |i| i.count as i64);
     Ok(vec![StepSpec::CollectConflicts(CollectConflictsStepMeta {
         infos,
         recorded_data_kv_conflicts,
@@ -692,14 +824,25 @@ fn generate_collect_conflicts_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Resul
 }
 
 /// Go `generateConflictResolutionSpecs`.
-fn generate_conflict_resolution_specs(ctx: &PlanCtx<'_>, p: &LogicalPlan) -> Result<Vec<StepSpec>, Error> {
+fn generate_conflict_resolution_specs(
+    ctx: &PlanCtx<'_>,
+    p: &LogicalPlan,
+) -> Result<Vec<StepSpec>, Error> {
     let store = sort_store(&ctx.ctx, &p.plan)?;
     let infos = collect_conflict_infos(ctx, store.as_ref(), get_step_of_encode(&p.plan))?;
-    p.summary.set(StepSummary { row_cnt: total_conflicts(&infos), ..StepSummary::default() });
+    p.summary.set(StepSummary {
+        row_cnt: total_conflicts(&infos),
+        ..StepSummary::default()
+    });
     if infos.infos().is_empty() {
         return Ok(Vec::new());
     }
-    Ok(vec![StepSpec::ConflictResolution(ConflictResolutionStepMeta { infos, ..ConflictResolutionStepMeta::default() })])
+    Ok(vec![StepSpec::ConflictResolution(
+        ConflictResolutionStepMeta {
+            infos,
+            ..ConflictResolutionStepMeta::default()
+        },
+    )])
 }
 
 /// Go `collectConflictInfos`: the conflicts the encode, merge-sort and
@@ -818,11 +961,21 @@ mod tests {
     fn test_plan_reads_query_step_metas() {
         let mut query_metas = gen_encode_step_metas(1);
         let mut source_meta: ImportStepMeta = proto::unmarshal(&query_metas[0]).unwrap();
-        source_meta.checksum = Some(BTreeMap::from([(-1, Checksum { sum: 42, kvs: 3, size: 90 })]));
+        source_meta.checksum = Some(BTreeMap::from([(
+            -1,
+            Checksum {
+                sum: 42,
+                kvs: 3,
+                size: 90,
+            },
+        )]));
         source_meta.max_ids = Some(BTreeMap::from([(0, 123)]));
         source_meta.recorded_conflict_kv_count = 2;
         source_meta.sorted_data_meta.as_mut().unwrap().conflict_info =
-            tidb_ingestor_engineapi::ConflictInfo { count: 2, files: vec!["query-conflicts".to_owned()] };
+            tidb_ingestor_engineapi::ConflictInfo {
+                count: 2,
+                files: vec!["query-conflicts".to_owned()],
+            };
         query_metas[0] = source_meta.marshal();
         let mut plan_ctx = PlanCtx {
             global_sort: true,
@@ -830,7 +983,10 @@ mod tests {
             previous_subtask_metas: std::collections::HashMap::from([
                 (tidb_dxf::IMPORT_STEP_QUERY, query_metas),
                 // The query step, not the encode step, holds the source metas.
-                (IMPORT_STEP_ENCODE_AND_SORT, vec![b"unexpected encode metadata".to_vec()]),
+                (
+                    IMPORT_STEP_ENCODE_AND_SORT,
+                    vec![b"unexpected encode metadata".to_vec()],
+                ),
             ]),
             ..Default::default()
         };
@@ -848,28 +1004,47 @@ mod tests {
         assert!(specs.is_empty());
         let kvs = get_sorted_kv_metas_for_ingest(&plan_ctx, &p, store.as_ref()).unwrap();
         assert_eq!(kvs.len(), 2);
-        assert_eq!(kvs[tidb_ingestor_globalsort::DATA_KV_GROUP].start_key, b"d_0_a");
+        assert_eq!(
+            kvs[tidb_ingestor_globalsort::DATA_KV_GROUP].start_key,
+            b"d_0_a"
+        );
         assert_eq!(kvs["1"].start_key, b"i1_0_a");
 
         // Merge only the data group.
-        let _merge = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/dxf/importinto/forceMergeSort", r#"return("data")"#);
+        let _merge = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/dxf/importinto/forceMergeSort",
+            r#"return("data")"#,
+        );
         let specs = generate_merge_sort_specs(&plan_ctx, &p).unwrap();
         assert_eq!(specs.len(), 1);
-        let StepSpec::MergeSort(spec) = &specs[0] else { panic!("a merge-sort spec") };
+        let StepSpec::MergeSort(spec) = &specs[0] else {
+            panic!("a merge-sort spec")
+        };
         assert_eq!(spec.data_files.as_deref(), Some(&["d_0_/1".to_owned()][..]));
-        plan_ctx.previous_subtask_metas.insert(IMPORT_STEP_MERGE_SORT, gen_merge_step_metas(1));
+        plan_ctx
+            .previous_subtask_metas
+            .insert(IMPORT_STEP_MERGE_SORT, gen_merge_step_metas(1));
         let kvs = get_sorted_kv_metas_for_ingest(&plan_ctx, &p, store.as_ref()).unwrap();
         assert_eq!(kvs.len(), 2);
-        assert_eq!(kvs[tidb_ingestor_globalsort::DATA_KV_GROUP].start_key, b"x_0_a");
+        assert_eq!(
+            kvs[tidb_ingestor_globalsort::DATA_KV_GROUP].start_key,
+            b"x_0_a"
+        );
         assert_eq!(kvs["1"].start_key, b"i1_0_a");
 
-        let conflicts = collect_conflict_infos(&plan_ctx, store.as_ref(), get_step_of_encode(&p.plan)).unwrap();
+        let conflicts =
+            collect_conflict_infos(&plan_ctx, store.as_ref(), get_step_of_encode(&p.plan)).unwrap();
         assert_eq!(
-            conflicts.infos().get(tidb_ingestor_globalsort::DATA_KV_GROUP),
+            conflicts
+                .infos()
+                .get(tidb_ingestor_globalsort::DATA_KV_GROUP),
             Some(&source_meta.sorted_data_meta.as_ref().unwrap().conflict_info)
         );
-        let post = PostProcessSpec { encode_step: get_step_of_encode(&p.plan) };
-        let result: PostProcessStepMeta = proto::unmarshal(&post.to_subtask_meta(&plan_ctx).unwrap()).unwrap();
+        let post = PostProcessSpec {
+            encode_step: get_step_of_encode(&p.plan),
+        };
+        let result: PostProcessStepMeta =
+            proto::unmarshal(&post.to_subtask_meta(&plan_ctx).unwrap()).unwrap();
         assert_eq!(result.checksum, source_meta.checksum);
         assert_eq!(result.max_ids, source_meta.max_ids);
     }

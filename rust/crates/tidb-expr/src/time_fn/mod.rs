@@ -54,7 +54,10 @@ pub(crate) fn current_tso(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, E
 /// (`GetStmtMinSafeTime`, zero without a store), placed by
 /// `calAppropriateTime`. The result is always a DATETIME with millisecond
 /// precision, matching `setDecimalAndFlenForDatetime(3)`.
-pub(crate) fn tidb_bounded_staleness(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn tidb_bounded_staleness(
+    vals: &[Datum],
+    cols: &dyn Columns,
+) -> Result<Datum, EvalError> {
     let [left, right] = vals else {
         return Err(EvalError::WrongParameterCount("tidb_bounded_staleness"));
     };
@@ -75,7 +78,10 @@ pub(crate) fn tidb_bounded_staleness(vals: &[Datum], cols: &dyn Columns) -> Resu
     // lower-bound read timestamp.
     for value in [left, right] {
         if value.invalid_zero() {
-            crate::expression_errors::handle_truncate(cols, &format!("Incorrect datetime value: '{value}'"))?;
+            crate::expression_errors::handle_truncate(
+                cols,
+                &format!("Incorrect datetime value: '{value}'"),
+            )?;
             return Ok(Datum::Null);
         }
     }
@@ -99,19 +105,33 @@ pub(crate) fn tidb_bounded_staleness(vals: &[Datum], cols: &dyn Columns) -> Resu
 #[allow(clippy::type_complexity)]
 pub(crate) fn bounded_staleness_props(
     ctx: &dyn Columns,
-) -> Result<(std::sync::Arc<dyn tidb_expropt::KvStorage>, std::sync::Arc<dyn tidb_expropt::SessionVars>), EvalError> {
+) -> Result<
+    (
+        std::sync::Arc<dyn tidb_expropt::KvStorage>,
+        std::sync::Arc<dyn tidb_expropt::SessionVars>,
+    ),
+    EvalError,
+> {
     let opt_err = crate::builtin_ext::misc::opt_prop_error;
-    let store = tidb_expropt::KvStorePropReader.get_kv_store(ctx).map_err(opt_err)?;
-    let vars = tidb_expropt::SessionVarsPropReader.get_session_vars(ctx).map_err(opt_err)?;
+    let store = tidb_expropt::KvStorePropReader
+        .get_kv_store(ctx)
+        .map_err(opt_err)?;
+    let vars = tidb_expropt::SessionVarsPropReader
+        .get_session_vars(ctx)
+        .map_err(opt_err)?;
     Ok((store, vars))
 }
 
 /// Go `GetStmtMinSafeTime` before its time conversion: the store's min
 /// SafeTS for the configured txn scope (the `injectSafeTS` failpoint
 /// replaces it), cached in the statement so every call answers the first.
-pub(crate) fn get_stmt_min_safe_ts(vars: &dyn tidb_expropt::SessionVars, store: &dyn tidb_expropt::KvStorage) -> u64 {
+pub(crate) fn get_stmt_min_safe_ts(
+    vars: &dyn tidb_expropt::SessionVars,
+    store: &dyn tidb_expropt::KvStorage,
+) -> u64 {
     let mut min_safe_ts = store.get_min_safe_ts(&tidb_config::tikvcfg::get_txn_scope_from_config());
-    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/expression/injectSafeTS") {
+    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/expression/injectSafeTS")
+    {
         min_safe_ts = value.int() as u64;
     }
     vars.get_or_store_stmt_safe_ts(min_safe_ts)
@@ -154,7 +174,10 @@ pub(crate) fn date(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalErro
     if (value.is_zero() && modes.no_zero_date)
         || (!value.is_zero() && value.invalid_zero() && modes.no_zero_in_date)
     {
-        crate::expression_errors::handle_truncate(cols, &format!("Incorrect datetime value: '{value}'"))?;
+        crate::expression_errors::handle_truncate(
+            cols,
+            &format!("Incorrect datetime value: '{value}'"),
+        )?;
         return Ok(Datum::Null);
     }
 
@@ -176,9 +199,15 @@ pub(crate) fn date(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalErro
 fn get_stmt_timestamp(cols: &dyn Columns) -> Result<(i64, u32, i32), EvalError> {
     if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/expression/injectNow") {
         let seconds = value.int();
-        use chrono::{TimeZone as _, Offset as _};
-        let offset = cols.time_zone().timestamp_opt(seconds, 0).single()
-            .ok_or(no_clock_err())?.offset().fix().local_minus_utc();
+        use chrono::{Offset as _, TimeZone as _};
+        let offset = cols
+            .time_zone()
+            .timestamp_opt(seconds, 0)
+            .single()
+            .ok_or(no_clock_err())?
+            .offset()
+            .fix()
+            .local_minus_utc();
         return Ok((seconds, 0, offset));
     }
     cols.now().ok_or(no_clock_err())
@@ -307,7 +336,10 @@ pub(crate) fn time(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalErro
     time_text(&value, cols).map(Datum::Duration)
 }
 
-pub(crate) fn time_text(value: &str, cols: &dyn Columns) -> Result<tidb_datatype::MySqlDuration, EvalError> {
+pub(crate) fn time_text(
+    value: &str,
+    cols: &dyn Columns,
+) -> Result<tidb_datatype::MySqlDuration, EvalError> {
     use tidb_datatype::{DurationParseError, MySqlDuration};
     let fsp = i64::from(duration_parse::get_fsp(value));
     let trimmed = value.trim();
@@ -316,16 +348,21 @@ pub(crate) fn time_text(value: &str, cols: &dyn Columns) -> Result<tidb_datatype
             MySqlDuration::from_raw_parts(parsed.nanoseconds(), parsed.fsp()),
             parsed.event().is_some(),
         ),
-        Err(DurationParseError::DateTimeFallback(_)) => match crate::cast::parse_duration(cols, trimmed, fsp) {
-            Ok(parsed) => (parsed.value, parsed.event.is_some()),
-            Err(_) => (MySqlDuration::from_raw_parts(0, 0), true),
-        },
+        Err(DurationParseError::DateTimeFallback(_)) => {
+            match crate::cast::parse_duration(cols, trimmed, fsp) {
+                Ok(parsed) => (parsed.value, parsed.event.is_some()),
+                Err(_) => (MySqlDuration::from_raw_parts(0, 0), true),
+            }
+        }
         Err(_) => (MySqlDuration::from_raw_parts(0, 0), true),
     };
     if truncated {
-        cols.handle_truncate_error(tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(
-            format!("Truncated incorrect time value: '{}'", tidb_datatype::warning_subject_byte_cap(value)),
-        ))?;
+        cols.handle_truncate_error(
+            tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL.generate(format!(
+                "Truncated incorrect time value: '{}'",
+                tidb_datatype::warning_subject_byte_cap(value)
+            )),
+        )?;
     }
     Ok(duration)
 }
@@ -366,7 +403,10 @@ pub(crate) fn clock_function_name(name: &str) -> &'static str {
 /// `types.ErrSyntax`, above `MaxFsp` is `types.ErrTooBigPrecision` (1426).
 /// A constant argument already failed these checks at build time
 /// (`getFspByIntArg`); this sees a per-row argument.
-pub(crate) fn parse_fsp_for(vals: &[Datum], function: &'static str) -> Result<Option<u32>, EvalError> {
+pub(crate) fn parse_fsp_for(
+    vals: &[Datum],
+    function: &'static str,
+) -> Result<Option<u32>, EvalError> {
     let fsp = match vals {
         [] => return Ok(None),
         [Datum::Int(i)] => *i,
@@ -470,7 +510,10 @@ pub(crate) fn checked_date_arg(
     match value {
         Datum::Null => Ok(None),
         Datum::Time(time) if rejects(*time) => {
-            crate::expression_errors::handle_truncate(cols, &format!("Incorrect datetime value: '{time}'"))?;
+            crate::expression_errors::handle_truncate(
+                cols,
+                &format!("Incorrect datetime value: '{time}'"),
+            )?;
             Ok(None)
         }
         Datum::Time(time) => Ok(Some(*time)),
@@ -598,7 +641,9 @@ pub(crate) fn week_of_year_builtin(vals: &[Datum], cols: &dyn Columns) -> Result
     let Some(date) = checked_date_arg(value, cols, zero_or_invalid_zero)?.map(date_fields) else {
         return Ok(Datum::Null);
     };
-    Ok(Datum::Int(i64::from(week_core(date.0, date.1, date.2).week(3))))
+    Ok(Datum::Int(i64::from(
+        week_core(date.0, date.1, date.2).week(3),
+    )))
 }
 
 /// `TIDB_PARSE_TSO_LOGICAL(tso)`. Port of `builtinTidbParseTsoLogicalSig` =
@@ -630,7 +675,10 @@ pub(crate) fn get_format_value(vals: &[Datum]) -> Result<Datum, EvalError> {
     let Some(location) = crate::arg_eval_type::eval_string(location)? else {
         return Ok(Datum::Null);
     };
-    Ok(Datum::new_string_datum(get_format_bytes(&format_type, &location)))
+    Ok(Datum::new_string_datum(get_format_bytes(
+        &format_type,
+        &location,
+    )))
 }
 
 fn get_format_bytes(format_type: &[u8], location: &[u8]) -> &'static str {
@@ -694,7 +742,9 @@ pub(crate) fn week(
     } else {
         default_week_format
     };
-    Ok(Datum::Int(i64::from(week_core(date.0, date.1, date.2).week(mode as u8))))
+    Ok(Datum::Int(i64::from(
+        week_core(date.0, date.1, date.2).week(mode as u8),
+    )))
 }
 
 /// `builtinYearWeekWithModeSig` / `builtinYearWeekWithoutModeSig` in
@@ -1280,10 +1330,13 @@ pub(crate) fn time_format(vals: &[Datum]) -> Result<Datum, EvalError> {
             let Some((seconds, fraction)) = duration(other)? else {
                 return Ok(Datum::Null);
             };
-            let (micros, _) = tidb_datatype::parse_frac(fraction.as_bytes(), 6).unwrap_or((0, false));
+            let (micros, _) =
+                tidb_datatype::parse_frac(fraction.as_bytes(), 6).unwrap_or((0, false));
             let sign = if seconds < 0 { -1 } else { 1 };
             tidb_datatype::MySqlDuration::from_raw_parts(
-                seconds.saturating_mul(1_000_000_000).saturating_add(sign * micros * 1_000),
+                seconds
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(sign * micros * 1_000),
                 0,
             )
         }
@@ -1382,7 +1435,10 @@ mod clock_source_tests {
                 Datum::Int(micros)
             );
             assert_eq!(
-                source_eval("TIME", &args, &ctx).unwrap().sql_string().unwrap(),
+                source_eval("TIME", &args, &ctx)
+                    .unwrap()
+                    .sql_string()
+                    .unwrap(),
                 time
             );
         }
@@ -1398,9 +1454,17 @@ mod clock_source_tests {
         // clock and appends its own truncation warning (real TiDB:
         // `10|10|10|120000` and `10:10:10.12`).
         let malformed = [string("2011-11-11 10:10:10.11.12")];
-        for (name, want) in [("HOUR", 10), ("MINUTE", 10), ("SECOND", 10), ("MICROSECOND", 120_000)] {
+        for (name, want) in [
+            ("HOUR", 10),
+            ("MINUTE", 10),
+            ("SECOND", 10),
+            ("MICROSECOND", 120_000),
+        ] {
             let warning_count = ctx.warnings.borrow().len();
-            assert_eq!(source_eval(name, &malformed, &ctx).unwrap(), Datum::Int(want));
+            assert_eq!(
+                source_eval(name, &malformed, &ctx).unwrap(),
+                Datum::Int(want)
+            );
             // The argument's duration cast reports the same fallback.
             assert_eq!(
                 ctx.warnings.borrow()[warning_count..],
@@ -1412,7 +1476,10 @@ mod clock_source_tests {
         }
         let warning_count = ctx.warnings.borrow().len();
         assert_eq!(
-            source_eval("TIME", &malformed, &ctx).unwrap().sql_string().unwrap(),
+            source_eval("TIME", &malformed, &ctx)
+                .unwrap()
+                .sql_string()
+                .unwrap(),
             "10:10:10.12000"
         );
         assert_eq!(ctx.warnings.borrow().len(), warning_count + 1);

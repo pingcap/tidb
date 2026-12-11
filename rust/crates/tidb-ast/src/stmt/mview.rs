@@ -383,7 +383,8 @@ pub enum CancelMaterializedViewJobType {
 }
 
 /// Go `CancelMaterializedViewRefreshJobCommand`.
-pub const CANCEL_MATERIALIZED_VIEW_REFRESH_JOB_COMMAND: &str = "CANCEL MATERIALIZED VIEW REFRESH JOB";
+pub const CANCEL_MATERIALIZED_VIEW_REFRESH_JOB_COMMAND: &str =
+    "CANCEL MATERIALIZED VIEW REFRESH JOB";
 
 /// Go `CancelMaterializedViewJobStmt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -398,8 +399,12 @@ impl CancelMaterializedViewJobStmt {
     /// Go `CancelMaterializedViewJobStmt.Restore`.
     pub(crate) fn restore_into(&self, out: &mut String) {
         match self.tp {
-            CancelMaterializedViewJobType::Refresh => out.push_str(CANCEL_MATERIALIZED_VIEW_REFRESH_JOB_COMMAND),
-            CancelMaterializedViewJobType::LogPurge => out.push_str("CANCEL MATERIALIZED VIEW LOG PURGE JOB"),
+            CancelMaterializedViewJobType::Refresh => {
+                out.push_str(CANCEL_MATERIALIZED_VIEW_REFRESH_JOB_COMMAND)
+            }
+            CancelMaterializedViewJobType::LogPurge => {
+                out.push_str("CANCEL MATERIALIZED VIEW LOG PURGE JOB")
+            }
         }
         out.push(' ');
         out.push_str(&self.job_id.to_string());
@@ -544,7 +549,11 @@ impl CompareMaterializedViewStmt {
 
 // Go's `Accept`: the expressions, table options and query are the children.
 
-fn accept_exprs<V: crate::Visitor>(visitor: &mut V, start_with: &mut Option<Expr>, next: &mut Option<Expr>) -> bool {
+fn accept_exprs<V: crate::Visitor>(
+    visitor: &mut V,
+    start_with: &mut Option<Expr>,
+    next: &mut Option<Expr>,
+) -> bool {
     for expr in [start_with, next].into_iter().flatten() {
         if !crate::Visitable::accept(expr, visitor) {
             return false;

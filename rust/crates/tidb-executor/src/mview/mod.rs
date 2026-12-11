@@ -48,11 +48,15 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     /// The statement's context (Go `ctx`).
     fn exec_ctx(&self) -> tidb_gocontext::Context;
     /// The refresh observer (`WITH PROFILE` / `DRY RUN`) in force.
-    fn mv_refresh_observer(&self) -> Option<std::sync::Arc<std::sync::Mutex<mv_refresh_observability::MvRefreshObserveCollector>>>;
+    fn mv_refresh_observer(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<mv_refresh_observability::MvRefreshObserveCollector>>>;
     /// Installs or clears the refresh observer.
     fn set_mv_refresh_observer(
         &mut self,
-        observer: Option<std::sync::Arc<std::sync::Mutex<mv_refresh_observability::MvRefreshObserveCollector>>>,
+        observer: Option<
+            std::sync::Arc<std::sync::Mutex<mv_refresh_observability::MvRefreshObserveCollector>>,
+        >,
     );
     /// Go `ProcessInfo.Plan` of the statement.
     fn process_plan_info(&self) -> std::sync::Arc<std::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>>;
@@ -109,7 +113,12 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     /// `CURRENT_USER()` split into user and host.
     fn current_identity(&self) -> Option<(&str, &str)>;
     /// Go `pm.RequestVerification` on one table.
-    fn has_table_privilege(&self, database: &str, table: &str, global_priv: tidb_mysql::PrivilegeType) -> bool;
+    fn has_table_privilege(
+        &self,
+        database: &str,
+        table: &str,
+        global_priv: tidb_mysql::PrivilegeType,
+    ) -> bool;
     /// The variable hooks' warnings, onto the statement.
     fn take_var_warnings(&mut self);
     /// The session's infoschema with or without its local temporary tables.
@@ -150,7 +159,13 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
         &mut self,
         context: &dyn tidb_sqlexec::ExecutionContext,
         sql: &str,
-    ) -> Result<(Vec<Vec<tidb_datatype::Datum>>, Vec<tidb_resolve::ResultFieldRef>), tidb_sqlexec::SqlExecError>;
+    ) -> Result<
+        (
+            Vec<Vec<tidb_datatype::Datum>>,
+            Vec<tidb_resolve::ResultFieldRef>,
+        ),
+        tidb_sqlexec::SqlExecError,
+    >;
     /// Go `store.CurrentVersion`.
     ///
     /// # Errors
@@ -172,13 +187,18 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     /// Whether the session has a domain.
     fn has_domain(&self) -> bool;
     /// Go `domain.GetDomain(sctx).InfoSchema()`.
-    fn refresh_latest_info_schema(&self) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>;
+    fn refresh_latest_info_schema(
+        &self,
+    ) -> std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>;
     /// Go `staleread.GetSessionSnapshotInfoSchema` at `ts`.
     ///
     /// # Errors
     ///
     /// The snapshot's failure.
-    fn snapshot_info_schema(&self, ts: u64) -> Result<tidb_infoschema::SessionExtendedInfoSchema, DriverError>;
+    fn snapshot_info_schema(
+        &self,
+        ts: u64,
+    ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, DriverError>;
     /// Go `gcutil.ValidateSnapshotWithGCSafePoint`.
     ///
     /// # Errors
@@ -196,7 +216,10 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     /// # Errors
     ///
     /// The snapshot's failure.
-    fn snapshot_meta(&self, ts: u64) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String>;
+    fn snapshot_meta(
+        &self,
+        ts: u64,
+    ) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String>;
     /// Go `domain.Reload()`.
     ///
     /// # Errors

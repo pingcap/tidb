@@ -21,9 +21,9 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::extract_columns;
 
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
-use tidb_planner_core_operator_logicalop::{LogicalPlan};
-use tidb_planner_core_base::{PlanError};
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 /// Go `GcSubstituter`.
 pub struct GcSubstituter;
@@ -46,7 +46,9 @@ pub(crate) fn collect_generate_column(
     let LogicalPlan::DataSource(source) = plan else {
         return;
     };
-    if source.prefer_store_type & tidb_planner_core_operator_logicalop::data_source::PREFER_TIFLASH != 0 {
+    if source.prefer_store_type & tidb_planner_core_operator_logicalop::data_source::PREFER_TIFLASH
+        != 0
+    {
         return;
     }
     let Some(schema) = source.base.base.schema() else {
@@ -86,7 +88,10 @@ pub(crate) fn collect_generate_column(
 /// the one with the smallest UniqueID, i.e. the one declared earliest on the
 /// table, so the choice is stable across plan builds.
 fn add_generate_column(candidates: &mut Vec<Candidate>, generated: &Expression, column: &Column) {
-    if let Some(position) = candidates.iter().position(|(_, existing)| existing.equal_by_expr_and_id_column(column)) {
+    if let Some(position) = candidates
+        .iter()
+        .position(|(_, existing)| existing.equal_by_expr_and_id_column(column))
+    {
         if candidates[position].1.unique_id <= column.unique_id {
             return;
         }
@@ -295,13 +300,13 @@ mod tests {
     use tidb_expr::column::Column;
     use tidb_expr::schema::Schema;
 
+    use crate::rule::rule_tests::test_context;
+    use tidb_planner_core_base::PlanIdAllocator;
     use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
     use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
-    use crate::rule::rule_tests::test_context;
     use tidb_planner_core_operator_logicalop::selection::LogicalSelection;
     use tidb_planner_core_operator_logicalop::sort::LogicalSort;
     use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
-    use tidb_planner_core_base::PlanIdAllocator;
 
     use super::*;
 

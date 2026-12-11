@@ -18,7 +18,10 @@
 use super::*;
 
 fn session(stack: &UnistoreClusterStack, connection: u64) -> Session {
-    let mut session = stack.factory.open_session(session_context(connection)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(connection))
+        .expect("session opens");
     rows(&mut session, "use test");
     session
 }
@@ -39,10 +42,13 @@ fn explain_brief(tk: &mut Session, sql: &str) -> Vec<Vec<String>> {
 }
 
 fn plan_tree(session: &mut Session, sql: &str) -> Vec<String> {
-    displayed(rows(session, &format!("explain format = 'plan_tree' {sql}")))
-        .into_iter()
-        .map(|row| row.join(" "))
-        .collect()
+    displayed(rows(
+        session,
+        &format!("explain format = 'plan_tree' {sql}"),
+    ))
+    .into_iter()
+    .map(|row| row.join(" "))
+    .collect()
 }
 
 /// Go `TestIssue52592` (classic kernel): fix control 52592 turns a handle
@@ -57,10 +63,22 @@ fn test_issue_52592() {
     let mut tk = session(&stack, 451);
     rows(&mut tk, r#"set @@tidb_opt_fix_control = "52592:OFF""#);
     rows(&mut tk, "drop table if exists t");
-    rows(&mut tk, "create table t(a bigint unsigned primary key, b int, c int, key idx_bc(b,c))");
-    rows(&mut tk, "insert into t values(1, 1, 1), (2, 2, 2), (3, 3, 3)");
-    assert_eq!(plan_tree(&mut tk, "select * from t where a = 1"), ["Point_Get root table:t handle:1"]);
-    assert_eq!(plan_tree(&mut tk, "select * from t where 1 = a"), ["Point_Get root table:t handle:1"]);
+    rows(
+        &mut tk,
+        "create table t(a bigint unsigned primary key, b int, c int, key idx_bc(b,c))",
+    );
+    rows(
+        &mut tk,
+        "insert into t values(1, 1, 1), (2, 2, 2), (3, 3, 3)",
+    );
+    assert_eq!(
+        plan_tree(&mut tk, "select * from t where a = 1"),
+        ["Point_Get root table:t handle:1"]
+    );
+    assert_eq!(
+        plan_tree(&mut tk, "select * from t where 1 = a"),
+        ["Point_Get root table:t handle:1"]
+    );
     assert_eq!(
         plan_tree(&mut tk, "update t set b=b+1, c=c+1 where a = 1"),
         ["Update root  N/A", "└─Point_Get root table:t handle:1"]
@@ -69,7 +87,10 @@ fn test_issue_52592() {
         plan_tree(&mut tk, "delete from t where a = 1"),
         ["Delete root  N/A", "└─Point_Get root table:t handle:1"]
     );
-    assert_eq!(plan_tree(&mut tk, "select a from t where a = -1"), ["TableDual root  rows:0"]);
+    assert_eq!(
+        plan_tree(&mut tk, "select a from t where a = -1"),
+        ["TableDual root  rows:0"]
+    );
     rows(&mut tk, r#"set @@tidb_opt_fix_control = "52592:ON""#);
     let range = [
         "TableReader root  data:TableRangeScan",
@@ -93,7 +114,10 @@ fn test_issue_52592() {
             "  └─TableRangeScan cop[tikv] table:t range:[1,1], keep order:false, stats:pseudo",
         ]
     );
-    assert_eq!(plan_tree(&mut tk, "select a from t where a = -1"), ["TableDual root  rows:0"]);
+    assert_eq!(
+        plan_tree(&mut tk, "select a from t where a = -1"),
+        ["TableDual root  rows:0"]
+    );
 }
 
 /// Go `TestIssue18042`: a point get keeps the statement's MAX_EXECUTION_TIME
@@ -103,9 +127,18 @@ fn test_issue_18042() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 452);
     rows(&mut tk, "drop table if exists t");
-    rows(&mut tk, "create table t(a int, b int, c int, primary key(a), index ab(a, b));");
-    rows(&mut tk, "insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4)");
-    rows(&mut tk, "SELECT /*+ MAX_EXECUTION_TIME(100), MEMORY_QUOTA(1 MB) */ * FROM t where a = 1;");
+    rows(
+        &mut tk,
+        "create table t(a int, b int, c int, primary key(a), index ab(a, b));",
+    );
+    rows(
+        &mut tk,
+        "insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4)",
+    );
+    rows(
+        &mut tk,
+        "SELECT /*+ MAX_EXECUTION_TIME(100), MEMORY_QUOTA(1 MB) */ * FROM t where a = 1;",
+    );
     assert_eq!(tk.stmt_hints.mem_quota_query, 1 << 20);
     assert_eq!(tk.stmt_hints.max_execution_time, 100);
     rows(&mut tk, "drop table t");
@@ -118,10 +151,16 @@ fn test_issue_56832() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 453);
     rows(&mut tk, "drop table if exists t");
-    rows(&mut tk, "create table t (id int primary key, c enum('0', '1', '2'));");
+    rows(
+        &mut tk,
+        "create table t (id int primary key, c enum('0', '1', '2'));",
+    );
     rows(&mut tk, "insert into t values (0,'0'), (1,'1'), (2,'2');");
     rows(&mut tk, "update t set c = 2 where id = 0;");
-    assert_eq!(displayed(rows(&mut tk, "select c from t where id = 0")), [["1"]]);
+    assert_eq!(
+        displayed(rows(&mut tk, "select c from t where id = 0")),
+        [["1"]]
+    );
 }
 
 /// Go `TestIssue20692`: a pessimistic UPDATE through the unique key waits for
@@ -131,7 +170,10 @@ fn test_issue_20692() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 454);
     rows(&mut tk, "drop table if exists t");
-    rows(&mut tk, "create table t (id int primary key, v int, vv int, vvv int, unique key u0(id, v, vv));");
+    rows(
+        &mut tk,
+        "create table t (id int primary key, v int, vv int, vvv int, unique key u0(id, v, vv));",
+    );
     rows(&mut tk, "insert into t values(1, 1, 1, 1);");
     let mut tk1 = session(&stack, 455);
     let mut tk2 = session(&stack, 456);
@@ -151,20 +193,28 @@ fn test_issue_20692() {
     let mut tk2 = insert.join().expect("tk2's insert");
     let (stop2_tx, stop2) = std::sync::mpsc::channel();
     let update = std::thread::spawn(move || {
-        rows(&mut tk3, "update t set id = 10, v = 20, vv = 30, vvv = 40 where id = 1 and v = 2 and vv = 3;");
+        rows(
+            &mut tk3,
+            "update t set id = 10, v = 20, vv = 30, vvv = 40 where id = 1 and v = 2 and vv = 3;",
+        );
         stop2_tx.send(()).unwrap();
         tk3
     });
     // wait 50ms to ensure tk3 is blocked by tk2
     assert!(
-        stop2.recv_timeout(std::time::Duration::from_millis(50)).is_err(),
+        stop2
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err(),
         "tk3 was not blocked by tk2"
     );
     rows(&mut tk2, "commit;");
     stop2.recv().unwrap();
     let mut tk3 = update.join().expect("tk3's update");
     rows(&mut tk3, "commit;");
-    assert_eq!(displayed(rows(&mut tk3, "select * from t;")), [["10", "20", "30", "40"]]);
+    assert_eq!(
+        displayed(rows(&mut tk3, "select * from t;")),
+        [["10", "20", "30", "40"]]
+    );
 }
 
 /// Go `TestPointGetPlanCache` (classic kernel): point plans of prepared
@@ -181,10 +231,22 @@ fn test_point_get_plan_cache() {
     rows(&mut tk, "set @@tidb_enable_non_prepared_plan_cache=0"); // affect hit counter in this ut
     rows(&mut tk, "set tidb_enable_prepared_plan_cache=1");
     rows(&mut tk, "drop table if exists t");
-    rows(&mut tk, "create table t(a bigint unsigned primary key, b int, c int, key idx_bc(b,c))");
-    rows(&mut tk, "insert into t values(1, 1, 1), (2, 2, 2), (3, 3, 3)");
-    assert_eq!(plan_tree(&mut tk, "select * from t where a = 1"), ["Point_Get root table:t handle:1"]);
-    assert_eq!(plan_tree(&mut tk, "select * from t where 1 = a"), ["Point_Get root table:t handle:1"]);
+    rows(
+        &mut tk,
+        "create table t(a bigint unsigned primary key, b int, c int, key idx_bc(b,c))",
+    );
+    rows(
+        &mut tk,
+        "insert into t values(1, 1, 1), (2, 2, 2), (3, 3, 3)",
+    );
+    assert_eq!(
+        plan_tree(&mut tk, "select * from t where a = 1"),
+        ["Point_Get root table:t handle:1"]
+    );
+    assert_eq!(
+        plan_tree(&mut tk, "select * from t where 1 = a"),
+        ["Point_Get root table:t handle:1"]
+    );
     assert_eq!(
         plan_tree(&mut tk, "update t set b=b+1, c=c+1 where a = 1"),
         ["Update root  N/A", "└─Point_Get root table:t handle:1"]
@@ -193,53 +255,102 @@ fn test_point_get_plan_cache() {
         plan_tree(&mut tk, "delete from t where a = 1"),
         ["Delete root  N/A", "└─Point_Get root table:t handle:1"]
     );
-    assert_eq!(plan_tree(&mut tk, "select a from t where a = -1"), ["TableDual root  rows:0"]);
-    rows(&mut tk, r#"prepare stmt0 from "select a from t where a = ?""#);
+    assert_eq!(
+        plan_tree(&mut tk, "select a from t where a = -1"),
+        ["TableDual root  rows:0"]
+    );
+    rows(
+        &mut tk,
+        r#"prepare stmt0 from "select a from t where a = ?""#,
+    );
     rows(&mut tk, "set @p0 = -1");
     assert!(rows(&mut tk, "execute stmt0 using @p0").is_empty());
-    tidb_metrics::server::RESETTABLE_PLAN_CACHE_COUNTER_FORT_TEST.store(true, std::sync::atomic::Ordering::Relaxed);
+    tidb_metrics::server::RESETTABLE_PLAN_CACHE_COUNTER_FORT_TEST
+        .store(true, std::sync::atomic::Ordering::Relaxed);
     tidb_metrics::server::PLAN_CACHE_COUNTER.reset();
     let counter = tidb_metrics::server::PLAN_CACHE_COUNTER.with_label_values(&["prepare"]);
     let select = |tk: &mut Session, sql: &str| displayed(rows(tk, sql));
     // PointGetPlan for Select.
-    rows(&mut tk, r#"prepare stmt1 from "select * from t where a = ?""#);
-    rows(&mut tk, r#"prepare stmt2 from "select * from t where b = ? and c = ?""#);
+    rows(
+        &mut tk,
+        r#"prepare stmt1 from "select * from t where a = ?""#,
+    );
+    rows(
+        &mut tk,
+        r#"prepare stmt2 from "select * from t where b = ? and c = ?""#,
+    );
     rows(&mut tk, "set @param=1");
-    assert_eq!(select(&mut tk, "execute stmt1 using @param"), [["1", "1", "1"]]);
+    assert_eq!(
+        select(&mut tk, "execute stmt1 using @param"),
+        [["1", "1", "1"]]
+    );
     assert_eq!(counter.get(), 0.0);
     rows(&mut tk, "set @param=2");
-    assert_eq!(select(&mut tk, "execute stmt1 using @param"), [["2", "2", "2"]]);
+    assert_eq!(
+        select(&mut tk, "execute stmt1 using @param"),
+        [["2", "2", "2"]]
+    );
     assert_eq!(counter.get(), 1.0);
-    assert_eq!(select(&mut tk, "execute stmt2 using @param, @param"), [["2", "2", "2"]]);
+    assert_eq!(
+        select(&mut tk, "execute stmt2 using @param, @param"),
+        [["2", "2", "2"]]
+    );
     assert_eq!(counter.get(), 1.0);
     rows(&mut tk, "set @param=1");
-    assert_eq!(select(&mut tk, "execute stmt2 using @param, @param"), [["1", "1", "1"]]);
+    assert_eq!(
+        select(&mut tk, "execute stmt2 using @param, @param"),
+        [["1", "1", "1"]]
+    );
     assert_eq!(counter.get(), 2.0);
     // PointGetPlan for Update.
-    rows(&mut tk, r#"prepare stmt3 from "update t set b=b+1, c=c+1 where a = ?""#);
-    rows(&mut tk, r#"prepare stmt4 from "update t set a=a+1 where b = ? and c = ?""#);
+    rows(
+        &mut tk,
+        r#"prepare stmt3 from "update t set b=b+1, c=c+1 where a = ?""#,
+    );
+    rows(
+        &mut tk,
+        r#"prepare stmt4 from "update t set a=a+1 where b = ? and c = ?""#,
+    );
     rows(&mut tk, "set @param=3");
     rows(&mut tk, "execute stmt3 using @param");
-    assert_eq!(select(&mut tk, "select * from t"), [["1", "1", "1"], ["2", "2", "2"], ["3", "4", "4"]]);
+    assert_eq!(
+        select(&mut tk, "select * from t"),
+        [["1", "1", "1"], ["2", "2", "2"], ["3", "4", "4"]]
+    );
     assert_eq!(counter.get(), 2.0);
     rows(&mut tk, "set @param=4");
     rows(&mut tk, "execute stmt4 using @param, @param");
-    assert_eq!(select(&mut tk, "select * from t"), [["1", "1", "1"], ["2", "2", "2"], ["4", "4", "4"]]);
+    assert_eq!(
+        select(&mut tk, "select * from t"),
+        [["1", "1", "1"], ["2", "2", "2"], ["4", "4", "4"]]
+    );
     assert_eq!(counter.get(), 2.0);
     // PointGetPlan for Delete.
     rows(&mut tk, r#"prepare stmt5 from "delete from t where a = ?""#);
-    rows(&mut tk, r#"prepare stmt6 from "delete from t where b = ? and c = ?""#);
+    rows(
+        &mut tk,
+        r#"prepare stmt6 from "delete from t where b = ? and c = ?""#,
+    );
     rows(&mut tk, "execute stmt5 using @param");
-    assert_eq!(select(&mut tk, "select * from t"), [["1", "1", "1"], ["2", "2", "2"]]);
+    assert_eq!(
+        select(&mut tk, "select * from t"),
+        [["1", "1", "1"], ["2", "2", "2"]]
+    );
     assert_eq!(counter.get(), 2.0);
     rows(&mut tk, "set @param=2");
     rows(&mut tk, "execute stmt6 using @param, @param");
     assert_eq!(select(&mut tk, "select * from t"), [["1", "1", "1"]]);
     assert_eq!(counter.get(), 2.0);
-    rows(&mut tk, "insert into t (a, b, c) values (18446744073709551615, 4, 4)");
+    rows(
+        &mut tk,
+        "insert into t (a, b, c) values (18446744073709551615, 4, 4)",
+    );
     rows(&mut tk, "set @p1=-1");
     rows(&mut tk, "set @p2=1");
-    rows(&mut tk, r#"prepare stmt7 from "select a from t where a = ?""#);
+    rows(
+        &mut tk,
+        r#"prepare stmt7 from "select a from t where a = ?""#,
+    );
     assert!(rows(&mut tk, "execute stmt7 using @p1").is_empty());
     assert_eq!(select(&mut tk, "execute stmt7 using @p2"), [["1"]]);
     assert_eq!(counter.get(), 2.0);
@@ -256,9 +367,18 @@ fn composite_unique_prefix_is_not_a_point_get() {
     let mut tk = session(&stack, 459);
     rows(&mut tk, "CREATE TABLE point_prefix (a BIGINT NOT NULL, b BIGINT NOT NULL, flag BIGINT UNSIGNED NOT NULL, PRIMARY KEY (a, b) NONCLUSTERED)");
     rows(&mut tk, "INSERT INTO point_prefix VALUES (1,-1,0)");
-    rows(&mut tk, "UPDATE point_prefix SET flag = 1 WHERE a = 1 AND b = -1 AND flag = 0");
+    rows(
+        &mut tk,
+        "UPDATE point_prefix SET flag = 1 WHERE a = 1 AND b = -1 AND flag = 0",
+    );
     assert_eq!(tk.affected_rows(), 1);
-    assert_eq!(displayed(rows(&mut tk, "SELECT flag FROM point_prefix WHERE a = 1 AND b = -1")), [["1"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "SELECT flag FROM point_prefix WHERE a = 1 AND b = -1"
+        )),
+        [["1"]]
+    );
 }
 
 /// A row `IN` over a composite primary key is a `Batch_Point_Get`.
@@ -266,11 +386,20 @@ fn composite_unique_prefix_is_not_a_point_get() {
 fn batch_point_get_accepts_row_in_on_a_composite_key() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 460);
-    rows(&mut tk, "CREATE TABLE c (a INT, b INT, v INT, PRIMARY KEY (a, b))");
-    rows(&mut tk, "INSERT INTO c VALUES (1, 1, 11), (1, 2, 12), (2, 1, 21)");
+    rows(
+        &mut tk,
+        "CREATE TABLE c (a INT, b INT, v INT, PRIMARY KEY (a, b))",
+    );
+    rows(
+        &mut tk,
+        "INSERT INTO c VALUES (1, 1, 11), (1, 2, 12), (2, 1, 21)",
+    );
     let sql = "SELECT v FROM c WHERE (a, b) IN ((1, 2), (2, 1))";
     let plan = plan_tree(&mut tk, sql);
-    assert!(plan.iter().any(|row| row.contains("Batch_Point_Get")), "{plan:?}");
+    assert!(
+        plan.iter().any(|row| row.contains("Batch_Point_Get")),
+        "{plan:?}"
+    );
     assert_eq!(displayed(rows(&mut tk, sql)), [["12"], ["21"]]);
 }
 
@@ -281,16 +410,47 @@ fn primary_batch_reads_use_written_common_handle_encoding() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 461);
     for (name, key_type, inserted, predicate, key) in [
-        ("decimal_batch", "DECIMAL(8,2)", "(5.00,10),(6.00,20)", "k IN (5.00,6.00,5.00,9.00)", "5.00"),
-        ("string_batch", "VARCHAR(8)", "('a',10),('b',20)", "k IN ('a','b','a','z')", "'a'"),
-        ("unsigned_batch", "BIGINT UNSIGNED", "(0,10),(18446744073709551615,20)", "k IN (0,18446744073709551615,0,3)", "0"),
+        (
+            "decimal_batch",
+            "DECIMAL(8,2)",
+            "(5.00,10),(6.00,20)",
+            "k IN (5.00,6.00,5.00,9.00)",
+            "5.00",
+        ),
+        (
+            "string_batch",
+            "VARCHAR(8)",
+            "('a',10),('b',20)",
+            "k IN ('a','b','a','z')",
+            "'a'",
+        ),
+        (
+            "unsigned_batch",
+            "BIGINT UNSIGNED",
+            "(0,10),(18446744073709551615,20)",
+            "k IN (0,18446744073709551615,0,3)",
+            "0",
+        ),
     ] {
-        rows(&mut tk, &format!("CREATE TABLE {name} (k {key_type}, v INT, PRIMARY KEY(k) CLUSTERED)"));
+        rows(
+            &mut tk,
+            &format!("CREATE TABLE {name} (k {key_type}, v INT, PRIMARY KEY(k) CLUSTERED)"),
+        );
         rows(&mut tk, &format!("INSERT INTO {name} VALUES {inserted}"));
-        let mut batch = displayed(rows(&mut tk, &format!("SELECT v FROM {name} WHERE {predicate}")));
+        let mut batch = displayed(rows(
+            &mut tk,
+            &format!("SELECT v FROM {name} WHERE {predicate}"),
+        ));
         batch.sort();
         assert_eq!(batch, [["10"], ["20"]], "{name}");
-        assert_eq!(displayed(rows(&mut tk, &format!("SELECT v FROM {name} WHERE k={key}"))), [["10"]], "single point: {name}");
+        assert_eq!(
+            displayed(rows(
+                &mut tk,
+                &format!("SELECT v FROM {name} WHERE k={key}")
+            )),
+            [["10"]],
+            "single point: {name}"
+        );
     }
 }
 
@@ -299,10 +459,16 @@ fn primary_batch_reads_use_written_common_handle_encoding() {
 fn try_fast_plan_accepts_a_primary_key_point_read() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 462);
-    rows(&mut tk, "CREATE TABLE fast_order (id INT PRIMARY KEY, c CHAR(8) NOT NULL)");
+    rows(
+        &mut tk,
+        "CREATE TABLE fast_order (id INT PRIMARY KEY, c CHAR(8) NOT NULL)",
+    );
     rows(&mut tk, "INSERT INTO fast_order VALUES (1, 'one')");
     let sql = "SELECT c FROM fast_order WHERE id = 1";
-    assert_eq!(plan_tree(&mut tk, sql), ["Point_Get root table:fast_order handle:1"]);
+    assert_eq!(
+        plan_tree(&mut tk, sql),
+        ["Point_Get root table:fast_order handle:1"]
+    );
     assert_eq!(displayed(rows(&mut tk, sql)), [["one"]]);
 }
 
@@ -313,14 +479,23 @@ fn try_fast_plan_accepts_a_primary_key_point_read() {
 fn row_checksum_is_a_fast_point_plan_select_field() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 463);
-    rows(&mut tk, "CREATE TABLE fast_checksum (id INT PRIMARY KEY, c VARCHAR(10))");
+    rows(
+        &mut tk,
+        "CREATE TABLE fast_checksum (id INT PRIMARY KEY, c VARCHAR(10))",
+    );
     rows(&mut tk, "INSERT INTO fast_checksum VALUES (1, 'one')");
     assert_eq!(
-        displayed(rows(&mut tk, "SELECT TIDB_ROW_CHECKSUM(), c FROM fast_checksum WHERE id = 1")),
+        displayed(rows(
+            &mut tk,
+            "SELECT TIDB_ROW_CHECKSUM(), c FROM fast_checksum WHERE id = 1"
+        )),
         [["3673005425", "one"]]
     );
     assert_eq!(
-        displayed(rows(&mut tk, "SELECT TIDB_ROW_CHECKSUM() FROM fast_checksum WHERE id IN (1, 2)")),
+        displayed(rows(
+            &mut tk,
+            "SELECT TIDB_ROW_CHECKSUM() FROM fast_checksum WHERE id IN (1, 2)"
+        )),
         [["3673005425"]]
     );
     for sql in [
@@ -343,13 +518,24 @@ fn row_checksum_is_a_fast_point_plan_select_field() {
 fn fast_point_get_uses_gos_smaller_index_hint_check() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 464);
-    rows(&mut tk, "CREATE TABLE fast_hint (id INT PRIMARY KEY, code VARCHAR(8) UNIQUE)");
+    rows(
+        &mut tk,
+        "CREATE TABLE fast_hint (id INT PRIMARY KEY, code VARCHAR(8) UNIQUE)",
+    );
     rows(&mut tk, "INSERT INTO fast_hint VALUES (1, 'one')");
-    let unique_sql = "SELECT /*+ USE_INDEX(fast_hint, code) */ id FROM fast_hint WHERE code = 'one'";
-    assert_eq!(plan_tree(&mut tk, unique_sql), ["Point_Get root table:fast_hint, index:code(code) "]);
+    let unique_sql =
+        "SELECT /*+ USE_INDEX(fast_hint, code) */ id FROM fast_hint WHERE code = 'one'";
+    assert_eq!(
+        plan_tree(&mut tk, unique_sql),
+        ["Point_Get root table:fast_hint, index:code(code) "]
+    );
     assert_eq!(displayed(rows(&mut tk, unique_sql)), [["1"]]);
-    let order_sql = "SELECT /*+ ORDER_INDEX(fast_hint, PRIMARY) */ code FROM fast_hint WHERE id = 1";
-    assert_eq!(plan_tree(&mut tk, order_sql), ["Point_Get root table:fast_hint handle:1"]);
+    let order_sql =
+        "SELECT /*+ ORDER_INDEX(fast_hint, PRIMARY) */ code FROM fast_hint WHERE id = 1";
+    assert_eq!(
+        plan_tree(&mut tk, order_sql),
+        ["Point_Get root table:fast_hint handle:1"]
+    );
     assert_eq!(displayed(rows(&mut tk, order_sql)), [["one"]]);
     let prefix_sql = "SELECT /*+ USE_INDEX(fast_hint, co) */ id FROM fast_hint WHERE code = 'one'";
     assert_eq!(displayed(rows(&mut tk, prefix_sql)), [["1"]]);
@@ -361,25 +547,52 @@ fn fast_point_get_uses_gos_smaller_index_hint_check() {
 fn batch_point_get() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 465);
-    rows(&mut tk, "CREATE TABLE b (id BIGINT PRIMARY KEY, code VARCHAR(8) UNIQUE, v BIGINT)");
-    rows(&mut tk, "INSERT INTO b VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)");
+    rows(
+        &mut tk,
+        "CREATE TABLE b (id BIGINT PRIMARY KEY, code VARCHAR(8) UNIQUE, v BIGINT)",
+    );
+    rows(
+        &mut tk,
+        "INSERT INTO b VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)",
+    );
     let ids = |tk: &mut Session, sql: &str| {
-        let mut got: Vec<i64> = displayed(rows(tk, sql)).into_iter().map(|row| row[0].parse().unwrap()).collect();
+        let mut got: Vec<i64> = displayed(rows(tk, sql))
+            .into_iter()
+            .map(|row| row[0].parse().unwrap())
+            .collect();
         got.sort_unstable();
         got
     };
     // Handle path, including a value that matches nothing.
     assert_eq!(ids(&mut tk, "SELECT id FROM b WHERE id IN (1, 3)"), [1, 3]);
     assert_eq!(ids(&mut tk, "SELECT id FROM b WHERE id IN (3, 99)"), [3]);
-    assert_eq!(ids(&mut tk, "SELECT id FROM b WHERE id IN (99)"), Vec::<i64>::new());
+    assert_eq!(
+        ids(&mut tk, "SELECT id FROM b WHERE id IN (99)"),
+        Vec::<i64>::new()
+    );
     // Unique-index path.
-    assert_eq!(ids(&mut tk, "SELECT id FROM b WHERE code IN ('a', 'c')"), [1, 3]);
+    assert_eq!(
+        ids(&mut tk, "SELECT id FROM b WHERE code IN ('a', 'c')"),
+        [1, 3]
+    );
     // Shapes Go rejects fall back to other plans and stay correct.
     assert_eq!(ids(&mut tk, "SELECT id FROM b WHERE id NOT IN (1, 3)"), [2]);
     assert_eq!(ids(&mut tk, "SELECT id FROM b WHERE v IN (20, 30)"), [2, 3]);
-    assert_eq!(ids(&mut tk, "SELECT id FROM b WHERE id IN (1, 3) AND v = 30"), [3]);
-    assert_eq!(displayed(rows(&mut tk, "SELECT id FROM b WHERE id IN (3, 1) ORDER BY id")), [["1"], ["3"]]);
-    assert_eq!(rows(&mut tk, "SELECT id FROM b WHERE id IN (1, 2, 3) LIMIT 2").len(), 2);
+    assert_eq!(
+        ids(&mut tk, "SELECT id FROM b WHERE id IN (1, 3) AND v = 30"),
+        [3]
+    );
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "SELECT id FROM b WHERE id IN (3, 1) ORDER BY id"
+        )),
+        [["1"], ["3"]]
+    );
+    assert_eq!(
+        rows(&mut tk, "SELECT id FROM b WHERE id IN (1, 2, 3) LIMIT 2").len(),
+        2
+    );
 }
 
 /// Point reads by handle and by unique index, with extra conditions, after
@@ -388,8 +601,14 @@ fn batch_point_get() {
 fn point_get_plans() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 466);
-    rows(&mut tk, "CREATE TABLE g (id BIGINT PRIMARY KEY, code VARCHAR(8) UNIQUE, v BIGINT)");
-    rows(&mut tk, "INSERT INTO g VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)");
+    rows(
+        &mut tk,
+        "CREATE TABLE g (id BIGINT PRIMARY KEY, code VARCHAR(8) UNIQUE, v BIGINT)",
+    );
+    rows(
+        &mut tk,
+        "INSERT INTO g VALUES (1, 'a', 10), (2, 'b', 20), (3, 'c', 30)",
+    );
     let q = |tk: &mut Session, sql: &str| displayed(rows(tk, sql));
     let none: [[&str; 1]; 0] = [];
     assert_eq!(q(&mut tk, "SELECT v FROM g WHERE id = 2"), [["20"]]);
@@ -397,16 +616,31 @@ fn point_get_plans() {
     assert_eq!(q(&mut tk, "SELECT id FROM g WHERE code = 'c'"), [["3"]]);
     assert_eq!(q(&mut tk, "SELECT id FROM g WHERE code = 'zz'"), none);
     // An extra condition still filters.
-    assert_eq!(q(&mut tk, "SELECT id FROM g WHERE id = 2 AND v = 20"), [["2"]]);
-    assert_eq!(q(&mut tk, "SELECT id FROM g WHERE id = 2 AND v = 999"), none);
+    assert_eq!(
+        q(&mut tk, "SELECT id FROM g WHERE id = 2 AND v = 20"),
+        [["2"]]
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT id FROM g WHERE id = 2 AND v = 999"),
+        none
+    );
     // Shapes that are not point plans stay correct.
     assert_eq!(q(&mut tk, "SELECT id FROM g WHERE v = 30"), [["3"]]);
-    assert_eq!(q(&mut tk, "SELECT id FROM g WHERE id > 1 ORDER BY id"), [["2"], ["3"]]);
+    assert_eq!(
+        q(&mut tk, "SELECT id FROM g WHERE id > 1 ORDER BY id"),
+        [["2"], ["3"]]
+    );
     let mut either = q(&mut tk, "SELECT id FROM g WHERE id = 1 OR id = 3");
     either.sort();
     assert_eq!(either, [["1"], ["3"]]);
-    assert_eq!(q(&mut tk, "SELECT id FROM g WHERE id = 2 LIMIT 1 OFFSET 1"), none);
-    assert_eq!(q(&mut tk, "SELECT id FROM g WHERE id = 2 ORDER BY id"), [["2"]]);
+    assert_eq!(
+        q(&mut tk, "SELECT id FROM g WHERE id = 2 LIMIT 1 OFFSET 1"),
+        none
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT id FROM g WHERE id = 2 ORDER BY id"),
+        [["2"]]
+    );
     // A non-integer constant names no integer handle.
     assert_eq!(q(&mut tk, "SELECT id FROM g WHERE id = 'x'"), none);
     // A point read sees writes, including the row a DELETE removed and its
@@ -430,19 +664,41 @@ fn a_handle_point_with_an_extra_conjunct_wins_over_the_unique_index_like_go() {
     }
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 467);
-    rows(&mut tk, "CREATE TABLE heuristic_pin (i INT PRIMARY KEY, j INT, UNIQUE KEY ij (i, j))");
+    rows(
+        &mut tk,
+        "CREATE TABLE heuristic_pin (i INT PRIMARY KEY, j INT, UNIQUE KEY ij (i, j))",
+    );
     rows(&mut tk, "INSERT INTO heuristic_pin VALUES (1, 1)");
-    let plan = explain_brief(&mut tk, "UPDATE heuristic_pin SET j = -j WHERE i = 1 AND j = 1");
+    let plan = explain_brief(
+        &mut tk,
+        "UPDATE heuristic_pin SET j = -j WHERE i = 1 AND j = 1",
+    );
     assert_eq!(plan.len(), 3, "{plan:?}");
     assert_eq!(plan[0][0], "Update");
-    assert!(plan[1][0].contains("Selection") && plan[1][4].contains("eq("), "{plan:?}");
-    assert_eq!(&plan[2][..4], ["  └─Point_Get", "1.00", "root", "table:heuristic_pin"], "{plan:?}");
+    assert!(
+        plan[1][0].contains("Selection") && plan[1][4].contains("eq("),
+        "{plan:?}"
+    );
+    assert_eq!(
+        &plan[2][..4],
+        ["  └─Point_Get", "1.00", "root", "table:heuristic_pin"],
+        "{plan:?}"
+    );
     assert_eq!(plan[2][4], "handle:1", "{plan:?}");
-    rows(&mut tk, "UPDATE heuristic_pin SET j = -j WHERE i = 1 AND j = 2");
+    rows(
+        &mut tk,
+        "UPDATE heuristic_pin SET j = -j WHERE i = 1 AND j = 2",
+    );
     assert_eq!(tk.affected_rows(), 0);
-    rows(&mut tk, "UPDATE heuristic_pin SET j = -j WHERE i = 1 AND j = 1");
+    rows(
+        &mut tk,
+        "UPDATE heuristic_pin SET j = -j WHERE i = 1 AND j = 1",
+    );
     assert_eq!(tk.affected_rows(), 1);
-    assert_eq!(displayed(rows(&mut tk, "SELECT j FROM heuristic_pin WHERE i = 1")), [["-1"]]);
+    assert_eq!(
+        displayed(rows(&mut tk, "SELECT j FROM heuristic_pin WHERE i = 1")),
+        [["-1"]]
+    );
 }
 
 /// A handle range read plans Go's cop Projection over the range scan.
@@ -450,12 +706,24 @@ fn a_handle_point_with_an_extra_conjunct_wins_over_the_unique_index_like_go() {
 fn exact_handle_range_uses_the_go_cop_projection_tree() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 468);
-    rows(&mut tk, "CREATE TABLE fast_range (id INT PRIMARY KEY, c CHAR(8) NOT NULL)");
-    rows(&mut tk, "INSERT INTO fast_range VALUES (1, 'one'), (2, 'two')");
+    rows(
+        &mut tk,
+        "CREATE TABLE fast_range (id INT PRIMARY KEY, c CHAR(8) NOT NULL)",
+    );
+    rows(
+        &mut tk,
+        "INSERT INTO fast_range VALUES (1, 'one'), (2, 'two')",
+    );
     let sql = "SELECT c FROM fast_range WHERE id BETWEEN 1 AND 100";
     let plan = explain_brief(&mut tk, sql);
-    assert_eq!(plan.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(), ["TableReader", "└─Projection", "  └─TableRangeScan"]);
-    assert_eq!(plan.iter().map(|r| r[2].as_str()).collect::<Vec<_>>(), ["root", "cop[tikv]", "cop[tikv]"]);
+    assert_eq!(
+        plan.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
+        ["TableReader", "└─Projection", "  └─TableRangeScan"]
+    );
+    assert_eq!(
+        plan.iter().map(|r| r[2].as_str()).collect::<Vec<_>>(),
+        ["root", "cop[tikv]", "cop[tikv]"]
+    );
     assert_eq!(displayed(rows(&mut tk, sql)), [["one"], ["two"]]);
 }
 
@@ -464,15 +732,29 @@ fn exact_handle_range_uses_the_go_cop_projection_tree() {
 fn ordered_handle_range_keeps_the_go_cop_projection_below_sort() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 469);
-    rows(&mut tk, "CREATE TABLE ordered_range (id INT PRIMARY KEY, c CHAR(8) NOT NULL)");
-    rows(&mut tk, "INSERT INTO ordered_range VALUES (1, 'z'), (2, 'a')");
+    rows(
+        &mut tk,
+        "CREATE TABLE ordered_range (id INT PRIMARY KEY, c CHAR(8) NOT NULL)",
+    );
+    rows(
+        &mut tk,
+        "INSERT INTO ordered_range VALUES (1, 'z'), (2, 'a')",
+    );
     let sql = "SELECT c FROM ordered_range WHERE id BETWEEN 1 AND 100 ORDER BY c";
     let plan = explain_brief(&mut tk, sql);
     assert_eq!(
         plan.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(),
-        ["Sort", "└─TableReader", "  └─Projection", "    └─TableRangeScan"]
+        [
+            "Sort",
+            "└─TableReader",
+            "  └─Projection",
+            "    └─TableRangeScan"
+        ]
     );
-    assert_eq!(plan.iter().map(|r| r[2].as_str()).collect::<Vec<_>>(), ["root", "root", "cop[tikv]", "cop[tikv]"]);
+    assert_eq!(
+        plan.iter().map(|r| r[2].as_str()).collect::<Vec<_>>(),
+        ["root", "root", "cop[tikv]", "cop[tikv]"]
+    );
     assert_eq!(displayed(rows(&mut tk, sql)), [["a"], ["z"]]);
 }
 
@@ -481,11 +763,23 @@ fn ordered_handle_range_keeps_the_go_cop_projection_below_sort() {
 fn a_single_point_handle_range_with_a_filter_is_a_point_get() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 491);
-    rows(&mut tk, "CREATE TABLE t1 (c1 INT PRIMARY KEY, c2 INT, c3 INT, INDEX c2 (c2))");
+    rows(
+        &mut tk,
+        "CREATE TABLE t1 (c1 INT PRIMARY KEY, c2 INT, c3 INT, INDEX c2 (c2))",
+    );
     rows(&mut tk, "INSERT INTO t1 VALUES (1, 5, 50), (2, 20, 200)");
     let sql = "SELECT c1 FROM t1 WHERE c1 = 1 AND c2 > 1";
-    let plan: Vec<String> = explain_brief(&mut tk, sql).into_iter().map(|row| row.join("\t")).collect();
-    assert!(plan.iter().any(|line| line.contains("Point_Get")), "{plan:?}");
-    assert!(!plan.iter().any(|line| line.contains("TableRangeScan")), "{plan:?}");
+    let plan: Vec<String> = explain_brief(&mut tk, sql)
+        .into_iter()
+        .map(|row| row.join("\t"))
+        .collect();
+    assert!(
+        plan.iter().any(|line| line.contains("Point_Get")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|line| line.contains("TableRangeScan")),
+        "{plan:?}"
+    );
     assert_eq!(displayed(rows(&mut tk, sql)), [["1"]]);
 }

@@ -52,10 +52,10 @@
 //!   Go's COST are different objectives -- fidelity is the objective here.
 //!
 use tidb_expr::column::Column;
-use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_property::{PhysicalProperty, SortItem, TaskType};
 use tidb_planner_core_base::{LogicalJoinType, PlanError};
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_operator_physicalop::IndexJoinKind;
+use tidb_planner_property::{PhysicalProperty, SortItem, TaskType};
 
 /// `tryToEnumerateIndexJoin`: which side may be the OUTER one.
 ///
@@ -208,7 +208,10 @@ pub enum LeafRole {
 pub fn max_sort_prefix(sort_cols: &[Column], all_cols: &[Column]) -> Vec<usize> {
     let mut offsets = Vec::with_capacity(sort_cols.len());
     for col in sort_cols {
-        let Some(offset) = all_cols.iter().position(|candidate| candidate.unique_id == col.unique_id) else {
+        let Some(offset) = all_cols
+            .iter()
+            .position(|candidate| candidate.unique_id == col.unique_id)
+        else {
             return offsets;
         };
         offsets.push(offset);
@@ -280,8 +283,10 @@ fn merge_join_child_props(
             return None;
         }
         let constant_cols = get_constant_cols();
-        let match_left = sort_prop_compatible_with_join_keys(&prop.sort_items, left_keys, &constant_cols);
-        let match_right = sort_prop_compatible_with_join_keys(&prop.sort_items, right_keys, &constant_cols);
+        let match_left =
+            sort_prop_compatible_with_join_keys(&prop.sort_items, left_keys, &constant_cols);
+        let match_right =
+            sort_prop_compatible_with_join_keys(&prop.sort_items, right_keys, &constant_cols);
         if !match_left && !match_right {
             return None;
         }
@@ -363,8 +368,7 @@ pub(crate) fn resolve_hash_join_hints(
     warn: &mut dyn FnMut(String),
 ) -> HashJoinHints {
     use tidb_hint::join_hint_flags as hint;
-    let mut force_left =
-        prefer_join_type & (hint::LEFT_AS_HJ_BUILD | hint::RIGHT_AS_HJ_PROBE) != 0;
+    let mut force_left = prefer_join_type & (hint::LEFT_AS_HJ_BUILD | hint::RIGHT_AS_HJ_PROBE) != 0;
     let mut force_right =
         prefer_join_type & (hint::RIGHT_AS_HJ_BUILD | hint::LEFT_AS_HJ_PROBE) != 0;
     if force_left && force_right {
@@ -376,7 +380,8 @@ pub(crate) fn resolve_hash_join_hints(
         force_left = false;
         force_right = false;
     }
-    let join_type_name = tidb_planner_core_operator_logicalop::LogicalJoin::join_type_name(join.join_type);
+    let join_type_name =
+        tidb_planner_core_operator_logicalop::LogicalJoin::join_type_name(join.join_type);
     match join.join_type {
         LogicalJoinType::Semi | LogicalJoinType::AntiSemi
             if !semi_outer_build(join, use_hash_join_v2) && (force_left || force_right) =>
@@ -532,7 +537,9 @@ pub(crate) fn should_prune_index_join_by_scan_ratio(
     }
     // Go `hasPseudoStatsForIndexJoinPrune`.
     let pseudo = |stats: Option<&tidb_planner_property::stats_info::StatsInfo>| {
-        stats.and_then(|stats| stats.hist_coll()).is_none_or(|coll| coll.pseudo())
+        stats
+            .and_then(|stats| stats.hist_coll())
+            .is_none_or(|coll| coll.pseudo())
     };
     if pseudo(build) || pseudo(probe) {
         return false;
@@ -606,8 +613,14 @@ fn enforced_merge_join_candidates(
             offsets.push(at);
         }
     }
-    let mut left_keys: Vec<Column> = offsets.iter().map(|at| join.left_keys[*at].clone()).collect();
-    let mut right_keys: Vec<Column> = offsets.iter().map(|at| join.right_keys[*at].clone()).collect();
+    let mut left_keys: Vec<Column> = offsets
+        .iter()
+        .map(|at| join.left_keys[*at].clone())
+        .collect();
+    let mut right_keys: Vec<Column> = offsets
+        .iter()
+        .map(|at| join.right_keys[*at].clone())
+        .collect();
     // Go `checkJoinKeyCollation` (`physical_merge_join.go:200`): conflicting
     // collations leave the join with no keys; its equal conditions become
     // other conditions when the plan is materialized.
@@ -621,7 +634,10 @@ fn enforced_merge_join_candidates(
         right_keys.clear();
     }
     let child_prop = |keys: &[Column]| PhysicalProperty {
-        sort_items: keys.iter().map(|col| SortItem::new(col.clone(), desc)).collect(),
+        sort_items: keys
+            .iter()
+            .map(|col| SortItem::new(col.clone(), desc))
+            .collect(),
         task_tp: TaskType::Root,
         expected_cnt: f64::MAX,
         can_add_enforcer: true,
@@ -643,8 +659,9 @@ fn enforced_merge_join_candidates(
             desc,
         },
         child_props: [child_prop(&left_keys), child_prop(&right_keys)],
-        child_roles: [LeafRole::Plain, LeafRole::Plain], discarded: false,
-        }]
+        child_roles: [LeafRole::Plain, LeafRole::Plain],
+        discarded: false,
+    }]
 }
 
 /// `physicalop.GetMergeJoin` without the enforced branch, which
@@ -667,7 +684,10 @@ fn merge_join_candidates(
             continue;
         }
         let left_keys: Vec<Column> = lhs_property[..offsets.len()].to_vec();
-        let right_keys: Vec<Column> = offsets.iter().map(|at| join.right_keys[*at].clone()).collect();
+        let right_keys: Vec<Column> = offsets
+            .iter()
+            .map(|at| join.right_keys[*at].clone())
+            .collect();
         let prefix_len = max_prefix_len(&join.right_properties, &right_keys);
         if prefix_len < offsets.len() || prefix_len == 0 {
             continue;
@@ -686,8 +706,13 @@ fn merge_join_candidates(
         let (_, desc) = prop.all_same_order();
         // Go `GetMergeJoin` `Init`s the join (spending its plan id) BEFORE
         // `tryToGetChildReqProp`, which may then refuse it.
-        let child_props =
-            merge_join_child_props(join.join_type, &left_keys, &right_keys, prop, get_constant_cols);
+        let child_props = merge_join_child_props(
+            join.join_type,
+            &left_keys,
+            &right_keys,
+            prop,
+            get_constant_cols,
+        );
         let discarded = child_props.is_none();
         out.push(EnumeratedJoin {
             strategy: JoinStrategy::Merge {
@@ -786,8 +811,9 @@ fn index_join_candidates(
                     keep_outer_order: !prop.is_sort_item_empty(),
                 },
                 child_props: child_props.clone(),
-                child_roles, discarded: false,
-        });
+                child_roles,
+                discarded: false,
+            });
         }
     }
     out
@@ -838,20 +864,21 @@ fn hash_join_candidates(
                 candidates.push(EnumeratedJoin {
                     strategy: JoinStrategy::Hash(shape.clone()),
                     child_props,
-                    child_roles: [LeafRole::Plain, LeafRole::Plain], discarded: false,
-        });
+                    child_roles: [LeafRole::Plain, LeafRole::Plain],
+                    discarded: false,
+                });
             }
         } else {
             candidates.push(EnumeratedJoin {
                 strategy: JoinStrategy::Hash(shape),
                 child_props: [child_prop(), child_prop()],
-                child_roles: [LeafRole::Plain, LeafRole::Plain], discarded: false,
-        });
+                child_roles: [LeafRole::Plain, LeafRole::Plain],
+                discarded: false,
+            });
         }
     }
     candidates
 }
-
 
 /// Reduce one real logical join to the fields its physical enumeration reads.
 ///
@@ -916,8 +943,7 @@ pub(crate) fn project_one_join(
         left_properties: join.left_properties.clone(),
         right_properties: join.right_properties.clone(),
         force_merge: join.prefer_join_type & tidb_hint::join_hint_flags::MERGE_JOIN != 0,
-        no_merge: join.prefer_join_type & tidb_hint::join_hint_flags::NO_MERGE_JOIN
-            != 0,
+        no_merge: join.prefer_join_type & tidb_hint::join_hint_flags::NO_MERGE_JOIN != 0,
         has_null_eq,
         keys_contain_enum_or_set,
         has_na_keys: !left_na_keys.is_empty(),
@@ -993,7 +1019,16 @@ mod tests {
             no_cop_push_down: true,
             ..PhysicalProperty::default()
         };
-        let candidates = exhaust_join(&join, &prop, true, (false, false), false, false, [false; 2], &tidb_intset::FastIntSet::default);
+        let candidates = exhaust_join(
+            &join,
+            &prop,
+            true,
+            (false, false),
+            false,
+            false,
+            [false; 2],
+            &tidb_intset::FastIntSet::default,
+        );
         assert!(!candidates.is_empty());
         // Go enumerates both probe paths and join families before the inner
         // datasource checks available access paths; sort properties are not
@@ -1023,15 +1058,26 @@ mod tests {
     fn index_join_scan_ratio_prune_follows_go() {
         use tidb_planner_property::stats_info::{loaded_hist_coll_for_test, StatsInfo};
         let stats = |rows: f64, realtime: i64, pseudo: bool| {
-            StatsInfo::new(rows, [])
-                .with_hist_coll(loaded_hist_coll_for_test(pseudo, realtime, 0, [], []))
+            StatsInfo::new(rows, []).with_hist_coll(loaded_hist_coll_for_test(
+                pseudo,
+                realtime,
+                0,
+                [],
+                [],
+            ))
         };
         let build = stats(1_000.0, 1_000, false);
         let probe = stats(10_000.0, 10_000, false);
         // 1000 outer rows x 200 probe rows each = 200,000 index-join probe
         // rows against a 10,000-row inner full scan.
         let prune = |threshold, build: &StatsInfo, probe: &StatsInfo| {
-            should_prune_index_join_by_scan_ratio(threshold, build.row_count(), 200.0, Some(build), Some(probe))
+            should_prune_index_join_by_scan_ratio(
+                threshold,
+                build.row_count(),
+                200.0,
+                Some(build),
+                Some(probe),
+            )
         };
         assert!(!prune(0.0, &build, &probe));
         assert!(prune(0.8, &build, &probe));
@@ -1040,6 +1086,12 @@ mod tests {
         assert!(!prune(0.8, &stats(1_000.0, 1_000, true), &probe));
         assert!(!prune(0.8, &build, &stats(10_000.0, 10_000, true)));
         assert!(!prune(0.8, &stats(50.0, 50, false), &probe));
-        assert!(!should_prune_index_join_by_scan_ratio(0.8, 1_000.0, 50.0, Some(&build), Some(&probe)));
+        assert!(!should_prune_index_join_by_scan_ratio(
+            0.8,
+            1_000.0,
+            50.0,
+            Some(&build),
+            Some(&probe)
+        ));
     }
 }

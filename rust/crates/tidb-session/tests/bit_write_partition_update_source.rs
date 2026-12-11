@@ -9,7 +9,9 @@ use crate::support::signed_unsigned_rows_with_sql as rows;
 #[test]
 fn bit_write_bounds() {
     let mut session = Session::new();
-    session.run("create table t (a int primary key, bits bit(3))").unwrap();
+    session
+        .run("create table t (a int primary key, bits bit(3))")
+        .unwrap();
     session.run("insert into t values (1, b'101')").unwrap();
     assert_eq!(rows(&mut session, "select bits + 0 from t"), "5");
 
@@ -17,7 +19,9 @@ fn bit_write_bounds() {
         .run("insert into t values (2, 8)")
         .expect_err("8 does not fit BIT(3)");
     assert!(
-        error.to_string().contains("Data too long for column 'bits' at row 1"),
+        error
+            .to_string()
+            .contains("Data too long for column 'bits' at row 1"),
         "{error}"
     );
 }
@@ -32,7 +36,9 @@ fn partition_qualified_update_spares_other_partitions() {
         )
         .unwrap();
     session.run("insert into t values (1), (11)").unwrap();
-    session.run("update t partition (p0) set a = a * 2").unwrap();
+    session
+        .run("update t partition (p0) set a = a * 2")
+        .unwrap();
     assert_eq!(
         rows(&mut session, "select a from t order by a"),
         "2;11",

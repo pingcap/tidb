@@ -7,8 +7,12 @@ use tidb_session::Session;
 use crate::support::integer_rows_with_sql as rows;
 
 fn seed(session: &mut Session) {
-    session.run("create table t (a int primary key, b int)").unwrap();
-    session.run("insert into t values (1, 10), (2, 20), (3, 30)").unwrap();
+    session
+        .run("create table t (a int primary key, b int)")
+        .unwrap();
+    session
+        .run("insert into t values (1, 10), (2, 20), (3, 30)")
+        .unwrap();
 }
 
 #[test]

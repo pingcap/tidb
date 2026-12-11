@@ -15,8 +15,8 @@
 //! Owning Open/Next/Close lifecycle for native V2 build, probe and recursive
 //! spill restore. SQL builder selection remains separate integration work.
 
-use tidb_datatype::RuntimeCollator;
 use std::sync::{Arc, Mutex};
+use tidb_datatype::RuntimeCollator;
 
 use tidb_chunk::{chunk::Chunk, column::get_fixed_len};
 use tidb_codec::JoinKeyColumns;
@@ -94,14 +94,16 @@ pub struct HashJoinV2Executor<C> {
     finished: bool,
     /// Go `StmtCtx.RuntimeStatsColl` and `IsGA`: where Close registers
     /// [`super::stats::HashJoinRuntimeStatsV2`].
-    runtime_stats_source: Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
+    runtime_stats_source:
+        Option<Arc<dyn tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource>>,
     is_ga: bool,
     /// Go `HashJoinV2Exec.stats`.
     stats: Option<super::stats::SharedHashJoinRuntimeStatsV2>,
     /// Go `HashJoinV2Exec.hashStateStats`.
     hash_state_stats: Option<Arc<tidb_execdetails::runtime_stats::HashStateRuntimeStats>>,
     /// Go `ProbeWorkers[i].JoinProbe`'s `joinRowCounter`s.
-    joined_rows: Option<Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>>,
+    joined_rows:
+        Option<Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>>,
     /// Go `HashJoinV2Exec.memTracker`, created by the first Open and kept
     /// on the statement tracker (later Opens reuse it, as Go's `Reset`).
     operator_tracker: Option<Arc<tidb_memory::Tracker>>,
@@ -160,13 +162,20 @@ impl<C> HashJoinV2Executor<C> {
             source.register_stats(self.meta.id(), Box::new(stats));
         }
         // Go `Close`'s deferred `RegisterStats(e.ID(), e.hashStateStats)`.
-        if let (Some(source), Some(stats)) = (&self.runtime_stats_source, self.hash_state_stats.take()) {
-            source.register_stats(self.meta.id(), tidb_execdetails::RuntimeStats::clone_box(stats.as_ref()));
+        if let (Some(source), Some(stats)) =
+            (&self.runtime_stats_source, self.hash_state_stats.take())
+        {
+            source.register_stats(
+                self.meta.id(),
+                tidb_execdetails::RuntimeStats::clone_box(stats.as_ref()),
+            );
         }
         // Go `Close`'s deferred `w.JoinProbe.registerJoinedRows` per worker.
         if let (Some(source), Some(slots)) = (&self.runtime_stats_source, self.joined_rows.take()) {
             for slot in slots.iter() {
-                let rows = *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let rows = *slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 source.register_stats(self.meta.id(), Box::new(rows));
             }
         }
@@ -298,13 +307,18 @@ impl<C> HashJoinV2Executor<C> {
             ctx.stats = Some(Arc::clone(&stats));
             self.stats = Some(stats);
             // Go `OpenSelf`: `e.hashStateStats = NewHashStateRuntimeStats()`.
-            let hash_state = Arc::new(tidb_execdetails::runtime_stats::HashStateRuntimeStats::new());
+            let hash_state =
+                Arc::new(tidb_execdetails::runtime_stats::HashStateRuntimeStats::new());
             ctx.hash_state_stats = Some(Arc::clone(&hash_state));
             self.hash_state_stats = Some(hash_state);
             // Go `OpenSelf`: `w.JoinProbe.resetJoinedRows(e.RuntimeStats() != nil)`.
             let joined_rows = Arc::new(
                 (0..plan.concurrency)
-                    .map(|_| std::sync::Mutex::new(tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats::default()))
+                    .map(|_| {
+                        std::sync::Mutex::new(
+                            tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats::default(),
+                        )
+                    })
                     .collect::<Vec<_>>(),
             );
             ctx.joined_rows = Some(Arc::clone(&joined_rows));
@@ -395,7 +409,8 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
                 Box<dyn Executor>,
                 Result<usize, ExecError>,
             )>(1);
-            let coordinator = tidb_goruntime::worker_pool::LanePool::new("hash-join-build-coordinator", 1);
+            let coordinator =
+                tidb_goruntime::worker_pool::LanePool::new("hash-join-build-coordinator", 1);
             // Go starts fetchAndBuildHashTable independently, and its probe
             // fetcher calls Next BEFORE wait4BuildSide. Keep exactly that one
             // chunk (including EOF), and never probe an unfinished table.
@@ -422,14 +437,19 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Executor<C> {
                 .map_err(|_| ExecError::internal("hash join build coordinator stopped"))?;
             let probe_result = recover_worker_panic(|| {
                 let fetched = probe.next(&mut first_probe);
-                tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic",
+                );
                 fetched?;
                 crate::trigger_intest(2)?;
-                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue30289", |value| {
-                    if value.bool() {
-                        first_probe.reset();
-                    }
-                });
+                tidb_failpoint::inject(
+                    "github.com/pingcap/tidb/pkg/executor/join/issue30289",
+                    |value| {
+                        if value.bool() {
+                            first_probe.reset();
+                        }
+                    },
+                );
                 Ok(())
             });
             let (build_state, build_child, build_result) =
@@ -658,22 +678,20 @@ impl<C: Columns + Clone + Send + Sync + 'static> Executor for HashJoinV2Executor
         if self.runtime.is_none() {
             return Err(ExecError::internal("V2 Next before Open"));
         }
-        let result = recover_worker_panic(|| {
-            loop {
-                if self.probe.is_none() {
-                    self.prepare(output.required_rows())?;
-                }
-                self.probe
-                    .as_mut()
-                    .expect("prepared V2 probe")
-                    .next(output)?;
-                if output.num_rows() != 0 {
-                    return Ok(());
-                }
-                if !self.next_restore_partition()? {
-                    self.finished = true;
-                    return Ok(());
-                }
+        let result = recover_worker_panic(|| loop {
+            if self.probe.is_none() {
+                self.prepare(output.required_rows())?;
+            }
+            self.probe
+                .as_mut()
+                .expect("prepared V2 probe")
+                .next(output)?;
+            if output.num_rows() != 0 {
+                return Ok(());
+            }
+            if !self.next_restore_partition()? {
+                self.finished = true;
+                return Ok(());
             }
         });
         if result.is_err() {

@@ -134,7 +134,6 @@ ldap_set_global! {
 /// Go `vardef.MaskPwd`.
 use tidb_vardef::MASK_PWD;
 
-
 macro_rules! ldap_get_global {
     ($($name:ident => $body:expr;)*) => {
         $(

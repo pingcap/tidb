@@ -172,7 +172,9 @@ impl<'a> UpdateRecords<'a> {
                 // index-write failures. An ignored duplicate must not dirty
                 // that stage or undo earlier successful rows.
                 if ignore {
-                    match kv.with_statement_store(ctx, |table, store| table.row_conflicts(store, new, ctx)) {
+                    match kv.with_statement_store(ctx, |table, store| {
+                        table.row_conflicts(store, new, ctx)
+                    }) {
                         Ok(conflicts) => {
                             if let Some(conflict) =
                                 conflicts.into_iter().find(|c| c.handle != *handle)
@@ -188,8 +190,10 @@ impl<'a> UpdateRecords<'a> {
                     }
                 }
                 // Every write caller retains the complete writable preimage.
-                kv.with_statement_store(ctx, |table, store| table.update_row_with_old_context(store, handle, Some(old), new, ctx))
-                    .map_err(kv_write_error)
+                kv.with_statement_store(ctx, |table, store| {
+                    table.update_row_with_old_context(store, handle, Some(old), new, ctx)
+                })
+                .map_err(kv_write_error)
             }
             _ => {
                 return Err(DriverError::unsupported(
@@ -218,7 +222,14 @@ impl<'a> UpdateRecords<'a> {
                     mlog.add_record(&mut *store, new, true, had_removed_conflict, false, ctx)
                 })
             } else {
-                mlog.update_record(&mut *store, old, new, &|offset| old.get(offset) != new.get(offset), false, ctx)
+                mlog.update_record(
+                    &mut *store,
+                    old,
+                    new,
+                    &|offset| old.get(offset) != new.get(offset),
+                    false,
+                    ctx,
+                )
             };
             logged.map_err(kv_write_error)?;
         }
@@ -267,7 +278,11 @@ pub(crate) fn add_unchanged_keys_for_lock_by_row(
         return Ok(());
     }
     if key_set & LOCK_ROW_KEY != 0 {
-        keys.insert(table.row_lock_key(handle, row, ctx).map_err(kv_write_error)?);
+        keys.insert(
+            table
+                .row_lock_key(handle, row, ctx)
+                .map_err(kv_write_error)?,
+        );
     }
     if key_set & LOCK_UNIQUE_KEYS != 0 {
         for key in table

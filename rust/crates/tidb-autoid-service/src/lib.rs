@@ -27,10 +27,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Once, PoisonError};
 use std::time::Duration;
 
-use tidb_autoid::cluster_auto_id::{ClusterAutoIdStore, AUTO_ID_LEADER_PATH};
 use tidb_autoid::cluster_auto_id::{
     AutoIdServiceAllocRequest, AutoIdServiceRebaseRequest, AutoIdServiceRpc, AutoIdServiceRpcError,
 };
+use tidb_autoid::cluster_auto_id::{ClusterAutoIdStore, AUTO_ID_LEADER_PATH};
 use tidb_autoid::AutoIdCall;
 use tidb_kv::kv_storage::Storage;
 use tikv_client::proto::autoid;
@@ -67,7 +67,13 @@ fn seek_to_first_auto_id_unsigned(base: u64, increment: u64, offset: u64) -> u64
 }
 
 /// Go `calcNeededBatchSize`.
-fn calc_needed_batch_size(base: i64, n: i64, increment: i64, offset: i64, is_unsigned: bool) -> i64 {
+fn calc_needed_batch_size(
+    base: i64,
+    n: i64,
+    increment: i64,
+    offset: i64,
+    is_unsigned: bool,
+) -> i64 {
     if increment == 1 {
         return n;
     }
@@ -380,7 +386,10 @@ impl tidb_owner::Listener for OwnerListener {
             .clear();
         log_info(
             "leader change of autoid service, this node become owner",
-            vec![tidb_log::Field::new("addr", tidb_log::Value::Str(self.self_addr.clone()))],
+            vec![tidb_log::Field::new(
+                "addr",
+                tidb_log::Value::Str(self.self_addr.clone()),
+            )],
         );
     }
 
@@ -401,7 +410,13 @@ impl Service {
         store: Arc<dyn Storage>,
         keyspace_id: u32,
     ) -> Result<Arc<Self>, String> {
-        Self::new_with_context(&tidb_gocontext::Context::background(), self_addr, owner_store, store, keyspace_id)
+        Self::new_with_context(
+            &tidb_gocontext::Context::background(),
+            self_addr,
+            owner_store,
+            store,
+            keyspace_id,
+        )
     }
 
     /// Go `NewWithContext` (e52b3131151): `ctx` may cancel the service's
@@ -429,7 +444,14 @@ impl Service {
             self_addr,
             AUTO_ID_LEADER_PATH,
         ));
-        Self::new_with_manager_context(ctx, self_addr, leadership, Some(owner_ctx), store, keyspace_id)
+        Self::new_with_manager_context(
+            ctx,
+            self_addr,
+            leadership,
+            Some(owner_ctx),
+            store,
+            keyspace_id,
+        )
     }
 
     /// Go `newWithCli`: the service over `leadership`, which it campaigns
@@ -479,7 +501,10 @@ impl Service {
         });
         // 10 means that autoid service's etcd lease is 10s.
         let mut result = leadership.campaign_owner(&[10]);
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/autoid_service/afterAutoIDCampaign", &mut service);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/autoid_service/afterAutoIDCampaign",
+            &mut service,
+        );
         if let Some(error) = ctx.err() {
             result = Err(error.to_string());
         }
@@ -520,7 +545,9 @@ impl Service {
     /// Go `IsOwner`.
     #[must_use]
     pub fn is_owner(&self) -> bool {
-        self.leadership.as_ref().is_some_and(|leadership| leadership.is_owner())
+        self.leadership
+            .as_ref()
+            .is_some_and(|leadership| leadership.is_owner())
     }
 
     fn counter(&self, db_id: i64, tbl_id: i64) -> ClusterAutoIdStore {
@@ -544,7 +571,11 @@ impl Service {
     }
 
     fn not_leader(&self, what: &str) -> Option<String> {
-        if self.leadership.as_ref().is_some_and(|leadership| !leadership.is_owner()) {
+        if self
+            .leadership
+            .as_ref()
+            .is_some_and(|leadership| !leadership.is_owner())
+        {
             log_info(&format!("{what} fail, not leader"), Vec::new());
             return Some("not leader".to_owned());
         }
@@ -556,7 +587,10 @@ impl Service {
     /// # Errors
     ///
     /// The request names another keyspace, or this node is not the leader.
-    pub fn alloc_auto_id(&self, req: &autoid::AutoIdRequest) -> Result<autoid::AutoIdResponse, String> {
+    pub fn alloc_auto_id(
+        &self,
+        req: &autoid::AutoIdRequest,
+    ) -> Result<autoid::AutoIdResponse, String> {
         let request_keyspace_id = match req.keyspace {
             Some(autoid::auto_id_request::Keyspace::KeyspaceId(id)) => id,
             _ => 0,
@@ -565,8 +599,14 @@ impl Service {
             log_info(
                 "Current service is not request keyspace leader.",
                 vec![
-                    tidb_log::Field::new("req-keyspace-id", tidb_log::Value::U64(u64::from(request_keyspace_id))),
-                    tidb_log::Field::new("service-keyspace-id", tidb_log::Value::U64(u64::from(self.keyspace_id))),
+                    tidb_log::Field::new(
+                        "req-keyspace-id",
+                        tidb_log::Value::U64(u64::from(request_keyspace_id)),
+                    ),
+                    tidb_log::Field::new(
+                        "service-keyspace-id",
+                        tidb_log::Value::U64(u64::from(self.keyspace_id)),
+                    ),
                 ],
             );
             return Err("not leader".to_owned());
@@ -579,7 +619,9 @@ impl Service {
         if let Some(error) = self.not_leader("Alloc AutoID") {
             return Err(error);
         }
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/autoid_service/mockErr").is_some_and(|value| value.bool()) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/autoid_service/mockErr")
+            .is_some_and(|value| value.bool())
+        {
             return Err("mock reload failed".to_owned());
         }
         let val = self.get_alloc(req.db_id, req.tbl_id);
@@ -594,26 +636,42 @@ impl Service {
                 });
             }
             // This item is not initialized, get the data from remote.
-            return Ok(match counter.run_in_new_txn(|current_end| (None, current_end)) {
-                Ok(current_end) => {
-                    val.base = current_end;
-                    val.end = current_end;
-                    autoid::AutoIdResponse {
-                        min: current_end,
-                        max: current_end,
-                        ..Default::default()
+            return Ok(
+                match counter.run_in_new_txn(|current_end| (None, current_end)) {
+                    Ok(current_end) => {
+                        val.base = current_end;
+                        val.end = current_end;
+                        autoid::AutoIdResponse {
+                            min: current_end,
+                            max: current_end,
+                            ..Default::default()
+                        }
                     }
-                }
-                Err(error) => autoid::AutoIdResponse {
-                    errmsg: error.to_string().into_bytes().into(),
-                    ..Default::default()
+                    Err(error) => autoid::AutoIdResponse {
+                        errmsg: error.to_string().into_bytes().into(),
+                        ..Default::default()
+                    },
                 },
-            });
+            );
         }
         let allocated = if req.is_unsigned {
-            val.alloc4_unsigned(&counter, req.db_id, req.tbl_id, req.n, req.increment, req.offset)
+            val.alloc4_unsigned(
+                &counter,
+                req.db_id,
+                req.tbl_id,
+                req.n,
+                req.increment,
+                req.offset,
+            )
         } else {
-            val.alloc4_signed(&counter, req.db_id, req.tbl_id, req.n, req.increment, req.offset)
+            val.alloc4_signed(
+                &counter,
+                req.db_id,
+                req.tbl_id,
+                req.n,
+                req.increment,
+                req.offset,
+            )
         };
         Ok(match allocated {
             Ok((minv, maxv)) => autoid::AutoIdResponse {
@@ -678,7 +736,9 @@ impl autoid::auto_id_alloc_server::AutoIdAlloc for GrpcService {
         let request = request.into_inner();
         // The meta transaction blocks on the store's own runtime.
         let answer = run_blocking(move || service.alloc_auto_id(&request)).await?;
-        answer.map(tonic::Response::new).map_err(tonic::Status::unknown)
+        answer
+            .map(tonic::Response::new)
+            .map_err(tonic::Status::unknown)
     }
 
     async fn rebase(
@@ -688,13 +748,17 @@ impl autoid::auto_id_alloc_server::AutoIdAlloc for GrpcService {
         let service = Arc::clone(&self.0);
         let request = request.into_inner();
         let answer = run_blocking(move || service.rebase(&request)).await?;
-        answer.map(tonic::Response::new).map_err(tonic::Status::unknown)
+        answer
+            .map(tonic::Response::new)
+            .map_err(tonic::Status::unknown)
     }
 }
 
 /// Runs `work` on a thread of its own, outside the server's async runtime
 /// (the store's sync client refuses to run inside one).
-async fn run_blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, tonic::Status> {
+async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, tonic::Status> {
     let (respond, response) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("autoid-service".into())
@@ -723,7 +787,9 @@ impl AutoIdServiceRpc for Service {
                 n: request.n,
                 increment: request.increment,
                 offset: request.offset,
-                keyspace: Some(autoid::auto_id_request::Keyspace::KeyspaceId(request.keyspace_id)),
+                keyspace: Some(autoid::auto_id_request::Keyspace::KeyspaceId(
+                    request.keyspace_id,
+                )),
             },
         )
         .map_err(AutoIdServiceRpcError::Rpc)?;
@@ -811,7 +877,11 @@ mod autoid_test {
         fn get_owner_id(&self, _context: &tidb_owner::Context) -> Result<String, String> {
             Ok("candidate".to_owned())
         }
-        fn set_owner_op_value(&self, _context: &tidb_owner::Context, _op: tidb_owner::OpType) -> Result<(), String> {
+        fn set_owner_op_value(
+            &self,
+            _context: &tidb_owner::Context,
+            _op: tidb_owner::OpType,
+        ) -> Result<(), String> {
             Ok(())
         }
         fn campaign_owner(&self, _with_ttl: &[i64]) -> Result<(), String> {
@@ -828,7 +898,8 @@ mod autoid_test {
         }
         fn close(&self) {
             self.owner.store(false, std::sync::atomic::Ordering::SeqCst);
-            self.closes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.closes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         fn set_listener(&self, _listener: Arc<dyn tidb_owner::Listener>) {}
         fn force_to_be_owner(&self, _context: &tidb_owner::Context) -> Result<(), String> {
@@ -845,7 +916,8 @@ mod autoid_test {
     fn test_canceled_or_failed_startup_closes_the_service() {
         // canceled startup revokes ownership
         let manager = CampaignManager::new(None);
-        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let (ctx, cancel) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let cancel = std::sync::Mutex::new(Some(cancel));
         let _guard = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/autoid_service/afterAutoIDCampaign",
@@ -857,9 +929,16 @@ mod autoid_test {
                 }
             },
         );
-        let error = Service::new_with_manager_context(&ctx, "addr", manager.clone(), None, store(), NULLSPACE)
-            .err()
-            .expect("canceled startup fails");
+        let error = Service::new_with_manager_context(
+            &ctx,
+            "addr",
+            manager.clone(),
+            None,
+            store(),
+            NULLSPACE,
+        )
+        .err()
+        .expect("canceled startup fails");
         assert_eq!(error, "context canceled");
         assert_eq!(manager.closes(), 1);
         assert!(!tidb_owner::Manager::is_owner(manager.as_ref()));
@@ -881,8 +960,17 @@ mod autoid_test {
         // once built, cancellation does not control the service; Close
         // runs once
         let manager = CampaignManager::new(None);
-        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
-        let service = Service::new_with_manager_context(&ctx, "addr", manager.clone(), None, store(), NULLSPACE).unwrap();
+        let (ctx, cancel) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let service = Service::new_with_manager_context(
+            &ctx,
+            "addr",
+            manager.clone(),
+            None,
+            store(),
+            NULLSPACE,
+        )
+        .unwrap();
         cancel.cancel();
         assert!(service.is_owner());
         assert_eq!(manager.closes(), 0);
@@ -942,7 +1030,11 @@ mod autoid_test {
     }
 
     fn check_curr_value(cli: &Service, to: Dest, minv: i64, maxv: i64, keyspace_id: u32) {
-        check(&auto_id_request(cli, to, false, 0, keyspace_id, &[]), minv, maxv);
+        check(
+            &auto_id_request(cli, to, false, 0, keyspace_id, &[]),
+            minv,
+            maxv,
+        );
     }
 
     /// Go `TestConcurrent`.
@@ -1007,8 +1099,16 @@ mod autoid_test {
         // max increase 1
         assert_eq!(rebase_request(&cli, to, true, i64::MAX, false), "");
         check_curr_value(&cli, to, i64::MAX, i64::MAX, ks);
-        check(&auto_id_request(&cli, to, true, 1, ks, &[]), i64::MAX, i64::MIN);
-        check(&auto_id_request(&cli, to, true, 1, ks, &[]), i64::MIN, i64::MIN + 1);
+        check(
+            &auto_id_request(&cli, to, true, 1, ks, &[]),
+            i64::MAX,
+            i64::MIN,
+        );
+        check(
+            &auto_id_request(&cli, to, true, 1, ks, &[]),
+            i64::MIN,
+            i64::MIN + 1,
+        );
 
         assert_eq!(rebase_request(&cli, to, true, -1, false), "");
         check_curr_value(&cli, to, -1, -1, ks);
@@ -1042,16 +1142,18 @@ mod autoid_test {
         }
         assert!(i < 20);
 
-        let server = autoid::auto_id_alloc_server::AutoIdAllocServer::new(GrpcService(Arc::clone(&service)));
+        let server =
+            autoid::auto_id_alloc_server::AutoIdAllocServer::new(GrpcService(Arc::clone(&service)));
         runtime.spawn(
             tonic::transport::Server::builder()
                 .add_service(server)
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
         let response = runtime.block_on(async {
-            let mut cli = autoid::auto_id_alloc_client::AutoIdAllocClient::connect(format!("http://{addr}"))
-                .await
-                .unwrap();
+            let mut cli =
+                autoid::auto_id_alloc_client::AutoIdAllocClient::connect(format!("http://{addr}"))
+                    .await
+                    .unwrap();
             cli.alloc_auto_id(autoid::AutoIdRequest {
                 db_id: 0,
                 tbl_id: 0,

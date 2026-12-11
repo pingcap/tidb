@@ -2,13 +2,13 @@
 
 //! Go `builtin_cast_vec.go`: typed source column followed by conversion.
 
-use super::{Kernel, ScalarFunction, vec_eval};
+use super::{vec_eval, Kernel, ScalarFunction};
 use crate::{Columns, EvalError};
 use std::io::Write;
 use tidb_chunk::{chunk::Chunk, column::Column};
 use tidb_datatype::{
-    Datum, Decimal, DecimalError, EvalType, FieldType, FieldTypeCode, MYDECIMAL_STRUCT_SIZE,
-    MyDecimal, RoundMode,
+    Datum, Decimal, DecimalError, EvalType, FieldType, FieldTypeCode, MyDecimal, RoundMode,
+    MYDECIMAL_STRUCT_SIZE,
 };
 
 /// Go `builtinCast*As*Sig.vecEval*`.
@@ -39,8 +39,10 @@ pub(super) fn eval(
     {
         return vec_eval::eval_into(arg, EvalType::Int, ctx, input, result);
     }
-    if source == EvalType::String && matches!(target, EvalType::Int | EvalType::Real)
-        && matches!(arg, crate::expression::Expression::ScalarFunction(child) if child.pb_code() == tidb_proto::tipb::ScalarFuncSig::DayName) {
+    if source == EvalType::String
+        && matches!(target, EvalType::Int | EvalType::Real)
+        && matches!(arg, crate::expression::Expression::ScalarFunction(child) if child.pb_code() == tidb_proto::tipb::ScalarFuncSig::DayName)
+    {
         return vec_eval::eval_into(arg, target, ctx, input, result);
     }
     let field = function.get_static_type().expect("cast type");

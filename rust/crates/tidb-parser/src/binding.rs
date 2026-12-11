@@ -17,8 +17,7 @@
 
 use tidb_ast::{
     BindingScope, BindingStatementTarget, BindingStatus, BindingValue, CreateBindingSource,
-    CreateBindingStmt, DropBindingStmt, DropBindingTarget, SetBindingStmt, SetBindingTarget,
-    Stmt,
+    CreateBindingStmt, DropBindingStmt, DropBindingTarget, SetBindingStmt, SetBindingTarget, Stmt,
 };
 use tidb_lexer::TokenKind;
 

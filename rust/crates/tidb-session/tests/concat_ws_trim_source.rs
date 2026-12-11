@@ -16,13 +16,22 @@ fn concat_ws_and_trim_forms() {
         "s:a-b"
     );
     // A NULL separator poisons the whole result.
-    assert_eq!(rows(&mut session, "select concat_ws(null, 'a', 'b')"), "Null");
+    assert_eq!(
+        rows(&mut session, "select concat_ws(null, 'a', 'b')"),
+        "Null"
+    );
 
     assert_eq!(rows(&mut session, "select trim('  ab  ')"), "s:ab");
     assert_eq!(rows(&mut session, "select ltrim('  ab  ')"), "s:ab  ");
     assert_eq!(rows(&mut session, "select rtrim('  ab  ')"), "s:  ab");
 
     // remstr forms.
-    assert_eq!(rows(&mut session, "select trim(both 'x' from 'xxabxx')"), "s:ab");
-    assert_eq!(rows(&mut session, "select trim(leading 'x' from 'xxab')"), "s:ab");
+    assert_eq!(
+        rows(&mut session, "select trim(both 'x' from 'xxabxx')"),
+        "s:ab"
+    );
+    assert_eq!(
+        rows(&mut session, "select trim(leading 'x' from 'xxab')"),
+        "s:ab"
+    );
 }

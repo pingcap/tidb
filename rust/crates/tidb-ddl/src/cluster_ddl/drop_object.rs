@@ -44,9 +44,7 @@ fn submission<S: MetaSnapshot>(
         args,
         id_allocated: true,
     }];
-    tidb_ddl_jobsubmit::prepare_submit_batch(
-        snapshot, &mut specs, start_ts, upgrading,
-    )?;
+    tidb_ddl_jobsubmit::prepare_submit_batch(snapshot, &mut specs, start_ts, upgrading)?;
     let [spec] = specs;
     Ok(Some(AddIndexSubmission::Job(Box::new(spec), Vec::new())))
 }
@@ -122,7 +120,10 @@ pub fn drop_table<S: MetaSnapshot>(
     let db_id = database.read().id;
     // The owner may ignore a self-reference, but it must not assume that
     // later objects in this statement have already been dropped.
-    let fullti = [(database.read().name.original().to_owned(), stored.name.original().to_owned())];
+    let fullti = [(
+        database.read().name.original().to_owned(),
+        stored.name.original().to_owned(),
+    )];
     drop_table_like(
         snapshot,
         &catalog,
@@ -146,7 +147,12 @@ pub(crate) fn order_drop_table_objects_by_foreign_key(
     catalog: &SessionExtendedInfoSchema,
     objects: &[(String, String)],
 ) -> Vec<(String, String)> {
-    let key = |schema: &str, table: &str| (tidb_hack::go_to_lower(schema), tidb_hack::go_to_lower(table));
+    let key = |schema: &str, table: &str| {
+        (
+            tidb_hack::go_to_lower(schema),
+            tidb_hack::go_to_lower(table),
+        )
+    };
     let object_index: std::collections::HashMap<(String, String), usize> = objects
         .iter()
         .enumerate()
@@ -170,7 +176,9 @@ pub(crate) fn order_drop_table_objects_by_foreign_key(
             } else {
                 fk.ref_schema.lowercase().to_owned()
             };
-            let Some(&parent_idx) = object_index.get(&(parent_schema, fk.ref_table.lowercase().to_owned())) else {
+            let Some(&parent_idx) =
+                object_index.get(&(parent_schema, fk.ref_table.lowercase().to_owned()))
+            else {
                 continue;
             };
             if child_idx == parent_idx || !edges.insert((child_idx, parent_idx)) {
@@ -202,7 +210,6 @@ pub(crate) fn order_drop_table_objects_by_foreign_key(
     }
     ordered
 }
-
 
 /// Go master `executor.dropTableObject` for a materialized view log
 /// (`materializedViewLogObject`, `action` DROP MATERIALIZED VIEW LOG) or a
@@ -236,12 +243,16 @@ pub fn drop_materialized_view_object<S: MetaSnapshot>(
     if !check_cluster_drop_object(schema, mlog, &stored, false)? {
         return missing();
     }
-    if action == ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW && stored.materialized_view_shadow.is_none() {
-        return Err(DdlPlanError::from(tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
-            schema.to_owned().into(),
-            mlog.to_owned().into(),
-            "MATERIALIZED VIEW SHADOW TABLE".into(),
-        ])));
+    if action == ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW
+        && stored.materialized_view_shadow.is_none()
+    {
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack_by_args(&[
+                schema.to_owned().into(),
+                mlog.to_owned().into(),
+                "MATERIALIZED VIEW SHADOW TABLE".into(),
+            ]),
+        ));
     }
     let db_id = database.read().id;
     drop_table_like(
@@ -424,8 +435,11 @@ fn drop_table_like<S: MetaSnapshot>(
     job.table_id = table.id;
     job.table_name = table.name.lowercase().to_owned().into();
     job.schema_state = table.state;
-    job.involving_schema_info =
-        GoSharedSlice::from_vec(build_drop_table_involving_schema_info(catalog, &tidb_hack::go_to_lower(schema), table)?);
+    job.involving_schema_info = GoSharedSlice::from_vec(build_drop_table_involving_schema_info(
+        catalog,
+        &tidb_hack::go_to_lower(schema),
+        table,
+    )?);
     let args = GoShared::new(tidb_model::DropTableArgs {
         identifiers: identifiers
             .iter()
@@ -473,25 +487,35 @@ pub(crate) fn build_drop_table_involving_schema_info(
             };
             let base_tbl = base_tbl.read();
             involving_schemas.push(involving_of(base_tbl.name.lowercase()));
-            let mlog_id = base_tbl.materialized_view_base.as_ref().map_or(0, |info| info.read().mlog_id);
+            let mlog_id = base_tbl
+                .materialized_view_base
+                .as_ref()
+                .map_or(0, |info| info.read().mlog_id);
             if mlog_id == 0 {
                 continue;
             }
             let Some(mlog_tbl) = catalog.table_info_by_id(mlog_id) else {
                 return Err(DdlPlanError::from(
                     tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                        .gen_with_stack_by_args(&[schema_name.to_owned().into(), format!("(Table ID {mlog_id})").into()]),
+                        .gen_with_stack_by_args(&[
+                            schema_name.to_owned().into(),
+                            format!("(Table ID {mlog_id})").into(),
+                        ]),
                 ));
             };
             let mlog_tbl = mlog_tbl.read();
             let dependent = match &mlog_tbl.materialized_view_log {
-                Some(info) if info.read().base_table_id == base_table_id => {
-                    info.read().dependent_mview_ids.iter().any(|&id| id == table_info.id)
-                }
+                Some(info) if info.read().base_table_id == base_table_id => info
+                    .read()
+                    .dependent_mview_ids
+                    .iter()
+                    .any(|&id| id == table_info.id),
                 _ => {
-                    return Err(DdlPlanError::from(tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[
-                        "drop materialized view: invalid materialized view log metadata".into(),
-                    ])));
+                    return Err(DdlPlanError::from(
+                        tidb_dbterror::ERR_INVALID_DDL_JOB.gen_with_stack_by_args(&[
+                            "drop materialized view: invalid materialized view log metadata".into(),
+                        ]),
+                    ));
                 }
             };
             if dependent {

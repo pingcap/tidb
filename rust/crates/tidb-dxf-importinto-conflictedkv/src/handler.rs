@@ -12,9 +12,9 @@ use tidb_dxf_execute::{Collector, NoopCollector};
 use tidb_executor_importer::kv_encode::TableKVEncoder;
 use tidb_gocontext::Context;
 use tidb_ingestor_simplesst::KVPair;
+use tidb_kv::kv_storage::{Storage, Transaction};
 use tidb_lightning_backend_kv::Pairs;
 use tidb_table::tables::{TableCommon, TableHandle};
-use tidb_kv::kv_storage::{Storage, Transaction};
 
 use crate::row_handle::KeyFilter;
 use crate::{other, table_handle, Result};
@@ -28,7 +28,11 @@ pub static BUFFERED_HANDLE_LIMIT: AtomicUsize = AtomicUsize::new(256);
 
 /// The deadline of one store call.
 pub(crate) fn store_call() -> tidb_gocontext::Context {
-    tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(60)).0
+    tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        Duration::from_secs(60),
+    )
+    .0
 }
 
 /// Go `TrafficRecorder`: the best-effort traffic between TiDB and TiKV, for
@@ -67,7 +71,13 @@ pub trait EncodedRowHandler {
     ///
     /// # Errors
     /// The row could not be handled.
-    fn handle_encoded_row(&mut self, ctx: &Context, row_key: &[u8], row: &[Datum], pairs: &Pairs) -> Result<()>;
+    fn handle_encoded_row(
+        &mut self,
+        ctx: &Context,
+        row_key: &[u8],
+        row: &[Datum],
+        pairs: &Pairs,
+    ) -> Result<()>;
 }
 
 /// Go `BaseHandler`.
@@ -121,16 +131,19 @@ impl BaseHandler {
         val: Cow<'_, [u8]>,
         row_handler: &mut dyn EncodedRowHandler,
     ) -> Result<()> {
-        let encoder = self.encoder.as_mut().ok_or_else(|| other("conflict KV handler has no encoder"))?;
+        let encoder = self
+            .encoder
+            .as_mut()
+            .ok_or_else(|| other("conflict KV handler has no encoder"))?;
         let offsets = self.target_table.visible_offsets();
         let context = encoder.base().session().context();
         let decoded = match val {
-            Cow::Borrowed(value) => {
-                self.target_table.decode_raw_row_data(context, handle, &offsets, value)
-            }
-            Cow::Owned(value) => {
-                self.target_table.decode_owned_raw_row_data(context, handle, &offsets, value)
-            }
+            Cow::Borrowed(value) => self
+                .target_table
+                .decode_raw_row_data(context, handle, &offsets, value),
+            Cow::Owned(value) => self
+                .target_table
+                .decode_owned_raw_row_data(context, handle, &offsets, value),
         }
         .map_err(|e| other(e.into_mysql_error().to_string()))?;
         let auto_row_id = if self.target_table.meta().read().has_clustered_index() {
@@ -138,7 +151,9 @@ impl BaseHandler {
         } else {
             handle.int_value().unwrap_or(0)
         };
-        let pairs = encoder.encode(&decoded, auto_row_id).map_err(|e| other(e.to_string()))?;
+        let pairs = encoder
+            .encode(&decoded, auto_row_id)
+            .map_err(|e| other(e.to_string()))?;
         row_handler.handle_encoded_row(ctx, row_key, &decoded, &pairs)
     }
 }
@@ -170,18 +185,31 @@ pub struct ConflictKVHandler<R: EncodedRowHandler> {
 impl<R: EncodedRowHandler> ConflictKVHandler<R> {
     /// Go `NewDataKVHandler`.
     pub fn new_data(base: BaseHandler, row_handler: R) -> Self {
-        Self { base, kind: KVHandlerKind::Data, row_handler }
+        Self {
+            base,
+            kind: KVHandlerKind::Data,
+            row_handler,
+        }
     }
 
     /// Go `NewIndexKVHandler`.
-    pub fn new_index(base: BaseHandler, snapshot: LazyRefreshedSnapshot, filter: Option<KeyFilter>, row_handler: R) -> Self {
+    pub fn new_index(
+        base: BaseHandler,
+        snapshot: LazyRefreshedSnapshot,
+        filter: Option<KeyFilter>,
+        row_handler: R,
+    ) -> Self {
         let kind = KVHandlerKind::Index(Box::new(IndexKV {
             snapshot,
             row_key_filter: filter,
             index_columns: 0,
             buffered_rows: Vec::new(),
         }));
-        Self { base, kind, row_handler }
+        Self {
+            base,
+            kind,
+            row_handler,
+        }
     }
 
     /// Go's handler for `kv_group`: the data one for the data KV group,
@@ -196,7 +224,12 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
         if base.kv_group == tidb_ingestor_globalsort::DATA_KV_GROUP {
             Self::new_data(base, row_handler)
         } else {
-            Self::new_index(base, LazyRefreshedSnapshot::new(Arc::clone(store), traffic), filter, row_handler)
+            Self::new_index(
+                base,
+                LazyRefreshedSnapshot::new(Arc::clone(store), traffic),
+                filter,
+                row_handler,
+            )
         }
     }
 
@@ -205,13 +238,19 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
     /// # Errors
     /// The KV group names no index of the table.
     pub fn pre_run(&mut self) -> Result<()> {
-        let KVHandlerKind::Index(h) = &mut self.kind else { return Ok(()) };
-        let index_id = tidb_ingestor_globalsort::kv_group_2_index_id(&self.base.kv_group).map_err(|e| other(e.to_string()))?;
+        let KVHandlerKind::Index(h) = &mut self.kind else {
+            return Ok(());
+        };
+        let index_id = tidb_ingestor_globalsort::kv_group_2_index_id(&self.base.kv_group)
+            .map_err(|e| other(e.to_string()))?;
         let meta = self.base.target_table.meta();
         let meta = meta.read();
         let Some(index) = meta.indices.iter_deref().find(|i| i.read().id == index_id) else {
             // should not happen
-            return Err(other(format!("index {index_id} in table {}", meta.name.original())));
+            return Err(other(format!(
+                "index {index_id} in table {}",
+                meta.name.original()
+            )));
         };
         h.index_columns = index.read().columns.len();
         Ok(())
@@ -246,21 +285,27 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
         let key = self.base.decode_key(key)?;
         match &mut self.kind {
             KVHandlerKind::Data => {
-                let handle = match tidb_tablecodec::table_key::decode_row_key(&key).map_err(|e| other(e.to_string()))? {
+                let handle = match tidb_tablecodec::table_key::decode_row_key(&key)
+                    .map_err(|e| other(e.to_string()))?
+                {
                     tidb_tablecodec::table_key::RecordHandle::Int(h) => TableHandle::Int(h),
                     tidb_tablecodec::table_key::RecordHandle::Common(h) => TableHandle::Common(h),
                     tidb_tablecodec::table_key::RecordHandle::Partition { .. } => {
                         return Err(other("partition handle in a row key"));
                     }
                 };
-                self.base.encode_and_handle_row(ctx, &key, &handle, value, &mut self.row_handler)
+                self.base
+                    .encode_and_handle_row(ctx, &key, &handle, value, &mut self.row_handler)
             }
             KVHandlerKind::Index(h) => {
                 // The table ID of the key, for a partitioned table.
                 let table_id = tidb_tablecodec::table_key::decode_table_id(&key);
                 if table_id == 0 {
                     // should not happen
-                    return Err(other(format!("invalid table ID in key {}", tidb_redact::key(&key))));
+                    return Err(other(format!(
+                        "invalid table ID in key {}",
+                        tidb_redact::key(&key)
+                    )));
                 }
                 let handle = tidb_tablecodec::decode_index_handle(&key, &value, h.index_columns)
                     .map_err(|e| other(e.to_string()))?
@@ -268,7 +313,10 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
                 // The filter and the snapshot need the data row key.
                 let row_key = encode_data_row_key(table_id, &handle);
                 let handle = table_handle(&handle);
-                if h.row_key_filter.as_ref().is_some_and(|f| f.is_handled_globally(&row_key)) {
+                if h.row_key_filter
+                    .as_ref()
+                    .is_some_and(|f| f.is_handled_globally(&row_key))
+                {
                     return Ok(());
                 }
                 h.buffered_rows.push((row_key, handle));
@@ -283,21 +331,35 @@ impl<R: EncodedRowHandler> ConflictKVHandler<R> {
     /// Go `handleBufferedHandles`: the buffered rows that exist in the
     /// cluster, each handled once.
     fn handle_buffered_handles(&mut self, ctx: &Context) -> Result<()> {
-        let KVHandlerKind::Index(h) = &mut self.kind else { return Ok(()) };
+        let KVHandlerKind::Index(h) = &mut self.kind else {
+            return Ok(());
+        };
         if h.buffered_rows.is_empty() {
             return Ok(());
         }
         let keys: Vec<Vec<u8>> = h.buffered_rows.iter().map(|(k, _)| k.clone()).collect();
-        let handles: std::collections::HashMap<Vec<u8>, TableHandle> = h.buffered_rows.iter().cloned().collect();
+        let handles: std::collections::HashMap<Vec<u8>, TableHandle> =
+            h.buffered_rows.iter().cloned().collect();
         let res = h.snapshot.batch_get(&keys)?;
         for (row_key, val) in res {
             // Two keys of an MV index can name the same row.
-            if h.row_key_filter.as_ref().is_some_and(|f| f.is_handled_locally(&row_key)) {
+            if h.row_key_filter
+                .as_ref()
+                .is_some_and(|f| f.is_handled_locally(&row_key))
+            {
                 continue;
             }
-            let Some(handle) = handles.get(&row_key) else { continue };
+            let Some(handle) = handles.get(&row_key) else {
+                continue;
+            };
             // A failed row stays buffered, so `close` retries it.
-            self.base.encode_and_handle_row(ctx, &row_key, handle, Cow::Owned(val), &mut self.row_handler)?;
+            self.base.encode_and_handle_row(
+                ctx,
+                &row_key,
+                handle,
+                Cow::Owned(val),
+                &mut self.row_handler,
+            )?;
             // A row of the data KV group is always recorded; an index KV
             // group's rows may repeat, so only the first one counts. The set is
             // in memory: past its bound the checksum is skipped.
@@ -341,9 +403,10 @@ fn record_handle(handle: &tidb_kv::Handle) -> tidb_tablecodec::table_key::Record
     match handle {
         tidb_kv::Handle::Int(h) => RecordHandle::Int(h.value()),
         tidb_kv::Handle::Common(h) => RecordHandle::Common(h.encoded().to_vec()),
-        tidb_kv::Handle::Partition(p) => {
-            RecordHandle::Partition { partition_id: p.partition_id(), handle: Box::new(record_handle(p.inner())) }
-        }
+        tidb_kv::Handle::Partition(p) => RecordHandle::Partition {
+            partition_id: p.partition_id(),
+            handle: Box::new(record_handle(p.inner())),
+        },
     }
 }
 
@@ -365,12 +428,21 @@ impl LazyRefreshedSnapshot {
     /// Go `NewLazyRefreshedSnapshot`.
     #[must_use]
     pub fn new(store: Arc<dyn Storage>, traffic_rec: Option<Arc<dyn TrafficRecorder>>) -> Self {
-        Self { store, snapshot: None, last_refresh_time: Instant::now(), traffic_rec }
+        Self {
+            store,
+            snapshot: None,
+            last_refresh_time: Instant::now(),
+            traffic_rec,
+        }
     }
 
     fn refresh_as_needed(&mut self) -> Result<&mut Box<dyn Transaction>> {
-        if self.snapshot.is_none() || self.last_refresh_time.elapsed() >= SNAPSHOT_REFRESH_INTERVAL {
-            let snapshot = self.store.begin_read_only().map_err(|e| other(e.to_string()))?;
+        if self.snapshot.is_none() || self.last_refresh_time.elapsed() >= SNAPSHOT_REFRESH_INTERVAL
+        {
+            let snapshot = self
+                .store
+                .begin_read_only()
+                .map_err(|e| other(e.to_string()))?;
             self.snapshot = Some(snapshot);
             self.last_refresh_time = Instant::now();
         }
@@ -382,7 +454,10 @@ impl LazyRefreshedSnapshot {
     /// # Errors
     /// The snapshot could not be read.
     pub fn batch_get(&mut self, keys: &[Vec<u8>]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let res = self.refresh_as_needed()?.batch_get(keys, &store_call()).map_err(store_error)?;
+        let res = self
+            .refresh_as_needed()?
+            .batch_get(keys, &store_call())
+            .map_err(store_error)?;
         if let Some(rec) = &self.traffic_rec {
             rec.inc_cluster_read_bytes(res.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum());
         }
@@ -408,8 +483,12 @@ impl std::error::Error for StoreError {}
 /// A store call's error, retried as Go's deleter retries it:
 /// `kv.IsTxnRetryableError(err) || common.IsRetryableError(err)`.
 pub(crate) fn store_error(e: tidb_kv::Error) -> crate::Error {
-    let retryable = tidb_kv::is_txn_retryable_error(Some(&*e)) || tidb_lightning_common::is_retryable_error(&*e);
-    Arc::new(StoreError { message: e.to_string(), retryable })
+    let retryable = tidb_kv::is_txn_retryable_error(Some(&*e))
+        || tidb_lightning_common::is_retryable_error(&*e);
+    Arc::new(StoreError {
+        message: e.to_string(),
+        retryable,
+    })
 }
 
 /// Whether a store error is retryable.

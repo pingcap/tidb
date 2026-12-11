@@ -19,7 +19,9 @@ fn renaming_a_check_dependent_column_is_refused() {
         .expect_err("the rename must be refused")
         .to_string();
     assert!(
-        error.contains("Check constraint 'pos_b' uses column 'b', hence column cannot be dropped or renamed."),
+        error.contains(
+            "Check constraint 'pos_b' uses column 'b', hence column cannot be dropped or renamed."
+        ),
         "{error}"
     );
 }

@@ -15,17 +15,17 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use tidb_charset::get_charset_info;
 use crate::{
-    CollationCollator,
     binary_collation_name, binary_collator, collation_id_to_name, collation_name_to_id,
-    collation_to_proto, compatible_collate, get_binary_collator_slice,
-    get_collator, get_collator_by_id, get_collator_with_mode, get_supported_collation_by_name,
-    is_bin_collation, is_ci_collation, is_default_collation_for_utf8mb4, is_pad_space_collation,
+    collation_to_proto, compatible_collate, get_binary_collator_slice, get_collator,
+    get_collator_by_id, get_collator_with_mode, get_supported_collation_by_name, is_bin_collation,
+    is_ci_collation, is_default_collation_for_utf8mb4, is_pad_space_collation,
     new_collation_enabled, proto_to_collation, restore_collation_id_if_needed,
     rewrite_new_collation_id_if_needed, set_new_collation_enabled_for_test,
-    substitute_missing_collation_to_default, supported_collations, Collation, Collator,
+    substitute_missing_collation_to_default, supported_collations, Collation, CollationCollator,
+    Collator,
 };
+use tidb_charset::get_charset_info;
 
 /// Serializes this crate's tests that flip the process-wide new-collation
 /// switch and the charset defaults it moves.
@@ -62,10 +62,12 @@ fn collator_support_follows_the_registered_id() {
     let implemented = tidb_charset::get_collation_by_name("utf8_general_ci").unwrap();
     let other = tidb_charset::get_collation_by_name("utf8_czech_ci").unwrap();
     tidb_charset::add_collation(tidb_charset::CollationInfo {
-        id: other.id, ..implemented.clone()
+        id: other.id,
+        ..implemented.clone()
     });
     tidb_charset::add_collation(tidb_charset::CollationInfo {
-        id: implemented.id, ..other.clone()
+        id: implemented.id,
+        ..other.clone()
     });
     let old_name_supported = get_supported_collation_by_name(&implemented.name).is_ok();
     let new_name_supported = get_supported_collation_by_name(&other.name).is_ok();
@@ -606,7 +608,10 @@ fn gb_binary_collations_follow_go_on_invalid_groups() {
     let private_use = "\u{E78D}".as_bytes();
     assert_eq!(Collation::GbkBin.key(private_use), b"?");
     assert_eq!(Collation::GbkBin.key("\u{9FB9}".as_bytes()), b"?");
-    assert_eq!(Collation::GbkBin.compare(private_use, b"?"), Ordering::Equal);
+    assert_eq!(
+        Collation::GbkBin.compare(private_use, b"?"),
+        Ordering::Equal
+    );
 
     // The UTF-8 lead byte tells Go to pass two bytes to the GB18030 encoder.
     // This emits a RuneError followed by the ASCII 'a' as one group.

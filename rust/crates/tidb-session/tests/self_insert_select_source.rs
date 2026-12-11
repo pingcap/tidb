@@ -18,13 +18,22 @@ fn self_select_writes_the_snapshot() {
         other => panic!("expected affected, got {other:?}"),
     };
     assert_eq!(inserted, 2);
-    assert_eq!(rows(&mut session, "select a from t order by a"), "1;2;11;12");
+    assert_eq!(
+        rows(&mut session, "select a from t order by a"),
+        "1;2;11;12"
+    );
 
     // The aggregate copy sees the CURRENT snapshot ({1,2,11,12} -> max 112).
-    let inserted = match session.run("insert into t select max(a) + 100 from t").unwrap() {
+    let inserted = match session
+        .run("insert into t select max(a) + 100 from t")
+        .unwrap()
+    {
         tidb_session::StmtResult::Affected(count) => count,
         other => panic!("expected affected, got {other:?}"),
     };
     assert_eq!(inserted, 1);
-    assert_eq!(rows(&mut session, "select a from t order by a"), "1;2;11;12;112");
+    assert_eq!(
+        rows(&mut session, "select a from t order by a"),
+        "1;2;11;12;112"
+    );
 }

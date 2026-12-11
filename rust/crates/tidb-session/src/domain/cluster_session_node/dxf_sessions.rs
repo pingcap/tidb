@@ -23,11 +23,15 @@ use super::ttl_sessions::{read_global, read_system};
 
 impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
     fn commit_txn(&self, _context: &dyn tidb_sqlexec::ExecutionContext) -> Result<()> {
-        tidb_domain_core::sys_session::DomainSysSession::commit_txn(self).map_err(StorageError::Other)
+        tidb_domain_core::sys_session::DomainSysSession::commit_txn(self)
+            .map_err(StorageError::Other)
     }
 
     fn txn_entry_size_limit(&self) -> u64 {
-        read_system(&self.state, TIDB_TXN_ENTRY_SIZE_LIMIT).ok().and_then(|value| value.parse().ok()).unwrap_or(0)
+        read_system(&self.state, TIDB_TXN_ENTRY_SIZE_LIMIT)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
     }
 
     fn set_txn_entry_size_limit(&self, limit: u64) {
@@ -37,7 +41,10 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
     /// Go `vardef.TxnEntrySizeLimit`, which the global variable's `SetGlobal`
     /// stores.
     fn global_txn_entry_size_limit(&self) -> u64 {
-        read_global(&self.state, TIDB_TXN_ENTRY_SIZE_LIMIT).ok().and_then(|value| value.parse().ok()).unwrap_or(0)
+        read_global(&self.state, TIDB_TXN_ENTRY_SIZE_LIMIT)
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0)
     }
 
     fn affected_rows(&self) -> u64 {
@@ -53,16 +60,37 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
 
     /// Go `session.GetStore().GetKeyspace`: the opened store owns the identity.
     fn store_keyspace(&self) -> String {
-        self.with_session(|session| Ok(session.node.cross_ks_store.as_ref().map_or_else(||session.node.domain().store_keyspace().to_owned(), |store|store.keyspace.clone())))
-            .expect("a pooled system session is open")
+        self.with_session(|session| {
+            Ok(session.node.cross_ks_store.as_ref().map_or_else(
+                || session.node.domain().store_keyspace().to_owned(),
+                |store| store.keyspace.clone(),
+            ))
+        })
+        .expect("a pooled system session is open")
     }
 
     fn get_store(&self) -> std::sync::Arc<dyn tidb_meta::MetaStore> {
-        self.with_session(|session| Ok(session.node.cross_ks_store.as_ref().map_or_else(||session.node.domain().meta_store.get().expect("the opened store has a metadata transaction adapter").clone(),|store|store.meta_store.clone())))
-            .expect("a pooled system session is open")
+        self.with_session(|session| {
+            Ok(session.node.cross_ks_store.as_ref().map_or_else(
+                || {
+                    session
+                        .node
+                        .domain()
+                        .meta_store
+                        .get()
+                        .expect("the opened store has a metadata transaction adapter")
+                        .clone()
+                },
+                |store| store.meta_store.clone(),
+            ))
+        })
+        .expect("a pooled system session is open")
     }
 
-    fn sql_server(&self) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>> {
+    fn sql_server(
+        &self,
+    ) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Server<dyn tidb_dxf_storage::SessionContext>>
+    {
         let domain = self
             .with_session(|session| Ok(std::sync::Arc::clone(session.node.domain())))
             .expect("a pooled system session is open");
@@ -74,7 +102,9 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
             session
                 .session
                 .set_internal_system_var(name, value.to_owned())
-                .map_err(|error| tidb_domain_core::sys_session::stats_session_error(format!("{error:?}")))
+                .map_err(|error| {
+                    tidb_domain_core::sys_session::stats_session_error(format!("{error:?}"))
+                })
         })
         .map_err(|error| StorageError::Other(error.to_string()))
     }
@@ -91,14 +121,19 @@ pub(crate) fn run_import_query_on_worker(
     mem_quota: i64,
     output: &crossbeam_channel::Sender<tidb_executor_importer::chunk_process::QueryChunk>,
 ) -> std::result::Result<(), tidb_dxf_importinto::Error> {
-    let error = |e: String| -> tidb_dxf_importinto::Error { std::sync::Arc::new(tidb_terror::MysqlError::unknown(e)) };
+    let error = |e: String| -> tidb_dxf_importinto::Error {
+        std::sync::Arc::new(tidb_terror::MysqlError::unknown(e))
+    };
     let any: &dyn std::any::Any = sctx;
     let sctx = any
         .downcast_ref::<ClusterStatsSessionContext>()
         .ok_or_else(|| error("the import query needs a system session of this node".to_owned()))?;
     let mut result = None;
     sctx.with_session(|conn| {
-        result = Some(conn.session.run_import_query(ctx, q, import_sql, column_cnt, mem_quota, output));
+        result = Some(
+            conn.session
+                .run_import_query(ctx, q, import_sql, column_cnt, mem_quota, output),
+        );
         Ok(())
     })
     .map_err(|e| error(e.to_string()))?;

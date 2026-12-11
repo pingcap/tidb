@@ -42,13 +42,12 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use tidb_meta::transaction::MetaTransaction;
-use tidb_structure::transaction::{RawRangeVisitor, RawTransaction};
-use tidb_meta::MetaError;
+use crate::transaction::{RealOptimisticTransactionOpener, StoreClient, TikvTxn};
 use tidb_kv::transaction::BufferMutation;
-use crate::transaction::{RealOptimisticTransactionOpener, TikvTxn, StoreClient};
 use tidb_kv::{NewTxnError, NewTxnStorage, NewTxnTransaction, OptionKey, TxnOptionValue};
-
+use tidb_meta::transaction::MetaTransaction;
+use tidb_meta::MetaError;
+use tidb_structure::transaction::{RawRangeVisitor, RawTransaction};
 
 type LiveTransaction<S> = TikvTxn<S>;
 
@@ -150,7 +149,8 @@ where
     }
 
     fn call(&self) -> tidb_gocontext::Context {
-        tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0
+        tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout)
+            .0
     }
 
     /// The snapshot over `[start, end)` with the buffer applied on top, in key
@@ -368,7 +368,10 @@ pub struct MetaStore<S: StoreClient> {
 
 impl<S: StoreClient> MetaStore<S> {
     /// Go `kv.Storage`'s metadata transaction adapter.
-    pub fn new(opener: std::sync::Arc<RealOptimisticTransactionOpener<S>>, timeout: Duration) -> Self {
+    pub fn new(
+        opener: std::sync::Arc<RealOptimisticTransactionOpener<S>>,
+        timeout: Duration,
+    ) -> Self {
         Self { opener, timeout }
     }
 }
@@ -381,7 +384,9 @@ impl<S: StoreClient> tidb_meta::MetaStore for MetaStore<S> {
         retryable: bool,
         f: &mut dyn FnMut(&mut dyn MetaTransaction) -> Result<(), MetaError>,
     ) -> Result<(), String> {
-        if let Some(error) = ctx.err() { return Err(error.to_string()); }
+        if let Some(error) = ctx.err() {
+            return Err(error.to_string());
+        }
         let context = tidb_kv::RunInNewTxnContext {
             request_source: Some(tidb_kv::RequestSource {
                 internal: true,
@@ -391,10 +396,15 @@ impl<S: StoreClient> tidb_meta::MetaStore for MetaStore<S> {
         };
         let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
         tidb_kv::run_in_new_txn(&context, &mut storage, retryable, |txn| {
-            if let Some(error) = ctx.err() { return Err(MetaTxnError::terminal(error.to_string())); }
+            if let Some(error) = ctx.err() {
+                return Err(MetaTxnError::terminal(error.to_string()));
+            }
             f(txn).map_err(MetaTxnError::from)?;
-            if let Some(error) = ctx.err() { return Err(MetaTxnError::terminal(error.to_string())); }
+            if let Some(error) = ctx.err() {
+                return Err(MetaTxnError::terminal(error.to_string()));
+            }
             Ok(())
-        }).map_err(|error| error.to_string())
+        })
+        .map_err(|error| error.to_string())
     }
 }

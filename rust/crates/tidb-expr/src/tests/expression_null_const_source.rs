@@ -27,12 +27,12 @@ use tidb_datatype::{Datum, Decimal, EvalType, FieldType, FieldTypeCode};
 
 use crate::column::{Column, CorrelatedColumn};
 use crate::constant::{Constant, ParamMarker};
-use tidb_exprctx::context::NoColumns;
 use crate::expr_util::{FunctionBuilder, RealFunctionBuilder};
 use crate::expression::{ConstLevel, Expression};
 use crate::scalar_function::ScalarFunction;
 use crate::schema::Schema;
 use tidb_ast::CiString;
+use tidb_exprctx::context::NoColumns;
 
 fn int_type() -> FieldType {
     FieldType::new(FieldTypeCode::LongLong)
@@ -99,7 +99,8 @@ fn test_scalar_function_decorrelate_rebuilds_arguments() {
             Expression::CorrelatedColumn(CorrelatedColumn::new(column.clone())),
             Expression::Column(column.clone()),
         ],
-    ).unwrap();
+    )
+    .unwrap();
     assert!(expression.is_correlated());
 
     let schema = Schema::new(vec![column]);

@@ -34,7 +34,10 @@ pub fn parse_rules<S: AsRef<str>>(specs: &[S]) -> Result<Vec<Rule>> {
     let mut rules = Vec::with_capacity(specs.len());
     for (i, spec) in specs.iter().enumerate() {
         let spec = spec.as_ref();
-        let mut parser = SpecParser { input: spec, pos: 0 };
+        let mut parser = SpecParser {
+            input: spec,
+            pos: 0,
+        };
         let rule = parser.parse_rule().map_err(|err| {
             errors::errorf(format!(
                 "invalid rename rule {} {}: {err}",
@@ -129,7 +132,10 @@ impl SpecParser<'_> {
         Ok(identifier.to_owned())
     }
 
-    fn parse_quoted_identifier(&mut self, max_length: usize) -> std::result::Result<String, String> {
+    fn parse_quoted_identifier(
+        &mut self,
+        max_length: usize,
+    ) -> std::result::Result<String, String> {
         let start = self.pos;
         self.pos += 1;
         let mut result = String::with_capacity(16);
@@ -179,14 +185,21 @@ fn is_unquoted_identifier_rune(r: char) -> bool {
 }
 
 /// Go `validateIdentifier`.
-pub(super) fn validate_identifier(identifier: &str, max_length: usize) -> std::result::Result<(), String> {
+pub(super) fn validate_identifier(
+    identifier: &str,
+    max_length: usize,
+) -> std::result::Result<(), String> {
     if identifier.is_empty() {
         return Err("identifier must not be empty".to_owned());
     }
     if identifier.contains('\0') {
         return Err("identifier must not contain NUL".to_owned());
     }
-    if identifier.chars().next_back().is_some_and(char::is_whitespace) {
+    if identifier
+        .chars()
+        .next_back()
+        .is_some_and(char::is_whitespace)
+    {
         return Err("identifier must not end with whitespace".to_owned());
     }
     if identifier.chars().count() > max_length {

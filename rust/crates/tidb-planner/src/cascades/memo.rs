@@ -282,13 +282,18 @@ impl Group {
 
     /// Go `SetBestTask(prop, task)`.
     pub fn set_best_task(&self, prop: &PhysicalProperty, task: &Task) {
-        self.best_physical_map.borrow_mut().insert(prop.hash_code(), task.copy());
+        self.best_physical_map
+            .borrow_mut()
+            .insert(prop.hash_code(), task.copy());
     }
 
     /// Go `GetBestTask(prop)`.
     #[must_use]
     pub fn get_best_task(&self, prop: &PhysicalProperty) -> Option<Task> {
-        self.best_physical_map.borrow().get(&prop.hash_code()).map(Task::copy)
+        self.best_physical_map
+            .borrow()
+            .get(&prop.hash_code())
+            .map(Task::copy)
     }
 
     /// The parent expressions, as Go's `hash2ParentGroupExpr` holds them.
@@ -440,7 +445,11 @@ impl<'a> Memo<'a> {
     /// # Errors
     ///
     /// None today; Go's `DeriveLogicalProp` can fail.
-    pub fn copy_in(&mut self, target: Option<GroupId>, lp: CopyInPlan<'a>) -> Result<GeId, PlanError> {
+    pub fn copy_in(
+        &mut self,
+        target: Option<GroupId>,
+        lp: CopyInPlan<'a>,
+    ) -> Result<GeId, PlanError> {
         let (plan, children): (GePlan<'a>, Vec<CopyInChild<'a>>) = match lp {
             CopyInPlan::Tree(plan) => (
                 GePlan::Tree(plan),
@@ -478,7 +487,10 @@ impl<'a> Memo<'a> {
     /// statistics as the memo would before copying the tree in
     /// (`LogicalPlan::memo_derive_stats_with_context`).
     fn derive_logical_prop(&mut self, ge: GeId) {
-        let group = self.ge(ge).group.expect("an inserted expression has a group");
+        let group = self
+            .ge(ge)
+            .group
+            .expect("an inserted expression has a group");
         if self.group(group).has_logical_property() {
             return;
         }
@@ -520,9 +532,16 @@ impl<'a> Memo<'a> {
     /// Go `InsertGroupExpression(groupExpr, target)`: an expression `Equals`
     /// to a live one answers that one (merging its group into `target`);
     /// otherwise it joins `target`, or a new group.
-    pub fn insert_group_expression(&mut self, group_expr: GeId, target: Option<GroupId>) -> (GeId, bool) {
+    pub fn insert_group_expression(
+        &mut self,
+        group_expr: GeId,
+        target: Option<GroupId>,
+    ) -> (GeId, bool) {
         if let Some(existed_ge) = self.global_get(group_expr) {
-            let existed_group = self.ge(existed_ge).group.expect("a live expression has a group");
+            let existed_group = self
+                .ge(existed_ge)
+                .group
+                .expect("a live expression has a group");
             self.merge_group(existed_group, target);
             return (existed_ge, false);
         }
@@ -574,7 +593,10 @@ impl<'a> Memo<'a> {
             match self.global_get(val) {
                 Some(existed_ge) => {
                     self.ge_mut(val).set_abandoned();
-                    let existed_group = self.ge(existed_ge).group.expect("a live expression has a group");
+                    let existed_group = self
+                        .ge(existed_ge)
+                        .group
+                        .expect("a live expression has a group");
                     if existed_group == parent_owner_g {
                         self.ge_merge_to(val, existed_ge);
                     } else {
@@ -621,7 +643,10 @@ impl<'a> Memo<'a> {
 
     fn global_put(&mut self, ge: GeId) {
         let hash = self.ge(ge).hash64;
-        self.hash_2_global_group_expr.entry(hash).or_default().push(ge);
+        self.hash_2_global_group_expr
+            .entry(hash)
+            .or_default()
+            .push(ge);
     }
 
     /// Go `hashmap.Remove(ge)`: the entry whose key `Equals` `ge`.
@@ -637,7 +662,10 @@ impl<'a> Memo<'a> {
     /// Go `Group.Insert(e)`.
     fn group_insert(&mut self, g: GroupId, e: GeId) -> bool {
         let hash = self.ge(e).hash64;
-        if self.find_equal(self.group(g).hash_2_group_expr.get(&hash), e).is_some() {
+        if self
+            .find_equal(self.group(g).hash_2_group_expr.get(&hash), e)
+            .is_some()
+        {
             return false;
         }
         let operand = get_operand(self.ge(e).get_wrapped_logical_plan());
@@ -701,7 +729,9 @@ impl<'a> Memo<'a> {
     /// Go `Group.mergeTo(target)`.
     fn group_merge_to(&mut self, g: GroupId, target: GroupId) {
         let parents = self.group(g).parent_group_exprs();
-        self.group_mut(target).hash_2_parent_group_expr.extend(parents);
+        self.group_mut(target)
+            .hash_2_parent_group_expr
+            .extend(parents);
         for ge in self.group(g).logical_expressions.clone() {
             let hash = self.ge(ge).hash64;
             match self.find_equal(self.group(target).hash_2_group_expr.get(&hash), ge) {
@@ -845,8 +875,13 @@ impl IteratorLp<'_, '_> {
         self.trace_id += 1;
         let trace_id = usize::try_from(self.trace_id).expect("non-negative");
         while self.stack_info.len() <= trace_id {
-            self.stack_info
-                .push(self.memo.group(g).get_logical_expressions().first().copied());
+            self.stack_info.push(
+                self.memo
+                    .group(g)
+                    .get_logical_expressions()
+                    .first()
+                    .copied(),
+            );
         }
     }
 

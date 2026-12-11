@@ -66,7 +66,11 @@ fn test_alloc_node() {
     for (modulo, addrs) in nodes {
         for (i, n) in addrs.into_iter().enumerate() {
             assert_eq!(n.node_num(&a), (i % modulo) as u8, "{i}");
-            assert_eq!(n.prefix_len(&a), (i % MAX_IN_NODE_PREFIX_LEN as usize) as u32, "{i}");
+            assert_eq!(
+                n.prefix_len(&a),
+                (i % MAX_IN_NODE_PREFIX_LEN as usize) as u32,
+                "{i}"
+            );
         }
     }
     for (i, lf) in leafs.into_iter().enumerate() {
@@ -175,7 +179,11 @@ fn test_next_prev_present_idx() {
         an.add_child(a, mid as u8, false, child);
         for i in 0..NODE256_CAP {
             let expected_next = if i > mid { NODE256_CAP } else { mid };
-            let expected_prev = if i >= mid { mid as isize } else { INPLACE_INDEX };
+            let expected_prev = if i >= mid {
+                mid as isize
+            } else {
+                INPLACE_INDEX
+            };
             assert_eq!(an.next_present_idx(a, i), expected_next);
             assert_eq!(an.prev_present_idx(a, i), expected_prev);
         }
@@ -326,7 +334,13 @@ fn test_key2_chunk() {
 #[test]
 fn node_sizes_are_go_unsafe_sizeof() {
     assert_eq!(
-        (NODE4_SIZE, NODE16_SIZE, NODE48_SIZE, NODE256_SIZE, LEAF_SIZE),
+        (
+            NODE4_SIZE,
+            NODE16_SIZE,
+            NODE48_SIZE,
+            NODE256_SIZE,
+            LEAF_SIZE
+        ),
         (92, 248, 904, 3144, 12)
     );
     // Each node's last field ends inside its size, with Go's trailing

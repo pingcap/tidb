@@ -21,11 +21,11 @@ use std::collections::BTreeMap;
 
 use tidb_goruntime::go_hex::encode_uppercase_to_string as hex_upper;
 
-use tidb_tablecodec::table_key::{encode_table_index_prefix, encode_table_prefix};
 use tidb_codec::{decode_bytes, encode_bytes};
-use tidb_tablecodec::table_key::{decode_table_id, gen_table_record_prefix};
 use tidb_model::TableInfo;
 use tidb_redact as redact;
+use tidb_tablecodec::table_key::{decode_table_id, gen_table_record_prefix};
+use tidb_tablecodec::table_key::{encode_table_index_prefix, encode_table_prefix};
 
 use super::misc::{get_index_id_map, get_table_id_map, DEFAULT_CF_NAME, WRITE_CF_NAME};
 use super::{File, RewriteRule};
@@ -467,10 +467,12 @@ pub fn validate_file_rewrite_rule(
     let Some(rules) = rewrite_rules else {
         return Ok(());
     };
-    let missing = || RestoreError::annotate(
-        RestoreErrorKind::RestoreInvalidRewrite,
-        "cannot find rewrite rule",
-    );
+    let missing = || {
+        RestoreError::annotate(
+            RestoreErrorKind::RestoreInvalidRewrite,
+            "cannot find rewrite rule",
+        )
+    };
     let start = match_raw_key(file.get_start_key(), rules).ok_or_else(missing)?;
     let end = match_raw_key(file.get_end_key(), rules).ok_or_else(missing)?;
     if start.new_key_prefix != end.new_key_prefix {
@@ -553,10 +555,13 @@ fn find_replacement(key: &[u8], old: &[u8]) -> Option<usize> {
 
 fn match_old_prefix<'a>(key: &[u8], rules: &'a RewriteRules) -> Option<&'a RewriteRule> {
     // Table and index prefixes often differ only in the final ID byte.
-    rules.data.iter().find(|rule| match rule.old_key_prefix.split_last() {
-        None => true,
-        Some((last, prefix)) => key.get(prefix.len()) == Some(last) && key.starts_with(prefix),
-    })
+    rules
+        .data
+        .iter()
+        .find(|rule| match rule.old_key_prefix.split_last() {
+            None => true,
+            Some((last, prefix)) => key.get(prefix.len()) == Some(last) && key.starts_with(prefix),
+        })
 }
 
 /// Go `rewriteRawKey` only calls `matchOldPrefix` for a nonempty key.
@@ -716,9 +721,11 @@ pub(super) fn rewrite_range_bounds(
 #[cfg(test)]
 mod tests {
     use tidb_ast::CiString;
-    use tidb_tablecodec::table_key::{encode_index_seek_key, gen_table_index_prefix, gen_table_prefix};
-    use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
     use tidb_model::{IndexInfo, PartitionDefinition, PartitionInfo};
+    use tidb_tablecodec::table_key::{
+        encode_index_seek_key, gen_table_index_prefix, gen_table_prefix,
+    };
+    use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
 
     use super::*;
     use tidb_proto::backup::DataFileInfo;

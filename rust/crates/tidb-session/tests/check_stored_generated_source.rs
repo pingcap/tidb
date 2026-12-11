@@ -26,7 +26,10 @@ fn stored_generated_check_evaluates_the_recomputed_value() {
     setup(&mut session);
 
     // a = 5 -> b = 10: passes.
-    assert_eq!(try_sql(&mut session, "insert into t (id, a) values (1, 5)"), "affected 1");
+    assert_eq!(
+        try_sql(&mut session, "insert into t (id, a) values (1, 5)"),
+        "affected 1"
+    );
 
     // a = -5 -> b = -10: violates check (b >= 0).
     let error = try_sql(&mut session, "insert into t (id, a) values (2, -5)");

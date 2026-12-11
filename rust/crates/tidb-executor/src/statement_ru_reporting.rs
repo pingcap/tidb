@@ -97,9 +97,29 @@ pub(crate) const STATEMENT_RU_OPERATOR_COUNT: usize = 23;
 
 /// Go `statementRUOperatorNames`.
 const STATEMENT_RU_OPERATOR_NAMES: [&str; STATEMENT_RU_OPERATOR_COUNT] = [
-    "wrapper", "projection", "selection", "limit", "sort", "topn", "window", "hash_agg", "stream_agg", "hash_join",
-    "merge_join", "lookup_join", "reader", "lookup_reader", "union_scan", "shuffle", "range_scan", "point_lookup",
-    "write", "analyze", "sql_frontend", "coprocessor", "kv_write",
+    "wrapper",
+    "projection",
+    "selection",
+    "limit",
+    "sort",
+    "topn",
+    "window",
+    "hash_agg",
+    "stream_agg",
+    "hash_join",
+    "merge_join",
+    "lookup_join",
+    "reader",
+    "lookup_reader",
+    "union_scan",
+    "shuffle",
+    "range_scan",
+    "point_lookup",
+    "write",
+    "analyze",
+    "sql_frontend",
+    "coprocessor",
+    "kv_write",
 ];
 
 /// Go `statementRUReportEntry`.
@@ -124,24 +144,44 @@ impl StatementRuFullReport {
     }
 
     /// Go `statementRUFullReport.add`.
-    pub(crate) fn add(&mut self, engine: StatementRuEngine, operator: StatementRuOperator, units: StmtUnits) {
-        if let Some(entry) =
-            self.entries.iter_mut().find(|entry| entry.engine == engine && entry.operator == operator)
+    pub(crate) fn add(
+        &mut self,
+        engine: StatementRuEngine,
+        operator: StatementRuOperator,
+        units: StmtUnits,
+    ) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.engine == engine && entry.operator == operator)
         {
             entry.units = entry.units.add(units);
             return;
         }
-        self.entries.push(StatementRuReportEntry { engine, operator, units });
+        self.entries.push(StatementRuReportEntry {
+            engine,
+            operator,
+            units,
+        });
     }
 
     /// Go `statementRUFullReport.addOperator`: a root reader / point get
     /// owns the evidence, but the scan and payload are TiKV work.
-    pub(crate) fn add_operator(&mut self, engine: StatementRuEngine, operator: StatementRuOperator, mut units: StmtUnits) {
+    pub(crate) fn add_operator(
+        &mut self,
+        engine: StatementRuEngine,
+        operator: StatementRuOperator,
+        mut units: StmtUnits,
+    ) {
         if engine == StatementRuEngine::TiFlash {
             self.add(engine, operator, units);
             return;
         }
-        let remote = StmtUnits { scan_bytes: units.scan_bytes, net_bytes: units.net_bytes, ..StmtUnits::default() };
+        let remote = StmtUnits {
+            scan_bytes: units.scan_bytes,
+            net_bytes: units.net_bytes,
+            ..StmtUnits::default()
+        };
         units.scan_bytes = 0.0;
         units.net_bytes = 0.0;
         self.add(engine, operator, units);
@@ -158,20 +198,30 @@ impl StatementRuFullReport {
         report.add(
             StatementRuEngine::TiDb,
             StatementRuOperator::Frontend,
-            StmtUnits { frontend_compile_bytes: units.frontend_compile_bytes, ..StmtUnits::default() },
+            StmtUnits {
+                frontend_compile_bytes: units.frontend_compile_bytes,
+                ..StmtUnits::default()
+            },
         );
         if units.write_statement != 0.0 {
             report.add(
                 StatementRuEngine::TiDb,
                 StatementRuOperator::Write,
-                StmtUnits { write_statement: units.write_statement, ..StmtUnits::default() },
+                StmtUnits {
+                    write_statement: units.write_statement,
+                    ..StmtUnits::default()
+                },
             );
         }
         if units.write_keys != 0.0 || units.write_bytes != 0.0 {
             report.add(
                 StatementRuEngine::TiKv,
                 StatementRuOperator::KvWrite,
-                StmtUnits { write_keys: units.write_keys, write_bytes: units.write_bytes, ..StmtUnits::default() },
+                StmtUnits {
+                    write_keys: units.write_keys,
+                    write_bytes: units.write_bytes,
+                    ..StmtUnits::default()
+                },
             );
         }
         report
@@ -195,14 +245,22 @@ pub(crate) fn statement_ru_operator_for_plan(origin: &FlatOrigin<'_>) -> Stateme
         PhysicalPlan::StreamAgg(_) => StatementRuOperator::StreamAgg,
         PhysicalPlan::HashJoin(_) => StatementRuOperator::HashJoin,
         PhysicalPlan::MergeJoin(_) => StatementRuOperator::MergeJoin,
-        PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_) => StatementRuOperator::LookupJoin,
+        PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_) => {
+            StatementRuOperator::LookupJoin
+        }
         PhysicalPlan::TableReader(_) | PhysicalPlan::IndexReader(_) => StatementRuOperator::Reader,
-        PhysicalPlan::IndexLookUpReader(_) | PhysicalPlan::IndexMergeReader(_) => StatementRuOperator::LookupReader,
+        PhysicalPlan::IndexLookUpReader(_) | PhysicalPlan::IndexMergeReader(_) => {
+            StatementRuOperator::LookupReader
+        }
         PhysicalPlan::UnionScan(_) => StatementRuOperator::UnionScan,
         PhysicalPlan::Shuffle(_) => StatementRuOperator::Shuffle,
         PhysicalPlan::TableScan(_) | PhysicalPlan::IndexScan(_) => StatementRuOperator::RangeScan,
-        PhysicalPlan::PointGet(_) | PhysicalPlan::BatchPointGet(_) => StatementRuOperator::PointLookup,
-        PhysicalPlan::Dml(root) if matches!(root.go_operator.as_str(), "Insert" | "Update" | "Delete") => {
+        PhysicalPlan::PointGet(_) | PhysicalPlan::BatchPointGet(_) => {
+            StatementRuOperator::PointLookup
+        }
+        PhysicalPlan::Dml(root)
+            if matches!(root.go_operator.as_str(), "Insert" | "Update" | "Delete") =>
+        {
             StatementRuOperator::Write
         }
         _ => StatementRuOperator::Wrapper,
@@ -258,7 +316,10 @@ fn statement_ru_unit_values(units: &StmtUnits) -> [(&'static str, f64); STATEMEN
         (LBL_RUV2_UNIT_SCAN_BYTES, units.scan_bytes),
         (LBL_RUV2_UNIT_NET_BYTES, units.net_bytes),
         (LBL_RUV2_UNIT_CROSS_AZ_NET_BYTES, units.cross_az_net_bytes),
-        (LBL_RUV2_UNIT_FRONTEND_COMPILE_BYTES, units.frontend_compile_bytes),
+        (
+            LBL_RUV2_UNIT_FRONTEND_COMPILE_BYTES,
+            units.frontend_compile_bytes,
+        ),
         (LBL_RUV2_UNIT_HASH_STATE_ROWS, units.hash_state_rows),
         (LBL_RUV2_UNIT_JOIN_OUTPUT_ROWS, units.join_output_rows),
         (LBL_RUV2_UNIT_WRITE_STATEMENT, units.write_statement),
@@ -271,11 +332,15 @@ fn statement_ru_unit_values(units: &StmtUnits) -> [(&'static str, f64); STATEMEN
 /// Go `currentStatementRUUnitCounters`: the counter handles, resolved once
 /// per (engine, operator, unit).
 static STATEMENT_RU_UNIT_COUNTERS: LazyLock<Vec<tidb_metrics::Counter>> = LazyLock::new(|| {
-    let mut counters = Vec::with_capacity(STATEMENT_RU_ENGINE_COUNT * STATEMENT_RU_OPERATOR_COUNT * STATEMENT_RU_UNIT_COUNT);
+    let mut counters = Vec::with_capacity(
+        STATEMENT_RU_ENGINE_COUNT * STATEMENT_RU_OPERATOR_COUNT * STATEMENT_RU_UNIT_COUNT,
+    );
     for engine in STATEMENT_RU_ENGINE_NAMES {
         for operator in STATEMENT_RU_OPERATOR_NAMES {
             for (unit, _) in statement_ru_unit_values(&StmtUnits::default()) {
-                counters.push(tidb_metrics::ru_v2::RUV2_UNIT.with_label_values(&[engine, operator, unit]));
+                counters.push(
+                    tidb_metrics::ru_v2::RUV2_UNIT.with_label_values(&[engine, operator, unit]),
+                );
             }
         }
     }
@@ -288,11 +353,15 @@ pub(crate) fn publish_statement_ru_full_metrics(finalized: &StatementRuFinalized
         return;
     };
     for entry in report.entries() {
-        for (unit_id, (_, value)) in statement_ru_unit_values(&entry.units).into_iter().enumerate() {
+        for (unit_id, (_, value)) in statement_ru_unit_values(&entry.units)
+            .into_iter()
+            .enumerate()
+        {
             if value == 0.0 {
                 continue;
             }
-            let index = ((entry.engine as usize) * STATEMENT_RU_OPERATOR_COUNT + entry.operator as usize)
+            let index = ((entry.engine as usize) * STATEMENT_RU_OPERATOR_COUNT
+                + entry.operator as usize)
                 * STATEMENT_RU_UNIT_COUNT
                 + unit_id;
             STATEMENT_RU_UNIT_COUNTERS[index].inc_by(value);
@@ -350,7 +419,10 @@ pub(crate) fn statement_ru_failed(state: StatementRuOperatorState) -> StatementR
     } else {
         StatementRuFailureReason::Invalid
     };
-    StatementRuFinalizedSnapshot { failure, ..StatementRuFinalizedSnapshot::default() }
+    StatementRuFinalizedSnapshot {
+        failure,
+        ..StatementRuFinalizedSnapshot::default()
+    }
 }
 
 /// Go `statementRUTerminalFailure`.
@@ -366,10 +438,15 @@ pub(crate) fn statement_ru_terminal_failure(root_eof: bool) -> StatementRuFinali
 
 /// Go `publishStatementRUFailureSafely`.
 pub(crate) fn publish_statement_ru_failure_safely(reason: StatementRuFailureReason) {
-    let status = if matches!(reason, StatementRuFailureReason::Ineligible | StatementRuFailureReason::Unsupported) {
+    let status = if matches!(
+        reason,
+        StatementRuFailureReason::Ineligible | StatementRuFailureReason::Unsupported
+    ) {
         "skipped"
     } else {
         "failed"
     };
-    tidb_metrics::ru_v2::RUV2_STATEMENTS.with_label_values(&[status, reason.as_str()]).inc();
+    tidb_metrics::ru_v2::RUV2_STATEMENTS
+        .with_label_values(&[status, reason.as_str()])
+        .inc();
 }

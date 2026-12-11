@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use super::*;
 use crate::domain::resultset_source::{ResultSetSource, StatementStatus, TryDetach};
+use crate::{OpenedStatement, StatementRecordSet};
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
-use crate::{OpenedStatement, StatementRecordSet};
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
 /// The connection lends itself to the result until Close. Executor Finish
 /// precedes snapshot teardown; statement Close follows transaction completion.
@@ -31,11 +31,7 @@ struct ClusterRecordSet<'a> {
     failed: bool,
 }
 
-
 impl<'s> ClusterServerSession<'s> {
-
-
-
     pub(super) fn open_statement_result(
         mut self,
         shape: StatementReadShape,
@@ -169,7 +165,9 @@ impl<'s> ClusterServerSession<'s> {
                             .map(|(columns, rows)| StmtOutput::Rows { columns, rows });
                         self.session
                             .finish_statement_execution(rendered)
-                            .map_err(|error| self.record_statement_failure(sql_query_error(error)))?
+                            .map_err(|error| {
+                                self.record_statement_failure(sql_query_error(error))
+                            })?
                     }
                     None => {
                         committed?;
@@ -178,7 +176,10 @@ impl<'s> ClusterServerSession<'s> {
                 };
                 let source = match output {
                     StmtOutput::Rows { columns, rows } => {
-                        let field_types: Vec<_> = columns.iter().map(|(_, field_type)| field_type.clone()).collect();
+                        let field_types: Vec<_> = columns
+                            .iter()
+                            .map(|(_, field_type)| field_type.clone())
+                            .collect();
                         let chunk = self.session.result_write_chunk_for(&field_types);
                         MaterializedResultSetSource::new(
                             crate::domain::pipeline_session::select_fields(&columns),
@@ -242,7 +243,9 @@ impl ResultSetSource for ClusterRecordSet<'_> {
             .map(|index| chunk.get_row(index).get_datum_row(&self.field_types))
             .collect())
     }
-    fn fields(&mut self) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, tidb_terror::MysqlError> {
+    fn fields(
+        &mut self,
+    ) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, tidb_terror::MysqlError> {
         Ok(crate::domain::pipeline_session::result_set_fields(
             self.state.columns(),
             self.state.output_names(),
@@ -385,7 +388,9 @@ impl ResultSetSource for DetachedRecordSet {
             .map(|index| chunk.get_row(index).get_datum_row(&self.field_types))
             .collect())
     }
-    fn fields(&mut self) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, tidb_terror::MysqlError> {
+    fn fields(
+        &mut self,
+    ) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, tidb_terror::MysqlError> {
         Ok(self.fields.clone())
     }
     // Go `tidbResultSet.Finish`: a `cursorRecordSet` has no `Finish`.

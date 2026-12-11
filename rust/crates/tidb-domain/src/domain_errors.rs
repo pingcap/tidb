@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, std_err_msg, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `domain.ErrInfoSchemaExpired` (`pkg/domain/domain.go:3020`).
 pub static ERR_INFO_SCHEMA_EXPIRED: LazyLock<TerrorError> =

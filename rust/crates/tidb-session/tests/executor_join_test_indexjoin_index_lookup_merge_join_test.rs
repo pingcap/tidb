@@ -29,8 +29,12 @@ fn test_issue_18068() {
     tk.must_exec("drop table if exists t, s");
     tk.must_exec("create table t (a int, index idx(a))");
     tk.must_exec("create table s (a int, index idx(a))");
-    tk.must_exec("insert into t values(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1);");
-    tk.must_exec("insert into s values(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1);");
+    tk.must_exec(
+        "insert into t values(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1);",
+    );
+    tk.must_exec(
+        "insert into s values(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1),(1);",
+    );
     tk.must_exec("set @@tidb_index_join_batch_size=1");
     tk.must_exec("set @@tidb_max_chunk_size=32");
     tk.must_exec("set @@tidb_init_chunk_size=1");
@@ -41,7 +45,13 @@ fn test_issue_18068() {
     tk.must_exec("select  /*+ inl_merge_join(s)*/ 1 from t join s on t.a = s.a limit 1");
     tk.must_exec("select  /*+ inl_merge_join(s)*/ 1 from t join s on t.a = s.a limit 1");
     // Oracle (Go master): the hint is deprecated and the join is a MergeJoin.
-    tk.must_query("show warnings").check(["Warning 1815 The INDEX MERGE JOIN hint is deprecated for usage, try other hints."]);
+    tk.must_query("show warnings").check([
+        "Warning 1815 The INDEX MERGE JOIN hint is deprecated for usage, try other hints.",
+    ]);
     let plan = tk.must_query("explain format='brief' select  /*+ inl_merge_join(s)*/ 1 from t join s on t.a = s.a limit 1");
-    assert!(plan.rows().iter().any(|row| row[0].contains("MergeJoin")), "{:?}", plan.rows());
+    assert!(
+        plan.rows().iter().any(|row| row[0].contains("MergeJoin")),
+        "{:?}",
+        plan.rows()
+    );
 }

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `streamhelper/daemon`: a daemon that runs on every TiDB node but does
 //! its work only on the etcd-elected owner.
 
@@ -51,8 +50,17 @@ pub struct OwnerDaemon {
 impl OwnerDaemon {
     /// Go `New`.
     #[must_use]
-    pub fn new(daemon: Arc<dyn Interface>, manager: Arc<dyn tidb_owner::Manager>, tick_interval: Duration) -> Self {
-        Self { daemon, manager, tick_interval, cancel: None }
+    pub fn new(
+        daemon: Arc<dyn Interface>,
+        manager: Arc<dyn tidb_owner::Manager>,
+        tick_interval: Duration,
+    ) -> Self {
+        Self {
+            daemon,
+            manager,
+            tick_interval,
+            cancel: None,
+        }
     }
 
     /// Go `Running`.
@@ -63,7 +71,10 @@ impl OwnerDaemon {
 
     fn cancel_run(&mut self) {
         if let Some(cancel) = self.cancel.take() {
-            tidb_log::info("cancel running daemon", &[Field::new("daemon", Value::Str(self.daemon.name()))]);
+            tidb_log::info(
+                "cancel running daemon",
+                &[Field::new("daemon", Value::Str(self.daemon.name()))],
+            );
             cancel.cancel();
         }
     }
@@ -82,7 +93,10 @@ impl OwnerDaemon {
             self.daemon.on_become_owner(&cx);
         }
         if let Err(err) = self.daemon.on_tick(ctx) {
-            tidb_log::warn("failed on tick", &[Field::new("error", Value::Str(err.to_string()))]);
+            tidb_log::warn(
+                "failed on tick",
+                &[Field::new("error", Value::Str(err.to_string()))],
+            );
         }
     }
 
@@ -92,7 +106,10 @@ impl OwnerDaemon {
     /// # Errors
     /// The campaign error.
     pub fn begin(mut self, ctx: &Context) -> Result<impl FnOnce() + Send> {
-        tidb_log::info("begin advancer daemon", &[Field::new("daemon-id", Value::Str(self.daemon.name()))]);
+        tidb_log::info(
+            "begin advancer daemon",
+            &[Field::new("daemon-id", Value::Str(self.daemon.name()))],
+        );
         self.manager.campaign_owner(&[]).map_err(errors::errorf)?;
         self.daemon.on_start(ctx);
         let ctx = ctx.clone();

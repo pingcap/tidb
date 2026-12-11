@@ -31,7 +31,9 @@ fn try_sql(session: &mut Session, sql: &str) -> String {
 fn setup(session: &mut Session) {
     session.run("create table l (v int)").unwrap();
     session.run("create table r (v int)").unwrap();
-    session.run("insert into l values (1), (2), (3), (3)").unwrap();
+    session
+        .run("insert into l values (1), (2), (3), (3)")
+        .unwrap();
     session.run("insert into r values (2), (3), (4)").unwrap();
 }
 
@@ -46,7 +48,10 @@ fn intersect_except_and_the_all_refusal() {
         "2;3"
     );
     // l minus r: {1} (the dup 3 is deduped away before subtraction).
-    assert_eq!(try_sql(&mut session, "select v from l except select v from r"), "1");
+    assert_eq!(
+        try_sql(&mut session, "select v from l except select v from r"),
+        "1"
+    );
 
     // Go's own refusal text for the multiset variant.
     let error = try_sql(&mut session, "select v from l except all select v from r");

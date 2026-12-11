@@ -28,7 +28,9 @@ static REPORT_TICKER_INTERVAL: Mutex<Duration> = Mutex::new(DEFAULT_REPORT_TICKE
 
 /// Go `newReportTicker`.
 pub(crate) fn new_report_ticker() -> crossbeam_channel::Receiver<Instant> {
-    let interval = *REPORT_TICKER_INTERVAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let interval = *REPORT_TICKER_INTERVAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     crossbeam_channel::tick(interval)
 }
 
@@ -42,10 +44,14 @@ pub fn set_report_ticker_interval_seconds_for_test(seconds: i64) -> impl FnOnce(
         DEFAULT_REPORT_TICKER_INTERVAL
     };
     let prev = std::mem::replace(
-        &mut *REPORT_TICKER_INTERVAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        &mut *REPORT_TICKER_INTERVAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         interval,
     );
     move || {
-        *REPORT_TICKER_INTERVAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = prev;
+        *REPORT_TICKER_INTERVAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = prev;
     }
 }

@@ -19,10 +19,10 @@
 
 use std::sync::Arc;
 
-use tidb_session::domain::cluster_session_node::DomainSessions as _;
-use tidb_domain_core::domain::Domain;
-use tidb_session::domain::session_api::SessionContext;
 use tidb_domain::global_sysvars::GlobalSysvars;
+use tidb_domain_core::domain::Domain;
+use tidb_session::domain::cluster_session_node::DomainSessions as _;
+use tidb_session::domain::session_api::SessionContext;
 use tidb_session::Session;
 
 use crate::{OwnerFactory, RepositoryStore, Worker};
@@ -65,7 +65,10 @@ pub fn setup_repository(factory: &Arc<Domain>) -> Arc<Worker> {
             crate::REPOSITORY_SAMPLING_INTERVAL,
             Worker::change_sampling_interval as fn(&Worker, &str) -> Result<(), String>,
         ),
-        (crate::REPOSITORY_SNAPSHOT_INTERVAL, Worker::change_snapshot_interval),
+        (
+            crate::REPOSITORY_SNAPSHOT_INTERVAL,
+            Worker::change_snapshot_interval,
+        ),
         (crate::REPOSITORY_RETENTION_DAYS, Worker::set_retention_days),
     ] {
         if let Ok(value) = globals.get(name) {
@@ -94,7 +97,8 @@ pub fn setup_repository(factory: &Arc<Domain>) -> Arc<Worker> {
 pub fn register_sysvar_hooks(globals: &GlobalSysvars, worker: &Arc<Worker>) {
     let hook = |apply: fn(&Arc<Worker>, &str) -> Result<(), String>| {
         let worker = Arc::clone(worker);
-        Arc::new(move |value: &str| apply(&worker, value)) as tidb_domain::global_sysvars::SetGlobalHook
+        Arc::new(move |value: &str| apply(&worker, value))
+            as tidb_domain::global_sysvars::SetGlobalHook
     };
     globals.register_set_global_hook(
         crate::REPOSITORY_DEST,
@@ -143,9 +147,10 @@ impl crate::SessionPool for WorkloadRepositorySessionPool {
             .open_session(SessionContext {
                 connection_id,
                 peer_addr: tidb_session::domain::peer_address::PeerAddress::Tcp(
-                "127.0.0.1:0".parse().expect("loopback socket address"),
-            ),
-                identity: tidb_session::domain::configured_user_store::AuthenticatedIdentity::internal(),
+                    "127.0.0.1:0".parse().expect("loopback socket address"),
+                ),
+                identity:
+                    tidb_session::domain::configured_user_store::AuthenticatedIdentity::internal(),
                 client_capability: 0,
                 tls_state: None,
                 compression_algorithm: tidb_mysql::consts::CompressionNone,
@@ -187,9 +192,7 @@ fn bind_workload_sql(sql: &str, args: &[crate::SqlArg]) -> Result<String, String
     Ok(rendered)
 }
 
-fn workload_arg_from_datum(
-    value: tidb_datatype::Datum,
-) -> Result<crate::SqlArg, String> {
+fn workload_arg_from_datum(value: tidb_datatype::Datum) -> Result<crate::SqlArg, String> {
     match value {
         tidb_datatype::Datum::Null => Ok(crate::SqlArg::Null),
         tidb_datatype::Datum::UInt(value) => Ok(crate::SqlArg::UInt(value)),
@@ -239,11 +242,7 @@ impl crate::RepositorySession for WorkloadRepositorySession {
             .schema_exists(schema)
     }
 
-    fn table_info(
-        &mut self,
-        schema: &str,
-        table: &str,
-    ) -> Result<crate::TableInfo, String> {
+    fn table_info(&mut self, schema: &str, table: &str) -> Result<crate::TableInfo, String> {
         let catalog = self.session.shared_catalog();
         let catalog = catalog.lock().unwrap_or_else(|error| error.into_inner());
         let entry = catalog
@@ -256,7 +255,8 @@ impl crate::RepositorySession for WorkloadRepositorySession {
                 .map(|(_, column)| crate::Column {
                     name: column.read().name.original().to_owned(),
                     type_desc: column
-                        .read().field_type
+                        .read()
+                        .field_type
                         .type_desc(tidb_datatype::STRICT_INTEGER_DISPLAY_WIDTH),
                     comment: column.read().comment.clone(),
                 })

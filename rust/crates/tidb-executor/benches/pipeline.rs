@@ -51,7 +51,6 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
@@ -60,16 +59,16 @@ use tidb_chunk::chunk::Chunk;
 use tidb_datatype::Datum;
 use tidb_datatype::{FieldType, FieldTypeCode};
 use tidb_driver_error::ExecError;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_executor_aggfuncs::aggfuncs::AggFunc;
 use tidb_executor_aggfuncs::aggfuncs::AggKind;
-use tidb_variable::mem_quota::StatementMemory;
-use tidb_vardef::OomAction;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
+use tidb_vardef::OomAction;
+use tidb_variable::mem_quota::StatementMemory;
 
 /// Rows the aggregate folds per run.
 ///
@@ -403,7 +402,7 @@ fn drain(exec: &mut dyn Executor) -> usize {
 /// operand batches. Keep decimal kernels in the comparison to catch regressions.
 fn bench_numeric_projection() {
     use tidb_expr::{constant::Constant, evaluator::EvaluatorSuite};
-use tidb_exprctx::NoColumns;
+    use tidb_exprctx::NoColumns;
     for (label, code, nested, op) in [
         ("numeric_int", FieldTypeCode::LongLong, false, "plus"),
         ("numeric_int_nested", FieldTypeCode::LongLong, true, "plus"),
@@ -489,7 +488,8 @@ use tidb_exprctx::NoColumns;
                 "mul",
                 field.clone(),
                 vec![column(0, &field), literal(2)],
-            ).unwrap()
+            )
+            .unwrap()
         } else {
             literal(2)
         };
@@ -505,7 +505,8 @@ use tidb_exprctx::NoColumns;
             op,
             output_field.clone(),
             vec![column(0, &field), right],
-        ).unwrap();
+        )
+        .unwrap();
         let suite = EvaluatorSuite::new(vec![expression], false);
         let mut output = Chunk::new_chunk_with_capacity(&[output_field], CHUNK);
         let mut pass = || {
@@ -588,7 +589,7 @@ fn bench_unsigned_comparison_projection() {
 /// range as a BIGINT constant. The nearby in-range boundary is a control.
 fn bench_integer_refinement_projection() {
     use tidb_expr::{constant::Constant, evaluator::EvaluatorSuite};
-use tidb_exprctx::NoColumns;
+    use tidb_exprctx::NoColumns;
     for (label, text, boundary) in [
         ("integer_refinement_outside_tiny", "127.1", 128),
         ("integer_refinement_inside_tiny", "126.1", 127),
@@ -649,7 +650,7 @@ use tidb_exprctx::NoColumns;
 /// warning collection while retaining JSON parsing and numeric conversion.
 fn bench_json_numeric_projection() {
     use tidb_expr::{constant::Constant, evaluator::EvaluatorSuite};
-use tidb_exprctx::NoColumns;
+    use tidb_exprctx::NoColumns;
     for (label, op, output_code) in [
         ("numeric_json_real", "plus", FieldTypeCode::Double),
         ("numeric_json_intdiv", "intdiv", FieldTypeCode::LongLong),
@@ -680,7 +681,8 @@ use tidb_exprctx::NoColumns;
                     FieldType::new(FieldTypeCode::LongLong),
                 )),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let suite = EvaluatorSuite::new(vec![expression], false);
         let mut output = Chunk::new_chunk_with_capacity(&[output_field], CHUNK);
         let mut pass = || {
@@ -757,8 +759,8 @@ fn bench_read_task_setup() {
     use tidb_distsql::RegionTaskRequest;
     use tidb_kv::KeyRange;
     use tidb_kv::PartitionedKeyRanges;
-    use tidb_kv::{CancelHandle, KvRequestMetadata, TransportRequest};
     use tidb_kv::RequestType;
+    use tidb_kv::{CancelHandle, KvRequestMetadata, TransportRequest};
 
     for count in [1024_u32, 20_000] {
         let key = |index: u32| index.to_be_bytes().to_vec();
@@ -922,7 +924,8 @@ fn eq_on_typed(lhs: usize, rhs: usize, left_width: usize, code: FieldTypeCode) -
         "eq",
         long.clone(),
         vec![column(lhs), column(left_width + rhs)],
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 /// Go `BenchmarkHashJoinExec` (rows 100000, keyIdx [0,1]): build `rows`

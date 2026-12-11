@@ -26,12 +26,11 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 
-
+use tidb_context::Warning;
+use tidb_context::WarningLevel;
 use tidb_kv::QueryResponseError;
 use tidb_kv::QueryResultSubset;
 use tidb_kv::ResponseRuntimeStats;
-use tidb_context::Warning;
-use tidb_context::WarningLevel;
 
 /// One already-owned event from a response stream.
 #[derive(Clone, Debug, Eq, PartialEq)]

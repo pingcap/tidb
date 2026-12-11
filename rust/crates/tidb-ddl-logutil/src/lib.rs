@@ -22,9 +22,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use tidb_log::{Field, Value};
-use tidb_logutil::{
-    bg_logger, sample_logger_factory, Logger, SampledLogger, LOG_FIELD_CATEGORY,
-};
+use tidb_logutil::{bg_logger, sample_logger_factory, Logger, SampledLogger, LOG_FIELD_CATEGORY};
 
 fn category_field(category: &str) -> Field {
     Field::new(LOG_FIELD_CATEGORY, Value::Str(category.to_owned()))

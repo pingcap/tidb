@@ -26,7 +26,7 @@ use tidb_jemalloc as _;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use tidb_kvcache::{CacheKey, MemoryProbeError, PROFILE_NAME, SimpleLruCache};
+use tidb_kvcache::{CacheKey, MemoryProbeError, SimpleLruCache, PROFILE_NAME};
 
 #[test]
 fn wide_keys_with_the_same_sample_survive_removal_and_slot_reuse() {
@@ -76,7 +76,11 @@ fn a_single_wide_candidate_requires_an_exact_match() {
         cache.put(query.clone(), 1);
         for offset in [0, 17, width / 2 + 128, width - 65, width - 63, width - 1] {
             query[offset] = 1;
-            assert_eq!(cache.peek(&query), None, "{width} bytes, mismatch at {offset}");
+            assert_eq!(
+                cache.peek(&query),
+                None,
+                "{width} bytes, mismatch at {offset}"
+            );
             query[offset] = 0;
             assert_eq!(cache.peek(&query), Some(&1));
         }

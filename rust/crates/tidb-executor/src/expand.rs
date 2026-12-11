@@ -14,12 +14,12 @@
 
 //! Serial Go ExpandExec: evaluate every grouping level over one cached chunk.
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_driver_error::ExecError;
 use crate::StatementMemory;
 use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
+use tidb_driver_error::ExecError;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::evaluator::{EvaluatorError, EvaluatorSuite};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;

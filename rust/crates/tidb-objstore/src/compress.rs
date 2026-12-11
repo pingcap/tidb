@@ -28,7 +28,11 @@ pub fn with_compression(
     if compress_type == CompressType::NoCompression {
         return inner;
     }
-    Arc::new(WithCompression { inner, compress_type, decompress_cfg: cfg })
+    Arc::new(WithCompression {
+        inner,
+        compress_type,
+        decompress_cfg: cfg,
+    })
 }
 
 impl Storage for WithCompression {
@@ -42,7 +46,9 @@ impl Storage for WithCompression {
     fn read_file(&self, ctx: &Context, name: &str) -> Result<Vec<u8>> {
         let data = self.inner.read_file(ctx, name)?;
         let mut out = Vec::new();
-        if let Some(mut r) = compressedio::new_reader(self.compress_type, self.decompress_cfg, &data[..])? {
+        if let Some(mut r) =
+            compressedio::new_reader(self.compress_type, self.decompress_cfg, &data[..])?
+        {
             r.read_to_end(&mut out).map_err(Error::from)?;
         }
         Ok(out)
@@ -56,7 +62,12 @@ impl Storage for WithCompression {
         self.inner.delete_file(ctx, name)
     }
 
-    fn open(&self, ctx: &Context, path: &str, option: Option<&ReaderOption>) -> Result<Box<dyn Reader>> {
+    fn open(
+        &self,
+        ctx: &Context,
+        path: &str,
+        option: Option<&ReaderOption>,
+    ) -> Result<Box<dyn Reader>> {
         let reader = self.inner.open(ctx, path, option)?;
         intercept_decompress_reader(reader, self.compress_type, self.decompress_cfg)
     }
@@ -65,7 +76,12 @@ impl Storage for WithCompression {
         self.inner.delete_files(ctx, names)
     }
 
-    fn walk_dir(&self, ctx: &Context, opt: Option<&WalkOption>, f: &mut dyn FnMut(&str, i64) -> Result<()>) -> Result<()> {
+    fn walk_dir(
+        &self,
+        ctx: &Context,
+        opt: Option<&WalkOption>,
+        f: &mut dyn FnMut(&str, i64) -> Result<()>,
+    ) -> Result<()> {
         self.inner.walk_dir(ctx, opt, f)
     }
 
@@ -73,7 +89,12 @@ impl Storage for WithCompression {
         self.inner.uri()
     }
 
-    fn create(&self, ctx: &Context, path: &str, option: Option<&WriterOption>) -> Result<Box<dyn Writer>> {
+    fn create(
+        &self,
+        ctx: &Context,
+        path: &str,
+        option: Option<&WriterOption>,
+    ) -> Result<Box<dyn Writer>> {
         let writer = self.inner.create(ctx, path, option)?.into_unbuffered();
         Ok(Box::new(BufferedWriter::new(
             writer,
@@ -118,7 +139,9 @@ impl Read for SharedReader {
                 if *remaining == 0 {
                     return Ok(0);
                 }
-                let max = buf.len().min(usize::try_from(*remaining).unwrap_or(usize::MAX));
+                let max = buf
+                    .len()
+                    .min(usize::try_from(*remaining).unwrap_or(usize::MAX));
                 let n = inner.read(&mut buf[..max])?;
                 *remaining -= n as u64;
                 Ok(n)
@@ -143,7 +166,12 @@ impl Read for CompressReader {
 impl Seek for CompressReader {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         if pos == SeekFrom::Current(0) {
-            return self.file.inner.lock().unwrap_or_else(PoisonError::into_inner).seek(pos);
+            return self
+                .file
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .seek(pos);
         }
         let (offset, whence) = match pos {
             SeekFrom::Start(o) => (o as i64, 0),
@@ -167,11 +195,19 @@ impl Reader for CompressReader {
     }
 
     fn close(&mut self) -> Result<()> {
-        self.file.inner.lock().unwrap_or_else(PoisonError::into_inner).close()
+        self.file
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .close()
     }
 }
 
-fn decompress(file: SharedReader, compress_type: CompressType, cfg: DecompressConfig) -> Result<Box<dyn Reader>> {
+fn decompress(
+    file: SharedReader,
+    compress_type: CompressType,
+    cfg: DecompressConfig,
+) -> Result<Box<dyn Reader>> {
     let reader = compressedio::new_reader(compress_type, cfg, file.clone())?
         .ok_or_else(|| Error::other("no decompressor"))?;
     Ok(Box::new(CompressReader { reader, file }))
@@ -187,7 +223,10 @@ pub fn intercept_decompress_reader(
         return Ok(file_reader);
     }
     decompress(
-        SharedReader { inner: Arc::new(Mutex::new(file_reader)), limit: None },
+        SharedReader {
+            inner: Arc::new(Mutex::new(file_reader)),
+            limit: None,
+        },
         compress_type,
         cfg,
     )
@@ -211,11 +250,17 @@ pub fn new_limited_intercept_reader(
         return Ok(file_reader);
     }
     let limit = (n > 0).then(|| Arc::new(Mutex::new(n as u64)));
-    let shared = SharedReader { inner: Arc::new(Mutex::new(file_reader)), limit };
+    let shared = SharedReader {
+        inner: Arc::new(Mutex::new(file_reader)),
+        limit,
+    };
     if compress_type == CompressType::NoCompression {
         // Go wraps the limited file in a compressReader, then returns it
         // undecompressed.
-        return Ok(Box::new(CompressReader { reader: Box::new(shared.clone()), file: shared }));
+        return Ok(Box::new(CompressReader {
+            reader: Box::new(shared.clone()),
+            file: shared,
+        }));
     }
     decompress(shared, compress_type, cfg)
 }

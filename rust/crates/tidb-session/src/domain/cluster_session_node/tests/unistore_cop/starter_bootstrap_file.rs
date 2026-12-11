@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use super::*;
-use crate::bootstrap::{execute_internal, get_tidb_var, TxnUpgradeStore, UpgradeSession, UpgradeStore};
+use crate::bootstrap::{
+    execute_internal, get_tidb_var, TxnUpgradeStore, UpgradeSession, UpgradeStore,
+};
 use crate::starter_bootstrap_file::*;
 use tidb_config::config_tree::config::{get_global_config, store_global_config, update_global};
 use tidb_sqlescape::SqlArg;
@@ -63,7 +65,8 @@ fn with_session(stack: &UnistoreClusterStack, mut f: impl FnMut(&mut dyn Upgrade
 }
 
 fn must_exec(s: &mut dyn UpgradeSession, sql: &str, args: &[SqlArg<'_>]) {
-    execute_internal(s, sql, args).unwrap_or_else(|error| panic!("{sql}: {}", error.error_string()));
+    execute_internal(s, sql, args)
+        .unwrap_or_else(|error| panic!("{sql}: {}", error.error_string()));
 }
 
 /// Go `mustGetTiDBVarForStarterFile`.
@@ -95,12 +98,22 @@ fn test_starter_bootstrap_file_bootstrap_blocks() {
             &["INSERT HIGH_PRIORITY INTO mysql.tidb VALUES ('starter_file_bootstrap_test', '<keyspace>.boot', 'test')".into()],
         )
         .unwrap();
-        let error = execute_starter_bootstrap_sql_blocks(se, &["SELECT 1; SELECT 2".into()]).unwrap_err();
-        assert!(error.contains("SQL block 0 must contain exactly one statement"), "{error}");
+        let error =
+            execute_starter_bootstrap_sql_blocks(se, &["SELECT 1; SELECT 2".into()]).unwrap_err();
+        assert!(
+            error.contains("SQL block 0 must contain exactly one statement"),
+            "{error}"
+        );
         update_starter_bootstrap_version(se, 2).unwrap();
         must_exec(se, "COMMIT", &[]);
-        assert_eq!(tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(), Some("2"));
-        assert_eq!(tidb_var(se, "starter_file_bootstrap_test").as_deref(), Some("test_keyspace.boot"));
+        assert_eq!(
+            tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            tidb_var(se, "starter_file_bootstrap_test").as_deref(),
+            Some("test_keyspace.boot")
+        );
     });
 }
 
@@ -119,7 +132,10 @@ fn test_starter_bootstrap_file_initial_bootstrap() {
             ]}"#,
         );
         let error = run_starter_bootstrap_locked(se, &missing_root_file).unwrap_err();
-        assert!(error.contains("must create 'test_keyspace.root'@'%'"), "{error}");
+        assert!(
+            error.contains("must create 'test_keyspace.root'@'%'"),
+            "{error}"
+        );
         assert_eq!(tidb_var(se, "starter_file_initial_missing_root"), None);
 
         let bootstrap_file = parse(
@@ -131,10 +147,20 @@ fn test_starter_bootstrap_file_initial_bootstrap() {
             ]}]}"#,
         );
         run_starter_bootstrap_locked(se, &bootstrap_file).unwrap();
-        assert_eq!(tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(), Some("3"));
-        assert_eq!(tidb_var(se, "starter_file_initial_bootstrap").as_deref(), Some("test_keyspace.boot"));
         assert_eq!(
-            count(se, "SELECT COUNT(*) FROM mysql.user WHERE Host = '%' AND User = %?", &[SqlArg::String(b"test_keyspace.root")]),
+            tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            tidb_var(se, "starter_file_initial_bootstrap").as_deref(),
+            Some("test_keyspace.boot")
+        );
+        assert_eq!(
+            count(
+                se,
+                "SELECT COUNT(*) FROM mysql.user WHERE Host = '%' AND User = %?",
+                &[SqlArg::String(b"test_keyspace.root")]
+            ),
             1
         );
         assert_eq!(tidb_var(se, "starter_file_initial_upgrade"), None);
@@ -166,9 +192,18 @@ fn test_starter_bootstrap_file_upgrade() {
         );
         let stored_version = get_starter_bootstrap_version(se).unwrap();
         upgrade_starter_bootstrap_from_version(se, &bootstrap_file, stored_version).unwrap();
-        assert_eq!(tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(), Some("3"));
-        assert_eq!(tidb_var(se, "starter_file_upgrade_v2").as_deref(), Some("test_keyspace.v2"));
-        assert_eq!(tidb_var(se, "starter_file_upgrade_v3").as_deref(), Some("test_keyspace.v3"));
+        assert_eq!(
+            tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            tidb_var(se, "starter_file_upgrade_v2").as_deref(),
+            Some("test_keyspace.v2")
+        );
+        assert_eq!(
+            tidb_var(se, "starter_file_upgrade_v3").as_deref(),
+            Some("test_keyspace.v3")
+        );
         assert_eq!(
             count(
                 se,
@@ -199,8 +234,14 @@ fn test_starter_bootstrap_file_upgrade_partial_failure() {
         assert!(upgrade_starter_bootstrap_from_version(se, &bootstrap_file, 1).is_err());
     });
     with_session(&stack, |check_se| {
-        assert_eq!(tidb_var(check_se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(), Some("1"));
-        assert_eq!(tidb_var(check_se, "starter_file_upgrade_partial_failure").as_deref(), Some("first"));
+        assert_eq!(
+            tidb_var(check_se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            tidb_var(check_se, "starter_file_upgrade_partial_failure").as_deref(),
+            Some("first")
+        );
     });
 }
 
@@ -216,7 +257,10 @@ fn test_starter_bootstrap_file_upgrade_skips_older_file() {
         must_exec(se, "COMMIT", &[]);
         let bootstrap_file = parse(r#"{"version": 3}"#);
         upgrade_starter_bootstrap_from_version(se, &bootstrap_file, 5).unwrap();
-        assert_eq!(tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(), Some("5"));
+        assert_eq!(
+            tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(),
+            Some("5")
+        );
     });
 }
 
@@ -277,7 +321,9 @@ impl StarterBootstrapStore for FakeStarterStore<'_> {
         self.load_calls.fetch_add(1, Ordering::SeqCst);
         let meta = self.pd_meta.lock().unwrap();
         if name != meta.name {
-            return Err(PdKeyspaceLoadError::Load(format!("unexpected keyspace {name:?}")));
+            return Err(PdKeyspaceLoadError::Load(format!(
+                "unexpected keyspace {name:?}"
+            )));
         }
         Ok(Some(meta.clone()))
     }
@@ -347,21 +393,38 @@ fn test_starter_bootstrap_store_version_gate() {
         ]}"#,
     );
     upgrade_starter_bootstrap_with_file(&store, &bootstrap_file).unwrap();
-    assert_eq!(get_store_starter_bootstrap_version(&store.upgrade_store).unwrap(), 3);
+    assert_eq!(
+        get_store_starter_bootstrap_version(&store.upgrade_store).unwrap(),
+        3
+    );
     with_session(&stack, |se| {
-        assert_eq!(tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(), Some("3"));
-        assert_eq!(tidb_var(se, "starter_file_store_version").as_deref(), Some("initialized"));
+        assert_eq!(
+            tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(),
+            Some("3")
+        );
+        assert_eq!(
+            tidb_var(se, "starter_file_store_version").as_deref(),
+            Some("initialized")
+        );
     });
     assert_eq!(store.domain_sessions.load(Ordering::SeqCst), 1);
 
     let mut current_bootstrap_file = bootstrap_file.clone();
-    current_bootstrap_file.bootstrap_sql_blocks = vec!["CREATE TABLE mysql.starter_file_noop (id INT)".into()];
+    current_bootstrap_file.bootstrap_sql_blocks =
+        vec!["CREATE TABLE mysql.starter_file_noop (id INT)".into()];
     upgrade_starter_bootstrap_with_file(&store, &current_bootstrap_file).unwrap();
-    assert_eq!(store.domain_sessions.load(Ordering::SeqCst), 1, "a finished file starts no domain");
+    assert_eq!(
+        store.domain_sessions.load(Ordering::SeqCst),
+        1,
+        "a finished file starts no domain"
+    );
 
     finish_starter_bootstrap(&store.upgrade_store, 0).unwrap();
     upgrade_starter_bootstrap_with_file(&store, &bootstrap_file).unwrap();
-    assert_eq!(get_store_starter_bootstrap_version(&store.upgrade_store).unwrap(), 3);
+    assert_eq!(
+        get_store_starter_bootstrap_version(&store.upgrade_store).unwrap(),
+        3
+    );
     assert_eq!(store.domain_sessions.load(Ordering::SeqCst), 2);
 }
 
@@ -385,10 +448,27 @@ fn seed_starter_privilege_rows(se: &mut dyn UpgradeSession, user: &str) {
 
 /// Go `requireStarterPrivilegeRows`.
 fn require_starter_privilege_rows(se: &mut dyn UpgradeSession, user: &str, expected: i64) {
-    for table in ["columns_priv", "db", "default_roles", "global_grants", "global_priv", "role_edges", "tables_priv", "user"] {
-        let user_column = if table == "role_edges" { "TO_USER" } else { "User" };
+    for table in [
+        "columns_priv",
+        "db",
+        "default_roles",
+        "global_grants",
+        "global_priv",
+        "role_edges",
+        "tables_priv",
+        "user",
+    ] {
+        let user_column = if table == "role_edges" {
+            "TO_USER"
+        } else {
+            "User"
+        };
         let sql = format!("SELECT COUNT(*) FROM mysql.{table} WHERE {user_column} = %?");
-        assert_eq!(count(se, &sql, &[SqlArg::String(user.as_bytes())]), expected, "{table}");
+        assert_eq!(
+            count(se, &sql, &[SqlArg::String(user.as_bytes())]),
+            expected,
+            "{table}"
+        );
     }
 }
 
@@ -402,7 +482,10 @@ fn require_starter_root_user(se: &mut dyn UpgradeSession) {
         ),
         1
     );
-    assert_eq!(tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(), Some("3"));
+    assert_eq!(
+        tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(),
+        Some("3")
+    );
 }
 
 /// Go `validStarterPrivilegeBootstrapFile`.
@@ -445,11 +528,23 @@ fn test_starter_privilege_reset_workflow() {
 
     let bootstrap_file = valid_starter_privilege_bootstrap_file();
     let error = upgrade_starter_bootstrap_with_file(&store, &bootstrap_file).unwrap_err();
-    assert!(error.contains("transient keyspace config update"), "{error}");
+    assert!(
+        error.contains("transient keyspace config update"),
+        "{error}"
+    );
     assert_eq!(store.update_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(get_store_starter_bootstrap_version(&store.upgrade_store).unwrap(), 3);
-    assert_eq!(store.pd_meta.lock().unwrap().config[BRANCH_RESET_DONE_KEY], "False");
-    assert_eq!(store.pd_meta.lock().unwrap().config[RESTORE_RESET_DONE_KEY], "False");
+    assert_eq!(
+        get_store_starter_bootstrap_version(&store.upgrade_store).unwrap(),
+        3
+    );
+    assert_eq!(
+        store.pd_meta.lock().unwrap().config[BRANCH_RESET_DONE_KEY],
+        "False"
+    );
+    assert_eq!(
+        store.pd_meta.lock().unwrap().config[RESTORE_RESET_DONE_KEY],
+        "False"
+    );
     with_session(&stack, |se| {
         require_starter_privilege_rows(se, "source_keyspace.user", 0);
         require_starter_root_user(se);
@@ -457,8 +552,14 @@ fn test_starter_privilege_reset_workflow() {
 
     upgrade_starter_bootstrap_with_file(&store, &bootstrap_file).unwrap();
     assert_eq!(store.update_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(store.pd_meta.lock().unwrap().config[BRANCH_RESET_DONE_KEY], "True");
-    assert_eq!(store.pd_meta.lock().unwrap().config[RESTORE_RESET_DONE_KEY], "True");
+    assert_eq!(
+        store.pd_meta.lock().unwrap().config[BRANCH_RESET_DONE_KEY],
+        "True"
+    );
+    assert_eq!(
+        store.pd_meta.lock().unwrap().config[RESTORE_RESET_DONE_KEY],
+        "True"
+    );
     upgrade_starter_bootstrap_with_file(&store, &bootstrap_file).unwrap();
     assert_eq!(store.update_calls.load(Ordering::SeqCst), 2);
 
@@ -477,11 +578,25 @@ fn test_starter_privilege_reset_workflow() {
         require_starter_root_user(se);
     });
 
-    store.pd_meta.lock().unwrap().config.insert(RESTORE_RESET_DONE_KEY.to_owned(), "invalid".to_owned());
-    with_session(&stack, |se| seed_starter_privilege_rows(se, "invalid_marker.user"));
-    let error = upgrade_starter_bootstrap_with_file(&store, &valid_starter_privilege_bootstrap_file()).unwrap_err();
-    assert!(error.contains("invalid starter privilege reset marker"), "{error}");
-    with_session(&stack, |se| require_starter_privilege_rows(se, "invalid_marker.user", 1));
+    store
+        .pd_meta
+        .lock()
+        .unwrap()
+        .config
+        .insert(RESTORE_RESET_DONE_KEY.to_owned(), "invalid".to_owned());
+    with_session(&stack, |se| {
+        seed_starter_privilege_rows(se, "invalid_marker.user")
+    });
+    let error =
+        upgrade_starter_bootstrap_with_file(&store, &valid_starter_privilege_bootstrap_file())
+            .unwrap_err();
+    assert!(
+        error.contains("invalid starter privilege reset marker"),
+        "{error}"
+    );
+    with_session(&stack, |se| {
+        require_starter_privilege_rows(se, "invalid_marker.user", 1)
+    });
 }
 
 /// Go `newStarterPrivilegeResetSession`'s setup.
@@ -509,11 +624,23 @@ fn test_starter_privilege_reset() {
     // validation does not mutate privileges
     let (stack, _users) = starter_privilege_reset_stack();
     with_session(&stack, |se| {
-        let error = reset_privileges_locked(se, &StarterBootstrapFileSpec { version: 3, ..Default::default() }).unwrap_err();
+        let error = reset_privileges_locked(
+            se,
+            &StarterBootstrapFileSpec {
+                version: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
         assert!(error.contains("must contain bootstrap SQL"), "{error}");
-        let non_transactional_file = parse(r#"{"version": 3, "bootstrap": ["CREATE TABLE mysql.starter_reset_ddl (id INT)"]}"#);
+        let non_transactional_file = parse(
+            r#"{"version": 3, "bootstrap": ["CREATE TABLE mysql.starter_reset_ddl (id INT)"]}"#,
+        );
         let error = reset_privileges_locked(se, &non_transactional_file).unwrap_err();
-        assert!(error.contains("must be INSERT, REPLACE, UPDATE, or DELETE"), "{error}");
+        assert!(
+            error.contains("must be INSERT, REPLACE, UPDATE, or DELETE"),
+            "{error}"
+        );
         require_starter_privilege_rows(se, "source_keyspace.user", 1);
     });
 
@@ -524,10 +651,17 @@ fn test_starter_privilege_reset() {
             r#"{"version": 3, "bootstrap": ["INSERT INTO mysql.user (Host, User) VALUES ('%', '<keyspace>.not_root')"]}"#,
         );
         let error = reset_privileges_locked(se, &missing_root_file).unwrap_err();
-        assert!(error.contains("must create 'restored_keyspace.root'@'%'"), "{error}");
+        assert!(
+            error.contains("must create 'restored_keyspace.root'@'%'"),
+            "{error}"
+        );
         require_starter_privilege_rows(se, "source_keyspace.user", 0);
         assert_eq!(
-            count(se, "SELECT COUNT(*) FROM mysql.user WHERE User = %?", &[SqlArg::String(b"restored_keyspace.not_root")]),
+            count(
+                se,
+                "SELECT COUNT(*) FROM mysql.user WHERE User = %?",
+                &[SqlArg::String(b"restored_keyspace.not_root")]
+            ),
             0
         );
         reset_privileges_locked(se, &valid_starter_privilege_bootstrap_file()).unwrap();
@@ -561,11 +695,27 @@ fn test_starter_privilege_reset() {
     let (stack, _users) = starter_privilege_reset_stack();
     with_session(&stack, |se| {
         // Go `seedManyStarterUsers`.
-        let values: Vec<String> = (0..300).map(|i| format!("('%','source_keyspace.user{i:04}')")).collect();
-        must_exec(se, &format!("INSERT INTO mysql.user (Host, User) VALUES {}", values.join(",")), &[]);
+        let values: Vec<String> = (0..300)
+            .map(|i| format!("('%','source_keyspace.user{i:04}')"))
+            .collect();
+        must_exec(
+            se,
+            &format!(
+                "INSERT INTO mysql.user (Host, User) VALUES {}",
+                values.join(",")
+            ),
+            &[],
+        );
         reset_privileges_locked(se, &valid_starter_privilege_bootstrap_file()).unwrap();
         require_starter_privilege_rows(se, "source_keyspace.user", 0);
-        assert_eq!(count(se, "SELECT COUNT(*) FROM mysql.user WHERE User LIKE 'source_keyspace.user%'", &[]), 0);
+        assert_eq!(
+            count(
+                se,
+                "SELECT COUNT(*) FROM mysql.user WHERE User LIKE 'source_keyspace.user%'",
+                &[]
+            ),
+            0
+        );
         require_starter_root_user(se);
         assert_eq!(
             count(
@@ -595,7 +745,12 @@ fn test_starter_privilege_reset_refuses_older_file() {
         }),
     );
     finish_starter_bootstrap(&store.upgrade_store, 5).unwrap();
-    let error = upgrade_starter_bootstrap_with_file(&store, &valid_starter_privilege_bootstrap_file()).unwrap_err();
-    assert!(error.contains("starter bootstrap file version 3 is older than copied version 5"), "{error}");
+    let error =
+        upgrade_starter_bootstrap_with_file(&store, &valid_starter_privilege_bootstrap_file())
+            .unwrap_err();
+    assert!(
+        error.contains("starter bootstrap file version 3 is older than copied version 5"),
+        "{error}"
+    );
     assert_eq!(store.update_calls.load(Ordering::SeqCst), 0);
 }

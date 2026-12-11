@@ -119,23 +119,23 @@ use std::collections::BTreeMap;
 
 use tidb_ast::{Expr, GroupByItem, OrderItem, SelectStmt};
 use tidb_datatype::{FieldName, FieldType, FieldTypeCode};
-use tidb_expression_aggregation::{names as agg_names, AggFuncDesc, ByItems};
 use tidb_expr::column::Column;
 use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{extract_columns, extract_cor_columns};
 use tidb_exprctx::Columns;
+use tidb_expression_aggregation::{names as agg_names, AggFuncDesc, ByItems};
 
-use tidb_infoschema::table_source::TableSource;
 use super::marker::{self, MarkerKind, PlanMarker};
 use super::{
     find_field_name, hide_rewrite_columns, snapshot_schema_and_names, PlanBuilder, ProjectionField,
 };
 use crate::expression_rewriter::ClauseCode;
-use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
-use tidb_planner_core_rule::flags;
-use tidb_planner_core_operator_logicalop::LogicalPlan;
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
+use tidb_planner_core_operator_logicalop::LogicalPlan;
+use tidb_planner_core_rule::flags;
 
 // ***** the generic AST traversal every resolver below is written over *****
 
@@ -464,9 +464,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             tidb_ast::QueryStmt::Select(select) => {
                 self.lift_correlated_aggregates_in_select(select, outer, scopes, slot_base, lifted)
             }
-            tidb_ast::QueryStmt::SetOpr(set_opr) => {
-                self.lift_correlated_aggregates_in_set_opr(set_opr, outer, scopes, slot_base, lifted)
-            }
+            tidb_ast::QueryStmt::SetOpr(set_opr) => self
+                .lift_correlated_aggregates_in_set_opr(set_opr, outer, scopes, slot_base, lifted),
         }
     }
 
@@ -481,10 +480,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         for term in &mut set_opr.terms {
             match &mut term.body {
                 tidb_ast::SetOprTermBody::Select(select) => {
-                    self.lift_correlated_aggregates_in_select(select, outer, scopes, slot_base, lifted)?;
+                    self.lift_correlated_aggregates_in_select(
+                        select, outer, scopes, slot_base, lifted,
+                    )?;
                 }
                 tidb_ast::SetOprTermBody::Nested(nested) => {
-                    self.lift_correlated_aggregates_in_set_opr(nested, outer, scopes, slot_base, lifted)?;
+                    self.lift_correlated_aggregates_in_set_opr(
+                        nested, outer, scopes, slot_base, lifted,
+                    )?;
                 }
             }
         }
@@ -642,10 +645,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             match node {
                 tidb_ast::JoinNode::Table(_) => {}
                 tidb_ast::JoinNode::Derived { subquery, .. } => {
-                    self.lift_correlated_aggregates_in_query(subquery, outer, scopes, slot_base, lifted)?;
+                    self.lift_correlated_aggregates_in_query(
+                        subquery, outer, scopes, slot_base, lifted,
+                    )?;
                 }
                 tidb_ast::JoinNode::Join(inner) => {
-                    self.lift_correlated_aggregates_in_join(inner, outer, scopes, slot_base, lifted)?;
+                    self.lift_correlated_aggregates_in_join(
+                        inner, outer, scopes, slot_base, lifted,
+                    )?;
                 }
             }
         }
@@ -655,9 +662,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let Some(subquery) = subquery_of(node) else {
                     return false;
                 };
-                if let Err(error) = self.lift_correlated_aggregates_in_query(
-                    subquery, outer, scopes, slot_base, lifted,
-                ) {
+                if let Err(error) = self
+                    .lift_correlated_aggregates_in_query(subquery, outer, scopes, slot_base, lifted)
+                {
                     error_slot.get_or_insert(error);
                 }
                 true
@@ -796,16 +803,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     Ok(index) => index,
                     Err(_) => {
                         error = Some(PlanError::from(
-                            tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(
-                                &[
-                                    (path
-                                        .last()
-                                        .map(|name| tidb_mysql::to_lowercase(name))
-                                        .unwrap_or_default())
-                                    .into(),
-                                    "group statement".into(),
-                                ],
-                            ),
+                            tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
+                                (path
+                                    .last()
+                                    .map(|name| tidb_mysql::to_lowercase(name))
+                                    .unwrap_or_default())
+                                .into(),
+                                "group statement".into(),
+                            ]),
                         ));
                         return true;
                     }
@@ -819,19 +824,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let field = &fields[index];
                 if aggregate_anywhere(&field.expr) {
                     error = Some(PlanError::from(
-                        tidb_plannererrors::ERR_ILLEGAL_REFERENCE
-                            .gen_with_stack_by_args(&[
-                                (path.last().cloned().unwrap_or_default()).into(),
-                                "reference to group function".into(),
-                            ]),
+                        tidb_plannererrors::ERR_ILLEGAL_REFERENCE.gen_with_stack_by_args(&[
+                            (path.last().cloned().unwrap_or_default()).into(),
+                            "reference to group function".into(),
+                        ]),
                     ));
                 } else if has_window_flag(&field.expr) {
                     error = Some(PlanError::from(
-                        tidb_plannererrors::ERR_ILLEGAL_REFERENCE
-                            .gen_with_stack_by_args(&[
-                                (path.last().cloned().unwrap_or_default()).into(),
-                                "reference to window function".into(),
-                            ]),
+                        tidb_plannererrors::ERR_ILLEGAL_REFERENCE.gen_with_stack_by_args(&[
+                            (path.last().cloned().unwrap_or_default()).into(),
+                            "reference to window function".into(),
+                        ]),
                     ));
                 } else {
                     *node = field.expr.clone();
@@ -1340,8 +1343,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     field_type,
                 )));
             }
-            let mut descriptor = AggFuncDesc::new(self.ctx, &name, built_args, distinct)
-                .map_err(agg_desc_error)?;
+            let mut descriptor =
+                AggFuncDesc::new(self.ctx, &name, built_args, distinct).map_err(agg_desc_error)?;
             if descriptor.name() != agg_names::FIRST_ROW {
                 all_aggs_first_row = false;
             }
@@ -1376,11 +1379,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     Some((position, text)) => {
                         args.get(position.wrapping_sub(1)).cloned().ok_or_else(|| {
                             PlanError::from(
-                                tidb_plannererrors::ERR_UNKNOWN_COLUMN
-                                    .gen_with_stack_by_args(&[
-                                        tidb_hack::go_to_lower(text).into(),
-                                        "order clause".into(),
-                                    ]),
+                                tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                                    tidb_hack::go_to_lower(text).into(),
+                                    "order clause".into(),
+                                ]),
                             )
                         })?
                     }

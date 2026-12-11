@@ -90,9 +90,9 @@ use std::sync::{Arc, RwLock};
 
 use tidb_log::Value;
 
-use tidb_logutil as logutil;
-use tidb_hack::go_to_lower;
 use sql_rule::sql_rule_by_name;
+use tidb_hack::go_to_lower;
+use tidb_logutil as logutil;
 
 // Go `vardef` constants, inlined (see the module boundaries).
 /// Go `vardef.TiDBEnableEnhancedSecurity`.
@@ -512,7 +512,6 @@ pub fn disable() {
     store_global_sem(None);
     set_sys_var(TIDB_ENABLE_ENHANCED_SECURITY, OFF);
 }
-
 
 /// Go `variable.GetSysVar` / `variable.SetSysVar`, which sem/v2 calls
 /// directly: the session variable registry as this package's

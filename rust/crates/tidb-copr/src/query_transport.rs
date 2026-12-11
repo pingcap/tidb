@@ -17,8 +17,10 @@
 //! override), the query's cancellation is checked before and after, and the
 //! transport's raw response is returned for the reader to decode.
 
+use tidb_kv::{
+    RequestSource, RequestType, TransportBinding, TransportRequest, TransportRequestError,
+};
 use tidb_trxevents::EventCallback;
-use tidb_kv::{RequestSource, RequestType, TransportBinding, TransportRequest, TransportRequestError};
 
 /// Source operation sent through [`QueryTransport`]: what the transport
 /// checks the request type against.

@@ -34,13 +34,13 @@ use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::extract_columns;
 
+use tidb_intset::FastIntSet;
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
-use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::plan_context::RuleContext;
+use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::selection::LogicalSelection;
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
-use tidb_planner_core_base::PlanError;
-use tidb_intset::FastIntSet;
 
 /// Go `joinorder.Node`.
 #[derive(Clone, Debug, Default)]
@@ -294,8 +294,7 @@ pub fn find_plan_by_ast_hint<T>(
         let Some(plan) = plan_of(item) else {
             continue;
         };
-        let Some(alias) = tidb_planner_util::misc::extract_table_alias(plan.output_names())
-        else {
+        let Some(alias) = tidb_planner_util::misc::extract_table_alias(plan.output_names()) else {
             continue;
         };
         // Go `ExtractTableAlias(plan, plan.QueryBlockOffset())`: the plan's
@@ -434,11 +433,12 @@ impl ConflictDetector {
             // Go `ConflictDetector.Build` derives every leaf vertex before
             // reading its cumulative cost. The logical-rule phase runs
             // before the later whole-plan physical-optimization derivation.
-            let (vertex, result) = tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(
-                vertex.as_ref().clone(),
-                Vec::new(),
-                context,
-            );
+            let (vertex, result) =
+                tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(
+                    vertex.as_ref().clone(),
+                    Vec::new(),
+                    context,
+                );
             result?;
             let vertex = Rc::new(vertex);
             let cumulative_cost = cost_leaf(&vertex)?;
@@ -775,7 +775,11 @@ impl ConflictDetector {
             )
         };
         let (plan, stats_result) =
-            tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(plan, Vec::new(), context);
+            tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(
+                plan,
+                Vec::new(),
+                context,
+            );
         let (stats, _) = stats_result?;
         let cumulative_cost = stats.row_count()
             + check_result.node1.cumulative_cost
@@ -953,16 +957,21 @@ fn align_equal_conditions(
             let mut right_argument = first.clone();
             if !matches!(left_argument, Expression::Column(_)) {
                 let (new_left, column) =
-                    tidb_planner_core_operator_logicalop::rewrite::inject_expr(context, left, left_argument)?;
+                    tidb_planner_core_operator_logicalop::rewrite::inject_expr(
+                        context,
+                        left,
+                        left_argument,
+                    )?;
                 left = new_left;
                 left_argument = Expression::Column(column);
             }
             if !matches!(right_argument, Expression::Column(_)) {
-                let (new_right, column) = tidb_planner_core_operator_logicalop::rewrite::inject_expr(
-                    context,
-                    right,
-                    right_argument,
-                )?;
+                let (new_right, column) =
+                    tidb_planner_core_operator_logicalop::rewrite::inject_expr(
+                        context,
+                        right,
+                        right_argument,
+                    )?;
                 right = new_right;
                 right_argument = Expression::Column(column);
             }
@@ -1417,12 +1426,18 @@ fn output_rows_leaf_cost(plan: &LogicalPlan) -> Result<f64, PlanError> {
 /// rows below it. Otherwise both costings rank the inputs the same way and
 /// build the same order, and with only two inputs the physical optimizer
 /// already tries both sides of the join.
-fn arm_greedy_output_rows_round(context: &RuleContext<'_>, nodes: &[Node]) -> Result<(), PlanError> {
+fn arm_greedy_output_rows_round(
+    context: &RuleContext<'_>,
+    nodes: &[Node],
+) -> Result<(), PlanError> {
     if nodes.len() < 3 {
         return Ok(());
     }
     for node in nodes {
-        let plan = node.plan.as_deref().expect("a join group input has its plan");
+        let plan = node
+            .plan
+            .as_deref()
+            .expect("a join group input has its plan");
         if node.cumulative_cost > output_rows_leaf_cost(plan)? {
             tidb_variable::relevant_opt::record_relevant_opt_var(
                 tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS,
@@ -1441,10 +1456,15 @@ fn arm_greedy_output_rows_round(context: &RuleContext<'_>, nodes: &[Node]) -> Re
 /// Whether this build is the greedy-output-rows round's (Go
 /// `StmtCtx.AlternativeLogicalPlanGreedyOutputRows == AlternativeRoundActive`).
 fn greedy_output_rows_active(context: &RuleContext<'_>) -> bool {
-    context.eval_context.alternative_logical_plan_signals().is_some_and(|signals| {
-        signals.greedy_output_rows.load(std::sync::atomic::Ordering::Acquire)
-            == tidb_exprctx::context::AlternativeRoundState::ACTIVE
-    })
+    context
+        .eval_context
+        .alternative_logical_plan_signals()
+        .is_some_and(|signals| {
+            signals
+                .greedy_output_rows
+                .load(std::sync::atomic::Ordering::Acquire)
+                == tidb_exprctx::context::AlternativeRoundState::ACTIVE
+        })
 }
 
 fn apply_cartesian_factor(cost: f64, cartesian_factor: f64) -> Result<f64, PlanError> {
@@ -1967,7 +1987,8 @@ fn optimize_join_group(
         .ok_or_else(|| PlanError::internal("join group root has no schema"))?;
     let original_names = group.root.output_names().to_vec();
     let mut detector = ConflictDetector::default();
-    let greedy = i32::try_from(group.vertexes.len()).unwrap_or(i32::MAX) > context.join_reorder_threshold;
+    let greedy =
+        i32::try_from(group.vertexes.len()).unwrap_or(i32::MAX) > context.join_reorder_threshold;
     // Go `joinOrderGreedy.optimize` costs its inputs by output rows alone in
     // the greedy-output-rows round; `joinOrderDP.optimize` always by
     // `LegacyLeafCost`.
@@ -2445,7 +2466,10 @@ fn index_matches_ordering(
     }
     let mut order_position = 0;
     for index_column in index.read().columns.iter_deref() {
-        let Some(column) = data_source.table_columns.get(index_column.read().offset as usize) else {
+        let Some(column) = data_source
+            .table_columns
+            .get(index_column.read().offset as usize)
+        else {
             return false;
         };
         if ordering_column_ids.get(order_position) == Some(&column.id) {
@@ -2538,14 +2562,14 @@ fn is_deterministic_const_expression(expression: &Expression) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_planner_core_operator_logicalop::data_source::DataSource;
-    use tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual;
-    use tidb_planner_core_operator_logicalop::BaseLogicalPlan;
-    use tidb_planner_core_base::PlanIdAllocator;
-    use tidb_planner_property::stats_info::StatsInfo;
     use tidb_ast::CiString;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_expr::constant::Constant;
+    use tidb_planner_core_base::PlanIdAllocator;
+    use tidb_planner_core_operator_logicalop::data_source::DataSource;
+    use tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual;
+    use tidb_planner_core_operator_logicalop::BaseLogicalPlan;
+    use tidb_planner_property::stats_info::StatsInfo;
 
     /// Core's hooks as the join-order tests need them: sources carry their
     /// statistics, and no predicate is simplified.
@@ -2585,7 +2609,8 @@ mod tests {
             _tikv_in_isolation_read: bool,
             _isolation_read_engines_value: &str,
             _warnings: &mut dyn FnMut(u16, String),
-        ) -> Result<Vec<tidb_planner_util::path::AccessPath>, tidb_planner_core_base::PlanError> {
+        ) -> Result<Vec<tidb_planner_util::path::AccessPath>, tidb_planner_core_base::PlanError>
+        {
             unreachable!("join-order tests prune no partitions")
         }
 
@@ -2625,7 +2650,9 @@ mod tests {
         }
     }
 
-    fn test_context(allocator: &PlanIdAllocator) -> tidb_planner_core_operator_logicalop::plan_context::RuleContext<'_> {
+    fn test_context(
+        allocator: &PlanIdAllocator,
+    ) -> tidb_planner_core_operator_logicalop::plan_context::RuleContext<'_> {
         static COLUMN_ALLOCATOR: tidb_planner_core_base::ColumnIdAllocator =
             tidb_planner_core_base::ColumnIdAllocator::new();
         tidb_planner_core_operator_logicalop::plan_context::RuleContext {
@@ -2633,17 +2660,22 @@ mod tests {
             allocator,
             column_allocator: &COLUMN_ALLOCATOR,
             builder: {
-            static BUILDER: tidb_expr::expr_util::builder::RealFunctionBuilder<'static, tidb_exprctx::NoColumns> =
-                tidb_expr::expr_util::builder::RealFunctionBuilder::new(&tidb_exprctx::NoColumns);
-            &BUILDER
-        },
+                static BUILDER: tidb_expr::expr_util::builder::RealFunctionBuilder<
+                    'static,
+                    tidb_exprctx::NoColumns,
+                > = tidb_expr::expr_util::builder::RealFunctionBuilder::new(
+                    &tidb_exprctx::NoColumns,
+                );
+                &BUILDER
+            },
             eval_context: &tidb_exprctx::NoColumns,
             use_plan_cache: false,
             plan_cache_marker: None,
             // Go's `AllowDeriveTopN` defaults ON in `sessionVars`.
             allow_derive_topn: true,
             expr_pushdown_blacklist: Default::default(),
-            disabled_rules: tidb_planner_core_operator_logicalop::plan_context::DisabledLogicalRules::default(),
+            disabled_rules:
+                tidb_planner_core_operator_logicalop::plan_context::DisabledLogicalRules::default(),
             statistics_load: None,
             opt_index_prune_threshold: 20,
             opt_prefix_index_single_scan: true,
@@ -2698,7 +2730,8 @@ mod tests {
             name,
             FieldType::new(FieldTypeCode::LongLong),
             arguments,
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2769,7 +2802,8 @@ mod tests {
                     offset: 2,
                     ..tidb_model::IndexColumn::default()
                 },
-            ].into(),
+            ]
+            .into(),
             ..tidb_model::IndexInfo::default()
         })]);
 
@@ -2778,11 +2812,7 @@ mod tests {
             &[column(1), column(2)],
             &[]
         ));
-        assert!(!ds_satisfies_ordering(
-            &data_source,
-            &[column(2)],
-            &[]
-        ));
+        assert!(!ds_satisfies_ordering(&data_source, &[column(2)], &[]));
 
         let fixed_prefix = call(
             "eq",
@@ -2806,11 +2836,7 @@ mod tests {
         ));
 
         data_source.table_indices()[0].write().invisible = true;
-        assert!(!ds_satisfies_ordering(
-            &data_source,
-            &[column(1)],
-            &[]
-        ));
+        assert!(!ds_satisfies_ordering(&data_source, &[column(1)], &[]));
     }
 
     #[test]
@@ -3118,7 +3144,9 @@ mod tests {
         let allocator = tidb_planner_core_base::PlanIdAllocator::new();
         let context = test_context(&allocator);
         let mut greedy_detector = ConflictDetector::default();
-        let greedy_nodes = greedy_detector.build(&group, &context, legacy_leaf_cost).unwrap();
+        let greedy_nodes = greedy_detector
+            .build(&group, &context, legacy_leaf_cost)
+            .unwrap();
         let greedy = optimize_greedy(&context, &mut greedy_detector, greedy_nodes, &group)
             .unwrap()
             .unwrap();
@@ -3126,7 +3154,9 @@ mod tests {
         assert_eq!(greedy.used_edges.len(), 1);
 
         let mut dp_detector = ConflictDetector::default();
-        let dp_nodes = dp_detector.build(&group, &context, legacy_leaf_cost).unwrap();
+        let dp_nodes = dp_detector
+            .build(&group, &context, legacy_leaf_cost)
+            .unwrap();
         let dp = optimize_dp(&context, &mut dp_detector, dp_nodes, &group)
             .unwrap()
             .unwrap();

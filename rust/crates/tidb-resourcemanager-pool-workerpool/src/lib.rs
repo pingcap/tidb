@@ -65,7 +65,10 @@ where
     /// Go `ctx.Err() != nil`: this context or its parent ended.
     pub fn is_done(&self) -> bool {
         let ended = |receiver: &crossbeam_channel::Receiver<()>| {
-            matches!(receiver.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected))
+            matches!(
+                receiver.try_recv(),
+                Err(crossbeam_channel::TryRecvError::Disconnected)
+            )
         };
         ended(&self.cancellation.receiver()) || self.parent.as_ref().is_some_and(ended)
     }
@@ -671,15 +674,18 @@ fn go_zero_time() -> SystemTime {
 
 fn new_worker_pool_failpoint(workers: isize) {
     #[cfg(feature = "failpoints")]
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool/NewWorkerPool", |_| {
-        let hook = new_worker_pool_failpoint_hook()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(hook) = hook {
-            hook(workers);
-        }
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool/NewWorkerPool",
+        |_| {
+            let hook = new_worker_pool_failpoint_hook()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook(workers);
+            }
+        },
+    );
     #[cfg(not(feature = "failpoints"))]
     let _ = workers;
 }

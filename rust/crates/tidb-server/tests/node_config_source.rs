@@ -63,11 +63,7 @@ deadlock-history-collect-retryable = true
 "#,
     );
     let path = file.0.to_string_lossy().into_owned();
-    let config = tidb_server::parse_node_config([
-        "tidb-server",
-        "--config",
-        &path,
-    ]);
+    let config = tidb_server::parse_node_config(["tidb-server", "--config", &path]);
     let config =
         config.unwrap_or_else(|error| panic!("configured startup must be admitted: {error}"));
     assert_eq!(config.host, IpAddr::V4(Ipv4Addr::LOCALHOST));
@@ -144,7 +140,8 @@ fn configured_sem_is_installed_before_startup_resource_admission() {
     let mut args = required();
     args.extend(["--config", &path]);
 
-    let config = tidb_server::parse_node_config(args).expect("security.enable-sem is an owned startup option");
+    let config = tidb_server::parse_node_config(args)
+        .expect("security.enable-sem is an owned startup option");
     let error = run_configured_node(config).unwrap_err();
     assert!(matches!(
         error,
@@ -162,11 +159,9 @@ fn version_flag_prints_the_effective_source_identity_without_topology() {
         .output()
         .expect("run tidb-server -V");
     assert!(defaults.status.success(), "{:?}", defaults.status);
-    assert!(
-        String::from_utf8(defaults.stdout)
-            .unwrap()
-            .contains("Store: unistore")
-    );
+    assert!(String::from_utf8(defaults.stdout)
+        .unwrap()
+        .contains("Store: unistore"));
 
     let file = ConfigFile::write(
         "version_flag",
@@ -241,7 +236,8 @@ engines = ["tikv", "tidb"]
     let path = file.0.to_string_lossy().into_owned();
     let mut args = required();
     args.extend(["--config", &path]);
-    let config = tidb_server::parse_node_config(args).expect("the shared config owner accepts these options");
+    let config = tidb_server::parse_node_config(args)
+        .expect("the shared config owner accepts these options");
     assert_eq!(format!("{:?}", config.stats_lease), "Positive(17ms)");
     assert!(!config.report_status);
     assert_eq!(config.status_host, "127.0.0.2");
@@ -272,7 +268,8 @@ fn recognized_config_leaves_use_the_shared_config_owner() {
         let path = file.0.to_string_lossy().into_owned();
         let mut args = required();
         args.extend(["--config", &path]);
-        tidb_server::parse_node_config(args).expect("recognized source configuration survives projection");
+        tidb_server::parse_node_config(args)
+            .expect("recognized source configuration survives projection");
     }
 }
 
@@ -299,7 +296,9 @@ fn config_check_and_strict_modes_use_source_validation_without_starting_resource
 
 #[test]
 fn config_path_accepts_inline_syntax_and_reports_missing_files() {
-    assert!(tidb_server::node_config_help_text().contains("  -config string\n    \tconfig file path\n"));
+    assert!(
+        tidb_server::node_config_help_text().contains("  -config string\n    \tconfig file path\n")
+    );
     let file = ConfigFile::write("inline", "tmp-storage-quota = -1\n");
     let inline = format!("--config={}", file.0.display());
     let mut args = required()
@@ -363,7 +362,10 @@ fn source_tikv_startup_uses_the_shared_catalog() {
 fn source_port_alias_and_long_option_share_one_value_slot() {
     let mut source_alias = required();
     source_alias.extend(["-P", "4406"]);
-    assert_eq!(tidb_server::parse_node_config(source_alias).unwrap().port, 4406);
+    assert_eq!(
+        tidb_server::parse_node_config(source_alias).unwrap().port,
+        4406
+    );
 
     // Go's `flag` package takes `-P` and `--P` alike, the last one winning;
     // `--port` is no flag Go defines.
@@ -392,7 +394,10 @@ fn go_single_dash_store_flags_are_accepted() {
         "4406",
     ])
     .expect("Go's single-dash flags parse");
-    assert_eq!(config.store_kind, tidb_domain_core::node_config::StoreKind::Unistore);
+    assert_eq!(
+        config.store_kind,
+        tidb_domain_core::node_config::StoreKind::Unistore
+    );
     assert_eq!(config.port, 4406);
 }
 
@@ -420,7 +425,12 @@ fn unsupported_or_ambiguous_startup_options_fail_closed() {
     let mut removed_parallel_id = required();
     removed_parallel_id.extend(["--column-id", "3"]);
     let error = tidb_server::parse_node_config(removed_parallel_id).unwrap_err();
-    assert!(error.to_string().contains("flag provided but not defined: -column-id"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("flag provided but not defined: -column-id"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -447,11 +457,19 @@ fn a_node_binds_a_non_loopback_listener() {
 #[test]
 fn connection_limit_comes_from_the_instance_config() {
     for count in [0u32, 1, 256, 4294967295] {
-        let file = ConfigFile::write("max_connections", &format!("[instance]\nmax_connections = {count}\n"));
+        let file = ConfigFile::write(
+            "max_connections",
+            &format!("[instance]\nmax_connections = {count}\n"),
+        );
         let path = file.0.to_string_lossy().into_owned();
         let mut args = required();
         args.extend(["--config", &path]);
-        assert_eq!(tidb_server::parse_node_config(args).unwrap().max_connections, count as usize);
+        assert_eq!(
+            tidb_server::parse_node_config(args)
+                .unwrap()
+                .max_connections,
+            count as usize
+        );
     }
     let mut args = required();
     args.extend(["--max-connections", "3"]);
@@ -462,10 +480,18 @@ fn connection_limit_comes_from_the_instance_config() {
 fn packet_limit_and_help_are_checked_before_startup() {
     // cmd/tidb-server/main_test.go:56 TestExitCodeForSignal
     // pkg/config/config_test.go:1317 TestTxnTotalSizeLimitValid
-    for option in ["--max-allowed-packet", "--connection-timeout-ms", "--lease-ms", "--no-auto-tls"] {
+    for option in [
+        "--max-allowed-packet",
+        "--connection-timeout-ms",
+        "--lease-ms",
+        "--no-auto-tls",
+    ] {
         let mut args = required();
         args.extend([option, "0"]);
-        assert!(tidb_server::parse_node_config(args).is_err(), "{option} is no Go flag");
+        assert!(
+            tidb_server::parse_node_config(args).is_err(),
+            "{option} is no Go flag"
+        );
     }
     for help in ["--help", "-h", "-help"] {
         assert_eq!(
@@ -473,7 +499,9 @@ fn packet_limit_and_help_are_checked_before_startup() {
             Err(NodeConfigError::HelpRequested)
         );
     }
-    assert!(tidb_server::node_config_help_text().starts_with("Usage of tidb-server:\n  -L string\n"));
+    assert!(
+        tidb_server::node_config_help_text().starts_with("Usage of tidb-server:\n  -L string\n")
+    );
     assert!(tidb_server::node_config_help_text()
         .contains("  -store string\n    \tregistered store name, [tikv unistore mocktikv] (default \"unistore\")\n"));
     assert!(!tidb_server::node_config_help_text().contains("--read-table"));
@@ -494,21 +522,29 @@ fn the_advertise_address_follows_gos_resolution() {
     let local_ip = tidb_util::misc::get_local_ip();
     assert_eq!(
         wildcard.advertise_address,
-        if local_ip.is_empty() { "0.0.0.0" } else { &local_ip },
+        if local_ip.is_empty() {
+            "0.0.0.0"
+        } else {
+            &local_ip
+        },
         "the wildcard host advertises the local IP"
     );
 
     let mut arguments = required();
     arguments.extend(["--advertise-address", "10.0.0.7"]);
     assert_eq!(
-        tidb_server::parse_node_config(arguments).unwrap().advertise_address,
+        tidb_server::parse_node_config(arguments)
+            .unwrap()
+            .advertise_address,
         "10.0.0.7"
     );
 
     let mut arguments = required();
     arguments.extend(["--host", "127.0.0.1"]);
     assert_eq!(
-        tidb_server::parse_node_config(arguments).unwrap().advertise_address,
+        tidb_server::parse_node_config(arguments)
+            .unwrap()
+            .advertise_address,
         "127.0.0.1",
         "an unset advertise address falls back to the bind host"
     );
@@ -546,11 +582,7 @@ fn static_table_options_cannot_select_an_alternate_sql_engine() {
         vec!["--load-table=test.t"],
         vec!["--max-topn-rows", "3"],
     ] {
-        let mut command = vec![
-            "tidb-server",
-            "--path",
-            "127.0.0.1:2379",
-        ];
+        let mut command = vec!["tidb-server", "--path", "127.0.0.1:2379"];
         command.extend(args);
         assert!(
             tidb_server::parse_node_config(command).is_err(),
@@ -574,7 +606,16 @@ fn unistore_node_exits_when_the_status_port_cannot_bind() {
     let stdout_path = base.with_extension("stdout");
     let stdout = std::fs::File::create(&stdout_path).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_tidb-server"))
-        .args(["--store", "unistore", "--host", "127.0.0.1", "-P", "0", "--socket", ""])
+        .args([
+            "--store",
+            "unistore",
+            "--host",
+            "127.0.0.1",
+            "-P",
+            "0",
+            "--socket",
+            "",
+        ])
         .args(["--status-host", "127.0.0.1", "--status", &status_port])
         .args(["--config", file.0.to_str().unwrap()])
         .stdout(stdout)
@@ -623,7 +664,11 @@ fn collect_log_de_redacts_a_log_file_and_exits() {
     for (flags, want) in [(vec![], "a b c\nx›y\n"), (vec!["-redact"], "a ? c\n?\n")] {
         let status = Command::new(env!("CARGO_BIN_EXE_tidb-server"))
             .args(flags)
-            .args(["collect-log", input.0.to_str().unwrap(), output.to_str().unwrap()])
+            .args([
+                "collect-log",
+                input.0.to_str().unwrap(),
+                output.to_str().unwrap(),
+            ])
             .status()
             .expect("run tidb-server collect-log");
         assert!(status.success(), "{status:?}");

@@ -22,8 +22,8 @@
 //! The `builder` (Go's `build` dispatch over comparison/IN/LIKE/NOT
 //! expressions) continues in this file next; nothing lands as a stub.
 
-use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
+use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
 
 use super::types::Ranges;
 
@@ -222,7 +222,11 @@ pub const OP_NULL_EQ: &str = "nulleq";
 /// constant. GT/GE/NE clamp to `>= 0`; every other operator has no valid
 /// range.
 #[must_use]
-pub fn handle_unsigned_col<'a>(ft: &FieldType, mut val: Datum, op: &'a str) -> (Datum, &'a str, bool) {
+pub fn handle_unsigned_col<'a>(
+    ft: &FieldType,
+    mut val: Datum,
+    op: &'a str,
+) -> (Datum, &'a str, bool) {
     let is_unsigned = ft.flags() & tidb_datatype::FieldTypeFlags::UNSIGNED != 0;
     let is_negative = match &val {
         Datum::Int(v) => *v < 0,
@@ -250,7 +254,11 @@ pub fn handle_unsigned_col<'a>(ft: &FieldType, mut val: Datum, op: &'a str) -> (
 /// unsigned constant clamps NE/LE/LT to `<= MaxInt64` and invalidates
 /// GT/GE; a `FLOAT` column clamps at the `f32` domain the same way.
 #[must_use]
-pub fn handle_bound_col<'a>(ft: &FieldType, mut val: Datum, mut op: &'a str) -> (Datum, &'a str, bool) {
+pub fn handle_bound_col<'a>(
+    ft: &FieldType,
+    mut val: Datum,
+    mut op: &'a str,
+) -> (Datum, &'a str, bool) {
     let is_unsigned = ft.flags() & tidb_datatype::FieldTypeFlags::UNSIGNED != 0;
     if is_unsigned {
         return (val, op, true);
@@ -333,7 +341,11 @@ fn merge_points(
 ) -> Result<Vec<Point>, tidb_datatype::DatumValueError> {
     let required_in_range_count = if union { 1 } else { 2 };
     let mut in_range_count = 0usize;
-    let mut result = Vec::with_capacity(if union { a.len() + b.len() } else { a.len().min(b.len()) });
+    let mut result = Vec::with_capacity(if union {
+        a.len() + b.len()
+    } else {
+        a.len().min(b.len())
+    });
     let (mut i, mut j) = (0usize, 0usize);
     let mut step = |val: &Point| {
         if val.start {
@@ -420,7 +432,10 @@ impl std::error::Error for PointBuilderError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Value(error) => Some(error),
-            Self::Unsupported(_) | Self::Eval(_) | Self::Terror(_) | Self::InvalidTimestampRange => None,
+            Self::Unsupported(_)
+            | Self::Eval(_)
+            | Self::Terror(_)
+            | Self::InvalidTimestampRange => None,
         }
     }
 }
@@ -1065,7 +1080,9 @@ impl<'a> Builder<'a> {
             if ft.code() == FieldTypeCode::Year {
                 // Go `ConvertToMysqlYear`: in (..., an impossible year, ...)
                 // the range is empty, so skip it.
-                let Some(converted) = convert(&dt) else { continue };
+                let Some(converted) = convert(&dt) else {
+                    continue;
+                };
                 dt = converted;
             }
             // "refine the string like what we did in builder.buildFromBinOp":
@@ -2019,11 +2036,15 @@ mod tests {
 
     fn func_expr(name: &str, args: Vec<Expression>) -> Expression {
         tidb_expr::new_function_base(
-            &tidb_exprctx::PlanCacheParams(&[tidb_datatype::Datum::Int(0), tidb_datatype::Datum::Int(0)]),
+            &tidb_exprctx::PlanCacheParams(&[
+                tidb_datatype::Datum::Int(0),
+                tidb_datatype::Datum::Int(0),
+            ]),
             name,
             FieldType::new(FieldTypeCode::LongLong),
             args,
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     fn build_points(expr: &Expression) -> Vec<Point> {
@@ -2260,8 +2281,13 @@ mod tests {
         let evaluator = evaluate_static;
         let mut skip = None;
         let mut point = end(Datum::Int(300), true);
-        convert_point_in_place(&mut point, &FieldType::new(FieldTypeCode::Tiny), &evaluator, &mut skip)
-            .expect("an overflow is tolerated");
+        convert_point_in_place(
+            &mut point,
+            &FieldType::new(FieldTypeCode::Tiny),
+            &evaluator,
+            &mut skip,
+        )
+        .expect("an overflow is tolerated");
         assert_eq!(point.value, Datum::Int(127));
         assert!(!point.excl);
         assert!(skip.is_some(), "a tolerated error skips the plan cache");
@@ -2278,8 +2304,13 @@ mod tests {
 
         let mut point = end(Datum::new_string_datum("1x"), false);
         assert!(
-            convert_point_in_place(&mut point, &FieldType::new(FieldTypeCode::LongLong), &evaluator, &mut skip)
-                .is_err(),
+            convert_point_in_place(
+                &mut point,
+                &FieldType::new(FieldTypeCode::LongLong),
+                &evaluator,
+                &mut skip
+            )
+            .is_err(),
             "a truncation under strict flags surfaces"
         );
     }
@@ -2323,7 +2354,10 @@ mod tests {
             "like",
             FieldType::new(FieldTypeCode::LongLong),
             vec![col, pattern, escape],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         like.collation
             .set_charset_and_collation("utf8mb4", "utf8mb4_bin");
         let mut builder = Builder::default();
@@ -2403,7 +2437,10 @@ mod tests {
                 Expression::Constant(pattern),
                 Expression::Constant(escape),
             ],
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         function
             .collation
             .set_charset_and_collation("utf8mb4", "utf8mb4_bin");

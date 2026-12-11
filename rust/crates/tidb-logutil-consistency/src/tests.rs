@@ -21,10 +21,19 @@ use tidb_terror::TerrorClass;
 #[test]
 fn prototypes_carry_their_go_class_and_code() {
     assert_eq!(ERR_ADMIN_CHECK_INCONSISTENT.class(), TerrorClass::Admin);
-    assert_eq!(ERR_ADMIN_CHECK_INCONSISTENT.code().value(), errcode::ErrDataInconsistent as isize);
+    assert_eq!(
+        ERR_ADMIN_CHECK_INCONSISTENT.code().value(),
+        errcode::ErrDataInconsistent as isize
+    );
     assert_eq!(ERR_LOOKUP_INCONSISTENT.class(), TerrorClass::Executor);
-    assert_eq!(ERR_LOOKUP_INCONSISTENT.code().value(), errcode::ErrDataInconsistentMismatchCount as isize);
-    assert_eq!(ERR_ADMIN_CHECK_INCONSISTENT_WITH_COL_INFO.class(), TerrorClass::Executor);
+    assert_eq!(
+        ERR_LOOKUP_INCONSISTENT.code().value(),
+        errcode::ErrDataInconsistentMismatchCount as isize
+    );
+    assert_eq!(
+        ERR_ADMIN_CHECK_INCONSISTENT_WITH_COL_INFO.class(),
+        TerrorClass::Executor
+    );
     assert_eq!(
         ERR_ADMIN_CHECK_INCONSISTENT_WITH_COL_INFO.code().value(),
         errcode::ErrDataInconsistentMismatchIndex as isize
@@ -53,7 +62,14 @@ fn reporter<'a>(
     encode: &'a dyn Fn(&Handle) -> Option<Vec<u8>>,
     redact: &str,
 ) -> Reporter<'a> {
-    Reporter { handle_encode: encode, index_encode: None, tbl, idx, enable_redact_log: redact.to_owned(), storage: None }
+    Reporter {
+        handle_encode: encode,
+        index_encode: None,
+        tbl,
+        idx,
+        enable_redact_log: redact.to_owned(),
+        storage: None,
+    }
 }
 
 /// Go `ReportLookupInconsistent`'s error.
@@ -68,8 +84,14 @@ fn lookup_inconsistent_message() {
         &[int_handle(1), int_handle(2)],
         &[],
     );
-    assert_eq!(error.message(), "data inconsistency in table: t, index: idx, index-count:2 != record-count:1");
-    assert_eq!(error.code().value(), errcode::ErrDataInconsistentMismatchCount as isize);
+    assert_eq!(
+        error.message(),
+        "data inconsistency in table: t, index: idx, index-count:2 != record-count:1"
+    );
+    assert_eq!(
+        error.code().value(),
+        errcode::ErrDataInconsistentMismatchCount as isize
+    );
 }
 
 /// Go `ReportAdminCheckInconsistent`: `fmt.Sprint` of the handle and of each
@@ -78,8 +100,15 @@ fn lookup_inconsistent_message() {
 fn admin_check_inconsistent_message() {
     let (tbl, idx) = (table(), index());
     let encode = |_: &Handle| None;
-    let tbl_row = RecordData { handle: int_handle(1), values: vec![Datum::Int(1), Datum::Int(2)] };
-    let error = reporter(&tbl, &idx, &encode, "OFF").report_admin_check_inconsistent(&int_handle(1), None, Some(&tbl_row));
+    let tbl_row = RecordData {
+        handle: int_handle(1),
+        values: vec![Datum::Int(1), Datum::Int(2)],
+    };
+    let error = reporter(&tbl, &idx, &encode, "OFF").report_admin_check_inconsistent(
+        &int_handle(1),
+        None,
+        Some(&tbl_row),
+    );
     assert_eq!(
         error.message(),
         "data inconsistency in table: t, index: idx, handle: 1, index-values:\"\" != record-values:\"handle: 1, values: [KindInt64 1 KindInt64 2]\""
@@ -120,7 +149,12 @@ fn get_mvcc_by_key_without_key_or_store() {
 struct OneRecord(kvrpcpb::MvccGetByKeyResponse);
 
 impl RegionStore for OneRecord {
-    fn split_regions(&self, _: Vec<Vec<u8>>, _: bool, _: Option<i64>) -> (Vec<u64>, Option<String>) {
+    fn split_regions(
+        &self,
+        _: Vec<Vec<u8>>,
+        _: bool,
+        _: Option<i64>,
+    ) -> (Vec<u64>, Option<String>) {
         (Vec::new(), None)
     }
     fn wait_scatter_region_finish(&self, _: u64, _: i64) -> Result<(), String> {
@@ -129,7 +163,11 @@ impl RegionStore for OneRecord {
     fn check_region_in_scattering(&self, _: u64) -> Result<bool, String> {
         Ok(false)
     }
-    fn load_regions_in_key_range(&self, _: &[u8], _: &[u8]) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
+    fn load_regions_in_key_range(
+        &self,
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
         Ok(Vec::new())
     }
     fn mvcc_get_by_key(&self, _: &[u8]) -> Result<kvrpcpb::MvccGetByKeyResponse, String> {
@@ -147,7 +185,9 @@ impl RegionStore for OneRecord {
 #[test]
 fn get_mvcc_by_key_matches_go() {
     use tidb_datatype::{FieldType, FieldTypeCode};
-    let short_value = vec![0x80, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x03, 0x01, 0x00, 0x02, 0x00, 0x02, 0x78];
+    let short_value = vec![
+        0x80, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x03, 0x01, 0x00, 0x02, 0x00, 0x02, 0x78,
+    ];
     let resp = kvrpcpb::MvccGetByKeyResponse {
         info: Some(kvrpcpb::MvccInfo {
             writes: vec![
@@ -165,8 +205,14 @@ fn get_mvcc_by_key_matches_go() {
                 },
             ],
             values: vec![
-                kvrpcpb::MvccValue { start_ts: 470_657_238_337_585_159, ..Default::default() },
-                kvrpcpb::MvccValue { start_ts: 470_657_238_337_585_156, value: short_value },
+                kvrpcpb::MvccValue {
+                    start_ts: 470_657_238_337_585_159,
+                    ..Default::default()
+                },
+                kvrpcpb::MvccValue {
+                    start_ts: 470_657_238_337_585_156,
+                    value: short_value,
+                },
             ],
             ..Default::default()
         }),
@@ -185,7 +231,12 @@ fn get_mvcc_by_key_matches_go() {
         column(2, "b", FieldType::new(FieldTypeCode::Long)),
         column(3, "c", FieldType::new(FieldTypeCode::Varchar)),
     ]);
-    let key: Vec<u8> = (0..38).step_by(2).map(|i| u8::from_str_radix(&"7480000000000000755F728000000000000001"[i..i + 2], 16).unwrap()).collect();
+    let key: Vec<u8> = (0..38)
+        .step_by(2)
+        .map(|i| {
+            u8::from_str_radix(&"7480000000000000755F728000000000000001"[i..i + 2], 16).unwrap()
+        })
+        .collect();
     let decode = decode_row_mvcc_data(&tbl);
     assert_eq!(
         get_mvcc_by_key(&OneRecord(resp), Some(&key), Some(&decode)),

@@ -71,8 +71,9 @@ impl LoadedUser {
     /// The attributes are not JSON.
     #[must_use]
     pub fn with_user_attributes(mut self, attributes: &str) -> Self {
-        self.password_locking = crate::account_policy::PasswordLocking::from_attributes(Some(attributes))
-            .expect("User_attributes is JSON");
+        self.password_locking =
+            crate::account_policy::PasswordLocking::from_attributes(Some(attributes))
+                .expect("User_attributes is JSON");
         self.user_attributes = Some(attributes.to_owned());
         self
     }
@@ -80,7 +81,9 @@ impl LoadedUser {
     /// The row with `Password_last_changed` at `unix_seconds`.
     #[must_use]
     pub fn with_password_last_changed(mut self, unix_seconds: i64) -> Self {
-        self.password_last_changed = Some(crate::password_lock::password_change_timestamp(unix_seconds));
+        self.password_last_changed = Some(crate::password_lock::password_change_timestamp(
+            unix_seconds,
+        ));
         self
     }
 }
@@ -223,11 +226,19 @@ impl ClusterPrivileges {
             global_priv: merged(&self.global_priv, &diff.global_priv, users, |row| &row.user),
             users: merged(&self.users, &diff.users, users, |row| &row.user),
             db_grants: merged(&self.db_grants, &diff.db_grants, users, |row| &row.user),
-            table_grants: merged(&self.table_grants, &diff.table_grants, users, |row| &row.user),
-            column_grants: merged(&self.column_grants, &diff.column_grants, users, |row| &row.user),
-            dynamic_grants: merged(&self.dynamic_grants, &diff.dynamic_grants, users, |row| &row.user),
+            table_grants: merged(&self.table_grants, &diff.table_grants, users, |row| {
+                &row.user
+            }),
+            column_grants: merged(&self.column_grants, &diff.column_grants, users, |row| {
+                &row.user
+            }),
+            dynamic_grants: merged(&self.dynamic_grants, &diff.dynamic_grants, users, |row| {
+                &row.user
+            }),
             role_edges: diff.role_edges.clone(),
-            default_roles: merged(&self.default_roles, &diff.default_roles, users, |row| &row.user),
+            default_roles: merged(&self.default_roles, &diff.default_roles, users, |row| {
+                &row.user
+            }),
         }
     }
 }

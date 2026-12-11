@@ -21,11 +21,17 @@
 //! (encode ours, decode ours), which cannot detect a symmetric encoder/decoder
 //! divergence from TiDB.
 
-use tidb_tablecodec::table_key::{encode_index_seek_key, encode_row_key_with_handle, RecordHandle};
-use tidb_codec::{encode_hash_datum, encode_key};
-use tidb_rowcodec::{decode_row_to_datums, encode_row, ColumnInfo, DecodeRowOptions, RawRowValue, RowDecoder, ROW_FLAG_LARGE};
-use tidb_datatype::{BinaryJSON, BinaryLiteral, CoreTime, Datum, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, MysqlSet, SessionTimeZone, Time, TimeType};
 use tidb_charset::Collation;
+use tidb_codec::{encode_hash_datum, encode_key};
+use tidb_datatype::{
+    BinaryJSON, BinaryLiteral, CoreTime, Datum, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum,
+    MysqlSet, SessionTimeZone, Time, TimeType,
+};
+use tidb_rowcodec::{
+    decode_row_to_datums, encode_row, ColumnInfo, DecodeRowOptions, RawRowValue, RowDecoder,
+    ROW_FLAG_LARGE,
+};
+use tidb_tablecodec::table_key::{encode_index_seek_key, encode_row_key_with_handle, RecordHandle};
 
 const FIXTURE: &str =
     include_str!("../../../difftests/transaction-tests/fixtures/rowv2_vectors.hex");
@@ -186,10 +192,7 @@ fn fixed_width_column_kinds_match_go() {
         ),
         column(3, FieldType::new(FieldTypeCode::Double)),
         column(4, FieldType::new(FieldTypeCode::Double)),
-        column(
-            5,
-            FieldType::new(FieldTypeCode::Duration).with_decimal(0),
-        ),
+        column(5, FieldType::new(FieldTypeCode::Duration).with_decimal(0)),
         column(6, FieldType::new(FieldTypeCode::Datetime)),
         column(
             7,

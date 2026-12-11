@@ -35,10 +35,10 @@ use tidb_jemalloc as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
-use tidb_store_driver_txn::cluster_table_storage::{LockKeysOutcome, SessionTransaction};
 use tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority;
+use tidb_store_driver_txn::cluster_table_storage::{LockKeysOutcome, SessionTransaction};
 use tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol;
+use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const TABLE_ID: i64 = 528_492;
@@ -80,7 +80,11 @@ fn a_promoted_session_transaction_locks_fairly_when_the_switch_is_on() {
     );
 
     let outcome = transaction
-        .lock_keys(&mut new_lock_ctx(&transaction), vec![row_key(1)], Default::default())
+        .lock_keys(
+            &mut new_lock_ctx(&transaction),
+            vec![row_key(1)],
+            Default::default(),
+        )
         .expect("the first locking statement promotes the lazy pessimistic state");
     assert!(
         matches!(outcome, LockKeysOutcome::Locked { .. }),
@@ -105,7 +109,11 @@ fn a_promoted_session_transaction_stays_in_normal_mode_when_the_switch_is_off() 
         SessionTransaction::begin_pessimistic(opener, RPC_TIMEOUT, bootstrap_commit_protocol())
             .expect("a pessimistic transaction begins");
     let outcome = transaction
-        .lock_keys(&mut new_lock_ctx(&transaction), vec![row_key(2)], Default::default())
+        .lock_keys(
+            &mut new_lock_ctx(&transaction),
+            vec![row_key(2)],
+            Default::default(),
+        )
         .expect("the first locking statement promotes the lazy pessimistic state");
     assert!(matches!(outcome, LockKeysOutcome::Locked { .. }));
     assert!(

@@ -50,7 +50,11 @@ pub(crate) struct RegexpMatcher {
 impl RegexpMatcher {
     fn compile(pattern: Arc<str>, case_sensitive: bool) -> Result<Self, String> {
         let predicate = tidb_go_regexp::compile_predicate(&pattern, !case_sensitive, false, false)?;
-        Ok(Self { pattern, predicate, case_sensitive })
+        Ok(Self {
+            pattern,
+            predicate,
+            case_sensitive,
+        })
     }
 
     fn to_lower(&self) -> Self {
@@ -91,7 +95,11 @@ impl Matcher {
             Matcher::Glob(glob) if glob.folded => {
                 // Folding chooses the smallest rune in each orbit (lowercase for
                 // ASCII), so it cannot widen the UTF-8 spelling of this name.
-                if let GlobParts::Stars { prefix_end, suffix_start } = glob.parts {
+                if let GlobParts::Stars {
+                    prefix_end,
+                    suffix_start,
+                } = glob.parts
+                {
                     if name.len() < prefix_end + (glob.pattern.len() - suffix_start) {
                         return false;
                     }

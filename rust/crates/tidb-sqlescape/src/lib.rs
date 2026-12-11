@@ -582,10 +582,12 @@ fn escape_sql_impl(
             [byte] => buffer.push(*byte),
             literal => buffer.extend_from_slice(literal),
         }
-        let argument = arguments.get(argument_position).ok_or(EscapeError::MissingArgument {
-            position: argument_position + 1,
-            supplied: arguments.len(),
-        })?;
+        let argument = arguments
+            .get(argument_position)
+            .ok_or(EscapeError::MissingArgument {
+                position: argument_position + 1,
+                supplied: arguments.len(),
+            })?;
         argument_position += 1;
         if specifier == b'n' {
             let SqlArg::String(identifier) = argument else {
@@ -736,7 +738,10 @@ mod tests {
         expected.extend_from_slice(&[b'\t'; 129]);
         expected.extend_from_slice(b"\\Z','')");
         let list = [b"".as_slice(), &value, b""];
-        assert_eq!(escape_sql("values (%?)", &[SqlArg::Strings(&list)]).unwrap(), expected);
+        assert_eq!(
+            escape_sql("values (%?)", &[SqlArg::Strings(&list)]).unwrap(),
+            expected
+        );
     }
 
     #[test]
@@ -750,7 +755,10 @@ mod tests {
             (SqlArg::Strings(&[b"", b""]), "[ ]"),
             (SqlArg::Strings(&[b"a\xe2\x82", b"\xacb"]), "[a� �b]"),
             (SqlArg::Float32s(&[-0.0, f32::INFINITY]), "[-0 +Inf]"),
-            (SqlArg::Float64s(&[f64::NAN, f64::NEG_INFINITY]), "[NaN -Inf]"),
+            (
+                SqlArg::Float64s(&[f64::NAN, f64::NEG_INFINITY]),
+                "[NaN -Inf]",
+            ),
             (SqlArg::RawJson(b""), ""),
             (SqlArg::RawJson(br#"{"n":1}"#), r#"{"n":1}"#),
         ] {

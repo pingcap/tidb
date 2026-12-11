@@ -25,6 +25,9 @@ fn update_moves_the_row_between_partitions() {
         "the moved row lands in p1 beside 11"
     );
     // The moved row is addressable from its NEW partition only.
-    assert_eq!(rows(&mut session, "select a from t partition (p1)"), "11;15");
+    assert_eq!(
+        rows(&mut session, "select a from t partition (p1)"),
+        "11;15"
+    );
     assert_eq!(rows(&mut session, "select a from t partition (p0)"), "");
 }

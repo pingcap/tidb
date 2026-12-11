@@ -381,17 +381,20 @@ impl DataInDiskByChunks {
 /// Go `injectChunkInDiskRandomError`.
 fn inject_chunk_in_disk_random_error() -> Result<(), DiskError> {
     let mut result = Ok(());
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/util/chunk/ChunkInDiskError", |value| {
-        if value.bool() {
-            let rand_num = tidb_go_rand::int31n(10000);
-            if rand_num < 3 {
-                result = Err(DiskError::Message("random error is triggered"));
-            } else if rand_num < 6 {
-                let delay_time = tidb_go_rand::int31n(10) + 5;
-                std::thread::sleep(std::time::Duration::from_millis(delay_time as u64));
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/util/chunk/ChunkInDiskError",
+        |value| {
+            if value.bool() {
+                let rand_num = tidb_go_rand::int31n(10000);
+                if rand_num < 3 {
+                    result = Err(DiskError::Message("random error is triggered"));
+                } else if rand_num < 6 {
+                    let delay_time = tidb_go_rand::int31n(10) + 5;
+                    std::thread::sleep(std::time::Duration::from_millis(delay_time as u64));
+                }
             }
-        }
-    });
+        },
+    );
     result
 }
 

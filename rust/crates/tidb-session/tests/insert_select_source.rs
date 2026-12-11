@@ -15,7 +15,9 @@ fn insert_select_with_computed_projection() {
     // The WHERE filters row 3 out.
     assert_eq!(tk.affected_rows(), 2);
 
-    tk.must_query("select a from dst order by a").check(["11", "12"]);
+    tk.must_query("select a from dst order by a")
+        .check(["11", "12"]);
     // 'one!' stored.
-    tk.must_query("select b from dst order by a limit 1").check(["one!"]);
+    tk.must_query("select b from dst order by a limit 1")
+        .check(["one!"]);
 }

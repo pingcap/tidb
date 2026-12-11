@@ -146,7 +146,9 @@ impl MainFlags {
                 .or_else(|| argument.strip_prefix('-'))
                 .filter(|_| argument.len() > 1)
             else {
-                flags.args = std::iter::once(argument.clone()).chain(queue.cloned()).collect();
+                flags.args = std::iter::once(argument.clone())
+                    .chain(queue.cloned())
+                    .collect();
                 break;
             };
             let (name, inline) = match stripped.split_once('=') {
@@ -544,7 +546,11 @@ mod tests {
         let mut cfg = Config::default();
         override_config(&mut cfg, &wildcard).unwrap();
         let local_ip = tidb_util::misc::get_local_ip();
-        let expected = if local_ip.is_empty() { "0.0.0.0".to_owned() } else { local_ip };
+        let expected = if local_ip.is_empty() {
+            "0.0.0.0".to_owned()
+        } else {
+            local_ip
+        };
         assert_eq!(cfg.advertise_address, expected);
         let host = MainFlags::parse(&["--host=127.0.0.1".to_owned()]).unwrap();
         let mut cfg = Config::default();
@@ -574,12 +580,14 @@ mod tests {
     /// value with characters outside its set.
     #[test]
     fn override_config_applies_the_checked_service_scope() {
-        let flags = MainFlags::parse(&["--tidb-service-scope=Background".to_owned()]).expect("parses");
+        let flags =
+            MainFlags::parse(&["--tidb-service-scope=Background".to_owned()]).expect("parses");
         let mut cfg = Config::default();
         override_config(&mut cfg, &flags).expect("the override applies");
         assert_eq!(cfg.instance.tidb_service_scope, "Background");
 
-        let flags = MainFlags::parse(&["--tidb-service-scope=bad scope".to_owned()]).expect("parses");
+        let flags =
+            MainFlags::parse(&["--tidb-service-scope=bad scope".to_owned()]).expect("parses");
         assert!(override_config(&mut Config::default(), &flags).is_err());
     }
 

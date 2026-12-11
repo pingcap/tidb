@@ -24,7 +24,9 @@ fn rows(session: &mut Session, sql: &str) -> String {
 }
 
 fn setup(session: &mut Session) {
-    session.run("create table t (a int primary key, tm time)").unwrap();
+    session
+        .run("create table t (a int primary key, tm time)")
+        .unwrap();
 }
 
 #[test]
@@ -33,7 +35,9 @@ fn time_boundary_writes() {
     setup(&mut session);
 
     // The maximum TIME literal stores.
-    session.run("insert into t values (1, '838:59:59')").unwrap();
+    session
+        .run("insert into t values (1, '838:59:59')")
+        .unwrap();
     assert_eq!(rows(&mut session, "select tm from t"), "838:59:59");
 
     // An over-long value is refused under strict mode with Go's 1292.
@@ -48,6 +52,11 @@ fn time_boundary_writes() {
     );
 
     // Negative durations store.
-    session.run("insert into t values (3, '-100:00:00')").unwrap();
-    assert_eq!(rows(&mut session, "select tm from t where a = 3"), "-100:00:00");
+    session
+        .run("insert into t values (3, '-100:00:00')")
+        .unwrap();
+    assert_eq!(
+        rows(&mut session, "select tm from t where a = 3"),
+        "-100:00:00"
+    );
 }

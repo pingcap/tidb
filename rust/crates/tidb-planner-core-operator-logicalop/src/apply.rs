@@ -57,10 +57,10 @@ use tidb_expr::column::{Column, CorrelatedColumn};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 
-use tidb_planner_core_base::LogicalJoinType;
 use crate::join::LogicalJoin;
 use crate::selection::SELECTION_FACTOR;
 use crate::{BaseLogicalPlan, LogicalPlan};
+use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_property::stats_info::StatsInfo;
 
 /// Go `logicalop.LogicalApply` (`logical_apply.go:37`).

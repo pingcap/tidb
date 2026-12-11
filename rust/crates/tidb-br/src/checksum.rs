@@ -22,9 +22,9 @@ use std::sync::Arc;
 use prost::Message;
 use tidb_distsql::RequestBuilder;
 use tidb_gocontext::Context;
+use tidb_kv::TransportRequest;
 use tidb_model::{IndexInfo, SchemaState, TableInfo};
 use tidb_proto::tipb;
-use tidb_kv::TransportRequest;
 
 use crate::errors::{self, Result};
 use crate::utils::backoff::new_checksum_backoff_strategy;

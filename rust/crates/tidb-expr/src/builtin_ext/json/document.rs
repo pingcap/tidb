@@ -24,7 +24,9 @@ use std::borrow::Cow;
 use super::modify::{binary_json_error, json_document, parse_json_path};
 use crate::coerce::coerce_str;
 use crate::{Datum, EvalError, JsonError};
-use tidb_datatype::{BinaryJSON, BinaryJSONError, EncodedJSONSelection, EvalType, FieldType, JSONPathExpression};
+use tidb_datatype::{
+    BinaryJSON, BinaryJSONError, EncodedJSONSelection, EvalType, FieldType, JSONPathExpression,
+};
 
 /// The document argument, or `None` for SQL NULL.
 fn document<'a>(
@@ -55,7 +57,9 @@ fn document_path(value: &Datum) -> Result<Option<JSONPathExpression>, EvalError>
     if let Some(bytes) = bytes {
         return parse_json_path(&String::from_utf8_lossy(bytes)).map(Some);
     }
-    coerce_str(value)?.map(|path| parse_json_path(&path)).transpose()
+    coerce_str(value)?
+        .map(|path| parse_json_path(&path))
+        .transpose()
 }
 
 fn exact_document_path(value: &Datum) -> Result<Option<JSONPathExpression>, EvalError> {
@@ -134,9 +138,18 @@ pub(crate) fn json_extract_row(
             return match source {
                 DocumentSource::Document(document) => Ok(Some(document.into_owned())),
                 DocumentSource::Packed(cell) => {
-                    let (&type_code, value) = cell.split_first().ok_or_else(|| binary_json_error(BinaryJSONError::InvalidBinary))?;
+                    let (&type_code, value) = cell
+                        .split_first()
+                        .ok_or_else(|| binary_json_error(BinaryJSONError::InvalidBinary))?;
                     Ok(Some(extracted_cell(
-                        row, arg, cell, EncodedJSONSelection::Borrowed { type_code, value, root: true },
+                        row,
+                        arg,
+                        cell,
+                        EncodedJSONSelection::Borrowed {
+                            type_code,
+                            value,
+                            root: true,
+                        },
                     )))
                 }
             };
@@ -146,8 +159,9 @@ pub(crate) fn json_extract_row(
         let mut parsed = Vec::with_capacity(paths.len());
         for path in paths {
             let literal = match path {
-                Expression::Constant(constant) => constant.literal_value()
-                    .filter(|value| matches!(value, Datum::Null | Datum::String(_) | Datum::Bytes(_))),
+                Expression::Constant(constant) => constant.literal_value().filter(|value| {
+                    matches!(value, Datum::Null | Datum::String(_) | Datum::Bytes(_))
+                }),
                 _ => None,
             };
             let parsed_path = if let Some(value) = literal {
@@ -164,9 +178,9 @@ pub(crate) fn json_extract_row(
     };
     let cached;
     let parsed;
-    let paths = if paths.iter().all(|path| {
-        matches!(path, Expression::Constant(constant) if constant.literal_value().is_some())
-    }) {
+    let paths = if paths.iter().all(
+        |path| matches!(path, Expression::Constant(constant) if constant.literal_value().is_some()),
+    ) {
         cached = cache.get_or_init_cache(ctx.context_id(), parse)?;
         cached.as_deref()
     } else {
@@ -177,10 +191,12 @@ pub(crate) fn json_extract_row(
         return Ok(None);
     };
     match source {
-        DocumentSource::Document(document) => document.extract_for_sql(paths)
-            .map_err(binary_json_error),
+        DocumentSource::Document(document) => {
+            document.extract_for_sql(paths).map_err(binary_json_error)
+        }
         DocumentSource::Packed(cell) => {
-            let selected = BinaryJSON::extract_encoded_for_sql(cell, paths).map_err(binary_json_error)?;
+            let selected =
+                BinaryJSON::extract_encoded_for_sql(cell, paths).map_err(binary_json_error)?;
             Ok(selected.map(|selected| extracted_cell(row, arg, cell, selected)))
         }
     }
@@ -193,14 +209,18 @@ fn extracted_cell(
     selected: EncodedJSONSelection<'_>,
 ) -> BinaryJSON {
     let (type_code, value) = match selected {
-        EncodedJSONSelection::Borrowed { type_code, value, .. } => (type_code, value),
+        EncodedJSONSelection::Borrowed {
+            type_code, value, ..
+        } => (type_code, value),
         EncodedJSONSelection::Owned(value) => return value,
     };
     if value.len() >= tidb_chunk::column::Column::MIN_RETAINED_CELL_BYTES {
         if let crate::expression::Expression::Column(column) = arg {
             let index = column.index as usize;
             let start = value.as_ptr().addr() - cell.as_ptr().addr();
-            if let Some((bytes, layout)) = row.try_retain_json_slice(index, start..start + value.len()) {
+            if let Some((bytes, layout)) =
+                row.try_retain_json_slice(index, start..start + value.len())
+            {
                 return BinaryJSON::from_shared_parts(type_code, bytes)
                     .with_known_layout(selected.layout(layout));
             }
@@ -239,7 +259,8 @@ pub(super) fn json_length(
         },
         None => None,
     };
-    document.get_length(path.as_ref())
+    document
+        .get_length(path.as_ref())
         .map(|count| count.map_or(Datum::Null, |count| Datum::Int(count as i64)))
         .map_err(binary_json_error)
 }
@@ -261,7 +282,8 @@ pub(super) fn json_keys(
         },
         None => None,
     };
-    document.get_keys(path.as_ref())
+    document
+        .get_keys(path.as_ref())
         .map(|keys| keys.map_or(Datum::Null, Datum::Json))
         .map_err(binary_json_error)
 }
@@ -280,7 +302,9 @@ pub(crate) fn json_contains_path_row(
     use crate::scalar_function::borrow_string_argument;
 
     let [arg, mode, paths @ ..] = args else {
-        return Err(EvalError::Unsupported("missing JSON_CONTAINS_PATH argument"));
+        return Err(EvalError::Unsupported(
+            "missing JSON_CONTAINS_PATH argument",
+        ));
     };
     let value;
     let source = if let Some(cell) = packed_document(arg, row) {
@@ -293,7 +317,8 @@ pub(crate) fn json_contains_path_row(
         DocumentSource::Document(document)
     };
     let string = |arg| {
-        literal_string(arg).or_else(|| borrow_string_argument(arg, row).map(|(bytes, _)| Some(bytes)))
+        literal_string(arg)
+            .or_else(|| borrow_string_argument(arg, row).map(|(bytes, _)| Some(bytes)))
     };
     let one = match string(mode) {
         Some(Some(mode)) => Some(contains_path_mode(mode)?),
@@ -323,7 +348,8 @@ pub(crate) fn json_contains_path_row(
         contains = match &source {
             DocumentSource::Packed(cell) => BinaryJSON::encoded_path_exists_for_sql(cell, &path),
             DocumentSource::Document(document) => document.path_exists_for_sql(&path),
-        }.map_err(binary_json_error)?;
+        }
+        .map_err(binary_json_error)?;
         if contains == one {
             break;
         }
@@ -337,11 +363,9 @@ pub(crate) fn json_keys_row(
     row: tidb_chunk::row::Row<'_>,
     cache: &crate::builtin_ext::BuiltinFuncCache<Option<Vec<JSONPathExpression>>>,
 ) -> Result<Datum, EvalError> {
-    json_metadata_row(args, ctx, row, cache, |source, path| {
-        match source {
-            DocumentSource::Packed(cell) => BinaryJSON::get_encoded_keys(cell, path),
-            DocumentSource::Document(document) => document.get_keys(path),
-        }
+    json_metadata_row(args, ctx, row, cache, |source, path| match source {
+        DocumentSource::Packed(cell) => BinaryJSON::get_encoded_keys(cell, path),
+        DocumentSource::Document(document) => document.get_keys(path),
     })
     .map(|keys| keys.map_or(Datum::Null, Datum::Json))
 }
@@ -355,14 +379,14 @@ pub(crate) fn json_length_row(
 ) -> Result<Option<usize>, EvalError> {
     if let [arg] = args {
         if let Some(cell) = packed_document(arg, row) {
-            return BinaryJSON::encoded_root_count(cell).map(Some).map_err(binary_json_error);
+            return BinaryJSON::encoded_root_count(cell)
+                .map(Some)
+                .map_err(binary_json_error);
         }
     }
-    json_metadata_row(args, ctx, row, cache, |source, path| {
-        match source {
-            DocumentSource::Packed(cell) => BinaryJSON::get_encoded_length(cell, path),
-            DocumentSource::Document(document) => document.get_length(path),
-        }
+    json_metadata_row(args, ctx, row, cache, |source, path| match source {
+        DocumentSource::Packed(cell) => BinaryJSON::get_encoded_length(cell, path),
+        DocumentSource::Document(document) => document.get_length(path),
     })
 }
 
@@ -386,7 +410,10 @@ fn json_metadata_row<T>(
     ctx: &dyn crate::Columns,
     row: tidb_chunk::row::Row<'_>,
     cache: &crate::builtin_ext::BuiltinFuncCache<Option<Vec<JSONPathExpression>>>,
-    read: impl FnOnce(DocumentSource<'_>, Option<&JSONPathExpression>) -> Result<Option<T>, BinaryJSONError>,
+    read: impl FnOnce(
+        DocumentSource<'_>,
+        Option<&JSONPathExpression>,
+    ) -> Result<Option<T>, BinaryJSONError>,
 ) -> Result<Option<T>, EvalError> {
     use crate::expression::Expression;
 
@@ -469,10 +496,9 @@ pub(super) fn json_pretty(
     let Some(document) = document(vals, arg_types)? else {
         return Ok(Datum::Null);
     };
-    Ok(Datum::new_string_datum(tidb_datatype::json_scanner::indent(
-        &document.to_string(),
-        "  ",
-    )))
+    Ok(Datum::new_string_datum(
+        tidb_datatype::json_scanner::indent(&document.to_string(), "  "),
+    ))
 }
 
 #[cfg(test)]
@@ -557,14 +583,18 @@ mod tests {
         let value = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_STRING, [1, 0xff]);
         assert!(value.element_depth().is_err());
         assert_eq!(
-            eval_builtin_func("JSON_DEPTH", &[Datum::Json(value)]).unwrap().unwrap(),
+            eval_builtin_func("JSON_DEPTH", &[Datum::Json(value)])
+                .unwrap()
+                .unwrap(),
             Datum::Int(1),
         );
 
         let truncated = BinaryJSON::from_encoded_parts(JSON_TYPE_CODE_STRING, [3, b'a']);
         assert!(truncated.element_depth().is_err());
         assert_eq!(
-            eval_builtin_func("JSON_DEPTH", &[Datum::Json(truncated)]).unwrap().unwrap(),
+            eval_builtin_func("JSON_DEPTH", &[Datum::Json(truncated)])
+                .unwrap()
+                .unwrap(),
             Datum::Int(1),
         );
 
@@ -573,7 +603,11 @@ mod tests {
         let length = bytes.len();
         bytes[length - 2] = 3;
         let truncated_child = BinaryJSON::from_encoded_parts(array.type_code(), bytes);
-        assert!(eval_builtin_func("JSON_DEPTH", &[Datum::Json(truncated_child)]).unwrap().is_err());
+        assert!(
+            eval_builtin_func("JSON_DEPTH", &[Datum::Json(truncated_child)])
+                .unwrap()
+                .is_err()
+        );
     }
 
     #[test]

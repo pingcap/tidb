@@ -33,7 +33,11 @@ fn lastval_setval_and_arity() {
     session.run("create sequence seq").unwrap();
 
     assert_eq!(one(&mut session, "select nextval(seq)"), "1");
-    assert_eq!(one(&mut session, "select lastval(seq)"), "1", "the last allocated value");
+    assert_eq!(
+        one(&mut session, "select lastval(seq)"),
+        "1",
+        "the last allocated value"
+    );
 
     // A forward SETVAL reports the new value...
     assert_eq!(one(&mut session, "select setval(seq, 100)"), "100");

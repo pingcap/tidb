@@ -1,9 +1,9 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ddl/ingest/integration_test.go`, through Go's mock-backend boundary.
-use crate::support::testkit::{TestKit, serial};
+use crate::support::testkit::{serial, TestKit};
 use std::sync::{
-    Arc,
     atomic::{AtomicUsize, Ordering},
+    Arc,
 };
 struct MockBackendGuard {
     _guard: tidb_failpoint::Guard,
@@ -293,9 +293,14 @@ fn test_ingest_error() {
         tk.must_exec("drop table if exists t;");
         tk.must_exec("create table t (a int primary key, b int);");
         for i in 0..4 {
-            tk.must_exec(&format!("insert into t values ({}, {});", i * 10000, i * 10000));
+            tk.must_exec(&format!(
+                "insert into t values ({}, {});",
+                i * 10000,
+                i * 10000
+            ));
         }
-        tk.must_query("split table t between (0) and (50000) regions 5;").check(["4 1"]);
+        tk.must_query("split table t between (0) and (50000) regions 5;")
+            .check(["4 1"]);
         let fp = crate::support::testkit::enable_failpoint(failpoint, "1*return");
         tk.must_exec("alter table t add index idx(a);");
         drop(fp);
@@ -332,7 +337,8 @@ fn test_add_index_ingest_cancel() {
                 && job.schema_state == tidb_model::SchemaState::WRITE_REORGANIZATION
             {
                 let mut tk2 = tk2.lock().unwrap();
-                let tidb_infoschema::TableEntry::Kv(table) = tk2.get_table_by_name("test", "t") else {
+                let tidb_infoschema::TableEntry::Kv(table) = tk2.get_table_by_name("test", "t")
+                else {
                     return;
                 };
                 let running = table.meta().read().indices.iter_deref().any(|index| {
@@ -365,7 +371,11 @@ fn test_add_index_get_chunk_cancel() {
     let _backend = inject_mock_backend_ctx();
     tk.must_exec("create table t (a int primary key, b int);");
     for i in 0..100 {
-        tk.must_exec(&format!("insert into t values ({}, {});", i * 10000, i * 10000));
+        tk.must_exec(&format!(
+            "insert into t values ({}, {});",
+            i * 10000,
+            i * 10000
+        ));
     }
     tk.must_exec("split table t between (0) and (1000000) regions 10;");
     let job_id = Arc::new(std::sync::atomic::AtomicI64::new(0));
@@ -374,7 +384,9 @@ fn test_add_index_get_chunk_cancel() {
         "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
         move |arg| {
             let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-            if recorded.load(Ordering::SeqCst) == 0 && job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX {
+            if recorded.load(Ordering::SeqCst) == 0
+                && job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX
+            {
                 recorded.store(job.id, Ordering::SeqCst);
             }
         },
@@ -386,9 +398,10 @@ fn test_add_index_get_chunk_cancel() {
         "github.com/pingcap/tidb/pkg/ddl/beforeGetChunk",
         move |_| {
             if !seen.swap(true, Ordering::SeqCst) {
-                tk2.lock()
-                    .unwrap()
-                    .must_exec(&format!("admin cancel ddl jobs {}", job_id.load(Ordering::SeqCst)));
+                tk2.lock().unwrap().must_exec(&format!(
+                    "admin cancel ddl jobs {}",
+                    job_id.load(Ordering::SeqCst)
+                ));
             }
         },
     );
@@ -396,7 +409,6 @@ fn test_add_index_get_chunk_cancel() {
     assert!(cancelled.load(Ordering::SeqCst));
     tk.must_exec("admin check table t;");
 }
-
 
 /// Go `TestAddIndexCancelOnNoneState`.
 #[test]
@@ -412,7 +424,9 @@ fn test_add_index_cancel_on_none_state() {
         "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
         move |arg| {
             let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-            if job.schema_state == tidb_model::SchemaState::NONE && first.swap(false, Ordering::SeqCst) {
+            if job.schema_state == tidb_model::SchemaState::NONE
+                && first.swap(false, Ordering::SeqCst)
+            {
                 assert!(tk_cancel
                     .lock()
                     .unwrap()
@@ -424,7 +438,6 @@ fn test_add_index_cancel_on_none_state() {
     tk.must_get_err_code("alter table t add index idx1(c1)", 8214);
     assert_eq!(lit_disk_root_count(), 0);
 }
-
 
 /// Go `TestAddIndexValidateRangesFailed`: two invalid region splits, then a
 /// valid one, with `loadTableRanges` not retrying.
@@ -452,8 +465,11 @@ fn test_add_index_validate_ranges_failed() {
 }
 
 /// The three reorg modes of Go's modify-column ingest cases.
-const MODIFY_COLUMN_CASES: [(&str, &str, &str); 3] =
-    [("txn", "off", "off"), ("local ingest", "off", "on"), ("dxf ingest", "on", "on")];
+const MODIFY_COLUMN_CASES: [(&str, &str, &str); 3] = [
+    ("txn", "off", "off"),
+    ("local ingest", "off", "on"),
+    ("dxf ingest", "on", "on"),
+];
 
 /// Go `TestModifyColumnWithMultipleIndex`.
 #[test]
@@ -475,8 +491,12 @@ fn test_modify_column_with_multiple_index() {
 		KEY idx4 (a,b,c)
 	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin";
     for (case_name, enable_dist_task, enable_fast_reorg) in MODIFY_COLUMN_CASES {
-        tk.must_exec(&format!("set global tidb_enable_dist_task = {enable_dist_task};"));
-        tk.must_exec(&format!("set global tidb_ddl_enable_fast_reorg = {enable_fast_reorg};"));
+        tk.must_exec(&format!(
+            "set global tidb_enable_dist_task = {enable_dist_task};"
+        ));
+        tk.must_exec(&format!(
+            "set global tidb_ddl_enable_fast_reorg = {enable_fast_reorg};"
+        ));
         tk.must_exec("DROP TABLE IF EXISTS t");
         tk.must_exec(create_table_sql);
         tk.must_exec("insert into t values(19,1,1),(17,2,2)");
@@ -500,8 +520,12 @@ fn test_modify_column_with_index_with_default_value() {
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
     for (case_name, enable_dist_task, enable_fast_reorg) in MODIFY_COLUMN_CASES {
-        tk.must_exec(&format!("set global tidb_enable_dist_task = {enable_dist_task};"));
-        tk.must_exec(&format!("set global tidb_ddl_enable_fast_reorg = {enable_fast_reorg};"));
+        tk.must_exec(&format!(
+            "set global tidb_enable_dist_task = {enable_dist_task};"
+        ));
+        tk.must_exec(&format!(
+            "set global tidb_ddl_enable_fast_reorg = {enable_fast_reorg};"
+        ));
         for sql in [
             "drop table if exists t1",
             "create table t1 (c int(10), c1 datetime default (date_format(now(),'%Y-%m-%d')));",
@@ -532,7 +556,9 @@ fn test_multi_schema_add_index_merge() {
     struct ResetHook;
     impl Drop for ResetHook {
         fn drop(&mut self) {
-            *tidb_ddl_ingest::mock::MOCK_EXEC_AFTER_WRITE_ROW.lock().unwrap() = None;
+            *tidb_ddl_ingest::mock::MOCK_EXEC_AFTER_WRITE_ROW
+                .lock()
+                .unwrap() = None;
         }
     }
     let _serial = serial();
@@ -551,12 +577,17 @@ fn test_multi_schema_add_index_merge() {
         let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let tk2_err = Arc::new(std::sync::Mutex::new(None));
         let (hook_first, hook_err, hook_tk2) = (first.clone(), tk2_err.clone(), tk2.clone());
-        *tidb_ddl_ingest::mock::MOCK_EXEC_AFTER_WRITE_ROW.lock().unwrap() = Some(Box::new(move || {
+        *tidb_ddl_ingest::mock::MOCK_EXEC_AFTER_WRITE_ROW
+            .lock()
+            .unwrap() = Some(Box::new(move || {
             if !hook_first.swap(false, Ordering::SeqCst) {
                 return;
             }
-            *hook_err.lock().unwrap() =
-                hook_tk2.lock().unwrap().exec("insert into t values (4, 4), (5, 5);").err();
+            *hook_err.lock().unwrap() = hook_tk2
+                .lock()
+                .unwrap()
+                .exec("insert into t values (4, 4), (5, 5);")
+                .err();
         }));
         tk.must_exec("alter table t add index idx1(a), add index idx2(b);");
         assert!(!first.load(Ordering::SeqCst));
@@ -603,7 +634,10 @@ fn test_checkpoint_instance_addr_validation() {
         move |_| seen.store(true, Ordering::SeqCst),
     );
     tk.must_exec("alter table t add index idx(b);");
-    assert!(exercised.load(Ordering::SeqCst), "checkpoint mechanism should have been exercised during add index");
+    assert!(
+        exercised.load(Ordering::SeqCst),
+        "checkpoint mechanism should have been exercised during add index"
+    );
     tk.must_exec("admin check table t;");
 }
 
@@ -646,12 +680,19 @@ fn test_index_change_with_modify_column() {
         },
     );
     tk.must_exec("alter table t add index idx(c);");
-    handle.lock().unwrap().take().expect("the modify column ran").join().unwrap();
+    handle
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the modify column ran")
+        .join()
+        .unwrap();
     // Go master 307fb3d6ead: the indexed collation change reorganizes.
     if let Some(error) = check_err.lock().unwrap().take() {
         panic!("the modify column fails: {error}");
     }
-    tk.must_query("select c from t force index (idx) where c = 'AA'").check(["aa"]);
+    tk.must_query("select c from t force index (idx) where c = 'AA'")
+        .check(["aa"]);
     tk.must_exec("admin check table t");
     tk.must_exec("delete from t;");
 }
@@ -679,16 +720,25 @@ fn test_add_global_index_in_ingest_with_update() {
             if job.state != tidb_model::JobState::SYNCED {
                 let mut tk2 = tk2.lock().unwrap();
                 let tmp = i.fetch_add(1, Ordering::SeqCst) + 1;
-                assert!(tk2.exec(&format!("insert into test.t values ({tmp}, {tmp})")).is_ok());
                 assert!(tk2
-                    .exec(&format!("update test.t set b = b + 20, a = b where b = {}", tmp - 1))
+                    .exec(&format!("insert into test.t values ({tmp}, {tmp})"))
+                    .is_ok());
+                assert!(tk2
+                    .exec(&format!(
+                        "update test.t set b = b + 20, a = b where b = {}",
+                        tmp - 1
+                    ))
                     .is_ok());
             }
         },
     );
     tk.must_exec("alter table t add unique index idx(b) global");
-    let rs_global_index = tk.must_query("select *,_tidb_rowid from t use index(idx)").sort();
-    let rs_table = tk.must_query("select *,_tidb_rowid from t use index()").sort();
+    let rs_global_index = tk
+        .must_query("select *,_tidb_rowid from t use index(idx)")
+        .sort();
+    let rs_table = tk
+        .must_query("select *,_tidb_rowid from t use index()")
+        .sort();
     assert_eq!(rs_global_index.rows(), rs_table.rows());
 }
 
@@ -713,7 +763,10 @@ fn test_add_index_ingest_partition_checkpoint() {
     let _delivery = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/beforeDeliveryJob",
         move |arg| {
-            recorded.store(arg.downcast_mut::<tidb_model::Job>().unwrap().id, Ordering::SeqCst);
+            recorded.store(
+                arg.downcast_mut::<tidb_model::Job>().unwrap().id,
+                Ordering::SeqCst,
+            );
         },
     );
     let row_cnt = Arc::new(AtomicUsize::new(0));
@@ -726,8 +779,12 @@ fn test_add_index_ingest_partition_checkpoint() {
                 let mut tk2 = tk2.lock().unwrap();
                 tk2.must_exec("use test");
                 let job_id = job_id.load(Ordering::SeqCst);
-                tk2.must_exec(&format!("update mysql.tidb_ddl_job set processing = 0 where job_id = {job_id}"));
-                tk2.must_exec(&format!("update mysql.tidb_ddl_job set processing = 1 where job_id = {job_id}"));
+                tk2.must_exec(&format!(
+                    "update mysql.tidb_ddl_job set processing = 0 where job_id = {job_id}"
+                ));
+                tk2.must_exec(&format!(
+                    "update mysql.tidb_ddl_job set processing = 1 where job_id = {job_id}"
+                ));
             }
         },
     );
@@ -736,7 +793,6 @@ fn test_add_index_ingest_partition_checkpoint() {
     assert_eq!(row_cnt.load(Ordering::SeqCst), 20);
     tk.must_exec("admin check table t;");
 }
-
 
 /// Go `TestAddIndexIngestJobWriteConflict`: a write conflict on the job row
 /// after the backfill must not rerun the whole backfill.
@@ -763,8 +819,14 @@ fn test_add_index_ingest_job_write_conflict() {
                 let mut tk2 = tk2.lock().unwrap();
                 tk2.must_exec("use test");
                 // Simulate write-conflict on ddl job table.
-                tk2.must_exec(&format!("update mysql.tidb_ddl_job set processing = 0 where job_id = {}", job.id));
-                tk2.must_exec(&format!("update mysql.tidb_ddl_job set processing = 1 where job_id = {}", job.id));
+                tk2.must_exec(&format!(
+                    "update mysql.tidb_ddl_job set processing = 0 where job_id = {}",
+                    job.id
+                ));
+                tk2.must_exec(&format!(
+                    "update mysql.tidb_ddl_job set processing = 1 where job_id = {}",
+                    job.id
+                ));
                 seen.store(true, Ordering::SeqCst);
             }
         },
@@ -797,10 +859,12 @@ fn test_checkpoint_physical_id_validation() {
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
     tk.must_exec("set global tidb_enable_dist_task = 0;");
-    tk.must_exec("create table t (
+    tk.must_exec(
+        "create table t (
 		a int primary key,
 		b int
-	) partition by hash(a) partitions 4;");
+	) partition by hash(a) partitions 4;",
+    );
     for i in 0..20 {
         tk.must_exec(&format!("insert into t values ({i}, {i});"));
     }
@@ -808,8 +872,11 @@ fn test_checkpoint_physical_id_validation() {
         "select TIDB_PARTITION_ID from information_schema.partitions where table_schema='test' and table_name='t';",
     );
     assert_eq!(partition_rows.rows().len(), 4);
-    let valid_part_ids: std::collections::HashSet<i64> =
-        partition_rows.rows().iter().map(|row| row[0].parse().unwrap()).collect();
+    let valid_part_ids: std::collections::HashSet<i64> = partition_rows
+        .rows()
+        .iter()
+        .map(|row| row[0].parse().unwrap())
+        .collect();
     let observed = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let seen = observed.clone();
     let tk2 = std::sync::Mutex::new(tk.new_tk());
@@ -819,14 +886,14 @@ fn test_checkpoint_physical_id_validation() {
             if seen.load(Ordering::SeqCst) != 0 {
                 return;
             }
-            let rows = tk2
-                .lock()
-                .unwrap()
-                .must_query("select reorg_meta from mysql.tidb_ddl_reorg where ele_type = '_idx_' limit 1;");
+            let rows = tk2.lock().unwrap().must_query(
+                "select reorg_meta from mysql.tidb_ddl_reorg where ele_type = '_idx_' limit 1;",
+            );
             let Some(raw) = rows.rows().first().map(|row| row[0].clone()) else {
                 return;
             };
-            let Ok(meta) = serde_json::from_str::<tidb_ddl_ingest::checkpoint::JobReorgMeta>(&raw) else {
+            let Ok(meta) = serde_json::from_str::<tidb_ddl_ingest::checkpoint::JobReorgMeta>(&raw)
+            else {
                 return;
             };
             if let Some(checkpoint) = meta.reorg_checkpoint {
@@ -839,8 +906,14 @@ fn test_checkpoint_physical_id_validation() {
     tk.must_exec("alter table t add index idx(b);");
     tk.must_exec("admin check table t;");
     let physical_id = observed.load(Ordering::SeqCst);
-    assert_ne!(physical_id, 0, "should have observed physical_id in checkpoint");
-    assert!(valid_part_ids.contains(&physical_id), "physical_id {physical_id} should be a valid partition ID");
+    assert_ne!(
+        physical_id, 0,
+        "should have observed physical_id in checkpoint"
+    );
+    assert!(
+        valid_part_ids.contains(&physical_id),
+        "physical_id {physical_id} should be a valid partition ID"
+    );
 }
 
 /// Go `TestAddGlobalIndexInIngest`: rows written while each chunk is
@@ -863,28 +936,56 @@ fn test_add_global_index_in_ingest() {
         "github.com/pingcap/tidb/pkg/ddl/writeLocalExec",
         move |_| {
             let tmp = i.fetch_add(1, Ordering::SeqCst) + 1;
-            assert!(tk2.lock().unwrap().exec(&format!("insert into test.t values ({tmp}, {tmp})")).is_ok());
+            assert!(tk2
+                .lock()
+                .unwrap()
+                .exec(&format!("insert into test.t values ({tmp}, {tmp})"))
+                .is_ok());
         },
     );
     let mut check = |tk: &mut TestKit, alter: &str, first: &str, second: &str| -> usize {
         tk.must_exec(alter);
-        let rs_first = tk.must_query(&format!("select * from t use index({first})")).sort();
+        let rs_first = tk
+            .must_query(&format!("select * from t use index({first})"))
+            .sort();
         let rs_table = tk.must_query("select * from t use index()").sort();
-        let rs_second = tk.must_query(&format!("select * from t use index({second})")).sort();
+        let rs_second = tk
+            .must_query(&format!("select * from t use index({second})"))
+            .sort();
         assert_eq!(rs_first.rows(), rs_table.rows(), "{alter}");
         assert_eq!(rs_first.rows(), rs_second.rows(), "{alter}");
         rs_first.rows().len()
     };
-    let num = check(&mut tk, "alter table t add index idx_1(b), add unique index idx_2(b) global", "idx_2", "idx_1");
+    let num = check(
+        &mut tk,
+        "alter table t add index idx_1(b), add unique index idx_2(b) global",
+        "idx_2",
+        "idx_1",
+    );
     assert!(num > 3);
     // for indexes have different columns
-    let global = check(&mut tk, "alter table t add index idx_3(a), add unique index idx_4(b) global", "idx_4", "idx_3");
+    let global = check(
+        &mut tk,
+        "alter table t add index idx_3(a), add unique index idx_4(b) global",
+        "idx_4",
+        "idx_3",
+    );
     assert!(global > num);
     // for all global indexes
-    let all_global = check(&mut tk, "alter table t add unique index idx_5(b) global, add unique index idx_6(b) global", "idx_6", "idx_5");
+    let all_global = check(
+        &mut tk,
+        "alter table t add unique index idx_5(b) global, add unique index idx_6(b) global",
+        "idx_6",
+        "idx_5",
+    );
     assert!(all_global > global);
     // for non-unique global indexes
-    let non_unique = check(&mut tk, "alter table t add index idx_7(b) global, add index idx_8(b) global", "idx_7", "idx_8");
+    let non_unique = check(
+        &mut tk,
+        "alter table t add index idx_7(b) global, add index idx_8(b) global",
+        "idx_7",
+        "idx_8",
+    );
     assert!(non_unique > global);
 }
 
@@ -910,8 +1011,12 @@ fn test_add_index_duplicate_message() {
         "github.com/pingcap/tidb/pkg/ddl/ingest/afterMockWriterWriteRow",
         move |_| {
             once.call_once(|| {
-                *recorded.lock().unwrap() =
-                    Some(tk1.lock().unwrap().exec("insert into t values (2, 1, 2);").err());
+                *recorded.lock().unwrap() = Some(
+                    tk1.lock()
+                        .unwrap()
+                        .exec("insert into t values (2, 1, 2);")
+                        .err(),
+                );
             });
         },
     );
@@ -952,7 +1057,8 @@ fn test_add_index_with_empty_partitions() {
     let _backend = inject_mock_backend_ctx();
     tk.must_exec("set global tidb_enable_dist_task = 0;");
     // Create partitioned table with empty partitions (p1, p3 are empty)
-    tk.must_exec("create table t (
+    tk.must_exec(
+        "create table t (
 		a int primary key,
 		b int
 	) partition by range(a) (
@@ -960,7 +1066,8 @@ fn test_add_index_with_empty_partitions() {
 		partition p1 values less than (200),
 		partition p2 values less than (300),
 		partition p3 values less than (400)
-	);");
+	);",
+    );
     // Only insert into p0 and p2, leaving p1 and p3 empty
     for i in (0..10).chain(200..210) {
         tk.must_exec(&format!("insert into t values ({i}, {i});"));
@@ -969,8 +1076,11 @@ fn test_add_index_with_empty_partitions() {
         "select TIDB_PARTITION_ID from information_schema.partitions where table_schema='test' and table_name='t';",
     );
     assert_eq!(partition_rows.rows().len(), 4);
-    let all_part_ids: std::collections::HashSet<i64> =
-        partition_rows.rows().iter().map(|row| row[0].parse().unwrap()).collect();
+    let all_part_ids: std::collections::HashSet<i64> = partition_rows
+        .rows()
+        .iter()
+        .map(|row| row[0].parse().unwrap())
+        .collect();
     let observed_ids = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
     let observed = observed_ids.clone();
     let tk2 = std::sync::Mutex::new(tk.new_tk());
@@ -986,7 +1096,11 @@ fn test_add_index_with_empty_partitions() {
                 "select physical_id from mysql.tidb_ddl_reorg where job_id = {} limit 1;",
                 job.id
             ));
-            if let Some(pid) = rows.rows().first().and_then(|row| row[0].parse::<i64>().ok()) {
+            if let Some(pid) = rows
+                .rows()
+                .first()
+                .and_then(|row| row[0].parse::<i64>().ok())
+            {
                 if pid != 0 {
                     observed.lock().unwrap().push(pid);
                 }
@@ -1000,9 +1114,15 @@ fn test_add_index_with_empty_partitions() {
     assert_eq!(rs1.rows(), rs2.rows());
     assert_eq!(rs1.rows()[0][0], "20");
     let observed_ids = observed_ids.lock().unwrap();
-    assert!(observed_ids.len() >= 3, "should observe at least 3 partition switches for 4 partitions: {observed_ids:?}");
+    assert!(
+        observed_ids.len() >= 3,
+        "should observe at least 3 partition switches for 4 partitions: {observed_ids:?}"
+    );
     for pid in observed_ids.iter() {
-        assert!(all_part_ids.contains(pid), "physical_id {pid} should be a valid partition ID");
+        assert!(
+            all_part_ids.contains(pid),
+            "physical_id {pid} should be a valid partition ID"
+        );
     }
 }
 
@@ -1027,15 +1147,24 @@ fn test_add_index_set_internal_sessions() {
     let expected = expect_internal_ts.clone();
     let _start = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/wrapInBeginRollbackStartTS",
-        move |arg| expected.lock().unwrap().push(*arg.downcast_mut::<u64>().unwrap()),
+        move |arg| {
+            expected
+                .lock()
+                .unwrap()
+                .push(*arg.downcast_mut::<u64>().unwrap())
+        },
     );
-    let registry = tk.session().process_registry().expect("the session manager");
+    let registry = tk
+        .session()
+        .process_registry()
+        .expect("the session manager");
     let actual = actual_internal_ts.clone();
     let _scan = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/scanRecordExec",
         move |_| {
-            *actual.lock().unwrap() = registry
-                .internal_session_start_ts(|id| tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id));
+            *actual.lock().unwrap() = registry.internal_session_start_ts(|id| {
+                tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id)
+            });
         },
     );
     tk.must_exec("alter table t add index idx(a);");
@@ -1043,7 +1172,10 @@ fn test_add_index_set_internal_sessions() {
     let actual_internal_ts = actual_internal_ts.lock().unwrap();
     assert_eq!(expect_internal_ts.len(), 1);
     for ts in expect_internal_ts.iter() {
-        assert!(actual_internal_ts.contains(ts), "{ts} not in {actual_internal_ts:?}");
+        assert!(
+            actual_internal_ts.contains(ts),
+            "{ts} not in {actual_internal_ts:?}"
+        );
     }
 }
 

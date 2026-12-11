@@ -21,14 +21,20 @@ use crate::support::testkit::*;
 /// returns once the DDL stops (`storeCloseInLoop`) instead of looping.
 #[test]
 fn test_do_ddl_job_quit() {
-    let _paging = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/DisablePaging", "return");
+    let _paging = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/store/copr/DisablePaging",
+        "return",
+    );
 
     // use isolated store, because in below failpoint we will cancel its context
     let mut tk = TestKit::new();
     let ddl = tk.session().ddl_for_test();
-    let _close = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/storeCloseInLoop", move |_| {
-        ddl.stop();
-    });
+    let _close = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/storeCloseInLoop",
+        move |_| {
+            ddl.stop();
+        },
+    );
 
     // this DDL call will enter deadloop before this fix
     let err = tk.exec("create database testschema").unwrap_err();

@@ -325,7 +325,10 @@ pub(crate) fn redispatch_tso_request(
     }
     async move {
         let Some(client) = client else {
-            return Redispatched { result: None, try_again: true };
+            return Redispatched {
+                result: None,
+                try_again: true,
+            };
         };
         // Go `dispatchTSOAttempt`.
         let (request, future) = Request::new();
@@ -338,7 +341,10 @@ pub(crate) fn redispatch_tso_request(
             }
         }
         match future.wait(client.ctx()).await {
-            Ok(timestamp) => Redispatched { result: Some(Ok(timestamp)), try_again: false },
+            Ok(timestamp) => Redispatched {
+                result: Some(Ok(timestamp)),
+                try_again: false,
+            },
             Err(error) => {
                 // Replacing this TSO client cancels the attempt, before or
                 // after it is enqueued; a cancellation from a client still
@@ -346,7 +352,10 @@ pub(crate) fn redispatch_tso_request(
                 let canceled = matches!(&error, Error::ContextCanceled)
                     || matches!(&error, Error::GrpcAPI(status) if status.code() == tonic::Code::Cancelled);
                 let replaced = client.ctx().is_cancelled() && canceled;
-                Redispatched { result: Some(Err(error)), try_again: dispatch_retryable || replaced }
+                Redispatched {
+                    result: Some(Err(error)),
+                    try_again: dispatch_retryable || replaced,
+                }
             }
         }
     }

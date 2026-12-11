@@ -105,8 +105,10 @@ impl Syncer for MemSyncer {
 
     /// Go `UpdateSelfVersion`.
     fn update_self_version(&self, _ctx: &Context, job_id: i64, version: i64) -> Result<(), String> {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/schemaver/mockUpdateMDLToETCDError")
-            .is_some_and(|val| val.bool())
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/ddl/schemaver/mockUpdateMDLToETCDError",
+        )
+        .is_some_and(|val| val.bool())
         {
             return Err("mock update mdl to etcd error".to_owned());
         }
@@ -176,11 +178,14 @@ impl Syncer for MemSyncer {
         latest_ver: i64,
         _check_assumed_server: bool,
     ) -> Result<SyncSummary, String> {
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/schemaver/mockOwnerCheckAllVersionSlow", |val| {
-            if val.as_int() == Some(job_id) {
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/ddl/schemaver/mockOwnerCheckAllVersionSlow",
+            |val| {
+                if val.as_int() == Some(job_id) {
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                }
+            },
+        );
 
         loop {
             if let Err(error) = tidb_timeutil::sleep(ctx, CHECK_VERSIONS_INTERVAL) {

@@ -58,14 +58,19 @@ pub struct RowComparer {
 
 impl std::fmt::Debug for RowComparer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RowComparer").field("col_idx", &self.col_idx).finish_non_exhaustive()
+        f.debug_struct("RowComparer")
+            .field("col_idx", &self.col_idx)
+            .finish_non_exhaustive()
     }
 }
 
 /// Go `buildRowComparer`.
 #[must_use]
 pub fn build_row_comparer(cols: &[Column]) -> RowComparer {
-    let mut rc = RowComparer { cmp_funcs: Vec::with_capacity(cols.len()), col_idx: Vec::with_capacity(cols.len()) };
+    let mut rc = RowComparer {
+        cmp_funcs: Vec::with_capacity(cols.len()),
+        col_idx: Vec::with_capacity(cols.len()),
+    };
     for col in cols {
         let Some(cmp_func) = col.get_static_type().and_then(get_compare_func) else {
             continue;
@@ -102,7 +107,10 @@ pub struct Rank {
 
 impl AggFunc for Rank {
     fn alloc_partial_result(&self) -> (PartialResult, i64) {
-        (Box::new(PartialResult4Rank::default()), DEF_PARTIAL_RESULT_4_RANK_SIZE)
+        (
+            Box::new(PartialResult4Rank::default()),
+            DEF_PARTIAL_RESULT_4_RANK_SIZE,
+        )
     }
 
     fn reset_partial_result(&self, pr: &mut PartialResult) {
@@ -112,11 +120,24 @@ impl AggFunc for Rank {
         p.rows.clear();
     }
 
-    fn update_partial_result(&self, _sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
-        Ok(keep_rows(&mut partial::<PartialResult4Rank>(pr).rows, rows_in_group))
+    fn update_partial_result(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
+        Ok(keep_rows(
+            &mut partial::<PartialResult4Rank>(pr).rows,
+            rows_in_group,
+        ))
     }
 
-    fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final_result_2_chunk(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         let p = partial::<PartialResult4Rank>(pr);
         p.cur_idx += 1;
         if p.cur_idx == 1 {
@@ -124,7 +145,10 @@ impl AggFunc for Rank {
             chk.append_int64(self.base.ordinal, p.last_rank);
             return Ok(());
         }
-        let (prev, curr) = (&p.rows[(p.cur_idx - 2) as usize], &p.rows[(p.cur_idx - 1) as usize]);
+        let (prev, curr) = (
+            &p.rows[(p.cur_idx - 2) as usize],
+            &p.rows[(p.cur_idx - 1) as usize],
+        );
         if self.row_comparer.compare_rows(prev, curr) == Ordering::Equal {
             chk.append_int64(self.base.ordinal, p.last_rank);
             return Ok(());

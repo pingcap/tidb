@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `streamhelper/config`: the advancer's intervals. TiDB uses
 //! `TiDBConfig`, whose lag limit is `tidb_advancer_check_point_lag_limit`.
 

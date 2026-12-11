@@ -29,9 +29,9 @@ use tidb_expr::simple_expr::{
     extract_columns, extract_columns_from_expressions, extract_cor_columns,
 };
 
-use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
 use crate::schema_producer;
 use crate::BaseLogicalPlan;
+use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
 use tidb_planner_property::stats_info::StatsInfo;
 
 /// Go `logicalop.LogicalProjection` (`logical_projection.go:33`).
@@ -133,7 +133,9 @@ impl LogicalProjection {
                     new_items.push(tidb_planner_property::SortItem::new(col.clone(), item.desc));
                 }
                 Expression::ScalarFunction(_) => return None,
-                Expression::Constant(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {}
+                Expression::Constant(_)
+                | Expression::CorrelatedColumn(_)
+                | Expression::ScalarSubQuery(_) => {}
             }
         }
         Some(new_items)
@@ -152,7 +154,11 @@ impl LogicalProjection {
         // projection passes through unchanged.
         if prop.mpp_partition_tp == tidb_planner_property::MppPartitionType::Hash {
             let schema = self.base.base.schema()?;
-            if !prop.mpp_partition_cols.iter().all(|key| key.is_projected_unchanged(schema, &self.exprs)) {
+            if !prop
+                .mpp_partition_cols
+                .iter()
+                .all(|key| key.is_projected_unchanged(schema, &self.exprs))
+            {
                 return None;
             }
         }
@@ -172,7 +178,9 @@ impl LogicalProjection {
                         tidb_planner_property::SortItem::new(column.clone(), item.desc),
                     ),
                     Expression::ScalarFunction(_) => return None,
-                    Expression::Constant(_) | Expression::CorrelatedColumn(_) | Expression::ScalarSubQuery(_) => {}
+                    Expression::Constant(_)
+                    | Expression::CorrelatedColumn(_)
+                    | Expression::ScalarSubQuery(_) => {}
                 }
             }
             new_prop.partial_order_info =
@@ -180,11 +188,9 @@ impl LogicalProjection {
         }
         if let Some(skip) = &prop.skip_scan_info {
             // A computed expression may vary among rows of the same prefix.
-            if !self
-                .exprs
-                .iter()
-                .all(|expr| matches!(expr, Expression::Column(column) if column.virtual_expr.is_none()))
-            {
+            if !self.exprs.iter().all(
+                |expr| matches!(expr, Expression::Column(column) if column.virtual_expr.is_none()),
+            ) {
                 return None;
             }
             new_prop.skip_scan_info = Some(skip.clone());
@@ -193,8 +199,9 @@ impl LogicalProjection {
                 let Some(Expression::Column(column)) = self.exprs.get(index) else {
                     return None;
                 };
-                new_prop.skip_scan_info =
-                    Some(tidb_planner_property::SkipScanInfo { target_col: Some(column.clone()) });
+                new_prop.skip_scan_info = Some(tidb_planner_property::SkipScanInfo {
+                    target_col: Some(column.clone()),
+                });
             }
         }
         Some(new_prop)
@@ -583,7 +590,10 @@ mod statistics_tests {
             }]
         );
         assert_eq!(
-            tidb_planner_cardinality::derive_stats::estimate_cols_ndv_with_matched_len(&[11, 12], &stats),
+            tidb_planner_cardinality::derive_stats::estimate_cols_ndv_with_matched_len(
+                &[11, 12],
+                &stats
+            ),
             (8.0, 2)
         );
 
@@ -598,13 +608,13 @@ mod statistics_tests {
         assert_eq!(stats.group_ndvs()[0].ndv, 4.0);
 
         // A computed output cannot carry a group that requires its input.
-        projection.exprs[1] =
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "plus",
-                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
-                vec![Expression::Column(column(2)), Expression::Column(column(2))],
-            ).unwrap();
+        projection.exprs[1] = tidb_expr::new_function_base(
+            &tidb_exprctx::NoColumns,
+            "plus",
+            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            vec![Expression::Column(column(2)), Expression::Column(column(2))],
+        )
+        .unwrap();
         let (stats, _) = projection.derive_stats(&[child], &schema, &[true]).unwrap();
         assert!(stats.group_ndvs().is_empty());
     }
@@ -616,7 +626,10 @@ mod skip_scan_tests {
     use tidb_planner_property::{PhysicalProperty, SkipScanInfo, SortItem, TaskType};
 
     fn column(unique_id: i64) -> Column {
-        let mut column = Column::new(unique_id, tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+        let mut column = Column::new(
+            unique_id,
+            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+        );
         column.id = unique_id;
         column
     }
@@ -625,7 +638,9 @@ mod skip_scan_tests {
         PhysicalProperty {
             task_tp: TaskType::CopSingleRead,
             sort_items: sort,
-            skip_scan_info: Some(SkipScanInfo { target_col: target.map(column) }),
+            skip_scan_info: Some(SkipScanInfo {
+                target_col: target.map(column),
+            }),
             ..PhysicalProperty::default()
         }
     }
@@ -639,24 +654,43 @@ mod skip_scan_tests {
             exprs: vec![Expression::Column(column(2)), Expression::Column(column(3))],
             ..LogicalProjection::default()
         };
-        projection.base.base.set_schema(Some(Schema::new(vec![column(1), column(2)])));
+        projection
+            .base
+            .base
+            .set_schema(Some(Schema::new(vec![column(1), column(2)])));
 
         // A sort column the projection does not output.
-        assert!(projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(3), false)], None)).is_none());
+        assert!(projection
+            .try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(3), false)], None))
+            .is_none());
 
-        let child = projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), false)], None)).unwrap();
+        let child = projection
+            .try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), false)], None))
+            .unwrap();
         assert_eq!(child.sort_items, [SortItem::new(column(2), false)]);
-        assert_eq!(child.skip_scan_info, Some(SkipScanInfo { target_col: None }));
+        assert_eq!(
+            child.skip_scan_info,
+            Some(SkipScanInfo { target_col: None })
+        );
 
-        let mapped = projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), true)], Some(2))).unwrap();
+        let mapped = projection
+            .try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), true)], Some(2)))
+            .unwrap();
         assert_eq!(mapped.sort_items, [SortItem::new(column(2), true)]);
-        assert_eq!(mapped.skip_scan_info.unwrap().target_col.unwrap().unique_id, 3);
+        assert_eq!(
+            mapped.skip_scan_info.unwrap().target_col.unwrap().unique_id,
+            3
+        );
 
         // A target the projection does not output.
-        assert!(projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), false)], Some(3))).is_none());
+        assert!(projection
+            .try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), false)], Some(3)))
+            .is_none());
 
         // A computed expression may vary among the rows of one prefix.
         projection.exprs[0] = Expression::Constant(tidb_expr::constant::Constant::default());
-        assert!(projection.try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), false)], None)).is_none());
+        assert!(projection
+            .try_to_get_child_prop(&skip_prop(vec![SortItem::new(column(1), false)], None))
+            .is_none());
     }
 }

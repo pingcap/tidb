@@ -9003,7 +9003,10 @@ const SERVED_TABLES: &[(&str, &[InfoColumn])] = &[
     ("SCHEMATA_EXTENSIONS", SCHEMATA_EXTENSIONS_COLUMNS),
     ("TIDB_MVIEWS", TIDB_MVIEWS_COLUMNS),
     ("TIDB_MLOGS", TIDB_MLOGS_COLUMNS),
-    ("TIDB_TABLE_MVIEW_DEPENDENCIES", TIDB_TABLE_MVIEW_DEPENDENCIES_COLUMNS),
+    (
+        "TIDB_TABLE_MVIEW_DEPENDENCIES",
+        TIDB_TABLE_MVIEW_DEPENDENCIES_COLUMNS,
+    ),
     ("METRICS_SUMMARY", METRICS_SUMMARY_COLUMNS),
     ("METRICS_SUMMARY_BY_LABEL", METRICS_SUMMARY_BY_LABEL_COLUMNS),
     ("OPTIMIZER_TRACE", OPTIMIZER_TRACE_COLUMNS),
@@ -9123,8 +9126,7 @@ fn table_columns(name: &str) -> Option<Vec<&'static InfoColumn>> {
 /// those statements knowing that the rows are computed. This does the same:
 /// the object carries the schema, and the rows still come from
 /// [`table_rows`] at query time.
-pub fn tables(
-) -> std::collections::HashMap<String, std::sync::Arc<crate::TableEntry>> {
+pub fn tables() -> std::collections::HashMap<String, std::sync::Arc<crate::TableEntry>> {
     static TABLES_BUILT: std::sync::OnceLock<
         std::collections::HashMap<String, std::sync::Arc<crate::TableEntry>>,
     > = std::sync::OnceLock::new();
@@ -9160,7 +9162,9 @@ fn register_tables(catalog: &mut SessionExtendedInfoSchema) {
         }
         info.max_column_id = i64::try_from(info.columns.len()).unwrap_or(0);
         info.max_index_id = i64::try_from(info.indices.len()).unwrap_or(0);
-        let table = tidb_table::table_from_meta::cluster_table(&info, &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+        let table = tidb_table::table_from_meta::cluster_table(
+            &info,
+            &tidb_table::table_from_meta::AutoIdSource::Unavailable,
         )
         .unwrap_or_else(|error| panic!("information_schema.{name} cannot load: {error}"));
         // The schema exists in every catalog this is called on (see
@@ -9227,7 +9231,10 @@ pub(crate) fn build_table_meta(table_name: &str, columns: &[&InfoColumn]) -> tid
                 info.indices = vec![index].into();
             }
         }
-        built.push(build_column_info(i64::try_from(offset).unwrap_or(0), column));
+        built.push(build_column_info(
+            i64::try_from(offset).unwrap_or(0),
+            column,
+        ));
     }
     for (offset, column) in built.iter_mut().enumerate() {
         column.offset = i64::try_from(offset).unwrap_or(0);

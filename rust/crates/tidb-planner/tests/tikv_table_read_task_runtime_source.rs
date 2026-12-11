@@ -22,4 +22,3 @@ fn raw_dag_table_scan_cannot_become_a_table_reader() {
         "table reader requires a source-resolved table descriptor"
     );
 }
-

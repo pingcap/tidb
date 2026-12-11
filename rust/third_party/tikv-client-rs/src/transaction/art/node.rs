@@ -258,7 +258,10 @@ impl ArtNode {
     /// The child at slot `index` of a node4 / node16 / node48, or at key
     /// byte `index` of a node256.
     pub(crate) fn child_at_slot(self, a: &ArtAllocator, index: usize) -> ArtNode {
-        read_art_node(self.bytes(a), children_offset(self.kind) + index * ART_NODE_SIZE)
+        read_art_node(
+            self.bytes(a),
+            children_offset(self.kind) + index * ART_NODE_SIZE,
+        )
     }
 
     fn set_child_at_slot(self, a: &mut ArtAllocator, index: usize, child: ArtNode) {
@@ -332,7 +335,11 @@ impl ArtNode {
         while present_offset >= 0 {
             let offset = start % N48M;
             start = N48M - 1;
-            let mask = if offset + 1 == 64 { u64::MAX } else { (1u64 << (offset + 1)) - 1 };
+            let mask = if offset + 1 == 64 {
+                u64::MAX
+            } else {
+                (1u64 << (offset + 1)) - 1
+            };
             let current = self.present(a, present_offset as usize) & mask;
             let zeros = current.leading_zeros() as usize;
             if zeros < N48M {
@@ -362,7 +369,8 @@ impl ArtNode {
         );
         let leaf = minimum_leaf_node(a, self);
         let leaf_key = a.leaf_key(leaf.addr);
-        longest_common_prefix(leaf_key, key, depth + MAX_IN_NODE_PREFIX_LEN) + MAX_IN_NODE_PREFIX_LEN
+        longest_common_prefix(leaf_key, key, depth + MAX_IN_NODE_PREFIX_LEN)
+            + MAX_IN_NODE_PREFIX_LEN
     }
 
     /// Go `artNode.findChild`: the index of the child under key byte `c`
@@ -448,7 +456,13 @@ impl ArtNode {
 
     /// Go `artNode.addChild`: whether the node grew to a higher capacity
     /// (`self` then names the grown node).
-    pub(crate) fn add_child(&mut self, a: &mut ArtAllocator, c: u8, inplace: bool, child: ArtNode) -> bool {
+    pub(crate) fn add_child(
+        &mut self,
+        a: &mut ArtAllocator,
+        c: u8,
+        inplace: bool,
+        child: ArtNode,
+    ) -> bool {
         if inplace {
             self.set_inplace_leaf(a, child);
             return false;
@@ -539,7 +553,9 @@ impl ArtNode {
 
     /// Go `nodeBase.copyMeta`.
     fn copy_meta(self, a: &mut ArtAllocator, dst: ArtNode) {
-        let header: [u8; NODE_BASE_SIZE] = self.bytes(a)[..NODE_BASE_SIZE].try_into().expect("node header");
+        let header: [u8; NODE_BASE_SIZE] = self.bytes(a)[..NODE_BASE_SIZE]
+            .try_into()
+            .expect("node header");
         dst.bytes_mut(a)[..NODE_BASE_SIZE].copy_from_slice(&header);
     }
 
@@ -547,13 +563,15 @@ impl ArtNode {
     fn grow_node4(&mut self, a: &mut ArtAllocator) {
         let n16 = a.alloc_node16();
         self.copy_meta(a, n16);
-        let keys: [u8; NODE4_CAP] =
-            self.bytes(a)[NODE4_KEYS..NODE4_KEYS + NODE4_CAP].try_into().expect("node4 keys");
+        let keys: [u8; NODE4_CAP] = self.bytes(a)[NODE4_KEYS..NODE4_KEYS + NODE4_CAP]
+            .try_into()
+            .expect("node4 keys");
         let children: Vec<u8> =
             self.bytes(a)[NODE4_CHILDREN..NODE4_CHILDREN + NODE4_CAP * ART_NODE_SIZE].to_vec();
         let bytes = n16.bytes_mut(a);
         bytes[NODE16_KEYS..NODE16_KEYS + NODE4_CAP].copy_from_slice(&keys);
-        bytes[NODE16_CHILDREN..NODE16_CHILDREN + NODE4_CAP * ART_NODE_SIZE].copy_from_slice(&children);
+        bytes[NODE16_CHILDREN..NODE16_CHILDREN + NODE4_CAP * ART_NODE_SIZE]
+            .copy_from_slice(&children);
         a.free_node4(self.addr);
         *self = n16;
     }

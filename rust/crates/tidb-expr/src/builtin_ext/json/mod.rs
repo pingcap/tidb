@@ -58,10 +58,13 @@ use crate::{Datum, EvalError};
 use tidb_datatype::FieldType;
 
 pub(crate) use construct::json_unquote_quoted_content;
-pub(crate) use document::{json_contains_path_row, json_depth, json_extract_row, json_keys_row, json_length_row, json_storage_free, json_storage_size, literal_root_path, literal_string};
-pub(crate) use predicate::contains_path_mode;
+pub(crate) use document::{
+    json_contains_path_row, json_depth, json_extract_row, json_keys_row, json_length_row,
+    json_storage_free, json_storage_size, literal_root_path, literal_string,
+};
 pub use modify::binary_json_error;
 pub(crate) use modify::{json_document, parse_json_modify_paths, parse_json_path};
+pub(crate) use predicate::contains_path_mode;
 
 /// Go `verifyJSONArgsType` (`builtin_json.go`): each argument at
 /// `json_args_index` (every argument when `None`) must be NULL-typed, JSON, or
@@ -86,7 +89,9 @@ pub(crate) fn verify_json_args_type(
         match field_type.eval_type() {
             tidb_datatype::EvalType::String => {
                 if field_type.charset_name() == "binary" {
-                    return Err(EvalError::Json(tidb_exprctx::context::JsonError::InvalidCharset));
+                    return Err(EvalError::Json(
+                        tidb_exprctx::context::JsonError::InvalidCharset,
+                    ));
                 }
             }
             tidb_datatype::EvalType::Json => {}
@@ -99,10 +104,12 @@ pub(crate) fn verify_json_args_type(
                 ));
             }
             _ => {
-                return Err(EvalError::Json(tidb_exprctx::context::JsonError::IncorrectType {
-                    argument: index + 1,
-                    function,
-                }));
+                return Err(EvalError::Json(
+                    tidb_exprctx::context::JsonError::IncorrectType {
+                        argument: index + 1,
+                        function,
+                    },
+                ));
             }
         }
     }
@@ -247,7 +254,9 @@ pub(crate) fn eval_pb(
     use tidb_proto::tipb::ScalarFuncSig;
     match sig {
         ScalarFuncSig::JsonMemberOfSig => json_member_of(vals, arg_types),
-        ScalarFuncSig::JsonSetSig | ScalarFuncSig::JsonInsertSig | ScalarFuncSig::JsonReplaceSig => {
+        ScalarFuncSig::JsonSetSig
+        | ScalarFuncSig::JsonInsertSig
+        | ScalarFuncSig::JsonReplaceSig => {
             let mode = match sig {
                 ScalarFuncSig::JsonSetSig => JsonModifyMode::Set,
                 ScalarFuncSig::JsonInsertSig => JsonModifyMode::Insert,

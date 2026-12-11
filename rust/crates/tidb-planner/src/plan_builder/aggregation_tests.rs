@@ -26,14 +26,14 @@ use tidb_expr::schema::Schema;
 use tidb_exprctx::ZonedNoColumns;
 use tidb_intset::FastIntSet;
 
-use tidb_infoschema::table_source::SourceTable;
-use tidb_infoschema::table_source::TableSource;
-use tidb_infoschema::table_source::SourceColumn;
 use super::marker::{MarkerKind, PlanMarker};
 use super::{PlanBuilder, ProjectionField};
+use tidb_infoschema::table_source::SourceColumn;
+use tidb_infoschema::table_source::SourceTable;
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_core_operator_logicalop::{prepare_possible_properties, LogicalPlan};
 use tidb_planner_core_base::PlanIdAllocator;
+use tidb_planner_core_operator_logicalop::{prepare_possible_properties, LogicalPlan};
 
 // ***** the catalogue *****
 
@@ -91,28 +91,43 @@ fn column(offset: usize, name: &str, primary: bool) -> SourceColumn {
 fn catalog() -> TestCatalog {
     let mut catalog = TestCatalog {
         current_database: "test".to_owned(),
-        tables: vec![{ let mut fixture = SourceTable {
-            table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { pk_is_handle: true, indices: tidb_model::GoSharedPointerSlice::from_handles((vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
-                id: 1,
-                name: tidb_ast::CiString::new("idx_b"),
-                columns: vec![tidb_model::IndexColumn {
-                    name: tidb_ast::CiString::new("b"),
-                    offset: 1,
-                    length: -1,
-                    ..tidb_model::IndexColumn::default()
-                }].into(),
-                state: tidb_model::SchemaState::PUBLIC,
-                ..tidb_model::IndexInfo::default()
-            })]).into_iter().map(Some).collect()), ..tidb_model::TableInfo::default() })),
-            db_name: "test".to_owned(),
-            physical_table_id: 100,
-            columns: std::sync::Arc::new(vec![
-                column(0, "a", true),
-                column(1, "b", false),
-                column(2, "c", false),
-            ]),
-            ..SourceTable::default()
-        }; fixture.set_table_id(100); fixture.set_table_name("t".to_owned()); fixture }],
+        tables: vec![{
+            let mut fixture = SourceTable {
+                table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo {
+                    pk_is_handle: true,
+                    indices: tidb_model::GoSharedPointerSlice::from_handles(
+                        (vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
+                            id: 1,
+                            name: tidb_ast::CiString::new("idx_b"),
+                            columns: vec![tidb_model::IndexColumn {
+                                name: tidb_ast::CiString::new("b"),
+                                offset: 1,
+                                length: -1,
+                                ..tidb_model::IndexColumn::default()
+                            }]
+                            .into(),
+                            state: tidb_model::SchemaState::PUBLIC,
+                            ..tidb_model::IndexInfo::default()
+                        })])
+                        .into_iter()
+                        .map(Some)
+                        .collect(),
+                    ),
+                    ..tidb_model::TableInfo::default()
+                })),
+                db_name: "test".to_owned(),
+                physical_table_id: 100,
+                columns: std::sync::Arc::new(vec![
+                    column(0, "a", true),
+                    column(1, "b", false),
+                    column(2, "c", false),
+                ]),
+                ..SourceTable::default()
+            };
+            fixture.set_table_id(100);
+            fixture.set_table_name("t".to_owned());
+            fixture
+        }],
     };
     // Go hands the planner each table's `TableInfo`, as `planner_view` does.
     for table in &mut catalog.tables {
@@ -242,26 +257,31 @@ fn find<'a>(plan: &'a LogicalPlan, tp: &str) -> Option<&'a LogicalPlan> {
 #[test]
 fn possible_properties_use_equalities_above_the_data_source() {
     let mut harness = Harness::new();
-    { let mut indexes = harness.catalog.tables[0].table_indices(); indexes.push(tidb_model::GoShared::new(tidb_model::IndexInfo {
-        id: 2,
-        name: tidb_ast::CiString::new("idx_bc"),
-        columns: vec![
-            tidb_model::IndexColumn {
-                name: tidb_ast::CiString::new("b"),
-                offset: 1,
-                length: -1,
-                ..tidb_model::IndexColumn::default()
-            },
-            tidb_model::IndexColumn {
-                name: tidb_ast::CiString::new("c"),
-                offset: 2,
-                length: -1,
-                ..tidb_model::IndexColumn::default()
-            },
-        ].into(),
-        state: tidb_model::SchemaState::PUBLIC,
-        ..tidb_model::IndexInfo::default()
-    })); harness.catalog.tables[0].set_table_indices(indexes); }
+    {
+        let mut indexes = harness.catalog.tables[0].table_indices();
+        indexes.push(tidb_model::GoShared::new(tidb_model::IndexInfo {
+            id: 2,
+            name: tidb_ast::CiString::new("idx_bc"),
+            columns: vec![
+                tidb_model::IndexColumn {
+                    name: tidb_ast::CiString::new("b"),
+                    offset: 1,
+                    length: -1,
+                    ..tidb_model::IndexColumn::default()
+                },
+                tidb_model::IndexColumn {
+                    name: tidb_ast::CiString::new("c"),
+                    offset: 2,
+                    length: -1,
+                    ..tidb_model::IndexColumn::default()
+                },
+            ]
+            .into(),
+            state: tidb_model::SchemaState::PUBLIC,
+            ..tidb_model::IndexInfo::default()
+        }));
+        harness.catalog.tables[0].set_table_indices(indexes);
+    }
     let mut builder = harness.builder();
     let (plan, _) = builder
         .build_select(&parse_select(
@@ -1204,7 +1224,9 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
         (None, Some(3))
     );
     let partial = Harness::new();
-    partial.catalog.tables[0].table_indices()[0].write().condition_expr_string = "`c` > 0".to_owned();
+    partial.catalog.tables[0].table_indices()[0]
+        .write()
+        .condition_expr_string = "`c` > 0".to_owned();
     assert_eq!(
         build_delete(&partial, "SELECT * FROM t", false),
         (None, Some(3))
@@ -1212,8 +1234,17 @@ fn single_table_delete_prunes_the_read_to_the_handle_and_index_columns() {
     // Go `hasMLog`: a table whose DML writes a materialized view log keeps
     // its whole row, which the log's tracked columns are read from.
     let logged = Harness::new();
-    logged.catalog.tables[0].table_info.as_ref().expect("the harness table has its TableInfo").write().materialized_view_base =
-        Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewBaseInfo { mlog_id: 9, ..Default::default() }));
+    logged.catalog.tables[0]
+        .table_info
+        .as_ref()
+        .expect("the harness table has its TableInfo")
+        .write()
+        .materialized_view_base = Some(tidb_model::GoShared::new(
+        tidb_model::table::MaterializedViewBaseInfo {
+            mlog_id: 9,
+            ..Default::default()
+        },
+    ));
     assert_eq!(
         build_delete(&logged, "SELECT * FROM t", false),
         (None, Some(3))
@@ -1285,7 +1316,8 @@ fn update_lowers_every_assignment_over_the_read_not_only_those_with_subqueries()
     // UPDATE input, so `SET b = c + 1` is a planner expression over the read's
     // row as every other SET expression is, after the read is built.
     let harness = Harness::new();
-    let statement = tidb_parser::parse("UPDATE t SET c = c + 1, b = b * 2 WHERE a = 1").expect("the UPDATE parses");
+    let statement = tidb_parser::parse("UPDATE t SET c = c + 1, b = b * 2 WHERE a = 1")
+        .expect("the UPDATE parses");
     let Stmt::Dml(dml) = statement else {
         panic!("not a DML statement");
     };
@@ -1297,9 +1329,17 @@ fn update_lowers_every_assignment_over_the_read_not_only_those_with_subqueries()
     let (plan, expressions, assignments, _) = builder
         .build_update_dml_source(&select, &update, false, false)
         .unwrap_or_else(|error| panic!("should build: {}", error.message()));
-    assert_eq!(assignments.iter().map(|item| item.column).collect::<Vec<_>>(), vec![2, 1]);
+    assert_eq!(
+        assignments
+            .iter()
+            .map(|item| item.column)
+            .collect::<Vec<_>>(),
+        vec![2, 1]
+    );
     assert_eq!(expressions.len(), 2);
-    let plain = expressions[0].as_ref().expect("a plain assignment is lowered");
+    let plain = expressions[0]
+        .as_ref()
+        .expect("a plain assignment is lowered");
     let columns = tidb_expr::simple_expr::extract_columns(plain);
     assert_eq!(columns.len(), 1, "`c + 1` reads one column");
     assert_eq!(
@@ -1416,7 +1456,11 @@ fn update_set_columns_resolve_to_the_updatable_base_tables() {
     assert_eq!(
         targets
             .iter()
-            .map(|target| (target.database.as_str(), target.table.as_str(), target.column.as_str()))
+            .map(|target| (
+                target.database.as_str(),
+                target.table.as_str(),
+                target.column.as_str()
+            ))
             .collect::<Vec<_>>(),
         vec![("test", "t", "b"), ("test", "t", "c")]
     );
@@ -1493,11 +1537,16 @@ fn multi_table_update_keeps_updated_aliases_and_what_set_reads() {
         build("UPDATE t AS t1, t AS t2 SET t2.b = 1, t1.c = 2").unwrap();
     assert_eq!(width, Some(6));
     assert_eq!(tables.len(), 2);
-    assert_eq!(tables[0].visible, "t1", "the read's order, not the SET order");
+    assert_eq!(
+        tables[0].visible, "t1",
+        "the read's order, not the SET order"
+    );
     assert_eq!(tables[1].columns, vec![(3, 0), (4, 1), (5, 2)]);
     assert_eq!(assigns[0].table, 1);
     assert_eq!(assigns[1].table, 0);
-    let error = build("UPDATE t AS t1, t AS t2 SET t1.nope = 1").err().unwrap();
+    let error = build("UPDATE t AS t1, t AS t2 SET t1.nope = 1")
+        .err()
+        .unwrap();
     assert_eq!(error.message(), "Unknown column 'nope' in 'field list'");
 }
 
@@ -1515,7 +1564,8 @@ fn write_visits_follow_the_targets_the_builder_resolved() {
         };
         (*dml).clone()
     };
-    let tidb_ast::DmlStmt::Update(update) = dml("UPDATE t AS x, t AS y SET x.b = 1, y.c = 2") else {
+    let tidb_ast::DmlStmt::Update(update) = dml("UPDATE t AS x, t AS y SET x.b = 1, y.c = 2")
+    else {
         panic!("not an UPDATE");
     };
     let visits = harness.builder().update_write_visits(&update).unwrap();
@@ -1552,8 +1602,15 @@ fn write_visits_follow_the_targets_the_builder_resolved() {
     let tidb_ast::DmlStmt::Delete(delete) = dml("WITH c AS (SELECT 1) DELETE FROM c") else {
         panic!("not a DELETE");
     };
-    let error = harness.builder().delete_write_visits(&delete).err().unwrap();
-    assert_eq!(error.message(), "The target table c of the DELETE is not updatable");
+    let error = harness
+        .builder()
+        .delete_write_visits(&delete)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.message(),
+        "The target table c of the DELETE is not updatable"
+    );
 }
 
 #[test]
@@ -1574,7 +1631,10 @@ fn insert_values_are_expressions_over_the_target() {
     };
     let default = |_: &str, _: &str, _: &str| {
         Ok(tidb_expr::expression::Expression::Constant(
-            tidb_expr::constant::Constant::new(Datum::Int(7), FieldType::new(FieldTypeCode::LongLong)),
+            tidb_expr::constant::Constant::new(
+                Datum::Int(7),
+                FieldType::new(FieldTypeCode::LongLong),
+            ),
         ))
     };
     let build = |harness: &Harness, sql: &str| {
@@ -1585,7 +1645,11 @@ fn insert_values_are_expressions_over_the_target() {
         Ok::<_, tidb_planner_core_base::PlanError>((target, values))
     };
     let harness = Harness::new();
-    let (target, values) = build(&harness, "INSERT INTO t (c, a) VALUES (1 + 1, DEFAULT), (3, 4)").unwrap();
+    let (target, values) = build(
+        &harness,
+        "INSERT INTO t (c, a) VALUES (1 + 1, DEFAULT), (3, 4)",
+    )
+    .unwrap();
     assert_eq!(target.offsets, vec![2, 0]);
     assert_eq!(values.lists.len(), 2);
     assert!(values.lists.iter().flatten().all(Option::is_some));
@@ -1594,21 +1658,38 @@ fn insert_values_are_expressions_over_the_target() {
     let reads = tidb_expr::simple_expr::extract_columns(values.lists[0][1].as_ref().unwrap());
     assert_eq!(reads.len(), 1, "`a + 1` reads the row's `a`");
 
-    let error = build(&harness, "INSERT INTO t VALUES (1, 2, 3), (1)").err().unwrap();
-    assert_eq!(error.message(), "Column count doesn't match value count at row 2");
-    let error = build(&harness, "INSERT INTO t (nope) VALUES (1)").err().unwrap();
+    let error = build(&harness, "INSERT INTO t VALUES (1, 2, 3), (1)")
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.message(),
+        "Column count doesn't match value count at row 2"
+    );
+    let error = build(&harness, "INSERT INTO t (nope) VALUES (1)")
+        .err()
+        .unwrap();
     assert_eq!(error.message(), "Unknown column 'nope' in 'field list'");
 
     let generated = Harness::new();
-    generated.catalog.tables[0].columns[2].info.write().generated_expr_string = "`a` + 1".to_owned();
+    generated.catalog.tables[0].columns[2]
+        .info
+        .write()
+        .generated_expr_string = "`a` + 1".to_owned();
     let (_, values) = build(&generated, "INSERT INTO t VALUES (1, 2, DEFAULT)").unwrap();
-    assert!(values.lists[0][2].is_none(), "a generated column's own DEFAULT");
-    let error = build(&generated, "INSERT INTO t VALUES (1, 2, 3)").err().unwrap();
+    assert!(
+        values.lists[0][2].is_none(),
+        "a generated column's own DEFAULT"
+    );
+    let error = build(&generated, "INSERT INTO t VALUES (1, 2, 3)")
+        .err()
+        .unwrap();
     assert_eq!(
         error.message(),
         "The value specified for generated column 'c' in table 't' is not allowed."
     );
-    let error = build(&generated, "INSERT INTO t VALUES (DEFAULT(c), 2, 3)").err().unwrap();
+    let error = build(&generated, "INSERT INTO t VALUES (DEFAULT(c), 2, 3)")
+        .err()
+        .unwrap();
     assert_eq!(
         error.message(),
         "The value specified for generated column 'a' in table 't' is not allowed."
@@ -1633,7 +1714,10 @@ fn insert_on_duplicate_assignments_resolve_over_schema4_on_duplicate() {
     };
     let default = |_: &str, _: &str, _: &str| {
         Ok(tidb_expr::expression::Expression::Constant(
-            tidb_expr::constant::Constant::new(Datum::Int(7), FieldType::new(FieldTypeCode::LongLong)),
+            tidb_expr::constant::Constant::new(
+                Datum::Int(7),
+                FieldType::new(FieldTypeCode::LongLong),
+            ),
         ))
     };
     let build = |harness: &Harness, sql: &str| {
@@ -1648,7 +1732,13 @@ fn insert_on_duplicate_assignments_resolve_over_schema4_on_duplicate() {
         "INSERT INTO t VALUES (1, 2, 3) ON DUPLICATE KEY UPDATE b = b + VALUES(c), c = DEFAULT",
     )
     .unwrap();
-    assert_eq!(assigns.iter().map(|assign| assign.offset).collect::<Vec<_>>(), vec![1, 2]);
+    assert_eq!(
+        assigns
+            .iter()
+            .map(|assign| assign.offset)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
     assert!(assigns.iter().all(|assign| assign.lazy_error.is_none()));
     let error = build(
         &harness,
@@ -1666,13 +1756,20 @@ fn insert_on_duplicate_assignments_resolve_over_schema4_on_duplicate() {
     assert_eq!(error.message(), "Unknown column 'nope' in 'field list'");
 
     let generated = Harness::new();
-    generated.catalog.tables[0].columns[2].info.write().generated_expr_string = "`a` + 1".to_owned();
+    generated.catalog.tables[0].columns[2]
+        .info
+        .write()
+        .generated_expr_string = "`a` + 1".to_owned();
     let assigns = build(
         &generated,
         "INSERT INTO t VALUES (1, 2, DEFAULT) ON DUPLICATE KEY UPDATE c = DEFAULT, b = 1",
     )
     .unwrap();
-    assert_eq!(assigns.len(), 1, "the generated column's own DEFAULT is dropped");
+    assert_eq!(
+        assigns.len(),
+        1,
+        "the generated column's own DEFAULT is dropped"
+    );
     let error = build(
         &generated,
         "INSERT INTO t VALUES (1, 2, DEFAULT) ON DUPLICATE KEY UPDATE c = 1",
@@ -1707,21 +1804,32 @@ fn single_table_update_assignments_resolve_to_table_columns() {
             .resolve_single_update_assignments(&parse(sql), false)
     };
     let resolved = resolve(&harness, "UPDATE t SET c = DEFAULT, b = 1").unwrap();
-    assert_eq!(resolved.iter().map(|item| item.column).collect::<Vec<_>>(), vec![2, 1]);
+    assert_eq!(
+        resolved.iter().map(|item| item.column).collect::<Vec<_>>(),
+        vec![2, 1]
+    );
     assert!(matches!(
         &resolved[0].value,
         Some(tidb_ast::Expr::Default(Some(path))) if path == &vec!["c".to_owned()]
     ));
     assert!(resolve(&harness, "UPDATE t AS x SET x.b = 1").is_ok());
-    let error = resolve(&harness, "UPDATE t AS x SET t.b = 1").err().unwrap();
+    let error = resolve(&harness, "UPDATE t AS x SET t.b = 1")
+        .err()
+        .unwrap();
     assert_eq!(error.message(), "Unknown column 't.b' in 'field list'");
     let error = resolve(&harness, "UPDATE t SET nope = 1").err().unwrap();
     assert_eq!(error.message(), "Unknown column 'nope' in 'field list'");
 
     let generated = Harness::new();
-    generated.catalog.tables[0].columns[2].info.write().generated_expr_string = "`a` + 1".to_owned();
+    generated.catalog.tables[0].columns[2]
+        .info
+        .write()
+        .generated_expr_string = "`a` + 1".to_owned();
     let resolved = resolve(&generated, "UPDATE t SET c = DEFAULT").unwrap();
-    assert!(resolved[0].value.is_none(), "left to the generation expression");
+    assert!(
+        resolved[0].value.is_none(),
+        "left to the generation expression"
+    );
     let error = resolve(&generated, "UPDATE t SET c = 1").err().unwrap();
     assert_eq!(
         error.message(),
@@ -1730,7 +1838,9 @@ fn single_table_update_assignments_resolve_to_table_columns() {
 
     let mut heap = Harness::new();
     heap.catalog.tables[0].set_pk_is_handle(false);
-    let error = resolve(&heap, "UPDATE t SET _tidb_rowid = 1").err().unwrap();
+    let error = resolve(&heap, "UPDATE t SET _tidb_rowid = 1")
+        .err()
+        .unwrap();
     assert_eq!(
         error.message(),
         "insert, update and replace statements for _tidb_rowid are not supported"
@@ -1756,12 +1866,18 @@ fn insert_on_duplicate_columns_follow_the_resolved_assignments() {
         insert
     };
     let generated = Harness::new();
-    generated.catalog.tables[0].columns[2].info.write().generated_expr_string = "`a` + 1".to_owned();
-    let insert = parse("INSERT INTO t VALUES (1, 2, DEFAULT) ON DUPLICATE KEY UPDATE C = DEFAULT, b = 1");
+    generated.catalog.tables[0].columns[2]
+        .info
+        .write()
+        .generated_expr_string = "`a` + 1".to_owned();
+    let insert =
+        parse("INSERT INTO t VALUES (1, 2, DEFAULT) ON DUPLICATE KEY UPDATE C = DEFAULT, b = 1");
     let builder = generated.builder();
     let target = builder.resolve_insert_target(&insert).unwrap();
     assert_eq!(
-        builder.build_on_duplicate_update_columns(&insert, &target).unwrap(),
+        builder
+            .build_on_duplicate_update_columns(&insert, &target)
+            .unwrap(),
         vec!["b".to_owned()]
     );
 }
@@ -1779,7 +1895,10 @@ fn insert_generated_columns_are_expressions_over_the_whole_row() {
             other => panic!("unexpected field {other:?}"),
         }
     };
-    generated.catalog.tables[0].columns[2].info.write().generated_expr_string = "`a` + 1".to_owned();
+    generated.catalog.tables[0].columns[2]
+        .info
+        .write()
+        .generated_expr_string = "`a` + 1".to_owned();
     let (names, types): (Vec<String>, Vec<FieldType>) = generated.catalog.tables[0]
         .columns
         .iter()
@@ -1813,12 +1932,19 @@ fn insert_generated_columns_are_expressions_over_the_whole_row() {
     let columns = tidb_expr::simple_expr::extract_columns(resolved[2].as_ref().unwrap());
     let mut indexes: Vec<i64> = columns.iter().map(|column| column.index).collect();
     indexes.sort_unstable();
-    assert_eq!(indexes, vec![0, 1], "`a + b` reads the stored row's first two columns");
+    assert_eq!(
+        indexes,
+        vec![0, 1],
+        "`a + b` reads the stored row's first two columns"
+    );
 
     let plain = Harness::new();
     let mut builder = plain.builder();
     let target = builder.resolve_insert_target(&insert).unwrap();
-    assert!(builder.resolve_generated_columns(&target).unwrap().is_empty());
+    assert!(builder
+        .resolve_generated_columns(&target)
+        .unwrap()
+        .is_empty());
 }
 
 /// Go `planbuilder_test.go::TestGetInsertColExprDeepCopiesValueExprFieldType`,
@@ -1841,13 +1967,17 @@ fn test_get_insert_col_expr_deep_copies_value_expr_field_type() {
     insert.rows[0][0] = tidb_expr::ValueExprDatum {
         datum: Datum::Int(1),
         field_type,
-    }.into_expr();
+    }
+    .into_expr();
     let mut builder = harness.builder();
-    let PhysicalPlan::Dml(mut plan) = builder.build_insert(
-        &insert,
-        |_, _, _| panic!("VALUES has no SELECT to optimize"),
-        |_, _| Ok(Vec::new()),
-    ).unwrap() else {
+    let PhysicalPlan::Dml(mut plan) = builder
+        .build_insert(
+            &insert,
+            |_, _, _| panic!("VALUES has no SELECT to optimize"),
+            |_, _| Ok(Vec::new()),
+        )
+        .unwrap()
+    else {
         panic!("physical INSERT");
     };
     let expressions = plan.insert_expressions.as_mut().unwrap();

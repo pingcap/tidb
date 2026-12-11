@@ -26,8 +26,8 @@
 use crate::domain::cluster_session_node::DomainLoginPolicy as _;
 use std::sync::Arc;
 
-use tidb_copr::cop_paging::CopRuntimeConfig;
 use tidb_copr::cop_client::RealTiKvSessionTransportFactory;
+use tidb_copr::cop_paging::CopRuntimeConfig;
 use tidb_kv::driver::tikv_store::TikvStore;
 #[cfg(test)]
 use tidb_unistore_tikv::kv_handler::KvHandler;
@@ -36,16 +36,13 @@ use tidb_unistore_tikv::mvcc_store::MvccStore;
 #[cfg(test)]
 use tidb_unistore_tikv::tso::InProcessPd;
 
-use tidb_ddl::embedded_store::{in_process_stack, InProcessStack, IN_PROCESS_TIMEOUT};
 #[cfg(test)]
-use tidb_ddl::embedded_store::{
-    embedded_tikv_store, in_process_write_stack, InProcessOpener,
-};
+use tidb_ddl::embedded_store::{embedded_tikv_store, in_process_write_stack, InProcessOpener};
+use tidb_ddl::embedded_store::{in_process_stack, InProcessStack, IN_PROCESS_TIMEOUT};
 #[cfg(test)]
 use tidb_pd_client::ClusterSecurity;
 
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
-
 
 /// The transport an in-process session reads through: Go's coprocessor over
 /// the node's client-rust store, whose region cache and sender reach the
@@ -87,11 +84,11 @@ impl RealTiKvSessionTransportFactory for InProcessReadSessionFactory {
 
 #[cfg(test)]
 mod transaction_buffer_tests {
-    use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
     use super::*;
-    use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
-    use tidb_store_driver_txn::cluster_storage::MutationBuffer;
     use tidb_kv::{transaction::BufferMutation, AssertionOp, Key};
+    use tidb_store_driver_txn::cluster_storage::MutationBuffer;
+    use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
+    use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
 
     /// Go `mockstore`'s `tikv.NewKVStore` over unistore: the embedded node's
     /// store loads its txn safe point from the mock PD (nothing GCed yet, so
@@ -117,13 +114,23 @@ mod transaction_buffer_tests {
         let Err(tikv_client::Error::TransactionAbortedByGc(aborted)) = visibility(499) else {
             panic!("client-go's ErrTxnAbortedByGC");
         };
-        assert_eq!((aborted.transaction_start_timestamp, aborted.transaction_safe_point), (499, 500));
+        assert_eq!(
+            (
+                aborted.transaction_start_timestamp,
+                aborted.transaction_safe_point
+            ),
+            (499, 500)
+        );
     }
 
     #[test]
     fn session_commit_preserves_deleted_insert_constraint() {
         let (_pd, opener) = in_process_write_stack().unwrap();
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), IN_PROCESS_TIMEOUT).0;
+        let call = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            IN_PROCESS_TIMEOUT,
+        )
+        .0;
         let key = Key::from_bytes(b"existing".to_vec());
         let seed = opener.begin().unwrap();
         seed.commit_mutations(
@@ -238,7 +245,11 @@ mod transaction_buffer_tests {
             )
             .unwrap();
         let mut reader = opener.begin().unwrap();
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), IN_PROCESS_TIMEOUT).0;
+        let call = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            IN_PROCESS_TIMEOUT,
+        )
+        .0;
         assert_eq!(
             reader.snapshot_get(&key, &call).unwrap().value,
             Some(b"value".to_vec())
@@ -246,7 +257,6 @@ mod transaction_buffer_tests {
         reader.rollback().unwrap();
     }
 }
-
 
 /// The cluster-session factory over the embedded store, plus the guards
 /// that keep its store and reload threads alive. One build, two callers:
@@ -327,7 +337,10 @@ pub fn unistore_cluster_session_stack(
 /// later split copies.
 ///
 /// Answers the stores it added, `(store id, address)`.
-fn with_mock_tiflash(regions: &tidb_unistore_tikv::region_manager::MockRegionManager, nodes: usize) -> Vec<(u64, String)> {
+fn with_mock_tiflash(
+    regions: &tidb_unistore_tikv::region_manager::MockRegionManager,
+    nodes: usize,
+) -> Vec<(u64, String)> {
     let region1 = tidb_unistore_tikv::region_manager::BOOTSTRAP_REGION_ID;
     let mut stores = Vec::with_capacity(nodes);
     for index in 0..nodes {
@@ -368,8 +381,11 @@ impl BootstrapImage {
     /// Bootstraps a fresh embedded store and takes its image.
     pub fn make(security: &tidb_pd_client::ClusterSecurity) -> Result<Self, String> {
         let stack = tidb_ddl::embedded_store::in_process_stack_from_image_for_keyspace(
-            security, None, default_mock_keyspace(),
-        ).map_err(|error| error.message)?;
+            security,
+            None,
+            default_mock_keyspace(),
+        )
+        .map_err(|error| error.message)?;
         // The bootstrap's resource group write lands in the mock resource
         // manager, as the stack's own boot initializes it.
         tidb_domain_infosync::resource_manager_client::init_resource_manager_client(None);
@@ -384,10 +400,7 @@ impl BootstrapImage {
             &stack.opener,
             IN_PROCESS_TIMEOUT,
         )?;
-        crate::bootstrap_publish::notify_committed_bootstrap(
-            published.schema_version,
-            None,
-        )?;
+        crate::bootstrap_publish::notify_committed_bootstrap(published.schema_version, None)?;
         crate::upgrade_run::finish_bootstrap(&crate::bootstrap::TxnUpgradeStore::new(
             &stack.opener,
             IN_PROCESS_TIMEOUT,
@@ -398,18 +411,10 @@ impl BootstrapImage {
         // the image would park the first pessimistic lock on its key for the
         // store's whole lock-wait timeout before the resolver ran.
         let drained_by = std::time::Instant::now() + IN_PROCESS_TIMEOUT;
-        while stack
-            .handler
-            .store
-            .has_locks()
-            && std::time::Instant::now() < drained_by
-        {
+        while stack.handler.store.has_locks() && std::time::Instant::now() < drained_by {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
-        let data = stack
-            .handler
-            .store
-            .data_image();
+        let data = stack.handler.store.data_image();
         Ok(Self {
             data,
             schema_version: published.schema_version,
@@ -477,7 +482,9 @@ impl BootstrapImage {
                 Ok(head)
             }
             fn u64(&mut self) -> Result<u64, String> {
-                Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("8 bytes")))
+                Ok(u64::from_le_bytes(
+                    self.take(8)?.try_into().expect("8 bytes"),
+                ))
             }
             fn len(&mut self) -> Result<usize, String> {
                 usize::try_from(self.u64()?).map_err(|error| error.to_string())
@@ -542,33 +549,41 @@ pub fn unistore_cluster_session_stack_from(
 ) -> Result<UnistoreClusterStack, crate::domain::real_tikv_node::RunConfiguredNodeError> {
     // Go `mockstore.NewMockStore`: nextgen defaults to SYSTEM unless the
     // caller explicitly selects a keyspace (including an unprefixed store).
-    unistore_cluster_session_stack_from_for_keyspace(config,users,spill_storage,memory_arbitrator,image,mock_tiflash,default_mock_keyspace())
+    unistore_cluster_session_stack_from_for_keyspace(
+        config,
+        users,
+        spill_storage,
+        memory_arbitrator,
+        image,
+        mock_tiflash,
+        default_mock_keyspace(),
+    )
 }
 
 /// Go `mockstore.NewMockStore`: default nextgen mock keyspace metadata.
 fn default_mock_keyspace() -> Option<tikv_client::proto::keyspacepb::KeyspaceMeta> {
-    tidb_config_kerneltype::is_next_gen().then(|| {
-        tikv_client::proto::keyspacepb::KeyspaceMeta {
-            keyspace: Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(0x00ff_fffe)),
-            name: tidb_keyspace::SYSTEM.to_owned(),
-            ..Default::default()
-        }
+    tidb_config_kerneltype::is_next_gen().then(|| tikv_client::proto::keyspacepb::KeyspaceMeta {
+        keyspace: Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(
+            0x00ff_fffe,
+        )),
+        name: tidb_keyspace::SYSTEM.to_owned(),
+        ..Default::default()
     })
 }
 
 /// Go `CreateMockStoreAndDomainForKS`: boot the explicitly selected mock codec.
 pub fn unistore_cluster_session_stack_from_for_keyspace(
-    config:&tidb_domain_core::node_config::NodeConfig,
-    users:&Arc<crate::domain::configured_user_store::ConfiguredUserStore>,
-    spill_storage:Option<Arc<tidb_spill_storage::SpillStorage>>,
-    memory_arbitrator:Option<Arc<tidb_memory::MemArbitrator>>,
-    image:Option<&BootstrapImage>,
-    mock_tiflash:usize,
-    keyspace:Option<tikv_client::proto::keyspacepb::KeyspaceMeta>,
-)->Result<UnistoreClusterStack,crate::domain::real_tikv_node::RunConfiguredNodeError> {
+    config: &tidb_domain_core::node_config::NodeConfig,
+    users: &Arc<crate::domain::configured_user_store::ConfiguredUserStore>,
+    spill_storage: Option<Arc<tidb_spill_storage::SpillStorage>>,
+    memory_arbitrator: Option<Arc<tidb_memory::MemArbitrator>>,
+    image: Option<&BootstrapImage>,
+    mock_tiflash: usize,
+    keyspace: Option<tikv_client::proto::keyspacepb::KeyspaceMeta>,
+) -> Result<UnistoreClusterStack, crate::domain::real_tikv_node::RunConfiguredNodeError> {
     use crate::domain::cluster_session_node::{RealClusterDdl, RealClusterTransactions};
-    use tidb_domain_core::domain::Domain;
     use crate::domain::real_tikv_node::RunConfiguredNodeError;
+    use tidb_domain_core::domain::Domain;
 
     let engine = RunConfiguredNodeError::Engine;
     let InProcessStack {
@@ -612,13 +627,15 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     // unistore's PD client embeds that mock, and the controller over it
     // prices every request and response into the statement's RU details.
     let resource_groups = EmbeddedResourceGroups {
-        controller: crate::domain::resource_groups_controller::start_resource_groups_controller_over(
-            &tikv_store,
-            0,
-            Arc::new(
-                tidb_unistore::embedded_resource_groups::EmbeddedResourceGroupProvider::default(),
-            ),
-        )?,
+        controller:
+            crate::domain::resource_groups_controller::start_resource_groups_controller_over(
+                &tikv_store,
+                0,
+                Arc::new(
+                    tidb_unistore::embedded_resource_groups::EmbeddedResourceGroupProvider::default(
+                    ),
+                ),
+            )?,
         store: Arc::clone(&tikv_store),
     };
 
@@ -648,11 +665,9 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
                     IN_PROCESS_TIMEOUT,
                 )
                 .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
-            let schema_version = crate::bootstrap_publish::notify_committed_bootstrap(
-                schema_version,
-                None,
-            )
-            .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
+            let schema_version =
+                crate::bootstrap_publish::notify_committed_bootstrap(schema_version, None)
+                    .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
             crate::bootstrap_publish::log_bootstrap_successful(bootstrap_started);
             crate::upgrade_run::finish_bootstrap(&crate::bootstrap::TxnUpgradeStore::new(
                 &opener,
@@ -676,10 +691,12 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         tidb_ddl::pre_split::split_bootstrap_tables(region_store.as_ref(), &bootstrap_splits);
     }
 
-
     let (startup, startup_lease_grant_ts) =
-        tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(&opener, IN_PROCESS_TIMEOUT)
-            .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
+        tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(
+            &opener,
+            IN_PROCESS_TIMEOUT,
+        )
+        .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
 
     // The bootstrap persisted the system time zone and the global-variable
     // rows this instant; reading them back through the same seam is the
@@ -699,8 +716,11 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     // One registry for the whole node: sessions' INSERTs, the DDL owner's and
     // the statistics writers' `mysql.*` rows, and the reload's rebases.
     let node_auto_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> = Arc::new(
-        tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone(), IN_PROCESS_TIMEOUT)
-            .with_service(Arc::clone(&auto_id_service)),
+        tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(
+            opener.clone(),
+            IN_PROCESS_TIMEOUT,
+        )
+        .with_service(Arc::clone(&auto_id_service)),
     );
     let (catalog, reloader, schema_validator) =
         crate::domain::real_tikv_node::spawn_catalog_reloader(
@@ -714,7 +734,8 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     let stats = crate::domain::real_tikv_node::new_node_stats()
         .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?;
 
-    let sysvar_publication_fence = tidb_domain_core::cluster_sysvar_seam::SysvarPublicationFence::default();
+    let sysvar_publication_fence =
+        tidb_domain_core::cluster_sysvar_seam::SysvarPublicationFence::default();
 
     let peer_store = (*tikv_store).clone();
     // Go's CLUSTER_INFO retrievers over the embedded store.
@@ -731,7 +752,9 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         ))
     };
     let copr_cache = {
-        let config = &tidb_config::tikvcfg::get_global_config().tikv_client.copr_cache;
+        let config = &tidb_config::tikvcfg::get_global_config()
+            .tikv_client
+            .copr_cache;
         tidb_copr::copr_cache::CoprCache::from_config(&tidb_copr::copr_cache::CoprCacheConfig {
             capacity_mb: config.capacity_mb,
             admission_max_ranges: config.admission_max_ranges,
@@ -740,7 +763,10 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         })
         .map_err(|error| engine(SqlQueryError::unknown(error.to_string())))?
     };
-    let transport_factory = Arc::new(InProcessReadSessionFactory { tikv_store, copr_cache });
+    let transport_factory = Arc::new(InProcessReadSessionFactory {
+        tikv_store,
+        copr_cache,
+    });
     // This node's own server-info record: the id Go mints with `uuid.New()`
     // for its DDL owner, and the address/ports/labels a peer would read.
     // With no etcd client the syncer publishes nothing and answers reads
@@ -763,9 +789,8 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         Some(&format!("embedded-authority-{}", opener.authority_id())),
         crate::domain::cluster_session_node::STATS_OWNER_KEY,
     ));
-    let kv_client: Arc<dyn tidb_kv::Client> = Arc::new(
-        tidb_copr::cop_client::CopClient::new(transport_factory),
-    );
+    let kv_client: Arc<dyn tidb_kv::Client> =
+        Arc::new(tidb_copr::cop_client::CopClient::new(transport_factory));
     let binding_owner_id = server_info.get_local_server_info().static_info.id.clone();
     // Go `NewDomain` without etcd: `NewMemSyncer`, and `mdlCheckLoop`
     // acknowledging a job once no transaction holds its tables at an older
@@ -823,15 +848,17 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             tidb_ddl::StartMode::Bootstrap,
         )
         .map_err(|error| {
-            crate::domain::real_tikv_node::RunConfiguredNodeError::Engine(SqlQueryError::unknown(format!(
-                "campaign DDL owner failed: {error}"
-            )))
+            crate::domain::real_tikv_node::RunConfiguredNodeError::Engine(SqlQueryError::unknown(
+                format!("campaign DDL owner failed: {error}"),
+            ))
         })?
         // Go's mockstore reports no delete-range support, so the DDL layer
         // emulates it.
         .new_del_range_manager()
         .map_err(|error| {
-            crate::domain::real_tikv_node::RunConfiguredNodeError::Engine(SqlQueryError::unknown(error))
+            crate::domain::real_tikv_node::RunConfiguredNodeError::Engine(SqlQueryError::unknown(
+                error,
+            ))
         })?
         .with_auto_ids(auto_id_service)
         .with_region_store(Arc::clone(&region_store)),
@@ -849,7 +876,13 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         Arc::clone(&cluster_ddl) as _;
     let set_tiflash_poll: Arc<dyn Fn(bool) + Send + Sync> = {
         let ddl = Arc::clone(&cluster_ddl);
-        Arc::new(move |enable| if enable { ddl.enable_tiflash_poll() } else { ddl.disable_tiflash_poll() })
+        Arc::new(move |enable| {
+            if enable {
+                ddl.enable_tiflash_poll()
+            } else {
+                ddl.disable_tiflash_poll()
+            }
+        })
     };
     let tiflash_catalog = Arc::clone(&catalog);
     let factory = Domain::new(
@@ -858,10 +891,12 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             IN_PROCESS_TIMEOUT,
         )),
         cluster_ddl,
-        Arc::new(tidb_domain_core::cluster_account_seam::RealClusterAccountWriter::new(
-            users.accounts(),
-            None,
-        )),
+        Arc::new(
+            tidb_domain_core::cluster_account_seam::RealClusterAccountWriter::new(
+                users.accounts(),
+                None,
+            ),
+        ),
         Arc::new(crate::cluster_sysvar_writer::RealClusterSysvarWriter::new(
             Arc::new(opener.clone()),
             users.global_vars(),
@@ -881,15 +916,13 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     .with_mpp_client(mpp_client)
     .with_region_store(region_store)
     .with_server_info(Arc::clone(&server_info))
-    .with_cluster_topology(Arc::new(tidb_domain::cluster_topology::ClusterTopology::new(
-        server_info,
-        Some(store_discovery),
-    )))
-    // No etcd: the standalone server ID, as Go's Domain allocator names.
-    .with_connection_ids(tidb_domain_core::connection_ids::new_connection_id_allocator(
-        &config.global_config,
-        None,
+    .with_cluster_topology(Arc::new(
+        tidb_domain::cluster_topology::ClusterTopology::new(server_info, Some(store_discovery)),
     ))
+    // No etcd: the standalone server ID, as Go's Domain allocator names.
+    .with_connection_ids(
+        tidb_domain_core::connection_ids::new_connection_id_allocator(&config.global_config, None),
+    )
     .with_stats_owner(stats_owner)
     .with_schema_pins(schema_pins)
     // Go `NewDomain`: the domain's one validator, which every session's
@@ -914,25 +947,31 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         &resource_groups.controller,
     );
     crate::domain::cluster_session_node::NodeServices::new(analyze)
-    .with_cluster_peer_client(Arc::new(tidb_executor::cluster_peer::ClusterPeerClient::new(
-        peer_store,
-    )))
-    .with_cluster_config_client(Arc::new(
-        tidb_executor::cluster_config::ClusterConfigClient::new(&config.cluster_security)
+        .with_cluster_peer_client(Arc::new(
+            tidb_executor::cluster_peer::ClusterPeerClient::new(peer_store),
+        ))
+        .with_cluster_config_client(Arc::new(
+            tidb_executor::cluster_config::ClusterConfigClient::new(&config.cluster_security)
+                .map_err(|error| engine(SqlQueryError::unknown(error)))?,
+        ))
+        .with_cluster_diagnostics_client(Arc::new(
+            tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(
+                &config.cluster_security,
+            )
             .map_err(|error| engine(SqlQueryError::unknown(error)))?,
-    ))
-    .with_cluster_diagnostics_client(Arc::new(
-        tidb_executor::cluster_diagnostics::ClusterDiagnosticsClient::new(&config.cluster_security)
-            .map_err(|error| engine(SqlQueryError::unknown(error)))?,
-    ))
-    .bind(&factory);
+        ))
+        .bind(&factory);
     // The pool's sessions are the node's, so it is bound once the node's
     // session services are: the job scheduler takes one as soon as it can.
     ddl_session_pool.bind(&factory);
     let schema_sync_ack = start_mdl_check_loop(schema_sync_ack)?;
-    crate::domain::real_tikv_node::new_privilege_handle(&users, factory.advanced_sys_session_pool());
+    crate::domain::real_tikv_node::new_privilege_handle(
+        &users,
+        factory.advanced_sys_session_pool(),
+    );
     // Go `LoadPrivilegeLoop`, before `LoadSysVarCacheLoop` (`bootstrapSessionImpl`).
-    let privilege_reloader = crate::domain::real_tikv_node::load_privilege_loop(config, users, &factory)?;
+    let privilege_reloader =
+        crate::domain::real_tikv_node::load_privilege_loop(config, users, &factory)?;
     // Go `LoadSysVarCacheLoop`, started once the domain's sessions exist.
     let sysvar_reloader = tidb_domain_core::cluster_sysvar_seam::SysvarReloader::spawn(
         users.global_vars(),
@@ -973,7 +1012,11 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     {
         factory
             .campaign_stats_owner(config.stats_lease)
-            .map_err(|error| engine(SqlQueryError::unknown(format!("campaign stats owner failed: {error}"))))?;
+            .map_err(|error| {
+                engine(SqlQueryError::unknown(format!(
+                    "campaign stats owner failed: {error}"
+                )))
+            })?;
     }
     factory.attach_login_storage(&users);
     let stack_opener = opener.clone();
@@ -996,9 +1039,11 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         )
         .map_err(|error| engine(SqlQueryError::unknown(error)))?;
 
-    let tiflash_replica_poll =
-        tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(tiflash_catalog, tiflash_replica_control)
-            .spawn();
+    let tiflash_replica_poll = tidb_ddl::tiflash_replica_manager::TiFlashReplicaManager::new(
+        tiflash_catalog,
+        tiflash_replica_control,
+    )
+    .spawn();
 
     Ok(UnistoreClusterStack {
         factory,
@@ -1028,10 +1073,10 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
 #[cfg(test)]
 mod meta_txn_tests {
     use super::*;
-    use tidb_store_driver_txn::meta_txn::MetaTxnStorage;
-    use tidb_meta::transaction::Mutator;
-    use tidb_structure::transaction::RawTransaction;
     use tidb_kv::{run_in_new_txn, NewTxnStorage, NewTxnTransaction, RunInNewTxnContext};
+    use tidb_meta::transaction::Mutator;
+    use tidb_store_driver_txn::meta_txn::MetaTxnStorage;
+    use tidb_structure::transaction::RawTransaction;
 
     /// The embedded stack: the PD oracle and the opener over the store.
     struct Stack {
@@ -1057,11 +1102,18 @@ mod meta_txn_tests {
         let mut loser = storage.begin().unwrap();
         assert_eq!(loser.get(b"mt/conflict").unwrap(), None);
         let mut winner = storage.begin().unwrap();
-        winner.set(b"mt/conflict".to_vec(), b"winner".to_vec()).unwrap();
+        winner
+            .set(b"mt/conflict".to_vec(), b"winner".to_vec())
+            .unwrap();
         NewTxnTransaction::commit(&mut winner).unwrap();
-        loser.set(b"mt/conflict".to_vec(), b"loser".to_vec()).unwrap();
+        loser
+            .set(b"mt/conflict".to_vec(), b"loser".to_vec())
+            .unwrap();
         let error = NewTxnTransaction::commit(&mut loser).unwrap_err();
-        assert!(tidb_kv::new_txn::NewTxnError::is_retryable(&error), "{error}");
+        assert!(
+            tidb_kv::new_txn::NewTxnError::is_retryable(&error),
+            "{error}"
+        );
     }
 
     #[test]
@@ -1135,7 +1187,8 @@ mod meta_txn_tests {
         let mut storage = MetaTxnStorage::new(opener, IN_PROCESS_TIMEOUT);
         let stats = RuStats {
             latest: Some(Box::new(DailyRuStats {
-                end_time: chrono::DateTime::parse_from_rfc3339("2026-10-08T00:00:00+08:00").unwrap(),
+                end_time: chrono::DateTime::parse_from_rfc3339("2026-10-08T00:00:00+08:00")
+                    .unwrap(),
                 stats: Some(vec![GroupRuStats {
                     id: 3,
                     name: "rg1".to_owned(),
@@ -1217,8 +1270,11 @@ mod startup_schema_lease_tests {
         crate::bootstrap_publish::publish_bootstrap(&opener, IN_PROCESS_TIMEOUT)
             .expect("bootstrap publish");
         let (startup, lease_grant_ts) =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(&opener, IN_PROCESS_TIMEOUT)
-                .expect("startup catalog");
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(
+                &opener,
+                IN_PROCESS_TIMEOUT,
+            )
+            .expect("startup catalog");
         let version = startup.schema_meta_version();
         assert!(lease_grant_ts > 0, "the load read at a real timestamp");
         // A lease long enough that the reload thread never ticks during the
@@ -1249,8 +1305,11 @@ mod startup_schema_lease_tests {
         crate::bootstrap_publish::publish_bootstrap(&opener, IN_PROCESS_TIMEOUT)
             .expect("bootstrap publish");
         let (startup, _) =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(&opener, IN_PROCESS_TIMEOUT)
-                .expect("startup catalog");
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at(
+                &opener,
+                IN_PROCESS_TIMEOUT,
+            )
+            .expect("startup catalog");
         let default = startup
             .resource_groups()
             .find(|group| group.name.lowercase() == tidb_model::DEFAULT_RESOURCE_GROUP_NAME)

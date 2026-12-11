@@ -19,20 +19,20 @@
 //!
 //! The store's keyspace metadata selects Go's full or unified-GC procedure.
 
-use tidb_session::domain::cluster_session_node::DomainSessions as _;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
+use tidb_session::domain::cluster_session_node::DomainSessions as _;
 
 use crate::seams::{GcError, GcResult, GcRuleClient, GcSession, GcSessionFactory};
-use tidb_ddl::ddl_delete_range::DelRangeTask;
 use crate::tikv_store::TikvStoreClient;
 use crate::{GcWorker, GcWorkerDeps, GcWorkerHandle};
+use tidb_ddl::ddl_delete_range::DelRangeTask;
 use tidb_sqlescape::SqlArg;
 
-use tidb_session::domain::cluster_session_node::SystemSqlExecutor;
 use tidb_domain_core::domain::Domain;
+use tidb_session::domain::cluster_session_node::SystemSqlExecutor;
 use tidb_session::domain::session_api::SessionContext;
 
 /// How long one internal request to PD or TiKV may take before the worker
@@ -51,7 +51,8 @@ pub fn start_gc_worker(
     store: &tidb_kv::driver::tikv_store::TikvStore,
     opener: Arc<tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener>,
 ) -> Result<NodeGcWorker, String> {
-    let worker = GcWorker::new(gc_worker_deps(factory, store, opener)).map_err(|error| error.to_string())?;
+    let worker =
+        GcWorker::new(gc_worker_deps(factory, store, opener)).map_err(|error| error.to_string())?;
     Ok(NodeGcWorker {
         _handle: worker.start(),
     })
@@ -87,8 +88,9 @@ pub fn gc_worker_deps<S: tidb_store_driver_txn::transaction::StoreClient + 'stat
         )),
         rules: Arc::new(NodeGcRules { pd_http_client }),
         // Go `extworkload.GetManagerFromStore(w.store)`.
-        gcv2: tidb_extworkload::get_manager_from_store()
-            .map(|manager| Arc::new(ExtWorkloadGcV2(manager)) as Arc<dyn crate::seams::GcV2Manager>),
+        gcv2: tidb_extworkload::get_manager_from_store().map(|manager| {
+            Arc::new(ExtWorkloadGcV2(manager)) as Arc<dyn crate::seams::GcV2Manager>
+        }),
     }
 }
 
@@ -104,8 +106,14 @@ impl crate::seams::GcV2Manager for ExtWorkloadGcV2 {
         Some(self.0.meta().clone())
     }
 
-    fn register_gcv2(&self, safe_point: u64, gc_life_time: std::time::Duration) -> crate::seams::GcResult<()> {
-        self.0.register_gcv2(safe_point, gc_life_time).map_err(gc_error)
+    fn register_gcv2(
+        &self,
+        safe_point: u64,
+        gc_life_time: std::time::Duration,
+    ) -> crate::seams::GcResult<()> {
+        self.0
+            .register_gcv2(safe_point, gc_life_time)
+            .map_err(gc_error)
     }
 
     fn recycle_gcv2(&self, safe_point: u64) -> crate::seams::GcResult<()> {
@@ -289,7 +297,8 @@ impl GcSession for NodeGcSession<'_> {
 
     /// Go `util.DeleteDoneRecord`.
     fn delete_done_record(&mut self, range: &DelRangeTask) -> GcResult<()> {
-        tidb_ddl::ddl_delete_range::delete_done_record(self.sql_executor()?, range).map_err(mysql_error)
+        tidb_ddl::ddl_delete_range::delete_done_record(self.sql_executor()?, range)
+            .map_err(mysql_error)
     }
 
     /// Go `util.IsRaftKv2`: every TiKV runs the same engine.
@@ -349,10 +358,7 @@ impl GcRuleClient for NodeGcRules {
 
     fn delete_label_rules(&self, rule_ids: Vec<String>) -> GcResult<()> {
         tidb_domain_infosync::label_manager::label_rule_manager()
-            .update_label_rules(&tidb_ddl_label::new_rule_patch(
-                Vec::new(),
-                rule_ids,
-            ))
+            .update_label_rules(&tidb_ddl_label::new_rule_patch(Vec::new(), rule_ids))
             .map_err(GcError::new)
     }
 }
@@ -432,4 +438,3 @@ mod playground_tests {
         });
     }
 }
-

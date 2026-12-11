@@ -15,15 +15,13 @@
 #![allow(missing_docs)]
 
 use tidb_datatype::{Datum, Decimal};
-use tidb_server::resultset_stream::{
-    ResultSetStream, ResultSetStreamError, ResultSetStreamState,
-};
-use tidb_server::resultset::ResultSetOptions;
-use tidb_server_internal_column::ColumnInfo;
-use tidb_server_internal_column::TYPE_VAR_STRING;
 use tidb_format_textrow::TextScalar;
 use tidb_format_textrow::TYPE_LONG;
 use tidb_format_textrow::TYPE_NEW_DECIMAL;
+use tidb_server::resultset::ResultSetOptions;
+use tidb_server::resultset_stream::{ResultSetStream, ResultSetStreamError, ResultSetStreamState};
+use tidb_server_internal_column::ColumnInfo;
+use tidb_server_internal_column::TYPE_VAR_STRING;
 
 fn column() -> ColumnInfo {
     ColumnInfo {

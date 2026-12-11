@@ -84,12 +84,21 @@ impl AggFuncDesc {
         if self.has_distinct {
             buffer.push_str("distinct ");
         }
-        let args: Vec<String> = self.base.args.iter().map(|arg| ctx.expr_string(arg)).collect();
+        let args: Vec<String> = self
+            .base
+            .args
+            .iter()
+            .map(|arg| ctx.expr_string(arg))
+            .collect();
         buffer.push_str(&args.join(", "));
         if !self.order_by_items.is_empty() {
             buffer.push_str(" order by ");
         }
-        let order_by: Vec<String> = self.order_by_items.iter().map(|item| by_items_string(ctx, item)).collect();
+        let order_by: Vec<String> = self
+            .order_by_items
+            .iter()
+            .map(|item| by_items_string(ctx, item))
+            .collect();
         buffer.push_str(&order_by.join(", "));
         buffer.push(')');
         buffer
@@ -144,7 +153,11 @@ pub fn agg_func_to_pb_expr(
             let pb_arg = ctx
                 .expr_to_pb(&arg.expr)
                 .ok_or_else(|| agg_func.string_with_ctx(ctx) + " can't be converted to PB.")?;
-            order_by.push(tipb::ByItem { expr: Some(pb_arg), desc: Some(arg.desc), ..tipb::ByItem::default() });
+            order_by.push(tipb::ByItem {
+                expr: Some(pb_arg),
+                desc: Some(arg.desc),
+                ..tipb::ByItem::default()
+            });
         }
         // encode GroupConcatMaxLen
         let mut val = Vec::new();
@@ -170,7 +183,9 @@ pub fn agg_function_mode_to_pb(mode: AggFunctionMode) -> tipb::AggFunctionMode {
 /// Go `PBAggFuncModeToAggFuncMode`: the default mode of the aggregate
 /// function is `Partial1Mode`.
 #[must_use]
-pub fn pb_agg_func_mode_to_agg_func_mode(pb_mode: Option<tipb::AggFunctionMode>) -> AggFunctionMode {
+pub fn pb_agg_func_mode_to_agg_func_mode(
+    pb_mode: Option<tipb::AggFunctionMode>,
+) -> AggFunctionMode {
     match pb_mode {
         Some(tipb::AggFunctionMode::CompleteMode) => AggFunctionMode::Complete,
         Some(tipb::AggFunctionMode::FinalMode) => AggFunctionMode::Final,
@@ -183,7 +198,10 @@ pub fn pb_agg_func_mode_to_agg_func_mode(pb_mode: Option<tipb::AggFunctionMode>)
 /// Go `window_func.go`'s `WindowFuncToPBExpr`: `None` when the function or
 /// an argument has no PB form.
 #[must_use]
-pub fn window_func_to_pb_expr(ctx: &dyn PushDownContext, desc: &crate::WindowFuncDesc) -> Option<tipb::Expr> {
+pub fn window_func_to_pb_expr(
+    ctx: &dyn PushDownContext,
+    desc: &crate::WindowFuncDesc,
+) -> Option<tipb::Expr> {
     let tp = desc.base.get_tipb_expr(true);
     if tp == tipb::ExprType::Null {
         return None;

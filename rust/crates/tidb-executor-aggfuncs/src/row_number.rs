@@ -18,7 +18,9 @@ use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
 use tidb_driver_error::ExecError;
 
-use crate::agg_func::{partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, SlidingWindowAggFunc};
+use crate::agg_func::{
+    partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult, SlidingWindowAggFunc,
+};
 
 /// Go `DefPartialResult4RowNumberSize`.
 pub const DEF_PARTIAL_RESULT_4_ROW_NUMBER_SIZE: i64 = 8;
@@ -38,18 +40,31 @@ pub struct RowNumber {
 
 impl AggFunc for RowNumber {
     fn alloc_partial_result(&self) -> (PartialResult, i64) {
-        (Box::new(PartialResult4RowNumber::default()), DEF_PARTIAL_RESULT_4_ROW_NUMBER_SIZE)
+        (
+            Box::new(PartialResult4RowNumber::default()),
+            DEF_PARTIAL_RESULT_4_ROW_NUMBER_SIZE,
+        )
     }
 
     fn reset_partial_result(&self, pr: &mut PartialResult) {
         partial::<PartialResult4RowNumber>(pr).cur_idx = 0;
     }
 
-    fn update_partial_result(&self, _sctx: &AggFuncUpdateContext, _rows_in_group: &[Row<'_>], _pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        _rows_in_group: &[Row<'_>],
+        _pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         Ok(0)
     }
 
-    fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final_result_2_chunk(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         let p = partial::<PartialResult4RowNumber>(pr);
         p.cur_idx += 1;
         chk.append_int64(self.base.ordinal, p.cur_idx);
@@ -62,7 +77,16 @@ impl AggFunc for RowNumber {
 }
 
 impl SlidingWindowAggFunc for RowNumber {
-    fn slide<'a>(&self, _sctx: &AggFuncUpdateContext, _get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>, _last_start: u64, _last_end: u64, _shift_start: u64, _shift_end: u64, _pr: &mut PartialResult) -> Result<(), ExecError> {
+    fn slide<'a>(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        _get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>,
+        _last_start: u64,
+        _last_end: u64,
+        _shift_start: u64,
+        _shift_end: u64,
+        _pr: &mut PartialResult,
+    ) -> Result<(), ExecError> {
         Ok(())
     }
 }

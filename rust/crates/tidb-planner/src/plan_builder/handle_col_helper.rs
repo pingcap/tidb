@@ -132,11 +132,16 @@ mod tests {
     use tidb_planner_util::handle_cols::{CommonHandleCols, IntHandleCols};
 
     fn column(unique_id: i64) -> tidb_expr::column::Column {
-        tidb_expr::column::Column::new(unique_id, tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong))
+        tidb_expr::column::Column::new(
+            unique_id,
+            tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+        )
     }
 
     fn int_handle(unique_id: i64) -> HandleCols {
-        HandleCols::Int(IntHandleCols { col: column(unique_id) })
+        HandleCols::Int(IntHandleCols {
+            col: column(unique_id),
+        })
     }
 
     fn common_handle(unique_id: i64) -> HandleCols {

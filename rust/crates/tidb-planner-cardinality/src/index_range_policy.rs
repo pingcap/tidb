@@ -88,7 +88,6 @@ impl IndexRangeShape {
     }
 }
 
-
 /// Returns whether a single range covers every value, including NULLs.
 ///
 /// This mirrors `isFullRangeIncludingNulls`: the range must have matching,

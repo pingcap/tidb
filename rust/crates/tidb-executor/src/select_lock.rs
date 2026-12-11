@@ -45,7 +45,9 @@ pub fn new_lock_ctx(
     lock_wait: LockWaitTime,
     in_shared_mode: bool,
 ) -> tidb_kv::LockCtx {
-    let mut kv = kv_context.map(tidb_kv::StatementKvContextCell::get).unwrap_or_default();
+    let mut kv = kv_context
+        .map(tidb_kv::StatementKvContextCell::get)
+        .unwrap_or_default();
     let wait_start = match kv.lock_wait_start {
         Some(start) => start,
         None => {
@@ -66,7 +68,10 @@ pub fn new_lock_ctx(
     if let Some(tagger) = kv.pessimistic_lock_resource_group_tagger.clone() {
         lock_ctx.resource_group_tagger = Some(Arc::new(
             move |request: &tikv_client::proto::kvrpcpb::PessimisticLockRequest| {
-                request.mutations.first().map_or_else(Vec::new, |mutation| tagger(&mutation.key))
+                request
+                    .mutations
+                    .first()
+                    .map_or_else(Vec::new, |mutation| tagger(&mutation.key))
             },
         ));
     }
@@ -249,11 +254,21 @@ mod tests {
             allow_shared_lock_upgrade: true,
             ..tidb_kv::StatementKvContext::default()
         });
-        let lock_ctx = new_lock_ctx(9527, Some(&cell), tidb_kv::transaction::LockWaitTime::default(), true);
+        let lock_ctx = new_lock_ctx(
+            9527,
+            Some(&cell),
+            tidb_kv::transaction::LockWaitTime::default(),
+            true,
+        );
         assert!(lock_ctx.in_share_mode);
         assert!(lock_ctx.allow_shared_lock_upgrade);
         assert_eq!(lock_ctx.for_update_ts, 9527);
-        let lock_ctx = new_lock_ctx(1, None, tidb_kv::transaction::LockWaitTime::default(), false);
+        let lock_ctx = new_lock_ctx(
+            1,
+            None,
+            tidb_kv::transaction::LockWaitTime::default(),
+            false,
+        );
         assert!(!lock_ctx.allow_shared_lock_upgrade);
     }
     use tidb_datatype::FieldTypeCode;
@@ -389,7 +404,9 @@ mod tests {
 /// once the statement's deadline (`getMaxExecutionDeadline`: the process
 /// info's start before `Compile` plus `max_execution_time`) has passed, a
 /// pending kill answers first, then `ErrMaxExecTimeExceeded`.
-pub(crate) fn check_max_execution_time_exceeded(ctx: &crate::StmtContext) -> Result<(), crate::DriverError> {
+pub(crate) fn check_max_execution_time_exceeded(
+    ctx: &crate::StmtContext,
+) -> Result<(), crate::DriverError> {
     let Some(deadline) = ctx
         .statement_kv_context()
         .and_then(|cell| cell.get().max_execution_deadline)

@@ -33,7 +33,11 @@ use crate::{Error, Extension, TaskExecutor, TaskTable};
 pub(crate) use tidb_gomock::{Controller, Times, ONCE};
 
 fn states(states: &[SubtaskState]) -> String {
-    states.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+    states
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn err_text(err: Option<&(dyn StdError + 'static)>) -> String {
@@ -48,8 +52,17 @@ pub(crate) mod key {
     pub(crate) fn get_task_by_id(task_id: i64) -> String {
         format!("GetTaskByID|{task_id}")
     }
-    pub(crate) fn get_first_subtask_in_states(exec_id: &str, task_id: i64, step: Step, subtask_states: &[SubtaskState]) -> String {
-        format!("GetFirstSubtaskInStates|{exec_id}|{task_id}|{}|{}", step.0, states(subtask_states))
+    pub(crate) fn get_first_subtask_in_states(
+        exec_id: &str,
+        task_id: i64,
+        step: Step,
+        subtask_states: &[SubtaskState],
+    ) -> String {
+        format!(
+            "GetFirstSubtaskInStates|{exec_id}|{task_id}|{}|{}",
+            step.0,
+            states(subtask_states)
+        )
     }
     pub(crate) fn get_subtasks_by_exec_id_and_step_and_states(
         exec_id: &str,
@@ -57,7 +70,11 @@ pub(crate) mod key {
         step: Step,
         subtask_states: &[SubtaskState],
     ) -> String {
-        format!("GetSubtasksByExecIDAndStepAndStates|{exec_id}|{task_id}|{}|{}", step.0, states(subtask_states))
+        format!(
+            "GetSubtasksByExecIDAndStepAndStates|{exec_id}|{task_id}|{}|{}",
+            step.0,
+            states(subtask_states)
+        )
     }
     pub(crate) fn start_subtask(subtask_id: i64, exec_id: &str) -> String {
         format!("StartSubtask|{subtask_id}|{exec_id}")
@@ -65,7 +82,12 @@ pub(crate) mod key {
     pub(crate) fn finish_subtask(exec_id: &str, subtask_id: i64) -> String {
         format!("FinishSubtask|{exec_id}|{subtask_id}|*")
     }
-    pub(crate) fn update_subtask_state_and_error(exec_id: &str, subtask_id: i64, state: &SubtaskState, err: &str) -> String {
+    pub(crate) fn update_subtask_state_and_error(
+        exec_id: &str,
+        subtask_id: i64,
+        state: &SubtaskState,
+        err: &str,
+    ) -> String {
         format!("UpdateSubtaskStateAndError|{exec_id}|{subtask_id}|{state}|{err}")
     }
     pub(crate) fn fail_subtask(exec_id: &str, task_id: i64, err: &str) -> String {
@@ -84,7 +106,11 @@ pub(crate) struct MockTaskTable {
 
 impl MockTaskTable {
     pub(crate) fn new(ctrl: &Arc<Controller>) -> Self {
-        Self { ctrl: Arc::clone(ctrl), session: Mutex::new(None), failed_subtask_errs: Mutex::default() }
+        Self {
+            ctrl: Arc::clone(ctrl),
+            session: Mutex::new(None),
+            failed_subtask_errs: Mutex::default(),
+        }
     }
 
     pub(crate) fn set_session(&self, session: Arc<dyn SessionContext>) {
@@ -104,78 +130,162 @@ impl SessionExecutor for MockTaskTable {
             None => self.call("WithNewSession"),
         }
     }
-    fn with_new_txn(&self, _ctx: &tidb_gocontext::Context, _: &mut dyn FnMut(&dyn SessionContext) -> Result<()>) -> Result<()> {
+    fn with_new_txn(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _: &mut dyn FnMut(&dyn SessionContext) -> Result<()>,
+    ) -> Result<()> {
         self.call("WithNewTxn")
     }
 }
 
 impl TaskTable for MockTaskTable {
-    fn get_task_exec_info_by_exec_id(&self, _ctx: &tidb_gocontext::Context, exec_id: &str) -> Result<Vec<TaskExecInfo>> {
+    fn get_task_exec_info_by_exec_id(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        exec_id: &str,
+    ) -> Result<Vec<TaskExecInfo>> {
         self.call(&format!("GetTaskExecInfoByExecID|{exec_id}"))
     }
     fn get_task_by_id(&self, _ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Task> {
         self.call(&key::get_task_by_id(task_id))
     }
-    fn get_task_base_by_id(&self, _ctx: &tidb_gocontext::Context, task_id: i64) -> Result<TaskBase> {
+    fn get_task_base_by_id(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        task_id: i64,
+    ) -> Result<TaskBase> {
         self.call(&format!("GetTaskBaseByID|{task_id}"))
     }
     fn get_subtasks_by_exec_id_and_step_and_states(
-        &self, _ctx: &tidb_gocontext::Context,
+        &self,
+        _ctx: &tidb_gocontext::Context,
         exec_id: &str,
         task_id: i64,
         step: Step,
         subtask_states: &[SubtaskState],
     ) -> Result<Vec<Subtask>> {
-        self.call(&key::get_subtasks_by_exec_id_and_step_and_states(exec_id, task_id, step, subtask_states))
+        self.call(&key::get_subtasks_by_exec_id_and_step_and_states(
+            exec_id,
+            task_id,
+            step,
+            subtask_states,
+        ))
     }
     fn get_first_subtask_in_states(
-        &self, _ctx: &tidb_gocontext::Context,
+        &self,
+        _ctx: &tidb_gocontext::Context,
         instance_id: &str,
         task_id: i64,
         step: Step,
         subtask_states: &[SubtaskState],
     ) -> Result<Option<Subtask>> {
-        self.call(&key::get_first_subtask_in_states(instance_id, task_id, step, subtask_states))
+        self.call(&key::get_first_subtask_in_states(
+            instance_id,
+            task_id,
+            step,
+            subtask_states,
+        ))
     }
     fn init_meta(&self, _ctx: &tidb_gocontext::Context, exec_id: &str, role: &str) -> Result<()> {
         self.call(&format!("InitMeta|{exec_id}|{role}"))
     }
-    fn recover_meta(&self, _ctx: &tidb_gocontext::Context, exec_id: &str, role: &str) -> Result<()> {
+    fn recover_meta(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        exec_id: &str,
+        role: &str,
+    ) -> Result<()> {
         self.call(&format!("RecoverMeta|{exec_id}|{role}"))
     }
-    fn start_subtask(&self, _ctx: &tidb_gocontext::Context, subtask_id: i64, exec_id: &str) -> Result<()> {
+    fn start_subtask(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        subtask_id: i64,
+        exec_id: &str,
+    ) -> Result<()> {
         self.call(&key::start_subtask(subtask_id, exec_id))
     }
     fn update_subtask_state_and_error(
-        &self, _ctx: &tidb_gocontext::Context,
+        &self,
+        _ctx: &tidb_gocontext::Context,
         exec_id: &str,
         subtask_id: i64,
         state: &SubtaskState,
         err: Option<&(dyn StdError + 'static)>,
     ) -> Result<()> {
-        self.call(&key::update_subtask_state_and_error(exec_id, subtask_id, state, &err_text(err)))
+        self.call(&key::update_subtask_state_and_error(
+            exec_id,
+            subtask_id,
+            state,
+            &err_text(err),
+        ))
     }
-    fn fail_subtask(&self, _ctx: &tidb_gocontext::Context, exec_id: &str, task_id: i64, err: Option<&(dyn StdError + 'static)>) -> Result<()> {
+    fn fail_subtask(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        exec_id: &str,
+        task_id: i64,
+        err: Option<&(dyn StdError + 'static)>,
+    ) -> Result<()> {
         self.failed_subtask_errs.lock().unwrap().push(err_text(err));
         self.call(&key::fail_subtask(exec_id, task_id, &err_text(err)))
     }
-    fn cancel_subtask(&self, _ctx: &tidb_gocontext::Context, exec_id: &str, task_id: i64) -> Result<()> {
+    fn cancel_subtask(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        exec_id: &str,
+        task_id: i64,
+    ) -> Result<()> {
         self.call(&format!("CancelSubtask|{exec_id}|{task_id}"))
     }
-    fn finish_subtask(&self, _ctx: &tidb_gocontext::Context, exec_id: &str, subtask_id: i64, meta: &[u8]) -> Result<()> {
-        self.call(&format!("FinishSubtask|{exec_id}|{subtask_id}|{}", String::from_utf8_lossy(meta)))
+    fn finish_subtask(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        exec_id: &str,
+        subtask_id: i64,
+        meta: &[u8],
+    ) -> Result<()> {
+        self.call(&format!(
+            "FinishSubtask|{exec_id}|{subtask_id}|{}",
+            String::from_utf8_lossy(meta)
+        ))
     }
-    fn pause_subtasks(&self, _ctx: &tidb_gocontext::Context, exec_id: &str, task_id: i64) -> Result<()> {
+    fn pause_subtasks(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        exec_id: &str,
+        task_id: i64,
+    ) -> Result<()> {
         self.call(&format!("PauseSubtasks|{exec_id}|{task_id}"))
     }
-    fn running_subtasks_back2_pending(&self, _ctx: &tidb_gocontext::Context, subtasks: &[SubtaskBase]) -> Result<()> {
-        let subtasks: Vec<String> = subtasks.iter().map(|subtask| format!("{}@{}", subtask.id, subtask.exec_id)).collect();
-        self.call(&format!("RunningSubtasksBack2Pending|{}", subtasks.join(",")))
+    fn running_subtasks_back2_pending(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        subtasks: &[SubtaskBase],
+    ) -> Result<()> {
+        let subtasks: Vec<String> = subtasks
+            .iter()
+            .map(|subtask| format!("{}@{}", subtask.id, subtask.exec_id))
+            .collect();
+        self.call(&format!(
+            "RunningSubtasksBack2Pending|{}",
+            subtasks.join(",")
+        ))
     }
-    fn update_subtask_checkpoint(&self, _ctx: &tidb_gocontext::Context, subtask_id: i64, _: &serde_json::Value) -> Result<()> {
+    fn update_subtask_checkpoint(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        subtask_id: i64,
+        _: &serde_json::Value,
+    ) -> Result<()> {
         self.call(&format!("UpdateSubtaskCheckpoint|{subtask_id}"))
     }
-    fn get_subtask_checkpoint(&self, _ctx: &tidb_gocontext::Context, subtask_id: i64) -> Result<String> {
+    fn get_subtask_checkpoint(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        subtask_id: i64,
+    ) -> Result<String> {
         self.call(&format!("GetSubtaskCheckpoint|{subtask_id}"))
     }
 }
@@ -188,7 +298,10 @@ pub(crate) struct MockTaskExecutor {
 
 impl MockTaskExecutor {
     pub(crate) fn new(ctrl: &Arc<Controller>, name: &str) -> Arc<Self> {
-        Arc::new(Self { ctrl: Arc::clone(ctrl), name: name.to_owned() })
+        Arc::new(Self {
+            ctrl: Arc::clone(ctrl),
+            name: name.to_owned(),
+        })
     }
 
     /// The key of the executor's `method` call.
@@ -220,7 +333,8 @@ impl TaskExecutor for MockTaskExecutor {
         self.ctrl.call::<()>(&self.key("Close"), &());
     }
     fn is_retryable_error(&self, err: &(dyn StdError + 'static)) -> bool {
-        self.ctrl.call(&format!("{}|{err}", self.key("IsRetryableError")), &())
+        self.ctrl
+            .call(&format!("{}|{err}", self.key("IsRetryableError")), &())
     }
 }
 
@@ -231,13 +345,16 @@ pub(crate) struct MockExtension {
 
 impl MockExtension {
     pub(crate) fn new(ctrl: &Arc<Controller>) -> Arc<Self> {
-        Arc::new(Self { ctrl: Arc::clone(ctrl) })
+        Arc::new(Self {
+            ctrl: Arc::clone(ctrl),
+        })
     }
 }
 
 impl Extension for MockExtension {
     fn is_idempotent(&self, subtask: &Subtask) -> bool {
-        self.ctrl.call(&format!("ext.IsIdempotent|{}", subtask.base.id), &())
+        self.ctrl
+            .call(&format!("ext.IsIdempotent|{}", subtask.base.id), &())
     }
     fn get_step_executor(&self, _: &Task) -> std::result::Result<Arc<dyn StepExecutor>, Error> {
         self.ctrl.call("ext.GetStepExecutor", &())
@@ -258,7 +375,10 @@ pub(crate) struct MockStepExecutor {
 
 impl MockStepExecutor {
     pub(crate) fn new(ctrl: &Arc<Controller>) -> Arc<Self> {
-        Arc::new(Self { ctrl: Arc::clone(ctrl), framework_info: FrameworkInfoSlot::default() })
+        Arc::new(Self {
+            ctrl: Arc::clone(ctrl),
+            framework_info: FrameworkInfoSlot::default(),
+        })
     }
 }
 
@@ -273,11 +393,16 @@ impl StepExecFrameworkInfo for MockStepExecutor {
 
 impl StepExecutor for MockStepExecutor {
     fn init(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
-        self.ctrl.call::<std::result::Result<(), String>>("step.Init", &()).map_err(Into::into)
+        self.ctrl
+            .call::<std::result::Result<(), String>>("step.Init", &())
+            .map_err(Into::into)
     }
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> tidb_dxf_execute::Result<()> {
         self.ctrl
-            .call::<std::result::Result<(), Error>>(&format!("step.RunSubtask|{}", subtask.base.id), ctx)
+            .call::<std::result::Result<(), Error>>(
+                &format!("step.RunSubtask|{}", subtask.base.id),
+                ctx,
+            )
             .map_err(|err| Box::new(Wrapped(err)) as tidb_dxf_execute::Error)
     }
     fn realtime_summary(&self) -> Option<Arc<SubtaskSummary>> {
@@ -285,15 +410,25 @@ impl StepExecutor for MockStepExecutor {
     }
     fn reset_summary(&self) {}
     fn cleanup(&self, ctx: &Context) -> tidb_dxf_execute::Result<()> {
-        self.ctrl.call::<std::result::Result<(), String>>("step.Cleanup", ctx).map_err(Into::into)
+        self.ctrl
+            .call::<std::result::Result<(), String>>("step.Cleanup", ctx)
+            .map_err(Into::into)
     }
     fn task_meta_modified(&self, _: &Context, new_meta: &[u8]) -> tidb_dxf_execute::Result<()> {
         self.ctrl
-            .call::<std::result::Result<(), String>>(&format!("step.TaskMetaModified|{}", String::from_utf8_lossy(new_meta)), &())
+            .call::<std::result::Result<(), String>>(
+                &format!(
+                    "step.TaskMetaModified|{}",
+                    String::from_utf8_lossy(new_meta)
+                ),
+                &(),
+            )
             .map_err(Into::into)
     }
     fn resource_modified(&self, _: &Context, _: &StepResource) -> tidb_dxf_execute::Result<()> {
-        self.ctrl.call::<std::result::Result<(), String>>("step.ResourceModified", &()).map_err(Into::into)
+        self.ctrl
+            .call::<std::result::Result<(), String>>("step.ResourceModified", &())
+            .map_err(Into::into)
     }
 }
 
@@ -379,11 +514,18 @@ impl SessionContext for MockSession {
 }
 
 /// Go `newSessionPoolForStore`: one session of the store's keyspace.
-pub(crate) fn new_session_pool_for_store(keyspace: &str) -> Arc<dyn tidb_syssession::Pool<dyn SessionContext>> {
+pub(crate) fn new_session_pool_for_store(
+    keyspace: &str,
+) -> Arc<dyn tidb_syssession::Pool<dyn SessionContext>> {
     let keyspace = keyspace.to_owned();
-    Arc::new(tidb_syssession::AdvancedSessionPool::<dyn SessionContext>::new(1, move || {
-        Ok(Arc::new(MockSession { keyspace: keyspace.clone(), server: None }) as Arc<dyn SessionContext>)
-    }))
+    Arc::new(
+        tidb_syssession::AdvancedSessionPool::<dyn SessionContext>::new(1, move || {
+            Ok(Arc::new(MockSession {
+                keyspace: keyspace.clone(),
+                server: None,
+            }) as Arc<dyn SessionContext>)
+        }),
+    )
 }
 
 /// Go `sqlsvrapimock.MockRuntime` over a store of the keyspace.
@@ -393,8 +535,16 @@ pub(crate) struct MockRuntime {
 }
 
 impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for MockRuntime {
-    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected Go mock Store call")}
-    fn alter_table_mode(&self,_ctx:&tidb_gocontext::Context,_target:&tidb_model::AlterTableModeTarget)->std::result::Result<(),String> {panic!("unexpected Go mock AlterTableMode call")}
+    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {
+        panic!("unexpected Go mock Store call")
+    }
+    fn alter_table_mode(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _target: &tidb_model::AlterTableModeTarget,
+    ) -> std::result::Result<(), String> {
+        panic!("unexpected Go mock AlterTableMode call")
+    }
     fn store_keyspace(&self) -> String {
         self.keyspace.clone()
     }
@@ -410,8 +560,16 @@ pub(crate) struct MockRuntimeHandle {
 }
 
 impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for MockRuntimeHandle {
-    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected Go mock Store call")}
-    fn alter_table_mode(&self,_ctx:&tidb_gocontext::Context,_target:&tidb_model::AlterTableModeTarget)->std::result::Result<(),String> {panic!("unexpected Go mock AlterTableMode call")}
+    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {
+        panic!("unexpected Go mock Store call")
+    }
+    fn alter_table_mode(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _target: &tidb_model::AlterTableModeTarget,
+    ) -> std::result::Result<(), String> {
+        panic!("unexpected Go mock AlterTableMode call")
+    }
     fn store_keyspace(&self) -> String {
         self.keyspace.clone()
     }
@@ -423,7 +581,8 @@ impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for MockRuntimeHandle {
 impl tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext> for MockRuntimeHandle {
     fn release(&self, close_if_idle: bool) {
         assert!(!close_if_idle, "Go expects Release(false)");
-        self.released.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.released
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
     fn as_runtime(self: Arc<Self>) -> Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>> {
         self
@@ -434,7 +593,8 @@ impl tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext> for MockRuntimeH
 #[derive(Default)]
 pub(crate) struct MockServer {
     pub(crate) runtime: Option<Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>>>,
-    pub(crate) acquire: Mutex<std::collections::VecDeque<std::result::Result<Arc<MockRuntimeHandle>, String>>>,
+    pub(crate) acquire:
+        Mutex<std::collections::VecDeque<std::result::Result<Arc<MockRuntimeHandle>, String>>>,
     pub(crate) acquired: Mutex<Vec<(String, String)>>,
 }
 
@@ -449,14 +609,22 @@ impl tidb_domain_sqlsvrapi::Server<dyn SessionContext> for MockServer {
         &self,
         target_ks: &str,
         holder_id: &str,
-    ) -> std::result::Result<Arc<dyn tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext>>, String> {
-        self.acquired.lock().unwrap().push((target_ks.to_owned(), holder_id.to_owned()));
+    ) -> std::result::Result<
+        Arc<dyn tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext>>,
+        String,
+    > {
+        self.acquired
+            .lock()
+            .unwrap()
+            .push((target_ks.to_owned(), holder_id.to_owned()));
         self.acquire
             .lock()
             .unwrap()
             .pop_front()
             .expect("the test expects AcquireKSRuntime")
-            .map(|handle| handle as Arc<dyn tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext>>)
+            .map(|handle| {
+                handle as Arc<dyn tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext>>
+            })
     }
 }
 

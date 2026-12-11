@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/bindinfo`: SQL plan bindings -- their normalization and hint
 //! transfer (`binding`), the global binding cache (`binding_cache`), the
 //! global-binding writes (`binding_operator`) and the storage helpers
@@ -22,16 +21,16 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod binding_stat;
-pub mod session_time_zone;
 pub mod binding;
+pub mod binding_auto;
 pub mod binding_cache;
 pub mod binding_operator;
-pub mod binding_utils;
-pub mod binding_auto;
 pub mod binding_plan_evolution;
 pub mod binding_plan_generation;
+pub mod binding_stat;
+pub mod binding_utils;
 pub mod cluster_binding_seam;
+pub mod session_time_zone;
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
 #[cfg(test)]

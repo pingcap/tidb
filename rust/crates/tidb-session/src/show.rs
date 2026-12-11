@@ -19,11 +19,15 @@
 //! domain and its session manager. The executors' bodies live in
 //! `tidb_executor`.
 
-use tidb_executor::mview::{mlog_purge::MlogPurgeExec as _, mv_refresh_observability::MvRefreshObservabilityExec as _, mview_compare::MviewCompareExec as _, mview_refresh::MviewRefreshExec as _, mview_show::MviewShowExec as _, mview_task::MviewTaskExec as _};
+use crate::*;
+use tidb_executor::mview::{
+    mlog_purge::MlogPurgeExec as _, mv_refresh_observability::MvRefreshObservabilityExec as _,
+    mview_compare::MviewCompareExec as _, mview_refresh::MviewRefreshExec as _,
+    mview_show::MviewShowExec as _, mview_task::MviewTaskExec as _,
+};
+use tidb_executor::show::exec::ShowExec;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_privilege::PrivilegeTypeExt;
-use crate::*;
-use tidb_executor::show::exec::ShowExec;
 
 impl Session {
     /// Go `Compile` + `runStmt` for a SHOW the planner builds: the statement
@@ -40,12 +44,7 @@ impl Session {
         let ctx = self.statement_context(false);
         let current_db = self.vars.current_db.clone();
         let (plan, visits) = self.with_catalog_mut(|catalog| {
-            tidb_executor::driver::plan_show_stmt(
-                show,
-                catalog,
-                &current_db,
-                &ctx,
-            )
+            tidb_executor::driver::plan_show_stmt(show, catalog, &current_db, &ctx)
         })?;
         // Go `CheckPrivilege` over `buildShow`'s visit infos.
         self.check_visit_infos(&visits)?;
@@ -67,9 +66,6 @@ impl Session {
         })?;
         Ok(StmtOutput::Rows { columns, rows })
     }
-
-
-
 }
 
 impl Session {
@@ -88,11 +84,7 @@ impl Session {
         let is_view = self.lock_catalog()?.is_view_in(database, table_name);
         let (granted, command) = if is_view {
             (
-                self.has_scoped_privilege(
-                    database,
-                    table_name,
-                    tidb_mysql::ShowViewPriv,
-                ),
+                self.has_scoped_privilege(database, table_name, tidb_mysql::ShowViewPriv),
                 "SHOW VIEW",
             )
         } else {
@@ -117,15 +109,20 @@ impl Session {
             ]),
         ))
     }
-
 }
 
 impl tidb_executor::show::exec::ShowExec for Session {
-    fn fetch_show_import_jobs(&mut self, job_id: Option<i64>) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_import_jobs(
+        &mut self,
+        job_id: Option<i64>,
+    ) -> Result<Vec<Vec<Datum>>, DriverError> {
         tidb_executor::import_into::ImportIntoExec::show_import_jobs_rows(self, job_id)
     }
 
-    fn fetch_show_import_groups(&mut self, group_key: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn fetch_show_import_groups(
+        &mut self,
+        group_key: &str,
+    ) -> Result<Vec<Vec<Datum>>, DriverError> {
         tidb_executor::import_into::ImportIntoExec::show_import_groups_rows(self, group_key)
     }
 
@@ -206,7 +203,9 @@ impl tidb_executor::show::exec::ShowExec for Session {
         Session::require_show_stats_privilege(self, table)
     }
 
-    fn table_storage_statistics_catalog(&mut self) -> Result<SessionExtendedInfoSchema, DriverError> {
+    fn table_storage_statistics_catalog(
+        &mut self,
+    ) -> Result<SessionExtendedInfoSchema, DriverError> {
         Session::table_storage_statistics_catalog(self)
     }
 
@@ -286,8 +285,10 @@ impl tidb_executor::bind_exec::SqlBindExec for Session {
 }
 
 impl tidb_executor::index_advisor::RecommendIndexExec for Session {
-
-    fn set_hypo_indexes(&mut self, indexes: std::sync::Arc<tidb_variable::hypo_index::HypoIndexes>) {
+    fn set_hypo_indexes(
+        &mut self,
+        indexes: std::sync::Arc<tidb_variable::hypo_index::HypoIndexes>,
+    ) {
         self.hypo_indexes = indexes;
     }
 
@@ -374,7 +375,10 @@ impl tidb_executor::admin::AdminExec for Session {
 
     fn admin_check_count(&mut self, sql: &str, snapshot: u64) -> Result<i64, DriverError> {
         use tidb_vardef::tidb_vars::TIDB_OPT_USE_INVISIBLE_INDEXES;
-        let origin = self.vars.get_system(TIDB_OPT_USE_INVISIBLE_INDEXES).unwrap_or_default();
+        let origin = self
+            .vars
+            .get_system(TIDB_OPT_USE_INVISIBLE_INDEXES)
+            .unwrap_or_default();
         self.set_session_sys_var(TIDB_OPT_USE_INVISIBLE_INDEXES, "1".to_owned())?;
         let options = [tidb_sqlexec::exec_option_with_snapshot(snapshot)];
         let rows = tidb_executor::memtable_reader::exec_restricted_sql_with_options(
@@ -402,12 +406,16 @@ impl tidb_executor::admin::AdminExec for Session {
         self.ddl_owner_manager.as_ref()
     }
 
-    fn ddl_job_history_store(&self) -> Option<&std::sync::Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>> {
+    fn ddl_job_history_store(
+        &self,
+    ) -> Option<&std::sync::Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>> {
         self.ddl_job_history_store.as_ref()
     }
 
     fn cluster_schema_version(&self) -> i64 {
-        self.cluster_schema_version.as_ref().map_or(0, |source| source())
+        self.cluster_schema_version
+            .as_ref()
+            .map_or(0, |source| source())
     }
 
     fn run_planned_show(&mut self, show: &tidb_ast::ShowStmt) -> Result<StmtOutput, DriverError> {
@@ -424,12 +432,17 @@ impl tidb_executor::admin::AdminExec for Session {
     fn query_watch_stmt(&mut self, stmt: &tidb_ast::AdminStmt) -> Result<StmtOutput, DriverError> {
         match stmt {
             tidb_ast::AdminStmt::AddQueryWatch(add) => self.add_query_watch(add),
-            tidb_ast::AdminStmt::DropQueryWatch(drop) => self.drop_query_watch(drop).map(|()| StmtOutput::Done(true)),
+            tidb_ast::AdminStmt::DropQueryWatch(drop) => {
+                self.drop_query_watch(drop).map(|()| StmtOutput::Done(true))
+            }
             _ => unreachable!("only QUERY WATCH reaches query_watch_stmt"),
         }
     }
 
-    fn alter_range_stmt(&mut self, stmt: &tidb_ast::AlterRangeStmt) -> Result<StmtOutput, DriverError> {
+    fn alter_range_stmt(
+        &mut self,
+        stmt: &tidb_ast::AlterRangeStmt,
+    ) -> Result<StmtOutput, DriverError> {
         self.with_planning_catalog(|is| tidb_executor::admin::execute_alter_range(stmt, is))?;
         Ok(StmtOutput::Affected(0))
     }
@@ -475,5 +488,4 @@ impl tidb_executor::simple::exec::SimpleExec for Session {
     }
 }
 
-impl Session {
-}
+impl Session {}

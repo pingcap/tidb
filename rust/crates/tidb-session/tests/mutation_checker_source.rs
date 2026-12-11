@@ -22,7 +22,9 @@ use crate::support::testkit::TestKit;
 fn consistent_writes_pass_the_mutation_checker() {
     let mut tk = TestKit::new();
     tk.must_exec("set @@tidb_enable_mutation_checker = 1");
-    tk.must_exec("create table mc_t (a int primary key, b varchar(10), c int, key(b), unique key(c))");
+    tk.must_exec(
+        "create table mc_t (a int primary key, b varchar(10), c int, key(b), unique key(c))",
+    );
     tk.must_exec("insert into mc_t values (1, 'x', 10), (2, 'y', 20)");
     tk.must_exec("update mc_t set b = 'z' where a = 1");
     tk.must_exec("update mc_t set a = 3 where a = 2");
@@ -30,7 +32,10 @@ fn consistent_writes_pass_the_mutation_checker() {
     tk.must_exec("replace into mc_t values (3, 'u', 40)");
     tk.must_exec("delete from mc_t where a = 1");
     let rows = tk.must_query("select a, b, c from mc_t order by a");
-    assert_eq!(rows.rows(), &[vec!["3".to_owned(), "u".to_owned(), "40".to_owned()]]);
+    assert_eq!(
+        rows.rows(),
+        &[vec!["3".to_owned(), "u".to_owned(), "40".to_owned()]]
+    );
 }
 
 const CORRUPT_MUTATIONS: &str = "github.com/pingcap/tidb/pkg/table/tables/corruptMutations";
@@ -49,7 +54,12 @@ fn corrupted_mutations_are_caught_by_the_mutation_checker() {
     {
         let _fp = tidb_failpoint::enable_for_test(CORRUPT_MUTATIONS, r#"return("extraIndex")"#);
         let err = tk.must_get_err_code("insert into mc_corrupt values (1, 10)", 8139);
-        assert!(err.message.starts_with("writing inconsistent data in table: mc_corrupt, index: b, "), "{}", err.message);
+        assert!(
+            err.message
+                .starts_with("writing inconsistent data in table: mc_corrupt, index: b, "),
+            "{}",
+            err.message
+        );
     }
     {
         let _fp = tidb_failpoint::enable_for_test(CORRUPT_MUTATIONS, r#"return("bogus")"#);
@@ -68,7 +78,12 @@ fn corrupted_mutations_are_caught_on_delete() {
     {
         let _fp = tidb_failpoint::enable_for_test(CORRUPT_MUTATIONS, r#"return("extraIndex")"#);
         let err = tk.must_get_err_code("delete from mc_unique where a = 1", 8140);
-        assert!(err.message.starts_with("writing inconsistent data in table: mc_unique, index: c, col: c, "), "{}", err.message);
+        assert!(
+            err.message
+                .starts_with("writing inconsistent data in table: mc_unique, index: c, col: c, "),
+            "{}",
+            err.message
+        );
     }
     tk.must_query("select a, c from mc_unique").check(["1 10"]);
     tk.must_exec("delete from mc_unique where a = 1");

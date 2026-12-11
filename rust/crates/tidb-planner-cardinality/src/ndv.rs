@@ -19,8 +19,8 @@
 //! the future planner can adapt its real `SessionVars` owner without adding a
 //! second formula or guessing context from runtime values.
 
-use tidb_planner_property::stats_info::GroupNdv;
 use super::apply_exponential_backoff;
+use tidb_planner_property::stats_info::GroupNdv;
 
 fn go_max(x: f64, y: f64) -> f64 {
     if x == f64::INFINITY || y == f64::INFINITY {
@@ -56,7 +56,6 @@ fn go_min(x: f64, y: f64) -> f64 {
     }
 }
 
-
 /// Estimates the NDV for a set of column IDs using the source's conservative
 /// and exponential-backoff paths.
 ///
@@ -74,18 +73,12 @@ pub fn estimate_cols_ndv_with_matched_len(
     group_ndvs: &[GroupNdv],
     skew_ratio: f64,
 ) -> (f64, usize) {
-    estimate_cols_ndv_with_matched_len_lookup(
-        column_ids,
-        row_count,
-        group_ndvs,
-        skew_ratio,
-        |id| {
-            column_ndvs
-                .iter()
-                .find(|(column_id, _)| *column_id == id)
-                .map(|(_, ndv)| *ndv)
-        },
-    )
+    estimate_cols_ndv_with_matched_len_lookup(column_ids, row_count, group_ndvs, skew_ratio, |id| {
+        column_ndvs
+            .iter()
+            .find(|(column_id, _)| *column_id == id)
+            .map(|(_, ndv)| *ndv)
+    })
 }
 
 /// Estimates a column group directly from a live planner statistics profile.
@@ -137,7 +130,9 @@ fn estimate_cols_ndv_with_matched_len_lookup(
     }
 
     // Go records the risk ratio once the multi-column estimate is reached.
-    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_RISK_GROUP_NDV_SKEW_RATIO);
+    tidb_variable::relevant_opt::record_relevant_opt_var(
+        tidb_vardef::tidb_vars::TIDB_OPT_RISK_GROUP_NDV_SKEW_RATIO,
+    );
 
     let values = ids
         .iter()
@@ -287,5 +282,6 @@ pub fn estimate_column_ndv(
 }
 
 fn read<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

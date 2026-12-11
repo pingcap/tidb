@@ -453,7 +453,8 @@ fn snapshot_schema_target_is_independent_of_its_tables() {
         },
         restore_id: 1,
     };
-    let owner_filter = tidb_table_filter::case_insensitive(tidb_table_filter::parse(&["q.u"]).unwrap());
+    let owner_filter =
+        tidb_table_filter::case_insensitive(tidb_table_filter::parse(&["q.u"]).unwrap());
     let owner_router = nameroute::parse(&["q.u:x.u"]).unwrap();
     let other_owner_router = nameroute::parse(&["q.u:z.u"]).unwrap();
     let router = nameroute::parse(&["b:x", "b.t:y.copy"]).unwrap();
@@ -517,7 +518,8 @@ fn current_table_route_is_checked_at_its_target() {
         },
         restore_id: 1,
     };
-    let owner_filter = tidb_table_filter::case_insensitive(tidb_table_filter::parse(&["q.u"]).unwrap());
+    let owner_filter =
+        tidb_table_filter::case_insensitive(tidb_table_filter::parse(&["q.u"]).unwrap());
     let owner_router = nameroute::parse(&["q.u:y.copy"]).unwrap();
     let current = nameroute::parse(&["b.t:y.copy"]).unwrap();
     let err = check_for_table_conflicts(
@@ -595,7 +597,12 @@ fn checks_tables_against_a_routed_registration() {
     );
     se.script(vec![vec![row("source.t")]]);
     let err = r
-        .check_tables_with_registered_tasks(&Context::background(), 6, &[], std::slice::from_ref(&t))
+        .check_tables_with_registered_tasks(
+            &Context::background(),
+            6,
+            &[],
+            std::slice::from_ref(&t),
+        )
         .unwrap_err();
     assert!(
         err.to_string()

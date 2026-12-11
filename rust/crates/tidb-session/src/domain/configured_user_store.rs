@@ -30,8 +30,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use tidb_privilege::{AccountLockout, PrivilegeRegistry};
 use crate::GlobalSysvars;
+use tidb_privilege::{AccountLockout, PrivilegeRegistry};
 
 use crate::domain::auth_identity::{
     IdentityCatalog, IdentityLookupPolicy, IdentityLookupRequest, IdentityLookupResult,
@@ -72,10 +72,7 @@ impl TransportAdmission {
         self.verified_client_certificate = self.secure_for_account_policy && verified;
         self
     }
-    pub fn with_tls_peer(
-        mut self,
-        peer: Option<tidb_privilege::TlsPeerIdentity>,
-    ) -> Self {
+    pub fn with_tls_peer(mut self, peer: Option<tidb_privilege::TlsPeerIdentity>) -> Self {
         self.tls_peer = if self.verified_client_certificate {
             peer
         } else {
@@ -410,7 +407,11 @@ impl ConfiguredUserStore {
     /// stored account a user logs in as from `remote_host`, `None` when no
     /// account matches; in skip-grant mode the requested user and host.
     #[must_use]
-    pub fn match_identity_account(&self, username: &str, remote_host: &str) -> Option<(String, String)> {
+    pub fn match_identity_account(
+        &self,
+        username: &str,
+        remote_host: &str,
+    ) -> Option<(String, String)> {
         if self.identity_policy.skip_with_grant() {
             return Some((username.to_owned(), remote_host.to_owned()));
         }
@@ -802,10 +803,10 @@ impl std::error::Error for ConfiguredUserStoreError {}
 
 #[cfg(test)]
 mod account_tls_batch_admission_controls {
-    use tidb_privilege::PrivilegeRegistry;
     use crate::domain::configured_user_store::{AuthenticationFailure, ConfiguredUserStore};
     use crate::domain::secure_transport::TransportKind;
     use tidb_privilege::cluster_privilege_load::LoadedGlobalPriv;
+    use tidb_privilege::PrivilegeRegistry;
     use tidb_privilege::SslType;
 
     #[test]

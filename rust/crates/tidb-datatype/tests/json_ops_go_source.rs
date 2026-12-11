@@ -123,7 +123,12 @@ fn binary_json_operations_answer_exactly_what_go_answers() {
 /// read it as `$[N]`).
 #[test]
 fn json_path_array_index_with_dangling_to_is_invalid_like_go() {
-    assert_eq!(parse_json_path_expr("$[0 to]").map_err(|error| error.position).err(), Some(6));
+    assert_eq!(
+        parse_json_path_expr("$[0 to]")
+            .map_err(|error| error.position)
+            .err(),
+        Some(6)
+    );
 }
 
 /// Go `json.Valid` accepts lone `\uXXXX` surrogate escapes and `encoding/json`

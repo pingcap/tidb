@@ -40,9 +40,9 @@ use std::borrow::{Borrow, Cow};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use tidb_charset::Collation;
 use tidb_chunk::column::VAR_ELEM_LEN;
 use tidb_datatype::{Datum, DatumValueError};
-use tidb_charset::Collation;
 use tidb_generic::BoundedMinHeap;
 use tidb_memory::Tracker;
 
@@ -412,7 +412,12 @@ pub fn build_hist_and_topn(
         options,
         is_column,
         None,
-        |sample, _| (Cow::Borrowed(&sample.encoded), None::<std::convert::Infallible>),
+        |sample, _| {
+            (
+                Cow::Borrowed(&sample.encoded),
+                None::<std::convert::Infallible>,
+            )
+        },
     )
     .expect("pre-encoded samples must remain comparable")
 }
@@ -579,7 +584,8 @@ fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
         if num_topn == 0 {
             continue;
         }
-        let sample_bytes = encode_sample(sample, is_column, &mut outer_memory, &mut compared_bytes)?;
+        let sample_bytes =
+            encode_sample(sample, is_column, &mut outer_memory, &mut compared_bytes)?;
         if cur == sample_bytes {
             cur_cnt += 1.0;
             continue;
@@ -912,7 +918,10 @@ fn build_hist<S: Borrow<SampleItem>>(
     Ok(())
 }
 
-fn compare_sample_values(left: &Datum, right: &Datum) -> Result<std::cmp::Ordering, DatumValueError> {
+fn compare_sample_values(
+    left: &Datum,
+    right: &Datum,
+) -> Result<std::cmp::Ordering, DatumValueError> {
     match (left, right) {
         (Datum::Bytes(left), Datum::Bytes(right)) => Ok(left.cmp(right)),
         (Datum::String(left), Datum::String(right)) => Ok(left.bytes().cmp(right.bytes())),

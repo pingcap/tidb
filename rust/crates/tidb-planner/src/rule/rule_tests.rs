@@ -22,40 +22,51 @@
 //! decisions directly on hand-built plans: which node ends up where, which
 //! predicate travels how far, which column survives.
 
-use tidb_planner_core_base::PlanCacheMarker;
 use std::cell::RefCell;
+use tidb_planner_core_base::PlanCacheMarker;
 
 use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_expr::expr_util::builder::RealFunctionBuilder;
 use tidb_expr::expression::Expression;
 use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
+use tidb_expression_aggregation::ByItems;
 
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanIdAllocator;
 
-use tidb_planner_core_operator_logicalop::aggregation::{LogicalAggregation, AGG_FUNC_COUNT, AGG_FUNC_FIRST_ROW};
+use super::{
+    logical_optimize, PpdSolver, PushDownTopNOptimizer, RuleId, OPT_RULE_FLAGS, OPT_RULE_LIST,
+};
+use crate::rule;
+use tidb_planner_core_operator_logicalop::aggregation::{
+    LogicalAggregation, AGG_FUNC_COUNT, AGG_FUNC_FIRST_ROW,
+};
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::data_source::DataSource;
 use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite};
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::limit::LogicalLimit;
+use tidb_planner_core_operator_logicalop::plan_context::{
+    add_selection, DisabledLogicalRules, LogicalOptRule, RuleContext,
+};
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
-use crate::rule;
-use super::{logical_optimize, PpdSolver, PushDownTopNOptimizer, RuleId, OPT_RULE_FLAGS, OPT_RULE_LIST};
-use tidb_planner_core_rule::{flags, no_unexpected_zero_column_schema, BuildKeySolver, ColumnPruner};
-use tidb_planner_core_operator_logicalop::plan_context::{add_selection, DisabledLogicalRules, LogicalOptRule, RuleContext};
-use tidb_planner_core_rule::rule_partition_processor::PartitionProcessor;
 use tidb_planner_core_operator_logicalop::selection::LogicalSelection;
 use tidb_planner_core_operator_logicalop::sort::LogicalSort;
 use tidb_planner_core_operator_logicalop::topn::LogicalTopN;
-use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPartitionUnionAll, LogicalPlan, LogicalUnionScan};
+use tidb_planner_core_operator_logicalop::{
+    BaseLogicalPlan, LogicalPartitionUnionAll, LogicalPlan, LogicalUnionScan,
+};
+use tidb_planner_core_rule::rule_partition_processor::PartitionProcessor;
+use tidb_planner_core_rule::{
+    flags, no_unexpected_zero_column_schema, BuildKeySolver, ColumnPruner,
+};
 
-pub(crate) const TEST_BUILDER: RealFunctionBuilder<'static, tidb_exprctx::NoColumns> = RealFunctionBuilder::new(&tidb_exprctx::NoColumns);
+pub(crate) const TEST_BUILDER: RealFunctionBuilder<'static, tidb_exprctx::NoColumns> =
+    RealFunctionBuilder::new(&tidb_exprctx::NoColumns);
 
 /// A [`RuleContext`] over a caller-owned allocator, for tests elsewhere in the
 /// crate as well as this file.
@@ -111,7 +122,8 @@ pub(crate) fn test_context(allocator: &PlanIdAllocator) -> RuleContext<'_> {
         mpp_enforced: false,
         cte_optimizer: None,
         data_source_stats: &crate::stats::CoreDataSourceStats,
-        predicate_simplifier: &tidb_planner_core_rule::rule_predicate_simplification::RulePredicateSimplifier,
+        predicate_simplifier:
+            &tidb_planner_core_rule::rule_predicate_simplification::RulePredicateSimplifier,
         access_path_resolver: &crate::access_path::CoreAccessPathResolver,
     }
 }
@@ -146,7 +158,8 @@ fn eq_const(id: i64, value: i64) -> Expression {
             col_expr(id),
             Expression::Constant(Constant::new(Datum::Int(value), int_type())),
         ],
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 fn not_ne_const(id: i64, value: i64) -> Expression {
@@ -158,13 +171,10 @@ fn not_ne_const(id: i64, value: i64) -> Expression {
             col_expr(id),
             Expression::Constant(Constant::new(Datum::Int(value), int_type())),
         ],
-    ).unwrap();
-    tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "not",
-        int_type(),
-        vec![not_equal],
-    ).unwrap()
+    )
+    .unwrap();
+    tidb_expr::new_function_base(&tidb_exprctx::NoColumns, "not", int_type(), vec![not_equal])
+        .unwrap()
 }
 
 /// `col(left) = col(right)`, the shape that becomes an `EqualCondition`.
@@ -174,7 +184,8 @@ fn eq_cols(left: i64, right: i64) -> Expression {
         "eq",
         int_type(),
         vec![col_expr(left), col_expr(right)],
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 fn gt_const(id: i64, value: i64) -> Expression {
@@ -186,7 +197,8 @@ fn gt_const(id: i64, value: i64) -> Expression {
             col_expr(id),
             Expression::Constant(Constant::new(Datum::Int(value), int_type())),
         ],
-    ).unwrap()
+    )
+    .unwrap()
 }
 
 fn const_true() -> Expression {
@@ -379,19 +391,34 @@ fn set_predicate_push_down_flag_only_sets_its_bit() {
         flags::PREDICATE_PUSH_DOWN
     );
     let existing = flags::PRUNE_COLUMNS | flags::PREDICATE_PUSH_DOWN;
-    assert_eq!(tidb_planner_core_rule::set_predicate_push_down_flag(existing), existing);
+    assert_eq!(
+        tidb_planner_core_rule::set_predicate_push_down_flag(existing),
+        existing
+    );
 }
 
 #[test]
 fn a_disabled_rule_is_skipped_by_name() {
     let disabled = DisabledLogicalRules::from_names(["predicate_push_down"]);
-    assert!(crate::rule::is_logical_rule_disabled(&disabled, RuleId::PpdSolver));
-    assert!(!crate::rule::is_logical_rule_disabled(&disabled, RuleId::BuildKeySolver));
+    assert!(crate::rule::is_logical_rule_disabled(
+        &disabled,
+        RuleId::PpdSolver
+    ));
+    assert!(!crate::rule::is_logical_rule_disabled(
+        &disabled,
+        RuleId::BuildKeySolver
+    ));
     // Go names both `ColumnPruner` entries identically, so disabling one
     // disables both.
     let disabled = DisabledLogicalRules::from_names(["column_prune"]);
-    assert!(crate::rule::is_logical_rule_disabled(&disabled, RuleId::ColumnPruner));
-    assert!(crate::rule::is_logical_rule_disabled(&disabled, RuleId::ColumnPrunerAgain));
+    assert!(crate::rule::is_logical_rule_disabled(
+        &disabled,
+        RuleId::ColumnPruner
+    ));
+    assert!(crate::rule::is_logical_rule_disabled(
+        &disabled,
+        RuleId::ColumnPrunerAgain
+    ));
 }
 
 #[test]
@@ -596,10 +623,12 @@ fn add_selection_collapses_a_constant_false_filter_to_a_table_dual() {
 fn add_selection_leaves_an_already_empty_dual_alone() {
     let allocator = PlanIdAllocator::new();
     let ctx = test_context(&allocator);
-    let dual = LogicalPlan::TableDual(tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::new(
-        base(&allocator, "TableDual", Some(schema_of(&[1]))),
-        0,
-    ));
+    let dual = LogicalPlan::TableDual(
+        tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::new(
+            base(&allocator, "TableDual", Some(schema_of(&[1]))),
+            0,
+        ),
+    );
     let id = dual.id();
     let out = add_selection(&ctx, dual, vec![eq_const(1, 7)], 0);
     assert_eq!(out.id(), id);
@@ -609,8 +638,12 @@ fn add_selection_leaves_an_already_empty_dual_alone() {
 fn predicate_simplification_keeps_a_nonconstant_condition() {
     let allocator = PlanIdAllocator::new();
     let ctx = test_context(&allocator);
-    let kept =
-        tidb_planner_core_operator_logicalop::plan_context::apply_predicate_simplification(&ctx, vec![eq_const(1, 7), const_true()], false, None);
+    let kept = tidb_planner_core_operator_logicalop::plan_context::apply_predicate_simplification(
+        &ctx,
+        vec![eq_const(1, 7), const_true()],
+        false,
+        None,
+    );
     assert_eq!(kept.len(), 1, "only the constant TRUE is deleted");
 }
 
@@ -629,12 +662,13 @@ fn ordinary_predicate_simplification_forwards_the_validity_filter() {
 
     let allocator = PlanIdAllocator::new();
     let ctx = test_context(&allocator);
-    let conditions = tidb_planner_core_operator_logicalop::plan_context::apply_predicate_simplification(
-        &ctx,
-        vec![eq_cols(1, 2), gt_const(1, 7)],
-        true,
-        Some(&|_| false),
-    );
+    let conditions =
+        tidb_planner_core_operator_logicalop::plan_context::apply_predicate_simplification(
+            &ctx,
+            vec![eq_cols(1, 2), gt_const(1, 7)],
+            true,
+            Some(&|_| false),
+        );
 
     assert!(conditions
         .iter()
@@ -648,7 +682,8 @@ fn ordinary_predicate_simplification_forwards_the_validity_filter() {
 // ***** predicate pushdown, per operator *****
 
 fn push(ctx: &RuleContext<'_>, plan: LogicalPlan) -> LogicalPlan {
-    let (plan, remaining, failure) = tidb_planner_core_operator_logicalop::rewrite::predicate_push_down(ctx, plan, Vec::new());
+    let (plan, remaining, failure) =
+        tidb_planner_core_operator_logicalop::rewrite::predicate_push_down(ctx, plan, Vec::new());
     assert!(failure.is_none());
     assert!(
         remaining.is_empty(),
@@ -859,13 +894,11 @@ fn predicate_push_down_drops_not_is_null_for_a_not_null_child_column() {
         "isnull",
         int_type(),
         vec![Expression::Column(left_column)],
-    ).unwrap();
-    let not_is_null = tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "not",
-        int_type(),
-        vec![is_null],
-    ).unwrap();
+    )
+    .unwrap();
+    let not_is_null =
+        tidb_expr::new_function_base(&tidb_exprctx::NoColumns, "not", int_type(), vec![is_null])
+            .unwrap();
     let root = selection_over(&allocator, vec![not_is_null], join);
 
     let out = push(&ctx, root);
@@ -1102,14 +1135,15 @@ fn predicate_push_down_does_not_synthesize_a_transitive_join_key() {
 fn join_simplification_does_not_substitute_column_equalities() {
     let allocator = PlanIdAllocator::new();
     let ctx = test_context(&allocator);
-    let conditions = tidb_planner_core_operator_logicalop::plan_context::apply_predicate_simplification_for_join(
-        &ctx,
-        vec![eq_cols(1, 2), eq_cols(1, 3)],
-        &schema_of(&[1]),
-        &schema_of(&[2, 3]),
-        true,
-        None,
-    );
+    let conditions =
+        tidb_planner_core_operator_logicalop::plan_context::apply_predicate_simplification_for_join(
+            &ctx,
+            vec![eq_cols(1, 2), eq_cols(1, 3)],
+            &schema_of(&[1]),
+            &schema_of(&[2, 3]),
+            true,
+            None,
+        );
 
     assert!(
         !conditions.iter().any(|condition| {
@@ -1148,26 +1182,28 @@ fn join_key_retention_follows_the_session_variable() {
     let input = vec![eq_cols(1, 2), eq_const(1, 7)];
 
     let keep_context = test_context(&allocator);
-    let kept = tidb_planner_core_operator_logicalop::plan_context::apply_predicate_simplification_for_join(
-        &keep_context,
-        input.clone(),
-        &left,
-        &right,
-        true,
-        None,
-    );
+    let kept =
+        tidb_planner_core_operator_logicalop::plan_context::apply_predicate_simplification_for_join(
+            &keep_context,
+            input.clone(),
+            &left,
+            &right,
+            true,
+            None,
+        );
     assert!(kept.iter().any(is_join_key));
 
     let mut drop_context = test_context(&allocator);
     drop_context.always_keep_join_key = false;
-    let dropped = tidb_planner_core_operator_logicalop::plan_context::apply_predicate_simplification_for_join(
-        &drop_context,
-        input,
-        &left,
-        &right,
-        true,
-        None,
-    );
+    let dropped =
+        tidb_planner_core_operator_logicalop::plan_context::apply_predicate_simplification_for_join(
+            &drop_context,
+            input,
+            &left,
+            &right,
+            true,
+            None,
+        );
     assert!(!dropped.iter().any(is_join_key), "{dropped:#?}");
 }
 
@@ -1329,12 +1365,20 @@ fn hash_partitioned_source(source: &mut DataSource, names: &[&str]) {
             ..tidb_model::PartitionDefinition::default()
         })
         .collect();
-    let mut partition = info.partition.as_ref().expect("a partitioned fixture").read().clone();
+    let mut partition = info
+        .partition
+        .as_ref()
+        .expect("a partitioned fixture")
+        .read()
+        .clone();
     partition.num = names.len() as u64;
     partition.definitions = tidb_goruntime::go_runtime::GoSharedSlice::from_vec(definitions);
     info.partition = Some(tidb_model::GoShared::new(partition));
-    let table = tidb_table::table_from_meta::table_from_meta(&info, &tidb_table::table_from_meta::AutoIdSource::Unavailable)
-        .expect("the fixture loads as a table");
+    let table = tidb_table::table_from_meta::table_from_meta(
+        &info,
+        &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+    )
+    .expect("the fixture loads as a table");
     source.table_info = Some(tidb_model::GoShared::new(info));
     source.table = Some(std::sync::Arc::new(table));
 }
@@ -1359,7 +1403,11 @@ fn partition_processor_puts_union_scan_inside_each_partition_branch() {
     // `PARTITION (p0, p2)`: the pruner keeps the named definitions.
     source_ref.partition_names = vec!["p0".to_owned(), "p2".to_owned()];
     // Go always enumerates the table path the per-partition hint rerun keeps.
-    source_ref.public_enumerated_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)];
+    source_ref.public_enumerated_paths = vec![tidb_planner_util::path::AccessPath::table_path(
+        tidb_kv::store_type::StoreType::TiKv,
+        false,
+        None,
+    )];
 
     let conditions = vec![eq_const(2, 7)];
     let handles = vec![column(1)];
@@ -1428,7 +1476,11 @@ fn partition_processor_normalizes_both_condition_lists_and_folds_false() {
     hash_partitioned_source(source_ref, &["p0", "p1"]);
     source_ref.partition_names = vec!["p1".to_owned()];
     // Go always enumerates the table path the per-partition hint rerun keeps.
-    source_ref.public_enumerated_paths = vec![tidb_planner_util::path::AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None)];
+    source_ref.public_enumerated_paths = vec![tidb_planner_util::path::AccessPath::table_path(
+        tidb_kv::store_type::StoreType::TiKv,
+        false,
+        None,
+    )];
     source_ref.all_conds = vec![not_ne_const(2, 7)];
     source_ref.pushed_down_conds = vec![not_ne_const(2, 7)];
 
@@ -1470,17 +1522,21 @@ fn partition_processor_normalizes_both_condition_lists_and_folds_false() {
 fn column_pruning_zero_column_schema_exemptions_match_go() {
     let allocator = PlanIdAllocator::new();
 
-    let empty_child = LogicalPlan::TableDual(tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::new(
-        base(&allocator, "TableDual", Some(Schema::default())),
-        1,
-    ));
+    let empty_child = LogicalPlan::TableDual(
+        tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::new(
+            base(&allocator, "TableDual", Some(Schema::default())),
+            1,
+        ),
+    );
     let inherited = selection_over(&allocator, Vec::new(), empty_child);
     assert!(no_unexpected_zero_column_schema(&inherited));
 
-    let dual = LogicalPlan::TableDual(tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::new(
-        base(&allocator, "TableDual", Some(Schema::default())),
-        1,
-    ));
+    let dual = LogicalPlan::TableDual(
+        tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual::new(
+            base(&allocator, "TableDual", Some(Schema::default())),
+            1,
+        ),
+    );
     assert!(no_unexpected_zero_column_schema(&dual));
 
     let own_empty_schema = data_source(&allocator, &[]);
@@ -1504,7 +1560,8 @@ fn column_pruning_drops_an_unused_data_source_column() {
     let allocator = PlanIdAllocator::new();
     let ctx = test_context(&allocator);
     let source = data_source(&allocator, &[1, 2, 3]);
-    let (plan, failure) = tidb_planner_core_operator_logicalop::rewrite::prune_columns(&ctx, source, vec![column(2)]);
+    let (plan, failure) =
+        tidb_planner_core_operator_logicalop::rewrite::prune_columns(&ctx, source, vec![column(2)]);
     assert!(failure.is_none());
     assert_eq!(
         plan.schema()
@@ -1519,7 +1576,8 @@ fn column_pruning_keeps_a_column_a_selection_reads() {
     let ctx = test_context(&allocator);
     let source = data_source(&allocator, &[1, 2, 3]);
     let root = selection_over(&allocator, vec![eq_const(3, 7)], source);
-    let (plan, failure) = tidb_planner_core_operator_logicalop::rewrite::prune_columns(&ctx, root, vec![column(2)]);
+    let (plan, failure) =
+        tidb_planner_core_operator_logicalop::rewrite::prune_columns(&ctx, root, vec![column(2)]);
     assert!(failure.is_none());
     let ids: Vec<i64> = plan.children()[0]
         .schema()
@@ -1623,7 +1681,8 @@ fn column_pruning_repairs_an_aggregate_that_lost_every_function() {
     // The parent uses nothing, so the single `count` output is pruned and Go's
     // `count(1)` repair has to fire — an aggregate with no function would
     // return no rows where Go's returns one.
-    let (plan, failure) = tidb_planner_core_operator_logicalop::rewrite::prune_columns(&ctx, agg, Vec::new());
+    let (plan, failure) =
+        tidb_planner_core_operator_logicalop::rewrite::prune_columns(&ctx, agg, Vec::new());
     assert!(failure.is_none());
     let LogicalPlan::Aggregation(agg) = &plan else {
         panic!("expected an Aggregation");
@@ -1647,7 +1706,8 @@ fn column_pruning_splits_a_join_used_set_by_side() {
     let mut join = LogicalPlan::Join(join);
     join.set_children(vec![left, right]);
 
-    let (plan, failure) = tidb_planner_core_operator_logicalop::rewrite::prune_columns(&ctx, join, vec![column(1)]);
+    let (plan, failure) =
+        tidb_planner_core_operator_logicalop::rewrite::prune_columns(&ctx, join, vec![column(1)]);
     assert!(failure.is_none());
     let left_ids: Vec<i64> = plan.children()[0]
         .schema()
@@ -1973,25 +2033,25 @@ fn build_key_info_portal_runs_bottom_up_over_the_whole_tree() {
     source.set_pk_is_handle(true);
     source.columns = vec![
         tidb_model::GoShared::new({
-                let mut info = tidb_model::ColumnInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("a"),
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                };
-                info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
-                info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
-                info
-            }),
+            let mut info = tidb_model::ColumnInfo {
+                id: 1,
+                name: tidb_ast::CiString::new("a"),
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            };
+            info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
+            info.add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
+            info
+        }),
         tidb_model::GoShared::new({
-                let info = tidb_model::ColumnInfo {
-                    id: 2,
-                    name: tidb_ast::CiString::new("b"),
-                    state: tidb_model::SchemaState::PUBLIC,
-                    ..tidb_model::ColumnInfo::default()
-                };
-                info
-            }),
+            let info = tidb_model::ColumnInfo {
+                id: 2,
+                name: tidb_ast::CiString::new("b"),
+                state: tidb_model::SchemaState::PUBLIC,
+                ..tidb_model::ColumnInfo::default()
+            };
+            info
+        }),
     ];
     let source = LogicalPlan::DataSource(source);
 
@@ -2021,13 +2081,21 @@ fn predicate_push_down_returns_the_predicates_unpushed_at_a_leaf() {
     let allocator = tidb_planner_core_base::PlanIdAllocator::new();
     let ctx = test_context(&allocator);
     let mut base = BaseLogicalPlan::with_id(1, "DataSource", 0);
-    base.base.set_schema(Some(tidb_expr::schema::Schema::new(vec![
-        tidb_expr::column::Column::new(1, tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)),
-    ])));
-    let leaf = LogicalPlan::DataSource({ let mut fixture = tidb_planner_core_operator_logicalop::data_source::DataSource {
-        base,
-        ..tidb_planner_core_operator_logicalop::data_source::DataSource::default()
-    }; fixture.set_table_id(1); fixture });
+    base.base
+        .set_schema(Some(tidb_expr::schema::Schema::new(vec![
+            tidb_expr::column::Column::new(
+                1,
+                tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+            ),
+        ])));
+    let leaf = LogicalPlan::DataSource({
+        let mut fixture = tidb_planner_core_operator_logicalop::data_source::DataSource {
+            base,
+            ..tidb_planner_core_operator_logicalop::data_source::DataSource::default()
+        };
+        fixture.set_table_id(1);
+        fixture
+    });
     let (rest, root) = leaf
         .predicate_push_down(&ctx, Vec::new())
         .map_err(|(_, error)| error)
@@ -2053,8 +2121,8 @@ pub(crate) fn push_down_topn(
 /// Partition-scoped index hints run through core's access-path hint
 /// resolution (`CoreAccessPathResolver`).
 mod partition_index_hints {
-    use tidb_planner_util::path::AccessPath;
     use tidb_planner_core_operator_logicalop::data_source::{DataSource, DataSourceIndexHint};
+    use tidb_planner_util::path::AccessPath;
 
     #[test]
     fn ordinary_index_hints_are_resolved_per_static_partition() {
@@ -2067,35 +2135,47 @@ mod partition_index_hints {
             force_no_keep_order: false,
             restored: format!("/*+ USE_INDEX(t, {name}) */"),
         };
-        let mut source = { let mut fixture = DataSource {
-            table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { indices: tidb_model::GoSharedPointerSlice::from_handles((vec![
-                tidb_model::GoShared::new(tidb_model::IndexInfo {
-                    id: 1,
-                    name: tidb_ast::CiString::new("idx_all"),
-                    ..tidb_model::IndexInfo::default()
-                }),
-                tidb_model::GoShared::new(tidb_model::IndexInfo {
-                    id: 2,
-                    name: tidb_ast::CiString::new("idx_p0"),
-                    ..tidb_model::IndexInfo::default()
-                }),
-                tidb_model::GoShared::new(tidb_model::IndexInfo {
-                    id: 3,
-                    name: tidb_ast::CiString::new("idx_p1"),
-                    ..tidb_model::IndexInfo::default()
-                }),
-            ]).into_iter().map(Some).collect()), ..tidb_model::TableInfo::default() })),
-            index_hints: vec![
-                hinted("idx_all", &[]),
-                hinted("idx_p0", &["p0"]),
-                hinted("idx_p1", &["P1"]),
-            ],
-            // These are comment hints (`/*+ USE_INDEX(t, ...) */`), which
-            // live in `index_hints` only; `ast_index_hints` holds the
-            // table-syntax list, empty for this statement.
-            ast_index_hints: Vec::new(),
-            ..DataSource::default()
-        }; fixture.set_table_name("t".to_owned()); fixture };
+        let mut source = {
+            let mut fixture = DataSource {
+                table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo {
+                    indices: tidb_model::GoSharedPointerSlice::from_handles(
+                        (vec![
+                            tidb_model::GoShared::new(tidb_model::IndexInfo {
+                                id: 1,
+                                name: tidb_ast::CiString::new("idx_all"),
+                                ..tidb_model::IndexInfo::default()
+                            }),
+                            tidb_model::GoShared::new(tidb_model::IndexInfo {
+                                id: 2,
+                                name: tidb_ast::CiString::new("idx_p0"),
+                                ..tidb_model::IndexInfo::default()
+                            }),
+                            tidb_model::GoShared::new(tidb_model::IndexInfo {
+                                id: 3,
+                                name: tidb_ast::CiString::new("idx_p1"),
+                                ..tidb_model::IndexInfo::default()
+                            }),
+                        ])
+                        .into_iter()
+                        .map(Some)
+                        .collect(),
+                    ),
+                    ..tidb_model::TableInfo::default()
+                })),
+                index_hints: vec![
+                    hinted("idx_all", &[]),
+                    hinted("idx_p0", &["p0"]),
+                    hinted("idx_p1", &["P1"]),
+                ],
+                // These are comment hints (`/*+ USE_INDEX(t, ...) */`), which
+                // live in `index_hints` only; `ast_index_hints` holds the
+                // table-syntax list, empty for this statement.
+                ast_index_hints: Vec::new(),
+                ..DataSource::default()
+            };
+            fixture.set_table_name("t".to_owned());
+            fixture
+        };
         source.public_enumerated_paths = vec![
             AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()),
@@ -2105,9 +2185,19 @@ mod partition_index_hints {
 
         // `PARTITION(P1)` applies to the partition written `P1` only.
         let mut folded = source.clone_shallow();
-        tidb_planner_core_rule::rule_partition_processor::resolve_index_hints_for_partition(&crate::rule::rule_tests::test_context(&tidb_planner_core_base::PlanIdAllocator::new()), &mut folded, "p1").expect("paths resolve");
+        tidb_planner_core_rule::rule_partition_processor::resolve_index_hints_for_partition(
+            &crate::rule::rule_tests::test_context(&tidb_planner_core_base::PlanIdAllocator::new()),
+            &mut folded,
+            "p1",
+        )
+        .expect("paths resolve");
         assert_eq!(folded.index_hints.len(), 1);
-        tidb_planner_core_rule::rule_partition_processor::resolve_index_hints_for_partition(&crate::rule::rule_tests::test_context(&tidb_planner_core_base::PlanIdAllocator::new()), &mut source, "P1").expect("paths resolve");
+        tidb_planner_core_rule::rule_partition_processor::resolve_index_hints_for_partition(
+            &crate::rule::rule_tests::test_context(&tidb_planner_core_base::PlanIdAllocator::new()),
+            &mut source,
+            "P1",
+        )
+        .expect("paths resolve");
         assert_eq!(
             source.all_possible_access_paths,
             vec![
@@ -2116,7 +2206,13 @@ mod partition_index_hints {
             ]
         );
         assert_eq!(
-            source.all_possible_access_paths.iter().filter(|path| path.forced).filter_map(|path| path.index_info()).map(|index| index.read().id).collect::<Vec<_>>(),
+            source
+                .all_possible_access_paths
+                .iter()
+                .filter(|path| path.forced)
+                .filter_map(|path| path.index_info())
+                .map(|index| index.read().id)
+                .collect::<Vec<_>>(),
             [1, 3]
         );
         assert_eq!(source.index_hints.len(), 2);
@@ -2127,31 +2223,56 @@ mod partition_index_hints {
     /// `t USE INDEX (ia)` keeps the table path out of every partition.
     #[test]
     fn table_syntax_index_hints_survive_per_partition_resolution() {
-        let mut source = { let mut fixture = DataSource {
-            table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { indices: tidb_model::GoSharedPointerSlice::from_handles((vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
-                id: 1,
-                name: tidb_ast::CiString::new("ia"),
-                ..tidb_model::IndexInfo::default()
-            })]).into_iter().map(Some).collect()), ..tidb_model::TableInfo::default() })),
-            ast_index_hints: vec![tidb_ast::IndexHint {
-                kind: tidb_ast::IndexHintKind::Use,
-                scope: tidb_ast::IndexHintScope::All,
-                indexes: vec!["ia".to_owned()],
-            }],
-            ..DataSource::default()
-        }; fixture.set_table_name("t".to_owned()); fixture };
+        let mut source = {
+            let mut fixture = DataSource {
+                table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo {
+                    indices: tidb_model::GoSharedPointerSlice::from_handles(
+                        (vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
+                            id: 1,
+                            name: tidb_ast::CiString::new("ia"),
+                            ..tidb_model::IndexInfo::default()
+                        })])
+                        .into_iter()
+                        .map(Some)
+                        .collect(),
+                    ),
+                    ..tidb_model::TableInfo::default()
+                })),
+                ast_index_hints: vec![tidb_ast::IndexHint {
+                    kind: tidb_ast::IndexHintKind::Use,
+                    scope: tidb_ast::IndexHintScope::All,
+                    indexes: vec!["ia".to_owned()],
+                }],
+                ..DataSource::default()
+            };
+            fixture.set_table_name("t".to_owned());
+            fixture
+        };
         source.public_enumerated_paths = vec![
             AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None),
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()),
         ];
 
-        tidb_planner_core_rule::rule_partition_processor::resolve_index_hints_for_partition(&crate::rule::rule_tests::test_context(&tidb_planner_core_base::PlanIdAllocator::new()), &mut source, "p0").expect("paths resolve");
+        tidb_planner_core_rule::rule_partition_processor::resolve_index_hints_for_partition(
+            &crate::rule::rule_tests::test_context(&tidb_planner_core_base::PlanIdAllocator::new()),
+            &mut source,
+            "p0",
+        )
+        .expect("paths resolve");
         assert_eq!(
             source.all_possible_access_paths,
-            vec![tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone())]
+            vec![tidb_planner_util::path::AccessPath::index_path(
+                source.table_indices()[0].clone()
+            )]
         );
         assert_eq!(
-            source.all_possible_access_paths.iter().filter(|path| path.forced).filter_map(|path| path.index_info()).map(|index| index.read().id).collect::<Vec<_>>(),
+            source
+                .all_possible_access_paths
+                .iter()
+                .filter(|path| path.forced)
+                .filter_map(|path| path.index_info())
+                .map(|index| index.read().id)
+                .collect::<Vec<_>>(),
             [1]
         );
     }

@@ -39,8 +39,8 @@ use tidb_expr::schema::Schema;
 use crate::schema_producer;
 use crate::topn::LogicalTopN;
 use crate::BaseLogicalPlan;
-use tidb_planner_property::SortItem;
 use tidb_planner_property::stats_info::StatsInfo;
+use tidb_planner_property::SortItem;
 
 /// Go `logicalop.LogicalLimit` (`logical_limit.go:29`).
 #[derive(Clone, Debug, Default)]
@@ -168,7 +168,10 @@ impl LogicalLimit {
     /// Go allocates a fresh plan through `Init(p.SCtx(), p.QueryBlockOffset())`.
     /// Go does NOT carry `PartitionBy` across, which is why it is absent below.
     #[must_use]
-    pub fn convert_to_top_n(&self, allocator: &tidb_planner_core_base::PlanIdAllocator) -> LogicalTopN {
+    pub fn convert_to_top_n(
+        &self,
+        allocator: &tidb_planner_core_base::PlanIdAllocator,
+    ) -> LogicalTopN {
         let base = BaseLogicalPlan::new(
             allocator,
             LogicalTopN::TYPE,

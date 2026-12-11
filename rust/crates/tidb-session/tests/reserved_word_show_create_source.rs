@@ -8,7 +8,9 @@ use crate::support::byte_lines as strings;
 #[test]
 fn reserved_word_columns_backtick_quoted() {
     let mut session = Session::new();
-    session.run("create table t (`order` int, `select` int)").unwrap();
+    session
+        .run("create table t (`order` int, `select` int)")
+        .unwrap();
 
     let shown = strings(&mut session, "show create table t");
     assert!(shown.contains("`order` int DEFAULT NULL"), "{shown}");

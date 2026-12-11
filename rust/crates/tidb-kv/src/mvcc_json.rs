@@ -163,7 +163,10 @@ fn write_json(write: &kvrpcpb::MvccWrite) -> MvccWriteJson {
 }
 
 fn value_json(value: &kvrpcpb::MvccValue) -> MvccValueJson {
-    MvccValueJson { start_ts: value.start_ts, value: base64_bytes(&value.value) }
+    MvccValueJson {
+        start_ts: value.start_ts,
+        value: base64_bytes(&value.value),
+    }
 }
 
 /// Go `json.Marshal` of a `kvrpcpb.MvccWrite`.

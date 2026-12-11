@@ -30,7 +30,6 @@ use tidb_jemalloc as _;
 mod chblock;
 mod chunk_decode;
 mod context;
-pub mod select_result_stats;
 mod distsql_runtime;
 mod envelope;
 mod execution;
@@ -40,6 +39,7 @@ mod request;
 mod request_builder;
 mod select_iter;
 pub mod select_response;
+pub mod select_result_stats;
 mod signed_handle_range;
 mod table_handle_ranges;
 mod transport;
@@ -49,36 +49,47 @@ pub use chunk_decode::{
     decode_chunk, decode_response_chunks, decode_select_response, ChunkDecodeError, RawChunk,
     RawChunkRow, RawColumnarChunk, TypedColumnarChunk,
 };
-pub use context::{DistSqlContext, PagingConfig, DistSQLContext, SessionContext, DEFAULT_DIST_SQL_CONCURRENCY};
-use tidb_mysql::Priority;
-pub use distsql_runtime::{analyze_request_source, analyze_result_metadata, checksum_result_metadata, mpp_result_metadata, select_result_metadata, select_with_runtime_stats, system_endian, EncodeType, SelectInput, SelectResultMetadata, SelectResultRuntimeStats, SystemEndian, ANALYZE_RESULT_LABEL, CHECKSUM_RESULT_LABEL, DAG_RESULT_LABEL, GENERAL_SQL_TYPE, INTERNAL_SQL_TYPE, INTERNAL_TXN_STATS_SOURCE, MPP_RESULT_LABEL};
+pub use context::{
+    DistSQLContext, DistSqlContext, PagingConfig, SessionContext, DEFAULT_DIST_SQL_CONCURRENCY,
+};
+pub use distsql_runtime::{
+    analyze_request_source, analyze_result_metadata, checksum_result_metadata, mpp_result_metadata,
+    select_result_metadata, select_with_runtime_stats, system_endian, EncodeType, SelectInput,
+    SelectResultMetadata, SelectResultRuntimeStats, SystemEndian, ANALYZE_RESULT_LABEL,
+    CHECKSUM_RESULT_LABEL, DAG_RESULT_LABEL, GENERAL_SQL_TYPE, INTERNAL_SQL_TYPE,
+    INTERNAL_TXN_STATS_SOURCE, MPP_RESULT_LABEL,
+};
 pub use envelope::{ExecutorKind, ExecutorShape, RequestEnvelope, ESTIMATED_REGION_ROW_COUNT};
 pub use execution::{CpuUsage, ExecutionState, KillHandle};
-use tidb_kv::CancelHandle;
 pub use kv_request::{request_from_context, DC_LABEL_KEY, GLOBAL_REPLICA_SCOPE};
-use tidb_kv::PartitionIdAndRanges;
-use tidb_kv::KvRequestMetadata;
-pub use query_runtime::{checksum, select_with_runtime_stats_over_client, InjectedQueryRuntime, QueryDispatch, QueryResponse, QueryResultContext};
+pub use query_runtime::{
+    checksum, select_with_runtime_stats_over_client, InjectedQueryRuntime, QueryDispatch,
+    QueryResponse, QueryResultContext,
+};
 pub use request::{ReadRequestBuilder, ReadRequestMetadata};
 pub use request_builder::{
     build_table_ranges, common_handle_ranges_to_kv_ranges, index_ranges_to_kv_ranges,
     index_ranges_to_kv_ranges_with_mem_tracker, scan_limit_with_minimal_concurrency,
-    split_ranges_across_int64_boundary, table_ranges_to_kv_ranges,
-    KvRequestBuildError, KvRequestBuilder, RequestBuilder, TableIndexRangeSpec, TableRangeSpec,
+    split_ranges_across_int64_boundary, table_ranges_to_kv_ranges, KvRequestBuildError,
+    KvRequestBuilder, RequestBuilder, TableIndexRangeSpec, TableRangeSpec,
 };
 pub use select_iter::SelectResultRow;
 pub use signed_handle_range::{signed_handle_ranges_to_kv_ranges, SignedHandleRange};
 pub use table_handle_ranges::table_handles_to_kv_ranges;
+use tidb_context::{Warning, WarningCollector};
+use tidb_kv::CancelHandle;
 use tidb_kv::IsolationLevel;
-use tidb_tiflash::ReplicaRead;
+use tidb_kv::KvRequestMetadata;
+use tidb_kv::PartitionIdAndRanges;
 use tidb_kv::ReplicaReadType;
 use tidb_kv::RequestSource;
 use tidb_kv::RequestType;
 use tidb_kv::StoreLabel;
 use tidb_kv::StoreType;
-pub use transport::RegionTaskRequest;
 use tidb_kv::TransportRequest;
-use tidb_context::{Warning, WarningCollector};
+use tidb_mysql::Priority;
+use tidb_tiflash::ReplicaRead;
+pub use transport::RegionTaskRequest;
 
 pub mod remote_scan;
 #[cfg(test)]

@@ -13,7 +13,9 @@ fn setup(session: &mut Session) {
              (partition p0 values less than (10), partition p1 values less than (20))",
         )
         .unwrap();
-    session.run("insert into t values (1), (2), (11), (12)").unwrap();
+    session
+        .run("insert into t values (1), (2), (11), (12)")
+        .unwrap();
 }
 
 #[test]

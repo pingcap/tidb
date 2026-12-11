@@ -30,10 +30,10 @@
 //! text; the client receives `terror.ToSQLError`'s message, which is
 //! `GetMsg()` -- the same text without the `[class:code]` prefix.
 
-use tidb_terror::ERR_RESULT_UNDETERMINED;
-use tidb_kv::driver::transaction_error::WriteConflictArgs;
 use crate::driver_error::to_tidb_err;
 use crate::driver_error::ConvertedDriverError;
+use tidb_kv::driver::transaction_error::WriteConflictArgs;
+use tidb_terror::ERR_RESULT_UNDETERMINED;
 
 /// Go `errno.ErrLockWaitTimeout`.
 
@@ -156,14 +156,17 @@ pub enum LockErrorAction {
 /// The deadlock along a lock error's chain (Go
 /// `errors.Cause(err).(*tikverr.ErrDeadlock)`).
 #[must_use]
-pub fn lock_error_deadlock<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a tikv_client::DeadlockError> {
+pub fn lock_error_deadlock<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a tikv_client::DeadlockError> {
     tikv_client::error::chain(error).find_map(|e| e.downcast_ref::<tikv_client::DeadlockError>())
 }
 
 /// [`LockErrorAction`] of a lock error.
 #[must_use]
 pub fn lock_error_action(error: &(dyn std::error::Error + 'static)) -> LockErrorAction {
-    let retryable_deadlock = lock_error_deadlock(error).is_some_and(|deadlock| deadlock.is_retryable);
+    let retryable_deadlock =
+        lock_error_deadlock(error).is_some_and(|deadlock| deadlock.is_retryable);
     if retryable_deadlock || tidb_kv::ERR_WRITE_CONFLICT.equal(Some(error)) {
         LockErrorAction::RetryStatement
     } else {
@@ -194,13 +197,13 @@ pub fn go_error_to_sql_error(error: &(dyn std::error::Error + 'static)) -> LockS
     if let Some(error) = tidb_terror::root_cause(error).downcast_ref::<tidb_terror::TerrorError>() {
         return LockSqlError::from(tidb_terror::MysqlError::from_terror(error));
     }
-    if let Some(schema) =
-        tikv_client::error::chain(error).find_map(|e| e.downcast_ref::<tidb_kv::transaction::SchemaLeaseError>())
+    if let Some(schema) = tikv_client::error::chain(error)
+        .find_map(|e| e.downcast_ref::<tidb_kv::transaction::SchemaLeaseError>())
     {
         return LockSqlError::from(tidb_terror::MysqlError::from_terror(&schema.error));
     }
-    if let Some(failed) =
-        tikv_client::error::chain(error).find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
+    if let Some(failed) = tikv_client::error::chain(error)
+        .find_map(|e| e.downcast_ref::<tikv_client::error::AssertionFailedError>())
     {
         return assertion_failed_sql_error(&failed.assertion_failed);
     }
@@ -210,9 +213,13 @@ pub fn go_error_to_sql_error(error: &(dyn std::error::Error + 'static)) -> LockS
 /// Go `session.handleAssertionFailure`: `ErrAssertionFailed` with every wire
 /// field, whatever the assertion's direction.
 #[must_use]
-pub fn assertion_failed_sql_error(failed: &tikv_client::proto::kvrpcpb::AssertionFailed) -> LockSqlError {
-    let direction = tidb_proto::KvrpcAssertion::try_from(failed.assertion)
-        .map_or_else(|_| failed.assertion.to_string(), |value| value.as_str_name().to_owned());
+pub fn assertion_failed_sql_error(
+    failed: &tikv_client::proto::kvrpcpb::AssertionFailed,
+) -> LockSqlError {
+    let direction = tidb_proto::KvrpcAssertion::try_from(failed.assertion).map_or_else(
+        |_| failed.assertion.to_string(),
+        |value| value.as_str_name().to_owned(),
+    );
     let error = tidb_kv::ERR_ASSERTION_FAILED.gen_with_stack_by_args(&[
         tidb_tablecodec::table_key::hex(&failed.key).into(),
         direction.into(),
@@ -243,7 +250,10 @@ fn write_conflict_error(detail: &str) -> LockSqlError {
 /// `longestSleepCfg.err`, what `bo.Backoff` returns), through `ToTiDBErr`;
 /// one `ToTiDBErr` does not convert stands as it is.
 #[must_use]
-pub fn backoff_exhausted_to_sql_error(terminal: tikv_client::retry::RetryTerminal, detail: &str) -> LockSqlError {
+pub fn backoff_exhausted_to_sql_error(
+    terminal: tikv_client::retry::RetryTerminal,
+    detail: &str,
+) -> LockSqlError {
     use tikv_client::retry::RetryTerminal;
     let sentinel = match terminal {
         RetryTerminal::Static(error) => tikv_client::Error::Static(error),
@@ -256,7 +266,9 @@ pub fn backoff_exhausted_to_sql_error(terminal: tikv_client::retry::RetryTermina
             LockSqlError::from(tidb_terror::MysqlError::from_terror(&converted))
         }
         // Go returns the sentinel itself.
-        ConvertedDriverError::Passthrough => LockSqlError::from(tidb_terror::MysqlError::unknown(sentinel.to_string())),
+        ConvertedDriverError::Passthrough => {
+            LockSqlError::from(tidb_terror::MysqlError::unknown(sentinel.to_string()))
+        }
     }
 }
 
@@ -305,7 +317,11 @@ mod tests {
                 }
                 Ok(()) => assert!(!exhausted, "limit {limit}, conflicts {conflicts}"),
             }
-            let expected = if lower_during_retry { 1 } else { conflicts.min(limit) };
+            let expected = if lower_during_retry {
+                1
+            } else {
+                conflicts.min(limit)
+            };
             assert_eq!(retries.count(), expected);
         }
     }
@@ -328,24 +344,38 @@ mod tests {
         use super::{lock_error_action, lock_error_to_sql_error, LockErrorAction};
         let action = |error: &(dyn std::error::Error + 'static)| lock_error_action(error);
         let deadlock = |is_retryable| {
-            tikv_client::Error::Deadlock(DeadlockError { deadlock: kvrpcpb::Deadlock::default(), is_retryable })
+            tikv_client::Error::Deadlock(DeadlockError {
+                deadlock: kvrpcpb::Deadlock::default(),
+                is_retryable,
+            })
         };
         assert_eq!(action(&deadlock(true)), LockErrorAction::RetryStatement);
         assert_eq!(action(&deadlock(false)), LockErrorAction::StatementError);
-        assert_eq!(lock_error_to_sql_error(&deadlock(false)).code, ERR_LOCK_DEADLOCK);
-        let conflict = tidb_kv::ERR_WRITE_CONFLICT.gen_with_stack("Write conflict, x [try again later]".to_owned());
+        assert_eq!(
+            lock_error_to_sql_error(&deadlock(false)).code,
+            ERR_LOCK_DEADLOCK
+        );
+        let conflict = tidb_kv::ERR_WRITE_CONFLICT
+            .gen_with_stack("Write conflict, x [try again later]".to_owned());
         assert_eq!(action(&conflict), LockErrorAction::RetryStatement);
-        let duplicate = tidb_kv::ERR_KEY_EXISTS.gen_with_stack_by_args(&["1".into(), "t.PRIMARY".into()]);
+        let duplicate =
+            tidb_kv::ERR_KEY_EXISTS.gen_with_stack_by_args(&["1".into(), "t.PRIMARY".into()]);
         assert_eq!(action(&duplicate), LockErrorAction::StatementError);
         for statement_scoped in [
             tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.clone(),
             tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT.clone(),
         ] {
-            assert_eq!(action(&statement_scoped), LockErrorAction::StatementError, "{statement_scoped}");
+            assert_eq!(
+                action(&statement_scoped),
+                LockErrorAction::StatementError,
+                "{statement_scoped}"
+            );
         }
-        let crate::driver_error::ConvertedDriverError::Terror(killed) = crate::driver_error::to_tidb_err(
-            &tikv_client::Error::QueryInterruptedWithSignal(tikv_client::error::QueryInterruptedWithSignalError { signal: 1 }),
-        ) else {
+        let crate::driver_error::ConvertedDriverError::Terror(killed) =
+            crate::driver_error::to_tidb_err(&tikv_client::Error::QueryInterruptedWithSignal(
+                tikv_client::error::QueryInterruptedWithSignalError { signal: 1 },
+            ))
+        else {
             panic!("a killer signal converts");
         };
         assert_eq!(action(&killed), LockErrorAction::StatementError);
@@ -376,9 +406,10 @@ mod tests {
             assert_eq!(error.code, 8141);
             assert_eq!(error.state, *b"HY000");
             assert_eq!(error.message, expected);
-            let lock = tikv_client::Error::AssertionFailed(tikv_client::error::AssertionFailedError {
-                assertion_failed: failed,
-            });
+            let lock =
+                tikv_client::Error::AssertionFailed(tikv_client::error::AssertionFailedError {
+                    assertion_failed: failed,
+                });
             assert_eq!(lock_error_to_sql_error(&lock).message, expected);
             assert_eq!(lock_error_action(&lock), LockErrorAction::StatementError);
         }
@@ -388,7 +419,8 @@ mod tests {
     /// failure is 1105 with its own text.
     #[test]
     fn transaction_ending_lock_errors_keep_their_identity() {
-        let lost = tidb_kv::ERR_SHARED_LOCK_LOST.fast_gen_by_args(&[101_u64.into(), "6B6579".into()]);
+        let lost =
+            tidb_kv::ERR_SHARED_LOCK_LOST.fast_gen_by_args(&[101_u64.into(), "6B6579".into()]);
         let error = lock_error_to_sql_error(&lost);
         assert_eq!(error.code, ERR_SHARED_LOCK_LOST);
         assert_eq!(error.state, *b"HY000");
@@ -398,7 +430,9 @@ mod tests {
         );
         assert_eq!(lock_error_action(&lost), LockErrorAction::StatementError);
 
-        let region = go_error_to_sql_error(&tikv_client::Error::StringError("epoch not match".to_owned()));
+        let region = go_error_to_sql_error(&tikv_client::Error::StringError(
+            "epoch not match".to_owned(),
+        ));
         assert_eq!(region.code, 1105);
         assert_eq!(region.message, "epoch not match");
         let scheduling = backoff_exhausted_to_sql_error(
@@ -460,7 +494,11 @@ mod tests {
                 None,
                 Some("region not Initialized"),
             ),
-            (tikv_client::retry::BO_IS_WITNESS, None, Some("peer is witness")),
+            (
+                tikv_client::retry::BO_IS_WITNESS,
+                None,
+                Some("peer is witness"),
+            ),
             (
                 tikv_client::retry::BO_TXN_LOCK,
                 Some(errcode::ErrResolveLockTimeout),
@@ -527,7 +565,9 @@ mod tests {
 
     #[test]
     fn nowait_reports_3572_exactly_as_tidb_does() {
-        let error = lock_error_to_sql_error(&converted(tikv_client::error::StaticError::LockAcquireFailedNoWait));
+        let error = lock_error_to_sql_error(&converted(
+            tikv_client::error::StaticError::LockAcquireFailedNoWait,
+        ));
         assert_eq!(error.code, ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET);
         assert_eq!(&error.state, b"HY000");
         assert_eq!(
@@ -539,9 +579,13 @@ mod tests {
 
     #[test]
     fn a_timed_out_wait_reports_1205() {
-        let error = lock_error_to_sql_error(&converted(tikv_client::error::StaticError::LockWaitTimeout));
+        let error =
+            lock_error_to_sql_error(&converted(tikv_client::error::StaticError::LockWaitTimeout));
         assert_eq!(error.code, ERR_LOCK_WAIT_TIMEOUT);
-        assert_eq!(error.message, "Lock wait timeout exceeded; try restarting transaction");
+        assert_eq!(
+            error.message,
+            "Lock wait timeout exceeded; try restarting transaction"
+        );
     }
 
     #[test]
@@ -564,7 +608,10 @@ mod tests {
         assert_eq!(&error.state, b"40001");
         // `exeerrors.ErrDeadlock`'s `GetMsg()`: the client never sees the
         // `[executor:1213]` prefix of its `Error()`.
-        assert_eq!(error.message, "Deadlock found when trying to get lock; try restarting transaction");
+        assert_eq!(
+            error.message,
+            "Deadlock found when trying to get lock; try restarting transaction"
+        );
     }
 
     /// A commit's write conflict keeps `newWriteConflictError`'s arguments

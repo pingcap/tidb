@@ -34,23 +34,23 @@
 
 use std::collections::BTreeSet;
 
-use tidb_expression_aggregation::names as agg_names;
-use tidb_expression_aggregation::AggFuncDesc;
 use tidb_expr::expr_util::substitute::{column_substitute_all, SubstituteOptions};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::{extract_columns, extract_cor_columns};
 use tidb_exprctx::NoColumns;
+use tidb_expression_aggregation::names as agg_names;
+use tidb_expression_aggregation::AggFuncDesc;
 
 use tidb_planner_core_base::LogicalJoinType;
 
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
-use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
+use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::BaseLogicalPlan;
-use tidb_planner_core_operator_logicalop::{LogicalPlan};
-use tidb_planner_core_base::{PlanError};
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 /// Which aggregation arm fired.
 #[derive(Clone, Debug)]
@@ -124,15 +124,18 @@ impl DecorrelateSolver {
         {
             return None;
         }
-        let simplified = tidb_planner_core_operator_logicalop::plan_context::apply_predicate_simplification(
-            ctx,
-            selection.conditions.clone(),
-            true,
-            None,
-        );
+        let simplified =
+            tidb_planner_core_operator_logicalop::plan_context::apply_predicate_simplification(
+                ctx,
+                selection.conditions.clone(),
+                true,
+                None,
+            );
         let true_selection = match simplified.as_slice() {
             [] => true,
-            [only] => tidb_planner_core_rule::rule_predicate_simplification::is_true_predicate(ctx, only),
+            [only] => {
+                tidb_planner_core_rule::rule_predicate_simplification::is_true_predicate(ctx, only)
+            }
             _ => false,
         };
         if !true_selection {
@@ -245,7 +248,9 @@ impl DecorrelateSolver {
             let mut join = apply.join;
             if ctx.eval_context.enable_alternative_logical_plans() {
                 if let Some(signals) = ctx.eval_context.alternative_logical_plan_signals() {
-                    signals.decorrelated_apply.store(true, std::sync::atomic::Ordering::Release);
+                    signals
+                        .decorrelated_apply
+                        .store(true, std::sync::atomic::Ordering::Release);
                 }
                 join.from_decorrelated_apply = true;
             }
@@ -374,11 +379,7 @@ impl DecorrelateSolver {
                             .base_mut()
                             .set_children(vec![outer, LogicalPlan::Aggregation(aggregation)]);
                         if default_values.is_empty() {
-                            return Self::optimize(
-                                ctx,
-                                LogicalPlan::Apply(apply),
-                                group_by_column,
-                            );
+                            return Self::optimize(ctx, LogicalPlan::Apply(apply), group_by_column);
                         }
                         let apply_schema = apply.base().base.schema().cloned().unwrap_or_default();
                         let new_projection = |exprs: Vec<Expression>, schema: Schema| {
@@ -393,7 +394,12 @@ impl DecorrelateSolver {
                             projection
                         };
                         let column_exprs = |schema: &Schema| -> Vec<Expression> {
-                            schema.columns.iter().cloned().map(Expression::Column).collect()
+                            schema
+                                .columns
+                                .iter()
+                                .cloned()
+                                .map(Expression::Column)
+                                .collect()
                         };
                         let ifnull_of = |column: &tidb_expr::column::Column,
                                          value: &tidb_expr::constant::Constant|
@@ -457,14 +463,11 @@ impl DecorrelateSolver {
                                     .ok_or_else(|| PlanError::internal("empty HAVING"))?;
                             let mut having_col = tidb_expr::column::Column::new(
                                 ctx.column_allocator.alloc(),
-                                having_expr
-                                    .static_type()
-                                    .cloned()
-                                    .unwrap_or_else(|| {
-                                        tidb_datatype::FieldType::new(
-                                            tidb_datatype::FieldTypeCode::LongLong,
-                                        )
-                                    }),
+                                having_expr.static_type().cloned().unwrap_or_else(|| {
+                                    tidb_datatype::FieldType::new(
+                                        tidb_datatype::FieldTypeCode::LongLong,
+                                    )
+                                }),
                             );
                             having_col.index = default_schema.len() as i64;
                             default_exprs.push(having_expr);
@@ -488,12 +491,11 @@ impl DecorrelateSolver {
                                         )
                                     });
                                 ret_type.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
-                                let null_value = Expression::Constant(
-                                    tidb_expr::constant::Constant::new(
+                                let null_value =
+                                    Expression::Constant(tidb_expr::constant::Constant::new(
                                         tidb_datatype::Datum::Null,
                                         ret_type.clone(),
-                                    ),
-                                );
+                                    ));
                                 exprs[index] = ctx
                                     .builder
                                     .new_function(
@@ -723,9 +725,7 @@ impl DecorrelateSolver {
         };
         for (index, func) in scalar_agg_funcs.iter().enumerate() {
             let default = match func.name().to_ascii_lowercase().as_str() {
-                "bit_or" | "bit_xor" | "count" => {
-                    tidb_expr::constant::Constant::new_zero()
-                }
+                "bit_or" | "bit_xor" | "count" => tidb_expr::constant::Constant::new_zero(),
                 "bit_and" => tidb_expr::constant::Constant::new(
                     tidb_datatype::Datum::UInt(u64::MAX),
                     tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)
@@ -1041,7 +1041,8 @@ fn skip_decorrelate_projection_for_left_outer_apply(
         .unwrap_or_default();
     let opts = SubstituteOptions::new(ctx.builder);
     projection.exprs.iter().any(|expr| {
-        if tidb_expr::expr_util::extract::extract_column_set(std::slice::from_ref(expr)).is_empty() {
+        if tidb_expr::expr_util::extract::extract_column_set(std::slice::from_ref(expr)).is_empty()
+        {
             return false;
         }
         match tidb_expr::expr_util::substitute::evaluate_expr_with_null(

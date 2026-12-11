@@ -25,16 +25,17 @@
 //! catalog instead (register row X01), so the context carries no client.
 
 use tidb_expr::column::Column;
-use tidb_expr::expression::Expression;
 use tidb_expr::expr_to_pb::{self, PbConverter};
+use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_kv::store_type::StoreType;
 use tidb_planner_core_base::PlanError;
 use tidb_proto::tipb;
 
 use crate::{
-    PhysicalExchangeReceiver, PhysicalExchangeSender, PhysicalHashAgg, PhysicalHashJoin, PhysicalLimit, PhysicalPlan, PhysicalProjection,
-    PhysicalSelection, PhysicalSort, PhysicalStreamAgg, PhysicalTableScan, PhysicalTopN, PhysicalWindow,
+    PhysicalExchangeReceiver, PhysicalExchangeSender, PhysicalHashAgg, PhysicalHashJoin,
+    PhysicalLimit, PhysicalPlan, PhysicalProjection, PhysicalSelection, PhysicalSort,
+    PhysicalStreamAgg, PhysicalTableScan, PhysicalTopN, PhysicalWindow,
 };
 
 /// Go `planctx.BuildPBContext` (`base.BuildPBContext`): what building a
@@ -76,7 +77,9 @@ fn expression_string(ctx: &BuildPbContext<'_>, expr: &Expression) -> String {
         ctx.expr_ctx,
         expr,
         &[],
-        tidb_expr::explain::ExpressionTextStyle::StringWithCtx(tidb_expr::explain::RedactionMode::Disabled),
+        tidb_expr::explain::ExpressionTextStyle::StringWithCtx(
+            tidb_expr::explain::RedactionMode::Disabled,
+        ),
     )
     .unwrap_or_default()
 }
@@ -90,7 +93,10 @@ pub fn expressions_to_pb_list(
     exprs: &[Expression],
     input: &Schema,
 ) -> Result<Vec<tipb::Expr>, PlanError> {
-    exprs.iter().map(|expr| expr_to_pb(ctx, expr, input).ok_or_else(|| cannot_be_pushed_down(ctx, expr))).collect()
+    exprs
+        .iter()
+        .map(|expr| expr_to_pb(ctx, expr, input).ok_or_else(|| cannot_be_pushed_down(ctx, expr)))
+        .collect()
 }
 
 /// Go `expression.GroupingSets.ToPB` (`GroupingSet.ToPB` per set).
@@ -107,7 +113,9 @@ pub fn grouping_sets_to_pb(
             let mut res = tipb::GroupingSet::default();
             for g_exprs in gs.iter() {
                 let g_exprs_pb = expressions_to_pb_list(ctx, g_exprs, input)?;
-                res.grouping_exprs.push(tipb::GroupingExpr { grouping_expr: g_exprs_pb });
+                res.grouping_exprs.push(tipb::GroupingExpr {
+                    grouping_expr: g_exprs_pb,
+                });
             }
             Ok(res)
         })
@@ -130,7 +138,8 @@ pub fn projection_expressions_to_pb_list(
         .map(|expr| {
             let v = match expr {
                 Expression::Column(column) => {
-                    PbConverter::new(ctx.expr_ctx, true, &ctx.expr_ctx.time_zone()).column_to_pb_expr(column, false)
+                    PbConverter::new(ctx.expr_ctx, true, &ctx.expr_ctx.time_zone())
+                        .column_to_pb_expr(column, false)
                 }
                 _ => expr_to_pb(ctx, expr, input),
             };
@@ -140,13 +149,25 @@ pub fn projection_expressions_to_pb_list(
 }
 
 /// Go `expression.SortByItemToPB`.
-fn sort_by_item_to_pb(ctx: &BuildPbContext<'_>, expr: &Expression, desc: bool, input: &Schema) -> Option<tipb::ByItem> {
+fn sort_by_item_to_pb(
+    ctx: &BuildPbContext<'_>,
+    expr: &Expression,
+    desc: bool,
+    input: &Schema,
+) -> Option<tipb::ByItem> {
     let e = expr_to_pb(ctx, expr, input)?;
-    Some(tipb::ByItem { expr: Some(e), desc: Some(desc), ..tipb::ByItem::default() })
+    Some(tipb::ByItem {
+        expr: Some(e),
+        desc: Some(desc),
+        ..tipb::ByItem::default()
+    })
 }
 
 /// Go `expression.ToPBFieldTypeWithCheck`, as a planner error.
-fn to_pb_field_type_with_check(ft: &tidb_datatype::FieldType, store_type: StoreType) -> Result<tipb::FieldType, PlanError> {
+fn to_pb_field_type_with_check(
+    ft: &tidb_datatype::FieldType,
+    store_type: StoreType,
+) -> Result<tipb::FieldType, PlanError> {
     expr_to_pb::to_pb_field_type_with_check(ft, store_type).map_err(PlanError::internal)
 }
 
@@ -183,18 +204,26 @@ fn child_schema(plan: &PhysicalPlan) -> Result<&Schema, PlanError> {
     plan.children()
         .first()
         .and_then(PhysicalPlan::schema)
-        .ok_or_else(|| PlanError::internal(format!("plan {} has no child schema", plan.explain_id(false))))
+        .ok_or_else(|| {
+            PlanError::internal(format!(
+                "plan {} has no child schema",
+                plan.explain_id(false)
+            ))
+        })
 }
 
 fn executor_id(plan: &PhysicalPlan) -> String {
     plan.explain_id(false)
 }
 
-fn child_to_pb(plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<Box<tipb::Executor>, PlanError> {
-    let child = plan
-        .children()
-        .first()
-        .ok_or_else(|| PlanError::internal(format!("plan {} has no child", plan.explain_id(false))))?;
+fn child_to_pb(
+    plan: &PhysicalPlan,
+    ctx: &BuildPbContext<'_>,
+    store_type: StoreType,
+) -> Result<Box<tipb::Executor>, PlanError> {
+    let child = plan.children().first().ok_or_else(|| {
+        PlanError::internal(format!("plan {} has no child", plan.explain_id(false)))
+    })?;
     Ok(Box::new(child.to_pb(ctx, store_type)?))
 }
 
@@ -204,7 +233,11 @@ impl PhysicalPlan {
     ///
     /// # Errors
     /// The operator, or an expression it carries, has no PB form.
-    pub fn to_pb(&self, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    pub fn to_pb(
+        &self,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         match self {
             Self::Selection(p) => p.to_pb(self, ctx, store_type),
             Self::Projection(p) => p.to_pb(self, ctx, store_type),
@@ -224,7 +257,10 @@ impl PhysicalPlan {
             Self::CTESink(p) => p.to_pb(self, ctx, store_type),
             Self::CTESource(p) => p.to_pb(self, store_type),
             // Go's base body is exactly this error.
-            _ => Err(PlanError::internal(format!("plan {} fails converts to PB", self.explain_id(false)))),
+            _ => Err(PlanError::internal(format!(
+                "plan {} fails converts to PB",
+                self.explain_id(false)
+            ))),
         }
     }
 }
@@ -233,7 +269,9 @@ impl crate::PhysicalLocalIndexLookUp {
     /// Go `PhysicalLocalIndexLookUp.ToPB`.
     fn to_pb(&self, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
         if store_type != StoreType::TiKv {
-            return Err(PlanError::internal(format!("unsupported store type {store_type:?} for LocalIndexLookUp")));
+            return Err(PlanError::internal(format!(
+                "unsupported store type {store_type:?} for LocalIndexLookUp"
+            )));
         }
         Ok(tipb::Executor {
             tp: Some(tipb::ExecType::TypeIndexLookUp as i32),
@@ -248,9 +286,17 @@ impl crate::PhysicalLocalIndexLookUp {
 
 impl PhysicalSelection {
     /// Go `PhysicalSelection.ToPB`.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         let conditions = expressions_to_pb_list(ctx, &self.conditions, child_schema(plan)?)?;
-        let mut sel_exec = tipb::Selection { conditions, ..tipb::Selection::default() };
+        let mut sel_exec = tipb::Selection {
+            conditions,
+            ..tipb::Selection::default()
+        };
         let mut executor_id = String::new();
         if store_type == StoreType::TiFlash {
             sel_exec.child = Some(child_to_pb(plan, ctx, store_type)?);
@@ -267,9 +313,17 @@ impl PhysicalSelection {
 
 impl PhysicalProjection {
     /// Go `PhysicalProjection.ToPB`.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         let exprs = projection_expressions_to_pb_list(ctx, &self.exprs, child_schema(plan)?)?;
-        let mut proj_exec = tipb::Projection { exprs, ..tipb::Projection::default() };
+        let mut proj_exec = tipb::Projection {
+            exprs,
+            ..tipb::Projection::default()
+        };
         if !(store_type == StoreType::TiFlash || store_type == StoreType::TiKv) {
             return Err(PlanError::internal(format!(
                 "the projection can only be pushed down to TiFlash or TiKV now, not {}",
@@ -288,12 +342,20 @@ impl PhysicalProjection {
 
 impl crate::expand::PhysicalExpand {
     /// Go `PhysicalExpand.ToPB`.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         if !self.level_exprs.is_empty() {
             return self.to_pb_v2(plan, ctx, store_type);
         }
         let grouping_sets_pb = grouping_sets_to_pb(ctx, &self.grouping_sets, child_schema(plan)?)?;
-        let mut expand = tipb::Expand { grouping_sets: grouping_sets_pb, ..tipb::Expand::default() };
+        let mut expand = tipb::Expand {
+            grouping_sets: grouping_sets_pb,
+            ..tipb::Expand::default()
+        };
         let mut executor_id = String::new();
         if store_type == StoreType::TiFlash {
             expand.child = Some(child_to_pb(plan, ctx, store_type)?);
@@ -308,12 +370,19 @@ impl crate::expand::PhysicalExpand {
     }
 
     /// Go `PhysicalExpand.toPBV2`.
-    fn to_pb_v2(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    fn to_pb_v2(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         let input = child_schema(plan)?;
         let mut proj_exprs_pb = Vec::with_capacity(self.level_exprs.len());
         for exprs in &self.level_exprs {
             let expressions_pb = expressions_to_pb_list(ctx, exprs, input)?;
-            proj_exprs_pb.push(tipb::ExprSlice { exprs: expressions_pb });
+            proj_exprs_pb.push(tipb::ExprSlice {
+                exprs: expressions_pb,
+            });
         }
         let mut expand2 = tipb::Expand2 {
             proj_exprs: proj_exprs_pb,
@@ -336,7 +405,10 @@ impl crate::expand::PhysicalExpand {
 
 /// Go's `PrefixCol` (an `*expression.Column` of the child's schema), which
 /// this port keeps by its unique id.
-fn prefix_column(plan: &PhysicalPlan, prefix_col: Option<i64>) -> Result<Option<Expression>, PlanError> {
+fn prefix_column(
+    plan: &PhysicalPlan,
+    prefix_col: Option<i64>,
+) -> Result<Option<Expression>, PlanError> {
     let Some(unique_id) = prefix_col else {
         return Ok(None);
     };
@@ -344,21 +416,40 @@ fn prefix_column(plan: &PhysicalPlan, prefix_col: Option<i64>) -> Result<Option<
         .columns
         .iter()
         .find(|column| column.unique_id == unique_id)
-        .ok_or_else(|| PlanError::internal(format!("plan {} has no prefix column {unique_id}", plan.explain_id(false))))?;
+        .ok_or_else(|| {
+            PlanError::internal(format!(
+                "plan {} has no prefix column {unique_id}",
+                plan.explain_id(false)
+            ))
+        })?;
     Ok(Some(Expression::Column(column.clone())))
 }
 
 impl PhysicalLimit {
     /// Go `PhysicalLimit.ToPB`.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         let input = child_schema(plan)?;
-        let mut limit_exec = tipb::Limit { limit: Some(self.count), ..tipb::Limit::default() };
+        let mut limit_exec = tipb::Limit {
+            limit: Some(self.count),
+            ..tipb::Limit::default()
+        };
         for item in &self.partition_by {
-            limit_exec.partition_by.extend(sort_by_item_to_pb(ctx, &Expression::Column(item.col.clone()), item.desc, input));
+            limit_exec.partition_by.extend(sort_by_item_to_pb(
+                ctx,
+                &Expression::Column(item.col.clone()),
+                item.desc,
+                input,
+            ));
         }
         // init partial order params
         if let Some(prefix_col) = prefix_column(plan, self.prefix_col)? {
-            limit_exec.truncate_key_expr = expressions_to_pb_list(ctx, std::slice::from_ref(&prefix_col), input)?;
+            limit_exec.truncate_key_expr =
+                expressions_to_pb_list(ctx, std::slice::from_ref(&prefix_col), input)?;
         }
         let mut executor_id = String::new();
         if store_type == StoreType::TiFlash {
@@ -376,14 +467,29 @@ impl PhysicalLimit {
 
 impl PhysicalTopN {
     /// Go `PhysicalTopN.ToPB`.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         let input = child_schema(plan)?;
-        let mut top_n_exec = tipb::TopN { limit: Some(self.count), ..tipb::TopN::default() };
+        let mut top_n_exec = tipb::TopN {
+            limit: Some(self.count),
+            ..tipb::TopN::default()
+        };
         for item in &self.by_items {
-            top_n_exec.order_by.extend(sort_by_item_to_pb(ctx, &item.expr, item.desc, input));
+            top_n_exec
+                .order_by
+                .extend(sort_by_item_to_pb(ctx, &item.expr, item.desc, input));
         }
         for item in &self.partition_by {
-            top_n_exec.partition_by.extend(sort_by_item_to_pb(ctx, &Expression::Column(item.col.clone()), item.desc, input));
+            top_n_exec.partition_by.extend(sort_by_item_to_pb(
+                ctx,
+                &Expression::Column(item.col.clone()),
+                item.desc,
+                input,
+            ));
         }
         let mut executor_id = String::new();
         if store_type == StoreType::TiFlash {
@@ -401,11 +507,18 @@ impl PhysicalTopN {
 
 impl PhysicalTableScan {
     /// Go `PhysicalTableScan.ToPB`.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         let table = self
             .table
             .as_ref()
-            .ok_or_else(|| PlanError::internal(format!("plan {} has no table", plan.explain_id(false))))?
+            .ok_or_else(|| {
+                PlanError::internal(format!("plan {} has no table", plan.explain_id(false)))
+            })?
             .read();
         if store_type == StoreType::TiFlash
             && table.get_partition_info().is_some()
@@ -429,11 +542,17 @@ impl PhysicalTableScan {
         ts_exec.is_fast_scan = Some(ctx.tiflash_fast_scan);
 
         if !self.late_materialization_filter_condition.is_empty() {
-            ts_exec.pushed_down_filter_conditions =
-                expressions_to_pb_list(ctx, &self.late_materialization_filter_condition, schema_of(plan)?)?;
+            ts_exec.pushed_down_filter_conditions = expressions_to_pb_list(
+                ctx,
+                &self.late_materialization_filter_condition,
+                schema_of(plan)?,
+            )?;
         }
-        ts_exec.used_columnar_indexes =
-            self.used_columnar_indexes.iter().map(|idx| idx.query_info.clone()).collect();
+        ts_exec.used_columnar_indexes = self
+            .used_columnar_indexes
+            .iter()
+            .map(|idx| idx.query_info.clone())
+            .collect();
         // Go `int32(p.maxWaitTimeMs)`, zero without runtime filters.
         ts_exec.max_wait_time_ms = Some(0);
         if self.is_partition {
@@ -462,20 +581,23 @@ impl PhysicalTableScan {
 impl crate::PhysicalIndexScan {
     /// Go `PhysicalIndexScan.ToPB`.
     fn to_pb(&self, plan: &PhysicalPlan) -> Result<tipb::Executor, PlanError> {
-        let no = |what: &str| PlanError::internal(format!("plan {} has no {what}", plan.explain_id(false)));
+        let no = |what: &str| {
+            PlanError::internal(format!("plan {} has no {what}", plan.explain_id(false)))
+        };
         let table = self.table.as_ref().ok_or_else(|| no("table"))?.read();
         let index = self.index.as_ref().ok_or_else(|| no("index"))?.read();
         let columns = schema_of(plan)?
             .columns
             .iter()
             .map(|col| match col.id {
-                tidb_model::column::EXTRA_HANDLE_ID => {
-                    Ok(tidb_model::GoShared::new(tidb_model::ColumnInfo::new_extra_handle_col_info()))
-                }
-                tidb_model::column::EXTRA_PHYS_TBL_ID => {
-                    Ok(tidb_model::GoShared::new(tidb_model::ColumnInfo::new_extra_phys_tbl_id_col_info()))
-                }
-                id => tidb_model::column::find_column_info_by_id(&table.columns, id).ok_or_else(|| no("column")),
+                tidb_model::column::EXTRA_HANDLE_ID => Ok(tidb_model::GoShared::new(
+                    tidb_model::ColumnInfo::new_extra_handle_col_info(),
+                )),
+                tidb_model::column::EXTRA_PHYS_TBL_ID => Ok(tidb_model::GoShared::new(
+                    tidb_model::ColumnInfo::new_extra_phys_tbl_id_col_info(),
+                )),
+                id => tidb_model::column::find_column_info_by_id(&table.columns, id)
+                    .ok_or_else(|| no("column")),
             })
             .collect::<Result<Vec<_>, _>>()?;
         let pk_col_ids = if self.need_common_handle {
@@ -484,7 +606,11 @@ impl crate::PhysicalIndexScan {
             Vec::new()
         };
         let mut idx_exec = tipb::IndexScan {
-            table_id: Some(if self.is_partition { self.physical_table_id } else { table.id }),
+            table_id: Some(if self.is_partition {
+                self.physical_table_id
+            } else {
+                table.id
+            }),
             index_id: Some(index.id),
             columns: tidb_util::misc::columns_to_proto(&columns, table.pk_is_handle, true, false),
             desc: Some(self.desc),
@@ -493,8 +619,9 @@ impl crate::PhysicalIndexScan {
             ..tipb::IndexScan::default()
         };
         if self.skip_scan {
-            idx_exec.skip_scan =
-                Some(tipb::SkipScan { prefix_column_count: Some(self.skip_scan_prefix_column_count as u32) });
+            idx_exec.skip_scan = Some(tipb::SkipScan {
+                prefix_column_count: Some(self.skip_scan_prefix_column_count as u32),
+            });
         }
         Ok(tipb::Executor {
             tp: Some(tipb::ExecType::TypeIndexScan as i32),
@@ -520,7 +647,9 @@ fn check_cover_index(idx: &tidb_model::IndexInfo, ranges: &[tidb_ranger::types::
 }
 
 fn schema_of(child: &PhysicalPlan) -> Result<&Schema, PlanError> {
-    child.schema().ok_or_else(|| PlanError::internal(format!("plan {} has no schema", child.explain_id(false))))
+    child.schema().ok_or_else(|| {
+        PlanError::internal(format!("plan {} has no schema", child.explain_id(false)))
+    })
 }
 
 impl PhysicalTableScan {
@@ -532,14 +661,24 @@ impl PhysicalTableScan {
         table: &tidb_model::TableInfo,
     ) -> Result<tipb::Executor, PlanError> {
         let mut pts_exec =
-            tidb_table::tables::scan_from_infos::build_partition_table_scan_from_infos(table, &self.columns, ctx.tiflash_fast_scan);
+            tidb_table::tables::scan_from_infos::build_partition_table_scan_from_infos(
+                table,
+                &self.columns,
+                ctx.tiflash_fast_scan,
+            );
 
         if !self.late_materialization_filter_condition.is_empty() {
-            pts_exec.pushed_down_filter_conditions =
-                expressions_to_pb_list(ctx, &self.late_materialization_filter_condition, schema_of(plan)?)?;
+            pts_exec.pushed_down_filter_conditions = expressions_to_pb_list(
+                ctx,
+                &self.late_materialization_filter_condition,
+                schema_of(plan)?,
+            )?;
         }
-        pts_exec.used_columnar_indexes =
-            self.used_columnar_indexes.iter().map(|idx| idx.query_info.clone()).collect();
+        pts_exec.used_columnar_indexes = self
+            .used_columnar_indexes
+            .iter()
+            .map(|idx| idx.query_info.clone())
+            .collect();
         // Go `int32(p.maxWaitTimeMs)`, zero without runtime filters.
         pts_exec.max_wait_time_ms = Some(0);
         pts_exec.desc = Some(self.desc);
@@ -564,12 +703,20 @@ impl PhysicalTableScan {
 /// Go `kv.MPPTask.ToPB().Marshal()` of each task.
 fn encoded_tasks(tasks: &[crate::MppTask]) -> Vec<Vec<u8>> {
     use prost::Message;
-    tasks.iter().map(|task| task.to_meta().encode_to_vec()).collect()
+    tasks
+        .iter()
+        .map(|task| task.to_meta().encode_to_vec())
+        .collect()
 }
 
 impl PhysicalExchangeSender {
     /// Go `PhysicalExchangeSender.ToPB`.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         let child = child_to_pb(plan, ctx, StoreType::TiFlash)?;
         let encoded_task = encoded_tasks(&self.target_tasks);
 
@@ -578,15 +725,24 @@ impl PhysicalExchangeSender {
         let mut hash_col_types = Vec::with_capacity(self.hash_cols.len());
         for col in &self.hash_cols {
             hash_cols.push(Expression::Column(col.col.clone()));
-            let ret_type = col.col.ret_type.as_ref().ok_or_else(|| PlanError::internal("a hash column has no type"))?;
+            let ret_type = col
+                .col
+                .ret_type
+                .as_ref()
+                .ok_or_else(|| PlanError::internal("a hash column has no type"))?;
             let mut tp = to_pb_field_type_with_check(ret_type, store_type)?;
             tp.collate = Some(col.collate_id);
             hash_col_types.push(tp);
         }
-        let schema = plan.schema().ok_or_else(|| PlanError::internal("an exchange sender has no schema"))?;
+        let schema = plan
+            .schema()
+            .ok_or_else(|| PlanError::internal("an exchange sender has no schema"))?;
         let mut all_field_types = Vec::with_capacity(schema.columns.len());
         for column in &schema.columns {
-            let ret_type = column.ret_type.as_ref().ok_or_else(|| PlanError::internal("a sender column has no type"))?;
+            let ret_type = column
+                .ret_type
+                .as_ref()
+                .ok_or_else(|| PlanError::internal("a sender column has no type"))?;
             all_field_types.push(to_pb_field_type_with_check(ret_type, store_type)?);
         }
         let hash_col_pb = expressions_to_pb_list(ctx, &hash_cols, input)?;
@@ -608,7 +764,9 @@ impl PhysicalExchangeSender {
             tp: Some(tipb::ExecType::TypeExchangeSender as i32),
             exchange_sender: Some(Box::new(ec_exec)),
             executor_id: Some(executor_id(plan)),
-            fine_grained_shuffle_stream_count: Some(self.base.tiflash_fine_grained_shuffle_stream_count),
+            fine_grained_shuffle_stream_count: Some(
+                self.base.tiflash_fine_grained_shuffle_stream_count,
+            ),
             fine_grained_shuffle_batch_size: Some(ctx.tiflash_fine_grained_shuffle_batch_size),
             ..go_executor()
         })
@@ -617,15 +775,21 @@ impl PhysicalExchangeSender {
 
 /// The `tipb.FieldType`s of `plan`'s schema (Go's `fieldTypes` loop over
 /// `p.Schema().Columns` with `ToPBFieldTypeWithCheck`).
-fn schema_field_types(plan: &PhysicalPlan, store_type: StoreType) -> Result<Vec<tipb::FieldType>, PlanError> {
-    let schema = plan
-        .schema()
-        .ok_or_else(|| PlanError::internal(format!("plan {} has no schema", plan.explain_id(false))))?;
+fn schema_field_types(
+    plan: &PhysicalPlan,
+    store_type: StoreType,
+) -> Result<Vec<tipb::FieldType>, PlanError> {
+    let schema = plan.schema().ok_or_else(|| {
+        PlanError::internal(format!("plan {} has no schema", plan.explain_id(false)))
+    })?;
     schema
         .columns
         .iter()
         .map(|column| {
-            let ret_type = column.ret_type.as_ref().ok_or_else(|| PlanError::internal("a column has no type"))?;
+            let ret_type = column
+                .ret_type
+                .as_ref()
+                .ok_or_else(|| PlanError::internal("a column has no type"))?;
             to_pb_field_type_with_check(ret_type, store_type)
         })
         .collect()
@@ -633,7 +797,12 @@ fn schema_field_types(plan: &PhysicalPlan, store_type: StoreType) -> Result<Vec<
 
 impl crate::PhysicalCTESink {
     /// Go `PhysicalCTESink.ToPB`.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         let child = child_to_pb(plan, ctx, store_type)?;
         let field_types = schema_field_types(plan, store_type)?;
         Ok(tipb::Executor {
@@ -653,7 +822,11 @@ impl crate::PhysicalCTESink {
 
 impl crate::PhysicalCTESource {
     /// Go `PhysicalCTESource.ToPB`.
-    fn to_pb(&self, plan: &PhysicalPlan, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         let field_types = schema_field_types(plan, store_type)?;
         Ok(tipb::Executor {
             tp: Some(tipb::ExecType::TypeCteSource as i32),
@@ -671,20 +844,35 @@ impl crate::PhysicalCTESource {
 
 impl PhysicalExchangeReceiver {
     /// Go `PhysicalExchangeReceiver.ToPB`.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>) -> Result<tipb::Executor, PlanError> {
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+    ) -> Result<tipb::Executor, PlanError> {
         let encoded_task = encoded_tasks(&self.tasks);
-        let schema = plan.schema().ok_or_else(|| PlanError::internal("an exchange receiver has no schema"))?;
+        let schema = plan
+            .schema()
+            .ok_or_else(|| PlanError::internal("an exchange receiver has no schema"))?;
         let mut field_types = Vec::with_capacity(schema.columns.len());
         for column in &schema.columns {
-            let ret_type = column.ret_type.as_ref().ok_or_else(|| PlanError::internal("a receiver column has no type"))?;
+            let ret_type = column
+                .ret_type
+                .as_ref()
+                .ok_or_else(|| PlanError::internal("a receiver column has no type"))?;
             field_types.push(to_pb_field_type_with_check(ret_type, StoreType::TiFlash)?);
         }
-        let ec_exec = tipb::ExchangeReceiver { encoded_task_meta: encoded_task, field_types, ..tipb::ExchangeReceiver::default() };
+        let ec_exec = tipb::ExchangeReceiver {
+            encoded_task_meta: encoded_task,
+            field_types,
+            ..tipb::ExchangeReceiver::default()
+        };
         Ok(tipb::Executor {
             tp: Some(tipb::ExecType::TypeExchangeReceiver as i32),
             exchange_receiver: Some(ec_exec),
             executor_id: Some(executor_id(plan)),
-            fine_grained_shuffle_stream_count: Some(self.base.tiflash_fine_grained_shuffle_stream_count),
+            fine_grained_shuffle_stream_count: Some(
+                self.base.tiflash_fine_grained_shuffle_stream_count,
+            ),
             fine_grained_shuffle_batch_size: Some(ctx.tiflash_fine_grained_shuffle_batch_size),
             ..go_executor()
         })
@@ -704,11 +892,16 @@ fn aggregation_to_pb(
     let group_by_exprs = expressions_to_pb_list(ctx, group_by_items, input)?;
     // gogoproto's non-nullable `streamed` is always sent; neither Go
     // `ToPB` sets it.
-    let mut agg_exec = tipb::Aggregation { group_by: group_by_exprs, streamed: Some(false), ..tipb::Aggregation::default() };
+    let mut agg_exec = tipb::Aggregation {
+        group_by: group_by_exprs,
+        streamed: Some(false),
+        ..tipb::Aggregation::default()
+    };
     let push_down_ctx = PushDownCtx { ctx, input };
     for agg_func in agg_funcs {
-        let agg = tidb_expression_aggregation::agg_func_to_pb_expr(&push_down_ctx, agg_func, store_type)
-            .map_err(PlanError::internal)?;
+        let agg =
+            tidb_expression_aggregation::agg_func_to_pb_expr(&push_down_ctx, agg_func, store_type)
+                .map_err(PlanError::internal)?;
         agg_exec.agg_func.push(agg);
     }
     Ok(agg_exec)
@@ -716,8 +909,14 @@ fn aggregation_to_pb(
 
 impl PhysicalHashAgg {
     /// Go `PhysicalHashAgg.ToPB`.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
-        let mut agg_exec = aggregation_to_pb(plan, ctx, store_type, &self.group_by_items, &self.agg_funcs)?;
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
+        let mut agg_exec =
+            aggregation_to_pb(plan, ctx, store_type, &self.group_by_items, &self.agg_funcs)?;
         let mut executor_id = String::new();
         if store_type == StoreType::TiFlash {
             agg_exec.child = Some(child_to_pb(plan, ctx, store_type)?);
@@ -725,7 +924,10 @@ impl PhysicalHashAgg {
             // If p.TiflashPreAggMode is empty, means no need to consider preagg mode.
             // For example it's the the second stage of hashagg.
             if !self.tiflash_pre_agg_mode.is_empty() {
-                let (pre_agg_mode_val, ok) = tidb_variable::session_vars::to_tipb_tiflash_pre_agg_mode(&self.tiflash_pre_agg_mode);
+                let (pre_agg_mode_val, ok) =
+                    tidb_variable::session_vars::to_tipb_tiflash_pre_agg_mode(
+                        &self.tiflash_pre_agg_mode,
+                    );
                 if !ok {
                     return Err(PlanError::internal(format!(
                         "unexpected tiflash pre agg mode: {}",
@@ -739,7 +941,9 @@ impl PhysicalHashAgg {
             tp: Some(tipb::ExecType::TypeAggregation as i32),
             aggregation: Some(Box::new(agg_exec)),
             executor_id: Some(executor_id),
-            fine_grained_shuffle_stream_count: Some(self.base.tiflash_fine_grained_shuffle_stream_count),
+            fine_grained_shuffle_stream_count: Some(
+                self.base.tiflash_fine_grained_shuffle_stream_count,
+            ),
             fine_grained_shuffle_batch_size: Some(ctx.tiflash_fine_grained_shuffle_batch_size),
             ..go_executor()
         })
@@ -748,8 +952,14 @@ impl PhysicalHashAgg {
 
 impl PhysicalStreamAgg {
     /// Go `PhysicalStreamAgg.ToPB`.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
-        let mut agg_exec = aggregation_to_pb(plan, ctx, store_type, &self.group_by_items, &self.agg_funcs)?;
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
+        let mut agg_exec =
+            aggregation_to_pb(plan, ctx, store_type, &self.group_by_items, &self.agg_funcs)?;
         let mut executor_id = String::new();
         if store_type == StoreType::TiFlash {
             agg_exec.child = Some(child_to_pb(plan, ctx, store_type)?);
@@ -768,15 +978,25 @@ impl PhysicalHashJoin {
     /// Go `PhysicalHashJoin.ToPB`. The join's keys and side conditions are
     /// resolved against their own side's child, its other conditions against
     /// both children's schemas.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         use tidb_planner_core_base::LogicalJoinType;
 
         // Go `GetNAJoinKeys`: the columns of each null-aware condition.
         let na_join_keys = |side: usize| -> Vec<Expression> {
-            self.na_equal_conditions.iter().map(|condition| condition.get_args()[side].clone()).collect()
+            self.na_equal_conditions
+                .iter()
+                .map(|condition| condition.get_args()[side].clone())
+                .collect()
         };
         if !self.left_join_keys.is_empty() && !self.na_equal_conditions.is_empty() {
-            return Err(PlanError::internal("join key and na join key can not both exist"));
+            return Err(PlanError::internal(
+                "join key and na join key can not both exist",
+            ));
         }
 
         let is_null_aware_semi_join = !self.na_equal_conditions.is_empty();
@@ -784,14 +1004,25 @@ impl PhysicalHashJoin {
             (na_join_keys(0), na_join_keys(1))
         } else {
             (
-                self.left_join_keys.iter().cloned().map(Expression::Column).collect::<Vec<_>>(),
-                self.right_join_keys.iter().cloned().map(Expression::Column).collect::<Vec<_>>(),
+                self.left_join_keys
+                    .iter()
+                    .cloned()
+                    .map(Expression::Column)
+                    .collect::<Vec<_>>(),
+                self.right_join_keys
+                    .iter()
+                    .cloned()
+                    .map(Expression::Column)
+                    .collect::<Vec<_>>(),
             )
         };
 
         let children = plan.children();
         let [left_child, right_child] = children else {
-            return Err(PlanError::internal(format!("plan {} is not a two-child join", plan.explain_id(false))));
+            return Err(PlanError::internal(format!(
+                "plan {} is not a two-child join",
+                plan.explain_id(false)
+            )));
         };
         let l_children = left_child.to_pb(ctx, store_type)?;
         let r_children = right_child.to_pb(ctx, store_type)?;
@@ -812,7 +1043,9 @@ impl PhysicalHashJoin {
         // for example, treat `null` as true.
         if matches!(
             self.join_type,
-            LogicalJoinType::AntiSemi | LogicalJoinType::AntiLeftOuterSemi | LogicalJoinType::LeftOuterSemi
+            LogicalJoinType::AntiSemi
+                | LogicalJoinType::AntiLeftOuterSemi
+                | LogicalJoinType::LeftOuterSemi
         ) {
             for condition in &self.other_conditions {
                 if tidb_expr::expression::is_eq_cond_from_in(condition) {
@@ -825,7 +1058,8 @@ impl PhysicalHashJoin {
             other_conditions_in_join = self.other_conditions.clone();
         }
         let other_conditions = expressions_to_pb_list(ctx, &other_conditions_in_join, &merged)?;
-        let other_eq_conditions = expressions_to_pb_list(ctx, &other_eq_conditions_from_in, &merged)?;
+        let other_eq_conditions =
+            expressions_to_pb_list(ctx, &other_eq_conditions_from_in, &merged)?;
 
         let pb_join_type = match self.join_type {
             LogicalJoinType::LeftOuter => tipb::JoinType::TypeLeftOuterJoin,
@@ -838,7 +1072,11 @@ impl PhysicalHashJoin {
             _ => tipb::JoinType::TypeInnerJoin,
         };
 
-        let equal_conditions = if is_null_aware_semi_join { &self.na_equal_conditions } else { &self.equal_conditions };
+        let equal_conditions = if is_null_aware_semi_join {
+            &self.na_equal_conditions
+        } else {
+            &self.equal_conditions
+        };
         let mut probe_filed_types = Vec::with_capacity(equal_conditions.len());
         let mut build_filed_types = Vec::with_capacity(equal_conditions.len());
         for equal_condition in equal_conditions {
@@ -877,7 +1115,9 @@ impl PhysicalHashJoin {
             tp: Some(tipb::ExecType::TypeJoin as i32),
             join: Some(join),
             executor_id: Some(executor_id(plan)),
-            fine_grained_shuffle_stream_count: Some(self.base.tiflash_fine_grained_shuffle_stream_count),
+            fine_grained_shuffle_stream_count: Some(
+                self.base.tiflash_fine_grained_shuffle_stream_count,
+            ),
             fine_grained_shuffle_batch_size: Some(ctx.tiflash_fine_grained_shuffle_batch_size),
             ..go_executor()
         })
@@ -886,7 +1126,12 @@ impl PhysicalHashJoin {
 
 impl PhysicalSort {
     /// Go `PhysicalSort.ToPB`: only a partial sort is pushed.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         if !self.is_partial_sort {
             return Err(PlanError::internal(format!(
                 "sort {} can't convert to pb, because it isn't a partial sort",
@@ -897,7 +1142,9 @@ impl PhysicalSort {
         let input = child_schema(plan)?;
         let mut sort_exec = tipb::Sort::default();
         for item in &self.by_items {
-            sort_exec.by_items.extend(sort_by_item_to_pb(ctx, &item.expr, item.desc, input));
+            sort_exec
+                .by_items
+                .extend(sort_by_item_to_pb(ctx, &item.expr, item.desc, input));
         }
         sort_exec.is_partial_sort = Some(self.is_partial_sort);
 
@@ -906,7 +1153,9 @@ impl PhysicalSort {
             tp: Some(tipb::ExecType::TypeSort as i32),
             sort: Some(Box::new(sort_exec)),
             executor_id: Some(executor_id(plan)),
-            fine_grained_shuffle_stream_count: Some(self.base.tiflash_fine_grained_shuffle_stream_count),
+            fine_grained_shuffle_stream_count: Some(
+                self.base.tiflash_fine_grained_shuffle_stream_count,
+            ),
             fine_grained_shuffle_batch_size: Some(ctx.tiflash_fine_grained_shuffle_batch_size),
             ..go_executor()
         })
@@ -947,7 +1196,12 @@ fn frame_bound_to_pb(
 
 impl PhysicalWindow {
     /// Go `PhysicalWindow.ToPB`.
-    fn to_pb(&self, plan: &PhysicalPlan, ctx: &BuildPbContext<'_>, store_type: StoreType) -> Result<tipb::Executor, PlanError> {
+    fn to_pb(
+        &self,
+        plan: &PhysicalPlan,
+        ctx: &BuildPbContext<'_>,
+        store_type: StoreType,
+    ) -> Result<tipb::Executor, PlanError> {
         use tidb_planner_core_operator_logicalop::window::FrameType;
         let input = child_schema(plan)?;
         let push_down_ctx = PushDownCtx { ctx, input };
@@ -961,14 +1215,29 @@ impl PhysicalWindow {
             .iter()
             .map(|desc| {
                 tidb_expression_aggregation::window_func_to_pb_expr(&push_down_ctx, desc)
-                    .ok_or_else(|| PlanError::internal(format!("window function {} has no PB form", desc.base.name)))
+                    .ok_or_else(|| {
+                        PlanError::internal(format!(
+                            "window function {} has no PB form",
+                            desc.base.name
+                        ))
+                    })
             })
             .collect::<Result<_, _>>()?;
         for item in &self.partition_by {
-            window_exec.partition_by.extend(sort_by_item_to_pb(ctx, &Expression::Column(item.col.clone()), item.desc, input));
+            window_exec.partition_by.extend(sort_by_item_to_pb(
+                ctx,
+                &Expression::Column(item.col.clone()),
+                item.desc,
+                input,
+            ));
         }
         for item in &self.order_by {
-            window_exec.order_by.extend(sort_by_item_to_pb(ctx, &Expression::Column(item.col.clone()), item.desc, input));
+            window_exec.order_by.extend(sort_by_item_to_pb(
+                ctx,
+                &Expression::Column(item.col.clone()),
+                item.desc,
+                input,
+            ));
         }
 
         if let Some(frame) = &self.frame {
@@ -994,7 +1263,9 @@ impl PhysicalWindow {
             tp: Some(tipb::ExecType::TypeWindow as i32),
             window: Some(Box::new(window_exec)),
             executor_id: Some(executor_id(plan)),
-            fine_grained_shuffle_stream_count: Some(self.base.tiflash_fine_grained_shuffle_stream_count),
+            fine_grained_shuffle_stream_count: Some(
+                self.base.tiflash_fine_grained_shuffle_stream_count,
+            ),
             fine_grained_shuffle_batch_size: Some(ctx.tiflash_fine_grained_shuffle_batch_size),
             ..go_executor()
         })

@@ -81,7 +81,8 @@ where
 {
     let indent = indent.as_go_bytes();
     if indent.is_empty() {
-        return GoString::try_inline_snapshot("│ ".as_bytes()).expect("a single branch fits inline");
+        return GoString::try_inline_snapshot("│ ".as_bytes())
+            .expect("a single branch fits inline");
     }
     let indent = indent_text(indent);
     let mut body = [0; 4];
@@ -184,7 +185,10 @@ mod tests {
     #[test]
     fn malformed_indent_is_decoded_one_invalid_byte_at_a_time() {
         let indent = b" \xf0\x9f\xe2\x94\x82\x80 ";
-        assert_eq!(indent_4_child(indent, true).as_bytes(), " �� � │ ".as_bytes());
+        assert_eq!(
+            indent_4_child(indent, true).as_bytes(),
+            " �� � │ ".as_bytes()
+        );
         let mut expected = " ��├�─".as_bytes().to_vec();
         expected.extend_from_slice(b"\xffID");
         assert_eq!(

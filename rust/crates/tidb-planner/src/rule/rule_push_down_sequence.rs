@@ -42,8 +42,8 @@
 //! recursing would find more sequences to push. Widening it would push
 //! sequences Go leaves in place.
 
-use tidb_planner_core_operator_logicalop::base_arms;
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::base_arms;
 
 use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite};
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};

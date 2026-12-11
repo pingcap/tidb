@@ -18,8 +18,8 @@
 
 use tidb_datatype::{Datum, STRICT_INTEGER_DISPLAY_WIDTH};
 
-use tidb_datatype::datum_text::sysvar_datum_text as datum_text;
 use crate::DriverError;
+use tidb_datatype::datum_text::sysvar_datum_text as datum_text;
 
 /// The `Type` cell of a `SHOW COLUMNS`/`DESCRIBE` row: Go `NewColDesc`'s
 /// `col.GetTypeDesc()`.
@@ -41,10 +41,7 @@ fn type_desc_cell(field_type: &tidb_datatype::FieldType) -> Datum {
 /// `BinaryLiteral.ToBitLiteralString(true)`, so `DEFAULT 250` and
 /// `DEFAULT b'11111010'` both read back as `b'11111010'`. Every other type
 /// prints its stored text.
-pub fn column_default_text(
-    value: &Datum,
-    field_type: &tidb_datatype::FieldType,
-) -> Option<String> {
+pub fn column_default_text(value: &Datum, field_type: &tidb_datatype::FieldType) -> Option<String> {
     if field_type.code() == tidb_datatype::FieldTypeCode::Bit {
         return match value {
             Datum::Null => None,
@@ -93,7 +90,9 @@ pub fn literal_column_default_text(
         session_zone,
     )?;
     if let Some(error) = converted.error {
-        return Err(tidb_datatype::DatumValueError::Comparison(error.message().to_owned()));
+        return Err(tidb_datatype::DatumValueError::Comparison(
+            error.message().to_owned(),
+        ));
     }
     Ok(match converted.value {
         Datum::Time(time) => Some(time.to_string()),
@@ -157,7 +156,8 @@ pub fn new_col_desc(
     // default, whatever value its metadata still stores (a NOT NULL TEXT/BLOB
     // given `DEFAULT ''` under a non-strict sql_mode).
     let no_default = column
-        .read().field_type
+        .read()
+        .field_type
         .has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE);
     let default = match &column.default_value {
         _ if no_default => Datum::Null,
@@ -336,7 +336,8 @@ pub(crate) const NOT_NULL_FLAG: u32 = 1;
 /// is the whole of a unique index, MUL for one that leads a non-unique index.
 pub fn column_key_flag(table: &crate::TableCommon, offset: usize) -> String {
     if table.columns()[offset]
-        .read().field_type
+        .read()
+        .field_type
         .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
     {
         "PRI".to_owned()

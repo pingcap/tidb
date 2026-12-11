@@ -26,9 +26,10 @@ const MILLISECOND: i64 = 1_000_000;
 use crate::backpressure::CpuMemBackpressureController;
 use crate::executor::TaskExecutor;
 use crate::service::{
-    Helper, MVService, TaskBackpressureConfig, DEFAULT_CH_REPLICAS, DEFAULT_MLOG_ANALYZE_TASK_CONCURRENCY,
-    DEFAULT_MV_BASIC_INTERVAL, DEFAULT_MV_FETCH_INTERVAL, DEFAULT_MV_HISTORY_GC_INTERVAL, DEFAULT_MV_HISTORY_GC_RETENTION,
-    DEFAULT_MV_PURGE_TASK_TIMEOUT, DEFAULT_MV_REFRESH_TASK_CONCURRENCY_RATIO, DEFAULT_MV_REFRESH_TASK_TIMEOUT,
+    Helper, MVService, TaskBackpressureConfig, DEFAULT_CH_REPLICAS,
+    DEFAULT_MLOG_ANALYZE_TASK_CONCURRENCY, DEFAULT_MV_BASIC_INTERVAL, DEFAULT_MV_FETCH_INTERVAL,
+    DEFAULT_MV_HISTORY_GC_INTERVAL, DEFAULT_MV_HISTORY_GC_RETENTION, DEFAULT_MV_PURGE_TASK_TIMEOUT,
+    DEFAULT_MV_REFRESH_TASK_CONCURRENCY_RATIO, DEFAULT_MV_REFRESH_TASK_TIMEOUT,
     DEFAULT_MV_TASK_RETRY_BASE, DEFAULT_MV_TASK_RETRY_MAX, DEFAULT_SERVER_REFRESH_INTERVAL,
 };
 use crate::task_handler::SessionPool;
@@ -176,7 +177,12 @@ pub fn split_task_concurrency(total: i64, refresh_ratio: f64) -> (i64, i64) {
 /// # Panics
 /// A configuration the setters refuse, as Go's constructor panics.
 #[must_use]
-pub fn new_mv_service(ctx: Context, se: Arc<dyn SessionPool>, helper: Arc<dyn Helper>, cfg: Config) -> Arc<MVService> {
+pub fn new_mv_service(
+    ctx: Context,
+    se: Arc<dyn SessionPool>,
+    helper: Arc<dyn Helper>,
+    cfg: Config,
+) -> Arc<MVService> {
     let cfg = normalize_mv_service_config(cfg);
     let (refresh_concurrency, purge_concurrency) =
         split_task_concurrency(cfg.task_max_concurrency, cfg.refresh_task_concurrency_ratio);
@@ -193,9 +199,15 @@ pub fn new_mv_service(ctx: Context, se: Arc<dyn SessionPool>, helper: Arc<dyn He
         cfg.basic_interval,
         cfg.server_refresh_interval,
     ));
-    mgr.refresh_task_concurrency_ratio_bits.store(cfg.refresh_task_concurrency_ratio.to_bits(), Ordering::SeqCst);
+    mgr.refresh_task_concurrency_ratio_bits.store(
+        cfg.refresh_task_concurrency_ratio.to_bits(),
+        Ordering::SeqCst,
+    );
     if let Err(err) = mgr.set_fetch_interval(cfg.fetch_interval) {
-        panic!("invalid MV service fetch interval config: fetch_interval={} err={err}", cfg.fetch_interval);
+        panic!(
+            "invalid MV service fetch interval config: fetch_interval={} err={err}",
+            cfg.fetch_interval
+        );
     }
     if let Err(err) = mgr.set_mview_refresh_hist_retention(cfg.mview_refresh_hist_retention) {
         panic!(
@@ -204,10 +216,16 @@ pub fn new_mv_service(ctx: Context, se: Arc<dyn SessionPool>, helper: Arc<dyn He
         );
     }
     if let Err(err) = mgr.set_mlog_purge_hist_retention(cfg.mlog_purge_hist_retention) {
-        panic!("invalid MV service mlog purge history retention config: retention={} err={err}", cfg.mlog_purge_hist_retention);
+        panic!(
+            "invalid MV service mlog purge history retention config: retention={} err={err}",
+            cfg.mlog_purge_hist_retention
+        );
     }
     if let Err(err) = mgr.set_retry_delay_config(cfg.retry_base_delay, cfg.retry_max_delay) {
-        panic!("invalid MV service retry config: base={} max={} err={err}", cfg.retry_base_delay, cfg.retry_max_delay);
+        panic!(
+            "invalid MV service retry config: base={} max={} err={err}",
+            cfg.retry_base_delay, cfg.retry_max_delay
+        );
     }
     if let Err(err) = mgr.set_task_backpressure_config(cfg.task_backpressure) {
         panic!(
@@ -215,25 +233,37 @@ pub fn new_mv_service(ctx: Context, se: Arc<dyn SessionPool>, helper: Arc<dyn He
             cfg.task_backpressure.cpu_threshold, cfg.task_backpressure.mem_threshold, cfg.task_backpressure.delay
         );
     }
-    mgr.next_history_gc_at_millis
-        .store(unix_milli(&mvs_now().add(mgr.history_gc_interval())), Ordering::SeqCst);
+    mgr.next_history_gc_at_millis.store(
+        unix_milli(&mvs_now().add(mgr.history_gc_interval())),
+        Ordering::SeqCst,
+    );
     mgr
 }
 
 impl MVService {
     /// Go `SetTaskMaxConcurrency`.
     pub fn set_task_max_concurrency(&self, max_concurrency: i64) {
-        let max_concurrency = if max_concurrency == 0 { default_mv_task_max_concurrency() } else { max_concurrency };
+        let max_concurrency = if max_concurrency == 0 {
+            default_mv_task_max_concurrency()
+        } else {
+            max_concurrency
+        };
         let max_concurrency = max_concurrency.max(2);
-        let (refresh, purge) = split_task_concurrency(max_concurrency, self.get_refresh_task_concurrency_ratio());
+        let (refresh, purge) =
+            split_task_concurrency(max_concurrency, self.get_refresh_task_concurrency_ratio());
         self.refresh_executor.set_max_concurrency(refresh);
         self.purge_executor.set_max_concurrency(purge);
     }
 
     /// Go `SetRefreshTaskConcurrencyRatio`.
     pub fn set_refresh_task_concurrency_ratio(&self, ratio: f64) {
-        let ratio = if ratio <= 0.0 || ratio >= 1.0 { DEFAULT_MV_REFRESH_TASK_CONCURRENCY_RATIO } else { ratio };
-        self.refresh_task_concurrency_ratio_bits.store(ratio.to_bits(), Ordering::SeqCst);
+        let ratio = if ratio <= 0.0 || ratio >= 1.0 {
+            DEFAULT_MV_REFRESH_TASK_CONCURRENCY_RATIO
+        } else {
+            ratio
+        };
+        self.refresh_task_concurrency_ratio_bits
+            .store(ratio.to_bits(), Ordering::SeqCst);
         let mut total = self.refresh_executor.max_concurrency.load(Ordering::SeqCst)
             + self.purge_executor.max_concurrency.load(Ordering::SeqCst);
         if total < 2 {
@@ -247,7 +277,10 @@ impl MVService {
     /// Go `GetRefreshTaskConcurrencyRatio`.
     #[must_use]
     pub fn get_refresh_task_concurrency_ratio(&self) -> f64 {
-        let ratio = f64::from_bits(self.refresh_task_concurrency_ratio_bits.load(Ordering::SeqCst));
+        let ratio = f64::from_bits(
+            self.refresh_task_concurrency_ratio_bits
+                .load(Ordering::SeqCst),
+        );
         if ratio <= 0.0 || ratio >= 1.0 {
             return DEFAULT_MV_REFRESH_TASK_CONCURRENCY_RATIO;
         }
@@ -262,7 +295,8 @@ impl MVService {
         if interval < MILLISECOND {
             return Err("fetch interval must be at least 1ms".to_owned());
         }
-        self.fetch_interval_millis.store(interval / MILLISECOND, Ordering::SeqCst);
+        self.fetch_interval_millis
+            .store(interval / MILLISECOND, Ordering::SeqCst);
         Ok(())
     }
 
@@ -276,7 +310,11 @@ impl MVService {
     }
 
     /// Go `setRetryDelayConfig`.
-    pub(crate) fn set_retry_delay_config(&self, base_delay: i64, max_delay: i64) -> Result<(), String> {
+    pub(crate) fn set_retry_delay_config(
+        &self,
+        base_delay: i64,
+        max_delay: i64,
+    ) -> Result<(), String> {
         if base_delay <= 0 || max_delay <= 0 {
             return Err("retry delay must be positive".to_owned());
         }
@@ -286,8 +324,10 @@ impl MVService {
         if base_delay > max_delay {
             return Err("retry base delay must be less than or equal to max delay".to_owned());
         }
-        self.retry_base_delay_millis.store(base_delay / MILLISECOND, Ordering::SeqCst);
-        self.retry_max_delay_millis.store(max_delay / MILLISECOND, Ordering::SeqCst);
+        self.retry_base_delay_millis
+            .store(base_delay / MILLISECOND, Ordering::SeqCst);
+        self.retry_max_delay_millis
+            .store(max_delay / MILLISECOND, Ordering::SeqCst);
         Ok(())
     }
 
@@ -322,11 +362,9 @@ impl MVService {
             return Err("backpressure delay must be non-negative".to_owned());
         }
         if cfg.cpu_threshold > 0.0 || cfg.mem_threshold > 0.0 {
-            self.set_task_backpressure_controller(Some(Arc::new(CpuMemBackpressureController::new(
-                cfg.cpu_threshold,
-                cfg.mem_threshold,
-                cfg.delay,
-            ))));
+            self.set_task_backpressure_controller(Some(Arc::new(
+                CpuMemBackpressureController::new(cfg.cpu_threshold, cfg.mem_threshold, cfg.delay),
+            )));
         } else {
             self.set_task_backpressure_controller(None);
         }
@@ -358,7 +396,8 @@ impl MVService {
         if retention < MILLISECOND {
             return Err("history gc retention must be at least 1ms".to_owned());
         }
-        self.mview_refresh_hist_retention_millis.store(retention / MILLISECOND, Ordering::SeqCst);
+        self.mview_refresh_hist_retention_millis
+            .store(retention / MILLISECOND, Ordering::SeqCst);
         self.reschedule_history_gc_earlier(&mvs_now(), self.history_gc_interval());
         Ok(())
     }
@@ -375,15 +414,20 @@ impl MVService {
         if retention < MILLISECOND {
             return Err("history gc retention must be at least 1ms".to_owned());
         }
-        self.mlog_purge_hist_retention_millis.store(retention / MILLISECOND, Ordering::SeqCst);
+        self.mlog_purge_hist_retention_millis
+            .store(retention / MILLISECOND, Ordering::SeqCst);
         self.reschedule_history_gc_earlier(&mvs_now(), self.history_gc_interval());
         Ok(())
     }
 
     /// Go `historyGCRetentionConfig`.
     pub(crate) fn history_gc_retention_config(&self) -> (i64, i64) {
-        let mut mview_refresh_retention = self.mview_refresh_hist_retention_millis.load(Ordering::SeqCst) * MILLISECOND;
-        let mut mlog_purge_retention = self.mlog_purge_hist_retention_millis.load(Ordering::SeqCst) * MILLISECOND;
+        let mut mview_refresh_retention = self
+            .mview_refresh_hist_retention_millis
+            .load(Ordering::SeqCst)
+            * MILLISECOND;
+        let mut mlog_purge_retention =
+            self.mlog_purge_hist_retention_millis.load(Ordering::SeqCst) * MILLISECOND;
         if mview_refresh_retention <= 0 {
             mview_refresh_retention = DEFAULT_MV_HISTORY_GC_RETENTION;
         }

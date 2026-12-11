@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/extension/function.go`.
 
 use std::sync::Arc;
@@ -111,7 +110,9 @@ impl FunctionDef {
     /// `[0, len(ArgTps)]`.
     pub fn validate(&self) -> Result<(), EvalError> {
         if self.name.is_empty() {
-            return Err(EvalError::Raw("extension function name should not be empty".to_owned()));
+            return Err(EvalError::Raw(
+                "extension function name should not be empty".to_owned(),
+            ));
         }
         let arg_count = i64::try_from(self.arg_tps.len()).unwrap_or(i64::MAX);
         if self.optional_args_len < 0 || self.optional_args_len > arg_count {
@@ -138,18 +139,33 @@ mod tests {
             ..FunctionDef::default()
         };
         assert!(def.validate().is_ok());
-        let unnamed = FunctionDef { name: String::new(), ..def.clone() };
+        let unnamed = FunctionDef {
+            name: String::new(),
+            ..def.clone()
+        };
         assert_eq!(
             unnamed.validate(),
-            Err(EvalError::Raw("extension function name should not be empty".to_owned()))
+            Err(EvalError::Raw(
+                "extension function name should not be empty".to_owned()
+            ))
         );
         for optional_args_len in [-1, 3] {
-            let invalid = FunctionDef { optional_args_len, ..def.clone() };
+            let invalid = FunctionDef {
+                optional_args_len,
+                ..def.clone()
+            };
             assert_eq!(
                 invalid.validate(),
-                Err(EvalError::Raw(format!("invalid OptionalArgsLen: {optional_args_len}")))
+                Err(EvalError::Raw(format!(
+                    "invalid OptionalArgsLen: {optional_args_len}"
+                )))
             );
         }
-        assert!(FunctionDef { optional_args_len: 2, ..def }.validate().is_ok());
+        assert!(FunctionDef {
+            optional_args_len: 2,
+            ..def
+        }
+        .validate()
+        .is_ok());
     }
 }

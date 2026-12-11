@@ -28,10 +28,7 @@ use crate::column::Column;
 use crate::constant::Constant;
 use crate::evaluator::EvaluatorSuite;
 use crate::expr_util::FunctionBuilder;
-use crate::expr_util::{
-    fold_constant_with, FoldOptions, RealFunctionBuilder,
-    SubstituteOptions,
-};
+use crate::expr_util::{fold_constant_with, FoldOptions, RealFunctionBuilder, SubstituteOptions};
 use crate::expression::Expression;
 use crate::scalar_function::ScalarFunction;
 use tidb_ast::CiString;
@@ -66,10 +63,10 @@ fn build(name: &str, args: Vec<Expression>) -> Expression {
 /// Go `FoldConstant(ctx, expr)` over a freshly built tree.
 fn fold(expr: &Expression) -> Expression {
     let opts = SubstituteOptions::new({
-            static BUILDER: RealFunctionBuilder<'static, crate::NoColumns> =
-                RealFunctionBuilder::new(&crate::NoColumns);
-            &BUILDER
-        });
+        static BUILDER: RealFunctionBuilder<'static, crate::NoColumns> =
+            RealFunctionBuilder::new(&crate::NoColumns);
+        &BUILDER
+    });
     crate::expr_util::fold_constant(expr, &NoColumns, &opts)
 }
 
@@ -210,16 +207,17 @@ fn null_reject_conditions_survive_both_fold_modes() {
             "concat_ws",
             concat_ws_ft.clone(),
             args,
-        ).unwrap()
+        )
+        .unwrap()
     };
 
     for in_null_reject_check in [false, true] {
         let opts = FoldOptions {
             builder: {
-            static BUILDER: RealFunctionBuilder<'static, crate::NoColumns> =
-                RealFunctionBuilder::new(&crate::NoColumns);
-            &BUILDER
-        },
+                static BUILDER: RealFunctionBuilder<'static, crate::NoColumns> =
+                    RealFunctionBuilder::new(&crate::NoColumns);
+                &BUILDER
+            },
             use_plan_cache: false,
             in_null_reject_check,
         };
@@ -248,12 +246,9 @@ fn null_reject_conditions_survive_both_fold_modes() {
     ];
     let mut field_ft = longlong_type();
     field_ft.set_charset_name("binary");
-    let field_expr = crate::new_function::new_function_base(
-        &crate::NoColumns,
-        "field",
-        field_ft,
-        field_args,
-    ).unwrap();
+    let field_expr =
+        crate::new_function::new_function_base(&crate::NoColumns, "field", field_ft, field_args)
+            .unwrap();
     let opts = FoldOptions {
         builder: {
             static BUILDER: RealFunctionBuilder<'static, crate::NoColumns> =
@@ -295,12 +290,7 @@ fn internal_binary_call(name: &str, target_charset: Option<&str>, arg: Expressio
         ret_type.set_charset_name("binary");
         ret_type.set_collation_name("binary");
     }
-    crate::new_function::new_function_base(
-        &crate::NoColumns,
-        name,
-        ret_type,
-        vec![arg],
-    ).unwrap()
+    crate::new_function::new_function_base(&crate::NoColumns, name, ret_type, vec![arg]).unwrap()
 }
 
 /// A BINARY-tagged string constant holding arbitrary bytes -- the shape a
@@ -373,7 +363,10 @@ fn constant_folding_sees_through_internal_charset_transcodes() {
             tagged_string_const("中文", "binary", "binary"),
         ))],
     );
-    assert_eq!(folded_datum_of(plain_concat), Datum::new_string_datum("中文"));
+    assert_eq!(
+        folded_datum_of(plain_concat),
+        Datum::new_string_datum("中文")
+    );
 
     // concat(from_binary('\xd2\xbb' @binary -> gbk_bin flen -1), '中文' @gbk_bin)
     // -> '一中文'.
@@ -385,12 +378,15 @@ fn constant_folding_sees_through_internal_charset_transcodes() {
         ret_type.set_flen(-1);
         ret_type.set_charset_name("gbk");
         ret_type.set_collation_name("gbk_bin");
-        construct_folded(crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "from_binary",
-            ret_type,
-            vec![raw_binary_const(&[0xd2, 0xbb])],
-        ).unwrap())
+        construct_folded(
+            crate::new_function::new_function_base(
+                &crate::NoColumns,
+                "from_binary",
+                ret_type,
+                vec![raw_binary_const(&[0xd2, 0xbb])],
+            )
+            .unwrap(),
+        )
     };
     let leading_gbk = build(
         "concat",
@@ -848,7 +844,14 @@ fn test_null_sensitive_outer_join_propagates_only_over_not_null_schema_keys() {
     let builder = RealFunctionBuilder::new(&NoColumns);
     let derives_inner_filter = |outer_not_null: bool, inner_not_null: bool| {
         let schema_column = |unique_id, not_null_flag: bool| {
-            Column::new(unique_id, if not_null_flag { not_null() } else { longlong_type() })
+            Column::new(
+                unique_id,
+                if not_null_flag {
+                    not_null()
+                } else {
+                    longlong_type()
+                },
+            )
         };
         let outer = crate::schema::Schema::new(vec![schema_column(0, outer_not_null)]);
         let inner = crate::schema::Schema::new(vec![schema_column(1, inner_not_null)]);
@@ -875,6 +878,9 @@ fn test_null_sensitive_outer_join_propagates_only_over_not_null_schema_keys() {
         })
     };
     assert!(derives_inner_filter(true, true));
-    assert!(!derives_inner_filter(false, true), "null-extended outer key");
+    assert!(
+        !derives_inner_filter(false, true),
+        "null-extended outer key"
+    );
     assert!(!derives_inner_filter(true, false), "nullable inner key");
 }

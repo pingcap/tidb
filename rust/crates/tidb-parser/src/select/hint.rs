@@ -819,10 +819,7 @@ pub struct HintDiagnostic {
 impl HintDiagnostic {
     /// A diagnostic raised as the Go error `proto` (`ErrX.FastGenByArgs`).
     #[must_use]
-    pub fn classed(
-        proto: &'static tidb_terror::TerrorError,
-        body: impl Into<String>,
-    ) -> Self {
+    pub fn classed(proto: &'static tidb_terror::TerrorError, body: impl Into<String>) -> Self {
         Self {
             message: proto.generate(body).to_string(),
             terror: Some(proto),

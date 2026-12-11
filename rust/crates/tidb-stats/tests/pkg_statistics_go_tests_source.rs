@@ -18,6 +18,7 @@
 //! Each test cites its Go file and function; golden strings are byte-exact.
 
 use tidb_datatype::Datum;
+use tidb_kv::{Handle, IntHandle};
 use tidb_stats::analyze_version_matches;
 use tidb_stats::builder::{build_hist_and_topn, BuildOptions, SampleCollector, SampleItem};
 use tidb_stats::histogram::Histogram;
@@ -25,7 +26,6 @@ use tidb_stats::row_sample_collector::{
     RowSampleCollector, RowSampleRng, SamplePolicy, ScannedRow, SlotValue,
 };
 use tidb_stats::topn_decoded_string;
-use tidb_kv::{Handle, IntHandle};
 
 // ---------------------------------------------------------------------------
 // Shared fixtures
@@ -120,14 +120,13 @@ fn offer_int(collector: &mut RowSampleCollector, value: i64, rng: &mut StepRng) 
         size: encoded.len() as i64,
         is_null: false,
     }];
-    collector
-        .collect_with_rng(
-            &ScannedRow {
-                columns: &columns,
-                slots: &slots,
-            },
-            rng,
-        );
+    collector.collect_with_rng(
+        &ScannedRow {
+            columns: &columns,
+            slots: &slots,
+        },
+        rng,
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -97,8 +97,10 @@ fn implicit_string_aliases_follow_sql_mode_and_survive_join_lookahead() {
 
     // The outer lookahead sees its alias before the nested join is parsed.
     // An implicit quoted table alias is valid; AS still requires an identifier.
-    let quoted = "SELECT * FROM ((SELECT * FROM ((SELECT 1) 'in''ner' JOIN t ON 1)) 'ou''ter' JOIN u ON 1)";
-    let named = "SELECT * FROM ((SELECT * FROM ((SELECT 1) `in'ner` JOIN t ON 1)) `ou'ter` JOIN u ON 1)";
+    let quoted =
+        "SELECT * FROM ((SELECT * FROM ((SELECT 1) 'in''ner' JOIN t ON 1)) 'ou''ter' JOIN u ON 1)";
+    let named =
+        "SELECT * FROM ((SELECT * FROM ((SELECT 1) `in'ner` JOIN t ON 1)) `ou'ter` JOIN u ON 1)";
     assert_eq!(r(quoted), r(named));
     assert!(parse("SELECT * FROM ((SELECT 1) AS 'invalid' JOIN t ON 1)").is_err());
 }

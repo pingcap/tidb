@@ -26,7 +26,16 @@ pub fn process_chunk(
     group_checksum: &mut KvGroupChecksum,
     collector: Option<&dyn tidb_dxf_execute::Collector>,
 ) -> Result<(), ChunkError> {
-    process_chunk_from(ctx, chunk, &ChunkSource::File, ti, data_engine, index_engine, group_checksum, collector)
+    process_chunk_from(
+        ctx,
+        chunk,
+        &ChunkSource::File,
+        ti,
+        data_engine,
+        index_engine,
+        group_checksum,
+        collector,
+    )
 }
 
 /// Go `ProcessChunk` over either data source.
@@ -46,13 +55,26 @@ pub fn process_chunk_from(
         && meta.auto_random_bits == 0
         && meta.shard_row_id_bits == 0
         && meta.get_partition_info().is_none();
-    let data_cfg = LocalWriterConfig { is_kv_sorted: has_auto_increment_auto_id, ..LocalWriterConfig::default() };
-    let mut data_writer = data_engine.local_writer(ctx, &data_cfg).map_err(|e| e.to_string())?;
-    let mut index_writer = index_engine.local_writer(ctx, &LocalWriterConfig::default()).map_err(|e| e.to_string())?;
+    let data_cfg = LocalWriterConfig {
+        is_kv_sorted: has_auto_increment_auto_id,
+        ..LocalWriterConfig::default()
+    };
+    let mut data_writer = data_engine
+        .local_writer(ctx, &data_cfg)
+        .map_err(|e| e.to_string())?;
+    let mut index_writer = index_engine
+        .local_writer(ctx, &LocalWriterConfig::default())
+        .map_err(|e| e.to_string())?;
     let result = match source {
-        ChunkSource::File => {
-            process_chunk_with_writer(ctx, chunk, ti, data_writer.as_mut(), index_writer.as_mut(), group_checksum, collector)
-        }
+        ChunkSource::File => process_chunk_with_writer(
+            ctx,
+            chunk,
+            ti,
+            data_writer.as_mut(),
+            index_writer.as_mut(),
+            group_checksum,
+            collector,
+        ),
         ChunkSource::Query(chunk_ch) => process_query_chunk_with_writer(
             ctx,
             chunk,
@@ -81,7 +103,11 @@ pub fn process_chunk_with_writer(
 ) -> Result<(), ChunkError> {
     let mut encoder = ti.get_kv_encoder(chunk)?;
     let mut parser = ti.controller.get_parser(ctx, chunk)?;
-    let reader = ParserEncodeReader { parser: parser.as_mut(), end_offset: chunk.end_offset, filename: chunk.get_key() };
+    let reader = ParserEncodeReader {
+        parser: parser.as_mut(),
+        end_offset: chunk.end_offset,
+        filename: chunk.get_key(),
+    };
     ChunkProcessor::new(
         chunk.get_key(),
         Box::new(reader),

@@ -42,13 +42,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
+use tidb_kv::{CommonHandle, Handle, IntHandle};
 use tidb_proto::coprocessor;
 use tidb_proto::metapb;
 use tidb_proto::tipb;
 use tidb_tablecodec::table_key::RecordHandle;
-use tidb_kv::{CommonHandle, Handle, IntHandle};
 use tidb_unistore_dbreader::{
-    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult, ScanReq,
+    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult,
+    ScanReq,
 };
 
 use crate::eval_context::RequestEvalContext;
@@ -194,7 +195,11 @@ pub(crate) trait MppExec<'a> {
     where
         'a: 's,
     {
-        self.base().children.iter().map(|child| child.as_ref()).collect()
+        self.base()
+            .children
+            .iter()
+            .map(|child| child.as_ref())
+            .collect()
     }
 
     /// Go `getFieldTypes`.
@@ -347,7 +352,12 @@ impl TableRowDecoder {
     /// Go `tablecodec.DecodeRowKey` + `ChunkDecoder.DecodeToChunk` (+ the
     /// physical table id): one row of the requested columns; `commit_ts` is
     /// the scanned version's (Go `DecodeToChunk(value, commitTS, ...)`).
-    fn decode_to_row(&self, key: &[u8], value: Vec<u8>, commit_ts: u64) -> Result<Row, MppExecError> {
+    fn decode_to_row(
+        &self,
+        key: &[u8],
+        value: Vec<u8>,
+        commit_ts: u64,
+    ) -> Result<Row, MppExecError> {
         let other = |message: String| MppExecError::Other(message);
         // Go `tablecodec.DecodeRowKey`: an int handle answers directly, a
         // common handle carries the clustered primary key's datums.
@@ -361,7 +371,9 @@ impl TableRowDecoder {
                 }
             }
             Ok(RecordHandle::Partition { .. }) => {
-                return Err(other("partitioned scans are a later course of this port".to_owned()))
+                return Err(other(
+                    "partitioned scans are a later course of this port".to_owned(),
+                ))
             }
             Err(err) => return Err(other(format!("invalid record key: {err:?}"))),
         };
@@ -381,7 +393,11 @@ impl TableRowDecoder {
             // Go `DecodeToChunk`'s `ExtraCommitTSID` arm: the version's
             // commit ts, NULL when the scan had none.
             if column.column_id() == tidb_model::column::EXTRA_COMMIT_TS_ID {
-                row.push(if commit_ts > 0 { Datum::UInt(commit_ts) } else { Datum::Null });
+                row.push(if commit_ts > 0 {
+                    Datum::UInt(commit_ts)
+                } else {
+                    Datum::Null
+                });
                 continue;
             }
             if self.phys_tbl_id_col_idx == Some(offset) {
@@ -556,7 +572,11 @@ impl<'a> TableScanExec<'a> {
     /// The range loop's bookkeeping after one `Scan` returns.
     fn range_scanned(&mut self) {
         if let Some(counts) = &self.counts {
-            counts.add(self.range_idx, self.row_cnt - self.old_cnt, self.row_cnt - self.old_cnt);
+            counts.add(
+                self.range_idx,
+                self.row_cnt - self.old_cnt,
+                self.row_cnt - self.old_cnt,
+            );
         }
     }
 
@@ -605,7 +625,10 @@ impl<'a> TableScanExec<'a> {
     /// goroutine hands it lands there.
     fn run_worker(&mut self, receiver: &mut Option<Option<ScanResult>>) {
         loop {
-            let state = self.worker.replace(ScanWorker::Exited).unwrap_or(ScanWorker::Exited);
+            let state = self
+                .worker
+                .replace(ScanWorker::Exited)
+                .unwrap_or(ScanWorker::Exited);
             match state {
                 ScanWorker::NotStarted => {
                     self.range_idx = 0;
@@ -921,7 +944,9 @@ impl<'a> IndexScanExec<'a> {
         let mut row = Vec::with_capacity(self.num_columns);
         for (offset, value) in values.iter().enumerate() {
             let Some(field_type) = self.base.field_types.get(offset) else {
-                return Err(other("decoded index entry exceeds its executor schema".to_owned()));
+                return Err(other(
+                    "decoded index entry exceeds its executor schema".to_owned(),
+                ));
             };
             row.push(
                 tidb_tablecodec::decode_column_value(value, field_type, Some(&self.time_zone))
@@ -933,7 +958,10 @@ impl<'a> IndexScanExec<'a> {
             row.push(Datum::Int(tidb_tablecodec::table_key::decode_table_id(key)));
         }
         // If we need common handle key, we should fill it here.
-        if self.common_handle_key_idx.is_some_and(|idx| idx >= values.len()) {
+        if self
+            .common_handle_key_idx
+            .is_some_and(|idx| idx >= values.len())
+        {
             let handle = tidb_tablecodec::decode_index_handle(key, value, self.num_idx_cols)
                 .map_err(|error| other(format!("invalid index handle: {error:?}")))?;
             let Some(Handle::Common(common_handle)) = handle else {
@@ -1036,7 +1064,9 @@ impl<'a> MppExec<'a> for IndexScanExec<'a> {
                     self.paging_to_range_end()
                 } else if self.desc {
                     coprocessor::KeyRange {
-                        start: self.chunk_last_processed_keys[self.chk_idx - 1].clone().into(),
+                        start: self.chunk_last_processed_keys[self.chk_idx - 1]
+                            .clone()
+                            .into(),
                         ..coprocessor::KeyRange::default()
                     }
                 } else {
@@ -1062,11 +1092,18 @@ impl<'a> MppExec<'a> for IndexScanExec<'a> {
 
 /// Go `indexScanExec.Process` and `analyzeIndexProcessor.Process`: API V2
 /// physical index keys must be decoded before applying the table codec.
-pub(crate) fn decode_index_keyspace_prefix(key: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, String> {
-    if key.starts_with(b"t") { return Ok(std::borrow::Cow::Borrowed(key)); }
-    let (_, decoded) = tikv_client::request::decode_api_key(key, tikv_client::proto::kvrpcpb::ApiVersion::V2)
-        .map_err(|error| error.to_string())?;
-    if !decoded.starts_with(b"t") { return Err(format!("invalid index key {key:?} after decoded")); }
+pub(crate) fn decode_index_keyspace_prefix(
+    key: &[u8],
+) -> Result<std::borrow::Cow<'_, [u8]>, String> {
+    if key.starts_with(b"t") {
+        return Ok(std::borrow::Cow::Borrowed(key));
+    }
+    let (_, decoded) =
+        tikv_client::request::decode_api_key(key, tikv_client::proto::kvrpcpb::ApiVersion::V2)
+            .map_err(|error| error.to_string())?;
+    if !decoded.starts_with(b"t") {
+        return Err(format!("invalid index key {key:?} after decoded"));
+    }
     Ok(std::borrow::Cow::Owned(decoded))
 }
 
@@ -1089,7 +1126,8 @@ pub(crate) struct IndexLookUpExec<'a> {
 
 /// Go `indexLookUpExec.buildTableScan`.
 pub(crate) type BuildTableScan<'a> = Box<
-    dyn Fn(Box<dyn DbReader + 'a>, &[coprocessor::KeyRange]) -> Result<TableScanExec<'a>, String> + 'a,
+    dyn Fn(Box<dyn DbReader + 'a>, &[coprocessor::KeyRange]) -> Result<TableScanExec<'a>, String>
+        + 'a,
 >;
 
 /// The function a test sets through Go's
@@ -1184,7 +1222,9 @@ impl<'a> IndexLookUpExec<'a> {
                 }
             }
             Ok(reader) => {
-                table_scans.push((self.build_table_scan)(reader, &ctx.ranges).map_err(MppExecError::Other)?);
+                table_scans.push(
+                    (self.build_table_scan)(reader, &ctx.ranges).map_err(MppExecError::Other)?,
+                );
                 counts.push(cur.handles.len());
             }
         }
@@ -1233,15 +1273,22 @@ impl<'a> IndexLookUpExec<'a> {
         let mut counts = Vec::new();
         let mut cur = RegionHandles::default();
         for h in sorted_handles {
-            if handle_filter.as_ref().is_some_and(|filter| !filter(&h.handle)) {
+            if handle_filter
+                .as_ref()
+                .is_some_and(|filter| !filter(&h.handle))
+            {
                 left_rows[h.index_order] = true;
                 continue;
             }
-            let row_key = tidb_tablecodec::table_key::encode_row_key(self.table_id, &h.handle.encoded());
+            let row_key =
+                tidb_tablecodec::table_key::encode_row_key(self.table_id, &h.handle.encoded());
             let row_key = if tidb_config_kerneltype::is_next_gen() {
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, self.keyspace_id)
-                    .map_err(|error| MppExecError::Other(error.to_string()))?
-                    .encode_key(&row_key)
+                tikv_client::request::ApiV2Codec::new(
+                    tikv_client::request::KeyMode::Txn,
+                    self.keyspace_id,
+                )
+                .map_err(|error| MppExecError::Other(error.to_string()))?
+                .encode_key(&row_key)
             } else {
                 row_key
             };
@@ -1319,7 +1366,10 @@ impl<'a> MppExec<'a> for IndexLookUpExec<'a> {
                     Ok(Some(chk)) if !chk.is_empty() => {
                         read_cnt += chk.len();
                         self.base.exec_summary.update_only_rows(chk.len());
-                        self.base.children[1].base_mut().exec_summary.update_only_rows(chk.len());
+                        self.base.children[1]
+                            .base_mut()
+                            .exec_summary
+                            .update_only_rows(chk.len());
                         ret.get_or_insert_with(Vec::new).extend(chk);
                     }
                     Ok(_) => break,
@@ -1406,7 +1456,9 @@ impl ExpandExec<'_> {
 
     /// Go `expression.GroupingSets.IsEmpty`.
     fn grouping_sets_is_empty(&self) -> bool {
-        self.grouping_sets.iter().all(|gs| gs.iter().all(Vec::is_empty))
+        self.grouping_sets
+            .iter()
+            .all(|gs| gs.iter().all(Vec::is_empty))
     }
 }
 
@@ -1430,7 +1482,9 @@ impl<'a> MppExec<'a> for ExpandExec<'a> {
             for grouping_exprs in gs {
                 for grouping_expr in grouping_exprs {
                     let SimpleExpr::Column(index) = grouping_expr else {
-                        return Err(MppExecError::Other("grouping set expr is not column ref".to_owned()));
+                        return Err(MppExecError::Other(
+                            "grouping set expr is not column ref".to_owned(),
+                        ));
                     };
                     tmp.insert(*index);
                     self.grouping_set_scope.insert(*index);
@@ -1448,7 +1502,11 @@ impl<'a> MppExec<'a> for ExpandExec<'a> {
         }
         let mut res_chk: Chunk = Vec::with_capacity(DEFAULT_BATCH_SIZE);
         loop {
-            if self.last_chunk.as_ref().is_none_or(|chk| chk.len() == self.last_num) {
+            if self
+                .last_chunk
+                .as_ref()
+                .is_none_or(|chk| chk.len() == self.last_num)
+            {
                 // fetch one chunk from children.
                 self.last_chunk = self.base.children[0].next()?;
                 self.last_num = 0;
@@ -1476,7 +1534,8 @@ impl<'a> MppExec<'a> for ExpandExec<'a> {
                     // 2: for every column in other target grouping set, setting them as null.
                     // 3: for every column not in any grouping set, setting them as it was.
                     for datum_offset in 0..num_fields - 1 {
-                        if self.grouping_set_offset_map[g].contains(&datum_offset) || !self.is_grouping_col(datum_offset)
+                        if self.grouping_set_offset_map[g].contains(&datum_offset)
+                            || !self.is_grouping_col(datum_offset)
                         {
                             repeat_row.push(row[datum_offset].clone());
                         } else {
@@ -1597,7 +1656,9 @@ impl<'a> AggExec<'a> {
         for row in &mut chk {
             for i in 0..self.agg_exprs_len {
                 let field_type = &self.base.field_types[i];
-                if field_type.code() == tidb_datatype::FieldTypeCode::LongLong && matches!(row[i], Datum::Decimal(_)) {
+                if field_type.code() == tidb_datatype::FieldTypeCode::LongLong
+                    && matches!(row[i], Datum::Decimal(_))
+                {
                     let zone = self.base.sctx.time_zone();
                     let context = tidb_datatype::ConversionContext::new(
                         self.base.sctx.type_flags(),
@@ -1763,7 +1824,12 @@ impl ExchSenderExec<'_> {
     fn to_tipb_chunk(&self, chk: &[Row]) -> Result<Vec<tipb::Chunk>, String> {
         let rows: Vec<Row> = chk
             .iter()
-            .map(|row| self.output_offsets.iter().map(|&offset| row[offset as usize].clone()).collect())
+            .map(|row| {
+                self.output_offsets
+                    .iter()
+                    .map(|&offset| row[offset as usize].clone())
+                    .collect()
+            })
             .collect();
         let mut chunks = Vec::new();
         crate::use_default_encoding(&rows, &self.base.sctx, &mut chunks)?;
@@ -1795,7 +1861,11 @@ impl ExchSenderExec<'_> {
                 for row in chk {
                     // use hash values to get unique uint64 to mod.
                     // collect all the hash key datum.
-                    let hashed = match tidb_codec::hash_row(&row, &self.hash_key_types, &self.hash_key_offsets) {
+                    let hashed = match tidb_codec::hash_row(
+                        &row,
+                        &self.hash_key_types,
+                        &self.hash_key_offsets,
+                    ) {
                         Ok(hashed) => hashed,
                         Err(err) => {
                             self.send_err(format!("{err:?}"));
@@ -1808,7 +1878,9 @@ impl ExchSenderExec<'_> {
                 for (i, tunnel) in self.tunnels.iter().enumerate() {
                     if !target_chunks[i].is_empty() {
                         match self.to_tipb_chunk(&target_chunks[i]) {
-                            Ok(tipb_chunks) => tipb_chunks.into_iter().for_each(|chunk| tunnel.send_chunk(chunk)),
+                            Ok(tipb_chunks) => tipb_chunks
+                                .into_iter()
+                                .for_each(|chunk| tunnel.send_chunk(chunk)),
                             Err(err) => {
                                 self.send_err(err);
                                 return;
@@ -1819,7 +1891,9 @@ impl ExchSenderExec<'_> {
             } else {
                 for tunnel in &self.tunnels {
                     match self.to_tipb_chunk(&chk) {
-                        Ok(tipb_chunks) => tipb_chunks.into_iter().for_each(|chunk| tunnel.send_chunk(chunk)),
+                        Ok(tipb_chunks) => tipb_chunks
+                            .into_iter()
+                            .for_each(|chunk| tunnel.send_chunk(chunk)),
                         Err(err) => {
                             self.send_err(err);
                             return;
@@ -1882,7 +1956,14 @@ impl ExchRecvExec<'_> {
                 .into_iter()
                 .map(|meta| scope.spawn(move || run_tunnel_worker(handler, &meta, field_types)))
                 .collect();
-            workers.into_iter().map(|worker| worker.join().unwrap_or_else(|_| Err("tunnel worker panicked".to_owned()))).collect()
+            workers
+                .into_iter()
+                .map(|worker| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|_| Err("tunnel worker panicked".to_owned()))
+                })
+                .collect()
         });
         let mut chk = Vec::new();
         let mut err = None;
@@ -1916,7 +1997,8 @@ fn run_tunnel_worker(
             return Err(error.msg);
         }
         use prost::Message;
-        let select_resp = tipb::SelectResponse::decode(mpp_data.data.as_slice()).map_err(|err| err.to_string())?;
+        let select_resp = tipb::SelectResponse::decode(mpp_data.data.as_slice())
+            .map_err(|err| err.to_string())?;
         for tipb_chunk in select_resp.chunks {
             rows.extend(pb_chunk_to_chunk(&tipb_chunk, field_types)?);
         }
@@ -1932,9 +2014,12 @@ fn pb_chunk_to_chunk(pb_chk: &tipb::Chunk, field_types: &[FieldType]) -> Result<
     while !rows_data.is_empty() {
         let mut row = Vec::with_capacity(field_types.len());
         for field_type in field_types {
-            let (rest, datum) =
-                tidb_codec::decode_one_typed_in_timezone(rows_data, field_type, Some(&SessionTimeZone::Local))
-                    .map_err(|err| format!("{err:?}"))?;
+            let (rest, datum) = tidb_codec::decode_one_typed_in_timezone(
+                rows_data,
+                field_type,
+                Some(&SessionTimeZone::Local),
+            )
+            .map_err(|err| format!("{err:?}"))?;
             rows_data = rest;
             row.push(datum);
         }
@@ -2006,7 +2091,10 @@ impl JoinExec<'_> {
         if let Some(err) = converted.error {
             return Err(MppExecError::Other(format!("{err:?}")));
         }
-        converted.value.sql_bytes().map_err(|err| MppExecError::Other(format!("{err:?}")))
+        converted
+            .value
+            .sql_bytes()
+            .map_err(|err| MppExecError::Other(format!("{err:?}")))
     }
 
     /// Go `buildHashTable`.
@@ -2044,9 +2132,11 @@ impl JoinExec<'_> {
                     self.reserved_rows.push(new_row);
                 }
             } else if self.join_type == tipb::JoinType::TypeLeftOuterJoin {
-                self.reserved_rows.push(row.iter().chain(&self.default_inner).cloned().collect());
+                self.reserved_rows
+                    .push(row.iter().chain(&self.default_inner).cloned().collect());
             } else if self.join_type == tipb::JoinType::TypeRightOuterJoin {
-                self.reserved_rows.push(self.default_inner.iter().chain(&row).cloned().collect());
+                self.reserved_rows
+                    .push(self.default_inner.iter().chain(&row).cloned().collect());
             }
         }
         Ok(false)

@@ -40,8 +40,8 @@ pub mod auto_increment;
 pub mod auto_random;
 pub mod cache;
 pub mod index_entries;
-pub mod mutation_checker;
 pub(crate) mod index_states;
+pub mod mutation_checker;
 pub mod mview_log;
 pub mod nonpublic_columns;
 pub mod partition_reorg;
@@ -53,44 +53,39 @@ pub mod scan_from_infos;
 pub mod state_remote;
 pub mod table_meta;
 
-use tidb_autoid::{
-    AutoIdError, AutoIdStoreError,
-    DEFAULT_AUTO_ID_STEP,
-};
+use tidb_autoid::{AutoIdError, AutoIdStoreError, DEFAULT_AUTO_ID_STEP};
 
-use tidb_autoid::AutoIdCall;
 pub use auto_increment::{AutoIncrement, TableAutoId};
 pub use auto_random::{AutoRandom, AutoRandomError, AutoRandomSpec};
+use tidb_autoid::AutoIdCall;
 
-pub use row_decoder::{
-    DecodedRow, GeneratedColumnSelection, RowDecoder,
-};
-pub use table_meta::{
-    Column,
-    Index,
-    RowDecodeContext, TableCharset, TableHandle,
-};
 pub use index_entries::index_key_bounds;
+pub use row_decoder::{DecodedRow, GeneratedColumnSelection, RowDecoder};
 use table_meta::NonPublicIndex;
+pub use table_meta::{Column, Index, RowDecodeContext, TableCharset, TableHandle};
 
-use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
-use tidb_autoid::AutoIdAllocator;
 use row_decoder::fill_handle_columns;
-pub use row_decoder::{PreparedPointGetRowDecoder, fill_row_checksum};
-pub use table_meta::PreparedPointGetDecodeContext;
-use std::{borrow::Cow, collections::HashSet, sync::{Arc, LazyLock, OnceLock}};
+pub use row_decoder::{fill_row_checksum, PreparedPointGetRowDecoder};
 use smallvec::SmallVec;
+use std::{
+    borrow::Cow,
+    collections::HashSet,
+    sync::{Arc, LazyLock, OnceLock},
+};
+pub use table_meta::PreparedPointGetDecodeContext;
 pub use table_meta::NOT_NULL_FLAG;
-use tidb_tablecodec::table_key::{encode_row_key_with_handle, get_table_handle_key_range};
+use tidb_autoid::AutoIdAllocator;
 use tidb_datatype::{new_collation_enabled, Datum, FieldType, SessionTimeZone};
 use tidb_expr::expression::Expression;
+use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
+use tidb_tablecodec::table_key::{encode_row_key_with_handle, get_table_handle_key_range};
 
 pub use index_entries::index_entry_handle;
 pub use index_entries::IndexEntryForCheck;
 pub use index_entries::IndexExistence;
 use tidb_hack::GoToLower;
-use tidb_tablecodec::encode_table_row_with_values;
 use tidb_kv::{CommonHandle, Key};
+use tidb_tablecodec::encode_table_row_with_values;
 
 /// Deduplicates index columns by table-column offset, preserving the first
 /// occurrence and its pointer identity.
@@ -702,12 +697,15 @@ impl PointRowDecoder {
                             .iter()
                             .copied()
                             .zip(&table.common_handle_prefix_lengths)
-                            .filter(|(_, length)| {
-                                **length == tidb_datatype::UNSPECIFIED_LENGTH
-                            })
+                            .filter(|(_, length)| **length == tidb_datatype::UNSPECIFIED_LENGTH)
                             .map(|(offset, _)| offset),
                     )
-                    .filter_map(|offset| table.public_columns.get(offset).map(|column| column.read().id))
+                    .filter_map(|offset| {
+                        table
+                            .public_columns
+                            .get(offset)
+                            .map(|column| column.read().id)
+                    })
                     .collect();
                 (columns, ids)
             });
@@ -912,7 +910,9 @@ mod error;
 /// origin default is left out of the row value, since a read fills it back
 /// as NULL.
 fn skips_null_without_default(column: &tidb_model::ColumnInfo, value: &Datum) -> bool {
-    value.is_null() && column.get_default_value().is_nil() && column.get_origin_default_value().is_nil()
+    value.is_null()
+        && column.get_default_value().is_nil()
+        && column.get_origin_default_value().is_nil()
 }
 pub use error::KvTableError;
 use tidb_kv::staged_writes::{StagedWrites, TxnStaging};
@@ -944,7 +944,8 @@ const ROW_ID_BIT_LENGTH: u64 = 64;
 #[must_use]
 pub(crate) fn is_column_writable(column: &crate::column::Column) -> bool {
     let state = column.read().state;
-    state != tidb_model::SchemaState::DELETE_ONLY && state != tidb_model::SchemaState::DELETE_REORGANIZATION
+    state != tidb_model::SchemaState::DELETE_ONLY
+        && state != tidb_model::SchemaState::DELETE_REORGANIZATION
 }
 
 /// [`TableCommon::columns_mut`]'s view of Go `TableCommon.Columns`; dropping
@@ -1169,8 +1170,12 @@ impl TableCommon {
     /// Go `WritableCols()`: the columns DML writes, every state but
     /// delete-only and delete-reorganization, with their offsets in
     /// [`Self::columns`].
-    pub fn writable_columns(&self) -> impl ExactSizeIterator<Item = (usize, &crate::column::Column)> {
-        self.writable_offsets.iter().map(|offset| (*offset, &self.columns[*offset]))
+    pub fn writable_columns(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (usize, &crate::column::Column)> {
+        self.writable_offsets
+            .iter()
+            .map(|offset| (*offset, &self.columns[*offset]))
     }
 
     /// Whether a DDL holds any column in a non-public state.
@@ -1213,7 +1218,10 @@ impl TableCommon {
         let meta = tidb_model::TableInfo {
             id: table_id,
             columns: tidb_model::GoSharedPointerSlice::from_handles(
-                columns.iter().map(|column| Some(column.info.clone())).collect(),
+                columns
+                    .iter()
+                    .map(|column| Some(column.info.clone()))
+                    .collect(),
             ),
             ..tidb_model::TableInfo::default()
         };
@@ -1236,7 +1244,10 @@ impl TableCommon {
     ) -> Self {
         let table_id = meta.id;
         Self::loaded_public_columns_from_handle(
-            tidb_model::GoShared::new(meta), table_id, columns, pk_handle_offset,
+            tidb_model::GoShared::new(meta),
+            table_id,
+            columns,
+            pk_handle_offset,
         )
     }
 
@@ -1265,7 +1276,11 @@ impl TableCommon {
     ) -> Self {
         let table_id = meta.id;
         let mut table = Self::new_over_meta(
-            tidb_model::GoShared::new(meta), table_id, columns, use_new_collation, false,
+            tidb_model::GoShared::new(meta),
+            table_id,
+            columns,
+            use_new_collation,
+            false,
         );
         table.refresh_from_meta();
         table
@@ -1278,14 +1293,20 @@ impl TableCommon {
         use_new_collation: bool,
         all_columns_public: bool,
     ) -> Self {
-        static EMPTY_COLUMNS: LazyLock<Arc<Vec<crate::column::Column>>> = LazyLock::new(Arc::default);
+        static EMPTY_COLUMNS: LazyLock<Arc<Vec<crate::column::Column>>> =
+            LazyLock::new(Arc::default);
         static EMPTY_INDEXES: LazyLock<Arc<Vec<Index>>> = LazyLock::new(Arc::default);
-        static EMPTY_NONPUBLIC_INDEXES: LazyLock<Arc<Vec<NonPublicIndex>>> = LazyLock::new(Arc::default);
+        static EMPTY_NONPUBLIC_INDEXES: LazyLock<Arc<Vec<NonPublicIndex>>> =
+            LazyLock::new(Arc::default);
         static EMPTY_CHECKS: LazyLock<Arc<Vec<KvCheckConstraint>>> = LazyLock::new(Arc::default);
         static EMPTY_CHECK_INFOS: LazyLock<Arc<Vec<tidb_model::table::ConstraintInfo>>> =
             LazyLock::new(Arc::default);
         let columns = Arc::new(columns);
-        let public_columns = Arc::clone(if all_columns_public { &columns } else { &EMPTY_COLUMNS });
+        let public_columns = Arc::clone(if all_columns_public {
+            &columns
+        } else {
+            &EMPTY_COLUMNS
+        });
         let allocator = || {
             if all_columns_public {
                 TableAllocator::default()
@@ -1441,9 +1462,12 @@ impl TableCommon {
     /// Go `TableInfo.PlacementPolicyRef`, by name.
     #[must_use]
     pub fn placement_policy(&self) -> Option<tidb_model::PolicyRefInfo> {
-        self.meta.read().placement_policy_ref.as_ref().map(|policy| policy.read().clone())
+        self.meta
+            .read()
+            .placement_policy_ref
+            .as_ref()
+            .map(|policy| policy.read().clone())
     }
-
 
     /// How many rows each partition holds, in definition order, or an empty
     /// vector for an unpartitioned table.
@@ -1457,7 +1481,10 @@ impl TableCommon {
     /// # Errors
     ///
     /// [`KvTableError::Storage`] when the backend refuses a scan.
-    pub fn partition_row_counts(&self, store: &mut dyn TableStorage) -> Result<Vec<(String, usize)>, KvTableError> {
+    pub fn partition_row_counts(
+        &self,
+        store: &mut dyn TableStorage,
+    ) -> Result<Vec<(String, usize)>, KvTableError> {
         if self.partition.is_none() {
             return Ok(Vec::new());
         }
@@ -1594,12 +1621,10 @@ impl TableCommon {
         if selected.contains(&self.record_physical_id(row, ctx)?) {
             Ok(())
         } else {
-            Err(KvTableError::Mysql(
-                tidb_terror::MysqlError::from_terror(
-                    &crate::table_errors::ERR_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET
-                        .gen_with_stack_by_args(&[]),
-                ),
-            ))
+            Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
+                &crate::table_errors::ERR_ROW_DOES_NOT_MATCH_GIVEN_PARTITION_SET
+                    .gen_with_stack_by_args(&[]),
+            )))
         }
     }
 
@@ -1745,9 +1770,10 @@ impl TableCommon {
     /// table id of an ordinary one.
     fn partition_physical_ids(&self) -> Vec<i64> {
         match self.meta.read().get_partition_info() {
-            Some(pi) if self.partition.is_some() => {
-                pi.read().definitions.map_visible(|definition| definition.id)
-            }
+            Some(pi) if self.partition.is_some() => pi
+                .read()
+                .definitions
+                .map_visible(|definition| definition.id),
             _ => vec![self.table_id],
         }
     }
@@ -1833,7 +1859,6 @@ impl TableCommon {
         }
         read_stored_record(store, self.record_physical_ids(), handle)
     }
-
 
     /// The record key each of `handles` names, Go `EncodeRowKeyWithHandle(tID,
     /// handle)` with `tID` the routed partition (`planPhysIDs`) or the table.
@@ -2009,7 +2034,8 @@ impl TableCommon {
     /// `temptable.CreateLocalTemporaryTable` builds for it from its
     /// `TableInfo`: in-memory and session-owned, one id at a time.
     pub fn use_local_temporary_auto_id(&mut self) {
-        self.auto_id = AutoIdAllocator::temporary(self.auto_id.unsigned, self.meta.read().auto_inc_id).into();
+        self.auto_id =
+            AutoIdAllocator::temporary(self.auto_id.unsigned, self.meta.read().auto_inc_id).into();
         self.row_id = None;
     }
 
@@ -2064,8 +2090,6 @@ impl TableCommon {
         }
     }
 
-
-
     /// Go `TableInfo.TempTableType`.
     #[must_use]
     pub fn temp_table_type(&self) -> tidb_model::TempTableType {
@@ -2086,13 +2110,15 @@ impl TableCommon {
         self.temp_table_type().0 != tidb_model::TempTableType::NONE.0
     }
 
-
     /// The table's `TTL` configuration, when it has one.
     #[must_use]
     pub fn ttl_info(&self) -> Option<tidb_model::TTLInfo> {
-        self.meta.read().ttl_info.as_ref().map(|info| info.read().clone())
+        self.meta
+            .read()
+            .ttl_info
+            .as_ref()
+            .map(|info| info.read().clone())
     }
-
 
     /// Go `TableInfo.ShardRowIDBits`.
     #[must_use]
@@ -2112,8 +2138,6 @@ impl TableCommon {
         self.meta.read().update_ts
     }
 
-
-
     /// The table-level comment served by metadata statements.
     #[must_use]
     pub fn comment(&self) -> String {
@@ -2126,7 +2150,6 @@ impl TableCommon {
     pub fn compression(&self) -> String {
         self.meta.read().compression.clone()
     }
-
 
     /// Marks the columns whose encoding is the clustered row handle, which Go
     /// records as `TableInfo.IsCommonHandle`.
@@ -2150,21 +2173,22 @@ impl TableCommon {
             .position(|index| index.read().primary);
         let matches = primary.is_some() && self.common_handle_offsets == offsets;
         if !matches {
-            self.update_meta_cloned(|meta| {
-                match primary {
-                    Some(position) => {
-                        meta.indices.get(position).expect("the PRIMARY KEY").write().columns =
-                            columns.into();
-                    }
-                    None => meta.indices.push_go(tidb_model::IndexInfo {
-                        name: tidb_ast::CiString::new("PRIMARY"),
-                        columns: columns.into(),
-                        state: tidb_model::SchemaState::PUBLIC,
-                        unique: true,
-                        primary: true,
-                        ..tidb_model::IndexInfo::default()
-                    }),
+            self.update_meta_cloned(|meta| match primary {
+                Some(position) => {
+                    meta.indices
+                        .get(position)
+                        .expect("the PRIMARY KEY")
+                        .write()
+                        .columns = columns.into();
                 }
+                None => meta.indices.push_go(tidb_model::IndexInfo {
+                    name: tidb_ast::CiString::new("PRIMARY"),
+                    columns: columns.into(),
+                    state: tidb_model::SchemaState::PUBLIC,
+                    unique: true,
+                    primary: true,
+                    ..tidb_model::IndexInfo::default()
+                }),
             });
         }
         if !self.meta.read().is_common_handle {
@@ -2199,26 +2223,30 @@ impl TableCommon {
         self.meta.read().common_handle_version
     }
 
-
     /// Go `TableInfo.TableSplitPolicy`.
     #[must_use]
     pub fn table_split_policy(&self) -> Option<tidb_model::RegionSplitPolicy> {
-        self.meta.read().table_split_policy.as_ref().map(|policy| policy.read().clone())
+        self.meta
+            .read()
+            .table_split_policy
+            .as_ref()
+            .map(|policy| policy.read().clone())
     }
 
     /// Go `IndexInfo.RegionSplitPolicy` of the index `index_id`.
     #[must_use]
     pub fn index_split_policy(&self, index_id: i64) -> Option<tidb_model::RegionSplitPolicy> {
-        self.meta
-            .read()
-            .indices
-            .iter_deref()
-            .find_map(|index| {
-                let index = index.read();
-                (index.id == index_id)
-                    .then(|| index.region_split_policy.as_ref().map(|policy| policy.read().clone()))
-                    .flatten()
-            })
+        self.meta.read().indices.iter_deref().find_map(|index| {
+            let index = index.read();
+            (index.id == index_id)
+                .then(|| {
+                    index
+                        .region_split_policy
+                        .as_ref()
+                        .map(|policy| policy.read().clone())
+                })
+                .flatten()
+        })
     }
 
     /// Sets Go `TableInfo.ExchangePartitionInfo`: (the other table's ID, the
@@ -2239,10 +2267,17 @@ impl TableCommon {
     /// exchanged partition's ID).
     #[must_use]
     pub fn exchange_partition_info(&self) -> Option<(i64, i64)> {
-        self.meta.read().exchange_partition_info.as_ref().map(|info| {
-            let info = info.read();
-            (info.exchange_partition_table_id, info.exchange_partition_def_id)
-        })
+        self.meta
+            .read()
+            .exchange_partition_info
+            .as_ref()
+            .map(|info| {
+                let info = info.read();
+                (
+                    info.exchange_partition_table_id,
+                    info.exchange_partition_def_id,
+                )
+            })
     }
 
     /// Sets the new table ID a PARTITION BY / REMOVE PARTITIONING gives the
@@ -2279,7 +2314,11 @@ impl TableCommon {
     /// Go `TableInfo.Affinity`.
     #[must_use]
     pub fn affinity(&self) -> Option<tidb_model::TableAffinityInfo> {
-        self.meta.read().affinity.as_ref().map(|affinity| affinity.read().clone())
+        self.meta
+            .read()
+            .affinity
+            .as_ref()
+            .map(|affinity| affinity.read().clone())
     }
 
     /// Whether Go `TableInfo.Affinity` is non-nil.
@@ -2303,7 +2342,11 @@ impl TableCommon {
     /// Go `TableInfo.TiFlashReplica`.
     #[must_use]
     pub fn tiflash_replica(&self) -> Option<tidb_model::TiFlashReplicaInfo> {
-        self.meta.read().tiflash_replica.as_ref().map(|replica| replica.read().clone())
+        self.meta
+            .read()
+            .tiflash_replica
+            .as_ref()
+            .map(|replica| replica.read().clone())
     }
 
     /// The clustered primary key's column offsets, empty when there is none.
@@ -2431,13 +2474,11 @@ impl TableCommon {
         Ok(())
     }
 
-
     /// Go `TableInfo.Constraints`.
     #[must_use]
     pub fn constraints(&self) -> &[tidb_model::table::ConstraintInfo] {
         &self.check_constraint_infos
     }
-
 
     fn compile_check_constraint(
         &self,
@@ -2462,13 +2503,11 @@ impl TableCommon {
             zone.clone(),
             like_default_escape,
         );
-        let expr =
-            tidb_expr::column_resolver::rewrite_expr_resolved(expression, &resolver).map_err(|error| {
-                KvTableError::CheckConstraint {
-                    name: name.to_owned(),
-                    detail: format!("{error:?}"),
-                    eval: None,
-                }
+        let expr = tidb_expr::column_resolver::rewrite_expr_resolved(expression, &resolver)
+            .map_err(|error| KvTableError::CheckConstraint {
+                name: name.to_owned(),
+                detail: format!("{error:?}"),
+                eval: None,
             })?;
         if let Some(missing) = resolver.missing_name() {
             return Err(KvTableError::CheckConstraint {
@@ -2519,12 +2558,15 @@ impl TableCommon {
                         ctx.time_zone(),
                         ctx.like_default_escape(),
                     );
-                rebuilt = tidb_expr::column_resolver::rewrite_expr_resolved(&constraint.source, &resolver)
-                    .map_err(|error| KvTableError::CheckConstraint {
-                        name: constraint.name.clone(),
-                        detail: format!("{error:?}"),
-                        eval: None,
-                    })?;
+                rebuilt = tidb_expr::column_resolver::rewrite_expr_resolved(
+                    &constraint.source,
+                    &resolver,
+                )
+                .map_err(|error| KvTableError::CheckConstraint {
+                    name: constraint.name.clone(),
+                    detail: format!("{error:?}"),
+                    eval: None,
+                })?;
                 &rebuilt
             } else {
                 &constraint.expr
@@ -2547,12 +2589,10 @@ impl TableCommon {
                 eval: Some(error),
             })? {
                 Some(false) => {
-                    return Err(KvTableError::Mysql(
-                        tidb_terror::MysqlError::from_terror(
-                            &crate::table_errors::ERR_CHECK_CONSTRAINT_VIOLATED
-                                .fast_gen_by_args(&[(constraint.name.clone()).into()]),
-                        ),
-                    ));
+                    return Err(KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
+                        &crate::table_errors::ERR_CHECK_CONSTRAINT_VIOLATED
+                            .fast_gen_by_args(&[(constraint.name.clone()).into()]),
+                    )));
                 }
                 Some(true) | None => {}
             }
@@ -2582,7 +2622,8 @@ impl TableCommon {
             .map_err(|error| match error {
                 AutoIdError::Store(detail) => KvTableError::Encode(detail.0),
                 _ => KvTableError::Mysql(tidb_terror::MysqlError::from_terror(
-                    &tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED.gen_with_stack_by_args(&[]),
+                    &tidb_autoid::autoid_errors::ERR_AUTOINC_READ_FAILED
+                        .gen_with_stack_by_args(&[]),
                 )),
             })?;
         let (base, max) = (base as i64, max as i64);
@@ -2721,7 +2762,10 @@ impl TableCommon {
             .take(self.common_handle_offsets.len());
         let encoder = tidb_codec::Encoder::new(self.use_new_collation);
         let mut encoded = Vec::new();
-        let result = if lengths.clone().any(|length| length != tidb_datatype::UNSPECIFIED_LENGTH) {
+        let result = if lengths
+            .clone()
+            .any(|length| length != tidb_datatype::UNSPECIFIED_LENGTH)
+        {
             let projected: SmallVec<[_; 4]> = values
                 .enumerate()
                 .map(|(position, value)| {
@@ -2784,7 +2828,8 @@ impl TableCommon {
         let mut ids = SmallVec::<[_; 8]>::with_capacity(self.public_columns.len());
         let mut values = SmallVec::<[_; 8]>::with_capacity(self.public_columns.len());
         for (offset, column) in self.public_columns.iter().enumerate() {
-            if self.pk_handle_offset == Some(offset) || crate::generated_column::is_virtual(column) {
+            if self.pk_handle_offset == Some(offset) || crate::generated_column::is_virtual(column)
+            {
                 continue;
             }
             // A common-handle sort key is not the original value when its
@@ -2801,7 +2846,9 @@ impl TableCommon {
             });
             let info = column.read();
             if full_common_handle
-                && !info.field_type.need_restored_data_with_collation(self.use_new_collation)
+                && !info
+                    .field_type
+                    .need_restored_data_with_collation(self.use_new_collation)
             {
                 continue;
             }
@@ -2821,7 +2868,9 @@ impl TableCommon {
                 if info.state == tidb_model::SchemaState::PUBLIC || absent.contains(&info.id) {
                     continue;
                 }
-                let Some(value) = row.get(offset) else { continue };
+                let Some(value) = row.get(offset) else {
+                    continue;
+                };
                 if !skips_null_without_default(&info, value) {
                     ids.push(info.id);
                     values.push(value);
@@ -2957,7 +3006,11 @@ impl TableCommon {
     /// Removes the index's physical key ranges without evaluating rows. Go's
     /// delete-range worker has the same key ownership; this existing direct
     /// DDL path stages deletion in its transaction, pending durable GC jobs.
-    pub fn drop_index(&mut self, store: &mut dyn TableStorage, name: &str) -> Result<bool, KvTableError> {
+    pub fn drop_index(
+        &mut self,
+        store: &mut dyn TableStorage,
+        name: &str,
+    ) -> Result<bool, KvTableError> {
         let Some(position) = self
             .indexes
             .iter()
@@ -2977,8 +3030,8 @@ impl TableCommon {
         let result = (|| -> Result<(), KvTableError> {
             for physical_id in physical_ids {
                 let (low, high) = crate::tables::index_key_bounds(physical_id, index_id);
-                let mut iterator = store
-                    .iter(Some(&Key::from_bytes(low)), Some(&Key::from_bytes(high)))?;
+                let mut iterator =
+                    store.iter(Some(&Key::from_bytes(low)), Some(&Key::from_bytes(high)))?;
                 while iterator.valid() {
                     let key = iterator.key().clone();
                     iterator.next()?;
@@ -3018,7 +3071,10 @@ impl TableCommon {
     /// without the `Hidden` ones), with their offsets in [`Self::columns`].
     #[must_use]
     pub fn visible_columns(&self) -> Vec<(usize, &crate::column::Column)> {
-        self.visible_offsets.iter().map(|offset| (*offset, &self.public_columns[*offset])).collect()
+        self.visible_offsets
+            .iter()
+            .map(|offset| (*offset, &self.public_columns[*offset]))
+            .collect()
     }
 
     /// The offsets of [`Self::visible_columns`].
@@ -3045,7 +3101,9 @@ impl TableCommon {
         let mut row = vec![Datum::Null; self.public_columns.len().max(visible.len())];
         let mut offsets = (0..row.len()).filter(|offset| !self.is_hidden(*offset));
         for value in visible {
-            let offset = offsets.next().expect("a stored row has room for every visible value");
+            let offset = offsets
+                .next()
+                .expect("a stored row has room for every visible value");
             row[offset] = value;
         }
         row
@@ -3120,7 +3178,11 @@ impl TableCommon {
                 }
             }
         }
-        if self.nonpublic_indexes.iter().any(|nonpublic| stale_index(&nonpublic.index)) {
+        if self
+            .nonpublic_indexes
+            .iter()
+            .any(|nonpublic| stale_index(&nonpublic.index))
+        {
             for nonpublic in std::sync::Arc::make_mut(&mut self.nonpublic_indexes) {
                 let id = nonpublic.index.read().id;
                 if let Some(info) = meta.find_index_by_id(id) {
@@ -3130,7 +3192,11 @@ impl TableCommon {
         }
         // Go reads the handle off the `TableInfo`: `PKIsHandle` names the
         // `PriKeyFlag` column, `IsCommonHandle` the PRIMARY KEY's parts.
-        let position_of_id = |id: i64| self.public_columns.iter().position(|column| column.read().id == id);
+        let position_of_id = |id: i64| {
+            self.public_columns
+                .iter()
+                .position(|column| column.read().id == id)
+        };
         self.pk_handle_offset = meta
             .pk_is_handle
             .then(|| meta.get_pk_col_info())
@@ -3371,9 +3437,9 @@ impl TableCommon {
                                 // batch checker formats `FetchValues` after
                                 // `GenIndexKVIter`'s `Next` cut them in place.
                                 match text {
-                                    DuplicateText::BatchChecker => {
-                                        batch_check_key_text(self.projected_index_values(&index, row))
-                                    }
+                                    DuplicateText::BatchChecker => batch_check_key_text(
+                                        self.projected_index_values(&index, row),
+                                    ),
                                     DuplicateText::TableLayer => {
                                         self.index_duplicate_value_text(&index, row)
                                     }
@@ -3575,14 +3641,23 @@ impl TableCommon {
     ///
     /// Go `ADD COLUMN` appends the column and moves it before `before`
     /// (`MoveColumnInfo`); `None` leaves it last.
-    fn record_fixture_column(&mut self, column: &crate::column::Column, before: Option<i64>, hidden: bool) {
+    fn record_fixture_column(
+        &mut self,
+        column: &crate::column::Column,
+        before: Option<i64>,
+        hidden: bool,
+    ) {
         let id = column.read().id;
         let meta = self.meta.read();
         if meta.cols().iter_deref().any(|info| info.read().id == id) {
             return;
         }
         let from = meta.columns.len();
-        let to = before.and_then(|id| meta.columns.iter_deref().position(|info| info.read().id == id));
+        let to = before.and_then(|id| {
+            meta.columns
+                .iter_deref()
+                .position(|info| info.read().id == id)
+        });
         drop(meta);
         {
             let mut info = column.info.write();
@@ -3604,11 +3679,16 @@ impl TableCommon {
     /// replaces the one [`Self::set_common_handle_offsets`] recorded for it.
     fn record_fixture_index(&mut self, index: &Index) {
         let meta = self.meta.read();
-        if meta.indices.iter_deref().any(|info| info.read().id == index.read().id) {
+        if meta
+            .indices
+            .iter_deref()
+            .any(|info| info.read().id == index.read().id)
+        {
             return;
         }
         let recorded_primary = index
-            .read().primary
+            .read()
+            .primary
             .then(|| {
                 meta.indices
                     .iter_deref()
@@ -3638,20 +3718,30 @@ impl TableCommon {
 
     /// Go `IndexInfo.Columns` over the columns at `offsets`, each named and
     /// placed as `TableInfo.Columns` lists it.
-    fn fixture_index_columns(&self, offsets: &[usize], prefix_lengths: &[i64]) -> Vec<tidb_model::IndexColumn> {
+    fn fixture_index_columns(
+        &self,
+        offsets: &[usize],
+        prefix_lengths: &[i64],
+    ) -> Vec<tidb_model::IndexColumn> {
         let meta = self.meta.read();
         offsets
             .iter()
             .enumerate()
             .map(|(position, offset)| {
                 // A fixture may declare an index over columns it never added.
-                let info = self
-                    .public_columns
-                    .get(*offset)
-                    .and_then(|column| meta.columns.iter_deref().find(|info| info.read().id == column.read().id));
+                let info = self.public_columns.get(*offset).and_then(|column| {
+                    meta.columns
+                        .iter_deref()
+                        .find(|info| info.read().id == column.read().id)
+                });
                 tidb_model::IndexColumn {
-                    name: info.as_ref().map(|info| info.read().name.clone()).unwrap_or_default(),
-                    offset: info.as_ref().map_or(*offset as i64, |info| info.read().offset),
+                    name: info
+                        .as_ref()
+                        .map(|info| info.read().name.clone())
+                        .unwrap_or_default(),
+                    offset: info
+                        .as_ref()
+                        .map_or(*offset as i64, |info| info.read().offset),
                     length: prefix_lengths
                         .get(position)
                         .copied()
@@ -3668,7 +3758,11 @@ impl TableCommon {
         let flag = u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY);
         let ids = offsets
             .iter()
-            .filter_map(|offset| self.public_columns.get(*offset).map(|column| column.read().id))
+            .filter_map(|offset| {
+                self.public_columns
+                    .get(*offset)
+                    .map(|column| column.read().id)
+            })
             .collect::<Vec<_>>();
         let missing = ids.iter().any(|id| {
             self.meta
@@ -3748,7 +3842,11 @@ impl TableCommon {
         ctx: Option<&dyn tidb_tblctx::MutateContext>,
     ) -> Result<Option<i64>, AutoIdStoreError> {
         self.auto_increment_offset
-            .map(|_| self.auto_id_allocator_in(ctx).next_global_auto_id().map(|v| v as i64))
+            .map(|_| {
+                self.auto_id_allocator_in(ctx)
+                    .next_global_auto_id()
+                    .map(|v| v as i64)
+            })
             .transpose()
     }
 
@@ -3758,7 +3856,10 @@ impl TableCommon {
     /// print. `SHOW CREATE TABLE` reads the shared counter instead
     /// ([`Self::next_auto_increment_for_show`]).
     #[must_use]
-    pub fn allocated_auto_increment(&self, ctx: Option<&dyn tidb_tblctx::MutateContext>) -> Option<i64> {
+    pub fn allocated_auto_increment(
+        &self,
+        ctx: Option<&dyn tidb_tblctx::MutateContext>,
+    ) -> Option<i64> {
         self.auto_increment_offset
             .map(|_| self.auto_id_allocator_in(ctx).status_next() as i64)
     }
@@ -3813,11 +3914,15 @@ impl TableCommon {
         self.partial_index_conditions.insert(index_id, compiled);
         // A table built from columns alone records the predicate in its
         // `IndexInfo`, where Go's planner reads it.
-        let recorded = self.meta.read().find_index_by_id(index_id).is_some_and(|index| {
-            !index.read().condition_expr_string.is_empty()
-        });
+        let recorded = self
+            .meta
+            .read()
+            .find_index_by_id(index_id)
+            .is_some_and(|index| !index.read().condition_expr_string.is_empty());
         if !recorded {
-            let text = self.partial_index_condition_string(index_id).unwrap_or_default();
+            let text = self
+                .partial_index_condition_string(index_id)
+                .unwrap_or_default();
             self.update_meta_cloned(|meta| {
                 if let Some(index) = meta.find_index_by_id(index_id) {
                     index.write().condition_expr_string = text;
@@ -3882,11 +3987,7 @@ impl TableCommon {
     /// column; a predicate on another column does not prove that the key row
     /// exists and therefore must not suppress the FK's auto-created support
     /// index. Non-partial indexes are safe by definition.
-    pub fn partial_index_safe_for_columns(
-        &self,
-        index: &Index,
-        offsets: &[usize],
-    ) -> bool {
+    pub fn partial_index_safe_for_columns(&self, index: &Index, offsets: &[usize]) -> bool {
         let Some(condition) = self.partial_index_conditions.get(&index.read().id) else {
             return true;
         };
@@ -4005,7 +4106,9 @@ impl TableCommon {
         let mut keys = Vec::new();
         for id in physical_ids {
             let start = Key::from_bytes(tidb_tablecodec::table_key::gen_table_prefix(id));
-            let end = Key::from_bytes(tidb_tablecodec::table_key::gen_table_prefix(id.saturating_add(1)));
+            let end = Key::from_bytes(tidb_tablecodec::table_key::gen_table_prefix(
+                id.saturating_add(1),
+            ));
             let mut iterator = store
                 .iter(Some(&start), Some(&end))
                 .map_err(KvTableError::from)?;
@@ -4051,7 +4154,17 @@ impl TableCommon {
         reserve_auto_id: u64,
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<TableHandle, KvTableError> {
-        self.insert_row_in(store, row, row_id, reserve_auto_id, ctx, false, false, None, true)
+        self.insert_row_in(
+            store,
+            row,
+            row_id,
+            reserve_auto_id,
+            ctx,
+            false,
+            false,
+            None,
+            true,
+        )
     }
 
     /// [`Self::insert_row_with_row_id`] for the INSERT executor, which names
@@ -4079,18 +4192,18 @@ impl TableCommon {
         let _add_record = tidb_tracing::start_thread_region("table.AddRecord");
         self.txn_ctx_add_cached_table(ctx, true)?;
         self.with_txn_staging(store, ctx, |table, store| {
-                table.insert_row_in(
-                    store,
-                    row,
-                    row_id,
-                    reserve_auto_id,
-                    ctx,
-                    lazy_dup_check,
-                    false,
-                    Some(ctx),
-                    true,
-                )
-            })
+            table.insert_row_in(
+                store,
+                row,
+                row_id,
+                reserve_auto_id,
+                ctx,
+                lazy_dup_check,
+                false,
+                Some(ctx),
+                true,
+            )
+        })
     }
 
     /// Runs one row write with the statement's transaction staging attached
@@ -4165,18 +4278,18 @@ impl TableCommon {
         let _add_record = tidb_tracing::start_thread_region("table.AddRecord");
         self.txn_ctx_add_cached_table(ctx, true)?;
         self.with_txn_staging(store, ctx, |table, store| {
-                table.insert_row_in(
-                    store,
-                    row,
-                    row_id,
-                    reserve_auto_id,
-                    ctx,
-                    lazy_dup_check,
-                    true,
-                    Some(ctx),
-                    true,
-                )
-            })
+            table.insert_row_in(
+                store,
+                row,
+                row_id,
+                reserve_auto_id,
+                ctx,
+                lazy_dup_check,
+                true,
+                Some(ctx),
+                true,
+            )
+        })
     }
 
     /// Go `AddRecord` for a caller that already holds the row's record id
@@ -4199,18 +4312,18 @@ impl TableCommon {
         let _add_record = tidb_tracing::start_thread_region("table.AddRecord");
         self.txn_ctx_add_cached_table(ctx, true)?;
         self.with_txn_staging(store, ctx, |table, store| {
-                table.insert_row_in(
-                    store,
-                    row,
-                    record_id,
-                    0,
-                    ctx,
-                    lazy_dup_check,
-                    false,
-                    Some(ctx),
-                    false,
-                )
-            })
+            table.insert_row_in(
+                store,
+                row,
+                record_id,
+                0,
+                ctx,
+                lazy_dup_check,
+                false,
+                Some(ctx),
+                false,
+            )
+        })
     }
 
     /// The record handle a clustered table derives from `row` (Go
@@ -4285,8 +4398,12 @@ impl TableCommon {
         self.check_data_for_modify_column(row, stats_ctx)?;
         // Go `AddRecord` writes `WritableCols`: past the public columns, the
         // ones a DDL is adding or changing.
-        let write_row =
-            self.insert_write_row(row, stats_ctx, tidb_exprctx::Columns::type_flags(ctx), &zone)?;
+        let write_row = self.insert_write_row(
+            row,
+            stats_ctx,
+            tidb_exprctx::Columns::type_flags(ctx),
+            &zone,
+        )?;
         let row = write_row.as_deref().unwrap_or(row);
         // Go `addRecord`: every record key is unique. A clustered key derives
         // it from visible columns; a heap table derives it from `_tidb_rowid`,
@@ -4348,8 +4465,7 @@ impl TableCommon {
             self.cache_table_info_for(store, &key);
         }
         let pessimistic = stats_ctx.is_some_and(|ctx| ctx.pessimistic_transaction());
-        let check_in_prewrite =
-            stats_ctx.is_some_and(|ctx| ctx.pessimistic_check_in_prewrite());
+        let check_in_prewrite = stats_ctx.is_some_and(|ctx| ctx.pessimistic_check_in_prewrite());
         // Go `addRecord`: the record (`WriteMemBufferEncoded`), then
         // `addIndices`.
         if let Some(stats_ctx) = stats_ctx {
@@ -4361,13 +4477,13 @@ impl TableCommon {
             .set_with_flags(
                 key,
                 value,
-                index_entries::deferred_check_flags(
-                    set_presume,
-                    pessimistic && check_in_prewrite,
-                ),
+                index_entries::deferred_check_flags(set_presume, pessimistic && check_in_prewrite),
                 // Go `addRecordForceAssertExist`: "Assert the key exists
                 // while it actually doesn't", on a client connection.
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/addRecordForceAssertExist").is_some()
+                if tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/table/tables/addRecordForceAssertExist",
+                )
+                .is_some()
                     && ctx.connection_id().is_some_and(|id| id != 0)
                 {
                     tidb_kv::AssertionOp::AssertExist
@@ -4378,7 +4494,8 @@ impl TableCommon {
                 },
             )
             .map_err(KvTableError::from)?;
-        self.write_index_entries(store, 
+        self.write_index_entries(
+            store,
             row,
             &handle,
             physical_id,
@@ -4387,7 +4504,8 @@ impl TableCommon {
             pessimistic,
             check_in_prewrite,
         )?;
-        self.double_write_insert(store, 
+        self.double_write_insert(
+            store,
             physical_id,
             row,
             &handle,
@@ -4441,7 +4559,11 @@ impl TableCommon {
     /// it is deliberately the crudest possible one: a raw `Delete` against
     /// the storage seam, exactly what a lost region replica or a half-applied
     /// index backfill leaves behind.
-    pub fn delete_raw_key_for_test(&mut self, store: &mut dyn TableStorage, key: &[u8]) -> Result<(), KvTableError> {
+    pub fn delete_raw_key_for_test(
+        &mut self,
+        store: &mut dyn TableStorage,
+        key: &[u8],
+    ) -> Result<(), KvTableError> {
         store
             .delete(Key::from_bytes(key.to_vec()))
             .map_err(KvTableError::from)
@@ -4449,7 +4571,11 @@ impl TableCommon {
 
     /// Removes one row's record entry, leaving its index entries orphaned.
     /// See [`TableCommon::delete_raw_key_for_test`].
-    pub fn delete_record_for_test(&mut self, store: &mut dyn TableStorage, handle: &TableHandle) -> Result<(), KvTableError> {
+    pub fn delete_record_for_test(
+        &mut self,
+        store: &mut dyn TableStorage,
+        handle: &TableHandle,
+    ) -> Result<(), KvTableError> {
         let Some(key) = self.stored_record_key(store, handle)? else {
             return Ok(());
         };
@@ -4469,7 +4595,12 @@ impl TableCommon {
 
     /// Compiles the projection used to write an ordinary point row directly to a chunk.
     pub fn point_row_projection(&self, offsets: &[usize]) -> Option<PreparedPointGetRowDecoder> {
-        if self.has_nonpublic_columns() || self.columns().iter().any(|column| column.generated.is_some()) {
+        if self.has_nonpublic_columns()
+            || self
+                .columns()
+                .iter()
+                .any(|column| column.generated.is_some())
+        {
             return None;
         }
         let projection = PreparedPointGetRowDecoder::new_with_handle_prefixes(
@@ -4478,7 +4609,8 @@ impl TableCommon {
             &self.common_handle_offsets,
             &self.common_handle_prefix_lengths,
             offsets,
-        ).ok()?;
+        )
+        .ok()?;
         projection.can_append_projected_row().then_some(projection)
     }
 
@@ -4529,7 +4661,9 @@ impl TableCommon {
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
         self.txn_ctx_add_cached_table(ctx, true)?;
-        self.with_txn_staging(store, ctx, |table, store| table.update_row_in(store, handle, old_row, row, ctx))
+        self.with_txn_staging(store, ctx, |table, store| {
+            table.update_row_in(store, handle, old_row, row, ctx)
+        })
     }
 
     /// Go `UpdateRecord`'s staging, as [`Self::insert_row_in`]'s.
@@ -4655,9 +4789,9 @@ impl TableCommon {
             self.stored_record_key(store, handle)?
         };
         if !clustered
-            && old_key
-                .as_ref()
-                .is_some_and(|key| tidb_tablecodec::table_key::decode_table_id(key.as_bytes()) != new_physical_id)
+            && old_key.as_ref().is_some_and(|key| {
+                tidb_tablecodec::table_key::decode_table_id(key.as_bytes()) != new_physical_id
+            })
         {
             // Go partitionedTableUpdateRecord removes then AddRecords a heap
             // row crossing partitions, allocating a fresh hidden row ID.
@@ -4681,7 +4815,8 @@ impl TableCommon {
             match old_for_reorg {
                 Some(old) => {
                     let old: Vec<Datum> = old.to_vec();
-                    self.plan_reorg_update(store, 
+                    self.plan_reorg_update(
+                        store,
                         old_physical_for_reorg,
                         new_physical_id,
                         handle,
@@ -4745,7 +4880,8 @@ impl TableCommon {
                         // its own current bytes. Go skips those rewrites
                         // (`SkipWriteUntouchedIndices`, see
                         // `rewrite_changed_index_entries`); this port does too.
-                        if let Err(error) = self.rewrite_changed_index_entries(store, 
+                        if let Err(error) = self.rewrite_changed_index_entries(
+                            store,
                             old,
                             row,
                             handle,
@@ -4761,7 +4897,8 @@ impl TableCommon {
                     }
                     Some(old) => {
                         self.delete_index_entries(store, old, handle, old_physical_id, &zone)?;
-                        if let Err(error) = self.write_index_entries(store, 
+                        if let Err(error) = self.write_index_entries(
+                            store,
                             row,
                             &new_handle,
                             new_physical_id,
@@ -4774,7 +4911,8 @@ impl TableCommon {
                         }
                     }
                     None => {
-                        self.write_index_entries(store, 
+                        self.write_index_entries(
+                            store,
                             row,
                             &new_handle,
                             new_physical_id,
@@ -4827,15 +4965,13 @@ impl TableCommon {
             .set_with_flags(
                 key,
                 value,
-                index_entries::deferred_check_flags(
-                    set_presume,
-                    pessimistic && check_in_prewrite,
-                ),
+                index_entries::deferred_check_flags(set_presume, pessimistic && check_in_prewrite),
                 record_assertion,
             )
             .map_err(KvTableError::from)?;
         if let Some((plan, old)) = reorg_plan {
-            self.apply_reorg_update(store, 
+            self.apply_reorg_update(
+                store,
                 plan,
                 handle,
                 &old,
@@ -4867,7 +5003,9 @@ impl TableCommon {
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
         self.txn_ctx_add_cached_table(ctx, false)?;
-        self.with_txn_staging(store, ctx, |table, store| table.delete_row_in(store, handle, ctx))
+        self.with_txn_staging(store, ctx, |table, store| {
+            table.delete_row_in(store, handle, ctx)
+        })
     }
 
     fn delete_row_in(
@@ -4903,7 +5041,9 @@ impl TableCommon {
         {
             if let Some(row) = self.read_row(store, handle, &RowDecodeContext::for_write(ctx))? {
                 // Go removes the `DeletableCols` row.
-                let row = self.delete_write_row(store, handle, &row, ctx)?.unwrap_or(row);
+                let row = self
+                    .delete_write_row(store, handle, &row, ctx)?
+                    .unwrap_or(row);
                 self.delete_index_entries(store, &row, handle, physical_id, &ctx.session_zone())?;
                 removed_row = Some(row);
             }
@@ -4916,9 +5056,19 @@ impl TableCommon {
             self.double_write_remove(store, physical_id, row, handle, ctx)?;
         }
         mutation_checker::inject_mutation_error(physical_id, store, sh)?;
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/table/tables/duringTableCommonRemoveRecord", &mut self.meta.clone());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/table/tables/duringTableCommonRemoveRecord",
+            &mut self.meta.clone(),
+        );
         if ctx.enable_mutation_checker() {
-            self.check_data_consistency(&*store, &ctx.session_zone(), physical_id, None, removed_row.as_deref(), sh)?;
+            self.check_data_consistency(
+                &*store,
+                &ctx.session_zone(),
+                physical_id,
+                None,
+                removed_row.as_deref(),
+                sh,
+            )?;
         }
         ctx.update_delta_for_table(physical_id, -1, 1);
         Ok(())
@@ -4935,7 +5085,9 @@ impl TableCommon {
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
         self.txn_ctx_add_cached_table(ctx, false)?;
-        self.with_txn_staging(store, ctx, |table, store| table.delete_old_row_in(store, handle, old_row, ctx))
+        self.with_txn_staging(store, ctx, |table, store| {
+            table.delete_old_row_in(store, handle, old_row, ctx)
+        })
     }
 
     fn delete_old_row_in(
@@ -4980,7 +5132,10 @@ impl TableCommon {
             .map_err(KvTableError::from)?;
         self.double_write_remove(store, physical_id, old_row, handle, ctx)?;
         mutation_checker::inject_mutation_error(physical_id, store, sh)?;
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/table/tables/duringTableCommonRemoveRecord", &mut self.meta.clone());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/table/tables/duringTableCommonRemoveRecord",
+            &mut self.meta.clone(),
+        );
         if ctx.enable_mutation_checker() {
             self.check_data_consistency(&*store, &zone, physical_id, None, Some(old_row), sh)?;
         }
@@ -5024,7 +5179,10 @@ fn batch_check_key_text(values: impl Iterator<Item = impl std::borrow::Borrow<Da
                 return datum_text(value);
             };
             if trim_zeros {
-                let kept = bytes.iter().rposition(|byte| *byte != 0).map_or(0, |last| last + 1);
+                let kept = bytes
+                    .iter()
+                    .rposition(|byte| *byte != 0)
+                    .map_or(0, |last| last + 1);
                 bytes = if kept == 0 { &[0] } else { &bytes[..kept] };
             }
             fmt_non_ascii_printable_char_to_hex(bytes)
@@ -5086,7 +5244,10 @@ fn primary_duplicate_hint(
             TableHandle::Common(_) => unreachable!("a heap table has an integer handle"),
         }
     };
-    (Cow::Owned(value), Cow::Owned(table.qualified_key("PRIMARY")))
+    (
+        Cow::Owned(value),
+        Cow::Owned(table.qualified_key("PRIMARY")),
+    )
 }
 
 fn clustered_key_text(table: &TableCommon, row: &[Datum]) -> String {
@@ -5097,7 +5258,8 @@ fn clustered_key_text(table: &TableCommon, row: &[Datum]) -> String {
     } else {
         &table.common_handle_offsets
     };
-    offsets.iter()
+    offsets
+        .iter()
         .enumerate()
         .map(|(position, offset)| {
             let Some(value) = row.get(*offset) else {
@@ -5270,7 +5432,11 @@ pub fn hypo_table(
     table: &TableCommon,
 ) -> Option<TableCommon> {
     let (info, _) = hypo.table_info_for(database, &table.meta().read());
-    crate::table_from_meta::table_from_meta(&info?, &crate::table_from_meta::AutoIdSource::Unavailable).ok()
+    crate::table_from_meta::table_from_meta(
+        &info?,
+        &crate::table_from_meta::AutoIdSource::Unavailable,
+    )
+    .ok()
 }
 
 /// `hypo`'s indexes for `table` (Go `GetHypoIndexTableInfo`'s indexes)
@@ -5285,12 +5451,18 @@ pub fn hypo_kv_indexes(
 ) -> Vec<Index> {
     let (info, indexes) = hypo.table_info_for(database, &table.meta().read());
     let hypo_table = info.and_then(|info| {
-        crate::table_from_meta::table_from_meta(&info, &crate::table_from_meta::AutoIdSource::Unavailable).ok()
+        crate::table_from_meta::table_from_meta(
+            &info,
+            &crate::table_from_meta::AutoIdSource::Unavailable,
+        )
+        .ok()
     });
     let columns = hypo_table.as_ref().unwrap_or(table).deletable_columns();
     indexes
         .into_iter()
-        .filter_map(|index| crate::table_from_meta::kv_index(&tidb_model::GoShared::new(index), columns).ok())
+        .filter_map(|index| {
+            crate::table_from_meta::kv_index(&tidb_model::GoShared::new(index), columns).ok()
+        })
         .collect()
 }
 
@@ -5318,7 +5490,10 @@ fn sync_fixture_generation(
 /// forces wrong on a client connection ("Assert the key doesn't exist while
 /// it actually exists").
 fn remove_record_assertion(ctx: &dyn tidb_exprctx::Columns) -> tidb_kv::AssertionOp {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/removeRecordForceAssertNotExist").is_some()
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/table/tables/removeRecordForceAssertNotExist",
+    )
+    .is_some()
         && ctx.connection_id().is_some_and(|id| id != 0)
     {
         tidb_kv::AssertionOp::AssertNotExist

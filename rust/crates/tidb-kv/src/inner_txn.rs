@@ -354,7 +354,9 @@ mod tests {
 
     /// Go `oracle.GoTimeToTS`: physical milliseconds in the high bits.
     fn go_time_to_ts(unix_millis: u64) -> u64 {
-        tikv_client::oracle::go_time_to_ts(std::time::UNIX_EPOCH + std::time::Duration::from_millis(unix_millis))
+        tikv_client::oracle::go_time_to_ts(
+            std::time::UNIX_EPOCH + std::time::Duration::from_millis(unix_millis),
+        )
     }
 
     /// Go `oracle.GoTimeToLowerLimitStartTS`.

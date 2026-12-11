@@ -22,12 +22,12 @@
 //! `ExchangeType: PassThrough` on the sender
 //! (`physical_exchange_sender.go:107`).
 
+use tidb_kv::store_type::StoreType;
+use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 use tidb_planner_core_operator_physicalop::{
     BasePhysicalPlan, ExchangeType, PhysicalExchangeSender, PhysicalPlan, PhysicalTableReader,
     PhysicalTableScan,
 };
-use tidb_kv::store_type::StoreType;
-use tidb_planner_core_operator_physicalop::physical_table_reader::ReadReqType;
 
 fn mpp_reader_over_sender(sender_id: i32) -> PhysicalTableReader {
     let scan_base = BasePhysicalPlan::with_id(8, "TableScan", 0);
@@ -76,15 +76,24 @@ fn passthrough_sender_explain_matches_go() {
     let Some(PhysicalPlan::ExchangeSender(sender)) = reader.table_plan.as_deref() else {
         panic!("the sender hangs off TablePlan");
     };
-    assert_eq!(sender.explain_info(&tidb_exprctx::NoColumns, false), "ExchangeType: PassThrough");
-    assert_eq!(sender.explain_info(&tidb_exprctx::NoColumns, true), "ExchangeType: PassThrough");
+    assert_eq!(
+        sender.explain_info(&tidb_exprctx::NoColumns, false),
+        "ExchangeType: PassThrough"
+    );
+    assert_eq!(
+        sender.explain_info(&tidb_exprctx::NoColumns, true),
+        "ExchangeType: PassThrough"
+    );
 }
 
 #[test]
 fn cop_reader_explain_stays_plain() {
     let mut reader = mpp_reader_over_sender(9);
     reader.read_req_type = ReadReqType::Cop;
-    assert_eq!(reader.explain_info(false, tidb_kv::MppVersion::NEWEST), "data:ExchangeSender_9");
+    assert_eq!(
+        reader.explain_info(false, tidb_kv::MppVersion::NEWEST),
+        "data:ExchangeSender_9"
+    );
 }
 
 #[test]
@@ -93,9 +102,7 @@ fn hash_sender_explain_lists_hash_columns_like_go() {
     // `, Hash Cols: ` plus `ExplainColumnList`.
     let mut sender = PhysicalExchangeSender::default();
     sender.exchange_type = ExchangeType::Hash;
-    sender.hash_cols = vec![tidb_planner_property::MppPartitionColumn::new(
-        7, -1,
-    )];
+    sender.hash_cols = vec![tidb_planner_property::MppPartitionColumn::new(7, -1)];
     let rendered = sender.explain_info(&tidb_exprctx::NoColumns, false);
     assert!(rendered.starts_with("ExchangeType: HashPartition, Hash Cols: "));
 }

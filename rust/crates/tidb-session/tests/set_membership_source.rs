@@ -15,7 +15,13 @@ fn membership_positions() {
         "i:2"
     );
     // A missing member answers 0.
-    assert_eq!(try_sql(&mut session, "select field('z', 'a', 'b', 'c')"), "i:0");
+    assert_eq!(
+        try_sql(&mut session, "select field('z', 'a', 'b', 'c')"),
+        "i:0"
+    );
     assert_eq!(try_sql(&mut session, "select elt(2, 'a', 'b')"), "s:b");
-    assert_eq!(try_sql(&mut session, "select find_in_set('b', 'a,b,c')"), "i:2");
+    assert_eq!(
+        try_sql(&mut session, "select find_in_set('b', 'a,b,c')"),
+        "i:2"
+    );
 }

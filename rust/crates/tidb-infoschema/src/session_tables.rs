@@ -25,7 +25,11 @@ pub type SessionTables = Vec<(String, String, TableCommon)>;
 
 /// Where `schema.name` is in `tables`; the lookup lowercases both names.
 #[must_use]
-pub fn position(tables: &[(String, String, TableCommon)], schema: &str, name: &str) -> Option<usize> {
+pub fn position(
+    tables: &[(String, String, TableCommon)],
+    schema: &str,
+    name: &str,
+) -> Option<usize> {
     let (schema, name) = (go_to_lower(schema), go_to_lower(name));
     tables
         .iter()

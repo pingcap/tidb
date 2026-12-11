@@ -1,9 +1,9 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 
-use super::{ScalarFunction, vec_eval};
-use crate::{Columns, EvalError, builtin_ext::misc};
+use super::{vec_eval, ScalarFunction};
+use crate::{builtin_ext::misc, Columns, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};
-use tidb_datatype::{EvalType, MYDECIMAL_STRUCT_SIZE, MyDecimal};
+use tidb_datatype::{EvalType, MyDecimal, MYDECIMAL_STRUCT_SIZE};
 
 pub(super) fn version(
     function: &ScalarFunction,
@@ -54,11 +54,11 @@ fn decimal_micros(micros: i64) -> [u8; MYDECIMAL_STRUCT_SIZE] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NoColumns;
     use crate::column::Column as ExpressionColumn;
     use crate::evaluator::EvaluatorSuite;
     use crate::expression::Expression;
     use crate::new_function::new_function_base;
+    use crate::NoColumns;
     use tidb_datatype::{FieldType, FieldTypeCode};
 
     #[test]

@@ -137,10 +137,13 @@ impl QBHintHandler {
     /// targets) belong to block 0.
     fn record_block_table(&mut self, db_name: Option<&str>, name: &str) {
         let offset = self.offset_stack.last().copied().unwrap_or(0);
-        self.block_tables.entry(offset).or_default().push(BlockTable {
-            db_name: tidb_mysql::to_lowercase(db_name.unwrap_or_default()),
-            name: tidb_mysql::to_lowercase(name),
-        });
+        self.block_tables
+            .entry(offset)
+            .or_default()
+            .push(BlockTable {
+                db_name: tidb_mysql::to_lowercase(db_name.unwrap_or_default()),
+                name: tidb_mysql::to_lowercase(name),
+            });
     }
 
     /// Go `resolveHintDBName`: the database of a hint table name written

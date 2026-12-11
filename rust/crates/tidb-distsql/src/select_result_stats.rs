@@ -450,8 +450,14 @@ pub fn record_execution_summaries_for_tiflash_tasks(
             && detail.num_produced_rows.is_some()
             && detail.num_iterations.is_some()
         {
-            recorded_plan_ids.insert(runtime_stats_coll.record_one_cop_task(-1, store_type, detail));
+            recorded_plan_ids
+                .insert(runtime_stats_coll.record_one_cop_task(-1, store_type, detail));
         }
     }
-    fill_dummy_summaries_for_tiflash_tasks(runtime_stats_coll, store_type, all_plan_ids, &recorded_plan_ids);
+    fill_dummy_summaries_for_tiflash_tasks(
+        runtime_stats_coll,
+        store_type,
+        all_plan_ids,
+        &recorded_plan_ids,
+    );
 }

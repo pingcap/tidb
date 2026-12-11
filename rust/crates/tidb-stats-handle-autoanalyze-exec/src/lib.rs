@@ -29,13 +29,13 @@ use prometheus::{CounterVec, Opts};
 use tidb_datatype::Datum;
 use tidb_log::{Field, Value};
 use tidb_resolve::ResultFieldRef;
+use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::{
-    get_analyze_snapshot_option, exec_option_analyze_ver2, exec_option_use_cur_session,
-    get_partition_prune_mode_option, exec_option_with_sys_proc_track, OptionFuncAlias, SqlExecError,
+    exec_option_analyze_ver2, exec_option_use_cur_session, exec_option_with_sys_proc_track,
+    get_analyze_snapshot_option, get_partition_prune_mode_option, OptionFuncAlias, SqlExecError,
     TrackSysProc, UnTrackSysProc,
 };
 use tidb_stats_handle_util::{AutoAnalyzeProcIdGenerator, AutoAnalyzeTracker, STATS_CONTEXT};
-use tidb_sqlescape::SqlArg;
 
 const FULL_DAY_TIME_FORMAT: &str = "%H:%M %z";
 
@@ -348,8 +348,8 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
+    use tidb_charset::Collation;
     use tidb_datatype::StringDatum;
-use tidb_charset::Collation;
     use tidb_sqlexec::{
         exec_option, ExecutionContext, RecordSet, RestrictedSqlExecutor, SqlExecutor, TrackProc,
     };

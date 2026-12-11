@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! The session side of `tidb_executor::record_set`: opening a statement's
 //! record set and the session primitives it finishes through.
 
@@ -87,7 +86,6 @@ impl tidb_executor::record_set::RecordSetSession for Session {
     fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
         Session::add_write_sql_resp_duration(self, duration);
     }
-
 
     fn observe_execute_duration(seconds: f64, internal: bool) {
         tidb_metrics::session::observe_execute_duration(seconds, internal);

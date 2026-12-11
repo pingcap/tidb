@@ -104,7 +104,8 @@ impl TableCommon {
     /// Uses the expression package's own source-shaped memory accounting.
     pub fn cache_runtime_memory_usage(&self) -> usize {
         let mut bytes = size_of::<Self>() + 4 * (size_of::<Vec<usize>>() + 2 * size_of::<usize>());
-        bytes += vec_bytes(&self.public_columns) + self.public_columns.iter().map(column).sum::<usize>();
+        bytes +=
+            vec_bytes(&self.public_columns) + self.public_columns.iter().map(column).sum::<usize>();
         bytes += vec_bytes(&self.indexes)
             + self
                 .indexes

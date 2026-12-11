@@ -21,9 +21,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::RawValue;
+use tidb_context::SqlWarn;
 use tidb_datatype::{Datum, FieldType};
 use tidb_model::index::IndexInfo;
-use tidb_context::SqlWarn;
 
 /// Go `SessionStateType`: the type of a session state the connection
 /// layer (not the session) owns.
@@ -40,7 +40,11 @@ pub enum SessionStateType {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparedStmtInfo {
     /// The SQL PREPARE name; empty for a binary protocol statement.
-    #[serde(default, deserialize_with = "null_default", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub name: String,
     /// The statement text.
     #[serde(rename = "text", default, deserialize_with = "null_default")]
@@ -77,10 +81,18 @@ pub struct QueryInfo {
     #[serde(default, deserialize_with = "null_default")]
     pub for_update_ts: u64,
     /// The statement's read and write RU.
-    #[serde(default, deserialize_with = "null_default", serialize_with = "serialize_go_float")]
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        serialize_with = "serialize_go_float"
+    )]
     pub ru_consumption: f64,
     /// Go `RUV2Consumption`: the statement's RU v2 total.
-    #[serde(default, deserialize_with = "null_default", serialize_with = "serialize_go_float")]
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        serialize_with = "serialize_go_float"
+    )]
     pub ru_v2_consumption: f64,
     /// The statement's error, `err.Error()`.
     #[serde(
@@ -106,7 +118,8 @@ pub struct LastDDLInfo {
 
 /// Go `SessionStates.HypoIndexes`: hypothetical indexes by schema, table and
 /// index name.
-pub type HypoIndexMap = BTreeMap<String, BTreeMap<String, BTreeMap<String, tidb_model::HypoIndexInfo>>>;
+pub type HypoIndexMap =
+    BTreeMap<String, BTreeMap<String, BTreeMap<String, tidb_model::HypoIndexInfo>>>;
 
 /// Go `SessionStates.HypoTiFlashReplicas`, a `map[string]map[string]struct{}`.
 pub type HypoTiFlashReplicaMap = BTreeMap<String, BTreeMap<String, Empty>>;
@@ -182,7 +195,12 @@ pub struct SessionStates {
     )]
     pub prepared_stmt_id: u32,
     /// The server status flags.
-    #[serde(rename = "status", default, deserialize_with = "null_default", skip_serializing_if = "is_zero_u32")]
+    #[serde(
+        rename = "status",
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "is_zero_u32"
+    )]
     pub status: u32,
     /// The current database.
     #[serde(
@@ -201,7 +219,11 @@ pub struct SessionStates {
     )]
     pub last_txn_info: String,
     /// The last query's info, `@@tidb_last_query_info`.
-    #[serde(rename = "query-info", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "query-info",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub last_query_info: Option<QueryInfo>,
     /// The last DDL's info, `@@tidb_last_ddl_info`.
     #[serde(rename = "ddl-info", default, skip_serializing_if = "Option::is_none")]
@@ -318,13 +340,18 @@ where
 }
 
 /// Go `encoding/json`'s `[]byte`: standard base64.
-pub(crate) fn serialize_go_bytes<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn serialize_go_bytes<S: Serializer>(
+    bytes: &[u8],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     use base64::Engine as _;
     serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 /// Go `encoding/json`'s `[]byte`: standard base64, `null` for none.
-pub(crate) fn deserialize_go_bytes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+pub(crate) fn deserialize_go_bytes<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<u8>, D::Error> {
     use base64::Engine as _;
     let Some(text) = Option::<String>::deserialize(deserializer)? else {
         return Ok(Vec::new());
@@ -363,7 +390,10 @@ mod tests {
 
     #[test]
     fn decodes_null_and_absent_fields_as_go_zero_values() {
-        assert!(decode_session_states("null").unwrap().system_vars.is_empty());
+        assert!(decode_session_states("null")
+            .unwrap()
+            .system_vars
+            .is_empty());
         let states = decode_session_states(
             r#"{"status": null, "current-db": "d", "prepared-stmts": {"3": {"text": "select ?", "db": null, "types": "CAA="}}, "unknown": 1}"#,
         )
@@ -383,7 +413,11 @@ mod tests {
 
     #[test]
     fn refuses_a_field_of_another_type_than_gos() {
-        for text in [r#"{"status": "x"}"#, r#"{"status": -1}"#, r#"{"found-rows": 1.5}"#] {
+        for text in [
+            r#"{"status": "x"}"#,
+            r#"{"status": -1}"#,
+            r#"{"found-rows": 1.5}"#,
+        ] {
             assert!(decode_session_states(text).is_err(), "{text}");
         }
     }

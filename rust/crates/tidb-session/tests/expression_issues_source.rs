@@ -28,9 +28,12 @@ fn test_issue_27831() {
     tk.must_exec("drop table if exists t");
     tk.must_exec("create table t(a enum(\"a\", \"b\"), b enum(\"a\", \"b\"), c bool)");
     tk.must_exec("insert into t values(\"a\", \"a\", 1)");
-    tk.must_query("select * from t t1 right join t t2 on t1.a=t2.b and t1.a= t2.c").check(["a a 1 a a 1"]);
+    tk.must_query("select * from t t1 right join t t2 on t1.a=t2.b and t1.a= t2.c")
+        .check(["a a 1 a a 1"]);
     tk.must_exec("drop table if exists t");
-    tk.must_exec("create table t(a enum(\"a\", \"b\"), b enum(\"a\", \"b\"), c bool, d int, index idx(d))");
+    tk.must_exec(
+        "create table t(a enum(\"a\", \"b\"), b enum(\"a\", \"b\"), c bool, d int, index idx(d))",
+    );
     tk.must_exec("insert into t values(\"a\", \"a\", 1, 1)");
     tk.must_query("select /*+ inl_hash_join(t1) */  * from t t1 right join t t2 on t1.a=t2.b and t1.a= t2.c and t1.d=t2.d")
         .check(["a a 1 1 a a 1 1"]);
@@ -53,16 +56,18 @@ fn test_coalesce_datetime_takes_the_result_fsp() {
     tk.must_exec("insert into t values('12:12:00', null, '12:12:02.123', '12:12:03.123456', '20221212', '2020/12/10 12:12:10', null, '2020/12/12 12:12:12.123', '2020/12/13 12:12:13.123456')");
     tk.must_exec("insert into t values('12:12:00', '12:12:01.1', null, '12:12:03.123456', '20221212', '2020/12/10 12:12:10', '2020/12/11 12:12:11.1', null, '2020/12/13 12:12:13.123456')");
     tk.must_exec("insert into t values('12:12:00', '12:12:01.1', '12:12:02.123', null, '20221212', '2020/12/10 12:12:10', '2020/12/11 12:12:11.1', '2020/12/12 12:12:12.123', null)");
-    tk.must_query("select coalesce(null, dt_fsp0, dt_fsp1, dt_fsp3, dt_fsp6) from t").check([
-        "2020-12-11 12:12:11.100000",
-        "2020-12-10 12:12:10.000000",
-        "2020-12-10 12:12:10.000000",
-        "2020-12-10 12:12:10.000000",
-    ]);
-    tk.must_query("select coalesce(dt_fsp0, dt_fsp1, dt_fsp3) from t").check([
-        "2020-12-11 12:12:11.100",
-        "2020-12-10 12:12:10.000",
-        "2020-12-10 12:12:10.000",
-        "2020-12-10 12:12:10.000",
-    ]);
+    tk.must_query("select coalesce(null, dt_fsp0, dt_fsp1, dt_fsp3, dt_fsp6) from t")
+        .check([
+            "2020-12-11 12:12:11.100000",
+            "2020-12-10 12:12:10.000000",
+            "2020-12-10 12:12:10.000000",
+            "2020-12-10 12:12:10.000000",
+        ]);
+    tk.must_query("select coalesce(dt_fsp0, dt_fsp1, dt_fsp3) from t")
+        .check([
+            "2020-12-11 12:12:11.100",
+            "2020-12-10 12:12:10.000",
+            "2020-12-10 12:12:10.000",
+            "2020-12-10 12:12:10.000",
+        ]);
 }

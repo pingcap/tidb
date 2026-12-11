@@ -49,7 +49,11 @@ fn maxlen(lhs_flen: i64, rhs_flen: i64) -> i64 {
 }
 
 /// Go `setFlenFromArgs`.
-fn set_flen_from_args(eval_type: EvalType, result_field_type: &mut FieldType, arg_tps: &[FieldType]) {
+fn set_flen_from_args(
+    eval_type: EvalType,
+    result_field_type: &mut FieldType,
+    arg_tps: &[FieldType],
+) {
     if eval_type == EvalType::Decimal || eval_type == EvalType::Int {
         let mut max_arg_flen = 0;
         for arg_tp in arg_tps {
@@ -162,7 +166,11 @@ fn add_collate_and_charset_and_flag_from_args(
     };
     match func_name {
         "if" | "ifnull" | "lead" | "lag" => {
-            assert_eq!(args.len(), 2, "unexpected length of args for if/ifnull/lead/lag");
+            assert_eq!(
+                args.len(),
+                2,
+                "unexpected length of args for if/ifnull/lead/lag"
+            );
             let (lhs, rhs) = (type_of(&args[0]), type_of(&args[1]));
             if is_non_binary_str(&lhs) && !is_binary_str(&rhs) {
                 derive(result_field_type)?;
@@ -187,9 +195,11 @@ fn add_collate_and_charset_and_flag_from_args(
         "case" => {
             assert!(!args.is_empty(), "unexpected length 0 of args for casewhen");
             derive(result_field_type)?;
-            if args.iter().map(type_of).any(|tp| {
-                tp.has_flag(FieldTypeFlags::BINARY) || !is_non_binary_str(&tp)
-            }) {
+            if args
+                .iter()
+                .map(type_of)
+                .any(|tp| tp.has_flag(FieldTypeFlags::BINARY) || !is_non_binary_str(&tp))
+            {
                 result_field_type.add_flags(FieldTypeFlags::BINARY);
             }
         }
@@ -283,7 +293,10 @@ pub fn infer_type_4_control_funcs(
         result_field_type.set_decimal(UNSPECIFIED_LENGTH);
     }
     // Fix the type for enum and set.
-    if matches!(result_field_type.code(), FieldTypeCode::Enum | FieldTypeCode::Set) {
+    if matches!(
+        result_field_type.code(),
+        FieldTypeCode::Enum | FieldTypeCode::Set
+    ) {
         match result_eval_type {
             EvalType::Int => result_field_type.set_code(FieldTypeCode::LongLong),
             EvalType::String => result_field_type.set_code(FieldTypeCode::Varchar),
@@ -318,7 +331,8 @@ impl FunctionClass for CaseWhenFunctionClass {
 
         let mut arg_tps = Vec::with_capacity(l);
         for i in (0..l - 1).step_by(2) {
-            let condition = std::mem::replace(&mut args[i], Expression::Constant(Default::default()));
+            let condition =
+                std::mem::replace(&mut args[i], Expression::Constant(Default::default()));
             args[i] = wrap_with_is_true(ctx, true, condition, false)?;
             arg_tps.push(type_of(&args[i]));
             arg_tps.push(field_tp.clone());
@@ -346,7 +360,9 @@ impl FunctionClass for CaseWhenFunctionClass {
             EvalType::Json => ScalarFuncSig::CaseWhenJson,
             // Go sets no pb code for `builtinCaseWhenVectorFloat32Sig`.
             EvalType::VectorFloat32 => {
-                bf.kernel = Some(crate::scalar_function::Kernel::Case(EvalType::VectorFloat32));
+                bf.kernel = Some(crate::scalar_function::Kernel::Case(
+                    EvalType::VectorFloat32,
+                ));
                 ScalarFuncSig::Unspecified
             }
         };
@@ -424,8 +440,9 @@ impl FunctionClass for IfNullFunctionClass {
                 // Go sets no pb code for `builtinIfNullVectorFloat32Sig`.
                 EvalType::VectorFloat32 => ScalarFuncSig::Unspecified,
             },
-            kernel: (eval_tps == EvalType::VectorFloat32)
-                .then_some(crate::scalar_function::Kernel::IfNull(EvalType::VectorFloat32)),
+            kernel: (eval_tps == EvalType::VectorFloat32).then_some(
+                crate::scalar_function::Kernel::IfNull(EvalType::VectorFloat32),
+            ),
             ..bf
         })
     }

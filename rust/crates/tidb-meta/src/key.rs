@@ -157,7 +157,11 @@ fn parse_go_atoi(value: &[u8], traced: bool) -> Result<i64> {
         return Err(range_error());
     }
     let magnitude = magnitude as i64;
-    Ok(if negative { magnitude.wrapping_neg() } else { magnitude })
+    Ok(if negative {
+        magnitude.wrapping_neg()
+    } else {
+        magnitude
+    })
 }
 
 fn parse_source_key(

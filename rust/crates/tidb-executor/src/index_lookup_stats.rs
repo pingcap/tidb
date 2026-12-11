@@ -23,11 +23,11 @@ use std::time::{Duration, Instant};
 
 use tidb_model::go_duration::format_go_duration;
 
+use tidb_execdetails::runtime_stats::ExecutorRuntimeStats;
+use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
 use tidb_execdetails::{
     format_duration, RuntimeStats, TP_INDEX_LOOK_UP_RUN_TIME_STATS, TP_INDEX_MERGE_RUN_TIME_STATS,
 };
-use tidb_execdetails::runtime_stats::ExecutorRuntimeStats;
-use tidb_execdetails::runtime_stats::ExecutorRuntimeStatsSource;
 
 fn nanos(duration: Duration) -> i64 {
     i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
@@ -492,21 +492,32 @@ mod tests {
     #[test]
     fn test_index_look_up_adaptive_limit_runtime_stats() {
         let stats = IndexLookUpRunTimeStatsSnapshot {
-            adaptive_limit_snapshot: Some(tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitSnapshot {
-                lookup_handles: 32,
-                lookup_rows: 4,
-                lookup_outstanding_at_stop: 8,
-                lookup_admission_blocked: Duration::from_secs(1),
-                ..Default::default()
-            }),
+            adaptive_limit_snapshot: Some(
+                tidb_executor_internal_exec::adaptive_limit_controller::AdaptiveLimitSnapshot {
+                    lookup_handles: 32,
+                    lookup_rows: 4,
+                    lookup_outstanding_at_stop: 8,
+                    lookup_admission_blocked: Duration::from_secs(1),
+                    ..Default::default()
+                },
+            ),
             ..Default::default()
         };
-        assert!(stats.string().contains("adaptive:{lookup:32/4, outstanding:8, blocked:1s}"), "{}", stats.string());
+        assert!(
+            stats
+                .string()
+                .contains("adaptive:{lookup:32/4, outstanding:8, blocked:1s}"),
+            "{}",
+            stats.string()
+        );
         let clone = stats.clone_box();
         assert_eq!(clone.string(), stats.string());
         let mut stats = stats;
         stats.merge(clone.as_ref());
-        assert_eq!(stats.string(), "adaptive:{lookup:32/4, outstanding:8, blocked:1s}");
+        assert_eq!(
+            stats.string(),
+            "adaptive:{lookup:32/4, outstanding:8, blocked:1s}"
+        );
     }
 
     /// Go's `index_task: {total_time: 495.6µs, fetch_handle: 491.2µs, build:

@@ -141,17 +141,20 @@ fn estimate_cols_ndv_with_matched_len_blends_by_group_skew_ratio() {
     assert_ne!(conservative_disabled.0, exponential_enabled.0);
     assert!(exponential_enabled.0 > conservative_disabled.0);
 
-    let blended = estimate_cols_ndv_with_matched_len(&[1, 2], &stats.column_ndvs, stats.row_count, &[], 0.5);
+    let blended =
+        estimate_cols_ndv_with_matched_len(&[1, 2], &stats.column_ndvs, stats.row_count, &[], 0.5);
     let expected_blended = 1000.0 + (expected_exponential - 1000.0) * 0.5;
     assert!((blended.0 - expected_blended).abs() <= 0.1);
     assert!(blended.0 > conservative_disabled.0);
     assert!(blended.0 < exponential_enabled.0);
 
     // Additional pairs under exponential backoff (ndv_test.go:202-214).
-    let ac = estimate_cols_ndv_with_matched_len(&[1, 3], &stats.column_ndvs, stats.row_count, &[], 1.0);
+    let ac =
+        estimate_cols_ndv_with_matched_len(&[1, 3], &stats.column_ndvs, stats.row_count, &[], 1.0);
     assert!((ac.0 - 1000.0 * 10_f64.sqrt()).abs() <= 0.1);
     assert_eq!(ac.1, 1);
-    let bc = estimate_cols_ndv_with_matched_len(&[2, 3], &stats.column_ndvs, stats.row_count, &[], 1.0);
+    let bc =
+        estimate_cols_ndv_with_matched_len(&[2, 3], &stats.column_ndvs, stats.row_count, &[], 1.0);
     assert!((bc.0 - 500.0 * 10_f64.sqrt()).abs() <= 0.1);
     assert_eq!(bc.1, 1);
 

@@ -16,10 +16,18 @@
 
 use std::collections::BTreeMap;
 
-use tidb_codec::{decode_one, encode_int, encode_value};
-use tidb_rowcodec::{calculate_raw_checksum, decode_row_to_datums, decode_row_to_map, decode_row_to_old_bytes, encode_raw_row, encode_raw_uint, encode_row, encode_row_with_checksum, is_new_format, is_row_key, remove_keyspace_prefix, ColumnInfo, DatumColumn, DecodeRowOptions, Handle, RawRowColumn, RowChecksumPolicy, RowData, RowLayout, RowPackageError};
-use tidb_datatype::{BinaryJSON, BinaryLiteral, BinaryLiteralWidth, CoreTime, Datum, Decimal, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType, VectorFloat32};
 use tidb_charset::Collation;
+use tidb_codec::{decode_one, encode_int, encode_value};
+use tidb_datatype::{
+    BinaryJSON, BinaryLiteral, BinaryLiteralWidth, CoreTime, Datum, Decimal, FieldType,
+    FieldTypeCode, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType, VectorFloat32,
+};
+use tidb_rowcodec::{
+    calculate_raw_checksum, decode_row_to_datums, decode_row_to_map, decode_row_to_old_bytes,
+    encode_raw_row, encode_raw_uint, encode_row, encode_row_with_checksum, is_new_format,
+    is_row_key, remove_keyspace_prefix, ColumnInfo, DatumColumn, DecodeRowOptions, Handle,
+    RawRowColumn, RowChecksumPolicy, RowData, RowLayout, RowPackageError,
+};
 
 fn field(code: FieldTypeCode) -> FieldType {
     FieldType::new(code)
@@ -152,13 +160,7 @@ fn encoder_uses_go_column_count_and_multi_error_semantics() {
     );
     assert_eq!(buffer, [0xaa]);
 
-    encode_row(
-        None,
-        &[1],
-        &[Datum::Int(2), Datum::Int(3)],
-        &mut buffer,
-    )
-    .unwrap();
+    encode_row(None, &[1], &[Datum::Int(2), Datum::Int(3)], &mut buffer).unwrap();
     let mut decoded = BTreeMap::new();
     decode_row_to_map(
         &buffer[1..],
@@ -249,10 +251,7 @@ fn test_decode_decimal_fsp_not_match() {
     );
     let mut decoded_map = BTreeMap::new();
     decode_row_to_map(&encoded, &columns, None, &mut decoded_map).unwrap();
-    assert_eq!(
-        decoded_map[&1].as_decimal().unwrap().to_string(),
-        "11.9900"
-    );
+    assert_eq!(decoded_map[&1].as_decimal().unwrap().to_string(), "11.9900");
 }
 
 /// Source: `decoder.go::decodeColDatum` and `decodeColToChunk` call
@@ -542,7 +541,11 @@ fn typed_row_promotes_offsets_after_encoding_without_reordering_ids() {
     encode_row(
         None,
         &[-2, -1, 1],
-        &[Datum::Int(i64::MAX), Datum::Null, Datum::Bytes(bytes.clone())],
+        &[
+            Datum::Int(i64::MAX),
+            Datum::Null,
+            Datum::Bytes(bytes.clone()),
+        ],
         &mut buffer,
     )
     .unwrap();
@@ -631,7 +634,11 @@ fn test_column_encode() {
         FieldTypeCode::MediumBlob,
         FieldTypeCode::TinyBlob,
     ] {
-        assert_encoding(field_type, Datum::new_bytes_datum(b"foo"), length_value(b"foo"));
+        assert_encoding(
+            field_type,
+            Datum::new_bytes_datum(b"foo"),
+            length_value(b"foo"),
+        );
         assert_encoding(field_type, Datum::new_bytes_datum(b""), length_value(b""));
     }
 
@@ -743,9 +750,8 @@ fn test_column_encode() {
         (FieldTypeCode::NewDate, "newdate", "types.Time"),
         (FieldTypeCode::NewDecimal, "decimal", "*types.MyDecimal"),
     ] {
-        let error =
-            append_datum_for_checksum(None, &mut Vec::new(), &Datum::Int(1), field_type)
-                .unwrap_err();
+        let error = append_datum_for_checksum(None, &mut Vec::new(), &Datum::Int(1), field_type)
+            .unwrap_err();
         assert_eq!(
             error.to_string(),
             format!(
@@ -754,8 +760,8 @@ fn test_column_encode() {
         );
     }
     for code in [FieldTypeCode::Unspecified, FieldTypeCode::Unknown(42)] {
-        let error = append_datum_for_checksum(None, &mut Vec::new(), &Datum::Int(1), code)
-            .unwrap_err();
+        let error =
+            append_datum_for_checksum(None, &mut Vec::new(), &Datum::Int(1), code).unwrap_err();
         assert_eq!(error.to_string(), "invalid type for checksum");
     }
 
@@ -1000,13 +1006,7 @@ fn test_encode_decode_row_with_checksum() {
     )
     .unwrap();
     let mut decoded = BTreeMap::new();
-    decode_row_to_map(
-        row,
-        &[column(1, FieldTypeCode::String)],
-        None,
-        &mut decoded,
-    )
-    .unwrap();
+    decode_row_to_map(row, &[column(1, FieldTypeCode::String)], None, &mut decoded).unwrap();
     assert_eq!(decoded[&1].as_raw_bytes(), Some(&b"baaa"[..]));
     let (layout, _) = RowLayout::parse(row).unwrap();
     let mut expected = crc32fast::Hasher::new();
@@ -1067,7 +1067,10 @@ fn test_decode_with_commit_ts() {
     encode_row(
         None,
         &[1, 2],
-        &[Datum::new_bytes_datum(b"test1"), Datum::new_bytes_datum(b"test2")],
+        &[
+            Datum::new_bytes_datum(b"test1"),
+            Datum::new_bytes_datum(b"test2"),
+        ],
         &mut encoded,
     )
     .unwrap();
@@ -1330,9 +1333,8 @@ fn test_types_new_row_codec_full_table_with_old_format_outputs() {
             .enumerate()
             .map(|(index, &id)| (id, index))
             .collect();
-        let old =
-            decode_row_to_old_bytes(&encoded, &case_columns, &offsets, &[], None, &[], None)
-                .unwrap();
+        let old = decode_row_to_old_bytes(&encoded, &case_columns, &offsets, &[], None, &[], None)
+            .unwrap();
         assert_eq!(old.len(), case_columns.len());
         for (index, bytes) in old.iter().enumerate() {
             let (remainder, got) = decode_one(bytes).unwrap();
@@ -1502,7 +1504,10 @@ fn test_row_checksum_unordered_columns_sort_before_crc() {
     };
     let mut row = RowData {
         columns: vec![
-            make_column(3, Datum::new_collation_string_datum(b"foobar", Collation::Binary)),
+            make_column(
+                3,
+                Datum::new_collation_string_datum(b"foobar", Collation::Binary),
+            ),
             make_column(1, Datum::Null),
             make_column(4, Datum::Time(timestamp)),
             make_column(2, Datum::Int(42)),

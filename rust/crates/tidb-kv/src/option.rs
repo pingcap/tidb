@@ -214,7 +214,12 @@ impl std::fmt::Debug for RpcInterceptorOption {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_tuple("RpcInterceptorOption")
-            .field(&self.0.as_ref().map(|interceptor| interceptor.name().to_owned()))
+            .field(
+                &self
+                    .0
+                    .as_ref()
+                    .map(|interceptor| interceptor.name().to_owned()),
+            )
             .finish()
     }
 }
@@ -371,7 +376,11 @@ impl StatementKvContext {
     /// `retry.TxnStartKey`. `None` when the statement carries none of them.
     #[must_use]
     pub fn trace_context(&self) -> Option<tikv_client::trace::TraceContext> {
-        if self.caller_context.is_none() && self.ru_details.is_none() && self.exec_details.is_none() && self.txn_start_ts.is_none() {
+        if self.caller_context.is_none()
+            && self.ru_details.is_none()
+            && self.exec_details.is_none()
+            && self.txn_start_ts.is_none()
+        {
             return None;
         }
         let mut context = self.caller_context.clone().unwrap_or_default();
@@ -521,7 +530,10 @@ pub fn trace_context(ctx: &tidb_gocontext::Context) -> Option<&tikv_client::trac
 /// Go `kv.WithInternalSourceType(ctx, source)`: `ctx` carrying the internal
 /// request source among its trace values.
 #[must_use]
-pub fn with_internal_source_type(ctx: &tidb_gocontext::Context, source: &str) -> tidb_gocontext::Context {
+pub fn with_internal_source_type(
+    ctx: &tidb_gocontext::Context,
+    source: &str,
+) -> tidb_gocontext::Context {
     let trace = trace_context(ctx).cloned().unwrap_or_default();
     tidb_gocontext::Context::with_value::<TraceContextKey, _>(
         ctx,

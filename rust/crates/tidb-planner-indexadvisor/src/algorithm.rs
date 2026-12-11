@@ -18,11 +18,11 @@
 
 use std::time::Instant;
 
-use tidb_set::keyset::{KeySet, Keyed};
 use crate::model::{Column, Index, IndexSetCost, Query};
 use crate::options::AdvisorOption;
 use crate::query as qry;
 use crate::{advisor_error, Optimizer, Result};
+use tidb_set::keyset::{KeySet, Keyed};
 
 type IndexSet = KeySet<Index>;
 type QuerySet = KeySet<Query>;

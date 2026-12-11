@@ -100,8 +100,11 @@ impl ResponseRuntimeStats {
     /// total sleep and its backoffs and sleep by kind.
     pub fn collect_backoff(&mut self, bo: &tikv_client::retry::RetryBackoffer) {
         self.backoff_time = Duration::from_millis(bo.total_sleep_ms());
-        self.backoff_times =
-            bo.times_by_type().iter().map(|(kind, times)| ((*kind).to_owned(), *times)).collect();
+        self.backoff_times = bo
+            .times_by_type()
+            .iter()
+            .map(|(kind, times)| ((*kind).to_owned(), *times))
+            .collect();
         self.backoff_sleep_ns = bo
             .times_by_type()
             .keys()

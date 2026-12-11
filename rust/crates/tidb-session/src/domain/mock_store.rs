@@ -27,11 +27,11 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::domain::cluster_session_node::NodeConn;
 use crate::domain::configured_user_store::ConfiguredUserStore;
-use tidb_domain_core::node_config::{NodeConfig, NodeOptions, StatsLease};
 use crate::domain::unistore_node::{
     unistore_cluster_session_stack_from, BootstrapImage, UnistoreClusterStack,
 };
 use crate::Session;
+use tidb_domain_core::node_config::{NodeConfig, NodeOptions, StatsLease};
 
 /// Go `mockstore.NewMockStore` + `session.BootstrapSession`: one embedded
 /// store and the domain booted over it.
@@ -73,15 +73,37 @@ impl MockStoreDomain {
     }
 
     /// Go `testkit.CreateMockStoreAndDomainForKS` and its keyspace ID allocator.
-    pub fn create_for_keyspace(keyspace:&str)->Result<Arc<Self>,String> {
+    pub fn create_for_keyspace(keyspace: &str) -> Result<Arc<Self>, String> {
         assert!(tidb_config_kerneltype::is_next_gen());
-        static KEYSPACE_IDS:std::sync::atomic::AtomicU32=std::sync::atomic::AtomicU32::new(0);
-        let id=if keyspace=="SYSTEM" {0x00ff_fffe} else {KEYSPACE_IDS.fetch_add(1,Ordering::SeqCst)+1};
-        let mut config=testkit_config()?;
-        config.global_config.keyspace_name=keyspace.to_owned();
-        let users=Arc::new(ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n").map_err(|error|format!("configured user store: {error:?}"))?);
-        let meta=tikv_client::proto::keyspacepb::KeyspaceMeta {keyspace:Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(id)),name:keyspace.into(),..Default::default()};
-        let stack=super::unistore_node::unistore_cluster_session_stack_from_for_keyspace(&config,&users,None,None,None,0,Some(meta)).map_err(|error|format!("unistore stack: {error:?}"))?;
+        static KEYSPACE_IDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let id = if keyspace == "SYSTEM" {
+            0x00ff_fffe
+        } else {
+            KEYSPACE_IDS.fetch_add(1, Ordering::SeqCst) + 1
+        };
+        let mut config = testkit_config()?;
+        config.global_config.keyspace_name = keyspace.to_owned();
+        let users = Arc::new(
+            ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
+                .map_err(|error| format!("configured user store: {error:?}"))?,
+        );
+        let meta = tikv_client::proto::keyspacepb::KeyspaceMeta {
+            keyspace: Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(
+                id,
+            )),
+            name: keyspace.into(),
+            ..Default::default()
+        };
+        let stack = super::unistore_node::unistore_cluster_session_stack_from_for_keyspace(
+            &config,
+            &users,
+            None,
+            None,
+            None,
+            0,
+            Some(meta),
+        )
+        .map_err(|error| format!("unistore stack: {error:?}"))?;
         // Go's bootstrap runs `InitDistTaskLoop`. In a user keyspace that
         // only installs the DXF service task manager over the SYSTEM
         // keyspace's pool (`GetKSSessPool(SYSTEM)`, resolved through
@@ -92,11 +114,19 @@ impl MockStoreDomain {
         } else {
             None
         };
-        Ok(Arc::new(Self {stack,#[cfg(test)] users,next_connection_id:AtomicU64::new(1),_dist_task_loop:dist_task_loop}))
+        Ok(Arc::new(Self {
+            stack,
+            #[cfg(test)]
+            users,
+            next_connection_id: AtomicU64::new(1),
+            _dist_task_loop: dist_task_loop,
+        }))
     }
 
     /// Go `MockStorage`'s underlying target transaction capability.
-    pub(crate) fn transaction_opener(&self)->tidb_ddl::embedded_store::InProcessOpener {self.stack.opener.clone()}
+    pub(crate) fn transaction_opener(&self) -> tidb_ddl::embedded_store::InProcessOpener {
+        self.stack.opener.clone()
+    }
 
     /// [`Self::create`] whose node keeps its accounts in `accounts`: the
     /// store bootstraps with that table's rows and every account change on
@@ -159,9 +189,15 @@ impl MockStoreDomain {
         // The fixture's accounts, taken before the node's privilege loop
         // replaces `users`' table with the store's.
         let accounts = tidb_privilege::load::cluster_image_from_registry(&users.accounts());
-        let stack =
-            unistore_cluster_session_stack_from(&config, &users, None, None, image.as_deref(), mock_tiflash)
-            .map_err(|error| format!("unistore stack: {error:?}"))?;
+        let stack = unistore_cluster_session_stack_from(
+            &config,
+            &users,
+            None,
+            None,
+            image.as_deref(),
+            mock_tiflash,
+        )
+        .map_err(|error| format!("unistore stack: {error:?}"))?;
         // A node's accounts are its store's `mysql.user`: the fixture's are
         // made the store's own, as Go's tests run `CREATE USER`.
         super::cluster_session_node::provision_accounts(&stack.factory, &accounts)?;
@@ -303,8 +339,12 @@ fn bootstrap_image_path() -> Option<std::path::PathBuf> {
 /// shares (`Session::with_catalog(first.shared_catalog())`); Go's testkit
 /// names it by the store (`testkit.NewTestKit(t, store)`). This table turns
 /// the one into the other.
-static CATALOG_DOMAINS: Mutex<Vec<(Weak<Mutex<crate::SessionExtendedInfoSchema>>, Weak<MockStoreDomain>)>> =
-    Mutex::new(Vec::new());
+static CATALOG_DOMAINS: Mutex<
+    Vec<(
+        Weak<Mutex<crate::SessionExtendedInfoSchema>>,
+        Weak<MockStoreDomain>,
+    )>,
+> = Mutex::new(Vec::new());
 
 fn remember_catalog_domain(catalog: &crate::SharedCatalog, domain: &Arc<MockStoreDomain>) {
     let mut domains = CATALOG_DOMAINS
@@ -375,13 +415,20 @@ impl NodeConn {
     }
 
     /// Go `cluster.MockRegionManager` of this mock store.
-    pub(crate) fn mock_region_manager(&self) -> Arc<tidb_unistore_tikv::region_manager::MockRegionManager> {
+    pub(crate) fn mock_region_manager(
+        &self,
+    ) -> Arc<tidb_unistore_tikv::region_manager::MockRegionManager> {
         Arc::clone(&self.mock_store().stack.mock_region_manager)
     }
 
     /// The domain and store a GC worker over this mock store runs on (Go
     /// `gcworker.NewMockGCWorker(store)`).
-    pub(crate) fn gc_worker_parts(&self) -> (Arc<tidb_domain_core::domain::Domain>, tidb_ddl::embedded_store::InProcessOpener) {
+    pub(crate) fn gc_worker_parts(
+        &self,
+    ) -> (
+        Arc<tidb_domain_core::domain::Domain>,
+        tidb_ddl::embedded_store::InProcessOpener,
+    ) {
         let stack = &self.mock_store().stack;
         (Arc::clone(&stack.factory), stack.opener.clone())
     }
@@ -392,7 +439,9 @@ impl NodeConn {
     }
 
     /// The channel a test build's DDL sends each schema change event to.
-    pub(crate) fn stats_ddl_event_ch(&self) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
+    pub(crate) fn stats_ddl_event_ch(
+        &self,
+    ) -> crossbeam_channel::Receiver<tidb_ddl_notifier::SchemaChangeEvent> {
         self.mock_store().stack.factory.ddl_event_ch()
     }
 
@@ -419,22 +468,25 @@ impl NodeConn {
     /// columns its sessions recorded into `mysql.column_stats_usage`.
     #[cfg(test)]
     pub(crate) fn dump_col_stats_usage(&self) -> Result<(), String> {
-        self.mock_store()
-            .stack
-            .factory
-            .dump_col_stats_usage_to_kv()
+        self.mock_store().stack.factory.dump_col_stats_usage_to_kv()
     }
 
     /// removes the observer).
     #[cfg(test)]
-    pub(crate) fn set_store_send_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientSendHook>) {
+    pub(crate) fn set_store_send_hook(
+        &self,
+        hook: Option<tidb_unistore::rpc::UnistoreRPCClientSendHook>,
+    ) {
         self.mock_store().stack.rpc.set_send_hook(hook);
     }
 
     /// Go `UnistoreRPCClientResponseHook` with its failpoint on the node's
     /// embedded store (`None` removes the hook).
     #[cfg(test)]
-    pub(crate) fn set_store_response_hook(&self, hook: Option<tidb_unistore::rpc::UnistoreRPCClientResponseHook>) {
+    pub(crate) fn set_store_response_hook(
+        &self,
+        hook: Option<tidb_unistore::rpc::UnistoreRPCClientResponseHook>,
+    ) {
         self.mock_store().stack.rpc.set_response_hook(hook);
     }
 
@@ -477,8 +529,12 @@ impl NodeConn {
     fn physical_key_for_test(&self, key: &[u8]) -> Result<Vec<u8>, String> {
         match self.mock_store().stack.opener.store().store().keyspace() {
             tikv_client::request::Keyspace::Enable { keyspace_id } => {
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                    .map(|codec| codec.encode_key(key)).map_err(|error| error.to_string())
+                tikv_client::request::ApiV2Codec::new(
+                    tikv_client::request::KeyMode::Txn,
+                    keyspace_id,
+                )
+                .map(|codec| codec.encode_key(key))
+                .map_err(|error| error.to_string())
             }
             _ => Ok(key.to_vec()),
         }
@@ -516,7 +572,6 @@ impl NodeConn {
             .commit(&[key.to_vec()], start, commit)
             .map_err(|error| format!("commit: {error:?}"))
     }
-
 }
 
 #[cfg(test)]

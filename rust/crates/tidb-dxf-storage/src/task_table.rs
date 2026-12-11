@@ -12,26 +12,25 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `task_table.go`: task submission and the task queries.
 
 use std::collections::HashMap;
 
 use tidb_datatype::Datum;
 use tidb_dxf::{
-    get_max_concurrent_task, get_task_cleanup_batch_size, type_2_int, ExtraParams, Step, Subtask, SubtaskBase, Task,
-    TaskBase, TaskState, TaskType, NORMAL_PRIORITY, STEP_INIT, STEP_PREPARED, SUBTASK_STATE_PENDING,
-    SUBTASK_STATE_RUNNING, TASK_STATE_CANCELLING,
-    TASK_STATE_FAILED, TASK_STATE_MODIFYING, TASK_STATE_PAUSING, TASK_STATE_PENDING, TASK_STATE_RESUMING,
+    get_max_concurrent_task, get_task_cleanup_batch_size, type_2_int, ExtraParams, Step, Subtask,
+    SubtaskBase, Task, TaskBase, TaskState, TaskType, NORMAL_PRIORITY, STEP_INIT, STEP_PREPARED,
+    SUBTASK_STATE_PENDING, SUBTASK_STATE_RUNNING, TASK_STATE_CANCELLING, TASK_STATE_FAILED,
+    TASK_STATE_MODIFYING, TASK_STATE_PAUSING, TASK_STATE_PENDING, TASK_STATE_RESUMING,
     TASK_STATE_REVERTED, TASK_STATE_REVERTING, TASK_STATE_RUNNING, TASK_STATE_SUCCEED,
 };
 use tidb_sqlescape::SqlArg;
 
 use crate::converter::{get_int64, get_string, is_null, row2_basic_sub_task, row2_task_basic};
 use crate::{
-    exec_sql, row2_sub_task, row2_task, task_id_to_key, Result, SessionContext, StorageError, TaskManager,
-    BASIC_SUBTASK_COLUMNS, BASIC_TASK_COLUMNS, INSERT_SUBTASK_COLUMNS, INSERT_TASK_COLUMNS, MAX_SUBTASK_BATCH_SIZE,
-    SUBTASK_COLUMNS, TASK_COLUMNS,
+    exec_sql, row2_sub_task, row2_task, task_id_to_key, Result, SessionContext, StorageError,
+    TaskManager, BASIC_SUBTASK_COLUMNS, BASIC_TASK_COLUMNS, INSERT_SUBTASK_COLUMNS,
+    INSERT_TASK_COLUMNS, MAX_SUBTASK_BATCH_SIZE, SUBTASK_COLUMNS, TASK_COLUMNS,
 };
 
 /// Go `TestLastTaskID`: the last created task's ID, set for tests by the
@@ -75,7 +74,10 @@ pub(crate) fn sql_args(args: &[Arg]) -> Vec<SqlArg<'_>> {
 }
 
 fn state_args(states: &[TaskState]) -> Vec<Arg> {
-    states.iter().map(|state| Arg::Str(state.to_string())).collect()
+    states
+        .iter()
+        .map(|state| Arg::Str(state.to_string()))
+        .collect()
 }
 
 /// Go `strings.Repeat("%?,", n-1) + "%?"`.
@@ -84,11 +86,15 @@ fn holders(n: usize) -> String {
 }
 
 fn first_task(rows: &[Vec<Datum>]) -> Result<Task> {
-    rows.first().map(|row| row2_task(row)).ok_or(StorageError::TaskNotFound)
+    rows.first()
+        .map(|row| row2_task(row))
+        .ok_or(StorageError::TaskNotFound)
 }
 
 fn first_task_base(rows: &[Vec<Datum>]) -> Result<TaskBase> {
-    rows.first().map(|row| row2_task_basic(row)).ok_or(StorageError::TaskNotFound)
+    rows.first()
+        .map(|row| row2_task_basic(row))
+        .ok_or(StorageError::TaskNotFound)
 }
 
 impl TaskManager {
@@ -99,7 +105,8 @@ impl TaskManager {
     /// failed.
     #[allow(clippy::too_many_arguments)]
     pub fn create_task(
-        &self, ctx: &tidb_gocontext::Context,
+        &self,
+        ctx: &tidb_gocontext::Context,
         key: &str,
         tp: &TaskType,
         keyspace: &str,
@@ -111,8 +118,17 @@ impl TaskManager {
     ) -> Result<i64> {
         let mut task_id = 0;
         self.with_new_session(&mut |se| {
-            task_id = Self::create_task_with_session(ctx, 
-                se, key, tp, keyspace, required_slots, target_scope, max_node_cnt, extra_params, meta,
+            task_id = Self::create_task_with_session(
+                ctx,
+                se,
+                key,
+                tp,
+                keyspace,
+                required_slots,
+                target_scope,
+                max_node_cnt,
+                extra_params,
+                meta,
             )?;
             Ok(())
         })?;
@@ -125,7 +141,8 @@ impl TaskManager {
     /// The task needs more slots than a managed node has, or a statement
     /// failed.
     #[allow(clippy::too_many_arguments)]
-    pub fn create_task_with_session(ctx: &tidb_gocontext::Context, 
+    pub fn create_task_with_session(
+        ctx: &tidb_gocontext::Context,
         se: &dyn SessionContext,
         key: &str,
         tp: &TaskType,
@@ -146,13 +163,16 @@ impl TaskManager {
         let (required_slots, extra_params) = {
             // Go passes `&requiredSlots, &extraParams`.
             let mut args = (required_slots, extra_params.clone());
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/storage/beforeSubmitTask", &mut args);
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/dxf/framework/storage/beforeSubmitTask",
+                &mut args,
+            );
             args
         };
         #[cfg(feature = "failpoints")]
         let extra_params = &extra_params;
-        let extra_param_bytes =
-            serde_json::to_vec(extra_params).map_err(|error| StorageError::Other(error.to_string()))?;
+        let extra_param_bytes = serde_json::to_vec(extra_params)
+            .map_err(|error| StorageError::Other(error.to_string()))?;
         let args = [
             Arg::Str(key.to_owned()),
             Arg::Str(tp.to_string()),
@@ -166,7 +186,8 @@ impl TaskManager {
             Arg::Json(extra_param_bytes),
             Arg::Str(keyspace.to_owned()),
         ];
-        exec_sql(ctx,
+        exec_sql(
+            ctx,
             se,
             &format!(
                 "
@@ -182,9 +203,12 @@ impl TaskManager {
             _ => 0,
         };
         #[cfg(feature = "failpoints")]
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/dxf/framework/storage/testSetLastTaskID", |_| {
-            TEST_LAST_TASK_ID.store(task_id, std::sync::atomic::Ordering::SeqCst);
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/dxf/framework/storage/testSetLastTaskID",
+            |_| {
+                TEST_LAST_TASK_ID.store(task_id, std::sync::atomic::Ordering::SeqCst);
+            },
+        );
         Ok(task_id)
     }
 
@@ -193,27 +217,45 @@ impl TaskManager {
     /// # Errors
     /// The session or the statement failed.
     pub fn get_top_unfinished_tasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>> {
-        self.get_top_tasks(ctx, &[
-            TASK_STATE_PENDING,
-            TASK_STATE_RUNNING,
-            TASK_STATE_REVERTING,
-            TASK_STATE_CANCELLING,
-            TASK_STATE_PAUSING,
-            TASK_STATE_RESUMING,
-            TASK_STATE_MODIFYING,
-        ])
+        self.get_top_tasks(
+            ctx,
+            &[
+                TASK_STATE_PENDING,
+                TASK_STATE_RUNNING,
+                TASK_STATE_REVERTING,
+                TASK_STATE_CANCELLING,
+                TASK_STATE_PAUSING,
+                TASK_STATE_RESUMING,
+                TASK_STATE_MODIFYING,
+            ],
+        )
     }
 
     /// Go `GetTopNoNeedResourceTasks`.
     ///
     /// # Errors
     /// The session or the statement failed.
-    pub fn get_top_no_need_resource_tasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>> {
-        self.get_top_tasks(ctx, &[TASK_STATE_REVERTING, TASK_STATE_CANCELLING, TASK_STATE_PAUSING, TASK_STATE_MODIFYING])
+    pub fn get_top_no_need_resource_tasks(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<Vec<TaskBase>> {
+        self.get_top_tasks(
+            ctx,
+            &[
+                TASK_STATE_REVERTING,
+                TASK_STATE_CANCELLING,
+                TASK_STATE_PAUSING,
+                TASK_STATE_MODIFYING,
+            ],
+        )
     }
 
     /// Go `getTopTasks`.
-    fn get_top_tasks(&self, ctx: &tidb_gocontext::Context, states: &[TaskState]) -> Result<Vec<TaskBase>> {
+    fn get_top_tasks(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        states: &[TaskState],
+    ) -> Result<Vec<TaskBase>> {
         let sql = format!(
             "select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task t
 		where state in ({})
@@ -232,7 +274,11 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or a statement failed.
-    pub fn get_task_exec_info_by_exec_id(&self, ctx: &tidb_gocontext::Context, exec_id: &str) -> Result<Vec<TaskExecInfo>> {
+    pub fn get_task_exec_info_by_exec_id(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        exec_id: &str,
+    ) -> Result<Vec<TaskExecInfo>> {
         let mut res = Vec::new();
         self.with_new_session(&mut |se| {
             // A task does not move to its next step while subtasks are in
@@ -242,7 +288,8 @@ impl TaskManager {
                 Arg::Str(SUBTASK_STATE_PENDING.to_string()),
                 Arg::Str(SUBTASK_STATE_RUNNING.to_string()),
             ];
-            let rows = exec_sql(ctx,
+            let rows = exec_sql(
+                ctx,
                 se,
                 "select st.task_key, max(st.concurrency) from mysql.tidb_background_subtask st
 			where st.exec_id = %? and st.state in (%?, %?)
@@ -256,7 +303,9 @@ impl TaskManager {
             let mut task_ids = Vec::with_capacity(rows.len());
             for row in &rows {
                 let task_id_str = match row.first() {
-                    Some(Datum::String(value)) => String::from_utf8_lossy(value.bytes()).into_owned(),
+                    Some(Datum::String(value)) => {
+                        String::from_utf8_lossy(value.bytes()).into_owned()
+                    }
                     Some(Datum::Bytes(value)) => String::from_utf8_lossy(value).into_owned(),
                     _ => String::new(),
                 };
@@ -276,7 +325,8 @@ impl TaskManager {
                 Arg::Str(TASK_STATE_REVERTING.to_string()),
                 Arg::Str(TASK_STATE_PAUSING.to_string()),
             ];
-            let rows = exec_sql(ctx,
+            let rows = exec_sql(
+                ctx,
                 se,
                 &format!(
                     "select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task t
@@ -290,8 +340,12 @@ impl TaskManager {
                 .iter()
                 .map(|row| {
                     let task_base = row2_task_basic(row);
-                    let subtask_concurrency = max_subtask_con.get(&task_base.id).copied().unwrap_or(0);
-                    TaskExecInfo { task_base, subtask_concurrency }
+                    let subtask_concurrency =
+                        max_subtask_con.get(&task_base.id).copied().unwrap_or(0);
+                    TaskExecInfo {
+                        task_base,
+                        subtask_concurrency,
+                    }
                 })
                 .collect();
             Ok(())
@@ -311,7 +365,7 @@ impl TaskManager {
             Arg::Str(TASK_STATE_SUCCEED.to_string()),
             Arg::Int(get_task_cleanup_batch_size() as i64),
         ];
-        let rows = self.execute_sql_with_new_session(ctx, 
+        let rows = self.execute_sql_with_new_session(ctx,
             &format!("select {TASK_COLUMNS} from mysql.tidb_global_task t where state in (%?, %?, %?) limit %?"),
             &sql_args(&args),
         )?;
@@ -322,11 +376,15 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or the statement failed.
-    pub fn get_tasks_in_states(&self, ctx: &tidb_gocontext::Context, states: &[TaskState]) -> Result<Vec<Task>> {
+    pub fn get_tasks_in_states(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        states: &[TaskState],
+    ) -> Result<Vec<Task>> {
         if states.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = self.execute_sql_with_new_session(ctx, 
+        let rows = self.execute_sql_with_new_session(ctx,
             &format!(
                 "select {TASK_COLUMNS} from mysql.tidb_global_task t where state in ({}) order by priority asc, create_time asc, id asc",
                 holders(states.len())
@@ -340,11 +398,15 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or the statement failed.
-    pub fn get_task_bases_in_states(&self, ctx: &tidb_gocontext::Context, states: &[TaskState]) -> Result<Vec<TaskBase>> {
+    pub fn get_task_bases_in_states(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        states: &[TaskState],
+    ) -> Result<Vec<TaskBase>> {
         if states.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = self.execute_sql_with_new_session(ctx, 
+        let rows = self.execute_sql_with_new_session(ctx,
             &format!(
                 "select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task t where state in ({}) order by priority asc, create_time asc, id asc",
                 holders(states.len())
@@ -359,7 +421,8 @@ impl TaskManager {
     /// # Errors
     /// The task is absent, or the session failed.
     pub fn get_task_by_id(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Task> {
-        let rows = self.execute_sql_with_new_session(ctx, 
+        let rows = self.execute_sql_with_new_session(
+            ctx,
             &format!("select {TASK_COLUMNS} from mysql.tidb_global_task t where id = %?"),
             &[SqlArg::Signed(task_id)],
         )?;
@@ -370,7 +433,11 @@ impl TaskManager {
     ///
     /// # Errors
     /// The task is absent, or the session failed.
-    pub fn get_task_base_by_id(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<TaskBase> {
+    pub fn get_task_base_by_id(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+    ) -> Result<TaskBase> {
         let mut task = None;
         self.with_new_session(&mut |se| {
             task = Some(Self::get_task_base_by_id_with_session(ctx, se, task_id)?);
@@ -380,8 +447,13 @@ impl TaskManager {
     }
 
     /// Go `getTaskBaseByID`.
-    pub(crate) fn get_task_base_by_id_with_session(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, task_id: i64) -> Result<TaskBase> {
-        let rows = exec_sql(ctx,
+    pub(crate) fn get_task_base_by_id_with_session(
+        ctx: &tidb_gocontext::Context,
+        se: &dyn SessionContext,
+        task_id: i64,
+    ) -> Result<TaskBase> {
+        let rows = exec_sql(
+            ctx,
             se,
             &format!("select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task t where id = %?"),
             &[SqlArg::Signed(task_id)],
@@ -393,8 +465,12 @@ impl TaskManager {
     ///
     /// # Errors
     /// The task is in neither table, or the session failed.
-    pub fn get_task_by_id_with_history(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Task> {
-        let rows = self.execute_sql_with_new_session(ctx, 
+    pub fn get_task_by_id_with_history(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+    ) -> Result<Task> {
+        let rows = self.execute_sql_with_new_session(ctx,
             &format!(
                 "select {TASK_COLUMNS} from mysql.tidb_global_task t where id = %? union select {TASK_COLUMNS} from mysql.tidb_global_task_history t where id = %?"
             ),
@@ -407,8 +483,12 @@ impl TaskManager {
     ///
     /// # Errors
     /// The task is in neither table, or the session failed.
-    pub fn get_task_base_by_id_with_history(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<TaskBase> {
-        let rows = self.execute_sql_with_new_session(ctx, 
+    pub fn get_task_base_by_id_with_history(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+    ) -> Result<TaskBase> {
+        let rows = self.execute_sql_with_new_session(ctx,
             &format!(
                 "select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task t where id = %? union select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task_history t where id = %?"
             ),
@@ -422,7 +502,8 @@ impl TaskManager {
     /// # Errors
     /// The task is absent, or the session failed.
     pub fn get_task_by_key(&self, ctx: &tidb_gocontext::Context, key: &str) -> Result<Task> {
-        let rows = self.execute_sql_with_new_session(ctx, 
+        let rows = self.execute_sql_with_new_session(
+            ctx,
             &format!("select {TASK_COLUMNS} from mysql.tidb_global_task t where task_key = %?"),
             &[SqlArg::String(key.as_bytes())],
         )?;
@@ -433,8 +514,12 @@ impl TaskManager {
     ///
     /// # Errors
     /// The task is in neither table, or the session failed.
-    pub fn get_task_by_key_with_history(&self, ctx: &tidb_gocontext::Context, key: &str) -> Result<Task> {
-        let rows = self.execute_sql_with_new_session(ctx, 
+    pub fn get_task_by_key_with_history(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        key: &str,
+    ) -> Result<Task> {
+        let rows = self.execute_sql_with_new_session(ctx,
             &format!(
                 "select {TASK_COLUMNS} from mysql.tidb_global_task t where task_key = %?union select {TASK_COLUMNS} from mysql.tidb_global_task_history t where task_key = %?"
             ),
@@ -447,8 +532,12 @@ impl TaskManager {
     ///
     /// # Errors
     /// The task is in neither table, or the session failed.
-    pub fn get_task_base_by_key_with_history(&self, ctx: &tidb_gocontext::Context, key: &str) -> Result<TaskBase> {
-        let rows = self.execute_sql_with_new_session(ctx, 
+    pub fn get_task_base_by_key_with_history(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        key: &str,
+    ) -> Result<TaskBase> {
+        let rows = self.execute_sql_with_new_session(ctx,
             &format!(
                 "select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task t where task_key = %?union select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task_history t where task_key = %?"
             ),
@@ -485,8 +574,9 @@ pub(crate) fn serialize_err(in_err: Option<&(dyn std::error::Error + 'static)>) 
             found = Some((t_err.id().into_owned(), t_err.code()));
             break;
         }
-        if let Some(identity) =
-            error.downcast_ref::<tidb_terror::MysqlError>().and_then(|e| e.identity)
+        if let Some(identity) = error
+            .downcast_ref::<tidb_terror::MysqlError>()
+            .and_then(|e| e.identity)
         {
             found = Some((identity.rfc_code(), identity.code()));
             break;
@@ -509,7 +599,8 @@ impl TaskManager {
     /// # Errors
     /// The session or a statement failed.
     pub fn switch_task_step(
-        &self, ctx: &tidb_gocontext::Context,
+        &self,
+        ctx: &tidb_gocontext::Context,
         task: &Task,
         next_state: &TaskState,
         next_step: Step,
@@ -524,18 +615,22 @@ impl TaskManager {
                     &tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY.to_string(),
                 )?;
             }
-            let outcome = Self::update_task_state_step(ctx, se, task, next_state, next_step).and_then(|()| {
-                if se.affected_rows() == 0 {
-                    // on network partition or owner change, there might be multiple
-                    // schedulers for the same task, if other scheduler has switched
-                    // the task to next step, skip the update process.
-                    // Or when there is no such task.
-                    return Ok(());
-                }
-                Self::insert_subtasks(ctx, se, subtasks)
-            });
+            let outcome = Self::update_task_state_step(ctx, se, task, next_state, next_step)
+                .and_then(|()| {
+                    if se.affected_rows() == 0 {
+                        // on network partition or owner change, there might be multiple
+                        // schedulers for the same task, if other scheduler has switched
+                        // the task to next step, skip the update process.
+                        // Or when there is no such task.
+                        return Ok(());
+                    }
+                    Self::insert_subtasks(ctx, se, subtasks)
+                });
             if raised {
-                let _ = se.set_system_var(tidb_vardef::tidb_vars::TIDB_MEM_QUOTA_QUERY, &bak.to_string());
+                let _ = se.set_system_var(
+                    tidb_vardef::tidb_vars::TIDB_MEM_QUOTA_QUERY,
+                    &bak.to_string(),
+                );
             }
             outcome
         })
@@ -547,7 +642,11 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or the statement failed.
-    pub fn switch_task_step_after_prepare(&self, ctx: &tidb_gocontext::Context, task: &Task) -> Result<bool> {
+    pub fn switch_task_step_after_prepare(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task: &Task,
+    ) -> Result<bool> {
         let mut switched = false;
         self.with_new_txn(ctx, &mut |se| {
             let args = [
@@ -559,7 +658,8 @@ impl TaskManager {
                 Arg::Str(TASK_STATE_PENDING.to_string()),
                 Arg::Int(STEP_INIT.0),
             ];
-            exec_sql(ctx,
+            exec_sql(
+                ctx,
                 se,
                 "
 			update mysql.tidb_global_task
@@ -578,8 +678,18 @@ impl TaskManager {
     }
 
     /// Go `updateTaskStateStep`.
-    fn update_task_state_step(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, task: &Task, next_state: &TaskState, next_step: Step) -> Result<()> {
-        let extra_update_str = if task.base.state == TASK_STATE_PENDING { "start_time = CURRENT_TIMESTAMP()," } else { "" };
+    fn update_task_state_step(
+        ctx: &tidb_gocontext::Context,
+        se: &dyn SessionContext,
+        task: &Task,
+        next_state: &TaskState,
+        next_step: Step,
+    ) -> Result<()> {
+        let extra_update_str = if task.base.state == TASK_STATE_PENDING {
+            "start_time = CURRENT_TIMESTAMP(),"
+        } else {
+            ""
+        };
         // TODO: during generating subtask, task meta might change, maybe move meta
         // update to another place.
         let args = [
@@ -590,7 +700,8 @@ impl TaskManager {
             Arg::Str(task.base.state.to_string()),
             Arg::Int(task.base.step.0),
         ];
-        exec_sql(ctx,
+        exec_sql(
+            ctx,
             se,
             &format!(
                 "
@@ -607,12 +718,20 @@ impl TaskManager {
     }
 
     /// Go `insertSubtasks`: one multi-row insert of pending subtasks.
-    fn insert_subtasks(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, subtasks: &[Subtask]) -> Result<()> {
+    fn insert_subtasks(
+        ctx: &tidb_gocontext::Context,
+        se: &dyn SessionContext,
+        subtasks: &[Subtask],
+    ) -> Result<()> {
         if subtasks.is_empty() {
             return Ok(());
         }
         #[cfg(feature = "failpoints")]
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/framework/storage/waitBeforeInsertSubtasks").is_some() {
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/dxf/framework/storage/waitBeforeInsertSubtasks",
+        )
+        .is_some()
+        {
             let _ = TEST_CHANNEL.1.recv();
             let _ = TEST_CHANNEL.1.recv();
             return Self::insert_subtasks_unchecked(ctx, se, subtasks);
@@ -620,7 +739,11 @@ impl TaskManager {
         Self::insert_subtasks_unchecked(ctx, se, subtasks)
     }
 
-    fn insert_subtasks_unchecked(ctx: &tidb_gocontext::Context, se: &dyn SessionContext, subtasks: &[Subtask]) -> Result<()> {
+    fn insert_subtasks_unchecked(
+        ctx: &tidb_gocontext::Context,
+        se: &dyn SessionContext,
+        subtasks: &[Subtask],
+    ) -> Result<()> {
         let mut args = Vec::with_capacity(subtasks.len() * 8);
         for subtask in subtasks {
             args.extend([
@@ -634,7 +757,10 @@ impl TaskManager {
                 Arg::Int(subtask.base.ordinal as i64),
             ]);
         }
-        let marker_list = vec!["(%?, %?, %?, %?, %?, %?, %?, %?, CURRENT_TIMESTAMP(), '{}', '{}')"; subtasks.len()];
+        let marker_list = vec![
+            "(%?, %?, %?, %?, %?, %?, %?, %?, CURRENT_TIMESTAMP(), '{}', '{}')";
+            subtasks.len()
+        ];
         let sql = format!(
             "insert into mysql.tidb_background_subtask({INSERT_SUBTASK_COLUMNS}) values {}",
             marker_list.join(",")
@@ -651,7 +777,8 @@ impl TaskManager {
     /// More subtasks exist than expected (`UnstableSubtasks`), or the
     /// session or a statement failed.
     pub fn switch_task_step_in_batch(
-        &self, ctx: &tidb_gocontext::Context,
+        &self,
+        ctx: &tidb_gocontext::Context,
         task: &Task,
         next_state: &TaskState,
         next_step: Step,
@@ -663,7 +790,8 @@ impl TaskManager {
 
     /// Go `insertRemainingSubtasksInBatch` (e04f0af14ed).
     fn insert_remaining_subtasks_in_batch(
-        &self, ctx: &tidb_gocontext::Context,
+        &self,
+        ctx: &tidb_gocontext::Context,
         task_id: i64,
         next_step: Step,
         subtasks: &[Subtask],
@@ -671,7 +799,8 @@ impl TaskManager {
         self.with_new_session(&mut |se| {
             // some subtasks may be inserted by other schedulers, we can skip them.
             let args = [Arg::Str(task_id_to_key(task_id)), Arg::Int(next_step.0)];
-            let rs = exec_sql(ctx,
+            let rs = exec_sql(
+                ctx,
                 se,
                 "
 			select count(1) from mysql.tidb_background_subtask
@@ -694,7 +823,8 @@ impl TaskManager {
 
     /// Go `reconcileAndSwitchTaskStep` (e04f0af14ed).
     fn reconcile_and_switch_task_step(
-        &self, ctx: &tidb_gocontext::Context,
+        &self,
+        ctx: &tidb_gocontext::Context,
         task: &Task,
         next_state: &TaskState,
         next_step: Step,
@@ -702,7 +832,9 @@ impl TaskManager {
     ) -> Result<()> {
         // Serialize finalization on the task row and bound per-transaction rewrite
         // size so large subtask metadata cannot hit TxnTotalSizeLimit during recovery.
-        let max_size = ((((tidb_kv::txn_total_size_limit() as f64) * 0.8) as u64).min(max_subtask_batch_size() as u64) as usize).max(1);
+        let max_size = ((((tidb_kv::txn_total_size_limit() as f64) * 0.8) as u64)
+            .min(max_subtask_batch_size() as u64) as usize)
+            .max(1);
         loop {
             let mut done = false;
             self.with_new_txn(ctx, &mut |se| {
@@ -768,8 +900,13 @@ impl TaskManager {
         step: Step,
         subtasks: &'a [Subtask],
     ) -> Result<Vec<&'a Subtask>> {
-        let args = [Arg::Str(task_id_to_key(task_id)), Arg::Int(step.0), Arg::Str(SUBTASK_STATE_PENDING.to_string())];
-        let rs = exec_sql(ctx,
+        let args = [
+            Arg::Str(task_id_to_key(task_id)),
+            Arg::Int(step.0),
+            Arg::Str(SUBTASK_STATE_PENDING.to_string()),
+        ];
+        let rs = exec_sql(
+            ctx,
             se,
             "
 		select ordinal, exec_id from mysql.tidb_background_subtask
@@ -795,7 +932,8 @@ impl TaskManager {
     /// transaction size limit and `maxSubtaskBatchSize`.
     fn split_subtasks(subtasks: &[Subtask]) -> Vec<&[Subtask]> {
         let mut res = Vec::with_capacity(10);
-        let max_size = tidb_kv::txn_total_size_limit().min(max_subtask_batch_size() as u64) as usize;
+        let max_size =
+            tidb_kv::txn_total_size_limit().min(max_subtask_batch_size() as u64) as usize;
         let (mut start, mut size) = (0, 0);
         for (i, s) in subtasks.iter().enumerate() {
             if size + s.meta.len() > max_size {
@@ -816,7 +954,12 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or a statement failed.
-    pub fn get_subtasks_with_history(&self, ctx: &tidb_gocontext::Context, task_id: i64, step: Step) -> Result<Vec<Subtask>> {
+    pub fn get_subtasks_with_history(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        step: Step,
+    ) -> Result<Vec<Subtask>> {
         let mut rs = Vec::new();
         self.with_new_txn(ctx, &mut |se| {
             let args = [Arg::Str(task_id_to_key(task_id)), Arg::Int(step.0)];
@@ -845,7 +988,11 @@ impl TaskManager {
     /// # Errors
     /// The session or the statement failed.
     pub fn get_all_tasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>> {
-        let rs = self.execute_sql_with_new_session(ctx, &format!("select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task t"), &[])?;
+        let rs = self.execute_sql_with_new_session(
+            ctx,
+            &format!("select {BASIC_TASK_COLUMNS} from mysql.tidb_global_task t"),
+            &[],
+        )?;
         Ok(rs.iter().map(|r| row2_task_basic(r)).collect())
     }
 
@@ -854,12 +1001,19 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or the statement failed.
-    pub fn get_active_task_counts_by_keyspace(&self, ctx: &tidb_gocontext::Context) -> Result<ActiveTaskSummary> {
-        let rs = self.execute_sql_with_new_session(ctx, 
+    pub fn get_active_task_counts_by_keyspace(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<ActiveTaskSummary> {
+        let rs = self.execute_sql_with_new_session(
+            ctx,
             "select keyspace, count(1) from mysql.tidb_global_task group by keyspace",
             &[],
         )?;
-        let mut summary = ActiveTaskSummary { total: 0, per_keyspace: HashMap::with_capacity(rs.len()) };
+        let mut summary = ActiveTaskSummary {
+            total: 0,
+            per_keyspace: HashMap::with_capacity(rs.len()),
+        };
         for r in &rs {
             let keyspace = get_string(r, 0);
             let cnt = get_int64(r, 1);
@@ -874,7 +1028,11 @@ impl TaskManager {
     /// # Errors
     /// The session or the statement failed.
     pub fn get_all_subtasks(&self, ctx: &tidb_gocontext::Context) -> Result<Vec<SubtaskBase>> {
-        let rs = self.execute_sql_with_new_session(ctx, &format!("select {BASIC_SUBTASK_COLUMNS} from mysql.tidb_background_subtask"), &[])?;
+        let rs = self.execute_sql_with_new_session(
+            ctx,
+            &format!("select {BASIC_SUBTASK_COLUMNS} from mysql.tidb_background_subtask"),
+            &[],
+        )?;
         Ok(rs.iter().map(|r| row2_basic_sub_task(r)).collect())
     }
 
@@ -886,10 +1044,15 @@ impl TaskManager {
     ///
     /// # Errors
     /// A statement failed.
-    pub fn adjust_task_overflow_concurrency(&self, ctx: &tidb_gocontext::Context, se: &dyn SessionContext) -> Result<()> {
+    pub fn adjust_task_overflow_concurrency(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        se: &dyn SessionContext,
+    ) -> Result<()> {
         let cpu_count = Self::get_cpu_count_of_node_by_role_with_session(ctx, se, "", true)?;
         let args = [Arg::Int(cpu_count as i64), Arg::Int(cpu_count as i64)];
-        exec_sql(ctx,
+        exec_sql(
+            ctx,
             se,
             "update mysql.tidb_global_task set concurrency = %? where concurrency > %?;",
             &sql_args(&args),
@@ -902,10 +1065,16 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or the statement failed.
-    pub fn update_subtask_checkpoint<T: serde::Serialize + ?Sized>(&self, ctx: &tidb_gocontext::Context, subtask_id: i64, checkpoint: &T) -> Result<()> {
+    pub fn update_subtask_checkpoint<T: serde::Serialize + ?Sized>(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        subtask_id: i64,
+        checkpoint: &T,
+    ) -> Result<()> {
         let checkpoint_json = tidb_stringutil::go_json_marshal(checkpoint);
         let args = [Arg::Str(checkpoint_json), Arg::Int(subtask_id)];
-        self.execute_sql_with_new_session(ctx, 
+        self.execute_sql_with_new_session(
+            ctx,
             "UPDATE mysql.tidb_background_subtask SET checkpoint = %? WHERE id = %?",
             &sql_args(&args),
         )?;
@@ -917,8 +1086,13 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or the statement failed.
-    pub fn get_subtask_checkpoint(&self, ctx: &tidb_gocontext::Context, subtask_id: i64) -> Result<String> {
-        let rs = self.execute_sql_with_new_session(ctx, 
+    pub fn get_subtask_checkpoint(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        subtask_id: i64,
+    ) -> Result<String> {
+        let rs = self.execute_sql_with_new_session(
+            ctx,
             "SELECT checkpoint FROM mysql.tidb_background_subtask WHERE id = %?",
             &[SqlArg::Signed(subtask_id)],
         )?;
@@ -932,11 +1106,17 @@ impl TaskManager {
     ///
     /// # Errors
     /// The session or the statement failed.
-    pub fn update_task_extra_params(&self, ctx: &tidb_gocontext::Context, task_id: i64, extra_params: &ExtraParams) -> Result<()> {
+    pub fn update_task_extra_params(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        extra_params: &ExtraParams,
+    ) -> Result<()> {
         let extra_param_bytes = tidb_stringutil::go_json_marshal(extra_params).into_bytes();
         self.with_new_txn(ctx, &mut |se| {
             let args = [Arg::Json(extra_param_bytes.clone()), Arg::Int(task_id)];
-            exec_sql(ctx,
+            exec_sql(
+                ctx,
                 se,
                 "
 			update mysql.tidb_global_task
@@ -951,13 +1131,18 @@ impl TaskManager {
 
 /// Go `TestChannel`: the unbuffered channel the `waitBeforeInsertSubtasks`
 /// failpoint waits on twice. Only used for test.
-pub static TEST_CHANNEL: std::sync::LazyLock<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)> =
-    std::sync::LazyLock::new(|| crossbeam_channel::bounded(0));
+pub static TEST_CHANNEL: std::sync::LazyLock<(
+    crossbeam_channel::Sender<()>,
+    crossbeam_channel::Receiver<()>,
+)> = std::sync::LazyLock::new(|| crossbeam_channel::bounded(0));
 
 /// Go's package variable `maxSubtaskBatchSize`, which tests lower.
 /// Go `takeSubtaskBatch` (e04f0af14ed): the leading subtasks whose metas
 /// fit `max_size` (at least one), and their size.
-fn take_subtask_batch<'a, 'b>(subtasks: &'b [&'a Subtask], max_size: usize) -> (&'b [&'a Subtask], usize) {
+fn take_subtask_batch<'a, 'b>(
+    subtasks: &'b [&'a Subtask],
+    max_size: usize,
+) -> (&'b [&'a Subtask], usize) {
     let mut batch_size = 0;
     for (i, st) in subtasks.iter().enumerate() {
         if i > 0 && batch_size + st.meta.len() > max_size {
@@ -992,7 +1177,10 @@ mod tests {
         assert!(serialize_err(None).is_none());
 
         let normalized_err = TerrorError::normalize("named err", "NAMED", TerrorCode::new(0));
-        let the_err = annotate(Arc::new(normalized_err.wrap(Arc::new(TaskError("inner err".to_owned())))), "annotated err");
+        let the_err = annotate(
+            Arc::new(normalized_err.wrap(Arc::new(TaskError("inner err".to_owned())))),
+            "annotated err",
+        );
         assert_eq!(
             String::from_utf8(serialize_err(Some(&the_err)).unwrap()).unwrap(),
             r#"{"class":0,"code":0,"message":"annotated err: named err: inner err","rfccode":"NAMED"}"#
@@ -1055,7 +1243,10 @@ mod tests {
             ),
         ];
         for (err, want) in cases {
-            assert_eq!(String::from_utf8(serialize_err(Some(err.as_ref())).unwrap()).unwrap(), want);
+            assert_eq!(
+                String::from_utf8(serialize_err(Some(err.as_ref())).unwrap()).unwrap(),
+                want
+            );
         }
     }
 
@@ -1065,7 +1256,10 @@ mod tests {
         let meta_bytes = vec![0_u8; 100];
         let subtasks: Vec<Subtask> = (0..10)
             .map(|i| Subtask {
-                base: SubtaskBase { id: i, ..SubtaskBase::default() },
+                base: SubtaskBase {
+                    id: i,
+                    ..SubtaskBase::default()
+                },
                 meta: meta_bytes.clone(),
                 ..Subtask::default()
             })

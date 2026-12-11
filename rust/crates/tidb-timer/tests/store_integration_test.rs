@@ -66,7 +66,6 @@ fn test_mem_notifier() {
     let notifier = new_mem_timer_watch_event_notifier();
     run_notifier_test(notifier.clone());
     notifier.close();
-
 }
 
 #[test]
@@ -188,7 +187,8 @@ fn run_timer_store_insert_and_get(ctx: &Context, store: &TimerStore) -> TimerRec
     invalid.spec.time_zone = "tidb".to_string();
     let err = store.create(ctx, &invalid).unwrap_err();
     assert!(
-        err.to_string().contains("Unknown or incorrect time zone: 'tidb'"),
+        err.to_string()
+            .contains("Unknown or incorrect time zone: 'tidb'"),
         "unexpected error: {err}"
     );
 
@@ -429,7 +429,9 @@ fn run_timer_store_update(ctx: &Context, store: &TimerStore, tpl: &TimerRecord) 
             },
         )
         .unwrap_err();
-    assert!(err.to_string().contains("Unknown or incorrect time zone: 'invalid'"));
+    assert!(err
+        .to_string()
+        .contains("Unknown or incorrect time zone: 'invalid'"));
     let record = store.get_by_id(ctx, &tpl.id).unwrap();
     assert_eq!(tpl, record);
 
@@ -443,7 +445,9 @@ fn run_timer_store_update(ctx: &Context, store: &TimerStore, tpl: &TimerRecord) 
             },
         )
         .unwrap_err();
-    assert!(err.to_string().contains("Unknown or incorrect time zone: 'tidb'"));
+    assert!(err
+        .to_string()
+        .contains("Unknown or incorrect time zone: 'tidb'"));
     let record = store.get_by_id(ctx, &tpl.id).unwrap();
     assert_eq!(tpl, record);
 }

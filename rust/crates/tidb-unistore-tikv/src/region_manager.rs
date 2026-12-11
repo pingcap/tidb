@@ -66,7 +66,10 @@ struct LatchWaitGroup {
 
 impl LatchWaitGroup {
     fn wait(&self) {
-        let mut done = self.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut done = self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         while !*done {
             done = self
                 .released
@@ -76,7 +79,10 @@ impl LatchWaitGroup {
     }
 
     fn done(&self) {
-        *self.done.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        *self
+            .done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         self.released.notify_all();
     }
 }
@@ -118,7 +124,9 @@ impl Latches {
         let slot = &self.slots[(hash >> 56) as usize];
         loop {
             let holder = {
-                let mut map = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut map = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match map.get(&hash) {
                     Some(holder) => Arc::clone(holder),
                     None => {
@@ -313,8 +321,13 @@ pub struct MppTaskHandlerMap {
 
 impl std::fmt::Debug for MppTaskHandlerMap {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let task_handlers = self.task_handlers.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        f.debug_struct("MppTaskHandlerMap").field("task_ids", &task_handlers.keys().collect::<Vec<_>>()).finish()
+        let task_handlers = self
+            .task_handlers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f.debug_struct("MppTaskHandlerMap")
+            .field("task_ids", &task_handlers.keys().collect::<Vec<_>>())
+            .finish()
     }
 }
 
@@ -514,7 +527,6 @@ impl MockRegionManager {
 }
 
 impl MockRegionManager {
-
     /// Go `NewMockRegionManager`: no store, no region, ids from zero.
     #[must_use]
     pub fn new_mock_region_manager() -> Self {

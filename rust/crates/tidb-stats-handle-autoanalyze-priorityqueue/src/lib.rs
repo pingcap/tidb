@@ -1199,7 +1199,10 @@ impl AnalysisPriorityQueue {
             self.handle_ddl_event_unrecovered(run_auto_analyze, event)
         }))
         .unwrap_or_else(|payload| {
-            tidb_logutil::log_recovered_panic("AnalysisPriorityQueue.HandleDDLEvent", payload.as_ref());
+            tidb_logutil::log_recovered_panic(
+                "AnalysisPriorityQueue.HandleDDLEvent",
+                payload.as_ref(),
+            );
             Ok(())
         })
     }
@@ -1516,17 +1519,19 @@ impl AnalysisPriorityQueue {
                 continue;
             }
             let job = match (entry.table.partition.is_some(), inventory.prune_mode) {
-                (false, _) => entry
-                    .global_stats
-                    .as_ref()
-                    .and_then(|stats| factory.create_non_partitioned_table_analysis_job(&entry.table, stats)),
+                (false, _) => entry.global_stats.as_ref().and_then(|stats| {
+                    factory.create_non_partitioned_table_analysis_job(&entry.table, stats)
+                }),
                 (true, PartitionPruneMode::Static) => {
                     for (partition, stats) in &entry.partition_stats {
                         if inventory.locked_table_ids.contains(&partition.id) {
                             continue;
                         }
-                        let job =
-                            factory.create_static_partition_analysis_job(&entry.table, partition.id, stats);
+                        let job = factory.create_static_partition_analysis_job(
+                            &entry.table,
+                            partition.id,
+                            stats,
+                        );
                         Self::push_locked(calculator, state, job);
                     }
                     None
@@ -1542,7 +1547,11 @@ impl AnalysisPriorityQueue {
                             })
                             .map(|(partition, stats)| (partition.clone(), stats.clone()))
                             .collect();
-                        factory.create_dynamic_partitioned_table_analysis_job(&entry.table, global, &partitions)
+                        factory.create_dynamic_partitioned_table_analysis_job(
+                            &entry.table,
+                            global,
+                            &partitions,
+                        )
                     })
                 }
             };
@@ -1636,10 +1645,9 @@ impl AnalysisPriorityQueue {
             if inventory.locked_table_ids.contains(&entry.table.id) {
                 return None;
             }
-            return entry
-                .global_stats
-                .as_ref()
-                .and_then(|stats| factory.create_non_partitioned_table_analysis_job(&entry.table, stats));
+            return entry.global_stats.as_ref().and_then(|stats| {
+                factory.create_non_partitioned_table_analysis_job(&entry.table, stats)
+            });
         }
         match inventory.prune_mode {
             PartitionPruneMode::Static => {
@@ -1666,7 +1674,11 @@ impl AnalysisPriorityQueue {
                     .filter(|(partition, _)| !inventory.locked_table_ids.contains(&partition.id))
                     .map(|(partition, stats)| (partition.clone(), stats.clone()))
                     .collect();
-                factory.create_dynamic_partitioned_table_analysis_job(&entry.table, global, &partitions)
+                factory.create_dynamic_partitioned_table_analysis_job(
+                    &entry.table,
+                    global,
+                    &partitions,
+                )
             }
         }
     }
@@ -1738,7 +1750,11 @@ impl AnalysisJobFactory {
 
     /// Go `CreateNonPartitionedTableAnalysisJob`.
     #[must_use]
-    pub fn create_non_partitioned_table_analysis_job(self, table: &TableInfo, stats: &Table) -> Option<AnalysisJob> {
+    pub fn create_non_partitioned_table_analysis_job(
+        self,
+        table: &TableInfo,
+        stats: &Table,
+    ) -> Option<AnalysisJob> {
         if !stats.is_eligible_for_analysis(self.auto_analyze_min_count) {
             return None;
         }
@@ -1774,7 +1790,9 @@ impl AnalysisJobFactory {
         partition_id: i64,
         stats: &Table,
     ) -> Option<AnalysisJob> {
-        let AnalysisJob::NonPartitioned(job) = self.create_non_partitioned_table_analysis_job(table, stats)? else {
+        let AnalysisJob::NonPartitioned(job) =
+            self.create_non_partitioned_table_analysis_job(table, stats)?
+        else {
             unreachable!()
         };
         Some(AnalysisJob::StaticPartitioned(
@@ -2117,7 +2135,10 @@ fn check_table_ready_for_analyze(table: &TableInfo) -> Option<ValidationResult> 
     if state.is_ready() {
         return None;
     }
-    Some(ValidationResult::invalid(state.access_error_message(table.name.original()), true))
+    Some(ValidationResult::invalid(
+        state.access_error_message(table.name.original()),
+        true,
+    ))
 }
 
 impl NonPartitionedTableAnalysisJob {
@@ -2265,7 +2286,10 @@ impl StaticPartitionedTableAnalysisJob {
     }
 
     /// Go `GenSQLForAnalyzeStaticPartitionIndex`.
-    pub fn gen_sql_for_analyze_static_partition_index(&self, index: &str) -> (&'static str, Vec<String>) {
+    pub fn gen_sql_for_analyze_static_partition_index(
+        &self,
+        index: &str,
+    ) -> (&'static str, Vec<String>) {
         (
             "analyze table %n.%n partition %n index %n",
             vec![
@@ -2503,8 +2527,8 @@ mod tests {
     use std::fmt::Write as _;
     use std::sync::RwLock;
     use tidb_ast::CiString;
-    use tidb_model::go_runtime::{GoShared, GoSharedPointerSlice};
     use tidb_goruntime::go_runtime::GoSharedSlice;
+    use tidb_model::go_runtime::{GoShared, GoSharedPointerSlice};
     use tidb_model::{IndexInfo, PartitionDefinition, PartitionInfo};
     use tidb_stats::{ColAndIdxExistenceMap, HistColl};
 
@@ -2965,7 +2989,10 @@ mod tests {
         // The recovered panic resets the queue before anyone closes it.
         let deadline = Instant::now() + Duration::from_secs(5);
         while queue.is_initialized() {
-            assert!(Instant::now() < deadline, "the run panic did not reset the queue");
+            assert!(
+                Instant::now() < deadline,
+                "the run panic did not reset the queue"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         queue.close();
@@ -3114,14 +3141,26 @@ mod tests {
         let result = job.validate_and_prepare(&context);
         assert!(!result.valid);
         assert!(result.must_retry);
-        assert!(result.reason.contains("initial build is in progress"), "{}", result.reason);
+        assert!(
+            result.reason.contains("initial build is in progress"),
+            "{}",
+            result.reason
+        );
 
-        table.materialized_view = Some(GoShared::new(tidb_model::table::MaterializedViewInfo::default()));
-        *context.lookup.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(TableLookup::Found {
+        table.materialized_view = Some(GoShared::new(
+            tidb_model::table::MaterializedViewInfo::default(),
+        ));
+        *context
+            .lookup
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(TableLookup::Found {
             schema_name: "test".to_owned(),
             table: Arc::new(table),
         });
-        assert_eq!(job.validate_and_prepare(&context), ValidationResult::valid());
+        assert_eq!(
+            job.validate_and_prepare(&context),
+            ValidationResult::valid()
+        );
     }
 
     #[test]

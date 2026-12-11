@@ -2,12 +2,12 @@
 //! Go distributed backfill over the owner's native store and session pool.
 use super::*;
 use crate::backfilling_dist_executor::{
-    BackfillSubTaskMeta, BackfillTaskMeta, decode_backfill_sub_task_meta,
+    decode_backfill_sub_task_meta, BackfillSubTaskMeta, BackfillTaskMeta,
 };
-use crate::backfilling_dist_scheduler::{LitBackfillScheduler, calculate_region_batch};
+use crate::backfilling_dist_scheduler::{calculate_region_batch, LitBackfillScheduler};
 use std::sync::RwLock;
 use tidb_ddl_ingest::backend::{BackendCtx, UnregisterOpt};
-use tidb_ddl_ingest::backend_mgr::{BackendCtxBuilder, create_local_backend};
+use tidb_ddl_ingest::backend_mgr::{create_local_backend, BackendCtxBuilder};
 use tidb_dxf::*;
 use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};
 use tidb_dxf_scheduler::{BaseScheduler, Scheduler};
@@ -79,14 +79,16 @@ fn get_tbl_info<S: StoreClient>(
                 .ok_or_else(|| {
                     ClusterDdlError::backfill_message(format!("table {} not found", job.table_id))
                 })?;
-            let table = serde_json::from_slice(&raw)
-                .map_err(|e| ClusterDdlError::backfill(&e))?;
+            let table = serde_json::from_slice(&raw).map_err(|e| ClusterDdlError::backfill(&e))?;
             Ok((table, Vec::new()))
         },
     )
     .map_err(|e| Arc::new(e) as Error)
 }
-pub(super) fn reorg_for_task(meta: &BackfillTaskMeta, table: tidb_model::TableInfo) -> AddIndexReorg {
+pub(super) fn reorg_for_task(
+    meta: &BackfillTaskMeta,
+    table: tidb_model::TableInfo,
+) -> AddIndexReorg {
     let physical_ids = table.get_partition_info().map_or_else(
         || vec![table.id],
         |p| {
@@ -154,7 +156,11 @@ impl<S: StoreClient> tidb_dxf_scheduler::Extension for BackfillScheduler<S> {
         // Go: in nextgen, node resource are scaled out automatically, we only
         // consider the max allowed node for the task, and ignore how many node
         // currently available; max(1, ...) avoids a node count of 0.
-        let node_cnt = if tidb_config_kerneltype::is_next_gen() { (task.base.max_node_count as usize).max(1) } else { node_cnt };
+        let node_cnt = if tidb_config_kerneltype::is_next_gen() {
+            (task.base.max_node_count as usize).max(1)
+        } else {
+            node_cnt
+        };
         if next_step == STEP_DONE {
             return Ok(Vec::new());
         }
@@ -167,12 +173,24 @@ impl<S: StoreClient> tidb_dxf_scheduler::Extension for BackfillScheduler<S> {
                 generate_read_index_plan(ctx, &self.ddl, &meta, &reorg, node_cnt)
             }
             BACKFILL_STEP_MERGE_SORT => {
-                let metas = generate_merge_sort_plan(ctx, task_handle, task, node_cnt, &meta.cloud_storage_uri)?;
+                let metas = generate_merge_sort_plan(
+                    ctx,
+                    task_handle,
+                    task,
+                    node_cnt,
+                    &meta.cloud_storage_uri,
+                )?;
                 Ok(metas)
             }
             BACKFILL_STEP_WRITE_AND_INGEST if !meta.cloud_storage_uri.is_empty() => {
-                let (metas, total_kv_size) =
-                    generate_global_sort_ingest_plan(ctx, &self.ddl, task_handle, task, node_cnt, &meta.cloud_storage_uri)?;
+                let (metas, total_kv_size) = generate_global_sort_ingest_plan(
+                    ctx,
+                    &self.ddl,
+                    task_handle,
+                    task,
+                    node_cnt,
+                    &meta.cloud_storage_uri,
+                )?;
                 let mut meta = meta;
                 meta.summary = Some(crate::backfilling_dist_executor::BackfillTaskSummary {
                     index_kv_size: total_kv_size,
@@ -340,14 +358,23 @@ fn for_each_backfill_subtask_meta(
     step: Step,
     mut f: impl FnMut(BackfillSubTaskMeta),
 ) -> Result<(), Error> {
-    let metas = task_handle.get_previous_subtask_metas(task_id, step).map_err(|e| Arc::new(e) as Error)?;
+    let metas = task_handle
+        .get_previous_subtask_metas(task_id, step)
+        .map_err(|e| Arc::new(e) as Error)?;
     let read = |path: &str| {
-        ext_store.read_file(ctx, path).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+        ext_store
+            .read_file(ctx, path)
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
     };
     for raw in metas {
         let subtask = decode_backfill_sub_task_meta(&raw, Some(&read)).map_err(|error| {
-            tidb_ddl_logutil::ddl_logger()
-                .error("unmarshal error", &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))]);
+            tidb_ddl_logutil::ddl_logger().error(
+                "unmarshal error",
+                &[tidb_log::Field::new(
+                    "error",
+                    tidb_log::Value::Str(error.to_string()),
+                )],
+            );
             boxed(error)
         })?;
         f(subtask);
@@ -391,9 +418,14 @@ fn generate_merge_sort_plan(
 ) -> Result<Vec<Vec<u8>>, Error> {
     let obj_store = tidb_dxf_handle::new_obj_store(ctx, cloud_storage_uri).map_err(plain)?;
     let mut groups = SubtaskGroups::default();
-    for_each_backfill_subtask_meta(ctx, obj_store.as_ref(), task_handle, task.base.id, BACKFILL_STEP_READ_INDEX, |subtask| {
-        groups.add(&subtask)
-    })?;
+    for_each_backfill_subtask_meta(
+        ctx,
+        obj_store.as_ref(),
+        task_handle,
+        task.base.id,
+        BACKFILL_STEP_READ_INDEX,
+        |subtask| groups.add(&subtask),
+    )?;
     let concurrency = task.base.get_runtime_slots();
     let all_skip = groups
         .multi_stats_group
@@ -406,12 +438,23 @@ fn generate_merge_sort_plan(
     let mut meta_arr = Vec::new();
     for (i, group) in groups.kv_meta_groups.unwrap_or_default().iter().enumerate() {
         let data_files = group.get_data_files();
-        let ele_id = groups.ele_ids.get(i).map(|id| vec![*id]).unwrap_or_default();
-        let data_files_group =
-            tidb_ingestor_globalsort::divide_merge_sort_data_files(&data_files, node_cnt.max(1), concurrency.max(1) as usize)
-                .map_err(boxed)?;
+        let ele_id = groups
+            .ele_ids
+            .get(i)
+            .map(|id| vec![*id])
+            .unwrap_or_default();
+        let data_files_group = tidb_ingestor_globalsort::divide_merge_sort_data_files(
+            &data_files,
+            node_cnt.max(1),
+            concurrency.max(1) as usize,
+        )
+        .map_err(boxed)?;
         for files in data_files_group {
-            meta_arr.push(BackfillSubTaskMeta { data_files: files, ele_ids: ele_id.clone(), ..Default::default() });
+            meta_arr.push(BackfillSubTaskMeta {
+                data_files: files,
+                ele_ids: ele_id.clone(),
+                ..Default::default()
+            });
         }
     }
     // Write the external meta to storage when using global sort.
@@ -425,17 +468,25 @@ fn generate_merge_sort_plan(
         )
         .map_err(boxed)?;
     }
-    meta_arr.iter().map(|meta| meta.marshal().map_err(|e| Arc::new(e) as Error)).collect()
+    meta_arr
+        .iter()
+        .map(|meta| meta.marshal().map_err(|e| Arc::new(e) as Error))
+        .collect()
 }
 
 /// Go `allocNewTS`.
 fn alloc_new_ts<S: StoreClient>(ddl: &BackfillDdl<S>) -> Result<u64, Error> {
-    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockAllocNewTSError") {
+    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockAllocNewTSError")
+    {
         if value.bool() {
             return Err(plain("mock alloc new TS error"));
         }
     }
-    ddl.opener.store().get_timestamp_async().wait().map_err(|e| plain(e.to_string()))
+    ddl.opener
+        .store()
+        .get_timestamp_async()
+        .wait()
+        .map_err(|e| plain(e.to_string()))
 }
 
 /// Go `generateGlobalSortIngestPlan`: the merged groups of the merge-sort
@@ -453,10 +504,17 @@ fn generate_global_sort_ingest_plan<S: StoreClient>(
     let mut groups = SubtaskGroups::default();
     for step in [BACKFILL_STEP_MERGE_SORT, BACKFILL_STEP_READ_INDEX] {
         let mut has_subtasks = false;
-        for_each_backfill_subtask_meta(ctx, obj_store.as_ref(), task_handle, task.base.id, step, |subtask| {
-            has_subtasks = true;
-            groups.add(&subtask);
-        })?;
+        for_each_backfill_subtask_meta(
+            ctx,
+            obj_store.as_ref(),
+            task_handle,
+            task.base.id,
+            step,
+            |subtask| {
+                has_subtasks = true;
+                groups.add(&subtask);
+            },
+        )?;
         if has_subtasks {
             break;
         }
@@ -464,11 +522,14 @@ fn generate_global_sort_ingest_plan<S: StoreClient>(
     }
     let kv_meta_groups = groups.kv_meta_groups.unwrap_or_default();
     let total_kv_size = kv_meta_groups.iter().map(|group| group.total_kv_size).sum();
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockGlobalSortIngestPlanErr").is_some() {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockGlobalSortIngestPlanErr").is_some()
+    {
         return Err(plain("mock global-sort ingest planning error"));
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockWriteIngest").is_some() {
-        let meta = BackfillSubTaskMeta::default().marshal().map_err(|e| Arc::new(e) as Error)?;
+        let meta = BackfillSubTaskMeta::default()
+            .marshal()
+            .map_err(|e| Arc::new(e) as Error)?;
         return Ok((vec![meta], total_kv_size));
     }
     // Go master fbd695f684b: the task's node count, not the live executors.
@@ -496,7 +557,10 @@ fn generate_global_sort_ingest_plan<S: StoreClient>(
         )
         .map_err(boxed)?;
     }
-    let metas = meta_arr.iter().map(|meta| meta.marshal().map_err(|e| Arc::new(e) as Error)).collect::<Result<_, _>>()?;
+    let metas = meta_arr
+        .iter()
+        .map(|meta| meta.marshal().map_err(|e| Arc::new(e) as Error))
+        .collect::<Result<_, _>>()?;
     Ok((metas, total_kv_size))
 }
 
@@ -515,7 +579,8 @@ fn split_subtask_meta_for_one_kv_meta_group<S: StoreClient>(
         return Ok(Vec::new());
     }
     let mut import_ts = alloc_new_ts(ddl)?;
-    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockTSForGlobalSort") {
+    if let Some(value) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockTSForGlobalSort")
+    {
         import_ts = value.int() as u64;
     }
     let mut splitter = get_range_splitter(
@@ -531,16 +596,28 @@ fn split_subtask_meta_for_one_kv_meta_group<S: StoreClient>(
         let mut start_key = kv_meta.start_key.clone();
         loop {
             let group = splitter.split_one_ranges_group().map_err(boxed)?;
-            let end_key =
-                if group.end_key_of_group.is_empty() { kv_meta.end_key.clone() } else { group.end_key_of_group.clone() };
+            let end_key = if group.end_key_of_group.is_empty() {
+                kv_meta.end_key.clone()
+            } else {
+                group.end_key_of_group.clone()
+            };
             tidb_ddl_logutil::ddl_logger().info(
                 "split subtask range",
                 &[
                     tidb_log::Field::new("startKey", tidb_log::Value::Str(hex::encode(&start_key))),
                     tidb_log::Field::new("endKey", tidb_log::Value::Str(hex::encode(&end_key))),
-                    tidb_log::Field::new("dataFilesCnt", tidb_log::Value::I64(group.data_files.len() as i64)),
-                    tidb_log::Field::new("rangeJobKeysCnt", tidb_log::Value::I64(group.interior_range_job_keys.len() as i64)),
-                    tidb_log::Field::new("regionSplitKeysCnt", tidb_log::Value::I64(group.interior_region_split_keys.len() as i64)),
+                    tidb_log::Field::new(
+                        "dataFilesCnt",
+                        tidb_log::Value::I64(group.data_files.len() as i64),
+                    ),
+                    tidb_log::Field::new(
+                        "rangeJobKeysCnt",
+                        tidb_log::Value::I64(group.interior_range_job_keys.len() as i64),
+                    ),
+                    tidb_log::Field::new(
+                        "regionSplitKeysCnt",
+                        tidb_log::Value::I64(group.interior_region_split_keys.len() as i64),
+                    ),
                 ],
             );
             if start_key >= end_key {
@@ -554,7 +631,8 @@ fn split_subtask_meta_for_one_kv_meta_group<S: StoreClient>(
             range_job_keys.push(start_key.clone());
             range_job_keys.extend(group.interior_range_job_keys.iter().cloned());
             range_job_keys.push(end_key.clone());
-            let mut range_split_keys = Vec::with_capacity(group.interior_region_split_keys.len() + 2);
+            let mut range_split_keys =
+                Vec::with_capacity(group.interior_region_split_keys.len() + 2);
             range_split_keys.push(start_key.clone());
             range_split_keys.extend(group.interior_region_split_keys.iter().cloned());
             range_split_keys.push(end_key.clone());
@@ -585,7 +663,10 @@ fn split_subtask_meta_for_one_kv_meta_group<S: StoreClient>(
     if let Err(error) = splitter.close() {
         tidb_ddl_logutil::ddl_logger().error(
             "failed to close range splitter",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+            &[tidb_log::Field::new(
+                "error",
+                tidb_log::Value::Str(error.to_string()),
+            )],
         );
     }
     result
@@ -605,7 +686,8 @@ fn get_range_splitter<S: StoreClient>(
     let ext_store = tidb_dxf_handle::new_obj_store(ctx, cloud_storage_uri).map_err(plain)?;
     let range_group_size = total_size / instance_cnt;
     let range_group_keys = i64::MAX;
-    let (mut region_split_size, mut region_split_keys) = tidb_dxf_handle::get_default_region_split_config();
+    let (mut region_split_size, mut region_split_keys) =
+        tidb_dxf_handle::get_default_region_split_config();
     match get_region_split_size_keys(ctx, ddl) {
         Ok((size, keys)) => {
             region_split_size = region_split_size.max(size);
@@ -613,7 +695,10 @@ fn get_range_splitter<S: StoreClient>(
         }
         Err(error) => tidb_ddl_logutil::ddl_logger().warn(
             "fail to get region split keys and size",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+            &[tidb_log::Field::new(
+                "error",
+                tidb_log::Value::Str(error.to_string()),
+            )],
         ),
     }
     let node = tidb_dxf_storage::get_node_resource();
@@ -651,16 +736,23 @@ fn get_region_split_size_keys<S: StoreClient>(
     ddl: &BackfillDdl<S>,
 ) -> Result<(i64, i64), tidb_ingestor_ingestctrl::Error> {
     use tidb_ingestor_ingestctrl::region_job::ImportClient as _;
-    let security = tidb_config::config_tree::config::get_global_config().security.clone();
+    let security = tidb_config::config_tree::config::get_global_config()
+        .security
+        .clone();
     let security = tidb_pd_client::ClusterSecurity::new(
         security.cluster_ssl_ca,
         security.cluster_ssl_cert,
         security.cluster_ssl_key,
         security.cluster_verify_cn,
     );
-    let client = tidb_ingestor_ingestctrl::region_job::RemoteImportClient::new(ddl.opener.store().clone(), security);
+    let client = tidb_ingestor_ingestctrl::region_job::RemoteImportClient::new(
+        ddl.opener.store().clone(),
+        security,
+    );
     let stores = client.all_stores(ctx)?;
-    tidb_ingestor_ingestctrl::local::get_region_split_size_keys(&stores, |host| client.split_conf_from_store(ctx, host))
+    tidb_ingestor_ingestctrl::local::get_region_split_size_keys(&stores, |host| {
+        client.split_conf_from_store(ctx, host)
+    })
 }
 
 /// Go `BackfillCleaner`: deletes a global-sort task's files under its task
@@ -670,28 +762,38 @@ struct BackfillCleaner;
 impl tidb_dxf_scheduler::Cleaner for BackfillCleaner {
     /// Go `BackfillCleaner.Clean`.
     fn clean(&self, ctx: &Context, task: &mut Task) -> Result<(), Error> {
-        let mut task_meta: BackfillTaskMeta = serde_json::from_slice(&task.meta).map_err(|e| Arc::new(e) as Error)?;
+        let mut task_meta: BackfillTaskMeta =
+            serde_json::from_slice(&task.meta).map_err(|e| Arc::new(e) as Error)?;
         // No cleanup is needed when the task does not use cloud storage.
         if task_meta.cloud_storage_uri.is_empty() {
             return Ok(());
         }
         let logger = tidb_ddl_logutil::ddl_logger();
         let task_id = tidb_log::Field::new("task-id", tidb_log::Value::I64(task.base.id));
-        let ext_store = tidb_dxf_handle::new_obj_store(ctx, &task_meta.cloud_storage_uri).map_err(|error| {
-            logger.warn(
-                "failed to create cloud storage",
-                &[task_id.clone(), tidb_log::Field::new("error", tidb_log::Value::Str(error.clone()))],
-            );
-            plain(error)
-        })?;
-        let clean = |prefix: &str| {
-            tidb_ingestor_globalsort::clean_up_files(ctx, ext_store.as_ref(), &[prefix]).map_err(|error| {
+        let ext_store =
+            tidb_dxf_handle::new_obj_store(ctx, &task_meta.cloud_storage_uri).map_err(|error| {
                 logger.warn(
-                    "cannot cleanup cloud storage files",
-                    &[task_id.clone(), tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                    "failed to create cloud storage",
+                    &[
+                        task_id.clone(),
+                        tidb_log::Field::new("error", tidb_log::Value::Str(error.clone())),
+                    ],
                 );
-                Arc::from(error)
-            })
+                plain(error)
+            })?;
+        let clean = |prefix: &str| {
+            tidb_ingestor_globalsort::clean_up_files(ctx, ext_store.as_ref(), &[prefix]).map_err(
+                |error| {
+                    logger.warn(
+                        "cannot cleanup cloud storage files",
+                        &[
+                            task_id.clone(),
+                            tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                        ],
+                    );
+                    Arc::from(error)
+                },
+            )
         };
         clean(&task.base.id.to_string())?;
         // For an old task meta version, the job ID is the files' prefix.
@@ -707,7 +809,10 @@ impl tidb_dxf_scheduler::Cleaner for BackfillCleaner {
             if let Err(error) = send_meter_on_clean(ctx, task) {
                 logger.warn(
                     "failed to send metering data on cleanup",
-                    &[task_id.clone(), tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                    &[
+                        task_id.clone(),
+                        tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                    ],
                 );
                 return Err(error);
             }
@@ -736,7 +841,8 @@ fn send_meter_on_clean(ctx: &Context, task: &Task) -> Result<(), Error> {
         row_count += summary.row_cnt.load(std::sync::atomic::Ordering::SeqCst);
         index_kv_size += summary.processed.load(std::sync::atomic::Ordering::SeqCst);
     }
-    tidb_dxf_handle::send_row_and_size_meter_data(ctx, task, row_count, 0, index_kv_size).map_err(plain)
+    tidb_dxf_handle::send_row_and_size_meter_data(ctx, task, row_count, 0, index_kv_size)
+        .map_err(plain)
 }
 
 /// Go `redactCloudStorageURI`.
@@ -746,7 +852,10 @@ fn redact_cloud_storage_uri(task: &mut Task, origin: &mut BackfillTaskMeta) {
         Ok(meta) => task.meta = meta,
         Err(error) => tidb_ddl_logutil::ddl_logger().warn(
             "failed to marshal task meta",
-            &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+            &[tidb_log::Field::new(
+                "error",
+                tidb_log::Value::Str(error.to_string()),
+            )],
         ),
     }
 }
@@ -772,12 +881,21 @@ fn get_index_info_and_id(
 }
 
 /// The task's indexes: Go's `indexes` of `getStepExecutor`.
-fn task_indexes(table: &tidb_model::TableInfo, meta: &BackfillTaskMeta) -> Vec<tidb_model::IndexInfo> {
+fn task_indexes(
+    table: &tidb_model::TableInfo,
+    meta: &BackfillTaskMeta,
+) -> Vec<tidb_model::IndexInfo> {
     meta.ele_ids
         .as_deref()
         .unwrap_or_default()
         .iter()
-        .filter_map(|id| table.indices.iter_deref().find(|index| index.read().id == *id).map(|index| index.read().clone()))
+        .filter_map(|id| {
+            table
+                .indices
+                .iter_deref()
+                .find(|index| index.read().id == *id)
+                .map(|index| index.read().clone())
+        })
         .collect()
 }
 
@@ -797,8 +915,14 @@ impl RecordedObjStore {
         summary: &Arc<SubtaskSummary>,
         meter_rec: Arc<tidb_dxf_metering::Recorder>,
     ) -> Result<Self, Error> {
-        let (rec, store) = tidb_dxf_handle::new_obj_store_with_recording(ctx, uri).map_err(plain)?;
-        Ok(Self { store, rec, summary: Arc::clone(summary), meter_rec })
+        let (rec, store) =
+            tidb_dxf_handle::new_obj_store_with_recording(ctx, uri).map_err(plain)?;
+        Ok(Self {
+            store,
+            rec,
+            summary: Arc::clone(summary),
+            meter_rec,
+        })
     }
 }
 
@@ -814,7 +938,11 @@ fn read_external_with<'a>(
     store: &'a dyn tidb_objstore::storeapi::Storage,
 ) -> impl Fn(&str) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> + 'a {
     let ctx = ctx.clone();
-    move |path| store.read_file(&ctx, path).map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+    move |path| {
+        store
+            .read_file(&ctx, path)
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+    }
 }
 
 /// Go `mergeSortExecutor`.
@@ -845,14 +973,24 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("merge sort executor run subtask", &[]);
         let _ = &self.ddl;
-        let recorded = RecordedObjStore::new(ctx, &self.cloud_store_uri, &self.summary, self.get_meter_recorder())?;
+        let recorded = RecordedObjStore::new(
+            ctx,
+            &self.cloud_store_uri,
+            &self.summary,
+            self.get_meter_recorder(),
+        )?;
         let obj_store = Arc::clone(&recorded.store);
         let read = read_external_with(ctx, obj_store.as_ref());
         let mut sm = decode_backfill_sub_task_meta(&subtask.meta, Some(&read))?;
         let sorted = Arc::new(Mutex::new(tidb_ingestor_globalsort::SortedKVMeta::default()));
         let on_writer_close: tidb_ingestor_simplesst::OnWriterCloseFunc = {
             let sorted = Arc::clone(&sorted);
-            Arc::new(move |summary| sorted.lock().unwrap_or_else(std::sync::PoisonError::into_inner).merge_summary(summary))
+            Arc::new(move |summary| {
+                sorted
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .merge_summary(summary)
+            })
         };
         let prefix = format!("{}/{}", subtask.base.task_id, subtask.base.id);
         let res = self.get_resource();
@@ -863,21 +1001,37 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
             &prefix,
             tidb_ingestor_simplesst::DEFAULT_BLOCK_SIZE,
             on_writer_close,
-            Some(Arc::new(tidb_ingestor_globalsort::MergeCollector::new(None))),
+            Some(Arc::new(tidb_ingestor_globalsort::MergeCollector::new(
+                None,
+            ))),
             res.cpu.capacity().max(1) as usize,
             true,
             tidb_ingestor_engineapi::OnDuplicateKey::Error,
         ));
-        *self.merge_op.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&op));
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mergeOverlappingFiles", &mut Arc::clone(&op));
-        let mut result = tidb_ingestor_globalsort::merge_overlapping_files(ctx, &sm.data_files, &op);
-        *self.merge_op.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMergeSortRunSubtaskError").is_some() {
+        *self
+            .merge_op
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::clone(&op));
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/mergeOverlappingFiles",
+            &mut Arc::clone(&op),
+        );
+        let mut result =
+            tidb_ingestor_globalsort::merge_overlapping_files(ctx, &sm.data_files, &op);
+        *self
+            .merge_op
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockMergeSortRunSubtaskError")
+            .is_some()
+        {
             result = Err(Box::new(std::io::Error::other("context deadline exceeded")));
         }
         if let Err(error) = result {
             if let Ok((Some(index), _)) = get_index_info_and_id(&sm.ele_ids, &self.indexes) {
-                if let Some(converted) = tidb_ddl_ingest::util::key_exists_err_of(error.as_ref(), &index, &self.table) {
+                if let Some(converted) =
+                    tidb_ddl_ingest::util::key_exists_err_of(error.as_ref(), &index, &self.table)
+                {
                     return Err(Box::new(converted));
                 }
             }
@@ -885,7 +1039,11 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
         }
         // Go `onFinished`.
         tidb_ddl_logutil::ddl_logger().info("merge sort finish subtask", &[]);
-        sm.meta_groups = vec![std::mem::take(&mut *sorted.lock().unwrap_or_else(std::sync::PoisonError::into_inner))];
+        sm.meta_groups = vec![std::mem::take(
+            &mut *sorted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )];
         crate::backfilling_dist_executor::write_external_backfill_sub_task_meta(
             ctx,
             obj_store.as_ref(),
@@ -916,7 +1074,12 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
     /// Go `mergeSortExecutor.ResourceModified`: the running merge
     /// operator's pool takes the new CPU count.
     fn resource_modified(&self, _: &Context, new: &StepResource) -> tidb_dxf_execute::Result<()> {
-        let Some(curr_op) = self.merge_op.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() else {
+        let Some(curr_op) = self
+            .merge_op
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
             // let framework retry
             return Err(Box::new(std::io::Error::other("no subtask running")));
         };
@@ -973,12 +1136,21 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("cloud import executor run subtask", &[]);
         let meter_rec = self.get_meter_recorder();
-        let recorded = RecordedObjStore::new(ctx, &self.cloud_store_uri, &self.summary, Arc::clone(&meter_rec))?;
+        let recorded = RecordedObjStore::new(
+            ctx,
+            &self.cloud_store_uri,
+            &self.summary,
+            Arc::clone(&meter_rec),
+        )?;
         let obj_store = Arc::clone(&recorded.store);
         let read = read_external_with(ctx, obj_store.as_ref());
         let sm = decode_backfill_sub_task_meta(&subtask.meta, Some(&read))?;
-        let local_backend =
-            self.backend.lock().unwrap().clone().ok_or_else(|| std::io::Error::other("local backend not found"))?;
+        let local_backend = self
+            .backend
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| std::io::Error::other("local backend not found"))?;
         // Go `ingestCollector`: since the region job might be retried, this
         // value might be larger than the total KV size.
         local_backend.set_collector(Some(Arc::new(move |bytes: i64, _rows: i64| {
@@ -990,7 +1162,11 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
             all.merge(group);
         }
         // Compatible with an old version's task meta.
-        let job_keys = if sm.range_job_keys.is_empty() { sm.range_split_keys.clone() } else { sm.range_job_keys.clone() };
+        let job_keys = if sm.range_job_keys.is_empty() {
+            sm.range_split_keys.clone()
+        } else {
+            sm.range_job_keys.clone()
+        };
         let ts = if sm.ts == 0 {
             // A subtask meta of an old version TiDB has no TS.
             alloc_new_ts(&self.ddl)?
@@ -1026,18 +1202,27 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
         if let Err(error) = tidb_ingestor_engineapi::Engine::close(&mut engine) {
             tidb_ddl_logutil::ddl_logger().warn(
                 "close external engine failed",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::new(
+                    "error",
+                    tidb_log::Value::Str(error.to_string()),
+                )],
             );
         }
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockCloudImportRunSubtaskError").is_some() {
-            result = Err(tidb_ingestor_ingestctrl::Error::Other("context deadline exceeded".into()));
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockCloudImportRunSubtaskError")
+            .is_some()
+        {
+            result = Err(tidb_ingestor_ingestctrl::Error::Other(
+                "context deadline exceeded".into(),
+            ));
         }
         let Err(error) = result else {
             return Ok(());
         };
         let error = tidb_ddl_ingest::Error::Backend(error);
         if let Some(index) = current_idx {
-            return Err(Box::new(tidb_ddl_ingest::util::try_convert_to_key_exists_err(error, &index, &self.table)));
+            return Err(Box::new(
+                tidb_ddl_ingest::util::try_convert_to_key_exists_err(error, &index, &self.table),
+            ));
         }
         // An old version TiDB's subtask cannot name the index.
         if tidb_ingestor_simplesst::duplicate_key_and_value(&error).is_some() {
@@ -1067,7 +1252,8 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
     fn task_meta_modified(&self, _: &Context, new: &[u8]) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("cloud import executor update task meta", &[]);
         let new: BackfillTaskMeta = serde_json::from_slice(new)?;
-        if let (Some(old), Some(new)) = (self.job.reorg_meta.as_ref(), new.job.reorg_meta.as_ref()) {
+        if let (Some(old), Some(new)) = (self.job.reorg_meta.as_ref(), new.job.reorg_meta.as_ref())
+        {
             let new_max_write_speed = new.read().get_max_write_speed();
             if new_max_write_speed != old.read().get_max_write_speed() {
                 old.read().set_max_write_speed(new_max_write_speed);
@@ -1122,9 +1308,13 @@ fn generate_merge_temp_index_plan<S: StoreClient>(
             .ok_or_else(|| plain(format!("index ID {id} not found")))?;
         let global = index.read().global;
         let physical_ids: Vec<i64> = match reorg.table.get_partition_info() {
-            Some(partition) if !global => {
-                partition.read().definitions.snapshot().iter().map(|def| def.id).collect()
-            }
+            Some(partition) if !global => partition
+                .read()
+                .definitions
+                .snapshot()
+                .iter()
+                .map(|def| def.id)
+                .collect(),
             _ => vec![reorg.table.id],
         };
         for physical_id in physical_ids {
@@ -1186,8 +1376,11 @@ fn gen_merge_temp_plan_for_one_index(
                 physical_table_id: physical_id,
                 ..Default::default()
             };
-            meta.sorted_kv_meta.start_key =
-                if i == 0 { start.clone() } else { batch[0].0.clone() };
+            meta.sorted_kv_meta.start_key = if i == 0 {
+                start.clone()
+            } else {
+                batch[0].0.clone()
+            };
             meta.sorted_kv_meta.end_key = if end_idx == regions.len() {
                 end.clone()
             } else {
@@ -1247,11 +1440,18 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
         let start = sm.sorted_kv_meta.start_key.clone();
         let end = sm.sorted_kv_meta.end_key.clone();
         let physical_id = tidb_tablecodec::table_key::decode_table_id(&start);
-        let index_id = tidb_tablecodec::table_key::decode_index_id(&start)
-            .map_err(|e| Box::new(std::io::Error::other(e.to_string())) as tidb_dxf_execute::Error)?
-            & tidb_tablecodec::INDEX_ID_MASK;
-        if !self.table.indices.iter_deref().any(|index| index.read().id == index_id) {
-            return Err(Box::new(std::io::Error::other(format!("index (id={index_id}) not found"))));
+        let index_id = tidb_tablecodec::table_key::decode_index_id(&start).map_err(|e| {
+            Box::new(std::io::Error::other(e.to_string())) as tidb_dxf_execute::Error
+        })? & tidb_tablecodec::INDEX_ID_MASK;
+        if !self
+            .table
+            .indices
+            .iter_deref()
+            .any(|index| index.read().id == index_id)
+        {
+            return Err(Box::new(std::io::Error::other(format!(
+                "index (id={index_id}) not found"
+            ))));
         }
         let mut reorg = reorg_for_task(&meta, self.table.clone_like_go());
         reorg.merging = true;
@@ -1291,7 +1491,10 @@ impl<S: StoreClient> StepExecutor for MergeTempIndexStepExecutor<S> {
             "merge temp index executor finish subtask",
             &[
                 tidb_log::Field::new("added", tidb_log::Value::I64(added)),
-                tidb_log::Field::new("scanned", tidb_log::Value::I64(collector.scan_count.load(Ordering::SeqCst))),
+                tidb_log::Field::new(
+                    "scanned",
+                    tidb_log::Value::I64(collector.scan_count.load(Ordering::SeqCst)),
+                ),
             ],
         );
         Ok(())
@@ -1337,7 +1540,9 @@ fn check_duplicate_for_unique_index<S: StoreClient>(
                 continue;
             }
             if backend_ctx.is_none() {
-                if tidb_config::config_tree::config::get_global_config().store.0
+                if tidb_config::config_tree::config::get_global_config()
+                    .store
+                    .0
                     == tidb_config::store::STORE_TYPE_TIKV
                 {
                     backend = Some(create_local_backend(
@@ -1355,8 +1560,13 @@ fn check_duplicate_for_unique_index<S: StoreClient>(
                         .build(backend.clone())?,
                 );
             }
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockCheckDuplicateForUniqueIndexError").is_some() {
-                return Err(Box::new(tidb_gocontext::CtxError::DeadlineExceeded) as Box<dyn std::error::Error + Send + Sync>);
+            if tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/ddl/mockCheckDuplicateForUniqueIndexError",
+            )
+            .is_some()
+            {
+                return Err(Box::new(tidb_gocontext::CtxError::DeadlineExceeded)
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             backend_ctx
                 .as_ref()
@@ -1505,8 +1715,12 @@ mod retryable_error_tests {
     /// on NextGen, where storage capacity can be expanded.
     #[test]
     fn kv_disk_full_is_retryable_on_next_gen() {
-        let error = tidb_ingestor_errdef::ERR_KV_DISK_FULL.gen_with_stack("the remaining storage capacity of TiKV is less than 10%");
-        assert_eq!(super::is_backfill_retryable_error(&error), tidb_config_kerneltype::is_next_gen());
+        let error = tidb_ingestor_errdef::ERR_KV_DISK_FULL
+            .gen_with_stack("the remaining storage capacity of TiKV is less than 10%");
+        assert_eq!(
+            super::is_backfill_retryable_error(&error),
+            tidb_config_kerneltype::is_next_gen()
+        );
     }
 }
 #[derive(Debug)]
@@ -1553,15 +1767,27 @@ impl<S: StoreClient> ReadIndexStepExecutor<S> {
         ctx: &Context,
         subtask: &mut Subtask,
         sm: &mut BackfillSubTaskMeta,
-        global: Option<(&dyn tidb_objstore::storeapi::Storage, Vec<tidb_ingestor_globalsort::SortedKVMeta>)>,
+        global: Option<(
+            &dyn tidb_objstore::storeapi::Storage,
+            Vec<tidb_ingestor_globalsort::SortedKVMeta>,
+        )>,
     ) -> tidb_dxf_execute::Result<()> {
         let mut backend = self.backend.lock().unwrap().clone();
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionAddIndexSubTaskFinish", &mut backend);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/mockDMLExecutionAddIndexSubTaskFinish",
+            &mut backend,
+        );
         let Some((ext_store, meta_groups)) = global else {
             return Ok(());
         };
         // Rewrite the subtask meta to record statistics.
-        sm.ele_ids = self.meta.read().unwrap().ele_ids.clone().unwrap_or_default();
+        sm.ele_ids = self
+            .meta
+            .read()
+            .unwrap()
+            .ele_ids
+            .clone()
+            .unwrap_or_default();
         let mut all = tidb_ingestor_globalsort::SortedKVMeta::default();
         for group in &meta_groups {
             all.merge(group);
@@ -1604,9 +1830,13 @@ impl<S: StoreClient> ReadIndexStepExecutor<S> {
         let on_writer_close: tidb_ingestor_simplesst::OnWriterCloseFunc = {
             let meta_groups = Arc::clone(&meta_groups);
             Arc::new(move |summary| {
-                let mut groups = meta_groups.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut groups = meta_groups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(group) = groups.get_mut(summary.group_offset as usize) {
-                    group.get_or_insert_with(Default::default).merge_summary(summary);
+                    group
+                        .get_or_insert_with(Default::default)
+                        .merge_summary(summary);
                 }
             })
         };
@@ -1632,21 +1862,38 @@ impl<S: StoreClient> ReadIndexStepExecutor<S> {
             meta.estimate_row_size,
             concurrency,
             &self.get_resource(),
-            Arc::new(DistTaskRowCntCollector { summary: Arc::clone(&self.summary) }),
+            Arc::new(DistTaskRowCntCollector {
+                summary: Arc::clone(&self.summary),
+            }),
             // Go `r.backend.GetTiKVCodec()`.
-            self.backend.lock().unwrap().as_ref().map(|backend| backend.get_tikv_codec()),
+            self.backend
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|backend| backend.get_tikv_codec()),
         );
         *self.curr_pipe.lock().unwrap() = Some(Arc::clone(&pipe));
         let check = || ctx.err().map_or(Ok(()), |e| Err(e.to_string()));
         let stopped = AtomicBool::new(false);
-        let result =
-            super::ingest::execute_and_close_pipeline(wctx, &pipe, None, None, meta.estimate_row_size, &check, &stopped);
+        let result = super::ingest::execute_and_close_pipeline(
+            wctx,
+            &pipe,
+            None,
+            None,
+            meta.estimate_row_size,
+            &check,
+            &stopped,
+        );
         self.curr_pipe.lock().unwrap().take();
         result.map_err(pipeline_error)?;
-        let groups = std::mem::take(&mut *meta_groups.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
-            .into_iter()
-            .map(Option::unwrap_or_default)
-            .collect();
+        let groups = std::mem::take(
+            &mut *meta_groups
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
         self.on_finished(ctx, subtask, sm, Some((ext_store.as_ref(), groups)))
     }
 }
@@ -1671,7 +1918,10 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
             // backfill's disk headroom, to reduce the risk of frequent small
             // SST imports. It reserves no disk and is not rechecked after an
             // ADMIN ALTER DDL JOB raises the concurrency.
-            tidb_ddl_ingest::disk_root::check_local_sort_disk_space(&self.exec_id, self.runtime_slots)?;
+            tidb_ddl_ingest::disk_root::check_local_sort_disk_space(
+                &self.exec_id,
+                self.runtime_slots,
+            )?;
         }
         if tidb_config::config_tree::config::get_global_config()
             .store
@@ -1699,16 +1949,29 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> tidb_dxf_execute::Result<()> {
         self.summary.reset();
         let mut err: Option<String> = None;
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeReadIndexStepExecRunSubtask", &mut err);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/beforeReadIndexStepExecRunSubtask",
+            &mut err,
+        );
         if let Some(err) = err {
             return Err(err.into());
         }
         let meta = self.meta.read().unwrap().clone();
         let global_sort = self.is_global_sort();
-        tidb_ddl_logutil::ddl_logger()
-            .info("read index executor run subtask", &[tidb_log::Field::new("use cloud", tidb_log::Value::Bool(global_sort))]);
+        tidb_ddl_logutil::ddl_logger().info(
+            "read index executor run subtask",
+            &[tidb_log::Field::new(
+                "use cloud",
+                tidb_log::Value::Bool(global_sort),
+            )],
+        );
         let recorded = if global_sort {
-            Some(RecordedObjStore::new(ctx, &meta.cloud_storage_uri, &self.summary, self.get_meter_recorder())?)
+            Some(RecordedObjStore::new(
+                ctx,
+                &meta.cloud_storage_uri,
+                &self.summary,
+                self.get_meter_recorder(),
+            )?)
         } else {
             None
         };
@@ -1724,8 +1987,14 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
         if let Some(recorded) = &recorded {
             // Go `workerpool.NewContext(ctx)` over the subtask's context.
             let wctx = Arc::new(operator::Context::with_parent(ctx.done()));
-            let result =
-                self.run_global_pipeline(ctx, &wctx, subtask, &mut sm, reorg, Arc::clone(&recorded.store));
+            let result = self.run_global_pipeline(
+                ctx,
+                &wctx,
+                subtask,
+                &mut sm,
+                reorg,
+                Arc::clone(&recorded.store),
+            );
             wctx.cancel();
             return result;
         }
@@ -1808,7 +2077,9 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
                 meta.job.reorg_meta.clone(),
                 meta.estimate_row_size,
                 reorg.concurrency,
-                Arc::new(DistTaskRowCntCollector { summary: Arc::clone(&self.summary) }),
+                Arc::new(DistTaskRowCntCollector {
+                    summary: Arc::clone(&self.summary),
+                }),
             );
             *self.curr_pipe.lock().unwrap() = Some(Arc::clone(&pipe));
             let check = || ctx.err().map_or(Ok(()), |e| Err(e.to_string()));
@@ -1839,7 +2110,10 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
             if let Err(err1) = bc.finish_and_unregister_engines(ctx, UnregisterOpt::CLEAN_DATA) {
                 tidb_ddl_logutil::ddl_logger().warn(
                     "read index executor unregister engine failed",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(err1.to_string()))],
+                    &[tidb_log::Field::new(
+                        "error",
+                        tidb_log::Value::Str(err1.to_string()),
+                    )],
                 );
             }
             // Go `Backend.CleanupAllLocalEngines` is a no-op on a nil backend.
@@ -1888,8 +2162,14 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
             .is_some_and(|meta| meta.read().use_cloud_storage);
         let avg_row_size = meta.estimate_row_size;
         drop(meta);
-        super::ingest::tune_pipeline(&pipe, new.cpu.capacity() as usize, avg_row_size, global_sort, true)
-            .map_err(|error| Box::new(std::io::Error::other(error)) as tidb_dxf_execute::Error)
+        super::ingest::tune_pipeline(
+            &pipe,
+            new.cpu.capacity() as usize,
+            avg_row_size,
+            global_sort,
+            true,
+        )
+        .map_err(|error| Box::new(std::io::Error::other(error)) as tidb_dxf_execute::Error)
     }
 }
 /// Go `readIndexStepExecutor.TaskMetaModified`: update the shared job in place.
@@ -1945,29 +2225,46 @@ mod cloud_storage_uri_tests {
         with_cache("");
         let uri = resolve_cloud_storage_uri(&new_job(true), false).unwrap();
         assert_eq!(uri, "s3://bucket/dxf/");
-        assert_eq!(crate::job_ctx::with_job_ctx(JOB_ID, |jc| jc.cloud_storage_uri.clone()), uri);
+        assert_eq!(
+            crate::job_ctx::with_job_ctx(JOB_ID, |jc| jc.cloud_storage_uri.clone()),
+            uri
+        );
 
         // A missing configured URI is unretryable.
         set_uri("");
         with_cache("");
-        let Err(ClusterDdlError::Backfill(error)) = resolve_cloud_storage_uri(&new_job(true), false) else {
+        let Err(ClusterDdlError::Backfill(error)) =
+            resolve_cloud_storage_uri(&new_job(true), false)
+        else {
             panic!("an empty URI fails the job");
         };
         assert!(
-            error.to_string().contains("cloud storage URI is empty for add-index job 900001 with cloud storage enabled"),
+            error.to_string().contains(
+                "cloud storage URI is empty for add-index job 900001 with cloud storage enabled"
+            ),
             "{error}"
         );
-        assert!(!crate::real_tikv_ddl::is_retryable_job_error(&error, 0, tidb_vardef::ddl_error_count_limit()));
+        assert!(!crate::real_tikv_ddl::is_retryable_job_error(
+            &error,
+            0,
+            tidb_vardef::ddl_error_count_limit()
+        ));
 
         // The cached URI wins over a changed configuration.
         set_uri("s3://new-bucket");
         with_cache("s3://cached-bucket/dxf/");
-        assert_eq!(resolve_cloud_storage_uri(&new_job(true), false).unwrap(), "s3://cached-bucket/dxf/");
+        assert_eq!(
+            resolve_cloud_storage_uri(&new_job(true), false).unwrap(),
+            "s3://cached-bucket/dxf/"
+        );
 
         // Local sort permits an empty URI.
         set_uri("");
         with_cache("");
-        assert_eq!(resolve_cloud_storage_uri(&new_job(false), false).unwrap(), "");
+        assert_eq!(
+            resolve_cloud_storage_uri(&new_job(false), false).unwrap(),
+            ""
+        );
 
         // Merge temp index does not require cloud storage.
         with_cache("");
@@ -2038,9 +2335,9 @@ fn pipeline_error(error: super::ingest::PipelineError) -> tidb_dxf_execute::Erro
         super::ingest::PipelineError::Ingest(tidb_ddl_ingest::Error::Database(e)) => Box::new(e),
         super::ingest::PipelineError::Ingest(e) => Box::new(e),
         super::ingest::PipelineError::Storage(e) => Box::new(e),
-        super::ingest::PipelineError::Sql(e) => {
-            Box::new(tidb_terror::MysqlError::sql_error(e.code, e.message).with_identity_opt(e.identity))
-        }
+        super::ingest::PipelineError::Sql(e) => Box::new(
+            tidb_terror::MysqlError::sql_error(e.code, e.message).with_identity_opt(e.identity),
+        ),
         super::ingest::PipelineError::Interrupted => Box::new(tidb_gocontext::CtxError::Canceled),
         super::ingest::PipelineError::Operator(e) => Box::new(e),
     }
@@ -2068,22 +2365,32 @@ impl tidb_dxf_execute::Collector for DistTaskRowCntCollector {
 /// in the job context, reloaded when a new DDL owner resumes the job. An
 /// empty URI fails the job: recovering needs the user to restore it, and
 /// retrying would leave the job in write reorganization.
-pub(crate) fn resolve_cloud_storage_uri(job: &Job, merge_temp_index: bool) -> Result<String, ClusterDdlError> {
+pub(crate) fn resolve_cloud_storage_uri(
+    job: &Job,
+    merge_temp_index: bool,
+) -> Result<String, ClusterDdlError> {
     let cached = crate::job_ctx::with_job_ctx(job.id, |jc| jc.cloud_storage_uri.clone());
     if merge_temp_index
-        || !job.reorg_meta.as_ref().is_some_and(|meta| meta.read().use_cloud_storage)
+        || !job
+            .reorg_meta
+            .as_ref()
+            .is_some_and(|meta| meta.read().use_cloud_storage)
         || !cached.is_empty()
     {
         return Ok(cached);
     }
     let cloud_storage_uri = tidb_dxf_handle::get_cloud_storage_uri(tidb_dxf_handle::cluster_id());
-    crate::job_ctx::with_job_ctx(job.id, |jc| jc.cloud_storage_uri = cloud_storage_uri.clone());
+    crate::job_ctx::with_job_ctx(job.id, |jc| {
+        jc.cloud_storage_uri = cloud_storage_uri.clone()
+    });
     if cloud_storage_uri.is_empty() {
-        return Err(ClusterDdlError::backfill(&tidb_dbterror::ERR_INGEST_FAILED.gen_with_stack_by_args(&[format!(
-            "cloud storage URI is empty for add-index job {} with cloud storage enabled",
-            job.id
-        )
-        .into()])));
+        return Err(ClusterDdlError::backfill(
+            &tidb_dbterror::ERR_INGEST_FAILED.gen_with_stack_by_args(&[format!(
+                "cloud storage URI is empty for add-index job {} with cloud storage enabled",
+                job.id
+            )
+            .into()]),
+        ));
     }
     Ok(cloud_storage_uri)
 }
@@ -2104,8 +2411,8 @@ pub(super) fn execute_dist_task<S: StoreClient>(
         Some(m) => builder.set_multi_schema(Some(&m.read())).build(job.id),
         None => builder.build(job.id),
     };
-    let manager = tidb_dxf_storage::get_dxf_svc_task_mgr()
-        .map_err(|e| ClusterDdlError::backfill(&e))?;
+    let manager =
+        tidb_dxf_storage::get_dxf_svc_task_mgr().map_err(|e| ClusterDdlError::backfill(&e))?;
     // Go `lastRequiredSlots, lastBatchSize, lastMaxWriteSpeed`.
     let mut last = (0, 0, 0);
     let task = match manager.get_task_by_key_with_history(&ctx, &key) {
@@ -2117,9 +2424,14 @@ pub(super) fn execute_dist_task<S: StoreClient>(
                 tidb_dxf_handle::resume_task(&ctx, &key)
                     .map_err(|e| ClusterDdlError::backfill(&e))?;
             }
-            let task_meta: BackfillTaskMeta = serde_json::from_slice(&task.meta)
-                .map_err(|e| ClusterDdlError::backfill(&e))?;
-            let reorg_meta = task_meta.job.reorg_meta.as_ref().expect("a backfill task's job has reorg meta").read();
+            let task_meta: BackfillTaskMeta =
+                serde_json::from_slice(&task.meta).map_err(|e| ClusterDdlError::backfill(&e))?;
+            let reorg_meta = task_meta
+                .job
+                .reorg_meta
+                .as_ref()
+                .expect("a backfill task's job has reorg meta")
+                .read();
             last = (
                 task.base.required_slots as i64,
                 reorg_meta.get_batch_size(crate::index::reorg_defaults()),
@@ -2172,9 +2484,9 @@ pub(super) fn execute_dist_task<S: StoreClient>(
         }
         Err(error) => return Err(ClusterDdlError::backfill(&error)),
     };
-    let pool = sess_pool
-        .sess_pool()
-        .ok_or_else(|| ClusterDdlError::backfill_message("the DDL session pool has no sessions".to_owned()))?;
+    let pool = sess_pool.sess_pool().ok_or_else(|| {
+        ClusterDdlError::backfill_message("the DDL session pool has no sessions".to_owned())
+    })?;
     let sys_tbl_mgr = tidb_ddl_systable::SystemTableManager::new(pool);
     // Go `done`: closed when the task wait returns, which ends the modify loop.
     let (done_tx, done) = crossbeam_channel::bounded::<()>(0);
@@ -2192,7 +2504,18 @@ pub(super) fn execute_dist_task<S: StoreClient>(
                 last.2,
             );
         });
-        let result = wait_dist_task(opener, sess_pool, reorg, job, check_owner, step_cancelled, &ctx, &key, &manager, &task);
+        let result = wait_dist_task(
+            opener,
+            sess_pool,
+            reorg,
+            job,
+            check_owner,
+            step_cancelled,
+            &ctx,
+            &key,
+            &manager,
+            &task,
+        );
         drop(done_tx);
         result
     })
@@ -2218,9 +2541,15 @@ fn wait_dist_task<S: StoreClient>(
             if let Some(job) = latest_job(sess_pool, reorg.job_id)? {
                 if job.state == JobState::PAUSING || job.state == JobState::PAUSED {
                     if tidb_dxf_handle::pause_task(&ctx, &key).is_ok() {
-                        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/syncDDLTaskPause", &mut ());
+                        tidb_failpoint::inject_call(
+                            "github.com/pingcap/tidb/pkg/ddl/syncDDLTaskPause",
+                            &mut (),
+                        );
                     }
-                } else if matches!(job.state, JobState::CANCELLING | JobState::CANCELLED | JobState::ROLLINGBACK) {
+                } else if matches!(
+                    job.state,
+                    JobState::CANCELLING | JobState::CANCELLED | JobState::ROLLINGBACK
+                ) {
                     // Go `checkRunnableOrHandlePauseOrCanceled` on
                     // `ErrCancelledDDLJob`, from the cancel checker or from a
                     // step of the job's rollback.
@@ -2249,17 +2578,24 @@ fn wait_dist_task<S: StoreClient>(
                 Ok(_) => {
                     // Go's wait goroutine: a pause that arrives once the task
                     // finished still pauses the job (`ErrPausedDDLJob`).
-                    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/pauseAfterDistTaskFinished", &mut ());
+                    tidb_failpoint::inject_call(
+                        "github.com/pingcap/tidb/pkg/ddl/pauseAfterDistTaskFinished",
+                        &mut (),
+                    );
                     if step_cancelled.load(Ordering::SeqCst)
-                        && latest_job(sess_pool, reorg.job_id)?
-                            .is_some_and(|job| job.state == JobState::PAUSING || job.state == JobState::PAUSED)
+                        && latest_job(sess_pool, reorg.job_id)?.is_some_and(|job| {
+                            job.state == JobState::PAUSING || job.state == JobState::PAUSED
+                        })
                     {
                         return Ok(ReorgResult::Interrupted);
                     }
                     // Go `addTableIndex`: after the read step (not under
                     // global sort, not the temp-index merge) a unique index's
                     // remote duplicates fail the job.
-                    let cloud = job.reorg_meta.as_ref().is_some_and(|m| m.read().use_cloud_storage);
+                    let cloud = job
+                        .reorg_meta
+                        .as_ref()
+                        .is_some_and(|m| m.read().use_cloud_storage);
                     if !cloud && !reorg.merging {
                         if let Err(error) = check_duplicate_for_unique_index(opener, reorg, job) {
                             let mut cause = error.as_ref() as &(dyn std::error::Error + 'static);
@@ -2268,7 +2604,12 @@ fn wait_dist_task<S: StoreClient>(
                             }
                             if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
                                 let error = tidb_terror::MysqlError::from_terror(error);
-                                return Ok(ReorgResult::Failed { code: error.code, message: error.message, rows, identity: error.identity });
+                                return Ok(ReorgResult::Failed {
+                                    code: error.code,
+                                    message: error.message,
+                                    rows,
+                                    identity: error.identity,
+                                });
                             }
                             return Err(ClusterDdlError::backfill(error.as_ref()));
                         }

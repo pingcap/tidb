@@ -27,8 +27,8 @@
 //! compared with scalar `<=>`, then the results are AND-composed. It therefore
 //! never returns NULL and treats two NULLs in the same position as equal.
 
-use tidb_datatype::CollationCollator;
 use std::cmp::Ordering;
+use tidb_datatype::CollationCollator;
 
 use tidb_ast::BinaryOp;
 
@@ -86,12 +86,11 @@ pub fn compare_datums_with_collation(
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::compare_datums_with_collation;
+    use tidb_charset::Collation;
     use tidb_datatype::{parse_datetime, Datum};
-use tidb_charset::Collation;
 
     #[test]
     fn invalid_temporal_comparison_returns_an_error_instead_of_panicking() {

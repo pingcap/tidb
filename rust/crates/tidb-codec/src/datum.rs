@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_datatype::CollationCollator;
 use crate::bytes::{encode_bytes, peek_bytes_len};
 use crate::decimal::{decode_decimal, encode_decimal, peek_decimal_len};
 use crate::float::{decode_float, encode_float};
@@ -24,6 +23,7 @@ use crate::CodecError;
 use chrono::{TimeZone, Utc};
 use std::borrow::{Borrow, Cow};
 use std::fmt;
+use tidb_datatype::CollationCollator;
 use tidb_datatype::{
     deserialize_vector_float32, peek_vector_float32, BinaryJSON, BinaryLiteralIntOutcome, Datum,
     FieldTypeCode, MySqlDuration, StringDatum, TimeType,
@@ -361,7 +361,8 @@ fn encode_value_refs_with_error<TZ: TimeZone + 'static>(
     values: &[impl Borrow<Datum>],
 ) -> (Vec<u8>, Result<(), CodecError>) {
     let values = values.iter().map(Borrow::borrow);
-    let mut output = Vec::with_capacity(pre_realloc_size_for_refs(values.clone(), false).unwrap_or(0));
+    let mut output =
+        Vec::with_capacity(pre_realloc_size_for_refs(values.clone(), false).unwrap_or(0));
     let err = append_value_iter(timezone, &mut output, values);
     (output, err)
 }
@@ -562,9 +563,8 @@ pub fn decode_one(input: &[u8]) -> Result<(&[u8], Datum), CodecError> {
             decode_uvarint(payload).map(|(remain, value)| (remain, Datum::new_uint(value)))
         }
         FLOAT_FLAG => decode_float(payload).map(|(remain, value)| (remain, Datum::new_real(value))),
-        BYTES_FLAG => {
-            crate::decode_bytes(payload).map(|(remain, value)| (remain, Datum::new_bytes_datum(value)))
-        }
+        BYTES_FLAG => crate::decode_bytes(payload)
+            .map(|(remain, value)| (remain, Datum::new_bytes_datum(value))),
         COMPACT_BYTES_FLAG => crate::decode_compact_bytes(payload)
             .map(|(remain, value)| (remain, Datum::new_bytes_datum(value))),
         // Go `DecodeOne`'s `decimalFlag`: the datum keeps the encoded

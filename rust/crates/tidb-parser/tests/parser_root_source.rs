@@ -15,9 +15,9 @@
 //! Direct source-order transcreation of `pkg/parser/parser_test.go`.
 
 use tidb_ast::{AdminStmt, DmlStmt, Expr, ExtendedStatsType, QueryStmt, RestoreContext, Stmt};
-use tidb_parser_format::RestoreFlags;
-use tidb_parser::{parse, parse_multi, parse_multi_with_sql_mode, parse_with_sql_mode};
 use tidb_lexer::SqlMode;
+use tidb_parser::{parse, parse_multi, parse_multi_with_sql_mode, parse_with_sql_mode};
+use tidb_parser_format::RestoreFlags;
 
 #[test]
 fn test_parentheses_depth_on_native_stack() {
@@ -459,24 +459,51 @@ fn test_error_msg() {
 #[test]
 fn test_function_charset_arguments_match_ast_source() {
     let cases = [
-        (r#"SELECT CONVERT("abc" USING "latin1")"#, Some("latin1"), None),
-        (r#"SELECT CONVERT("abc" USING laTiN1)"#, Some("latin1"), None),
-        (r#"SELECT CONVERT("abc" USING "binary")"#, Some("binary"), None),
-        (r#"SELECT CONVERT("abc" USING biNaRy)"#, Some("binary"), None),
+        (
+            r#"SELECT CONVERT("abc" USING "latin1")"#,
+            Some("latin1"),
+            None,
+        ),
+        (
+            r#"SELECT CONVERT("abc" USING laTiN1)"#,
+            Some("latin1"),
+            None,
+        ),
+        (
+            r#"SELECT CONVERT("abc" USING "binary")"#,
+            Some("binary"),
+            None,
+        ),
+        (
+            r#"SELECT CONVERT("abc" USING biNaRy)"#,
+            Some("binary"),
+            None,
+        ),
         (r#"SELECT CONVERT(a USING a)"#, None, Some("a")),
-        (r#"SELECT CONVERT("abc" USING CONCAT("utf", "8"))"#, None, Some("CONCAT")),
+        (
+            r#"SELECT CONVERT("abc" USING CONCAT("utf", "8"))"#,
+            None,
+            Some("CONCAT"),
+        ),
         (r#"SELECT CHAR("abc" USING "latin1")"#, Some("latin1"), None),
         (r#"SELECT CHAR("abc" USING laTiN1)"#, Some("latin1"), None),
         (r#"SELECT CHAR("abc" USING "binary")"#, Some("binary"), None),
         (r#"SELECT CHAR("abc" USING binary)"#, Some("binary"), None),
         (r#"SELECT CHAR(a USING a)"#, None, Some("a")),
-        (r#"SELECT CHAR("abc" USING CONCAT("utf", "8"))"#, None, Some("CONCAT")),
+        (
+            r#"SELECT CHAR("abc" USING CONCAT("utf", "8"))"#,
+            None,
+            Some("CONCAT"),
+        ),
     ];
     for (sql, expected_charset, expected_error) in cases {
         match (parse(sql), expected_charset, expected_error) {
             (Ok(statement), Some(charset), None) => {
                 let restored = statement.restore();
-                assert!(restored.contains(&format!("'{charset}'")), "{sql}: {restored}");
+                assert!(
+                    restored.contains(&format!("'{charset}'")),
+                    "{sql}: {restored}"
+                );
             }
             (Err(error), None, Some(charset)) => {
                 assert_eq!(

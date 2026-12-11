@@ -15,16 +15,14 @@
 //! Behavioral tests retained from the Go source inventory.
 
 use tidb_ast::{
-    AdminStmt, AnalyzeTableStmt, BeginStmt, BinaryOp, BrieKind, BrieOption,
-    BrieOptionValue, BrieStmt, CompactReplicaKind, CompletionType, DdlStmt, DropStatsStmt,
-    Expr, FlushStmt, FlushStmtType, GrantLevel,
-    GrantStmt, Hint, HintKind, HintTable, JoinNode, KillStmt, KillTarget,
-    LeadingElement, NodeBox, PlanReplayerStmt, PlanReplayerTarget,
-    QueryWatchOption, QueryWatchTextOption, ResourceGroupRunawayAction, RunawayWatchType,
-    SelectStatementKind, SelectStmt, ServerControlStmt, SessionStmt, SetPasswordStmt, SetStmt,
-    Stmt, TableRef, VariableAssignment,
+    AdminStmt, AnalyzeTableStmt, BeginStmt, BinaryOp, BrieKind, BrieOption, BrieOptionValue,
+    BrieStmt, CompactReplicaKind, CompletionType, DdlStmt, DropStatsStmt, Expr, FlushStmt,
+    FlushStmtType, GrantLevel, GrantStmt, Hint, HintKind, HintTable, JoinNode, KillStmt,
+    KillTarget, LeadingElement, NodeBox, PlanReplayerStmt, PlanReplayerTarget, QueryWatchOption,
+    QueryWatchTextOption, ResourceGroupRunawayAction, RunawayWatchType, SelectStatementKind,
+    SelectStmt, ServerControlStmt, SessionStmt, SetPasswordStmt, SetStmt, Stmt, TableRef,
     TrafficCaptureOption, TrafficReplayOption, TrafficStmt, TransactionMode, UserSpec,
-    Visitable, Visitor,
+    VariableAssignment, Visitable, Visitor,
 };
 use tidb_parser::parse;
 
@@ -188,9 +186,7 @@ fn misc_visitor_cover() {
         admin(AdminStmt::Explain(Box::new(tidb_ast::ExplainStmt {
             analyze: false,
             format: "row".to_string(),
-            target: tidb_ast::ExplainTarget::Statement(Box::new(
-                admin(AdminStmt::ShowBdrRole),
-            )),
+            target: tidb_ast::ExplainTarget::Statement(Box::new(admin(AdminStmt::ShowBdrRole))),
         }))),
         // &ast.GrantStmt{}
         admin(AdminStmt::Grant(Box::new(GrantStmt {
@@ -252,7 +248,9 @@ fn misc_visitor_cover() {
             partitions: Vec::new(),
         }))),
         // &ast.ShutdownStmt{}
-        admin(AdminStmt::ServerControl(Box::new(ServerControlStmt::Shutdown))),
+        admin(AdminStmt::ServerControl(Box::new(
+            ServerControlStmt::Shutdown,
+        ))),
     ];
 
     for stmt in stmts.iter_mut() {
@@ -276,7 +274,9 @@ fn tidy_alter_user() -> tidb_ast::AlterUserStmt {
 }
 
 fn tidy_binlog() -> tidb_ast::BinlogStmt {
-    tidb_ast::BinlogStmt { value: String::new() }
+    tidb_ast::BinlogStmt {
+        value: String::new(),
+    }
 }
 
 /// Builds `ALTER TABLE <name> COMPACT` (Go's separate `CompactTableStmt`).
@@ -385,7 +385,10 @@ impl CreateIndexStub {
             table: Vec::new(),
             parts: Vec::new(),
             options: Default::default(),
-            online: tidb_ast::IndexOnlineDdl { algorithm: None, lock: None },
+            online: tidb_ast::IndexOnlineDdl {
+                algorithm: None,
+                lock: None,
+            },
         }
     }
 }
@@ -464,13 +467,12 @@ fn table_optimizer_hint_restore() {
         qb_name: None,
         partitions: Vec::new(),
     };
-    let qualified =
-        |schema: &str, name: &str| HintTable {
-            db_name: Some(schema.to_string()),
-            name: name.to_string(),
-            qb_name: None,
-            partitions: Vec::new(),
-        };
+    let qualified = |schema: &str, name: &str| HintTable {
+        db_name: Some(schema.to_string()),
+        name: name.to_string(),
+        qb_name: None,
+        partitions: Vec::new(),
+    };
     let table_qb = |name: &str, qb: &str| HintTable {
         db_name: None,
         name: name.to_string(),
@@ -511,399 +513,1111 @@ fn table_optimizer_hint_restore() {
 
     let cases: [(Hint, &str); 109] = [
         (
-            hint("USE_INDEX", HintKind::Index { qb_name: None, table: table("t1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "USE_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table("t1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "USE_INDEX(`t1` `c1`)",
         ),
         (
-            hint("USE_INDEX", HintKind::Index { qb_name: None, table: qualified("test", "t1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "USE_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: qualified("test", "t1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "USE_INDEX(`test`.`t1` `c1`)",
         ),
         (
-            hint("USE_INDEX", qb_of(HintKind::Index { qb_name: None, table: table("t1"), indexes: vec!["c1".to_string()] }, "sel_1")),
+            hint(
+                "USE_INDEX",
+                qb_of(
+                    HintKind::Index {
+                        qb_name: None,
+                        table: table("t1"),
+                        indexes: vec!["c1".to_string()],
+                    },
+                    "sel_1",
+                ),
+            ),
             "USE_INDEX(@`sel_1` `t1` `c1`)",
         ),
         (
-            hint("USE_INDEX", HintKind::Index { qb_name: None, table: table_qb("t1", "sel_1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "USE_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table_qb("t1", "sel_1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "USE_INDEX(`t1`@`sel_1` `c1`)",
         ),
         (
-            hint("USE_INDEX", HintKind::Index { qb_name: None, table: HintTable { db_name: Some("test".to_string()), name: "t1".to_string(), qb_name: Some("sel_1".to_string()), partitions: Vec::new() }, indexes: vec!["c1".to_string()] }),
+            hint(
+                "USE_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: HintTable {
+                        db_name: Some("test".to_string()),
+                        name: "t1".to_string(),
+                        qb_name: Some("sel_1".to_string()),
+                        partitions: Vec::new(),
+                    },
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "USE_INDEX(`test`.`t1`@`sel_1` `c1`)",
         ),
         (
-            hint("USE_INDEX", HintKind::Index { qb_name: None, table: HintTable { db_name: Some("test".to_string()), name: "t1".to_string(), qb_name: Some("sel_1".to_string()), partitions: vec!["p0".to_string()] }, indexes: vec!["c1".to_string()] }),
+            hint(
+                "USE_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: HintTable {
+                        db_name: Some("test".to_string()),
+                        name: "t1".to_string(),
+                        qb_name: Some("sel_1".to_string()),
+                        partitions: vec!["p0".to_string()],
+                    },
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "USE_INDEX(`test`.`t1`@`sel_1` PARTITION(`p0`) `c1`)",
         ),
         (
-            hint("FORCE_INDEX", HintKind::Index { qb_name: None, table: table("t1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "FORCE_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table("t1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "FORCE_INDEX(`t1` `c1`)",
         ),
         (
-            hint("FORCE_INDEX", HintKind::Index { qb_name: None, table: qualified("test", "t1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "FORCE_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: qualified("test", "t1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "FORCE_INDEX(`test`.`t1` `c1`)",
         ),
         (
-            hint("FORCE_INDEX", qb_of(HintKind::Index { qb_name: None, table: table("t1"), indexes: vec!["c1".to_string()] }, "sel_1")),
+            hint(
+                "FORCE_INDEX",
+                qb_of(
+                    HintKind::Index {
+                        qb_name: None,
+                        table: table("t1"),
+                        indexes: vec!["c1".to_string()],
+                    },
+                    "sel_1",
+                ),
+            ),
             "FORCE_INDEX(@`sel_1` `t1` `c1`)",
         ),
         (
-            hint("FORCE_INDEX", HintKind::Index { qb_name: None, table: table_qb("t1", "sel_1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "FORCE_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table_qb("t1", "sel_1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "FORCE_INDEX(`t1`@`sel_1` `c1`)",
         ),
         (
-            hint("FORCE_INDEX", HintKind::Index { qb_name: None, table: HintTable { db_name: Some("test".to_string()), name: "t1".to_string(), qb_name: Some("sel_1".to_string()), partitions: Vec::new() }, indexes: vec!["c1".to_string()] }),
+            hint(
+                "FORCE_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: HintTable {
+                        db_name: Some("test".to_string()),
+                        name: "t1".to_string(),
+                        qb_name: Some("sel_1".to_string()),
+                        partitions: Vec::new(),
+                    },
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "FORCE_INDEX(`test`.`t1`@`sel_1` `c1`)",
         ),
         (
-            hint("FORCE_INDEX", HintKind::Index { qb_name: None, table: HintTable { db_name: Some("test".to_string()), name: "t1".to_string(), qb_name: Some("sel_1".to_string()), partitions: vec!["p0".to_string()] }, indexes: vec!["c1".to_string()] }),
+            hint(
+                "FORCE_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: HintTable {
+                        db_name: Some("test".to_string()),
+                        name: "t1".to_string(),
+                        qb_name: Some("sel_1".to_string()),
+                        partitions: vec!["p0".to_string()],
+                    },
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "FORCE_INDEX(`test`.`t1`@`sel_1` PARTITION(`p0`) `c1`)",
         ),
         (
-            hint("IGNORE_INDEX", HintKind::Index { qb_name: None, table: table("t1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "IGNORE_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table("t1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "IGNORE_INDEX(`t1` `c1`)",
         ),
         (
-            hint("IGNORE_INDEX", qb_of(HintKind::Index { qb_name: None, table: table("t1"), indexes: vec!["c1".to_string()] }, "sel_1")),
+            hint(
+                "IGNORE_INDEX",
+                qb_of(
+                    HintKind::Index {
+                        qb_name: None,
+                        table: table("t1"),
+                        indexes: vec!["c1".to_string()],
+                    },
+                    "sel_1",
+                ),
+            ),
             "IGNORE_INDEX(@`sel_1` `t1` `c1`)",
         ),
         (
-            hint("IGNORE_INDEX", HintKind::Index { qb_name: None, table: table_qb("t1", "sel_1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "IGNORE_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table_qb("t1", "sel_1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "IGNORE_INDEX(`t1`@`sel_1` `c1`)",
         ),
         (
-            hint("IGNORE_INDEX", HintKind::Index { qb_name: None, table: HintTable { db_name: None, name: "t1".to_string(), qb_name: Some("sel_1".to_string()), partitions: vec!["p0".to_string(), "p1".to_string()] }, indexes: vec!["c1".to_string()] }),
+            hint(
+                "IGNORE_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: HintTable {
+                        db_name: None,
+                        name: "t1".to_string(),
+                        qb_name: Some("sel_1".to_string()),
+                        partitions: vec!["p0".to_string(), "p1".to_string()],
+                    },
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "IGNORE_INDEX(`t1`@`sel_1` PARTITION(`p0`, `p1`) `c1`)",
         ),
         (
-            hint("ORDER_INDEX", HintKind::Index { qb_name: None, table: table("t1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "ORDER_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table("t1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "ORDER_INDEX(`t1` `c1`)",
         ),
         (
-            hint("ORDER_INDEX", HintKind::Index { qb_name: None, table: qualified("test", "t1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "ORDER_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: qualified("test", "t1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "ORDER_INDEX(`test`.`t1` `c1`)",
         ),
         (
-            hint("ORDER_INDEX", qb_of(HintKind::Index { qb_name: None, table: table("t1"), indexes: vec!["c1".to_string()] }, "sel_1")),
+            hint(
+                "ORDER_INDEX",
+                qb_of(
+                    HintKind::Index {
+                        qb_name: None,
+                        table: table("t1"),
+                        indexes: vec!["c1".to_string()],
+                    },
+                    "sel_1",
+                ),
+            ),
             "ORDER_INDEX(@`sel_1` `t1` `c1`)",
         ),
         (
-            hint("ORDER_INDEX", HintKind::Index { qb_name: None, table: table_qb("t1", "sel_1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "ORDER_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table_qb("t1", "sel_1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "ORDER_INDEX(`t1`@`sel_1` `c1`)",
         ),
         (
-            hint("ORDER_INDEX", HintKind::Index { qb_name: None, table: HintTable { db_name: Some("test".to_string()), name: "t1".to_string(), qb_name: Some("sel_1".to_string()), partitions: Vec::new() }, indexes: vec!["c1".to_string()] }),
+            hint(
+                "ORDER_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: HintTable {
+                        db_name: Some("test".to_string()),
+                        name: "t1".to_string(),
+                        qb_name: Some("sel_1".to_string()),
+                        partitions: Vec::new(),
+                    },
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "ORDER_INDEX(`test`.`t1`@`sel_1` `c1`)",
         ),
         (
-            hint("ORDER_INDEX", HintKind::Index { qb_name: None, table: HintTable { db_name: Some("test".to_string()), name: "t1".to_string(), qb_name: Some("sel_1".to_string()), partitions: vec!["p0".to_string()] }, indexes: vec!["c1".to_string()] }),
+            hint(
+                "ORDER_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: HintTable {
+                        db_name: Some("test".to_string()),
+                        name: "t1".to_string(),
+                        qb_name: Some("sel_1".to_string()),
+                        partitions: vec!["p0".to_string()],
+                    },
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "ORDER_INDEX(`test`.`t1`@`sel_1` PARTITION(`p0`) `c1`)",
         ),
         (
-            hint("NO_ORDER_INDEX", HintKind::Index { qb_name: None, table: table("t1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "NO_ORDER_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table("t1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "NO_ORDER_INDEX(`t1` `c1`)",
         ),
         (
-            hint("NO_ORDER_INDEX", HintKind::Index { qb_name: None, table: qualified("test", "t1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "NO_ORDER_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: qualified("test", "t1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "NO_ORDER_INDEX(`test`.`t1` `c1`)",
         ),
         (
-            hint("NO_ORDER_INDEX", qb_of(HintKind::Index { qb_name: None, table: table("t1"), indexes: vec!["c1".to_string()] }, "sel_1")),
+            hint(
+                "NO_ORDER_INDEX",
+                qb_of(
+                    HintKind::Index {
+                        qb_name: None,
+                        table: table("t1"),
+                        indexes: vec!["c1".to_string()],
+                    },
+                    "sel_1",
+                ),
+            ),
             "NO_ORDER_INDEX(@`sel_1` `t1` `c1`)",
         ),
         (
-            hint("NO_ORDER_INDEX", HintKind::Index { qb_name: None, table: table_qb("t1", "sel_1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "NO_ORDER_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table_qb("t1", "sel_1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "NO_ORDER_INDEX(`t1`@`sel_1` `c1`)",
         ),
         (
-            hint("NO_ORDER_INDEX", HintKind::Index { qb_name: None, table: HintTable { db_name: Some("test".to_string()), name: "t1".to_string(), qb_name: Some("sel_1".to_string()), partitions: Vec::new() }, indexes: vec!["c1".to_string()] }),
+            hint(
+                "NO_ORDER_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: HintTable {
+                        db_name: Some("test".to_string()),
+                        name: "t1".to_string(),
+                        qb_name: Some("sel_1".to_string()),
+                        partitions: Vec::new(),
+                    },
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "NO_ORDER_INDEX(`test`.`t1`@`sel_1` `c1`)",
         ),
         (
-            hint("NO_ORDER_INDEX", HintKind::Index { qb_name: None, table: HintTable { db_name: Some("test".to_string()), name: "t1".to_string(), qb_name: Some("sel_1".to_string()), partitions: vec!["p0".to_string()] }, indexes: vec!["c1".to_string()] }),
+            hint(
+                "NO_ORDER_INDEX",
+                HintKind::Index {
+                    qb_name: None,
+                    table: HintTable {
+                        db_name: Some("test".to_string()),
+                        name: "t1".to_string(),
+                        qb_name: Some("sel_1".to_string()),
+                        partitions: vec!["p0".to_string()],
+                    },
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "NO_ORDER_INDEX(`test`.`t1`@`sel_1` PARTITION(`p0`) `c1`)",
         ),
         (
-            hint("INDEX_LOOKUP_PUSHDOWN", HintKind::Index { qb_name: None, table: table("t1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "INDEX_LOOKUP_PUSHDOWN",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table("t1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "INDEX_LOOKUP_PUSHDOWN(`t1` `c1`)",
         ),
         (
-            hint("INDEX_LOOKUP_PUSHDOWN", HintKind::Index { qb_name: None, table: qualified("test", "t1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "INDEX_LOOKUP_PUSHDOWN",
+                HintKind::Index {
+                    qb_name: None,
+                    table: qualified("test", "t1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "INDEX_LOOKUP_PUSHDOWN(`test`.`t1` `c1`)",
         ),
         (
-            hint("INDEX_LOOKUP_PUSHDOWN", qb_of(HintKind::Index { qb_name: None, table: table("t1"), indexes: vec!["c1".to_string()] }, "sel_1")),
+            hint(
+                "INDEX_LOOKUP_PUSHDOWN",
+                qb_of(
+                    HintKind::Index {
+                        qb_name: None,
+                        table: table("t1"),
+                        indexes: vec!["c1".to_string()],
+                    },
+                    "sel_1",
+                ),
+            ),
             "INDEX_LOOKUP_PUSHDOWN(@`sel_1` `t1` `c1`)",
         ),
         (
-            hint("INDEX_LOOKUP_PUSHDOWN", HintKind::Index { qb_name: None, table: table_qb("t1", "sel_1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "INDEX_LOOKUP_PUSHDOWN",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table_qb("t1", "sel_1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "INDEX_LOOKUP_PUSHDOWN(`t1`@`sel_1` `c1`)",
         ),
         (
-            hint("INDEX_LOOKUP_PUSHDOWN", HintKind::Index { qb_name: None, table: HintTable { db_name: Some("test".to_string()), name: "t1".to_string(), qb_name: Some("sel_1".to_string()), partitions: Vec::new() }, indexes: vec!["c1".to_string()] }),
+            hint(
+                "INDEX_LOOKUP_PUSHDOWN",
+                HintKind::Index {
+                    qb_name: None,
+                    table: HintTable {
+                        db_name: Some("test".to_string()),
+                        name: "t1".to_string(),
+                        qb_name: Some("sel_1".to_string()),
+                        partitions: Vec::new(),
+                    },
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "INDEX_LOOKUP_PUSHDOWN(`test`.`t1`@`sel_1` `c1`)",
         ),
         (
-            hint("INDEX_LOOKUP_PUSHDOWN", HintKind::Index { qb_name: None, table: HintTable { db_name: Some("test".to_string()), name: "t1".to_string(), qb_name: Some("sel_1".to_string()), partitions: vec!["p0".to_string()] }, indexes: vec!["c1".to_string()] }),
+            hint(
+                "INDEX_LOOKUP_PUSHDOWN",
+                HintKind::Index {
+                    qb_name: None,
+                    table: HintTable {
+                        db_name: Some("test".to_string()),
+                        name: "t1".to_string(),
+                        qb_name: Some("sel_1".to_string()),
+                        partitions: vec!["p0".to_string()],
+                    },
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "INDEX_LOOKUP_PUSHDOWN(`test`.`t1`@`sel_1` PARTITION(`p0`) `c1`)",
         ),
         // Table-list join/aggregate pushdown hints.
         (
-            hint("TIDB_SMJ", HintKind::Tables { qb_name: None, tables: vec![table("t1")].into() }),
+            hint(
+                "TIDB_SMJ",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table("t1")].into(),
+                },
+            ),
             "TIDB_SMJ(`t1`)",
         ),
         (
-            hint("TIDB_SMJ", HintKind::Tables { qb_name: None, tables: vec![table("t1")].into() }),
+            hint(
+                "TIDB_SMJ",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table("t1")].into(),
+                },
+            ),
             "TIDB_SMJ(`t1`)",
         ),
         (
-            hint("TIDB_SMJ", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
+            hint(
+                "TIDB_SMJ",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table("t1"), table("t2")].into(),
+                },
+            ),
             "TIDB_SMJ(`t1`, `t2`)",
         ),
         (
-            hint("TIDB_SMJ", qb_of(HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }, "sel1")),
+            hint(
+                "TIDB_SMJ",
+                qb_of(
+                    HintKind::Tables {
+                        qb_name: None,
+                        tables: vec![table("t1"), table("t2")].into(),
+                    },
+                    "sel1",
+                ),
+            ),
             "TIDB_SMJ(@`sel1` `t1`, `t2`)",
         ),
         (
-            hint("TIDB_SMJ", HintKind::Tables { qb_name: None, tables: vec![table_qb("t1", "sel1"), table_qb("t2", "sel2")].into() }),
+            hint(
+                "TIDB_SMJ",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table_qb("t1", "sel1"), table_qb("t2", "sel2")].into(),
+                },
+            ),
             "TIDB_SMJ(`t1`@`sel1`, `t2`@`sel2`)",
         ),
         (
-            hint("TIDB_INLJ", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
+            hint(
+                "TIDB_INLJ",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table("t1"), table("t2")].into(),
+                },
+            ),
             "TIDB_INLJ(`t1`, `t2`)",
         ),
         (
-            hint("TIDB_INLJ", qb_of(HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }, "sel1")),
+            hint(
+                "TIDB_INLJ",
+                qb_of(
+                    HintKind::Tables {
+                        qb_name: None,
+                        tables: vec![table("t1"), table("t2")].into(),
+                    },
+                    "sel1",
+                ),
+            ),
             "TIDB_INLJ(@`sel1` `t1`, `t2`)",
         ),
         (
-            hint("TIDB_INLJ", HintKind::Tables { qb_name: None, tables: vec![table_qb("t1", "sel1"), table_qb("t2", "sel2")].into() }),
+            hint(
+                "TIDB_INLJ",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table_qb("t1", "sel1"), table_qb("t2", "sel2")].into(),
+                },
+            ),
             "TIDB_INLJ(`t1`@`sel1`, `t2`@`sel2`)",
         ),
         (
-            hint("TIDB_HJ", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
+            hint(
+                "TIDB_HJ",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table("t1"), table("t2")].into(),
+                },
+            ),
             "TIDB_HJ(`t1`, `t2`)",
         ),
         (
-            hint("TIDB_HJ", qb_of(HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }, "sel1")),
+            hint(
+                "TIDB_HJ",
+                qb_of(
+                    HintKind::Tables {
+                        qb_name: None,
+                        tables: vec![table("t1"), table("t2")].into(),
+                    },
+                    "sel1",
+                ),
+            ),
             "TIDB_HJ(@`sel1` `t1`, `t2`)",
         ),
         (
-            hint("TIDB_HJ", HintKind::Tables { qb_name: None, tables: vec![table_qb("t1", "sel1"), table_qb("t2", "sel2")].into() }),
+            hint(
+                "TIDB_HJ",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table_qb("t1", "sel1"), table_qb("t2", "sel2")].into(),
+                },
+            ),
             "TIDB_HJ(`t1`@`sel1`, `t2`@`sel2`)",
         ),
         (
-            hint("MERGE_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
+            hint(
+                "MERGE_JOIN",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table("t1"), table("t2")].into(),
+                },
+            ),
             "MERGE_JOIN(`t1`, `t2`)",
         ),
         (
-            hint("BROADCAST_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
+            hint(
+                "BROADCAST_JOIN",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table("t1"), table("t2")].into(),
+                },
+            ),
             "BROADCAST_JOIN(`t1`, `t2`)",
         ),
         (
-            hint("INL_HASH_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
+            hint(
+                "INL_HASH_JOIN",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table("t1"), table("t2")].into(),
+                },
+            ),
             "INL_HASH_JOIN(`t1`, `t2`)",
         ),
         (
-            hint("INL_MERGE_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
+            hint(
+                "INL_MERGE_JOIN",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table("t1"), table("t2")].into(),
+                },
+            ),
             "INL_MERGE_JOIN(`t1`, `t2`)",
         ),
         (
-            hint("INL_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
+            hint(
+                "INL_JOIN",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table("t1"), table("t2")].into(),
+                },
+            ),
             "INL_JOIN(`t1`, `t2`)",
         ),
         (
-            hint("HASH_JOIN", HintKind::Tables { qb_name: None, tables: vec![table("t1"), table("t2")].into() }),
+            hint(
+                "HASH_JOIN",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table("t1"), table("t2")].into(),
+                },
+            ),
             "HASH_JOIN(`t1`, `t2`)",
         ),
         (
-            hint("HASH_JOIN_BUILD", HintKind::Tables { qb_name: None, tables: vec![table("t1")].into() }),
+            hint(
+                "HASH_JOIN_BUILD",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table("t1")].into(),
+                },
+            ),
             "HASH_JOIN_BUILD(`t1`)",
         ),
         (
-            hint("HASH_JOIN_PROBE", HintKind::Tables { qb_name: None, tables: vec![table("t1")].into() }),
+            hint(
+                "HASH_JOIN_PROBE",
+                HintKind::Tables {
+                    qb_name: None,
+                    tables: vec![table("t1")].into(),
+                },
+            ),
             "HASH_JOIN_PROBE(`t1`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![LeadingElement::Table(table("t1"))] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![LeadingElement::Table(table("t1"))],
+                },
+            ),
             "LEADING(`t1`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![LeadingElement::Table(table("t1")), LeadingElement::Table(table("c1"))] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![
+                        LeadingElement::Table(table("t1")),
+                        LeadingElement::Table(table("c1")),
+                    ],
+                },
+            ),
             "LEADING(`t1`, `c1`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![
-                LeadingElement::Group(vec![LeadingElement::Table(table("t1")), LeadingElement::Table(table("c1"))]),
-                LeadingElement::Table(table("t2")),
-            ] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![
+                        LeadingElement::Group(vec![
+                            LeadingElement::Table(table("t1")),
+                            LeadingElement::Table(table("c1")),
+                        ]),
+                        LeadingElement::Table(table("t2")),
+                    ],
+                },
+            ),
             "LEADING((`t1`, `c1`), `t2`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![
-                LeadingElement::Table(table("t1")),
-                LeadingElement::Group(vec![LeadingElement::Table(table("c1")), LeadingElement::Table(table("t2"))]),
-            ] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![
+                        LeadingElement::Table(table("t1")),
+                        LeadingElement::Group(vec![
+                            LeadingElement::Table(table("c1")),
+                            LeadingElement::Table(table("t2")),
+                        ]),
+                    ],
+                },
+            ),
             "LEADING(`t1`, (`c1`, `t2`))",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![
-                LeadingElement::Group(vec![
-                    LeadingElement::Group(vec![LeadingElement::Table(table("t1")), LeadingElement::Table(table("c1"))]),
-                    LeadingElement::Table(table("t2")),
-                ]),
-                LeadingElement::Table(table("t3")),
-            ] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![
+                        LeadingElement::Group(vec![
+                            LeadingElement::Group(vec![
+                                LeadingElement::Table(table("t1")),
+                                LeadingElement::Table(table("c1")),
+                            ]),
+                            LeadingElement::Table(table("t2")),
+                        ]),
+                        LeadingElement::Table(table("t3")),
+                    ],
+                },
+            ),
             "LEADING(((`t1`, `c1`), `t2`), `t3`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![
-                LeadingElement::Table(table("t1")),
-                LeadingElement::Group(vec![
-                    LeadingElement::Table(table("c1")),
-                    LeadingElement::Group(vec![LeadingElement::Table(table("t2")), LeadingElement::Table(table("t3"))]),
-                ]),
-            ] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![
+                        LeadingElement::Table(table("t1")),
+                        LeadingElement::Group(vec![
+                            LeadingElement::Table(table("c1")),
+                            LeadingElement::Group(vec![
+                                LeadingElement::Table(table("t2")),
+                                LeadingElement::Table(table("t3")),
+                            ]),
+                        ]),
+                    ],
+                },
+            ),
             "LEADING(`t1`, (`c1`, (`t2`, `t3`)))",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![LeadingElement::Table(table("t1")), LeadingElement::Table(table("c1")), LeadingElement::Table(table("t2"))] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![
+                        LeadingElement::Table(table("t1")),
+                        LeadingElement::Table(table("c1")),
+                        LeadingElement::Table(table("t2")),
+                    ],
+                },
+            ),
             "LEADING(`t1`, `c1`, `t2`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: Some("sel1".to_string()), elements: vec![LeadingElement::Table(table("t1")), LeadingElement::Table(table("c1"))] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: Some("sel1".to_string()),
+                    elements: vec![
+                        LeadingElement::Table(table("t1")),
+                        LeadingElement::Table(table("c1")),
+                    ],
+                },
+            ),
             "LEADING(@`sel1` `t1`, `c1`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: Some("sel1".to_string()), elements: vec![LeadingElement::Table(table("t1"))] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: Some("sel1".to_string()),
+                    elements: vec![LeadingElement::Table(table("t1"))],
+                },
+            ),
             "LEADING(@`sel1` `t1`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: Some("sel1".to_string()), elements: vec![LeadingElement::Table(table("t1")), LeadingElement::Table(table("c1")), LeadingElement::Table(table("t2"))] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: Some("sel1".to_string()),
+                    elements: vec![
+                        LeadingElement::Table(table("t1")),
+                        LeadingElement::Table(table("c1")),
+                        LeadingElement::Table(table("t2")),
+                    ],
+                },
+            ),
             "LEADING(@`sel1` `t1`, `c1`, `t2`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: Some("sel1".to_string()), elements: vec![
-                LeadingElement::Table(table("t1")),
-                LeadingElement::Group(vec![LeadingElement::Table(table("c1")), LeadingElement::Table(table("t2"))]),
-            ] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: Some("sel1".to_string()),
+                    elements: vec![
+                        LeadingElement::Table(table("t1")),
+                        LeadingElement::Group(vec![
+                            LeadingElement::Table(table("c1")),
+                            LeadingElement::Table(table("t2")),
+                        ]),
+                    ],
+                },
+            ),
             "LEADING(@`sel1` `t1`, (`c1`, `t2`))",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: Some("sel1".to_string()), elements: vec![
-                LeadingElement::Table(table("t1")),
-                LeadingElement::Group(vec![LeadingElement::Table(table("c1")), LeadingElement::Table(table("t2"))]),
-                LeadingElement::Table(table("d3")),
-            ] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: Some("sel1".to_string()),
+                    elements: vec![
+                        LeadingElement::Table(table("t1")),
+                        LeadingElement::Group(vec![
+                            LeadingElement::Table(table("c1")),
+                            LeadingElement::Table(table("t2")),
+                        ]),
+                        LeadingElement::Table(table("d3")),
+                    ],
+                },
+            ),
             "LEADING(@`sel1` `t1`, (`c1`, `t2`), `d3`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![LeadingElement::Table(table_qb("t1", "sel1"))] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![LeadingElement::Table(table_qb("t1", "sel1"))],
+                },
+            ),
             "LEADING(`t1`@`sel1`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![LeadingElement::Table(table_qb("t1", "sel1")), LeadingElement::Table(table("c1"))] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![
+                        LeadingElement::Table(table_qb("t1", "sel1")),
+                        LeadingElement::Table(table("c1")),
+                    ],
+                },
+            ),
             "LEADING(`t1`@`sel1`, `c1`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![LeadingElement::Table(table_qb("t1", "sel1")), LeadingElement::Table(table("c1")), LeadingElement::Table(table("t2"))] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![
+                        LeadingElement::Table(table_qb("t1", "sel1")),
+                        LeadingElement::Table(table("c1")),
+                        LeadingElement::Table(table("t2")),
+                    ],
+                },
+            ),
             "LEADING(`t1`@`sel1`, `c1`, `t2`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![
-                LeadingElement::Group(vec![LeadingElement::Table(table_qb("t1", "sel1")), LeadingElement::Table(table("c1"))]),
-                LeadingElement::Table(table("t2")),
-            ] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![
+                        LeadingElement::Group(vec![
+                            LeadingElement::Table(table_qb("t1", "sel1")),
+                            LeadingElement::Table(table("c1")),
+                        ]),
+                        LeadingElement::Table(table("t2")),
+                    ],
+                },
+            ),
             "LEADING((`t1`@`sel1`, `c1`), `t2`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![
-                LeadingElement::Table(table_qb("t1", "sel1")),
-                LeadingElement::Group(vec![LeadingElement::Table(table("c1")), LeadingElement::Table(table("t2"))]),
-            ] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![
+                        LeadingElement::Table(table_qb("t1", "sel1")),
+                        LeadingElement::Group(vec![
+                            LeadingElement::Table(table("c1")),
+                            LeadingElement::Table(table("t2")),
+                        ]),
+                    ],
+                },
+            ),
             "LEADING(`t1`@`sel1`, (`c1`, `t2`))",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![LeadingElement::Table(table_qb("t1", "sel1")), LeadingElement::Table(table("c1")), LeadingElement::Table(table("t2")), LeadingElement::Table(table("d3"))] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![
+                        LeadingElement::Table(table_qb("t1", "sel1")),
+                        LeadingElement::Table(table("c1")),
+                        LeadingElement::Table(table("t2")),
+                        LeadingElement::Table(table("d3")),
+                    ],
+                },
+            ),
             "LEADING(`t1`@`sel1`, `c1`, `t2`, `d3`)",
         ),
         (
-            hint("LEADING", HintKind::Leading { qb_name: None, elements: vec![
-                LeadingElement::Table(table_qb("t1", "sel1")),
-                LeadingElement::Group(vec![LeadingElement::Table(table("c1")), LeadingElement::Table(table("t2"))]),
-                LeadingElement::Table(table("d3")),
-            ] }),
+            hint(
+                "LEADING",
+                HintKind::Leading {
+                    qb_name: None,
+                    elements: vec![
+                        LeadingElement::Table(table_qb("t1", "sel1")),
+                        LeadingElement::Group(vec![
+                            LeadingElement::Table(table("c1")),
+                            LeadingElement::Table(table("t2")),
+                        ]),
+                        LeadingElement::Table(table("d3")),
+                    ],
+                },
+            ),
             "LEADING(`t1`@`sel1`, (`c1`, `t2`), `d3`)",
         ),
         (
-            hint("MAX_EXECUTION_TIME", HintKind::Number { qb_name: None, value: 3000 }),
+            hint(
+                "MAX_EXECUTION_TIME",
+                HintKind::Number {
+                    qb_name: None,
+                    value: 3000,
+                },
+            ),
             "MAX_EXECUTION_TIME(3000)",
         ),
         (
-            hint("MAX_EXECUTION_TIME", HintKind::Number { qb_name: Some("sel1".to_string()), value: 3000 }),
+            hint(
+                "MAX_EXECUTION_TIME",
+                HintKind::Number {
+                    qb_name: Some("sel1".to_string()),
+                    value: 3000,
+                },
+            ),
             "MAX_EXECUTION_TIME(@`sel1` 3000)",
         ),
         (
-            hint("USE_INDEX_MERGE", HintKind::Index { qb_name: None, table: table("t1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "USE_INDEX_MERGE",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table("t1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "USE_INDEX_MERGE(`t1` `c1`)",
         ),
         (
-            hint("USE_INDEX_MERGE", HintKind::Index { qb_name: Some("sel1".to_string()), table: table("t1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "USE_INDEX_MERGE",
+                HintKind::Index {
+                    qb_name: Some("sel1".to_string()),
+                    table: table("t1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "USE_INDEX_MERGE(@`sel1` `t1` `c1`)",
         ),
         (
-            hint("USE_INDEX_MERGE", HintKind::Index { qb_name: None, table: table_qb("t1", "sel1"), indexes: vec!["c1".to_string()] }),
+            hint(
+                "USE_INDEX_MERGE",
+                HintKind::Index {
+                    qb_name: None,
+                    table: table_qb("t1", "sel1"),
+                    indexes: vec!["c1".to_string()],
+                },
+            ),
             "USE_INDEX_MERGE(`t1`@`sel1` `c1`)",
         ),
         (
-            hint("USE_TOJA", HintKind::Bool { qb_name: None, value: true }),
+            hint(
+                "USE_TOJA",
+                HintKind::Bool {
+                    qb_name: None,
+                    value: true,
+                },
+            ),
             "USE_TOJA(TRUE)",
         ),
         (
-            hint("USE_TOJA", HintKind::Bool { qb_name: None, value: false }),
+            hint(
+                "USE_TOJA",
+                HintKind::Bool {
+                    qb_name: None,
+                    value: false,
+                },
+            ),
             "USE_TOJA(FALSE)",
         ),
         (
-            hint("USE_TOJA", HintKind::Bool { qb_name: Some("sel1".to_string()), value: true }),
+            hint(
+                "USE_TOJA",
+                HintKind::Bool {
+                    qb_name: Some("sel1".to_string()),
+                    value: true,
+                },
+            ),
             "USE_TOJA(@`sel1` TRUE)",
         ),
         (
-            hint("USE_CASCADES", HintKind::Bool { qb_name: None, value: true }),
+            hint(
+                "USE_CASCADES",
+                HintKind::Bool {
+                    qb_name: None,
+                    value: true,
+                },
+            ),
             "USE_CASCADES(TRUE)",
         ),
         (
-            hint("USE_CASCADES", HintKind::Bool { qb_name: None, value: false }),
+            hint(
+                "USE_CASCADES",
+                HintKind::Bool {
+                    qb_name: None,
+                    value: false,
+                },
+            ),
             "USE_CASCADES(FALSE)",
         ),
         (
-            hint("USE_CASCADES", HintKind::Bool { qb_name: Some("sel1".to_string()), value: true }),
+            hint(
+                "USE_CASCADES",
+                HintKind::Bool {
+                    qb_name: Some("sel1".to_string()),
+                    value: true,
+                },
+            ),
             "USE_CASCADES(@`sel1` TRUE)",
         ),
         (
-            hint("QUERY_TYPE", HintKind::Keyword { qb_name: None, value: "OLAP".to_string() }),
+            hint(
+                "QUERY_TYPE",
+                HintKind::Keyword {
+                    qb_name: None,
+                    value: "OLAP".to_string(),
+                },
+            ),
             "QUERY_TYPE(OLAP)",
         ),
         (
-            hint("QUERY_TYPE", HintKind::Keyword { qb_name: None, value: "OLTP".to_string() }),
+            hint(
+                "QUERY_TYPE",
+                HintKind::Keyword {
+                    qb_name: None,
+                    value: "OLTP".to_string(),
+                },
+            ),
             "QUERY_TYPE(OLTP)",
         ),
         (
-            hint("QUERY_TYPE", HintKind::Keyword { qb_name: Some("sel1".to_string()), value: "OLTP".to_string() }),
+            hint(
+                "QUERY_TYPE",
+                HintKind::Keyword {
+                    qb_name: Some("sel1".to_string()),
+                    value: "OLTP".to_string(),
+                },
+            ),
             "QUERY_TYPE(@`sel1` OLTP)",
         ),
         (
-            hint("NTH_PLAN", HintKind::Number { qb_name: None, value: 10 }),
+            hint(
+                "NTH_PLAN",
+                HintKind::Number {
+                    qb_name: None,
+                    value: 10,
+                },
+            ),
             "NTH_PLAN(10)",
         ),
         (
-            hint("NTH_PLAN", HintKind::Number { qb_name: Some("sel1".to_string()), value: 30 }),
+            hint(
+                "NTH_PLAN",
+                HintKind::Number {
+                    qb_name: Some("sel1".to_string()),
+                    value: 30,
+                },
+            ),
             "NTH_PLAN(@`sel1` 30)",
         ),
         (
-            hint("MEMORY_QUOTA", HintKind::MemoryQuota { qb_name: None, bytes: 1_073_741_824 }),
+            hint(
+                "MEMORY_QUOTA",
+                HintKind::MemoryQuota {
+                    qb_name: None,
+                    bytes: 1_073_741_824,
+                },
+            ),
             "MEMORY_QUOTA(1024 MB)",
         ),
         (
-            hint("MEMORY_QUOTA", HintKind::MemoryQuota { qb_name: Some("sel1".to_string()), bytes: 1_073_741_824 }),
+            hint(
+                "MEMORY_QUOTA",
+                HintKind::MemoryQuota {
+                    qb_name: Some("sel1".to_string()),
+                    bytes: 1_073_741_824,
+                },
+            ),
             "MEMORY_QUOTA(@`sel1` 1024 MB)",
         ),
         (
@@ -911,7 +1625,12 @@ fn table_optimizer_hint_restore() {
             "HASH_AGG()",
         ),
         (
-            hint("HASH_AGG", HintKind::Nullary { qb_name: Some("sel1".to_string()) }),
+            hint(
+                "HASH_AGG",
+                HintKind::Nullary {
+                    qb_name: Some("sel1".to_string()),
+                },
+            ),
             "HASH_AGG(@`sel1`)",
         ),
         (
@@ -919,7 +1638,12 @@ fn table_optimizer_hint_restore() {
             "STREAM_AGG()",
         ),
         (
-            hint("STREAM_AGG", HintKind::Nullary { qb_name: Some("sel1".to_string()) }),
+            hint(
+                "STREAM_AGG",
+                HintKind::Nullary {
+                    qb_name: Some("sel1".to_string()),
+                },
+            ),
             "STREAM_AGG(@`sel1`)",
         ),
         (
@@ -927,7 +1651,12 @@ fn table_optimizer_hint_restore() {
             "AGG_TO_COP()",
         ),
         (
-            hint("AGG_TO_COP", HintKind::Nullary { qb_name: Some("sel_1".to_string()) }),
+            hint(
+                "AGG_TO_COP",
+                HintKind::Nullary {
+                    qb_name: Some("sel_1".to_string()),
+                },
+            ),
             "AGG_TO_COP(@`sel_1`)",
         ),
         (
@@ -947,53 +1676,96 @@ fn table_optimizer_hint_restore() {
             "NO_INDEX_MERGE()",
         ),
         (
-            hint("NO_INDEX_MERGE", HintKind::Nullary { qb_name: Some("sel1".to_string()) }),
+            hint(
+                "NO_INDEX_MERGE",
+                HintKind::Nullary {
+                    qb_name: Some("sel1".to_string()),
+                },
+            ),
             "NO_INDEX_MERGE(@`sel1`)",
         ),
         (
-            hint("READ_CONSISTENT_REPLICA", HintKind::Nullary { qb_name: None }),
+            hint(
+                "READ_CONSISTENT_REPLICA",
+                HintKind::Nullary { qb_name: None },
+            ),
             "READ_CONSISTENT_REPLICA()",
         ),
         (
-            hint("READ_CONSISTENT_REPLICA", HintKind::Nullary { qb_name: Some("sel1".to_string()) }),
+            hint(
+                "READ_CONSISTENT_REPLICA",
+                HintKind::Nullary {
+                    qb_name: Some("sel1".to_string()),
+                },
+            ),
             "READ_CONSISTENT_REPLICA(@`sel1`)",
         ),
         (
-            hint("QB_NAME", HintKind::QbName { qb_name: "sel1".to_string(), views: Vec::new() }),
+            hint(
+                "QB_NAME",
+                HintKind::QbName {
+                    qb_name: "sel1".to_string(),
+                    views: Vec::new(),
+                },
+            ),
             "QB_NAME(`sel1`)",
         ),
         (
-            hint("READ_FROM_STORAGE", HintKind::ReadFromStorage {
-                qb_name: Some("sel".to_string()),
-                groups: vec![("TIFLASH".to_string(), vec![table("t1"), table("t2")])],
-            }),
+            hint(
+                "READ_FROM_STORAGE",
+                HintKind::ReadFromStorage {
+                    qb_name: Some("sel".to_string()),
+                    groups: vec![("TIFLASH".to_string(), vec![table("t1"), table("t2")])],
+                },
+            ),
             "READ_FROM_STORAGE(@`sel` TIFLASH[`t1`, `t2`])",
         ),
         (
-            hint("READ_FROM_STORAGE", HintKind::ReadFromStorage {
-                qb_name: Some("sel".to_string()),
-                groups: vec![("TIFLASH".to_string(), vec![HintTable {
-                    db_name: None,
-                    name: "t1".to_string(),
-                    qb_name: None,
-                    partitions: vec!["p0".to_string()],
-                }])],
-            }),
+            hint(
+                "READ_FROM_STORAGE",
+                HintKind::ReadFromStorage {
+                    qb_name: Some("sel".to_string()),
+                    groups: vec![(
+                        "TIFLASH".to_string(),
+                        vec![HintTable {
+                            db_name: None,
+                            name: "t1".to_string(),
+                            qb_name: None,
+                            partitions: vec!["p0".to_string()],
+                        }],
+                    )],
+                },
+            ),
             "READ_FROM_STORAGE(@`sel` TIFLASH[`t1` PARTITION(`p0`)])",
         ),
         (
-            hint("TIME_RANGE", HintKind::TimeRange {
-                from: "2020-02-02 10:10:10".to_string(),
-                to: "2020-02-02 11:10:10".to_string(),
-            }),
+            hint(
+                "TIME_RANGE",
+                HintKind::TimeRange {
+                    from: "2020-02-02 10:10:10".to_string(),
+                    to: "2020-02-02 11:10:10".to_string(),
+                },
+            ),
             "TIME_RANGE('2020-02-02 10:10:10', '2020-02-02 11:10:10')",
         ),
         (
-            hint("RESOURCE_GROUP", HintKind::Name { qb_name: None, name: "rg1".to_string() }),
+            hint(
+                "RESOURCE_GROUP",
+                HintKind::Name {
+                    qb_name: None,
+                    name: "rg1".to_string(),
+                },
+            ),
             "RESOURCE_GROUP(`rg1`)",
         ),
         (
-            hint("RESOURCE_GROUP", HintKind::Name { qb_name: None, name: "default".to_string() }),
+            hint(
+                "RESOURCE_GROUP",
+                HintKind::Name {
+                    qb_name: None,
+                    name: "default".to_string(),
+                },
+            ),
             "RESOURCE_GROUP(`default`)",
         ),
     ];
@@ -1020,8 +1792,12 @@ fn brie_secure_text() {
         }))))
     };
     let secure_of_brie = |stmt: &Stmt| -> String {
-        let Stmt::Admin(a) = stmt else { panic!("admin expected") };
-        let AdminStmt::Brie(brie_stmt) = a.as_ref() else { panic!("brie expected") };
+        let Stmt::Admin(a) = stmt else {
+            panic!("admin expected")
+        };
+        let AdminStmt::Brie(brie_stmt) = a.as_ref() else {
+            panic!("brie expected")
+        };
         brie_stmt.secure_text()
     };
 
@@ -1071,7 +1847,6 @@ fn brie_secure_text() {
         secure_of_brie(&gcs_backup),
         "BACKUP DATABASE * TO 'gcs://bucket/prefix?credentials-file=xxxxxx'"
     );
-
 }
 
 /// `pkg/parser/ast/misc_test.go::TestCompactTableStmtRestore`.
@@ -1113,7 +1888,9 @@ fn compact_table_stmt_restore() {
 fn plan_replayer_stmt_restore() {
     let explain_target_select = || {
         let mut select = star_select();
-        select.fields.push(tidb_ast::SelectField::Wildcard(Vec::new()));
+        select
+            .fields
+            .push(tidb_ast::SelectField::Wildcard(Vec::new()));
         select.from = Some(tidb_ast::Join {
             left: JoinNode::Table(TableRef {
                 identity: Default::default(),
@@ -1309,7 +2086,13 @@ fn redact_url() {
     ];
     for raw in leaks {
         let output = tidb_ast::redact_url(raw);
-        for secret in ["FAKE_AST_USER", "FAKE_AST_PASS", "FAKE_AST_AK", "FAKE_AST_SK", "FAKE_AST_SAS"] {
+        for secret in [
+            "FAKE_AST_USER",
+            "FAKE_AST_PASS",
+            "FAKE_AST_AK",
+            "FAKE_AST_SK",
+            "FAKE_AST_SAS",
+        ] {
             assert!(!output.contains(secret), "{raw} -> {output}");
         }
     }
@@ -1323,8 +2106,14 @@ fn redact_url() {
 #[test]
 fn redact_url_force_redact_url() {
     let url = "gs://test-show-job/t.csv?access-key=aaaaaa&secret-access-key=bbbbbb&endpoint=http://127.0.0.1:4443/storage/v1/";
-    assert_eq!(tidb_ast::redact_url(url), "gs://test-show-job/t.csv?endpoint=xxxxxx");
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/parser/ast/forceRedactURL", "return(true)");
+    assert_eq!(
+        tidb_ast::redact_url(url),
+        "gs://test-show-job/t.csv?endpoint=xxxxxx"
+    );
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/parser/ast/forceRedactURL",
+        "return(true)",
+    );
     assert_eq!(
         tidb_ast::redact_url(url),
         "gs://test-show-job/t.csv?access-key=xxxxxx&endpoint=xxxxxx&secret-access-key=xxxxxx"
@@ -1370,9 +2159,7 @@ fn add_query_watch_stmt_restore() {
             }),
         ]),
         watch(vec![
-            QueryWatchOption::Action(ResourceGroupRunawayAction::SwitchGroup(
-                "rg1".to_string(),
-            )),
+            QueryWatchOption::Action(ResourceGroupRunawayAction::SwitchGroup("rg1".to_string())),
             QueryWatchOption::Text(QueryWatchTextOption {
                 watch_type: RunawayWatchType::Exact,
                 pattern: pattern("select * from test.t1"),
@@ -1413,8 +2200,12 @@ fn redact_traffic_stmt() {
             options: vec![TrafficCaptureOption::Duration("1m".to_string())],
         },
     ))));
-    let Stmt::Admin(admin_stmt) = &capture else { panic!() };
-    let AdminStmt::Traffic(traffic) = admin_stmt.as_ref() else { panic!() };
+    let Stmt::Admin(admin_stmt) = &capture else {
+        panic!()
+    };
+    let AdminStmt::Traffic(traffic) = admin_stmt.as_ref() else {
+        panic!()
+    };
     assert_eq!(
         traffic.secure_text(),
         "TRAFFIC CAPTURE TO 's3://bucket/prefix?access-key=xxxxxx&force-path-style=true&secret-access-key=xxxxxx' DURATION = '1m'"
@@ -1430,8 +2221,12 @@ fn redact_traffic_stmt() {
             ],
         },
     ))));
-    let Stmt::Admin(admin_stmt) = &replay else { panic!() };
-    let AdminStmt::Traffic(traffic) = admin_stmt.as_ref() else { panic!() };
+    let Stmt::Admin(admin_stmt) = &replay else {
+        panic!()
+    };
+    let AdminStmt::Traffic(traffic) = admin_stmt.as_ref() else {
+        panic!()
+    };
     assert_eq!(
         traffic.secure_text(),
         "TRAFFIC REPLAY FROM 's3://bucket/prefix?access-key=xxxxxx&force-path-style=true&secret-access-key=xxxxxx' USER = 'root' PASSWORD = 'xxxxxx'"
@@ -1479,7 +2274,11 @@ fn set_pwd_stmt_secure_text() {
         (None, false, "set password"),
         (None, true, "set password RETAIN CURRENT PASSWORD"),
         (Some(named_user()), false, "set password for user u@%"),
-        (Some(named_user()), true, "set password for user u@% RETAIN CURRENT PASSWORD"),
+        (
+            Some(named_user()),
+            true,
+            "set password for user u@% RETAIN CURRENT PASSWORD",
+        ),
     ];
     for (user, retain, want) in cases {
         let stmt = SetPasswordStmt {

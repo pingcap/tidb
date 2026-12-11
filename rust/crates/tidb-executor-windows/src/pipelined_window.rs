@@ -33,8 +33,9 @@ use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound};
 
 use crate::range_compare::RangeComparison;
 use crate::window::{
-    copy_chk, go_runtime_error, reset_partial_result_and_release_memory, reset_partial_results_and_release_memory,
-    update_partial_result_and_track_memory, WindowMemoryTracker,
+    copy_chk, go_runtime_error, reset_partial_result_and_release_memory,
+    reset_partial_results_and_release_memory, update_partial_result_and_track_memory,
+    WindowMemoryTracker,
 };
 
 /// Go `dataInfoSize`: a chunk pointer and two counters.
@@ -54,7 +55,11 @@ impl RetainedRows {
         if rows.is_empty() {
             return;
         }
-        if self.chunks.back().is_none_or(|last| !Arc::ptr_eq(last, chunk)) {
+        if self
+            .chunks
+            .back()
+            .is_none_or(|last| !Arc::ptr_eq(last, chunk))
+        {
             self.chunks.push_back(Arc::clone(chunk));
         }
         let chunk_index = self.first_chunk + self.chunks.len() - 1;
@@ -70,7 +75,10 @@ impl RetainedRows {
             return;
         }
         self.positions.drain(..count);
-        let drop_chunks = self.positions.front().map_or(self.chunks.len(), |(chunk, _)| chunk - self.first_chunk);
+        let drop_chunks = self
+            .positions
+            .front()
+            .map_or(self.chunks.len(), |(chunk, _)| chunk - self.first_chunk);
         if drop_chunks != 0 {
             self.chunks.drain(..drop_chunks);
             self.first_chunk += drop_chunks;
@@ -146,8 +154,19 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
     /// Go `OpenSelf`: initializes the executor state without opening
     /// children.
     pub fn open_self(&mut self) {
-        (self.done, self.new_partition, self.whole, self.initialized_sliding_window) = (false, false, false, false);
-        (self.data_idx, self.cur_row_idx, self.dropped, self.row_to_consume, self.accumulated) = (0, 0, 0, 0, 0);
+        (
+            self.done,
+            self.new_partition,
+            self.whole,
+            self.initialized_sliding_window,
+        ) = (false, false, false, false);
+        (
+            self.data_idx,
+            self.cur_row_idx,
+            self.dropped,
+            self.row_to_consume,
+            self.accumulated,
+        ) = (0, 0, 0, 0, 0);
         (self.last_start_row, self.last_end_row) = (0, 0);
         self.staged_start_row.set(0);
         self.staged_end_row.set(0);
@@ -159,7 +178,11 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
         // A reopened executor starts from a fresh partition.
         self.empty_frame = false;
         self.group_checker.reset();
-        reset_partial_results_and_release_memory(&self.mem_tracker, &self.window_funcs, &mut self.partial_results);
+        reset_partial_results_and_release_memory(
+            &self.mem_tracker,
+            &self.window_funcs,
+            &mut self.partial_results,
+        );
     }
 
     fn first_result_chunk_not_ready(&self) -> bool {
@@ -188,7 +211,9 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
                 self.done = true;
                 return Ok(());
             }
-            let same_partition = self.group_checker.split_into_groups(&self.ctx, &self.child_result)?;
+            let same_partition = self
+                .group_checker
+                .split_into_groups(&self.ctx, &self.child_result)?;
             if same_partition {
                 // The only case where this is not a new partition.
                 self.new_partition = false;
@@ -199,8 +224,10 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
         let old_rows_cap = self.rows.positions.capacity();
         self.rows.push(&self.child_result, begin..end);
         if self.rows.positions.capacity() != old_rows_cap {
-            let new_mem_usage = self.rows.positions.capacity() as i64 * tidb_executor_aggfuncs::agg_func::DEF_ROW_SIZE;
-            self.mem_tracker.consume(new_mem_usage - self.rows_mem_usage)?;
+            let new_mem_usage = self.rows.positions.capacity() as i64
+                * tidb_executor_aggfuncs::agg_func::DEF_ROW_SIZE;
+            self.mem_tracker
+                .consume(new_mem_usage - self.rows_mem_usage)?;
             self.rows_mem_usage = new_mem_usage;
         }
         Ok(())
@@ -216,19 +243,31 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
             return Ok(true);
         }
 
-        let mut result_chk = self.meta.new_chunk_with_capacity(self.meta.ret_field_types(), 0, num_rows);
-        copy_chk(&self.meta, self.num_window_funcs, &mut child_result, &mut result_chk)?;
+        let mut result_chk =
+            self.meta
+                .new_chunk_with_capacity(self.meta.ret_field_types(), 0, num_rows);
+        copy_chk(
+            &self.meta,
+            self.num_window_funcs,
+            &mut child_result,
+            &mut result_chk,
+        )?;
         self.accumulated += num_rows as u64;
         // result_chk references the input columns in child_result. Charge
         // only the retained result chunk so shared column buffers are not
         // counted twice.
         let result_chk_mem_usage = result_chk.memory_usage();
         let old_data_cap = self.data.capacity();
-        self.data.push_back(DataInfo { chk: result_chk, remaining: num_rows as u64, accumulated: self.accumulated });
+        self.data.push_back(DataInfo {
+            chk: result_chk,
+            remaining: num_rows as u64,
+            accumulated: self.accumulated,
+        });
         self.mem_tracker.consume(result_chk_mem_usage)?;
         if self.data.capacity() != old_data_cap {
             let new_mem_usage = self.data.capacity() as i64 * DATA_INFO_SIZE;
-            self.mem_tracker.consume(new_mem_usage - self.data_mem_usage)?;
+            self.mem_tracker
+                .consume(new_mem_usage - self.data_mem_usage)?;
             self.data_mem_usage = new_mem_usage;
         }
 
@@ -358,7 +397,10 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
         // A fallback expression may produce a warning. Preserve Go's second
         // evaluation whenever finding these bounds used the regular evaluator.
         if !native {
-            return Ok(Some((self.get_start(&mut native)?, self.get_end(&mut native)?)));
+            return Ok(Some((
+                self.get_start(&mut native)?,
+                self.get_end(&mut native)?,
+            )));
         }
         Ok(Some((start, end)))
     }
@@ -382,7 +424,12 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
             if start >= end {
                 for (i, wf) in self.window_funcs.iter().enumerate() {
                     if !self.empty_frame {
-                        reset_partial_result_and_release_memory(&self.mem_tracker, i, wf.as_ref(), &mut self.partial_results[i]);
+                        reset_partial_result_and_release_memory(
+                            &self.mem_tracker,
+                            i,
+                            wf.as_ref(),
+                            &mut self.partial_results[i],
+                        );
                     }
                     wf.append_final_result_2_chunk(&self.ctx, &mut self.partial_results[i], chk)?;
                 }
@@ -396,7 +443,10 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
                 let get_row = |u: u64| get_row(rows, row_start, u);
                 for (i, wf) in self.window_funcs.iter().enumerate() {
                     if self.last_start_row != start || self.last_end_row != end {
-                        match wf.as_sliding_window().filter(|_| self.initialized_sliding_window) {
+                        match wf
+                            .as_sliding_window()
+                            .filter(|_| self.initialized_sliding_window)
+                        {
                             Some(sliding) => sliding.slide(
                                 &self.ctx,
                                 &get_row,
@@ -415,15 +465,24 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
                                     // Store start inside MaxMinSlidingWindowAggFunc.windowInfo.
                                     min_max.set_window_start(start);
                                 }
-                                reset_partial_result_and_release_memory(&self.mem_tracker, i, wf.as_ref(), &mut self.partial_results[i]);
-                                let range = frame_range(rows.positions.len(), row_start, start, end)?;
+                                reset_partial_result_and_release_memory(
+                                    &self.mem_tracker,
+                                    i,
+                                    wf.as_ref(),
+                                    &mut self.partial_results[i],
+                                );
+                                let range =
+                                    frame_range(rows.positions.len(), row_start, start, end)?;
                                 let singleton;
                                 let frame = if range.len() == 1 {
                                     singleton = [rows.row(rows.positions[range.start])];
                                     &singleton[..]
                                 } else {
                                     let cursors = row_cursors.get_or_insert_with(|| {
-                                        rows.positions.iter().map(|&position| rows.row(position)).collect::<Vec<_>>()
+                                        rows.positions
+                                            .iter()
+                                            .map(|&position| rows.row(position))
+                                            .collect::<Vec<_>>()
                                     });
                                     &cursors[range]
                                 };
@@ -448,7 +507,10 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
             produced += 1;
             remained -= 1;
         }
-        let extend = self.cur_row_idx.min(self.last_end_row).min(self.last_start_row);
+        let extend = self
+            .cur_row_idx
+            .min(self.last_end_row)
+            .min(self.last_start_row);
         if extend > self.row_start {
             let num_drop = extend - self.row_start;
             self.dropped += num_drop;
@@ -485,7 +547,11 @@ impl<C: Columns + 'static> PipelinedWindowExec<C> {
         self.row_start = 0;
         self.row_cnt = 0;
         self.initialized_sliding_window = false;
-        reset_partial_results_and_release_memory(&self.mem_tracker, &self.window_funcs, &mut self.partial_results);
+        reset_partial_results_and_release_memory(
+            &self.mem_tracker,
+            &self.window_funcs,
+            &mut self.partial_results,
+        );
     }
 }
 
@@ -639,7 +705,12 @@ fn get_row(rows: &RetainedRows, row_start: u64, i: u64) -> Result<Row<'_>, ExecE
         .ok()
         .and_then(|index| rows.positions.get(index).copied())
         .map(|position| rows.row(position))
-        .ok_or_else(|| go_runtime_error(format!("index out of range [{index}] with length {}", rows.positions.len())))
+        .ok_or_else(|| {
+            go_runtime_error(format!(
+                "index out of range [{index}] with length {}",
+                rows.positions.len()
+            ))
+        })
 }
 
 /// Go `getRows`: `e.rows[start-e.rowStart : end-e.rowStart]`, whose bounds
@@ -653,10 +724,14 @@ fn frame_range(
     let (low, high) = (start.wrapping_sub(row_start), end.wrapping_sub(row_start));
     let len = len as u64;
     if high > len {
-        return Err(go_runtime_error(format!("slice bounds out of range [:{high}] with capacity {len}")));
+        return Err(go_runtime_error(format!(
+            "slice bounds out of range [:{high}] with capacity {len}"
+        )));
     }
     if low > high {
-        return Err(go_runtime_error(format!("slice bounds out of range [{low}:{high}]")));
+        return Err(go_runtime_error(format!(
+            "slice bounds out of range [{low}:{high}]"
+        )));
     }
     Ok(low as usize..high as usize)
 }
@@ -669,7 +744,8 @@ mod tests {
     #[test]
     fn retains_each_input_chunk_until_its_last_live_row_is_dropped() {
         let make_chunk = |first, second| {
-            let mut chunk = Chunk::new_chunk_with_capacity(&[FieldType::new(FieldTypeCode::LongLong)], 2);
+            let mut chunk =
+                Chunk::new_chunk_with_capacity(&[FieldType::new(FieldTypeCode::LongLong)], 2);
             chunk.append_int64(0, first);
             chunk.append_int64(0, second);
             Arc::new(chunk)

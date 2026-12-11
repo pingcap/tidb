@@ -47,7 +47,11 @@ fn raw(message: impl Into<String>) -> EncodeKeyError {
 
 /// Go `tidbCodecFuncHelper.decodeKeyFromString`: the key decoded against the
 /// infoschema, or the input with the decoding's warning.
-fn decode_key_from_string(ctx: &dyn Columns, is_ver: &dyn MetaOnlyInfoSchema, input: &[u8]) -> Vec<u8> {
+fn decode_key_from_string(
+    ctx: &dyn Columns,
+    is_ver: &dyn MetaOnlyInfoSchema,
+    input: &[u8],
+) -> Vec<u8> {
     // Go `isVer.(infoschema.InfoSchema)`.
     let Some(is) = (is_ver as &dyn Any).downcast_ref::<LatestIndexSchema>() else {
         ctx.append_warning(1105, "infoschema not found when decoding key");
@@ -71,9 +75,12 @@ fn encode_key_from_row(
 ) -> Result<Vec<u8>, EncodeKeyError> {
     // Go `isVer.(infoschema.InfoSchema)`.
     let Some(is) = (is_ver as &dyn Any).downcast_ref::<LatestIndexSchema>() else {
-        return Err(raw("interface conversion: the infoschema is not an infoschema.InfoSchema"));
+        return Err(raw(
+            "interface conversion: the infoschema is not an infoschema.InfoSchema",
+        ));
     };
-    let (entry, physical_id) = find_common_or_partitioned_table(checker, &is.codec, args.db, args.table)?;
+    let (entry, physical_id) =
+        find_common_or_partitioned_table(checker, &is.codec, args.db, args.table)?;
     let TableEntry::Kv(tbl) = &*entry else {
         unreachable!("only a stored table is found")
     };
@@ -93,8 +100,16 @@ fn encode_key_from_row(
         return Err(raw("index not found"));
     };
     let idx_info = idx_info.read().clone();
-    let pk_len = if tbl_info.is_common_handle { tbl.common_handle_offsets().len() } else { 1 };
-    let idx_columns: Vec<_> = idx_info.columns.iter_deref().map(|column| column.read().clone()).collect();
+    let pk_len = if tbl_info.is_common_handle {
+        tbl.common_handle_offsets().len()
+    } else {
+        1
+    };
+    let idx_columns: Vec<_> = idx_info
+        .columns
+        .iter_deref()
+        .map(|column| column.read().clone())
+        .collect();
     if idx_columns.len() + pk_len != args.values.len() {
         return Err(raw(format!(
             "column count mismatch, expected {} (index length + pk/rowid length), got {}",
@@ -105,7 +120,10 @@ fn encode_key_from_row(
     let handle = build_handle(ctx, tbl, &args.values[idx_columns.len()..])?;
     let mut idx_dts = Vec::with_capacity(idx_columns.len());
     for (value, idx_col) in args.values.iter().zip(&idx_columns) {
-        let col = tbl_info.columns.get(idx_col.offset as usize).expect("an index column's offset");
+        let col = tbl_info
+            .columns
+            .get(idx_col.offset as usize)
+            .expect("an index column's offset");
         let ft = col.read().field_type.clone();
         idx_dts.push(convert_to(ctx, value.clone(), &ft)?);
     }
@@ -131,8 +149,10 @@ fn find_common_or_partitioned_table(
         Some(entry) if matches!(&*entry, TableEntry::Kv(_)) => entry,
         _ => {
             return Err(EncodeKeyError::Eval(EvalError::Conversion(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[db_name.to_owned().into(), tbl_name.to_owned().into()]),
+                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[
+                    db_name.to_owned().into(),
+                    tbl_name.to_owned().into(),
+                ]),
             )))
         }
     };
@@ -151,12 +171,20 @@ fn find_common_or_partitioned_table(
         };
         // Go `tables.FindPartitionByName`.
         let part_name = part_name.to_lowercase();
-        let pid = pi.read().definitions.snapshot().iter().find(|def| def.name.lowercase() == part_name).map(|def| def.id);
+        let pid = pi
+            .read()
+            .definitions
+            .snapshot()
+            .iter()
+            .find(|def| def.name.lowercase() == part_name)
+            .map(|def| def.id);
         return match pid {
             Some(pid) => Ok((std::sync::Arc::clone(&entry), pid)),
             None => Err(EncodeKeyError::Eval(EvalError::Conversion(
-                tidb_table::table_errors::ERR_UNKNOWN_PARTITION
-                    .gen_with_stack_by_args(&[part_name.into(), tbl_info.name.original().to_owned().into()]),
+                tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
+                    part_name.into(),
+                    tbl_info.name.original().to_owned().into(),
+                ]),
             ))),
         };
     }
@@ -178,7 +206,11 @@ fn extract_table_partition(s: &str) -> (&str, &str) {
 
 /// Go `buildHandle`: the `_tidb_rowid` (or integer primary key), or the
 /// clustered primary key's values converted to its columns' types.
-fn build_handle(ctx: &dyn Columns, tbl: &TableCommon, pk_args: &[Datum]) -> Result<TableHandle, EncodeKeyError> {
+fn build_handle(
+    ctx: &dyn Columns,
+    tbl: &TableCommon,
+    pk_args: &[Datum],
+) -> Result<TableHandle, EncodeKeyError> {
     let tbl_info = tbl.meta();
     let tbl_info = tbl_info.read();
     if !tbl_info.is_common_handle {
@@ -186,39 +218,56 @@ fn build_handle(ctx: &dyn Columns, tbl: &TableCommon, pk_args: &[Datum]) -> Resu
             return Err(raw("pk column count mismatch, expected 1, got 0"));
         };
         // Go `EvalInt`.
-        let handle = convert_to(ctx, arg.clone(), &FieldType::new(tidb_datatype::FieldTypeCode::LongLong))?;
+        let handle = convert_to(
+            ctx,
+            arg.clone(),
+            &FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
+        )?;
         return Ok(TableHandle::Int(handle.get_int64()));
     }
     let offsets = tbl.common_handle_offsets();
     if offsets.len() != pk_args.len() {
-        return Err(raw(format!("pk column count mismatch, expected {}, got {}", offsets.len(), pk_args.len())));
+        return Err(raw(format!(
+            "pk column count mismatch, expected {}, got {}",
+            offsets.len(),
+            pk_args.len()
+        )));
     }
     let mut pk_dts = Vec::with_capacity(offsets.len());
     for (arg, offset) in pk_args.iter().zip(offsets) {
         let ft = tbl.columns()[*offset].read().field_type.clone();
         pk_dts.push(convert_to(ctx, arg.clone(), &ft)?);
     }
-    tbl.common_handle_from_values(&pk_dts, &ctx.time_zone()).map_err(|error| raw(error.into_mysql_error().message))
+    tbl.common_handle_from_values(&pk_dts, &ctx.time_zone())
+        .map_err(|error| raw(error.into_mysql_error().message))
 }
 
 /// Go `tablecodec.EncodeRecordKey(tbl.RecordPrefix(), recordID)`.
 fn record_key(physical_id: i64, handle: &TableHandle) -> Vec<u8> {
     let handle = match handle {
         TableHandle::Int(value) => tidb_tablecodec::table_key::RecordHandle::Int(*value),
-        TableHandle::Common(bytes) => tidb_tablecodec::table_key::RecordHandle::Common(bytes.clone()),
+        TableHandle::Common(bytes) => {
+            tidb_tablecodec::table_key::RecordHandle::Common(bytes.clone())
+        }
     };
     tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &handle)
 }
 
 /// Go `Datum.ConvertTo(ctx.TypeCtx(), ft)`.
-fn convert_to(ctx: &dyn Columns, value: Datum, target: &FieldType) -> Result<Datum, EncodeKeyError> {
+fn convert_to(
+    ctx: &dyn Columns,
+    value: Datum,
+    target: &FieldType,
+) -> Result<Datum, EncodeKeyError> {
     let zone = ctx.time_zone();
     let context = tidb_datatype::ConversionContext::new(
         ctx.type_flags(),
         tidb_datatype::ConversionLocation::from_time_zone(&zone),
         &tidb_context::IGNORE_CONVERSION_WARNINGS,
     );
-    let converted = value.convert_to_in_context(target, &context, &zone).map_err(|error| raw(error.to_string()))?;
+    let converted = value
+        .convert_to_in_context(target, &context, &zone)
+        .map_err(|error| raw(error.to_string()))?;
     match converted.error {
         Some(error) => Err(EncodeKeyError::Eval(EvalError::Conversion(error))),
         None => Ok(converted.value),

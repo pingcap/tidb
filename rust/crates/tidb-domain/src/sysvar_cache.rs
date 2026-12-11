@@ -489,15 +489,25 @@ mod tests {
             let rows = self.rows.borrow().clone();
             let error = self.exec_err.clone();
             let exec = tidb_sqlexec_mock::MockRestrictedSqlExecutor::new();
-            exec.expect().exec_restricted_sql(move |_, options, sql, arguments| {
-                assert_eq!(sql, SYSVAR_TABLE_QUERY);
-                assert!(options.is_empty() && arguments.is_empty());
-                if let Some(error) = error { return Err(error.into()); }
-                Ok((rows.into_iter().map(|(name, value)| vec![
-                    tidb_datatype::Datum::new_string_datum(name),
-                    tidb_datatype::Datum::new_string_datum(value),
-                ]).collect(), Vec::new()))
-            });
+            exec.expect()
+                .exec_restricted_sql(move |_, options, sql, arguments| {
+                    assert_eq!(sql, SYSVAR_TABLE_QUERY);
+                    assert!(options.is_empty() && arguments.is_empty());
+                    if let Some(error) = error {
+                        return Err(error.into());
+                    }
+                    Ok((
+                        rows.into_iter()
+                            .map(|(name, value)| {
+                                vec![
+                                    tidb_datatype::Datum::new_string_datum(name),
+                                    tidb_datatype::Datum::new_string_datum(value),
+                                ]
+                            })
+                            .collect(),
+                        Vec::new(),
+                    ))
+                });
             Box::new(exec)
         }
 
@@ -544,24 +554,25 @@ mod tests {
         error: Option<&'static str>,
     ) -> tidb_sqlexec_mock::MockRestrictedSqlExecutor {
         let exec = tidb_sqlexec_mock::MockRestrictedSqlExecutor::new();
-        exec.expect().exec_restricted_sql(move |_context, options, sql, arguments| {
-            assert!(options.is_empty() && arguments.is_empty());
-            assert_eq!(sql, SYSVAR_TABLE_QUERY);
-            if let Some(error) = error {
-                return Err(error.into());
-            }
-            Ok((
-                rows.into_iter()
-                    .map(|(name, value)| {
-                        vec![
-                            tidb_datatype::Datum::new_string_datum(name),
-                            tidb_datatype::Datum::new_string_datum(value),
-                        ]
-                    })
-                    .collect(),
-                Vec::new(),
-            ))
-        });
+        exec.expect()
+            .exec_restricted_sql(move |_context, options, sql, arguments| {
+                assert!(options.is_empty() && arguments.is_empty());
+                assert_eq!(sql, SYSVAR_TABLE_QUERY);
+                if let Some(error) = error {
+                    return Err(error.into());
+                }
+                Ok((
+                    rows.into_iter()
+                        .map(|(name, value)| {
+                            vec![
+                                tidb_datatype::Datum::new_string_datum(name),
+                                tidb_datatype::Datum::new_string_datum(value),
+                            ]
+                        })
+                        .collect(),
+                    Vec::new(),
+                ))
+            });
         exec
     }
 

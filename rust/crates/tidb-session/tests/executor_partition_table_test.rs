@@ -2687,6 +2687,9 @@ partition p1 values less than (7),
 partition p2 values less than (10))",
     );
     tk.must_exec("alter table p add unique idx(id) global");
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/checkDropGlobalIndex", "return(true)");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/checkDropGlobalIndex",
+        "return(true)",
+    );
     tk.must_exec("alter table p drop index idx");
 }

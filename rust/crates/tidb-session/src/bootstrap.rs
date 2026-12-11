@@ -63,7 +63,10 @@ pub trait UpgradeStore {
     fn set_metadata_lock(&self, enable: bool) -> Result<(), String>;
     /// Go `initMDLVariable`'s transaction (35599163cae): applies `policy` to
     /// the metadata-lock key and answers `(enable, isNull)`.
-    fn init_metadata_lock(&self, policy: crate::upgrade_run::MdlInitPolicy) -> Result<(bool, bool), String> {
+    fn init_metadata_lock(
+        &self,
+        policy: crate::upgrade_run::MdlInitPolicy,
+    ) -> Result<(bool, bool), String> {
         let stored = if policy == crate::upgrade_run::MdlInitPolicy::ForceEnable {
             None
         } else {
@@ -139,11 +142,16 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
 
     fn set_metadata_lock(&self, enable: bool) -> Result<(), String> {
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
-            mutator.set_metadata_lock(enable).map_err(MetaTxnError::from)
+            mutator
+                .set_metadata_lock(enable)
+                .map_err(MetaTxnError::from)
         })
     }
 
-    fn init_metadata_lock(&self, policy: crate::upgrade_run::MdlInitPolicy) -> Result<(bool, bool), String> {
+    fn init_metadata_lock(
+        &self,
+        policy: crate::upgrade_run::MdlInitPolicy,
+    ) -> Result<(bool, bool), String> {
         // Go applies the policy in one transaction.
         let (mut enable, mut is_null) = (false, false);
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_DDL, true, |mutator| {
@@ -173,9 +181,7 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
             crate::mysql_bootstrap::get_ddl_table_version(&mut snapshot)
                 .map_err(|error| error.to_string())?
         };
-        transaction
-            .rollback()
-            .map_err(|error| error.to_string())?;
+        transaction.rollback().map_err(|error| error.to_string())?;
         Ok(version)
     }
 
@@ -183,7 +189,9 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
         let mut version = 0;
         // Go `mustGetStoreBootstrapVersion`: `RunInNewTxn(..., true, ...)`.
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            version = mutator.get_bootstrap_version().map_err(MetaTxnError::from)?;
+            version = mutator
+                .get_bootstrap_version()
+                .map_err(MetaTxnError::from)?;
             Ok(())
         })?;
         Ok(version)
@@ -191,14 +199,18 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
 
     fn finish_bootstrap(&self, version: i64) -> Result<(), String> {
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            mutator.finish_bootstrap(version).map_err(MetaTxnError::from)
+            mutator
+                .finish_bootstrap(version)
+                .map_err(MetaTxnError::from)
         })
     }
 
     fn get_starter_bootstrap_version(&self) -> Result<i64, String> {
         let mut version = 0;
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, false, |mutator| {
-            version = mutator.get_starter_bootstrap_version().map_err(MetaTxnError::from)?;
+            version = mutator
+                .get_starter_bootstrap_version()
+                .map_err(MetaTxnError::from)?;
             Ok(())
         })?;
         Ok(version)
@@ -206,7 +218,9 @@ impl<S: StoreClient> UpgradeStore for TxnUpgradeStore<'_, S> {
 
     fn finish_starter_bootstrap(&self, version: i64) -> Result<(), String> {
         self.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
-            mutator.finish_starter_bootstrap(version).map_err(MetaTxnError::from)
+            mutator
+                .finish_starter_bootstrap(version)
+                .map_err(MetaTxnError::from)
         })
     }
 
@@ -242,9 +256,13 @@ pub fn init_legacy_ecdsa_session_token<S: StoreClient>(
     store.run_in_new_txn(tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
         if bootstrap {
             disabled = true;
-            return mutator.set_legacy_ecdsa_session_token_disabled().map_err(MetaTxnError::from);
+            return mutator
+                .set_legacy_ecdsa_session_token_disabled()
+                .map_err(MetaTxnError::from);
         }
-        disabled = mutator.get_legacy_ecdsa_session_token_disabled().map_err(MetaTxnError::from)?;
+        disabled = mutator
+            .get_legacy_ecdsa_session_token_disabled()
+            .map_err(MetaTxnError::from)?;
         Ok(())
     })?;
     if disabled {
@@ -304,7 +322,9 @@ pub fn check_bootstrapped(s: &mut dyn UpgradeSession) -> Result<bool, String> {
     // Check bootstrapped variable value in TiDB table.
     let s_val = match get_tidb_var(s, crate::mysql_bootstrap::BOOTSTRAPPED_VAR) {
         Ok(s_val) => s_val,
-        Err(error) if error.code == tidb_mysql::errors::errcode::ErrNoSuchTable => return Ok(false),
+        Err(error) if error.code == tidb_mysql::errors::errcode::ErrNoSuchTable => {
+            return Ok(false)
+        }
         Err(error) => return Err(error.error_string()),
     };
     let is_bootstrapped = s_val.as_deref() == Some(crate::mysql_bootstrap::VAR_TRUE);
@@ -329,8 +349,8 @@ pub fn check_bootstrapped(s: &mut dyn UpgradeSession) -> Result<bool, String> {
 pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
     use crate::mysql_bootstrap::{BOOTSTRAPPED_VAR, VAR_TRUE};
     use crate::upgrade_def::{
-        write_cluster_id, write_ddl_table_version, write_new_collation_parameter, write_stmt_summary_vars,
-        write_system_tz,
+        write_cluster_id, write_ddl_table_version, write_new_collation_parameter,
+        write_stmt_summary_vars, write_system_tz,
     };
     must_execute(s, "BEGIN", &[])?;
     let config = tidb_config::config_tree::config::get_global_config();
@@ -376,7 +396,10 @@ pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
             )
         })
         .collect::<Vec<_>>();
-    let sql = format!("INSERT HIGH_PRIORITY INTO mysql.global_variables VALUES {};", values.join(", "));
+    let sql = format!(
+        "INSERT HIGH_PRIORITY INTO mysql.global_variables VALUES {};",
+        values.join(", ")
+    );
     must_execute(s, &sql, &[])?;
 
     must_execute(
@@ -414,7 +437,9 @@ pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
                 tidb_log::Field::new("error", tidb_log::Value::Str(error.error_string())),
                 tidb_log::Field::new(
                     "sleeping time",
-                    tidb_log::Value::Duration(i64::try_from(sleep_time.as_nanos()).unwrap_or(i64::MAX)),
+                    tidb_log::Value::Duration(
+                        i64::try_from(sleep_time.as_nanos()).unwrap_or(i64::MAX),
+                    ),
                 ),
             ],
         );
@@ -542,7 +567,8 @@ pub(crate) fn update_bootstrap_ver(s: &mut dyn UpgradeSession) -> UpgradeResult 
 
 /// Go `getBootstrapVersion` gets bootstrap version from mysql.tidb table.
 pub(crate) fn get_bootstrap_version(s: &mut dyn UpgradeSession) -> Result<i64, String> {
-    let Some(s_val) = get_tidb_var(s, TIDB_SERVER_VERSION_VAR).map_err(|error| error.error_string())?
+    let Some(s_val) =
+        get_tidb_var(s, TIDB_SERVER_VERSION_VAR).map_err(|error| error.error_string())?
     else {
         return Ok(0);
     };
@@ -578,7 +604,10 @@ pub(crate) fn old_password_upgrade(pass: &str) -> Result<String, String> {
     let hash2 = tidb_parser::auth::sha1_hash(&hash1);
     let newpass = format!(
         "*{}",
-        hash2.iter().map(|byte| format!("{byte:02X}")).collect::<String>()
+        hash2
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect::<String>()
     );
     Ok(newpass)
 }

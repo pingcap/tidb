@@ -122,7 +122,10 @@ fn build_brie_parses_the_destination_like_go() {
             err.starts_with("invalid destination URL: parse storage URL failed: invalid format"),
             "{err}"
         );
-        assert!(!err.contains("AKSECRET") && !err.contains("1invalid"), "{err}");
+        assert!(
+            !err.contains("AKSECRET") && !err.contains("1invalid"),
+            "{err}"
+        );
     }
     let err = build("BACKUP DATABASE * TO 's3://b/p?access-key=AK%zz&secret-access-key=SKSECRET'")
         .err()
@@ -137,14 +140,20 @@ fn build_brie_parses_the_destination_like_go() {
     let exec = build("BACKUP DATABASE * TO 's3://bucket/prefix?access-key=AK&secret-access-key=a+b/c&force_path_style=false&Region=us'").unwrap();
     let cfg = exec.backup_cfg.unwrap().config;
     let s3 = &cfg.backend_options.s3;
-    assert_eq!((s3.access_key.as_str(), s3.secret_access_key.as_str()), ("AK", "a+b/c"));
+    assert_eq!(
+        (s3.access_key.as_str(), s3.secret_access_key.as_str()),
+        ("AK", "a+b/c")
+    );
     assert_eq!(s3.region, "us");
     assert!(!s3.force_path_style);
     assert_eq!(cfg.storage, "s3://bucket/prefix");
     assert_eq!(exec.info.storage, "s3://bucket/prefix");
     assert_eq!(exec.info.query, "BACKUP DATABASE * TO 's3://bucket/prefix'");
 
-    let exec = build("RESTORE DATABASE * FROM 'gcs://bucket/p?credentials-file=%2Ftmp%2Fc&endpoint=http://e/'").unwrap();
+    let exec = build(
+        "RESTORE DATABASE * FROM 'gcs://bucket/p?credentials-file=%2Ftmp%2Fc&endpoint=http://e/'",
+    )
+    .unwrap();
     let cfg = exec.restore_cfg.unwrap().config;
     assert_eq!(cfg.backend_options.gcs.credentials_file, "/tmp/c");
     assert_eq!(cfg.backend_options.gcs.endpoint, "http://e/");
@@ -153,7 +162,10 @@ fn build_brie_parses_the_destination_like_go() {
     // Other schemes keep their query in the task storage; Go lowercases the
     // scheme. The job's shown storage drops a query `RedactURL` cannot vet.
     let exec = build("BACKUP DATABASE * TO 'LOCAL:///tmp/a%20b?x=1'").unwrap();
-    assert_eq!(exec.backup_cfg.unwrap().config.storage, "local:///tmp/a%20b?x=1");
+    assert_eq!(
+        exec.backup_cfg.unwrap().config.storage,
+        "local:///tmp/a%20b?x=1"
+    );
     assert_eq!(exec.info.storage, "local:///tmp/a%20b");
 }
 
@@ -161,18 +173,28 @@ fn build_brie_parses_the_destination_like_go() {
 #[test]
 fn test_clear_task_keeps_unfinished_brie_tasks() {
     let queue = BrieQueue::new();
-    let (_, running) =
-        queue.register_task(&Context::background(), BrieTaskInfo::new(&statement(BrieKind::Backup, "noop://running")));
-    *queue.last_clear_time.lock().unwrap() = Some(Instant::now() - CLEAR_INTERVAL - Duration::from_secs(1));
+    let (_, running) = queue.register_task(
+        &Context::background(),
+        BrieTaskInfo::new(&statement(BrieKind::Backup, "noop://running")),
+    );
+    *queue.last_clear_time.lock().unwrap() =
+        Some(Instant::now() - CLEAR_INTERVAL - Duration::from_secs(1));
     queue.clear_task();
-    assert!(queue.tasks.lock().unwrap().contains_key(&running), "still-running BRIE tasks must survive queue cleanup");
+    assert!(
+        queue.tasks.lock().unwrap().contains_key(&running),
+        "still-running BRIE tasks must survive queue cleanup"
+    );
     assert!(queue.cancel_task(running));
     let mut finished = BrieTaskInfo::new(&statement(BrieKind::Backup, "noop://finished"));
     finished.finish_time = Some(chrono::Local::now().timestamp() - OUTDATED_DURATION - 60);
     let (_, finished) = queue.register_task(&Context::background(), finished);
-    *queue.last_clear_time.lock().unwrap() = Some(Instant::now() - CLEAR_INTERVAL - Duration::from_secs(1));
+    *queue.last_clear_time.lock().unwrap() =
+        Some(Instant::now() - CLEAR_INTERVAL - Duration::from_secs(1));
     queue.clear_task();
-    assert!(!queue.tasks.lock().unwrap().contains_key(&finished), "outdated finished BRIE tasks should still be garbage-collected");
+    assert!(
+        !queue.tasks.lock().unwrap().contains_key(&finished),
+        "outdated finished BRIE tasks should still be garbage-collected"
+    );
 }
 
 /// Go `TestBRIEBuilderOptions`, both BACKUP and RESTORE assertions.
@@ -264,7 +286,10 @@ fn test_glue_get_version() {
     let glue = TidbGlue {
         node: Arc::new(NoNode),
         progress: Arc::new(BrieTaskProgress::waiting()),
-        info: Arc::new(Mutex::new(BrieTaskInfo::new(&statement(BrieKind::Backup, "noop://")))),
+        info: Arc::new(Mutex::new(BrieTaskInfo::new(&statement(
+            BrieKind::Backup,
+            "noop://",
+        )))),
     };
     let version = tidb_br::glue::Glue::get_version(&glue);
     assert!(version.starts_with("TiDB\n"), "{version}");
@@ -295,7 +320,10 @@ fn test_brie_kill_monitor_handles_query_interrupted() {
     });
     killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
     tick_tx.send(Instant::now()).unwrap();
-    assert!(cancelled_rx.recv_timeout(Duration::from_secs(1)).is_ok(), "BRIE task was not cancelled after QueryInterrupted");
+    assert!(
+        cancelled_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "BRIE task was not cancelled after QueryInterrupted"
+    );
     cancel_task_ctx.cancel();
 }
 
@@ -327,22 +355,43 @@ fn test_map_brie_err_preserves_cancel_cause() {
 fn test_brie_acquire_task_cancellation_records_terminal_state() {
     let _queue = global_queue();
     // Another task holds the worker.
-    let (held_ctx, held_id) = GLOBAL_BRIE_QUEUE.register_task(&Context::background(), BrieTaskInfo::new(&statement(BrieKind::Backup, "noop://held")));
+    let (held_ctx, held_id) = GLOBAL_BRIE_QUEUE.register_task(
+        &Context::background(),
+        BrieTaskInfo::new(&statement(BrieKind::Backup, "noop://held")),
+    );
     let _held = GLOBAL_BRIE_QUEUE.acquire_task(&held_ctx, held_id).unwrap();
-    let exec = BRIEExec { backup_cfg: None, restore_cfg: None, info: BrieTaskInfo::new(&statement(BrieKind::Backup, "noop://queued")) };
+    let exec = BRIEExec {
+        backup_cfg: None,
+        restore_cfg: None,
+        info: BrieTaskInfo::new(&statement(BrieKind::Backup, "noop://queued")),
+    };
     let (ctx, cancel) = Context::with_cancel(&Context::background());
     let (tx, rx) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
-        let _ = tx.send(brie_next(&ctx, exec, 3, Arc::new(tidb_sqlkiller::SqlKiller::default())));
+        let _ = tx.send(brie_next(
+            &ctx,
+            exec,
+            3,
+            Arc::new(tidb_sqlkiller::SqlKiller::default()),
+        ));
     });
     let queued = (0..100)
         .find_map(|_| {
             std::thread::sleep(Duration::from_millis(10));
-            GLOBAL_BRIE_QUEUE.tasks.lock().unwrap().iter().find(|(_, item)| item.info.lock().unwrap().storage == "noop://queued").map(|(id, _)| *id)
+            GLOBAL_BRIE_QUEUE
+                .tasks
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(_, item)| item.info.lock().unwrap().storage == "noop://queued")
+                .map(|(id, _)| *id)
         })
         .expect("the task is queued");
     cancel.cancel();
-    let err = rx.recv_timeout(Duration::from_secs(1)).expect("the queued task returns after cancellation").unwrap_err();
+    let err = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("the queued task returns after cancellation")
+        .unwrap_err();
     assert!(err.to_string().contains("context canceled"), "{err}");
     let info = GLOBAL_BRIE_QUEUE.query_task(queued).unwrap();
     let info = info.lock().unwrap();
@@ -361,13 +410,29 @@ fn test_backup_without_a_node_fails_with_8124() {
     let _queue = global_queue();
     let (_fp, _store) = tikv_store();
     set_brie_node(None);
-    let exec = build_brie(&parse_brie("BACKUP DATABASE d TO 'noop://nonode'"), &tidb_datatype::SessionTimeZone::default()).unwrap();
-    let err = brie_next(&Context::background(), exec, 5, Arc::new(tidb_sqlkiller::SqlKiller::default())).unwrap_err();
+    let exec = build_brie(
+        &parse_brie("BACKUP DATABASE d TO 'noop://nonode'"),
+        &tidb_datatype::SessionTimeZone::default(),
+    )
+    .unwrap();
+    let err = brie_next(
+        &Context::background(),
+        exec,
+        5,
+        Arc::new(tidb_sqlkiller::SqlKiller::default()),
+    )
+    .unwrap_err();
     let mysql = err.to_mysql_error();
     assert_eq!(mysql.code, 8124);
-    assert_eq!(mysql.message, "Backup failed: BACKUP and RESTORE need a TiKV store, and this instance has none");
+    assert_eq!(
+        mysql.message,
+        "Backup failed: BACKUP and RESTORE need a TiKV store, and this instance has none"
+    );
     let rows = GLOBAL_BRIE_QUEUE.fetch_show_brie(BrieKind::Backup);
-    let row = rows.iter().find(|r| r[1] == Datum::new_string_datum("noop://nonode")).expect("the job is listed");
+    let row = rows
+        .iter()
+        .find(|r| r[1] == Datum::new_string_datum("noop://nonode"))
+        .expect("the job is listed");
     assert_eq!(row[8], Datum::new_string_datum("[executor:8124]Backup failed: BACKUP and RESTORE need a TiKV store, and this instance has none"));
     assert_eq!(row[7], Datum::UInt(5));
 }
@@ -375,13 +440,41 @@ fn test_backup_without_a_node_fails_with_8124() {
 /// Go `buildBackupRestoreSchema`: the BACKUP and RESTORE result columns.
 #[test]
 fn test_backup_restore_columns() {
-    let names = |kind| backup_restore_columns(kind).into_iter().map(|(n, _)| n).collect::<Vec<_>>();
-    assert_eq!(names(BrieKind::Backup), ["Destination", "Size", "BackupTS", "Queue Time", "Execution Time"]);
-    assert_eq!(names(BrieKind::Restore), ["Destination", "Size", "BackupTS", "Cluster TS", "Queue Time", "Execution Time"]);
+    let names = |kind| {
+        backup_restore_columns(kind)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(BrieKind::Backup),
+        [
+            "Destination",
+            "Size",
+            "BackupTS",
+            "Queue Time",
+            "Execution Time"
+        ]
+    );
+    assert_eq!(
+        names(BrieKind::Restore),
+        [
+            "Destination",
+            "Size",
+            "BackupTS",
+            "Cluster TS",
+            "Queue Time",
+            "Execution Time"
+        ]
+    );
     let columns = backup_restore_columns(BrieKind::Backup);
     assert_eq!(columns[0].1.flen(), 255);
-    assert!(!columns[0].1.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED));
-    assert!(columns[1].1.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED));
+    assert!(!columns[0]
+        .1
+        .has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED));
+    assert!(columns[1]
+        .1
+        .has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED));
     assert_eq!(columns[4].1.flen(), 19);
 }
 
@@ -394,16 +487,32 @@ fn build_brie_takes_s3_like_query_parameters() {
     for scheme in ["s3", "ks3", "oss"] {
         for (kind, direction) in [("BACKUP", "TO"), ("RESTORE", "FROM")] {
             let raw_url = format!("{scheme}://bucket/prefix?access-key=FAKE_AK&secret-access-key=FAKE_SK&region=us-east-1");
-            let exec = build_brie(&parse_brie(&format!("{kind} DATABASE * {direction} '{raw_url}'")), &zone).unwrap();
-            assert_eq!(exec.info.storage, format!("{scheme}://bucket/prefix"), "{kind} {scheme}");
-            assert!(!exec.info.query.contains("FAKE_AK") && !exec.info.query.contains("FAKE_SK"), "{}", exec.info.query);
+            let exec = build_brie(
+                &parse_brie(&format!("{kind} DATABASE * {direction} '{raw_url}'")),
+                &zone,
+            )
+            .unwrap();
+            assert_eq!(
+                exec.info.storage,
+                format!("{scheme}://bucket/prefix"),
+                "{kind} {scheme}"
+            );
+            assert!(
+                !exec.info.query.contains("FAKE_AK") && !exec.info.query.contains("FAKE_SK"),
+                "{}",
+                exec.info.query
+            );
             let options = if kind == "BACKUP" {
                 exec.backup_cfg.unwrap().config.backend_options
             } else {
                 exec.restore_cfg.unwrap().config.backend_options
             };
             assert_eq!(
-                (options.s3.access_key.as_str(), options.s3.secret_access_key.as_str(), options.s3.region.as_str()),
+                (
+                    options.s3.access_key.as_str(),
+                    options.s3.secret_access_key.as_str(),
+                    options.s3.region.as_str()
+                ),
                 ("FAKE_AK", "FAKE_SK", "us-east-1"),
                 "{kind} {scheme}"
             );

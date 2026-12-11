@@ -40,7 +40,8 @@ fn unknown(message: String) -> DdlPlanError {
 fn in_flashback_test() -> bool {
     #[cfg(feature = "failpoints")]
     {
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockFlashbackTest").is_some_and(|val| val.bool())
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockFlashbackTest")
+            .is_some_and(|val| val.bool())
     }
     #[cfg(not(feature = "failpoints"))]
     {
@@ -52,7 +53,8 @@ fn in_flashback_test() -> bool {
 fn inject_safe_ts() -> Option<u64> {
     #[cfg(feature = "failpoints")]
     {
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/injectSafeTS").map(|val| val.int() as u64)
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/injectSafeTS")
+            .map(|val| val.int() as u64)
     }
     #[cfg(not(feature = "failpoints"))]
     {
@@ -65,7 +67,9 @@ fn flashback_get_min_safe_time_timeout() -> Duration {
     #[cfg(feature = "failpoints")]
     {
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/changeFlashbackGetMinSafeTimeTimeout")
-            .map_or(FLASHBACK_GET_MIN_SAFE_TIME_TIMEOUT, |val| Duration::from_nanos(u64::try_from(val.int()).unwrap_or(0)))
+            .map_or(FLASHBACK_GET_MIN_SAFE_TIME_TIMEOUT, |val| {
+                Duration::from_nanos(u64::try_from(val.int()).unwrap_or(0))
+            })
     }
     #[cfg(not(feature = "failpoints"))]
     {
@@ -84,14 +88,18 @@ fn close_pd_schedule() -> Result<(), DdlPlanError> {
 
 /// Go `savePDSchedule`.
 fn save_pd_schedule(args: &mut FlashbackClusterArgs) -> Result<(), DdlPlanError> {
-    let ret_value = tidb_domain_infosync::schedule_manager::get_pd_schedule_config().map_err(unknown)?;
+    let ret_value =
+        tidb_domain_infosync::schedule_manager::get_pd_schedule_config().map_err(unknown)?;
     args.pd_schedule_value = Some(
         PD_SCHEDULE_KEY
             .iter()
             .map(|key| {
                 (
                     (*key).to_owned(),
-                    ret_value.get(*key).cloned().unwrap_or(serde_json::Value::Null),
+                    ret_value
+                        .get(*key)
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
                 )
             })
             .collect(),
@@ -100,7 +108,9 @@ fn save_pd_schedule(args: &mut FlashbackClusterArgs) -> Result<(), DdlPlanError>
 }
 
 /// Go `recoverPDSchedule`.
-fn recover_pd_schedule(pd_schedule_param: Option<&BTreeMap<String, serde_json::Value>>) -> Result<(), DdlPlanError> {
+fn recover_pd_schedule(
+    pd_schedule_param: Option<&BTreeMap<String, serde_json::Value>>,
+) -> Result<(), DdlPlanError> {
     let Some(pd_schedule_param) = pd_schedule_param else {
         return Ok(());
     };
@@ -123,12 +133,17 @@ fn get_store_global_min_safe_ts(pool: &dyn DdlSessionPool) -> u64 {
 
 /// Go `ValidateFlashbackTS`: the timestamp is not in the future, every store
 /// has resolved up to it, and GC has not passed it.
-pub(crate) fn validate_flashback_ts(pool: &dyn DdlSessionPool, flashback_ts: u64) -> Result<(), DdlPlanError> {
+pub(crate) fn validate_flashback_ts(
+    pool: &dyn DdlSessionPool,
+    flashback_ts: u64,
+) -> Result<(), DdlPlanError> {
     let current_ts = pool
         .current_version()
         .map_err(|error| unknown(format!("fail to validate flashback timestamp: {error}")))?;
     if physical(flashback_ts) > physical(current_ts) {
-        return Err(unknown("cannot set flashback timestamp to future time".to_owned()));
+        return Err(unknown(
+            "cannot set flashback timestamp to future time".to_owned(),
+        ));
     }
 
     let timeout = flashback_get_min_safe_time_timeout();
@@ -147,14 +162,18 @@ pub(crate) fn validate_flashback_ts(pool: &dyn DdlSessionPool, flashback_ts: u64
 
     let mut gc = WorkerGcContext::new(pool);
     let gc_safe_point = tidb_gcutil::get_gc_safe_point(&mut gc).map_err(gc_error)?;
-    tidb_gcutil::validate_snapshot_with_gc_safe_point(flashback_ts, gc_safe_point).map_err(|error| {
-        gc_error(match error {
-            tidb_gcutil::Error::SnapshotTooOld { safe_point_time } => {
-                tidb_gcutil::Error::SnapshotTooOld { safe_point_time }
-            }
-            other => tidb_gcutil::Error::Context(tidb_terror::MysqlError::unknown(other.to_string())),
-        })
-    })
+    tidb_gcutil::validate_snapshot_with_gc_safe_point(flashback_ts, gc_safe_point).map_err(
+        |error| {
+            gc_error(match error {
+                tidb_gcutil::Error::SnapshotTooOld { safe_point_time } => {
+                    tidb_gcutil::Error::SnapshotTooOld { safe_point_time }
+                }
+                other => {
+                    tidb_gcutil::Error::Context(tidb_terror::MysqlError::unknown(other.to_string()))
+                }
+            })
+        },
+    )
 }
 
 /// Go `getGlobalSysVarAsBool`.
@@ -166,8 +185,16 @@ fn get_global_sys_var_as_bool(pool: &dyn DdlSessionPool, name: &str) -> Result<b
 }
 
 /// Go `setGlobalSysVarFromBool`.
-fn set_global_sys_var_from_bool(pool: &dyn DdlSessionPool, name: &str, value: bool) -> Result<(), DdlPlanError> {
-    let sv = if value { tidb_vardef::tidb_vars::ON } else { tidb_vardef::tidb_vars::OFF };
+fn set_global_sys_var_from_bool(
+    pool: &dyn DdlSessionPool,
+    name: &str,
+    value: bool,
+) -> Result<(), DdlPlanError> {
+    let sv = if value {
+        tidb_vardef::tidb_vars::ON
+    } else {
+        tidb_vardef::tidb_vars::OFF
+    };
     WorkerGcContext::new(pool)
         .set_global_sys_var(name, sv)
         .map_err(DdlPlanError::from_mysql_error)
@@ -227,14 +254,24 @@ fn check_system_schema_diff(
     ) {
         // The SchemaID of a masking policy diff is the policy ID, allocated
         // independently of database IDs. Check the bound table instead.
-        return check_system_schema_table_id(store, flashback_ts, diff.table_id, flashback_ts_string);
+        return check_system_schema_table_id(
+            store,
+            flashback_ts,
+            diff.table_id,
+            flashback_ts_string,
+        );
     }
     check_system_schema_id(store, flashback_ts, diff.schema_id, flashback_ts_string)?;
     if diff.action_type == ActionType::ACTION_RENAME_TABLES {
         // SchemaID is the target schema of the first table only; the other
         // targets are in AffectedOpts.
         for opt in diff.affected_options.iter_deref() {
-            check_system_schema_id(store, flashback_ts, opt.read().schema_id, flashback_ts_string)?;
+            check_system_schema_id(
+                store,
+                flashback_ts,
+                opt.read().schema_id,
+                flashback_ts_string,
+            )?;
         }
     }
     Ok(())
@@ -254,7 +291,10 @@ fn check_system_schema_table_id(
         if !tidb_filter::is_system_schema(db_info.name.lowercase()) {
             continue;
         }
-        if store.table_at(flashback_ts, db_info.id, table_id)?.is_some() {
+        if store
+            .table_at(flashback_ts, db_info.id, table_id)?
+            .is_some()
+        {
             return Err(unknown(format!(
                 "Detected modified system table during [{flashback_ts_string}, now), can't do flashback"
             )));
@@ -292,7 +332,11 @@ fn check_and_set_flashback_cluster_info(
 
     tidb_gcutil::disable_gc(&mut WorkerGcContext::new(pool)).map_err(gc_error)?;
     close_pd_schedule()?;
-    set_global_sys_var_from_bool(pool, tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE, false)?;
+    set_global_sys_var_from_bool(
+        pool,
+        tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE,
+        false,
+    )?;
     set_global_sys_var_from_bool(pool, tidb_vardef::tidb_vars::TIDB_SUPER_READ_ONLY, true)?;
     set_global_sys_var_from_bool(pool, tidb_vardef::tidb_vars::TIDB_TTL_JOB_ENABLE, false)?;
 
@@ -342,7 +386,9 @@ fn check_and_set_flashback_cluster_info(
         .and_then(|rows| rows.into_iter().next())
         .and_then(|row| row.into_iter().next())
     else {
-        return Err(unknown("Get history ddl jobs failed, can't do flashback".to_owned()));
+        return Err(unknown(
+            "Get history ddl jobs failed, can't do flashback".to_owned(),
+        ));
     };
     if count != tidb_datatype::Datum::Int(0) {
         return Err(unknown(format!(
@@ -380,7 +426,10 @@ fn check_and_set_flashback_cluster_info(
     }
     // Other ddl jobs in queue, return error.
     if jobs.len() != 1 {
-        let other_job = jobs.iter().find(|job| job.id != job_id).map_or(0, |job| job.id);
+        let other_job = jobs
+            .iter()
+            .find(|job| job.id != job_id)
+            .map_or(0, |job| job.id);
         return Err(unknown(format!(
             "have other ddl jobs(jobID: {other_job}) in queue, can't do flashback"
         )));
@@ -393,7 +442,10 @@ fn check_and_set_flashback_cluster_info(
         crate::ddl_affinity::check_flashback_affinity_groups(
             pool,
             store,
-            &crate::ddl_affinity::SnapshotMetaReader { store, ts: flashback_ts },
+            &crate::ddl_affinity::SnapshotMetaReader {
+                store,
+                ts: flashback_ts,
+            },
             &meta,
             flashback_ts,
             &flashback_ts_string,
@@ -408,7 +460,10 @@ fn check_and_set_flashback_cluster_info(
 /// flashback. This branch's bootstrap does not create Go master's
 /// maintenance tables, and none of these objects exists without them, so a
 /// missing table holds none.
-fn check_flashback_materialized_views(pool: &dyn DdlSessionPool, snapshot_ts: u64) -> Result<(), DdlPlanError> {
+fn check_flashback_materialized_views(
+    pool: &dyn DdlSessionPool,
+    snapshot_ts: u64,
+) -> Result<(), DdlPlanError> {
     let snapshot = if snapshot_ts == 0 {
         "current state".to_owned()
     } else {
@@ -437,7 +492,11 @@ fn check_flashback_materialized_views(pool: &dyn DdlSessionPool, snapshot_ts: u6
             .map(|(rows, _)| rows)
             .map_err(tidb_store_driver_error::sql_query_error::mysql_error_of)
         {
-            Err(error) if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) => continue,
+            Err(error)
+                if error.equal(&tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS) =>
+            {
+                continue
+            }
             Err(error) => {
                 return Err(unknown(format!(
                     "check {object_type} in {snapshot} failed, can't do flashback: {error}"
@@ -516,10 +575,11 @@ fn get_flashback_key_ranges(
 
     let mut schema_ids = BTreeSet::new();
     let mut exclude_schema_ids = BTreeSet::new();
-    let all = schemas
-        .iter()
-        .map(|(id, name)| (*id, name.as_str()))
-        .chain(snapshot_schemas.iter().map(|schema| (schema.id, schema.name.lowercase())));
+    let all = schemas.iter().map(|(id, name)| (*id, name.as_str())).chain(
+        snapshot_schemas
+            .iter()
+            .map(|schema| (schema.id, schema.name.lowercase())),
+    );
     for (id, name) in all {
         if tidb_filter::is_system_schema(name) {
             exclude_schema_ids.insert(id);
@@ -530,15 +590,23 @@ fn get_flashback_key_ranges(
 
     let schema_key_range = |schema_id: i64, exclude: bool| KeyRangeMayExclude {
         range: tidb_kv::KeyRange::new(
-            tidb_tablecodec::table_key::encode_meta_key_prefix(&tidb_meta::key::db_key(schema_id)).into(),
-            tidb_tablecodec::table_key::encode_meta_key_prefix(&tidb_meta::key::db_key(schema_id + 1)).into(),
+            tidb_tablecodec::table_key::encode_meta_key_prefix(&tidb_meta::key::db_key(schema_id))
+                .into(),
+            tidb_tablecodec::table_key::encode_meta_key_prefix(&tidb_meta::key::db_key(
+                schema_id + 1,
+            ))
+            .into(),
         ),
         exclude,
     };
     let mut schema_key_ranges: Vec<KeyRangeMayExclude> = schema_ids
         .iter()
         .map(|id| schema_key_range(*id, false))
-        .chain(exclude_schema_ids.iter().map(|id| schema_key_range(*id, true)))
+        .chain(
+            exclude_schema_ids
+                .iter()
+                .map(|id| schema_key_range(*id, true)),
+        )
         .collect();
     schema_key_ranges.sort_by(|a, b| a.range.start_key.cmp(&b.range.start_key));
 
@@ -636,7 +704,12 @@ pub(super) fn on_flashback_cluster(
                 DdlPlanError::Encode("FLASHBACK CLUSTER job has nil args".to_owned()),
             ))
         }
-        Err(error) => return Err(cancel_ddl_job(active, DdlPlanError::Encode(error.to_string()))),
+        Err(error) => {
+            return Err(cancel_ddl_job(
+                active,
+                DdlPlanError::Encode(error.to_string()),
+            ))
+        }
     };
     let pool = sessions.sess_pool.as_ref();
 
@@ -645,12 +718,16 @@ pub(super) fn on_flashback_cluster(
         SchemaState::NONE => {
             let mut saved = args.read().clone();
             let checked = save_pd_schedule(&mut saved).and_then(|()| {
-                saved.enable_gc =
-                    tidb_gcutil::check_gc_enable(&mut WorkerGcContext::new(pool)).map_err(gc_error)?;
-                saved.enable_auto_analyze =
-                    get_global_sys_var_as_bool(pool, tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE)?;
-                saved.super_read_only = get_global_sys_var_as_bool(pool, tidb_vardef::tidb_vars::TIDB_SUPER_READ_ONLY)?;
-                saved.enable_ttl_job = get_global_sys_var_as_bool(pool, tidb_vardef::tidb_vars::TIDB_TTL_JOB_ENABLE)?;
+                saved.enable_gc = tidb_gcutil::check_gc_enable(&mut WorkerGcContext::new(pool))
+                    .map_err(gc_error)?;
+                saved.enable_auto_analyze = get_global_sys_var_as_bool(
+                    pool,
+                    tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE,
+                )?;
+                saved.super_read_only =
+                    get_global_sys_var_as_bool(pool, tidb_vardef::tidb_vars::TIDB_SUPER_READ_ONLY)?;
+                saved.enable_ttl_job =
+                    get_global_sys_var_as_bool(pool, tidb_vardef::tidb_vars::TIDB_TTL_JOB_ENABLE)?;
                 Ok(())
             });
             // Go writes each value into `args` as it is read, but the job
@@ -671,10 +748,9 @@ pub(super) fn on_flashback_cluster(
             let start_ts = pool
                 .current_version()
                 .map_err(|error| cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)))?;
-            let store = sessions
-                .store
-                .as_deref()
-                .ok_or_else(|| unknown("the DDL worker has no store to read snapshots from".to_owned()))?;
+            let store = sessions.store.as_deref().ok_or_else(|| {
+                unknown("the DDL worker has no store to read snapshots from".to_owned())
+            })?;
             let key_ranges = get_flashback_key_ranges(catalog, store, flashback_ts)?;
             {
                 let mut args = args.write();
@@ -709,12 +785,20 @@ pub(super) fn on_flashback_cluster(
             let mut total_regions = 0_u64;
             for (start_key, end_key) in &key_ranges {
                 total_regions += region_store
-                    .prepare_flashback_to_version(flashback_ts, start_ts, start_key, end_key, concurrency)
+                    .prepare_flashback_to_version(
+                        flashback_ts,
+                        start_ts,
+                        start_key,
+                        end_key,
+                        concurrency,
+                    )
                     .map_err(unknown)?;
             }
             // We should get commitTS here to avoid lost commitTS when TiDB
             // crashed during send flashback RPC.
-            let commit_ts = pool.current_version().map_err(DdlPlanError::from_mysql_error)?;
+            let commit_ts = pool
+                .current_version()
+                .map_err(DdlPlanError::from_mysql_error)?;
             {
                 let mut args = args.write();
                 args.locked_region_cnt = total_regions;
@@ -729,7 +813,11 @@ pub(super) fn on_flashback_cluster(
             let mut mutations = Vec::new();
             // TODO: Support flashback in unistore.
             if in_flashback_test {
-                append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::flashback_cluster())])?;
+                append_schema_change_mutations(
+                    txn,
+                    active.job.id,
+                    &[(-1, SchemaChangeEvent::flashback_cluster())],
+                )?;
                 active.job.state = JobState::DONE;
                 active.job.schema_state = SchemaState::PUBLIC;
                 return Ok(args_step(job_only_write(active.job.id, mutations)));
@@ -741,10 +829,21 @@ pub(super) fn on_flashback_cluster(
             for (start_key, end_key) in &key_ranges {
                 // Use same startTS as prepare phase to simulate 1PC txn.
                 region_store
-                    .flashback_to_version(flashback_ts, start_ts, commit_ts, start_key, end_key, concurrency)
+                    .flashback_to_version(
+                        flashback_ts,
+                        start_ts,
+                        commit_ts,
+                        start_key,
+                        end_key,
+                        concurrency,
+                    )
                     .map_err(unknown)?;
             }
-            append_schema_change_mutations(txn, active.job.id, &[(-1, SchemaChangeEvent::flashback_cluster())])?;
+            append_schema_change_mutations(
+                txn,
+                active.job.id,
+                &[(-1, SchemaChangeEvent::flashback_cluster())],
+            )?;
             let step = flashback_schema_version_step(txn, active, mutations)?;
             active.job.state = JobState::DONE;
             active.job.schema_state = SchemaState::PUBLIC;
@@ -774,15 +873,17 @@ fn flashback_rpc_args(args: &FlashbackClusterArgs) -> (u64, u64, FlashbackRanges
 fn flashback_region_store(
     sessions: &DdlStepWorker,
 ) -> Result<std::sync::Arc<dyn tidb_kv::region_map::RegionStore>, DdlPlanError> {
-    sessions
-        .region_store
-        .clone()
-        .ok_or_else(|| unknown("the DDL worker has no region store to flash back through".to_owned()))
+    sessions.region_store.clone().ok_or_else(|| {
+        unknown("the DDL worker has no region store to flash back through".to_owned())
+    })
 }
 
 /// Go `splitRegionsByKeyRanges`: the regions are split at both ends of every
 /// range so no unrelated key range is locked; a failed split is retried.
-fn split_regions_by_key_ranges(region_store: &dyn tidb_kv::region_map::RegionStore, key_ranges: &FlashbackRanges) {
+fn split_regions_by_key_ranges(
+    region_store: &dyn tidb_kv::region_map::RegionStore,
+    key_ranges: &FlashbackRanges,
+) {
     for (start_key, end_key) in key_ranges {
         // tableID is useless when scatter == false
         while region_store
@@ -795,7 +896,10 @@ fn split_regions_by_key_ranges(region_store: &dyn tidb_kv::region_map::RegionSto
 
 /// Go `finishFlashbackCluster`: whatever the job closed is restored, however
 /// the job ended.
-pub(super) fn finish_flashback_cluster(job: &mut Job, sessions: &DdlStepWorker) -> Result<(), DdlPlanError> {
+pub(super) fn finish_flashback_cluster(
+    job: &mut Job,
+    sessions: &DdlStepWorker,
+) -> Result<(), DdlPlanError> {
     if job.type_ != ActionType::ACTION_FLASHBACK_CLUSTER {
         return Ok(());
     }
@@ -813,12 +917,24 @@ pub(super) fn finish_flashback_cluster(job: &mut Job, sessions: &DdlStepWorker) 
     if args.enable_gc {
         tidb_gcutil::enable_gc(&mut WorkerGcContext::new(pool)).map_err(gc_error)?;
     }
-    set_global_sys_var_from_bool(pool, tidb_vardef::tidb_vars::TIDB_SUPER_READ_ONLY, args.super_read_only)?;
+    set_global_sys_var_from_bool(
+        pool,
+        tidb_vardef::tidb_vars::TIDB_SUPER_READ_ONLY,
+        args.super_read_only,
+    )?;
     if job.is_cancelled() {
         // only restore `tidb_ttl_job_enable` when flashback failed
-        set_global_sys_var_from_bool(pool, tidb_vardef::tidb_vars::TIDB_TTL_JOB_ENABLE, args.enable_ttl_job)?;
+        set_global_sys_var_from_bool(
+            pool,
+            tidb_vardef::tidb_vars::TIDB_TTL_JOB_ENABLE,
+            args.enable_ttl_job,
+        )?;
     }
-    set_global_sys_var_from_bool(pool, tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE, args.enable_auto_analyze)
+    set_global_sys_var_from_bool(
+        pool,
+        tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE,
+        args.enable_auto_analyze,
+    )
 }
 
 /// Go `executor.FlashbackCluster`: the job after the clock check.

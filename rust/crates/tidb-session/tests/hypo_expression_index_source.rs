@@ -20,7 +20,11 @@
 use crate::support::testkit::TestKit;
 
 fn check_range(tk: &mut TestKit, sql: &str, index: &str, range: &str) {
-    let plan = format!("{:?}", tk.must_query(&format!("explain format = 'brief' {sql}")).rows());
+    let plan = format!(
+        "{:?}",
+        tk.must_query(&format!("explain format = 'brief' {sql}"))
+            .rows()
+    );
     assert!(plan.contains("IndexRangeScan"), "{sql}: {plan}");
     assert!(plan.contains(&format!("index:{index}(")), "{sql}: {plan}");
     assert!(plan.contains(&format!("range:{range}")), "{sql}: {plan}");
@@ -37,27 +41,54 @@ fn hypothetical_expression_indexes_keep_their_hidden_columns() {
     tk.must_exec("create table t1 (a int, b int, c int)");
     tk.must_exec("insert into t1 values (41, 41, 44)");
     tk.must_exec("create index hypo_expr_a type hypo on t1 ((a + 1))");
-    check_range(&mut tk, "select * from t1 where a + 1 = 42", "hypo_expr_a", "[42,42]");
+    check_range(
+        &mut tk,
+        "select * from t1 where a + 1 = 42",
+        "hypo_expr_a",
+        "[42,42]",
+    );
     tk.must_exec("create index hypo_expr_bc type hypo on t1 ((b + 2), c)");
-    check_range(&mut tk, "select b + 2, c from t1 where b + 2 = 43 and c = 44", "hypo_expr_bc", "[43 44,43 44]");
+    check_range(
+        &mut tk,
+        "select b + 2, c from t1 where b + 2 = 43 and c = 44",
+        "hypo_expr_bc",
+        "[43 44,43 44]",
+    );
     let text = show_create(&mut tk, "t1");
-    assert!(text.contains("KEY `hypo_expr_a` ((`a` + 1)) /* HYPO INDEX */"), "{text}");
-    assert!(text.contains("KEY `hypo_expr_bc` ((`b` + 2),`c`) /* HYPO INDEX */"), "{text}");
+    assert!(
+        text.contains("KEY `hypo_expr_a` ((`a` + 1)) /* HYPO INDEX */"),
+        "{text}"
+    );
+    assert!(
+        text.contains("KEY `hypo_expr_bc` ((`b` + 2),`c`) /* HYPO INDEX */"),
+        "{text}"
+    );
 
     // The hypothetical columns do not leak into execution or another session.
     tk.must_query("select * from t1").check(["41 41 44"]);
     let mut other = tk.new_tk();
     assert!(!show_create(&mut other, "test.t1").contains("HYPO INDEX"));
-    other.must_query("select * from test.t1").check(["41 41 44"]);
+    other
+        .must_query("select * from test.t1")
+        .check(["41 41 44"]);
     tk.must_query("select count(*) from information_schema.columns where table_schema = 'test' and table_name = 't1'")
         .check(["3"]);
     tk.must_query("select count(*) from information_schema.tidb_indexes where table_schema = 'test' and table_name = 't1'")
         .check(["0"]);
 
     tk.must_exec("drop hypo index hypo_expr_a on t1");
-    check_range(&mut tk, "select b + 2, c from t1 where b + 2 = 43 and c = 44", "hypo_expr_bc", "[43 44,43 44]");
+    check_range(
+        &mut tk,
+        "select b + 2, c from t1 where b + 2 = 43 and c = 44",
+        "hypo_expr_bc",
+        "[43 44,43 44]",
+    );
     tk.must_exec("drop hypo index hypo_expr_bc on t1");
-    let plan = format!("{:?}", tk.must_query("explain format = 'brief' select * from t1 where a + 1 = 42").rows());
+    let plan = format!(
+        "{:?}",
+        tk.must_query("explain format = 'brief' select * from t1 where a + 1 = 42")
+            .rows()
+    );
     assert!(!plan.contains("IndexRangeScan"), "{plan}");
     assert!(!show_create(&mut tk, "t1").contains("HYPO INDEX"));
 }

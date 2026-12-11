@@ -20,9 +20,7 @@ use std::net::SocketAddr;
 
 use sha1::{Digest, Sha1};
 use tidb_session::domain::configured_user_store::ConfiguredUserStore;
-use tidb_session::domain::session_api::{
-    ConnectionCancellation, ConnectionClose, SessionContext,
-};
+use tidb_session::domain::session_api::{ConnectionCancellation, ConnectionClose, SessionContext};
 
 pub(crate) const ABC_HASH: &str = "*0D3CED9BEC10A777AEC23CCC353A8C08A633045E";
 pub(crate) const SALT: [u8; 20] = [7; 20];
@@ -72,4 +70,3 @@ pub(crate) fn session_context_with_identity(
         close: ConnectionClose::default(),
     }
 }
-

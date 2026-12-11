@@ -34,12 +34,12 @@ use tidb_store_driver_txn::transaction::StoreClient;
 
 use tidb_autoid::cluster_auto_id::ClusterAutoIdStore;
 use tidb_autoid::cluster_sequence::ClusterSequenceCounter;
-use tidb_table::sequence::SequenceDef;
 use tidb_autoid::DEFAULT_AUTO_ID_STEP;
-use tidb_table::tables::TableAutoId;
-use tidb_table::sequence::SequenceAllocator;
 use tidb_model::TableInfo;
 use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_table::sequence::SequenceAllocator;
+use tidb_table::sequence::SequenceDef;
+use tidb_table::tables::TableAutoId;
 
 use tidb_table::table_from_meta::{AutoIdKind, TableAutoIds};
 
@@ -100,7 +100,10 @@ where
     }
 
     /// Compose the process-wide AutoID service transport for cluster tables.
-    pub fn with_service(mut self, service: Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>) -> Self {
+    pub fn with_service(
+        mut self,
+        service: Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>,
+    ) -> Self {
         self.service = Some(service);
         self
     }
@@ -130,8 +133,12 @@ where
             .map(|shared| shared.read().clone())
             .unwrap_or_default();
         let info = stored_sequence.clone();
-        let counter =
-            ClusterSequenceCounter::new(Arc::new(self.opener.clone()), db_id, table.id, self.timeout);
+        let counter = ClusterSequenceCounter::new(
+            Arc::new(self.opener.clone()),
+            db_id,
+            table.id,
+            self.timeout,
+        );
         let def = SequenceDef {
             id: table.id,
             name: table.name.original().to_owned(),
@@ -176,9 +183,11 @@ where
         let kinds: &[AutoIdKind] = match action {
             tidb_model::ActionType::ACTION_REBASE_AUTO_RANDOM_BASE => &[AutoIdKind::AutoRandom],
             tidb_model::ActionType::ACTION_RECOVER_TABLE
-            | tidb_model::ActionType::ACTION_RECOVER_SCHEMA => {
-                &[AutoIdKind::AutoIncrement, AutoIdKind::RowId, AutoIdKind::AutoRandom]
-            }
+            | tidb_model::ActionType::ACTION_RECOVER_SCHEMA => &[
+                AutoIdKind::AutoIncrement,
+                AutoIdKind::RowId,
+                AutoIdKind::AutoRandom,
+            ],
             _ => &[AutoIdKind::AutoIncrement, AutoIdKind::RowId],
         };
         let allocators = self
@@ -282,9 +291,16 @@ where
             )
             .shared()
         } else if kind == AutoIdKind::AutoRandom {
-            ClusterAutoIdStore::new_random(Arc::new(self.opener.clone()), db_id, table, self.timeout).shared()
+            ClusterAutoIdStore::new_random(
+                Arc::new(self.opener.clone()),
+                db_id,
+                table,
+                self.timeout,
+            )
+            .shared()
         } else {
-            ClusterAutoIdStore::new(Arc::new(self.opener.clone()), db_id, table, self.timeout).shared()
+            ClusterAutoIdStore::new(Arc::new(self.opener.clone()), db_id, table, self.timeout)
+                .shared()
         };
         let allocator = TableAutoId::over(store, step);
         allocators.insert((table.id, kind), (mark, allocator.clone()));
@@ -333,8 +349,8 @@ mod tests {
     use super::*;
     use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
-    use tidb_table::tables::TableCommon;
     use tidb_model::ColumnInfo;
+    use tidb_table::tables::TableCommon;
     struct RefusedLeader;
     impl tidb_autoid::auto_id_client::AutoIdLeader for RefusedLeader {
         fn leader(
@@ -357,9 +373,7 @@ mod tests {
             ..TableInfo::default()
         }
     }
-    fn next(
-        allocator: TableAutoId,
-    ) -> Result<Option<i64>, tidb_autoid::AutoIdStoreError> {
+    fn next(allocator: TableAutoId) -> Result<Option<i64>, tidb_autoid::AutoIdStoreError> {
         let mut table = TableCommon::new(402, vec![]);
         table.set_auto_increment_offset(0);
         table.set_auto_id(allocator);

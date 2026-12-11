@@ -9,8 +9,8 @@ use tidb_ddl::cluster_ddl::{DdlJobSchemaState, DdlStepWorker, DdlWrite};
 use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_ddl_build::session_pool::DdlSessionPool;
 use tidb_infoschema::cluster_catalog::{MetaPairs, MetaSnapshot};
-use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_kv::transaction::BufferMutation;
+use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 
 /// Go `testkit.CreateMockStore`: a recorded planner fixture's store and real
 /// DDL sessions. The caller still controls when to apply the returned writes.
@@ -112,9 +112,12 @@ impl RecordedDdlSession {
                 // Go `jobContext.schemaVersionManager` over the session's
                 // store: a generated version lands in the store the
                 // recording diffs.
-                schema_ver: std::sync::Arc::new(tidb_ddl::SchemaVersionManager::new(std::sync::Arc::new(
-                    tidb_store_driver_txn::meta_txn::MetaStore::new(std::sync::Arc::new(self.opener.clone()), Duration::from_secs(20)),
-                ))),
+                schema_ver: std::sync::Arc::new(tidb_ddl::SchemaVersionManager::new(
+                    std::sync::Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(
+                        std::sync::Arc::new(self.opener.clone()),
+                        Duration::from_secs(20),
+                    )),
+                )),
                 seq_allocator: Default::default(),
                 advisory_locks: Default::default(),
             },
@@ -133,7 +136,9 @@ impl RecordedDdlSession {
             .open_step_session(start_ts, &self.buffer)
             .map_err(DdlPlanError::from_mysql_error)?;
         tidb_ddl_jobsubmit::insert_ddl_jobs_2_table(
-            &mut |sql| tidb_ddl_build::session_pool::execute(&session, sql, "insert_job", &[]).map(drop),
+            &mut |sql| {
+                tidb_ddl_build::session_pool::execute(&session, sql, "insert_job", &[]).map(drop)
+            },
             specs,
         )
         .map_err(error)
@@ -186,7 +191,9 @@ impl RecordedDdlSession {
     /// The statement's error.
     pub fn query(&self, sql: &str) -> Result<Vec<Vec<tidb_datatype::Datum>>, DdlPlanError> {
         use tidb_ddl_build::session_pool::DdlSessionPool as _;
-        self.pool.exec_restricted_sql(sql).map_err(DdlPlanError::from_mysql_error)
+        self.pool
+            .exec_restricted_sql(sql)
+            .map_err(DdlPlanError::from_mysql_error)
     }
 
     /// Go `GetAllHistoryDDLJobs`' statement: every `mysql.tidb_ddl_history`
@@ -224,7 +231,8 @@ impl RecordedDdlSession {
         };
         let mut job = tidb_model::Job::default();
         job.decode(row[0].go_bytes()).map_err(error)?;
-        let text = |datum: &tidb_datatype::Datum| String::from_utf8_lossy(datum.go_bytes()).into_owned();
+        let text =
+            |datum: &tidb_datatype::Datum| String::from_utf8_lossy(datum.go_bytes()).into_owned();
         let mut active = tidb_ddl_systable::ddl_job_table::ActiveDdlJob::from_job(job);
         active.reorg = row[1].get_int64() != 0;
         active.schema_ids = text(&row[2]);
@@ -234,4 +242,3 @@ impl RecordedDdlSession {
         Ok(Some(active))
     }
 }
-

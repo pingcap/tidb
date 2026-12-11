@@ -32,7 +32,7 @@ use std::sync::Arc;
 
 use tidb_datatype::{ConversionFlags, Datum, FieldType, FieldTypeCode, SessionTimeZone};
 
-use super::{is_column_writable, TableCommon, KvTableError, TableHandle};
+use super::{is_column_writable, KvTableError, TableCommon, TableHandle};
 use tidb_kv::storage::TableStorage;
 
 impl TableCommon {
@@ -83,7 +83,9 @@ impl TableCommon {
                 return Some(changing.clone());
             }
         }
-        self.columns.get(offset).map(|column| column.read().field_type.clone())
+        self.columns
+            .get(offset)
+            .map(|column| column.read().field_type.clone())
     }
 
     /// Go `index.castIndexValuesToChangingTypes`: a key part using its
@@ -127,10 +129,14 @@ impl TableCommon {
         zone: &SessionTimeZone,
     ) -> Result<Datum, KvTableError> {
         match ctx {
-            Some(ctx) => {
-                crate::column::cast_value(value, &column.read().field_type, column.read().name.original(), ctx, false)
-                    .map_err(|error| KvTableError::Mysql(error.to_mysql_error()))
-            }
+            Some(ctx) => crate::column::cast_value(
+                value,
+                &column.read().field_type,
+                column.read().name.original(),
+                ctx,
+                false,
+            )
+            .map_err(|error| KvTableError::Mysql(error.to_mysql_error())),
             None => Ok(value
                 .convert_to_in_context(
                     &column.read().field_type,
@@ -323,30 +329,31 @@ impl TableCommon {
         let columns = Arc::clone(&self.columns);
         for (offset, stored) in stored {
             let column = &columns[offset];
-            let (old_value, new_value) = match (is_column_writable(column), dependency_column_offset(column)) {
-                (false, Some(dependency)) => {
-                    let value = Self::cast_into_column(
-                        old.get(dependency).cloned().unwrap_or(Datum::Null),
-                        column,
-                        Some(ctx),
-                        flags,
-                        &zone,
-                    )?;
-                    (value.clone(), value)
-                }
-                (false, None) => (stored.clone(), stored),
-                (true, Some(dependency)) => (
-                    stored,
-                    Self::cast_into_column(
-                        new.get(dependency).cloned().unwrap_or(Datum::Null),
-                        column,
-                        Some(ctx),
-                        flags,
-                        &zone,
-                    )?,
-                ),
-                (true, None) => (stored.clone(), stored),
-            };
+            let (old_value, new_value) =
+                match (is_column_writable(column), dependency_column_offset(column)) {
+                    (false, Some(dependency)) => {
+                        let value = Self::cast_into_column(
+                            old.get(dependency).cloned().unwrap_or(Datum::Null),
+                            column,
+                            Some(ctx),
+                            flags,
+                            &zone,
+                        )?;
+                        (value.clone(), value)
+                    }
+                    (false, None) => (stored.clone(), stored),
+                    (true, Some(dependency)) => (
+                        stored,
+                        Self::cast_into_column(
+                            new.get(dependency).cloned().unwrap_or(Datum::Null),
+                            column,
+                            Some(ctx),
+                            flags,
+                            &zone,
+                        )?,
+                    ),
+                    (true, None) => (stored.clone(), stored),
+                };
             old_row[offset] = old_value;
             new_row[offset] = new_value;
         }

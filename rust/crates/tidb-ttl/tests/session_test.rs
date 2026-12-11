@@ -50,9 +50,7 @@ use tidb_datatype::{CoreTime, Datum, Time, TimeType};
 use tidb_sqlkiller::{KillSignal, SqlKiller};
 use tidb_timeutil::TimeZone;
 
-use tidb_ttl::session::{
-    ResultRow, Session, SessionContext, SessionError, TtlSession, TxnMode,
-};
+use tidb_ttl::session::{ResultRow, Session, SessionContext, SessionError, TtlSession, TxnMode};
 use tidb_ttl_metrics::{new_phase_tracer, PhaseTracer, PhaseTracerExt};
 
 /// A row that is never read: these tests exercise statement flow, not results.
@@ -178,7 +176,10 @@ impl tidb_sqlexec::SqlExecutor for MockContext {
         sql: &str,
         _arguments: &[tidb_sqlescape::SqlArg<'_>],
     ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
-        let ctx = context.as_any().downcast_ref::<tidb_gocontext::Context>().expect("ExecuteSQL passes its ctx");
+        let ctx = context
+            .as_any()
+            .downcast_ref::<tidb_gocontext::Context>()
+            .expect("ExecuteSQL passes its ctx");
         // Go `ExecuteSQL`'s `kv.WithInternalSourceType(ctx, kv.InternalTxnTTL)`.
         let source = tidb_kv::trace_context(ctx)
             .and_then(tikv_client::util::request_source_value)
@@ -244,7 +245,12 @@ fn test_session_run_in_txn() {
     let tracer = RecordingTracer::default();
 
     assert!(se
-        .run_in_txn(&tidb_gocontext::Context::background(), &mut || Ok(()), TxnMode::OPTIMISTIC, tracer.get())
+        .run_in_txn(
+            &tidb_gocontext::Context::background(),
+            &mut || Ok(()),
+            TxnMode::OPTIMISTIC,
+            tracer.get()
+        )
         .is_ok());
     assert_eq!(
         se.context().executed(),
@@ -253,7 +259,8 @@ fn test_session_run_in_txn() {
 
     let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
     let err = se
-        .run_in_txn(&tidb_gocontext::Context::background(), 
+        .run_in_txn(
+            &tidb_gocontext::Context::background(),
             &mut || Err(SessionError("mockErr".to_owned())),
             TxnMode::OPTIMISTIC,
             tracer.get(),
@@ -268,7 +275,12 @@ fn test_session_run_in_txn() {
     // A third transaction on a fresh session commits as the first one did.
     let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
     assert!(se
-        .run_in_txn(&tidb_gocontext::Context::background(), &mut || Ok(()), TxnMode::OPTIMISTIC, tracer.get())
+        .run_in_txn(
+            &tidb_gocontext::Context::background(),
+            &mut || Ok(()),
+            TxnMode::OPTIMISTIC,
+            tracer.get()
+        )
         .is_ok());
     assert_eq!(
         se.context().executed(),
@@ -283,7 +295,12 @@ fn test_run_in_txn_modes() {
     let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
     let tracer = RecordingTracer::default();
     assert!(se
-        .run_in_txn(&tidb_gocontext::Context::background(), &mut || Ok(()), TxnMode::PESSIMISTIC, tracer.get())
+        .run_in_txn(
+            &tidb_gocontext::Context::background(),
+            &mut || Ok(()),
+            TxnMode::PESSIMISTIC,
+            tracer.get()
+        )
         .is_ok());
     assert_eq!(
         se.context().executed(),
@@ -292,7 +309,12 @@ fn test_run_in_txn_modes() {
 
     let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
     let err = se
-        .run_in_txn(&tidb_gocontext::Context::background(), &mut || Ok(()), TxnMode(7), tracer.get())
+        .run_in_txn(
+            &tidb_gocontext::Context::background(),
+            &mut || Ok(()),
+            TxnMode(7),
+            tracer.get(),
+        )
         .unwrap_err();
     assert_eq!(err.to_string(), "unknown transaction mode");
     // Go still rolls back: the `defer` runs even when only the mode check failed.
@@ -310,7 +332,8 @@ fn test_run_in_txn_rolls_back_a_failed_begin() {
 
     let mut body_ran = false;
     let err = se
-        .run_in_txn(&tidb_gocontext::Context::background(), 
+        .run_in_txn(
+            &tidb_gocontext::Context::background(),
             &mut || {
                 body_ran = true;
                 Ok(())
@@ -336,8 +359,13 @@ fn test_run_in_txn_phases() {
     let tracer = RecordingTracer::default();
     tracer.get().enter_phase(tidb_ttl_metrics::PHASE_QUERY);
 
-    se.run_in_txn(&tidb_gocontext::Context::background(), &mut || Ok(()), TxnMode::OPTIMISTIC, tracer.get())
-        .unwrap();
+    se.run_in_txn(
+        &tidb_gocontext::Context::background(),
+        &mut || Ok(()),
+        TxnMode::OPTIMISTIC,
+        tracer.get(),
+    )
+    .unwrap();
 
     assert_eq!(
         *tracer.left.lock().unwrap(),
@@ -352,13 +380,18 @@ fn test_session_global_time_zone() {
     let mut sctx = MockContext::new();
     sctx.global_time_zone_var = "Asia/Shanghai".to_owned();
     let se = TtlSession::new(sctx, Box::new(|| {}));
-    assert_eq!(se.global_time_zone(&tidb_gocontext::Context::background()).unwrap(), shanghai());
+    assert_eq!(
+        se.global_time_zone(&tidb_gocontext::Context::background())
+            .unwrap(),
+        shanghai()
+    );
 
     let mut sctx = MockContext::new();
     sctx.global_time_zone_var = "+02:00".to_owned();
     let se = TtlSession::new(sctx, Box::new(|| {}));
     assert_eq!(
-        se.global_time_zone(&tidb_gocontext::Context::background()).unwrap(),
+        se.global_time_zone(&tidb_gocontext::Context::background())
+            .unwrap(),
         TimeZone::Fixed {
             name: String::new(),
             offset_secs: 2 * 3600,
@@ -368,7 +401,9 @@ fn test_session_global_time_zone() {
     let mut sctx = MockContext::new();
     sctx.global_time_zone_var = "Not/AZone".to_owned();
     let se = TtlSession::new(sctx, Box::new(|| {}));
-    assert!(se.global_time_zone(&tidb_gocontext::Context::background()).is_err());
+    assert!(se
+        .global_time_zone(&tidb_gocontext::Context::background())
+        .is_err());
 }
 
 /// Go `TestSessionKill`, reduced to the half `session.go` owns.
@@ -421,7 +456,9 @@ fn test_session_forwards_session_handles() {
 #[test]
 fn test_session_execute_sql_without_result_set() {
     let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
-    let rows = se.execute_sql(&tidb_gocontext::Context::background(), "SET @@x=1", &[]).unwrap();
+    let rows = se
+        .execute_sql(&tidb_gocontext::Context::background(), "SET @@x=1", &[])
+        .unwrap();
     assert!(rows.is_empty());
     assert_eq!(se.context().executed(), vec!["SET @@x=1".to_owned()]);
 }
@@ -431,7 +468,8 @@ fn test_session_execute_sql_without_result_set() {
 #[test]
 fn test_session_execute_sql_honors_the_callers_context() {
     let se = TtlSession::new(MockContext::new(), Box::new(|| {}));
-    let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+    let (ctx, cancel) =
+        tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
     cancel.cancel();
     let err = se.execute_sql(&ctx, "SET @@x=1", &[]).unwrap_err();
     assert_eq!(err.to_string(), "context canceled");

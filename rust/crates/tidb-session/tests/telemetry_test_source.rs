@@ -50,7 +50,10 @@ fn txn_usage_info() {
     assert_eq!(txn_usage.assertion_level, "STRICT");
 
     tk.must_exec("set global tidb_txn_assertion_level = fast");
-    assert_eq!(tidb_telemetry::get_txn_usage_info(tk.session()).assertion_level, "FAST");
+    assert_eq!(
+        tidb_telemetry::get_txn_usage_info(tk.session()).assertion_level,
+        "FAST"
+    );
 
     tk.must_exec("set global tidb_rc_read_check_ts = 1");
     assert!(tidb_telemetry::get_txn_usage_info(tk.session()).rc_check_ts);
@@ -123,20 +126,32 @@ fn account_lock_usage() {
     let mut tk = TestKit::new();
     let account_lock = usage(&mut tk).account_lock;
     assert_eq!(
-        (account_lock.lock_user, account_lock.unlock_user, account_lock.create_or_alter_user),
+        (
+            account_lock.lock_user,
+            account_lock.unlock_user,
+            account_lock.create_or_alter_user
+        ),
         (0, 0, 0)
     );
     tk.must_exec("drop user if exists testUser");
     tk.must_exec("create user testUser account lock");
     let account_lock = usage(&mut tk).account_lock;
     assert_eq!(
-        (account_lock.lock_user, account_lock.unlock_user, account_lock.create_or_alter_user),
+        (
+            account_lock.lock_user,
+            account_lock.unlock_user,
+            account_lock.create_or_alter_user
+        ),
         (1, 0, 1)
     );
     tk.must_exec("alter user testUser account unlock");
     let account_lock = usage(&mut tk).account_lock;
     assert_eq!(
-        (account_lock.lock_user, account_lock.unlock_user, account_lock.create_or_alter_user),
+        (
+            account_lock.lock_user,
+            account_lock.unlock_user,
+            account_lock.create_or_alter_user
+        ),
         (1, 1, 2)
     );
 }
@@ -144,17 +159,32 @@ fn account_lock_usage() {
 #[test]
 fn multi_schema_change_usage() {
     let mut tk = TestKit::new();
-    assert_eq!(usage(&mut tk).multi_schema_change.multi_schema_change_used, 0);
+    assert_eq!(
+        usage(&mut tk).multi_schema_change.multi_schema_change_used,
+        0
+    );
     tk.must_exec("drop table if exists tele_multi_t");
     tk.must_exec("create table tele_multi_t(id int)");
     tk.must_exec("alter table tele_multi_t add column b int");
-    assert_eq!(usage(&mut tk).multi_schema_change.multi_schema_change_used, 0);
+    assert_eq!(
+        usage(&mut tk).multi_schema_change.multi_schema_change_used,
+        0
+    );
     tk.must_exec("alter table tele_multi_t add column c int, drop column b");
-    assert_eq!(usage(&mut tk).multi_schema_change.multi_schema_change_used, 1);
+    assert_eq!(
+        usage(&mut tk).multi_schema_change.multi_schema_change_used,
+        1
+    );
     tk.must_exec("alter table tele_multi_t add column b int, drop column c");
-    assert_eq!(usage(&mut tk).multi_schema_change.multi_schema_change_used, 2);
+    assert_eq!(
+        usage(&mut tk).multi_schema_change.multi_schema_change_used,
+        2
+    );
     tk.must_exec("alter table tele_multi_t drop column b");
-    assert_eq!(usage(&mut tk).multi_schema_change.multi_schema_change_used, 2);
+    assert_eq!(
+        usage(&mut tk).multi_schema_change.multi_schema_change_used,
+        2
+    );
 }
 
 #[test]
@@ -259,7 +289,9 @@ fn placement_policy_usage() {
     assert_eq!(placement.num_partition_with_explicit_policies, 0);
 
     tk.must_exec("create placement policy p1 followers=4;");
-    tk.must_exec(r#"create placement policy p2 primary_region="cn-east-1" regions="cn-east-1,cn-east""#);
+    tk.must_exec(
+        r#"create placement policy p2 primary_region="cn-east-1" regions="cn-east-1,cn-east""#,
+    );
     tk.must_exec("create placement policy p3 followers=3");
     tk.must_exec("alter database test placement policy=p1;");
     tk.must_exec("create table t1(a int);");
@@ -324,13 +356,27 @@ fn auto_capture_usage() {
 fn non_transactional_usage() {
     let mut tk = TestKit::new();
     let non_txn = usage(&mut tk).non_transactional_usage;
-    assert_eq!((non_txn.delete_count, non_txn.update_count, non_txn.insert_count), (0, 0, 0));
+    assert_eq!(
+        (
+            non_txn.delete_count,
+            non_txn.update_count,
+            non_txn.insert_count
+        ),
+        (0, 0, 0)
+    );
     tk.must_exec("create table t(a int);");
     tk.must_exec("batch limit 1 delete from t");
     tk.must_exec("batch limit 1 update t set a = 1");
     tk.must_exec("batch limit 1 insert into t select * from t");
     let non_txn = usage(&mut tk).non_transactional_usage;
-    assert_eq!((non_txn.delete_count, non_txn.update_count, non_txn.insert_count), (1, 1, 1));
+    assert_eq!(
+        (
+            non_txn.delete_count,
+            non_txn.update_count,
+            non_txn.insert_count
+        ),
+        (1, 1, 1)
+    );
 }
 
 #[test]
@@ -349,7 +395,10 @@ fn global_kill_usage_info() {
 #[test]
 fn paging_usage_info() {
     let mut tk = TestKit::new();
-    assert_eq!(usage(&mut tk).enable_paging, tidb_vardef::defaults::DEF_TIDB_ENABLE_PAGING);
+    assert_eq!(
+        usage(&mut tk).enable_paging,
+        tidb_vardef::defaults::DEF_TIDB_ENABLE_PAGING
+    );
     tk.must_exec("set @@tidb_enable_paging = 0");
     assert!(!usage(&mut tk).enable_paging);
 }
@@ -371,22 +420,37 @@ fn txn_savepoint_usage_info() {
     let mut tk = TestKit::new();
     tk.must_exec("savepoint sp1");
     tk.must_exec("savepoint sp2");
-    assert_eq!(tidb_telemetry::get_txn_usage_info(tk.session()).savepoint_counter, 2);
+    assert_eq!(
+        tidb_telemetry::get_txn_usage_info(tk.session()).savepoint_counter,
+        2
+    );
     tk.must_exec("savepoint sp3");
-    assert_eq!(tidb_telemetry::get_txn_usage_info(tk.session()).savepoint_counter, 3);
+    assert_eq!(
+        tidb_telemetry::get_txn_usage_info(tk.session()).savepoint_counter,
+        3
+    );
     tidb_telemetry::post_savepoint_count();
     tk.must_exec("savepoint sp1");
-    assert_eq!(tidb_telemetry::get_txn_usage_info(tk.session()).savepoint_counter, 1);
+    assert_eq!(
+        tidb_telemetry::get_txn_usage_info(tk.session()).savepoint_counter,
+        1
+    );
 }
 
 #[test]
 fn lazy_pessimistic_unique_check() {
     let mut tk = TestKit::new();
     let mut tk2 = tk.new_tk();
-    assert_eq!(tidb_telemetry::get_txn_usage_info(tk.session()).lazy_unique_check_set_counter, 0);
+    assert_eq!(
+        tidb_telemetry::get_txn_usage_info(tk.session()).lazy_unique_check_set_counter,
+        0
+    );
     tk2.must_exec("set @@tidb_constraint_check_in_place_pessimistic = 0");
     tk2.must_exec("set @@tidb_constraint_check_in_place_pessimistic = 0");
-    assert_eq!(tidb_telemetry::get_txn_usage_info(tk.session()).lazy_unique_check_set_counter, 2);
+    assert_eq!(
+        tidb_telemetry::get_txn_usage_info(tk.session()).lazy_unique_check_set_counter,
+        2
+    );
 }
 
 #[test]
@@ -446,11 +510,20 @@ fn executed_index_merge_reads_count_once_each() {
     tk.must_exec("create table t1(c1 int, c2 int, index idx1(c1), index idx2(c2))");
     let before = usage(&mut tk).index_merge_usage_counter.index_merge_used;
     tk.must_exec("select /*+ use_index_merge(t1, idx1, idx2) */ * from t1 where c1 = 1 and c2 = 1");
-    assert_eq!(usage(&mut tk).index_merge_usage_counter.index_merge_used, before + 1);
+    assert_eq!(
+        usage(&mut tk).index_merge_usage_counter.index_merge_used,
+        before + 1
+    );
     tk.must_exec("select /*+ use_index_merge(t1, idx1, idx2) */ * from t1 where c1 = 1 or c2 = 1");
-    assert_eq!(usage(&mut tk).index_merge_usage_counter.index_merge_used, before + 2);
+    assert_eq!(
+        usage(&mut tk).index_merge_usage_counter.index_merge_used,
+        before + 2
+    );
     tk.must_exec("select /*+ no_index_merge() */ * from t1 where c1 = 1 or c2 = 1");
-    assert_eq!(usage(&mut tk).index_merge_usage_counter.index_merge_used, before + 2);
+    assert_eq!(
+        usage(&mut tk).index_merge_usage_counter.index_merge_used,
+        before + 2
+    );
 }
 
 /// Go `updateTelemetryMetric`'s CTE arms: a recursive CTE, a non-recursive
@@ -466,7 +539,10 @@ fn cte_usage_counts_recursive_non_recursive_and_none() {
     tk.must_query("select 1");
     let after = usage(&mut tk).cte;
     assert_eq!(after.recursive_used - before.recursive_used, 1);
-    assert_eq!(after.non_recursive_cte_used - before.non_recursive_cte_used, 1);
+    assert_eq!(
+        after.non_recursive_cte_used - before.non_recursive_cte_used,
+        1
+    );
     // `select 1` and the two telemetry reads' own statements are not CTEs;
     // the reads run on internal sessions, which count nothing.
     assert_eq!(after.non_cte_used - before.non_cte_used, 1);
@@ -483,18 +559,36 @@ fn fair_locking_usage() {
     tk.must_exec("create table t (id int primary key, v int)");
     tk.must_exec("insert into t values (1, 1), (2, 2)");
     let counter = usage(&mut tk2).txn.fair_locking_usage_counter;
-    assert_eq!((counter.txn_fair_locking_used, counter.txn_fair_locking_effective), (0, 0));
+    assert_eq!(
+        (
+            counter.txn_fair_locking_used,
+            counter.txn_fair_locking_effective
+        ),
+        (0, 0)
+    );
 
     tk.must_exec("set @@tidb_pessimistic_txn_fair_locking = 1");
     tk.must_exec("begin pessimistic");
     tk.must_exec("update t set v = v + 1 where id = 1");
     // Not counted before transaction committing.
     let counter = usage(&mut tk2).txn.fair_locking_usage_counter;
-    assert_eq!((counter.txn_fair_locking_used, counter.txn_fair_locking_effective), (0, 0));
+    assert_eq!(
+        (
+            counter.txn_fair_locking_used,
+            counter.txn_fair_locking_effective
+        ),
+        (0, 0)
+    );
 
     tk.must_exec("commit");
     let counter = usage(&mut tk2).txn.fair_locking_usage_counter;
-    assert_eq!((counter.txn_fair_locking_used, counter.txn_fair_locking_effective), (1, 0));
+    assert_eq!(
+        (
+            counter.txn_fair_locking_used,
+            counter.txn_fair_locking_effective
+        ),
+        (1, 0)
+    );
 
     // Counted by transaction instead of by statement.
     tk.must_exec("begin pessimistic");
@@ -502,7 +596,13 @@ fn fair_locking_usage() {
     tk.must_exec("update t set v = v + 1 where id = 2");
     tk.must_exec("commit");
     let counter = usage(&mut tk2).txn.fair_locking_usage_counter;
-    assert_eq!((counter.txn_fair_locking_used, counter.txn_fair_locking_effective), (2, 0));
+    assert_eq!(
+        (
+            counter.txn_fair_locking_used,
+            counter.txn_fair_locking_effective
+        ),
+        (2, 0)
+    );
 }
 
 /// Go `session.Close` hands its builtin-function usage to telemetry.
@@ -515,7 +615,10 @@ fn closing_a_session_hands_its_function_usage_to_telemetry() {
     // The kit's session dropped: its `Close` collected the count.
     assert_eq!(
         tidb_telemetry::GLOBAL_BUILTIN_FUNCTIONS_USAGE.dump(),
-        tidb_telemetry::BuiltinFunctionsUsage(std::collections::HashMap::from([("PlusInt".to_owned(), 1)]))
+        tidb_telemetry::BuiltinFunctionsUsage(std::collections::HashMap::from([(
+            "PlusInt".to_owned(),
+            1
+        )]))
     );
 }
 
@@ -541,11 +644,20 @@ fn a_binary_protocol_execute_records_its_telemetry() {
     let statement = tk
         .session()
         .node_conn()
-        .prepare_general("select /*+ use_index_merge(t1, idx1, idx2) */ * from t1 where c1 = 1 or c2 = 1")
+        .prepare_general(
+            "select /*+ use_index_merge(t1, idx1, idx2) */ * from t1 where c1 = 1 or c2 = 1",
+        )
         .expect("prepare");
-    let outcome = tk.session().node_conn().execute_general(&statement, &[]).expect("execute");
+    let outcome = tk
+        .session()
+        .node_conn()
+        .execute_general(&statement, &[])
+        .expect("execute");
     drop(outcome);
-    assert_eq!(usage(&mut tk).index_merge_usage_counter.index_merge_used, before + 1);
+    assert_eq!(
+        usage(&mut tk).index_merge_usage_counter.index_merge_used,
+        before + 1
+    );
 }
 
 /// Go `expressionRewriter.newFunctionWithInit`: each function the rewriter's
@@ -574,7 +686,10 @@ fn the_planner_counts_each_builtin_function_it_builds_like_go() {
         got.push((*sql, parts.join(" ")));
         before = after;
     }
-    let want = USAGE_ROWS.iter().map(|(sql, usage)| (*sql, (*usage).to_owned())).collect::<Vec<_>>();
+    let want = USAGE_ROWS
+        .iter()
+        .map(|(sql, usage)| (*sql, (*usage).to_owned()))
+        .collect::<Vec<_>>();
     for (got, want) in got.iter().zip(&want) {
         if got != want {
             println!("USAGE {} => {} (Go {})", got.0, got.1, want.1);
@@ -588,28 +703,67 @@ const USAGE_ROWS: &[(&str, &str)] = &[
     ("select 1 + 1 from t", ""),
     ("select 1 + 1", ""),
     ("select a from t where b between 1 and 3", "LogicalAnd:1"),
-    ("select a from t where b not between 1 and 3", "LogicalAnd:1 UnaryNotInt:1"),
+    (
+        "select a from t where b not between 1 and 3",
+        "LogicalAnd:1 UnaryNotInt:1",
+    ),
     ("select cast(b as char) from t", ""),
     ("select a from t where b in (1, 2, 3)", "InInt:1"),
-    ("select case when b > 1 then c else 'n' end from t", "CaseWhenString:1 GTInt:1"),
+    (
+        "select case when b > 1 then c else 'n' end from t",
+        "CaseWhenString:1 GTInt:1",
+    ),
     ("select a from t where c like 'x%'", "LikeSig:1"),
-    ("select a from t where b = 2 and d > 1", "EQInt:1 GTDecimal:1"),
-    ("select concat(c, 'y'), -b, not b, b is null from t", "Concat:1 IntIsNull:1 UnaryMinusInt:1 UnaryNotInt:1"),
+    (
+        "select a from t where b = 2 and d > 1",
+        "EQInt:1 GTDecimal:1",
+    ),
+    (
+        "select concat(c, 'y'), -b, not b, b is null from t",
+        "Concat:1 IntIsNull:1 UnaryMinusInt:1 UnaryNotInt:1",
+    ),
     ("update t set b = b + 1 where a = 1", "PlusInt:1"),
     ("insert into t values (2, 1 + 2, concat('a', 'b'), 2)", ""),
-    ("insert into t values (3, 1, 'z', 2) on duplicate key update b = values(b) + b", "PlusInt:1"),
-    ("select count(b + 1), sum(d * 2) from t group by a % 2", "ModIntSignedSigned:1 MultiplyDecimal:1 PlusInt:1"),
+    (
+        "insert into t values (3, 1, 'z', 2) on duplicate key update b = values(b) + b",
+        "PlusInt:1",
+    ),
+    (
+        "select count(b + 1), sum(d * 2) from t group by a % 2",
+        "ModIntSignedSigned:1 MultiplyDecimal:1 PlusInt:1",
+    ),
     ("select a from t where a = 1", ""),
-    ("select now() > c, rand() < b from t", "GTTime:1 LTReal:1 Rand:1"),
-    ("select if(b, c, d), ifnull(c, 'q'), coalesce(c, 'q') from t", "CoalesceString:1 IfNullString:1 IfString:1"),
-    ("select * from t t1 join t t2 on t1.a = t2.b + 1", "EQInt:1 PlusInt:1"),
+    (
+        "select now() > c, rand() < b from t",
+        "GTTime:1 LTReal:1 Rand:1",
+    ),
+    (
+        "select if(b, c, d), ifnull(c, 'q'), coalesce(c, 'q') from t",
+        "CoalesceString:1 IfNullString:1 IfString:1",
+    ),
+    (
+        "select * from t t1 join t t2 on t1.a = t2.b + 1",
+        "EQInt:1 PlusInt:1",
+    ),
     ("select (select max(b) from t) + a from t", "PlusInt:1"),
     ("select a from t where b > any (select b from t)", ""),
     ("select a from t where b in (select b from t)", "EQInt:1"),
     ("select a from t order by b + 1", "PlusInt:1"),
-    ("select date_add(c, interval b day), extract(year from c) from t", "AddDateStringInt:1 ExtractDatetime:1"),
-    ("select b div 2, b / 2, b % 2, b & 1, b << 1 from t", "BitAndSig:1 DivideDecimal:1 IntDivideInt:1 LeftShift:1 ModIntSignedSigned:1"),
-    ("select row(a, b) = row(1, 2) from t", "EQInt:2 Unspecified:2"),
-    ("select a from t where (a, b) in ((1, 2), (3, 4))", "EQInt:4 Unspecified:3"),
+    (
+        "select date_add(c, interval b day), extract(year from c) from t",
+        "AddDateStringInt:1 ExtractDatetime:1",
+    ),
+    (
+        "select b div 2, b / 2, b % 2, b & 1, b << 1 from t",
+        "BitAndSig:1 DivideDecimal:1 IntDivideInt:1 LeftShift:1 ModIntSignedSigned:1",
+    ),
+    (
+        "select row(a, b) = row(1, 2) from t",
+        "EQInt:2 Unspecified:2",
+    ),
+    (
+        "select a from t where (a, b) in ((1, 2), (3, 4))",
+        "EQInt:4 Unspecified:3",
+    ),
     ("delete from t where b + 1 > 100", "GTInt:1 PlusInt:1"),
 ];

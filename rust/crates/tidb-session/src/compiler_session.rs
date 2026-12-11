@@ -32,15 +32,9 @@ impl tidb_executor::compiler::CompilerSession for Session {
         Session::prepare_stale_read(self, statement, preprocessed)
     }
 
-
     fn defer_explain_analyze_render(&mut self, write: tidb_executor::AnalyzedWrite) {
         self.pending_explain_analyze = Some(write);
     }
-
-
-
-
-
 
     fn staged_dirty_table_ids(&self) -> Vec<i64> {
         self.staged_writes.dirty_table_ids()
@@ -48,10 +42,11 @@ impl tidb_executor::compiler::CompilerSession for Session {
 
     fn prepared_plan_cache_environment_cache(
         &self,
-    ) -> &std::cell::RefCell<Option<tidb_executor::compiler::prepared_ast::PreparedPlanCacheEnvironmentCache>> {
+    ) -> &std::cell::RefCell<
+        Option<tidb_executor::compiler::prepared_ast::PreparedPlanCacheEnvironmentCache>,
+    > {
         &self.prepared_plan_cache_environment_cache
     }
-
 
     fn historical_read_ts(&self) -> Option<u64> {
         Session::historical_read_ts(self)
@@ -61,7 +56,6 @@ impl tidb_executor::compiler::CompilerSession for Session {
         Session::external_timestamp_read_enabled(self)
     }
 
-
     fn prepared_statements_mut(&mut self) -> &mut tidb_executor::compiler::prepared::PreparedStore {
         &mut self.prepared_statements
     }
@@ -70,12 +64,19 @@ impl tidb_executor::compiler::CompilerSession for Session {
         &mut self.pending_plan_cache_refusal
     }
 
-
-    fn retrieving_memory_tables<T>(&mut self, ctx: &tidb_sessionctx::StmtContext, mut run: impl FnMut(&mut Self) -> Result<T, DriverError>, ) -> Result<T, DriverError> {
+    fn retrieving_memory_tables<T>(
+        &mut self,
+        ctx: &tidb_sessionctx::StmtContext,
+        mut run: impl FnMut(&mut Self) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
         Session::retrieving_memory_tables(self, ctx, run)
     }
 
-    fn release_prepared_plans(&self, select: Option<&tidb_executor::PlanCacheStmt>, dml: Option<&tidb_executor::PlanCacheStmt>) {
+    fn release_prepared_plans(
+        &self,
+        select: Option<&tidb_executor::PlanCacheStmt>,
+        dml: Option<&tidb_executor::PlanCacheStmt>,
+    ) {
         Session::release_prepared_plans(self, select, dml)
     }
 
@@ -90,12 +91,14 @@ impl tidb_executor::compiler::CompilerSession for Session {
         &self.prepared_statements
     }
 
-
     fn drain_eval_warnings(&mut self, ctx: &tidb_sessionctx::StmtContext) {
         Session::drain_eval_warnings(self, ctx)
     }
 
-    fn with_staged_catalog<T>(&mut self, body: impl FnOnce(&mut SessionExtendedInfoSchema) -> Result<T, DriverError>, ) -> Result<T, DriverError> {
+    fn with_staged_catalog<T>(
+        &mut self,
+        body: impl FnOnce(&mut SessionExtendedInfoSchema) -> Result<T, DriverError>,
+    ) -> Result<T, DriverError> {
         Session::with_staged_catalog(self, body)
     }
 
@@ -141,7 +144,6 @@ impl tidb_executor::compiler::CompilerSession for Session {
         self.statement_message = message;
         self.statement_affected_rows = affected_rows;
     }
-
 }
 
 impl tidb_planner::plan_cache_utils::PlanCacheSessionContext for Session {
@@ -180,7 +182,9 @@ impl tidb_planner::plan_cache_utils::PlanCacheSessionContext for Session {
     }
     fn plan_cache_environment_memo(
         &self,
-    ) -> &std::cell::RefCell<Option<tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironmentCache>> {
+    ) -> &std::cell::RefCell<
+        Option<tidb_planner::plan_cache_utils::PreparedPlanCacheEnvironmentCache>,
+    > {
         tidb_executor::compiler::CompilerSession::prepared_plan_cache_environment_cache(self)
     }
 }
@@ -214,21 +218,31 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
         Session::session_plan_cache_capacity(self)
     }
 
-    fn collect_table_privileges(&self, stmt: &tidb_ast::Stmt, preparing: bool) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
+    fn collect_table_privileges(
+        &self,
+        stmt: &tidb_ast::Stmt,
+        preparing: bool,
+    ) -> Result<Vec<tidb_executor::table_privilege::TablePrivilegeRequest>, DriverError> {
         Session::collect_table_privileges(self, stmt, preparing)
     }
 
-    fn check_table_privilege_requests(&self, requests: &[tidb_executor::table_privilege::TablePrivilegeRequest]) -> Result<(), DriverError> {
+    fn check_table_privilege_requests(
+        &self,
+        requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
+    ) -> Result<(), DriverError> {
         Session::check_table_privilege_requests(self, requests)
     }
 
     fn plan_cache_catalog(
         &self,
-    ) -> Result<std::sync::MutexGuard<'_, tidb_infoschema::SessionExtendedInfoSchema>, DriverError> {
+    ) -> Result<std::sync::MutexGuard<'_, tidb_infoschema::SessionExtendedInfoSchema>, DriverError>
+    {
         tidb_executor::simple::account_tables::AccountSession::lock_catalog(self)
     }
 
-    fn plan_cache_domain_info_schema(&self) -> std::sync::Arc<std::sync::Mutex<tidb_infoschema::SessionExtendedInfoSchema>> {
+    fn plan_cache_domain_info_schema(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<tidb_infoschema::SessionExtendedInfoSchema>> {
         tidb_executor::stmt_ctx_build::StmtCtxSession::domain_info_schema(self)
     }
 
@@ -236,12 +250,18 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
         tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_context(self, false)
     }
 
-    fn prepared_miss_statement_context(&self, statement: &tidb_ast::Stmt) -> tidb_sessionctx::StmtContext {
+    fn prepared_miss_statement_context(
+        &self,
+        statement: &tidb_ast::Stmt,
+    ) -> tidb_sessionctx::StmtContext {
         use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
         let ctx = match statement {
             tidb_ast::Stmt::Query(_) => self.statement_context_for_stmt(statement, false),
             tidb_ast::Stmt::Dml(dml)
-                if matches!(dml.as_ref(), tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)) =>
+                if matches!(
+                    dml.as_ref(),
+                    tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
+                ) =>
             {
                 self.statement_context_for_update_read(false)
             }
@@ -249,9 +269,9 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
         };
         // Go `generateNewPlan` -> `Optimize`'s `CheckPrivilege` over the
         // miss's own build.
-        ctx.with_plan_privilege_check_any(Some(tidb_executor::table_privilege::plan_privilege_check_any(
-            self.plan_privilege_check(),
-        )))
+        ctx.with_plan_privilege_check_any(Some(
+            tidb_executor::table_privilege::plan_privilege_check_any(self.plan_privilege_check()),
+        ))
     }
 
     fn planning_hooks<'a>(

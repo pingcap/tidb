@@ -21,16 +21,16 @@
 //! This makes the physical index-join ranger see the original integer key
 //! without changing the result for strings such as `"1.5"`.
 
-use tidb_planner_core_base::LogicalJoinType;
-use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
-use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
-use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan, LogicalSelection};
-use tidb_planner_core_base::PlanError;
 use tidb_datatype::{EvalType, FieldTypeCode, FieldTypeFlags};
-use tidb_expr::wrap_cast::{wrap_with_cast_as_int, wrap_with_cast_as_real};
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::builder::tiny_int_type;
 use tidb_expr::expression::Expression;
+use tidb_expr::wrap_cast::{wrap_with_cast_as_int, wrap_with_cast_as_real};
+use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
+use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
+use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan, LogicalSelection};
 
 /// Go `JoinKeyTypeCastRewriter`.
 #[derive(Debug)]

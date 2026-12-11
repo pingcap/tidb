@@ -12,11 +12,19 @@ fn qualifier_unions_named_partitions() {
     session
         .run("create table t (id int primary key) partition by hash(id) partitions 4")
         .unwrap();
-    session.run("insert into t values (1), (2), (3), (4)").unwrap();
+    session
+        .run("insert into t values (1), (2), (3), (4)")
+        .unwrap();
 
     assert_eq!(
-        rows(&mut session, "select id from t partition (p0, p1) order by id"),
+        rows(
+            &mut session,
+            "select id from t partition (p0, p1) order by id"
+        ),
         "Int(1);Int(4)"
     );
-    assert_eq!(rows(&mut session, "select id from t partition (p2)"), "Int(2)");
+    assert_eq!(
+        rows(&mut session, "select id from t partition (p2)"),
+        "Int(2)"
+    );
 }

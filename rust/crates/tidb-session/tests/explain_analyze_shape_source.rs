@@ -19,9 +19,15 @@ fn analyze_executes_and_reports_actuals() {
     // The ANALYZE column set: 9 fields (id, estRows, actRows, task, access
     // object, execution info, operator info, memory, disk) versus plain
     // EXPLAIN's 5.
-    assert!(lines.iter().all(|line| line.matches('|').count() == 8), "{joined}");
+    assert!(
+        lines.iter().all(|line| line.matches('|').count() == 8),
+        "{joined}"
+    );
 
     // Plain EXPLAIN keeps the estimate-only shape.
     let plain = rows(&mut session, "explain select * from t");
-    assert!(plain.iter().all(|line| line.matches('|').count() == 4), "{joined}");
+    assert!(
+        plain.iter().all(|line| line.matches('|').count() == 4),
+        "{joined}"
+    );
 }

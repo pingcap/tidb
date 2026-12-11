@@ -35,7 +35,10 @@ fn random_select_file_path(test_name: &str) -> String {
         .unwrap()
         .subsec_nanos();
     std::env::temp_dir()
-        .join(format!("select-into-{test_name}-{}-{nanos}.data", std::process::id()))
+        .join(format!(
+            "select-into-{test_name}-{}-{nanos}.data",
+            std::process::id()
+        ))
         .to_string_lossy()
         .into_owned()
 }
@@ -111,7 +114,10 @@ fn test_select_into_outfile_types() {
             &format!("SELECT * FROM t {into}"),
         ],
     );
-    cmp_and_rm(b"{\"id\": 1, \"name\": \"aaa\"}\n{\"id\": 2, \"name\": \"xxx\"}\n", &outfile);
+    cmp_and_rm(
+        b"{\"id\": 1, \"name\": \"aaa\"}\n{\"id\": 2, \"name\": \"xxx\"}\n",
+        &outfile,
+    );
 
     exec_all(
         &mut tk,
@@ -181,7 +187,8 @@ fn test_select_into_outfile_bit_escaping() {
     );
     let expected = b"1\t\\\n\n2\t\\\\\n3\t\\\t\n4\t\x01\n";
     cmp_and_rm(expected, &outfile);
-    let optionally_enclosed_file = random_select_file_path("TestSelectIntoOutfileBitEscapingOptionallyEnclosed");
+    let optionally_enclosed_file =
+        random_select_file_path("TestSelectIntoOutfileBitEscapingOptionallyEnclosed");
     exec_all(
         &mut tk,
         &[&format!(
@@ -208,7 +215,13 @@ fn test_select_into_outfile_from_table() {
         ],
     );
 
-    assert_eq!(affected(&mut tk, &format!("select * from t into outfile '{outfile}'")), 4);
+    assert_eq!(
+        affected(
+            &mut tk,
+            &format!("select * from t into outfile '{outfile}'")
+        ),
+        4
+    );
     cmp_and_rm(
         b"1\t1.1\t0.10000\ta\t2000-01-01 00:00:00\t2001-01-01 00:00:00\t01:01:01\t[1]\n\
 2\t2.2\t0.20000\tb\t2000-02-02 00:00:00\t2002-02-02 00:00:00\t02:02:02\t[1, 2]\n\
@@ -285,7 +298,12 @@ fn test_select_into_outfile_lines_starting_by() {
     let dir = random_select_file_path("TestSelectIntoOutfileLinesStartingBy");
     std::fs::create_dir_all(&dir).unwrap();
     for (name, query, options, expected) in [
-        ("default", "select * from t order by id", "fields terminated by ','", "1,x\n2,y\n3,\\N\n"),
+        (
+            "default",
+            "select * from t order by id",
+            "fields terminated by ','",
+            "1,x\n2,y\n3,\\N\n",
+        ),
         (
             "empty prefix",
             "select * from t order by id",
@@ -310,10 +328,18 @@ fn test_select_into_outfile_lines_starting_by() {
             "fields terminated by ',' lines starting by 'PREFIX'",
             "PREFIX\\N,3\n",
         ),
-        ("empty result", "select * from t where id < 0", "lines starting by 'PREFIX'", ""),
+        (
+            "empty result",
+            "select * from t where id < 0",
+            "lines starting by 'PREFIX'",
+            "",
+        ),
     ] {
         let outfile = format!("{dir}/out.txt");
-        exec_all(&mut tk, &[&format!("{query} into outfile '{outfile}' {options}")]);
+        exec_all(
+            &mut tk,
+            &[&format!("{query} into outfile '{outfile}' {options}")],
+        );
         let content = std::fs::read(&outfile).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(String::from_utf8_lossy(&content), expected, "{name}");
         std::fs::remove_file(&outfile).unwrap();
@@ -329,7 +355,9 @@ fn test_select_into_outfile_constant() {
     // test constants
     exec_all(
         &mut tk,
-        &[&format!("select 1, 2, 3, '4', '5', '6', 7.7, 8.8, 9.9, null into outfile '{outfile}'")],
+        &[&format!(
+            "select 1, 2, 3, '4', '5', '6', 7.7, 8.8, 9.9, null into outfile '{outfile}'"
+        )],
     );
     cmp_and_rm(b"1\t2\t3\t4\t5\t6\t7.7\t8.8\t9.9\t\\N\n", &outfile);
 
@@ -339,7 +367,10 @@ fn test_select_into_outfile_constant() {
             "select 1e10, 1e20, 1.234567e8, 0.000123e3, 1.01234567890123456789, 123456789e-10 into outfile '{outfile}'"
         )],
     );
-    cmp_and_rm(b"10000000000\t1e20\t123456700\t0.123\t1.01234567890123456789\t0.0123456789\n", &outfile);
+    cmp_and_rm(
+        b"10000000000\t1e20\t123456700\t0.123\t1.01234567890123456789\t0.0123456789\n",
+        &outfile,
+    );
 }
 
 #[test]
@@ -347,13 +378,32 @@ fn test_deliminators() {
     let outfile = random_select_file_path("TestDeliminators");
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 1);
-    exec_all(&mut tk, &["CREATE TABLE `tx` (`a` varbinary(20) DEFAULT NULL,`b` int DEFAULT NULL)"]);
-    let err = error(&mut tk, &format!("select * from `tx` into outfile '{outfile}' fields enclosed by '\"\"'"));
+    exec_all(
+        &mut tk,
+        &["CREATE TABLE `tx` (`a` varbinary(20) DEFAULT NULL,`b` int DEFAULT NULL)"],
+    );
+    let err = error(
+        &mut tk,
+        &format!("select * from `tx` into outfile '{outfile}' fields enclosed by '\"\"'"),
+    );
     // enclosed by must be a single character
-    assert!(err.message.contains("Field separator argument is not what is expected"), "err: {}", err.message);
-    let err = error(&mut tk, &format!("select * from `tx` into outfile '{outfile}' fields escaped by 'gg'"));
+    assert!(
+        err.message
+            .contains("Field separator argument is not what is expected"),
+        "err: {}",
+        err.message
+    );
+    let err = error(
+        &mut tk,
+        &format!("select * from `tx` into outfile '{outfile}' fields escaped by 'gg'"),
+    );
     // so does escaped by
-    assert!(err.message.contains("Field separator argument is not what is expected"), "err: {}", err.message);
+    assert!(
+        err.message
+            .contains("Field separator argument is not what is expected"),
+        "err: {}",
+        err.message
+    );
 
     // since the above two test cases failed, it should not has outfile remained on disk
     assert!(!std::path::Path::new(&outfile).exists());
@@ -437,7 +487,12 @@ fn test_deliminators() {
     );
     // zero will always be escaped
     cmp_and_rm(b"\\0\t\\0\t\\0\n", &outfile);
-    exec_all(&mut tk, &[&format!("select * from zero into outfile '{outfile}' fields enclosed by '\"'")]);
+    exec_all(
+        &mut tk,
+        &[&format!(
+            "select * from zero into outfile '{outfile}' fields enclosed by '\"'"
+        )],
+    );
     // zero will always be escaped, including when being enclosed
     cmp_and_rm(b"\"\\0\"\t\"\\0\"\t\"\\0\"\n", &outfile);
 
@@ -479,7 +534,9 @@ fn test_escape_type() {
 	f set('1', '2', '3'),
 	g enum('1', '2', '3'))",
             r#"insert into t values (1, 1, "1", "1", '{"key": 1}', "1", "1")"#,
-            &format!("select * from t into outfile '{outfile}' fields terminated by ',' escaped by '1'"),
+            &format!(
+                "select * from t into outfile '{outfile}' fields terminated by ',' escaped by '1'"
+            ),
         ],
     );
     cmp_and_rm(b"1,1,11,11,{\"key\": 11},11,11\n", &outfile);

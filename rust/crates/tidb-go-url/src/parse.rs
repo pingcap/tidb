@@ -66,7 +66,9 @@ pub fn parse_request_uri(raw_url: impl AsRef<[u8]>) -> Result<URL, Error> {
 fn contains_control_byte(raw: &[u8]) -> bool {
     let (blocks, tail) = raw.as_chunks::<32>();
     blocks.iter().any(|block| {
-        block.iter().fold(false, |found, byte| found | byte.is_ascii_control())
+        block
+            .iter()
+            .fold(false, |found, byte| found | byte.is_ascii_control())
     }) || tail.iter().any(u8::is_ascii_control)
 }
 

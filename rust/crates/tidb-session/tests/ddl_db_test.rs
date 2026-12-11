@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/ddl/db_test.go`.
 
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -27,8 +26,14 @@ fn test_ddl_job_err_entry_size_too_large() {
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table t (a int);");
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockErrEntrySizeTooLarge", "1*return(true)");
-    tk.must_get_err_code("rename table t to t1;", tidb_errno::errcode::ErrEntryTooLarge);
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockErrEntrySizeTooLarge",
+        "1*return(true)",
+    );
+    tk.must_get_err_code(
+        "rename table t to t1;",
+        tidb_errno::errcode::ErrEntryTooLarge,
+    );
     tk.must_exec("create table t1 (a int);");
     tk.must_exec("alter table t add column b int;"); // Should not block.
 }
@@ -41,22 +46,32 @@ fn test_ddl_job_error_count() {
     tk.must_exec("use test");
     tk.must_exec("drop table if exists ddl_error_table, new_ddl_error_table");
     tk.must_exec("create table ddl_error_table(a int)");
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockErrEntrySizeTooLarge", "return(true)");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockErrEntrySizeTooLarge",
+        "return(true)",
+    );
     let job_id = Arc::new(AtomicI64::new(0));
     let seen = Arc::clone(&job_id);
-    let _synced = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", move |job| {
-        let job = job.downcast_mut::<tidb_model::Job>().expect("a DDL job");
-        seen.store(job.id, Ordering::SeqCst);
-    });
+    let _synced = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
+        move |job| {
+            let job = job.downcast_mut::<tidb_model::Job>().expect("a DDL job");
+            seen.store(job.id, Ordering::SeqCst);
+        },
+    );
 
-    tk.must_get_err_code("rename table ddl_error_table to new_ddl_error_table", tidb_errno::errcode::ErrEntryTooLarge);
+    tk.must_get_err_code(
+        "rename table ddl_error_table to new_ddl_error_table",
+        tidb_errno::errcode::ErrEntryTooLarge,
+    );
 
     let job_id = job_id.load(Ordering::SeqCst);
     tk.must_query(&format!(
         "select json_extract(convert(job_meta using utf8mb4), '$.err_count'), json_extract(convert(job_meta using utf8mb4), '$.err.code'), json_extract(convert(job_meta using utf8mb4), '$.state') from mysql.tidb_ddl_history where job_id = {job_id}"
     ))
     .check(["1 8025 5"]);
-    tk.must_query("select * from ddl_error_table;").check_empty();
+    tk.must_query("select * from ddl_error_table;")
+        .check_empty();
 }
 
 /// Go `TestTiDBDownBeforeUpdateGlobalVersion`: the owner goes down once
@@ -68,7 +83,13 @@ fn test_tidb_down_before_update_global_version() {
     tk.must_exec("use test");
     tk.must_exec("create table t(a int)");
 
-    let _down = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockDownBeforeUpdateGlobalVersion", "return(true)");
-    let _check = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/checkDownBeforeUpdateGlobalVersion", "return(true)");
+    let _down = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockDownBeforeUpdateGlobalVersion",
+        "return(true)",
+    );
+    let _check = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/checkDownBeforeUpdateGlobalVersion",
+        "return(true)",
+    );
     tk.must_exec("alter table t add column b int");
 }

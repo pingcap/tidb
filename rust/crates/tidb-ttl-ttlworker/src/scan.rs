@@ -212,7 +212,11 @@ impl TtlScanTask {
     }
 
     /// Go `getDatumRows`: each row's scan columns (`column_types`) as datums.
-    fn get_datum_rows(&self, rows: Vec<Row>, column_types: &[tidb_datatype::FieldType]) -> Vec<Vec<Datum>> {
+    fn get_datum_rows(
+        &self,
+        rows: Vec<Row>,
+        column_types: &[tidb_datatype::FieldType],
+    ) -> Vec<Vec<Datum>> {
         let width = column_types.len();
         rows.into_iter()
             .map(|row| {
@@ -241,7 +245,10 @@ impl TtlScanTask {
         del_ch: &Sender<TtlDeleteTask>,
         sess_pool: &dyn SessionPool,
     ) -> TtlScanTaskExecResult {
-        let err = with_session(sess_pool, &mut |se| self.do_scan_with_session(ctx, tracer, del_ch, se)).err();
+        let err = with_session(sess_pool, &mut |se| {
+            self.do_scan_with_session(ctx, tracer, del_ch, se)
+        })
+        .err();
         self.result(err)
     }
 
@@ -358,8 +365,10 @@ impl TtlScanTask {
             ));
         }
 
-        let (sess, restore_session) = new_scan_session(scan_ctx, raw_sess, &self.tbl, &expire_time)?;
-        let result = self.scan_with_generator(task_ctx, ctx, scan_ctx, tracer, del_ch, &sess, &expire_time);
+        let (sess, restore_session) =
+            new_scan_session(scan_ctx, raw_sess, &self.tbl, &expire_time)?;
+        let result =
+            self.scan_with_generator(task_ctx, ctx, scan_ctx, tracer, del_ch, &sess, &expire_time);
         if let Err(err) = restore_session(raw_sess) {
             bg_logger().warn("encountered error", &[field("error", err)]);
         }
@@ -398,7 +407,11 @@ impl TtlScanTask {
                 // datums, so they decode as packed uint64 values; convert them
                 // back to the TTL column type in UTC (the task-creation
                 // session's location), keeping TIMESTAMP instants exact.
-                let time_column = self.tbl.time_column.as_ref().ok_or("TTL time column is required")?;
+                let time_column = self
+                    .tbl
+                    .time_column
+                    .as_ref()
+                    .ok_or("TTL time column is required")?;
                 let range_start = unflatten_index_scan_range(range_start, time_column)
                     .map_err(|err| format!("decode TTL index scan range start: {err}"))?;
                 let range_end = unflatten_index_scan_range(range_end, time_column)
@@ -427,7 +440,8 @@ impl TtlScanTask {
 
             let total = self.statistics.total_rows.load(Ordering::SeqCst);
             if total > TASK_START_CHECK_ERROR_RATE_CNT.load(Ordering::SeqCst)
-                && self.statistics.error_rows.load(Ordering::SeqCst) as f64 > total as f64 * TASK_MAX_ERROR_RATE
+                && self.statistics.error_rows.load(Ordering::SeqCst) as f64
+                    > total as f64 * TASK_MAX_ERROR_RATE
             {
                 return Err("error exceeds the limit".to_owned());
             }
@@ -435,7 +449,9 @@ impl TtlScanTask {
             let mut sql = retry_sql.clone();
             if sql.is_empty() {
                 let limit = tidb_vardef::TTL_SCAN_BATCH_SIZE.load(Ordering::SeqCst);
-                sql = generator.next_sql(&last_result, limit).map_err(|err| err.to_string())?;
+                sql = generator
+                    .next_sql(&last_result, limit)
+                    .map_err(|err| err.to_string())?;
             }
 
             if sql.is_empty() {
@@ -467,9 +483,14 @@ impl TtlScanTask {
                 retry_times += 1;
 
                 tracer.enter_phase(PHASE_WAIT_RETRY);
-                let interval = Duration::from_nanos(SCAN_TASK_EXECUTE_SQL_RETRY_INTERVAL.load(Ordering::SeqCst));
+                let interval = Duration::from_nanos(
+                    SCAN_TASK_EXECUTE_SQL_RETRY_INTERVAL.load(Ordering::SeqCst),
+                );
                 if scan_ctx.sleep(interval) {
-                    return Err(scan_ctx.err().map(|err| err.to_string()).unwrap_or_default());
+                    return Err(scan_ctx
+                        .err()
+                        .map(|err| err.to_string())
+                        .unwrap_or_default());
                 }
                 tracer.enter_phase(PHASE_OTHER);
                 continue;
@@ -480,7 +501,10 @@ impl TtlScanTask {
             retry_times = 0;
             let row_count = rows.len();
             last_result = self.get_datum_rows(rows, generator.scan_column_types());
-            let key_rows = last_result.iter().map(|row| generator.table_key(row)).collect::<Vec<_>>();
+            let key_rows = last_result
+                .iter()
+                .map(|row| generator.table_key(row))
+                .collect::<Vec<_>>();
             if row_count == 0 {
                 continue;
             }
@@ -629,7 +653,11 @@ impl Worker for TtlScanWorker {
         self.base.error()
     }
 
-    fn wait_stopped(&self, ctx: &Context, timeout: Duration) -> std::result::Result<(), tidb_ttl_client::CtxError> {
+    fn wait_stopped(
+        &self,
+        ctx: &Context,
+        timeout: Duration,
+    ) -> std::result::Result<(), tidb_ttl_client::CtxError> {
         self.base.wait_stopped(ctx, timeout)
     }
 }
@@ -638,7 +666,9 @@ impl ScanWorker for TtlScanWorker {
     fn could_schedule(&self) -> bool {
         let state = self.base.lock();
         // see `Schedule`. If a `worker.CouldSchedule()` is true, `worker.Schedule` must success
-        state.status_is_running() && state.extra.cur_task.is_none() && state.extra.cur_task_result.is_none()
+        state.status_is_running()
+            && state.extra.cur_task.is_none()
+            && state.extra.cur_task_result.is_none()
     }
 
     fn schedule(&self, task: Arc<TtlScanTask>) -> Result<()> {
@@ -656,7 +686,11 @@ impl ScanWorker for TtlScanWorker {
             state.extra.cur_task = Some(Arc::clone(&task));
             state.extra.cur_task_result = None;
         }
-        self.base.ch.0.send(task).map_err(|_| "worker is not running".to_owned())
+        self.base
+            .ch
+            .0
+            .send(task)
+            .map_err(|_| "worker is not running".to_owned())
     }
 
     fn current_task(&self) -> Option<Arc<TtlScanTask>> {
@@ -689,7 +723,6 @@ fn unflatten_index_scan_range(
     Ok(vec![datum])
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,8 +737,14 @@ mod tests {
     fn index_scan_unflattens_the_persisted_time_range_in_utc() {
         let mut time_column = tidb_model::ColumnInfo::default();
         time_column.field_type = FieldType::new(FieldTypeCode::Timestamp);
-        let boundary = Time::new(CoreTime::from_date(2024, 1, 2, 3, 4, 5, 0), TimeType::Timestamp, 0).unwrap();
-        let encoded = tidb_codec::encode_key_in_timezone(&chrono::Utc, &[Datum::Time(boundary)]).unwrap();
+        let boundary = Time::new(
+            CoreTime::from_date(2024, 1, 2, 3, 4, 5, 0),
+            TimeType::Timestamp,
+            0,
+        )
+        .unwrap();
+        let encoded =
+            tidb_codec::encode_key_in_timezone(&chrono::Utc, &[Datum::Time(boundary)]).unwrap();
         let scan_range = tidb_codec::decode(&encoded, encoded.len()).unwrap();
         assert!(matches!(scan_range[..], [Datum::UInt(_)]), "{scan_range:?}");
 
@@ -716,7 +755,12 @@ mod tests {
         assert_eq!(time.to_string(), "2024-01-02 03:04:05");
 
         // Bounds that are already datums (and full ranges) pass through.
-        assert!(unflatten_index_scan_range(&[], &time_column).unwrap().is_empty());
-        assert_eq!(unflatten_index_scan_range(&unflattened, &time_column).unwrap(), unflattened);
+        assert!(unflatten_index_scan_range(&[], &time_column)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            unflatten_index_scan_range(&unflattened, &time_column).unwrap(),
+            unflattened
+        );
     }
 }

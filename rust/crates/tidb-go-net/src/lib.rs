@@ -74,7 +74,8 @@ impl std::fmt::Write for HostPortWriter<'_> {
 #[inline]
 fn join_text(host: &str, port: &str, port_capacity: usize) -> String {
     let bracketed = has_colon(host.as_bytes());
-    let mut address = String::with_capacity(host.len() + port_capacity + if bracketed { 3 } else { 1 });
+    let mut address =
+        String::with_capacity(host.len() + port_capacity + if bracketed { 3 } else { 1 });
     if bracketed {
         address.push('[');
         address.push_str(host);
@@ -89,8 +90,7 @@ fn join_text(host: &str, port: &str, port_capacity: usize) -> String {
 
 #[inline]
 fn has_colon(host_bytes: &[u8]) -> bool {
-    if let (Some(head), Some(tail)) =
-        (host_bytes.first_chunk::<8>(), host_bytes.last_chunk::<8>())
+    if let (Some(head), Some(tail)) = (host_bytes.first_chunk::<8>(), host_bytes.last_chunk::<8>())
     {
         if host_bytes.len() <= 16 {
             // Two overlapping words cover the short host. XOR turns colons
@@ -147,7 +147,10 @@ mod tests {
         assert_eq!(join_host_port("127.0.0.1", 4000), "127.0.0.1:4000");
         assert_eq!(join_host_port("::1", "4000"), "[::1]:4000");
         assert_eq!(join_host_port("", 0_u16), ":0");
-        assert_eq!(join_host_port("node", "named-service"), "node:named-service");
+        assert_eq!(
+            join_host_port("node", "named-service"),
+            "node:named-service"
+        );
     }
 
     #[test]
@@ -204,7 +207,17 @@ mod tests {
         assert_eq!(split_host_port("[::1%lo0]:80"), Some(("::1%lo0", "80")));
         assert_eq!(split_host_port(":80"), Some(("", "80")));
         assert_eq!(split_host_port("golang.org:"), Some(("golang.org", "")));
-        for bad in ["golang.org", "127.0.0.1", "[::1]", "[fe80::1%lo0]", "::1", "golang.org:80:443", "[::1", "::1]:80", "[go]lang.org:80"] {
+        for bad in [
+            "golang.org",
+            "127.0.0.1",
+            "[::1]",
+            "[fe80::1%lo0]",
+            "::1",
+            "golang.org:80:443",
+            "[::1",
+            "::1]:80",
+            "[go]lang.org:80",
+        ] {
             assert_eq!(split_host_port(bad), None, "{bad}");
         }
     }

@@ -77,17 +77,25 @@ fn parse_service_url_with<'a>(
     let Some((scheme, address)) = raw.split_once("://") else {
         let Some(scheme) = supported_service_url_scheme(default_scheme) else {
             if default_scheme.is_empty() {
-                return Err(format!("URL scheme must be http, https, unix, or unixs: {raw}"));
+                return Err(format!(
+                    "URL scheme must be http, https, unix, or unixs: {raw}"
+                ));
             }
-            return Err(format!("URL scheme must be http, https, unix, or unixs: {default_scheme}"));
+            return Err(format!(
+                "URL scheme must be http, https, unix, or unixs: {default_scheme}"
+            ));
         };
         if split_host_port(raw).is_none() {
-            return Err(format!("URL address does not have the form \"host:port\": {raw}"));
+            return Err(format!(
+                "URL address does not have the form \"host:port\": {raw}"
+            ));
         }
         return Ok((scheme, Cow::Borrowed(raw)));
     };
 
-    if let Some(scheme @ (URL_SCHEME_HTTP | URL_SCHEME_HTTPS)) = supported_service_url_scheme(scheme) {
+    if let Some(scheme @ (URL_SCHEME_HTTP | URL_SCHEME_HTTPS)) =
+        supported_service_url_scheme(scheme)
+    {
         if let Some(authority) = plain_http_authority(address) {
             return Ok((scheme, Cow::Borrowed(authority)));
         }
@@ -98,7 +106,9 @@ fn parse_service_url_with<'a>(
         .ok()
         .and_then(supported_service_url_scheme)
     else {
-        return Err(format!("URL scheme must be http, https, unix, or unixs: {raw}"));
+        return Err(format!(
+            "URL scheme must be http, https, unix, or unixs: {raw}"
+        ));
     };
     let host = String::from_utf8(u.host)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
@@ -119,7 +129,9 @@ fn parse_service_url_with<'a>(
 fn plain_http_authority(address: &str) -> Option<&str> {
     let (host, port) = address.split_once(':')?;
     if host.is_empty()
-        || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
         return None;
     }
@@ -214,12 +226,42 @@ mod tests {
     fn test_parse_service_url() {
         // raw, schemePrefix, address, endpointNoScheme, endpointScheme, isUnixFamily
         let tests = [
-            ("http://127.0.0.1:2379", "http://", "127.0.0.1:2379", "127.0.0.1:2379", "http://127.0.0.1:2379", false),
-            ("https://127.0.0.1:2379", "https://", "127.0.0.1:2379", "127.0.0.1:2379", "https://127.0.0.1:2379", false),
-            ("unix://localhost:m0", "unix://", "localhost:m0", "unix://localhost:m0", "unix://localhost:m0", true),
-            ("unix:///tmp/etcd.sock", "unix://", "/tmp/etcd.sock", "unix:///tmp/etcd.sock", "unix:///tmp/etcd.sock", true),
+            (
+                "http://127.0.0.1:2379",
+                "http://",
+                "127.0.0.1:2379",
+                "127.0.0.1:2379",
+                "http://127.0.0.1:2379",
+                false,
+            ),
+            (
+                "https://127.0.0.1:2379",
+                "https://",
+                "127.0.0.1:2379",
+                "127.0.0.1:2379",
+                "https://127.0.0.1:2379",
+                false,
+            ),
+            (
+                "unix://localhost:m0",
+                "unix://",
+                "localhost:m0",
+                "unix://localhost:m0",
+                "unix://localhost:m0",
+                true,
+            ),
+            (
+                "unix:///tmp/etcd.sock",
+                "unix://",
+                "/tmp/etcd.sock",
+                "unix:///tmp/etcd.sock",
+                "unix:///tmp/etcd.sock",
+                true,
+            ),
         ];
-        for (raw, scheme_prefix, address, endpoint_no_scheme, endpoint_scheme, is_unix_family) in tests {
+        for (raw, scheme_prefix, address, endpoint_no_scheme, endpoint_scheme, is_unix_family) in
+            tests
+        {
             let parsed = parse_service_url(raw).unwrap();
             assert_eq!(scheme_prefix, parsed.scheme_prefix());
             assert_eq!(address, parsed.address());
@@ -233,10 +275,18 @@ mod tests {
     /// Go `TestParseServiceURLRejectsInvalidInput`.
     #[test]
     fn test_parse_service_url_rejects_invalid_input() {
-        for raw in ["", "ftp://127.0.0.1:2379", "http://127.0.0.1", "http://127.0.0.1:2379/path"] {
+        for raw in [
+            "",
+            "ftp://127.0.0.1:2379",
+            "http://127.0.0.1",
+            "http://127.0.0.1:2379/path",
+        ] {
             assert!(parse_service_url(raw).is_err(), "{raw}");
         }
-        assert_eq!(parse_service_url("unix://").unwrap_err(), "URL address must not be empty: unix://");
+        assert_eq!(
+            parse_service_url("unix://").unwrap_err(),
+            "URL address must not be empty: unix://"
+        );
     }
 
     /// Go `TestNormalizeServiceURL`.
@@ -244,15 +294,37 @@ mod tests {
     fn test_normalize_service_url() {
         let tests = [
             ("127.0.0.1:2379", URL_SCHEME_HTTP, "http://127.0.0.1:2379"),
-            ("http://127.0.0.1:2379", URL_SCHEME_HTTP, "http://127.0.0.1:2379"),
-            ("https://127.0.0.1:2379", URL_SCHEME_HTTP, "https://127.0.0.1:2379"),
-            ("unix://localhost:m0", URL_SCHEME_HTTP, "unix://localhost:m0"),
-            ("unix:///tmp/etcd.sock", URL_SCHEME_HTTP, "unix:///tmp/etcd.sock"),
+            (
+                "http://127.0.0.1:2379",
+                URL_SCHEME_HTTP,
+                "http://127.0.0.1:2379",
+            ),
+            (
+                "https://127.0.0.1:2379",
+                URL_SCHEME_HTTP,
+                "https://127.0.0.1:2379",
+            ),
+            (
+                "unix://localhost:m0",
+                URL_SCHEME_HTTP,
+                "unix://localhost:m0",
+            ),
+            (
+                "unix:///tmp/etcd.sock",
+                URL_SCHEME_HTTP,
+                "unix:///tmp/etcd.sock",
+            ),
         ];
         for (raw, default_scheme, expected) in tests {
-            assert_eq!(normalize_service_url(raw, default_scheme).unwrap(), expected);
+            assert_eq!(
+                normalize_service_url(raw, default_scheme).unwrap(),
+                expected
+            );
         }
-        for (raw, default_scheme) in [("invalid_pd_address", URL_SCHEME_HTTP), ("127.0.0.1:2379", "ftp")] {
+        for (raw, default_scheme) in [
+            ("invalid_pd_address", URL_SCHEME_HTTP),
+            ("127.0.0.1:2379", "ftp"),
+        ] {
             assert!(normalize_service_url(raw, default_scheme).is_err());
         }
     }
@@ -261,7 +333,10 @@ mod tests {
     fn only_normalizes_valid_http_authorities() {
         for (input, expected) in [
             ("HTTPS://peer_0.test:00443", "https://peer_0.test:00443"),
-            ("https://peer_0.test:00443?source=/test#row", "https://peer_0.test:00443"),
+            (
+                "https://peer_0.test:00443?source=/test#row",
+                "https://peer_0.test:00443",
+            ),
             ("http://[fe80::1%25en0]:80", "http://[fe80::1%en0]:80"),
         ] {
             assert_eq!(normalize_service_url(input, "").unwrap(), expected);

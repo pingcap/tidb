@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `table.ErrColumnCantNull` (`pkg/table/table.go:71`).
 pub static ERR_COLUMN_CANT_NULL: LazyLock<TerrorError> =
@@ -252,9 +252,7 @@ mod go_class_code_tests {
             "table::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD"
         );
         assert_eq!(
-            super::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD
-                .code()
-                .value(),
+            super::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD.code().value(),
             errcode::ErrTruncatedWrongValueForField as isize,
             "table::ERR_TRUNCATED_WRONG_VALUE_FOR_FIELD"
         );
@@ -274,9 +272,7 @@ mod go_class_code_tests {
             "table::ERR_NO_PARTITION_FOR_GIVEN_VALUE"
         );
         assert_eq!(
-            super::ERR_NO_PARTITION_FOR_GIVEN_VALUE
-                .code()
-                .value(),
+            super::ERR_NO_PARTITION_FOR_GIVEN_VALUE.code().value(),
             errcode::ErrNoPartitionForGivenValue as isize,
             "table::ERR_NO_PARTITION_FOR_GIVEN_VALUE"
         );
@@ -286,9 +282,7 @@ mod go_class_code_tests {
             "table::ERR_LOCK_OR_ACTIVE_TRANSACTION"
         );
         assert_eq!(
-            super::ERR_LOCK_OR_ACTIVE_TRANSACTION
-                .code()
-                .value(),
+            super::ERR_LOCK_OR_ACTIVE_TRANSACTION.code().value(),
             errcode::ErrLockOrActiveTransaction as isize,
             "table::ERR_LOCK_OR_ACTIVE_TRANSACTION"
         );

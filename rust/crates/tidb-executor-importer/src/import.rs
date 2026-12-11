@@ -319,12 +319,17 @@ impl std::fmt::Debug for LoadDataController {
 
 /// Go `tableVisCols2FieldMappings`: every visible column, read in order.
 #[must_use]
-pub fn table_vis_cols_2_field_mappings(table: &tidb_table::tables::TableCommon) -> (Vec<FieldMapping>, Vec<String>) {
+pub fn table_vis_cols_2_field_mappings(
+    table: &tidb_table::tables::TableCommon,
+) -> (Vec<FieldMapping>, Vec<String>) {
     let mut mappings = Vec::new();
     let mut names = Vec::new();
     for (_, column) in table.visible_columns() {
         names.push(column.read().name.original().to_owned());
-        mappings.push(FieldMapping { column: Some(column.info.clone()), user_var: None });
+        mappings.push(FieldMapping {
+            column: Some(column.info.clone()),
+            user_var: None,
+        });
     }
     (mappings, names)
 }
@@ -553,16 +558,22 @@ pub fn new_load_data_parser(
     file_meta: &tidb_lightning_mydump::SourceFileMeta,
 ) -> Result<Box<dyn tidb_lightning_mydump::Parser + Send>, String> {
     let wrong_format = |e: String| {
-        tidb_terror::MysqlError::from_terror(&tidb_exeerrors::ERR_LOAD_DATA_WRONG_FORMAT_CONFIG.gen_with_stack(e))
-            .error_string()
+        tidb_terror::MysqlError::from_terror(
+            &tidb_exeerrors::ERR_LOAD_DATA_WRONG_FORMAT_CONFIG.gen_with_stack(e),
+        )
+        .error_string()
     };
-    let decompress = tidb_objstore::compressedio::DecompressConfig { zstd_decode_concurrency: 1 };
+    let decompress = tidb_objstore::compressedio::DecompressConfig {
+        zstd_decode_concurrency: 1,
+    };
     let open = || tidb_lightning_mydump::open_reader(ctx, file_meta, data_store, decompress);
     match plan.format.as_str() {
         "delimited data" | "csv" => {
             let reader = open()?;
             let convertor = match &plan.charset {
-                Some(charset) => Some(tidb_lightning_mydump::CharsetConvertor::new(charset, "\u{FFFD}")?),
+                Some(charset) => Some(tidb_lightning_mydump::CharsetConvertor::new(
+                    charset, "\u{FFFD}",
+                )?),
                 None => None,
             };
             tidb_lightning_mydump::CsvParser::new(
@@ -594,7 +605,8 @@ pub fn new_load_data_parser(
         .map(|p| Box::new(p) as Box<dyn tidb_lightning_mydump::Parser + Send>)
         .map_err(wrong_format),
         other => Err(tidb_terror::MysqlError::from_terror(
-            &tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_FORMAT.gen_with_stack_by_args(&[other.into()]),
+            &tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_FORMAT
+                .gen_with_stack_by_args(&[other.into()]),
         )
         .error_string()),
     }
@@ -608,7 +620,12 @@ pub fn get_important_sys_vars(
     tidb_lightning_common::DEFAULT_IMPORTANT_VARIABLES
         .iter()
         .chain(tidb_lightning_common::DEFAULT_IMPORT_VARIABLES_TIDB)
-        .map(|(name, default)| ((*name).to_owned(), get(name).unwrap_or_else(|| (*default).to_owned())))
+        .map(|(name, default)| {
+            (
+                (*name).to_owned(),
+                get(name).unwrap_or_else(|| (*default).to_owned()),
+            )
+        })
         .collect()
 }
 
@@ -647,7 +664,11 @@ fn option_value_text(option: &tidb_ast::LoadDataOption) -> Option<String> {
     let text = import_into_options::as_string(option)
         .or_else(|_| import_into_options::as_int(option).map(|v| v.to_string()))
         .unwrap_or_default();
-    Some(if option.name == "cloud_storage_uri" { tidb_ast::redact_url(&text) } else { text })
+    Some(if option.name == "cloud_storage_uri" {
+        tidb_ast::redact_url(&text)
+    } else {
+        text
+    })
 }
 
 impl Plan {
@@ -664,9 +685,11 @@ impl Plan {
         cloud_storage_uri: &str,
     ) -> Result<Self, DriverError> {
         let (path, format, data_source_type) = match &stmt.source {
-            ImportSource::File { path, format } => {
-                (path.clone(), format.as_deref().unwrap_or("auto").to_ascii_lowercase(), "file")
-            }
+            ImportSource::File { path, format } => (
+                path.clone(),
+                format.as_deref().unwrap_or("auto").to_ascii_lowercase(),
+                "file",
+            ),
             ImportSource::Select { .. } => (String::new(), "auto".to_owned(), "query"),
         };
         let mut plan = Self {
@@ -717,7 +740,9 @@ impl Plan {
                 .columns_and_user_vars
                 .iter()
                 .map(|item| match item {
-                    tidb_ast::ColumnOrUserVar::Column(name) => tidb_lightning_common::escape_identifier(name),
+                    tidb_ast::ColumnOrUserVar::Column(name) => {
+                        tidb_lightning_common::escape_identifier(name)
+                    }
                     tidb_ast::ColumnOrUserVar::UserVar(name) => {
                         format!("@{}", tidb_lightning_common::escape_identifier(name))
                     }
@@ -735,7 +760,8 @@ impl Plan {
             .options
             .iter()
             .map(|option| {
-                let value = option_value_text(option).map_or(serde_json::Value::Null, serde_json::Value::String);
+                let value = option_value_text(option)
+                    .map_or(serde_json::Value::Null, serde_json::Value::String);
                 (option.name.clone(), value)
             })
             .collect();
@@ -754,11 +780,16 @@ impl Plan {
     pub fn to_go_json(&self) -> serde_json::Value {
         use serde_json::{json, Map, Value};
         let table = |t: &Option<tidb_model::TableInfo>| {
-            t.as_ref().map_or(Value::Null, |t| serde_json::to_value(t).unwrap_or(Value::Null))
+            t.as_ref().map_or(Value::Null, |t| {
+                serde_json::to_value(t).unwrap_or(Value::Null)
+            })
         };
         let mut m = Map::new();
         if let Some(q) = &self.query_source {
-            m.insert("QuerySource".into(), serde_json::to_value(q).unwrap_or(Value::Null));
+            m.insert(
+                "QuerySource".into(),
+                serde_json::to_value(q).unwrap_or(Value::Null),
+            );
         }
         let fields = json!({
             "DBName": self.db_name, "DBID": self.db_id,
@@ -784,8 +815,11 @@ impl Plan {
             m.extend(fields);
         }
         if !self.specified_option_names.is_empty() {
-            let names: Map<String, Value> =
-                self.specified_option_names.iter().map(|n| (n.clone(), json!({}))).collect();
+            let names: Map<String, Value> = self
+                .specified_option_names
+                .iter()
+                .map(|n| (n.clone(), json!({})))
+                .collect();
             m.insert("SpecifiedOptionNames".into(), Value::Object(names));
         }
         for (k, v) in [
@@ -806,7 +840,12 @@ impl Plan {
     /// Go `json.Unmarshal` into a `Plan`: missing fields keep Go's zero values.
     pub fn from_go_json(v: &serde_json::Value) -> Result<Self, String> {
         use serde_json::Value;
-        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let s = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
         let i = |k: &str| v.get(k).and_then(Value::as_i64).unwrap_or_default();
         let u = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or_default();
         let b = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or_default();
@@ -840,12 +879,20 @@ impl Plan {
             important_sys_vars: v
                 .get("ImportantSysVars")
                 .and_then(Value::as_object)
-                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned())).collect())
+                .map(|m| {
+                    m.iter()
+                        .map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_owned()))
+                        .collect()
+                })
                 .unwrap_or_default(),
             field_null_def: v
                 .get("FieldNullDef")
                 .and_then(Value::as_array)
-                .map(|a| a.iter().map(|x| x.as_str().unwrap_or_default().to_owned()).collect())
+                .map(|a| {
+                    a.iter()
+                        .map(|x| x.as_str().unwrap_or_default().to_owned())
+                        .collect()
+                })
                 .unwrap_or_default(),
             null_value_opt_enclosed: b("NullValueOptEnclosed"),
             fields_terminated_by: s("FieldsTerminatedBy"),
@@ -941,7 +988,10 @@ impl PostOpLevel {
 #[must_use]
 pub fn is_supported_cloud_storage_backend(backend: &tidb_proto::backup::StorageBackend) -> bool {
     use tidb_proto::backup::storage_backend::Backend;
-    matches!(backend.backend, Some(Backend::S3(_) | Backend::Gcs(_) | Backend::AzureBlobStorage(_)))
+    matches!(
+        backend.backend,
+        Some(Backend::S3(_) | Backend::Gcs(_) | Backend::AzureBlobStorage(_))
+    )
 }
 
 /// Go `importdef.ImportIntoDataSource`.
@@ -949,12 +999,16 @@ const IMPORT_INTO_DATA_SOURCE: &str = "data source";
 
 fn invalid_uri(target: &str, reason: &str) -> DriverError {
     DriverError::from(
-        tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.gen_with_stack_by_args(&[target.into(), reason.into()]),
+        tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI
+            .gen_with_stack_by_args(&[target.into(), reason.into()]),
     )
 }
 
 fn cant_read(reason: &str, hint: &str) -> DriverError {
-    DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_CANT_READ.gen_with_stack_by_args(&[reason.into(), hint.into()]))
+    DriverError::from(
+        tidb_exeerrors::ERR_LOAD_DATA_CANT_READ
+            .gen_with_stack_by_args(&[reason.into(), hint.into()]),
+    )
 }
 
 /// A Go error without a code (`errors.New`, `errors.Trace`): 1105.
@@ -963,20 +1017,25 @@ pub(crate) fn plain(message: impl Into<String>) -> DriverError {
 }
 
 /// Go `supportedSuffixForServerDisk`.
-const SUPPORTED_SUFFIX_FOR_SERVER_DISK: &[&str] =
-    &[".csv", ".sql", ".parquet", ".gz", ".gzip", ".zstd", ".zst", ".snappy"];
+const SUPPORTED_SUFFIX_FOR_SERVER_DISK: &[&str] = &[
+    ".csv", ".sql", ".parquet", ".gz", ".gzip", ".zstd", ".zst", ".snappy",
+];
 
 /// Go `filepath.Ext`.
 fn filepath_ext(path: &str) -> &str {
     let base_start = path.rfind('/').map_or(0, |i| i + 1);
-    path[base_start..].rfind('.').map_or("", |i| &path[base_start + i..])
+    path[base_start..]
+        .rfind('.')
+        .map_or("", |i| &path[base_start + i..])
 }
 
 /// Go `filepath.Dir` and `filepath.Base` of a server-disk path.
 fn split_dir_base(path: &str) -> (String, String) {
     let p = std::path::Path::new(path);
     let dir = tidb_objstore::gopath::dir(path);
-    let base = p.file_name().map_or_else(|| ".".to_owned(), |b| b.to_string_lossy().into_owned());
+    let base = p
+        .file_name()
+        .map_or_else(|| ".".to_owned(), |b| b.to_string_lossy().into_owned());
     (dir, base)
 }
 
@@ -986,10 +1045,12 @@ fn init_external_store(
     u: &mut tidb_go_url::URL,
     target: &str,
 ) -> Result<std::sync::Arc<dyn tidb_objstore::storeapi::Storage>, DriverError> {
-    let backend = tidb_objstore::parse_backend_from_url(u, None).map_err(|e| invalid_uri(target, &e))?;
+    let backend =
+        tidb_objstore::parse_backend_from_url(u, None).map_err(|e| invalid_uri(target, &e))?;
     tidb_objstore::new_with_default_opt(ctx, &backend).map_err(|e| {
         DriverError::from(
-            tidb_exeerrors::ERR_LOAD_DATA_CANT_ACCESS.gen_with_stack_by_args(&[target.into(), e.to_string().into()]),
+            tidb_exeerrors::ERR_LOAD_DATA_CANT_ACCESS
+                .gen_with_stack_by_args(&[target.into(), e.to_string().into()]),
         )
     })
 }
@@ -1023,13 +1084,16 @@ fn estimate_format_size_expansion_ratio(
     if tp != tidb_lightning_mydump::SourceType::Parquet {
         return Ok(1.0);
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/importer/skipEstimateCompressionForParquet")
-        .is_some_and(|value| value.as_bool() == Some(true))
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/executor/importer/skipEstimateCompressionForParquet",
+    )
+    .is_some_and(|value| value.as_bool() == Some(true))
     {
         return Ok(2.0);
     }
-    let (rows, row_size) = tidb_dumpformat_parquetfile::sample_statistics_from_parquet(ctx, file_path, store.clone())
-        .map_err(plain)?;
+    let (rows, row_size) =
+        tidb_dumpformat_parquetfile::sample_statistics_from_parquet(ctx, file_path, store.clone())
+            .map_err(plain)?;
     if row_size == 0.0 || rows == 0 {
         return Ok(2.0);
     }
@@ -1052,7 +1116,8 @@ fn get_harmonic_mean(rs: &[f64]) -> f64 {
 /// sampled, their harmonic mean stands for the rest.
 #[derive(Default)]
 struct CompressionEstimator {
-    records: std::sync::Mutex<std::collections::BTreeMap<tidb_lightning_mydump::Compression, Vec<f64>>>,
+    records:
+        std::sync::Mutex<std::collections::BTreeMap<tidb_lightning_mydump::Compression, Vec<f64>>>,
     ratio: std::sync::RwLock<std::collections::BTreeMap<tidb_lightning_mydump::Compression, f64>>,
 }
 
@@ -1068,14 +1133,27 @@ impl CompressionEstimator {
         if tp == tidb_lightning_mydump::Compression::None {
             return 1.0;
         }
-        if let Some(v) = self.ratio.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&tp) {
+        if let Some(v) = self
+            .ratio
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&tp)
+        {
             return *v;
         }
-        let Ok(mut ratio) = tidb_lightning_mydump::sample_file_compress_ratio(ctx, file_meta, store) else {
+        let Ok(mut ratio) =
+            tidb_lightning_mydump::sample_file_compress_ratio(ctx, file_meta, store)
+        else {
             return 1.0;
         };
-        let mut records = self.records.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut ratios = self.ratio.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut records = self
+            .records
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut ratios = self
+            .ratio
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if ratios.contains_key(&tp) {
             return ratio;
         }
@@ -1129,7 +1207,9 @@ impl LoadDataController {
             u.path = dir.into_bytes();
             base
         } else {
-            let key = String::from_utf8_lossy(&u.path).trim_matches('/').to_owned();
+            let key = String::from_utf8_lossy(&u.path)
+                .trim_matches('/')
+                .to_owned();
             u.path.clear();
             key
         };
@@ -1137,7 +1217,10 @@ impl LoadDataController {
     }
 
     /// Go `CheckDataSourceAccess`: one matched file can be opened.
-    pub fn check_data_source_access(&self, ctx: &tidb_gocontext::Context) -> Result<(), DriverError> {
+    pub fn check_data_source_access(
+        &self,
+        ctx: &tidb_gocontext::Context,
+    ) -> Result<(), DriverError> {
         let (mut u, file_name_key) = self.parse_data_source_path()?;
         check_data_source_glob(&file_name_key)?;
         let store = init_external_store(ctx, &mut u, IMPORT_INTO_DATA_SOURCE)?;
@@ -1147,11 +1230,22 @@ impl LoadDataController {
                     let _ = reader.close();
                     Ok(())
                 }
-                Err(e) => Err(cant_read(&e.to_string(), "Please check the file location is correct")),
+                Err(e) => Err(cant_read(
+                    &e.to_string(),
+                    "Please check the file location is correct",
+                )),
             },
             Some(idx) => {
-                let prefix = if tidb_objstore::is_local(&u) { String::new() } else { file_name_key[..idx].to_owned() };
-                let opt = tidb_objstore::storeapi::WalkOption { obj_prefix: prefix, skip_sub_dir: true, ..Default::default() };
+                let prefix = if tidb_objstore::is_local(&u) {
+                    String::new()
+                } else {
+                    file_name_key[..idx].to_owned()
+                };
+                let opt = tidb_objstore::storeapi::WalkOption {
+                    obj_prefix: prefix,
+                    skip_sub_dir: true,
+                    ..Default::default()
+                };
                 let mut first: Option<String> = None;
                 let walked = store.walk_dir(ctx, Some(&opt), &mut |path, _| {
                     if first.is_none() {
@@ -1160,7 +1254,13 @@ impl LoadDataController {
                     Ok(())
                 });
                 walked
-                    .and_then(|()| first.map_or(Ok(()), |p| store.open(ctx, &p, None).map(|mut r| { let _ = r.close(); })))
+                    .and_then(|()| {
+                        first.map_or(Ok(()), |p| {
+                            store.open(ctx, &p, None).map(|mut r| {
+                                let _ = r.close();
+                            })
+                        })
+                    })
                     .map_err(|e| cant_read(&e.to_string(), "failed to access data source"))
             }
         };
@@ -1175,7 +1275,11 @@ impl LoadDataController {
         if tidb_objstore::is_local(&u) {
             if !self.plan.in_import_into {
                 return Err(DriverError::from(
-                    tidb_exeerrors::ERR_LOAD_DATA_FROM_SERVER_DISK.gen_with_stack_by_args(&[self.plan.path.as_str().into()]),
+                    tidb_exeerrors::ERR_LOAD_DATA_FROM_SERVER_DISK.gen_with_stack_by_args(&[self
+                        .plan
+                        .path
+                        .as_str()
+                        .into()]),
                 ));
             }
             if !self.plan.path.starts_with('/') {
@@ -1193,12 +1297,18 @@ impl LoadDataController {
             }
             let (dir, _) = split_dir_base(&self.plan.path);
             if let Err(e) = std::fs::metadata(&dir) {
-                return Err(invalid_uri(IMPORT_INTO_DATA_SOURCE, &tidb_objstore::gopath::path_error("stat", &dir, &e).to_string()));
+                return Err(invalid_uri(
+                    IMPORT_INTO_DATA_SOURCE,
+                    &tidb_objstore::gopath::path_error("stat", &dir, &e).to_string(),
+                ));
             }
         }
         check_data_source_glob(&file_name_key)?;
         self.init_data_store(ctx)?;
-        let store: StoreArc = self.data_store.clone().expect("InitDataStore opened the data store");
+        let store: StoreArc = self
+            .data_store
+            .clone()
+            .expect("InitDataStore opened the data store");
         let location_meta = tidb_lightning_mydump::ParquetFileMeta::default();
         let is_auto_detecting = self.plan.format == "auto";
         let mut data_files = Vec::new();
@@ -1209,30 +1319,52 @@ impl LoadDataController {
                 })?;
                 let size = std::io::Seek::seek(&mut reader, std::io::SeekFrom::End(0));
                 let _ = reader.close();
-                let size = size.map_err(|e| cant_read(&e.to_string(), "failed to read file size by seek"))? as i64;
+                let size = size
+                    .map_err(|e| cant_read(&e.to_string(), "failed to read file size by seek"))?
+                    as i64;
                 self.detect_and_update_format(&file_name_key);
                 let source_type = self.get_source_type();
-                let ratio = estimate_format_size_expansion_ratio(ctx, &file_name_key, size, source_type, &store)?;
+                let ratio = estimate_format_size_expansion_ratio(
+                    ctx,
+                    &file_name_key,
+                    size,
+                    source_type,
+                    &store,
+                )?;
                 let mut meta = tidb_lightning_mydump::SourceFileMeta {
                     path: String::from(&*file_name_key),
                     file_size: size,
-                    compression: tidb_lightning_mydump::parse_compression_on_file_extension(&file_name_key),
+                    compression: tidb_lightning_mydump::parse_compression_on_file_extension(
+                        &file_name_key,
+                    ),
                     r#type: source_type,
                     parquet_meta: location_meta.clone(),
                     ..Default::default()
                 };
-                meta.real_size = tidb_lightning_mydump::estimate_real_size_for_file(ctx, &meta, store.as_ref());
+                meta.real_size =
+                    tidb_lightning_mydump::estimate_real_size_for_file(ctx, &meta, store.as_ref());
                 meta.real_size = (meta.real_size as f64 * ratio) as i64;
                 data_files.push(meta);
             }
             Some(idx) => {
-                let prefix = if tidb_objstore::is_local(&u) { String::new() } else { file_name_key[..idx].to_owned() };
+                let prefix = if tidb_objstore::is_local(&u) {
+                    String::new()
+                } else {
+                    file_name_key[..idx].to_owned()
+                };
                 let escaped = tidb_stringutil::escape_glob_question_mark(file_name_key.as_bytes());
                 let mut all_files = Vec::new();
-                let opt = tidb_objstore::storeapi::WalkOption { obj_prefix: prefix, skip_sub_dir: true, ..Default::default() };
+                let opt = tidb_objstore::storeapi::WalkOption {
+                    obj_prefix: prefix,
+                    skip_sub_dir: true,
+                    ..Default::default()
+                };
                 store
                     .walk_dir(ctx, Some(&opt), &mut |path, size| {
-                        all_files.push(tidb_lightning_mydump::RawFile { path: path.to_owned(), size });
+                        all_files.push(tidb_lightning_mydump::RawFile {
+                            path: path.to_owned(),
+                            size,
+                        });
                         Ok(())
                     })
                     .map_err(|e| cant_read(&e.to_string(), "failed to walk dir"))?;
@@ -1240,30 +1372,47 @@ impl LoadDataController {
                 // from the first matched file.
                 let matched: Vec<_> = all_files
                     .into_iter()
-                    .filter(|f| super::file_match::filepath_match(escaped.as_bytes(), f.path.as_bytes()).unwrap_or(false))
+                    .filter(|f| {
+                        super::file_match::filepath_match(escaped.as_bytes(), f.path.as_bytes())
+                            .unwrap_or(false)
+                    })
                     .collect();
                 let mut format_ratio = 1.0;
                 let mut source_type = self.get_source_type();
                 if let Some(first) = matched.first() {
                     self.detect_and_update_format(&first.path);
                     source_type = self.get_source_type();
-                    format_ratio = estimate_format_size_expansion_ratio(ctx, &first.path, first.size, source_type, &store)?;
+                    format_ratio = estimate_format_size_expansion_ratio(
+                        ctx,
+                        &first.path,
+                        first.size,
+                        source_type,
+                        &store,
+                    )?;
                 }
                 let estimator = CompressionEstimator::default();
-                let processed = tidb_lightning_mydump::parallel_process(ctx, &matched, self.plan.thread_cnt * 2, |ctx, f| {
-                    let mut meta = tidb_lightning_mydump::SourceFileMeta {
-                        path: f.path.clone(),
-                        file_size: f.size,
-                        compression: tidb_lightning_mydump::parse_compression_on_file_extension(&f.path),
-                        r#type: source_type,
-                        parquet_meta: location_meta.clone(),
-                        ..Default::default()
-                    };
-                    let compression_ratio = estimator.estimate(ctx, &meta, store.as_ref()).max(1.0);
-                    meta.real_size = (compression_ratio * meta.file_size as f64) as i64;
-                    meta.real_size = (meta.real_size as f64 * format_ratio) as i64;
-                    Ok(meta)
-                })
+                let processed = tidb_lightning_mydump::parallel_process(
+                    ctx,
+                    &matched,
+                    self.plan.thread_cnt * 2,
+                    |ctx, f| {
+                        let mut meta = tidb_lightning_mydump::SourceFileMeta {
+                            path: f.path.clone(),
+                            file_size: f.size,
+                            compression: tidb_lightning_mydump::parse_compression_on_file_extension(
+                                &f.path,
+                            ),
+                            r#type: source_type,
+                            parquet_meta: location_meta.clone(),
+                            ..Default::default()
+                        };
+                        let compression_ratio =
+                            estimator.estimate(ctx, &meta, store.as_ref()).max(1.0);
+                        meta.real_size = (compression_ratio * meta.file_size as f64) as i64;
+                        meta.real_size = (meta.real_size as f64 * format_ratio) as i64;
+                        Ok(meta)
+                    },
+                )
                 .map_err(plain)?;
                 data_files.extend(processed);
             }
@@ -1276,9 +1425,12 @@ impl LoadDataController {
             .iter()
             .map(|f| {
                 let mut real_size = f.real_size;
-                tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/importer/amplifyRealSize", |value| {
-                    real_size *= value.int();
-                });
+                tidb_failpoint::inject(
+                    "github.com/pingcap/tidb/pkg/executor/importer/amplifyRealSize",
+                    |value| {
+                        real_size *= value.int();
+                    },
+                );
                 real_size
             })
             .sum();
@@ -1293,15 +1445,22 @@ impl LoadDataController {
     ///
     /// # Errors
     /// The node CPUs or the tune factors could not be read.
-    pub fn cal_resource_params(&mut self, ctx: &tidb_gocontext::Context, ks_codec: &[u8]) -> Result<(), DriverError> {
+    pub fn cal_resource_params(
+        &mut self,
+        ctx: &tidb_gocontext::Context,
+        ks_codec: &[u8],
+    ) -> Result<(), DriverError> {
         use tidb_log::{Field, Value};
         let start = std::time::Instant::now();
         let dxf_err = |e: tidb_dxf_handle::HandleError| match e {
-            tidb_dxf_handle::HandleError::Storage(tidb_dxf_storage::StorageError::Terror(t)) => DriverError::from(t),
+            tidb_dxf_handle::HandleError::Storage(tidb_dxf_storage::StorageError::Terror(t)) => {
+                DriverError::from(t)
+            }
             e => DriverError::from(tidb_terror::MysqlError::unknown(e.to_string())),
         };
         let target_node_cpu_cnt = tidb_dxf_handle::get_cpu_count_of_node(ctx).map_err(dxf_err)?;
-        let factors = tidb_dxf_handle::get_schedule_tune_factors(ctx, &self.plan.keyspace).map_err(dxf_err)?;
+        let factors = tidb_dxf_handle::get_schedule_tune_factors(ctx, &self.plan.keyspace)
+            .map_err(dxf_err)?;
         let total_size = self.total_real_size;
         let table_info = self.table.meta().read().clone();
         let num_of_index_gen_kv = super::kv_encode::get_num_of_index_gen_kv(&table_info);
@@ -1311,19 +1470,29 @@ impl LoadDataController {
                 Ok(ratio) => index_size_ratio = ratio,
                 Err(e) => tidb_logutil::bg_logger().warn(
                     "meet error when sampling index size ratio",
-                    &[Field::new("error", Value::Str(e.to_mysql_error().to_string()))],
+                    &[Field::new(
+                        "error",
+                        Value::Str(e.to_mysql_error().to_string()),
+                    )],
                 ),
             }
         }
-        let cal = tidb_dxf_scheduler::ResourceCalc::new(total_size, target_node_cpu_cnt, index_size_ratio, &factors);
-        self.plan.thread_cnt = usize::try_from(cal.calc_required_slots()).unwrap_or(0);
-        self.plan.max_node_cnt = usize::try_from(cal.calc_max_node_count_for_import_into()).unwrap_or(0);
-        self.plan.distsql_scan_concurrency = usize::try_from(tidb_dxf_scheduler::calc_dist_sql_concurrency(
-            self.plan.thread_cnt as isize,
-            self.plan.max_node_cnt as isize,
+        let cal = tidb_dxf_scheduler::ResourceCalc::new(
+            total_size,
             target_node_cpu_cnt,
-        ))
-        .unwrap_or(0);
+            index_size_ratio,
+            &factors,
+        );
+        self.plan.thread_cnt = usize::try_from(cal.calc_required_slots()).unwrap_or(0);
+        self.plan.max_node_cnt =
+            usize::try_from(cal.calc_max_node_count_for_import_into()).unwrap_or(0);
+        self.plan.distsql_scan_concurrency =
+            usize::try_from(tidb_dxf_scheduler::calc_dist_sql_concurrency(
+                self.plan.thread_cnt as isize,
+                self.plan.max_node_cnt as isize,
+                target_node_cpu_cnt,
+            ))
+            .unwrap_or(0);
         tidb_logutil::bg_logger().info(
             "auto calculate resource related params",
             &[
@@ -1332,15 +1501,29 @@ impl LoadDataController {
                 Field::new("tableID", Value::I64(table_info.id)),
                 Field::new("thread", Value::I64(self.plan.thread_cnt as i64)),
                 Field::new("maxNode", Value::I64(self.plan.max_node_cnt as i64)),
-                Field::new("distsqlScanConcurrency", Value::I64(self.plan.distsql_scan_concurrency as i64)),
+                Field::new(
+                    "distsqlScanConcurrency",
+                    Value::I64(self.plan.distsql_scan_concurrency as i64),
+                ),
                 Field::new("targetNodeCPU", Value::I64(target_node_cpu_cnt as i64)),
-                Field::new("totalFileSize", Value::Str(tidb_config_configtypes::bytes_size(self.plan.total_file_size as f64))),
-                Field::new("totalRealSize", Value::Str(tidb_config_configtypes::bytes_size(total_size as f64))),
+                Field::new(
+                    "totalFileSize",
+                    Value::Str(tidb_config_configtypes::bytes_size(
+                        self.plan.total_file_size as f64,
+                    )),
+                ),
+                Field::new(
+                    "totalRealSize",
+                    Value::Str(tidb_config_configtypes::bytes_size(total_size as f64)),
+                ),
                 Field::new("fileCount", Value::I64(self.data_files.len() as i64)),
                 Field::new("numOfIndexGenKV", Value::I64(num_of_index_gen_kv as i64)),
                 Field::new("indexSizeRatio", Value::F64(index_size_ratio)),
                 Field::new("amplifyFactor", Value::F64(factors.amplify_factor)),
-                Field::new("costTime", Value::Duration(start.elapsed().as_nanos() as i64)),
+                Field::new(
+                    "costTime",
+                    Value::Duration(start.elapsed().as_nanos() as i64),
+                ),
             ],
         );
         Ok(())

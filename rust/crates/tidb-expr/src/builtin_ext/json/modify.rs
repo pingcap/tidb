@@ -48,12 +48,9 @@ pub fn binary_json_error(error: BinaryJSONError) -> EvalError {
         | BinaryJSONError::LoneSurrogate => EvalError::Json(JsonError::InvalidText),
         BinaryJSONError::InvalidPath => EvalError::Json(JsonError::InvalidPathMultipleSelection),
         // A plain Go error, which reaches the client as 1105 with its text.
-        BinaryJSONError::Unquote(message) => {
-            EvalError::Conversion(tidb_terror::TerrorError::compatible(
-                tidb_terror::TerrorCode::new(1105),
-                message,
-            ))
-        }
+        BinaryJSONError::Unquote(message) => EvalError::Conversion(
+            tidb_terror::TerrorError::compatible(tidb_terror::TerrorCode::new(1105), message),
+        ),
         BinaryJSONError::KeyTooLong => EvalError::Json(JsonError::ObjectKeyTooLong),
         BinaryJSONError::InvalidBinary => EvalError::Unsupported("binary JSON document"),
     }

@@ -477,7 +477,10 @@ mod tests {
 
     fn serialised() -> Serialised {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        Serialised(LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        Serialised(
+            LOCK.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     // Go `validator_test.go` reaches into unexported fields and calls

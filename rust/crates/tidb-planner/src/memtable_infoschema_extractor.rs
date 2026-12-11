@@ -193,10 +193,24 @@ impl InfoSchemaExtractorKind {
             Self::Sequence => &[SEQUENCE_SCHEMA, SEQUENCE_NAME],
             Self::Columns => &[TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME],
             Self::TiDBMViews => &[TABLE_SCHEMA, MVIEW_NAME, MVIEW_ID],
-            Self::TiDBMLogs => &[TABLE_SCHEMA, MLOG_NAME, MLOG_ID, BASE_TABLE_SCHEMA, BASE_TABLE_NAME, BASE_TABLE_ID],
-            Self::TiDBTableMViewDependencies => {
-                &[TABLE_SCHEMA, TABLE_NAME, TABLE_ID, MLOG_NAME, MLOG_ID, MVIEW_SCHEMA, MVIEW_NAME, MVIEW_ID]
-            }
+            Self::TiDBMLogs => &[
+                TABLE_SCHEMA,
+                MLOG_NAME,
+                MLOG_ID,
+                BASE_TABLE_SCHEMA,
+                BASE_TABLE_NAME,
+                BASE_TABLE_ID,
+            ],
+            Self::TiDBTableMViewDependencies => &[
+                TABLE_SCHEMA,
+                TABLE_NAME,
+                TABLE_ID,
+                MLOG_NAME,
+                MLOG_ID,
+                MVIEW_SCHEMA,
+                MVIEW_NAME,
+                MVIEW_ID,
+            ],
         }
     }
 }
@@ -310,9 +324,7 @@ impl InfoSchemaBaseExtractor {
             // leaves every predicate in place.
             let regs: Option<Vec<Regex>> = like_patterns
                 .iter()
-                .map(|pattern| {
-                    tidb_go_regexp::compile_with_flags(pattern, true, false, false).ok()
-                })
+                .map(|pattern| tidb_go_regexp::compile_with_flags(pattern, true, false, false).ok())
                 .collect();
             if let Some(regs) = regs {
                 remained = new_remained;

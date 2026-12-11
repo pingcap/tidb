@@ -129,7 +129,8 @@ pub fn new_del_rate_limiter() -> DefaultDelRateLimiter {
 }
 
 /// Go `globalDelRateLimiter`.
-pub static GLOBAL_DEL_RATE_LIMITER: LazyLock<DefaultDelRateLimiter> = LazyLock::new(new_del_rate_limiter);
+pub static GLOBAL_DEL_RATE_LIMITER: LazyLock<DefaultDelRateLimiter> =
+    LazyLock::new(new_del_rate_limiter);
 
 impl DelRateLimiter for DefaultDelRateLimiter {
     fn wait_del_token(&self, ctx: &Context) -> Result<()> {
@@ -143,7 +144,11 @@ impl DelRateLimiter for DefaultDelRateLimiter {
             return ctx.err().map_or(Ok(()), |err| Err(err.to_string()));
         }
 
-        let wait = self.limiter.lock().unwrap_or_else(std::sync::PoisonError::into_inner).reserve();
+        let wait = self
+            .limiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reserve();
         if wait.is_zero() {
             return Ok(());
         }
@@ -161,7 +166,10 @@ impl DelRateLimiter for DefaultDelRateLimiter {
 impl DefaultDelRateLimiter {
     /// Go `reset`.
     fn reset(&self) -> i64 {
-        let mut limiter = self.limiter.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut limiter = self
+            .limiter
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let new_limit = tidb_vardef::TTL_DELETE_RATE_LIMIT.load(Ordering::SeqCst);
         if new_limit != self.limit.load(Ordering::SeqCst) {
             self.limit.store(new_limit, Ordering::SeqCst);
@@ -257,11 +265,17 @@ impl TtlDeleteTask {
             if let Some(mut err) = err {
                 DELETE_ERROR_DURATION.observe(sql_interval.as_secs_f64());
                 // Go calls it after the warning; the warning takes the error.
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ttl/ttlworker/getTTLDeleteError", &mut err);
+                tidb_failpoint::inject_call(
+                    "github.com/pingcap/tidb/pkg/ttl/ttlworker/getTTLDeleteError",
+                    &mut err,
+                );
                 let mut fields = self.task_log_fields();
                 fields.push(field("error", err));
                 fields.push(field("SQL", sql));
-                fields.push(tidb_log::Field::new("needRetry", tidb_log::Value::Bool(need_retry)));
+                fields.push(tidb_log::Field::new(
+                    "needRetry",
+                    tidb_log::Value::Bool(need_retry),
+                ));
                 bg_logger().warn("delete SQL in TTL failed", &fields);
 
                 if need_retry {
@@ -349,7 +363,10 @@ impl TtlDelRetryBuffer {
 
     /// Go `DoRetry`: retries the due items, and answers how long until the
     /// next is due.
-    pub fn do_retry(&mut self, mut do_fn: impl FnMut(&TtlDelRetryItem) -> Vec<Vec<Datum>>) -> Duration {
+    pub fn do_retry(
+        &mut self,
+        mut do_fn: impl FnMut(&TtlDelRetryItem) -> Vec<Vec<Datum>>,
+    ) -> Duration {
         let l = self.list.len();
         // When `retryInterval==0`, to avoid the infinite retries, limit the max loop to the buffer length.
         // It means one item only has one chance to retry in one `DoRetry` invoking.
@@ -386,7 +403,12 @@ impl TtlDelRetryBuffer {
     }
 
     /// Go `recordRetryItem`.
-    fn record_retry_item(&mut self, task: &TtlDeleteTask, retry_rows: Vec<Vec<Datum>>, retry_cnt: usize) -> bool {
+    fn record_retry_item(
+        &mut self,
+        task: &TtlDeleteTask,
+        retry_rows: Vec<Vec<Datum>>,
+        retry_cnt: usize,
+    ) -> bool {
         if retry_rows.is_empty() {
             return false;
         }
@@ -395,7 +417,10 @@ impl TtlDelRetryBuffer {
             let mut fields = task.task_log_fields();
             fields.push(int_field("rowCnt", retry_rows.len() as i64));
             fields.push(int_field("retryCnt", retry_cnt as i64));
-            bg_logger().warn("discard TTL rows that has failed more than maxRetry times", &fields);
+            bg_logger().warn(
+                "discard TTL rows that has failed more than maxRetry times",
+                &fields,
+            );
             task.statistics.inc_error_rows(retry_rows.len());
             return false;
         }
@@ -426,7 +451,10 @@ pub struct TtlDeleteWorker {
 }
 
 /// Go `newDeleteWorker`.
-pub fn new_delete_worker(del_ch: Receiver<TtlDeleteTask>, sess_pool: Arc<dyn SessionPool>) -> Arc<TtlDeleteWorker> {
+pub fn new_delete_worker(
+    del_ch: Receiver<TtlDeleteTask>,
+    sess_pool: Arc<dyn SessionPool>,
+) -> Arc<TtlDeleteWorker> {
     let base = BaseWorker::new(());
     let loop_base = Arc::downgrade(&base);
     base.set_loop(Box::new(move || {
@@ -449,7 +477,14 @@ fn delete_worker_loop(
     tracer.enter_phase(PHASE_OTHER);
     let mut retry_buffer = new_ttl_del_retry_buffer();
     let result = with_session(sess_pool, &mut |se| {
-        loop_with_session(base, tracer, del_ch, &mut retry_buffer, &*GLOBAL_DEL_RATE_LIMITER, se)
+        loop_with_session(
+            base,
+            tracer,
+            del_ch,
+            &mut retry_buffer,
+            &*GLOBAL_DEL_RATE_LIMITER,
+            se,
+        )
     });
     tracer.end_phase();
     bg_logger().info("ttlDeleteWorker loop exited.", &[]);
@@ -499,7 +534,8 @@ where
             "try to delete TTL rows in del worker buffer immediately because the worker is going to stop",
             &[int_field("bufferLen", retry_buffer.len() as i64)],
         );
-        let (retry_ctx, cancel) = Context::with_timeout(&Context::background(), Duration::from_secs(10));
+        let (retry_ctx, cancel) =
+            Context::with_timeout(&Context::background(), Duration::from_secs(10));
         retry_buffer.set_retry_interval(Duration::ZERO);
         retry_buffer.do_retry(|item| item.task.do_delete(&retry_ctx, tracer, limiter, se));
         cancel.cancel();
@@ -540,7 +576,11 @@ impl Worker for TtlDeleteWorker {
         self.base.error()
     }
 
-    fn wait_stopped(&self, ctx: &Context, timeout: Duration) -> std::result::Result<(), tidb_ttl_client::CtxError> {
+    fn wait_stopped(
+        &self,
+        ctx: &Context,
+        timeout: Duration,
+    ) -> std::result::Result<(), tidb_ttl_client::CtxError> {
         self.base.wait_stopped(ctx, timeout)
     }
 }

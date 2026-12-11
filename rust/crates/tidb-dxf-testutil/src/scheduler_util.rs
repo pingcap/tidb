@@ -57,7 +57,12 @@ impl StepInfo {
     /// A step of `subtask_cnt` subtasks and no error.
     #[must_use]
     pub fn new(step: Step, subtask_cnt: usize) -> Self {
-        Self { step, err: None, err_repeat_count: 0, subtask_cnt }
+        Self {
+            step,
+            err: None,
+            err_repeat_count: 0,
+            subtask_cnt,
+        }
     }
 }
 
@@ -66,7 +71,10 @@ impl StepInfo {
 pub fn get_mock_basic_scheduler_ext(ctrl: &Arc<Controller>) -> Arc<MockSchedulerExtension> {
     get_mock_scheduler_ext(
         ctrl,
-        SchedulerInfo { all_error_retryable: true, step_infos: vec![StepInfo::new(STEP_ONE, 3), StepInfo::new(STEP_TWO, 1)] },
+        SchedulerInfo {
+            all_error_retryable: true,
+            step_infos: vec![StepInfo::new(STEP_ONE, 3), StepInfo::new(STEP_TWO, 1)],
+        },
     )
 }
 
@@ -75,7 +83,10 @@ pub fn get_mock_basic_scheduler_ext(ctrl: &Arc<Controller>) -> Arc<MockScheduler
 /// # Panics
 /// `scheduler_info` has no step.
 #[must_use]
-pub fn get_mock_scheduler_ext(ctrl: &Arc<Controller>, scheduler_info: SchedulerInfo) -> Arc<MockSchedulerExtension> {
+pub fn get_mock_scheduler_ext(
+    ctrl: &Arc<Controller>,
+    scheduler_info: SchedulerInfo,
+) -> Arc<MockSchedulerExtension> {
     let step_infos = scheduler_info.step_infos;
     assert!(!step_infos.is_empty(), "stepInfos should not be empty");
     let mut step_transition = HashMap::with_capacity(step_infos.len() + 1);
@@ -90,14 +101,26 @@ pub fn get_mock_scheduler_ext(ctrl: &Arc<Controller>, scheduler_info: SchedulerI
 
     let mock_scheduler = MockSchedulerExtension::new(ctrl);
     mock_scheduler.ret_times("OnTick", Times::Any, ());
-    mock_scheduler.ret_times("GetEligibleInstances", Times::Any, Ok::<Vec<String>, SchedulerError>(Vec::new()));
-    mock_scheduler.ret_times("IsRetryableErr", Times::Any, scheduler_info.all_error_retryable);
+    mock_scheduler.ret_times(
+        "GetEligibleInstances",
+        Times::Any,
+        Ok::<Vec<String>, SchedulerError>(Vec::new()),
+    );
+    mock_scheduler.ret_times(
+        "IsRetryableErr",
+        Times::Any,
+        scheduler_info.all_error_retryable,
+    );
     mock_scheduler.expect("GetNextStep", Times::Any, move |input| {
-        step_transition[&input.downcast_ref::<TaskBase>().expect("GetNextStep gets the task").step]
+        step_transition[&input
+            .downcast_ref::<TaskBase>()
+            .expect("GetNextStep gets the task")
+            .step]
     });
     mock_scheduler.expect("OnNextSubtasksBatch", Times::Any, move |input| {
-        let (_, _, next_step) =
-            input.downcast_ref::<(Mutex<Task>, usize, Step)>().expect("OnNextSubtasksBatch gets (task, node count, step)");
+        let (_, _, next_step) = input
+            .downcast_ref::<(Mutex<Task>, usize, Step)>()
+            .expect("OnNextSubtasksBatch gets (task, node count, step)");
         // Go reads a copy of the map's value, so the call count it bumps never
         // reaches the map: a step with an error fails every call.
         let Some(step_info) = step_info_map.get(next_step).cloned() else {
@@ -105,13 +128,23 @@ pub fn get_mock_scheduler_ext(ctrl: &Arc<Controller>, scheduler_info: SchedulerI
         };
         let call_count = 0;
         if call_count < step_info.err_repeat_count {
-            return Err(step_info.err.clone().expect("a step that fails has an error"));
+            return Err(step_info
+                .err
+                .clone()
+                .expect("a step that fails has an error"));
         }
-        Ok((0..step_info.subtask_cnt).map(|i| format!("subtask-{i}").into_bytes()).collect())
+        Ok((0..step_info.subtask_cnt)
+            .map(|i| format!("subtask-{i}").into_bytes())
+            .collect())
     });
     mock_scheduler.expect("ModifyMeta", Times::Any, |input| {
-        let (_, modifies) = input.downcast_ref::<(Vec<u8>, Vec<Modification>)>().expect("ModifyMeta gets (meta, modifies)");
-        let parts: Vec<String> = modifies.iter().map(|m| format!("{}={}", m.tp, m.to)).collect();
+        let (_, modifies) = input
+            .downcast_ref::<(Vec<u8>, Vec<Modification>)>()
+            .expect("ModifyMeta gets (meta, modifies)");
+        let parts: Vec<String> = modifies
+            .iter()
+            .map(|m| format!("{}={}", m.tp, m.to))
+            .collect();
         Ok::<Vec<u8>, SchedulerError>(parts.join(",").into_bytes())
     });
 
@@ -124,13 +157,18 @@ pub fn get_mock_scheduler_ext(ctrl: &Arc<Controller>, scheduler_info: SchedulerI
 pub fn get_mock_ha_test_scheduler_ext(ctrl: &Arc<Controller>) -> Arc<MockSchedulerExtension> {
     get_mock_scheduler_ext(
         ctrl,
-        SchedulerInfo { all_error_retryable: true, step_infos: vec![StepInfo::new(STEP_ONE, 10), StepInfo::new(STEP_TWO, 5)] },
+        SchedulerInfo {
+            all_error_retryable: true,
+            step_infos: vec![StepInfo::new(STEP_ONE, 10), StepInfo::new(STEP_TWO, 5)],
+        },
     )
 }
 
 /// Go `GetPlanNotRetryableErrSchedulerExt`.
 #[must_use]
-pub fn get_plan_not_retryable_err_scheduler_ext(ctrl: &Arc<Controller>) -> Arc<MockSchedulerExtension> {
+pub fn get_plan_not_retryable_err_scheduler_ext(
+    ctrl: &Arc<Controller>,
+) -> Arc<MockSchedulerExtension> {
     get_mock_scheduler_ext(
         ctrl,
         SchedulerInfo {
@@ -147,14 +185,21 @@ pub fn get_plan_not_retryable_err_scheduler_ext(ctrl: &Arc<Controller>) -> Arc<M
 
 /// Go `GetStepTwoPlanNotRetryableErrSchedulerExt`.
 #[must_use]
-pub fn get_step_two_plan_not_retryable_err_scheduler_ext(ctrl: &Arc<Controller>) -> Arc<MockSchedulerExtension> {
+pub fn get_step_two_plan_not_retryable_err_scheduler_ext(
+    ctrl: &Arc<Controller>,
+) -> Arc<MockSchedulerExtension> {
     get_mock_scheduler_ext(
         ctrl,
         SchedulerInfo {
             all_error_retryable: false,
             step_infos: vec![
                 StepInfo::new(STEP_ONE, 10),
-                StepInfo { step: STEP_TWO, err: Some(err("not retryable err")), err_repeat_count: i64::MAX, subtask_cnt: 0 },
+                StepInfo {
+                    step: STEP_TWO,
+                    err: Some(err("not retryable err")),
+                    err_repeat_count: i64::MAX,
+                    subtask_cnt: 0,
+                },
             ],
         },
     )
@@ -162,13 +207,22 @@ pub fn get_step_two_plan_not_retryable_err_scheduler_ext(ctrl: &Arc<Controller>)
 
 /// Go `GetPlanErrSchedulerExt`.
 #[must_use]
-pub fn get_plan_err_scheduler_ext(ctrl: &Arc<Controller>, test_context: &Arc<TestContext>) -> Arc<MockSchedulerExtension> {
+pub fn get_plan_err_scheduler_ext(
+    ctrl: &Arc<Controller>,
+    test_context: &Arc<TestContext>,
+) -> Arc<MockSchedulerExtension> {
     let mock_scheduler = MockSchedulerExtension::new(ctrl);
     mock_scheduler.ret_times("OnTick", Times::Any, ());
-    mock_scheduler.ret_times("GetEligibleInstances", Times::Any, Ok::<Vec<String>, SchedulerError>(Vec::new()));
+    mock_scheduler.ret_times(
+        "GetEligibleInstances",
+        Times::Any,
+        Ok::<Vec<String>, SchedulerError>(Vec::new()),
+    );
     mock_scheduler.ret_times("IsRetryableErr", Times::Any, true);
     mock_scheduler.expect("GetNextStep", Times::Any, |input| {
-        let task = input.downcast_ref::<TaskBase>().expect("GetNextStep gets the task");
+        let task = input
+            .downcast_ref::<TaskBase>()
+            .expect("GetNextStep gets the task");
         if task.step == STEP_INIT {
             STEP_ONE
         } else if task.step == STEP_ONE {
@@ -179,8 +233,9 @@ pub fn get_plan_err_scheduler_ext(ctrl: &Arc<Controller>, test_context: &Arc<Tes
     });
     let test_context = Arc::clone(test_context);
     mock_scheduler.expect("OnNextSubtasksBatch", Times::Any, move |input| {
-        let (task, _, _) =
-            input.downcast_ref::<(Mutex<Task>, usize, Step)>().expect("OnNextSubtasksBatch gets (task, node count, step)");
+        let (task, _, _) = input
+            .downcast_ref::<(Mutex<Task>, usize, Step)>()
+            .expect("OnNextSubtasksBatch gets (task, node count, step)");
         let step = task.lock().unwrap().base.step;
         if step == STEP_INIT {
             let mut call_time = test_context.call_time.lock().unwrap();
@@ -188,7 +243,11 @@ pub fn get_plan_err_scheduler_ext(ctrl: &Arc<Controller>, test_context: &Arc<Tes
                 *call_time += 1;
                 return Err(err("retryable err"));
             }
-            return Ok(vec![b"task1".to_vec(), b"task2".to_vec(), b"task3".to_vec()]);
+            return Ok(vec![
+                b"task1".to_vec(),
+                b"task2".to_vec(),
+                b"task3".to_vec(),
+            ]);
         }
         if step == STEP_ONE {
             return Ok(vec![b"task4".to_vec()]);
@@ -197,7 +256,9 @@ pub fn get_plan_err_scheduler_ext(ctrl: &Arc<Controller>, test_context: &Arc<Tes
     });
 
     // gomock.InOrder
-    mock_scheduler.expect("OnDone", ONCE, |_| Err::<(), SchedulerError>(err("not retryable err")));
+    mock_scheduler.expect("OnDone", ONCE, |_| {
+        Err::<(), SchedulerError>(err("not retryable err"))
+    });
     mock_scheduler.ret_times("OnDone", Times::Any, Ok::<(), SchedulerError>(()));
     mock_scheduler
 }
@@ -205,5 +266,11 @@ pub fn get_plan_err_scheduler_ext(ctrl: &Arc<Controller>, test_context: &Arc<Tes
 /// Go `GetMockRollbackSchedulerExt`.
 #[must_use]
 pub fn get_mock_rollback_scheduler_ext(ctrl: &Arc<Controller>) -> Arc<MockSchedulerExtension> {
-    get_mock_scheduler_ext(ctrl, SchedulerInfo { all_error_retryable: true, step_infos: vec![StepInfo::new(STEP_ONE, 3)] })
+    get_mock_scheduler_ext(
+        ctrl,
+        SchedulerInfo {
+            all_error_retryable: true,
+            step_infos: vec![StepInfo::new(STEP_ONE, 3)],
+        },
+    )
 }

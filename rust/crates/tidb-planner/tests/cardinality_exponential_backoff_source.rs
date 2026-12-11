@@ -27,7 +27,14 @@
 use tidb_planner_cardinality::apply_exponential_backoff;
 
 /// Go `exponential_test.go:26 testExponentialBackoffHelper`.
-fn check(name: &'static str, values: &[f64], lower: f64, upper: f64, expected: f64, tolerance: f64) {
+fn check(
+    name: &'static str,
+    values: &[f64],
+    lower: f64,
+    upper: f64,
+    expected: f64,
+    tolerance: f64,
+) {
     let result = apply_exponential_backoff(values, lower, upper);
     assert!(
         (result - expected).abs() <= tolerance,
@@ -73,7 +80,14 @@ fn apply_exponential_backoff_ndv_selectivity_and_bounds_cases() {
 
     // Four values (max limit): previous * sqrt(sqrt(sqrt(10))).
     let expected_four = expected_three * 10_f64.sqrt().sqrt().sqrt();
-    check("Four NDVs", &[1000.0, 500.0, 100.0, 10.0], 10.0, 100000.0, expected_four, 0.1);
+    check(
+        "Four NDVs",
+        &[1000.0, 500.0, 100.0, 10.0],
+        10.0,
+        100000.0,
+        expected_four,
+        0.1,
+    );
 
     // Five values are capped at MaxExponentialBackoffCols=4, so the fifth is
     // ignored and the expectation equals the four-value case.
@@ -89,7 +103,14 @@ fn apply_exponential_backoff_ndv_selectivity_and_bounds_cases() {
     // Go subtest "Selectivity Cases" (exponential_test.go:64-84).
     check("Single selectivity", &[0.1], 0.001, 1.0, 0.1, 0.001);
     let sel_two = 0.01 * 0.02_f64.sqrt();
-    check("Two selectivities", &[0.01, 0.02], 0.001, 1.0, sel_two, 0.001);
+    check(
+        "Two selectivities",
+        &[0.01, 0.02],
+        0.001,
+        1.0,
+        sel_two,
+        0.001,
+    );
     let sel_three = sel_two * 0.05_f64.sqrt().sqrt();
     check(
         "Three selectivities",
@@ -111,7 +132,14 @@ fn apply_exponential_backoff_ndv_selectivity_and_bounds_cases() {
 
     // Go subtest "Bounds Enforcement" (exponential_test.go:87-99).
     // A product below the lower bound is clamped up to it.
-    check("Below lower bound", &[0.001, 0.000_5], 0.01, 1.0, 0.01, 0.001);
+    check(
+        "Below lower bound",
+        &[0.001, 0.000_5],
+        0.01,
+        1.0,
+        0.01,
+        0.001,
+    );
     // A product above the upper bound is clamped down to it.
     check("Above upper bound", &[100.0, 50.0], 1.0, 10.0, 10.0, 0.1);
     // Empty input returns the lower bound.

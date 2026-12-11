@@ -49,7 +49,8 @@ pub(crate) type KsRuntime = Arc<dyn KsRuntimeHandle<dyn SessionContext>>;
 
 /// Go `KeyspaceActiveJobsHandler.acquireRuntime`: a test's replacement for
 /// the domain's runtime acquisition.
-pub(crate) type AcquireRuntime<'a> = dyn Fn(&Context, &str, &str) -> Result<KsRuntime, String> + Send + Sync + 'a;
+pub(crate) type AcquireRuntime<'a> =
+    dyn Fn(&Context, &str, &str) -> Result<KsRuntime, String> + Send + Sync + 'a;
 
 /// Go `KeyspaceActiveJobsHandler`: counts DDL jobs in the queue and active
 /// IMPORT INTO jobs in user keyspaces.
@@ -69,7 +70,11 @@ pub(crate) struct Answer {
 impl Answer {
     /// Go `handler.WriteErrorWithCode`: the error's text as the body.
     fn error(code: u16, message: impl Into<String>) -> Self {
-        Self { code, json: false, body: message.into() }
+        Self {
+            code,
+            json: false,
+            body: message.into(),
+        }
     }
 }
 
@@ -98,8 +103,15 @@ pub(crate) fn serve(
                 .expect("method not allowed response"),
         );
     }
-    let handler = KeyspaceActiveJobsHandler { domain: Some(domain), acquire_runtime: None };
-    Some(into_response(handler.serve_http("POST", request_body(request), request_context)))
+    let handler = KeyspaceActiveJobsHandler {
+        domain: Some(domain),
+        acquire_runtime: None,
+    };
+    Some(into_response(handler.serve_http(
+        "POST",
+        request_body(request),
+        request_context,
+    )))
 }
 
 fn request_body(request: &str) -> &str {
@@ -110,8 +122,14 @@ fn into_response(answer: Answer) -> axum::response::Response {
     let builder = axum::http::Response::builder()
         .status(answer.code)
         .header("Cache-Control", "no-store");
-    let builder = if answer.json { builder.header("Content-Type", "application/json") } else { builder };
-    builder.body(axum::body::Body::from(answer.body)).expect("active jobs response")
+    let builder = if answer.json {
+        builder.header("Content-Type", "application/json")
+    } else {
+        builder
+    };
+    builder
+        .body(axum::body::Body::from(answer.body))
+        .expect("active jobs response")
 }
 
 /// The request Go decodes, `struct { Keyspaces []string; Concurrency int }`,
@@ -129,7 +147,12 @@ fn decode_input(body: &str) -> Result<ActiveJobsInput, String> {
     let object = match value {
         serde_json::Value::Null => return Ok(input),
         serde_json::Value::Object(object) => object,
-        other => return Err(format!("json: cannot unmarshal {} into Go value of type struct", json_kind(&other))),
+        other => {
+            return Err(format!(
+                "json: cannot unmarshal {} into Go value of type struct",
+                json_kind(&other)
+            ))
+        }
     };
     for (key, value) in object {
         if key.eq_ignore_ascii_case("keyspaces") {
@@ -227,7 +250,10 @@ impl KeyspaceActiveJobsHandler<'_> {
         }
         let mut names: Vec<String> = Vec::with_capacity(input.keyspaces.len());
         for (i, ks) in input.keyspaces.into_iter().enumerate() {
-            if ks.is_empty() || ks == tidb_keyspace::SYSTEM || tidb_naming::check_keyspace_name(&ks).is_err() {
+            if ks.is_empty()
+                || ks == tidb_keyspace::SYSTEM
+                || tidb_naming::check_keyspace_name(&ks).is_err()
+            {
                 return Answer::error(400, format!("invalid user keyspace at index {i}"));
             }
             if !names.contains(&ks) {
@@ -241,7 +267,9 @@ impl KeyspaceActiveJobsHandler<'_> {
             return Answer::error(429, "another active-jobs request is in progress");
         }
         let admission = Admission;
-        let cpus = i64::try_from(tidb_cpu::get_cpu_count()).unwrap_or(i64::MAX).max(1);
+        let cpus = i64::try_from(tidb_cpu::get_cpu_count())
+            .unwrap_or(i64::MAX)
+            .max(1);
         let concurrency = input
             .concurrency
             .max(1)
@@ -260,7 +288,9 @@ impl KeyspaceActiveJobsHandler<'_> {
                         return;
                     }
                     let outcome = self.count_keyspace(&ctx, &names[i]);
-                    *outcomes[i].lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
+                    *outcomes[i]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
                 });
             }
         });
@@ -270,10 +300,20 @@ impl KeyspaceActiveJobsHandler<'_> {
             .into_iter()
             .zip(outcomes)
             .map(|(keyspace, outcome)| {
-                let outcome = outcome.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let outcome = outcome
+                    .into_inner()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match outcome.expect("every keyspace is checked") {
-                    Ok(counts) => KeyspaceJobResult { keyspace, counts: Some(counts), error: String::new() },
-                    Err(error) => KeyspaceJobResult { keyspace, counts: None, error },
+                    Ok(counts) => KeyspaceJobResult {
+                        keyspace,
+                        counts: Some(counts),
+                        error: String::new(),
+                    },
+                    Err(error) => KeyspaceJobResult {
+                        keyspace,
+                        counts: None,
+                        error,
+                    },
                 }
             })
             .collect();
@@ -282,7 +322,11 @@ impl KeyspaceActiveJobsHandler<'_> {
             keyspaces: Vec<KeyspaceJobResult>,
         }
         let compact = tidb_stringutil::go_json_marshal(&Out { keyspaces: results });
-        Answer { code: 200, json: true, body: crate::http_status::write_data(&compact) }
+        Answer {
+            code: 200,
+            json: true,
+            body: crate::http_status::write_data(&compact),
+        }
     }
 
     /// Go `KeyspaceActiveJobsHandler.countKeyspace`.
@@ -335,13 +379,23 @@ pub(crate) fn count_active_keyspace_jobs(
         se,
         "select count(1) from mysql.tidb_import_jobs where status in ('pending', 'running')",
     )?;
-    Ok(KeyspaceJobCounts { ddl_jobs, import_jobs })
+    Ok(KeyspaceJobCounts {
+        ddl_jobs,
+        import_jobs,
+    })
 }
 
 /// Go `queryJobCount`: the first column of the first row.
-fn query_job_count(ctx: &Context, se: &dyn SessionContext, query: &str) -> Result<i64, tidb_dxf_storage::StorageError> {
+fn query_job_count(
+    ctx: &Context,
+    se: &dyn SessionContext,
+    query: &str,
+) -> Result<i64, tidb_dxf_storage::StorageError> {
     let rows = tidb_dxf_storage::exec_sql(ctx, se, query, &[])?;
-    Ok(rows.first().and_then(|row| row.first()).map_or(0, tidb_datatype::Datum::get_int64))
+    Ok(rows
+        .first()
+        .and_then(|row| row.first())
+        .map_or(0, tidb_datatype::Datum::get_int64))
 }
 
 #[cfg(test)]

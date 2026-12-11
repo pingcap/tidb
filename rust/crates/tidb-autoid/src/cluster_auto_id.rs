@@ -61,11 +61,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::AutoIdCall;
-use crate::{advance, calc_needed_batch_size, AllocatorRuntimeStats, AutoIdStore, AutoIdStoreError};
+use crate::{
+    advance, calc_needed_batch_size, AllocatorRuntimeStats, AutoIdStore, AutoIdStoreError,
+};
+use tidb_kv::kv_storage::Storage;
 use tidb_meta::{key, value};
 use tidb_model::table_info::TableInfo;
-use tidb_kv::kv_storage::Storage;
-
 
 /// How many times a reservation re-reads after losing a prewrite race.
 ///
@@ -467,7 +468,9 @@ fn stopped(call: &AutoIdCall) -> Result<(), AutoIdServiceError> {
     match call.cancellation().err() {
         None => Ok(()),
         Some(tidb_gocontext::CtxError::Canceled) => Err(AutoIdServiceError::Cancelled),
-        Some(tidb_gocontext::CtxError::DeadlineExceeded) => Err(AutoIdServiceError::DeadlineExceeded),
+        Some(tidb_gocontext::CtxError::DeadlineExceeded) => {
+            Err(AutoIdServiceError::DeadlineExceeded)
+        }
     }
 }
 
@@ -490,12 +493,7 @@ impl<C: AutoIdServiceRpc + ?Sized> crate::AutoIdService for SinglePointAlloc<C> 
             .map(|(min, max)| (min as u64, max as u64))
             .map_err(|e| AutoIdStoreError(e.to_string()))
     }
-    fn rebase(
-        &self,
-        call: &AutoIdCall,
-        base: u64,
-        force: bool,
-    ) -> Result<(), AutoIdStoreError> {
+    fn rebase(&self, call: &AutoIdCall, base: u64, force: bool) -> Result<(), AutoIdStoreError> {
         self.rebase(call, base as i64, force)
             .map_err(|e| AutoIdStoreError(e.to_string()))
     }
@@ -560,12 +558,7 @@ impl std::fmt::Debug for ClusterAutoIdStore {
 impl ClusterAutoIdStore {
     /// The counter for `table` in database `db_id`.
     #[must_use]
-    pub fn new(
-        opener: Arc<dyn Storage>,
-        db_id: i64,
-        table: &TableInfo,
-        timeout: Duration,
-    ) -> Self {
+    pub fn new(opener: Arc<dyn Storage>, db_id: i64, table: &TableInfo, timeout: Duration) -> Self {
         Self::over_key(opener, auto_id_key_for(db_id, table), timeout)
     }
 
@@ -580,11 +573,7 @@ impl ClusterAutoIdStore {
         Self::over_key(opener, auto_random_id_key_for(db_id, table), timeout)
     }
 
-    pub fn over_key(
-        opener: Arc<dyn Storage>,
-        counter_key: Vec<u8>,
-        timeout: Duration,
-    ) -> Self {
+    pub fn over_key(opener: Arc<dyn Storage>, counter_key: Vec<u8>, timeout: Duration) -> Self {
         ClusterAutoIdStore {
             opener,
             counter_key,
@@ -607,7 +596,10 @@ impl ClusterAutoIdStore {
     /// # Errors
     ///
     /// The read, the commit, or too many conflicts.
-    pub fn run_in_new_txn<T>(&self, decide: impl Fn(i64) -> (Option<i64>, T)) -> Result<T, AutoIdStoreError> {
+    pub fn run_in_new_txn<T>(
+        &self,
+        decide: impl Fn(i64) -> (Option<i64>, T),
+    ) -> Result<T, AutoIdStoreError> {
         self.transact(|stored| {
             let (next, outcome) = decide(stored as i64);
             (next.map(|next| next as u64), outcome)
@@ -646,7 +638,10 @@ impl ClusterAutoIdStore {
         let commit_details = stats.map(|_| tikv_client::util::SharedCommitDetails::default());
         let result = self.transact_attempts(region, stats, commit_details.as_ref(), decide);
         if let (Some(stats), Some(slot)) = (stats, commit_details) {
-            let detail = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            let detail = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
             stats.merge_commit_detail(detail.as_ref());
         }
         result
@@ -686,7 +681,11 @@ impl ClusterAutoIdStore {
                 transaction
                     .get(
                         &self.counter_key,
-                        &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0,
+                        &tidb_gocontext::Context::with_timeout(
+                            &tidb_gocontext::Context::background(),
+                            self.timeout,
+                        )
+                        .0,
                     )
                     .map_err(|error| store_error("read", &snapshot_read_error(error)))?
             };
@@ -708,7 +707,10 @@ impl ClusterAutoIdStore {
             };
             // Go `HSet` of the counter field.
             transaction
-                .set(self.counter_key.clone(), value::encode_int_value(new_value as i64))
+                .set(
+                    self.counter_key.clone(),
+                    value::encode_int_value(new_value as i64),
+                )
                 .map_err(|error| store_error("encode", &error))?;
             match transaction.commit(&call) {
                 Ok(_) => return Ok(outcome),
@@ -897,13 +899,28 @@ mod tests {
     fn run_in_new_txn_retries_only_txn_retryable_commit_errors() {
         use crate::scripted_store::{not_retryable, write_conflict, ScriptedStore};
         let store = ScriptedStore::new([write_conflict(), Ok(())]);
-        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
-        assert_eq!(counter.run_in_new_txn(|stored| (Some(stored + 1), stored)).unwrap(), 0);
+        let counter = ClusterAutoIdStore::over_key(
+            store.storage(),
+            b"counter".to_vec(),
+            Duration::from_secs(1),
+        );
+        assert_eq!(
+            counter
+                .run_in_new_txn(|stored| (Some(stored + 1), stored))
+                .unwrap(),
+            0
+        );
         assert_eq!(store.begun(), 2);
 
         let store = ScriptedStore::new([not_retryable()]);
-        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
-        let error = counter.run_in_new_txn(|stored| (Some(stored + 1), stored)).unwrap_err();
+        let counter = ClusterAutoIdStore::over_key(
+            store.storage(),
+            b"counter".to_vec(),
+            Duration::from_secs(1),
+        );
+        let error = counter
+            .run_in_new_txn(|stored| (Some(stored + 1), stored))
+            .unwrap_err();
         assert!(error.to_string().contains("scripted failure"), "{error}");
         assert_eq!(store.begun(), 1);
     }
@@ -914,14 +931,30 @@ mod tests {
     fn run_in_new_txn_answers_the_last_error_after_max_retry_cnt() {
         use crate::scripted_store::{write_conflict, ScriptedStore};
         let store = ScriptedStore::new((0..MAX_RESERVE_RETRIES).map(|_| write_conflict()));
-        let counter = ClusterAutoIdStore::over_key(store.storage(), b"counter".to_vec(), Duration::from_secs(1));
+        let counter = ClusterAutoIdStore::over_key(
+            store.storage(),
+            b"counter".to_vec(),
+            Duration::from_secs(1),
+        );
         let started = std::time::Instant::now();
-        let error = counter.run_in_new_txn(|stored| (Some(stored + 1), stored)).unwrap_err();
+        let error = counter
+            .run_in_new_txn(|stored| (Some(stored + 1), stored))
+            .unwrap_err();
         assert_eq!(store.begun(), MAX_RESERVE_RETRIES);
-        assert!(!error.to_string().contains("could not be reserved"), "{error}");
-        assert!(error.to_string().contains("Write conflict, scripted"), "{error}");
+        assert!(
+            !error.to_string().contains("could not be reserved"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("Write conflict, scripted"),
+            "{error}"
+        );
         // 99 sleeps drawn from [0, min(100, 2^i)) ms average about 4.6 s.
-        assert!(started.elapsed() >= Duration::from_millis(500), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
     }
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
@@ -1027,7 +1060,10 @@ mod tests {
     }
 
     fn canceled_call() -> AutoIdCall {
-        let call = AutoIdCall::new(Duration::from_secs(1), &tidb_gocontext::Context::background());
+        let call = AutoIdCall::new(
+            Duration::from_secs(1),
+            &tidb_gocontext::Context::background(),
+        );
         call.cancel();
         call
     }
@@ -1086,7 +1122,10 @@ mod tests {
             get_auto_id_service_leader_etcd_path(u32::MAX),
             AUTO_ID_LEADER_PATH
         );
-        assert_eq!(get_auto_id_service_leader_etcd_path(1), "/tidb/autoid/leader");
+        assert_eq!(
+            get_auto_id_service_leader_etcd_path(1),
+            "/tidb/autoid/leader"
+        );
     }
 
     /// Source:
@@ -1149,7 +1188,10 @@ mod tests {
             rebase_responses: Mutex::new(VecDeque::from([Ok(()), Ok(())])),
         });
         let allocator = SinglePointAlloc::new(Arc::clone(&client), 1, 9, false, 0);
-        let call = AutoIdCall::new(Duration::from_secs(1), &tidb_gocontext::Context::background());
+        let call = AutoIdCall::new(
+            Duration::from_secs(1),
+            &tidb_gocontext::Context::background(),
+        );
 
         allocator
             .transfer(&call, 2, 9)
@@ -1219,7 +1261,10 @@ mod tests {
             ])),
         });
         let allocator = SinglePointAlloc::new(Arc::clone(&client), 1, 9, false, 0);
-        let call = AutoIdCall::new(Duration::from_secs(1), &tidb_gocontext::Context::background());
+        let call = AutoIdCall::new(
+            Duration::from_secs(1),
+            &tidb_gocontext::Context::background(),
+        );
 
         assert_eq!(
             allocator.transfer(&call, 2, 9),
@@ -1251,7 +1296,10 @@ mod tests {
             alloc_calls: AtomicUsize::new(0),
         });
         let allocator = SinglePointAlloc::new(Arc::clone(&successful), 1, 1, false, 0);
-        let call = AutoIdCall::new(Duration::from_secs(5), &tidb_gocontext::Context::background());
+        let call = AutoIdCall::new(
+            Duration::from_secs(5),
+            &tidb_gocontext::Context::background(),
+        );
 
         assert_eq!(allocator.alloc(&call, 1, 1, 1), Ok((0, 7)));
         assert_eq!(allocator.alloc(&call, 1, 1, 1), Ok((1, 3)));
@@ -1351,7 +1399,8 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(10));
 
         backoff.reset();
-        let (scope, cancel_from_thread) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let (scope, cancel_from_thread) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let worker = thread::spawn(move || {
             thread::sleep(Duration::from_millis(5));
             cancel_from_thread.cancel();

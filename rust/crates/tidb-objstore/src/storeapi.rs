@@ -91,7 +91,12 @@ pub trait Storage: Send + Sync {
     /// Go `DeleteFile`.
     fn delete_file(&self, ctx: &Context, name: &str) -> Result<()>;
     /// Go `Open`.
-    fn open(&self, ctx: &Context, path: &str, option: Option<&ReaderOption>) -> Result<Box<dyn Reader>>;
+    fn open(
+        &self,
+        ctx: &Context,
+        path: &str,
+        option: Option<&ReaderOption>,
+    ) -> Result<Box<dyn Reader>>;
     /// Go `DeleteFiles`.
     fn delete_files(&self, ctx: &Context, names: &[String]) -> Result<()>;
     /// Go `WalkDir`: calls `f(path, size)` for every object, in key order.
@@ -104,7 +109,12 @@ pub trait Storage: Send + Sync {
     /// Go `URI`.
     fn uri(&self) -> String;
     /// Go `Create`.
-    fn create(&self, ctx: &Context, path: &str, option: Option<&WriterOption>) -> Result<Box<dyn Writer>>;
+    fn create(
+        &self,
+        ctx: &Context,
+        path: &str,
+        option: Option<&WriterOption>,
+    ) -> Result<Box<dyn Writer>>;
     /// Go `Rename`.
     fn rename(&self, ctx: &Context, old_file_name: &str, new_file_name: &str) -> Result<()>;
     /// Go `PresignFile`.
@@ -227,7 +237,10 @@ impl BucketPrefix {
     /// Go `NewBucketPrefix`.
     #[must_use]
     pub fn new(bucket: &str, prefix: &str) -> Self {
-        Self { bucket: bucket.to_owned(), prefix: Prefix::new(prefix) }
+        Self {
+            bucket: bucket.to_owned(),
+            prefix: Prefix::new(prefix),
+        }
     }
 
     /// Go `ObjectKey`.

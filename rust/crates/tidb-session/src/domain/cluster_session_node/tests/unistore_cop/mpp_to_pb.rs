@@ -24,7 +24,9 @@ use tidb_planner_core_operator_physicalop::to_pb::BuildPbContext;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_proto::tipb;
 
-fn find_reader(plan: &PhysicalPlan) -> Option<&tidb_planner_core_operator_physicalop::PhysicalTableReader> {
+fn find_reader(
+    plan: &PhysicalPlan,
+) -> Option<&tidb_planner_core_operator_physicalop::PhysicalTableReader> {
     if let PhysicalPlan::TableReader(reader) = plan {
         return Some(reader);
     }
@@ -32,7 +34,10 @@ fn find_reader(plan: &PhysicalPlan) -> Option<&tidb_planner_core_operator_physic
 }
 
 fn decode_hex(text: &str) -> Vec<u8> {
-    (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
 }
 
 /// Go's walk of the table plan: every `ExchangeSender`, parents first.
@@ -47,25 +52,57 @@ fn collect_senders<'a>(plan: &'a PhysicalPlan, senders: &mut Vec<&'a PhysicalPla
 
 fn executor_children(executor: &mut tipb::Executor) -> Vec<&mut tipb::Executor> {
     [
-        executor.exchange_sender.as_mut().and_then(|e| e.child.as_deref_mut()),
-        executor.selection.as_mut().and_then(|e| e.child.as_deref_mut()),
-        executor.projection.as_mut().and_then(|e| e.child.as_deref_mut()),
-        executor.aggregation.as_mut().and_then(|e| e.child.as_deref_mut()),
+        executor
+            .exchange_sender
+            .as_mut()
+            .and_then(|e| e.child.as_deref_mut()),
+        executor
+            .selection
+            .as_mut()
+            .and_then(|e| e.child.as_deref_mut()),
+        executor
+            .projection
+            .as_mut()
+            .and_then(|e| e.child.as_deref_mut()),
+        executor
+            .aggregation
+            .as_mut()
+            .and_then(|e| e.child.as_deref_mut()),
         executor.sort.as_mut().and_then(|e| e.child.as_deref_mut()),
-        executor.window.as_mut().and_then(|e| e.child.as_deref_mut()),
-        executor.expand.as_mut().and_then(|e| e.child.as_deref_mut()),
-        executor.expand2.as_mut().and_then(|e| e.child.as_deref_mut()),
+        executor
+            .window
+            .as_mut()
+            .and_then(|e| e.child.as_deref_mut()),
+        executor
+            .expand
+            .as_mut()
+            .and_then(|e| e.child.as_deref_mut()),
+        executor
+            .expand2
+            .as_mut()
+            .and_then(|e| e.child.as_deref_mut()),
     ]
     .into_iter()
     .flatten()
-    .chain(executor.join.as_mut().map_or(&mut [][..], |join| join.children.as_mut_slice()).iter_mut())
+    .chain(
+        executor
+            .join
+            .as_mut()
+            .map_or(&mut [][..], |join| join.children.as_mut_slice())
+            .iter_mut(),
+    )
     .collect()
 }
 
 /// Each scan's table id below `executor`, mapped from Go's catalog to this
 /// node's.
 fn set_table_ids(executor: &mut tipb::Executor, table_ids: &[(i64, i64)]) {
-    let ours = |go_id: Option<i64>| table_ids.iter().find(|(go, _)| Some(*go) == go_id).map(|(_, ours)| *ours);
+    let ours = |go_id: Option<i64>| {
+        table_ids
+            .iter()
+            .find(|(go, _)| Some(*go) == go_id)
+            .map(|(_, ours)| *ours)
+    };
     if let Some(scan) = executor.tbl_scan.as_mut() {
         scan.table_id = ours(scan.table_id);
     }
@@ -85,7 +122,10 @@ fn set_table_ids(executor: &mut tipb::Executor, table_ids: &[(i64, i64)]) {
 #[test]
 fn mpp_fragment_to_pb_is_gos_to_the_byte() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(431)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(431))
+        .expect("session opens");
     for sql in [
         "CREATE TABLE test.t (a int)",
         "ALTER TABLE test.t SET HYPO TIFLASH REPLICA 1",
@@ -108,11 +148,18 @@ fn mpp_fragment_to_pb_is_gos_to_the_byte() {
     // Go's probe catalog: t is 117, s is 119, p is 121; the join case was
     // recaptured in Go master (844818561a4 sends IsNullEq), whose catalog
     // numbers them 129, 131 and 133.
-    let (t, s, p) = (table_id(&mut session, "t"), table_id(&mut session, "s"), table_id(&mut session, "p"));
+    let (t, s, p) = (
+        table_id(&mut session, "t"),
+        table_id(&mut session, "s"),
+        table_id(&mut session, "p"),
+    );
     let table_ids = [(117, t), (119, s), (121, p), (129, t), (131, s), (133, p)];
     // Go's probe enables the 3-stage multi-distinct rewrite for its last case
     // (the grouping-set Expand); no other case has a multi-distinct aggregate.
-    rows(&mut session, "set @@tidb_opt_enable_three_stage_multi_distinct_agg=1");
+    rows(
+        &mut session,
+        "set @@tidb_opt_enable_three_stage_multi_distinct_agg=1",
+    );
 
     let cases: [(&str, &[&str]); 8] = [
         (
@@ -166,9 +213,15 @@ fn mpp_fragment_to_pb_is_gos_to_the_byte() {
     ];
     for (sql, go_hexes) in cases {
         rows(&mut session, sql);
-        let plan = session.published_plan().unwrap_or_else(|| panic!("{sql} publishes its plan"));
-        let reader = find_reader(&plan).unwrap_or_else(|| panic!("{sql} reads through a TableReader"));
-        let table_plan = reader.table_plan.as_deref().expect("the reader has a table plan");
+        let plan = session
+            .published_plan()
+            .unwrap_or_else(|| panic!("{sql} publishes its plan"));
+        let reader =
+            find_reader(&plan).unwrap_or_else(|| panic!("{sql} reads through a TableReader"));
+        let table_plan = reader
+            .table_plan
+            .as_deref()
+            .expect("the reader has a table plan");
         let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
         let ctx = BuildPbContext {
             expr_ctx: &eval_ctx,
@@ -187,8 +240,18 @@ fn mpp_fragment_to_pb_is_gos_to_the_byte() {
                 .unwrap_or_else(|err| panic!("{sql}: {err:?}"));
             let mut want = tipb::Executor::decode(decode_hex(go_hex).as_slice()).unwrap();
             set_table_ids(&mut want, &table_ids);
-            let hex = |executor: &tipb::Executor| executor.encode_to_vec().iter().map(|b| format!("{b:02x}")).collect::<String>();
-            assert_eq!(hex(&got), hex(&want), "{sql}\ngot:  {got:?}\nwant: {want:?}");
+            let hex = |executor: &tipb::Executor| {
+                executor
+                    .encode_to_vec()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            };
+            assert_eq!(
+                hex(&got),
+                hex(&want),
+                "{sql}\ngot:  {got:?}\nwant: {want:?}"
+            );
         }
     }
 }
@@ -201,8 +264,14 @@ fn mpp_fragment_to_pb_is_gos_to_the_byte() {
 #[test]
 fn mpp_aggregation_injects_gos_projection_below_the_aggregate() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(432)).expect("session opens");
-    for sql in ["CREATE TABLE test.t (a int)", "ALTER TABLE test.t SET HYPO TIFLASH REPLICA 1"] {
+    let mut session = stack
+        .factory
+        .open_session(session_context(432))
+        .expect("session opens");
+    for sql in [
+        "CREATE TABLE test.t (a int)",
+        "ALTER TABLE test.t SET HYPO TIFLASH REPLICA 1",
+    ] {
         session.node_conn().execute_write(sql).expect(sql);
     }
     rows(&mut session, "use test");
@@ -273,21 +342,30 @@ fn mpp_aggregation_injects_gos_projection_below_the_aggregate() {
         ),
     ];
     for (sql, want) in cases {
-        let got: Vec<String> = displayed(rows(&mut session, sql)).into_iter().map(|row| row.join("|")).collect();
+        let got: Vec<String> = displayed(rows(&mut session, sql))
+            .into_iter()
+            .map(|row| row.join("|"))
+            .collect();
         let want: Vec<String> = want.iter().map(|line| (*line).to_owned()).collect();
         assert_eq!(got, want, "{sql}");
     }
 
     // Go `injectProjBelowUnion`: an MPP union's child whose column differs
     // from the union's only in nullability gets a cast projection.
-    for sql in ["CREATE TABLE test.s (b bigint not null)", "ALTER TABLE test.s SET HYPO TIFLASH REPLICA 1"] {
+    for sql in [
+        "CREATE TABLE test.s (b bigint not null)",
+        "ALTER TABLE test.s SET HYPO TIFLASH REPLICA 1",
+    ] {
         session.node_conn().execute_write(sql).expect(sql);
     }
     rows(&mut session, "set @@tidb_enforce_mpp = 1");
     let sql = "explain select a from t union all select b from s";
     // Go's testkit prints `bigint(20)`; a tidb-server, whose
     // `deprecate-integer-display-length` defaults on, prints `bigint`.
-    let got: Vec<String> = displayed(rows(&mut session, sql)).into_iter().map(|row| row.join("|")).collect();
+    let got: Vec<String> = displayed(rows(&mut session, sql))
+        .into_iter()
+        .map(|row| row.join("|"))
+        .collect();
     let want: Vec<String> = [
         "TableReader_33|20000.00|root||MppVersion: 3, data:ExchangeSender_32",
         "└─ExchangeSender_32|20000.00|mpp[tiflash]||ExchangeType: PassThrough",
@@ -308,7 +386,10 @@ fn mpp_aggregation_injects_gos_projection_below_the_aggregate() {
 #[test]
 fn mpp_partition_table_scan_explains_like_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(433)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(433))
+        .expect("session opens");
     for sql in [
         "CREATE TABLE test.p (a int, b int) PARTITION BY HASH(a) PARTITIONS 2",
         "ALTER TABLE test.p SET HYPO TIFLASH REPLICA 1",
@@ -342,8 +423,14 @@ fn mpp_partition_table_scan_explains_like_go() {
 #[test]
 fn mpp_limit_scales_the_tiflash_scan_like_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(433)).expect("session opens");
-    for sql in ["CREATE TABLE test.t (a int, b int)", "ALTER TABLE test.t SET HYPO TIFLASH REPLICA 1"] {
+    let mut session = stack
+        .factory
+        .open_session(session_context(433))
+        .expect("session opens");
+    for sql in [
+        "CREATE TABLE test.t (a int, b int)",
+        "ALTER TABLE test.t SET HYPO TIFLASH REPLICA 1",
+    ] {
         session.node_conn().execute_write(sql).expect(sql);
     }
     rows(&mut session, "use test");
@@ -369,8 +456,10 @@ fn mpp_limit_scales_the_tiflash_scan_like_go() {
         ),
     ];
     for (sql, want) in cases {
-        let got: Vec<String> =
-            displayed(rows(&mut session, sql)).into_iter().map(|row| row.join("|")).collect();
+        let got: Vec<String> = displayed(rows(&mut session, sql))
+            .into_iter()
+            .map(|row| row.join("|"))
+            .collect();
         let want: Vec<String> = want.iter().map(|line| (*line).to_owned()).collect();
         assert_eq!(got, want, "{sql}");
     }
@@ -378,7 +467,10 @@ fn mpp_limit_scales_the_tiflash_scan_like_go() {
     // `PhysicalLimit.Attach2Task` pushes a limit into the fragment.
     rows(&mut session, "set @@tidb_enforce_mpp = 1");
     let sql = "explain select * from t limit 100";
-    let got: Vec<String> = displayed(rows(&mut session, sql)).into_iter().map(|row| row.join("|")).collect();
+    let got: Vec<String> = displayed(rows(&mut session, sql))
+        .into_iter()
+        .map(|row| row.join("|"))
+        .collect();
     let want: Vec<String> = [
         "Limit_11|100.00|root||offset:0, count:100",
         "└─TableReader_24|100.00|root||MppVersion: 3, data:ExchangeSender_23",
@@ -399,15 +491,27 @@ fn mpp_limit_scales_the_tiflash_scan_like_go() {
 #[test]
 fn mpp_three_stage_multi_distinct_expand_explains_like_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(433)).expect("session opens");
-    for sql in ["CREATE TABLE test.t (a int, b int, c int)", "ALTER TABLE test.t SET HYPO TIFLASH REPLICA 1"] {
+    let mut session = stack
+        .factory
+        .open_session(session_context(433))
+        .expect("session opens");
+    for sql in [
+        "CREATE TABLE test.t (a int, b int, c int)",
+        "ALTER TABLE test.t SET HYPO TIFLASH REPLICA 1",
+    ] {
         session.node_conn().execute_write(sql).expect(sql);
     }
     rows(&mut session, "use test");
-    rows(&mut session, "set @@tidb_opt_enable_three_stage_multi_distinct_agg=1");
+    rows(
+        &mut session,
+        "set @@tidb_opt_enable_three_stage_multi_distinct_agg=1",
+    );
     rows(&mut session, "set @@tidb_enforce_mpp=1");
     let explain = |session: &mut Session, sql: &str| -> Vec<String> {
-        displayed(rows(session, sql)).into_iter().map(|row| row.join("|")).collect()
+        displayed(rows(session, sql))
+            .into_iter()
+            .map(|row| row.join("|"))
+            .collect()
     };
     assert_eq!(
         explain(&mut session, "explain select count(distinct a), count(distinct b), count(c) from t"),
@@ -442,8 +546,14 @@ fn mpp_three_stage_multi_distinct_expand_explains_like_go() {
         ]
     );
     assert_eq!(
-        displayed(rows(&mut session, "show warnings")).into_iter().map(|row| row.join("|")).collect::<Vec<_>>(),
-        ["Warning|1105|Some grouping sets should be merged", "Warning|1105|Some grouping sets should be merged"]
+        displayed(rows(&mut session, "show warnings"))
+            .into_iter()
+            .map(|row| row.join("|"))
+            .collect::<Vec<_>>(),
+        [
+            "Warning|1105|Some grouping sets should be merged",
+            "Warning|1105|Some grouping sets should be merged"
+        ]
     );
 }
 
@@ -453,7 +563,10 @@ fn mpp_three_stage_multi_distinct_expand_explains_like_go() {
 #[test]
 fn mpp_virtual_column_scan_to_pb_is_gos_to_the_byte() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(434)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(434))
+        .expect("session opens");
     for sql in [
         "CREATE TABLE test.t2 (a int, b int, c int generated always as (a) virtual)",
         "ALTER TABLE test.t2 SET HYPO TIFLASH REPLICA 1",
@@ -461,8 +574,14 @@ fn mpp_virtual_column_scan_to_pb_is_gos_to_the_byte() {
         session.node_conn().execute_write(sql).expect(sql);
     }
     rows(&mut session, "use test");
-    rows(&mut session, "set @@session.tidb_isolation_read_engines=\"tiflash\"");
-    rows(&mut session, "set @@session.tidb_opt_enable_late_materialization=0");
+    rows(
+        &mut session,
+        "set @@session.tidb_isolation_read_engines=\"tiflash\"",
+    );
+    rows(
+        &mut session,
+        "set @@session.tidb_opt_enable_late_materialization=0",
+    );
     let t2: i64 = displayed(rows(
         &mut session,
         "select tidb_table_id from information_schema.tables where table_schema = 'test' and table_name = 't2'",
@@ -480,9 +599,14 @@ fn mpp_virtual_column_scan_to_pb_is_gos_to_the_byte() {
             "      └─TableFullScan_12|10000.00|mpp[tiflash]|table:t2|keep order:false, stats:pseudo",
         ]
     );
-    let plan = session.published_plan().expect("the explain publishes its plan");
+    let plan = session
+        .published_plan()
+        .expect("the explain publishes its plan");
     let reader = find_reader(&plan).expect("a TableReader");
-    let table_plan = reader.table_plan.as_deref().expect("the reader has a table plan");
+    let table_plan = reader
+        .table_plan
+        .as_deref()
+        .expect("the reader has a table plan");
     let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let ctx = BuildPbContext {
         expr_ctx: &eval_ctx,
@@ -492,10 +616,18 @@ fn mpp_virtual_column_scan_to_pb_is_gos_to_the_byte() {
         in_explain_stmt: true,
         use_dynamic_partition_prune: true,
     };
-    let got = table_plan.to_pb(&ctx, tidb_kv::store_type::StoreType::TiFlash).expect("ToPB");
+    let got = table_plan
+        .to_pb(&ctx, tidb_kv::store_type::StoreType::TiFlash)
+        .expect("ToPB");
     let mut want = tipb::Executor::decode(decode_hex("0809521145786368616e676553656e6465725f313362ac01080022680800124c087512210803100318c1ffffffffffffffff01200b28003080808004420100a80100b00100121b0801100318c1ffffffffffffffff01200b28003000a80100b001001800280040004800600052105461626c6546756c6c5363616e5f3132880100900100321d08031000180b200028c1ffffffffffffffff01320662696e6172794000321d08031000180b200028c1ffffffffffffffff01320662696e6172794000380088010090018040").as_slice()).unwrap();
     set_table_ids(&mut want, &[(117, t2)]);
-    let hex = |executor: &tipb::Executor| executor.encode_to_vec().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hex = |executor: &tipb::Executor| {
+        executor
+            .encode_to_vec()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
     assert_eq!(hex(&got), hex(&want), "\ngot:  {got:?}\nwant: {want:?}");
 }
 
@@ -505,14 +637,23 @@ fn mpp_virtual_column_scan_to_pb_is_gos_to_the_byte() {
 #[test]
 fn aggregation_push_down_refusals_warn_as_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(435)).expect("session opens");
-    for sql in ["CREATE TABLE test.t (a int, b int, j json)", "ALTER TABLE test.t SET HYPO TIFLASH REPLICA 1"] {
+    let mut session = stack
+        .factory
+        .open_session(session_context(435))
+        .expect("session opens");
+    for sql in [
+        "CREATE TABLE test.t (a int, b int, j json)",
+        "ALTER TABLE test.t SET HYPO TIFLASH REPLICA 1",
+    ] {
         session.node_conn().execute_write(sql).expect(sql);
     }
     rows(&mut session, "use test");
     rows(&mut session, "set @@tidb_allow_mpp=1");
     let text = |session: &mut Session, sql: &str| -> Vec<String> {
-        displayed(rows(session, sql)).into_iter().map(|row| row.join("|")).collect()
+        displayed(rows(session, sql))
+            .into_iter()
+            .map(|row| row.join("|"))
+            .collect()
     };
     let mpp_distinct =
         "Warning|1105|Aggregation can not be pushed to storage layer in mpp mode because it contains agg function with distinct";
@@ -526,7 +667,10 @@ fn aggregation_push_down_refusals_warn_as_go() {
             "      └─TableFullScan|10000.00|mpp[tiflash]|table:t|keep order:false, stats:pseudo",
         ]
     );
-    assert_eq!(text(&mut session, "show warnings"), [mpp_distinct, mpp_distinct]);
+    assert_eq!(
+        text(&mut session, "show warnings"),
+        [mpp_distinct, mpp_distinct]
+    );
     assert_eq!(
         text(&mut session, "explain format='brief' select /*+ read_from_storage(tikv[t]) */ max(j) from t group by a"),
         [
@@ -538,7 +682,10 @@ fn aggregation_push_down_refusals_warn_as_go() {
     );
     assert!(text(&mut session, "show warnings").is_empty());
     assert_eq!(
-        text(&mut session, "explain format='brief' select approx_count_distinct(a) from t"),
+        text(
+            &mut session,
+            "explain format='brief' select approx_count_distinct(a) from t"
+        ),
         [
             "HashAgg|1.00|root||funcs:approx_count_distinct(test.t.a)->Column#6",
             "└─TableReader|10000.00|root||MppVersion: 3, data:ExchangeSender",
@@ -561,7 +708,10 @@ fn aggregation_push_down_refusals_warn_as_go() {
 #[test]
 fn projection_and_join_push_down_refusals_warn_as_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(436)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(436))
+        .expect("session opens");
     for sql in [
         "CREATE TABLE test.t (a int, b int, j json)",
         "CREATE TABLE test.s (a int, j json)",
@@ -573,7 +723,10 @@ fn projection_and_join_push_down_refusals_warn_as_go() {
     rows(&mut session, "use test");
     rows(&mut session, "set @@tidb_allow_mpp=1");
     let text = |session: &mut Session, sql: &str| -> Vec<String> {
-        displayed(rows(session, sql)).into_iter().map(|row| row.join("|")).collect()
+        displayed(rows(session, sql))
+            .into_iter()
+            .map(|row| row.join("|"))
+            .collect()
     };
     assert_eq!(
         text(&mut session, "explain format='brief' select /*+ read_from_storage(tiflash[t]) */ json_type(j) from t"),
@@ -621,7 +774,10 @@ fn projection_and_join_push_down_refusals_warn_as_go() {
 #[test]
 fn tiflash_late_materialization_explains_costs_and_to_pbs_as_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(435)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(435))
+        .expect("session opens");
     for sql in [
         "CREATE TABLE test.t (`i` bigint(20) NOT NULL, `w` varchar(32) NOT NULL,`l` varchar(32) NOT NULL,`a` tinyint(4) NOT NULL DEFAULT '0',`m` int(11) NOT NULL DEFAULT '0',`s` int(11) NOT NULL DEFAULT '0',PRIMARY KEY (`i`) /*T![clustered_index] NONCLUSTERED */,KEY `idx_win_user_site_code` (`w`,`m`),KEY `idx_lose_user_site_code` (`l`,`m`),KEY `idx_win_site_code_status` (`w`,`a`),KEY `idx_lose_site_code_status` (`l`,`a`))",
         "ALTER TABLE test.t SET HYPO TIFLASH REPLICA 1",
@@ -646,9 +802,14 @@ fn tiflash_late_materialization_explains_costs_and_to_pbs_as_go() {
             "      └─TableFullScan_11|10.00|929218.00|mpp[tiflash]|table:a|pushed down filter:eq(test.t.s, 0), keep order:false, stats:pseudo",
         ]
     );
-    let plan = session.published_plan().expect("the explain publishes its plan");
+    let plan = session
+        .published_plan()
+        .expect("the explain publishes its plan");
     let reader = find_reader(&plan).expect("a TableReader");
-    let table_plan = reader.table_plan.as_deref().expect("the reader has a table plan");
+    let table_plan = reader
+        .table_plan
+        .as_deref()
+        .expect("the reader has a table plan");
     let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let ctx = BuildPbContext {
         expr_ctx: &eval_ctx,
@@ -658,13 +819,21 @@ fn tiflash_late_materialization_explains_costs_and_to_pbs_as_go() {
         in_explain_stmt: true,
         use_dynamic_partition_prune: true,
     };
-    let got = table_plan.to_pb(&ctx, tidb_kv::store_type::StoreType::TiFlash).expect("ToPB");
+    let got = table_plan
+        .to_pb(&ctx, tidb_kv::store_type::StoreType::TiFlash)
+        .expect("ToPB");
     let mut want = tipb::Executor::decode(decode_hex("0809521145786368616e676553656e6465725f313362e30a080022bc0a080b520c50726f6a656374696f6e5f356aa30a0a3108c9011208800000000000000020002a1e08081083201814200028c1ffffffffffffffff01320662696e617279400038001aed09080222d4090ae90108904e1abd0108904e1a3008c9011208800000000000000320002a1d080110011804200028c1ffffffffffffffff01320662696e617279400038001a2f080112087fffffffffffffff20002a1d080110011804200028c1ffffffffffffffff01320662696e617279400038001a2f08011208800000000000000020002a1d080110011804200028c1ffffffffffffffff01320662696e6172794000380020a11f2a1f0808108081201801200028c1ffffffffffffffff01320662696e6172794000380020a0182a1f0808108081201801200028c1ffffffffffffffff01320662696e617279400038000a8d0108904e1a3008c9011208800000000000000420002a1d08031001180b200028c1ffffffffffffffff01320662696e617279400038001a30080112088000000066ee8f7620002a1e0808108101180a200028c1ffffffffffffffff01320662696e617279400038002082012a1f0808108081201801200028c1ffffffffffffffff01320662696e617279400038000a8c0108904e1a3008c9011208800000000000000420002a1d08031001180b200028c1ffffffffffffffff01320662696e617279400038001a30080112088000000066ee8fb720002a1e0808108101180a200028c1ffffffffffffffff01320662696e61727940003800206e2a1f0808108081201801200028c1ffffffffffffffff01320662696e617279400038000ad90208904e1a950108904e1a3208c9011208800000000000000120002a1f080f1089201820200028d2ffffffffffffffff013207757466386d6234400038001a36080512043131323320002a2808fd011001180420ffffffffffffffffff0128d2ffffffffffffffff013207757466386d623440003800208f012a1f0808108081201801200028d2ffffffffffffffff01320662696e617279400038001a950108904e1a3208c9011208800000000000000220002a1f080f1089201820200028d2ffffffffffffffff013207757466386d6234400038001a36080512043131323320002a2808fd011001180420ffffffffffffffffff0128d2ffffffffffffffff013207757466386d623440003800208f012a1f0808108081201801200028d2ffffffffffffffff01320662696e61727940003800209e182a1f0808108081201801200028c1ffffffffffffffff01320662696e617279400038001aea02080012cd020875121c0801100818c1ffffffffffffffff0120142800308320a80100b00100121c0802100f18d2ffffffffffffffff0120202800308920a80100b00100121c0803100f18d2ffffffffffffffff0120202800308920a80100b00100121b0804100118c1ffffffffffffffff01200428003001a80100b00100121b0805100318c1ffffffffffffffff01200b28003001a80100b00100121b0806100318c1ffffffffffffffff01200b28003001a80100b001001800280040004800528d0108904e1a3008c9011208800000000000000520002a1d08031001180b200028c1ffffffffffffffff01320662696e617279400038001a3008011208800000000000000020002a1e08081081011801200028c1ffffffffffffffff01320662696e61727940003800208c012a1f0808108081201801200028c1ffffffffffffffff01320662696e61727940003800600052105461626c6546756c6c5363616e5f3131880100900100520c53656c656374696f6e5f3132880100900100880100900100321e08081083201814200028c1ffffffffffffffff01320662696e6172794000380088010090018040").as_slice()).unwrap();
     set_table_ids(&mut want, &[(117, t)]);
     // The Selection's `in(test.t.a, -1, 0)` sends its constants refined to
     // the column's tinyint (`inToExpression`) and `InInt` as a binary
     // Longlong.
-    let hex = |executor: &tipb::Executor| executor.encode_to_vec().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hex = |executor: &tipb::Executor| {
+        executor
+            .encode_to_vec()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
     assert_eq!(hex(&got), hex(&want), "\ngot:  {got:?}\nwant: {want:?}");
 }
 
@@ -676,7 +845,10 @@ fn tiflash_late_materialization_explains_costs_and_to_pbs_as_go() {
 #[test]
 fn tiflash_selection_sends_integer_builtin_types_as_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(436)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(436))
+        .expect("session opens");
     for sql in [
         "CREATE TABLE test.t (`i` bigint(20) NOT NULL, `a` tinyint(4) NOT NULL DEFAULT '0', `m` int(11) NOT NULL DEFAULT '0', `d` datetime NOT NULL, `e` datetime NOT NULL, PRIMARY KEY (`i`) /*T![clustered_index] NONCLUSTERED */)",
         "ALTER TABLE test.t SET HYPO TIFLASH REPLICA 1",
@@ -703,9 +875,14 @@ fn tiflash_selection_sends_integer_builtin_types_as_go() {
             "      └─TableFullScan_11|10000.00|1466687.32|mpp[tiflash]|table:t|keep order:false, stats:pseudo",
         ]
     );
-    let plan = session.published_plan().expect("the explain publishes its plan");
+    let plan = session
+        .published_plan()
+        .expect("the explain publishes its plan");
     let reader = find_reader(&plan).expect("a TableReader");
-    let table_plan = reader.table_plan.as_deref().expect("the reader has a table plan");
+    let table_plan = reader
+        .table_plan
+        .as_deref()
+        .expect("the reader has a table plan");
     let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let ctx = BuildPbContext {
         expr_ctx: &eval_ctx,
@@ -715,10 +892,18 @@ fn tiflash_selection_sends_integer_builtin_types_as_go() {
         in_explain_stmt: true,
         use_dynamic_partition_prune: true,
     };
-    let got = table_plan.to_pb(&ctx, tidb_kv::store_type::StoreType::TiFlash).expect("ToPB");
+    let got = table_plan
+        .to_pb(&ctx, tidb_kv::store_type::StoreType::TiFlash)
+        .expect("ToPB");
     let mut want = tipb::Executor::decode(decode_hex("0809521145786368616e676553656e6465725f313362fe0a080022d70a080b520c50726f6a656374696f6e5f356abe0a0a3108c9011208800000000000000020002a1e08081083201814200028c1ffffffffffffffff01320662696e617279400038001a880a080222ef090ac70208904e1a8c0108904e1a3008c9011208800000000000000120002a1d080110011804200028c1ffffffffffffffff01320662696e617279400038001a3008011208800000000000000120002a1e08081081011801200028c1ffffffffffffffff01320662696e6172794000380020642a1f0808108081201801200028c1ffffffffffffffff01320662696e617279400038001a8c0108904e1a3008c9011208800000000000000120002a1d080110011804200028c1ffffffffffffffff01320662696e617279400038001a3008011208800000000000000220002a1e08081081011801200028c1ffffffffffffffff01320662696e6172794000380020782a1f0808108081201801200028c1ffffffffffffffff01320662696e61727940003800209e182a1f0808108081201801200028c1ffffffffffffffff01320662696e617279400038000af90108904e1a9b0108904e1a3e080512045945415220002a30080f100018ffffffffffffffffff0120ffffffffffffffffff0128d2ffffffffffffffff013207757466386d6234400038001a3108c9011208800000000000000320002a1e080c1081211813200028c1ffffffffffffffff01320662696e6172794000380020ca2f2a1e08081080011814200028c1ffffffffffffffff01320662696e617279400038001a300801120880000000000007e420002a1e08081081011804200028c1ffffffffffffffff01320662696e61727940003800208c012a1f0808108081201801200028c1ffffffffffffffff01320662696e617279400038000aab0208904e1acd0108904e1a3d0805120344415920002a30080f100018ffffffffffffffffff0120ffffffffffffffffff0128d2ffffffffffffffff013207757466386d6234400038001a3108c9011208800000000000000320002a1e080c1081211813200028c1ffffffffffffffff01320662696e617279400038001a3108c9011208800000000000000420002a1e080c1081211813200028c1ffffffffffffffff01320662696e6172794000380020dc2f2a1e08081080011814200028c1ffffffffffffffff01320662696e617279400038001a3008011208800000000000000120002a1e08081081011801200028c1ffffffffffffffff01320662696e61727940003800208c012a1f0808108081201801200028c1ffffffffffffffff01320662696e617279400038000ab70108904e1a5a08904e1a3008c9011208800000000000000220002a1d08031001180b200028c1ffffffffffffffff01320662696e6172794000380020a4182a1e0808108001180b200028c1ffffffffffffffff01320662696e617279400038001a3008011208800000000000000320002a1e08081081011801200028c1ffffffffffffffff01320662696e61727940003800208c012a1f0808108081201801200028c1ffffffffffffffff01320662696e617279400038001abe01080012a101088101121c0801100818c1ffffffffffffffff0120142800308320a80100b00100121b0802100118c1ffffffffffffffff01200428003001a80100b00100121b0803100318c1ffffffffffffffff01200b28003001a80100b00100121c0804100c18c1ffffffffffffffff0120132800308121a80100b00100121c0805100c18c1ffffffffffffffff0120132800308121a80100b001001800280040004800600052105461626c6546756c6c5363616e5f3131880100900100520c53656c656374696f6e5f3132880100900100880100900100321e08081083201814200028c1ffffffffffffffff01320662696e6172794000380088010090018040").as_slice()).unwrap();
     set_table_ids(&mut want, &[(129, t)]);
-    let hex = |executor: &tipb::Executor| executor.encode_to_vec().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let hex = |executor: &tipb::Executor| {
+        executor
+            .encode_to_vec()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
     assert_eq!(hex(&got), hex(&want), "\ngot:  {got:?}\nwant: {want:?}");
 }
 
@@ -753,19 +938,28 @@ fn subquery_push_down_refusals_warn_as_go() {
 /// and `W` warnings; the number of EXPLAINs compared.
 fn explains_and_warnings_match(connection: u64, fixture: &str) -> usize {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(connection)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(connection))
+        .expect("session opens");
     rows(&mut session, "use test");
     let mut statements: Vec<(&str, Vec<&str>)> = Vec::new();
     for line in fixture.lines() {
         match line.strip_prefix("Q ") {
             Some(sql) => statements.push((sql, Vec::new())),
-            None => statements.last_mut().expect("a statement precedes its output").1.push(line),
+            None => statements
+                .last_mut()
+                .expect("a statement precedes its output")
+                .1
+                .push(line),
         }
     }
     let mut explains = 0;
     for (sql, want) in statements {
         if sql.starts_with("create table") || sql.starts_with("alter table") {
-            let sql = sql.replace("table t ", "table test.t ").replace("table s ", "table test.s ");
+            let sql = sql
+                .replace("table t ", "table test.t ")
+                .replace("table s ", "table test.s ");
             session.node_conn().execute_write(&sql).expect(&sql);
             continue;
         }
@@ -773,7 +967,10 @@ fn explains_and_warnings_match(connection: u64, fixture: &str) -> usize {
         if !sql.starts_with("explain") {
             continue;
         }
-        let mut got = plan.iter().map(|row| format!("P {}", row.join(" "))).collect::<Vec<_>>();
+        let mut got = plan
+            .iter()
+            .map(|row| format!("P {}", row.join(" ")))
+            .collect::<Vec<_>>();
         got.extend(
             displayed(rows(&mut session, "show warnings"))
                 .iter()
@@ -791,7 +988,10 @@ fn explains_and_warnings_match(connection: u64, fixture: &str) -> usize {
 #[test]
 fn an_mpp_reader_names_every_partitioned_scans_partitions_like_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(432)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(432))
+        .expect("session opens");
     for sql in [
         "CREATE TABLE test.p1 (a int, b int) PARTITION BY HASH(a) PARTITIONS 2",
         "ALTER TABLE test.p1 SET HYPO TIFLASH REPLICA 1",
@@ -807,7 +1007,10 @@ fn an_mpp_reader_names_every_partitioned_scans_partitions_like_go() {
         "explain format='brief' select /*+ read_from_storage(tiflash[p1, p2]) */ p1.a, p2.b from p1 join p2 on p1.a = p2.a where p2.a < 5",
     ));
     assert_eq!(plan[0][0], "TableReader");
-    assert_eq!(plan[0][3], "partition:all of p1, partition:x0 of p2", "{plan:?}");
+    assert_eq!(
+        plan[0][3], "partition:all of p1, partition:x0 of p2",
+        "{plan:?}"
+    );
 }
 
 /// The first HashJoin, looking through a TableReader into its MPP plan.
@@ -828,7 +1031,10 @@ fn find_hash_join(plan: &PhysicalPlan) -> Option<&PhysicalPlan> {
 #[test]
 fn mpp_null_eq_join_to_pb() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(439)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(439))
+        .expect("session opens");
     for sql in [
         "CREATE TABLE test.t1 (a int, b int)",
         "CREATE TABLE test.t2 (a int, b int)",
@@ -837,7 +1043,12 @@ fn mpp_null_eq_join_to_pb() {
     ] {
         session.node_conn().execute_write(sql).expect(sql);
     }
-    for sql in ["use test", "set tidb_cost_model_version=2", "set @@tidb_allow_mpp=1", "set @@tidb_enforce_mpp=1"] {
+    for sql in [
+        "use test",
+        "set tidb_cost_model_version=2",
+        "set @@tidb_allow_mpp=1",
+        "set @@tidb_enforce_mpp=1",
+    ] {
         rows(&mut session, sql);
     }
     let sql = "explain format = 'brief' select /*+ shuffle_join(t1, t2), read_from_storage(tiflash[t1, t2]) */ * from t1 join t2 on t1.a <=> t2.a";
@@ -849,9 +1060,13 @@ fn mpp_null_eq_join_to_pb() {
         }),
         "{plan:?}"
     );
-    let published = session.published_plan().expect("the explain publishes its plan");
+    let published = session
+        .published_plan()
+        .expect("the explain publishes its plan");
     let join = find_hash_join(&published).expect("a HashJoin");
-    let PhysicalPlan::HashJoin(hash_join) = join else { unreachable!() };
+    let PhysicalPlan::HashJoin(hash_join) = join else {
+        unreachable!()
+    };
     assert_eq!(hash_join.is_null_eq, [true]);
     let eval_ctx = tidb_exprctx::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let ctx = BuildPbContext {
@@ -862,6 +1077,8 @@ fn mpp_null_eq_join_to_pb() {
         in_explain_stmt: true,
         use_dynamic_partition_prune: true,
     };
-    let pb = join.to_pb(&ctx, tidb_kv::store_type::StoreType::TiFlash).expect("ToPB");
+    let pb = join
+        .to_pb(&ctx, tidb_kv::store_type::StoreType::TiFlash)
+        .expect("ToPB");
     assert_eq!(pb.join.expect("a join executor").is_null_eq, [true]);
 }

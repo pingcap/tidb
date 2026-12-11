@@ -11,9 +11,15 @@ use crate::support::integer_rows_with_sql as rows;
 #[test]
 fn source_columns_drive_the_update_branch() {
     let mut session = Session::new();
-    session.run("create table src (a int primary key, v int)").unwrap();
-    session.run("insert into src values (1, 100), (2, 200)").unwrap();
-    session.run("create table t (a int primary key, v int)").unwrap();
+    session
+        .run("create table src (a int primary key, v int)")
+        .unwrap();
+    session
+        .run("insert into src values (1, 100), (2, 200)")
+        .unwrap();
+    session
+        .run("create table t (a int primary key, v int)")
+        .unwrap();
     session.run("insert into t values (1, 0), (3, 0)").unwrap();
 
     let affected = match session

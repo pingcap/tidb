@@ -565,7 +565,11 @@ fn decode_row_to_map_with_backing<'a>(
         match decoder.column(id)? {
             RawRowValue::NotNull { bytes, .. } => {
                 let datum = decode_column_with_backing(
-                    bytes, field_type, timezone, DecodeTarget::Map, backing,
+                    bytes,
+                    field_type,
+                    timezone,
+                    DecodeTarget::Map,
+                    backing,
                 )?;
                 output.insert(id, datum);
             }
@@ -626,7 +630,11 @@ pub fn decode_row_to_datums_with_refs(
         {
             let backing = Arc::new(bytes);
             decode_row_to_datums_impl(
-                &backing, columns, options, common_handle_parts, Some(&backing),
+                &backing,
+                columns,
+                options,
+                common_handle_parts,
+                Some(&backing),
             )
         }
         bytes => decode_row_to_datums_impl(&bytes, columns, options, common_handle_parts, None),
@@ -943,7 +951,9 @@ fn decode_handle_column(
                 Datum::Int(*value)
             }))
         }
-        Handle::Common(parts) => decode_common_handle_column(column, handle_column_ids, parts, timezone),
+        Handle::Common(parts) => {
+            decode_common_handle_column(column, handle_column_ids, parts, timezone)
+        }
         Handle::Int(_) => Ok(None),
     }
 }
@@ -963,9 +973,11 @@ fn decode_common_handle_column(
     let Some(encoded) = parts.get(index) else {
         return Ok(None);
     };
-    Ok(tidb_codec::decode_one_typed_in_timezone(encoded.as_ref(), &column.field_type, timezone)
-        .ok()
-        .map(|(_, datum)| datum))
+    Ok(
+        tidb_codec::decode_one_typed_in_timezone(encoded.as_ref(), &column.field_type, timezone)
+            .ok()
+            .map(|(_, datum)| datum),
+    )
 }
 
 #[inline]
@@ -995,7 +1007,9 @@ fn decode_column_with_backing(
         match code {
             FieldTypeCode::Json if large => {
                 return Ok(Datum::Json(BinaryJSON::from_shared_subslice(
-                    bytes[0], owner, &bytes[1..],
+                    bytes[0],
+                    owner,
+                    &bytes[1..],
                 )));
             }
             FieldTypeCode::VectorFloat32 if large => {
@@ -1400,7 +1414,8 @@ mod tests {
             virtual_generated: false,
             field_type: FieldType::new(FieldTypeCode::Varchar).with_collation_name("binary"),
         };
-        let value = Datum::new_collation_string_datum(vec![0xf0; 128], column.field_type.collation());
+        let value =
+            Datum::new_collation_string_datum(vec![0xf0; 128], column.field_type.collation());
         let mut encoded = Vec::new();
         encode_row_with_checksum(
             None,

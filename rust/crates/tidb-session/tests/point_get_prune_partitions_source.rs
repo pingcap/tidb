@@ -43,20 +43,32 @@ fn run(ddl: &str, action: ActionType) -> Vec<(SchemaState, String, String)> {
     let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let record = observed.clone();
     let tk1 = std::sync::Mutex::new(tk.new_tk());
-    let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
-        let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-        if job.type_ != action || record.lock().unwrap().iter().any(|(state, _, _)| *state == job.schema_state) {
-            return;
-        }
-        let mut tk1 = tk1.lock().unwrap();
-        tk1.must_exec("use test");
-        let access = match tk1.exec_rs(EXPLAIN) {
-            (_, Some(error)) => format!("ERR {}", error.error_string()),
-            (rs, None) => rs.rows()[1][3].clone(),
-        };
-        let rows = observe(&mut tk1, POINT);
-        record.lock().unwrap().push((job.schema_state, access, rows));
-    });
+    let _hook = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |arg| {
+            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.type_ != action
+                || record
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(state, _, _)| *state == job.schema_state)
+            {
+                return;
+            }
+            let mut tk1 = tk1.lock().unwrap();
+            tk1.must_exec("use test");
+            let access = match tk1.exec_rs(EXPLAIN) {
+                (_, Some(error)) => format!("ERR {}", error.error_string()),
+                (rs, None) => rs.rows()[1][3].clone(),
+            };
+            let rows = observe(&mut tk1, POINT);
+            record
+                .lock()
+                .unwrap()
+                .push((job.schema_state, access, rows));
+        },
+    );
     tk.must_exec(ddl);
     drop(_hook);
     let observed = observed.lock().unwrap().clone();
@@ -67,12 +79,31 @@ fn run(ddl: &str, action: ActionType) -> Vec<(SchemaState, String, String)> {
 fn drop_partition_hides_named_rowid_point() {
     let unknown = "ERR [table:1735]Unknown partition 'p1' in table 't'";
     assert_eq!(
-        run("alter table t drop partition p1", ActionType::ACTION_DROP_TABLE_PARTITION),
+        run(
+            "alter table t drop partition p1",
+            ActionType::ACTION_DROP_TABLE_PARTITION
+        ),
         vec![
-            (SchemaState::PUBLIC, "table:t, partition:p1".to_owned(), r#"[["15"]]"#.to_owned()),
-            (SchemaState::WRITE_ONLY, "table:t".to_owned(), "[]".to_owned()),
-            (SchemaState::DELETE_ONLY, unknown.to_owned(), unknown.to_owned()),
-            (SchemaState::DELETE_REORGANIZATION, unknown.to_owned(), unknown.to_owned()),
+            (
+                SchemaState::PUBLIC,
+                "table:t, partition:p1".to_owned(),
+                r#"[["15"]]"#.to_owned()
+            ),
+            (
+                SchemaState::WRITE_ONLY,
+                "table:t".to_owned(),
+                "[]".to_owned()
+            ),
+            (
+                SchemaState::DELETE_ONLY,
+                unknown.to_owned(),
+                unknown.to_owned()
+            ),
+            (
+                SchemaState::DELETE_REORGANIZATION,
+                unknown.to_owned(),
+                unknown.to_owned()
+            ),
         ]
     );
 }
@@ -81,10 +112,17 @@ fn drop_partition_hides_named_rowid_point() {
 fn truncate_partition_reads_named_rowid_point() {
     let p1 = "table:t, partition:p1".to_owned();
     assert_eq!(
-        run("alter table t truncate partition p1", ActionType::ACTION_TRUNCATE_TABLE_PARTITION),
+        run(
+            "alter table t truncate partition p1",
+            ActionType::ACTION_TRUNCATE_TABLE_PARTITION
+        ),
         vec![
             (SchemaState::PUBLIC, p1.clone(), r#"[["15"]]"#.to_owned()),
-            (SchemaState::WRITE_ONLY, p1.clone(), r#"[["15"]]"#.to_owned()),
+            (
+                SchemaState::WRITE_ONLY,
+                p1.clone(),
+                r#"[["15"]]"#.to_owned()
+            ),
             (SchemaState::DELETE_ONLY, p1.clone(), "[]".to_owned()),
             (SchemaState::DELETE_REORGANIZATION, p1, "[]".to_owned()),
         ]

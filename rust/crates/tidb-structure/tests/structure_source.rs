@@ -21,9 +21,9 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use tidb_structure::{HashPair, StructureError, TxStructure};
 use tidb_meta::transaction::MemoryTransaction;
 use tidb_meta::MetaError;
+use tidb_structure::{HashPair, StructureError, TxStructure};
 
 // Go `TestString`.
 #[test]
@@ -53,9 +53,18 @@ fn string_operations_cover_set_get_inc_iterate_clear_and_snapshot_refusal() {
     assert_eq!(tx.get(key).unwrap(), None);
 
     let mut tx1 = TxStructure::read_only(&mut transaction, &[0x01]);
-    assert_eq!(tx1.set(key, value), Err(MetaError::Structure(StructureError::WriteOnSnapshot)));
-    assert_eq!(tx1.inc(key, 1), Err(MetaError::Structure(StructureError::WriteOnSnapshot)));
-    assert_eq!(tx1.clear(key), Err(MetaError::Structure(StructureError::WriteOnSnapshot)));
+    assert_eq!(
+        tx1.set(key, value),
+        Err(MetaError::Structure(StructureError::WriteOnSnapshot))
+    );
+    assert_eq!(
+        tx1.inc(key, 1),
+        Err(MetaError::Structure(StructureError::WriteOnSnapshot))
+    );
+    assert_eq!(
+        tx1.clear(key),
+        Err(MetaError::Structure(StructureError::WriteOnSnapshot))
+    );
 }
 
 // Go `TestList`.
@@ -114,10 +123,22 @@ fn list_operations_cover_push_pop_index_set_clear_and_snapshot_refusal() {
     assert_eq!(tx.l_len(key).unwrap(), 0);
 
     let mut tx1 = TxStructure::read_only(&mut transaction, &[0x01]);
-    assert_eq!(tx1.l_push(key, &[b"1"]), Err(MetaError::Structure(StructureError::WriteOnSnapshot)));
-    assert_eq!(tx1.r_pop(key), Err(MetaError::Structure(StructureError::WriteOnSnapshot)));
-    assert_eq!(tx1.l_set(key, 1, b"2"), Err(MetaError::Structure(StructureError::WriteOnSnapshot)));
-    assert_eq!(tx1.l_clear(key), Err(MetaError::Structure(StructureError::WriteOnSnapshot)));
+    assert_eq!(
+        tx1.l_push(key, &[b"1"]),
+        Err(MetaError::Structure(StructureError::WriteOnSnapshot))
+    );
+    assert_eq!(
+        tx1.r_pop(key),
+        Err(MetaError::Structure(StructureError::WriteOnSnapshot))
+    );
+    assert_eq!(
+        tx1.l_set(key, 1, b"2"),
+        Err(MetaError::Structure(StructureError::WriteOnSnapshot))
+    );
+    assert_eq!(
+        tx1.l_clear(key),
+        Err(MetaError::Structure(StructureError::WriteOnSnapshot))
+    );
 }
 
 // Go `TestHash`.
@@ -234,8 +255,14 @@ fn hash_operations_cover_set_get_iterate_last_n_inc_del_clear_and_nil_values() {
     );
 
     let mut tx1 = TxStructure::read_only(&mut transaction, &[0x01]);
-    assert_eq!(tx1.h_inc(key, b"1", 1), Err(MetaError::Structure(StructureError::WriteOnSnapshot)));
-    assert_eq!(tx1.h_del(key, &[b"1"]), Err(MetaError::Structure(StructureError::WriteOnSnapshot)));
+    assert_eq!(
+        tx1.h_inc(key, b"1", 1),
+        Err(MetaError::Structure(StructureError::WriteOnSnapshot))
+    );
+    assert_eq!(
+        tx1.h_del(key, &[b"1"]),
+        Err(MetaError::Structure(StructureError::WriteOnSnapshot))
+    );
 
     // Go commits and reuses the store in a fresh transaction.
     let mut new_transaction = MemoryTransaction::default();

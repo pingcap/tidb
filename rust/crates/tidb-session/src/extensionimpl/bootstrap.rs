@@ -49,10 +49,8 @@ impl BootstrapContext for Context {
             .downcast_ref::<tikv_client::trace::TraceContext>()
             .cloned()
             .unwrap_or_else(tikv_client::trace::TraceContext::new);
-        let context = tikv_client::util::with_internal_source_type(
-            &trace,
-            tidb_kv::INTERNAL_TXN_BOOTSTRAP,
-        );
+        let context =
+            tikv_client::util::with_internal_source_type(&trace, tidb_kv::INTERNAL_TXN_BOOTSTRAP);
         let Some(mut rs) = self
             .sql_executor
             .as_ref()

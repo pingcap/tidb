@@ -18,14 +18,14 @@ mod json;
 mod memory;
 mod names;
 
-use tidb_charset::CharsetName;
-use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::EvalType;
-use tidb_charset::{Charset, Collation};
-use tidb_goruntime::GoString;
-use tidb_parser_format::output_format;
 use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
+use tidb_charset::CharsetName;
+use tidb_charset::{Charset, Collation};
+use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_goruntime::GoString;
+use tidb_parser_format::output_format;
 
 pub use builder::FieldTypeBuilder;
 pub use names::{str_to_type, type_str, type_to_str};
@@ -530,7 +530,9 @@ impl PartialEq for FieldType {
             return false;
         }
         self.elems.equal_elements(&other.elems)
-            && self.elems_is_binary_literal.equal_elements(&other.elems_is_binary_literal)
+            && self
+                .elems_is_binary_literal
+                .equal_elements(&other.elems_is_binary_literal)
     }
 }
 
@@ -1121,7 +1123,8 @@ impl FieldType {
     /// `BINARY` into a different source collation.
     pub fn set_collation_name(&mut self, collation: impl AsRef<str>) {
         let collation = collation.as_ref();
-        self.collation = tidb_charset::charset::exact_new_collation(collation).unwrap_or(tidb_charset::Collation::Utf8Mb4Bin);
+        self.collation = tidb_charset::charset::exact_new_collation(collation)
+            .unwrap_or(tidb_charset::Collation::Utf8Mb4Bin);
         self.collation_name = collation.into();
     }
 
@@ -1265,9 +1268,7 @@ impl FieldType {
     /// Mirrors `FieldType.InfoSchemaStr`.
     pub fn info_schema_str(&self, strict_integer_display_width: bool) -> String {
         let mut output = self.compact_str(strict_integer_display_width);
-        if self.is_unsigned()
-            && !matches!(self.code(), FieldTypeCode::Bit | FieldTypeCode::Year)
-        {
+        if self.is_unsigned() && !matches!(self.code(), FieldTypeCode::Bit | FieldTypeCode::Year) {
             output.push_str(" unsigned");
         }
         output
@@ -1350,7 +1351,8 @@ impl FieldType {
         if self.code().is_type_char() || self.code().is_type_blob() {
             if !self.charset_name.is_empty() && self.charset_name.as_ref() != "binary" {
                 output.extend_from_slice(b" CHARACTER SET ");
-                output.extend_from_slice(tidb_mysql::to_uppercase_cow(&self.charset_name).as_bytes());
+                output
+                    .extend_from_slice(tidb_mysql::to_uppercase_cow(&self.charset_name).as_bytes());
             }
             if !self.collation_name.is_empty() && self.collation_name.as_ref() != "binary" {
                 output.extend_from_slice(b" COLLATE ");
@@ -1477,10 +1479,10 @@ impl fmt::Display for FieldType {
 
 #[cfg(test)]
 mod tests {
-    use tidb_charset::{Charset, Collation};
-    use tidb_goruntime::GoString;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+    use tidb_charset::{Charset, Collation};
+    use tidb_goruntime::GoString;
 
     use super::{
         FieldType, FieldTypeCode, FieldTypeFlags, MAX_DECIMAL_SCALE, MAX_DECIMAL_WIDTH,
@@ -1568,10 +1570,7 @@ mod tests {
         assert_eq!(ft.collation_name(), "BINARY");
         assert_eq!(ft.collation(), Collation::Utf8Mb4Bin);
         assert!(!ft.is_binary_string());
-        assert_eq!(
-            ft.collation(),
-            Collation::Utf8Mb4Bin
-        );
+        assert_eq!(ft.collation(), Collation::Utf8Mb4Bin);
     }
 
     /// Go `FieldType.RestoreAsCastType` emits the explicit charset clause for

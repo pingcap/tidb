@@ -24,9 +24,6 @@ use tidb_executor::exec_stmt_observation::{
 };
 use tidb_topsql_stmtstats::StatementObserver;
 
-
-
-
 /// The exec details [`Session::context_with_initialized_exec_details`] created
 /// for the statement the session is about to run, with the digest it
 /// computed for them.
@@ -37,7 +34,6 @@ pub(crate) struct PendingStatementExecDetails {
     normalized: String,
     digest: tidb_parser::Digest,
 }
-
 
 /// [`Session::statement_text`] of `sql` in the client encoding `client`.
 fn statement_text_in(sql: &str, client: tidb_charset::Encoding) -> std::borrow::Cow<'_, str> {
@@ -199,9 +195,7 @@ impl Session {
         observe_statement_tables_in(&observation.phases, names);
     }
 
-    pub(crate) fn statement_kv_exec_counter(
-        &self,
-    ) -> tidb_topsql_stmtstats::KvExecCounterHandle {
+    pub(crate) fn statement_kv_exec_counter(&self) -> tidb_topsql_stmtstats::KvExecCounterHandle {
         self.statement_observation
             .as_ref()
             .map(|o| o.kv_exec_counter.clone())
@@ -291,7 +285,9 @@ impl Session {
                 return;
             };
             let plan = {
-                let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let plan = plan
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 tidb_executor::exec_stmt_observation::TopProfilingPlan {
                     is_fast_plan: plan.is_fast_plan,
                     normalized_plan: plan.normalized_plan.clone(),
@@ -325,19 +321,35 @@ impl Session {
     /// Go `vardef.EnableResourceControl.Load() && rm != nil`: the deriver of
     /// this statement's runaway checker over its original SQL, SQL digest and
     /// start time.
-    fn runaway_deriver(&self, original_sql: &str, digest: &tidb_parser::Digest) -> Option<tidb_sessionctx::RunawayDeriver> {
+    fn runaway_deriver(
+        &self,
+        original_sql: &str,
+        digest: &tidb_parser::Digest,
+    ) -> Option<tidb_sessionctx::RunawayDeriver> {
         if !tidb_vardef::ENABLE_RESOURCE_CONTROL.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
-        let manager = self.domain_services()?.domain.upgrade()?.runaway_manager()?;
+        let manager = self
+            .domain_services()?
+            .domain
+            .upgrade()?
+            .runaway_manager()?;
         let original_sql = original_sql.to_owned();
         let sql_digest = digest.as_str().to_owned();
         let start_time = chrono::Local::now();
-        Some(Arc::new(move |resource_group_name: &str, plan_digest: &str| {
-            manager
-                .derive_checker(resource_group_name, &original_sql, &sql_digest, plan_digest, start_time)
-                .map(|checker| checker as Arc<dyn tidb_kv::RunawayChecker>)
-        }))
+        Some(Arc::new(
+            move |resource_group_name: &str, plan_digest: &str| {
+                manager
+                    .derive_checker(
+                        resource_group_name,
+                        &original_sql,
+                        &sql_digest,
+                        plan_digest,
+                        start_time,
+                    )
+                    .map(|checker| checker as Arc<dyn tidb_kv::RunawayChecker>)
+            },
+        ))
     }
 
     pub(crate) fn begin_statement_observation(&mut self, sql: &str) {
@@ -447,7 +459,9 @@ impl Session {
     /// statement's executors register its SQL and plan with Top SQL once,
     /// when Top profiling is on as they run (so a statement that began
     /// before Top SQL was enabled still names its text).
-    pub(crate) fn statement_top_profiling_registration(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+    pub(crate) fn statement_top_profiling_registration(
+        &self,
+    ) -> Option<Arc<dyn Fn() + Send + Sync>> {
         let observation = self.statement_observation.as_ref()?;
         let normalized = observation.normalized.clone();
         let digest = observation.digest.clone();
@@ -460,12 +474,18 @@ impl Session {
             {
                 return;
             }
-            tidb_topsql::register_sql(&normalized, (!normalized.is_empty()).then_some(&digest), restricted);
+            tidb_topsql::register_sql(
+                &normalized,
+                (!normalized.is_empty()).then_some(&digest),
+                restricted,
+            );
             let Some(plan) = plan.upgrade() else {
                 return;
             };
             let (normalized_plan, plan_digest) = {
-                let plan = plan.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let plan = plan
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 (plan.normalized_plan.clone(), plan.plan_digest.clone())
             };
             if !normalized_plan.is_empty() {
@@ -484,7 +504,11 @@ impl Session {
         let Some(observation) = &self.statement_observation else {
             return;
         };
-        observation.phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).sql_registered = true;
+        observation
+            .phases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sql_registered = true;
         tidb_topsql::attach_and_register_sql_info(
             tidb_cpuprofile::labels::goroutine_labels(),
             &observation.normalized,
@@ -533,12 +557,14 @@ impl Session {
         // the KV context its transactions and plan contexts share.
         let plan = plan.as_ref().map(Arc::downgrade);
         let plan_digest = move || {
-            plan.as_ref().and_then(std::sync::Weak::upgrade).map_or_else(Vec::new, |plan| {
-                let plan = plan
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                decode_hex_digest(&plan.plan_digest)
-            })
+            plan.as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .map_or_else(Vec::new, |plan| {
+                    let plan = plan
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    decode_hex_digest(&plan.plan_digest)
+                })
         };
         let lock_plan_digest = plan_digest.clone();
         let lock_sql_digest = sql_digest.clone();
@@ -723,7 +749,9 @@ impl Session {
             observation.label.clear();
             observation.prepared = true;
             if let Some(guard) = &self.process {
-                guard.registry().retarget_statement_digest(guard.id(), observation.digest.as_str());
+                guard
+                    .registry()
+                    .retarget_statement_digest(guard.id(), observation.digest.as_str());
             }
         }
         self.publish_statement_kv_context();
@@ -778,7 +806,10 @@ impl Session {
             if tidb_stmtsummary::v2::stmtsummary::enabled() {
                 // Go reads these off the statement node when it records the
                 // summary, after the node has been consumed.
-                if !tidb_hint::extract_table_hints_from_stmt_node(stmt).0.is_empty() {
+                if !tidb_hint::extract_table_hints_from_stmt_node(stmt)
+                    .0
+                    .is_empty()
+                {
                     let mut handled = stmt.clone();
                     let _ = tidb_hint::QBHintHandler::build(&mut handled);
                     observation.original_table_hints =
@@ -793,9 +824,13 @@ impl Session {
                     Stmt::Query(query) => matches!(&**query, tidb_ast::QueryStmt::Select(_)),
                     Stmt::Dml(dml) => matches!(
                         &**dml,
-                        tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
+                        tidb_ast::DmlStmt::Insert(_)
+                            | tidb_ast::DmlStmt::Update(_)
+                            | tidb_ast::DmlStmt::Delete(_)
                     ),
-                    Stmt::Session(session) => matches!(&**session, tidb_ast::SessionStmt::Execute { .. }),
+                    Stmt::Session(session) => {
+                        matches!(&**session, tidb_ast::SessionStmt::Execute { .. })
+                    }
                     _ => false,
                 };
             // Go's ExecuteStmt node records whatever it executes.
@@ -829,10 +864,7 @@ impl Session {
             Ok(StatementCompletion::Rows(Some(rows))) => i64::try_from(*rows).unwrap_or(i64::MAX),
             _ => 0,
         };
-        let error = result
-            .as_ref()
-            .err()
-            .map(|error| error.error_string());
+        let error = result.as_ref().err().map(|error| error.error_string());
         self.publish_statement_observation(result.is_ok(), affected_rows, result_rows, error);
     }
 
@@ -917,7 +949,6 @@ impl Session {
         }
     }
 
-
     fn publish_statement_observation(
         &mut self,
         succeeded: bool,
@@ -947,7 +978,10 @@ impl Session {
         {
             observation.cop_stats.merge_commit_details(&commit_details);
         }
-        tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(self, &observation.cop_stats.exec_details());
+        tidb_executor::exec_stmt_observation::ExecStmtObservation::register_commit_runtime_stats(
+            self,
+            &observation.cop_stats.exec_details(),
+        );
         // Go observes compiled statements, not a parser failure without an AST.
         if observation.label.is_empty() {
             return;
@@ -992,8 +1026,6 @@ impl Session {
 /// `ExecStmt.FinishExecuteStmt` (`pkg/executor/adapter.go`) and of
 /// `session.logStmt` (`pkg/session/session.go`).
 impl Session {
-
-
     /// Go `parser.Normalize(sql, EnableRedactLog)` then
     /// `executor.FormatSQL(sql).String()`: the statement text the connection's
     /// dispatch-failure log carries (`getLastStmtInConn` for `COM_QUERY` /
@@ -1072,13 +1104,6 @@ impl Session {
         error_string.to_owned()
     }
 
-
-
-
-
-
-
-
     /// Go `handlePessimisticLockError` replaces the statement's error before
     /// `recordLastQueryInfo` reads it: the storage error a lock raised is the
     /// statement owner's to consume, and what is recorded is the lock's
@@ -1090,7 +1115,6 @@ impl Session {
             info.err_msg = error.to_owned();
         }
     }
-
 
     /// Go `session.logStmt`: a crucial statement goes to the background log
     /// as `CRUCIAL OPERATION`; any other goes to the general log
@@ -1128,11 +1152,13 @@ impl Session {
 
     /// Go `logGeneralQuery`: one `GENERAL_LOG` entry per user statement.
     fn log_general_query(&self, observation: &StatementObservation, schema_version: i64) {
-        if !self.instance_switch_on(tidb_vardef::tidb_vars::TIDB_GENERAL_LOG) || self.vars.restricted_sql
+        if !self.instance_switch_on(tidb_vardef::tidb_vars::TIDB_GENERAL_LOG)
+            || self.vars.restricted_sql
         {
             return;
         }
-        let mut query = tidb_variable::slow_log::query_replacer(&self.text_to_log(observation, false));
+        let mut query =
+            tidb_variable::slow_log::query_replacer(&self.text_to_log(observation, false));
         let mode = self.redact_log_mode();
         if mode != "ON" {
             query.push_str(&tidb_redact::string_cow(
@@ -1150,10 +1176,7 @@ impl Session {
             tidb_log::Field::new("conn", tidb_log::Value::U64(self.connection_id())),
             tidb_log::Field::new(
                 "session_alias",
-                tidb_log::Value::Str(
-                    self.vars
-                        .session_alias().to_owned(),
-                ),
+                tidb_log::Value::Str(self.vars.session_alias().to_owned()),
             ),
             tidb_log::Field::new(
                 "user",
@@ -1166,7 +1189,10 @@ impl Session {
                 "isReadConsistency",
                 tidb_log::Value::Bool(self.is_read_committed()),
             ),
-            tidb_log::Field::new("currentDB", tidb_log::Value::Str(self.vars.current_db.clone())),
+            tidb_log::Field::new(
+                "currentDB",
+                tidb_log::Value::Str(self.vars.current_db.clone()),
+            ),
             tidb_log::Field::new(
                 "isPessimistic",
                 tidb_log::Value::Bool(self.txn_mode() == Some(SessionTxnMode::Pessimistic)),
@@ -1195,7 +1221,6 @@ impl Session {
         tidb_logutil::general_logger().info("GENERAL_LOG", &fields);
     }
 }
-
 
 /// Go `recordLastQueryInfo`'s node test: `*ast.ShowStmt` other than `SHOW
 /// SESSION_STATES`, `*ast.ExecuteStmt`, or an `ast.DMLNode` (SELECT, set
@@ -1251,7 +1276,6 @@ fn is_crucial_stmt(stmt: &Stmt) -> bool {
         Stmt::Query(_) | Stmt::Dml(_) => false,
     }
 }
-
 
 /// The bytes of a digest held as its lowercase hex text (Go
 /// `parser.Digest.Bytes` of `Digest.String`); empty for no digest.
@@ -1353,9 +1377,16 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
     }
 
     fn statement_mem_arbitration(&self) -> f64 {
-        self.statement_result_authority.borrow().as_ref().map_or(0.0, |authority| {
-            authority.statement_memory().stmt_tracker().mem_arbitration().as_secs_f64()
-        })
+        self.statement_result_authority
+            .borrow()
+            .as_ref()
+            .map_or(0.0, |authority| {
+                authority
+                    .statement_memory()
+                    .stmt_tracker()
+                    .mem_arbitration()
+                    .as_secs_f64()
+            })
     }
 
     fn statement_disk_max(&self) -> i64 {
@@ -1458,11 +1489,18 @@ mod plan_cell_lifetime_tests {
     fn a_dropped_session_frees_its_process_plan_cell() {
         use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
         let mut session = crate::Session::new();
-        session.run("create table plan_cell (a int, b int)").unwrap();
-        session.run("select a from plan_cell where b > 1 order by a").unwrap();
+        session
+            .run("create table plan_cell (a int, b int)")
+            .unwrap();
+        session
+            .run("select a from plan_cell where b > 1 order by a")
+            .unwrap();
         let cell = std::sync::Arc::downgrade(&session.process_plan_info_cell());
         drop(session);
-        assert!(cell.upgrade().is_none(), "the dropped session's plan cell is still referenced");
+        assert!(
+            cell.upgrade().is_none(),
+            "the dropped session's plan cell is still referenced"
+        );
     }
 }
 
@@ -1475,7 +1513,9 @@ impl tidb_executor::exec_stmt_observation::FinishExecuteStmt for Session {
         Session::top_ru_user(self)
     }
 
-    fn statement_ru_session_facts(&self) -> tidb_executor::exec_stmt_observation::StatementRuSessionFacts {
+    fn statement_ru_session_facts(
+        &self,
+    ) -> tidb_executor::exec_stmt_observation::StatementRuSessionFacts {
         tidb_executor::exec_stmt_observation::StatementRuSessionFacts {
             root_eof: self.stmt_ctx_shared.statement_ru_root_eof(),
             found_in_plan_cache: self.vars.found_in_plan_cache,

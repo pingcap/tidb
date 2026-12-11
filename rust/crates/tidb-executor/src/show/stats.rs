@@ -14,12 +14,12 @@
 
 //! SHOW statistics and analyze-status result sets.
 
-use tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider;
-use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 use tidb_datatype::Datum;
+use tidb_stats_handle::catalog_statistics::CatalogStatistics;
+use tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider;
 
-use tidb_datatype::datum_text::sysvar_datum_text as datum_text;
 use crate::DriverError;
+use tidb_datatype::datum_text::sysvar_datum_text as datum_text;
 
 use tidb_hack::GoCaseCompare;
 
@@ -90,9 +90,13 @@ pub fn data_for_analyze_status_helper(
                         .read()
                         .get_partition_info()
                         .and_then(|pi| {
-                            pi.read().definitions.snapshot().into_iter().find(|definition| {
-                                definition.name.original().go_lower_eq(&job.partition_name)
-                            })
+                            pi.read()
+                                .definitions
+                                .snapshot()
+                                .into_iter()
+                                .find(|definition| {
+                                    definition.name.original().go_lower_eq(&job.partition_name)
+                                })
                         })
                         .map_or(0, |definition| definition.id)
                 };
@@ -123,17 +127,14 @@ pub fn data_for_analyze_status_helper(
                     .signed_duration_since(start)
                     .num_nanoseconds()
                     .map_or(0.0, |nanoseconds| nanoseconds as f64 / 1_000_000_000.0);
-                let (remaining_seconds, progress_ratio) =
-                    crate::show_stats::analyze_progress(
-                        total_rows,
-                        job.processed_rows,
-                        elapsed_seconds,
-                    );
+                let (remaining_seconds, progress_ratio) = crate::show_stats::analyze_progress(
+                    total_rows,
+                    job.processed_rows,
+                    elapsed_seconds,
+                );
                 remaining = Datum::new_string_datum(
-                    crate::show_stats::format_analyze_remaining_seconds(
-                        remaining_seconds,
-                    )
-                    .into_bytes(),
+                    crate::show_stats::format_analyze_remaining_seconds(remaining_seconds)
+                        .into_bytes(),
                 );
                 progress = Datum::Real(progress_ratio);
                 estimated = Datum::Int(total_rows);
@@ -153,8 +154,9 @@ pub fn data_for_analyze_status_helper(
             start_time,
             end_time,
             Datum::new_string_datum(job.state.into_bytes()),
-            job.fail_reason
-                .map_or(Datum::Null, |value| Datum::new_string_datum(value.into_bytes())),
+            job.fail_reason.map_or(Datum::Null, |value| {
+                Datum::new_string_datum(value.into_bytes())
+            }),
             Datum::new_string_datum(job.instance.into_bytes()),
             job.process_id.map_or(Datum::Null, Datum::UInt),
             remaining,
@@ -172,9 +174,7 @@ pub(crate) fn fetch_show_stats_meta(
     extractor: Option<&dyn tidb_planner_core_base::ShowPredicateExtractor>,
     row: &[Datum],
 ) -> bool {
-    let lower = |index: usize| {
-        tidb_hack::go_to_lower(&datum_text(&row[index]).unwrap_or_default())
-    };
+    let lower = |index: usize| tidb_hack::go_to_lower(&datum_text(&row[index]).unwrap_or_default());
     let Some(extractor) = extractor else {
         return true;
     };
@@ -187,11 +187,10 @@ pub(crate) fn fetch_show_stats_meta(
     }
     if let Some(filters) = extractor
         .as_any()
-        .downcast_ref::<tidb_planner_core_operator_logicalop::ShowStatsMetaPredicateExtractor>()
-    {
+        .downcast_ref::<tidb_planner_core_operator_logicalop::ShowStatsMetaPredicateExtractor>(
+    ) {
         return (filters.db.is_empty() || filters.db.contains(&lower(0)))
             && (filters.table.is_empty() || filters.table.contains(&lower(1)));
     }
     true
 }
-

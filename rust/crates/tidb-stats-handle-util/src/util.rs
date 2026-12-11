@@ -25,13 +25,13 @@ use tidb_vardef::option_values::tidb_opt_on;
 use tidb_datatype::{Datum, UNSPECIFIED_LENGTH};
 use tidb_model::{IndexInfo, TableInfo};
 use tidb_resolve::ResultFieldRef;
+use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::{
     exec_option_use_cur_session, ExecutionContext, OptionFuncAlias, RecordSet,
     RestrictedSqlExecutor, SqlExecError,
 };
 use tidb_sqlexec_mock::MockRestrictedSqlExecutor;
 use tidb_syssession::{Pool as SessionPool, SessionContext};
-use tidb_sqlescape::SqlArg;
 use tidb_vardef::tidb_vars;
 use tikv_client::trace::TraceContext;
 use tikv_client::util::with_internal_source_type;
@@ -184,7 +184,8 @@ pub struct StatsSessionVarsSnapshot {
 
 impl StatsSessionVarsSnapshot {
     fn restore<C: StatsSessionContext + ?Sized>(&self, context: &C) {
-        if let Err(err) = context.set_analyze_store_batch_size(&self.analyze_store_batch_size_value) {
+        if let Err(err) = context.set_analyze_store_batch_size(&self.analyze_store_batch_size_value)
+        {
             bg_logger().warn(
                 "restore analyze store batch size failed",
                 &[Field::new("error", Value::Str(err.to_string()))],
@@ -246,7 +247,9 @@ pub fn update_sctx_vars_for_stats<C: StatsSessionContext + ?Sized>(
         analyze_skip_column_types: context.analyze_skip_column_types(),
         stmt_time_zone: context.statement_time_zone(),
         partition_prune_mode: context.partition_prune_mode(),
-        time_zone_value: context.system_var(TIME_ZONE).unwrap_or_else(|| context.location()),
+        time_zone_value: context
+            .system_var(TIME_ZONE)
+            .unwrap_or_else(|| context.location()),
         analyze_store_batch_size_value: context
             .system_var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE)
             .unwrap_or_else(|| context.analyze_store_batch_size().to_string()),
@@ -257,7 +260,10 @@ pub fn update_sctx_vars_for_stats<C: StatsSessionContext + ?Sized>(
         enable_analyze_snapshot: context.enable_analyze_snapshot(),
     };
     // On an error the guard drops here: Go `restoreOnErr`.
-    let restore = RestoreStatsVars { context, snapshot: Some(snapshot) };
+    let restore = RestoreStatsVars {
+        context,
+        snapshot: Some(snapshot),
+    };
 
     // concurrency of save stats to storage
     let value = context.global_system_var(tidb_vars::TIDB_ANALYZE_PARTITION_CONCURRENCY)?;
@@ -344,8 +350,7 @@ where
     match result {
         Ok(result) => result,
         Err(payload)
-            if tidb_intest::in_test()
-                && panic_text(payload.as_ref()).contains("assert failed") =>
+            if tidb_intest::in_test() && panic_text(payload.as_ref()).contains("assert failed") =>
         {
             resume_unwind(payload)
         }
@@ -441,7 +446,9 @@ pub fn exec_rows_with_ctx<C: StatsSessionContext + ?Sized>(
     arguments: &[SqlArg<'_>],
 ) -> Result<(Vec<Vec<Datum>>, Vec<ResultFieldRef>), SqlExecError> {
     #[cfg(feature = "failpoints")]
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout").is_some() {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout")
+        .is_some()
+    {
         return Err(error("inject timeout error"));
     }
     if tidb_intest::in_test() {
@@ -831,7 +838,8 @@ mod tests {
             let state = self.state.lock().unwrap();
             match name {
                 tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE => {
-                    (!state.analyze_store_batch_size.is_empty()).then(|| state.analyze_store_batch_size.clone())
+                    (!state.analyze_store_batch_size.is_empty())
+                        .then(|| state.analyze_store_batch_size.clone())
                 }
                 TIME_ZONE => state.time_zone_var.clone(),
                 _ => None,
@@ -1068,12 +1076,18 @@ mod tests {
         assert_eq!(7, context.analyze_store_batch_size());
         assert_eq!("static", context.partition_prune_mode());
         assert!(!context.enable_analyze_snapshot());
-        assert_eq!(BTreeSet::from(["json".to_owned()]), context.analyze_skip_column_types());
+        assert_eq!(
+            BTreeSet::from(["json".to_owned()]),
+            context.analyze_skip_column_types()
+        );
         assert!(!context.skip_missing_partition_stats());
         assert_eq!(45_000, context.lock_wait_timeout());
         assert_eq!("+08:00", context.location());
         assert_eq!("UTC", context.statement_time_zone());
-        assert_eq!(Some("7".to_owned()), context.system_var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE));
+        assert_eq!(
+            Some("7".to_owned()),
+            context.system_var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE)
+        );
         assert_eq!(Some("+08:00".to_owned()), context.system_var(TIME_ZONE));
     }
 
@@ -1109,7 +1123,10 @@ mod tests {
                     assert_eq!(6, context.analyze_store_batch_size());
                     assert_eq!("dynamic", context.partition_prune_mode());
                     assert!(context.enable_analyze_snapshot());
-                    assert_eq!(BTreeSet::from(["blob".to_owned()]), context.analyze_skip_column_types());
+                    assert_eq!(
+                        BTreeSet::from(["blob".to_owned()]),
+                        context.analyze_skip_column_types()
+                    );
                     assert!(context.skip_missing_partition_stats());
                     assert_eq!(12_000, context.lock_wait_timeout());
                     assert_eq!("+03:00", context.location());
@@ -1128,29 +1145,52 @@ mod tests {
         ] {
             // "invalid_<name>"
             let context = new_stats_session_context_for_restore_test();
-            context.globals.lock().unwrap().insert(name.to_owned(), "invalid".to_owned());
+            context
+                .globals
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), "invalid".to_owned());
             assert!(update_sctx_vars_for_stats(&context).is_err(), "{name}");
             check_restored_stats_session_vars(&context);
         }
-        for (name, zone, value) in [("system", "SYSTEM", "SYSTEM"), ("utc", "UTC", "UTC"), ("fixed offset", "+08:00", "+08:00")] {
+        for (name, zone, value) in [
+            ("system", "SYSTEM", "SYSTEM"),
+            ("utc", "UTC", "UTC"),
+            ("fixed offset", "+08:00", "+08:00"),
+        ] {
             // "unloaded/<name>": neither variable is loaded in the session.
             let context = MockContext::new();
             {
                 let mut globals = context.globals.lock().unwrap();
-                globals.insert(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE.to_owned(), "6".to_owned());
+                globals.insert(
+                    tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE.to_owned(),
+                    "6".to_owned(),
+                );
                 globals.insert(TIME_ZONE.to_owned(), "+03:00".to_owned());
             }
             // Go `vars.TimeZone = tc.zone`.
             context.state.lock().unwrap().location = zone.to_owned();
-            assert_eq!(None, context.system_var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE), "{name}");
+            assert_eq!(
+                None,
+                context.system_var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE),
+                "{name}"
+            );
             assert_eq!(None, context.system_var(TIME_ZONE), "{name}");
             let restore = update_sctx_vars_for_stats(&context).unwrap();
             assert_eq!(6, context.analyze_store_batch_size(), "{name}");
             restore.restore();
             let default = tidb_vardef::defaults::DEF_TIDB_ANALYZE_STORE_BATCH_SIZE;
-            assert_eq!(Some(default.to_string()), context.system_var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE), "{name}");
+            assert_eq!(
+                Some(default.to_string()),
+                context.system_var(tidb_vars::TIDB_ANALYZE_STORE_BATCH_SIZE),
+                "{name}"
+            );
             assert_eq!(default, context.analyze_store_batch_size(), "{name}");
-            assert_eq!(Some(value.to_owned()), context.system_var(TIME_ZONE), "{name}");
+            assert_eq!(
+                Some(value.to_owned()),
+                context.system_var(TIME_ZONE),
+                "{name}"
+            );
             assert_eq!(zone, context.location(), "{name}");
             assert_eq!("UTC", context.statement_time_zone(), "{name}");
         }
@@ -1185,7 +1225,10 @@ mod tests {
                 &[],
             );
             if fail_callback {
-                assert!(result.unwrap_err().to_string().contains("statistics callback failed"));
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("statistics callback failed"));
             } else {
                 result.unwrap();
             }
@@ -1327,12 +1370,18 @@ mod tests {
     #[test]
     #[cfg(feature = "failpoints")]
     fn exec_rows_timeout_failpoint_returns_source_error() {
-        tidb_failpoint::enable("github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout", "return").unwrap();
+        tidb_failpoint::enable(
+            "github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout",
+            "return",
+        )
+        .unwrap();
         let returned = exec_rows(&MockContext::new(), "select 1", &[]).unwrap_err();
         assert_eq!(returned.to_string(), "inject timeout error");
         let returned =
             exec_rows_with_ctx(&*STATS_CONTEXT, &MockContext::new(), "select 1", &[]).unwrap_err();
         assert_eq!(returned.to_string(), "inject timeout error");
-        tidb_failpoint::disable("github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout");
+        tidb_failpoint::disable(
+            "github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout",
+        );
     }
 }

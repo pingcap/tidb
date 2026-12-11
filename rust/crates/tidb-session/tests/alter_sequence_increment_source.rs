@@ -18,7 +18,9 @@ fn nextval(session: &mut Session) -> i64 {
 #[test]
 fn alter_sequence_changes_the_step() {
     let mut session = Session::new();
-    session.run("create sequence s increment 1 start with 10").unwrap();
+    session
+        .run("create sequence s increment 1 start with 10")
+        .unwrap();
 
     let first = nextval(&mut session);
     session.run("alter sequence s increment 10").unwrap();

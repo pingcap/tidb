@@ -27,10 +27,10 @@ use std::sync::MutexGuard;
 
 use tidb_ast::{SessionStmt, Stmt};
 use tidb_datatype::Datum;
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
-use tidb_store_driver_txn::cluster_storage::BufferCheckpoint;
 use tidb_driver_error::DriverError;
 use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_store_driver_txn::cluster_storage::BufferCheckpoint;
 
 use crate::{txn_mode_for_begin, PESSIMISTIC_TXN_MODE};
 use crate::{Session, SessionTxnMode};
@@ -45,8 +45,9 @@ pub struct HistoricalRead {
 }
 
 /// Domain/storage callback shared by explicit and one-statement historical reads.
-pub type HistoricalReadProvider =
-    dyn Fn(u64, &str, Option<&SessionExtendedInfoSchema>) -> Result<HistoricalRead, DriverError> + Send + Sync;
+pub type HistoricalReadProvider = dyn Fn(u64, &str, Option<&SessionExtendedInfoSchema>) -> Result<HistoricalRead, DriverError>
+    + Send
+    + Sync;
 
 /// A server's Go `sessionctx.Context.Txn(true)` for the running statement:
 /// opens the statement's (lazily activated) transaction, which publishes its
@@ -140,7 +141,9 @@ pub(crate) fn driver_error_of(error: SqlQueryError) -> DriverError {
     if let Some(cause) = driver_cause(&error) {
         // The carrier keeps every annotation, the cause's own included.
         return match cause.clone() {
-            DriverError::Mysql(mysql) => DriverError::Mysql(mysql.with_annotation(error.annotation)),
+            DriverError::Mysql(mysql) => {
+                DriverError::Mysql(mysql.with_annotation(error.annotation))
+            }
             cause => cause,
         };
     }
@@ -460,19 +463,22 @@ impl Session {
         match stmt {
             Stmt::Dml(dml) => matches!(
                 dml.as_ref(),
-                tidb_ast::DmlStmt::Insert(_) | tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)
+                tidb_ast::DmlStmt::Insert(_)
+                    | tidb_ast::DmlStmt::Update(_)
+                    | tidb_ast::DmlStmt::Delete(_)
             ),
             Stmt::Admin(admin) => match admin.as_ref() {
-                tidb_ast::AdminStmt::Explain(explain) => {
-                    explain.statement().is_some_and(|inner| self.is_pessimistic_auto_commit_dml(inner))
-                }
+                tidb_ast::AdminStmt::Explain(explain) => explain
+                    .statement()
+                    .is_some_and(|inner| self.is_pessimistic_auto_commit_dml(inner)),
                 _ => false,
             },
             Stmt::Session(control) => match control.as_ref() {
-                SessionStmt::Execute { name, .. } => self
-                    .prepared_statements
-                    .get(name)
-                    .is_some_and(|prepared| self.is_pessimistic_auto_commit_dml(&prepared.statement)),
+                SessionStmt::Execute { name, .. } => {
+                    self.prepared_statements.get(name).is_some_and(|prepared| {
+                        self.is_pessimistic_auto_commit_dml(&prepared.statement)
+                    })
+                }
                 _ => false,
             },
             _ => false,
@@ -521,7 +527,9 @@ impl Session {
     }
 
     /// Go `Session.SetValue(sessiontxn.AssertLockErr, nil)`.
-    pub fn clear_assert_lock_errors(&mut self) { self.assert_lock_errors = None; }
+    pub fn clear_assert_lock_errors(&mut self) {
+        self.assert_lock_errors = None;
+    }
 
     /// Go `Session.Value(sessiontxn.AssertLockErr)`.
     pub fn assert_lock_errors(&self) -> Option<&std::collections::BTreeMap<String, usize>> {
@@ -551,7 +559,9 @@ impl Session {
 
     /// Go `sessiontxn.RecordAssert(sctx, name, true)`.
     pub(crate) fn record_assert(&mut self, name: &str) {
-        self.assert_records.get_or_insert_with(Default::default).insert(name.to_owned());
+        self.assert_records
+            .get_or_insert_with(Default::default)
+            .insert(name.to_owned());
     }
 
     /// Go `sessiontxn.AssertTxnManagerInfoSchema(sctx, is)`: the
@@ -561,8 +571,14 @@ impl Session {
         let Ok(got) = self.txn_info_schema_version() else {
             return;
         };
-        for expect in [expected, self.assert_txn_info_schema].into_iter().flatten() {
-            assert_eq!(got, expect, "Txn schema version not match, expect:{expect}, got:{got}");
+        for expect in [expected, self.assert_txn_info_schema]
+            .into_iter()
+            .flatten()
+        {
+            assert_eq!(
+                got, expect,
+                "Txn schema version not match, expect:{expect}, got:{got}"
+            );
         }
     }
 
@@ -570,14 +586,17 @@ impl Session {
     /// retried statement is a write, which Go's preprocess finds no
     /// staleness in.
     pub(crate) fn assert_txn_manager_in_rebuild_plan(&mut self) {
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInRebuildPlan", |_| {
-            if let Some(is) = self.assert_txn_info_schema_after_retry.take() {
-                self.assert_txn_info_schema = Some(is);
-            }
-            self.record_assert("assertTxnManagerInRebuildPlan");
-            self.assert_txn_manager_info_schema(None);
-            self.assert_stmt_staleness(false);
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/assertTxnManagerInRebuildPlan",
+            |_| {
+                if let Some(is) = self.assert_txn_info_schema_after_retry.take() {
+                    self.assert_txn_info_schema = Some(is);
+                }
+                self.record_assert("assertTxnManagerInRebuildPlan");
+                self.assert_txn_manager_info_schema(None);
+                self.assert_stmt_staleness(false);
+            },
+        );
     }
 
     /// Go `staleread.AssertStmtStaleness(sctx, expected)`: the statement's
@@ -597,36 +616,55 @@ impl Session {
     /// checks for a statement that runs as a `SimpleExec` (transaction
     /// control).
     pub(crate) fn assert_simple_statement_path(&mut self) {
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile", |_| {
-            self.record_assert("assertTxnManagerInCompile");
-            self.assert_txn_manager_info_schema(None);
-        });
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt", |_| {
-            self.record_assert("assertTxnManagerInRunStmt");
-            self.assert_txn_manager_info_schema(None);
-        });
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor", |_| {
-            self.record_assert("assertTxnManagerAfterBuildExecutor");
-            self.assert_txn_manager_info_schema(None);
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/assertTxnManagerInCompile",
+            |_| {
+                self.record_assert("assertTxnManagerInCompile");
+                self.assert_txn_manager_info_schema(None);
+            },
+        );
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/session/assertTxnManagerInRunStmt",
+            |_| {
+                self.record_assert("assertTxnManagerInRunStmt");
+                self.assert_txn_manager_info_schema(None);
+            },
+        );
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/executor/assertTxnManagerAfterBuildExecutor",
+            |_| {
+                self.record_assert("assertTxnManagerAfterBuildExecutor");
+                self.assert_txn_manager_info_schema(None);
+            },
+        );
     }
 
     /// Go `ExecStmt.handlePessimisticLockError` / `AddAssertEntranceForLockError`.
     pub(crate) fn record_pessimistic_lock_error(&mut self, code: u16) {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertPessimisticLockErr").is_none() { return; }
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/assertPessimisticLockErr")
+            .is_none()
+        {
+            return;
+        }
         // Go compares `kv.ErrWriteConflict` and `kv.ErrKeyExists`.
         let name = match code {
             tidb_errno::errcode::ErrWriteConflict => "errWriteConflict",
             tidb_errno::errcode::ErrDupEntry => "errDuplicateKey",
             _ => return,
         };
-        *self.assert_lock_errors.get_or_insert_with(Default::default).entry(name.into()).or_default() += 1;
+        *self
+            .assert_lock_errors
+            .get_or_insert_with(Default::default)
+            .entry(name.into())
+            .or_default() += 1;
     }
 
     /// Go `LazyTxn.Commit`'s `updateState(txninfo.TxnCommitting)`.
     pub(crate) fn publish_transaction_committing(&self) {
         if let Some(process) = &self.process {
-            process.registry().transaction_state(process.id(), "Committing");
+            process
+                .registry()
+                .transaction_state(process.id(), "Committing");
         }
     }
 
@@ -638,27 +676,39 @@ impl Session {
     }
 
     /// Go `staleread.IsStmtStaleness`.
-    pub fn is_stmt_staleness(&self) -> bool { self.statement_is_staleness }
+    pub fn is_stmt_staleness(&self) -> bool {
+        self.statement_is_staleness
+    }
 
     /// Go `SessionVars.TxnCtx.LockExpire`.
     pub fn txn_lock_expire(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU32>> {
-        self.txn_ctx.as_ref().map(|ctx| std::sync::Arc::clone(&ctx.lock_expire))
+        self.txn_ctx
+            .as_ref()
+            .map(|ctx| std::sync::Arc::clone(&ctx.lock_expire))
     }
 
     /// Go `session.checkTxnAborted`: only transaction-ending statements may proceed.
     pub(crate) fn check_txn_aborted(&self, stmt: &Stmt) -> Result<(), DriverError> {
-        if self.txn_ctx.as_ref().is_none_or(|ctx| ctx.lock_expire.load(std::sync::atomic::Ordering::Acquire) == 0) {
+        if self
+            .txn_ctx
+            .as_ref()
+            .is_none_or(|ctx| ctx.lock_expire.load(std::sync::atomic::Ordering::Acquire) == 0)
+        {
             return Ok(());
         }
         // Go `isEndTxnStmt` recursively resolves SQL EXECUTE before classifying it.
         if let Stmt::Session(control) = stmt {
             if let SessionStmt::Execute { name, .. } = control.as_ref() {
-                let prepared = self.prepared_statements.get(name).ok_or_else(|| DriverError::from(
-                    tidb_plannererrors::ERR_STMT_NOT_FOUND.gen_with_stack_by_args(&[])))?;
+                let prepared = self.prepared_statements.get(name).ok_or_else(|| {
+                    DriverError::from(
+                        tidb_plannererrors::ERR_STMT_NOT_FOUND.gen_with_stack_by_args(&[]),
+                    )
+                })?;
                 return self.check_txn_aborted(&prepared.statement);
             }
         }
-        if matches!(stmt, Stmt::Session(control) if matches!(&**control, SessionStmt::Commit(_) | SessionStmt::Rollback { .. })) {
+        if matches!(stmt, Stmt::Session(control) if matches!(&**control, SessionStmt::Commit(_) | SessionStmt::Rollback { .. }))
+        {
             return Ok(());
         }
         Err(tidb_kv::kv_errors::ERR_LOCK_EXPIRE.clone().into())
@@ -689,11 +739,16 @@ impl Session {
     /// are the ported `time.Date`), and only then a raw TSO -- a positive
     /// integer or a string of digits. A raw TSO whose physical half is
     /// before 2013-01-01 refuses with Go's own message.
-    pub(crate) fn calculate_as_of_ts_expr(&mut self, expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
+    pub(crate) fn calculate_as_of_ts_expr(
+        &mut self,
+        expr: &tidb_ast::Expr,
+    ) -> Result<u64, DriverError> {
         // Go `SetStaleTSOProviderIfNotExist`: the statement's `NOW()` reads
         // the store's stale timestamp (`mockStaleReadTSO` in tests).
         if self.stale_tso_now.is_none() {
-            let stale = match tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/staleread/mockStaleReadTSO") {
+            let stale = match tidb_failpoint::eval(
+                "github.com/pingcap/tidb/pkg/sessiontxn/staleread/mockStaleReadTSO",
+            ) {
                 Some(value) => Ok(value.int() as u64),
                 None => self
                     .stale_timestamp_provider
@@ -705,7 +760,9 @@ impl Session {
                 Ok(ts) if ts != 0 => self.stale_tso_now = Some((ts >> 18) as f64 / 1000.0),
                 Ok(_) => {}
                 // Go logs "get stale tso failed" and reads the wall clock.
-                Err(error) => tidb_log::error("get stale tso failed", &[tidb_logutil::zap_error(&error)]),
+                Err(error) => {
+                    tidb_log::error("get stale tso failed", &[tidb_logutil::zap_error(&error)])
+                }
             }
         }
         self.as_of_value_to_ts(expr)
@@ -730,8 +787,7 @@ impl Session {
         let value = self.eval_value(expr)?;
         let as_of_error = |cause: &str| {
             DriverError::from(
-                tidb_plannererrors::ERR_AS_OF
-                    .gen_with_stack_by_args(&[(cause.to_owned()).into()]),
+                tidb_plannererrors::ERR_AS_OF.gen_with_stack_by_args(&[(cause.to_owned()).into()]),
             )
         };
         if matches!(value, Datum::Null) {
@@ -778,7 +834,10 @@ impl Session {
         };
         if let Some(seconds) = seconds {
             // Go `oracle.GoTimeToTS`.
-            return Ok(tikv_client::oracle::compose_ts((seconds * 1000.0) as i64, 0));
+            return Ok(tikv_client::oracle::compose_ts(
+                (seconds * 1000.0) as i64,
+                0,
+            ));
         }
         let Ok(tso) = text.parse::<u64>() else {
             return Err(as_of_error(
@@ -832,7 +891,10 @@ impl Session {
     }
 
     /// Installs the store's stale-timestamp oracle (`AS OF`'s `NOW()`).
-    pub fn set_stale_timestamp_provider(&mut self, provider: std::sync::Arc<StaleTimestampProvider>) {
+    pub fn set_stale_timestamp_provider(
+        &mut self,
+        provider: std::sync::Arc<StaleTimestampProvider>,
+    ) {
         self.stale_timestamp_provider = Some(provider);
     }
 
@@ -967,7 +1029,10 @@ impl Session {
     /// in a fresh transaction context. The caller asks only when the store
     /// holds a transaction; a commit that fails -- an undetermined one
     /// included -- is the statement's error.
-    pub(crate) fn new_txn_in_stmt(&mut self, txn: &mut dyn TxnManagerOps) -> Result<(), DriverError> {
+    pub(crate) fn new_txn_in_stmt(
+        &mut self,
+        txn: &mut dyn TxnManagerOps,
+    ) -> Result<(), DriverError> {
         self.reset_transaction_scope();
         self.leave_txn_ctx_for_commit();
         let committed = txn.commit_txn(self);
@@ -1008,7 +1073,11 @@ impl Session {
             .vars
             .get_system("tidb_batch_commit")
             .is_ok_and(|value| value.eq_ignore_ascii_case("ON") || value == "1");
-        let max_execution_time = if batch_commit { 0 } else { self.vars.dml_max_execution_time() };
+        let max_execution_time = if batch_commit {
+            0
+        } else {
+            self.vars.dml_max_execution_time()
+        };
         self.process_plan_info
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1122,7 +1191,9 @@ impl Session {
     /// Borrows the shared catalog for one statement. The lock is held for the
     /// statement's duration only, which is the granularity Go's schema state
     /// is consumed at.
-    pub(crate) fn lock_catalog(&self) -> Result<MutexGuard<'_, SessionExtendedInfoSchema>, DriverError> {
+    pub(crate) fn lock_catalog(
+        &self,
+    ) -> Result<MutexGuard<'_, SessionExtendedInfoSchema>, DriverError> {
         self.catalog
             .lock()
             .map_err(|_| DriverError::CatalogPoisoned)
@@ -1301,7 +1372,9 @@ impl Session {
     /// Go `ServerStatusInTrans` as it will read once the statement's executor
     /// is built: a `BEGIN` transaction, or the pending one once the build
     /// activated it (published to `CurrentTso`).
-    pub(crate) fn server_status_in_trans_after_build(&self) -> impl Fn() -> bool + Send + Sync + 'static {
+    pub(crate) fn server_status_in_trans_after_build(
+        &self,
+    ) -> impl Fn() -> bool + Send + Sync + 'static {
         let (has_txn, begin) = self
             .txn_ctx
             .as_ref()
@@ -1401,13 +1474,23 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
 
     /// Redefining an existing name is `AddSavepoint`: DELETE the old entry,
     /// then APPEND the new one, which moves the name to the END of the stack.
-    fn add_savepoint(&mut self, name: &str, txn: &mut (dyn TxnManagerOps + 'a)) -> Result<(), DriverError> {
+    fn add_savepoint(
+        &mut self,
+        name: &str,
+        txn: &mut (dyn TxnManagerOps + 'a),
+    ) -> Result<(), DriverError> {
         let buffer = txn.savepoint_checkpoint(self)?;
         let table_delta = self.table_delta_savepoint();
         let Some(ctx) = &mut self.txn_ctx else {
             return Ok(());
         };
-        ctx.savepoints.add(name, Savepoint { buffer, table_delta });
+        ctx.savepoints.add(
+            name,
+            Savepoint {
+                buffer,
+                table_delta,
+            },
+        );
         Ok(())
     }
 
@@ -1431,7 +1514,9 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
     }
 
     fn release_savepoint(&mut self, name: &str) -> bool {
-        self.txn_ctx.as_mut().is_some_and(|ctx| ctx.savepoints.release(name))
+        self.txn_ctx
+            .as_mut()
+            .is_some_and(|ctx| ctx.savepoints.release(name))
     }
 
     fn append_driver_error(&mut self, level: tidb_context::WarningLevel, error: &DriverError) {
@@ -1440,9 +1525,11 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
 }
 
 /// Go `hasMockAutoIncIDRetry` (`pkg/session/txn.go`), a process global.
-static HAS_MOCK_AUTO_INC_ID_RETRY: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static HAS_MOCK_AUTO_INC_ID_RETRY: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
 /// Go `mockAutoRandIDRetryCount`, a process global.
-static MOCK_AUTO_RAND_ID_RETRY_COUNT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static MOCK_AUTO_RAND_ID_RETRY_COUNT: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
 
 /// Go `enableMockAutoIncIDRetry`.
 pub(crate) fn enable_mock_auto_inc_id_retry() {

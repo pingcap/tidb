@@ -24,15 +24,19 @@
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
-use tidb_protocol::PacketReader;
-use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_QUIT;
-use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::{serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionReport, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
-use tidb_session::domain::peer_address::PeerAddress;
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
+use tidb_protocol::PacketReader;
+use tidb_protocol::PacketWriter;
+use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
+use tidb_server::command::COM_QUIT;
+use tidb_server::{
+    serve_mysql_connection, ConfiguredUserStore, ConnectionCancellation, ConnectionExit,
+    ConnectionReport, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory,
+    SessionContext,
+};
+use tidb_session::domain::peer_address::PeerAddress;
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;

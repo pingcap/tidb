@@ -33,12 +33,20 @@ fn test_issue70757_index_join_inner_index_selection() {
     );
     const ROWS_PER_C: usize = 101;
     const C_NDV: usize = 3;
-    let outer_values: Vec<String> = (1..=ROWS_PER_C).map(|id| format!("({id}, 'cust-1')")).collect();
-    tk.must_exec(&format!("insert into t_outer (id, c) values {}", outer_values.join(",")));
+    let outer_values: Vec<String> = (1..=ROWS_PER_C)
+        .map(|id| format!("({id}, 'cust-1')"))
+        .collect();
+    tk.must_exec(&format!(
+        "insert into t_outer (id, c) values {}",
+        outer_values.join(",")
+    ));
     let inner_values: Vec<String> = (1..=ROWS_PER_C * C_NDV)
         .map(|k| format!("({k}, 'cust-{}')", (k - 1) / ROWS_PER_C + 1))
         .collect();
-    tk.must_exec(&format!("insert into t_inner (k, c) values {}", inner_values.join(",")));
+    tk.must_exec(&format!(
+        "insert into t_inner (k, c) values {}",
+        inner_values.join(",")
+    ));
     tk.must_exec("analyze table t_outer, t_inner");
 
     let query = "select /*+ inl_join(i) */ * from t_outer o join t_inner i on i.k = o.id and i.c = o.c where o.c = 'cust-1'";
@@ -48,9 +56,22 @@ fn test_issue70757_index_join_inner_index_selection() {
     // master answers idx_k under each.
     for fix_control in ["", "45132:2"] {
         tk.must_exec(&format!("set tidb_opt_fix_control = '{fix_control}'"));
-        let plan = format!("{:?}", tk.must_query(&format!("explain format='plan_tree' {query}")).rows());
-        assert!(plan.contains("outer key:test.t_outer.id, inner key:test.t_inner.k"), "{fix_control}: {plan}");
-        assert!(plan.contains("table:i, index:idx_k(k)"), "{fix_control}: {plan}");
-        assert!(!plan.contains("table:i, index:idx_c(c)"), "{fix_control}: {plan}");
+        let plan = format!(
+            "{:?}",
+            tk.must_query(&format!("explain format='plan_tree' {query}"))
+                .rows()
+        );
+        assert!(
+            plan.contains("outer key:test.t_outer.id, inner key:test.t_inner.k"),
+            "{fix_control}: {plan}"
+        );
+        assert!(
+            plan.contains("table:i, index:idx_k(k)"),
+            "{fix_control}: {plan}"
+        );
+        assert!(
+            !plan.contains("table:i, index:idx_c(c)"),
+            "{fix_control}: {plan}"
+        );
     }
 }

@@ -49,14 +49,14 @@ pub const MAX_TS_ITEMS_CAPACITY: i64 = 1000;
 /// Go `collector.SQLCPUTimeRecord`.
 pub use tidb_topsql_collector::SqlCpuTimeRecord;
 
-/// Go `tipb.TopSQLRecordItem`.
-pub use tidb_proto::tipb::TopSqlRecordItem;
-/// Go `tipb.TopSQLRecord`.
-pub use tidb_proto::tipb::TopSqlRecord as TopSqlRecordProto;
-/// Go `tipb.SQLMeta`.
-pub use tidb_proto::tipb::SqlMeta as SqlMetaProto;
 /// Go `tipb.PlanMeta`.
 pub use tidb_proto::tipb::PlanMeta as PlanMetaProto;
+/// Go `tipb.SQLMeta`.
+pub use tidb_proto::tipb::SqlMeta as SqlMetaProto;
+/// Go `tipb.TopSQLRecord`.
+pub use tidb_proto::tipb::TopSqlRecord as TopSqlRecordProto;
+/// Go `tipb.TopSQLRecordItem`.
+pub use tidb_proto::tipb::TopSqlRecordItem;
 
 /// Go `tsItem`: a self-contained complete piece of data for a certain
 /// timestamp.
@@ -674,8 +674,8 @@ impl NormalizedPlanMap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_topsql_stmtstats::KvStatementStatsItem;
     use std::sync::{Arc, Barrier};
+    use tidb_topsql_stmtstats::KvStatementStatsItem;
 
     /// `topsqlstate.GlobalState.MaxCollect` is process-global, and Go's test
     /// binary runs these cases sequentially; Rust's runs them in parallel, so

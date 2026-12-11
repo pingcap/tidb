@@ -190,7 +190,11 @@ impl MppPartitionColumn {
     /// key under the same column ID and reads its value directly from the
     /// input.
     #[must_use]
-    pub fn is_projected_unchanged(&self, schema: &tidb_expr::schema::Schema, exprs: &[tidb_expr::expression::Expression]) -> bool {
+    pub fn is_projected_unchanged(
+        &self,
+        schema: &tidb_expr::schema::Schema,
+        exprs: &[tidb_expr::expression::Expression],
+    ) -> bool {
         usize::try_from(schema.column_index(&self.col))
             .ok()
             .and_then(|idx| exprs.get(idx))
@@ -435,7 +439,14 @@ pub fn interpret_vector_search_expr(expr: &tidb_expr::expression::Expression) ->
         return None;
     };
     let name = function.func_name.lowercase();
-    if !["vec_l1_distance", "vec_l2_distance", "vec_cosine_distance", "vec_negative_inner_product"].contains(&name) {
+    if ![
+        "vec_l1_distance",
+        "vec_l2_distance",
+        "vec_cosine_distance",
+        "vec_negative_inner_product",
+    ]
+    .contains(&name)
+    {
         return None;
     }
     let is_vector = |ret_type: Option<&tidb_datatype::FieldType>| {
@@ -605,7 +616,10 @@ pub fn explain_partition_by(partition_by: &[SortItem], normalized: bool) -> Stri
 }
 
 /// Go `ExplainColumnList`.
-pub fn explain_column_list(ctx: &dyn tidb_exprctx::Columns, columns: &[MppPartitionColumn]) -> Vec<u8> {
+pub fn explain_column_list(
+    ctx: &dyn tidb_exprctx::Columns,
+    columns: &[MppPartitionColumn],
+) -> Vec<u8> {
     columns
         .iter()
         .map(|column| {
@@ -725,7 +739,10 @@ impl PhysicalProperty {
         enforced: bool,
     ) -> Self {
         Self {
-            sort_items: cols.iter().map(|col| SortItem::new(col.clone(), desc)).collect(),
+            sort_items: cols
+                .iter()
+                .map(|col| SortItem::new(col.clone(), desc))
+                .collect(),
             task_tp,
             expected_cnt,
             can_add_enforcer: enforced,
@@ -797,8 +814,8 @@ impl PhysicalProperty {
             .mpp_partition_cols
             .iter()
             .map(|column| {
-                let closure =
-                    fd.closure_of_equivalence(&tidb_intset::FastIntSet::new(&[column.col.unique_id]));
+                let closure = fd
+                    .closure_of_equivalence(&tidb_intset::FastIntSet::new(&[column.col.unique_id]));
                 (column, closure)
             })
             .collect();
@@ -1008,7 +1025,10 @@ impl PhysicalProperty {
             + self.skip_scan_info.as_ref().map_or(0, |skip| {
                 // Go `unsafe.Sizeof(SkipScanInfo{})`: one pointer.
                 tidb_size::SIZE_OF_POINTER
-                    + skip.target_col.as_ref().map_or(0, tidb_expr::column::Column::memory_usage)
+                    + skip
+                        .target_col
+                        .as_ref()
+                        .map_or(0, tidb_expr::column::Column::memory_usage)
             })
     }
 
@@ -1219,11 +1239,20 @@ mod required_property_tests {
     #[test]
     fn mixed_directions_are_not_all_same_order() {
         let prop = PhysicalProperty {
-            sort_items: vec![SortItem::from_unique_id(1, false), SortItem::from_unique_id(2, true)],
+            sort_items: vec![
+                SortItem::from_unique_id(1, false),
+                SortItem::from_unique_id(2, true),
+            ],
             ..PhysicalProperty::default()
         };
         assert_eq!(prop.all_same_order(), (false, false));
-        let desc = PhysicalProperty::new(TaskType::Root, &super::columns_with_unique_ids(&[1, 2]), true, f64::MAX, false);
+        let desc = PhysicalProperty::new(
+            TaskType::Root,
+            &super::columns_with_unique_ids(&[1, 2]),
+            true,
+            f64::MAX,
+            false,
+        );
         assert_eq!(desc.all_same_order(), (true, true));
         assert!(desc.sort_desc_for_keep_order());
     }
@@ -1232,11 +1261,29 @@ mod required_property_tests {
     /// property is never a prefix of a shorter one.
     #[test]
     fn is_prefix_compares_column_and_direction() {
-        let short = PhysicalProperty::new(TaskType::Root, &super::columns_with_unique_ids(&[1]), false, f64::MAX, false);
-        let long = PhysicalProperty::new(TaskType::Root, &super::columns_with_unique_ids(&[1, 2]), false, f64::MAX, false);
+        let short = PhysicalProperty::new(
+            TaskType::Root,
+            &super::columns_with_unique_ids(&[1]),
+            false,
+            f64::MAX,
+            false,
+        );
+        let long = PhysicalProperty::new(
+            TaskType::Root,
+            &super::columns_with_unique_ids(&[1, 2]),
+            false,
+            f64::MAX,
+            false,
+        );
         assert!(short.is_prefix(&long));
         assert!(!long.is_prefix(&short));
-        let flipped = PhysicalProperty::new(TaskType::Root, &super::columns_with_unique_ids(&[1, 2]), true, f64::MAX, false);
+        let flipped = PhysicalProperty::new(
+            TaskType::Root,
+            &super::columns_with_unique_ids(&[1, 2]),
+            true,
+            f64::MAX,
+            false,
+        );
         assert!(!short.is_prefix(&flipped));
     }
 
@@ -1244,7 +1291,13 @@ mod required_property_tests {
     /// both sides.
     #[test]
     fn printed_form_is_gos() {
-        let prop = PhysicalProperty::new(TaskType::CopSingleRead, &super::columns_with_unique_ids(&[7]), true, 10.0, false);
+        let prop = PhysicalProperty::new(
+            TaskType::CopSingleRead,
+            &super::columns_with_unique_ids(&[7]),
+            true,
+            10.0,
+            false,
+        );
         assert_eq!(
             prop.to_string(),
             "Prop{cols: [{Column#7 desc}], TaskTp: copSingleReadTask, expectedCount: 10}"
@@ -1382,15 +1435,24 @@ mod skip_scan_info_tests {
         other_group.sort_items = vec![SortItem::new(column(2), false)];
         assert_ne!(strict.hash_code(), other_group.hash_code());
         let mut two_column_prefix = strict.clone();
-        two_column_prefix.sort_items = vec![SortItem::new(column(1), false), SortItem::new(column(2), false)];
-        two_column_prefix.skip_scan_info = Some(SkipScanInfo { target_col: Some(column(3)) });
+        two_column_prefix.sort_items = vec![
+            SortItem::new(column(1), false),
+            SortItem::new(column(2), false),
+        ];
+        two_column_prefix.skip_scan_info = Some(SkipScanInfo {
+            target_col: Some(column(3)),
+        });
         let mut reversed_prefix = two_column_prefix.clone();
         reversed_prefix.sort_items.reverse();
         assert_ne!(two_column_prefix.hash_code(), reversed_prefix.hash_code());
         let mut with_target = strict.clone();
-        with_target.skip_scan_info = Some(SkipScanInfo { target_col: Some(column(2)) });
+        with_target.skip_scan_info = Some(SkipScanInfo {
+            target_col: Some(column(2)),
+        });
         let mut other_target = strict.clone();
-        other_target.skip_scan_info = Some(SkipScanInfo { target_col: Some(column(3)) });
+        other_target.skip_scan_info = Some(SkipScanInfo {
+            target_col: Some(column(3)),
+        });
         assert_ne!(strict.hash_code(), with_target.hash_code());
         assert_ne!(with_target.hash_code(), other_target.hash_code());
         let mut descending_target = with_target.clone();

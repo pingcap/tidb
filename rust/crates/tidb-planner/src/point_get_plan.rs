@@ -16,21 +16,21 @@
 //! batch point plans a statement whose whole predicate is a key's equality
 //! gets before the ordinary optimizer runs.
 
+use crate::expression_rewriter::leave::rewrite_expr_resolved;
+use crate::plan_builder::field_name::default_field_display_name;
 use tidb_ast::{JoinNode, SelectField};
 use tidb_datatype::{Datum, FieldType};
 use tidb_expr::column::Column;
-use tidb_expr::expression::Expression;
-use crate::expression_rewriter::leave::rewrite_expr_resolved;
 use tidb_expr::column_resolver::ColumnResolver;
+use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_infoschema::{split_table_path, SessionExtendedInfoSchema, TableEntry};
-use crate::plan_builder::field_name::default_field_display_name;
 
 use crate::from_scope::{single_table_scope, FromScope, ScopeResolver};
 use crate::point_get_key::point_get_value;
 use tidb_driver_error::DriverError;
-use tidb_table::tables::{TableCommon, TableHandle};
 use tidb_hack::GoCaseCompare;
+use tidb_table::tables::{TableCommon, TableHandle};
 
 #[derive(Clone, Debug)]
 pub struct FastPointOutput {
@@ -65,7 +65,9 @@ pub fn fast_point_output_names(
                     table
                         .columns()
                         .get(offset)
-                        .map_or_else(String::new, |column| column.read().name.original().to_owned()),
+                        .map_or_else(String::new, |column| {
+                            column.read().name.original().to_owned()
+                        }),
                 ),
             },
             hidden: false,
@@ -117,7 +119,9 @@ pub fn fast_point_schema(table: &TableCommon, output: &FastPointOutput) -> Schem
             let id = table
                 .columns()
                 .get(*offset)
-                .map_or(tidb_model::column::EXTRA_HANDLE_ID, |column| column.read().id);
+                .map_or(tidb_model::column::EXTRA_HANDLE_ID, |column| {
+                    column.read().id
+                });
             let mut column = Column::new(id, field_type.clone());
             column.id = id;
             column.index = position as i64;
@@ -205,7 +209,13 @@ pub fn try_fast_point_physical_plan_with_allocator(
     plan_ids: &tidb_planner_core_base::PlanIdAllocator,
 ) -> Result<Option<tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
     try_fast_point_physical_plan_with_allocator_mode(
-        select, catalog, current_db, ctx, plan_ids, false, &|_, _| true,
+        select,
+        catalog,
+        current_db,
+        ctx,
+        plan_ids,
+        false,
+        &|_, _| true,
     )
 }
 
@@ -289,7 +299,10 @@ fn try_fast_point_physical_plan_with_allocator_mode(
         sole_table_ref(&select.from)
             .and_then(|table_ref| split_table_path(&table_ref.name, current_db).ok())
             .is_some_and(|(database, table)| {
-                check(&tidb_hack::go_to_lower(database), &tidb_hack::go_to_lower(table))
+                check(
+                    &tidb_hack::go_to_lower(database),
+                    &tidb_hack::go_to_lower(table),
+                )
             })
     });
     if plan.is_some() {
@@ -336,11 +349,18 @@ fn build_fast_point_physical_plan(
     .then_some(select.lock.as_ref())
     .flatten()
     .map(|lock| match lock.wait {
-        tidb_ast::LockWait::NoWait => (tidb_planner_core_operator_logicalop::SelectLockType::ForUpdateNoWait, 0),
-        tidb_ast::LockWait::Wait(seconds) => {
-            (tidb_planner_core_operator_logicalop::SelectLockType::ForUpdateWaitN, seconds)
-        }
-        _ => (tidb_planner_core_operator_logicalop::SelectLockType::ForUpdate, 0),
+        tidb_ast::LockWait::NoWait => (
+            tidb_planner_core_operator_logicalop::SelectLockType::ForUpdateNoWait,
+            0,
+        ),
+        tidb_ast::LockWait::Wait(seconds) => (
+            tidb_planner_core_operator_logicalop::SelectLockType::ForUpdateWaitN,
+            seconds,
+        ),
+        _ => (
+            tidb_planner_core_operator_logicalop::SelectLockType::ForUpdate,
+            0,
+        ),
     });
     // The PARTITION clause is decided below, against the table and pin.
     let Some(table_ref) = sole_table_ref(&select.from) else {
@@ -376,9 +396,20 @@ fn build_fast_point_physical_plan(
     {
         let info = table.meta();
         let info = info.read();
-        if crate::util::check_mview_readable(&crate::util::MViewSessionVars::of(ctx), &info, visible).is_err()
+        if crate::util::check_mview_readable(
+            &crate::util::MViewSessionVars::of(ctx),
+            &info,
+            visible,
+        )
+        .is_err()
             || ((dml_source || select.lock.is_some())
-                && crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(ctx), &info, visible, "SELECT").is_err())
+                && crate::util::check_mview_updatable(
+                    &crate::util::MViewSessionVars::of(ctx),
+                    &info,
+                    visible,
+                    "SELECT",
+                )
+                .is_err())
         {
             return Ok(None);
         }
@@ -411,9 +442,15 @@ fn build_fast_point_physical_plan(
     let schema = fast_point_schema(table, &output);
     // Go `buildSchemaFromFields`' names, which the point plan carries as its
     // `OutputNames` (the result set's field origins).
-    let names = fast_point_output_names(table, &output, database, table.meta().read().name.original());
+    let names = fast_point_output_names(
+        table,
+        &output,
+        database,
+        table.meta().read().name.original(),
+    );
 
-    let mut batch = try_where_in_2_batch_point_get(select, table, &columns, &scope.zone, Some(ctx))?;
+    let mut batch =
+        try_where_in_2_batch_point_get(select, table, &columns, &scope.zone, Some(ctx))?;
     if batch.as_ref().is_some_and(|batch| !batch.ignores_hints()) {
         batch = batch.filter(|batch| {
             let index_name = match batch.index.as_ref() {
@@ -489,7 +526,9 @@ fn build_fast_point_physical_plan(
             } else {
                 let offsets = match &batch.index {
                     Some((index_id, _)) => {
-                        let Some(index) = table.plan_indexes().find(|index| index.read().id == *index_id)
+                        let Some(index) = table
+                            .plan_indexes()
+                            .find(|index| index.read().id == *index_id)
                         else {
                             return Ok(None);
                         };
@@ -523,24 +562,36 @@ fn build_fast_point_physical_plan(
             None
         };
         if batch.key_values.is_empty() {
-            let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(plan_ids, "TableDual", 0);
+            let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
+                plan_ids,
+                "TableDual",
+                0,
+            );
             base.base
-                .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(0.0, [])));
+                .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(
+                    0.0,
+                    [],
+                )));
             base.base.set_schema(Some(schema));
             base.base.set_output_names(names);
-            return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(
-                tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0),
-            )));
+            return Ok(Some(
+                tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(
+                    tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0),
+                ),
+            ));
         }
-        let mut base =
-            tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(plan_ids, "Batch_Point_Get", 0);
+        let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
+            plan_ids,
+            "Batch_Point_Get",
+            0,
+        );
         base.base
             .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(
                 batch.plan_rows as f64,
                 [],
             )));
         base.base.set_schema(Some(schema));
-            base.base.set_output_names(names);
+        base.base.set_output_names(names);
         let ranges = closed_point_ranges(&batch.key_values);
         return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::BatchPointGet(
             tidb_planner_core_operator_physicalop::BatchPointGetPlan {
@@ -586,14 +637,23 @@ fn build_fast_point_physical_plan(
         {
             // Go `tryPointGetPlan`'s `isTableDual` arm: the predicate can
             // equal no stored row, so the answer is empty and no read runs.
-            let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(plan_ids, "TableDual", 0);
+            let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(
+                plan_ids,
+                "TableDual",
+                0,
+            );
             base.base
-                .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(0.0, [])));
+                .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(
+                    0.0,
+                    [],
+                )));
             base.base.set_schema(Some(schema));
             base.base.set_output_names(names);
-            return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(
-                tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0),
-            )));
+            return Ok(Some(
+                tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(
+                    tidb_planner_core_operator_physicalop::PhysicalTableDual::new(base, 0),
+                ),
+            ));
         }
         return Ok(None);
     };
@@ -607,7 +667,11 @@ fn build_fast_point_physical_plan(
     // and PARTITION-clause pins take the ordinary planner.
     let global_index = point
         .index_id
-        .and_then(|index_id| table.plan_indexes().find(|index| index.read().id == index_id))
+        .and_then(|index_id| {
+            table
+                .plan_indexes()
+                .find(|index| index.read().id == index_id)
+        })
         .is_some_and(|index| index.read().global);
     let routed_int_handle = point.index_id.is_none()
         && table.common_handle_offsets().is_empty()
@@ -633,51 +697,61 @@ fn build_fast_point_physical_plan(
     ) {
         return Ok(None);
     }
-    let mut base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(plan_ids, "Point_Get", 0);
+    let mut base =
+        tidb_planner_core_operator_physicalop::BasePhysicalPlan::new(plan_ids, "Point_Get", 0);
     base.base
-        .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(1.0, [])));
+        .set_stats(Some(tidb_planner_property::stats_info::StatsInfo::new(
+            1.0,
+            [],
+        )));
     base.base.set_schema(Some(schema));
-            base.base.set_output_names(names);
+    base.base.set_output_names(names);
     // Go `PointGetPlan.HandleConstant` / `IndexConstants`.
     let constants = tidb_planner_core_operator_physicalop::range_rebuild::PointConstantsRebuild {
         rows: vec![point
             .key_markers
             .iter()
             .zip(&point.key_values)
-            .map(
-                |(marker, value)| tidb_planner_core_operator_physicalop::range_rebuild::PointKeyConstant {
+            .map(|(marker, value)| {
+                tidb_planner_core_operator_physicalop::range_rebuild::PointKeyConstant {
                     marker: *marker,
                     value: value.clone(),
-                },
-            )
+                }
+            })
             .collect()],
         field_types: point.key_types.clone(),
         handle_batch: false,
     };
-    let range_rebuild = constants
-        .has_parameters()
-        .then_some(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Constants(constants));
-    Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(
-        tidb_planner_core_operator_physicalop::PointGetPlan {
-            base,
-            table_id: table.table_id(),
-            tbl_info: Some(table.meta()),
-            // Go `PointGetPlan.PartitionNames`: a global index applies them
-            // to the partition its entry records.
-            partition: ((global_index && !table_ref.partitions.is_empty())
-                || (routed_int_handle && table.partition().is_some()))
-            .then(|| tidb_planner_core_operator_physicalop::PointGetPartition {
-                names: table_ref.partitions.clone(),
-                partition_idx: None,
-            }),
-            index_id: point.index_id,
-            access_cols: None,
-            ranges: closed_point_ranges(&[point.key_values]),
-            range_rebuild,
-            lock: select_lock.is_some(),
-            select_lock,
-        },
-    )))
+    let range_rebuild = constants.has_parameters().then_some(
+        tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Constants(
+            constants,
+        ),
+    );
+    Ok(Some(
+        tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(
+            tidb_planner_core_operator_physicalop::PointGetPlan {
+                base,
+                table_id: table.table_id(),
+                tbl_info: Some(table.meta()),
+                // Go `PointGetPlan.PartitionNames`: a global index applies them
+                // to the partition its entry records.
+                partition: ((global_index && !table_ref.partitions.is_empty())
+                    || (routed_int_handle && table.partition().is_some()))
+                .then(
+                    || tidb_planner_core_operator_physicalop::PointGetPartition {
+                        names: table_ref.partitions.clone(),
+                        partition_idx: None,
+                    },
+                ),
+                index_id: point.index_id,
+                access_cols: None,
+                ranges: closed_point_ranges(&[point.key_values]),
+                range_rebuild,
+                lock: select_lock.is_some(),
+                select_lock,
+            },
+        ),
+    ))
 }
 
 /// Whether Go's `tryPointGetPlan` turns a `getNameValuePairs` walk that ended
@@ -766,7 +840,10 @@ pub fn point_get_column_path(path: &[String]) -> &[String] {
     &path[path.len().saturating_sub(2)..]
 }
 
-pub fn fast_point_output(select: &tidb_ast::SelectStmt, scope: &FromScope) -> Option<FastPointOutput> {
+pub fn fast_point_output(
+    select: &tidb_ast::SelectStmt,
+    scope: &FromScope,
+) -> Option<FastPointOutput> {
     let resolver = ScopeResolver { scope };
     let mut offsets = Vec::new();
     let mut columns = Vec::new();
@@ -894,9 +971,9 @@ pub fn point_get_predicate_is_consumed(
     {
         return true;
     }
-    let matches_unique_index = table
-        .point_get_indexes()
-        .any(|index| index.read().unique && !index.has_prefix() && key_matches(&index.column_offsets));
+    let matches_unique_index = table.point_get_indexes().any(|index| {
+        index.read().unique && !index.has_prefix() && key_matches(&index.column_offsets)
+    });
     matches_unique_index
 }
 
@@ -1056,7 +1133,10 @@ impl BatchPointLookup {
             .collect::<Vec<_>>()
             .join(", ");
         Self {
-            index: Some((index.read().id, format!("index:{}({index_columns})", index.read().name))),
+            index: Some((
+                index.read().id,
+                format!("index:{}({index_columns})", index.read().name),
+            )),
             common_handle: false,
             plan_rows,
             key_values,
@@ -1218,7 +1298,10 @@ pub fn try_batch_point_get_stmt(
             }
         }
         for index in table.point_get_indexes().cloned().collect::<Vec<_>>() {
-            if !index.read().unique || index.has_prefix() || index.column_offsets.len() != names.len() {
+            if !index.read().unique
+                || index.has_prefix()
+                || index.column_offsets.len() != names.len()
+            {
                 continue;
             }
             let mut positions = Vec::with_capacity(index.column_offsets.len());
@@ -1257,10 +1340,12 @@ pub fn try_batch_point_get_stmt(
                     else {
                         return Ok(None);
                     };
-                    constant_row.push(tidb_planner_core_operator_physicalop::range_rebuild::PointKeyConstant {
-                        marker,
-                        value: value.clone(),
-                    });
+                    constant_row.push(
+                        tidb_planner_core_operator_physicalop::range_rebuild::PointKeyConstant {
+                            marker,
+                            value: value.clone(),
+                        },
+                    );
                     key_values.push(value);
                 }
                 index_values.push(key_values);
@@ -1312,10 +1397,12 @@ pub fn try_batch_point_get_stmt(
                     Some(Datum::UInt(v)) => v as i64,
                     _ => return Ok(None),
                 };
-                constant_rows.push(vec![tidb_planner_core_operator_physicalop::range_rebuild::PointKeyConstant {
-                    marker: *marker,
-                    value: Datum::Int(handle),
-                }]);
+                constant_rows.push(vec![
+                    tidb_planner_core_operator_physicalop::range_rebuild::PointKeyConstant {
+                        marker: *marker,
+                        value: Datum::Int(handle),
+                    },
+                ]);
                 let handle = TableHandle::Int(handle);
                 if !handles.contains(&handle) {
                     handles.push(handle);
@@ -1365,10 +1452,12 @@ pub fn try_batch_point_get_stmt(
             .iter()
             .zip(&markers)
             .map(|(value, marker)| {
-                vec![tidb_planner_core_operator_physicalop::range_rebuild::PointKeyConstant {
-                    marker: *marker,
-                    value: value.clone(),
-                }]
+                vec![
+                    tidb_planner_core_operator_physicalop::range_rebuild::PointKeyConstant {
+                        marker: *marker,
+                        value: value.clone(),
+                    },
+                ]
             })
             .collect();
         let index_values = converted
@@ -1532,7 +1621,9 @@ fn point_equal_pairs_visiting(
                 ..
             } = unparenthesized(value_expr)
             {
-                let value = value.as_ref().and_then(|value| value.downcast_ref::<Datum>());
+                let value = value
+                    .as_ref()
+                    .and_then(|value| value.downcast_ref::<Datum>());
                 let datum = match (params.get(*order), in_execute, value) {
                     (Some(datum), _, _) => datum.clone(),
                     (None, true, Some(datum)) => datum.clone(),
@@ -1723,11 +1814,7 @@ pub fn try_point_get(
                 else {
                     return true;
                 };
-                match crate::point_get_value::name_value_pair_value(
-                    ctx,
-                    field_type,
-                    &pair.value,
-                ) {
+                match crate::point_get_value::name_value_pair_value(ctx, field_type, &pair.value) {
                     crate::point_get_value::NameValuePairValue::Key(value) => {
                         pair.value = value;
                         true
@@ -2039,13 +2126,10 @@ pub fn static_global_index_point_lookup(
         return false;
     }
     if table.columns.is_empty()
-        || table
-            .columns
-            .iter()
-            .any(|column| {
-                let column = column.read();
-                column.state != tidb_model::SchemaState::PUBLIC || column.is_generated()
-            })
+        || table.columns.iter().any(|column| {
+            let column = column.read();
+            column.state != tidb_model::SchemaState::PUBLIC || column.is_generated()
+        })
         || select.fields.fields().is_empty()
         || !select.fields.fields().iter().all(|field| match field {
             tidb_ast::SelectField::Wildcard(names) => {
@@ -2144,7 +2228,8 @@ pub fn static_global_index_point_lookup(
         let key = key.read();
         key.length < 0
             && table.column_at(key.offset as usize).is_some_and(|column| {
-                column.read().name.original().go_lower_eq(column_name) && column.read().field_type.code().is_type_integer()
+                column.read().name.original().go_lower_eq(column_name)
+                    && column.read().field_type.code().is_type_integer()
             })
     })
 }
@@ -2240,7 +2325,10 @@ pub enum PointPlanKind {
 
 /// The [`PointPlanVal`] the statement context carries for `kind`, if any.
 #[must_use]
-pub fn handed_point_plan(ctx: &tidb_sessionctx::StmtContext, kind: PointPlanKind) -> Option<&PointPlanVal> {
+pub fn handed_point_plan(
+    ctx: &tidb_sessionctx::StmtContext,
+    kind: PointPlanKind,
+) -> Option<&PointPlanVal> {
     ctx.point_plan_val()
         .and_then(|value| value.downcast_ref::<PointPlanVal>())
         .filter(|value| value.kind == kind)

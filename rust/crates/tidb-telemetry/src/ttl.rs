@@ -25,7 +25,8 @@ use crate::Session;
 
 /// Go `selectDeletedRowsOneDaySQL`: the deleted rows of each table on the
 /// last day.
-const SELECT_DELETED_ROWS_ONE_DAY_SQL: &str = "SELECT parent_table_id, CAST(SUM(deleted_rows) AS SIGNED)
+const SELECT_DELETED_ROWS_ONE_DAY_SQL: &str =
+    "SELECT parent_table_id, CAST(SUM(deleted_rows) AS SIGNED)
 		FROM
 		    mysql.tidb_ttl_job_history
 		WHERE
@@ -163,7 +164,9 @@ pub(crate) fn get_ttl_usage_info(sctx: &dyn Session) -> TtlUsageCounter {
     let is = sctx.info_schema();
     let mut ttl_tables = HashMap::new();
     for db in is.stored_schemas() {
-        let Ok(tables) = is.schema_table_infos(db.read().name.original()) else { return counter; };
+        let Ok(tables) = is.schema_table_infos(db.read().name.original()) else {
+            return counter;
+        };
         for tbl_info in tables {
             let tbl_info = tbl_info.read();
             let Some(ttl_info) = tbl_info.ttl_info.as_ref() else {
@@ -179,16 +182,25 @@ pub(crate) fn get_ttl_usage_info(sctx: &dyn Session) -> TtlUsageCounter {
             }
             ttl_tables.insert(
                 tbl_info.id,
-                (ttl_info.interval_expr_str.clone(), ttl_info.interval_time_unit),
+                (
+                    ttl_info.interval_expr_str.clone(),
+                    ttl_info.interval_time_unit,
+                ),
             );
         }
     }
 
     match sctx.exec_restricted_sql(SELECT_DELETED_ROWS_ONE_DAY_SQL) {
-        Err(error) => warn_sql("exec sql error", SELECT_DELETED_ROWS_ONE_DAY_SQL, Some(&error)),
+        Err(error) => warn_sql(
+            "exec sql error",
+            SELECT_DELETED_ROWS_ONE_DAY_SQL,
+            Some(&error),
+        ),
         Ok(rows) => {
             for row in rows {
-                counter.update_table_hist_with_delete_rows(row.get(1).map_or(0, tidb_datatype::Datum::get_int64));
+                counter.update_table_hist_with_delete_rows(
+                    row.get(1).map_or(0, tidb_datatype::Datum::get_int64),
+                );
             }
         }
     }
@@ -222,7 +234,9 @@ pub(crate) fn get_ttl_usage_info(sctx: &dyn Session) -> TtlUsageCounter {
                         continue;
                     }
                 };
-                let hours = inner_rows[0].first().map_or(0, tidb_datatype::Datum::get_int64);
+                let hours = inner_rows[0]
+                    .first()
+                    .map_or(0, tidb_datatype::Datum::get_int64);
                 counter.update_table_hist_with_delay_time(1, hours);
             }
             // When no history found for a table, use max delay

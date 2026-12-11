@@ -72,28 +72,28 @@ use tidb_jemalloc as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-mod export;
-pub mod tidb_auth_token;
-pub mod privileges_errors;
 pub mod account_policy;
+mod export;
 pub mod load;
 pub mod loaded;
 mod password;
-mod user_privileges;
 mod password_history;
 mod password_lock;
+pub mod privileges_errors;
 mod privs;
 mod registry_ops;
+pub mod tidb_auth_token;
+mod user_privileges;
 pub use registry_ops::global_priv_require_str;
-mod tls_policy;
-pub mod connection_verification;
-pub mod verification;
 pub mod cluster_privilege_load;
+pub mod connection_verification;
 mod handle;
+mod tls_policy;
+pub mod verification;
 pub use handle::PrivilegeLoader;
 use tls_policy::match_uri_with_wildcard;
-pub use tls_policy::{check_support_x509_name_oneline, parse_and_check_san, x509_name_online};
 pub use tls_policy::{certificate_uri, TlsPeerIdentity};
+pub use tls_policy::{check_support_x509_name_oneline, parse_and_check_san, x509_name_online};
 
 pub use export::*;
 pub use password::*;
@@ -341,7 +341,9 @@ mod tests {
         assert!(registry.user_exists("root", "%"));
         assert!(registry.has_global_priv("root", "%", tidb_mysql::OperateViewPriv));
         assert_eq!(
-            registry.show_grants("root", "%", &[], tidb_mysql::SqlMode::default()).as_deref(),
+            registry
+                .show_grants("root", "%", &[], tidb_mysql::SqlMode::default())
+                .as_deref(),
             Some("GRANT ALL PRIVILEGES ON *.* TO `root`@`%` WITH GRANT OPTION")
         );
     }
@@ -351,7 +353,9 @@ mod tests {
         let registry = PrivilegeRegistry::default();
         assert!(registry.create_user("u1", "%", ""));
         assert_eq!(
-            registry.show_grants("u1", "%", &[], tidb_mysql::SqlMode::default()).as_deref(),
+            registry
+                .show_grants("u1", "%", &[], tidb_mysql::SqlMode::default())
+                .as_deref(),
             Some("GRANT USAGE ON *.* TO `u1`@`%`")
         );
         // Creating it again is refused, not silently accepted.
@@ -371,12 +375,16 @@ mod tests {
         registry.grant("u1", "%", mask);
         // Captured from Go: SELECT,INSERT,UPDATE,PROCESS,SUPER.
         assert_eq!(
-            registry.show_grants("u1", "%", &[], tidb_mysql::SqlMode::default()).as_deref(),
+            registry
+                .show_grants("u1", "%", &[], tidb_mysql::SqlMode::default())
+                .as_deref(),
             Some("GRANT SELECT,INSERT,UPDATE,PROCESS,SUPER ON *.* TO `u1`@`%`")
         );
         registry.revoke("u1", "%", tidb_mysql::SuperPriv.bit());
         assert_eq!(
-            registry.show_grants("u1", "%", &[], tidb_mysql::SqlMode::default()).as_deref(),
+            registry
+                .show_grants("u1", "%", &[], tidb_mysql::SqlMode::default())
+                .as_deref(),
             Some("GRANT SELECT,INSERT,UPDATE,PROCESS ON *.* TO `u1`@`%`")
         );
     }
@@ -396,7 +404,9 @@ mod tests {
         registry.create_user("u1", "%", "");
         registry.grant("u1", "%", all_privs_mask());
         assert_eq!(
-            registry.show_grants("u1", "%", &[], tidb_mysql::SqlMode::default()).as_deref(),
+            registry
+                .show_grants("u1", "%", &[], tidb_mysql::SqlMode::default())
+                .as_deref(),
             Some("GRANT ALL PRIVILEGES ON *.* TO `u1`@`%`")
         );
     }
@@ -444,7 +454,9 @@ mod tests {
         registry.grant("u", "%", tidb_mysql::SelectPriv.bit());
         registry.grant_db("u", "%", "aaadb", tidb_mysql::SelectPriv.bit());
         assert_eq!(
-            registry.show_grants("u", "%", &[], tidb_mysql::SqlMode::default()).as_deref(),
+            registry
+                .show_grants("u", "%", &[], tidb_mysql::SqlMode::default())
+                .as_deref(),
             Some(
                 "GRANT SELECT ON *.* TO `u`@`%`\n\
                  GRANT SELECT ON `aaadb`.* TO `u`@`%`\n\
@@ -460,7 +472,9 @@ mod tests {
         registry.create_user("u", "%", "");
         registry.grant_db("u", "%", "db1", all_db_privs_mask());
         assert_eq!(
-            registry.show_grants("u", "%", &[], tidb_mysql::SqlMode::default()).as_deref(),
+            registry
+                .show_grants("u", "%", &[], tidb_mysql::SqlMode::default())
+                .as_deref(),
             Some(
                 "GRANT USAGE ON *.* TO `u`@`%`\n\
                  GRANT ALL PRIVILEGES ON `db1`.* TO `u`@`%`"
@@ -477,7 +491,9 @@ mod tests {
         assert!(privilege.is_valid_at_table_scope());
         registry.grant_db("u", "%", "db1", privilege.bit());
         registry.grant_table("u", "%", "db1", "v1", privilege.bit());
-        let grants = registry.show_grants("u", "%", &[], tidb_mysql::SqlMode::default()).unwrap();
+        let grants = registry
+            .show_grants("u", "%", &[], tidb_mysql::SqlMode::default())
+            .unwrap();
         assert!(grants.contains("OPERATE VIEW"));
         assert!(registry.has_table_priv("u", "%", "db1", "v1", privilege));
     }
@@ -488,7 +504,9 @@ mod tests {
         registry.create_user("u", "%", "");
         registry.grant_table("u", "%", "db1", "t1", all_table_privs_mask());
         assert_eq!(
-            registry.show_grants("u", "%", &[], tidb_mysql::SqlMode::default()).as_deref(),
+            registry
+                .show_grants("u", "%", &[], tidb_mysql::SqlMode::default())
+                .as_deref(),
             Some(
                 "GRANT USAGE ON *.* TO `u`@`%`\n\
                  GRANT ALL PRIVILEGES ON `db1`.`t1` TO `u`@`%`"
@@ -506,7 +524,9 @@ mod tests {
         // Revoking a privilege the row never had is a silent no-op.
         registry.revoke_db("u", "%", "db1", tidb_mysql::UpdatePriv.bit());
         assert_eq!(
-            registry.show_grants("u", "%", &[], tidb_mysql::SqlMode::default()).as_deref(),
+            registry
+                .show_grants("u", "%", &[], tidb_mysql::SqlMode::default())
+                .as_deref(),
             Some(
                 "GRANT USAGE ON *.* TO `u`@`%`\n\
                  GRANT SELECT ON `db1`.* TO `u`@`%`"
@@ -518,7 +538,9 @@ mod tests {
         // "There is no such grant defined"), so nothing prints for it.
         assert!(!registry.db_user_exists("u", "%", "db1"));
         assert_eq!(
-            registry.show_grants("u", "%", &[], tidb_mysql::SqlMode::default()).as_deref(),
+            registry
+                .show_grants("u", "%", &[], tidb_mysql::SqlMode::default())
+                .as_deref(),
             Some("GRANT USAGE ON *.* TO `u`@`%`")
         );
     }
@@ -566,8 +588,7 @@ mod tests {
             )
             .unwrap_err(),
             tidb_terror::MysqlError::from_terror(
-                &tidb_exeerrors::ERR_PASSWORD_FORMAT
-                    .gen_with_stack_by_args(&[])
+                &tidb_exeerrors::ERR_PASSWORD_FORMAT.gen_with_stack_by_args(&[])
             )
         );
         // Wrong length.
@@ -575,8 +596,7 @@ mod tests {
             encode_password_for_plugin("mysql_native_password", &PluginCredential::As("*short"))
                 .unwrap_err(),
             tidb_terror::MysqlError::from_terror(
-                &tidb_exeerrors::ERR_PASSWORD_FORMAT
-                    .gen_with_stack_by_args(&[])
+                &tidb_exeerrors::ERR_PASSWORD_FORMAT.gen_with_stack_by_args(&[])
             )
         );
         // `AS ''` (or no clause at all) is always a passwordless account,
@@ -606,8 +626,7 @@ mod tests {
             )
             .unwrap_err(),
             tidb_terror::MysqlError::from_terror(
-                &tidb_exeerrors::ERR_PASSWORD_FORMAT
-                    .gen_with_stack_by_args(&[])
+                &tidb_exeerrors::ERR_PASSWORD_FORMAT.gen_with_stack_by_args(&[])
             )
         );
     }
@@ -622,8 +641,7 @@ mod tests {
             encode_password_for_plugin("tidb_auth_token", &PluginCredential::As("anything"))
                 .unwrap_err(),
             tidb_terror::MysqlError::from_terror(
-                &tidb_exeerrors::ERR_PASSWORD_FORMAT
-                    .gen_with_stack_by_args(&[])
+                &tidb_exeerrors::ERR_PASSWORD_FORMAT.gen_with_stack_by_args(&[])
             )
         );
         assert_eq!(
@@ -812,7 +830,12 @@ mod tests {
         live.grant("r1", "%", tidb_mysql::SelectPriv.bit());
 
         let active_roles = vec![role.clone()];
-        assert!(live.has_global_priv_with_roles("bridge", "%", &active_roles, tidb_mysql::SelectPriv));
+        assert!(live.has_global_priv_with_roles(
+            "bridge",
+            "%",
+            &active_roles,
+            tidb_mysql::SelectPriv
+        ));
 
         // The fresh snapshot is what a cluster-wide `DROP ROLE r1` produces:
         // no `r1` row, no edge granting it to `bridge`.
@@ -824,7 +847,14 @@ mod tests {
         // `replace_from` reached into it -- but the role no longer grants
         // anything, because `find_all_user_effective_roles` filters `active_roles` against
         // the (now empty) role_edges on every check.
-        assert!(!live.has_global_priv_with_roles("bridge", "%", &active_roles, tidb_mysql::SelectPriv));
-        assert!(live.find_all_user_effective_roles(&bridge, &active_roles).is_empty());
+        assert!(!live.has_global_priv_with_roles(
+            "bridge",
+            "%",
+            &active_roles,
+            tidb_mysql::SelectPriv
+        ));
+        assert!(live
+            .find_all_user_effective_roles(&bridge, &active_roles)
+            .is_empty());
     }
 }

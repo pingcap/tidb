@@ -28,5 +28,8 @@ fn show_filters() {
     // SHOW COLLATION WHERE restricts to the charset's collations.
     let collations = strings(&mut session, "show collation where charset = 'utf8mb4'");
     assert!(!collations.is_empty());
-    assert!(collations.iter().all(|row| row.contains("utf8mb4")), "{collations:?}");
+    assert!(
+        collations.iter().all(|row| row.contains("utf8mb4")),
+        "{collations:?}"
+    );
 }

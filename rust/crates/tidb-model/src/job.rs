@@ -28,13 +28,13 @@ use crate::action_type::ActionType;
 use crate::db::DBInfo;
 use crate::go_any::GoAny;
 use crate::go_runtime::{GoShared, GoSharedPointerSlice};
-use tidb_goruntime::go_runtime::GoSharedSlice;
 pub use crate::history::HistoryInfo;
 use crate::job_enums::{JobState, JobVersion};
 use crate::reorg::{DDLReorgMeta, ReorgStage, ReorgType};
 use crate::schema_state::SchemaState;
 use crate::serde_helpers::GoJsonMerge;
 use crate::table_info::TableInfo;
+use tidb_goruntime::go_runtime::GoSharedSlice;
 
 /// Go `AdminCommandOperator` (an `int`): who issued an admin DDL command.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1387,7 +1387,11 @@ fn check_involving_table(
 fn normalize_involving_name(name: &mut GoString) {
     // Short canonical names need neither UTF-8 decoding nor a new string.
     let bytes = name.as_bytes();
-    if bytes.len() <= 16 && bytes.iter().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+    if bytes.len() <= 16
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
         return;
     }
     let folded = match name.as_utf8() {

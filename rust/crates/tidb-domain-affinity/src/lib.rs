@@ -176,7 +176,8 @@ pub enum PdHttpError {
 /// Go `ErrGroupNotFound`'s text.
 pub const ERR_GROUP_NOT_FOUND: &str = "affinity group not found in PD";
 /// Go `ErrPolicyNotSupported`'s text.
-pub const ERR_POLICY_NOT_SUPPORTED: &str = "PD does not support the balance policy of affinity groups";
+pub const ERR_POLICY_NOT_SUPPORTED: &str =
+    "PD does not support the balance policy of affinity groups";
 /// Go `ErrAPINotSupported`'s text.
 pub const ERR_API_NOT_SUPPORTED: &str = "PD does not support the affinity group API";
 
@@ -225,9 +226,16 @@ pub trait PdAffinityClient: Send + Sync {
     /// Go `GetAffinityGroups(ctx, ids)`.
     fn get_affinity_groups(&self, ids: &[String]) -> Result<AffinityGroupStates, PdHttpError>;
     /// Go `GetAffinityGroupsByPrefix(ctx, prefix)`.
-    fn get_affinity_groups_by_prefix(&self, prefix: &str) -> Result<AffinityGroupStates, PdHttpError>;
+    fn get_affinity_groups_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<AffinityGroupStates, PdHttpError>;
     /// Go `UpdateAffinityGroupPolicies(ctx, ids, policy)`.
-    fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<AffinityGroupStates, PdHttpError>;
+    fn update_affinity_group_policies(
+        &self,
+        ids: &[String],
+        policy: &str,
+    ) -> Result<AffinityGroupStates, PdHttpError>;
     /// Go `BatchDeleteAffinityGroups(ctx, ids, force)`.
     fn batch_delete_affinity_groups(&self, ids: &[String], force: bool) -> Result<(), PdHttpError>;
 }
@@ -235,7 +243,10 @@ pub trait PdAffinityClient: Send + Sync {
 /// Go `Manager`: affinity groups held by PD.
 pub trait Manager: Send + Sync {
     /// Go `CreateAffinityGroupsIfNotExists`.
-    fn create_affinity_groups_if_not_exists(&self, groups: &AffinityGroups) -> Result<(), PdHttpError> {
+    fn create_affinity_groups_if_not_exists(
+        &self,
+        groups: &AffinityGroups,
+    ) -> Result<(), PdHttpError> {
         self.create_replacement_affinity_groups_if_not_exists(groups, &BTreeMap::new())
     }
     /// Go `CreateReplacementAffinityGroupsIfNotExists`: a new group takes the
@@ -250,20 +261,33 @@ pub trait Manager: Send + Sync {
     /// Go `GetAffinityGroups`.
     fn get_affinity_groups(&self, ids: &[String]) -> Result<AffinityGroupStates, PdHttpError>;
     /// Go `GetAffinityGroupsByPrefix`.
-    fn get_affinity_groups_by_prefix(&self, prefix: &str) -> Result<AffinityGroupStates, PdHttpError>;
+    fn get_affinity_groups_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<AffinityGroupStates, PdHttpError>;
     /// Go `GetExistingGroups`'s `mgr.(*pdManager)` switch: the PD manager
     /// reads strictly (`getAffinityGroups(ctx, ids, true)`), any other
     /// manager as [`Manager::get_affinity_groups`].
-    fn get_existing_affinity_groups(&self, ids: &[String]) -> Result<AffinityGroupStates, PdHttpError> {
+    fn get_existing_affinity_groups(
+        &self,
+        ids: &[String],
+    ) -> Result<AffinityGroupStates, PdHttpError> {
         self.get_affinity_groups(ids)
     }
     /// Go `GetExistingGroupsByPrefix`'s `mgr.(*pdManager)` switch.
-    fn get_existing_affinity_groups_by_prefix(&self, prefix: &str) -> Result<AffinityGroupStates, PdHttpError> {
+    fn get_existing_affinity_groups_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<AffinityGroupStates, PdHttpError> {
         self.get_affinity_groups_by_prefix(prefix)
     }
     /// Go `UpdateAffinityGroupPolicies`: `GroupNotFound` if a group does not
     /// exist, `PolicyNotSupported` if PD has no API to set balance policies.
-    fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<(), PdHttpError>;
+    fn update_affinity_group_policies(
+        &self,
+        ids: &[String],
+        policy: &str,
+    ) -> Result<(), PdHttpError>;
 }
 
 /// Go `pdGroupNotFoundCode`: in the body of PD's 404 for a missing group; a
@@ -286,7 +310,11 @@ impl PdManager {
     /// under `MAX_AFFINITY_GROUP_IDS_COUNT` ids and the URI budget; a PD
     /// without the affinity endpoint has no more states to return, or, if
     /// `strict`, answers `ApiNotSupported`.
-    fn get_affinity_groups_strict(&self, ids: &[String], strict: bool) -> Result<AffinityGroupStates, PdHttpError> {
+    fn get_affinity_groups_strict(
+        &self,
+        ids: &[String],
+        strict: bool,
+    ) -> Result<AffinityGroupStates, PdHttpError> {
         if ids.is_empty() {
             return Ok(AffinityGroupStates::new());
         }
@@ -296,7 +324,9 @@ impl PdManager {
             if !seen.insert(id.as_str()) {
                 continue;
             }
-            if affinity_group_ids_escaped_query_len(std::slice::from_ref(id)) > MAX_AFFINITY_GROUP_IDS_QUERY_LEN {
+            if affinity_group_ids_escaped_query_len(std::slice::from_ref(id))
+                > MAX_AFFINITY_GROUP_IDS_QUERY_LEN
+            {
                 return Err(PdHttpError::Message(format!(
                     "affinity group ID exceeds the PD query length budget: {}",
                     tidb_go_strconv::quote_bytes(id.as_bytes())
@@ -309,7 +339,8 @@ impl PdManager {
         while start < unique_ids.len() {
             let (mut end, mut query_len) = (start, 0);
             while end < unique_ids.len() && end - start < MAX_AFFINITY_GROUP_IDS_COUNT {
-                let mut id_query_len = affinity_group_ids_escaped_query_len(&unique_ids[end..end + 1]);
+                let mut id_query_len =
+                    affinity_group_ids_escaped_query_len(&unique_ids[end..end + 1]);
                 if end > start {
                     // The separator between ids parameters.
                     id_query_len += 1;
@@ -372,7 +403,9 @@ impl Manager for PdManager {
         if groups.is_empty() {
             return Ok(());
         }
-        let states = self.client.create_affinity_groups(groups, true, inherit_policy_from)?;
+        let states = self
+            .client
+            .create_affinity_groups(groups, true, inherit_policy_from)?;
         validate_created_affinity_groups(groups, &states)
     }
 
@@ -398,28 +431,45 @@ impl Manager for PdManager {
     }
 
     /// Go `pdManager.GetAffinityGroupsByPrefix`.
-    fn get_affinity_groups_by_prefix(&self, prefix: &str) -> Result<AffinityGroupStates, PdHttpError> {
+    fn get_affinity_groups_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<AffinityGroupStates, PdHttpError> {
         self.get_affinity_groups_by_prefix_strict(prefix, false)
     }
 
-    fn get_existing_affinity_groups(&self, ids: &[String]) -> Result<AffinityGroupStates, PdHttpError> {
+    fn get_existing_affinity_groups(
+        &self,
+        ids: &[String],
+    ) -> Result<AffinityGroupStates, PdHttpError> {
         self.get_affinity_groups_strict(ids, true)
     }
 
-    fn get_existing_affinity_groups_by_prefix(&self, prefix: &str) -> Result<AffinityGroupStates, PdHttpError> {
+    fn get_existing_affinity_groups_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<AffinityGroupStates, PdHttpError> {
         self.get_affinity_groups_by_prefix_strict(prefix, true)
     }
 
     /// Go `pdManager.UpdateAffinityGroupPolicies`: PD checks all groups
     /// before splitting the writes into transactions.
-    fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<(), PdHttpError> {
+    fn update_affinity_group_policies(
+        &self,
+        ids: &[String],
+        policy: &str,
+    ) -> Result<(), PdHttpError> {
         if ids.is_empty() {
             return Ok(());
         }
         match self.client.update_affinity_group_policies(ids, policy) {
             Ok(_) => Ok(()),
-            Err(error) if is_pd_group_not_found(&error) => Err(PdHttpError::GroupNotFound(Box::new(error))),
-            Err(error) if is_pd_route_not_found(&error) => Err(PdHttpError::PolicyNotSupported(Box::new(error))),
+            Err(error) if is_pd_group_not_found(&error) => {
+                Err(PdHttpError::GroupNotFound(Box::new(error)))
+            }
+            Err(error) if is_pd_route_not_found(&error) => {
+                Err(PdHttpError::PolicyNotSupported(Box::new(error)))
+            }
             Err(error) => Err(error),
         }
     }
@@ -455,8 +505,14 @@ fn is_valid_affinity_group_state(id: &str, state: Option<&AffinityGroupState>) -
 }
 
 /// Go `validateCreatedAffinityGroups`.
-fn validate_created_affinity_groups(groups: &AffinityGroups, states: &AffinityGroupStates) -> Result<(), PdHttpError> {
-    match groups.keys().find(|id| !is_valid_affinity_group_state(id, states.get(*id))) {
+fn validate_created_affinity_groups(
+    groups: &AffinityGroups,
+    states: &AffinityGroupStates,
+) -> Result<(), PdHttpError> {
+    match groups
+        .keys()
+        .find(|id| !is_valid_affinity_group_state(id, states.get(*id)))
+    {
         Some(id) => Err(PdHttpError::Message(format!(
             "PD returned no valid affinity group state for group {} after creation",
             tidb_go_strconv::quote_bytes(id.as_bytes())
@@ -478,7 +534,9 @@ fn extract_pd_http_status_code(error: &PdHttpError) -> Option<u16> {
     const STATUS_PREFIX: &str = "request pd http api failed with status: '";
     match error {
         PdHttpError::Status { status_code, .. } => Some(*status_code),
-        PdHttpError::GroupNotFound(error) | PdHttpError::PolicyNotSupported(error) => extract_pd_http_status_code(error),
+        PdHttpError::GroupNotFound(error) | PdHttpError::PolicyNotSupported(error) => {
+            extract_pd_http_status_code(error)
+        }
         // A `*errors.Error`'s text starts with its `[class:code]`; Go
         // annotates `ErrAPINotSupported` with PD's error text only, so no
         // status reaches it.
@@ -542,7 +600,10 @@ impl Manager for MockManager {
                 range_count: ranges.len() as i64,
                 ..AffinityGroupState::default()
             };
-            if let Some(source) = inherit_policy_from.get(id).and_then(|source| held.get(source)) {
+            if let Some(source) = inherit_policy_from
+                .get(id)
+                .and_then(|source| held.get(source))
+            {
                 state.group.balance_policy = source.group.balance_policy.clone();
             }
             created.insert(id.clone(), state);
@@ -551,12 +612,16 @@ impl Manager for MockManager {
         Ok(())
     }
 
-    fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<(), PdHttpError> {
+    fn update_affinity_group_policies(
+        &self,
+        ids: &[String],
+        policy: &str,
+    ) -> Result<(), PdHttpError> {
         let mut held = self.groups.write().unwrap_or_else(PoisonError::into_inner);
         if let Some(id) = ids.iter().find(|id| !held.contains_key(*id)) {
-            return Err(PdHttpError::GroupNotFound(Box::new(PdHttpError::Message(format!(
-                "affinity group {id} not found"
-            )))));
+            return Err(PdHttpError::GroupNotFound(Box::new(PdHttpError::Message(
+                format!("affinity group {id} not found"),
+            ))));
         }
         for id in ids {
             if let Some(state) = held.get_mut(id) {
@@ -585,7 +650,10 @@ impl Manager for MockManager {
             .collect())
     }
 
-    fn get_affinity_groups_by_prefix(&self, prefix: &str) -> Result<AffinityGroupStates, PdHttpError> {
+    fn get_affinity_groups_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<AffinityGroupStates, PdHttpError> {
         let held = self.groups.read().unwrap_or_else(PoisonError::into_inner);
         Ok(held
             .iter()
@@ -666,7 +734,10 @@ pub fn update_group_policies_with_retry(ids: &[String], policy: &str) -> Result<
     if ids.is_empty() {
         return Ok(());
     }
-    retry_transient_error(|| manager().update_affinity_group_policies(ids, policy), is_retryable_policy_error)
+    retry_transient_error(
+        || manager().update_affinity_group_policies(ids, policy),
+        is_retryable_policy_error,
+    )
 }
 
 /// Go `retryTransientError`: retries an idempotent PD request on a
@@ -857,7 +928,12 @@ mod tests {
     use super::*;
     use std::collections::VecDeque;
 
-    type CreateCall = (AffinityGroups, bool, BTreeMap<String, String>, Result<AffinityGroupStates, PdHttpError>);
+    type CreateCall = (
+        AffinityGroups,
+        bool,
+        BTreeMap<String, String>,
+        Result<AffinityGroupStates, PdHttpError>,
+    );
 
     /// Go `mockPDClient` and `policyPDClient`: each call pops the next
     /// scripted answer for its method and checks its arguments.
@@ -872,28 +948,53 @@ mod tests {
     }
 
     impl MockPdClient {
-        fn expect_create(&self, groups: AffinityGroups, answer: Result<AffinityGroupStates, PdHttpError>) {
-            self.create.lock().unwrap().push_back((groups, true, BTreeMap::new(), answer));
+        fn expect_create(
+            &self,
+            groups: AffinityGroups,
+            answer: Result<AffinityGroupStates, PdHttpError>,
+        ) {
+            self.create
+                .lock()
+                .unwrap()
+                .push_back((groups, true, BTreeMap::new(), answer));
         }
 
         fn expect_get(&self, ids: &[&str], answer: Result<AffinityGroupStates, PdHttpError>) {
-            self.get.lock().unwrap().push_back((ids.iter().map(|id| (*id).to_owned()).collect(), answer));
+            self.get
+                .lock()
+                .unwrap()
+                .push_back((ids.iter().map(|id| (*id).to_owned()).collect(), answer));
         }
 
         fn expect_by_prefix(&self, prefix: &str, answer: Result<AffinityGroupStates, PdHttpError>) {
-            self.by_prefix.lock().unwrap().push_back((prefix.to_owned(), answer));
+            self.by_prefix
+                .lock()
+                .unwrap()
+                .push_back((prefix.to_owned(), answer));
         }
 
         fn expect_delete(&self, ids: &[String], answer: Result<(), PdHttpError>) {
-            self.delete.lock().unwrap().push_back((ids.to_vec(), answer));
+            self.delete
+                .lock()
+                .unwrap()
+                .push_back((ids.to_vec(), answer));
         }
 
         /// Go `AssertExpectations`: every scripted call happened.
         fn assert_expectations(&self) {
-            assert!(self.create.lock().unwrap().is_empty(), "CreateAffinityGroups");
+            assert!(
+                self.create.lock().unwrap().is_empty(),
+                "CreateAffinityGroups"
+            );
             assert!(self.get.lock().unwrap().is_empty(), "GetAffinityGroups");
-            assert!(self.by_prefix.lock().unwrap().is_empty(), "GetAffinityGroupsByPrefix");
-            assert!(self.delete.lock().unwrap().is_empty(), "BatchDeleteAffinityGroups");
+            assert!(
+                self.by_prefix.lock().unwrap().is_empty(),
+                "GetAffinityGroupsByPrefix"
+            );
+            assert!(
+                self.delete.lock().unwrap().is_empty(),
+                "BatchDeleteAffinityGroups"
+            );
         }
     }
 
@@ -904,8 +1005,12 @@ mod tests {
             skip_exist_check: bool,
             inherit_policy_from: &BTreeMap<String, String>,
         ) -> Result<AffinityGroupStates, PdHttpError> {
-            let (expected, expected_skip, expected_inherit, answer) =
-                self.create.lock().unwrap().pop_front().expect("unexpected CreateAffinityGroups call");
+            let (expected, expected_skip, expected_inherit, answer) = self
+                .create
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected CreateAffinityGroups call");
             assert_eq!(groups, &expected);
             assert_eq!(skip_exist_check, expected_skip);
             assert_eq!(inherit_policy_from, &expected_inherit);
@@ -913,19 +1018,35 @@ mod tests {
         }
 
         fn get_affinity_groups(&self, ids: &[String]) -> Result<AffinityGroupStates, PdHttpError> {
-            let (expected, answer) = self.get.lock().unwrap().pop_front().expect("unexpected GetAffinityGroups call");
+            let (expected, answer) = self
+                .get
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected GetAffinityGroups call");
             assert_eq!(ids, expected.as_slice());
             answer
         }
 
-        fn get_affinity_groups_by_prefix(&self, prefix: &str) -> Result<AffinityGroupStates, PdHttpError> {
-            let (expected, answer) =
-                self.by_prefix.lock().unwrap().pop_front().expect("unexpected GetAffinityGroupsByPrefix call");
+        fn get_affinity_groups_by_prefix(
+            &self,
+            prefix: &str,
+        ) -> Result<AffinityGroupStates, PdHttpError> {
+            let (expected, answer) = self
+                .by_prefix
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected GetAffinityGroupsByPrefix call");
             assert_eq!(prefix, expected);
             answer
         }
 
-        fn update_affinity_group_policies(&self, ids: &[String], _: &str) -> Result<AffinityGroupStates, PdHttpError> {
+        fn update_affinity_group_policies(
+            &self,
+            ids: &[String],
+            _: &str,
+        ) -> Result<AffinityGroupStates, PdHttpError> {
             self.policy_calls.lock().unwrap().push(ids.to_vec());
             match self.policy_errs.lock().unwrap().pop_front() {
                 Some(error) => Err(error),
@@ -933,9 +1054,17 @@ mod tests {
             }
         }
 
-        fn batch_delete_affinity_groups(&self, ids: &[String], force: bool) -> Result<(), PdHttpError> {
-            let (expected, answer) =
-                self.delete.lock().unwrap().pop_front().expect("unexpected BatchDeleteAffinityGroups call");
+        fn batch_delete_affinity_groups(
+            &self,
+            ids: &[String],
+            force: bool,
+        ) -> Result<(), PdHttpError> {
+            let (expected, answer) = self
+                .delete
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected BatchDeleteAffinityGroups call");
             assert_eq!(ids, expected.as_slice());
             assert!(force);
             answer
@@ -969,7 +1098,9 @@ mod tests {
     }
 
     fn states(ids: &[&str]) -> AffinityGroupStates {
-        ids.iter().map(|id| ((*id).to_owned(), affinity_group_state(id))).collect()
+        ids.iter()
+            .map(|id| ((*id).to_owned(), affinity_group_state(id)))
+            .collect()
     }
 
     /// Go `pdStatusErr`.
@@ -979,11 +1110,14 @@ mod tests {
 
     /// Go `pdStatusErrWithBody`.
     fn pd_status_err_with_body(status_code: u16, text: &str, body: &str) -> PdHttpError {
-        PdHttpError::Message(format!("request pd http api failed with status: '{status_code} {text}', body: '{body}'"))
+        PdHttpError::Message(format!(
+            "request pd http api failed with status: '{status_code} {text}', body: '{body}'"
+        ))
     }
 
     /// Go `pdGroupNotFoundBody`.
-    const PD_GROUP_NOT_FOUND_BODY: &str = r#""[PD:affinity:ErrAffinityGroupNotFound]affinity group g2 not found""#;
+    const PD_GROUP_NOT_FOUND_BODY: &str =
+        r#""[PD:affinity:ErrAffinityGroupNotFound]affinity group g2 not found""#;
 
     /// Go `pdHTTPServiceErr`.
     fn pd_http_service_err(message: &str) -> PdHttpError {
@@ -1001,7 +1135,10 @@ mod tests {
     static PACKAGE_MANAGER: Mutex<()> = Mutex::new(());
 
     fn install(manager: Arc<dyn Manager>) {
-        *STATE.lock().unwrap() = Some(PackageState { manager, pd_client: None });
+        *STATE.lock().unwrap() = Some(PackageState {
+            manager,
+            pd_client: None,
+        });
     }
 
     /// Go `TestDeleteAffinityGroups`.
@@ -1010,11 +1147,35 @@ mod tests {
         let ids = vec!["g1".to_owned()];
         for (name, error, want_err) in [
             ("already absent", None, false),
-            ("group not found", Some(pd_status_err_with_body(404, "Not Found", PD_GROUP_NOT_FOUND_BODY)), false),
-            ("unsupported 404", Some(pd_status_err(404, "Not Found")), false),
-            ("unsupported 405", Some(pd_status_err(405, "Method Not Allowed")), false),
-            ("unsupported 501", Some(pd_status_err(501, "Not Implemented")), false),
-            ("service unavailable", Some(pd_status_err(503, "Service Unavailable")), true),
+            (
+                "group not found",
+                Some(pd_status_err_with_body(
+                    404,
+                    "Not Found",
+                    PD_GROUP_NOT_FOUND_BODY,
+                )),
+                false,
+            ),
+            (
+                "unsupported 404",
+                Some(pd_status_err(404, "Not Found")),
+                false,
+            ),
+            (
+                "unsupported 405",
+                Some(pd_status_err(405, "Method Not Allowed")),
+                false,
+            ),
+            (
+                "unsupported 501",
+                Some(pd_status_err(501, "Not Implemented")),
+                false,
+            ),
+            (
+                "service unavailable",
+                Some(pd_status_err(503, "Service Unavailable")),
+                true,
+            ),
         ] {
             let client = Arc::new(MockPdClient::default());
             client.expect_delete(&ids, error.clone().map_or(Ok(()), Err));
@@ -1030,7 +1191,14 @@ mod tests {
         // Batches over 100 groups and continues past a group not found.
         let client = Arc::new(MockPdClient::default());
         let ids: Vec<String> = (0..125).map(|i| format!("g{i:03}")).collect();
-        client.expect_delete(&ids[..100], Err(pd_status_err_with_body(404, "Not Found", PD_GROUP_NOT_FOUND_BODY)));
+        client.expect_delete(
+            &ids[..100],
+            Err(pd_status_err_with_body(
+                404,
+                "Not Found",
+                PD_GROUP_NOT_FOUND_BODY,
+            )),
+        );
         client.expect_delete(&ids[100..], Ok(()));
         manager_over(&client).delete_affinity_groups(&ids).unwrap();
         client.assert_expectations();
@@ -1042,7 +1210,9 @@ mod tests {
         let client = Arc::new(MockPdClient::default());
         let groups = groups(&[("g1", range("a", "b"))]);
         client.expect_create(groups.clone(), Ok(states(&["g1"])));
-        manager_over(&client).create_affinity_groups_if_not_exists(&groups).unwrap();
+        manager_over(&client)
+            .create_affinity_groups_if_not_exists(&groups)
+            .unwrap();
         // No GetAffinityGroups: the mock panics on an unscripted call.
         client.assert_expectations();
     }
@@ -1051,7 +1221,9 @@ mod tests {
     /// existing groups, so a conflict from this request is returned as is.
     #[test]
     fn test_create_groups_if_not_exists_returns_conflict_without_retry() {
-        let _serial = PACKAGE_MANAGER.lock().unwrap_or_else(PoisonError::into_inner);
+        let _serial = PACKAGE_MANAGER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let client = Arc::new(MockPdClient::default());
         init_manager(Some(Arc::clone(&client) as Arc<dyn PdAffinityClient>));
         let conflict = pd_status_err(409, "Conflict");
@@ -1068,14 +1240,24 @@ mod tests {
     fn test_create_affinity_groups_if_not_exists_returns_pd_request_errors() {
         for (name, test_err) in [
             ("range conflict", pd_status_err(400, "Bad Request")),
-            ("no HTTP status", PdHttpError::Message("mock service error".to_owned())),
+            (
+                "no HTTP status",
+                PdHttpError::Message("mock service error".to_owned()),
+            ),
             ("group conflict", pd_status_err(409, "Conflict")),
-            ("internal server error", pd_status_err(500, "Internal Server Error")),
+            (
+                "internal server error",
+                pd_status_err(500, "Internal Server Error"),
+            ),
         ] {
             let client = Arc::new(MockPdClient::default());
             let groups = groups(&[("g1", range("a", "b"))]);
             client.expect_create(groups.clone(), Err(test_err.clone()));
-            assert_eq!(manager_over(&client).create_affinity_groups_if_not_exists(&groups), Err(test_err), "{name}");
+            assert_eq!(
+                manager_over(&client).create_affinity_groups_if_not_exists(&groups),
+                Err(test_err),
+                "{name}"
+            );
             client.assert_expectations();
         }
     }
@@ -1085,7 +1267,10 @@ mod tests {
     fn test_create_affinity_groups_if_not_exists_rejects_incomplete_response() {
         let groups = groups(&[("g1", range("a", "b")), ("g2", range("c", "d"))]);
         let no_ranges = AffinityGroupState {
-            group: AffinityGroup { id: "g2".to_owned(), ..AffinityGroup::default() },
+            group: AffinityGroup {
+                id: "g2".to_owned(),
+                ..AffinityGroup::default()
+            },
             ..AffinityGroupState::default()
         };
         for (name, state) in [
@@ -1100,7 +1285,9 @@ mod tests {
                 response.insert("g2".to_owned(), state);
             }
             client.expect_create(groups.clone(), Ok(response));
-            let error = manager_over(&client).create_affinity_groups_if_not_exists(&groups).unwrap_err();
+            let error = manager_over(&client)
+                .create_affinity_groups_if_not_exists(&groups)
+                .unwrap_err();
             assert!(error.to_string().contains("g2"), "{name}: {error}");
             client.assert_expectations();
         }
@@ -1111,7 +1298,9 @@ mod tests {
     fn test_get_affinity_groups_filter_direct_response() {
         let client = Arc::new(MockPdClient::default());
         client.expect_get(&["g1", "g2"], Ok(states(&["g1", "g2", "g3"])));
-        let result = manager_over(&client).get_affinity_groups(&["g1".to_owned(), "g2".to_owned()]).unwrap();
+        let result = manager_over(&client)
+            .get_affinity_groups(&["g1".to_owned(), "g2".to_owned()])
+            .unwrap();
         assert_eq!(result, states(&["g1", "g2"]));
         client.assert_expectations();
     }
@@ -1120,8 +1309,18 @@ mod tests {
     #[test]
     fn test_get_affinity_groups_batches() {
         for (name, count, suffix, batch_sizes) in [
-            ("ID count and duplicates", 250, String::new(), vec![100, 100, 50]),
-            ("escaped query bytes", 30, "/".repeat(200), vec![6, 6, 6, 6, 6]),
+            (
+                "ID count and duplicates",
+                250,
+                String::new(),
+                vec![100, 100, 50],
+            ),
+            (
+                "escaped query bytes",
+                30,
+                "/".repeat(200),
+                vec![6, 6, 6, 6, 6],
+            ),
         ] {
             let client = Arc::new(MockPdClient::default());
             let mut ids: Vec<String> = (0..count).map(|i| format!("g{i:03}{suffix}")).collect();
@@ -1131,7 +1330,10 @@ mod tests {
             for size in &batch_sizes {
                 let batch = &ids[start..start + size];
                 assert!(batch.len() <= MAX_AFFINITY_GROUP_IDS_COUNT, "{name}");
-                assert!(affinity_group_ids_escaped_query_len(batch) <= MAX_AFFINITY_GROUP_IDS_QUERY_LEN, "{name}");
+                assert!(
+                    affinity_group_ids_escaped_query_len(batch) <= MAX_AFFINITY_GROUP_IDS_QUERY_LEN,
+                    "{name}"
+                );
                 let batch: Vec<&str> = batch.iter().map(String::as_str).collect();
                 client.expect_get(&batch, Ok(states(&batch)));
                 start += size;
@@ -1139,25 +1341,43 @@ mod tests {
             ids.push(ids[0].clone());
             ids.push(ids[count - 1].clone());
             let original = ids.clone();
-            assert_eq!(manager_over(&client).get_affinity_groups(&ids).unwrap(), expected, "{name}");
+            assert_eq!(
+                manager_over(&client).get_affinity_groups(&ids).unwrap(),
+                expected,
+                "{name}"
+            );
             assert_eq!(ids, original, "{name}");
             client.assert_expectations();
         }
 
         // An unsupported endpoint stops after the first batch.
         let client = Arc::new(MockPdClient::default());
-        let many: Vec<String> = (0..=MAX_AFFINITY_GROUP_IDS_COUNT).map(|i| format!("g{i:03}")).collect();
-        let first: Vec<&str> = many[..MAX_AFFINITY_GROUP_IDS_COUNT].iter().map(String::as_str).collect();
+        let many: Vec<String> = (0..=MAX_AFFINITY_GROUP_IDS_COUNT)
+            .map(|i| format!("g{i:03}"))
+            .collect();
+        let first: Vec<&str> = many[..MAX_AFFINITY_GROUP_IDS_COUNT]
+            .iter()
+            .map(String::as_str)
+            .collect();
         client.expect_get(&first, Err(pd_status_err(404, "Not Found")));
-        assert!(manager_over(&client).get_affinity_groups(&many).unwrap().is_empty());
+        assert!(manager_over(&client)
+            .get_affinity_groups(&many)
+            .unwrap()
+            .is_empty());
         client.assert_expectations();
     }
 
     /// Go `TestAffinityGroupIDsEscapedQueryLenBoundary`.
     #[test]
     fn test_affinity_group_ids_escaped_query_len_boundary() {
-        assert_eq!(affinity_group_ids_escaped_query_len(&["/".repeat(1364)]), MAX_AFFINITY_GROUP_IDS_QUERY_LEN);
-        assert_eq!(affinity_group_ids_escaped_query_len(&["/".repeat(1365)]), MAX_AFFINITY_GROUP_IDS_QUERY_LEN + 3);
+        assert_eq!(
+            affinity_group_ids_escaped_query_len(&["/".repeat(1364)]),
+            MAX_AFFINITY_GROUP_IDS_QUERY_LEN
+        );
+        assert_eq!(
+            affinity_group_ids_escaped_query_len(&["/".repeat(1365)]),
+            MAX_AFFINITY_GROUP_IDS_QUERY_LEN + 3
+        );
     }
 
     /// Go `TestGetAffinityGroupsBatchQueryBoundary`.
@@ -1177,8 +1397,15 @@ mod tests {
     #[test]
     fn test_get_affinity_groups_rejects_overlong_id() {
         let client = Arc::new(MockPdClient::default());
-        let error = manager_over(&client).get_affinity_groups(&["short".to_owned(), "/".repeat(1365)]).unwrap_err();
-        assert!(error.to_string().starts_with("affinity group ID exceeds the PD query length budget: "), "{error}");
+        let error = manager_over(&client)
+            .get_affinity_groups(&["short".to_owned(), "/".repeat(1365)])
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("affinity group ID exceeds the PD query length budget: "),
+            "{error}"
+        );
         client.assert_expectations();
     }
 
@@ -1195,36 +1422,69 @@ mod tests {
     fn test_update_affinity_group_policies() {
         let client = Arc::new(MockPdClient::default());
         let manager = manager_over(&client);
-        manager.update_affinity_group_policies(&[], "fixed").unwrap();
+        manager
+            .update_affinity_group_policies(&[], "fixed")
+            .unwrap();
         assert!(client.policy_calls.lock().unwrap().is_empty());
         // PD receives all the IDs, even above the old client batch limit.
-        let ids: Vec<String> = (0..1025).map(|i| format!("_tidb_pt_1_p{}", i + 2)).collect();
-        manager.update_affinity_group_policies(&ids, "fixed").unwrap();
+        let ids: Vec<String> = (0..1025)
+            .map(|i| format!("_tidb_pt_1_p{}", i + 2))
+            .collect();
+        manager
+            .update_affinity_group_policies(&ids, "fixed")
+            .unwrap();
         assert_eq!(*client.policy_calls.lock().unwrap(), [ids.clone()]);
 
         // A server failure is returned as is and remains retryable.
         let server_err = pd_status_err(500, "Internal Server Error");
-        client.policy_errs.lock().unwrap().push_back(server_err.clone());
-        let error = manager.update_affinity_group_policies(&ids, "fixed").unwrap_err();
+        client
+            .policy_errs
+            .lock()
+            .unwrap()
+            .push_back(server_err.clone());
+        let error = manager
+            .update_affinity_group_policies(&ids, "fixed")
+            .unwrap_err();
         assert_eq!(error, server_err);
         assert!(is_retryable_policy_error(&error));
 
         // A missing group is reported by its error code.
-        client.policy_errs.lock().unwrap().push_back(pd_status_err_with_body(404, "Not Found", PD_GROUP_NOT_FOUND_BODY));
-        let error = manager.update_affinity_group_policies(&["g1".to_owned(), "g2".to_owned()], "auto").unwrap_err();
+        client
+            .policy_errs
+            .lock()
+            .unwrap()
+            .push_back(pd_status_err_with_body(
+                404,
+                "Not Found",
+                PD_GROUP_NOT_FOUND_BODY,
+            ));
+        let error = manager
+            .update_affinity_group_policies(&["g1".to_owned(), "g2".to_owned()], "auto")
+            .unwrap_err();
         assert!(matches!(error, PdHttpError::GroupNotFound(_)), "{error}");
-        assert!(error.to_string().contains("affinity group g2 not found"), "{error}");
+        assert!(
+            error.to_string().contains("affinity group g2 not found"),
+            "{error}"
+        );
         assert!(!is_retryable_policy_error(&error));
     }
 
     /// Go `TestUpdateAffinityGroupPoliciesWithoutBatchAPI`.
     #[test]
     fn test_update_affinity_group_policies_without_batch_api() {
-        for error in [pd_status_err_with_body(404, "Not Found", "404 page not found"), pd_status_err(405, "Method Not Allowed")] {
+        for error in [
+            pd_status_err_with_body(404, "Not Found", "404 page not found"),
+            pd_status_err(405, "Method Not Allowed"),
+        ] {
             let client = Arc::new(MockPdClient::default());
             client.policy_errs.lock().unwrap().push_back(error);
-            let error = manager_over(&client).update_affinity_group_policies(&["g1".to_owned(), "g2".to_owned()], "fixed").unwrap_err();
-            assert!(matches!(error, PdHttpError::PolicyNotSupported(_)), "{error}");
+            let error = manager_over(&client)
+                .update_affinity_group_policies(&["g1".to_owned(), "g2".to_owned()], "fixed")
+                .unwrap_err();
+            assert!(
+                matches!(error, PdHttpError::PolicyNotSupported(_)),
+                "{error}"
+            );
             assert!(!is_retryable_policy_error(&error));
             assert_eq!(client.policy_calls.lock().unwrap().len(), 1);
         }
@@ -1233,7 +1493,9 @@ mod tests {
     /// Go `TestUpdateGroupPoliciesWithRetry`.
     #[test]
     fn test_update_group_policies_with_retry() {
-        let _serial = PACKAGE_MANAGER.lock().unwrap_or_else(PoisonError::into_inner);
+        let _serial = PACKAGE_MANAGER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let client = Arc::new(MockPdClient::default());
         install(Arc::new(manager_over(&client)));
         let ids = ["g1".to_owned()];
@@ -1247,14 +1509,25 @@ mod tests {
         assert_eq!(client.policy_calls.lock().unwrap().len(), 4);
 
         client.policy_calls.lock().unwrap().clear();
-        client.policy_errs.lock().unwrap().push_back(pd_status_err(400, "Bad Request"));
+        client
+            .policy_errs
+            .lock()
+            .unwrap()
+            .push_back(pd_status_err(400, "Bad Request"));
         update_group_policies_with_retry(&ids, "fixed").unwrap_err();
         assert_eq!(client.policy_calls.lock().unwrap().len(), 1);
 
         client.policy_calls.lock().unwrap().clear();
-        client.policy_errs.lock().unwrap().extend(vec![pd_status_err(500, "Internal Server Error"); 4]);
+        client
+            .policy_errs
+            .lock()
+            .unwrap()
+            .extend(vec![pd_status_err(500, "Internal Server Error"); 4]);
         update_group_policies_with_retry(&ids, "fixed").unwrap_err();
-        assert_eq!(client.policy_calls.lock().unwrap().len(), MAX_RETRY_TIMES + 1);
+        assert_eq!(
+            client.policy_calls.lock().unwrap().len(),
+            MAX_RETRY_TIMES + 1
+        );
         init_manager(None);
     }
 
@@ -1263,18 +1536,35 @@ mod tests {
     #[test]
     fn test_create_replacement_affinity_groups() {
         let manager = MockManager::new();
-        manager.create_affinity_groups_if_not_exists(&[("g1".to_owned(), Vec::new())].into_iter().collect()).unwrap();
-        manager.update_affinity_group_policies(&["g1".to_owned()], "fixed").unwrap();
         manager
-            .create_replacement_affinity_groups_if_not_exists(
-                &[("g2".to_owned(), Vec::new()), ("g3".to_owned(), Vec::new())].into_iter().collect(),
-                &[("g2".to_owned(), "g1".to_owned()), ("g3".to_owned(), "missing".to_owned())].into_iter().collect(),
+            .create_affinity_groups_if_not_exists(
+                &[("g1".to_owned(), Vec::new())].into_iter().collect(),
             )
             .unwrap();
-        let held = manager.get_affinity_groups(&["g2".to_owned(), "g3".to_owned()]).unwrap();
+        manager
+            .update_affinity_group_policies(&["g1".to_owned()], "fixed")
+            .unwrap();
+        manager
+            .create_replacement_affinity_groups_if_not_exists(
+                &[("g2".to_owned(), Vec::new()), ("g3".to_owned(), Vec::new())]
+                    .into_iter()
+                    .collect(),
+                &[
+                    ("g2".to_owned(), "g1".to_owned()),
+                    ("g3".to_owned(), "missing".to_owned()),
+                ]
+                .into_iter()
+                .collect(),
+            )
+            .unwrap();
+        let held = manager
+            .get_affinity_groups(&["g2".to_owned(), "g3".to_owned()])
+            .unwrap();
         assert_eq!(held["g2"].group.balance_policy, "fixed");
         assert!(held["g3"].group.balance_policy.is_empty());
-        let error = manager.update_affinity_group_policies(&["g1".to_owned(), "missing".to_owned()], "auto").unwrap_err();
+        let error = manager
+            .update_affinity_group_policies(&["g1".to_owned(), "missing".to_owned()], "auto")
+            .unwrap_err();
         assert!(matches!(error, PdHttpError::GroupNotFound(_)), "{error}");
     }
 
@@ -1284,11 +1574,26 @@ mod tests {
     #[test]
     fn test_create_replacement_affinity_groups_forwards_sources() {
         let client = Arc::new(MockPdClient::default());
-        let groups = groups(&[("g2", range("a", "b")), ("g3", range("b", "c")), ("g4", range("c", "d"))]);
-        let sources: BTreeMap<String, String> =
-            [("g2".to_owned(), "g1".to_owned()), ("g3".to_owned(), "g0".to_owned())].into_iter().collect();
-        client.create.lock().unwrap().push_back((groups.clone(), true, sources.clone(), Ok(states(&["g2", "g3", "g4"]))));
-        manager_over(&client).create_replacement_affinity_groups_if_not_exists(&groups, &sources).unwrap();
+        let groups = groups(&[
+            ("g2", range("a", "b")),
+            ("g3", range("b", "c")),
+            ("g4", range("c", "d")),
+        ]);
+        let sources: BTreeMap<String, String> = [
+            ("g2".to_owned(), "g1".to_owned()),
+            ("g3".to_owned(), "g0".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        client.create.lock().unwrap().push_back((
+            groups.clone(),
+            true,
+            sources.clone(),
+            Ok(states(&["g2", "g3", "g4"])),
+        ));
+        manager_over(&client)
+            .create_replacement_affinity_groups_if_not_exists(&groups, &sources)
+            .unwrap();
         client.assert_expectations();
     }
 
@@ -1298,14 +1603,27 @@ mod tests {
         let client = Arc::new(MockPdClient::default());
         let manager = manager_over(&client);
         client.expect_by_prefix("_tidb_", Ok(states(&["g1", "g2"])));
-        assert_eq!(manager.get_affinity_groups_by_prefix("_tidb_").unwrap(), states(&["g1", "g2"]));
-        for (code, text) in [(404, "Not Found"), (405, "Method Not Allowed"), (501, "Not Implemented")] {
+        assert_eq!(
+            manager.get_affinity_groups_by_prefix("_tidb_").unwrap(),
+            states(&["g1", "g2"])
+        );
+        for (code, text) in [
+            (404, "Not Found"),
+            (405, "Method Not Allowed"),
+            (501, "Not Implemented"),
+        ] {
             client.expect_by_prefix("_tidb_", Err(pd_status_err(code, text)));
-            assert!(manager.get_affinity_groups_by_prefix("_tidb_").unwrap().is_empty());
+            assert!(manager
+                .get_affinity_groups_by_prefix("_tidb_")
+                .unwrap()
+                .is_empty());
         }
         let transient = pd_status_err(503, "Service Unavailable");
         client.expect_by_prefix("_tidb_", Err(transient.clone()));
-        assert_eq!(manager.get_affinity_groups_by_prefix("_tidb_"), Err(transient));
+        assert_eq!(
+            manager.get_affinity_groups_by_prefix("_tidb_"),
+            Err(transient)
+        );
         client.assert_expectations();
     }
 
@@ -1314,7 +1632,11 @@ mod tests {
     fn test_get_affinity_groups_by_prefix_mock_manager() {
         let manager = MockManager::new();
         manager
-            .create_affinity_groups_if_not_exists(&groups(&[("g1", range("a", "b")), ("g2", range("c", "d")), ("other", range("e", "f"))]))
+            .create_affinity_groups_if_not_exists(&groups(&[
+                ("g1", range("a", "b")),
+                ("g2", range("c", "d")),
+                ("other", range("e", "f")),
+            ]))
             .unwrap();
         let mut got = manager.get_affinity_groups_by_prefix("g").unwrap();
         assert_eq!(got.len(), 2);
@@ -1365,7 +1687,10 @@ mod tests {
         fn get_affinity_groups(&self, _: &[String]) -> Result<AffinityGroupStates, PdHttpError> {
             Ok(AffinityGroupStates::new())
         }
-        fn get_affinity_groups_by_prefix(&self, _: &str) -> Result<AffinityGroupStates, PdHttpError> {
+        fn get_affinity_groups_by_prefix(
+            &self,
+            _: &str,
+        ) -> Result<AffinityGroupStates, PdHttpError> {
             Ok(AffinityGroupStates::new())
         }
         fn update_affinity_group_policies(&self, _: &[String], _: &str) -> Result<(), PdHttpError> {
@@ -1376,7 +1701,9 @@ mod tests {
     /// Go `TestAffinityRetryNilContext`.
     #[test]
     fn test_affinity_retry_nil_context() {
-        let _serial = PACKAGE_MANAGER.lock().unwrap_or_else(PoisonError::into_inner);
+        let _serial = PACKAGE_MANAGER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         init_manager(None);
         create_groups_if_not_exists(&groups(&[("g1", range("a", "b"))])).unwrap();
         delete_groups_with_retry(&["g1".to_owned()]).unwrap();
@@ -1385,16 +1712,33 @@ mod tests {
     /// Go `TestAffinityCreateRetry`.
     #[test]
     fn test_affinity_create_retry() {
-        let _serial = PACKAGE_MANAGER.lock().unwrap_or_else(PoisonError::into_inner);
+        let _serial = PACKAGE_MANAGER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let first = groups(&[("g1", range("a", "b"))]);
         for (name, errs, expected_calls) in [
-            ("503_then_success", vec![pd_status_err(503, "Service Unavailable")], 2),
-            ("network_then_success", vec![PdHttpError::Message("connection reset".to_owned())], 2),
+            (
+                "503_then_success",
+                vec![pd_status_err(503, "Service Unavailable")],
+                2,
+            ),
+            (
+                "network_then_success",
+                vec![PdHttpError::Message("connection reset".to_owned())],
+                2,
+            ),
             ("client_error", vec![pd_status_err(400, "Bad Request")], 1),
             ("unsupported_pd", vec![pd_status_err(404, "Not Found")], 1),
-            ("retry_limit", vec![pd_status_err(503, "Service Unavailable"); 4], MAX_RETRY_TIMES + 1),
+            (
+                "retry_limit",
+                vec![pd_status_err(503, "Service Unavailable"); 4],
+                MAX_RETRY_TIMES + 1,
+            ),
         ] {
-            let manager = Arc::new(RetryAffinityManager { errs: errs.clone(), calls: Mutex::new(0) });
+            let manager = Arc::new(RetryAffinityManager {
+                errs: errs.clone(),
+                calls: Mutex::new(0),
+            });
             install(Arc::clone(&manager) as Arc<dyn Manager>);
             let result = create_groups_if_not_exists(&first);
             init_manager(None);
@@ -1411,8 +1755,13 @@ mod tests {
     /// Go `TestAffinityReplacementRetry`.
     #[test]
     fn test_affinity_replacement_retry() {
-        let _serial = PACKAGE_MANAGER.lock().unwrap_or_else(PoisonError::into_inner);
-        let manager = Arc::new(RetryAffinityManager { errs: vec![pd_status_err(503, "Service Unavailable")], calls: Mutex::new(0) });
+        let _serial = PACKAGE_MANAGER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let manager = Arc::new(RetryAffinityManager {
+            errs: vec![pd_status_err(503, "Service Unavailable")],
+            calls: Mutex::new(0),
+        });
         install(Arc::clone(&manager) as Arc<dyn Manager>);
         let result = create_replacement_groups_if_not_exists(
             &[("g2".to_owned(), Vec::new())].into_iter().collect(),
@@ -1426,17 +1775,30 @@ mod tests {
     /// Go `TestIsUnsupportedError`.
     #[test]
     fn test_is_unsupported_error() {
-        for (code, text) in [(404, "Not Found"), (405, "Method Not Allowed"), (501, "Not Implemented")] {
+        for (code, text) in [
+            (404, "Not Found"),
+            (405, "Method Not Allowed"),
+            (501, "Not Implemented"),
+        ] {
             assert!(is_unsupported_error(&pd_status_err(code, text)));
-            let status = PdHttpError::Status { status_code: code, error: Box::new(PdHttpError::Message("test".to_owned())) };
+            let status = PdHttpError::Status {
+                status_code: code,
+                error: Box::new(PdHttpError::Message("test".to_owned())),
+            };
             assert!(is_unsupported_error(&status));
         }
         for code in [500, 503] {
-            let status =
-                PdHttpError::Status { status_code: code, error: Box::new(PdHttpError::Message("Not Implemented".to_owned())) };
+            let status = PdHttpError::Status {
+                status_code: code,
+                error: Box::new(PdHttpError::Message("Not Implemented".to_owned())),
+            };
             assert!(!is_unsupported_error(&status));
         }
-        assert!(!is_unsupported_error(&pd_status_err_with_body(404, "Not Found", PD_GROUP_NOT_FOUND_BODY)));
+        assert!(!is_unsupported_error(&pd_status_err_with_body(
+            404,
+            "Not Found",
+            PD_GROUP_NOT_FOUND_BODY
+        )));
         // Without a PD response status the error may come from the transport,
         // so PD may still support the API.
         for message in [
@@ -1452,10 +1814,21 @@ mod tests {
         ] {
             assert!(!is_unsupported_error(&PdHttpError::Message(message.to_owned())), "{message}");
         }
-        for message in ["404 page not found", "affinity api unsupported", "mock service error"] {
-            assert!(!is_unsupported_error(&pd_http_service_err(message)), "{message}");
+        for message in [
+            "404 page not found",
+            "affinity api unsupported",
+            "mock service error",
+        ] {
+            assert!(
+                !is_unsupported_error(&pd_http_service_err(message)),
+                "{message}"
+            );
         }
-        for (code, text) in [(500, "Internal Server Error"), (503, "Service Unavailable"), (400, "Bad Request")] {
+        for (code, text) in [
+            (500, "Internal Server Error"),
+            (503, "Service Unavailable"),
+            (400, "Bad Request"),
+        ] {
             assert!(!is_unsupported_error(&pd_status_err(code, text)));
         }
     }
@@ -1465,15 +1838,25 @@ mod tests {
     /// context.
     #[test]
     fn test_strict_get_affinity_groups_report_unsupported() {
-        let _serial = PACKAGE_MANAGER.lock().unwrap_or_else(PoisonError::into_inner);
+        let _serial = PACKAGE_MANAGER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let previous = STATE.lock().unwrap().take();
 
         // Uninitialized package state fails closed for strict reads.
         assert_eq!(get_existing_groups(&[]), Ok(AffinityGroupStates::new()));
-        let not_initialized = get_existing_groups(&["g1".to_owned()]).unwrap_err().to_string();
-        assert!(not_initialized.contains("not initialized"), "{not_initialized}");
+        let not_initialized = get_existing_groups(&["g1".to_owned()])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            not_initialized.contains("not initialized"),
+            "{not_initialized}"
+        );
         let not_initialized = get_existing_groups_by_prefix("g").unwrap_err().to_string();
-        assert!(not_initialized.contains("not initialized"), "{not_initialized}");
+        assert!(
+            not_initialized.contains("not initialized"),
+            "{not_initialized}"
+        );
 
         // Strict reads route through the manager even without a PD client,
         // fail fast on 404/405/501 without retrying, and tell PD's
@@ -1481,19 +1864,36 @@ mod tests {
         let client = Arc::new(MockPdClient::default());
         install(Arc::new(manager_over(&client)));
         let g1 = vec!["g1".to_owned()];
-        for (code, text) in [(404, "Not Found"), (405, "Method Not Allowed"), (501, "Not Implemented")] {
+        for (code, text) in [
+            (404, "Not Found"),
+            (405, "Method Not Allowed"),
+            (501, "Not Implemented"),
+        ] {
             client.expect_get(&["g1"], Err(pd_status_err(code, text)));
             client.expect_get(&["g1"], Err(pd_status_err(code, text)));
             assert_eq!(get_groups(&g1), Ok(AffinityGroupStates::new()));
-            assert!(matches!(get_existing_groups(&g1), Err(PdHttpError::ApiNotSupported(_))));
+            assert!(matches!(
+                get_existing_groups(&g1),
+                Err(PdHttpError::ApiNotSupported(_))
+            ));
 
             client.expect_by_prefix("g", Err(pd_status_err(code, text)));
             client.expect_by_prefix("g", Err(pd_status_err(code, text)));
             assert_eq!(get_groups_by_prefix("g"), Ok(AffinityGroupStates::new()));
-            assert!(matches!(get_existing_groups_by_prefix("g"), Err(PdHttpError::ApiNotSupported(_))));
+            assert!(matches!(
+                get_existing_groups_by_prefix("g"),
+                Err(PdHttpError::ApiNotSupported(_))
+            ));
         }
 
-        client.expect_get(&["g1"], Err(pd_status_err_with_body(404, "Not Found", PD_GROUP_NOT_FOUND_BODY)));
+        client.expect_get(
+            &["g1"],
+            Err(pd_status_err_with_body(
+                404,
+                "Not Found",
+                PD_GROUP_NOT_FOUND_BODY,
+            )),
+        );
         let error = get_existing_groups(&g1).unwrap_err();
         assert!(!matches!(error, PdHttpError::ApiNotSupported(_)), "{error}");
 
@@ -1501,35 +1901,59 @@ mod tests {
         let expected = states(&["g1"]);
         init_manager(Some(Arc::clone(&client) as Arc<dyn PdAffinityClient>));
         client.expect_get(&["g1"], Err(pd_status_err(503, "Service Unavailable")));
-        client.expect_get(&["g1"], Err(PdHttpError::Message("connection reset".to_owned())));
+        client.expect_get(
+            &["g1"],
+            Err(PdHttpError::Message("connection reset".to_owned())),
+        );
         client.expect_get(&["g1"], Ok(expected.clone()));
         assert_eq!(get_existing_groups(&g1), Ok(expected.clone()));
 
         client.expect_by_prefix("g", Err(pd_status_err(503, "Service Unavailable")));
-        client.expect_by_prefix("g", Err(PdHttpError::Message("connection reset".to_owned())));
+        client.expect_by_prefix(
+            "g",
+            Err(PdHttpError::Message("connection reset".to_owned())),
+        );
         client.expect_by_prefix("g", Ok(expected.clone()));
         assert_eq!(get_existing_groups_by_prefix("g"), Ok(expected.clone()));
 
         // Exhausting MAX_RETRY_TIMES fails closed on persistent 503s.
         for _ in 0..=MAX_RETRY_TIMES {
-            client.expect_get(&["g_exhaust"], Err(pd_status_err(503, "Service Unavailable")));
+            client.expect_get(
+                &["g_exhaust"],
+                Err(pd_status_err(503, "Service Unavailable")),
+            );
         }
-        let error = get_existing_groups(&["g_exhaust".to_owned()]).unwrap_err().to_string();
+        let error = get_existing_groups(&["g_exhaust".to_owned()])
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("503"), "{error}");
         for _ in 0..=MAX_RETRY_TIMES {
             client.expect_by_prefix("g_exhaust", Err(pd_status_err(503, "Service Unavailable")));
         }
-        let error = get_existing_groups_by_prefix("g_exhaust").unwrap_err().to_string();
+        let error = get_existing_groups_by_prefix("g_exhaust")
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("503"), "{error}");
 
         // Multi-batch strict reads still fail fast with ApiNotSupported when
         // a later batch hits an unsupported endpoint.
-        let many_ids: Vec<String> = (0..=MAX_AFFINITY_GROUP_IDS_COUNT).map(|i| format!("g{i:03}")).collect();
-        let first: Vec<&str> = many_ids[..MAX_AFFINITY_GROUP_IDS_COUNT].iter().map(String::as_str).collect();
-        let rest: Vec<&str> = many_ids[MAX_AFFINITY_GROUP_IDS_COUNT..].iter().map(String::as_str).collect();
+        let many_ids: Vec<String> = (0..=MAX_AFFINITY_GROUP_IDS_COUNT)
+            .map(|i| format!("g{i:03}"))
+            .collect();
+        let first: Vec<&str> = many_ids[..MAX_AFFINITY_GROUP_IDS_COUNT]
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let rest: Vec<&str> = many_ids[MAX_AFFINITY_GROUP_IDS_COUNT..]
+            .iter()
+            .map(String::as_str)
+            .collect();
         client.expect_get(&first, Ok(states(&[first[0]])));
         client.expect_get(&rest, Err(pd_status_err(501, "Not Implemented")));
-        assert!(matches!(get_existing_groups(&many_ids), Err(PdHttpError::ApiNotSupported(_))));
+        assert!(matches!(
+            get_existing_groups(&many_ids),
+            Err(PdHttpError::ApiNotSupported(_))
+        ));
 
         client.assert_expectations();
         *STATE.lock().unwrap() = previous;

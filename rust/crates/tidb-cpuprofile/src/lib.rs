@@ -135,7 +135,9 @@ impl ParallelCpuProfiler {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ProfilerState> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn start(&'static self) -> Result<(), String> {
@@ -150,7 +152,10 @@ impl ParallelCpuProfiler {
             .name("cpu-profiler".to_owned())
             .spawn(move || self.profiling_loop())
             .map_err(|error| error.to_string())?;
-        *self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker);
+        *self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(worker);
         tidb_logutil::bg_logger().info("parallel cpu profiler started", &[]);
         Ok(())
     }
@@ -164,7 +169,12 @@ impl ParallelCpuProfiler {
             state.started = false;
         }
         self.wake.notify_all();
-        if let Some(worker) = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        if let Some(worker) = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             let _ = worker.join();
         }
         tidb_logutil::bg_logger().info("parallel cpu profiler stopped", &[]);
@@ -250,7 +260,9 @@ impl ParallelCpuProfiler {
 }
 
 fn profile_duration() -> Duration {
-    *DEF_PROFILE_DURATION.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    *DEF_PROFILE_DURATION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Go `pprof.StartCPUProfile` .. `pprof.StopCPUProfile` into a buffer.
@@ -433,7 +445,10 @@ mod tests {
         let worker = std::thread::spawn(|| {
             labels::set_goroutine_labels(Some(labels::with_labels(
                 None,
-                &[("sql_digest", "abcd".to_owned()), ("sql", "keep".to_owned())],
+                &[
+                    ("sql_digest", "abcd".to_owned()),
+                    ("sql", "keep".to_owned()),
+                ],
             )));
             burn(Duration::from_millis(2500))
         });
@@ -446,7 +461,9 @@ mod tests {
             assert_eq!(data.error, None);
             let profile = protos::Profile::decode(data.data.as_slice()).unwrap();
             assert_eq!(profile.period, 10_000_000);
-            found = label_values(&profile, "sql_digest").iter().any(|digest| digest == "abcd");
+            found = label_values(&profile, "sql_digest")
+                .iter()
+                .any(|digest| digest == "abcd");
         }
         unregister(&consumer);
         assert!(found, "no labelled sample in any window");
@@ -456,17 +473,23 @@ mod tests {
         let burner = std::thread::spawn(|| {
             labels::set_goroutine_labels(Some(labels::with_labels(
                 None,
-                &[("sql_digest", "ef01".to_owned()), ("sql", "keep".to_owned())],
+                &[
+                    ("sql_digest", "ef01".to_owned()),
+                    ("sql", "keep".to_owned()),
+                ],
             )));
             burn(Duration::from_millis(2200))
         });
         burner.join().unwrap();
         let gz = collector.stop_cpu_profile().unwrap();
         let mut raw = Vec::new();
-        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(gz.as_slice()), &mut raw).unwrap();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(gz.as_slice()), &mut raw)
+            .unwrap();
         let merged = protos::Profile::decode(raw.as_slice()).unwrap();
         assert!(label_values(&merged, "sql_digest").is_empty());
-        assert!(label_values(&merged, "sql").iter().any(|value| value == "keep"));
+        assert!(label_values(&merged, "sql")
+            .iter()
+            .any(|value| value == "keep"));
         worker.join().unwrap();
         stop_cpu_profiler();
     }

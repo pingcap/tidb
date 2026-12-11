@@ -75,9 +75,19 @@ fn test_index_merge_reader_close() {
     tk.must_exec("create table t (a int, b int)");
     tk.must_exec("create index idx1 on t(a)");
     tk.must_exec("create index idx2 on t(b)");
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/startPartialIndexWorkerErr", "return");
-    let err = tk.must_exec_to_err("select /*+ USE_INDEX_MERGE(t, idx1, idx2) */ * from t where a > 10 or b < 100").to_string();
-    assert!(err.contains("inject an error before start partialIndexWorker"), "{err}");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/startPartialIndexWorkerErr",
+        "return",
+    );
+    let err = tk
+        .must_exec_to_err(
+            "select /*+ USE_INDEX_MERGE(t, idx1, idx2) */ * from t where a > 10 or b < 100",
+        )
+        .to_string();
+    assert!(
+        err.contains("inject an error before start partialIndexWorker"),
+        "{err}"
+    );
 }
 
 /// Go `TestAnalyzeNextRawErrorNoLeak`.
@@ -88,6 +98,9 @@ fn test_analyze_next_raw_error_no_leak() {
     tk.must_exec("drop table if exists t1");
     tk.must_exec("create table t1(id int, c varchar(32))");
     tk.must_exec("set @@session.tidb_analyze_version = 2");
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/distsql/mockNextRawError", "return(true)");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/distsql/mockNextRawError",
+        "return(true)",
+    );
     tk.must_get_err_msg("analyze table t1", "mockNextRawError");
 }

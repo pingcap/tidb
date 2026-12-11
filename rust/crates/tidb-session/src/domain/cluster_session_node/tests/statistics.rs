@@ -6,7 +6,6 @@
 //! seam" and "refused before the seam" two different sentences a test can
 //! tell apart.
 
-use tidb_privilege::PrivilegeTypeExt;
 use super::super::*;
 use super::mock_cluster::*;
 use super::mock_seams::*;
@@ -17,6 +16,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Condvar;
 use tidb_datatype::Datum;
+use tidb_privilege::PrivilegeTypeExt;
 
 struct UndeterminedAnalyze;
 
@@ -30,8 +30,10 @@ impl ClusterAnalyze for UndeterminedAnalyze {
         _: &tidb_sqlkiller::SqlKiller,
         _: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         _: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_store_driver_error::sql_query_error::SqlQueryError>
-    {
+    ) -> Result<
+        tidb_executor::real_tikv_analyze::AnalyzeExecReport,
+        tidb_store_driver_error::sql_query_error::SqlQueryError,
+    > {
         Err(tidb_executor::real_tikv_analyze::cluster_analyze_error(
             tidb_executor::real_tikv_analyze::ClusterAnalyzeError::Undetermined(
                 "commit response lost".to_owned(),
@@ -52,8 +54,10 @@ impl ClusterAnalyze for PanickingAnalyze {
         _: &tidb_sqlkiller::SqlKiller,
         _: &dyn tidb_executor::real_tikv_analyze::AnalyzeJobLifecycle,
         _: &dyn tidb_stats_handle_storage::stats_read_writer::StatsSessionPool,
-    ) -> Result<tidb_executor::real_tikv_analyze::AnalyzeExecReport, tidb_store_driver_error::sql_query_error::SqlQueryError>
-    {
+    ) -> Result<
+        tidb_executor::real_tikv_analyze::AnalyzeExecReport,
+        tidb_store_driver_error::sql_query_error::SqlQueryError,
+    > {
         panic!("{}", self.0)
     }
 }
@@ -147,9 +151,7 @@ fn stats_lock_planning_keeps_go_error_identities() {
 
     let cases = [
         (
-            ClusterStatsLockError::from(
-                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
-            ),
+            ClusterStatsLockError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])),
             1046,
             *b"3D000",
             "No database selected",
@@ -239,10 +241,7 @@ fn analyze_commit_keeps_a_backoff_driver_error_coded_on_the_wire() {
     let query_error = tidb_executor::real_tikv_analyze::cluster_analyze_error(
         tidb_executor::real_tikv_analyze::ClusterAnalyzeError::Commit(lock_error),
     );
-    assert_eq!(
-        query_error.code,
-        tidb_errno::errcode::ErrTiKVStaleCommand
-    );
+    assert_eq!(query_error.code, tidb_errno::errcode::ErrTiKVStaleCommand);
     assert_query_error_packet(
         &query_error,
         tidb_errno::errcode::ErrTiKVStaleCommand,
@@ -306,7 +305,8 @@ fn open_session_as(node: &MockNode, user: &str) -> Session {
         Arc::new(MockTransactions(cluster)),
         Arc::clone(&node.ddl) as Arc<dyn ClusterDdl>,
         Arc::clone(&node.accounts) as Arc<dyn ClusterAccountWriter>,
-        Arc::clone(&node.sysvars) as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
+        Arc::clone(&node.sysvars)
+            as Arc<dyn tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter>,
         Arc::clone(&node.catalog),
         node.accounts.live.clone(),
         node.sysvars.live.clone(),
@@ -367,7 +367,8 @@ fn analyze_without_privileges_on_the_table_is_refused_before_the_seam() {
     // cannot see `app` could never reach the 1142 this test is about.
     // `CREATE TEMPORARY TABLES` is the one privilege that makes a schema
     // visible without carrying either privilege `ANALYZE` demands.
-    node.accounts.grant_db("low", "app", &["CREATE TEMPORARY TABLES"]);
+    node.accounts
+        .grant_db("low", "app", &["CREATE TEMPORARY TABLES"]);
     let mut session = open_session_as(&node, "low");
     without_saved_analyze_options(&node);
     let refusal = session
@@ -411,7 +412,8 @@ fn analyze_with_only_select_on_the_table_is_still_refused() {
 fn analyze_with_insert_and_select_on_the_table_reaches_the_seam() {
     let node = MockNode::start();
     node.accounts.create_user("rw");
-    node.accounts.grant_table("rw", "app", "t", &["Select", "Insert"]);
+    node.accounts
+        .grant_table("rw", "app", "t", &["Select", "Insert"]);
     let mut session = open_session_as(&node, "rw");
     without_saved_analyze_options(&node);
     let refusal = session
@@ -454,7 +456,9 @@ fn load_stats_through_the_node_loads_the_client_file() {
          t int(13) default null, bm tinyint(1) default '0', primary key (aid, dic))",
         "load stats 'rr.json'",
     ] {
-        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        session
+            .run(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     }
     let crate::StmtResult::Rows(rows) = session
         .run("select `count` from mysql.stats_meta where table_id = (select tidb_table_id from information_schema.tables where table_schema = 'explain_complex_stats' and table_name = 'rr')")
@@ -485,8 +489,13 @@ fn load_stats_stores_the_dumped_fm_sketches_as_go() {
         {"id": 1, "last_used_at": "2026-08-29 01:02:03", "last_analyzed_at": null}
     ]);
     json["database_name"] = serde_json::json!("load_stats_fm");
-    let sketched_columns = json["columns"].as_object().expect("the dump has columns").len();
-    let dump = Arc::new(std::sync::Mutex::new(serde_json::to_vec(&json).expect("the dump serializes")));
+    let sketched_columns = json["columns"]
+        .as_object()
+        .expect("the dump has columns")
+        .len();
+    let dump = Arc::new(std::sync::Mutex::new(
+        serde_json::to_vec(&json).expect("the dump serializes"),
+    ));
     let mut session = crate::Session::new_on_mock_store();
     session.set_client_local_file_reader(Arc::new({
         let dump = Arc::clone(&dump);
@@ -500,7 +509,9 @@ fn load_stats_stores_the_dumped_fm_sketches_as_go() {
          t int(13) default null, bm tinyint(1) default '0', primary key (aid, dic))",
         "load stats 'rr.json'",
     ] {
-        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        session
+            .run(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     }
     let count = |session: &mut crate::Session, table: &str| {
         let crate::StmtResult::Rows(rows) = session
@@ -511,7 +522,10 @@ fn load_stats_stores_the_dumped_fm_sketches_as_go() {
         };
         rows
     };
-    assert_ne!(count(&mut session, "stats_histograms"), vec![vec![Datum::Int(0)]]);
+    assert_ne!(
+        count(&mut session, "stats_histograms"),
+        vec![vec![Datum::Int(0)]]
+    );
     assert_eq!(
         count(&mut session, "stats_fm_sketch"),
         vec![vec![Datum::Int(i64::try_from(sketched_columns).unwrap())]]
@@ -521,10 +535,17 @@ fn load_stats_stores_the_dumped_fm_sketches_as_go() {
         column.as_object_mut().unwrap().remove("fm_sketch");
     }
     *dump.lock().unwrap() = serde_json::to_vec(&json).unwrap();
-    session.run("load stats 'rr.json'").expect("the second load runs");
-    assert_eq!(count(&mut session, "stats_fm_sketch"), vec![vec![Datum::Int(0)]]);
+    session
+        .run("load stats 'rr.json'")
+        .expect("the second load runs");
+    assert_eq!(
+        count(&mut session, "stats_fm_sketch"),
+        vec![vec![Datum::Int(0)]]
+    );
     // Go `SaveColumnStatsUsageToStorage`: the dump's UTC instants.
-    session.run("set time_zone = '+00:00'").expect("the time zone sets");
+    session
+        .run("set time_zone = '+00:00'")
+        .expect("the time zone sets");
     let crate::StmtResult::Rows(usage) = session
         .run("select column_id, last_used_at = '2026-08-29 01:02:03', last_analyzed_at is null from mysql.column_stats_usage where table_id = (select tidb_table_id from information_schema.tables where table_schema = 'load_stats_fm' and table_name = 'rr')")
         .expect("the usage reads")
@@ -533,10 +554,6 @@ fn load_stats_stores_the_dumped_fm_sketches_as_go() {
     };
     assert_eq!(
         usage,
-        vec![vec![
-            Datum::Int(1),
-            Datum::Int(1),
-            Datum::Int(1),
-        ]]
+        vec![vec![Datum::Int(1), Datum::Int(1), Datum::Int(1),]]
     );
 }

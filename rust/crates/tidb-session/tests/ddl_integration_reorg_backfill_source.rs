@@ -34,13 +34,34 @@ fn partial_index_condition_validation_matches_go() {
         }
     };
 
-    assert_create("create table t (a int, b int, key idx (b) where a = 1)", true);
-    assert_create("create table t (a int, b int, key idx (b) where a = '1')", false);
-    assert_create("create table t (a float, b int, key idx (b) where a = 1.0)", true);
-    assert_create("create table t (a int, b int, key idx (b) where a = 1.0)", false);
-    assert_create("create table t (a binary(8), b int, key idx (b) where a = 0x01)", true);
-    assert_create("create table t (a varchar(8), b int, key idx (b) where a = 0x01)", false);
-    assert_create("create table t (a text, b int, key idx (b) where a = '1')", true);
+    assert_create(
+        "create table t (a int, b int, key idx (b) where a = 1)",
+        true,
+    );
+    assert_create(
+        "create table t (a int, b int, key idx (b) where a = '1')",
+        false,
+    );
+    assert_create(
+        "create table t (a float, b int, key idx (b) where a = 1.0)",
+        true,
+    );
+    assert_create(
+        "create table t (a int, b int, key idx (b) where a = 1.0)",
+        false,
+    );
+    assert_create(
+        "create table t (a binary(8), b int, key idx (b) where a = 0x01)",
+        true,
+    );
+    assert_create(
+        "create table t (a varchar(8), b int, key idx (b) where a = 0x01)",
+        false,
+    );
+    assert_create(
+        "create table t (a text, b int, key idx (b) where a = '1')",
+        true,
+    );
     assert_create(
         "create table t (a char(8) collate binary, b int, key idx (b) where a = 0x01)",
         true,
@@ -53,17 +74,38 @@ fn partial_index_condition_validation_matches_go() {
         "create table t (a datetime, b int, key idx (b) where a = '2025-07-28')",
         true,
     );
-    assert_create("create table t (a datetime, b int, key idx (b) where a = 1)", false);
+    assert_create(
+        "create table t (a datetime, b int, key idx (b) where a = 1)",
+        false,
+    );
     assert_create(
         "create table t (a enum('a','b'), b int, key idx (b) where a = 'a')",
         true,
     );
-    assert_create("create table t (a enum('a','b'), b int, key idx (b) where a = null)", false);
-    assert_create("create table t (a int, b int, key idx (b) where missing = 1)", false);
-    assert_create("create table t (a int, b int, primary key (b) where a = 1)", false);
-    assert_create("create table t (a int, b int, key idx (b) where a > b)", false);
-    assert_create("create table t (a int, b int, key idx (b) where a like '1')", false);
-    assert_create("create table t (a int, b int, key idx (b) where a is true)", false);
+    assert_create(
+        "create table t (a enum('a','b'), b int, key idx (b) where a = null)",
+        false,
+    );
+    assert_create(
+        "create table t (a int, b int, key idx (b) where missing = 1)",
+        false,
+    );
+    assert_create(
+        "create table t (a int, b int, primary key (b) where a = 1)",
+        false,
+    );
+    assert_create(
+        "create table t (a int, b int, key idx (b) where a > b)",
+        false,
+    );
+    assert_create(
+        "create table t (a int, b int, key idx (b) where a like '1')",
+        false,
+    );
+    assert_create(
+        "create table t (a int, b int, key idx (b) where a is true)",
+        false,
+    );
     assert_create(
         "create table t (a int, c int as (a + 1), b int, key idx (b) where c = 1)",
         false,
@@ -83,7 +125,9 @@ fn partial_index_condition_validation_matches_go() {
     );
     let error = tk.must_get_err_code("alter table t add index bad (b) where a = '1'", 8200);
     assert!(
-        error.error_string().contains("in partial index condition is not compatible"),
+        error
+            .error_string()
+            .contains("in partial index condition is not compatible"),
         "{}",
         error.error_string()
     );

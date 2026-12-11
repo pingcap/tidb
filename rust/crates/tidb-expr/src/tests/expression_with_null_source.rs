@@ -30,13 +30,13 @@
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
 
 use crate::column::Column;
-use tidb_exprctx::context::NoColumns;
 use crate::expr_util::{
     evaluate_expr_with_null, FunctionBuilder, RealFunctionBuilder, SubstituteOptions,
 };
 use crate::expression::Expression;
 use crate::schema::Schema;
 use tidb_ast::CiString;
+use tidb_exprctx::context::NoColumns;
 
 fn longlong() -> FieldType {
     FieldType::new(FieldTypeCode::LongLong)

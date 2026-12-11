@@ -29,8 +29,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use tidb_datatype::Datum;
-use tidb_planner_core_operator_logicalop::mem_table::QueryTimeRange;
 use tidb_planner::memtable_predicate_extractor::MemTableExtractor;
+use tidb_planner_core_operator_logicalop::mem_table::QueryTimeRange;
 
 /// What one memory-table scan hands its retriever: Go's `PhysicalMemTable`
 /// fields a `memTableRetriever` is built from.
@@ -90,7 +90,6 @@ impl MemTableRead {
         }
         need_row_count.then_some(false)
     }
-
 }
 
 /// Go's `memTableRetriever` for the tables whose rows depend on the

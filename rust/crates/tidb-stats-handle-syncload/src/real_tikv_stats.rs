@@ -30,9 +30,9 @@ use tidb_datatype::FieldType;
 use tidb_model::table_info::TableInfo;
 use tidb_stats_handle_cache::{StatsMetaRow, StatsRefreshSource, UpdateError};
 
+use crate::stats_watch::{SharedStats, TableStatsState};
 use tidb_stats_handle_storage::cluster_stats_load::ClusterStatsItem;
 use tidb_syssession::mysql_system_tables::SystemTableError;
-use crate::stats_watch::{SharedStats, TableStatsState};
 
 /// One cache-refresh target: the complete schema object Go passes through
 /// `TableStatsFromStorage`, plus the derived bound-decoding map.
@@ -75,7 +75,6 @@ impl StatsTarget {
         targets
     }
 }
-
 
 /// Go `storage.LoadNeededHistograms`: drain the process-wide asynchronous
 /// statistics demand against the latest schema and shared statistics cache.
@@ -131,7 +130,9 @@ fn load_needed_histograms_on(
                 {
                     return Ok(());
                 }
-                if let Some(loaded) = read_item_from_storage(sctx, item.table_id, true, item.id, None, true)? {
+                if let Some(loaded) =
+                    read_item_from_storage(sctx, item.table_id, true, item.id, None, true)?
+                {
                     shared.update_item(item.table_id, loaded, &target.table);
                 }
                 return Ok(());
@@ -200,9 +201,13 @@ pub fn read_stats_for_one_item<C: tidb_stats_handle_util::StatsSessionContext + 
     column_type: Option<&FieldType>,
     full_load: bool,
 ) -> Result<Option<ClusterStatsItem>, tidb_sqlexec::SqlExecError> {
-    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOnePanic");
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOneFail")
-        .is_some_and(|value| value.bool())
+    tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOnePanic",
+    );
+    if tidb_failpoint::eval(
+        "github.com/pingcap/tidb/pkg/statistics/handle/syncload/mockReadStatsForOneFail",
+    )
+    .is_some_and(|value| value.bool())
     {
         return Err("gofail ReadStatsForOne error".into());
     }
@@ -228,7 +233,11 @@ fn read_item_from_storage<C: tidb_stats_handle_util::StatsSessionContext + ?Size
     let (mut cms, mut topn) = (None, None);
     if full_load {
         let blob = FieldType::new(tidb_datatype::FieldTypeCode::Blob);
-        let tp = if is_index { &blob } else { column_type.unwrap_or(&blob) };
+        let tp = if is_index {
+            &blob
+        } else {
+            column_type.unwrap_or(&blob)
+        };
         histogram = read::histogram_from_storage_with_priority(
             sctx,
             table_id,
@@ -242,8 +251,9 @@ fn read_item_from_storage<C: tidb_stats_handle_util::StatsSessionContext + ?Size
             histogram.correlation,
             read::Priority::High,
         )?;
-        (cms, topn) =
-            read::cm_sketch_and_top_n_from_storage_with_high_priority(sctx, table_id, is_index, id, stats_ver)?;
+        (cms, topn) = read::cm_sketch_and_top_n_from_storage_with_high_priority(
+            sctx, table_id, is_index, id, stats_ver,
+        )?;
     }
     // Go: an index with a nonzero `stats_ver`, a column whose
     // `StatsAvailable()`, is loaded (fully or with its payload evicted).
@@ -404,7 +414,9 @@ pub fn update_stats_cache(
             UpdateError::Cancelled => {
                 SystemTableError::Snapshot("statistics update was cancelled".to_owned())
             }
-            UpdateError::Panicked => SystemTableError::Snapshot("panic in StatsCacheImpl.Update".to_owned()),
+            UpdateError::Panicked => {
+                SystemTableError::Snapshot("panic in StatsCacheImpl.Update".to_owned())
+            }
         })
 }
 

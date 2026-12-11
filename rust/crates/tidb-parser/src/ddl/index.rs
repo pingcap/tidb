@@ -14,10 +14,10 @@
 //! Shared index, index-part, and foreign-key action parser routines.
 
 use tidb_ast::{
-    CreateIndexStmt, ForeignKeyConstraintDefinition, MatchType, ReferenceDef,
-    IndexAlgorithm, IndexConstraintDefinition, IndexConstraintKind, IndexKind, IndexLock,
-    IndexOnlineDdl, IndexOptions, IndexPart, IndexPreSplitRegions, IndexType, IndexVisibility,
-    PrimaryKeyStorage, ReferOptionType,
+    CreateIndexStmt, ForeignKeyConstraintDefinition, IndexAlgorithm, IndexConstraintDefinition,
+    IndexConstraintKind, IndexKind, IndexLock, IndexOnlineDdl, IndexOptions, IndexPart,
+    IndexPreSplitRegions, IndexType, IndexVisibility, MatchType, PrimaryKeyStorage,
+    ReferOptionType, ReferenceDef,
 };
 use tidb_lexer::TokenKind;
 

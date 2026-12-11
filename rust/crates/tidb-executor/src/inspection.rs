@@ -16,10 +16,10 @@
 //! `inspectionRuleRetriever` (`pkg/executor/inspection_common.go`) and
 //! `inspectionSummaryRetriever` (`pkg/executor/inspection_summary.go`).
 
-use tidb_datatype::Datum;
 use crate::DriverError;
-use tidb_planner_core_operator_logicalop::mem_table::QueryTimeRange;
+use tidb_datatype::Datum;
 use tidb_planner::memtable_predicate_extractor::InspectionSummaryTableExtractor;
+use tidb_planner_core_operator_logicalop::mem_table::QueryTimeRange;
 
 /// Go `inspectionRuleTypeInspection`.
 const INSPECTION_RULE_TYPE_INSPECTION: &str = "inspection";

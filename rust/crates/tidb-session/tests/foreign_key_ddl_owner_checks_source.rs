@@ -14,7 +14,6 @@
 
 //! Behavioral tests retained from Go.
 
-
 //! Each test opens its Go owner in `pkg/ddl/foreign_key_test.go`; Go's
 //! settings are its `set` statements, its errors are the statements' wire
 //! errors, and its metadata reads are `external.GetTableByName`.
@@ -40,7 +39,10 @@ struct ForeignKeyView {
 
 fn foreign_keys(table: &tidb_table::tables::TableCommon) -> Vec<ForeignKeyView> {
     let names = |names: Vec<tidb_ast::CiString>| -> Vec<String> {
-        names.iter().map(|name| name.original().to_owned()).collect()
+        names
+            .iter()
+            .map(|name| name.original().to_owned())
+            .collect()
     };
     table
         .meta()
@@ -100,8 +102,14 @@ fn foreign_key_add_then_drop_constraint_round_trip() {
     assert_eq!(foreign_key.ref_cols, vec!["c1".to_owned()]);
     // Go passes ast.ReferOptionCascade (delete) and ast.ReferOptionSetNull
     // (update); the ported meta carries the same two actions.
-    assert!(matches!(foreign_key.on_delete, tidb_ast::ReferOptionType::Cascade));
-    assert!(matches!(foreign_key.on_update, tidb_ast::ReferOptionType::SetNull));
+    assert!(matches!(
+        foreign_key.on_delete,
+        tidb_ast::ReferOptionType::Cascade
+    ));
+    assert!(matches!(
+        foreign_key.on_update,
+        tidb_ast::ReferOptionType::SetNull
+    ));
     // Go CreateForeignKey auto-creates a supporting index when none covers
     // the referencing columns.
     assert!(
@@ -237,7 +245,10 @@ fn fix_59705_change_column_toward_a_missing_parent_reports_1146() {
         "create table child (id int, pid_test int, foreign key (pid_test) references parent(pid))",
     );
 
-    let error = tk.must_get_err_code("alter table child change column pid_test pid varchar(10);", 1146);
+    let error = tk.must_get_err_code(
+        "alter table child change column pid_test pid varchar(10);",
+        1146,
+    );
     assert_eq!(error.message, "Table 'test.parent' doesn't exist");
 }
 
@@ -258,7 +269,10 @@ fn fix_59705_change_column_across_a_constraint() {
     tk.must_exec("create table parent(pid int primary key)");
 
     // int -> varchar across the constraint: 3780.
-    tk.must_get_err_code("alter table child change column pid_test pid varchar(10);", 3780);
+    tk.must_get_err_code(
+        "alter table child change column pid_test pid varchar(10);",
+        3780,
+    );
 
     // Same-typed rename: accepted.
     tk.must_exec("alter table child change column pid_test pid int");

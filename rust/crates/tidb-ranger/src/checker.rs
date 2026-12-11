@@ -301,8 +301,8 @@ impl ConditionChecker<'_> {
 mod tests {
     use super::*;
     use tidb_ast::CiString;
+    use tidb_charset::Collation;
     use tidb_datatype::{Datum, FieldType};
-use tidb_charset::Collation;
     use tidb_expr::constant::Constant;
 
     fn int_column(unique_id: i64) -> Column {
@@ -343,7 +343,10 @@ use tidb_charset::Collation;
             name,
             FieldType::new(FieldTypeCode::LongLong),
             args,
-        ).unwrap().into_scalar_function().unwrap();
+        )
+        .unwrap()
+        .into_scalar_function()
+        .unwrap();
         scalar
             .collation
             .set_charset_and_collation("utf8mb4", collation);

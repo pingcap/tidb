@@ -37,8 +37,7 @@ use tidb_expr::expression::Expression;
 
 use super::checker::UNSPECIFIED_LENGTH;
 use super::points::{
-    convert_point_in_place, get_full_range, ExpressionEvaluator, Point, Builder,
-    PointBuilderError,
+    convert_point_in_place, get_full_range, Builder, ExpressionEvaluator, Point, PointBuilderError,
 };
 use super::types::{Range, Ranges};
 
@@ -141,10 +140,7 @@ fn convert_points_in_place(
 /// This port's stand-in for Go's `unsafe.Sizeof`-based point estimate
 /// (module header): a coarse per-datum size.
 fn points_total_datum_size(points: &[Point]) -> i64 {
-    points
-        .iter()
-        .map(|p| p.value.mem_usage())
-        .sum()
+    points.iter().map(|p| p.value.mem_usage()).sum()
 }
 
 fn ranges_total_datum_size(ranges: &super::types::Ranges) -> i64 {
@@ -286,7 +282,10 @@ pub fn points_2_table_ranges(
     )?;
     if range_max_size > 0 && estimate_mem_usage_for_points_to_ranges(&range_points) > range_max_size
     {
-        return Ok((super::points::full_int_range(new_tp.is_unsigned()), RangeFallback::Memory));
+        return Ok((
+            super::points::full_int_range(new_tp.is_unsigned()),
+            RangeFallback::Memory,
+        ));
     }
     let mut ranges = Ranges::with_capacity(range_points.len() / 2);
     let collator = new_tp.collation();
@@ -412,7 +411,9 @@ pub fn intersect_sorted_ranges(
             )
             .map_err(Compare)?;
             if cmp != std::cmp::Ordering::Less {
-                return Err(Invalid("intersection requires sorted, non-overlapping ranges"));
+                return Err(Invalid(
+                    "intersection requires sorted, non-overlapping ranges",
+                ));
             }
         }
     }
@@ -565,7 +566,9 @@ pub fn append_points_2_ranges(
         evaluator,
         skip_plan_cache_reason,
     ) {
-        Err(PointBuilderError::InvalidTimestampRange) => return Ok((origin, RangeFallback::InvalidTimestamp)),
+        Err(PointBuilderError::InvalidTimestampRange) => {
+            return Ok((origin, RangeFallback::InvalidTimestamp))
+        }
         converted => converted?,
     };
     if range_max_size > 0 {
@@ -987,7 +990,8 @@ mod tests {
             name,
             FieldType::new(FieldTypeCode::LongLong),
             args,
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     fn shown(result: &ColumnRangeResult) -> Vec<String> {
@@ -1125,7 +1129,11 @@ mod tests {
     /// `UnionRanges` merges by encoded-key order: overlapping merges
     /// always, touching merges only with `merge_consecutive`.
     fn ranges_text(ranges: &Ranges) -> String {
-        ranges.iter().map(Range::to_display_string).collect::<Vec<_>>().join(" ")
+        ranges
+            .iter()
+            .map(Range::to_display_string)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     fn binary(n: usize) -> Vec<tidb_charset::Collation> {
@@ -1133,7 +1141,13 @@ mod tests {
     }
 
     fn point(bound: Vec<Datum>) -> Range {
-        Range { low_val: bound.clone().into(), high_val: bound.clone().into(), collators: binary(bound.len()), low_exclude: false, high_exclude: false }
+        Range {
+            low_val: bound.clone().into(),
+            high_val: bound.clone().into(),
+            collators: binary(bound.len()),
+            low_exclude: false,
+            high_exclude: false,
+        }
     }
 
     /// Go master `TestIntersectionSubset` "nullable suffix" (#72802): a
@@ -1159,7 +1173,11 @@ mod tests {
                     prefix.high_exclude = exclude;
                 }
                 for reverse in [false, true] {
-                    let (left, right) = if reverse { (&point, &prefix) } else { (&prefix, &point) };
+                    let (left, right) = if reverse {
+                        (&point, &prefix)
+                    } else {
+                        (&prefix, &point)
+                    };
                     let got = left.intersect_range(right).unwrap();
                     if exclude {
                         assert!(got.is_none(), "{exclude} {lower} {reverse}");
@@ -1178,14 +1196,32 @@ mod tests {
         // ENUM and SET bounds follow their numeric index order, not names.
         for values in [
             vec![
-                Datum::Enum(tidb_datatype::MysqlEnum::new("a", 1), tidb_charset::Collation::Binary),
-                Datum::Enum(tidb_datatype::MysqlEnum::new("z", 2), tidb_charset::Collation::Binary),
-                Datum::Enum(tidb_datatype::MysqlEnum::new("b", 3), tidb_charset::Collation::Binary),
+                Datum::Enum(
+                    tidb_datatype::MysqlEnum::new("a", 1),
+                    tidb_charset::Collation::Binary,
+                ),
+                Datum::Enum(
+                    tidb_datatype::MysqlEnum::new("z", 2),
+                    tidb_charset::Collation::Binary,
+                ),
+                Datum::Enum(
+                    tidb_datatype::MysqlEnum::new("b", 3),
+                    tidb_charset::Collation::Binary,
+                ),
             ],
             vec![
-                Datum::Set(tidb_datatype::MysqlSet::new("a", 1), tidb_charset::Collation::Binary),
-                Datum::Set(tidb_datatype::MysqlSet::new("z", 2), tidb_charset::Collation::Binary),
-                Datum::Set(tidb_datatype::MysqlSet::new("a,z", 3), tidb_charset::Collation::Binary),
+                Datum::Set(
+                    tidb_datatype::MysqlSet::new("a", 1),
+                    tidb_charset::Collation::Binary,
+                ),
+                Datum::Set(
+                    tidb_datatype::MysqlSet::new("z", 2),
+                    tidb_charset::Collation::Binary,
+                ),
+                Datum::Set(
+                    tidb_datatype::MysqlSet::new("a,z", 3),
+                    tidb_charset::Collation::Binary,
+                ),
             ],
         ] {
             let bound = |v: &Datum| vec![Datum::Int(0), v.clone()];
@@ -1205,7 +1241,8 @@ mod tests {
                     if reverse {
                         std::mem::swap(&mut left, &mut right);
                     }
-                    let (got, fallback) = super::intersect_sorted_ranges(&left, &right, 0, false).unwrap();
+                    let (got, fallback) =
+                        super::intersect_sorted_ranges(&left, &right, 0, false).unwrap();
                     assert!(!fallback);
                     assert_eq!(ranges_text(&got), want);
                 }
@@ -1220,7 +1257,11 @@ mod tests {
                         value,
                         width.map(|w: u8| tidb_datatype::BinaryLiteralWidth::try_from(w).unwrap()),
                     );
-                    if mysql_bit { Datum::Bit(literal) } else { Datum::BinaryLiteral(literal) }
+                    if mysql_bit {
+                        Datum::Bit(literal)
+                    } else {
+                        Datum::BinaryLiteral(literal)
+                    }
                 };
                 let bound = |d: Datum| vec![Datum::Int(1), d];
                 let wide = vec![Range {
@@ -1230,10 +1271,18 @@ mod tests {
                     low_exclude: false,
                     high_exclude: true,
                 }];
-                let points: Ranges = [255, 256, 511, 512].into_iter().map(|v| point(bound(bit(v)))).collect();
+                let points: Ranges = [255, 256, 511, 512]
+                    .into_iter()
+                    .map(|v| point(bound(bit(v))))
+                    .collect();
                 for reverse in [false, true] {
-                    let (left, right) = if reverse { (&points, &wide) } else { (&wide, &points) };
-                    let (got, fallback) = super::intersect_sorted_ranges(left, right, 0, false).unwrap();
+                    let (left, right) = if reverse {
+                        (&points, &wide)
+                    } else {
+                        (&wide, &points)
+                    };
+                    let (got, fallback) =
+                        super::intersect_sorted_ranges(left, right, 0, false).unwrap();
                     assert!(!fallback);
                     assert_eq!(ranges_text(&got), ranges_text(&points[..3].to_vec()));
                 }
@@ -1248,7 +1297,11 @@ mod tests {
                     bytes[0] = 1;
                 }
                 let literal = tidb_datatype::BinaryLiteral::from(bytes);
-                let datum = if mysql_bit { Datum::Bit(literal) } else { Datum::BinaryLiteral(literal) };
+                let datum = if mysql_bit {
+                    Datum::Bit(literal)
+                } else {
+                    Datum::BinaryLiteral(literal)
+                };
                 let one = point(vec![datum]);
                 let wide = Range {
                     low_val: vec![Datum::MinNotNull].into(),
@@ -1258,8 +1311,11 @@ mod tests {
                     high_exclude: true,
                 };
                 for reverse in [false, true] {
-                    let (left, right) =
-                        if reverse { (vec![one.clone()], vec![wide.clone()]) } else { (vec![wide.clone()], vec![one.clone()]) };
+                    let (left, right) = if reverse {
+                        (vec![one.clone()], vec![wide.clone()])
+                    } else {
+                        (vec![wide.clone()], vec![one.clone()])
+                    };
                     let result = super::intersect_sorted_ranges(&left, &right, 0, false);
                     if overflow {
                         assert!(result.is_err());
@@ -1293,9 +1349,17 @@ mod tests {
                 });
             }
             for merge in [false, true] {
-                let want = union_ranges(crate::types::intersect_ranges(&left, &right).unwrap(), merge).unwrap();
+                let want = union_ranges(
+                    crate::types::intersect_ranges(&left, &right).unwrap(),
+                    merge,
+                )
+                .unwrap();
                 for reverse in [false, true] {
-                    let (l, r) = if reverse { (&right, &left) } else { (&left, &right) };
+                    let (l, r) = if reverse {
+                        (&right, &left)
+                    } else {
+                        (&left, &right)
+                    };
                     let (got, fallback) = super::intersect_sorted_ranges(l, r, 0, merge).unwrap();
                     assert!(!fallback);
                     assert_eq!(ranges_text(&got), ranges_text(&want));
@@ -1318,8 +1382,13 @@ mod tests {
         let right = vec![make_range(0, 1), make_range(2, 3), make_range(4, 10)];
         for merge in [false, true] {
             for reverse in [false, true] {
-                let (l, r) = if reverse { (&right, &left) } else { (&left, &right) };
-                let want = union_ranges(crate::types::intersect_ranges(l, r).unwrap(), merge).unwrap();
+                let (l, r) = if reverse {
+                    (&right, &left)
+                } else {
+                    (&left, &right)
+                };
+                let want =
+                    union_ranges(crate::types::intersect_ranges(l, r).unwrap(), merge).unwrap();
                 let (got, fallback) = super::intersect_sorted_ranges(l, r, 0, merge).unwrap();
                 assert!(!fallback);
                 assert_eq!(ranges_text(&got), ranges_text(&want));
@@ -1330,7 +1399,10 @@ mod tests {
             assert!(!fallback);
             assert!(got.is_empty());
         }
-        for invalid in [vec![make_range(3, 4), make_range(0, 1)], vec![make_range(0, 3), make_range(2, 4)]] {
+        for invalid in [
+            vec![make_range(3, 4), make_range(0, 1)],
+            vec![make_range(0, 3), make_range(2, 4)],
+        ] {
             assert!(super::intersect_sorted_ranges(&left, &invalid, 0, true).is_err());
         }
     }
@@ -1409,14 +1481,23 @@ mod tests {
     }
 }
 
-
 #[cfg(test)]
 mod valid_interval_fast_path_tests {
     use super::*;
 
     #[test]
     fn valid_interval_int_and_uint_match_key_encoding() {
-        let int_vals = [i64::MIN, i64::MIN + 1, -2, -1, 0, 1, 2, i64::MAX - 1, i64::MAX];
+        let int_vals = [
+            i64::MIN,
+            i64::MIN + 1,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
         for &a in &int_vals {
             for &b in &int_vals {
                 for low_excl in [false, true] {
@@ -1441,7 +1522,15 @@ mod valid_interval_fast_path_tests {
             }
         }
 
-        let uint_vals = [0u64, 1, 2, i64::MAX as u64, (i64::MAX as u64) + 1, u64::MAX - 1, u64::MAX];
+        let uint_vals = [
+            0u64,
+            1,
+            2,
+            i64::MAX as u64,
+            (i64::MAX as u64) + 1,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
         for &a in &uint_vals {
             for &b in &uint_vals {
                 for low_excl in [false, true] {

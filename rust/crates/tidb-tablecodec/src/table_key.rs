@@ -19,11 +19,10 @@ use std::fmt;
 
 use tidb_datatype::Datum;
 
-use tidb_codec::{decode_bytes, decode_compact_bytes, BYTES_FLAG, COMPACT_BYTES_FLAG};
-use tidb_codec::{decode_one, encode_key, INT_FLAG};
-use tidb_codec::{decode_int, decode_uint, encode_int, encode_int_to_cmp_uint};
 use tidb_codec::CodecError;
-
+use tidb_codec::{decode_bytes, decode_compact_bytes, BYTES_FLAG, COMPACT_BYTES_FLAG};
+use tidb_codec::{decode_int, decode_uint, encode_int, encode_int_to_cmp_uint};
+use tidb_codec::{decode_one, encode_key, INT_FLAG};
 
 /// Leading byte of every encoded table record or index key.
 pub const TABLE_PREFIX: &[u8] = b"t";
@@ -250,8 +249,8 @@ impl RecordHandle {
                     if remaining[0] == 0 {
                         break;
                     }
-                    let (column, tail) =
-                        tidb_codec::cut_one(remaining).map_err(|_| TableKeyError::InvalidRecordKey)?;
+                    let (column, tail) = tidb_codec::cut_one(remaining)
+                        .map_err(|_| TableKeyError::InvalidRecordKey)?;
                     columns.push(column.to_vec());
                     remaining = tail;
                 }
@@ -574,7 +573,8 @@ fn owned_index_text(bytes: Cow<'_, [u8]>) -> Result<String, TableKeyError> {
                 text.push_str(block);
                 source = rest;
             }
-            let tail = simdutf8::basic::from_utf8(source).map_err(|_| TableKeyError::InvalidIndexKey)?;
+            let tail =
+                simdutf8::basic::from_utf8(source).map_err(|_| TableKeyError::InvalidIndexKey)?;
             text.push_str(tail);
             Ok(text)
         }
@@ -604,7 +604,9 @@ fn decode_index_values<'a, T>(
             _ => {
                 let (remain, datum) =
                     decode_one(values).map_err(|_| TableKeyError::InvalidIndexKey)?;
-                let bytes = datum.sql_bytes().map_err(|_| TableKeyError::InvalidIndexKey)?;
+                let bytes = datum
+                    .sql_bytes()
+                    .map_err(|_| TableKeyError::InvalidIndexKey)?;
                 (remain, Cow::Owned(bytes))
             }
         };

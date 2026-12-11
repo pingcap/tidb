@@ -23,10 +23,12 @@
 //! and `json.Marshal` on the real `model.DBInfo` / `model.TableInfo`.
 
 use tidb_meta::key;
-use tidb_structure::{decode_string_data_key, encode_hash_meta_key, encode_string_data_key};
-use tidb_tablecodec::table_key::{decode_meta_key, encode_meta_key, encode_meta_key_prefix, META_PREFIX};
 use tidb_meta::value;
 use tidb_meta::MetaError;
+use tidb_structure::{decode_string_data_key, encode_hash_meta_key, encode_string_data_key};
+use tidb_tablecodec::table_key::{
+    decode_meta_key, encode_meta_key, encode_meta_key_prefix, META_PREFIX,
+};
 
 /// Decodes one captured hex vector.
 fn hex(input: &str) -> Vec<u8> {
@@ -90,7 +92,10 @@ fn string_data_keys_match_go() {
             "key {:?}",
             String::from_utf8_lossy(name)
         );
-        assert_eq!(decode_string_data_key(META_PREFIX, &encoded).unwrap(), *name);
+        assert_eq!(
+            decode_string_data_key(META_PREFIX, &encoded).unwrap(),
+            *name
+        );
     }
 }
 
@@ -240,10 +245,7 @@ fn hash_scan_prefixes_match_go() {
         encode_hash_meta_key(META_PREFIX, key::DBS),
         hex("6d4442730000000000fa0000000000000048")
     );
-    assert_eq!(
-        key::databases_kv_prefix(),
-        encode_meta_key_prefix(key::DBS)
-    );
+    assert_eq!(key::databases_kv_prefix(), encode_meta_key_prefix(key::DBS));
     assert_eq!(
         key::database_metas_kv_prefix(7),
         encode_meta_key_prefix(&key::db_key(7))

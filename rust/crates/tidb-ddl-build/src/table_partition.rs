@@ -64,14 +64,14 @@ use tidb_ast::{
 };
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 
-use tidb_table::generated_column::TableColumnResolver;
 use tidb_model::index::IndexInfo;
 use tidb_model::partition::{PartitionDefinition as StoredDefinition, PartitionInfo};
-use tidb_table::partition_routing::{PartitionKind, PartitionExpr, RangeBound, RangeColumnBound};
+use tidb_table::generated_column::TableColumnResolver;
+use tidb_table::partition_routing::{PartitionExpr, PartitionKind, RangeBound, RangeColumnBound};
 use tidb_terror::MysqlError;
 
-use tidb_table::partition_metadata::PARTITION_MAX_VALUE;
 use tidb_hack::GoCaseCompare;
+use tidb_table::partition_metadata::PARTITION_MAX_VALUE;
 
 /// Go `checkAddPartitionTooManyPartitions`: the hard cap on partitions.
 pub const MAX_PARTITIONS: u64 = 8192;
@@ -260,8 +260,7 @@ fn build_table_partitioning_inner(
         } else if let [path] = method.columns.as_slice() {
             let name = path.last().ok_or_else(|| {
                 tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE
-                        .gen_with_stack_by_args(&[]),
+                    &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[]),
                 )
             })?;
             let offset = names
@@ -269,8 +268,7 @@ fn build_table_partitioning_inner(
                 .position(|candidate| candidate.go_lower_eq(name))
                 .ok_or_else(|| {
                     tidb_terror::MysqlError::from_terror(
-                        &tidb_dbterror::ERR_FIELD_NOT_FOUND_PART
-                            .gen_with_stack_by_args(&[]),
+                        &tidb_dbterror::ERR_FIELD_NOT_FOUND_PART.gen_with_stack_by_args(&[]),
                     )
                 })?;
             if !super::table_partition_list::list_columns_type_allowed(&types[offset]) {
@@ -281,8 +279,12 @@ fn build_table_partitioning_inner(
             }
             column = Some(&types[offset]);
         }
-        let definitions =
-            super::partition_interval::generate_partition_definitions_from_interval(partitioning, column, unsigned, ctx)?;
+        let definitions = super::partition_interval::generate_partition_definitions_from_interval(
+            partitioning,
+            column,
+            unsigned,
+            ctx,
+        )?;
         let mut expanded = partitioning.clone();
         expanded.definitions = definitions;
         expanded.method.interval = None;
@@ -322,8 +324,7 @@ fn build_table_partitioning_inner(
         check_partition_columns_unique(&dependencies)?;
         if definitions.is_empty() {
             return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_ast::ast_errors::ERR_NO_PARTS
-                    .gen_with_stack_by_args(&["partitions".into()]),
+                &tidb_ast::ast_errors::ERR_NO_PARTS.gen_with_stack_by_args(&["partitions".into()]),
             ));
         }
         if unresolved_with_keys {
@@ -339,7 +340,12 @@ fn build_table_partitioning_inner(
             })
             .collect::<Vec<_>>();
         let indexes = apply_update_indexes(partitioning, indexes, handle_offsets)?;
-        check_unique_keys_include_partition_columns(&indexes, names, handle_offsets, &dependency_offsets)?;
+        check_unique_keys_include_partition_columns(
+            &indexes,
+            names,
+            handle_offsets,
+            &dependency_offsets,
+        )?;
         let spec = PartitionExpr {
             kind: PartitionKind::Key,
             expr: tidb_expr::expression::Expression::Constant(
@@ -380,7 +386,12 @@ fn build_table_partitioning_inner(
             })
             .collect::<Vec<_>>();
         let indexes = apply_update_indexes(partitioning, indexes, handle_offsets)?;
-        check_unique_keys_include_partition_columns(&indexes, names, handle_offsets, &dependency_offsets)?;
+        check_unique_keys_include_partition_columns(
+            &indexes,
+            names,
+            handle_offsets,
+            &dependency_offsets,
+        )?;
         let spec = PartitionExpr {
             kind,
             expr: tidb_expr::expression::Expression::Constant(
@@ -415,10 +426,7 @@ fn build_table_partitioning_inner(
         }
         check_partition_columns_unique(&dependencies)?;
         super::table_partition_range::check_partition_by_range_err();
-        super::table_partition_range::check_partition_by_range(
-            &less_than,
-            &field_types,
-        )?;
+        super::table_partition_range::check_partition_by_range(&less_than, &field_types)?;
         let dependency_offsets = dependencies
             .iter()
             .map(|name| {
@@ -429,7 +437,12 @@ fn build_table_partitioning_inner(
             })
             .collect::<Vec<_>>();
         let indexes = apply_update_indexes(partitioning, indexes, handle_offsets)?;
-        check_unique_keys_include_partition_columns(&indexes, names, handle_offsets, &dependency_offsets)?;
+        check_unique_keys_include_partition_columns(
+            &indexes,
+            names,
+            handle_offsets,
+            &dependency_offsets,
+        )?;
         let spec = PartitionExpr {
             kind: PartitionKind::RangeColumns {
                 less_than,
@@ -546,12 +559,16 @@ fn build_table_partitioning_inner(
     // no SQL text reaches it with zero definitions.
     if definitions.is_empty() {
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_ast::ast_errors::ERR_NO_PARTS
-                .gen_with_stack_by_args(&["partitions".into()]),
+            &tidb_ast::ast_errors::ERR_NO_PARTS.gen_with_stack_by_args(&["partitions".into()]),
         ));
     }
     let indexes = apply_update_indexes(partitioning, indexes, handle_offsets)?;
-    check_unique_keys_include_partition_columns(&indexes, names, handle_offsets, &dependency_offsets)?;
+    check_unique_keys_include_partition_columns(
+        &indexes,
+        names,
+        handle_offsets,
+        &dependency_offsets,
+    )?;
 
     let spec = PartitionExpr {
         kind,
@@ -579,10 +596,9 @@ pub fn apply_update_indexes(
         else {
             if update.name.go_equal_fold("primary") && !handle_offsets.is_empty() {
                 return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF
-                        .gen_with_stack_by_args(&[("CLUSTERED INDEX".to_owned())
-                            .to_string()
-                            .into()]),
+                    &tidb_dbterror::ERR_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF.gen_with_stack_by_args(&[
+                        ("CLUSTERED INDEX".to_owned()).to_string().into(),
+                    ]),
                 ));
             }
             return Err(MysqlError::from_terror(
@@ -659,8 +675,7 @@ fn build_key_partition_columns(
             .map(|path| {
                 path.last().cloned().ok_or_else(|| {
                     tidb_terror::MysqlError::from_terror(
-                        &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE
-                            .gen_with_stack_by_args(&[]),
+                        &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[]),
                     )
                 })
             })
@@ -851,21 +866,21 @@ fn build_partition_expression(
         like_default_escape,
     );
     let built =
-        tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver).map_err(|_| match resolver
-            .missing_name()
-        {
-            // Go's `extractColumns` quotes `columnNameExpr.Name.Name.L`,
-            // the folded name, so a mixed-case `NoSuch` is reported as
-            // `Unknown column 'nosuch'`.
-            Some(name) => tidb_terror::MysqlError::from_terror(
-                &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                    tidb_hack::go_to_lower(go_to_lower(&name)).into(),
-                    ("partition function".to_owned()).to_string().into(),
-                ]),
-            ),
-            None => tidb_terror::MysqlError::unknown(
-                "this partition expression is not supported yet".to_owned(),
-            ),
+        tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver).map_err(|_| {
+            match resolver.missing_name() {
+                // Go's `extractColumns` quotes `columnNameExpr.Name.Name.L`,
+                // the folded name, so a mixed-case `NoSuch` is reported as
+                // `Unknown column 'nosuch'`.
+                Some(name) => tidb_terror::MysqlError::from_terror(
+                    &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                        tidb_hack::go_to_lower(go_to_lower(&name)).into(),
+                        ("partition function".to_owned()).to_string().into(),
+                    ]),
+                ),
+                None => tidb_terror::MysqlError::unknown(
+                    "this partition expression is not supported yet".to_owned(),
+                ),
+            }
         })?;
     // A rewrite can succeed while a branch failed to resolve only if the
     // resolver was never consulted, so the missing name is still the
@@ -1041,7 +1056,12 @@ fn check_partition_expression_type(
         let column = path.last().cloned().unwrap_or_else(|| "?".to_owned());
         let name = match stored_names {
             Some((schema, table)) => {
-                format!("{}.{}.{}", go_to_lower(schema), go_to_lower(table), go_to_lower(&column))
+                format!(
+                    "{}.{}.{}",
+                    go_to_lower(schema),
+                    go_to_lower(table),
+                    go_to_lower(&column)
+                )
             }
             None => column,
         };
@@ -1175,12 +1195,10 @@ pub fn partition_definition_comment(
     }
     if comment.len() > MAX_PARTITION_COMMENT_LENGTH {
         let too_long = tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_TOO_LONG_TABLE_PARTITION_COMMENT.gen_with_stack_by_args(
-                &[
-                    (definition.name.clone()).to_string().into(),
-                    MAX_PARTITION_COMMENT_LENGTH.into(),
-                ],
-            ),
+            &tidb_dbterror::ERR_TOO_LONG_TABLE_PARTITION_COMMENT.gen_with_stack_by_args(&[
+                (definition.name.clone()).to_string().into(),
+                MAX_PARTITION_COMMENT_LENGTH.into(),
+            ]),
         );
         if ctx.get_sql_mode().has_strict_mode() {
             return Err(too_long);
@@ -1407,8 +1425,7 @@ fn check_partition_call_args(
             Ok(())
         } else {
             Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_WRONG_EXPR_IN_PARTITION_FUNC
-                    .gen_with_stack_by_args(&[]),
+                &tidb_dbterror::ERR_WRONG_EXPR_IN_PARTITION_FUNC.gen_with_stack_by_args(&[]),
             ))
         }
     };
@@ -1435,8 +1452,7 @@ fn check_partition_call_args(
                 ok(has_time)
             }
             _ => Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_WRONG_EXPR_IN_PARTITION_FUNC
-                    .gen_with_stack_by_args(&[]),
+                &tidb_dbterror::ERR_WRONG_EXPR_IN_PARTITION_FUNC.gen_with_stack_by_args(&[]),
             )),
         },
         // Go raises 1486 for a TIMESTAMP argument to these, because their
@@ -1444,8 +1460,7 @@ fn check_partition_call_args(
         "abs" | "ceiling" | "floor" | "mod" => {
             if has_timestamp {
                 Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_WRONG_EXPR_IN_PARTITION_FUNC
-                        .gen_with_stack_by_args(&[]),
+                    &tidb_dbterror::ERR_WRONG_EXPR_IN_PARTITION_FUNC.gen_with_stack_by_args(&[]),
                 ))
             } else {
                 Ok(())
@@ -1719,8 +1734,11 @@ fn check_partition_name_unique(definitions: &[StoredDefinition]) -> Result<(), M
             // Go reports the LATER occurrence, original-cased
             // (`partition.go:1761`).
             return Err(tidb_terror::MysqlError::from_terror(
-                &tidb_dbterror::ERR_SAME_NAME_PARTITION
-                    .gen_with_stack_by_args(&[definition.name.original().to_owned().into()]),
+                &tidb_dbterror::ERR_SAME_NAME_PARTITION.gen_with_stack_by_args(&[definition
+                    .name
+                    .original()
+                    .to_owned()
+                    .into()]),
             ));
         }
     }
@@ -1755,8 +1773,7 @@ pub fn check_too_long_table(name: &str) -> Result<(), MysqlError> {
     const MAX_TABLE_NAME_LENGTH: usize = 64;
     if name.chars().count() > MAX_TABLE_NAME_LENGTH {
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_TOO_LONG_IDENT
-                .gen_with_stack_by_args(&[name.to_owned().into()]),
+            &tidb_dbterror::ERR_TOO_LONG_IDENT.gen_with_stack_by_args(&[name.to_owned().into()]),
         ));
     }
     Ok(())
@@ -1764,7 +1781,11 @@ pub fn check_too_long_table(name: &str) -> Result<(), MysqlError> {
 
 /// Go `checkUniqueKeyIncludePartKey`: a partition column is covered only by
 /// a key part over the WHOLE column; a prefix part (`Length > 0`) is not.
-pub fn check_unique_key_include_part_key(offsets: &[usize], prefix_lengths: &[i64], column: usize) -> bool {
+pub fn check_unique_key_include_part_key(
+    offsets: &[usize],
+    prefix_lengths: &[i64],
+    column: usize,
+) -> bool {
     offsets
         .iter()
         .position(|offset| *offset == column)
@@ -1814,9 +1835,7 @@ fn check_unique_keys_include_partition_columns(
         if !handle_offsets.is_empty() && index.primary {
             return Err(tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_UNIQUE_KEY_NEED_ALL_FIELDS_IN_PF
-                    .gen_with_stack_by_args(&[("CLUSTERED INDEX".to_owned())
-                        .to_string()
-                        .into()]),
+                    .gen_with_stack_by_args(&[("CLUSTERED INDEX".to_owned()).to_string().into()]),
             ));
         }
         // Go `ddl/partition.go:703`: a GLOBAL index is exempt because its
@@ -1825,9 +1844,12 @@ fn check_unique_keys_include_partition_columns(
             continue;
         }
         return Err(tidb_terror::MysqlError::from_terror(
-            &tidb_dbterror::ERR_GLOBAL_INDEX_NOT_EXPLICITLY_SET.gen_with_stack_by_args(
-                &[(index.name.original().to_owned()).to_string().into()],
-            ),
+            &tidb_dbterror::ERR_GLOBAL_INDEX_NOT_EXPLICITLY_SET.gen_with_stack_by_args(&[(index
+                .name
+                .original()
+                .to_owned())
+            .to_string()
+            .into()]),
         ));
     }
     // A clustered primary key is no entry in `indexes` -- its encoding IS the
@@ -2023,8 +2045,7 @@ fn stored_value_text(datum: &Datum, field_type: Option<&FieldType>) -> Result<St
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .map_err(|_| {
                 tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE
-                        .gen_with_stack_by_args(&[]),
+                    &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[]),
                 )
             })
     };
@@ -2038,8 +2059,7 @@ fn stored_value_text(datum: &Datum, field_type: Option<&FieldType>) -> Result<St
     match field_type.map(FieldType::eval_type) {
         Some(EvalType::Int) => rendered(),
         Some(EvalType::String) => {
-            let binary =
-                field_type.is_some_and(|ft| ft.charset() == tidb_charset::Charset::Binary);
+            let binary = field_type.is_some_and(|ft| ft.charset() == tidb_charset::Charset::Binary);
             let bytes = match datum {
                 Datum::Bytes(value) => Some(value.as_slice()),
                 Datum::String(value) => Some(value.bytes()),
@@ -2104,8 +2124,7 @@ pub fn stored_in_values(
             PartitionValue::Default => tuples.push(vec!["DEFAULT".to_owned()]),
             PartitionValue::MaxValue => {
                 return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE
-                        .gen_with_stack_by_args(&[]),
+                    &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[]),
                 ))
             }
             PartitionValue::Expr(expr) => {
@@ -2146,7 +2165,6 @@ fn stored_list_component(
         None => Ok(expr.restore_with_flags(partition_restore_flags())),
     }
 }
-
 
 #[cfg(test)]
 mod load_permissiveness_tests {

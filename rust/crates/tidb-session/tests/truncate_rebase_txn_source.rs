@@ -17,7 +17,11 @@ fn truncate_rebases_the_auto_increment_counter() {
 
     session.run("truncate table t").unwrap();
     session.run("insert into t (v) values (3)").unwrap();
-    assert_eq!(rows(&mut session, "select id from t order by id"), "1", "the counter restarted");
+    assert_eq!(
+        rows(&mut session, "select id from t order by id"),
+        "1",
+        "the counter restarted"
+    );
 }
 
 #[test]
@@ -26,7 +30,15 @@ fn rollback_reverts_in_transaction_writes() {
     session.run("create table u (a int primary key)").unwrap();
     session.run("begin").unwrap();
     session.run("insert into u values (1)").unwrap();
-    assert_eq!(rows(&mut session, "select a from u"), "1", "visible inside the txn");
+    assert_eq!(
+        rows(&mut session, "select a from u"),
+        "1",
+        "visible inside the txn"
+    );
     session.run("rollback").unwrap();
-    assert_eq!(rows(&mut session, "select a from u"), "", "gone after rollback");
+    assert_eq!(
+        rows(&mut session, "select a from u"),
+        "",
+        "gone after rollback"
+    );
 }

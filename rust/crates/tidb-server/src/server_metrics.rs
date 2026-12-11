@@ -28,7 +28,6 @@
 //! [`crate::query_metrics`], which transcribes `clientConn.addQueryMetrics`
 //! together with the dispatch scope guard.
 
-
 use prometheus::{
     Counter, CounterVec, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter,
     IntCounterVec, IntGauge, IntGaugeVec, Opts,
@@ -86,7 +85,6 @@ pub(crate) fn init_dashboard_series() {
             Box::new(tidb_metrics::server::PLAN_CACHE_INSTANCE_PLAN_NUM_COUNTER.clone()),
             Box::new(tidb_metrics::stats::PSEUDO_ESTIMATION.clone()),
         ] {
-            
             let _ = registry.register(collector);
         }
     }
@@ -273,9 +271,7 @@ mod tests {
             .with_label_values(&[disconnect::NORMAL])
             .inc();
         EVENT_TOTAL.with_label_values(&["server-start"]).inc();
-        let label = execute_error_to_label(Some(
-            tidb_plannererrors::ERR_STMT_NOT_FOUND.identity(),
-        ));
+        let label = execute_error_to_label(Some(tidb_plannererrors::ERR_STMT_NOT_FOUND.identity()));
         EXECUTE_ERROR_TOTAL
             .with_label_values(&[&label, "", "default"])
             .inc();
@@ -322,11 +318,16 @@ mod init_tests {
     fn init_registers_dist_task_metrics() {
         super::init();
         let worker_count = prometheus::GaugeVec::new(
-            prometheus::Opts::new("worker_count", "Gauge of DXF worker count.").namespace("tidb").subsystem("dxf"),
+            prometheus::Opts::new("worker_count", "Gauge of DXF worker count.")
+                .namespace("tidb")
+                .subsystem("dxf"),
             &["type"],
         )
         .unwrap();
-        assert!(matches!(prometheus::register(Box::new(worker_count)), Err(prometheus::Error::AlreadyReg)));
+        assert!(matches!(
+            prometheus::register(Box::new(worker_count)),
+            Err(prometheus::Error::AlreadyReg)
+        ));
     }
 
     #[test]

@@ -43,7 +43,9 @@ use tidb_partialjson::{extract_top_level_members, JsonToken};
 
 use crate::error::{MetaError, Result};
 use crate::{key, value};
-use tidb_structure::transaction::{owned_reverse_iterator, RawKvIterator, RawRangeVisitor, RawTransaction};
+use tidb_structure::transaction::{
+    owned_reverse_iterator, RawKvIterator, RawRangeVisitor, RawTransaction,
+};
 use tidb_structure::{HashPair, TxStructure};
 use tidb_tablecodec::table_key::{encode_meta_key, encode_meta_key_prefix, META_PREFIX};
 
@@ -352,7 +354,6 @@ impl MetaSnapshot for MemoryTransaction {
     }
 }
 
-
 /// The `model.Job.Encode`/`Decode` boundary consumed by `meta.go`.
 ///
 /// The complete DDL job representation belongs to `pkg/meta/model/job.go`;
@@ -558,7 +559,11 @@ pub struct RuConsumption {
     #[serde(rename = "tidb_r_u_v2", default, skip_serializing_if = "is_zero_f64")]
     pub tidb_ru_v2: f64,
     /// Experimental TiFlash RU v2 (TiFlash RRU + WRU).
-    #[serde(rename = "tiflash_r_u_v2", default, skip_serializing_if = "is_zero_f64")]
+    #[serde(
+        rename = "tiflash_r_u_v2",
+        default,
+        skip_serializing_if = "is_zero_f64"
+    )]
     pub tiflash_ru_v2: f64,
 }
 
@@ -1478,8 +1483,7 @@ impl<T: MetaTransaction> Mutator<T> {
     /// Go `Mutator.SetMetadataLock`.
     pub fn set_metadata_lock(&self, enabled: bool) -> Result<()> {
         let mut transaction = self.lock()?;
-        meta_structure(&mut *transaction)
-            .set(key::METADATA_LOCK, if enabled { b"1" } else { b"0" })
+        meta_structure(&mut *transaction).set(key::METADATA_LOCK, if enabled { b"1" } else { b"0" })
     }
 
     /// Go `Mutator.GetMetadataLock`; `None` is Go's `isNull=true` result.
@@ -1497,8 +1501,7 @@ impl<T: MetaTransaction> Mutator<T> {
     /// Go `Mutator.SetSchemaCacheSize`.
     pub fn set_schema_cache_size(&self, size: u64) -> Result<()> {
         let mut transaction = self.lock()?;
-        meta_structure(&mut *transaction)
-            .set(key::SCHEMA_CACHE_SIZE, size.to_string().as_bytes())
+        meta_structure(&mut *transaction).set(key::SCHEMA_CACHE_SIZE, size.to_string().as_bytes())
     }
 
     /// Go `Mutator.GetSchemaCacheSize`; `None` is Go's `isNull=true` result.
@@ -1620,8 +1623,7 @@ impl<T: MetaTransaction> Mutator<T> {
     /// Go `Mutator.GetRUStats`.
     pub fn ru_stats(&self) -> Result<Option<RuStats>> {
         let mut transaction = self.lock()?;
-        let Some(encoded) = meta_structure(&mut *transaction).get(key::REQUEST_UNIT_STATS)?
-        else {
+        let Some(encoded) = meta_structure(&mut *transaction).get(key::REQUEST_UNIT_STATS)? else {
             return Ok(None);
         };
         serde_json::from_slice::<Option<RuStats>>(&encoded)
@@ -1642,7 +1644,11 @@ impl<T: MetaTransaction> Mutator<T> {
     /// upgrade compatibility.
     pub fn get_legacy_ecdsa_session_token_disabled(&self) -> Result<bool> {
         let mut transaction = self.lock()?;
-        Ok(meta_structure(&mut *transaction).get_int64(key::LEGACY_ECDSA_SESSION_TOKEN_DISABLED)? == 1)
+        Ok(
+            meta_structure(&mut *transaction)
+                .get_int64(key::LEGACY_ECDSA_SESSION_TOKEN_DISABLED)?
+                == 1,
+        )
     }
 
     /// Go `Mutator.SetLegacyECDSASessionTokenDisabled`: permanently disables
@@ -1735,7 +1741,9 @@ impl<T: MetaTransaction> Mutator<T> {
     }
 
     /// Go `Mutator.GetLastHistoryDDLJobsIterator`.
-    pub fn get_last_history_ddl_jobs_iterator<J: DdlJobCodec>(&self) -> Result<HistoryDdlJobIterator<J>> {
+    pub fn get_last_history_ddl_jobs_iterator<J: DdlJobCodec>(
+        &self,
+    ) -> Result<HistoryDdlJobIterator<J>> {
         self.history_ddl_jobs_from_field(None, BTreeSet::new(), BTreeSet::new())
     }
 
@@ -1928,8 +1936,7 @@ impl<T: MetaTransaction> AutoIdAccessor<T> {
     /// Go `AutoIDAccessor.Get`.
     pub fn get(&self) -> Result<i64> {
         let mut transaction = self.meta.lock()?;
-        meta_structure(&mut *transaction)
-            .h_get_int64(&key::db_key(self.database_id), &self.field())
+        meta_structure(&mut *transaction).h_get_int64(&key::db_key(self.database_id), &self.field())
     }
 
     /// Go `AutoIDAccessor.Put`.
@@ -1946,11 +1953,7 @@ impl<T: MetaTransaction> AutoIdAccessor<T> {
     /// not checked because rename races make those checks invalid in Go.
     pub fn increment(&self, step: i64) -> Result<i64> {
         let mut transaction = self.meta.lock()?;
-        meta_structure(&mut *transaction).h_inc(
-            &key::db_key(self.database_id),
-            &self.field(),
-            step,
-        )
+        meta_structure(&mut *transaction).h_inc(&key::db_key(self.database_id), &self.field(), step)
     }
 
     /// Go `AutoIDAccessor.CopyTo`; zero is deliberately not copied.

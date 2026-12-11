@@ -33,9 +33,9 @@
 
 use tidb_expr::expression::Expression;
 use tidb_expression_aggregation::ByItems;
-use tidb_planner_cascades_base::{Hasher, NOT_NIL_FLAG, NIL_FLAG};
-use tidb_planner_property::{ColumnSortItem, SortItem};
 use tidb_plancodec as plancodec;
+use tidb_planner_cascades_base::{Hasher, NIL_FLAG, NOT_NIL_FLAG};
+use tidb_planner_property::{ColumnSortItem, SortItem};
 
 use crate::schema_producer::{self, expression_lists_equal, expressions_equal};
 use crate::LogicalPlan;
@@ -74,10 +74,9 @@ fn hash_by_items(h: &mut dyn Hasher, items: &[ByItems]) {
 
 fn by_items_equal(left: &[ByItems], right: &[ByItems]) -> bool {
     left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(left, right)| left.desc == right.desc && expressions_equal(&left.expr, &right.expr))
+        && left.iter().zip(right).all(|(left, right)| {
+            left.desc == right.desc && expressions_equal(&left.expr, &right.expr)
+        })
 }
 
 /// Go `property.SortItem.Hash64`: the column, then `Desc`.
@@ -289,19 +288,18 @@ impl LogicalPlan {
     #[must_use]
     pub fn equals(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Join(left), Self::Join(right)) => left.equals(
-                left.base.base.schema(),
-                right,
-                right.base.base.schema(),
-            ),
-            (Self::Aggregation(left), Self::Aggregation(right)) => left.equals(
-                left.base.base.schema(),
-                right,
-                right.base.base.schema(),
-            ),
+            (Self::Join(left), Self::Join(right)) => {
+                left.equals(left.base.base.schema(), right, right.base.base.schema())
+            }
+            (Self::Aggregation(left), Self::Aggregation(right)) => {
+                left.equals(left.base.base.schema(), right, right.base.base.schema())
+            }
             (Self::Apply(left), Self::Apply(right)) => {
-                left.join.equals(left.join.base.base.schema(), &right.join, right.join.base.base.schema())
-                    && left.cor_cols.len() == right.cor_cols.len()
+                left.join.equals(
+                    left.join.base.base.schema(),
+                    &right.join,
+                    right.join.base.base.schema(),
+                ) && left.cor_cols.len() == right.cor_cols.len()
                     && left
                         .cor_cols
                         .iter()
@@ -310,11 +308,9 @@ impl LogicalPlan {
                     && left.no_decorrelate == right.no_decorrelate
                     && left.is_lateral == right.is_lateral
             }
-            (Self::Expand(left), Self::Expand(right)) => left.equals(
-                left.base.base.schema(),
-                right,
-                right.base.base.schema(),
-            ),
+            (Self::Expand(left), Self::Expand(right)) => {
+                left.equals(left.base.base.schema(), right, right.base.base.schema())
+            }
             (Self::Limit(left), Self::Limit(right)) => {
                 schemas_equal(self, other)
                     && sort_items_equal(&left.partition_by, &right.partition_by)
@@ -322,8 +318,12 @@ impl LogicalPlan {
                     && left.count == right.count
             }
             // Go `BaseLogicalPlan.Equals`: the same plan id.
-            (Self::MaxOneRow(left), Self::MaxOneRow(right)) => left.base.base.id() == right.base.base.id(),
-            (Self::Sequence(left), Self::Sequence(right)) => left.base.base.id() == right.base.base.id(),
+            (Self::MaxOneRow(left), Self::MaxOneRow(right)) => {
+                left.base.base.id() == right.base.base.id()
+            }
+            (Self::Sequence(left), Self::Sequence(right)) => {
+                left.base.base.id() == right.base.base.id()
+            }
             (Self::DataSource(left), Self::DataSource(right)) => {
                 schemas_equal(self, other)
                     && match (&left.table_info, &right.table_info) {
@@ -351,15 +351,15 @@ impl LogicalPlan {
             | (Self::PartitionUnionAll(_), Self::PartitionUnionAll(_))
             | (Self::Show(_), Self::Show(_))
             | (Self::ShowDDLJobs(_), Self::ShowDDLJobs(_)) => schemas_equal(self, other),
-            (Self::Projection(left), Self::Projection(right)) => left.equals(
-                left.base.base.schema(),
-                right,
-                right.base.base.schema(),
-            ),
+            (Self::Projection(left), Self::Projection(right)) => {
+                left.equals(left.base.base.schema(), right, right.base.base.schema())
+            }
             (Self::Selection(left), Self::Selection(right)) => {
                 expression_lists_equal(&left.conditions, &right.conditions)
             }
-            (Self::Sort(left), Self::Sort(right)) => by_items_equal(&left.by_items, &right.by_items),
+            (Self::Sort(left), Self::Sort(right)) => {
+                by_items_equal(&left.by_items, &right.by_items)
+            }
             (Self::TableDual(left), Self::TableDual(right)) => {
                 schemas_equal(self, other) && left.row_count == right.row_count
             }

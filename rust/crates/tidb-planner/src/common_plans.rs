@@ -115,8 +115,11 @@ pub const ALTER_DDL_JOB_BATCH_SIZE: &str = "batch_size";
 pub const ALTER_DDL_JOB_MAX_WRITE_SPEED: &str = "max_write_speed";
 
 /// Go `allowedAlterDDLJobParams`.
-pub(crate) const ALLOWED_ALTER_DDL_JOB_PARAMS: [&str; 3] =
-    [ALTER_DDL_JOB_THREAD, ALTER_DDL_JOB_BATCH_SIZE, ALTER_DDL_JOB_MAX_WRITE_SPEED];
+pub(crate) const ALLOWED_ALTER_DDL_JOB_PARAMS: [&str; 3] = [
+    ALTER_DDL_JOB_THREAD,
+    ALTER_DDL_JOB_BATCH_SIZE,
+    ALTER_DDL_JOB_MAX_WRITE_SPEED,
+];
 
 /// Go `AlterDDLJobOpt`: one alter ddl job option.
 #[derive(Clone, Debug)]
@@ -412,7 +415,10 @@ pub struct MViewCompleteDeltaApply {
 /// so an autocommit statement may read it at `math.MaxUint64`.
 /// `auto_commit_txn` is Go `IsAutoCommitTxn(vars)`.
 #[must_use]
-pub fn is_point_get_with_pk_or_unique_key_by_auto_commit(auto_commit_txn: bool, plan: &PhysicalPlan) -> bool {
+pub fn is_point_get_with_pk_or_unique_key_by_auto_commit(
+    auto_commit_txn: bool,
+    plan: &PhysicalPlan,
+) -> bool {
     if !auto_commit_txn {
         return false;
     }
@@ -511,7 +517,9 @@ impl ExplainRuResult {
     /// Go `NewExplainRUResult`: an occurrence-aligned result for `flat`.
     #[must_use]
     pub fn new(flat: &crate::flat_plan::FlatPhysicalPlan<'_>) -> Self {
-        let new_tree = |tree: &crate::flat_plan::FlatPlanTree<'_>| vec![ExplainRuOperatorResult::default(); tree.len()];
+        let new_tree = |tree: &crate::flat_plan::FlatPlanTree<'_>| {
+            vec![ExplainRuOperatorResult::default(); tree.len()]
+        };
         Self {
             total_ru: 0.0,
             main: new_tree(&flat.main),
@@ -522,7 +530,9 @@ impl ExplainRuResult {
 }
 
 /// Go `ExplainFormatRU`'s columns (`Explain.prepareSchema`).
-pub const EXPLAIN_RU_FIELD_NAMES: [&str; 7] = ["id", "task", "actRows", "selfRU", "cumRU", "cumRU%", "detail"];
+pub const EXPLAIN_RU_FIELD_NAMES: [&str; 7] = [
+    "id", "task", "actRows", "selfRU", "cumRU", "cumRU%", "detail",
+];
 
 /// Go `explainRUFields`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -578,7 +588,11 @@ fn explain_ru_result_in_ru_format(
     // Go `validTree`: every result occurrence names a flat operator.
     let aligned = result.main.len() == flat.main.len()
         && result.ctes.len() == flat.ctes.len()
-        && result.ctes.iter().zip(&flat.ctes).all(|(result, tree)| result.len() == tree.len())
+        && result
+            .ctes
+            .iter()
+            .zip(&flat.ctes)
+            .all(|(result, tree)| result.len() == tree.len())
         && result.scalar_sub_queries.len() == flat.scalar_sub_queries.len()
         && result
             .scalar_sub_queries
@@ -589,7 +603,8 @@ fn explain_ru_result_in_ru_format(
         return None;
     }
     let mut rows = Vec::new();
-    let mut visit_tree = |results: &[ExplainRuOperatorResult], tree: &crate::flat_plan::FlatPlanTree<'_>| {
+    let mut visit_tree = |results: &[ExplainRuOperatorResult],
+                          tree: &crate::flat_plan::FlatPlanTree<'_>| {
         for (operator_result, flat_op) in results.iter().zip(tree) {
             let fields = ExplainRuFields {
                 self_ru: format_ru(operator_result.self_ru),
@@ -603,7 +618,11 @@ fn explain_ru_result_in_ru_format(
     for (results, tree) in result.ctes.iter().zip(&flat.ctes) {
         visit_tree(results, tree);
     }
-    for (results, tree) in result.scalar_sub_queries.iter().zip(&flat.scalar_sub_queries) {
+    for (results, tree) in result
+        .scalar_sub_queries
+        .iter()
+        .zip(&flat.scalar_sub_queries)
+    {
         visit_tree(results, tree);
     }
     Some(rows)
@@ -645,7 +664,9 @@ fn explain_flat_plan_in_ru_format_with_provider(
     if flat.main.is_empty() {
         return rows;
     }
-    let trees = std::iter::once(&flat.main).chain(&flat.ctes).chain(&flat.scalar_sub_queries);
+    let trees = std::iter::once(&flat.main)
+        .chain(&flat.ctes)
+        .chain(&flat.scalar_sub_queries);
     for tree in trees {
         for flat_op in tree {
             prepare_ru_operator_info_with_fields(ctx, flat_op, provider(flat_op), &mut rows);
@@ -666,12 +687,22 @@ fn prepare_ru_operator_info_with_fields(
     }
     let (task_type, id) = get_explain_id_and_task_tp(flat_op);
     let act_rows = runtime_act_rows(ctx, i64::from(flat_op.origin.id()));
-    rows.push(vec![id, task_type, act_rows, fields.self_ru, fields.cum_ru, fields.cum_ru_pct, String::new()]);
+    rows.push(vec![
+        id,
+        task_type,
+        act_rows,
+        fields.self_ru,
+        fields.cum_ru,
+        fields.cum_ru_pct,
+        String::new(),
+    ]);
 }
 
 /// Go `getExplainIDAndTaskTp`.
 #[must_use]
-pub fn get_explain_id_and_task_tp(flat_op: &crate::flat_plan::FlatOperator<'_>) -> (String, String) {
+pub fn get_explain_id_and_task_tp(
+    flat_op: &crate::flat_plan::FlatOperator<'_>,
+) -> (String, String) {
     let task_tp = if flat_op.is_root {
         "root".to_owned()
     } else {
@@ -705,7 +736,10 @@ fn runtime_act_rows(ctx: &tidb_sessionctx::StmtContext, plan_id: i64) -> String 
 }
 
 /// Go `getExplainRUTotal`.
-fn get_explain_ru_total(ctx: &tidb_sessionctx::StmtContext, tree: &crate::flat_plan::FlatPlanTree<'_>) -> f64 {
+fn get_explain_ru_total(
+    ctx: &tidb_sessionctx::StmtContext,
+    tree: &crate::flat_plan::FlatPlanTree<'_>,
+) -> f64 {
     tree.first()
         .and_then(|root| get_explain_ru_runtime_stats(ctx, root.origin.id()))
         .map_or(0.0, |stats| stats.cum_ru)
@@ -719,7 +753,9 @@ fn get_explain_ru_runtime_stats(
 ) -> Option<tidb_execdetails::runtime_stats::ExplainRuRuntimeStats> {
     let coll = ctx.executor_runtime_stats_source()?.runtime_stats_coll()?;
     let root_stats = coll.get_root_stats_if_exists(i64::from(plan_id))?;
-    let root_stats = root_stats.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let root_stats = root_stats
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let (_, groups) = root_stats.merge_stats();
     groups.iter().find_map(|group| {
         group

@@ -16,13 +16,13 @@
 //! table from the rows `crate::loaded::load_privileges`
 //! read out of `mysql.*`.
 
-use crate::PrivilegeTypeExt;
 use crate::loaded::{
     ClusterPrivileges, LoadedColumnGrant, LoadedDbGrant, LoadedDefaultRole, LoadedDynamicGrant,
     LoadedRoleEdge, LoadedTableGrant, LoadedUser,
 };
+use crate::PrivilegeTypeExt;
 
-use super::{is_dynamic_privilege, Account, PrivilegeType, PrivilegeRegistry};
+use super::{is_dynamic_privilege, Account, PrivilegeRegistry, PrivilegeType};
 
 /// The plugin a `mysql.user` row with an empty `plugin` authenticates with.
 const DEFAULT_AUTH_PLUGIN: &str = tidb_mysql::consts::AuthNativePassword;
@@ -63,8 +63,11 @@ pub struct LoadedRegistry {
 /// (and no grants).
 #[must_use]
 pub fn registry_from_user_rows(rows: impl IntoIterator<Item = LoadedUser>) -> PrivilegeRegistry {
-    registry_from_cluster(&ClusterPrivileges { users: rows.into_iter().collect(), ..ClusterPrivileges::default() })
-        .registry
+    registry_from_cluster(&ClusterPrivileges {
+        users: rows.into_iter().collect(),
+        ..ClusterPrivileges::default()
+    })
+    .registry
 }
 
 /// Builds one live account table from a cluster's `mysql.*` rows.
@@ -192,7 +195,6 @@ pub fn registry_from_cluster(loaded: &ClusterPrivileges) -> LoadedRegistry {
     for (owner, roles) in grouped {
         registry.set_default_roles(&owner, &roles);
     }
-
 
     LoadedRegistry {
         registry,
@@ -413,4 +415,3 @@ fn set_element(printed: &str) -> String {
     }
     element
 }
-

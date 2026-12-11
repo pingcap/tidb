@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::{driver::RecordSet, DriverError, StmtContext, StmtOutput};
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::FieldType;
-use crate::{driver::RecordSet, DriverError, StmtContext, StmtOutput};
 
 use crate::stmt_ctx_build::StatementCompletion;
 
@@ -25,7 +25,6 @@ pub enum StatementExecution<'a, S: RecordSetSession> {
     /// Statements that execute before returning a result, such as DML/SHOW.
     Complete(StmtOutput),
 }
-
 
 pub enum PendingExecution {
     Query(PendingQuery),
@@ -81,10 +80,7 @@ impl PendingQuery {
     }
 
     fn finish<S: RecordSetSession>(&mut self, session: &mut S) -> Result<(), DriverError> {
-        S::observe_execute_duration(
-            self.execute_opened_at.elapsed().as_secs_f64(),
-            false,
-        );
+        S::observe_execute_duration(self.execute_opened_at.elapsed().as_secs_f64(), false);
         let result = self.record_set.finish();
         self.context.drain_fold_warnings();
         session.drain_eval_warnings(&self.context);
@@ -195,12 +191,15 @@ impl StatementRecordSet {
     }
 
     /// Fills a reusable chunk and transfers warnings from this execution.
-    pub fn next<S: RecordSetSession>(&mut self, session: &mut S, req: &mut Chunk) -> Result<(), DriverError> {
+    pub fn next<S: RecordSetSession>(
+        &mut self,
+        session: &mut S,
+        req: &mut Chunk,
+    ) -> Result<(), DriverError> {
         let retained = self.retained.is_some();
         let result = if self.finished {
             Err(DriverError::Mysql(crate::MysqlError::from_terror(
-                &tidb_exeerrors::ERR_QUERY_INTERRUPTED
-                    .gen_with_stack_by_args(&[]),
+                &tidb_exeerrors::ERR_QUERY_INTERRUPTED.gen_with_stack_by_args(&[]),
             )))
         } else if let Some(chunks) = &mut self.retained {
             req.reset();
@@ -249,7 +248,10 @@ impl StatementRecordSet {
 
     /// Go runPessimisticSelectForUpdate retains chunks before locks/retries
     /// complete. Do not publish rows to a client from inside a replayable attempt.
-    pub fn retain_chunks<S: RecordSetSession>(&mut self, session: &mut S) -> Result<(), DriverError> {
+    pub fn retain_chunks<S: RecordSetSession>(
+        &mut self,
+        session: &mut S,
+    ) -> Result<(), DriverError> {
         let mut chunks = std::collections::VecDeque::new();
         let mut req = self.new_chunk();
         let result = (|| {
@@ -384,7 +386,11 @@ pub trait RecordSetSession: crate::stmt_ctx_build::ResetContextOfStmt {
     fn drain_eval_warnings(&mut self, ctx: &StmtContext);
     /// The result's column names and current database, which the next
     /// statement's `SHOW FIELDS`-style readers report.
-    fn set_last_result_names(&mut self, names: Vec<tidb_datatype::FieldNameMetadata>, current_db: &str);
+    fn set_last_result_names(
+        &mut self,
+        names: Vec<tidb_datatype::FieldNameMetadata>,
+        current_db: &str,
+    );
     /// Go `ExecStmt.FinishExecuteStmt`: the statement's completion state.
     fn finish_statement_state(&mut self, result: &Result<StatementCompletion, DriverError>);
     /// Go `recordSet.Next` at EOF: `StmtCtx.SetFoundRows(rows)`, and

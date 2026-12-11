@@ -51,15 +51,15 @@
 use tidb_executor_internal_applycache::ApplyCache;
 pub mod native;
 pub(crate) mod parallel;
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
-use tidb_driver_error::ExecError;
-use tidb_variable::mem_quota::StatementMemory;
 pub use native::NestedLoopApplyExec;
 use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
+use tidb_driver_error::ExecError;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_expr::schema::Schema;
 use tidb_memory::Tracker;
+use tidb_variable::mem_quota::StatementMemory;
 
 #[derive(Clone)]
 struct ApplyCacheConfig {
@@ -328,7 +328,11 @@ impl Executor for LateralApplyExec {
                 } else {
                     let inner = Arc::new((self.run_inner)(&values)?);
                     if let (Some(key), Some(cache)) = (cache_key, self.cache.as_ref()) {
-                        cache.set(key, Arc::clone(&inner), inner_relation_bytes(inner.as_ref()))?;
+                        cache.set(
+                            key,
+                            Arc::clone(&inner),
+                            inner_relation_bytes(inner.as_ref()),
+                        )?;
                         self.memory.check().map_err(ExecError::from)?;
                     }
                     inner
@@ -598,12 +602,12 @@ fn datum_bytes(value: &Datum) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_datatype::FieldTypeCode;
     use tidb_executor_internal_exec::RowCount;
     use tidb_executor_join::joiner::JoinType;
-    use tidb_datatype::FieldTypeCode;
     use tidb_expr::column::Column;
     use tidb_expr::expression::Expression;
-use tidb_exprctx::Columns;
+    use tidb_exprctx::Columns;
 
     fn long() -> FieldType {
         FieldType::new(FieldTypeCode::Long)
@@ -768,12 +772,7 @@ use tidb_exprctx::Columns;
             Expression::Column(column)
         };
         let comparison = |name, args| {
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                name,
-                long(),
-                args,
-            ).unwrap()
+            tidb_expr::new_function_base(&tidb_exprctx::NoColumns, name, long(), args).unwrap()
         };
         let child_filter = comparison(
             "lt",

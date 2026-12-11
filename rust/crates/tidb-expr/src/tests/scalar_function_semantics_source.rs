@@ -35,7 +35,6 @@ use std::collections::BTreeSet;
 
 use crate::column::Column;
 use crate::constant::Constant;
-use tidb_exprctx::context::{EvalError, NoColumns};
 use crate::expr_util::{column_substitute_impl, RealFunctionBuilder, SubstituteOptions};
 use crate::expression::{expressions_semantic_equal, ConstLevel, Expression};
 use crate::grouping::GroupingMode;
@@ -44,6 +43,7 @@ use crate::scalar_function::ScalarFunction;
 use crate::schema::Schema;
 use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
+use tidb_exprctx::context::{EvalError, NoColumns};
 
 fn longlong_type() -> FieldType {
     FieldType::new(FieldTypeCode::LongLong)
@@ -71,7 +71,10 @@ fn lt_column_vs_real_const(value: f64) -> ScalarFunction {
             Expression::Column(Column::new(1, double_type())),
             real_const(value),
         ],
-    ).unwrap().into_scalar_function().unwrap()
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap()
 }
 
 /// GO PORT of `scalar_function_test.go:95` `TestScalarFunction` (first half).
@@ -163,12 +166,8 @@ fn test_expression_semantic_equal() {
         Expression::Column(column.clone())
     }
     fn function(name: &str, args: Vec<Expression>) -> Expression {
-        crate::new_function::new_function_base(
-            &crate::NoColumns,
-            name,
-            longlong_type(),
-            args,
-        ).unwrap()
+        crate::new_function::new_function_base(&crate::NoColumns, name, longlong_type(), args)
+            .unwrap()
     }
     let a = Column::new(1, double_type());
     let b = Column::new(2, longlong_type());
@@ -336,7 +335,10 @@ fn test_issue_23309() {
                 FieldType::new(FieldTypeCode::Null),
             )),
         ],
-    ).unwrap().into_scalar_function().unwrap();
+    )
+    .unwrap()
+    .into_scalar_function()
+    .unwrap();
 
     // v := sf.GetArgs()[1].Eval(...) must be SQL NULL.
     let Expression::Constant(null_operand) = &sf.get_args()[1] else {

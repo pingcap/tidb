@@ -43,7 +43,10 @@ impl DelRangeEmulator {
     /// Go `addDelRangeJob`'s `dr.emulatorCh <- struct{}{}`. A full backlog
     /// already guarantees a pass after this job's rows were written.
     pub fn notify(&self) {
-        let wake = self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let wake = self
+            .wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(wake) = wake.as_ref() {
             match wake.try_send(()) {
                 Ok(()) | Err(TrySendError::Full(())) | Err(TrySendError::Disconnected(())) => {}
@@ -55,8 +58,17 @@ impl DelRangeEmulator {
     /// `dr.wait.Wait()` waits out a pass in progress. Idempotent.
     pub fn clear(&self) {
         tidb_ddl_logutil::ddl_logger().info("closing delRange", &[]);
-        drop(self.wake.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
-        let worker = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        drop(
+            self.wake
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(),
+        );
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if let Some(worker) = worker {
             let _ = worker.join();
         }
@@ -142,11 +154,15 @@ where
         &tikv_client::trace::TraceContext::new(),
         tidb_kv::INTERNAL_TXN_DDL,
     );
-    let ranges = crate::ddl_delete_range::load_delete_ranges(&ctx, sctx.session().get_sql_executor(), i64::MAX as u64)
-        .map_err(|error| {
-            log_error("delRange emulator load tasks failed", &error);
-            DdlPlanError::from_mysql_error(error)
-        })?;
+    let ranges = crate::ddl_delete_range::load_delete_ranges(
+        &ctx,
+        sctx.session().get_sql_executor(),
+        i64::MAX as u64,
+    )
+    .map_err(|error| {
+        log_error("delRange emulator load tasks failed", &error);
+        DdlPlanError::from_mysql_error(error)
+    })?;
     for r in &ranges {
         if let Err(error) = do_task(opener, timeout, &sctx, r) {
             log_error("delRange emulator do task failed", &error);
@@ -169,26 +185,35 @@ where
     let mut old_start_key = task.start_key.clone();
     loop {
         // One transaction deletes up to `delBatchSize` keys.
-        let next_start_key = reorg_transaction(opener, timeout, &crate::job_ctx::internal_ddl_source(), |meta, _, _, _| {
-            let pairs = meta
-                .scan_page(&old_start_key, &task.end_key, DEL_BATCH_SIZE)
-                .map_err(DdlPlanError::from)?;
-            let Some((last, _)) = pairs.last() else {
-                return Ok((None, Vec::new()));
-            };
-            let mut next = last.to_vec();
-            next.push(0);
-            let mut mutations = Vec::with_capacity(pairs.len());
-            for (key, _) in &pairs {
-                mutations.push(
-                    BufferMutation::delete(key.to_vec())
-                        .map_err(|error| ClusterDdlError::backfill(&error))?,
-                );
-            }
-            Ok((Some(next), mutations))
-        })?;
+        let next_start_key = reorg_transaction(
+            opener,
+            timeout,
+            &crate::job_ctx::internal_ddl_source(),
+            |meta, _, _, _| {
+                let pairs = meta
+                    .scan_page(&old_start_key, &task.end_key, DEL_BATCH_SIZE)
+                    .map_err(DdlPlanError::from)?;
+                let Some((last, _)) = pairs.last() else {
+                    return Ok((None, Vec::new()));
+                };
+                let mut next = last.to_vec();
+                next.push(0);
+                let mut mutations = Vec::with_capacity(pairs.len());
+                for (key, _) in &pairs {
+                    mutations.push(
+                        BufferMutation::delete(key.to_vec())
+                            .map_err(|error| ClusterDdlError::backfill(&error))?,
+                    );
+                }
+                Ok((Some(next), mutations))
+            },
+        )?;
         let Some(next_start_key) = next_start_key else {
-            if let Err(error) = crate::ddl_delete_range::complete_delete_range(sctx.session().get_sql_executor(), task, true) {
+            if let Err(error) = crate::ddl_delete_range::complete_delete_range(
+                sctx.session().get_sql_executor(),
+                task,
+                true,
+            ) {
                 log_error("delRange emulator complete task failed", &error);
                 return Err(DdlPlanError::from_mysql_error(error).into());
             }

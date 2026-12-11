@@ -247,20 +247,22 @@ fn incompatible_changefeeds(etcd: &dyn EtcdOps, safe_ts: u64) -> Result<CDCNameS
                 // cf.Namespace)` or `<nil>` for a legacy key.
                 let namespace = match changefeed.key_version {
                     KeyVersion::Legacy => "<nil>".to_owned(),
-                    KeyVersion::Namespaced => [changefeed.cluster.as_str(), changefeed.namespace.as_str()]
-                        .into_iter()
-                        .filter(|part| !part.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("/"),
+                    KeyVersion::Namespaced => {
+                        [changefeed.cluster.as_str(), changefeed.namespace.as_str()]
+                            .into_iter()
+                            .filter(|part| !part.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("/")
+                    }
                 };
                 let name = [namespace.as_str(), changefeed.id.as_str()]
                     .into_iter()
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()
                     .join("/");
-                names
-                    .incompatibilities
-                    .push(format!("{name}: effective checkpointTS={checkpoint} < restoreTS={safe_ts}"));
+                names.incompatibilities.push(format!(
+                    "{name}: effective checkpointTS={checkpoint} < restoreTS={safe_ts}"
+                ));
             }
         }
     }
@@ -371,7 +373,9 @@ mod tests {
         );
         let incompatible = get_incompatible_changefeeds_with_safe_ts(&etcd, 42).unwrap();
         assert!(
-            incompatible.message_to_user().contains("<nil>/test: effective checkpointTS=0 < restoreTS=42"),
+            incompatible
+                .message_to_user()
+                .contains("<nil>/test: effective checkpointTS=0 < restoreTS=42"),
             "{}",
             incompatible.message_to_user()
         );
@@ -423,16 +427,26 @@ mod tests {
                 "default/default/st-fail"
             ]
         );
-        let message = get_incompatible_changefeeds_with_safe_ts(&etcd, 42).unwrap().message_to_user();
-        assert!(message.contains("effective checkpointTS < restoreTS"), "{message}");
+        let message = get_incompatible_changefeeds_with_safe_ts(&etcd, 42)
+            .unwrap()
+            .message_to_user();
+        assert!(
+            message.contains("effective checkpointTS < restoreTS"),
+            "{message}"
+        );
         for name in ["not-skipped", "nost-fail", "st-fail", "paused"] {
             assert!(
-                message.contains(&format!("default/default/{name}: effective checkpointTS=41 < restoreTS=42")),
+                message.contains(&format!(
+                    "default/default/{name}: effective checkpointTS=41 < restoreTS=42"
+                )),
                 "{message}"
             );
         }
         for name in ["equal", "start-ahead", "skipped", "st-ok", "nost-ok"] {
-            assert!(!message.contains(&format!("default/default/{name}:")), "{message}");
+            assert!(
+                !message.contains(&format!("default/default/{name}:")),
+                "{message}"
+            );
         }
         let running = get_running_changefeeds(&etcd).unwrap().message_to_user();
         assert!(running.contains("found CDC changefeed(s): "), "{running}");

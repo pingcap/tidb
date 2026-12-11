@@ -14,11 +14,11 @@
 
 //! Native column access for Go's two-pass, column-wide join key construction.
 
-use tidb_datatype::RuntimeCollator;
 use crate::{encode_hash_datum, CodecError, SerializeMode, INT_FLAG, UINT_FLAG};
 use std::ops::{Index, Range};
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::column::{Column, RawCells};
+use tidb_datatype::RuntimeCollator;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags, ValidatedBinaryJSONRef};
 
 /// One physical column of `source`, borrowed for a whole column pass.

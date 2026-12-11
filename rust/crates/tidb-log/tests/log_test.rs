@@ -15,8 +15,9 @@ use std::io;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use tidb_log::{
-    debug, error, info, init_test_logger, l, lock_with_timeout, lock_with_timeout_action, replace_globals, s, warn, with,
-    Config, Field, LoggerOptions, MemorySink, Value, WriteSyncer, ZAP_ENCODING_NAME,
+    debug, error, info, init_test_logger, l, lock_with_timeout, lock_with_timeout_action,
+    replace_globals, s, warn, with, Config, Field, LoggerOptions, MemorySink, Value, WriteSyncer,
+    ZAP_ENCODING_NAME,
 };
 
 fn global_test_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -179,7 +180,10 @@ impl WriteSyncer for BlockingOnceSink {
                 released = ready.wait(released).unwrap();
             }
         }
-        self.written.lock().unwrap().push_str(&String::from_utf8_lossy(bytes));
+        self.written
+            .lock()
+            .unwrap()
+            .push_str(&String::from_utf8_lossy(bytes));
         Ok(bytes.len())
     }
 }

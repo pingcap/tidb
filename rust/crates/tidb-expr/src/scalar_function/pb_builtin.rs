@@ -15,23 +15,30 @@
 //! Go `getSignatureByPB`: select an implementation from the wire enum.
 //! SQL function names are diagnostic metadata, never an overload selector here.
 
-use super::{class_kernels, cast_json_argument_value, eval_numeric_operand_row, eval_numeric_row, ScalarFunction};
+use super::{
+    cast_json_argument_value, class_kernels, eval_numeric_operand_row, eval_numeric_row,
+    ScalarFunction,
+};
+use crate::expression::{ConstLevel, Expression};
 use std::borrow::Cow;
 use std::ops::Range;
-use tidb_exprctx::context::{Columns, EvalError};
-use crate::expression::{ConstLevel, Expression};
 use tidb_ast::BinaryOp;
 use tidb_charset::Collation;
 use tidb_chunk::row::Row;
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode, VectorFloat32};
+use tidb_exprctx::context::{Columns, EvalError};
 use tidb_proto::tipb::ScalarFuncSig;
 
 pub(crate) type ValuesKernel = fn(&[Datum], &dyn Columns) -> Result<Datum, EvalError>;
 /// A signature that reads its node's build state -- Go `baseBuiltinFunc`'s
 /// collator or an argument's field type -- beside the argument values.
-pub(crate) type MethodKernel = fn(&ScalarFunction, &[Datum], &dyn Columns) -> Result<Datum, EvalError>;
+pub(crate) type MethodKernel =
+    fn(&ScalarFunction, &[Datum], &dyn Columns) -> Result<Datum, EvalError>;
 
-pub(crate) fn borrow_string_argument<'a>(arg: &'a Expression, row: Row<'a>) -> Option<(&'a [u8], bool)> {
+pub(crate) fn borrow_string_argument<'a>(
+    arg: &'a Expression,
+    row: Row<'a>,
+) -> Option<(&'a [u8], bool)> {
     match arg {
         Expression::Constant(constant) => match constant.literal_value()? {
             Datum::String(value) => Some((value.bytes(), value.collation() == Collation::Binary)),
@@ -74,8 +81,12 @@ fn slice_int_column(arg: &Expression, row: Row<'_>) -> Option<usize> {
     };
     if !matches!(
         column.get_static_type()?.code(),
-        FieldTypeCode::Tiny | FieldTypeCode::Short | FieldTypeCode::Int24
-            | FieldTypeCode::Long | FieldTypeCode::LongLong | FieldTypeCode::Year
+        FieldTypeCode::Tiny
+            | FieldTypeCode::Short
+            | FieldTypeCode::Int24
+            | FieldTypeCode::Long
+            | FieldTypeCode::LongLong
+            | FieldTypeCode::Year
     ) {
         return None;
     }
@@ -128,7 +139,10 @@ impl StringSlice {
         }
         let offset = result.as_ptr().addr().checked_sub(input.as_ptr().addr());
         if let Some(start) = offset {
-            if let Some(end) = start.checked_add(result.len()).filter(|&end| end <= input.len()) {
+            if let Some(end) = start
+                .checked_add(result.len())
+                .filter(|&end| end <= input.len())
+            {
                 return Self::Input(start..end);
             }
         }
@@ -147,7 +161,10 @@ impl StringSlice {
             Self::Owned(result) => Datum::new_collation_string_datum(result, collation),
             Self::Input(range) => {
                 if range.len() <= tidb_datatype::StringDatum::INLINE_CAPACITY {
-                    return Datum::String(tidb_datatype::StringDatum::from_slice(&input[range], collation));
+                    return Datum::String(tidb_datatype::StringDatum::from_slice(
+                        &input[range],
+                        collation,
+                    ));
                 }
                 if range.len() >= tidb_chunk::column::Column::MIN_RETAINED_CELL_BYTES {
                     if let Some(result) = retain(range.clone()) {
@@ -161,7 +178,9 @@ impl StringSlice {
 }
 
 fn string_return_collation(function: &ScalarFunction) -> Collation {
-    function.get_static_type().map_or(Collation::DEFAULT, FieldType::collation)
+    function
+        .get_static_type()
+        .map_or(Collation::DEFAULT, FieldType::collation)
 }
 
 fn with_slice_argument(
@@ -172,7 +191,8 @@ fn with_slice_argument(
 ) -> Result<Option<Datum>, EvalError> {
     let column = string_column(arg);
     let borrowed = match column {
-        Some((index, field)) => row.try_borrow_var_bytes(index)
+        Some((index, field)) => row
+            .try_borrow_var_bytes(index)
             .map(|bytes| (bytes, field.collation() == Collation::Binary)),
         None => borrow_string_argument(arg, row),
     };
@@ -181,7 +201,9 @@ fn with_slice_argument(
             let (index, _) = column?;
             let width = range.len();
             let bytes = row.try_snapshot_var_cell_view(index, Some(range))?;
-            bytes.into_retained_string(0..width, collation).map(Datum::String)
+            bytes
+                .into_retained_string(0..width, collation)
+                .map(Datum::String)
         });
         return Ok(Some(result));
     }
@@ -195,7 +217,9 @@ fn with_slice_argument(
     let slice = evaluate(&bytes, field.collation() == Collation::Binary)?;
     if let StringSlice::Input(range) = &slice {
         if range.len() >= tidb_chunk::column::Column::MIN_RETAINED_CELL_BYTES {
-            return Ok(bytes.into_retained_string(range.clone(), collation).map(Datum::String));
+            return Ok(bytes
+                .into_retained_string(range.clone(), collation)
+                .map(Datum::String));
         }
     }
     Ok(Some(slice.into_datum(&bytes, collation, |_| None)))
@@ -211,19 +235,35 @@ fn string_length(bytes: &[u8], binary: bool) -> Datum {
 }
 
 /// Go `builtinStrcmpSig`: the comparison under `b.collation`.
-fn strcmp_method(function: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
+fn strcmp_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    _: &dyn Columns,
+) -> Result<Datum, EvalError> {
     crate::string_fn::strcmp_with_collation(values, function.derived_collation())
 }
 
 /// Go `builtinFieldStringSig` compares under `b.collation`; the int and real
 /// signatures read arguments their class already cast.
-fn field_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn field_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     crate::string_fn::field_with_collation(values, function.derived_collation(), ctx)
 }
 
 /// Go `builtinHexStrArgSig` / `builtinHexIntArgSig` over the argument's type.
-fn hex_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    crate::string_fn::hex_with_type(values, function.args.first().and_then(Expression::static_type), ctx)
+fn hex_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    crate::string_fn::hex_with_type(
+        values,
+        function.args.first().and_then(Expression::static_type),
+        ctx,
+    )
 }
 
 /// Go `builtinFromDaysSig.evalTime`: a DATE.
@@ -240,14 +280,26 @@ fn make_date_values(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalEr
 
 /// Go `builtinMakeTimeSig.evalDuration`: a duration of the fsp its class
 /// derived into the result type.
-fn make_time_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn make_time_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     let time = crate::time_fn::maketime(values, ctx)?;
-    crate::cast::parse_computed_duration(&time, ctx, function.get_static_type().map(FieldType::decimal))
+    crate::cast::parse_computed_duration(
+        &time,
+        ctx,
+        function.get_static_type().map(FieldType::decimal),
+    )
 }
 
 /// Go `builtinSysDateWithFspSig` / `builtinSysDateWithoutFspSig`: a DATETIME
 /// of the result type's fsp.
-fn sys_date_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn sys_date_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     let now = crate::time_fn::add_sub::sysdate(values, ctx)?;
     crate::cast::parse_computed_time(
         &now,
@@ -263,47 +315,76 @@ pub(crate) type RowKernel = fn(&ScalarFunction, &dyn Columns, Row<'_>) -> Result
 /// Go `builtinFtsMatchWordSig.evalReal`: only a fulltext index computes a
 /// relevance score.
 fn fts_match_word_row(_: &ScalarFunction, _: &dyn Columns, _: Row<'_>) -> Result<Datum, EvalError> {
-    Err(EvalError::Raw("cannot use 'FTS_MATCH_WORD()' outside of fulltext index".to_owned()))
+    Err(EvalError::Raw(
+        "cannot use 'FTS_MATCH_WORD()' outside of fulltext index".to_owned(),
+    ))
 }
 
 /// Go `builtinFtsMysqlMatchAgainstSig.evalReal`: a NULL search constant is
 /// NULL; anything else needs a fulltext index.
-fn fts_match_against_row(function: &ScalarFunction, _: &dyn Columns, _: Row<'_>) -> Result<Datum, EvalError> {
+fn fts_match_against_row(
+    function: &ScalarFunction,
+    _: &dyn Columns,
+    _: Row<'_>,
+) -> Result<Datum, EvalError> {
     if let Some(Expression::Constant(against)) = function.args.first() {
         if against.value.is_null() {
             return Ok(Datum::Null);
         }
     }
-    Err(EvalError::Raw("cannot use 'MATCH ... AGAINST' outside of fulltext index".to_owned()))
+    Err(EvalError::Raw(
+        "cannot use 'MATCH ... AGAINST' outside of fulltext index".to_owned(),
+    ))
 }
 
 /// Go `builtinRandWithSeedFirstGenSig.evalReal`: a nonconstant seed starts a
 /// fresh generator every row; this node's address is the occurrence's
 /// identity.
-fn rand_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+fn rand_row(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let values = function
         .args
         .iter()
         .map(|arg| arg.eval(ctx, row))
         .collect::<Result<Vec<_>, _>>()?;
-    crate::math_fn::eval_rand_values(&values, ctx, Some(std::ptr::from_ref(function) as usize), false)
+    crate::math_fn::eval_rand_values(
+        &values,
+        ctx,
+        Some(std::ptr::from_ref(function) as usize),
+        false,
+    )
 }
 
 /// Go `builtinRandSig.evalReal`: the generator the class seeded, one per
 /// occurrence.
-fn rand_const_row(function: &ScalarFunction, ctx: &dyn Columns, _: Row<'_>) -> Result<Datum, EvalError> {
+fn rand_const_row(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    _: Row<'_>,
+) -> Result<Datum, EvalError> {
     rand_next(function, ctx)
 }
 
 /// Go `builtinRandSig.evalReal` / `vecEvalReal`: the signature's generator.
 pub(super) fn rand_next(function: &ScalarFunction, ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    if let Some(generator) = function.extra.get().and_then(|e| e.rand_rng.as_ref()) { return Ok(Datum::Real(generator.0.gen())); }
-    ctx.rand_next().map(Datum::Real).ok_or(EvalError::Unsupported("RAND requires a session"))
+    if let Some(generator) = function.extra.get().and_then(|e| e.rand_rng.as_ref()) {
+        return Ok(Datum::Real(generator.0.gen()));
+    }
+    ctx.rand_next()
+        .map(Datum::Real)
+        .ok_or(EvalError::Unsupported("RAND requires a session"))
 }
 
 /// Go `builtinTruncate{Int,Uint,Real,Decimal}Sig`: the decimal signature caps
 /// the scale by the result type's.
-fn truncate_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn truncate_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     crate::math_fn::round_or_truncate_with_result_decimal(
         values,
         false,
@@ -313,7 +394,11 @@ fn truncate_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Column
 }
 
 /// Go `builtinUnaryNotJSONSig`.
-fn unary_not_json_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+fn unary_not_json_row(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let value = function.args[0].eval(ctx, row)?;
     crate::ops::eval_unary(
         tidb_ast::UnaryOp::Not,
@@ -325,7 +410,11 @@ fn unary_not_json_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>
 
 /// The value a temporal signature computed, in the function's return type:
 /// the chunk column Go writes it to carries that type's decimal.
-pub(super) fn temporal_of_ret_type(function: &ScalarFunction, result: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(super) fn temporal_of_ret_type(
+    function: &ScalarFunction,
+    result: Datum,
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     use tidb_datatype::{FieldTypeCode, TimeType};
     let ret_type = function.get_static_type();
     let decimal = ret_type.map(FieldType::decimal);
@@ -336,14 +425,20 @@ pub(super) fn temporal_of_ret_type(function: &ScalarFunction, result: Datum, ctx
         Some(FieldTypeCode::Date) => {
             crate::cast::parse_computed_time(&result, ctx, TimeType::Date, Some(0))
         }
-        Some(FieldTypeCode::Duration) => crate::cast::parse_computed_duration(&result, ctx, decimal),
+        Some(FieldTypeCode::Duration) => {
+            crate::cast::parse_computed_duration(&result, ctx, decimal)
+        }
         _ => Ok(result),
     }
 }
 
 /// Go `builtin*TimeDiffSig`: the eight signatures `timeDiffFunctionClass`
 /// picks from its arguments' eval types.
-fn time_diff_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn time_diff_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     use crate::time_fn::time_diff::TimeDiffArg::{Duration, String, Time};
     let kinds = match function.pb_code() {
         ScalarFuncSig::DurationDurationTimeDiff => [Duration, Duration],
@@ -384,34 +479,58 @@ pub(super) fn add_sub_time_of(
     }
 }
 
-fn add_time_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn add_time_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     add_sub_time_of(function, values, 1, true, ctx)
 }
 
-fn sub_time_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn sub_time_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     add_sub_time_of(function, values, -1, true, ctx)
 }
 
 /// Go `builtinTimestamp1ArgSig` / `builtinTimestamp2ArgsSig`.
-fn timestamp_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn timestamp_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     let is_float = function.sig == crate::builtin::SigFields::Timestamp { is_float: true };
     let result = crate::time_fn::add_sub::timestamp(values, is_float, ctx)?;
     crate::cast::parse_computed_time(&result, ctx, tidb_datatype::TimeType::DateTime, None)
 }
 
 /// Go `builtinNowWithArgSig` / `builtinNowWithoutArgSig`.
-fn now_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn now_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     temporal_of_ret_type(function, crate::time_fn::now(values, ctx)?, ctx)
 }
 
 /// Go `builtinUTCTimestampWithArgSig` / `builtinUTCTimestampWithoutArgSig`.
-fn utc_timestamp_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn utc_timestamp_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     temporal_of_ret_type(function, crate::time_fn::utc_timestamp(values, ctx)?, ctx)
 }
 
 /// Go `builtinCurrentTime0ArgSig` / `builtinCurrentTime1ArgSig`; the
 /// function's own name is the one an fsp error reports.
-fn current_time_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn current_time_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     let name = if function.func_name.lowercase() == "curtime" {
         "curtime"
     } else {
@@ -431,26 +550,40 @@ fn current_time_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Co
 }
 
 /// Go `builtinUTCTimeWithArgSig` / `builtinUTCTimeWithoutArgSig`.
-fn utc_time_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn utc_time_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     let result = crate::time_fn::utc_time(values, ctx)?;
     // Go `builtinUTCTimeWithArgSig.evalDuration` parses at the row's own
     // fsp, which the return type (0 for a non-constant argument) need not hold.
     match values {
         [Datum::Null] => Ok(Datum::Null),
-        [fsp] => crate::cast::parse_computed_duration(&result, ctx, crate::arg_eval_type::eval_int(fsp)?),
+        [fsp] => {
+            crate::cast::parse_computed_duration(&result, ctx, crate::arg_eval_type::eval_int(fsp)?)
+        }
         _ => temporal_of_ret_type(function, result, ctx),
     }
 }
 
 /// Go `builtinSecToTimeSig`.
-fn sec_to_time_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn sec_to_time_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     temporal_of_ret_type(function, crate::time_fn::sec_to_time(values, ctx)?, ctx)
 }
 
 /// Go `builtinStrToDateDateSig` / `builtinStrToDateDatetimeSig` /
 /// `builtinStrToDateDurationSig`: a time-only parse under the datetime
 /// signature is the zero date with that time, which NO_ZERO_DATE refuses.
-fn str_to_date_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+fn str_to_date_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     let mut result = crate::time_fn::calendar::str_to_date(values, ctx)?;
     if function.pb_code() == ScalarFuncSig::StrToDateDatetime {
         if let Ok(text) = result.sql_string() {
@@ -468,7 +601,11 @@ fn str_to_date_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Col
 /// Go `builtinConvertTzSig.evalTime` reads its arguments in turn and answers
 /// NULL at the first that is NULL or fails, the error dropped: a strict
 /// write stores NULL where other builtins fail.
-fn convert_tz_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+fn convert_tz_row(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let mut values = Vec::with_capacity(function.args.len());
     for argument in &function.args {
         match argument.eval(ctx, row) {
@@ -476,22 +613,38 @@ fn convert_tz_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) ->
             Ok(value) => values.push(value),
         }
     }
-    temporal_of_ret_type(function, crate::time_fn::convert_tz::convert_tz(&values)?, ctx)
+    temporal_of_ret_type(
+        function,
+        crate::time_fn::convert_tz::convert_tz(&values)?,
+        ctx,
+    )
 }
 
 /// Go `builtinGreatest*Sig`: the string signature compares under the
 /// function's collation.
-pub(crate) fn greatest_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn greatest_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     function.extremum_of(true, values, function.derived_collation(), ctx)
 }
 
 /// Go `builtinLeast*Sig`.
-pub(crate) fn least_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+pub(crate) fn least_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
     function.extremum_of(false, values, function.derived_collation(), ctx)
 }
 
 /// Go `builtinIntervalIntSig` / `builtinIntervalRealSig`.
-fn interval_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+fn interval_row(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let arg_types = function
         .args
         .iter()
@@ -507,8 +660,16 @@ fn aes_row(
     row: Row<'_>,
     name: &'static str,
 ) -> Result<Datum, EvalError> {
-    let mode = function.aes_mode().ok_or(EvalError::Unsupported("not an AES signature"))?;
-    crate::builtin_ext::crypto::aes(name, mode, function.args.len(), |index| function.args[index].eval(ctx, row), ctx)
+    let mode = function
+        .aes_mode()
+        .ok_or(EvalError::Unsupported("not an AES signature"))?;
+    crate::builtin_ext::crypto::aes(
+        name,
+        mode,
+        function.args.len(),
+        |index| function.args[index].eval(ctx, row),
+        ctx,
+    )
 }
 
 /// Go `builtinAesEncryptIVSig.evalString` / `builtinAesDecryptIVSig.evalString`.
@@ -518,21 +679,31 @@ fn aes_iv_row(
     row: Row<'_>,
     name: &'static str,
 ) -> Result<Datum, EvalError> {
-    let mode = function.aes_mode().ok_or(EvalError::Unsupported("not an AES signature"))?;
+    let mode = function
+        .aes_mode()
+        .ok_or(EvalError::Unsupported("not an AES signature"))?;
     crate::builtin_ext::crypto::aes_iv(name, mode, |index| function.args[index].eval(ctx, row))
 }
 
 /// Go `builtinLastInsertIDSig.evalInt`: the session's previous last insert
 /// id, in the unsigned domain.
 fn last_insert_id_values(_: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    let vars = tidb_expropt::SessionVarsPropReader.get_session_vars(ctx).map_err(crate::builtin_ext::misc::opt_prop_error)?;
+    let vars = tidb_expropt::SessionVarsPropReader
+        .get_session_vars(ctx)
+        .map_err(crate::builtin_ext::misc::opt_prop_error)?;
     Ok(Datum::UInt(vars.prev_last_insert_id()))
 }
 
 /// Go `builtinLastInsertIDWithIDSig.evalInt`: records the argument as the
 /// session's last insert id and returns it; NULL for a NULL argument.
-fn last_insert_id_with_id_method(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    let vars = tidb_expropt::SessionVarsPropReader.get_session_vars(ctx).map_err(crate::builtin_ext::misc::opt_prop_error)?;
+fn last_insert_id_with_id_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let vars = tidb_expropt::SessionVarsPropReader
+        .get_session_vars(ctx)
+        .map_err(crate::builtin_ext::misc::opt_prop_error)?;
     if values[0].is_null() {
         return Ok(Datum::Null);
     }
@@ -548,21 +719,35 @@ fn last_insert_id_with_id_method(function: &ScalarFunction, values: &[Datum], ct
 
 /// Go `BuiltinGroupingImplSig.evalInt`: the planner installs the grouping
 /// metadata before execution; a NULL grouping id is NULL.
-fn grouping_method(function: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
+fn grouping_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    _: &dyn Columns,
+) -> Result<Datum, EvalError> {
     let Some(grouping_id) = crate::arg_eval_type::eval_int(&values[0])? else {
         return Ok(Datum::Null);
     };
     let metadata = function
-        .extra.get().and_then(|e| e.grouping_metadata.as_ref())
+        .extra
+        .get()
+        .and_then(|e| e.grouping_metadata.as_ref())
         .ok_or(EvalError::Unsupported("Meta data is not initialized"))?;
     Ok(Datum::UInt(metadata.eval(grouping_id as u64)))
 }
 
-fn ltrim_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+fn ltrim_row(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     trim_spaces_row(function, ctx, row, tidb_ast::TrimDirection::Leading)
 }
 
-fn rtrim_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+fn rtrim_row(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     trim_spaces_row(function, ctx, row, tidb_ast::TrimDirection::Trailing)
 }
 
@@ -632,24 +817,40 @@ fn make_set_values(values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError
 
 /// Go `builtinLocate2ArgsSig` / `builtinLocate2ArgsUTF8Sig`: the search runs
 /// under the function's collation.
-fn locate_2_args_method(function: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
+fn locate_2_args_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    _: &dyn Columns,
+) -> Result<Datum, EvalError> {
     crate::string_fn::locate(&values[0], &values[1], function.derived_collation())
 }
 
 /// Go `builtinLocate3ArgsSig` / `builtinLocate3ArgsUTF8Sig`.
-fn locate_3_args_method(function: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
+fn locate_3_args_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    _: &dyn Columns,
+) -> Result<Datum, EvalError> {
     crate::string_fn::locate_with_position(values, function.derived_collation())
 }
 
 /// Go `builtinInstrSig` / `builtinInstrUTF8Sig`.
-fn instr_method(function: &ScalarFunction, values: &[Datum], _: &dyn Columns) -> Result<Datum, EvalError> {
+fn instr_method(
+    function: &ScalarFunction,
+    values: &[Datum],
+    _: &dyn Columns,
+) -> Result<Datum, EvalError> {
     crate::string_fn::instr(&values[0], &values[1], function.derived_collation())
 }
 
 /// Go `builtinTrim1ArgSig` / `builtinTrim2ArgsSig` / `builtinTrim3ArgsSig`:
 /// the optional second argument is the string to remove (a space by default)
 /// and the optional third an `ast.TrimDirectionType` integer.
-fn trim_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+fn trim_row(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let arg = &function.args[0];
     let borrowed = borrow_string_argument(arg, row).map(|(bytes, _)| bytes);
     let retained = if borrowed.is_none() {
@@ -666,7 +867,11 @@ fn trim_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Resul
         }
         Some(value)
     };
-    let remstr = function.args.get(1).map(|arg| arg.eval(ctx, row)).transpose()?;
+    let remstr = function
+        .args
+        .get(1)
+        .map(|arg| arg.eval(ctx, row))
+        .transpose()?;
     if remstr.as_ref().is_some_and(Datum::is_null) {
         return Ok(Datum::Null);
     }
@@ -716,22 +921,31 @@ fn trim_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Resul
             None
         };
         if let Some(retained) = selected {
-            return Ok(Datum::String(tidb_datatype::StringDatum::from_shared_bytes(
-                retained,
-                tidb_charset::Collation::DEFAULT,
-            )));
+            return Ok(Datum::String(
+                tidb_datatype::StringDatum::from_shared_bytes(
+                    retained,
+                    tidb_charset::Collation::DEFAULT,
+                ),
+            ));
         }
     }
     let result = &text[range];
     Ok(if bytes_result {
         Datum::new_bytes_datum(result)
     } else {
-        Datum::String(tidb_datatype::StringDatum::from_slice(result, Collation::DEFAULT))
+        Datum::String(tidb_datatype::StringDatum::from_slice(
+            result,
+            Collation::DEFAULT,
+        ))
     })
 }
 
 /// Go `builtinConvertSig.evalString`.
-fn convert_row(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+fn convert_row(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let value = function.args[0].eval(ctx, row)?;
     if value.is_null() {
         return Ok(Datum::Null);
@@ -785,7 +999,6 @@ fn floor_dec_to_dec(values: &[Datum], ctx: &dyn crate::Columns) -> Result<Datum,
     crate::math_fn::ceil_floor_with_result_domain(values, false, Some(true), ctx)
 }
 
-
 /// Go `builtinConvSig.evalString`'s first switch: a binary literal, or a
 /// cast over a hybrid-typed or binary-literal argument, is read as its bits.
 fn conv_bit_literal(
@@ -794,7 +1007,9 @@ fn conv_bit_literal(
     row: Row<'_>,
 ) -> Result<Option<Datum>, EvalError> {
     match arg {
-        Expression::Constant(constant) => Ok(crate::builtin::is_binary_literal(arg).then(|| constant.value.clone())),
+        Expression::Constant(constant) => {
+            Ok(crate::builtin::is_binary_literal(arg).then(|| constant.value.clone()))
+        }
         Expression::ScalarFunction(cast) if cast.is_cast() => {
             let Some(arg0) = cast.args.first() else {
                 return Ok(None);
@@ -805,13 +1020,17 @@ fn conv_bit_literal(
             }
             // Go `Column.EvalString` of a hybrid column is `Datum.ToString`:
             // a BIT value is its bytes.
-            Ok(Some(match eval_numeric_row(arg0, ctx, row, EvalType::String)? {
-                Datum::Bit(bits) => Datum::BinaryLiteral(bits),
-                text => match crate::arg_eval_type::eval_string(&text)? {
-                    Some(bytes) => Datum::BinaryLiteral(tidb_datatype::BinaryLiteral::from(bytes)),
-                    None => Datum::Null,
+            Ok(Some(
+                match eval_numeric_row(arg0, ctx, row, EvalType::String)? {
+                    Datum::Bit(bits) => Datum::BinaryLiteral(bits),
+                    text => match crate::arg_eval_type::eval_string(&text)? {
+                        Some(bytes) => {
+                            Datum::BinaryLiteral(tidb_datatype::BinaryLiteral::from(bytes))
+                        }
+                        None => Datum::Null,
+                    },
                 },
-            }))
+            ))
         }
         _ => Ok(None),
     }
@@ -890,7 +1109,10 @@ pub(crate) enum Kernel {
     Values(ValuesKernel),
     Method(MethodKernel),
     Row(RowKernel),
-    RowAndValues { row: RowKernel, values: ValuesKernel },
+    RowAndValues {
+        row: RowKernel,
+        values: ValuesKernel,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1020,7 +1242,9 @@ impl PbBuiltin {
             LeftShift => Kernel::Binary(BinaryOp::LeftShift, EvalType::Int),
             RightShift => Kernel::Binary(BinaryOp::RightShift, EvalType::Int),
             BitNegSig => Kernel::Unary(tidb_ast::UnaryOp::BitNeg),
-            UnaryMinusInt | UnaryMinusDecimal | UnaryMinusReal => Kernel::Unary(tidb_ast::UnaryOp::Minus),
+            UnaryMinusInt | UnaryMinusDecimal | UnaryMinusReal => {
+                Kernel::Unary(tidb_ast::UnaryOp::Minus)
+            }
             IntIsNull => Kernel::IsNull(EvalType::Int),
             RealIsNull => Kernel::IsNull(EvalType::Real),
             DecimalIsNull => Kernel::IsNull(EvalType::Decimal),
@@ -1206,29 +1430,58 @@ impl PbBuiltin {
             FloorDecToInt => Kernel::Values(floor_dec_to_int),
             FloorDecToDec => Kernel::Values(floor_dec_to_dec),
             VecDimsSig => Kernel::Values(|values, _| crate::builtin_ext::vec::dims(&values[0])),
-            VecL2NormSig => Kernel::Values(|values, _| crate::builtin_ext::vec::l2_norm(&values[0])),
-            VecAsTextSig => Kernel::Values(|values, _| crate::builtin_ext::vec::as_text(&values[0])),
+            VecL2NormSig => {
+                Kernel::Values(|values, _| crate::builtin_ext::vec::l2_norm(&values[0]))
+            }
+            VecAsTextSig => {
+                Kernel::Values(|values, _| crate::builtin_ext::vec::as_text(&values[0]))
+            }
             VecL1DistanceSig => Kernel::Values(|values, _| {
-                crate::builtin_ext::vec::distance(&values[0], &values[1], VectorFloat32::l1_distance)
+                crate::builtin_ext::vec::distance(
+                    &values[0],
+                    &values[1],
+                    VectorFloat32::l1_distance,
+                )
             }),
             VecL2DistanceSig => Kernel::Values(|values, _| {
-                crate::builtin_ext::vec::distance(&values[0], &values[1], VectorFloat32::l2_distance)
+                crate::builtin_ext::vec::distance(
+                    &values[0],
+                    &values[1],
+                    VectorFloat32::l2_distance,
+                )
             }),
             VecNegativeInnerProductSig => Kernel::Values(|values, _| {
-                crate::builtin_ext::vec::distance(&values[0], &values[1], VectorFloat32::negative_inner_product)
+                crate::builtin_ext::vec::distance(
+                    &values[0],
+                    &values[1],
+                    VectorFloat32::negative_inner_product,
+                )
             }),
             VecCosineDistanceSig => Kernel::Values(|values, _| {
-                crate::builtin_ext::vec::distance(&values[0], &values[1], VectorFloat32::cosine_distance)
+                crate::builtin_ext::vec::distance(
+                    &values[0],
+                    &values[1],
+                    VectorFloat32::cosine_distance,
+                )
             }),
             Uuid => Kernel::Values(|_, _| crate::builtin_ext::misc::uuid_v1()),
-            UuidTimestamp => Kernel::Values(|values, _| crate::builtin_ext::misc::uuid_timestamp(&values[0])),
-            UuidVersion => Kernel::Values(|values, _| crate::builtin_ext::misc::uuid_version(&values[0])),
+            UuidTimestamp => {
+                Kernel::Values(|values, _| crate::builtin_ext::misc::uuid_timestamp(&values[0]))
+            }
+            UuidVersion => {
+                Kernel::Values(|values, _| crate::builtin_ext::misc::uuid_version(&values[0]))
+            }
             SysDateWithoutFsp | SysDateWithFsp => Kernel::Method(sys_date_method),
             RandWithSeedFirstGen => Kernel::Row(rand_row),
             Sha1 => Kernel::Values(|values, _| {
-                crate::builtin_ext::crypto::hash_unary(&values[0], crate::builtin_ext::crypto::sha1_bytes)
+                crate::builtin_ext::crypto::hash_unary(
+                    &values[0],
+                    crate::builtin_ext::crypto::sha1_bytes,
+                )
             }),
-            Sha2 => Kernel::Values(|values, _| crate::builtin_ext::crypto::sha2_hash(&values[0], &values[1])),
+            Sha2 => Kernel::Values(|values, _| {
+                crate::builtin_ext::crypto::sha2_hash(&values[0], &values[1])
+            }),
             UncompressedLength => Kernel::Values(|values, ctx| {
                 crate::builtin_ext::crypto::uncompressed_length(&values[0], ctx)
             }),
@@ -1239,7 +1492,9 @@ impl PbBuiltin {
             DayOfWeek => Kernel::Values(crate::time_fn::day_of_week),
             DayOfYear => Kernel::Values(crate::time_fn::day_of_year),
             WeekOfYear => Kernel::Values(crate::time_fn::week_of_year_builtin),
-            Year => Kernel::Values(|values, _| crate::time_fn::calendar::date_part(values, |date| date.0)),
+            Year => Kernel::Values(|values, _| {
+                crate::time_fn::calendar::date_part(values, |date| date.0)
+            }),
             MonthName => Kernel::Values(crate::time_fn::monthname),
             FromDays => Kernel::Values(from_days_values),
             MakeDate => Kernel::Values(make_date_values),
@@ -1295,7 +1550,9 @@ impl PbBuiltin {
             WeekWithMode | WeekWithoutMode => Kernel::Values(|values, ctx| {
                 crate::time_fn::week(values, ctx.default_week_format(), ctx)
             }),
-            TimestampDiff => Kernel::Values(super::builtin_time_vec::projections::timestamp_diff_row),
+            TimestampDiff => {
+                Kernel::Values(super::builtin_time_vec::projections::timestamp_diff_row)
+            }
             ExtractDatetimeFromString => Kernel::Values(|values, ctx| {
                 crate::time_fn::extract::extract_values(
                     values,
@@ -1326,9 +1583,7 @@ impl PbBuiltin {
             RegexpInStrSig => Kernel::RegexpFamily("REGEXP_INSTR"),
             RegexpReplaceSig => Kernel::RegexpFamily("REGEXP_REPLACE"),
             JsonMemberOfSig | JsonReplaceSig | JsonArrayAppendSig | JsonMergePatchSig
-            | JsonExtractSig => {
-                Kernel::Json
-            }
+            | JsonExtractSig => Kernel::Json,
             AddDateDatetimeDecimal
             | AddDateDatetimeInt
             | AddDateDatetimeReal
@@ -1408,33 +1663,57 @@ impl PbBuiltin {
             ToSeconds => Kernel::Values(crate::time_fn::calendar::to_seconds),
             LastDay => Kernel::Method(class_kernels::last_day),
             // builtin_miscellaneous.go
-            InetAton => Kernel::Values(|values, _| crate::builtin_ext::compare2::inet_aton(&values[0])),
-            InetNtoa => Kernel::Values(|values, ctx| crate::builtin_ext::compare2::inet_ntoa(&values[0], ctx)),
-            Inet6Aton => Kernel::Values(|values, ctx| crate::builtin_ext::compare2::inet6_aton(&values[0], ctx)),
-            Inet6Ntoa => Kernel::Values(|values, _| crate::builtin_ext::compare2::inet6_ntoa(&values[0])),
-            IsIPv4 => Kernel::Method(|_, values, _| crate::builtin_ext::compare2::is_ipv4_value(&values[0])),
-            IsIPv4Compat => {
-                Kernel::Method(|_, values, _| crate::builtin_ext::compare2::is_ipv4_compat_value(&values[0]))
+            InetAton => {
+                Kernel::Values(|values, _| crate::builtin_ext::compare2::inet_aton(&values[0]))
             }
-            IsIPv4Mapped => {
-                Kernel::Method(|_, values, _| crate::builtin_ext::compare2::is_ipv4_mapped_value(&values[0]))
+            InetNtoa => Kernel::Values(|values, ctx| {
+                crate::builtin_ext::compare2::inet_ntoa(&values[0], ctx)
+            }),
+            Inet6Aton => Kernel::Values(|values, ctx| {
+                crate::builtin_ext::compare2::inet6_aton(&values[0], ctx)
+            }),
+            Inet6Ntoa => {
+                Kernel::Values(|values, _| crate::builtin_ext::compare2::inet6_ntoa(&values[0]))
             }
-            IsIPv6 => Kernel::Method(|_, values, _| crate::builtin_ext::compare2::is_ipv6_value(&values[0])),
+            IsIPv4 => Kernel::Method(|_, values, _| {
+                crate::builtin_ext::compare2::is_ipv4_value(&values[0])
+            }),
+            IsIPv4Compat => Kernel::Method(|_, values, _| {
+                crate::builtin_ext::compare2::is_ipv4_compat_value(&values[0])
+            }),
+            IsIPv4Mapped => Kernel::Method(|_, values, _| {
+                crate::builtin_ext::compare2::is_ipv4_mapped_value(&values[0])
+            }),
+            IsIPv6 => Kernel::Method(|_, values, _| {
+                crate::builtin_ext::compare2::is_ipv6_value(&values[0])
+            }),
             UuiDv4 => Kernel::Method(|_, _, _| crate::builtin_ext::misc::uuid_v4()),
             UuiDv7 => Kernel::Method(|_, _, _| crate::builtin_ext::misc::uuid_v7()),
-            DecimalAnyValue | DurationAnyValue | IntAnyValue | JsonAnyValue | RealAnyValue
-            | StringAnyValue | TimeAnyValue | VectorFloat32AnyValue => {
-                Kernel::Values(|values, _| Ok(values[0].clone()))
-            }
+            DecimalAnyValue
+            | DurationAnyValue
+            | IntAnyValue
+            | JsonAnyValue
+            | RealAnyValue
+            | StringAnyValue
+            | TimeAnyValue
+            | VectorFloat32AnyValue => Kernel::Values(|values, _| Ok(values[0].clone())),
             // builtin_encryption.go
-            Compress => Kernel::Values(|values, _| crate::builtin_ext::crypto::compress(&values[0])),
-            Uncompress => Kernel::Values(|values, ctx| crate::builtin_ext::crypto::uncompress(&values[0], ctx)),
+            Compress => {
+                Kernel::Values(|values, _| crate::builtin_ext::crypto::compress(&values[0]))
+            }
+            Uncompress => Kernel::Values(|values, ctx| {
+                crate::builtin_ext::crypto::uncompress(&values[0], ctx)
+            }),
             Password => Kernel::Method(class_kernels::password),
             // builtin_info.go
             RowCount => Kernel::Method(|_, values, ctx| class_kernels::row_count(values, ctx)),
             _ => {
                 let (source, target) = cast_types(signature)?;
-                Kernel::Cast { source, target, in_union: false }
+                Kernel::Cast {
+                    source,
+                    target,
+                    in_union: false,
+                }
             }
         };
         Some(Self { signature, kernel })
@@ -1457,11 +1736,19 @@ impl PbBuiltin {
         Some(match signature {
             // builtin_miscellaneous.go
             IsUuid => Kernel::Values(|values, _| crate::builtin_ext::misc::is_uuid(&values[0])),
-            TiDbShard => Kernel::Values(|values, ctx| crate::builtin_ext::misc::tidb_shard(&values[0], ctx)),
-            VitessHash => Kernel::Values(|values, ctx| crate::builtin_ext::misc::vitess_hash(&values[0], ctx)),
+            TiDbShard => {
+                Kernel::Values(|values, ctx| crate::builtin_ext::misc::tidb_shard(&values[0], ctx))
+            }
+            VitessHash => {
+                Kernel::Values(|values, ctx| crate::builtin_ext::misc::vitess_hash(&values[0], ctx))
+            }
             // builtin_encryption.go
-            Encode => Kernel::Values(|values, _| crate::builtin_ext::crypto::sql_encode(&values[0], &values[1])),
-            Decode => Kernel::Values(|values, _| crate::builtin_ext::crypto::sql_decode(&values[0], &values[1])),
+            Encode => Kernel::Values(|values, _| {
+                crate::builtin_ext::crypto::sql_encode(&values[0], &values[1])
+            }),
+            Decode => Kernel::Values(|values, _| {
+                crate::builtin_ext::crypto::sql_decode(&values[0], &values[1])
+            }),
             // builtin_string.go
             Left | LeftUtf8 => Kernel::Values(left_values),
             Lpad | LpadUtf8 => Kernel::Values(lpad_values),
@@ -1491,8 +1778,14 @@ impl PbBuiltin {
             | JsonKeysSig | JsonKeys2ArgsSig | JsonPrettySig | JsonQuoteSig | JsonSearchSig
             | JsonStorageFreeSig | JsonStorageSizeSig => Kernel::Json,
             // builtin_compare.go
-            GreatestInt | GreatestReal | GreatestDecimal | GreatestString | GreatestTime
-            | GreatestDate | GreatestDuration | GreatestCmpStringAsTime
+            GreatestInt
+            | GreatestReal
+            | GreatestDecimal
+            | GreatestString
+            | GreatestTime
+            | GreatestDate
+            | GreatestDuration
+            | GreatestCmpStringAsTime
             | GreatestCmpStringAsDate => Kernel::Method(greatest_method),
             LeastInt | LeastReal | LeastDecimal | LeastString | LeastTime | LeastDate
             | LeastDuration | LeastCmpStringAsTime | LeastCmpStringAsDate => {
@@ -1500,10 +1793,18 @@ impl PbBuiltin {
             }
             IntervalInt | IntervalReal => Kernel::Row(interval_row),
             // builtin_encryption.go
-            AesEncrypt => Kernel::Row(|function, ctx, row| aes_row(function, ctx, row, "aes_encrypt")),
-            AesEncryptIv => Kernel::Row(|function, ctx, row| aes_iv_row(function, ctx, row, "aes_encrypt")),
-            AesDecrypt => Kernel::Row(|function, ctx, row| aes_row(function, ctx, row, "aes_decrypt")),
-            AesDecryptIv => Kernel::Row(|function, ctx, row| aes_iv_row(function, ctx, row, "aes_decrypt")),
+            AesEncrypt => {
+                Kernel::Row(|function, ctx, row| aes_row(function, ctx, row, "aes_encrypt"))
+            }
+            AesEncryptIv => {
+                Kernel::Row(|function, ctx, row| aes_iv_row(function, ctx, row, "aes_encrypt"))
+            }
+            AesDecrypt => {
+                Kernel::Row(|function, ctx, row| aes_row(function, ctx, row, "aes_decrypt"))
+            }
+            AesDecryptIv => {
+                Kernel::Row(|function, ctx, row| aes_iv_row(function, ctx, row, "aes_decrypt"))
+            }
             // builtin_info.go
             LastInsertId => Kernel::Values(last_insert_id_values),
             LastInsertIdWithId => Kernel::Method(last_insert_id_with_id_method),
@@ -1512,16 +1813,35 @@ impl PbBuiltin {
             // builtin_op.go
             UnaryNotJson => Kernel::Row(unary_not_json_row),
             // builtin_time.go
-            DurationDurationTimeDiff | DurationStringTimeDiff | StringDurationTimeDiff
-            | StringStringTimeDiff | StringTimeTimeDiff | TimeStringTimeDiff | TimeTimeTimeDiff
+            DurationDurationTimeDiff
+            | DurationStringTimeDiff
+            | StringDurationTimeDiff
+            | StringStringTimeDiff
+            | StringTimeTimeDiff
+            | TimeStringTimeDiff
+            | TimeTimeTimeDiff
             | NullTimeDiff => Kernel::Method(time_diff_method),
-            AddDatetimeAndDuration | AddTimeDateTimeNull | AddDatetimeAndString
-            | AddDateAndDuration | AddTimeStringNull | AddDateAndString | AddDurationAndDuration
-            | AddTimeDurationNull | AddDurationAndString | AddStringAndDuration
+            AddDatetimeAndDuration
+            | AddTimeDateTimeNull
+            | AddDatetimeAndString
+            | AddDateAndDuration
+            | AddTimeStringNull
+            | AddDateAndString
+            | AddDurationAndDuration
+            | AddTimeDurationNull
+            | AddDurationAndString
+            | AddStringAndDuration
             | AddStringAndString => Kernel::Method(add_time_method),
-            SubDatetimeAndDuration | SubTimeDateTimeNull | SubDatetimeAndString
-            | SubDateAndDuration | SubTimeStringNull | SubDateAndString | SubDurationAndDuration
-            | SubTimeDurationNull | SubDurationAndString | SubStringAndDuration
+            SubDatetimeAndDuration
+            | SubTimeDateTimeNull
+            | SubDatetimeAndString
+            | SubDateAndDuration
+            | SubTimeStringNull
+            | SubDateAndString
+            | SubDurationAndDuration
+            | SubTimeDurationNull
+            | SubDurationAndString
+            | SubStringAndDuration
             | SubStringAndString => Kernel::Method(sub_time_method),
             Timestamp1Arg | Timestamp2Args => Kernel::Method(timestamp_method),
             NowWithArg | NowWithoutArg => Kernel::Method(now_method),
@@ -1535,7 +1855,9 @@ impl PbBuiltin {
             ConvertTz => Kernel::Row(convert_tz_row),
             Time => Kernel::Values(crate::time_fn::time),
             YearWeekWithMode | YearWeekWithoutMode => Kernel::Values(crate::time_fn::yearweek),
-            UnixTimestampCurrent => Kernel::Values(crate::time_fn::session_tz::unix_timestamp_current),
+            UnixTimestampCurrent => {
+                Kernel::Values(crate::time_fn::session_tz::unix_timestamp_current)
+            }
             TimestampAdd => Kernel::Values(crate::time_fn::add_sub::timestamp_add),
             _ => return None,
         })
@@ -1543,10 +1865,18 @@ impl PbBuiltin {
 
     /// Go `newBaseBuiltinCastFunc(bf, inUnion)` of the signature a cast
     /// class's `getFunction` set.
-    pub(crate) fn of_cast_func(signature: ScalarFuncSig, kernel: Option<Kernel>, in_union: bool) -> Self {
+    pub(crate) fn of_cast_func(
+        signature: ScalarFuncSig,
+        kernel: Option<Kernel>,
+        in_union: bool,
+    ) -> Self {
         let mut builtin = Self::of_builtin_func(signature, kernel);
         if let Kernel::Cast { source, target, .. } = builtin.kernel {
-            builtin.kernel = Kernel::Cast { source, target, in_union };
+            builtin.kernel = Kernel::Cast {
+                source,
+                target,
+                in_union,
+            };
         }
         builtin
     }
@@ -1568,117 +1898,130 @@ impl PbBuiltin {
     }
 
     /// Go signature value operations shared by `eval*` and `vecEval*`.
-    pub(super) fn eval_values(self, function: &ScalarFunction, mut values: Vec<Datum>, ctx: &dyn Columns) -> Result<Datum, EvalError> {
+    pub(super) fn eval_values(
+        self,
+        function: &ScalarFunction,
+        mut values: Vec<Datum>,
+        ctx: &dyn Columns,
+    ) -> Result<Datum, EvalError> {
         let args = &function.args;
         let kernel = self.kernel;
-        if values.iter().any(Datum::is_null) && !matches!(kernel, Kernel::Json | Kernel::Values(_) | Kernel::Method(_)) {
+        if values.iter().any(Datum::is_null)
+            && !matches!(kernel, Kernel::Json | Kernel::Values(_) | Kernel::Method(_))
+        {
             return Ok(Datum::Null);
         }
-                match kernel {
-                    Kernel::Values(eval) | Kernel::RowAndValues { values: eval, .. } => {
-                        eval(&values, ctx)
-                    }
-                    Kernel::Method(eval) => eval(function, &values, ctx),
-                    Kernel::RegexpFamily(name) => function.eval_regexp_family(name, &values, ctx),
-                    Kernel::ConvertCharset { from_binary } => {
-                        let [value] = values.as_slice() else {
-                            return Err(EvalError::Unsupported("protobuf charset builtin arity"));
-                        };
-                        if from_binary {
-                            let charset = function
-                                .get_static_type()
-                                .map_or("binary", FieldType::charset_name);
-                            crate::convert_charset::from_binary(
-                                value,
-                                charset,
-                                function.extra.get().is_some_and(|e| e.cannot_convert_string_as_warning),
-                                ctx,
-                            )
-                        } else {
-                            let charset = args[0]
-                                .static_type()
-                                .map_or("binary", FieldType::charset_name);
-                            crate::convert_charset::to_binary(value, charset)
-                        }
-                    }
-                    Kernel::Round => crate::math_fn::round_or_truncate_with_result_decimal(
-                        &values,
-                        true,
-                        function.ret_type.as_ref().map(FieldType::decimal),
+        match kernel {
+            Kernel::Values(eval) | Kernel::RowAndValues { values: eval, .. } => eval(&values, ctx),
+            Kernel::Method(eval) => eval(function, &values, ctx),
+            Kernel::RegexpFamily(name) => function.eval_regexp_family(name, &values, ctx),
+            Kernel::ConvertCharset { from_binary } => {
+                let [value] = values.as_slice() else {
+                    return Err(EvalError::Unsupported("protobuf charset builtin arity"));
+                };
+                if from_binary {
+                    let charset = function
+                        .get_static_type()
+                        .map_or("binary", FieldType::charset_name);
+                    crate::convert_charset::from_binary(
+                        value,
+                        charset,
+                        function
+                            .extra
+                            .get()
+                            .is_some_and(|e| e.cannot_convert_string_as_warning),
                         ctx,
-                    ),
-                    Kernel::String { operation, binary } => {
-                        let Some(value) = values.first_mut() else {
-                            return Err(EvalError::Unsupported("protobuf string builtin arity"));
+                    )
+                } else {
+                    let charset = args[0]
+                        .static_type()
+                        .map_or("binary", FieldType::charset_name);
+                    crate::convert_charset::to_binary(value, charset)
+                }
+            }
+            Kernel::Round => crate::math_fn::round_or_truncate_with_result_decimal(
+                &values,
+                true,
+                function.ret_type.as_ref().map(FieldType::decimal),
+                ctx,
+            ),
+            Kernel::String { operation, binary } => {
+                let Some(value) = values.first_mut() else {
+                    return Err(EvalError::Unsupported("protobuf string builtin arity"));
+                };
+                match operation {
+                    StringOp::Length => {
+                        let Some(bytes) = crate::arg_eval_type::eval_string_bytes(value)? else {
+                            return Ok(Datum::Null);
                         };
-                        match operation {
-                            StringOp::Length => {
-                                let Some(bytes) = crate::arg_eval_type::eval_string_bytes(value)? else {
-                                    return Ok(Datum::Null);
-                                };
-                                Ok(string_length(bytes, binary))
-                            }
-                            StringOp::Substring => crate::string_fn::substring(&values, ctx, binary),
-                            StringOp::Upper | StringOp::Lower => {
-                                let bytes = crate::arg_eval_type::eval_string(value)?
-                                    .ok_or(EvalError::Unsupported("protobuf string argument"))?;
-                                *value = if binary {
-                                    Datum::Bytes(bytes)
-                                } else {
-                                    Datum::new_string_datum(bytes)
-                                };
-                                crate::string_fn::case_convert_with_type(
-                                    &values,
-                                    matches!(operation, StringOp::Upper),
-                                    args[0].static_type(),
-                                    binary,
-                                )
-                            }
-                        }
+                        Ok(string_length(bytes, binary))
                     }
-                    Kernel::FromUnixTime => {
-                        let result = crate::time_fn::session_tz::from_unixtime_with_precision(
-                            &values,
-                            ctx,
-                            function.get_static_type().map(FieldType::decimal),
-                        )?;
-                        if self.signature == ScalarFuncSig::FromUnixTime1Arg {
-                            crate::cast::parse_computed_time(
-                                &result,
-                                ctx,
-                                tidb_datatype::TimeType::DateTime,
-                                function.get_static_type().map(FieldType::decimal),
-                            )
+                    StringOp::Substring => crate::string_fn::substring(&values, ctx, binary),
+                    StringOp::Upper | StringOp::Lower => {
+                        let bytes = crate::arg_eval_type::eval_string(value)?
+                            .ok_or(EvalError::Unsupported("protobuf string argument"))?;
+                        *value = if binary {
+                            Datum::Bytes(bytes)
                         } else {
-                            Ok(result)
-                        }
-                    }
-                    Kernel::Json => {
-                        let types = args
-                            .iter()
-                            .map(|arg| arg.static_type().cloned())
-                            .collect::<Vec<_>>();
-                        let cache_paths = args.get(1..).is_some_and(|arguments| {
-                            !arguments.is_empty()
-                                && arguments
-                                    .iter()
-                                    .step_by(2)
-                                    .all(|arg| arg.const_level() >= ConstLevel::ONLY_IN_CONTEXT)
-                        });
-                        crate::builtin_ext::json::eval_pb(
-                            self.signature,
+                            Datum::new_string_datum(bytes)
+                        };
+                        crate::string_fn::case_convert_with_type(
                             &values,
-                            &types,
-                            ctx,
-                            cache_paths.then(|| &function.extra.get_or_init().json_path_cache),
+                            matches!(operation, StringOp::Upper),
+                            args[0].static_type(),
+                            binary,
                         )
                     }
-                    _ => unreachable!("lazy kernels were handled before evaluating arguments"),
                 }
+            }
+            Kernel::FromUnixTime => {
+                let result = crate::time_fn::session_tz::from_unixtime_with_precision(
+                    &values,
+                    ctx,
+                    function.get_static_type().map(FieldType::decimal),
+                )?;
+                if self.signature == ScalarFuncSig::FromUnixTime1Arg {
+                    crate::cast::parse_computed_time(
+                        &result,
+                        ctx,
+                        tidb_datatype::TimeType::DateTime,
+                        function.get_static_type().map(FieldType::decimal),
+                    )
+                } else {
+                    Ok(result)
+                }
+            }
+            Kernel::Json => {
+                let types = args
+                    .iter()
+                    .map(|arg| arg.static_type().cloned())
+                    .collect::<Vec<_>>();
+                let cache_paths = args.get(1..).is_some_and(|arguments| {
+                    !arguments.is_empty()
+                        && arguments
+                            .iter()
+                            .step_by(2)
+                            .all(|arg| arg.const_level() >= ConstLevel::ONLY_IN_CONTEXT)
+                });
+                crate::builtin_ext::json::eval_pb(
+                    self.signature,
+                    &values,
+                    &types,
+                    ctx,
+                    cache_paths.then(|| &function.extra.get_or_init().json_path_cache),
+                )
+            }
+            _ => unreachable!("lazy kernels were handled before evaluating arguments"),
+        }
     }
 
     /// Go `builtinCast*Sig`: the conversion shared by scalar and vector kernels.
-    pub(super) fn cast_value(self, function: &ScalarFunction, value: Datum, ctx: &dyn Columns) -> Result<Datum, EvalError> {
+    pub(super) fn cast_value(
+        self,
+        function: &ScalarFunction,
+        value: Datum,
+        ctx: &dyn Columns,
+    ) -> Result<Datum, EvalError> {
         self.cast_value_in(function, value, false, ctx)
     }
 
@@ -1691,56 +2034,74 @@ impl PbBuiltin {
         vectorized: bool,
         ctx: &dyn Columns,
     ) -> Result<Datum, EvalError> {
-        let Kernel::Cast { source, target, in_union } = self.kernel else { unreachable!() };
+        let Kernel::Cast {
+            source,
+            target,
+            in_union,
+        } = self.kernel
+        else {
+            unreachable!()
+        };
         let args = &function.args;
-                if value.is_null() {
-                    return Ok(Datum::Null);
-                }
-                // Go `builtinCastStringAs{Int,Real}Sig`: "Take the implicit
-                // evalInt path if possible."
-                if let Some(number) = super::can_implicit_eval_int(&args[0], &value, target) {
-                    return Ok(number);
-                }
-                if target == EvalType::Json {
-                    return cast_json_argument_value(function, value);
-                }
-                let field = function
-                    .get_static_type()
-                    .ok_or(EvalError::Unsupported("protobuf cast result type"))?;
-                if matches!(target, EvalType::Int | EvalType::Real | EvalType::Decimal) {
-                    return crate::cast::eval_numeric_cast_with_type(
-                        value,
-                        source,
-                        Some(&args[0]),
-                        args[0].static_type(),
-                        field,
-                        in_union,
-                        ctx,
-                    );
-                }
-                if target == EvalType::String {
-                    return crate::cast::eval_string_cast_with_type(
-                        value,
-                        args[0].static_type(),
-                        field,
-                        ctx,
-                    );
-                }
-                let fsp = field.decimal().max(0);
-                match target {
-                    EvalType::Datetime | EvalType::Timestamp => {
-                        let (tp, fsp) = match field.code() {
-                            tidb_datatype::FieldTypeCode::Date => (tidb_datatype::TimeType::Date, 0),
-                            _ => (tidb_datatype::TimeType::DateTime, fsp),
-                        };
-                        crate::cast::cast_to_time_in(&value, args[0].static_type(), ctx, tp, fsp, vectorized)
-                    }
-                    EvalType::Duration => {
-                        crate::cast::cast_to_duration_in(&value, args[0].static_type(), ctx, fsp, vectorized)
-                    }
-                    EvalType::VectorFloat32 => crate::cast::cast_as_vector_float32(value, field),
-                    _ => Err(EvalError::Unsupported("protobuf cast target")),
-                }
+        if value.is_null() {
+            return Ok(Datum::Null);
+        }
+        // Go `builtinCastStringAs{Int,Real}Sig`: "Take the implicit
+        // evalInt path if possible."
+        if let Some(number) = super::can_implicit_eval_int(&args[0], &value, target) {
+            return Ok(number);
+        }
+        if target == EvalType::Json {
+            return cast_json_argument_value(function, value);
+        }
+        let field = function
+            .get_static_type()
+            .ok_or(EvalError::Unsupported("protobuf cast result type"))?;
+        if matches!(target, EvalType::Int | EvalType::Real | EvalType::Decimal) {
+            return crate::cast::eval_numeric_cast_with_type(
+                value,
+                source,
+                Some(&args[0]),
+                args[0].static_type(),
+                field,
+                in_union,
+                ctx,
+            );
+        }
+        if target == EvalType::String {
+            return crate::cast::eval_string_cast_with_type(
+                value,
+                args[0].static_type(),
+                field,
+                ctx,
+            );
+        }
+        let fsp = field.decimal().max(0);
+        match target {
+            EvalType::Datetime | EvalType::Timestamp => {
+                let (tp, fsp) = match field.code() {
+                    tidb_datatype::FieldTypeCode::Date => (tidb_datatype::TimeType::Date, 0),
+                    _ => (tidb_datatype::TimeType::DateTime, fsp),
+                };
+                crate::cast::cast_to_time_in(
+                    &value,
+                    args[0].static_type(),
+                    ctx,
+                    tp,
+                    fsp,
+                    vectorized,
+                )
+            }
+            EvalType::Duration => crate::cast::cast_to_duration_in(
+                &value,
+                args[0].static_type(),
+                ctx,
+                fsp,
+                vectorized,
+            ),
+            EvalType::VectorFloat32 => crate::cast::cast_as_vector_float32(value, field),
+            _ => Err(EvalError::Unsupported("protobuf cast target")),
+        }
     }
 
     fn eval_borrowed_string(
@@ -1753,9 +2114,10 @@ impl PbBuiltin {
             (Kernel::RegexpFamily(name @ ("REGEXP_SUBSTR" | "REGEXP_INSTR")), [text, pattern])
                 if !tidb_datatype::is_ci_collation(function.derived_collation().name()) =>
             {
-                if let (Some((text, _)), Some((pattern, _))) =
-                    (borrow_string_argument(text, row), borrow_string_argument(pattern, row))
-                {
+                if let (Some((text, _)), Some((pattern, _))) = (
+                    borrow_string_argument(text, row),
+                    borrow_string_argument(pattern, row),
+                ) {
                     return Ok(crate::builtin_ext::regexp::find_ascii_literal(
                         text,
                         pattern,
@@ -1834,8 +2196,8 @@ impl PbBuiltin {
                 [arg],
             ) => {
                 if binary {
-                    if let Some(length) = string_column(arg)
-                        .and_then(|(index, _)| row.try_var_bytes_len(index))
+                    if let Some(length) =
+                        string_column(arg).and_then(|(index, _)| row.try_var_bytes_len(index))
                     {
                         return Ok(Some(length.map_or(Datum::Null, |n| Datum::Int(n as i64))));
                     }
@@ -1851,7 +2213,9 @@ impl PbBuiltin {
             ) if length.len() <= 1 => {
                 with_slice_argument(arg, row, string_return_collation(function), |bytes, _| {
                     if binary {
-                        if let Some(result) = binary_substring_columns(bytes, row, pos, length.first()) {
+                        if let Some(result) =
+                            binary_substring_columns(bytes, row, pos, length.first())
+                        {
                             return Ok(result);
                         }
                     }
@@ -1871,12 +2235,12 @@ impl PbBuiltin {
                     if binary {
                         return Ok(binary_substring_slice(bytes, pos, length));
                     }
-                    let units = crate::string_signature::StrUnits::from_bytes(
-                        Cow::Borrowed(bytes), false,
-                    );
-                    Ok(StringSlice::selected(bytes, crate::string_fn::substring_slice(
-                        &units, pos, length,
-                    )))
+                    let units =
+                        crate::string_signature::StrUnits::from_bytes(Cow::Borrowed(bytes), false);
+                    Ok(StringSlice::selected(
+                        bytes,
+                        crate::string_fn::substring_slice(&units, pos, length),
+                    ))
                 })
             }
             (Kernel::Values(_), [arg, delim, count])
@@ -1891,7 +2255,9 @@ impl PbBuiltin {
                         return Ok(StringSlice::Null);
                     }
                     let result = crate::string_fn::substring_index_byte_slice(
-                        bytes, delim, crate::cast::to_i64_signed(&count),
+                        bytes,
+                        delim,
+                        crate::cast::to_i64_signed(&count),
                         matches!(count, Datum::UInt(_)),
                     );
                     Ok(StringSlice::selected(bytes, result))
@@ -1906,34 +2272,43 @@ impl PbBuiltin {
                         | ScalarFuncSig::RightUtf8
                 ) =>
             {
-                let from_left =
-                    matches!(self.signature, ScalarFuncSig::Left | ScalarFuncSig::LeftUtf8);
-                with_slice_argument(arg, row, string_return_collation(function), |bytes, binary| {
-                    let length = if let Some(index) = slice_int_column(length, row) {
-                        row.get_nullable_int64(index)
-                    } else {
-                        let length = length.eval(ctx, row)?;
-                        (!length.is_null()).then(|| crate::cast::to_i64_signed(&length))
-                    };
-                    let Some(length) = length else {
-                        return Ok(StringSlice::Null);
-                    };
-                    let count = length.max(0) as usize;
-                    if binary {
-                        let width = count.min(bytes.len());
-                        return Ok(StringSlice::Input(if from_left {
-                            0..width
+                let from_left = matches!(
+                    self.signature,
+                    ScalarFuncSig::Left | ScalarFuncSig::LeftUtf8
+                );
+                with_slice_argument(
+                    arg,
+                    row,
+                    string_return_collation(function),
+                    |bytes, binary| {
+                        let length = if let Some(index) = slice_int_column(length, row) {
+                            row.get_nullable_int64(index)
                         } else {
-                            bytes.len() - width..bytes.len()
-                        }));
-                    }
-                    let units = crate::string_signature::StrUnits::from_bytes(
-                        Cow::Borrowed(bytes), false,
-                    );
-                    Ok(StringSlice::selected(bytes, crate::string_fn::take_string_unit_slice(
-                        &units, count, from_left,
-                    )))
-                })
+                            let length = length.eval(ctx, row)?;
+                            (!length.is_null()).then(|| crate::cast::to_i64_signed(&length))
+                        };
+                        let Some(length) = length else {
+                            return Ok(StringSlice::Null);
+                        };
+                        let count = length.max(0) as usize;
+                        if binary {
+                            let width = count.min(bytes.len());
+                            return Ok(StringSlice::Input(if from_left {
+                                0..width
+                            } else {
+                                bytes.len() - width..bytes.len()
+                            }));
+                        }
+                        let units = crate::string_signature::StrUnits::from_bytes(
+                            Cow::Borrowed(bytes),
+                            false,
+                        );
+                        Ok(StringSlice::selected(
+                            bytes,
+                            crate::string_fn::take_string_unit_slice(&units, count, from_left),
+                        ))
+                    },
+                )
             }
             _ => Ok(None),
         }
@@ -2018,7 +2393,9 @@ impl PbBuiltin {
                     (BinaryOp::LogicOr, _, Some(true)) => Datum::Int(1),
                     (_, None, _) | (_, _, None) => Datum::Null,
                     // Go `builtinLogicXorSig`: true when exactly one is.
-                    (BinaryOp::LogicXor, Some(left), Some(right)) => Datum::Int(i64::from(left != right)),
+                    (BinaryOp::LogicXor, Some(left), Some(right)) => {
+                        Datum::Int(i64::from(left != right))
+                    }
                     (_, _, Some(value)) => Datum::Int(i64::from(value)),
                 })
             }
@@ -2118,11 +2495,25 @@ impl PbBuiltin {
                 }
                 let cache = function.extra.get().and_then(|e| e.in_cache.as_deref());
                 let mut has_null = cache.is_some_and(|cache| cache.has_null);
-                let candidates: Vec<_> = if let Some(cache) = cache.filter(|cache| !cache.is_empty()) {
+                let candidates: Vec<_> = if let Some(cache) =
+                    cache.filter(|cache| !cache.is_empty())
+                {
                     let collator = tidb_datatype::get_collator(function.derived_collation().name());
-                    if cache.contains(&left, collator, crate::wrap_cast::type_of(first).is_unsigned())? { return Ok(Datum::Int(1)); }
-                    cache.non_const_args.iter().map(|index| &args[*index]).collect()
-                } else { args[1..].iter().collect() };
+                    if cache.contains(
+                        &left,
+                        collator,
+                        crate::wrap_cast::type_of(first).is_unsigned(),
+                    )? {
+                        return Ok(Datum::Int(1));
+                    }
+                    cache
+                        .non_const_args
+                        .iter()
+                        .map(|index| &args[*index])
+                        .collect()
+                } else {
+                    args[1..].iter().collect()
+                };
                 for candidate in candidates {
                     let right = eval_numeric_row(candidate, ctx, row, domain)?;
                     if right.is_null() {
@@ -2179,7 +2570,11 @@ impl PbBuiltin {
                     .map_err(|_| EvalError::Unsupported("invalid date interval unit"))?;
                 function.eval_date_arithmetic(unit, subtract, ctx, row)
             }
-            Kernel::Cast { source, target, in_union } => {
+            Kernel::Cast {
+                source,
+                target,
+                in_union,
+            } => {
                 if args.len() != 1 {
                     return Err(EvalError::Unsupported("protobuf cast arity"));
                 }
@@ -2215,8 +2610,11 @@ impl PbBuiltin {
                         // These literal kinds can be read directly. Decimal
                         // and hybrid values need the ordinary evaluation rules.
                         Some(
-                            value @ (Datum::Null | Datum::String(_) | Datum::Bytes(_)
-                            | Datum::Int(_) | Datum::UInt(_)),
+                            value @ (Datum::Null
+                            | Datum::String(_)
+                            | Datum::Bytes(_)
+                            | Datum::Int(_)
+                            | Datum::UInt(_)),
                         ) => Cow::Borrowed(value),
                         _ => Cow::Owned(arg.eval(ctx, row)?),
                     };
@@ -2227,8 +2625,18 @@ impl PbBuiltin {
                 }
                 function.eval_regexp_family(name, values, ctx)
             }
-            Kernel::Json if matches!(self.signature, ScalarFuncSig::JsonKeysSig | ScalarFuncSig::JsonKeys2ArgsSig) => {
-                crate::builtin_ext::json::json_keys_row(args, ctx, row, &function.extra.get_or_init().json_path_cache)
+            Kernel::Json
+                if matches!(
+                    self.signature,
+                    ScalarFuncSig::JsonKeysSig | ScalarFuncSig::JsonKeys2ArgsSig
+                ) =>
+            {
+                crate::builtin_ext::json::json_keys_row(
+                    args,
+                    ctx,
+                    row,
+                    &function.extra.get_or_init().json_path_cache,
+                )
             }
             kernel => {
                 if let Some(result) = self.eval_borrowed_string(function, ctx, row)? {
@@ -2240,22 +2648,31 @@ impl PbBuiltin {
                     // The root tier's evaluators read a NULL argument
                     // themselves: Go `builtinConcatWSSig` skips a NULL member
                     // and `builtinWeekWithModeSig` reads a NULL mode as 0.
-                    if value.is_null() && !matches!(kernel, Kernel::Json | Kernel::Values(_) | Kernel::Method(_)) {
+                    if value.is_null()
+                        && !matches!(kernel, Kernel::Json | Kernel::Values(_) | Kernel::Method(_))
+                    {
                         return Ok(Datum::Null);
                     }
                     values.push(value);
                 }
                 let result = self.eval_values(function, values, ctx)?;
                 match self.signature {
-                    ScalarFuncSig::Left | ScalarFuncSig::LeftUtf8 | ScalarFuncSig::Right
-                    | ScalarFuncSig::RightUtf8 | ScalarFuncSig::Substring2Args
-                    | ScalarFuncSig::Substring2ArgsUtf8 | ScalarFuncSig::Substring3Args
-                    | ScalarFuncSig::Substring3ArgsUtf8 | ScalarFuncSig::SubstringIndex => {
+                    ScalarFuncSig::Left
+                    | ScalarFuncSig::LeftUtf8
+                    | ScalarFuncSig::Right
+                    | ScalarFuncSig::RightUtf8
+                    | ScalarFuncSig::Substring2Args
+                    | ScalarFuncSig::Substring2ArgsUtf8
+                    | ScalarFuncSig::Substring3Args
+                    | ScalarFuncSig::Substring3ArgsUtf8
+                    | ScalarFuncSig::SubstringIndex => {
                         // Go ScalarFunction.Eval calls SetString with the
                         // return type's collation for all these signatures.
                         let collation = string_return_collation(function);
                         Ok(match result {
-                            Datum::Bytes(bytes) => Datum::new_collation_string_datum(bytes, collation),
+                            Datum::Bytes(bytes) => {
+                                Datum::new_collation_string_datum(bytes, collation)
+                            }
                             Datum::String(string) if string.collation() != collation => {
                                 Datum::new_collation_string_datum(string.into_bytes(), collation)
                             }
@@ -2365,9 +2782,13 @@ mod tests {
             domain => panic!("no literal for {domain:?}"),
         };
         let constant = Expression::Constant(Constant::new(value, FieldType::new(code)));
-        crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
-            .expr_to_pb(&constant)
-            .unwrap()
+        crate::expr_to_pb::PbConverter::new(
+            &crate::NoColumns,
+            false,
+            &tidb_datatype::SessionTimeZone::utc(),
+        )
+        .expr_to_pb(&constant)
+        .unwrap()
     }
 
     fn eval(signature: ScalarFuncSig, children: Vec<tipb::Expr>) -> Datum {
@@ -2404,7 +2825,11 @@ mod tests {
                 Datum::new_string_datum(value),
                 FieldType::new(FieldTypeCode::VarString),
             ));
-            crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
+            crate::expr_to_pb::PbConverter::new(
+                &crate::NoColumns,
+                false,
+                &tidb_datatype::SessionTimeZone::utc(),
+            )
             .expr_to_pb(&constant)
             .unwrap()
         };
@@ -2434,7 +2859,11 @@ mod tests {
             };
             swept.insert(sig);
             // A NULL member of CONCAT_WS is skipped; its rows are below.
-            let nullable = if sig == ScalarFuncSig::ConcatWs { 1 } else { arg_types.len() };
+            let nullable = if sig == ScalarFuncSig::ConcatWs {
+                1
+            } else {
+                arg_types.len()
+            };
             for position in 0..nullable {
                 let children = arg_types
                     .iter()
@@ -2463,7 +2892,10 @@ mod tests {
             eval(Concat, vec![text("a"), null.clone(), text("b")]),
             Datum::Null
         );
-        assert_eq!(eval(ConcatWs, vec![null.clone(), null.clone()]), Datum::Null);
+        assert_eq!(
+            eval(ConcatWs, vec![null.clone(), null.clone()]),
+            Datum::Null
+        );
         assert_eq!(
             eval(ConcatWs, vec![null.clone(), text("a"), text("b")]),
             Datum::Null

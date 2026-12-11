@@ -26,7 +26,9 @@ fn test_clustered_partition_point_get_prints_no_handle() {
     tk.must_exec("use test");
     tk.must_exec("set @@tidb_partition_prune_mode = 'static'");
     tk.must_exec("set tidb_enable_clustered_index = 'ON'");
-    tk.must_exec("create table t(a int, b int, c int, primary key (a, b)) PARTITION BY HASH(a) PARTITIONS 4");
+    tk.must_exec(
+        "create table t(a int, b int, c int, primary key (a, b)) PARTITION BY HASH(a) PARTITIONS 4",
+    );
     tk.must_exec("insert into t values (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4)");
     tk.must_query("explain format='plan_tree' select * from t where a = 1 and b = 1")
         .check(["Point_Get root table:t, partition:p1, clustered index:PRIMARY(a, b) "]);

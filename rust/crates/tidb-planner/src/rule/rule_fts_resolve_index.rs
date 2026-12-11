@@ -23,8 +23,10 @@
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
+use tidb_expr::fts_helper::{
+    contains_full_text_search_fn, interpret_full_text_search_expr, FtsInfo,
+};
 use tidb_model::column::VIRTUAL_COL_FTS_SCORE_ID;
-use tidb_expr::fts_helper::{contains_full_text_search_fn, interpret_full_text_search_expr, FtsInfo};
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::data_source::{DataSource, FtsPushDown};
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
@@ -117,7 +119,11 @@ impl LogicalOptRule for FullTextIndexResolverWhere {
 }
 
 /// Go `FullTextIndexResolverWhere.onEnterDataSource`.
-fn resolve_where(ctx: &RuleContext<'_>, root: &mut LogicalPlan, path: &[usize]) -> Result<bool, PlanError> {
+fn resolve_where(
+    ctx: &RuleContext<'_>,
+    root: &mut LogicalPlan,
+    path: &[usize],
+) -> Result<bool, PlanError> {
     let Some((&ds_idx, selection_path)) = path.split_last() else {
         return Ok(false);
     };
@@ -137,7 +143,9 @@ fn resolve_where(ctx: &RuleContext<'_>, root: &mut LogicalPlan, path: &[usize]) 
     };
 
     let Some(matching_index) = find_matching_full_text_index(ds, &fts_info) else {
-        return Err(wrong_usage("Full text search can only be used with a matching fulltext index"));
+        return Err(wrong_usage(
+            "Full text search can only be used with a matching fulltext index",
+        ));
     };
 
     let (index_id, query_tokenizer) = {
@@ -153,7 +161,11 @@ fn resolve_where(ctx: &RuleContext<'_>, root: &mut LogicalPlan, path: &[usize]) 
         query_info: tipb::FtsQueryInfo {
             query_type: Some(tipb::FtsQueryType::NoScore as i32),
             index_id: Some(index_id),
-            columns: vec![tidb_util::misc::column_to_proto(&fts_info.column.to_info(), false, false)],
+            columns: vec![tidb_util::misc::column_to_proto(
+                &fts_info.column.to_info(),
+                false,
+                false,
+            )],
             column_names: vec![fts_info.column.orig_name.clone()],
             query_text: Some(fts_info.query),
             query_tokenizer,
@@ -162,12 +174,13 @@ fn resolve_where(ctx: &RuleContext<'_>, root: &mut LogicalPlan, path: &[usize]) 
             ..Default::default()
         },
     });
-    ds.columns.push(tidb_model::GoShared::new(tidb_model::ColumnInfo {
-        name: tidb_ast::CiString::new("_FTS_SCORE"),
-        id: VIRTUAL_COL_FTS_SCORE_ID,
-        field_type: fts_score_type(),
-        ..Default::default()
-    }));
+    ds.columns
+        .push(tidb_model::GoShared::new(tidb_model::ColumnInfo {
+            name: tidb_ast::CiString::new("_FTS_SCORE"),
+            id: VIRTUAL_COL_FTS_SCORE_ID,
+            field_type: fts_score_type(),
+            ..Default::default()
+        }));
     let mut score = Column::new(ctx.column_allocator.alloc(), fts_score_type());
     score.id = VIRTUAL_COL_FTS_SCORE_ID;
     score.orig_name = "_FTS_SCORE".to_owned();
@@ -188,16 +201,21 @@ fn find_matching_full_text_index(
     fts_info: &FtsInfo,
 ) -> Option<tidb_model::GoShared<tidb_model::IndexInfo>> {
     let table_info = ds.table_info.as_ref()?.read();
-    table_info.indices.handles().into_iter().flatten().find(|idx| {
-        let idx = idx.read();
-        if idx.full_text_info.is_none() || !idx.is_public() || idx.columns.len() != 1 {
-            return false;
-        }
-        let offset = idx.columns.get(0).map(|column| column.read().offset);
-        offset
-            .and_then(|offset| table_info.columns.get(offset as usize))
-            .is_some_and(|column| column.read().id == fts_info.column.id)
-    })
+    table_info
+        .indices
+        .handles()
+        .into_iter()
+        .flatten()
+        .find(|idx| {
+            let idx = idx.read();
+            if idx.full_text_info.is_none() || !idx.is_public() || idx.columns.len() != 1 {
+                return false;
+            }
+            let offset = idx.columns.get(0).map(|column| column.read().offset);
+            offset
+                .and_then(|offset| table_info.columns.get(offset as usize))
+                .is_some_and(|column| column.read().id == fts_info.column.id)
+        })
 }
 
 /// Go `removeSelectionNode`: the selection's children take its place under
@@ -249,14 +267,15 @@ fn resolve_topn(root: &mut LogicalPlan, path: &[usize]) -> Result<bool, PlanErro
     let Some((_, parent0_path)) = path.split_last() else {
         return Ok(false);
     };
-    let (has_selection, topn_path) = if matches!(node_at(root, parent0_path), LogicalPlan::Selection(_)) {
-        let Some((_, parent1_path)) = parent0_path.split_last() else {
-            return Ok(false);
+    let (has_selection, topn_path) =
+        if matches!(node_at(root, parent0_path), LogicalPlan::Selection(_)) {
+            let Some((_, parent1_path)) = parent0_path.split_last() else {
+                return Ok(false);
+            };
+            (true, parent1_path)
+        } else {
+            (false, parent0_path)
         };
-        (true, parent1_path)
-    } else {
-        (false, parent0_path)
-    };
     let LogicalPlan::TopN(plan_topn) = node_at(root, topn_path) else {
         return Ok(false);
     };
@@ -274,12 +293,18 @@ fn resolve_topn(root: &mut LogicalPlan, path: &[usize]) -> Result<bool, PlanErro
 
     let ds = data_source_at(root, path);
     let has_pushed_down_conds = !ds.pushed_down_conds.is_empty();
-    let score = ds.base.base.schema().and_then(|schema| schema.columns.last().cloned());
+    let score = ds
+        .base
+        .base
+        .schema()
+        .and_then(|schema| schema.columns.last().cloned());
     let Some(FtsPushDown { query_info, .. }) = &mut ds.fts_push_down else {
         return Ok(false);
     };
     if query_info.columns.is_empty() || !matches_query(&order_by_info, query_info) {
-        return Err(wrong_usage("'FTS_MATCH_WORD()' in ORDER BY must match the one in WHERE"));
+        return Err(wrong_usage(
+            "'FTS_MATCH_WORD()' in ORDER BY must match the one in WHERE",
+        ));
     }
     query_info.query_type = Some(tipb::FtsQueryType::WithScore as i32);
     if !has_selection && !has_pushed_down_conds && desc && by_items == 1 {
@@ -322,7 +347,11 @@ fn resolve_projection(root: &mut LogicalPlan, path: &[usize]) -> Result<bool, Pl
         return Ok(false);
     };
     let query_info = query_info.clone();
-    let score_column = ds.base.base.schema().and_then(|schema| schema.columns.last().cloned());
+    let score_column = ds
+        .base
+        .base
+        .schema()
+        .and_then(|schema| schema.columns.last().cloned());
 
     let (mut seen_selection, mut seen_topn) = (false, false);
     let mut projection_path = None;
@@ -362,7 +391,9 @@ fn resolve_projection(root: &mut LogicalPlan, path: &[usize]) -> Result<bool, Pl
             continue;
         };
         if !matches_query(&fts_info, &query_info) {
-            return Err(wrong_usage("'FTS_MATCH_WORD()' in SELECT must match the one in WHERE"));
+            return Err(wrong_usage(
+                "'FTS_MATCH_WORD()' in SELECT must match the one in WHERE",
+            ));
         }
         matched_projections.push(i);
     }
@@ -371,7 +402,12 @@ fn resolve_projection(root: &mut LogicalPlan, path: &[usize]) -> Result<bool, Pl
     }
 
     let score_column = score_column.expect("the WHERE rule appended the score column");
-    let mut schema = plan_projection.base.base.schema().cloned().unwrap_or_default();
+    let mut schema = plan_projection
+        .base
+        .base
+        .schema()
+        .cloned()
+        .unwrap_or_default();
     for idx in matched_projections {
         plan_projection.exprs[idx] = Expression::Column(score_column.clone());
         schema.columns[idx].ret_type = Some(fts_score_type());
@@ -447,7 +483,11 @@ fn reject_remaining(plan: &LogicalPlan) -> Result<(), PlanError> {
             }
         }
         LogicalPlan::TopN(p) => {
-            if let Some(i) = p.by_items.iter().position(|item| contains_full_text_search_fn(&item.expr)) {
+            if let Some(i) = p
+                .by_items
+                .iter()
+                .position(|item| contains_full_text_search_fn(&item.expr))
+            {
                 if i > 0 {
                     return Err(wrong_usage("FTS_MATCH_WORD() must be used as the first item in ORDER BY. A valid example: SELECT * FROM <TABLE> WHERE FTS_MATCH_WORD(...) ORDER BY FTS_MATCH_WORD(...) LIMIT .."));
                 }
@@ -455,7 +495,10 @@ fn reject_remaining(plan: &LogicalPlan) -> Result<(), PlanError> {
             }
         }
         LogicalPlan::Sort(p) => {
-            if p.by_items.iter().any(|item| contains_full_text_search_fn(&item.expr)) {
+            if p.by_items
+                .iter()
+                .any(|item| contains_full_text_search_fn(&item.expr))
+            {
                 return Err(wrong_usage("Currently 'FTS_MATCH_WORD()' in ORDER BY without a LIMIT clause is not supported, try specify a very large LIMIT as a workaround"));
             }
         }

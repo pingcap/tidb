@@ -18,9 +18,9 @@
 //! session. The mock-schema cases live in `tidb-executor`'s
 //! `casetest_mview_tests.rs`.
 
-use tidb_executor::mview::mv_refresh_observability::MvRefreshObservabilityExec as _;
 use super::refresh_operator::execute_refresh_operator;
 use super::*;
+use tidb_executor::mview::mv_refresh_observability::MvRefreshObservabilityExec as _;
 
 /// Go `oracle.ExtractPhysical`.
 const fn extract_physical(ts: u64) -> u64 {
@@ -43,7 +43,9 @@ fn begin_pessimistic_over_fast_view(tk: &mut Session, table: &str, view: &str) -
         &format!("create materialized view {view} (a, cnt) refresh fast as select a, count(1) from {table} group by a"),
         "begin pessimistic",
     ]);
-    let start_ts: u64 = single_value(tk, "select @@tidb_current_ts").parse().unwrap();
+    let start_ts: u64 = single_value(tk, "select @@tidb_current_ts")
+        .parse()
+        .unwrap();
     assert_ne!(start_ts, 0);
     start_ts
 }
@@ -71,22 +73,39 @@ fn unbounded_fast_implement(
 }
 
 fn registered_mlog_ids(tk: &mut Session) -> Vec<i64> {
-    vec![single_value(tk, "select mlog_id from mysql.tidb_mview_fast_refresh_source_info").parse().unwrap()]
+    vec![single_value(
+        tk,
+        "select mlog_id from mysql.tidb_mview_fast_refresh_source_info",
+    )
+    .parse()
+    .unwrap()]
 }
 
 /// Go `requireMLogCommitTSSelectionEstRows` over the statement's plan rows.
-fn require_m_log_commit_ts_selection_est_rows(rows: &[Vec<String>], commit_ts_info: &str, est_rows: &str) {
-    let row = rows.iter().find(|row| row.iter().skip(2).any(|cell| cell.contains(commit_ts_info))).unwrap_or_else(|| {
-        panic!("mlog commit-ts selection not found: commitTSInfo={commit_ts_info} rows={rows:?}")
-    });
+fn require_m_log_commit_ts_selection_est_rows(
+    rows: &[Vec<String>],
+    commit_ts_info: &str,
+    est_rows: &str,
+) {
+    let row = rows
+        .iter()
+        .find(|row| row.iter().skip(2).any(|cell| cell.contains(commit_ts_info)))
+        .unwrap_or_else(|| {
+            panic!(
+                "mlog commit-ts selection not found: commitTSInfo={commit_ts_info} rows={rows:?}"
+            )
+        });
     assert_eq!(est_rows, row[1], "{rows:?}");
 }
 
 #[test]
 fn test_explain_refresh_mv_fast_plan_uses_for_update_ts_for_unbounded_refresh() {
     let (_stack, _users, mut tk) = go_master_mview_stack();
-    let start_ts =
-        begin_pessimistic_over_fast_view(&mut tk, "t_mlog_commit_ts_for_update_est", "mv_mlog_commit_ts_for_update_est");
+    let start_ts = begin_pessimistic_over_fast_view(
+        &mut tk,
+        "t_mlog_commit_ts_for_update_est",
+        "mv_mlog_commit_ts_for_update_est",
+    );
     let start_physical = extract_physical(start_ts);
     let retained_lower_tso = compose_ts(start_physical - 10000);
     let last_success_tso = compose_ts(start_physical - 5000);
@@ -95,18 +114,28 @@ fn test_explain_refresh_mv_fast_plan_uses_for_update_ts_for_unbounded_refresh() 
     std::thread::sleep(std::time::Duration::from_millis(20));
     execute_refresh_operator(
         &mut tk,
-        unbounded_fast_implement("mv_mlog_commit_ts_for_update_est", last_success_tso, retained_lower_tso, registered),
+        unbounded_fast_implement(
+            "mv_mlog_commit_ts_for_update_est",
+            last_success_tso,
+            retained_lower_tso,
+            registered,
+        ),
     );
     // Go `txnMgr.GetStmtForUpdateTS()`: the statement's for-update TS.
     let retained_upper_tso = u64::try_from(tk.current_for_update_ts().value()).unwrap();
     let retained_upper_physical = extract_physical(retained_upper_tso);
-    assert!(retained_upper_physical > start_physical, "{retained_upper_physical} <= {start_physical}");
+    assert!(
+        retained_upper_physical > start_physical,
+        "{retained_upper_physical} <= {start_physical}"
+    );
     let expected_rows = format!(
         "{:.2}",
         10000.0 * (retained_upper_physical - (start_physical - 5000)) as f64
             / (retained_upper_physical - (start_physical - 10000)) as f64
     );
-    let rows = tk.last_statement_analyzed_plan_rows().expect("the statement's plan");
+    let rows = tk
+        .last_statement_analyzed_plan_rows()
+        .expect("the statement's plan");
     require_m_log_commit_ts_selection_est_rows(
         &rows,
         "test.$mlog$t_mlog_commit_ts_for_update_est._tidb_commit_ts",
@@ -118,8 +147,11 @@ fn test_explain_refresh_mv_fast_plan_uses_for_update_ts_for_unbounded_refresh() 
 #[test]
 fn test_explain_refresh_mv_fast_plan_obtains_for_update_ts_when_not_provided() {
     let (_stack, _users, mut tk) = go_master_mview_stack();
-    let start_ts =
-        begin_pessimistic_over_fast_view(&mut tk, "t_mlog_commit_ts_stmt_for_update", "mv_mlog_commit_ts_stmt_for_update");
+    let start_ts = begin_pessimistic_over_fast_view(
+        &mut tk,
+        "t_mlog_commit_ts_stmt_for_update",
+        "mv_mlog_commit_ts_stmt_for_update",
+    );
     let start_physical = extract_physical(start_ts);
     let retained_lower_tso = compose_ts(start_physical - 10000);
     let last_success_tso = compose_ts(start_physical - 5000);
@@ -127,7 +159,12 @@ fn test_explain_refresh_mv_fast_plan_obtains_for_update_ts_when_not_provided() {
 
     let (plan, _) = execute_refresh_operator(
         &mut tk,
-        unbounded_fast_implement("mv_mlog_commit_ts_stmt_for_update", last_success_tso, retained_lower_tso, registered),
+        unbounded_fast_implement(
+            "mv_mlog_commit_ts_stmt_for_update",
+            last_success_tso,
+            retained_lower_tso,
+            registered,
+        ),
     );
     assert_ne!(0, tk.current_for_update_ts().value());
     assert!(plan.starts_with("MViewDeltaMerge"), "{plan}");

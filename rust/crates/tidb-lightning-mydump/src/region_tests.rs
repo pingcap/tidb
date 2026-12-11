@@ -11,7 +11,12 @@ use crate::region::{allocate_engine_ids, split_large_csv, DataDivideConfig, Tabl
 use crate::{CsvConfig, CsvParser, FileInfo, MDTableMeta, Parser, SourceFileMeta, SourceType};
 
 /// Go `NewDataDivideConfig` with a zero `config.App` and Mydumper defaults.
-fn divide_config(store: Arc<dyn Storage>, columns: usize, csv: CsvConfig, max_region_size: i64) -> DataDivideConfig {
+fn divide_config(
+    store: Arc<dyn Storage>,
+    columns: usize,
+    csv: CsvConfig,
+    max_region_size: i64,
+) -> DataDivideConfig {
     DataDivideConfig {
         column_cnt: columns,
         engine_data_size: 0,
@@ -20,7 +25,11 @@ fn divide_config(store: Arc<dyn Storage>, columns: usize, csv: CsvConfig, max_re
         engine_concurrency: 0,
         batch_import_ratio: 0.0,
         store,
-        table_meta: MDTableMeta { db: "csv".into(), name: "t".into(), ..MDTableMeta::default() },
+        table_meta: MDTableMeta {
+            db: "csv".into(),
+            name: "t".into(),
+            ..MDTableMeta::default()
+        },
         skip_parquet_row_count: false,
         strict_format: true,
         data_character_set: String::new(),
@@ -43,7 +52,8 @@ fn header_csv() -> CsvConfig {
 
 fn file_in(dir: &std::path::Path, name: &str, content: &[u8]) -> (Arc<dyn Storage>, FileInfo) {
     std::fs::write(dir.join(name), content).unwrap();
-    let store: Arc<dyn Storage> = Arc::new(tidb_objstore::LocalStorage::new(dir.to_str().unwrap()).unwrap());
+    let store: Arc<dyn Storage> =
+        Arc::new(tidb_objstore::LocalStorage::new(dir.to_str().unwrap()).unwrap());
     let info = FileInfo {
         file_meta: SourceFileMeta {
             path: name.into(),
@@ -57,7 +67,10 @@ fn file_in(dir: &std::path::Path, name: &str, content: &[u8]) -> (Arc<dyn Storag
 }
 
 fn offsets(regions: &[TableRegion]) -> Vec<[i64; 2]> {
-    regions.iter().map(|r| [r.chunk.offset, r.chunk.end_offset]).collect()
+    regions
+        .iter()
+        .map(|r| [r.chunk.offset, r.chunk.end_offset])
+        .collect()
 }
 
 #[test]
@@ -70,24 +83,64 @@ fn test_allocate_engine_ids() {
         for r in &regions {
             *actual.entry(r.engine_id).or_insert(0usize) += 1;
         }
-        assert_eq!(actual, expected.iter().copied().collect::<BTreeMap<_, _>>(), "batch {batch} ratio {ratio}");
+        assert_eq!(
+            actual,
+            expected.iter().copied().collect::<BTreeMap<_, _>>(),
+            "batch {batch} ratio {ratio}"
+        );
     };
     check(1000.0, 0.5, 1000.0, &[(0, 700)]);
     check(200.0, 0.5, 1000.0, &[(0, 170), (1, 213), (2, 317)]);
     check(200.0, 0.6, 1000.0, &[(0, 160), (1, 208), (2, 332)]);
-    check(100.0, 0.5, 1000.0, &[(0, 93), (1, 105), (2, 122), (3, 153), (4, 227)]);
+    check(
+        100.0,
+        0.5,
+        1000.0,
+        &[(0, 93), (1, 105), (2, 122), (3, 153), (4, 227)],
+    );
     check(
         50.0,
         0.5,
         4.0,
-        &[(0, 50), (1, 59), (2, 73), (3, 110), (4, 50), (5, 50), (6, 50), (7, 50), (8, 50), (9, 50), (10, 50), (11, 50), (12, 8)],
+        &[
+            (0, 50),
+            (1, 59),
+            (2, 73),
+            (3, 110),
+            (4, 50),
+            (5, 50),
+            (6, 50),
+            (7, 50),
+            (8, 50),
+            (9, 50),
+            (10, 50),
+            (11, 50),
+            (12, 8),
+        ],
     );
-    check(100.0, 0.0, 1000.0, &[(0, 100), (1, 100), (2, 100), (3, 100), (4, 100), (5, 100), (6, 100)]);
+    check(
+        100.0,
+        0.0,
+        1000.0,
+        &[
+            (0, 100),
+            (1, 100),
+            (2, 100),
+            (3, 100),
+            (4, 100),
+            (5, 100),
+            (6, 100),
+        ],
+    );
 }
 
 #[test]
 fn test_split_large_file() {
-    let content = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/csv/split_large_file.csv")).unwrap();
+    let content = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/testdata/csv/split_large_file.csv"
+    ))
+    .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let (store, info) = file_in(dir.path(), "split_large_file.csv", &content);
     for (max, expected) in [
@@ -123,7 +176,11 @@ fn test_split_large_file_no_new_line_at_eof() {
 #[test]
 fn test_split_large_file_with_custom_terminator() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, info) = file_in(dir.path(), "test2.csv", b"5|+|abc\ndef\nghi|+|6|+|\n7|+|xyz|+|8|+|\n9|+||+|10");
+    let (store, info) = file_in(
+        dir.path(),
+        "test2.csv",
+        b"5|+|abc\ndef\nghi|+|6|+|\n7|+|xyz|+|8|+|\n9|+||+|10",
+    );
     let csv = CsvConfig {
         fields_terminated_by: b"|+|".to_vec(),
         lines_terminated_by: b"|+|\n".to_vec(),
@@ -149,13 +206,22 @@ fn test_split_large_file_seek_inside_crlf() {
     let dir = tempfile::tempdir().unwrap();
     let content = b"1\r\n2\r\n3\r\n4\r\n";
     let (store, info) = file_in(dir.path(), "test.csv", content);
-    let mut csv = CsvConfig { fields_terminated_by: b",".to_vec(), ..CsvConfig::default() };
+    let mut csv = CsvConfig {
+        fields_terminated_by: b",".to_vec(),
+        ..CsvConfig::default()
+    };
     let cfg = divide_config(store.clone(), 1, csv.clone(), 2);
     let (regions, _) = split_large_csv(&Context::background(), &cfg, &info, true).unwrap();
-    assert_eq!(offsets(&regions), [[0, 3], [3, 5], [5, 8], [8, 9], [9, 11], [11, 12]]);
+    assert_eq!(
+        offsets(&regions),
+        [[0, 3], [3, 5], [5, 8], [8, 9], [9, 11], [11, 12]]
+    );
     let pos_of_rows = |csv: &CsvConfig| {
-        let r = store.open(&Context::background(), "test.csv", None).unwrap();
-        let mut parser = CsvParser::new(csv, Box::new(crate::ParserReader(r)), 128, false, None).unwrap();
+        let r = store
+            .open(&Context::background(), "test.csv", None)
+            .unwrap();
+        let mut parser =
+            CsvParser::new(csv, Box::new(crate::ParserReader(r)), 128, false, None).unwrap();
         let mut pos = Vec::new();
         while parser.read_row().is_ok() {
             pos.push(parser.pos().0);
@@ -173,8 +239,14 @@ fn test_split_large_file_seek_inside_crlf() {
 #[test]
 fn test_compressed_make_source_file_region() {
     let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn Storage> = Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
-    let cfg = divide_config(store, 3, CsvConfig::default(), crate::region::MAX_REGION_SIZE);
+    let store: Arc<dyn Storage> =
+        Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
+    let cfg = divide_config(
+        store,
+        3,
+        CsvConfig::default(),
+        crate::region::MAX_REGION_SIZE,
+    );
     let info = FileInfo {
         file_meta: SourceFileMeta {
             path: "a.csv.gz".into(),
@@ -186,27 +258,49 @@ fn test_compressed_make_source_file_region() {
         },
         ..FileInfo::default()
     };
-    let (regions, sizes) = crate::region::make_source_file_region(&Context::background(), &cfg, &info).unwrap();
-    assert_eq!(regions[0].chunk.end_offset, crate::region::TABLE_FILE_SIZE_INF);
-    assert_eq!(regions[0].chunk.row_id_max, 300 * crate::region::COMPRESS_SIZE_FACTOR / 3);
+    let (regions, sizes) =
+        crate::region::make_source_file_region(&Context::background(), &cfg, &info).unwrap();
+    assert_eq!(
+        regions[0].chunk.end_offset,
+        crate::region::TABLE_FILE_SIZE_INF
+    );
+    assert_eq!(
+        regions[0].chunk.row_id_max,
+        300 * crate::region::COMPRESS_SIZE_FACTOR / 3
+    );
     assert_eq!(sizes, [300.0]);
 }
 
 #[test]
 fn test_make_table_regions_rebases_row_ids() {
     let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn Storage> = Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
-    let mut cfg = divide_config(store, 2, CsvConfig::default(), crate::region::MAX_REGION_SIZE);
+    let store: Arc<dyn Storage> =
+        Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
+    let mut cfg = divide_config(
+        store,
+        2,
+        CsvConfig::default(),
+        crate::region::MAX_REGION_SIZE,
+    );
     cfg.strict_format = false;
     for (name, size) in [("a.csv", 20), ("b.csv", 40)] {
         cfg.table_meta.data_files.push(FileInfo {
-            file_meta: SourceFileMeta { path: name.into(), r#type: SourceType::CSV, file_size: size, real_size: size, ..SourceFileMeta::default() },
+            file_meta: SourceFileMeta {
+                path: name.into(),
+                r#type: SourceType::CSV,
+                file_size: size,
+                real_size: size,
+                ..SourceFileMeta::default()
+            },
             ..FileInfo::default()
         });
     }
     let regions = crate::make_table_regions(&Context::background(), &cfg).unwrap();
     assert_eq!(
-        regions.iter().map(|r| (r.chunk.prev_row_id_max, r.chunk.row_id_max)).collect::<Vec<_>>(),
+        regions
+            .iter()
+            .map(|r| (r.chunk.prev_row_id_max, r.chunk.row_id_max))
+            .collect::<Vec<_>>(),
         [(0, 10), (10, 30)]
     );
 }
@@ -243,10 +337,15 @@ fn test_sample_file_compress_ratio() {
 #[test]
 fn test_parallel_process() {
     let inputs: Vec<i32> = (0..10).collect();
-    let out = crate::parallel_process(&Context::background(), &inputs, 4, |_, v| Ok(v * 2)).unwrap();
+    let out =
+        crate::parallel_process(&Context::background(), &inputs, 4, |_, v| Ok(v * 2)).unwrap();
     assert_eq!(out, (0..10).map(|v| v * 2).collect::<Vec<_>>());
     let err = crate::parallel_process(&Context::background(), &inputs, 4, |_, v| {
-        if *v == 5 { Err("bad".to_owned()) } else { Ok(*v) }
+        if *v == 5 {
+            Err("bad".to_owned())
+        } else {
+            Ok(*v)
+        }
     })
     .unwrap_err();
     assert_eq!(err, "bad");
@@ -260,8 +359,19 @@ fn parsers_stream_across_blocks() {
     for i in 0..500 {
         csv_data.extend_from_slice(format!("{i},\"quoted, value {i}\",tail\n").as_bytes());
     }
-    let config = CsvConfig { fields_terminated_by: b",".to_vec(), fields_enclosed_by: b"\"".to_vec(), ..CsvConfig::default() };
-    let mut parser = CsvParser::new(&config, Box::new(std::io::Cursor::new(csv_data)), 7, false, None).unwrap();
+    let config = CsvConfig {
+        fields_terminated_by: b",".to_vec(),
+        fields_enclosed_by: b"\"".to_vec(),
+        ..CsvConfig::default()
+    };
+    let mut parser = CsvParser::new(
+        &config,
+        Box::new(std::io::Cursor::new(csv_data)),
+        7,
+        false,
+        None,
+    )
+    .unwrap();
     let mut rows = 0;
     while let Ok(row) = parser.read_row() {
         assert_eq!(row.len(), 3);
@@ -291,14 +401,30 @@ fn parsers_stream_across_blocks() {
 #[test]
 fn test_parquet_file_region_row_count() {
     let dir = tempfile::tempdir().unwrap();
-    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/../tidb-dumpformat-parquetfile/testdata/parquet_go.jsonl");
-    let line = std::fs::read_to_string(src).unwrap().lines().find(|l| l.contains("\"row_groups\"")).unwrap().to_owned();
+    let src = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../tidb-dumpformat-parquetfile/testdata/parquet_go.jsonl"
+    );
+    let line = std::fs::read_to_string(src)
+        .unwrap()
+        .lines()
+        .find(|l| l.contains("\"row_groups\""))
+        .unwrap()
+        .to_owned();
     let rec: serde_json::Value = serde_json::from_str(&line).unwrap();
     use base64::Engine as _;
-    let data = base64::engine::general_purpose::STANDARD.decode(rec["file"].as_str().unwrap()).unwrap();
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(rec["file"].as_str().unwrap())
+        .unwrap();
     std::fs::write(dir.path().join("a.parquet"), &data).unwrap();
-    let store: Arc<dyn Storage> = Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
-    let mut cfg = divide_config(store, 2, CsvConfig::default(), crate::region::MAX_REGION_SIZE);
+    let store: Arc<dyn Storage> =
+        Arc::new(tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap());
+    let mut cfg = divide_config(
+        store,
+        2,
+        CsvConfig::default(),
+        crate::region::MAX_REGION_SIZE,
+    );
     cfg.table_meta.data_files.push(FileInfo {
         file_meta: SourceFileMeta {
             path: "a.parquet".into(),

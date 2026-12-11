@@ -15,9 +15,9 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-mod key_ranges_source;
 mod cop_scan_string_selection_source;
 mod dag_zone_contract;
+mod key_ranges_source;
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.
 tidb_planner_init::link!();

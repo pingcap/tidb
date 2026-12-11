@@ -27,7 +27,10 @@ use tidb_ast::{
 use crate::go_duration::format_go_duration;
 use crate::schema_state::SchemaState;
 use crate::serde_helpers::go_json_field_matches;
-use crate::setting_builder::{write_setting_integer_to_builder, write_setting_item_to_builder, write_setting_string_to_builder};
+use crate::setting_builder::{
+    write_setting_integer_to_builder, write_setting_item_to_builder,
+    write_setting_string_to_builder,
+};
 
 /// Go `unlimitedRURate`: the RU-rate sentinel meaning unlimited.
 pub(crate) const UNLIMITED_RU_RATE: u64 = i32::MAX as u64;

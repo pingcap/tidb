@@ -32,8 +32,8 @@ use tikv_client::retry::{RetryBackoffer, BO_REGION_MISS, BO_TIKV_RPC};
 use tikv_client::tikv::KvStore;
 use tikv_client::transaction::range_task::{RangeTaskHandler, Runner, TaskStat};
 
-use crate::region_map::{RegionMeta, RegionStore};
 use crate::driver::tikv_store::TikvStore;
+use crate::region_map::{RegionMeta, RegionStore};
 
 /// Go `helper.MaxBackoffTimeoutForMvccGet`.
 const MAX_BACKOFF_TIMEOUT_FOR_MVCC_GET: u64 = 5000;
@@ -79,34 +79,54 @@ impl<S: tikv_client::PdClient> TikvRegionStore<S> {
     /// Go `CodecPDClient` uses the store's transaction codec for PD keys.
     fn codec(&self) -> Result<Option<tikv_client::request::ApiV2Codec>, String> {
         match self.store.store().keyspace() {
-            tikv_client::request::Keyspace::Enable { keyspace_id } =>
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)
-                    .map(Some).map_err(|error| error.to_string()),
+            tikv_client::request::Keyspace::Enable { keyspace_id } => {
+                tikv_client::request::ApiV2Codec::new(
+                    tikv_client::request::KeyMode::Txn,
+                    keyspace_id,
+                )
+                .map(Some)
+                .map_err(|error| error.to_string())
+            }
             _ => Ok(None),
         }
     }
 
     /// Go `codecV2.EncodeKey` at the `CodecPDClient.GetRegion` boundary.
     fn encode_key(&self, key: &[u8]) -> Result<Vec<u8>, String> {
-        Ok(self.codec()?.map_or_else(|| key.to_vec(), |codec| codec.encode_key(key)))
+        Ok(self
+            .codec()?
+            .map_or_else(|| key.to_vec(), |codec| codec.encode_key(key)))
     }
 
     /// Go `codecV2.EncodeRange` at the PD and range-request boundary.
     fn encode_range(&self, start: &[u8], end: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
-        Ok(self.codec()?.map_or_else(|| (start.to_vec(), end.to_vec()), |codec| codec.encode_range(start, end)))
+        Ok(self.codec()?.map_or_else(
+            || (start.to_vec(), end.to_vec()),
+            |codec| codec.encode_range(start, end),
+        ))
     }
 
     /// Go `CodecPDClient.decodeRegionKeyInPlace`: clip to this keyspace and
     /// expose logical boundaries to TiDB while the native cache stays physical.
     fn decode_range(&self, start: &[u8], end: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
-        self.codec()?.map_or_else(|| Ok((start.to_vec(), end.to_vec())), |codec|
-            codec.decode_range(start, end).map_err(|error| error.to_string()))
+        self.codec()?.map_or_else(
+            || Ok((start.to_vec(), end.to_vec())),
+            |codec| {
+                codec
+                    .decode_range(start, end)
+                    .map_err(|error| error.to_string())
+            },
+        )
     }
 
     /// Go `CodecPDClient.decodeRegionKeyInPlace` for a PD region response.
-    fn decode_pd_region(&self, region: tikv_client::RegionWithLeader) -> Result<crate::region_map::PdRegion, String> {
+    fn decode_pd_region(
+        &self,
+        region: tikv_client::RegionWithLeader,
+    ) -> Result<crate::region_map::PdRegion, String> {
         let mut region = pd_region(region);
-        (region.start_key, region.end_key) = self.decode_range(&region.start_key, &region.end_key)?;
+        (region.start_key, region.end_key) =
+            self.decode_range(&region.start_key, &region.end_key)?;
         Ok(region)
     }
 
@@ -202,11 +222,21 @@ impl<S: tikv_client::PdClient> Clone for FlashbackToVersionHandler<S> {
 
 #[async_trait::async_trait]
 impl<S: tikv_client::PdClient> RangeTaskHandler for FlashbackToVersionHandler<S> {
-    async fn handle(&self, cancellation: Cancellation, range: (Vec<u8>, Vec<u8>)) -> (TaskStat, tikv_client::Result<()>) {
+    async fn handle(
+        &self,
+        cancellation: Cancellation,
+        range: (Vec<u8>, Vec<u8>),
+    ) -> (TaskStat, tikv_client::Result<()>) {
         let (stats, result) = match self.rpc {
             FlashbackRpc::Prepare => {
-                send_prepare_flashback_to_version_rpc(&cancellation, &self.store, self.flashback_ts, self.start_ts, range)
-                    .await
+                send_prepare_flashback_to_version_rpc(
+                    &cancellation,
+                    &self.store,
+                    self.flashback_ts,
+                    self.start_ts,
+                    range,
+                )
+                .await
             }
             FlashbackRpc::Flashback { commit_ts } => {
                 send_flashback_to_version_rpc(
@@ -263,7 +293,11 @@ async fn send_prepare_flashback_to_version_rpc<S: tikv_client::PdClient>(
         if !range_end_key.is_empty() && start_key >= range_end_key {
             break;
         }
-        let loc = match store.pd_client().region_for_key(&start_key.clone().into()).await {
+        let loc = match store
+            .pd_client()
+            .region_for_key(&start_key.clone().into())
+            .await
+        {
             Ok(loc) => loc,
             Err(error) => return (task_stat, Err(error)),
         };
@@ -290,16 +324,20 @@ async fn send_prepare_flashback_to_version_rpc<S: tikv_client::PdClient>(
                 .is_some_and(|val| val.bool())
             && bo.lock().await.errors_num() == 0
         {
-            sent = Err(tikv_client::Error::RegionError(Box::new(tikv_client::proto::errorpb::Error {
-                message: "stale epoch".to_owned(),
-                epoch_not_match: Some(tikv_client::proto::errorpb::EpochNotMatch::default()),
-                ..Default::default()
-            })));
+            sent = Err(tikv_client::Error::RegionError(Box::new(
+                tikv_client::proto::errorpb::Error {
+                    message: "stale epoch".to_owned(),
+                    epoch_not_match: Some(tikv_client::proto::errorpb::EpochNotMatch::default()),
+                    ..Default::default()
+                },
+            )));
         }
         let response = match sent {
             Ok(response) => response,
             Err(tikv_client::Error::RegionError(region_error)) => {
-                if let Err(error) = flashback_backoff(&bo, BO_REGION_MISS, format!("{region_error:?}")).await {
+                if let Err(error) =
+                    flashback_backoff(&bo, BO_REGION_MISS, format!("{region_error:?}")).await
+                {
                     return (task_stat, Err(error));
                 }
                 continue;
@@ -307,7 +345,10 @@ async fn send_prepare_flashback_to_version_rpc<S: tikv_client::PdClient>(
             Err(error) => return (task_stat, Err(error)),
         };
         if !response.error.is_empty() {
-            let reason = format!("unexpected prepare flashback to version err: {}", response.error);
+            let reason = format!(
+                "unexpected prepare flashback to version err: {}",
+                response.error
+            );
             if let Err(error) = flashback_backoff(&bo, BO_TIKV_RPC, reason).await {
                 return (task_stat, Err(error));
             }
@@ -341,7 +382,11 @@ async fn send_flashback_to_version_rpc<S: tikv_client::PdClient>(
         if !range_end_key.is_empty() && start_key >= range_end_key {
             break;
         }
-        let loc = match store.pd_client().region_for_key(&start_key.clone().into()).await {
+        let loc = match store
+            .pd_client()
+            .region_for_key(&start_key.clone().into())
+            .await
+        {
             Ok(loc) => loc,
             Err(error) => return (task_stat, Err(error)),
         };
@@ -372,13 +417,17 @@ async fn send_flashback_to_version_rpc<S: tikv_client::PdClient>(
                 }
             }
             Err(tikv_client::Error::RegionError(region_error)) => {
-                if let Err(error) = flashback_backoff(&bo, BO_REGION_MISS, format!("{region_error:?}")).await {
+                if let Err(error) =
+                    flashback_backoff(&bo, BO_REGION_MISS, format!("{region_error:?}")).await
+                {
                     return (task_stat, Err(error));
                 }
                 continue;
             }
             Err(error) => {
-                if error.to_string() != format!("region {} is not prepared for the flashback", loc.id()) {
+                if error.to_string()
+                    != format!("region {} is not prepared for the flashback", loc.id())
+                {
                     return (task_stat, Err(error));
                 }
             }
@@ -431,8 +480,12 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
 
     fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> Result<(), String> {
         let pd = self.store.store().pd_client();
-        self.block_on(tikv_client::PdClient::delete_keyspace_gc_barrier(pd, keyspace_id, barrier_id))
-            .map_err(|error| error.to_string())
+        self.block_on(tikv_client::PdClient::delete_keyspace_gc_barrier(
+            pd,
+            keyspace_id,
+            barrier_id,
+        ))
+        .map_err(|error| error.to_string())
     }
 
     fn wait_scatter_region_finish(&self, region_id: u64, backoff_ms: i64) -> Result<(), String> {
@@ -471,7 +524,8 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         for region in regions {
             let leader = region.leader.as_ref();
             let info = self.region_info(region.region.id)?;
-            let (start_key, end_key) = self.decode_range(&region.region.start_key, &region.region.end_key)?;
+            let (start_key, end_key) =
+                self.decode_range(&region.region.start_key, &region.region.end_key)?;
             metas.push(RegionMeta {
                 id: region.region.id,
                 peer_id: leader.map_or(0, |peer| peer.id),
@@ -509,7 +563,8 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
                     .await
             })
             .map_err(|error| error.to_string())?;
-        regions.into_iter()
+        regions
+            .into_iter()
             .map(|region| self.decode_range(&region.region.start_key, &region.region.end_key))
             .collect()
     }
@@ -559,10 +614,7 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
     ) -> Result<Vec<crate::region_map::PdRegion>, String> {
         let pd = self.store.store().pd_client();
         let (start_key, end_key) = self.encode_range(start, end)?;
-        let ranges = vec![tikv_client::proto::pdpb::KeyRange {
-            start_key,
-            end_key,
-        }];
+        let ranges = vec![tikv_client::proto::pdpb::KeyRange { start_key, end_key }];
         let options = tikv_client::RegionScanOptions {
             allow_follower_handle: true,
             ..Default::default()
@@ -570,10 +622,17 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         let regions = self
             .block_on(async move { pd.batch_scan_regions(ranges, 0, options).await })
             .map_err(|error| error.to_string())?;
-        regions.into_iter().map(|region| self.decode_pd_region(region)).collect()
+        regions
+            .into_iter()
+            .map(|region| self.decode_pd_region(region))
+            .collect()
     }
 
-    fn pd_scan_regions(&self, start: &[u8], end: &[u8]) -> Result<Vec<crate::region_map::PdRegion>, String> {
+    fn pd_scan_regions(
+        &self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Vec<crate::region_map::PdRegion>, String> {
         let pd = self.store.store().pd_client();
         let mut backoffer = tikv_client::retry::RetryBackoffer::new(
             tikv_client::async_util::Cancellation::default(),
@@ -582,9 +641,15 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         let (start, end) = self.encode_range(start, end)?;
         let (start, end) = (start.into(), end.into());
         let regions = self
-            .block_on(async move { pd.load_regions_in_key_range(start, end, &mut backoffer).await })
+            .block_on(async move {
+                pd.load_regions_in_key_range(start, end, &mut backoffer)
+                    .await
+            })
             .map_err(|error| error.to_string())?;
-        regions.into_iter().map(|region| self.decode_pd_region(region)).collect()
+        regions
+            .into_iter()
+            .map(|region| self.decode_pd_region(region))
+            .collect()
     }
 
     fn mvcc_get_by_key(&self, encoded_key: &[u8]) -> Result<kvrpcpb::MvccGetByKeyResponse, String> {
@@ -596,11 +661,20 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         start_ts: u64,
         start_key: &[u8],
         end_key: &[u8],
-    ) -> Result<Option<(Vec<u8>, u64, tikv_client::proto::kvrpcpb::MvccGetByKeyResponse)>, String> {
-        let backoffer = Arc::new(tokio::sync::Mutex::new(tikv_client::retry::RetryBackoffer::new(
-            tikv_client::async_util::Cancellation::default(),
-            5000,
-        )));
+    ) -> Result<
+        Option<(
+            Vec<u8>,
+            u64,
+            tikv_client::proto::kvrpcpb::MvccGetByKeyResponse,
+        )>,
+        String,
+    > {
+        let backoffer = Arc::new(tokio::sync::Mutex::new(
+            tikv_client::retry::RetryBackoffer::new(
+                tikv_client::async_util::Cancellation::default(),
+                5000,
+            ),
+        ));
         let pd = self.store.store().pd_client();
         let (mut start_key, end_key) = self.encode_range(start_key, end_key)?;
         loop {
@@ -612,8 +686,10 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             let mut request = tikv_client::transaction::lowering::new_mvcc_get_by_start_ts_request(
                 <tikv_client::Timestamp as tikv_client::TimestampExt>::from_version(start_ts),
             );
-            request.context.get_or_insert_with(Default::default).priority =
-                tikv_client::proto::kvrpcpb::CommandPri::Low as i32;
+            request
+                .context
+                .get_or_insert_with(Default::default)
+                .priority = tikv_client::proto::kvrpcpb::CommandPri::Low as i32;
             let sent = self.block_on(self.store.store().send_req(
                 Arc::clone(&backoffer),
                 request,
@@ -642,7 +718,11 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             }
             // Go's CodecPDClient clips the last region to an empty logical
             // end, even when the physical region ends at the next keyspace.
-            if self.decode_range(&cur_region.region.start_key, &cur_region.region.end_key)?.1.is_empty() {
+            if self
+                .decode_range(&cur_region.region.start_key, &cur_region.region.end_key)?
+                .1
+                .is_empty()
+            {
                 return Ok(None);
             }
             start_key = cur_region.region.end_key.clone();
@@ -694,7 +774,11 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             .map_err(|error| error.to_string())
     }
 
-    fn locate_key_range(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+    fn locate_key_range(
+        &self,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         let pd = self.store.store().pd_client();
         // Go `splitRawKeyRanges`' `tikv.NewBackofferWithVars(ctx, maxSleep,
         // nil)`: 20000ms, reduced to 500ms in test.
@@ -708,7 +792,8 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         let regions = self
             .block_on(async move { pd.locate_key_range(start, end, &mut backoffer).await })
             .map_err(|error| error.to_string())?;
-        regions.into_iter()
+        regions
+            .into_iter()
             .map(|region| self.decode_range(&region.region.start_key, &region.region.end_key))
             .collect()
     }
@@ -764,10 +849,12 @@ impl<S: tikv_client::PdClient + 'static> TikvRegionStore<S> {
         encoded_key: &[u8],
         start_ts: u64,
     ) -> Result<tikv_client::proto::kvrpcpb::MvccGetByKeyResponse, String> {
-        let backoffer = Arc::new(tokio::sync::Mutex::new(tikv_client::retry::RetryBackoffer::new(
-            tikv_client::async_util::Cancellation::default(),
-            MAX_BACKOFF_TIMEOUT_FOR_MVCC_GET,
-        )));
+        let backoffer = Arc::new(tokio::sync::Mutex::new(
+            tikv_client::retry::RetryBackoffer::new(
+                tikv_client::async_util::Cancellation::default(),
+                MAX_BACKOFF_TIMEOUT_FOR_MVCC_GET,
+            ),
+        ));
         let pd = self.store.store().pd_client();
         // Go `CodecPDClient` / `codecV2.EncodeRequest`: the physical key.
         let encoded_key = self.encode_key(encoded_key)?;
@@ -778,7 +865,9 @@ impl<S: tikv_client::PdClient + 'static> TikvRegionStore<S> {
             let key_location = self
                 .block_on(async move { located.region_for_key(&key.into()).await })
                 .map_err(|error| error.to_string())?;
-            let request = tikv_client::transaction::lowering::new_mvcc_get_by_key_request(encoded_key.to_vec().into());
+            let request = tikv_client::transaction::lowering::new_mvcc_get_by_key_request(
+                encoded_key.to_vec().into(),
+            );
             let sent = self.block_on(self.store.store().send_req(
                 Arc::clone(&backoffer),
                 request,
@@ -793,7 +882,10 @@ impl<S: tikv_client::PdClient + 'static> TikvRegionStore<S> {
                         backoffer
                             .lock()
                             .await
-                            .backoff(tikv_client::retry::BO_REGION_MISS, format!("{region_error:?}"))
+                            .backoff(
+                                tikv_client::retry::BO_REGION_MISS,
+                                format!("{region_error:?}"),
+                            )
                             .await
                     })
                     .map_err(|error| error.to_string())?;
@@ -807,31 +899,66 @@ impl<S: tikv_client::PdClient + 'static> TikvRegionStore<S> {
             if mvcc_resp.info.is_none() {
                 return Err("Invalid mvcc response result, the info field is nil".to_owned());
             }
-            if let Some(lock) = mvcc_resp.info.as_ref().and_then(|info| info.lock.as_ref()).filter(|_| start_ts > 0) {
-                let latest = self.block_on(self.store.store().get_oracle().get_low_resolution_timestamp(&tikv_client::oracle::OracleOption {
-                    txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.to_owned(),
-                })).map_err(|error| error.to_string())?;
+            if let Some(lock) = mvcc_resp
+                .info
+                .as_ref()
+                .and_then(|info| info.lock.as_ref())
+                .filter(|_| start_ts > 0)
+            {
+                let latest = self
+                    .block_on(
+                        self.store
+                            .store()
+                            .get_oracle()
+                            .get_low_resolution_timestamp(&tikv_client::oracle::OracleOption {
+                                txn_scope: tikv_client::oracle::GLOBAL_TXN_SCOPE.to_owned(),
+                            }),
+                    )
+                    .map_err(|error| error.to_string())?;
                 if start_ts > latest {
                     return Err(format!("Snapshot ts={start_ts} is larger than latest allocated ts={latest}, lock could not be resolved"));
                 }
                 let lock = kvrpcpb::LockInfo {
-                    key: encoded_key.to_vec(), primary_lock: lock.primary.clone(), lock_version: lock.start_ts,
-                    lock_ttl: lock.ttl, txn_size: lock.txn_size, lock_type: lock.r#type,
-                    use_async_commit: lock.use_async_commit, lock_for_update_ts: lock.for_update_ts,
+                    key: encoded_key.to_vec(),
+                    primary_lock: lock.primary.clone(),
+                    lock_version: lock.start_ts,
+                    lock_ttl: lock.ttl,
+                    txn_size: lock.txn_size,
+                    lock_type: lock.r#type,
+                    use_async_commit: lock.use_async_commit,
+                    lock_for_update_ts: lock.for_update_ts,
                     ..Default::default()
                 };
-                let result = self.block_on(self.store.store().resolve_locks_with_opts(&kvrpcpb::Context::default(), backoffer.clone(),
-                    tikv_client::txnkv::txnlock::ResolveLocksOptions { caller_start_ts: start_ts, locks: vec![lock], lite: true, for_read: false, ..Default::default() }
-                )).map_err(|error| error.to_string())?;
+                let result = self
+                    .block_on(self.store.store().resolve_locks_with_opts(
+                        &kvrpcpb::Context::default(),
+                        backoffer.clone(),
+                        tikv_client::txnkv::txnlock::ResolveLocksOptions {
+                            caller_start_ts: start_ts,
+                            locks: vec![lock],
+                            lite: true,
+                            for_read: false,
+                            ..Default::default()
+                        },
+                    ))
+                    .map_err(|error| error.to_string())?;
                 if result.ttl > 0 {
                     self.block_on(async {
-                        backoffer.lock().await.backoff_with_config_and_max_sleep(tikv_client::retry::BO_TXN_LOCK, Some(result.ttl as u64), "resolve lock fails".to_owned()).await
-                    }).map_err(|error| error.to_string())?;
+                        backoffer
+                            .lock()
+                            .await
+                            .backoff_with_config_and_max_sleep(
+                                tikv_client::retry::BO_TXN_LOCK,
+                                Some(result.ttl as u64),
+                                "resolve lock fails".to_owned(),
+                            )
+                            .await
+                    })
+                    .map_err(|error| error.to_string())?;
                 }
                 continue;
             }
             return Ok(mvcc_resp);
         }
     }
-
 }

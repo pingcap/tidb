@@ -43,7 +43,10 @@ impl RuntimeInfo {
     /// Go `Percent`.
     #[must_use]
     pub fn percent(&self) -> String {
-        if self.step == IMPORT_STEP_POST_PROCESS || self.step == STEP_INIT || self.step == IMPORT_STEP_QUERY {
+        if self.step == IMPORT_STEP_POST_PROCESS
+            || self.step == STEP_INIT
+            || self.step == IMPORT_STEP_QUERY
+        {
             return NOT_AVAILABLE.to_owned();
         }
         let mut percentage = 0.0;
@@ -95,15 +98,27 @@ impl RuntimeInfo {
         if self.is_conflict_step() {
             return format!("{} conflicts/s", self.speed);
         }
-        format!("{}/s", tidb_config_configtypes::bytes_size(self.speed as f64))
+        format!(
+            "{}/s",
+            tidb_config_configtypes::bytes_size(self.speed as f64)
+        )
     }
 }
 
 /// Go `FormatSecondAsTime`: `[N d ]HH:MM:SS`.
 #[must_use]
 pub fn format_second_as_time(sec: i64) -> String {
-    let day = if sec >= 24 * 3600 { format!("{} d ", sec / (24 * 3600)) } else { String::new() };
-    format!("{day}{:02}:{:02}:{:02}", (sec / 3600) % 24, (sec / 60) % 60, sec % 60)
+    let day = if sec >= 24 * 3600 {
+        format!("{} d ", sec / (24 * 3600))
+    } else {
+        String::new()
+    };
+    format!(
+        "{day}{:02}:{:02}:{:02}",
+        (sec / 3600) % 24,
+        (sec / 60) % 60,
+        sec % 60
+    )
 }
 
 /// Go `GetRuntimeInfoForJob`.
@@ -113,9 +128,15 @@ pub fn format_second_as_time(sec: i64) -> String {
 pub fn get_runtime_info_for_job(ctx: &Context, job_id: i64) -> Result<RuntimeInfo, Error> {
     let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     let mgr = tidb_dxf_storage::get_dxf_svc_task_mgr().map_err(|e| Arc::new(e) as Error)?;
-    let task = mgr.get_task_by_key_with_history(&ctx, &crate::job::task_key(job_id)).map_err(|e| Arc::new(e) as Error)?;
+    let task = mgr
+        .get_task_by_key_with_history(&ctx, &crate::job::task_key(job_id))
+        .map_err(|e| Arc::new(e) as Error)?;
     let meta = TaskMeta::from_json(&task.meta)?;
-    let mut ri = RuntimeInfo { status: task.base.state.clone(), step: task.base.step, ..RuntimeInfo::default() };
+    let mut ri = RuntimeInfo {
+        status: task.base.state.clone(),
+        step: task.base.step,
+        ..RuntimeInfo::default()
+    };
     if let Some(e) = &task.error {
         ri.error_msg = e.to_string();
         return Ok(ri);
@@ -137,7 +158,8 @@ pub fn get_runtime_info_for_job(ctx: &Context, job_id: i64) -> Result<RuntimeInf
     }
     if task.base.step == IMPORT_STEP_POST_PROCESS {
         ri.import_rows = meta.summary.imported_rows;
-    } else if task.base.step != IMPORT_STEP_WRITE_AND_INGEST && task.base.step != IMPORT_STEP_IMPORT {
+    } else if task.base.step != IMPORT_STEP_WRITE_AND_INGEST && task.base.step != IMPORT_STEP_IMPORT
+    {
         ri.import_rows = 0;
     }
     ri.total = match task.base.step {

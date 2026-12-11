@@ -18,7 +18,10 @@ use std::error::Error as StdError;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Weak};
 
-use tidb_dxf::{step_2_str, Modification, Step, Task, TaskBase, STEP_DONE, STEP_INIT, STEP_ONE, STEP_TWO, TASK_TYPE_EXAMPLE};
+use tidb_dxf::{
+    step_2_str, Modification, Step, Task, TaskBase, STEP_DONE, STEP_INIT, STEP_ONE, STEP_TWO,
+    TASK_TYPE_EXAMPLE,
+};
 use tidb_dxf_scheduler::{BaseScheduler, CleanUpRoutine, Error, Extension, Param, Scheduler};
 use tidb_dxf_storage::TaskHandle;
 use tidb_gocontext::Context;
@@ -69,10 +72,16 @@ impl StdError for Annotated {
 
 impl Scheduler for SchedulerImpl {
     fn init(&self) -> Result<(), Error> {
-        let task_meta: TaskMeta = serde_json::from_slice(&self.base.get_task().meta)
-            .map_err(|cause| Arc::new(Annotated { message: "unmarshal task meta failed", cause }) as Error)?;
+        let task_meta: TaskMeta =
+            serde_json::from_slice(&self.base.get_task().meta).map_err(|cause| {
+                Arc::new(Annotated {
+                    message: "unmarshal task meta failed",
+                    cause,
+                }) as Error
+            })?;
 
-        self.subtask_count.store(task_meta.subtask_count, Ordering::SeqCst);
+        self.subtask_count
+            .store(task_meta.subtask_count, Ordering::SeqCst);
 
         self.base.set_extension(self.this.clone());
         self.base.init()
@@ -102,12 +111,18 @@ impl Extension for SchedulerImpl {
         next_step: Step,
     ) -> Result<Vec<Vec<u8>>, Error> {
         if next_step != STEP_ONE && next_step != STEP_TWO {
-            panic!("unexpected nextStep: {}", step_2_str(&TASK_TYPE_EXAMPLE, next_step));
+            panic!(
+                "unexpected nextStep: {}",
+                step_2_str(&TASK_TYPE_EXAMPLE, next_step)
+            );
         }
         (0..self.subtask_count.load(Ordering::SeqCst))
             .map(|i| {
                 serde_json::to_vec(&SubtaskMeta {
-                    message: format!("subtask {i} of step {}", step_2_str(&task.base.tp, next_step)),
+                    message: format!(
+                        "subtask {i} of step {}",
+                        step_2_str(&task.base.tp, next_step)
+                    ),
                 })
                 .map_err(|err| Arc::new(err) as Error)
             })
@@ -146,7 +161,9 @@ impl Extension for SchedulerImpl {
     /// the embedded `Extension`, which is the scheduler itself, would call
     /// itself without end. The example's meta is never modified.
     fn modify_meta(&self, _: &[u8], _: &[Modification]) -> Result<Vec<u8>, Error> {
-        Err(Arc::new(std::io::Error::other("the example task's meta cannot be modified")))
+        Err(Arc::new(std::io::Error::other(
+            "the example task's meta cannot be modified",
+        )))
     }
 }
 
@@ -155,7 +172,10 @@ pub struct PostCleanupImpl;
 
 impl CleanUpRoutine for PostCleanupImpl {
     fn clean_up(&self, _: &Context, task: &mut Task) -> Result<(), Error> {
-        tidb_logutil::bg_logger().info("clean up task", &[Field::new("taskID", Value::I64(task.base.id))]);
+        tidb_logutil::bg_logger().info(
+            "clean up task",
+            &[Field::new("taskID", Value::I64(task.base.id))],
+        );
         Ok(())
     }
 }

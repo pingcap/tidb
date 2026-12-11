@@ -22,7 +22,9 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
-use tidb_execdetails::exec_details::{get_ia_remote_read_segment_stats, CopTasksSummary, ExecDetails};
+use tidb_execdetails::exec_details::{
+    get_ia_remote_read_segment_stats, CopTasksSummary, ExecDetails,
+};
 use tidb_kvcache::{CacheKey, InvalidCapacity, SimpleLruCache};
 use tidb_plancodec::{BINARY_PLAN_DISCARDED_ENCODED, PLAN_DISCARDED_ENCODED};
 use tidb_ppcpuusage::CpuUsages;
@@ -1542,7 +1544,10 @@ impl StmtSummaryByDigestMap {
 
     /// Go `newStmtSummaryByDigestMap` with the two narrowed collaborators
     /// injected.
-    pub fn new_stmt_summary_by_digest_map(evicted: Box<dyn EvictedSink>, metrics: Box<dyn WindowMetricsSink>) -> Self {
+    pub fn new_stmt_summary_by_digest_map(
+        evicted: Box<dyn EvictedSink>,
+        metrics: Box<dyn WindowMetricsSink>,
+    ) -> Self {
         // This initializes the map with "compiled defaults" (which are
         // regrettably duplicated from sessionctx/variable/tidb_vars.go).
         // Unfortunately we need to do this to avoid circular dependencies, but
@@ -1592,10 +1597,14 @@ impl StmtSummaryByDigestMap {
         // All times are counted in seconds.
         let mut now = unix_now();
         // Go: the failpoint's string is a Unix timestamp.
-        if let Some(unix_time) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/util/stmtsummary/mockTimeForStatementsSummary")
-            .and_then(|value| value.as_string())
+        if let Some(unix_time) = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/util/stmtsummary/mockTimeForStatementsSummary",
+        )
+        .and_then(|value| value.as_string())
         {
-            now = unix_time.parse().unwrap_or_else(|error: std::num::ParseIntError| panic!("{error}"));
+            now = unix_time
+                .parse()
+                .unwrap_or_else(|error: std::num::ParseIntError| panic!("{error}"));
         }
 
         let interval_seconds = self.refresh_interval();
@@ -1727,11 +1736,12 @@ impl StmtSummaryByDigestMap {
             let Some(summary) = inner.summary_map.get(&*key).map(Arc::clone) else {
                 return false;
             };
-            if !summary
-                .lock()
-                .unwrap()
-                .try_add_fast(fast, begin_time, interval_seconds, history_size)
-            {
+            if !summary.lock().unwrap().try_add_fast(
+                fast,
+                begin_time,
+                interval_seconds,
+                history_size,
+            ) {
                 return false;
             }
             self.update_metrics_locked(&inner);
@@ -2048,7 +2058,6 @@ pub fn convert_empty_to_nil(str: &str) -> Option<&str> {
 #[cfg(test)]
 #[path = "statement_summary_tests.rs"]
 pub(crate) mod tests;
-
 
 #[cfg(test)]
 mod fast_update_tests {

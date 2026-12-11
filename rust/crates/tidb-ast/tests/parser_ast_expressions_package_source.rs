@@ -20,7 +20,10 @@
 //! so each case constructs the typed AST state Go's parser would produce and
 //! asserts the same restored text through [`Expr::restore`].
 
-use tidb_ast::{BinaryOp, Expr, IsTarget, MatchModifier, NodeBox, QueryStmt, SelectField, SelectStatementKind, SelectStmt, Stmt, SysVarScope, UnaryOp};
+use tidb_ast::{
+    BinaryOp, Expr, IsTarget, MatchModifier, NodeBox, QueryStmt, SelectField, SelectStatementKind,
+    SelectStmt, Stmt, SysVarScope, UnaryOp,
+};
 use tidb_parser_format::RestoreFlags;
 
 fn column(path: &[&str]) -> Expr {
@@ -105,7 +108,10 @@ impl tidb_ast::Visitor for MarkCounter {
 
 impl MarkCounter {
     fn counts_of(&self, name: &str) -> usize {
-        self.visited.iter().filter(|visited| *visited == name).count()
+        self.visited
+            .iter()
+            .filter(|visited| *visited == name)
+            .count()
     }
 }
 
@@ -287,8 +293,9 @@ fn expresions_visitor_cover() {
 /// `pkg/parser/ast/expressions_test.go::TestUnaryOperationExprRestore`.
 #[test]
 fn unary_operation_expr_restore() {
-    let double_unary =
-        |outer: UnaryOp, inner: UnaryOp| Expr::Unary(outer, Box::new(Expr::Unary(inner, Box::new(int("1")))));
+    let double_unary = |outer: UnaryOp, inner: UnaryOp| {
+        Expr::Unary(outer, Box::new(Expr::Unary(inner, Box::new(int("1")))))
+    };
     let cases: Vec<(Expr, &str)> = vec![
         (double_unary(UnaryOp::Plus, UnaryOp::Plus), "++1"),
         (double_unary(UnaryOp::Minus, UnaryOp::Minus), "--1"),
@@ -299,7 +306,10 @@ fn unary_operation_expr_restore() {
             "NOT TRUE",
         ),
         (Expr::Unary(UnaryOp::BitNeg, Box::new(int("3"))), "~3"),
-        (Expr::Unary(UnaryOp::Not, Box::new(Expr::Bool(true))), "!TRUE"),
+        (
+            Expr::Unary(UnaryOp::Not, Box::new(Expr::Bool(true))),
+            "!TRUE",
+        ),
     ];
     for (expr, want) in cases {
         assert_eq!(expr.restore(), want);
@@ -364,7 +374,12 @@ fn between_expr_restore() {
     let cases: [(Expr, Expr, bool, &str); 5] = [
         (int("1"), int("2"), false, "`b` BETWEEN 1 AND 2"),
         (int("1"), int("2"), true, "`b` NOT BETWEEN 1 AND 2"),
-        (column(&["a"]), column(&["b"]), false, "`b` BETWEEN `a` AND `b`"),
+        (
+            column(&["a"]),
+            column(&["b"]),
+            false,
+            "`b` BETWEEN `a` AND `b`",
+        ),
         (
             string(""),
             string("b"),
@@ -406,7 +421,8 @@ fn generated_column_restore_uses_lowercase_keywords() {
         when_clauses: vec![(condition, value)],
         else_clause: Some(Box::new(int("0"))),
     };
-    let flags = RestoreFlags::KEYWORD_LOWERCASE | RestoreFlags::WITHOUT_TABLE_NAME
+    let flags = RestoreFlags::KEYWORD_LOWERCASE
+        | RestoreFlags::WITHOUT_TABLE_NAME
         | RestoreFlags::NAME_BACK_QUOTES;
     assert_eq!(
         expr.restore_with_flags(flags),
@@ -418,7 +434,12 @@ fn generated_column_restore_uses_lowercase_keywords() {
 #[test]
 fn case_expr() {
     let cases: [(Option<Expr>, Vec<(Expr, Expr)>, Option<Expr>, &str); 5] = [
-        (None, vec![(int("1"), int("2"))], None, "CASE WHEN 1 THEN 2 END"),
+        (
+            None,
+            vec![(int("1"), int("2"))],
+            None,
+            "CASE WHEN 1 THEN 2 END",
+        ),
         (
             None,
             vec![(int("1"), string("a")), (int("2"), string("b"))],
@@ -471,7 +492,12 @@ fn binary_operation_expr() {
         (BinaryOp::Eq, column(&["a"]), int("1"), "`a`=1"),
         (BinaryOp::Mod, column(&["a"]), int("2"), "`a`%2"),
         (BinaryOp::IntDiv, column(&["a"]), int("2"), "`a` DIV 2"),
-        (BinaryOp::LogicAnd, Expr::Bool(true), Expr::Bool(true), "TRUE AND TRUE"),
+        (
+            BinaryOp::LogicAnd,
+            Expr::Bool(true),
+            Expr::Bool(true),
+            "TRUE AND TRUE",
+        ),
         (
             BinaryOp::LogicOr,
             Expr::Bool(false),
@@ -536,7 +562,11 @@ fn parentheses_expr() {
     let precedence = Expr::Binary(
         BinaryOp::Plus,
         Box::new(int("1")),
-        Box::new(Expr::Binary(BinaryOp::Mul, Box::new(int("2")), Box::new(int("3")))),
+        Box::new(Expr::Binary(
+            BinaryOp::Mul,
+            Box::new(int("2")),
+            Box::new(int("3")),
+        )),
     );
     assert_eq!(precedence.restore(), "1+2*3");
 }
@@ -588,9 +618,24 @@ fn default_expr() {
 #[test]
 fn pattern_in_expr_restore() {
     let in_cases: [(Expr, Vec<Expr>, bool, &str); 3] = [
-        (string("a"), vec![string("b")], false, "_UTF8MB4'a' IN (_UTF8MB4'b')"),
-        (int("2"), vec![int("0"), int("3"), int("7")], false, "2 IN (0,3,7)"),
-        (int("2"), vec![int("0"), int("3"), int("7")], true, "2 NOT IN (0,3,7)"),
+        (
+            string("a"),
+            vec![string("b")],
+            false,
+            "_UTF8MB4'a' IN (_UTF8MB4'b')",
+        ),
+        (
+            int("2"),
+            vec![int("0"), int("3"), int("7")],
+            false,
+            "2 IN (0,3,7)",
+        ),
+        (
+            int("2"),
+            vec![int("0"), int("3"), int("7")],
+            true,
+            "2 NOT IN (0,3,7)",
+        ),
     ];
     for (expr, list, not, want) in in_cases {
         let restored = Expr::In {
@@ -715,19 +760,21 @@ fn max_value_expr_restore() {
         AddPartitionSpec, AlterPartitionAction, AlterTableAction, AlterTableStmt, DdlStmt,
         PartitionDefinition, PartitionDefinitionClause, PartitionValue,
     };
-    let stmt = Stmt::Ddl(NodeBox::new(DdlStmt::AlterTable(Box::new(AlterTableStmt {
-        name: vec!["posts".to_string()],
-        actions: vec![AlterTableAction::Partition(AlterPartitionAction::Add {
-            if_not_exists: false,
-            no_write_to_binlog: false,
-            spec: AddPartitionSpec::Definitions(vec![PartitionDefinition {
-                name: "p1".to_string(),
-                clause: PartitionDefinitionClause::LessThan(vec![PartitionValue::MaxValue]),
-                options: Vec::new(),
-                sub_partitions: Vec::new(),
-            }]),
-        })],
-    }))));
+    let stmt = Stmt::Ddl(NodeBox::new(DdlStmt::AlterTable(Box::new(
+        AlterTableStmt {
+            name: vec!["posts".to_string()],
+            actions: vec![AlterTableAction::Partition(AlterPartitionAction::Add {
+                if_not_exists: false,
+                no_write_to_binlog: false,
+                spec: AddPartitionSpec::Definitions(vec![PartitionDefinition {
+                    name: "p1".to_string(),
+                    clause: PartitionDefinitionClause::LessThan(vec![PartitionValue::MaxValue]),
+                    options: Vec::new(),
+                    sub_partitions: Vec::new(),
+                }]),
+            })],
+        },
+    ))));
     assert_eq!(
         stmt.restore(),
         "ALTER TABLE `posts` ADD PARTITION (PARTITION `p1` VALUES LESS THAN (MAXVALUE))"
@@ -792,11 +839,7 @@ fn variable_expr() {
             "@`a`:=1",
         ),
         (
-            Expr::Binary(
-                BinaryOp::Eq,
-                Box::new(user_var("a`b")),
-                Box::new(int("4")),
-            ),
+            Expr::Binary(BinaryOp::Eq, Box::new(user_var("a`b")), Box::new(int("4"))),
             "@`a``b`=4",
         ),
         (
@@ -819,10 +862,7 @@ fn variable_expr() {
             ),
             "@@GLOBAL.`b`=_UTF8MB4'foo'",
         ),
-        (
-            sys_var(Some(SysVarScope::Session), "c"),
-            "@@SESSION.`c`",
-        ),
+        (sys_var(Some(SysVarScope::Session), "c"), "@@SESSION.`c`"),
         (
             sys_var(Some(SysVarScope::Session), "abc"),
             "@@SESSION.`abc`",
@@ -882,7 +922,8 @@ fn match_against_expr() {
             against: Box::new(string("search")),
             modifier: MatchModifier::None,
         };
-        let id_predicate = Expr::Binary(BinaryOp::Eq, Box::new(column(&["id"])), Box::new(int("1")));
+        let id_predicate =
+            Expr::Binary(BinaryOp::Eq, Box::new(column(&["id"])), Box::new(int("1")));
         let where_expr = Expr::Binary(op, Box::new(match_expr), Box::new(id_predicate));
         let want = format!("MATCH (`content`) AGAINST (_UTF8MB4'search') {joiner} `id`=1");
         assert_eq!(where_expr.restore(), want);

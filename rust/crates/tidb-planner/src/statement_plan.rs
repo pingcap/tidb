@@ -30,8 +30,8 @@ use tidb_sessionctx::StmtContext;
 
 use crate::catalog_ctx::PlannerCatalogContext as _;
 use crate::optimize::{
-    BuildVisits, BuilderParts, DiscardedSubquery, QueryBuild, ScalarSubqueryEvalCtx,
-    ScalarSubqueryRegistry, driver_error_to_plan, subquery_output_width,
+    driver_error_to_plan, subquery_output_width, BuildVisits, BuilderParts, DiscardedSubquery,
+    QueryBuild, ScalarSubqueryEvalCtx, ScalarSubqueryRegistry,
 };
 use crate::optimizer::{optimize_built_logical, physical_plan_for_logical};
 use crate::plan_builder::PlanBuilder;
@@ -87,7 +87,11 @@ pub fn planner_physical_query(
         use_plan_cache,
         &plan_ids,
         &column_ids,
-        if use_plan_cache { BuildVisits::Cached } else { BuildVisits::Discard },
+        if use_plan_cache {
+            BuildVisits::Cached
+        } else {
+            BuildVisits::Discard
+        },
         QueryBuild::Statement,
     )
 }
@@ -812,7 +816,10 @@ pub fn insert_plan(
         ctx.set_block_as_names(builder.statement_block_as_names());
         Ok((
             built,
-            (std::mem::take(&mut builder.visit_info), std::mem::take(&mut builder.table_mode_check_tables)),
+            (
+                std::mem::take(&mut builder.visit_info),
+                std::mem::take(&mut builder.table_mode_check_tables),
+            ),
         ))
     })?;
     let (visits, table_mode_check_tables) = visits;

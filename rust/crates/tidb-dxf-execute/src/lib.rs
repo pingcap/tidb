@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/dxf/framework/taskexecutor/execute`: what a task type implements
 //! to run the subtasks of a step (`StepExecutor`), and the summary of a
 //! running subtask the framework stores in the subtask table.
@@ -29,8 +28,8 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use tidb_dxf::{Step, StepResource, Subtask, Task};
 use tidb_dxf_metering::Recorder;
-use tidb_objstore_recording::Requests;
 use tidb_gocontext::Context;
+use tidb_objstore_recording::Requests;
 
 /// A step executor's error.
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -117,11 +116,16 @@ mod go_time_json {
         }
     }
 
-    pub(crate) fn serialize<S: Serializer>(time: &DateTime<FixedOffset>, serializer: S) -> Result<S::Ok, S::Error> {
+    pub(crate) fn serialize<S: Serializer>(
+        time: &DateTime<FixedOffset>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&format(time))
     }
 
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DateTime<FixedOffset>, D::Error> {
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<DateTime<FixedOffset>, D::Error> {
         let text = String::deserialize(deserializer)?;
         DateTime::parse_from_rfc3339(&text).map_err(serde::de::Error::custom)
     }
@@ -183,7 +187,10 @@ struct SubtaskSummaryJson {
 }
 
 impl Serialize for SubtaskSummary {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         SubtaskSummaryJson {
             row_cnt: self.row_cnt.load(Ordering::SeqCst),
             processed: self.processed.load(Ordering::SeqCst),
@@ -197,7 +204,9 @@ impl Serialize for SubtaskSummary {
 }
 
 impl<'de> Deserialize<'de> for SubtaskSummary {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
         let json = SubtaskSummaryJson::deserialize(deserializer)?;
         Ok(Self {
             row_cnt: AtomicI64::new(json.row_cnt),
@@ -212,13 +221,17 @@ impl<'de> Deserialize<'de> for SubtaskSummary {
 
 impl SubtaskSummary {
     fn progresses(&self) -> std::sync::MutexGuard<'_, Vec<Progress>> {
-        self.progresses.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.progresses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `MergeObjStoreRequests`.
     pub fn merge_obj_store_requests(&self, reqs: &Requests) {
-        self.get_req_cnt.fetch_add(reqs.get.load(Ordering::SeqCst), Ordering::SeqCst);
-        self.put_req_cnt.fetch_add(reqs.put.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.get_req_cnt
+            .fetch_add(reqs.get.load(Ordering::SeqCst), Ordering::SeqCst);
+        self.put_req_cnt
+            .fetch_add(reqs.put.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
     /// Go `Update`: stores the latest progress, keeping the last five.
@@ -238,14 +251,20 @@ impl SubtaskSummary {
     /// Go `GetSpeedInTimeRange`: the processed units per second within the
     /// `duration` ending at `end_time`, interpolating the stored points.
     #[must_use]
-    pub fn get_speed_in_time_range(&self, end_time: DateTime<FixedOffset>, duration: Duration) -> i64 {
+    pub fn get_speed_in_time_range(
+        &self,
+        end_time: DateTime<FixedOffset>,
+        duration: Duration,
+    ) -> i64 {
         let progresses = self.progresses();
         if progresses.len() < 2 {
             return 0;
         }
         let duration = chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX);
         let start_time = end_time - duration;
-        if end_time < progresses[0].update_time || start_time > progresses[progresses.len() - 1].update_time {
+        if end_time < progresses[0].update_time
+            || start_time > progresses[progresses.len() - 1].update_time
+        {
             return 0;
         }
         let nanos = |delta: chrono::Duration| delta.num_nanoseconds().unwrap_or(i64::MAX) as f64;
@@ -259,9 +278,18 @@ impl SubtaskSummary {
                 total_processed += range_processed;
                 continue;
             }
-            let i_start = if start_time > range_start { start_time } else { range_start };
-            let i_end = if end_time < range_end { end_time } else { range_end };
-            total_processed += range_processed * nanos(i_end - i_start) / nanos(range_end - range_start);
+            let i_start = if start_time > range_start {
+                start_time
+            } else {
+                range_start
+            };
+            let i_end = if end_time < range_end {
+                end_time
+            } else {
+                range_end
+            };
+            total_processed +=
+                range_processed * nanos(i_end - i_start) / nanos(range_end - range_start);
         }
         (total_processed / (nanos(duration) / 1e9)) as i64
     }
@@ -269,7 +297,11 @@ impl SubtaskSummary {
     /// Go `UpdateTime`: the last progress's time, Go's zero time when none.
     #[must_use]
     pub fn update_time(&self) -> DateTime<FixedOffset> {
-        self.progresses().last().map_or_else(DateTime::<FixedOffset>::default, |progress| progress.update_time)
+        self.progresses()
+            .last()
+            .map_or_else(DateTime::<FixedOffset>::default, |progress| {
+                progress.update_time
+            })
     }
 
     /// Go `Reset`: zeroes the summary, clears its history, and stores one
@@ -320,14 +352,16 @@ impl Collector for TestCollector {
     }
 
     fn processed(&self, processed_units: i64, rows: i64) {
-        self.processed_cnt.fetch_add(processed_units, Ordering::SeqCst);
+        self.processed_cnt
+            .fetch_add(processed_units, Ordering::SeqCst);
         self.rows.fetch_add(rows, Ordering::SeqCst);
     }
 }
 
 /// Go's `func(context.Context, int64, any) error` checkpoint updater: the
 /// subtask id and its checkpoint, as JSON.
-pub type UpdateCheckpointFunc = Arc<dyn Fn(&Context, i64, &serde_json::Value) -> Result<()> + Send + Sync>;
+pub type UpdateCheckpointFunc =
+    Arc<dyn Fn(&Context, i64, &serde_json::Value) -> Result<()> + Send + Sync>;
 
 /// Go's `func(context.Context, int64) (string, error)` checkpoint reader.
 pub type GetCheckpointFunc = Arc<dyn Fn(&Context, i64) -> Result<String> + Send + Sync>;
@@ -384,7 +418,10 @@ pub trait StepExecFrameworkInfo {
 
     /// Go `GetCheckpointUpdateFunc`.
     fn get_checkpoint_update_func(&self) -> Option<UpdateCheckpointFunc> {
-        self.framework_info_slot().get().update_checkpoint_func.clone()
+        self.framework_info_slot()
+            .get()
+            .update_checkpoint_func
+            .clone()
     }
 
     /// Go `GetCheckpointFunc`.
@@ -430,7 +467,11 @@ pub fn set_framework_info(
     };
     // Go sets the field on every call: a step executor the task executor
     // creates again gets the new step and resource.
-    *exec.framework_info_slot().0.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(info));
+    *exec
+        .framework_info_slot()
+        .0
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(info));
 }
 
 #[cfg(test)]
@@ -439,7 +480,10 @@ mod tests {
     use chrono::TimeZone;
 
     fn unix(seconds: i64, nanos: u32) -> DateTime<FixedOffset> {
-        chrono::Utc.timestamp_opt(seconds, nanos).unwrap().fixed_offset()
+        chrono::Utc
+            .timestamp_opt(seconds, nanos)
+            .unwrap()
+            .fixed_offset()
     }
 
     /// Go `TestSubtaskSummaryGetSpeed`.
@@ -457,18 +501,64 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         let cases: [(&str, Vec<Progress>, DateTime<FixedOffset>, Duration, i64); 7] = [
-            ("insufficient data points", points(1000, &[100]), unix(1010, 0), Duration::from_secs(10), 0),
-            ("no overlap with data range", points(1000, &[0, 100]), unix(1010, 0), Duration::from_secs(1), 0),
-            ("partial time range overlap", points(1000, &[0, 50, 100, 150]), unix(1002, 500_000_000), Duration::from_secs(1), 50),
-            ("partial time range overlap", points(1000, &[0, 30, 60, 90]), unix(1004, 0), Duration::from_millis(1500), 10),
-            ("multiple overlapping", points(1000, &[0, 60, 120, 180, 240]), unix(1004, 500_000_000), Duration::from_secs(2), 45),
-            ("exact match the range", points(1000, &[0, 60, 120, 180, 240]), unix(1004, 0), Duration::from_secs(4), 60),
-            ("whole range", points(1001, &[0, 60, 120, 180, 240]), unix(1006, 500_000_000), Duration::from_secs(6), 40),
+            (
+                "insufficient data points",
+                points(1000, &[100]),
+                unix(1010, 0),
+                Duration::from_secs(10),
+                0,
+            ),
+            (
+                "no overlap with data range",
+                points(1000, &[0, 100]),
+                unix(1010, 0),
+                Duration::from_secs(1),
+                0,
+            ),
+            (
+                "partial time range overlap",
+                points(1000, &[0, 50, 100, 150]),
+                unix(1002, 500_000_000),
+                Duration::from_secs(1),
+                50,
+            ),
+            (
+                "partial time range overlap",
+                points(1000, &[0, 30, 60, 90]),
+                unix(1004, 0),
+                Duration::from_millis(1500),
+                10,
+            ),
+            (
+                "multiple overlapping",
+                points(1000, &[0, 60, 120, 180, 240]),
+                unix(1004, 500_000_000),
+                Duration::from_secs(2),
+                45,
+            ),
+            (
+                "exact match the range",
+                points(1000, &[0, 60, 120, 180, 240]),
+                unix(1004, 0),
+                Duration::from_secs(4),
+                60,
+            ),
+            (
+                "whole range",
+                points(1001, &[0, 60, 120, 180, 240]),
+                unix(1006, 500_000_000),
+                Duration::from_secs(6),
+                40,
+            ),
         ];
         for (name, progresses, end_time, duration, expected) in cases {
             let summary = SubtaskSummary::default();
             *summary.progresses() = progresses;
-            assert_eq!(expected, summary.get_speed_in_time_range(end_time, duration), "{name}");
+            assert_eq!(
+                expected,
+                summary.get_speed_in_time_range(end_time, duration),
+                "{name}"
+            );
         }
     }
 
@@ -482,12 +572,17 @@ mod tests {
             serde_json::to_string(&summary).unwrap(),
             r#"{"row_count":3,"bytes":0,"read_bytes":0,"get_request_count":0,"put_request_count":0}"#
         );
-        summary.progresses().push(Progress { processed: 5, update_time: unix(1000, 500_000_000), ..Progress::default() });
+        summary.progresses().push(Progress {
+            processed: 5,
+            update_time: unix(1000, 500_000_000),
+            ..Progress::default()
+        });
         assert_eq!(
             serde_json::to_string(&summary).unwrap(),
             r#"{"row_count":3,"bytes":0,"read_bytes":0,"get_request_count":0,"put_request_count":0,"progresses":[{"bytes":5,"update_time":"1970-01-01T00:16:40.5Z"}]}"#
         );
-        let back: SubtaskSummary = serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
+        let back: SubtaskSummary =
+            serde_json::from_str(&serde_json::to_string(&summary).unwrap()).unwrap();
         assert_eq!(back.row_cnt.load(Ordering::SeqCst), 3);
         assert_eq!(back.progresses().len(), 1);
     }

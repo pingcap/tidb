@@ -57,9 +57,9 @@
 //! * `expression.Column.Equal(evalCtx, other)` compares by `UniqueID` for
 //!   columns, which is what [`tidb_expr::column::Column::equal_column`] does.
 
-use tidb_expression_aggregation::ByItems;
 use tidb_expr::expr_util::extract::find_upper_bound;
 use tidb_expr::expression::Expression;
+use tidb_expression_aggregation::ByItems;
 
 use tidb_planner_core_base::PlanError;
 
@@ -93,7 +93,10 @@ fn check_partition_by(window: &LogicalWindow, handle_cols: &[tidb_expr::column::
 /// Go `(*LogicalSelection).windowIsTopN()` (`logical_selection.go:349`).
 ///
 /// Returns Go's `(true, limitValue)` as `Some(limit)`.
-fn window_is_topn(selection: &tidb_planner_core_operator_logicalop::LogicalSelection, child: &LogicalPlan) -> Option<u64> {
+fn window_is_topn(
+    selection: &tidb_planner_core_operator_logicalop::LogicalSelection,
+    child: &LogicalPlan,
+) -> Option<u64> {
     let LogicalPlan::Window(window) = child else {
         return None;
     };

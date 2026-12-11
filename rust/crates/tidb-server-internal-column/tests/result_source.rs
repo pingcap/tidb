@@ -160,7 +160,9 @@ fn test_dump_text_value_framing() {
     append_length_encoded_bytes(&mut prefixed, Some(b"abc"));
     assert_eq!(prefixed, b"\xaa\x03abc");
 
-    assert!(is_string_column_type(tidb_server_internal_column::TYPE_VARCHAR));
+    assert!(is_string_column_type(
+        tidb_server_internal_column::TYPE_VARCHAR
+    ));
     assert!(is_string_column_type(
         tidb_server_internal_column::TYPE_TIDB_VECTOR_FLOAT32
     ));

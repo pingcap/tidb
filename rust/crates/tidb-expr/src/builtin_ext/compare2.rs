@@ -65,7 +65,9 @@ impl GlSignature {
         use tidb_proto::tipb::ScalarFuncSig as Sig;
         let (arg_type, cmp_string_mode, ret_date) = match signature {
             Sig::GreatestInt | Sig::LeastInt => (EvalType::Int, GlCmpStringMode::Directly, false),
-            Sig::GreatestReal | Sig::LeastReal => (EvalType::Real, GlCmpStringMode::Directly, false),
+            Sig::GreatestReal | Sig::LeastReal => {
+                (EvalType::Real, GlCmpStringMode::Directly, false)
+            }
             Sig::GreatestDecimal | Sig::LeastDecimal => {
                 (EvalType::Decimal, GlCmpStringMode::Directly, false)
             }
@@ -483,13 +485,16 @@ fn extremum_vector(vals: &[Datum], want: Ordering) -> Result<Datum, EvalError> {
     let target = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VectorFloat32);
     let mut values = vals.iter().map(|value| {
         match value
-            .convert_to_in_context(&target, &tidb_datatype::ConversionContext::strict(), &tidb_datatype::SessionTimeZone::utc())
+            .convert_to_in_context(
+                &target,
+                &tidb_datatype::ConversionContext::strict(),
+                &tidb_datatype::SessionTimeZone::utc(),
+            )
             .map_err(|error| EvalError::Vector(error.to_string()))
             .and_then(|converted| match converted.error {
                 None => Ok(converted.value),
                 Some(error) => Err(EvalError::Vector(error.message().to_owned())),
-            })?
-        {
+            })? {
             Datum::VectorFloat32(value) => Ok(value),
             _ => unreachable!("a VectorFloat32 conversion returns a vector datum"),
         }
@@ -578,20 +583,14 @@ pub(crate) fn time_conversion_for_gl(
             let shown = match error {
                 // Go `handleInvalidTimeError` passes a `strconv` failure through.
                 tidb_datatype::TimeError::Syntax(message) => return Err(EvalError::Raw(message)),
-                tidb_datatype::TimeError::InvalidDate => tidb_datatype::parse_time(
-                    value,
-                    kind,
-                    fsp,
-                    false,
-                    true,
-                    true,
-                    &ctx.time_zone(),
-                )
-                .map(|parsed| {
-                    let core = parsed.time.core_time();
-                    format!("{}-{}-{}", core.year(), core.month(), core.day())
-                })
-                .unwrap_or_else(|_| value.to_owned()),
+                tidb_datatype::TimeError::InvalidDate => {
+                    tidb_datatype::parse_time(value, kind, fsp, false, true, true, &ctx.time_zone())
+                        .map(|parsed| {
+                            let core = parsed.time.core_time();
+                            format!("{}-{}-{}", core.year(), core.month(), core.day())
+                        })
+                        .unwrap_or_else(|_| value.to_owned())
+                }
                 _ => value.to_owned(),
             };
             crate::cast::handle_invalid_time_error(
@@ -969,9 +968,7 @@ pub(crate) fn is_ipv6_value(value: &Datum) -> Result<Datum, EvalError> {
     let Some(value) = coerce_str(value)? else {
         return Ok(Datum::Null);
     };
-    Ok(Datum::Int(i64::from(
-        Ipv6Addr::from_str(&value).is_ok(),
-    )))
+    Ok(Datum::Int(i64::from(Ipv6Addr::from_str(&value).is_ok())))
 }
 
 #[cfg(test)]
@@ -1141,7 +1138,10 @@ mod tests {
                 Datum::Int(2_063_728_641),
                 Datum::new_string_datum("123.2.0.1".to_string()),
             ),
-            (Datum::Int(0), Datum::new_string_datum("0.0.0.0".to_string())),
+            (
+                Datum::Int(0),
+                Datum::new_string_datum("0.0.0.0".to_string()),
+            ),
             (Datum::Int(545_460_846_593), Datum::Null),
             (Datum::Int(-1), Datum::Null),
             (
@@ -1228,7 +1228,10 @@ mod tests {
             assert_eq!(call("INET6_NTOA", &[value]), s(want));
         }
         for bytes in [Vec::new(), vec![0x0a, 0, 5], vec![0; 15]] {
-            assert_eq!(call("INET6_NTOA", &[Datum::new_bytes_datum(bytes)]), Datum::Null);
+            assert_eq!(
+                call("INET6_NTOA", &[Datum::new_bytes_datum(bytes)]),
+                Datum::Null
+            );
         }
         assert_eq!(call("INET6_NTOA", &[Datum::Null]), Datum::Null);
     }

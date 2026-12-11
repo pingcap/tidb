@@ -830,7 +830,8 @@ impl Expression {
         &self,
         ctx: &dyn tidb_exprctx::context::Columns,
         row: tidb_chunk::row::Row<'_>,
-    ) -> Result<tidb_datatype::Datum, (tidb_datatype::Datum, tidb_exprctx::context::EvalError)> {
+    ) -> Result<tidb_datatype::Datum, (tidb_datatype::Datum, tidb_exprctx::context::EvalError)>
+    {
         if let Expression::Constant(constant) = self {
             return constant
                 .eval_on_row_with_error_value(ctx, row)
@@ -841,7 +842,10 @@ impl Expression {
     }
 
     fn apply_enum_set_as_int(&self, value: tidb_datatype::Datum) -> tidb_datatype::Datum {
-        if !matches!(value, tidb_datatype::Datum::Enum(..) | tidb_datatype::Datum::Set(..)) {
+        if !matches!(
+            value,
+            tidb_datatype::Datum::Enum(..) | tidb_datatype::Datum::Set(..)
+        ) {
             return value;
         }
         // `WrapWithCastAsInt` follows Go's hybrid ENUM path by setting
@@ -895,11 +899,11 @@ impl Expression {
 mod tests {
     use super::*;
     use crate::constant::Constant;
-    use tidb_exprctx::context::NoColumns;
     use sha2::{Digest, Sha256};
     use std::collections::{BTreeMap, BTreeSet};
     use tidb_chunk::chunk::Chunk;
     use tidb_datatype::{BinaryJSON, Datum, FieldType, FieldTypeCode, VectorFloat32};
+    use tidb_exprctx::context::NoColumns;
 
     fn null_reject_column(id: i64, field_type: FieldType) -> Expression {
         Expression::Column(Column::new(id, field_type))
@@ -939,12 +943,8 @@ mod tests {
         result_type: FieldType,
         arguments: Vec<Expression>,
     ) -> Expression {
-        crate::new_function::new_function_base(
-            &crate::NoColumns,
-            name,
-            result_type,
-            arguments,
-        ).unwrap()
+        crate::new_function::new_function_base(&crate::NoColumns, name, result_type, arguments)
+            .unwrap()
     }
 
     fn null_reject_predicate(name: &str, arguments: Vec<Expression>) -> Expression {
@@ -1533,7 +1533,8 @@ mod tests {
             "plus",
             ft.clone(),
             vec![one(), one()],
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(plus.eval(&NoColumns, row).unwrap(), Datum::Int(2));
 
         // The vector arithmetic signatures are regular scalar functions too:
@@ -1551,7 +1552,8 @@ mod tests {
             "plus",
             vector_type.clone(),
             vec![vector(vec![1.0, 2.0]), vector(vec![3.0, 4.0])],
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(
             vector_plus.eval(&NoColumns, row).unwrap(),
             Datum::new_vector_float32(VectorFloat32::must_create(vec![4.0, 6.0]))
@@ -1563,7 +1565,8 @@ mod tests {
             "plus",
             ft.clone(),
             vec![plus, one()],
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(nested.eval(&NoColumns, row).unwrap(), Datum::Int(3));
 
         // A unary operator: -(1 + 1) = -2.
@@ -1572,13 +1575,15 @@ mod tests {
             "plus",
             ft.clone(),
             vec![one(), one()],
-        ).unwrap();
+        )
+        .unwrap();
         let neg = crate::new_function::new_function_base(
             &crate::NoColumns,
             "unaryminus",
             ft.clone(),
             vec![plus2],
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(neg.eval(&NoColumns, row).unwrap(), Datum::Int(-2));
     }
 
@@ -1594,7 +1599,8 @@ mod tests {
                     Datum::Int(value),
                     ft.clone(),
                 ))],
-            ).unwrap()
+            )
+            .unwrap()
         };
 
         assert!(!scalar("abs", 1).equal(&scalar("unaryminus", 1)));

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/privilege/privileges/cache.go`'s `Handle`: the loaded rows behind
 //! the live [`PrivilegeRegistry`], whether they are every user's
 //! (`fullData`), and the users loaded so far (`activeUsers`). Every clone of

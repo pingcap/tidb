@@ -30,8 +30,8 @@ use std::{
     sync::Arc,
 };
 
-use tidb_chunk::column::VAR_ELEM_LEN;
 use tidb_charset::Collation;
+use tidb_chunk::column::VAR_ELEM_LEN;
 use tidb_datatype::{
     datums_to_bytes, CollationCollator, Datum, DatumStringError, DatumValueError, FieldType,
     FieldTypeCode, SessionTimeZone,
@@ -48,7 +48,8 @@ use crate::{
     },
     row_estimate::{default_row_est, RowEstimate},
     scalar_geometry::{
-        bytes_to_scalar, common_prefix_length as common_prefix_length_all, datum_common_prefix_length,
+        bytes_to_scalar, common_prefix_length as common_prefix_length_all,
+        datum_common_prefix_length,
     },
 };
 
@@ -112,7 +113,11 @@ impl HistogramBuckets {
     /// Capacity available to this histogram's bucket vector.
     pub fn capacity(&self) -> usize {
         self.prefix.map_or_else(
-            || self.entries.as_ref().map_or(0, |entries| entries.capacity()),
+            || {
+                self.entries
+                    .as_ref()
+                    .map_or(0, |entries| entries.capacity())
+            },
             |prefix| prefix.capacity,
         )
     }
@@ -172,7 +177,10 @@ impl From<Vec<Bucket>> for HistogramBuckets {
 impl From<HistogramBuckets> for Vec<Bucket> {
     fn from(mut buckets: HistogramBuckets) -> Self {
         buckets.materialize_prefix();
-        buckets.entries.map(Arc::unwrap_or_clone).unwrap_or_default()
+        buckets
+            .entries
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_default()
     }
 }
 
@@ -374,9 +382,10 @@ fn compare_histogram_bound(
             Collation::Binary | Collation::Utf8Mb40900Bin => {
                 // A big-endian word preserves byte order. Only compare the
                 // remaining bytes when the first word matches.
-                if let (Some((left, left_tail)), Some((right, right_tail))) =
-                    (bound.split_first_chunk::<8>(), value.split_first_chunk::<8>())
-                {
+                if let (Some((left, left_tail)), Some((right, right_tail))) = (
+                    bound.split_first_chunk::<8>(),
+                    value.split_first_chunk::<8>(),
+                ) {
                     u64::from_be_bytes(*left)
                         .cmp(&u64::from_be_bytes(*right))
                         .then_with(|| left_tail.cmp(right_tail))
@@ -665,8 +674,8 @@ impl Histogram {
         retained_data_len: Option<usize>,
     ) {
         if self.allocation.is_tracking(self.buckets.len()) {
-            let retained =
-                retained_data_len.unwrap_or_else(|| self.bound_data_len(2 * self.buckets.len() - 1));
+            let retained = retained_data_len
+                .unwrap_or_else(|| self.bound_data_len(2 * self.buckets.len() - 1));
             self.allocation.replace_last_upper(retained, &upper_bound);
         }
         let bucket = self
@@ -770,7 +779,10 @@ impl Histogram {
         });
         if tracking {
             let kept = self.buckets.len();
-            let bounds = self.buckets.iter().flat_map(|bucket| [&bucket.lower_bound, &bucket.upper_bound]);
+            let bounds = self
+                .buckets
+                .iter()
+                .flat_map(|bucket| [&bucket.lower_bound, &bucket.upper_bound]);
             self.allocation.rebuild_bounds(kept, bounds, kept);
         }
     }
@@ -784,7 +796,11 @@ impl Histogram {
         let tracking = histogram.allocation.is_tracking(original_len);
         histogram.buckets.scalars = None;
         if bucket_count != original_len {
-            let backing = self.buckets.entries.as_ref().expect("histogram has buckets");
+            let backing = self
+                .buckets
+                .entries
+                .as_ref()
+                .expect("histogram has buckets");
             if bucket_count >= backing.len().div_ceil(2) {
                 histogram.buckets.prefix = Some(BucketPrefix {
                     len: std::num::NonZeroUsize::new(bucket_count).expect("nonempty prefix"),
@@ -964,9 +980,16 @@ impl Histogram {
             (Some(HistogramScalars::Bytes(scalars)), Datum::String(string)) => {
                 return scalars[index].fraction_for_bytes(string.bytes());
             }
-            (Some(HistogramScalars::DecimalOrTime(scalars)), Datum::Decimal(_) | Datum::Time(_)) => {
+            (
+                Some(HistogramScalars::DecimalOrTime(scalars)),
+                Datum::Decimal(_) | Datum::Time(_),
+            ) => {
                 let scalar = &scalars[index];
-                return calc_fraction(scalar.lower, scalar.upper, convert_datum_to_scalar(value, 0));
+                return calc_fraction(
+                    scalar.lower,
+                    scalar.upper,
+                    convert_datum_to_scalar(value, 0),
+                );
             }
             _ => {}
         }
@@ -1384,12 +1407,22 @@ mod tests {
     #[test]
     fn test_out_of_range_row_count_zero_timestamp_lower_bound() {
         let timestamp = |core: tidb_datatype::CoreTime| {
-            Datum::Time(tidb_datatype::Time::new(core, tidb_datatype::TimeType::Timestamp, 0).unwrap())
+            Datum::Time(
+                tidb_datatype::Time::new(core, tidb_datatype::TimeType::Timestamp, 0).unwrap(),
+            )
         };
         let zero = timestamp(tidb_datatype::CoreTime::from_date(0, 0, 0, 0, 0, 0, 0));
         let upper = timestamp(tidb_datatype::CoreTime::from_date(1970, 1, 1, 0, 0, 3, 0));
         let right = timestamp(tidb_datatype::CoreTime::from_date(1970, 1, 1, 0, 0, 4, 0));
-        let mut hg = Histogram::new(0, 0, 0, 0, &FieldType::new(tidb_datatype::FieldTypeCode::Timestamp), 1, 0);
+        let mut hg = Histogram::new(
+            0,
+            0,
+            0,
+            0,
+            &FieldType::new(tidb_datatype::FieldTypeCode::Timestamp),
+            1,
+            0,
+        );
         hg.append_bucket(zero, upper.clone(), 2, 1);
         let estimate = hg.out_of_range_row_count(
             &upper,
@@ -1404,9 +1437,18 @@ mod tests {
             },
         );
         const EPS: f64 = 1e-9;
-        assert!((estimate.est - 45.937499984687506).abs() < EPS, "{estimate:?}");
-        assert!((estimate.min_est - 18.374999993875).abs() < EPS, "{estimate:?}");
-        assert!((estimate.max_est - 73.4999999755).abs() < EPS, "{estimate:?}");
+        assert!(
+            (estimate.est - 45.937499984687506).abs() < EPS,
+            "{estimate:?}"
+        );
+        assert!(
+            (estimate.min_est - 18.374999993875).abs() < EPS,
+            "{estimate:?}"
+        );
+        assert!(
+            (estimate.max_est - 73.4999999755).abs() < EPS,
+            "{estimate:?}"
+        );
     }
 
     #[test]
@@ -1510,7 +1552,6 @@ mod tests {
         assert_eq!(convert_bytes_to_scalar(&[]), 0.0);
         assert_eq!(convert_bytes_to_scalar(&[0x80]), (0x80_u64 << 56) as f64);
     }
-
 }
 
 pub mod merge_global;

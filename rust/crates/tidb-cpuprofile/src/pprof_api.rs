@@ -36,7 +36,11 @@ const LABEL_SQL: &str = "sql";
 /// # Errors
 /// Go's `serveError`: 500 when profiling could not run.
 pub fn profile_http_handler(seconds: &str) -> Result<Vec<u8>, (u16, String)> {
-    let sec = seconds.parse::<i64>().ok().filter(|sec| *sec > 0).unwrap_or(30);
+    let sec = seconds
+        .parse::<i64>()
+        .ok()
+        .filter(|sec| *sec > 0)
+        .unwrap_or(30);
     let mut pc = Collector::new();
     pc.start_cpu_profile()
         .map_err(|error| (500, format!("Could not enable CPU profiling: {error}")))?;
@@ -116,14 +120,22 @@ impl Collector {
         // wait for reading least 1 profile data.
         {
             let (lock, first_read) = &*self.collected;
-            let guard = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let _ = first_read
-                .wait_timeout_while(guard, super::profile_duration() * 2, |collected| !collected.first_read)
+                .wait_timeout_while(guard, super::profile_duration() * 2, |collected| {
+                    !collected.first_read
+                })
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         self.cancel.store(true, Ordering::SeqCst);
         let _ = reader.join();
-        let mut collected = self.collected.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut collected = self
+            .collected
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(error) = collected.err.take() {
             return Err(error);
         }
@@ -132,7 +144,8 @@ impl Collector {
         };
         remove_label(&mut profile);
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        gz.write_all(&profile.encode_to_vec()).map_err(|error| error.to_string())?;
+        gz.write_all(&profile.encode_to_vec())
+            .map_err(|error| error.to_string())?;
         gz.finish().map_err(|error| error.to_string())
     }
 }
@@ -154,7 +167,9 @@ fn read_profile_data(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let (lock, first_read) = collected;
-        let mut state = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Err(error) = handle_profile_data(&mut state, &data) {
             state.err = Some(error);
             break;
@@ -184,14 +199,21 @@ fn handle_profile_data(state: &mut Collected, data: &ProfileData) -> Result<(), 
 /// pprof cpu profile data, since TopSQL will set them and they are strange
 /// for other users.
 fn remove_label(profile: &mut protos::Profile) {
-    let sql = profile.string_table.iter().position(|text| text == LABEL_SQL).map(|index| index as i64);
+    let sql = profile
+        .string_table
+        .iter()
+        .position(|text| text == LABEL_SQL)
+        .map(|index| index as i64);
     for sample in &mut profile.sample {
         sample.label.retain(|label| Some(label.key) == sql);
     }
 }
 
 /// One sample's identity in Go `profile.Merge`: its frames and labels.
-type SampleKey = (Vec<(String, String, String, i64)>, BTreeMap<String, Vec<String>>);
+type SampleKey = (
+    Vec<(String, String, String, i64)>,
+    BTreeMap<String, Vec<String>>,
+);
 
 /// Go `profile.Merge`: samples with the same frames and labels sum their
 /// values; the earliest start time and the summed duration are kept.
@@ -199,27 +221,52 @@ pub(crate) fn merge(profiles: &[protos::Profile]) -> protos::Profile {
     let mut merged: Vec<(SampleKey, Vec<i64>)> = Vec::new();
     let mut index: HashMap<SampleKey, usize> = HashMap::new();
     for profile in profiles {
-        let text = |id: i64| profile.string_table.get(id as usize).cloned().unwrap_or_default();
-        let functions: HashMap<u64, &protos::Function> =
-            profile.function.iter().map(|function| (function.id, function)).collect();
-        let locations: HashMap<u64, &protos::Location> =
-            profile.location.iter().map(|location| (location.id, location)).collect();
+        let text = |id: i64| {
+            profile
+                .string_table
+                .get(id as usize)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let functions: HashMap<u64, &protos::Function> = profile
+            .function
+            .iter()
+            .map(|function| (function.id, function))
+            .collect();
+        let locations: HashMap<u64, &protos::Location> = profile
+            .location
+            .iter()
+            .map(|location| (location.id, location))
+            .collect();
         for sample in &profile.sample {
             let mut frames = Vec::new();
             for location_id in &sample.location_id {
-                for line in locations.get(location_id).map(|location| location.line.as_slice()).unwrap_or_default() {
+                for line in locations
+                    .get(location_id)
+                    .map(|location| location.line.as_slice())
+                    .unwrap_or_default()
+                {
                     let function = functions.get(&line.function_id);
                     frames.push((
-                        function.map(|function| text(function.name)).unwrap_or_default(),
-                        function.map(|function| text(function.system_name)).unwrap_or_default(),
-                        function.map(|function| text(function.filename)).unwrap_or_default(),
+                        function
+                            .map(|function| text(function.name))
+                            .unwrap_or_default(),
+                        function
+                            .map(|function| text(function.system_name))
+                            .unwrap_or_default(),
+                        function
+                            .map(|function| text(function.filename))
+                            .unwrap_or_default(),
                         line.line,
                     ));
                 }
             }
             let mut labels: BTreeMap<String, Vec<String>> = BTreeMap::new();
             for label in &sample.label {
-                labels.entry(text(label.key)).or_default().push(text(label.str));
+                labels
+                    .entry(text(label.key))
+                    .or_default()
+                    .push(text(label.str));
             }
             let key = (frames, labels);
             match index.get(&key) {
@@ -279,21 +326,43 @@ pub(crate) fn merge(profiles: &[protos::Profile]) -> protos::Profile {
                 ..protos::Label::default()
             })
             .collect();
-        samples.push(protos::Sample { location_id, value, label });
+        samples.push(protos::Sample {
+            location_id,
+            value,
+            label,
+        });
     }
     let first = profiles.first().cloned().unwrap_or_default();
-    let value_type = |value_type: &protos::ValueType, strings: &mut StringTable| protos::ValueType {
-        r#type: strings.id(first.string_table.get(value_type.r#type as usize).map_or("", String::as_str)),
-        unit: strings.id(first.string_table.get(value_type.unit as usize).map_or("", String::as_str)),
-    };
-    let sample_type = first.sample_type.iter().map(|ty| value_type(ty, &mut strings)).collect();
-    let period_type = first.period_type.as_ref().map(|ty| value_type(ty, &mut strings));
+    let value_type =
+        |value_type: &protos::ValueType, strings: &mut StringTable| protos::ValueType {
+            r#type: strings.id(first
+                .string_table
+                .get(value_type.r#type as usize)
+                .map_or("", String::as_str)),
+            unit: strings.id(first
+                .string_table
+                .get(value_type.unit as usize)
+                .map_or("", String::as_str)),
+        };
+    let sample_type = first
+        .sample_type
+        .iter()
+        .map(|ty| value_type(ty, &mut strings))
+        .collect();
+    let period_type = first
+        .period_type
+        .as_ref()
+        .map(|ty| value_type(ty, &mut strings));
     protos::Profile {
         sample_type,
         sample: samples,
         function: functions,
         location: locations,
-        time_nanos: profiles.iter().map(|profile| profile.time_nanos).min().unwrap_or_default(),
+        time_nanos: profiles
+            .iter()
+            .map(|profile| profile.time_nanos)
+            .min()
+            .unwrap_or_default(),
         duration_nanos: profiles.iter().map(|profile| profile.duration_nanos).sum(),
         period_type,
         period: first.period,

@@ -81,19 +81,39 @@ impl SlotManager {
     }
 
     fn load_used_slots(&self) -> Arc<HashMap<String, isize>> {
-        Arc::clone(&self.used_slots.read().unwrap_or_else(std::sync::PoisonError::into_inner))
+        Arc::clone(
+            &self
+                .used_slots
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     pub(crate) fn store_used_slots(&self, used_slots: HashMap<String, isize>) {
-        *self.used_slots.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(used_slots);
+        *self
+            .used_slots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(used_slots);
     }
 
     /// Go `update`: the used slots of each managed node.
-    pub(crate) fn update(&self, ctx: &tidb_gocontext::Context, node_mgr: &NodeManager, task_mgr: &dyn TaskManager) -> tidb_dxf_storage::Result<()> {
+    pub(crate) fn update(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        node_mgr: &NodeManager,
+        task_mgr: &dyn TaskManager,
+    ) -> tidb_dxf_storage::Result<()> {
         let nodes = node_mgr.get_nodes();
         let slots_on_nodes = task_mgr.get_used_slots_on_nodes(ctx)?;
-        let new_used_slots =
-            nodes.iter().map(|node| (node.id.clone(), slots_on_nodes.get(&node.id).copied().unwrap_or(0))).collect();
+        let new_used_slots = nodes
+            .iter()
+            .map(|node| {
+                (
+                    node.id.clone(),
+                    slots_on_nodes.get(&node.id).copied().unwrap_or(0),
+                )
+            })
+            .collect();
         self.store_used_slots(new_used_slots);
         Ok(())
     }
@@ -111,7 +131,10 @@ impl SlotManager {
         }
         let used_slots = self.load_used_slots();
         let capacity = self.get_capacity();
-        let reserved = self.mu.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let reserved = self
+            .mu
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if used_slots.is_empty() {
             // no node managed by dist framework
             return (String::new(), false);
@@ -129,7 +152,9 @@ impl SlotManager {
         }
 
         for (id, count) in used_slots.iter() {
-            if count + reserved.reserved_slots.get(id).copied().unwrap_or(0) + task.required_slots <= capacity {
+            if count + reserved.reserved_slots.get(id).copied().unwrap_or(0) + task.required_slots
+                <= capacity
+            {
                 return (id.clone(), true);
             }
         }
@@ -145,16 +170,31 @@ impl SlotManager {
         }
         let task_clone = task.clone();
 
-        let mut reserved = self.mu.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reserved = self
+            .mu
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stripes = task_clone.required_slots;
-        reserved.reserved_stripes.push(TaskStripes { task: task_clone, stripes });
-        reserved.reserved_stripes.sort_by(|a, b| a.task.compare(&b.task));
-        let indexes: Vec<(i64, usize)> =
-            reserved.reserved_stripes.iter().enumerate().map(|(i, s)| (s.task.id, i)).collect();
+        reserved.reserved_stripes.push(TaskStripes {
+            task: task_clone,
+            stripes,
+        });
+        reserved
+            .reserved_stripes
+            .sort_by(|a, b| a.task.compare(&b.task));
+        let indexes: Vec<(i64, usize)> = reserved
+            .reserved_stripes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.task.id, i))
+            .collect();
         reserved.task2_index.extend(indexes);
 
         if !exec_id.is_empty() {
-            *reserved.reserved_slots.entry(exec_id.to_owned()).or_insert(0) += stripes;
+            *reserved
+                .reserved_slots
+                .entry(exec_id.to_owned())
+                .or_insert(0) += stripes;
         }
     }
 
@@ -164,18 +204,28 @@ impl SlotManager {
             // see comments in can_reserve.
             return;
         }
-        let mut reserved = self.mu.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut reserved = self
+            .mu
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(idx) = reserved.task2_index.get(&task.id).copied() else {
             return;
         };
         reserved.reserved_stripes.remove(idx);
         reserved.task2_index.remove(&task.id);
-        let indexes: Vec<(i64, usize)> =
-            reserved.reserved_stripes.iter().enumerate().map(|(i, s)| (s.task.id, i)).collect();
+        let indexes: Vec<(i64, usize)> = reserved
+            .reserved_stripes
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.task.id, i))
+            .collect();
         reserved.task2_index.extend(indexes);
 
         if !exec_id.is_empty() {
-            let slots = reserved.reserved_slots.entry(exec_id.to_owned()).or_insert(0);
+            let slots = reserved
+                .reserved_slots
+                .entry(exec_id.to_owned())
+                .or_insert(0);
             *slots -= task.required_slots;
             if *slots == 0 {
                 reserved.reserved_slots.remove(exec_id);
@@ -190,9 +240,18 @@ impl SlotManager {
 
     /// Go `adjustEligibleNodes`: the nodes with enough slots first; all the
     /// eligible nodes when there are none.
-    pub(crate) fn adjust_eligible_nodes(&self, eligible_nodes: &[String], required_slot: isize) -> Vec<String> {
+    pub(crate) fn adjust_eligible_nodes(
+        &self,
+        eligible_nodes: &[String],
+        required_slot: isize,
+    ) -> Vec<String> {
         let used_slots = self.load_used_slots();
-        let nodes = filter_nodes_with_enough_slots(&used_slots, self.get_capacity(), eligible_nodes, required_slot);
+        let nodes = filter_nodes_with_enough_slots(
+            &used_slots,
+            self.get_capacity(),
+            eligible_nodes,
+            required_slot,
+        );
         if nodes.is_empty() {
             return eligible_nodes.to_vec();
         }
@@ -205,11 +264,17 @@ impl SlotManager {
         if cpu_count > 0 && cpu_count != old {
             self.capacity.store(cpu_count as i32, Ordering::SeqCst);
             if old == 0 {
-                tidb_logutil::bg_logger().info("initialize slot capacity", &[Field::new("capacity", Value::I64(cpu_count as i64))]);
+                tidb_logutil::bg_logger().info(
+                    "initialize slot capacity",
+                    &[Field::new("capacity", Value::I64(cpu_count as i64))],
+                );
             } else {
                 tidb_logutil::bg_logger().info(
                     "update slot capacity",
-                    &[Field::new("old", Value::I64(old as i64)), Field::new("new", Value::I64(cpu_count as i64))],
+                    &[
+                        Field::new("old", Value::I64(old as i64)),
+                        Field::new("new", Value::I64(cpu_count as i64)),
+                    ],
                 );
             }
         }
@@ -225,7 +290,11 @@ pub(crate) fn filter_nodes_with_enough_slots(
 ) -> Vec<String> {
     eligible_nodes
         .iter()
-        .filter(|node| used_slots.get(*node).is_some_and(|slots| slots + required_slots <= capacity))
+        .filter(|node| {
+            used_slots
+                .get(*node)
+                .is_some_and(|slots| slots + required_slots <= capacity)
+        })
         .cloned()
         .collect()
 }
@@ -241,12 +310,21 @@ mod tests {
     use crate::NodeManager;
 
     fn slots(entries: &[(&str, isize)]) -> HashMap<String, isize> {
-        entries.iter().map(|(id, n)| ((*id).to_owned(), *n)).collect()
+        entries
+            .iter()
+            .map(|(id, n)| ((*id).to_owned(), *n))
+            .collect()
     }
 
     impl SlotManager {
         fn reserved_stripes(&self) -> Vec<isize> {
-            self.mu.read().unwrap().reserved_stripes.iter().map(|s| s.stripes).collect()
+            self.mu
+                .read()
+                .unwrap()
+                .reserved_stripes
+                .iter()
+                .map(|s| s.stripes)
+                .collect()
         }
         fn task2_index(&self) -> HashMap<i64, usize> {
             self.mu.read().unwrap().task2_index.clone()
@@ -268,7 +346,10 @@ mod tests {
         // no node
         // this case will return false in classic kernel, but in nextgen kernel, we
         // will not reserve slots, and always return true.
-        let (node_id, ok) = sm.can_reserve(&TaskBase { required_slots: 1, ..TaskBase::default() });
+        let (node_id, ok) = sm.can_reserve(&TaskBase {
+            required_slots: 1,
+            ..TaskBase::default()
+        });
         assert!(ok);
         assert_eq!(node_id, "");
     }
@@ -284,7 +365,13 @@ mod tests {
         let sm = SlotManager::new();
         sm.update_capacity(16);
         // no node
-        assert!(!sm.can_reserve(&TaskBase { required_slots: 1, ..TaskBase::default() }).1);
+        assert!(
+            !sm.can_reserve(&TaskBase {
+                required_slots: 1,
+                ..TaskBase::default()
+            })
+            .1
+        );
 
         // reserve by stripes
         sm.store_used_slots(slots(&[("tidb-1", 16)]));
@@ -294,7 +381,11 @@ mod tests {
             create_time: chrono::Local::now().fixed_offset(),
             ..TaskBase::default()
         };
-        let with = |id: i64, required_slots: isize| TaskBase { id, required_slots, ..task.clone() };
+        let with = |id: i64, required_slots: isize| TaskBase {
+            id,
+            required_slots,
+            ..task.clone()
+        };
         let task10 = with(10, 4);
         let (exec_id10, ok) = sm.can_reserve(&task10);
         assert_eq!(exec_id10, "");
@@ -376,7 +467,10 @@ mod tests {
         assert!(ok);
         sm.reserve(&task60, &exec_id60);
         assert_eq!(sm.reserved_stripes(), [16, 8, 8, 4]);
-        assert_eq!(sm.task2_index(), HashMap::from([(15, 0), (20, 1), (50, 2), (60, 3)]));
+        assert_eq!(
+            sm.task2_index(),
+            HashMap::from([(15, 0), (20, 1), (50, 2), (60, 3)])
+        );
         assert_eq!(sm.reserved_slots(), slots(&[("tidb-1", 4), ("tidb-2", 8)]));
 
         // un-reserve all tasks
@@ -392,7 +486,10 @@ mod tests {
     /// Go `TestSlotManagerUpdate`.
     #[test]
     fn test_slot_manager_update() {
-        let node = |id: &str| ManagedNode { id: id.to_owned(), ..ManagedNode::default() };
+        let node = |id: &str| ManagedNode {
+            id: id.to_owned(),
+            ..ManagedNode::default()
+        };
         let node_mgr = NodeManager::new("");
         let task_mgr = MockTaskManager::default();
         node_mgr.store_nodes(vec![node("tidb-1"), node("tidb-2"), node("tidb-3")]);
@@ -401,21 +498,30 @@ mod tests {
         sm.update_capacity(16);
         assert!(sm.load_used_slots().is_empty());
         assert!(sm.reserved_slots().is_empty());
-        sm.update(&tidb_gocontext::Context::background(), &node_mgr, &task_mgr).unwrap();
+        sm.update(&tidb_gocontext::Context::background(), &node_mgr, &task_mgr)
+            .unwrap();
         assert!(sm.reserved_slots().is_empty());
-        assert_eq!(*sm.load_used_slots(), slots(&[("tidb-1", 12), ("tidb-2", 8), ("tidb-3", 0)]));
+        assert_eq!(
+            *sm.load_used_slots(),
+            slots(&[("tidb-1", 12), ("tidb-2", 8), ("tidb-3", 0)])
+        );
         task_mgr.assert_satisfied();
 
         // some node scaled in, should be reflected
         node_mgr.store_nodes(vec![node("tidb-1")]);
         task_mgr.expect_get_used_slots_on_nodes(Ok(slots(&[("tidb-1", 12), ("tidb-2", 8)])));
-        sm.update(&tidb_gocontext::Context::background(), &node_mgr, &task_mgr).unwrap();
+        sm.update(&tidb_gocontext::Context::background(), &node_mgr, &task_mgr)
+            .unwrap();
         assert!(sm.reserved_slots().is_empty());
         assert_eq!(*sm.load_used_slots(), slots(&[("tidb-1", 12)]));
         task_mgr.assert_satisfied();
         // on error, the usedSlots should not be changed
-        task_mgr.expect_get_used_slots_on_nodes(Err(tidb_dxf_storage::StorageError::Other("mock err".to_owned())));
-        let error = sm.update(&tidb_gocontext::Context::background(), &node_mgr, &task_mgr).unwrap_err();
+        task_mgr.expect_get_used_slots_on_nodes(Err(tidb_dxf_storage::StorageError::Other(
+            "mock err".to_owned(),
+        )));
+        let error = sm
+            .update(&tidb_gocontext::Context::background(), &node_mgr, &task_mgr)
+            .unwrap_err();
         assert!(error.to_string().contains("mock err"));
         assert!(sm.reserved_slots().is_empty());
         assert_eq!(*sm.load_used_slots(), slots(&[("tidb-1", 12)]));

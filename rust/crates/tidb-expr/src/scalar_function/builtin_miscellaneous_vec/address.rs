@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 
-use super::{ScalarFunction, vec_eval};
+use super::{vec_eval, ScalarFunction};
 use crate::builtin_ext::{compare2, misc};
 use crate::{Columns, EvalError};
 use std::fmt::Write;
@@ -205,10 +205,10 @@ fn format_address(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NoColumns;
     use crate::evaluator::EvaluatorSuite;
     use crate::expression::Expression;
     use crate::new_function::new_function_base;
+    use crate::NoColumns;
     use tidb_datatype::{FieldType, FieldTypeCode};
 
     #[test]

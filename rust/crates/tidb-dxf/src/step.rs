@@ -196,8 +196,14 @@ mod tests {
     fn test_step() {
         // backfill
         assert_eq!(step_2_str(&BACKFILL, STEP_INIT), "init");
-        assert_eq!(step_2_str(&BACKFILL, BACKFILL_STEP_READ_INDEX), "read-index");
-        assert_eq!(step_2_str(&BACKFILL, BACKFILL_STEP_MERGE_SORT), "merge-sort");
+        assert_eq!(
+            step_2_str(&BACKFILL, BACKFILL_STEP_READ_INDEX),
+            "read-index"
+        );
+        assert_eq!(
+            step_2_str(&BACKFILL, BACKFILL_STEP_MERGE_SORT),
+            "merge-sort"
+        );
         assert_eq!(
             step_2_str(&BACKFILL, BACKFILL_STEP_WRITE_AND_INGEST),
             "ingest"
@@ -213,7 +219,10 @@ mod tests {
             step_2_str(&IMPORT_INTO, IMPORT_STEP_POST_PROCESS),
             "post-process"
         );
-        assert_eq!(step_2_str(&IMPORT_INTO, IMPORT_STEP_MERGE_SORT), "merge-sort");
+        assert_eq!(
+            step_2_str(&IMPORT_INTO, IMPORT_STEP_MERGE_SORT),
+            "merge-sort"
+        );
         assert_eq!(
             step_2_str(&IMPORT_INTO, IMPORT_STEP_ENCODE_AND_SORT),
             "encode"
@@ -240,7 +249,10 @@ mod tests {
         assert_eq!(step_2_str(&TASK_TYPE_EXAMPLE, STEP_TWO), "two");
         assert_eq!(step_2_str(&TASK_TYPE_EXAMPLE, STEP_PREPARED), "prepared");
         assert_eq!(step_2_str(&TASK_TYPE_EXAMPLE, STEP_DONE), "done");
-        assert_eq!(step_2_str(&TASK_TYPE_EXAMPLE, Step(333)), "unknown step 333");
+        assert_eq!(
+            step_2_str(&TASK_TYPE_EXAMPLE, Step(333)),
+            "unknown step 333"
+        );
 
         // unknown type
         assert_eq!(

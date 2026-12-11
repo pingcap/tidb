@@ -76,7 +76,10 @@ fn keeps_trailing_space_equivalence(col: &Column, base: &Column) -> bool {
         match current {
             Expression::Column(column) => return column.unique_id == base.unique_id,
             Expression::ScalarFunction(function)
-                if matches!(function.func_name.lowercase(), "lower" | "lcase" | "upper" | "ucase") =>
+                if matches!(
+                    function.func_name.lowercase(),
+                    "lower" | "lcase" | "upper" | "ucase"
+                ) =>
             {
                 expr = function.args.first();
             }
@@ -102,10 +105,17 @@ fn ignores_trailing_spaces(expr: &Expression) -> bool {
             like_ignores_trailing_spaces(args, collation)
         }
         name @ ("eq" | "nulleq" | "ne" | "lt" | "le" | "gt" | "ge" | "in" | "isnull") => {
-            if !args.iter().all(|arg| matches!(arg, Expression::Column(_) | Expression::Constant(_))) {
+            if !args
+                .iter()
+                .all(|arg| matches!(arg, Expression::Column(_) | Expression::Constant(_)))
+            {
                 return false;
             }
-            if name == "isnull" || args[0].static_type().is_none_or(|tp| tp.eval_type() != EvalType::String) {
+            if name == "isnull"
+                || args[0]
+                    .static_type()
+                    .is_none_or(|tp| tp.eval_type() != EvalType::String)
+            {
                 return true;
             }
             let (_, collation) = function.collation.charset_and_collation();
@@ -169,7 +179,9 @@ fn like_ignores_trailing_spaces(args: &[Expression], collation: &str) -> bool {
 fn cast_matches_column_value(col: &Column) -> bool {
     let (Some(tp), Some(expr_tp)) = (
         col.ret_type.as_ref(),
-        col.virtual_expr.as_deref().and_then(Expression::static_type),
+        col.virtual_expr
+            .as_deref()
+            .and_then(Expression::static_type),
     ) else {
         return false;
     };
@@ -209,7 +221,8 @@ fn cast_matches_column_value(col: &Column) -> bool {
             // Not over DECIMAL: a CAST of a decimal expression to DOUBLE
             // changes the type of the expression in place.
             let et = expr_tp.eval_type();
-            tp.decimal() == tidb_datatype::UNSPECIFIED_LENGTH && (et == EvalType::Int || et == EvalType::Real)
+            tp.decimal() == tidb_datatype::UNSPECIFIED_LENGTH
+                && (et == EvalType::Int || et == EvalType::Real)
         }
         _ => false,
     }
@@ -374,7 +387,8 @@ fn filter_keeps(
     base_type: &tidb_datatype::FieldType,
     value: &Datum,
 ) -> Result<bool, ()> {
-    let substituted = crate::selectivity::substitute_column(filter, base.unique_id, value, base_type);
+    let substituted =
+        crate::selectivity::substitute_column(filter, base.unique_id, value, base_type);
     let result = ctx.evaluate.eval(&substituted).map_err(|_| ())?;
     if result.is_null() {
         return Ok(false);
@@ -436,7 +450,8 @@ fn fraction_of_base_points_inner(
             let Ok(datum) = ctx.evaluate.eval(arg) else {
                 return -1.0;
             };
-            let Ok(converted) = datum.convert_to_in_context(base_type, &conversion, &location) else {
+            let Ok(converted) = datum.convert_to_in_context(base_type, &conversion, &location)
+            else {
                 return -1.0;
             };
             if converted.error.is_some() {
@@ -452,7 +467,8 @@ fn fraction_of_base_points_inner(
     else {
         return -1.0;
     };
-    let Some(point_filter) = tidb_expr::simple_expr::compose_cnf_condition(base_conds.to_vec()) else {
+    let Some(point_filter) = tidb_expr::simple_expr::compose_cnf_condition(base_conds.to_vec())
+    else {
         return -1.0;
     };
     // Each set of points is estimated in one call, as c's own node estimates
@@ -560,10 +576,14 @@ fn is_safe_to_evaluate(expr: &Expression) -> bool {
     }
     match expr {
         Expression::ScalarFunction(function) => {
-            !tidb_expr::expr_util::predicates::is_illegal_function_4_generated_columns(function.func_name.lowercase())
-                && function.args.iter().all(is_safe_to_evaluate)
+            !tidb_expr::expr_util::predicates::is_illegal_function_4_generated_columns(
+                function.func_name.lowercase(),
+            ) && function.args.iter().all(is_safe_to_evaluate)
         }
-        Expression::Constant(constant) => constant.deferred_expr.as_deref().is_none_or(is_safe_to_evaluate),
+        Expression::Constant(constant) => constant
+            .deferred_expr
+            .as_deref()
+            .is_none_or(is_safe_to_evaluate),
         _ => true,
     }
 }
@@ -585,11 +605,16 @@ fn is_point_condition(expr: &Expression, col: &Column) -> bool {
     {
         return false;
     }
-    let is_col = |e: &Expression| matches!(e, Expression::Column(c) if c.unique_id == col.unique_id);
+    let is_col =
+        |e: &Expression| matches!(e, Expression::Column(c) if c.unique_id == col.unique_id);
     let is_const = |e: &Expression| matches!(e, Expression::Constant(_));
     let args = &function.args;
     match name {
-        "eq" => args.len() == 2 && ((is_col(&args[0]) && is_const(&args[1])) || (is_const(&args[0]) && is_col(&args[1]))),
+        "eq" => {
+            args.len() == 2
+                && ((is_col(&args[0]) && is_const(&args[1]))
+                    || (is_const(&args[0]) && is_col(&args[1])))
+        }
         "in" => args.len() >= 2 && is_col(&args[0]) && args[1..].iter().all(is_const),
         "isnull" => args.len() == 1 && is_col(&args[0]),
         _ => false,
@@ -601,8 +626,10 @@ fn contains_string_match(expr: &Expression) -> bool {
     let Expression::ScalarFunction(function) = expr else {
         return false;
     };
-    matches!(function.func_name.lowercase(), "like" | "ilike" | "regexp" | "regexp_like")
-        || function.args.iter().any(contains_string_match)
+    matches!(
+        function.func_name.lowercase(),
+        "like" | "ilike" | "regexp" | "regexp_like"
+    ) || function.args.iter().any(contains_string_match)
 }
 
 /// Go `selectivityOverBaseColumn`: `conds`, with each of `vcols`
@@ -637,7 +664,9 @@ fn can_estimate_from_base_column(coll: &HistColl, col: &Column) -> bool {
     let Some(base) = virtual_column_base_column(col) else {
         return false;
     };
-    if coll.histogram_for_estimation(col.unique_id).is_some() && coll.column_is_full_load(col.unique_id) {
+    if coll.histogram_for_estimation(col.unique_id).is_some()
+        && coll.column_is_full_load(col.unique_id)
+    {
         return false;
     }
     if virtual_column_leads_index_with_stats(coll, col.unique_id) {
@@ -658,11 +687,16 @@ fn has_restorable_stats_values(tp: &tidb_datatype::FieldType) -> bool {
     ) {
         return false;
     }
-    if tp.code().is_string() && tidb_datatype::new_collation_enabled() && !tidb_datatype::is_bin_collation(tp.collation_name())
+    if tp.code().is_string()
+        && tidb_datatype::new_collation_enabled()
+        && !tidb_datatype::is_bin_collation(tp.collation_name())
     {
         return false;
     }
-    matches!(tp.eval_type(), EvalType::String | EvalType::Int | EvalType::Real | EvalType::Decimal)
+    matches!(
+        tp.eval_type(),
+        EvalType::String | EvalType::Int | EvalType::Real | EvalType::Decimal
+    )
 }
 
 /// Go `virtualColumnLeadsIndexWithStats`: an index with usable statistics
@@ -685,12 +719,18 @@ fn substitute_virtual_columns(cols: &[Column], expr: &Expression) -> Option<Expr
     for col in cols {
         let virtual_expr = col.virtual_expr.as_deref()?.clone();
         let tp = col.ret_type.clone()?;
-        let value = tidb_expr::builtin_cast::build_cast_function(&tidb_expr::builtin::UnfoldedBuildContext, virtual_expr, tp).ok()?;
+        let value = tidb_expr::builtin_cast::build_cast_function(
+            &tidb_expr::builtin::UnfoldedBuildContext,
+            virtual_expr,
+            tp,
+        )
+        .ok()?;
         values.push(value);
     }
     let builder = tidb_expr::expr_util::builder::RealFunctionBuilder::new(&tidb_exprctx::NoColumns);
     let options = tidb_expr::expr_util::substitute::SubstituteOptions::new(&builder);
     let schema = tidb_expr::schema::Schema::new(cols.to_vec());
-    let (has_fail, result) = tidb_expr::expr_util::substitute::column_substitute_all(expr, &schema, &values, &options);
+    let (has_fail, result) =
+        tidb_expr::expr_util::substitute::column_substitute_all(expr, &schema, &values, &options);
     (!has_fail).then_some(result)
 }

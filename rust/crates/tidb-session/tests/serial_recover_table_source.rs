@@ -18,7 +18,7 @@
 //! RECOVER and FLASHBACK over a failing step. Each test holds the serial
 //! lock: the delete-range emulator switch is process-wide.
 
-use crate::support::testkit::{TestKit, serial};
+use crate::support::testkit::{serial, TestKit};
 
 /// Go `mockGC`: the delete-range emulator stopped (a dropped table keeps its
 /// rows), GC variables cleared; answers the safe point 48 hours back and the
@@ -28,17 +28,22 @@ struct MockGc {
     time_before_drop: String,
 }
 
-const SAFE_POINT_SQL: &str = "INSERT HIGH_PRIORITY INTO mysql.tidb VALUES ('tikv_gc_safe_point', '{}', '') \
+const SAFE_POINT_SQL: &str =
+    "INSERT HIGH_PRIORITY INTO mysql.tidb VALUES ('tikv_gc_safe_point', '{}', '') \
      ON DUPLICATE KEY UPDATE variable_value = '{}'";
 
 impl MockGc {
     fn new(tk: &mut TestKit) -> Self {
         let origin = tidb_ddl_util::is_emulator_gc_enable();
         tidb_ddl_util::emulator_gc_disable();
-        let time_before_drop =
-            (chrono::Local::now() - chrono::Duration::hours(48)).format("%Y%m%d-%H:%M:%S %z").to_string();
+        let time_before_drop = (chrono::Local::now() - chrono::Duration::hours(48))
+            .format("%Y%m%d-%H:%M:%S %z")
+            .to_string();
         tk.must_exec("delete from mysql.tidb where variable_name in ( 'tikv_gc_safe_point','tikv_gc_enable' )");
-        Self { origin, time_before_drop }
+        Self {
+            origin,
+            time_before_drop,
+        }
     }
 
     fn safe_point_sql(&self) -> String {
@@ -66,14 +71,21 @@ fn recover_with_a_commit_error(tk: &mut TestKit, recover_sql: impl FnOnce(&mut T
     use std::sync::{Arc, Mutex};
     let steps = Arc::new(Mutex::new(Vec::new()));
     let counted = Arc::clone(&steps);
-    let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
-        let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-        if job.type_ == tidb_model::ActionType::ACTION_RECOVER_TABLE {
-            counted.lock().unwrap().push(job.schema_state);
-            tidb_failpoint::enable("tikvclient/mockCommitError", "return(true)").unwrap();
-            tidb_failpoint::enable("github.com/pingcap/tidb/pkg/ddl/mockRecoverTableCommitErr", "return(true)").unwrap();
-        }
-    });
+    let _hook = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |arg| {
+            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.type_ == tidb_model::ActionType::ACTION_RECOVER_TABLE {
+                counted.lock().unwrap().push(job.schema_state);
+                tidb_failpoint::enable("tikvclient/mockCommitError", "return(true)").unwrap();
+                tidb_failpoint::enable(
+                    "github.com/pingcap/tidb/pkg/ddl/mockRecoverTableCommitErr",
+                    "return(true)",
+                )
+                .unwrap();
+            }
+        },
+    );
     let sql = recover_sql(tk);
     tk.must_exec(&sql);
     tidb_failpoint::disable("tikvclient/mockCommitError");
@@ -89,10 +101,12 @@ fn recover_with_a_commit_error(tk: &mut TestKit, recover_sql: impl FnOnce(&mut T
     // make sure enable GC after recover table.
     tk.must_query("select @@global.tidb_gc_enable").check(["1"]);
     // check recover table meta and data record.
-    tk.must_query("select * from t_recover").check(["1", "2", "3"]);
+    tk.must_query("select * from t_recover")
+        .check(["1", "2", "3"]);
     // check recover table autoID.
     tk.must_exec("insert into t_recover values (4),(5),(6)");
-    tk.must_query("select * from t_recover").check(["1", "2", "3", "4", "5", "6"]);
+    tk.must_query("select * from t_recover")
+        .check(["1", "2", "3", "4", "5", "6"]);
 }
 
 /// Go `TestRecoverTableByJobIDFail`.
@@ -147,7 +161,10 @@ fn test_recover_table_by_table_name_fail() {
 #[test]
 fn test_flashback_schema() {
     let _serial = serial();
-    let _auto_id = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDChange", "return(true)");
+    let _auto_id = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/meta/autoid/mockAutoIDChange",
+        "return(true)",
+    );
     let mut tk = TestKit::new();
     tk.must_exec("set @@global.tidb_ddl_error_count_limit = 2");
     tk.must_exec("create database if not exists test_flashback");
@@ -158,7 +175,10 @@ fn test_flashback_schema() {
     let gc = MockGc::new(&mut tk);
 
     // if GC safe point is not exists in mysql.tidb
-    tk.must_get_err_msg("flashback database db_not_exists", "can not get 'tikv_gc_safe_point'");
+    tk.must_get_err_msg(
+        "flashback database db_not_exists",
+        "can not get 'tikv_gc_safe_point'",
+    );
     // Set GC safe point
     tk.must_exec(&gc.safe_point_sql());
     // Set GC enable.
@@ -171,20 +191,27 @@ fn test_flashback_schema() {
     {
         let steps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let counted = std::sync::Arc::clone(&steps);
-        let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
-            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-            if job.type_ == tidb_model::ActionType::ACTION_RECOVER_SCHEMA {
-                counted.lock().unwrap().push(job.schema_state);
-            }
-        });
-        let _clear =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockClearTablePlacementAndBundlesErr", "4*return()");
+        let _hook = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+            move |arg| {
+                let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+                if job.type_ == tidb_model::ActionType::ACTION_RECOVER_SCHEMA {
+                    counted.lock().unwrap().push(job.schema_state);
+                }
+            },
+        );
+        let _clear = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/mockClearTablePlacementAndBundlesErr",
+            "4*return()",
+        );
         tk.must_exec("flashback database test_flashback");
         // Not in Go's test: the failing step ran again, four failures over
         // the error count limit of 2, and the job was not cancelled.
         let steps = steps.lock().unwrap().clone();
         assert!(
-            steps.windows(5).any(|run| run.iter().all(|state| *state == run[0])),
+            steps
+                .windows(5)
+                .any(|run| run.iter().all(|state| *state == run[0])),
             "the step failed four times and ran a fifth: {steps:?}"
         );
     }
@@ -202,7 +229,10 @@ fn test_flashback_schema() {
     // Test flashback database failed by there is already a new database with the same name.
     // If there is a new database with the same name, should return failed.
     tk.must_exec("create database db_flashback");
-    tk.must_get_err_msg("flashback schema db_flashback", "[schema:1007]Can't create database 'db_flashback'; database exists");
+    tk.must_get_err_msg(
+        "flashback schema db_flashback",
+        "[schema:1007]Can't create database 'db_flashback'; database exists",
+    );
 
     //  Test for flashback schema.
     tk.must_exec("drop database if exists test1");
@@ -215,13 +245,17 @@ fn test_flashback_schema() {
     tk.must_exec("drop database test1");
     tk.must_exec("flashback schema test1");
     tk.must_exec("use test1");
-    tk.must_query("select a from t order by a").check(["1", "2", "3"]);
-    tk.must_query("select a from t1 order by a").check(["4", "5", "6"]);
+    tk.must_query("select a from t order by a")
+        .check(["1", "2", "3"]);
+    tk.must_query("select a from t1 order by a")
+        .check(["4", "5", "6"]);
     tk.must_exec("drop database test1");
     tk.must_exec("flashback schema test1 to test2");
     tk.must_exec("use test2");
-    tk.must_query("select a from t order by a").check(["1", "2", "3"]);
-    tk.must_query("select a from t1 order by a").check(["4", "5", "6"]);
+    tk.must_query("select a from t order by a")
+        .check(["1", "2", "3"]);
+    tk.must_query("select a from t1 order by a")
+        .check(["4", "5", "6"]);
 
     tk.must_exec("drop database if exists t_recover");
     tk.must_exec("create database t_recover");
@@ -230,9 +264,10 @@ fn test_flashback_schema() {
     // Recover without drop/create privilege.
     tk.must_exec("CREATE USER 'testflashbackschema'@'localhost';");
     let mut new_tk = tk.new_tk();
-    new_tk
-        .session()
-        .set_user("testflashbackschema@localhost".to_owned(), "testflashbackschema@localhost".to_owned());
+    new_tk.session().set_user(
+        "testflashbackschema@localhost".to_owned(),
+        "testflashbackschema@localhost".to_owned(),
+    );
     // Go errno.ErrDBaccessDenied.
     new_tk.must_get_err_code("flashback database t_recover", 1044);
 
@@ -246,7 +281,6 @@ fn test_flashback_schema() {
 
     tk.must_exec("drop user 'testflashbackschema'@'localhost';");
 }
-
 
 /// Go `worker.removeRecoverGCDeleteRange` deletes the dropped table's
 /// `mysql.gc_delete_range` rows in the step's own transaction
@@ -266,7 +300,11 @@ fn a_failed_recover_step_keeps_the_delete_ranges() {
     tk.must_exec("drop table t_recover");
     let job_id = tk.must_query("admin show ddl jobs").rows()[0][0].clone();
     let ranges = format!("select count(*) from mysql.gc_delete_range where job_id = {job_id}");
-    assert_ne!(tk.must_query(&ranges).rows()[0][0], "0", "the drop left delete ranges");
+    assert_ne!(
+        tk.must_query(&ranges).rows()[0][0],
+        "0",
+        "the drop left delete ranges"
+    );
     tk.must_exec("set @@global.tidb_gc_enable = 1");
     tk.must_exec(&gc.safe_point_sql());
 
@@ -274,24 +312,36 @@ fn a_failed_recover_step_keeps_the_delete_ranges() {
     let observed = Arc::clone(&seen);
     let observer = Mutex::new(tk.new_tk());
     let query = ranges.clone();
-    let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
-        let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-        if job.type_ == tidb_model::ActionType::ACTION_RECOVER_TABLE {
-            let count = observer.lock().unwrap().must_query(&query).rows()[0][0].clone();
-            observed.lock().unwrap().push((job.schema_state, count));
-        }
-    });
+    let _hook = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        move |arg| {
+            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.type_ == tidb_model::ActionType::ACTION_RECOVER_TABLE {
+                let count = observer.lock().unwrap().must_query(&query).rows()[0][0].clone();
+                observed.lock().unwrap().push((job.schema_state, count));
+            }
+        },
+    );
     {
-        let _clear =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockClearTablePlacementAndBundlesErr", "1*return()");
+        let _clear = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/mockClearTablePlacementAndBundlesErr",
+            "1*return()",
+        );
         tk.must_exec("recover table t_recover");
     }
     let seen = seen.lock().unwrap().clone();
     // The failed step and its retry both start with the ranges in place.
-    let retried = seen.windows(2).find(|pair| pair[0].0 == pair[1].0).expect("the failed step ran again");
-    assert_ne!(retried[1].1, "0", "the failed step's delete was rolled back: {seen:?}");
+    let retried = seen
+        .windows(2)
+        .find(|pair| pair[0].0 == pair[1].0)
+        .expect("the failed step ran again");
+    assert_ne!(
+        retried[1].1, "0",
+        "the failed step's delete was rolled back: {seen:?}"
+    );
     tk.must_query(&ranges).check(["0"]);
-    tk.must_query("select * from t_recover").check(["1", "2", "3"]);
+    tk.must_query("select * from t_recover")
+        .check(["1", "2", "3"]);
 }
 
 /// Go `TestFlashbackClusterRejectedInNextGen` (`recover_test.go`, Go master

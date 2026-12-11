@@ -364,9 +364,16 @@ fn test_hint_error() {
         "select /*+ tidb_unknown(T1,t2) */ c1, c2 from t1, t2 where t1.c1 = t2.c1",
     )
     .unwrap();
-    assert_eq!(parsed.statement.restore(), "SELECT `c1`,`c2` FROM (`t1`) JOIN `t2` WHERE `t1`.`c1`=`t2`.`c1`");
     assert_eq!(
-        parsed.warnings.iter().map(|warning| warning.message.as_str()).collect::<Vec<_>>(),
+        parsed.statement.restore(),
+        "SELECT `c1`,`c2` FROM (`t1`) JOIN `t2` WHERE `t1`.`c1`=`t2`.`c1`"
+    );
+    assert_eq!(
+        parsed
+            .warnings
+            .iter()
+            .map(|warning| warning.message.as_str())
+            .collect::<Vec<_>>(),
         ["[parser:8061]Optimizer hint tidb_unknown is not supported by TiDB and is ignored"]
     );
 
@@ -386,14 +393,20 @@ fn test_hint_error() {
         "SELECT `c1`,`c2` FROM (`t1`) JOIN `t2` WHERE `t1`.`c1`=`t2`.`c1`"
     );
 
-    let parsed = parse_with_warnings("insert into t select /*+ memory_quota(1 MB) */ * from t;")
-        .unwrap();
-    assert_eq!(parsed.statement.restore().matches("MEMORY_QUOTA").count(), 1);
+    let parsed =
+        parse_with_warnings("insert into t select /*+ memory_quota(1 MB) */ * from t;").unwrap();
+    assert_eq!(
+        parsed.statement.restore().matches("MEMORY_QUOTA").count(),
+        1
+    );
     assert!(parsed.warnings.is_empty());
 
-    let parsed = parse_with_warnings("insert /*+ memory_quota(1 MB) */ into t select * from t;")
-        .unwrap();
-    assert_eq!(parsed.statement.restore().matches("MEMORY_QUOTA").count(), 1);
+    let parsed =
+        parse_with_warnings("insert /*+ memory_quota(1 MB) */ into t select * from t;").unwrap();
+    assert_eq!(
+        parsed.statement.restore().matches("MEMORY_QUOTA").count(),
+        1
+    );
     assert!(parsed.warnings.is_empty());
 
     let parsed =

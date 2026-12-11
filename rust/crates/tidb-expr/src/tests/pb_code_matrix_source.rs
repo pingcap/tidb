@@ -100,7 +100,11 @@ fn shapes(arity: usize) -> Vec<String> {
     for _ in 0..arity {
         shapes = shapes
             .iter()
-            .flat_map(|prefix| alphabet.chars().map(move |label| format!("{prefix}{label}")))
+            .flat_map(|prefix| {
+                alphabet
+                    .chars()
+                    .map(move |label| format!("{prefix}{label}"))
+            })
             .collect();
     }
     shapes
@@ -130,10 +134,18 @@ fn go_matrix(matrix: &str) -> Vec<(String, String, String)> {
 /// Go `NewFunction(mock.NewContext(), name, types.NewFieldType(mysql.TypeUnspecified), columns...)`
 /// then `Function.PbCode().String()`.
 fn rust_pb_code(name: &str, shape: &str) -> Result<&'static str, String> {
-    let args = shape.chars().enumerate().map(|(index, label)| column(index, label)).collect();
-    let function =
-        crate::new_function::new_function(&MockContext, name, FieldType::new(FieldTypeCode::Unspecified), args)
-            .map_err(|error| format!("{error:?}"))?;
+    let args = shape
+        .chars()
+        .enumerate()
+        .map(|(index, label)| column(index, label))
+        .collect();
+    let function = crate::new_function::new_function(
+        &MockContext,
+        name,
+        FieldType::new(FieldTypeCode::Unspecified),
+        args,
+    )
+    .map_err(|error| format!("{error:?}"))?;
     Ok(pb_code(&function).as_str_name())
 }
 
@@ -147,11 +159,18 @@ fn pb_code(function: &Expression) -> tidb_proto::tipb::ScalarFuncSig {
 
 /// Each signature the first matrix builds, with the evaluation types of the
 /// arguments its function holds.
-pub(crate) fn signature_arg_types() -> Vec<(tidb_proto::tipb::ScalarFuncSig, Vec<tidb_datatype::EvalType>)> {
+pub(crate) fn signature_arg_types() -> Vec<(
+    tidb_proto::tipb::ScalarFuncSig,
+    Vec<tidb_datatype::EvalType>,
+)> {
     let mut seen = std::collections::BTreeSet::new();
     let mut rows = Vec::new();
     for (name, shape, _) in go_matrix(MATRIX) {
-        let args = shape.chars().enumerate().map(|(index, label)| column(index, label)).collect();
+        let args = shape
+            .chars()
+            .enumerate()
+            .map(|(index, label)| column(index, label))
+            .collect();
         let Ok(Expression::ScalarFunction(function)) = crate::new_function::new_function(
             &MockContext,
             &name,
@@ -203,21 +222,29 @@ fn pb_code_matches_go_for_the_calls_no_column_shape_reaches() {
     let mut wrong = Vec::new();
     for line in SPECIAL.lines() {
         let (call, want) = line.split_once('\t').expect("call, tab, signature");
-        let (name, args) = call.strip_suffix(')').and_then(|call| call.split_once('(')).expect("name(args)");
+        let (name, args) = call
+            .strip_suffix(')')
+            .and_then(|call| call.split_once('('))
+            .expect("name(args)");
         let args = args
             .split(',')
             .filter(|arg| !arg.is_empty())
             .enumerate()
-            .map(|(index, arg)| match arg.strip_prefix('\'').and_then(|arg| arg.strip_suffix('\'')) {
-                Some(text) => Expression::Constant(crate::constant::Constant::new(
-                    Datum::String(tidb_datatype::StringDatum::new(text, Collation::Utf8Mb4Bin)),
-                    FieldType::new(FieldTypeCode::VarString),
-                )),
-                None if arg == "NULL" => Expression::Constant(crate::constant::Constant::new(
-                    Datum::Null,
-                    FieldType::new(FieldTypeCode::Null),
-                )),
-                None => column(index, arg.chars().next().expect("shape letter")),
+            .map(|(index, arg)| {
+                match arg
+                    .strip_prefix('\'')
+                    .and_then(|arg| arg.strip_suffix('\''))
+                {
+                    Some(text) => Expression::Constant(crate::constant::Constant::new(
+                        Datum::String(tidb_datatype::StringDatum::new(text, Collation::Utf8Mb4Bin)),
+                        FieldType::new(FieldTypeCode::VarString),
+                    )),
+                    None if arg == "NULL" => Expression::Constant(crate::constant::Constant::new(
+                        Datum::Null,
+                        FieldType::new(FieldTypeCode::Null),
+                    )),
+                    None => column(index, arg.chars().next().expect("shape letter")),
+                }
             })
             .collect();
         let name = name.to_owned();
@@ -235,7 +262,12 @@ fn pb_code_matches_go_for_the_calls_no_column_shape_reaches() {
             wrong.push(format!("{call}: Go {want}, got {got}"));
         }
     }
-    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }
 
 /// Go `BuildCastFunction` over a vector column: the two casts whose signature
@@ -244,14 +276,23 @@ fn pb_code_matches_go_for_the_calls_no_column_shape_reaches() {
 fn a_cast_of_a_vector_has_gos_signature() {
     for (target, want) in [
         (FieldTypeCode::VarString, "CastVectorFloat32AsString"),
-        (FieldTypeCode::VectorFloat32, "CastVectorFloat32AsVectorFloat32"),
+        (
+            FieldTypeCode::VectorFloat32,
+            "CastVectorFloat32AsVectorFloat32",
+        ),
         (FieldTypeCode::LongLong, "Unspecified"),
         (FieldTypeCode::Double, "Unspecified"),
         (FieldTypeCode::Json, "Unspecified"),
         (FieldTypeCode::Datetime, "Unspecified"),
     ] {
-        let cast = crate::builtin_cast::build_cast_function_with_check(&crate::builtin::UnfoldedBuildContext, column(0, 'v'), FieldType::new(target), false, false)
-            .expect("the cast builds");
+        let cast = crate::builtin_cast::build_cast_function_with_check(
+            &crate::builtin::UnfoldedBuildContext,
+            column(0, 'v'),
+            FieldType::new(target),
+            false,
+            false,
+        )
+        .expect("the cast builds");
         assert_eq!(pb_code(&cast).as_str_name(), want, "{target:?}");
     }
     for source in "irdsbthj".chars() {
@@ -275,8 +316,12 @@ fn the_converter_refuses_the_signatures_no_store_lists() {
     let mut refused_by_go: BTreeMap<&str, Option<Vec<&str>>> = BTreeMap::new();
     for line in CONVERTER_REFUSED.lines() {
         let (name, shapes) = line.split_once('\t').expect("name, tab, shapes");
-        let shapes = (shapes != "*")
-            .then(|| shapes.split(',').map(|shape| if shape == "-" { "" } else { shape }).collect());
+        let shapes = (shapes != "*").then(|| {
+            shapes
+                .split(',')
+                .map(|shape| if shape == "-" { "" } else { shape })
+                .collect()
+        });
         refused_by_go.insert(name, shapes);
     }
     let mut wrong: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -290,7 +335,11 @@ fn the_converter_refuses_the_signatures_no_store_lists() {
             Some(None) => true,
             Some(Some(shapes)) => shapes.contains(&shape.as_str()),
         };
-        let args = shape.chars().enumerate().map(|(index, label)| column(index, label)).collect();
+        let args = shape
+            .chars()
+            .enumerate()
+            .map(|(index, label)| column(index, label))
+            .collect();
         let function = crate::new_function::new_function(
             &MockContext,
             &name,
@@ -306,15 +355,23 @@ fn the_converter_refuses_the_signatures_no_store_lists() {
         )
         .expr_to_pb(&function);
         if converted.is_none() != want_refused {
-            wrong
-                .entry(name)
-                .or_default()
-                .push(format!("{}:{signature}", if shape.is_empty() { "-" } else { &shape }));
+            wrong.entry(name).or_default().push(format!(
+                "{}:{signature}",
+                if shape.is_empty() { "-" } else { &shape }
+            ));
         }
     }
     for (name, rows) in &wrong {
-        let go = if refused_by_go.contains_key(name.as_str()) { "refuses" } else { "converts" };
-        eprintln!("WRONG {name} Go {go} {} {}", rows.len(), rows.iter().take(6).cloned().collect::<Vec<_>>().join(","));
+        let go = if refused_by_go.contains_key(name.as_str()) {
+            "refuses"
+        } else {
+            "converts"
+        };
+        eprintln!(
+            "WRONG {name} Go {go} {} {}",
+            rows.len(),
+            rows.iter().take(6).cloned().collect::<Vec<_>>().join(",")
+        );
     }
     assert!(checked > 10_000, "{checked} calls checked");
     assert!(wrong.is_empty(), "{} builtins differ from Go", wrong.len());
@@ -328,8 +385,16 @@ fn assert_matrix(matrix: &str) {
             .unwrap_or_else(|_| Err("panic".to_owned()));
         match got {
             Ok(got) if got == want => {}
-            Ok(got) => wrong.entry(name).or_default().entry(format!("{want}!={got}")).or_default().push(shape),
-            Err(error) => refused.entry(name).or_default().push(format!("{shape}:{want} ({error})")),
+            Ok(got) => wrong
+                .entry(name)
+                .or_default()
+                .entry(format!("{want}!={got}"))
+                .or_default()
+                .push(shape),
+            Err(error) => refused
+                .entry(name)
+                .or_default()
+                .push(format!("{shape}:{want} ({error})")),
         }
     }
     for (name, rows) in &wrong {
@@ -338,9 +403,18 @@ fn assert_matrix(matrix: &str) {
         }
     }
     for (name, rows) in &refused {
-        eprintln!("REFUSED {name} {} {}", rows.len(), rows.iter().take(2).cloned().collect::<Vec<_>>().join(" "));
+        eprintln!(
+            "REFUSED {name} {} {}",
+            rows.len(),
+            rows.iter().take(2).cloned().collect::<Vec<_>>().join(" ")
+        );
     }
-    assert!(wrong.is_empty() && refused.is_empty(), "{} wrong, {} refused", wrong.len(), refused.len());
+    assert!(
+        wrong.is_empty() && refused.is_empty(),
+        "{} wrong, {} refused",
+        wrong.len(),
+        refused.len()
+    );
 }
 
 /// Go `randFunctionClass.getFunction` tests the seed as it was given, before
@@ -400,8 +474,13 @@ fn round_truncate_and_floor_size_their_decimal_result_as_go_does() {
         Expression::Column(column)
     };
     let build = |name: &str, args: Vec<Expression>| {
-        crate::new_function::new_function_base(&MockContext, name, FieldType::new(FieldTypeCode::Unspecified), args)
-            .unwrap_or_else(|error| panic!("{name} builds: {error:?}"))
+        crate::new_function::new_function_base(
+            &MockContext,
+            name,
+            FieldType::new(FieldTypeCode::Unspecified),
+            args,
+        )
+        .unwrap_or_else(|error| panic!("{name} builds: {error:?}"))
     };
     let tp = |function: &Expression| function.static_type().expect("typed").clone();
     let int = |value: i64| {

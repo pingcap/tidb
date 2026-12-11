@@ -28,26 +28,31 @@ use tidb_exprctx::Columns;
 use tidb_hack::go_to_lower;
 use tidb_mysql::PrivilegeType;
 
-use tidb_infoschema::table_source::TableSource;
 use super::visit_info::{VisitAuthError, VisitInfo};
 use super::PlanBuilder;
 use crate::common_plans::{
     AlterDdlJob, AlterDdlJobOpt, Ddl, Plan, ShowNextRowID, Simple, SqlBindOp, SqlBindPlan,
 };
-use tidb_planner_core_base::PlanError;
 use crate::show_schema::build_show_next_row_id;
+use tidb_infoschema::table_source::TableSource;
+use tidb_planner_core_base::PlanError;
 
 /// Go `base.PlanContext` as the statement builders reach the session beyond
 /// expressions: the privilege manager, the login user and the session
 /// manager.
 pub trait SessionPlanContext {
     /// Go `SessionVars.SnapshotTS`.
-    fn snapshot_ts(&self) -> u64 { 0 }
+    fn snapshot_ts(&self) -> u64 {
+        0
+    }
 
     /// Go `gcutil.ValidateSnapshotWithGCSafePoint(ts, GetGCSafePoint(sctx))`
     /// and `staleread.GetSessionSnapshotInfoSchema(sctx, ts)`: the schema an
     /// AS OF refresh's MIN / MAX lookup plans over.
-    fn refresh_snapshot_info_schema(&self, _ts: u64) -> Result<tidb_infoschema::SessionExtendedInfoSchema, PlanError> {
+    fn refresh_snapshot_info_schema(
+        &self,
+        _ts: u64,
+    ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, PlanError> {
         Err(PlanError::internal("this session reads no snapshot schema"))
     }
 
@@ -105,18 +110,32 @@ pub trait SessionPlanContext {
 
     /// Go `statistics.AnalyzeVersionMatchesForTableStats(
     /// statsHandle.GetPhysicalTableStats(physicalID, tblInfo), version)`.
-    fn analyze_version_matches(&self, _physical_id: i64, _table: &tidb_model::TableInfo, _version: i64) -> bool {
+    fn analyze_version_matches(
+        &self,
+        _physical_id: i64,
+        _table: &tidb_model::TableInfo,
+        _version: i64,
+    ) -> bool {
         true
     }
 
     /// Go `statsHandle.AnalyzeVersionMatchesForTable(tblInfo, version)`.
-    fn analyze_version_matches_for_table(&self, _table: &tidb_model::TableInfo, _version: i64) -> bool {
+    fn analyze_version_matches_for_table(
+        &self,
+        _table: &tidb_model::TableInfo,
+        _version: i64,
+    ) -> bool {
         true
     }
 }
 
 /// Go `appendVisitInfo(vi, priv, db, tbl, "", err)`.
-fn visit(privilege: PrivilegeType, database: &str, table: &str, error: VisitAuthError) -> VisitInfo {
+fn visit(
+    privilege: PrivilegeType,
+    database: &str,
+    table: &str,
+    error: VisitAuthError,
+) -> VisitInfo {
     VisitInfo {
         privilege,
         database: database.to_owned(),
@@ -137,7 +156,10 @@ fn dynamic_visit(privs: &[&str], with_grant: bool, error: VisitAuthError) -> Vis
         table: String::new(),
         column: String::new(),
         error,
-        dynamic_privs: privs.iter().map(|privilege| (*privilege).to_owned()).collect(),
+        dynamic_privs: privs
+            .iter()
+            .map(|privilege| (*privilege).to_owned())
+            .collect(),
         dynamic_with_grant: with_grant,
         alter_writable: false,
     }
@@ -188,11 +210,15 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     pub fn build_stmt(&mut self, stmt: &Stmt) -> Result<Plan, PlanError> {
         match stmt {
             Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::ImportInto(_)) => {
-                let tidb_ast::DmlStmt::ImportInto(import) = dml.as_ref() else { unreachable!() };
+                let tidb_ast::DmlStmt::ImportInto(import) = dml.as_ref() else {
+                    unreachable!()
+                };
                 self.build_import_into(import)
             }
             Stmt::Dml(dml) if matches!(dml.as_ref(), tidb_ast::DmlStmt::DistributeTable(_)) => {
-                let tidb_ast::DmlStmt::DistributeTable(distribute) = dml.as_ref() else { unreachable!() };
+                let tidb_ast::DmlStmt::DistributeTable(distribute) = dml.as_ref() else {
+                    unreachable!()
+                };
                 self.build_distribute_table(distribute)
             }
             Stmt::Query(_) | Stmt::Dml(_) => Err(PlanError::internal(
@@ -362,12 +388,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     )),
                 },
                 AdminStmt::Grant(grant) => {
-                    self.collect_visit_info_from_grant(
-                        &grant.privileges,
-                        &grant.level,
-                        true,
-                        &[],
-                    )?;
+                    self.collect_visit_info_from_grant(&grant.privileges, &grant.level, true, &[])?;
                     for user in &grant.users {
                         self.append_visit_info_is_restricted_user(
                             &user.user.user,
@@ -575,12 +596,22 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
 
     /// Go `appendVisitInfoIsRestrictedUser`: under SEM, touching an account
     /// that holds RESTRICTED_USER_ADMIN needs `privilege`.
-    fn append_visit_info_is_restricted_user(&mut self, user: &str, host: &str, privilege: &'static str) {
+    fn append_visit_info_is_restricted_user(
+        &mut self,
+        user: &str,
+        host: &str,
+        privilege: &'static str,
+    ) {
         if !tidb_sem_compat::is_enabled() {
             return;
         }
         let restricted = self.session_ctx.is_some_and(|session| {
-            session.request_dynamic_verification_with_user("RESTRICTED_USER_ADMIN", false, user, host)
+            session.request_dynamic_verification_with_user(
+                "RESTRICTED_USER_ADMIN",
+                false,
+                user,
+                host,
+            )
         });
         if restricted {
             self.visit_info
@@ -604,7 +635,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<(), PlanError> {
         let (mut db_name, table_name) = match level {
             tidb_ast::GrantLevel::Global => (String::new(), String::new()),
-            tidb_ast::GrantLevel::Database(database) => (database.clone().unwrap_or_default(), String::new()),
+            tidb_ast::GrantLevel::Database(database) => {
+                (database.clone().unwrap_or_default(), String::new())
+            }
             tidb_ast::GrantLevel::Table { database, table } => {
                 (database.clone().unwrap_or_default(), table.clone())
             }
@@ -683,14 +716,21 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if non_dynamic_privilege {
             // Dynamic privileges use their own GRANT OPTION; any static one
             // needs the scope's GRANT OPTION.
-            self.visit_info
-                .push(visit(tidb_mysql::GrantPriv, &db_name, &table_name, auth_err));
+            self.visit_info.push(visit(
+                tidb_mysql::GrantPriv,
+                &db_name,
+                &table_name,
+                auth_err,
+            ));
         }
         Ok(())
     }
 
     /// Go `requireInsertAndSelectPriv`.
-    pub(super) fn require_insert_and_select_priv<'p>(&mut self, tables: impl Iterator<Item = &'p Vec<String>>) {
+    pub(super) fn require_insert_and_select_priv<'p>(
+        &mut self,
+        tables: impl Iterator<Item = &'p Vec<String>>,
+    ) {
         for table in tables {
             let (database, table_l, table_o) = self.qualified(table);
             self.visit_info.push(visit(
@@ -807,19 +847,27 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Go `buildSplitRegion`'s refusals; the regions themselves are the
     /// executor's.
     /// Go `buildDistributeTable`.
-    fn build_distribute_table(&mut self, node: &tidb_ast::DistributeTableStmt) -> Result<Plan, PlanError> {
+    fn build_distribute_table(
+        &mut self,
+        node: &tidb_ast::DistributeTableStmt,
+    ) -> Result<Plan, PlanError> {
         const RULE_LIST: [&str; 3] = ["leader-scatter", "peer-scatter", "learner-scatter"];
         const ENGINE_LIST: [&str; 2] = ["tikv", "tiflash"];
         let wrong = |message: &str| {
-            PlanError::from(tidb_plannererrors::ERR_WRONG_ARGUMENTS.gen_with_stack_by_args(&[message.into()]))
+            PlanError::from(
+                tidb_plannererrors::ERR_WRONG_ARGUMENTS.gen_with_stack_by_args(&[message.into()]),
+            )
         };
         let (database, table, _) = self.qualified(&node.table);
-        let source = self.source.try_find_table(&database, &table)?.ok_or_else(|| {
-            PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .gen_with_stack_by_args(&[database.clone().into(), table.clone().into()]),
-            )
-        })?;
+        let source = self
+            .source
+            .try_find_table(&database, &table)?
+            .ok_or_else(|| {
+                PlanError::from(
+                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                        .gen_with_stack_by_args(&[database.clone().into(), table.clone().into()]),
+                )
+            })?;
         let table_info = source
             .table_info
             .clone()
@@ -827,7 +875,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let rule = node.rule.clone().unwrap_or_default();
         let engine = node.engine.clone().unwrap_or_default();
         if !RULE_LIST.contains(&rule.as_str()) {
-            return Err(wrong("rule must be leader-scatter, peer-scatter or learner-scatter"));
+            return Err(wrong(
+                "rule must be leader-scatter, peer-scatter or learner-scatter",
+            ));
         }
         if !ENGINE_LIST.contains(&engine.as_str()) {
             return Err(wrong("engine must be tikv or tiflash"));
@@ -835,14 +885,20 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         if engine == "tiflash" && rule != "learner-scatter" {
             return Err(wrong("the rule of tiflash must be learner-scatter"));
         }
-        Ok(Plan::DistributeTable(Box::new(crate::common_plans::DistributeTable {
-            table_info,
-            db_name: source.db_name.clone(),
-            partition_names: node.partitions.iter().map(|name| tidb_ast::CiString::new(name.as_str())).collect(),
-            engine,
-            rule,
-            timeout: node.timeout.clone().unwrap_or_default(),
-        })))
+        Ok(Plan::DistributeTable(Box::new(
+            crate::common_plans::DistributeTable {
+                table_info,
+                db_name: source.db_name.clone(),
+                partition_names: node
+                    .partitions
+                    .iter()
+                    .map(|name| tidb_ast::CiString::new(name.as_str()))
+                    .collect(),
+                engine,
+                rule,
+                timeout: node.timeout.clone().unwrap_or_default(),
+            },
+        )))
     }
 
     fn build_split_region(&mut self, split: &tidb_ast::SplitRegionStmt) -> Result<Plan, PlanError> {
@@ -984,11 +1040,17 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 &[],
                 &std::collections::BTreeMap::new(),
             )?;
-            let alter_ddl_job_opt = AlterDdlJobOpt { name: opt.name.clone(), value: Some(value) };
+            let alter_ddl_job_opt = AlterDdlJobOpt {
+                name: opt.name.clone(),
+                value: Some(value),
+            };
             check_alter_ddl_job_opt_value(&alter_ddl_job_opt)?;
             options.push(alter_ddl_job_opt);
         }
-        Ok(Plan::AlterDdlJob(AlterDdlJob { job_id: stmt.job_number, options }))
+        Ok(Plan::AlterDdlJob(AlterDdlJob {
+            job_id: stmt.job_number,
+            options,
+        }))
     }
 
     /// Go `buildDDL`: the statement as Go's `DDL`, with its visit infos.
@@ -1110,7 +1172,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                                     ("DROP MASKING POLICY", "SUPER or DROP MASKING POLICY")
                                 }
                             };
-                            self.visit_info.push(dynamic_visit(&[privilege], false, specific(denied)));
+                            self.visit_info.push(dynamic_visit(
+                                &[privilege],
+                                false,
+                                specific(denied),
+                            ));
                         }
                         _ => {}
                     }
@@ -1144,10 +1210,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             DdlStmt::CreateTable(create) => {
                 let temporary = create.temporary != tidb_ast::CreateTableTemporary::None;
-                let has_fk = create
-                    .table_constraints
-                    .iter()
-                    .any(|constraint| matches!(constraint, tidb_ast::TableConstraint::ForeignKey(_)));
+                let has_fk = create.table_constraints.iter().any(|constraint| {
+                    matches!(constraint, tidb_ast::TableConstraint::ForeignKey(_))
+                });
                 if temporary && has_fk {
                     return Err(PlanError::from(
                         tidb_infoschema::infoschema_errors::ERR_CANNOT_ADD_FOREIGN
@@ -1216,8 +1281,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     if let Some((user, host)) = session.user_identity() {
                         let definer = &create.definer;
                         if !definer.current_user && (definer.user != user || definer.host != host) {
-                            self.visit_info
-                                .push(visit(tidb_mysql::SuperPriv, "", "", specific("SUPER")));
+                            self.visit_info.push(visit(
+                                tidb_mysql::SuperPriv,
+                                "",
+                                "",
+                                specific("SUPER"),
+                            ));
                         }
                     }
                 }
@@ -1227,18 +1296,25 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // view's name.
             DdlStmt::CreateMaterializedView(create) => {
                 if super::create_view::check_for_user_variables(&create.select) {
-                    return Err(PlanError::from(tidb_dbterror::ERR_VIEW_SELECT_VARIABLE.gen_with_stack_by_args(&[])));
+                    return Err(PlanError::from(
+                        tidb_dbterror::ERR_VIEW_SELECT_VARIABLE.gen_with_stack_by_args(&[]),
+                    ));
                 }
-                tidb_mviewutil::check_materialized_view_select(&create.select).map_err(PlanError::from)?;
+                tidb_mviewutil::check_materialized_view_select(&create.select)
+                    .map_err(PlanError::from)?;
                 let node = tidb_resolve::NodeW::new((*create.select).clone());
                 let plan = self.build_query_node(&node, false)?;
                 let schema_len = plan.schema().map_or(0, |schema| schema.columns.len());
                 if create.cols.len() != schema_len {
-                    return Err(PlanError::from(tidb_dbterror::ERR_VIEW_WRONG_LIST.gen_with_stack_by_args(&[])));
+                    return Err(PlanError::from(
+                        tidb_dbterror::ERR_VIEW_WRONG_LIST.gen_with_stack_by_args(&[]),
+                    ));
                 }
                 let (database, table, _) = self.qualified(&create.view_name);
                 if database.is_empty() {
-                    return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+                    return Err(PlanError::from(
+                        tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
+                    ));
                 }
                 self.visit_info.push(visit(
                     tidb_mysql::CreateViewPriv,
@@ -1346,9 +1422,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 }
             }
             DdlStmt::RecoverTable(recover) => match &recover.table {
-                None => self
-                    .visit_info
-                    .push(visit(tidb_mysql::SuperPriv, "", "", VisitAuthError::None)),
+                None => {
+                    self.visit_info
+                        .push(visit(tidb_mysql::SuperPriv, "", "", VisitAuthError::None))
+                }
                 Some(name) => {
                     let (database, table, _) = self.qualified(name);
                     self.visit_info.push(visit(
@@ -1403,9 +1480,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // be executed by an administrator.
             DdlStmt::FlashbackToTimestamp(_)
             | DdlStmt::RepairTable(_)
-            | DdlStmt::CleanupTableLock(_) => self
-                .visit_info
-                .push(visit(tidb_mysql::SuperPriv, "", "", VisitAuthError::None)),
+            | DdlStmt::CleanupTableLock(_) => {
+                self.visit_info
+                    .push(visit(tidb_mysql::SuperPriv, "", "", VisitAuthError::None))
+            }
             DdlStmt::LockTables(locks) => {
                 for lock in locks.iter() {
                     let (database, table, _) = self.qualified(&lock.table);
@@ -1461,19 +1539,26 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             // must exist), then `buildDDL`'s visit infos on the log table
             // (`materializedViewLogNameForBaseTable`) and the base table.
             DdlStmt::CreateMaterializedViewLog(create) => {
-                let (database, table, mlog_name) = self.materialized_view_log_target(&create.table)?;
+                let (database, table, mlog_name) =
+                    self.materialized_view_log_target(&create.table)?;
                 self.visit_info.push(visit(
                     tidb_mysql::CreateViewPriv,
                     &database,
                     mlog_name.lowercase(),
                     table_denied("CREATE MATERIALIZED VIEW LOG", &table),
                 ));
-                self.visit_info.push(visit(tidb_mysql::SelectPriv, &database, &table, table_denied("SELECT", &table)));
+                self.visit_info.push(visit(
+                    tidb_mysql::SelectPriv,
+                    &database,
+                    &table,
+                    table_denied("SELECT", &table),
+                ));
             }
             // Go master `buildDDL`: DROP on the log table
             // (`materializedViewLogNameForBaseTable`).
             DdlStmt::DropMaterializedViewLog(drop) => {
-                let (database, table, mlog_name) = self.materialized_view_log_target(&drop.table)?;
+                let (database, table, mlog_name) =
+                    self.materialized_view_log_target(&drop.table)?;
                 self.visit_info.push(visit(
                     tidb_mysql::DropPriv,
                     &database,
@@ -1485,34 +1570,55 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             DdlStmt::AlterMaterializedView(alter) => {
                 let (database, table, _) = self.qualified(&alter.view_name);
                 if database.is_empty() {
-                    return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+                    return Err(PlanError::from(
+                        tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
+                    ));
                 }
-                self.visit_info.push(visit(tidb_mysql::AlterPriv, &database, &table, table_denied("ALTER", &table)));
+                self.visit_info.push(visit(
+                    tidb_mysql::AlterPriv,
+                    &database,
+                    &table,
+                    table_denied("ALTER", &table),
+                ));
             }
             // Go master `buildDDL`: DROP on the view's name.
             DdlStmt::DropMaterializedView(drop) => {
                 let (database, table, _) = self.qualified(&drop.view_name);
                 if database.is_empty() {
-                    return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+                    return Err(PlanError::from(
+                        tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
+                    ));
                 }
-                self.visit_info.push(visit(tidb_mysql::DropPriv, &database, &table, table_denied("DROP", &table)));
+                self.visit_info.push(visit(
+                    tidb_mysql::DropPriv,
+                    &database,
+                    &table,
+                    table_denied("DROP", &table),
+                ));
             }
             // Go master `buildDDL`: ALTER on the log table, and SELECT on the
             // base table when an action adds columns.
             DdlStmt::AlterMaterializedViewLog(alter) => {
-                let (database, table, mlog_name) = self.materialized_view_log_target(&alter.table)?;
+                let (database, table, mlog_name) =
+                    self.materialized_view_log_target(&alter.table)?;
                 self.visit_info.push(visit(
                     tidb_mysql::AlterPriv,
                     &database,
                     mlog_name.lowercase(),
                     table_denied("ALTER", mlog_name.lowercase()),
                 ));
-                if alter
-                    .actions
-                    .iter()
-                    .any(|action| matches!(action, tidb_ast::AlterMaterializedViewLogAction::AddColumn(_)))
-                {
-                    self.visit_info.push(visit(tidb_mysql::SelectPriv, &database, &table, table_denied("SELECT", &table)));
+                if alter.actions.iter().any(|action| {
+                    matches!(
+                        action,
+                        tidb_ast::AlterMaterializedViewLogAction::AddColumn(_)
+                    )
+                }) {
+                    self.visit_info.push(visit(
+                        tidb_mysql::SelectPriv,
+                        &database,
+                        &table,
+                        table_denied("SELECT", &table),
+                    ));
                 }
             }
             _ => {}
@@ -1527,20 +1633,25 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// sequence counts),
     /// then `materializedViewLogNameForBaseTable`: the schema, the base
     /// table's lowercase name and the log table's name.
-    fn materialized_view_log_target(&self, path: &[String]) -> Result<(String, String, tidb_ast::CiString), PlanError> {
+    fn materialized_view_log_target(
+        &self,
+        path: &[String],
+    ) -> Result<(String, String, tidb_ast::CiString), PlanError> {
         let (database, table, original) = self.qualified(path);
         if database.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+            return Err(PlanError::from(
+                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
+            ));
         }
         let written_db = match path {
             [schema, _] => schema.clone(),
             _ => self.source.current_database().to_owned(),
         };
         let base_name = match self.source.find_table(&database, &table) {
-            Some(base) => base
-                .table_info
-                .as_ref()
-                .map_or_else(|| tidb_ast::CiString::new(original.clone()), |info| info.read().name.clone()),
+            Some(base) => base.table_info.as_ref().map_or_else(
+                || tidb_ast::CiString::new(original.clone()),
+                |info| info.read().name.clone(),
+            ),
             None if matches!(self.source.try_find_view(&database, &table), Ok(Some(_))) => {
                 tidb_ast::CiString::new(original.clone())
             }
@@ -1568,7 +1679,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<Plan, PlanError> {
         let (database, table, original) = self.qualified(&purge.table);
         if database.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+            return Err(PlanError::from(
+                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
+            ));
         }
         // Go master's preprocessor `handleTableName` on the target.
         if self.source.find_table(&database, &table).is_none()
@@ -1597,13 +1710,22 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<Plan, PlanError> {
         let (database, table, _) = self.qualified(&compare.view_name);
         if database.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+            return Err(PlanError::from(
+                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
+            ));
         }
-        self.visit_info.push(visit(tidb_mysql::OperateViewPriv, &database, &table, table_denied("OPERATE VIEW", &table)));
+        self.visit_info.push(visit(
+            tidb_mysql::OperateViewPriv,
+            &database,
+            &table,
+            table_denied("OPERATE VIEW", &table),
+        ));
         if let Some(output) = &compare.output_table {
             let (output_database, output_table, _) = self.qualified(output);
             if output_database.is_empty() {
-                return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+                return Err(PlanError::from(
+                    tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
+                ));
             }
             self.visit_info.push(visit(
                 tidb_mysql::CreatePriv,
@@ -1632,7 +1754,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mode = refresh.mode;
         if !matches!(
             mode,
-            tidb_ast::RefreshMaterializedViewMode::Fast | tidb_ast::RefreshMaterializedViewMode::CompleteDeltaApply
+            tidb_ast::RefreshMaterializedViewMode::Fast
+                | tidb_ast::RefreshMaterializedViewMode::CompleteDeltaApply
         ) {
             return Err(PlanError::internal(format!(
                 "RefreshMaterializedViewImplementStmt: unsupported mode {mode:?}"
@@ -1640,12 +1763,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         let (database, table, original) = self.qualified(&refresh.view_name);
         if database.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+            return Err(PlanError::from(
+                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
+            ));
         }
-        let info = self
-            .source
-            .find_table(&database, &table)
-            .and_then(|table| table.table_info.as_ref().map(|info| info.read().clone_like_go()));
+        let info = self.source.find_table(&database, &table).and_then(|table| {
+            table
+                .table_info
+                .as_ref()
+                .map(|info| info.read().clone_like_go())
+        });
         let Some(info) = info else {
             return Err(PlanError::from(
                 tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
@@ -1662,17 +1789,19 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // tier's executor runs with the catalog's base table and log, then
         // optimizes as it does every derived SELECT.
         if mode == tidb_ast::RefreshMaterializedViewMode::Fast {
-            return Ok(Plan::MViewDeltaMerge(Box::new(crate::common_plans::MViewDeltaMerge {
-                database,
-                name: info.name.original().to_owned(),
-                options: crate::mview::BuildOptions {
-                    from_ts: implement.last_successful_refresh_read_tso,
-                    to_ts: implement.target_refresh_read_tso,
+            return Ok(Plan::MViewDeltaMerge(Box::new(
+                crate::common_plans::MViewDeltaMerge {
+                    database,
+                    name: info.name.original().to_owned(),
+                    options: crate::mview::BuildOptions {
+                        from_ts: implement.last_successful_refresh_read_tso,
+                        to_ts: implement.target_refresh_read_tso,
+                    },
+                    mlog_retained_lower_tso: implement.mlog_retained_lower_tso,
+                    registered_mlog_ids: implement.registered_mlog_ids.clone(),
+                    planned: None,
                 },
-                mlog_retained_lower_tso: implement.mlog_retained_lower_tso,
-                registered_mlog_ids: implement.registered_mlog_ids.clone(),
-                planned: None,
-            })));
+            )));
         }
         let (charset, collation) = self.ctx.connection_charset_info();
         let (charset, collation) = (charset.to_owned(), collation.to_owned());
@@ -1695,14 +1824,20 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 (id == self.view_id).then(|| self.database.to_owned())
             }
         }
-        let is = StatementViewSchema { database: &database, view_id: info.id };
-        let diff = crate::mview::build_complete_diff_source(&parse, &is, &info).map_err(PlanError::internal)?;
-        Ok(Plan::MViewCompleteDeltaApply(Box::new(crate::common_plans::MViewCompleteDeltaApply {
-            database,
-            name: info.name.original().to_owned(),
-            diff,
-            root: None,
-        })))
+        let is = StatementViewSchema {
+            database: &database,
+            view_id: info.id,
+        };
+        let diff = crate::mview::build_complete_diff_source(&parse, &is, &info)
+            .map_err(PlanError::internal)?;
+        Ok(Plan::MViewCompleteDeltaApply(Box::new(
+            crate::common_plans::MViewCompleteDeltaApply {
+                database,
+                name: info.name.original().to_owned(),
+                diff,
+                root: None,
+            },
+        )))
     }
 
     /// Go master `buildRefreshMaterializedView`: OPERATE VIEW on the view,
@@ -1713,7 +1848,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<Plan, PlanError> {
         let (database, table, original) = self.qualified(&refresh.view_name);
         if database.is_empty() {
-            return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
+            return Err(PlanError::from(
+                tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
+            ));
         }
         // Go master's preprocessor `handleTableName` on the target, except for
         // COMPLETE OUT OF PLACE, which validates its target in the executor.
@@ -1731,33 +1868,49 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     .gen_with_stack_by_args(&[written_db.into(), original.into()]),
             ));
         }
-        self.visit_info.push(visit(tidb_mysql::OperateViewPriv, &database, &table, table_denied("OPERATE VIEW", &table)));
+        self.visit_info.push(visit(
+            tidb_mysql::OperateViewPriv,
+            &database,
+            &table,
+            table_denied("OPERATE VIEW", &table),
+        ));
         match refresh.observe_type {
-            tidb_ast::RefreshMaterializedViewObserveType::None => Ok(Plan::RefreshMaterializedView(Box::new(refresh.clone()))),
+            tidb_ast::RefreshMaterializedViewObserveType::None => {
+                Ok(Plan::RefreshMaterializedView(Box::new(refresh.clone())))
+            }
             tidb_ast::RefreshMaterializedViewObserveType::DryRun => {
                 self.add_refresh_observe_visit_info(&database, &table);
                 let (schema, names) = crate::show_schema::build_refresh_observe_schema();
-                Ok(Plan::DryRunRefreshMaterializedView(Box::new(crate::common_plans::DryRunRefreshMaterializedView {
-                    statement: refresh.clone(),
-                    schema,
-                    names,
-                })))
+                Ok(Plan::DryRunRefreshMaterializedView(Box::new(
+                    crate::common_plans::DryRunRefreshMaterializedView {
+                        statement: refresh.clone(),
+                        schema,
+                        names,
+                    },
+                )))
             }
             tidb_ast::RefreshMaterializedViewObserveType::Profile => {
                 self.add_refresh_observe_visit_info(&database, &table);
                 let (schema, names) = crate::show_schema::build_refresh_observe_schema();
-                Ok(Plan::ProfileRefreshMaterializedView(Box::new(crate::common_plans::ProfileRefreshMaterializedView {
-                    statement: refresh.clone(),
-                    schema,
-                    names,
-                })))
+                Ok(Plan::ProfileRefreshMaterializedView(Box::new(
+                    crate::common_plans::ProfileRefreshMaterializedView {
+                        statement: refresh.clone(),
+                        schema,
+                        names,
+                    },
+                )))
             }
         }
     }
 
     /// Go master `addRefreshObserveVisitInfo`: SHOW VIEW on the view.
     fn add_refresh_observe_visit_info(&mut self, database: &str, table: &str) {
-        self.visit_info.push(visit(tidb_mysql::ShowViewPriv, database, table, table_denied("SHOW VIEW", table)));
+        self.visit_info.push(visit(
+            tidb_mysql::ShowViewPriv,
+            database,
+            table,
+            table_denied("SHOW VIEW", table),
+        ));
     }
 
     /// A referenced table named relative to `owner_db`, as Go's
@@ -1900,13 +2053,19 @@ fn alter_ddl_job_constant(opt: &AlterDdlJobOpt) -> &tidb_expr::constant::Constan
         Some(tidb_expr::expression::Expression::Constant(constant)) => constant,
         // Go's type assertion panics; the parser admits only literals, which
         // the rewriter folds to constants.
-        other => panic!("admin alter ddl jobs option {} is not a constant: {other:?}", opt.name),
+        other => panic!(
+            "admin alter ddl jobs option {} is not a constant: {other:?}",
+            opt.name
+        ),
     }
 }
 
 /// Go `Constant.RetType.EvalType()`.
 fn constant_eval_type(constant: &tidb_expr::constant::Constant) -> tidb_parser_types::EvalType {
-    constant.ret_type.as_ref().map_or(tidb_parser_types::EvalType::String, |tp| tp.eval_type())
+    constant
+        .ret_type
+        .as_ref()
+        .map_or(tidb_parser_types::EvalType::String, |tp| tp.eval_type())
 }
 
 /// Go `checkAlterDDLJobOptValue`.

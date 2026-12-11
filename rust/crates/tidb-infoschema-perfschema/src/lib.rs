@@ -29,8 +29,8 @@ use tidb_jemalloc as _;
 
 pub mod tables;
 
-use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_hack::GoCaseCompare;
+use tidb_infoschema::SessionExtendedInfoSchema;
 
 /// The database name Go registers these tables under.
 pub const PERFORMANCE_SCHEMA: &str = "performance_schema";
@@ -237,8 +237,7 @@ pub fn is_predefined_table(name: &str) -> bool {
 /// Go `perfschema.Init`: every [`TABLES`] entry built once per process
 /// (`BuildTableInfoFromAST` under its Go id), as catalog entries keyed by
 /// name.
-pub fn tables(
-) -> std::collections::HashMap<String, std::sync::Arc<tidb_infoschema::TableEntry>> {
+pub fn tables() -> std::collections::HashMap<String, std::sync::Arc<tidb_infoschema::TableEntry>> {
     static TABLES_BUILT: std::sync::OnceLock<
         std::collections::HashMap<String, std::sync::Arc<tidb_infoschema::TableEntry>>,
     > = std::sync::OnceLock::new();
@@ -279,13 +278,18 @@ pub fn run_create_system_table_in(
     database: &str,
     table_id: i64,
 ) -> Result<(), tidb_driver_error::DriverError> {
-    let stmt = tidb_parser::parse(sql)
-        .map_err(|e| tidb_driver_error::DriverError::from(tidb_util::misc::syntax_error(format!("{e:?}"))))?;
+    let stmt = tidb_parser::parse(sql).map_err(|e| {
+        tidb_driver_error::DriverError::from(tidb_util::misc::syntax_error(format!("{e:?}")))
+    })?;
     let tidb_ast::Stmt::Ddl(ddl) = &stmt else {
-        return Err(tidb_driver_error::DriverError::unsupported("only CREATE TABLE is supported here"));
+        return Err(tidb_driver_error::DriverError::unsupported(
+            "only CREATE TABLE is supported here",
+        ));
     };
     let tidb_ast::DdlStmt::CreateTable(create) = &**ddl else {
-        return Err(tidb_driver_error::DriverError::unsupported("only CREATE TABLE is supported here"));
+        return Err(tidb_driver_error::DriverError::unsupported(
+            "only CREATE TABLE is supported here",
+        ));
     };
     let mut info = tidb_ddl_build::table_info_build::build_table_info(
         create,
@@ -301,7 +305,10 @@ pub fn run_create_system_table_in(
     info.state = tidb_model::SchemaState::PUBLIC;
     // Go `createPerfSchemaTable`: a virtual table holds no allocators, so
     // nothing can draw an id from it.
-    let table = tidb_table::table_from_meta::cluster_table(&info, &tidb_table::table_from_meta::AutoIdSource::Unavailable)
+    let table = tidb_table::table_from_meta::cluster_table(
+        &info,
+        &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+    )
     .map_err(tidb_driver_error::DriverError::unsupported)?;
     let name = info.name.original().to_owned();
     catalog.register_kv_in(database, &name, table)

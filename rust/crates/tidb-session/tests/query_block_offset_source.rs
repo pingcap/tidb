@@ -32,7 +32,14 @@ fn a_select_list_subquery_keeps_its_hints_beside_a_derived_table() {
          from (select g, min(n) as n from t1 group by g) q",
     );
     let ids: Vec<&str> = rows.rows().iter().map(|row| row[0].as_str()).collect();
-    assert_eq!(ids[..3], ["Projection_12", "└─Apply_15", "  ├─HashAgg_16(Build)"], "{ids:?}");
-    assert_eq!(rows.rows()[1][4], "CARTESIAN left outer join, left side:HashAgg_16");
+    assert_eq!(
+        ids[..3],
+        ["Projection_12", "└─Apply_15", "  ├─HashAgg_16(Build)"],
+        "{ids:?}"
+    );
+    assert_eq!(
+        rows.rows()[1][4],
+        "CARTESIAN left outer join, left side:HashAgg_16"
+    );
     assert!(tk.must_query("show warnings").rows().is_empty());
 }

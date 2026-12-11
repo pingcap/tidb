@@ -32,7 +32,9 @@ pub(super) static ENTRIES: [SysVarDef; 2] = [
         auto_convert_negative_bool: false,
         validation: Some(super::super::validation::tidb_storage_class_interval_recalc_period),
         set_session: None,
-        set_global: Some(super::super::process_hooks::set_tidb_storage_class_interval_recalc_period),
+        set_global: Some(
+            super::super::process_hooks::set_tidb_storage_class_interval_recalc_period,
+        ),
         get_session: None,
         get_global: None,
         get_state_value: None,

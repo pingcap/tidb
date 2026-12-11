@@ -76,8 +76,7 @@ pub trait ResultSetSource {
     }
 
     /// Pulls a bounded row batch.
-    fn next_batch(&mut self, max_rows: usize)
-        -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError>;
+    fn next_batch(&mut self, max_rows: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError>;
 
     /// Go `RecordSet.Fields()`: the result fields, read after the first pull
     /// has established a dynamic schema.
@@ -93,7 +92,6 @@ pub trait ResultSetSource {
     /// statement the time the connection spent writing its result. Sources
     /// with no statement of their own ignore it.
     fn add_write_sql_resp_duration(&mut self, _duration: std::time::Duration) {}
-
 
     /// Go `tidbResultSet.TryDetach`: a source whose record set is not a
     /// `sqlexec.DetachableRecordSet` answers `(nil, false, nil)`.
@@ -164,10 +162,7 @@ impl<S: ResultSetSource + ?Sized> ResultSetSource for PullTimedResultSetSource<'
         self.inner.field_types()
     }
 
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn next_batch(&mut self, max_rows: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
         self.timed(|inner| inner.next_batch(max_rows))
     }
 
@@ -190,5 +185,4 @@ impl<S: ResultSetSource + ?Sized> ResultSetSource for PullTimedResultSetSource<'
     fn add_write_sql_resp_duration(&mut self, duration: std::time::Duration) {
         self.inner.add_write_sql_resp_duration(duration);
     }
-
 }

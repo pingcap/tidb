@@ -25,9 +25,9 @@ use tidb_model::ColumnInfo;
 use tidb_parser::auth::UserIdentity;
 
 use crate::statement_summary::{
-    avg_float, avg_float_4_uint, avg_int, avg_sum_float, convert_empty_to_nil, format_backoff_types,
-    StmtSummaryByDigest, StmtSummaryByDigestElement, StmtSummaryByDigestMap, StmtSummaryStats,
-    STMT_SUMMARY_BY_DIGEST_MAP,
+    avg_float, avg_float_4_uint, avg_int, avg_sum_float, convert_empty_to_nil,
+    format_backoff_types, StmtSummaryByDigest, StmtSummaryByDigestElement, StmtSummaryByDigestMap,
+    StmtSummaryStats, STMT_SUMMARY_BY_DIGEST_MAP,
 };
 
 /// Go `stmtSummaryReader`: reads the statement summaries data and converts it
@@ -740,7 +740,9 @@ fn nanos(duration: Duration) -> i64 {
 /// Go `types.NewDatum(string)` / `types.NewDatum(nil)` for the `any` that
 /// `convertEmptyToNil` returns.
 fn opt_string_datum(value: Option<&str>) -> Datum {
-    value.map_or(Datum::Null, |value| Datum::new_string_datum(value.as_bytes()))
+    value.map_or(Datum::Null, |value| {
+        Datum::new_string_datum(value.as_bytes())
+    })
 }
 
 /// Go `types.NewDatum(bool)`: `SetInt64(1)` or `SetInt64(0)`.
@@ -800,7 +802,9 @@ pub fn column_value_factory(name: &str) -> Option<ColumnValueFactory> {
                 &reader.tz,
             ))
         },
-        STMT_TYPE_STR => |_, _, ssbd, _| Datum::new_string_datum(require_ssbd(ssbd).stmt_type.as_bytes()),
+        STMT_TYPE_STR => {
+            |_, _, ssbd, _| Datum::new_string_datum(require_ssbd(ssbd).stmt_type.as_bytes())
+        }
         SCHEMA_NAME_STR => {
             |_, _, ssbd, _| opt_string_datum(convert_empty_to_nil(&require_ssbd(ssbd).schema_name))
         }
@@ -1130,16 +1134,19 @@ pub fn column_value_factory(name: &str) -> Option<ColumnValueFactory> {
             |_, _, ssbd, _| Datum::new_string_datum(require_ssbd(ssbd).plan_digest.as_bytes())
         }
         PLAN_STR => |_, _, _, stats| {
-            let plan = tidb_plancodec::decode_plan(stats.sample_plan.as_bytes())
-                .unwrap_or_else(|_error| {
+            let plan = tidb_plancodec::decode_plan(stats.sample_plan.as_bytes()).unwrap_or_else(
+                |_error| {
                     // Go logs through `logutil.BgLogger()`; this crate has no
                     // logger boundary, so the failure only reaches the row as
                     // Go's empty plan.
                     Vec::new()
-                });
+                },
+            );
             Datum::new_string_datum(plan)
         },
-        BINARY_PLAN => |_, _, _, stats| Datum::new_string_datum(stats.sample_binary_plan.as_bytes()),
+        BINARY_PLAN => {
+            |_, _, _, stats| Datum::new_string_datum(stats.sample_binary_plan.as_bytes())
+        }
         CHARSET => |_, _, _, stats| Datum::new_string_datum(stats.charset.as_bytes()),
         COLLATION => |_, _, _, stats| Datum::new_string_datum(stats.collation.as_bytes()),
         PLAN_HINT => |_, _, _, stats| Datum::new_string_datum(stats.plan_hint.as_bytes()),

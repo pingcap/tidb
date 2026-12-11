@@ -298,13 +298,16 @@ mod tests {
     #[test]
     fn stats_maintenance_keeps_ticking_after_a_tick_panics() {
         let (events, received) = mpsc::channel();
-        let mut worker = StatsMaintenanceWorker::spawn([Duration::from_millis(5); 3], move |tick| {
-            let _ = events.send(tick);
-            panic!("tick panics");
-        })
-        .unwrap();
+        let mut worker =
+            StatsMaintenanceWorker::spawn([Duration::from_millis(5); 3], move |tick| {
+                let _ = events.send(tick);
+                panic!("tick panics");
+            })
+            .unwrap();
         for _ in 0..4 {
-            received.recv_timeout(Duration::from_secs(5)).expect("the worker keeps ticking after a panic");
+            received
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the worker keeps ticking after a panic");
         }
         worker.shutdown();
     }

@@ -33,8 +33,7 @@ use tidb_mysql::{
     TypeBit as TYPE_BIT, TypeBlob as TYPE_BLOB, TypeEnum as TYPE_ENUM, TypeJSON as TYPE_JSON,
     TypeLongBlob as TYPE_LONG_BLOB, TypeMediumBlob as TYPE_MEDIUM_BLOB, TypeSet as TYPE_SET,
     TypeString as TYPE_STRING, TypeTiDBVectorFloat32 as TYPE_TIDB_VECTOR_FLOAT32,
-    TypeTinyBlob as TYPE_TINY_BLOB, TypeVarString as TYPE_VAR_STRING,
-    TypeVarchar as TYPE_VARCHAR,
+    TypeTinyBlob as TYPE_TINY_BLOB, TypeVarString as TYPE_VAR_STRING, TypeVarchar as TYPE_VARCHAR,
 };
 
 // MySQL field-type codes consumed by the source `FormatValueText` switch.
@@ -609,7 +608,10 @@ fn normalize_exponent(buffer: &mut Vec<u8>, start: usize) {
     let mut mantissa_end = exponent;
 
     if buffer[exponent - 1] == b'0' {
-        if let Some(dot) = buffer[start..exponent].iter().position(|&byte| byte == b'.') {
+        if let Some(dot) = buffer[start..exponent]
+            .iter()
+            .position(|&byte| byte == b'.')
+        {
             let dot = start + dot;
             while mantissa_end > dot + 1 && buffer[mantissa_end - 1] == b'0' {
                 mantissa_end -= 1;

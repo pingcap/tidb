@@ -298,10 +298,7 @@ fn regexp_cache_identity_by_statement_context() {
     assert!(!Arc::ptr_eq(&cached, &replacement));
 
     let error = regexp_like_with_cache(&cache, 9, true, "ccc", "(", "");
-    assert!(matches!(
-        error,
-        Err(crate::EvalError::Conversion(_))
-    ));
+    assert!(matches!(error, Err(crate::EvalError::Conversion(_))));
     let cached_error = cache.get_cache(9).expect("compile error is memoized");
     assert!(cached_error.result.is_err());
     assert!(regexp_like_with_cache(&cache, 9, true, "ccc", "ccc", "").is_err());

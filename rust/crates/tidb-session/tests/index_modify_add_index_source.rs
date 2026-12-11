@@ -39,9 +39,7 @@ fn index_names(tk: &TestKit, database: &str, name: &str) -> Vec<String> {
 fn go_add_index_row_values() -> (Vec<i64>, Vec<i64>, i64) {
     let sequential: Vec<i64> = (-10..=9).collect();
     let base = 1024 * 20; // Go: base = defaultBatchSize * 20
-    let discrete: Vec<i64> = (1..=3)
-        .map(|i| base + i * 1024 + i)
-        .collect();
+    let discrete: Vec<i64> = (1..=3).map(|i| base + i * 1024 + i).collect();
     let max_half = i64::MAX - 512;
     (sequential, discrete, max_half)
 }
@@ -49,7 +47,12 @@ fn go_add_index_row_values() -> (Vec<i64>, Vec<i64>, i64) {
 /// Creates the table Go's `testAddIndex` variants use, inserts the row set,
 /// deletes the pre-deleted keys, builds `idx_tp` index `c3_index(c3)`, and
 /// returns the expected `select c1 ... order by c1` texts.
-fn build_and_index(tk: &mut TestKit, create_sql: &str, idx_tp: &str, dropped: &[i64]) -> Vec<String> {
+fn build_and_index(
+    tk: &mut TestKit,
+    create_sql: &str,
+    idx_tp: &str,
+    dropped: &[i64],
+) -> Vec<String> {
     tk.must_exec(create_sql);
     let (sequential, discrete, max_half) = go_add_index_row_values();
     let mut values: Vec<String> = Vec::new();
@@ -57,7 +60,10 @@ fn build_and_index(tk: &mut TestKit, create_sql: &str, idx_tp: &str, dropped: &[
         values.push(format!("({key}, {key}, {key})"));
     }
     values.push(format!("({max_half}, {max_half}, {max_half})"));
-    tk.must_exec(&format!("insert into test_add_index values {}", values.join(", ")));
+    tk.must_exec(&format!(
+        "insert into test_add_index values {}",
+        values.join(", ")
+    ));
     for key in dropped {
         tk.must_exec(&format!("delete from test_add_index where c1 = {key}"));
     }
@@ -279,11 +285,14 @@ fn add_index_for_generated_column_serves_the_computed_values() {
     tk.must_exec("alter table t add index idx_y(y1)");
     tk.must_exec("alter table t drop index idx_y");
     assert!(
-        !index_names(&tk, "test", "t").iter().any(|name| name == "idx_y"),
+        !index_names(&tk, "test", "t")
+            .iter()
+            .any(|name| name == "idx_y"),
         "idx_y gone after drop"
     );
     tk.must_query("select count(*) from t").check(["50"]);
-    tk.must_query("select y1 from t where y = 2001").check(["2003"]);
+    tk.must_query("select y1 from t where y = 2001")
+        .check(["2003"]);
 
     // Fix issue 9311.
     tk.must_exec("drop table if exists gcai_table");
@@ -292,14 +301,18 @@ fn add_index_for_generated_column_serves_the_computed_values() {
     tk.must_exec("ALTER TABLE gcai_table ADD COLUMN d date DEFAULT '9999-12-31';");
     tk.must_exec("ALTER TABLE gcai_table ADD COLUMN d1 date as (DATE_SUB(d, INTERVAL 31 DAY));");
     tk.must_exec("ALTER TABLE gcai_table ADD INDEX idx(d1);");
-    tk.must_query("select * from gcai_table").check(["1 9999-12-31 9999-11-30"]);
-    tk.must_query("select d1 from gcai_table use index(idx)").check(["9999-11-30"]);
+    tk.must_query("select * from gcai_table")
+        .check(["1 9999-12-31 9999-11-30"]);
+    tk.must_query("select d1 from gcai_table use index(idx)")
+        .check(["9999-11-30"]);
     tk.must_exec("admin check table gcai_table");
     // The column is PKIsHandle in generated column expression.
     tk.must_exec("ALTER TABLE gcai_table ADD COLUMN id1 int as (id+5);");
     tk.must_exec("ALTER TABLE gcai_table ADD INDEX idx1(id1);");
-    tk.must_query("select * from gcai_table").check(["1 9999-12-31 9999-11-30 6"]);
-    tk.must_query("select id1 from gcai_table use index(idx1)").check(["6"]);
+    tk.must_query("select * from gcai_table")
+        .check(["1 9999-12-31 9999-11-30 6"]);
+    tk.must_query("select id1 from gcai_table use index(idx1)")
+        .check(["6"]);
     tk.must_exec("admin check table gcai_table");
 }
 
@@ -326,11 +339,16 @@ fn add_unique_index_rollback_reports_1062_and_leaves_no_index() {
     }
 
     let error = tk.must_get_err_code("create unique index c3_index on t1 (c3)", 1062);
-    assert_eq!(error.message, "Duplicate entry '2038' for key 't1.c3_index'");
+    assert_eq!(
+        error.message,
+        "Duplicate entry '2038' for key 't1.c3_index'"
+    );
 
     // The failed build must roll back: no index named c3_index survives.
     assert!(
-        !index_names(&tk, "test", "t1").iter().any(|name| name == "c3_index"),
+        !index_names(&tk, "test", "t1")
+            .iter()
+            .any(|name| name == "c3_index"),
         "Go: the rolled-back build leaves no c3_index"
     );
 
@@ -340,7 +358,9 @@ fn add_unique_index_rollback_reports_1062_and_leaves_no_index() {
         tk.must_exec(&format!("delete from t1 where c1 = {}", i + 10));
     }
     tk.must_exec("create unique index c3_index on t1 (c3)");
-    assert!(index_names(&tk, "test", "t1").iter().any(|name| name == "c3_index"));
+    assert!(index_names(&tk, "test", "t1")
+        .iter()
+        .any(|name| name == "c3_index"));
     tk.must_exec("admin check table t1");
 }
 
@@ -364,10 +384,15 @@ fn add_anonymous_index_names_and_case_insensitivity_match_go() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t_anonymous_index (c1 int, c2 int, C3 int)");
     tk.must_exec("alter table t_anonymous_index add index (c1, c2)");
-    assert_eq!(index_names(&tk, "test", "t_anonymous_index"), vec!["c1"], "Go: the index name is c1");
+    assert_eq!(
+        index_names(&tk, "test", "t_anonymous_index"),
+        vec!["c1"],
+        "Go: the index name is c1"
+    );
 
     assert!(
-        tk.exec_to_err("alter table t_anonymous_index drop index").is_some(),
+        tk.exec_to_err("alter table t_anonymous_index drop index")
+            .is_some(),
         "Go: `drop index` without a name is an error"
     );
     tk.must_exec("alter table t_anonymous_index drop index c1");
@@ -379,7 +404,8 @@ fn add_anonymous_index_names_and_case_insensitivity_match_go() {
 
     tk.must_exec("alter table t_anonymous_index add index (c1)");
     assert!(
-        tk.exec_to_err("alter table t_anonymous_index add index c1 (c2)").is_some(),
+        tk.exec_to_err("alter table t_anonymous_index add index c1 (c2)")
+            .is_some(),
         "Go: duplicate name c1 is refused"
     );
     assert_eq!(
@@ -395,7 +421,10 @@ fn add_anonymous_index_names_and_case_insensitivity_match_go() {
     tk.must_exec("alter table t_anonymous_index drop index c3");
     tk.must_exec("alter table t_anonymous_index add index c3 (C3)");
     tk.must_exec("alter table t_anonymous_index drop index C3");
-    assert_eq!(index_names(&tk, "test", "t_anonymous_index"), vec!["c1", "c1_3"]);
+    assert_eq!(
+        index_names(&tk, "test", "t_anonymous_index"),
+        vec!["c1", "c1_3"]
+    );
 
     // A column named `primary` never claims the bare name at CREATE TABLE
     // time: the anonymous generator skips to primary_2 / primary_3.
@@ -404,8 +433,13 @@ fn add_anonymous_index_names_and_case_insensitivity_match_go() {
 
     // The same naming at CREATE TABLE time, with an explicit primary_2 key
     // and an anonymous one.
-    tk.must_exec("create table t_primary_2 (`primary` int, key primary_2 (`primary`), key (`primary`))");
-    assert_eq!(index_names(&tk, "test", "t_primary_2"), vec!["primary_2", "primary_3"]);
+    tk.must_exec(
+        "create table t_primary_2 (`primary` int, key primary_2 (`primary`), key (`primary`))",
+    );
+    assert_eq!(
+        index_names(&tk, "test", "t_primary_2"),
+        vec!["primary_2", "primary_3"]
+    );
 }
 
 #[test]
@@ -447,23 +481,27 @@ fn add_index_with_pk_serves_reads_through_the_new_index() {
     tk.must_exec("create table test_add_index_with_pk(a int not null, b int not null default '0', primary key(a))");
     tk.must_exec("insert into test_add_index_with_pk values(1, 2)");
     tk.must_exec("alter table test_add_index_with_pk add index idx (a)");
-    tk.must_query("select a from test_add_index_with_pk").check(["1"]);
+    tk.must_query("select a from test_add_index_with_pk")
+        .check(["1"]);
     tk.must_exec("insert into test_add_index_with_pk values(2, 2)");
     tk.must_exec("alter table test_add_index_with_pk add index idx1 (a, b)");
-    tk.must_query("select * from test_add_index_with_pk").check(["1 2", "2 2"]);
+    tk.must_query("select * from test_add_index_with_pk")
+        .check(["1 2", "2 2"]);
 
     // Primary key on a later column, int then unsigned.
     tk.must_exec("create table test_add_index_with_pk1(a int not null, b int not null default '0', c int, d int, primary key(c))");
     tk.must_exec("insert into test_add_index_with_pk1 values(1, 1, 1, 1)");
     tk.must_exec("alter table test_add_index_with_pk1 add index idx (c)");
     tk.must_exec("insert into test_add_index_with_pk1 values(2, 2, 2, 2)");
-    tk.must_query("select * from test_add_index_with_pk1").check(["1 1 1 1", "2 2 2 2"]);
+    tk.must_query("select * from test_add_index_with_pk1")
+        .check(["1 1 1 1", "2 2 2 2"]);
 
     tk.must_exec("create table test_add_index_with_pk2(a int not null, b int not null default '0', c int unsigned, d int, primary key(c))");
     tk.must_exec("insert into test_add_index_with_pk2 values(1, 1, 1, 1)");
     tk.must_exec("alter table test_add_index_with_pk2 add index idx (c)");
     tk.must_exec("insert into test_add_index_with_pk2 values(2, 2, 2, 2)");
-    tk.must_query("select * from test_add_index_with_pk2").check(["1 1 1 1", "2 2 2 2"]);
+    tk.must_query("select * from test_add_index_with_pk2")
+        .check(["1 1 1 1", "2 2 2 2"]);
 
     // An index over the composite clustered primary key's own columns.
     tk.must_exec("create table t (a int, b int, c int, primary key(a, b));");
@@ -487,7 +525,10 @@ fn drop_indexes_multi_spec_removes_every_named_index() {
         "create table test_drop_indexes (id int, c1 int, c2 int, primary key(id) nonclustered, key i1(c1), key i2(c2))",
     );
     let values: Vec<String> = (0..100).map(|i| format!("({i}, {i}, {i})")).collect();
-    tk.must_exec(&format!("insert into test_drop_indexes values {}", values.join(", ")));
+    tk.must_exec(&format!(
+        "insert into test_drop_indexes values {}",
+        values.join(", ")
+    ));
 
     tk.must_exec("alter table test_drop_indexes drop index i1, drop index i2;");
     assert_eq!(
@@ -528,6 +569,8 @@ fn drop_indexes_from_partitioned_table_and_re_add() {
     );
 
     tk.must_exec("alter table test_drop_indexes_from_partitioned_table add index i1(c1)");
-    tk.must_query("select id from test_drop_indexes_from_partitioned_table where c1 >= 15 order by id")
-        .check(["15", "16", "17", "18", "19"]);
+    tk.must_query(
+        "select id from test_drop_indexes_from_partitioned_table where c1 >= 15 order by id",
+    )
+    .check(["15", "16", "17", "18", "19"]);
 }

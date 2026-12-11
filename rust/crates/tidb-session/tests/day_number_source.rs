@@ -32,7 +32,10 @@ fn try_sql(session: &mut Session, sql: &str) -> String {
 fn day_number_inversion() {
     let mut session = Session::new();
 
-    assert_eq!(try_sql(&mut session, "select to_days('2024-01-01')"), "i:739251");
+    assert_eq!(
+        try_sql(&mut session, "select to_days('2024-01-01')"),
+        "i:739251"
+    );
 
     // FROM_DAYS of the day number restores the original date (year 2000+).
     let restored = try_sql(&mut session, "select from_days(to_days('2000-01-01'))");

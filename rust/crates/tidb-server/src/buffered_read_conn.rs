@@ -75,7 +75,10 @@ impl ReadConnState {
     /// Go `SetReadDeadline`: `None` is no deadline; a past one wakes a
     /// blocked read with a timeout.
     pub(crate) fn set_read_deadline(&self, deadline: Option<Instant>) -> io::Result<()> {
-        let mut current = self.deadline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut current = self
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.read_stopped()?;
         *current = deadline;
         drop(current);
@@ -85,7 +88,10 @@ impl ReadConnState {
 
     /// Go `Close`'s state half: the reader stops, and liveness reads gone.
     pub(crate) fn close(&self) {
-        let _guard = self.deadline.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.done.swap(true, Ordering::SeqCst) {
             self.alive.store(0, Ordering::SeqCst);
         }
@@ -93,7 +99,10 @@ impl ReadConnState {
     }
 
     fn deadline(&self) -> Option<Instant> {
-        *self.deadline.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        *self
+            .deadline
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn poke(&self) {
@@ -102,7 +111,9 @@ impl ReadConnState {
     }
 
     pub(crate) fn mark_started(&self) {
-        let _ = self.alive.compare_exchange(-1, 1, Ordering::SeqCst, Ordering::SeqCst);
+        let _ = self
+            .alive
+            .compare_exchange(-1, 1, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     pub(crate) fn mark_gone(&self) {
@@ -116,7 +127,10 @@ fn deadline_exceeded() -> io::Error {
 }
 
 fn is_timeout(error: &io::Error) -> bool {
-    matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
 }
 
 /// Go `terminalReadErr`: the reader's end, kept for the reads after it.

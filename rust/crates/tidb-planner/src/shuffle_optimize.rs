@@ -13,12 +13,12 @@
 // limitations under the License.
 
 //! Go `core/plan.go` shuffle selection for window, stream aggregation and merge join.
-use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalPlan, PhysicalShuffle};
-use tidb_planner_property::PhysicalProperty;
-use tidb_planner_core_base::{PlanError, PlanIdAllocator};
-use tidb_planner_core_operator_physicalop::task::Task;
 use crate::task_attach::attach_plan_2_task;
 use tidb_expr::expression::Expression;
+use tidb_planner_core_base::{PlanError, PlanIdAllocator};
+use tidb_planner_core_operator_physicalop::task::Task;
+use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalPlan, PhysicalShuffle};
+use tidb_planner_property::PhysicalProperty;
 
 /// Resolved session inputs for Go's shuffle rewrite.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -164,15 +164,15 @@ pub(crate) fn optimize_by_shuffle_in(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_planner_core_operator_physicalop::{
-        PhysicalMergeJoin, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalWindow,
-    };
-    use tidb_planner_property::ColumnSortItem;
-    use tidb_planner_property::stats_info::StatsInfo;
-    use tidb_planner_core_operator_physicalop::task::RootTask;
     use tidb_datatype::{FieldType, FieldTypeCode};
     use tidb_expr::column::Column;
     use tidb_expr::schema::Schema;
+    use tidb_planner_core_operator_physicalop::task::RootTask;
+    use tidb_planner_core_operator_physicalop::{
+        PhysicalMergeJoin, PhysicalSort, PhysicalStreamAgg, PhysicalTableDual, PhysicalWindow,
+    };
+    use tidb_planner_property::stats_info::StatsInfo;
+    use tidb_planner_property::ColumnSortItem;
 
     fn column() -> Column {
         Column::new(1, FieldType::new(FieldTypeCode::LongLong))

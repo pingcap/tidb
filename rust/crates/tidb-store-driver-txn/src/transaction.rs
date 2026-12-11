@@ -22,8 +22,8 @@ mod call_interceptor;
 mod coordinator;
 
 pub use coordinator::{
-    CommitProtocol, ProductionTransaction, RealOptimisticTransactionOpener, TikvTxn,
-    SnapshotGetResult, StoreClient,
+    CommitProtocol, ProductionTransaction, RealOptimisticTransactionOpener, SnapshotGetResult,
+    StoreClient, TikvTxn,
 };
 
 /// TiDB facade over the native optimistic and pessimistic transaction owner.

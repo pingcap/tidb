@@ -119,8 +119,8 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
-use tidb_store_driver_txn::union_iter::UnionIter;
 use tidb_kv::{Handle as KvHandle, Key, KvIterator};
+use tidb_store_driver_txn::union_iter::UnionIter;
 
 use tidb_driver_error::ExecError;
 use tidb_table::tables::TableHandle;
@@ -286,7 +286,9 @@ impl MemBufferSource for tidb_kv::mem_buffer::MemBufferSnapshot {
         end: &Key,
         reverse: bool,
     ) -> Result<Box<dyn ScanIter>, MemReaderError> {
-        Ok(Box::new(VecScanIter::new(self.entries(start, end, reverse))))
+        Ok(Box::new(VecScanIter::new(
+            self.entries(start, end, reverse),
+        )))
     }
 }
 
@@ -611,7 +613,11 @@ impl MemTableDecoder {
         columns: &[tidb_model::GoShared<tidb_model::ColumnInfo>],
         zone: tidb_datatype::SessionTimeZone,
     ) -> Self {
-        let col_ids = columns.iter().enumerate().map(|(i, col)| (col.read().id, i)).collect();
+        let col_ids = columns
+            .iter()
+            .enumerate()
+            .map(|(i, col)| (col.read().id, i))
+            .collect();
         let rd_columns = columns
             .iter()
             .map(|col| {
@@ -619,13 +625,16 @@ impl MemTableDecoder {
                 tidb_rowcodec::ColumnInfo {
                     id: col.id,
                     is_pk_handle: table.pk_is_handle
-                        && col.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
+                        && col
+                            .field_type
+                            .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
                     virtual_generated: false,
                     field_type: col.field_type.clone(),
                 }
             })
             .collect();
-        let mut pk_col_ids = tidb_table::tables::scan_from_infos::try_get_common_pk_column_ids(table);
+        let mut pk_col_ids =
+            tidb_table::tables::scan_from_infos::try_get_common_pk_column_ids(table);
         if pk_col_ids.is_empty() {
             pk_col_ids = vec![-1];
         }
@@ -643,9 +652,11 @@ impl MemTableDecoder {
 
     /// Go `defVal`: the column's origin default, `EncodeValue`d.
     fn def_val(&self, i: usize) -> Result<Vec<u8>, String> {
-        let datum = tidb_table::origin_default::origin_default(&self.columns[i].read(), &self.table_name)
-            .map_err(|error| format!("{error:?}"))?;
-        tidb_codec::encode_value_in_timezone(&self.zone, &[datum]).map_err(|error| format!("{error:?}"))
+        let datum =
+            tidb_table::origin_default::origin_default(&self.columns[i].read(), &self.table_name)
+                .map_err(|error| format!("{error:?}"))?;
+        tidb_codec::encode_value_in_timezone(&self.zone, &[datum])
+            .map_err(|error| format!("{error:?}"))
     }
 
     /// An adapter over `decode_row_key`: the row key's handle as a table
@@ -655,13 +666,21 @@ impl MemTableDecoder {
             .map_err(|error| MemReaderError::Decode(format!("{error:?}")))?
         {
             tidb_tablecodec::table_key::RecordHandle::Int(value) => Ok(TableHandle::Int(value)),
-            tidb_tablecodec::table_key::RecordHandle::Common(encoded) => Ok(TableHandle::Common(encoded)),
-            other => Err(MemReaderError::Decode(format!("unexpected record handle {other:?}"))),
+            tidb_tablecodec::table_key::RecordHandle::Common(encoded) => {
+                Ok(TableHandle::Common(encoded))
+            }
+            other => Err(MemReaderError::Decode(format!(
+                "unexpected record handle {other:?}"
+            ))),
         }
     }
 
     /// Go `decodeRecordKeyValue` (:475) and `decodeRowData` (:484).
-    fn decode_record(&self, key: &[u8], value: &[u8]) -> Result<(TableHandle, Vec<Datum>), MemReaderError> {
+    fn decode_record(
+        &self,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(TableHandle, Vec<Datum>), MemReaderError> {
         let handle = Self::record_handle(key)?;
         let row = self.decode_row_data(&handle, value)?;
         Ok((handle, row))
@@ -688,11 +707,16 @@ impl MemTableDecoder {
     /// Go `getRowData` (:501): a new-format row through the bytes decoder,
     /// an old one through `CutRowNew` with its handle and NULL columns
     /// filled.
-    fn decode_row_data(&self, handle: &TableHandle, value: &[u8]) -> Result<Vec<Datum>, MemReaderError> {
+    fn decode_row_data(
+        &self,
+        handle: &TableHandle,
+        value: &[u8],
+    ) -> Result<Vec<Datum>, MemReaderError> {
         let decode = |error: String| MemReaderError::Decode(error);
         let common = match handle {
             TableHandle::Common(encoded) => Some(
-                tidb_kv::CommonHandle::new(encoded.clone()).map_err(|error| decode(format!("{error:?}")))?,
+                tidb_kv::CommonHandle::new(encoded.clone())
+                    .map_err(|error| decode(format!("{error:?}")))?,
             ),
             TableHandle::Int(_) => None,
         };
@@ -701,7 +725,12 @@ impl MemTableDecoder {
                 (TableHandle::Int(value), _) => tidb_rowcodec::Handle::Int(*value),
                 (TableHandle::Common(_), Some(common)) => tidb_rowcodec::Handle::Common(
                     (0..self.pk_col_ids.len())
-                        .map(|i| common.encoded_column(i).map(<[u8]>::to_vec).unwrap_or_default())
+                        .map(|i| {
+                            common
+                                .encoded_column(i)
+                                .map(<[u8]>::to_vec)
+                                .unwrap_or_default()
+                        })
                         .collect(),
                 ),
                 (TableHandle::Common(_), None) => unreachable!("a common handle is decoded above"),
@@ -724,7 +753,9 @@ impl MemTableDecoder {
         let mut values: Vec<Option<Cow<'_, [u8]>>> = if cut.is_empty() {
             vec![None; self.col_ids.len()]
         } else {
-            cut.into_iter().map(|value| value.map(Cow::Borrowed)).collect()
+            cut.into_iter()
+                .map(|value| value.map(Cow::Borrowed))
+                .collect()
         };
         // Fill the handle and null columns.
         for col in &self.columns {
@@ -736,19 +767,30 @@ impl MemTableDecoder {
                         // Only decode the handle when the value has no such
                         // column: a prefixed clustered index stores part of
                         // it in the handle.
-                        if *col_id == col.id && !col.field_type.need_restored_data() && values[offset].is_none() {
+                        if *col_id == col.id
+                            && !col.field_type.need_restored_data()
+                            && values[offset].is_none()
+                        {
                             values[offset] = common.encoded_column(i).map(Cow::Borrowed);
                             break;
                         }
                     }
                 }
-            } else if (self.pk_is_handle && col.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
+            } else if (self.pk_is_handle
+                && col
+                    .field_type
+                    .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
                 || col.id == tidb_model::column::EXTRA_HANDLE_ID
             {
                 let TableHandle::Int(value) = handle else {
-                    return Err(decode("an integer handle column over a common handle".into()));
+                    return Err(decode(
+                        "an integer handle column over a common handle".into(),
+                    ));
                 };
-                let datum = if col.field_type.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED) {
+                let datum = if col
+                    .field_type
+                    .has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED)
+                {
                     Datum::UInt(*value as u64)
                 } else {
                     Datum::Int(*value)
@@ -825,7 +867,9 @@ impl MemTableReader {
     /// (:484) -> `getRowData` (:501), all three of which
     /// [`MemTableDecoder`] performs.
     fn decode_record(&self, key: &Key, value: &[u8]) -> Result<Vec<Datum>, MemReaderError> {
-        self.decoder.decode_record(key_bytes(key), value).map(|(_, row)| row)
+        self.decoder
+            .decode_record(key_bytes(key), value)
+            .map(|(_, row)| row)
     }
 
     /// Go `expression.EvalBool(m.ctx.GetExprCtx().GetEvalCtx(),
@@ -835,7 +879,11 @@ impl MemTableReader {
             return Ok(true);
         }
         let mutable_row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(row);
-        let (matched, _) = tidb_executor_join::joiner::eval_bool(&self.ctx, &self.conditions, mutable_row.to_row())?;
+        let (matched, _) = tidb_executor_join::joiner::eval_bool(
+            &self.ctx,
+            &self.conditions,
+            mutable_row.to_row(),
+        )?;
         Ok(matched)
     }
 
@@ -848,7 +896,10 @@ impl MemTableReader {
         let mut added_rows: Vec<Vec<Datum>> = Vec::new();
         let this = &*self;
         iter_txn_mem_buffer(source, &self.kv_ranges, self.desc, |key, value| {
-            let row = this.decoder.decode_record(key_bytes(key), value).map(|(_, row)| row)?;
+            let row = this
+                .decoder
+                .decode_record(key_bytes(key), value)
+                .map(|(_, row)| row)?;
             if !this.admits(&row)? {
                 return Ok(());
             }
@@ -952,22 +1003,36 @@ impl IndexDecodeMeta {
     /// `tables.BuildRowcodecColInfoForIndexColumns` /
     /// `TryAppendCommonHandleRowcodecColInfos` over the table and index meta.
     #[must_use]
-    pub fn new(table: &tidb_model::TableInfo, index: &tidb_model::IndexInfo, use_new_collation: bool) -> Self {
-        let columns: Vec<tidb_model::GoShared<tidb_model::ColumnInfo>> = table.columns.iter_deref().collect();
+    pub fn new(
+        table: &tidb_model::TableInfo,
+        index: &tidb_model::IndexInfo,
+        use_new_collation: bool,
+    ) -> Self {
+        let columns: Vec<tidb_model::GoShared<tidb_model::ColumnInfo>> =
+            table.columns.iter_deref().collect();
         let column = |offset: usize| columns[offset].read();
-        let mut types: Vec<FieldType> =
-            index.columns.iter_deref().map(|ic| column(ic.read().offset as usize).field_type.clone()).collect();
+        let mut types: Vec<FieldType> = index
+            .columns
+            .iter_deref()
+            .map(|ic| column(ic.read().offset as usize).field_type.clone())
+            .collect();
         let primary = tidb_table::tables::scan_from_infos::find_primary_index(table);
         if table.pk_is_handle {
-            if let Some(pk) = columns
-                .iter()
-                .find(|col| col.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY))
-            {
+            if let Some(pk) = columns.iter().find(|col| {
+                col.read()
+                    .field_type
+                    .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
+            }) {
                 types.push(pk.read().field_type.clone());
             }
         } else if table.is_common_handle {
             if let Some(pk) = &primary {
-                types.extend(pk.read().columns.iter_deref().map(|ic| column(ic.read().offset as usize).field_type.clone()));
+                types.extend(
+                    pk.read()
+                        .columns
+                        .iter_deref()
+                        .map(|ic| column(ic.read().offset as usize).field_type.clone()),
+                );
             }
         } else {
             // ExtraHandle Column tp.
@@ -986,7 +1051,8 @@ impl IndexDecodeMeta {
                 };
                 tidb_rowcodec::ColumnInfo {
                     id: col.id,
-                    is_pk_handle: table.pk_is_handle && field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
+                    is_pk_handle: table.pk_is_handle
+                        && field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
                     virtual_generated: false,
                     field_type,
                 }
@@ -1139,7 +1205,11 @@ impl MemIndexReader {
             return Ok(true);
         }
         let mutable_row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(row);
-        let (matched, _) = tidb_executor_join::joiner::eval_bool(&self.ctx, &self.conditions, mutable_row.to_row())?;
+        let (matched, _) = tidb_executor_join::joiner::eval_bool(
+            &self.ctx,
+            &self.conditions,
+            mutable_row.to_row(),
+        )?;
         Ok(matched)
     }
 
@@ -1569,7 +1639,11 @@ mod tests {
     #[test]
     fn legacy_record_decoding_keeps_wide_bytes_and_fills_missing_columns() {
         use tidb_datatype::{FieldType, FieldTypeCode};
-        use tidb_model::{column::{ColumnInfo, EXTRA_HANDLE_ID}, go_runtime::GoShared, TableInfo};
+        use tidb_model::{
+            column::{ColumnInfo, EXTRA_HANDLE_ID},
+            go_runtime::GoShared,
+            TableInfo,
+        };
         use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
 
         let columns = [
@@ -1577,27 +1651,28 @@ mod tests {
             (9, FieldTypeCode::LongLong),
             (EXTRA_HANDLE_ID, FieldTypeCode::LongLong),
         ]
-        .map(|(id, code)| GoShared::new(ColumnInfo {
-            id,
-            field_type: FieldType::new(code),
-            ..Default::default()
-        }));
+        .map(|(id, code)| {
+            GoShared::new(ColumnInfo {
+                id,
+                field_type: FieldType::new(code),
+                ..Default::default()
+            })
+        });
         let zone = tidb_datatype::SessionTimeZone::utc();
         let decoder = MemTableDecoder::new(&TableInfo::default(), &columns, zone.clone());
         let key = encode_row_key_with_handle(5, &RecordHandle::Int(17));
         let value = Datum::Bytes(vec![0xff; 65_536]);
-        let encoded = tidb_tablecodec::encode_old_table_row(
-            Some(&zone),
-            std::slice::from_ref(&value),
-            &[7],
-        )
-        .unwrap();
+        let encoded =
+            tidb_tablecodec::encode_old_table_row(Some(&zone), std::slice::from_ref(&value), &[7])
+                .unwrap();
         let (handle, decoded) = decoder.decode_record(&key, &encoded).unwrap();
         assert_eq!(handle, TableHandle::Int(17));
         assert_eq!(decoded[0].go_bytes(), value.go_bytes());
         assert_eq!(&decoded[1..], &[Datum::Null, Datum::Int(17)]);
 
-        let (_, empty) = decoder.decode_record(&key, &[tidb_codec::NIL_FLAG]).unwrap();
+        let (_, empty) = decoder
+            .decode_record(&key, &[tidb_codec::NIL_FLAG])
+            .unwrap();
         assert_eq!(empty, [Datum::Null, Datum::Null, Datum::Int(17)]);
     }
 

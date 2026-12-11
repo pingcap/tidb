@@ -63,7 +63,9 @@ pub fn with_labels(parent: Option<&LabelSet>, pairs: &[(&str, String)]) -> Label
 pub fn set_goroutine_labels(labels: Option<LabelSet>) {
     CURRENT.with(|current| *current.borrow_mut() = labels.clone());
     let now = SystemTime::now();
-    let mut timelines = TIMELINES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut timelines = TIMELINES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let timeline = timelines.entry(current_thread_id()).or_default();
     timeline.push_back((now, labels));
     // Keep the newest replaced set an old sample may still need.
@@ -108,7 +110,9 @@ impl Drop for RestoreGoroutineLabels {
 
 /// [`inherit`] for a task: each poll runs with the creating thread's labels
 /// and gives the polling thread its own back after.
-pub fn inherit_future<F: std::future::Future>(future: F) -> impl std::future::Future<Output = F::Output> {
+pub fn inherit_future<F: std::future::Future>(
+    future: F,
+) -> impl std::future::Future<Output = F::Output> {
     let labels = goroutine_labels();
     let mut future = Box::pin(future);
     std::future::poll_fn(move |cx| {
@@ -127,13 +131,18 @@ pub fn inherit_future<F: std::future::Future>(future: F) -> impl std::future::Fu
 /// kept timeline: whose CPU a profile attributes to that label.
 #[must_use]
 pub fn threads_labelled(key: &str, value: &str) -> Vec<u64> {
-    let timelines = TIMELINES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let timelines = TIMELINES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     timelines
         .iter()
         .filter(|(_, timeline)| {
-            timeline
-                .iter()
-                .any(|(_, labels)| labels.as_ref().and_then(|labels| labels.get(key)).is_some_and(|v| v == value))
+            timeline.iter().any(|(_, labels)| {
+                labels
+                    .as_ref()
+                    .and_then(|labels| labels.get(key))
+                    .is_some_and(|v| v == value)
+            })
         })
         .map(|(thread_id, _)| *thread_id)
         .collect()
@@ -142,7 +151,9 @@ pub fn threads_labelled(key: &str, value: &str) -> Vec<u64> {
 /// The labels thread `thread_id` held at `at`.
 #[must_use]
 pub fn labels_at(thread_id: u64, at: SystemTime) -> Option<LabelSet> {
-    let timelines = TIMELINES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let timelines = TIMELINES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     timelines
         .get(&thread_id)?
         .iter()
@@ -162,7 +173,13 @@ mod tests {
         let sql = with_labels(None, &[("sql_digest", "aa".to_owned())]);
         set_goroutine_labels(Some(Arc::clone(&sql)));
         let with_sql = SystemTime::now();
-        let plan = with_labels(Some(&sql), &[("plan_digest", "bb".to_owned()), ("sql_digest", "cc".to_owned())]);
+        let plan = with_labels(
+            Some(&sql),
+            &[
+                ("plan_digest", "bb".to_owned()),
+                ("sql_digest", "cc".to_owned()),
+            ],
+        );
         std::thread::sleep(Duration::from_millis(2));
         set_goroutine_labels(Some(Arc::clone(&plan)));
         let with_plan = SystemTime::now();
@@ -182,7 +199,9 @@ mod tests {
     fn spawned_work_inherits_the_creators_labels() {
         let sql = with_labels(None, &[("sql_digest", "aa".to_owned())]);
         set_goroutine_labels(Some(Arc::clone(&sql)));
-        let worker = std::thread::spawn(inherit(goroutine_labels)).join().unwrap();
+        let worker = std::thread::spawn(inherit(goroutine_labels))
+            .join()
+            .unwrap();
         assert_eq!(worker, Some(Arc::clone(&sql)));
         let unlabeled = std::thread::spawn(goroutine_labels).join().unwrap();
         assert_eq!(unlabeled, None);
@@ -193,7 +212,10 @@ mod tests {
             set_goroutine_labels(Some(Arc::clone(&own)));
             let waker = std::task::Waker::noop();
             let mut task = std::pin::pin!(task);
-            let std::task::Poll::Ready(seen) = std::future::Future::poll(task.as_mut(), &mut std::task::Context::from_waker(waker)) else {
+            let std::task::Poll::Ready(seen) = std::future::Future::poll(
+                task.as_mut(),
+                &mut std::task::Context::from_waker(waker),
+            ) else {
                 panic!("ready")
             };
             (seen, goroutine_labels() == Some(own))
@@ -221,7 +243,12 @@ mod tests {
             let after_labeled = goroutine_labels();
             let seen_unlabeled = unlabeled();
             let after_unlabeled = goroutine_labels();
-            (seen_labeled, after_labeled == Some(Arc::clone(&own)), seen_unlabeled, after_unlabeled == Some(own))
+            (
+                seen_labeled,
+                after_labeled == Some(Arc::clone(&own)),
+                seen_unlabeled,
+                after_unlabeled == Some(own),
+            )
         })
         .join()
         .unwrap();

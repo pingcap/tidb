@@ -377,7 +377,8 @@ impl EtcdClient {
     /// Prefixes compose without adding a separator. Lease IDs and keepalive/
     /// revoke operations are unchanged; attached keys are scoped by the KV calls.
     pub fn set_etcd_cli_by_namespace(&mut self, namespace_prefix: &str) {
-        self.namespace.extend_from_slice(namespace_prefix.as_bytes());
+        self.namespace
+            .extend_from_slice(namespace_prefix.as_bytes());
     }
 
     /// Go `namespace.prefixInterval`: prefix the request key.
@@ -507,7 +508,13 @@ impl EtcdClient {
         is_cancelled: impl Fn() -> bool + Send + 'static,
         on_response: impl Fn(&WatchResponse) + Send + 'static,
     ) -> Result<EtcdWatcher, EtcdError> {
-        self.watch_namespaced_responses(key.into(), start_revision, false, is_cancelled, on_response)
+        self.watch_namespaced_responses(
+            key.into(),
+            start_revision,
+            false,
+            is_cancelled,
+            on_response,
+        )
     }
 
     /// Go `namespace.NewWatcher`: watch a prefix and return logical response keys.
@@ -518,7 +525,13 @@ impl EtcdClient {
         is_cancelled: impl Fn() -> bool + Send + 'static,
         on_response: impl Fn(&WatchResponse) + Send + 'static,
     ) -> Result<EtcdWatcher, EtcdError> {
-        self.watch_namespaced_responses(prefix.into(), start_revision, true, is_cancelled, on_response)
+        self.watch_namespaced_responses(
+            prefix.into(),
+            start_revision,
+            true,
+            is_cancelled,
+            on_response,
+        )
     }
 
     /// Go `watcherPrefix.Watch`: prefix requests and unprefix event keys.
@@ -682,12 +695,15 @@ impl EtcdClient {
                 reply,
             })
             .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed)).map(|mut entries| {
-            for (key, _) in &mut entries {
-                self.strip_namespace(key);
-            }
-            entries
-        })
+        response
+            .recv()
+            .unwrap_or(Err(EtcdError::Closed))
+            .map(|mut entries| {
+                for (key, _) in &mut entries {
+                    self.strip_namespace(key);
+                }
+                entries
+            })
     }
 
     /// Go `Get(ctx, from, clientv3.WithRange(to), clientv3.WithLimit(limit))`:
@@ -709,12 +725,15 @@ impl EtcdClient {
                 reply,
             })
             .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed)).map(|(mut kvs, more)| {
-            for (key, _) in &mut kvs {
-                self.strip_namespace(key);
-            }
-            (kvs, more)
-        })
+        response
+            .recv()
+            .unwrap_or(Err(EtcdError::Closed))
+            .map(|(mut kvs, more)| {
+                for (key, _) in &mut kvs {
+                    self.strip_namespace(key);
+                }
+                (kvs, more)
+            })
     }
 
     /// Reads every key under `prefix`, ordered by creation revision, and
@@ -738,12 +757,15 @@ impl EtcdClient {
                 reply,
             })
             .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed)).map(|(mut entries, revision)| {
-            for entry in &mut entries {
-                self.strip_namespace(&mut entry.key);
-            }
-            (entries, revision)
-        })
+        response
+            .recv()
+            .unwrap_or(Err(EtcdError::Closed))
+            .map(|(mut entries, revision)| {
+                for entry in &mut entries {
+                    self.strip_namespace(&mut entry.key);
+                }
+                (entries, revision)
+            })
     }
 
     /// Creates `key` under `lease` iff it does not exist.
@@ -796,12 +818,15 @@ impl EtcdClient {
                 reply,
             })
             .map_err(|_| EtcdError::Closed)?;
-        response.recv().unwrap_or(Err(EtcdError::Closed)).map(|mut result| {
-            if let Some(entry) = &mut result.existing {
-                self.strip_namespace(&mut entry.key);
-            }
-            result
-        })
+        response
+            .recv()
+            .unwrap_or(Err(EtcdError::Closed))
+            .map(|mut result| {
+                if let Some(entry) = &mut result.existing {
+                    self.strip_namespace(&mut entry.key);
+                }
+                result
+            })
     }
 
     /// Creates `key` without a lease iff it does not exist.
@@ -913,7 +938,10 @@ impl EtcdClient {
         self.shared
             .commands
             .send(EtcdCommand::DeleteKeysAndPutWithLease {
-                delete_keys: delete_keys.iter().map(|key| self.namespace_key(key)).collect(),
+                delete_keys: delete_keys
+                    .iter()
+                    .map(|key| self.namespace_key(key))
+                    .collect(),
                 key: self.namespace_key(key),
                 value: value.to_vec(),
                 lease,
@@ -1054,11 +1082,22 @@ fn strip_namespace(namespace: &[u8], key: &mut Vec<u8>) {
 impl EtcdClient {
     /// Go `clientv3.Client.Close`: close all handles sharing this connection.
     pub fn close(&self) {
-        let mut worker = self.shared.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(thread) = worker.take() else {return;};
+        let mut worker = self
+            .shared
+            .worker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(thread) = worker.take() else {
+            return;
+        };
         let _ = self.shared.shutdown.send(true);
         let (reply, response) = mpsc::channel();
-        if self.shared.commands.send(EtcdCommand::Close { reply }).is_ok() {
+        if self
+            .shared
+            .commands
+            .send(EtcdCommand::Close { reply })
+            .is_ok()
+        {
             let _ = response.recv();
         }
         let _ = thread.join();
@@ -1067,7 +1106,9 @@ impl EtcdClient {
 
 impl Drop for EtcdClient {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.shared) == 1 {self.close();}
+        if Arc::strong_count(&self.shared) == 1 {
+            self.close();
+        }
     }
 }
 
@@ -1304,7 +1345,12 @@ impl KvWorker {
                 );
                 let _ = reply.send(result);
             }
-            EtcdCommand::Scan { from, to, limit, reply } => {
+            EtcdCommand::Scan {
+                from,
+                to,
+                limit,
+                reply,
+            } => {
                 let result = across_endpoints(
                     runtime,
                     endpoints,
@@ -2518,11 +2564,14 @@ mod tests {
     /// Go `TestManager` closes its etcd connection even while callers retain handles.
     #[test]
     fn test_cross_ks_client_close() {
-        let client=EtcdClient::connect(["127.0.0.1:1"],Duration::from_millis(100)).unwrap();
-        let retained=client.clone();
+        let client = EtcdClient::connect(["127.0.0.1:1"], Duration::from_millis(100)).unwrap();
+        let retained = client.clone();
         client.close();
         client.close();
-        assert_eq!(retained.get(b"/tidb/server/info/closed"),Err(EtcdError::Closed));
+        assert_eq!(
+            retained.get(b"/tidb/server/info/closed"),
+            Err(EtcdError::Closed)
+        );
     }
 
     #[test]

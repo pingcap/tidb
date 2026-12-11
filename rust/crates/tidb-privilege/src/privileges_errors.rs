@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `privilege/privileges.errInvalidPrivilegeType` (`pkg/privilege/privileges/errors.go:24`).
 pub static ERR_INVALID_PRIVILEGE_TYPE: LazyLock<TerrorError> =
@@ -69,9 +69,7 @@ mod go_class_code_tests {
             "privileges::ERR_INVALID_PRIVILEGE_TYPE"
         );
         assert_eq!(
-            super::ERR_INVALID_PRIVILEGE_TYPE
-                .code()
-                .value(),
+            super::ERR_INVALID_PRIVILEGE_TYPE.code().value(),
             errcode::ErrInvalidPrivilegeType as isize,
             "privileges::ERR_INVALID_PRIVILEGE_TYPE"
         );
@@ -111,15 +109,12 @@ mod go_class_code_tests {
             "privileges::ERR_ACCOUNT_HAS_BEEN_LOCKED"
         );
         assert_eq!(
-            super::ERR_ACCOUNT_HAS_BEEN_LOCKED
-                .code()
-                .value(),
+            super::ERR_ACCOUNT_HAS_BEEN_LOCKED.code().value(),
             errcode::ErrAccountHasBeenLocked as isize,
             "privileges::ERR_ACCOUNT_HAS_BEEN_LOCKED"
         );
         assert_eq!(
-            super::ER_USER_ACCESS_DENIED_FOR_USER_ACCOUNT_BLOCKED_BY_PASSWORD_LOCK
-                .class(),
+            super::ER_USER_ACCESS_DENIED_FOR_USER_ACCOUNT_BLOCKED_BY_PASSWORD_LOCK.class(),
             TerrorClass::Privilege,
             "privileges::ER_USER_ACCESS_DENIED_FOR_USER_ACCOUNT_BLOCKED_BY_PASSWORD_LOCK"
         );
@@ -136,9 +131,7 @@ mod go_class_code_tests {
             "privileges::ERR_MUST_CHANGE_PASSWORD_LOGIN"
         );
         assert_eq!(
-            super::ERR_MUST_CHANGE_PASSWORD_LOGIN
-                .code()
-                .value(),
+            super::ERR_MUST_CHANGE_PASSWORD_LOGIN.code().value(),
             errcode::ErrMustChangePasswordLogin as isize,
             "privileges::ERR_MUST_CHANGE_PASSWORD_LOGIN"
         );

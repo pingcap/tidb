@@ -310,11 +310,10 @@ pub fn valid_analyze_skip_column_types(val: &str) -> Result<String, VarError> {
         let column_type = item.trim();
         if !ANALYZE_SKIP_ALLOWED_TYPES.contains(&column_type) {
             return Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_WRONG_VALUE_FOR_VAR
-                    .gen_with_stack_by_args(&[
-                        (TIDB_ANALYZE_SKIP_COLUMN_TYPES.to_owned()).into(),
-                        (val.to_owned()).into(),
-                    ]),
+                &crate::variable_errors::ERR_WRONG_VALUE_FOR_VAR.gen_with_stack_by_args(&[
+                    (TIDB_ANALYZE_SKIP_COLUMN_TYPES.to_owned()).into(),
+                    (val.to_owned()).into(),
+                ]),
             ));
         }
         column_types.push(column_type.to_owned());
@@ -533,11 +532,10 @@ mod tests {
         assert_eq!(
             valid_analyze_skip_column_types("json,int"),
             Err(tidb_terror::MysqlError::from_terror(
-                &crate::variable_errors::ERR_WRONG_VALUE_FOR_VAR
-                    .gen_with_stack_by_args(&[
-                        (TIDB_ANALYZE_SKIP_COLUMN_TYPES.to_owned()).into(),
-                        ("json,int".to_owned()).into()
-                    ])
+                &crate::variable_errors::ERR_WRONG_VALUE_FOR_VAR.gen_with_stack_by_args(&[
+                    (TIDB_ANALYZE_SKIP_COLUMN_TYPES.to_owned()).into(),
+                    ("json,int".to_owned()).into()
+                ])
             ))
         );
 

@@ -223,7 +223,12 @@ pub trait CommandClient: Send + Sync {
     /// respond to it.
     fn take_command(&self, ctx: &Context, req_id: &str) -> Result<bool, String>;
     /// Go `ResponseCommand`; `obj` is Go's `obj any`, an error or a value.
-    fn response_command(&self, ctx: &Context, req_id: &str, obj: CommandResult) -> Result<(), String>;
+    fn response_command(
+        &self,
+        ctx: &Context,
+        req_id: &str,
+        obj: CommandResult,
+    ) -> Result<(), String>;
 }
 
 /// Go `TriggerNewTTLJob`.
@@ -246,7 +251,14 @@ pub fn trigger_new_ttl_job(
 /// Go `uuid.New().String()`.
 fn new_request_id() -> String {
     let hex = tidb_timer::uuid::new_uuid_hex();
-    format!("{}-{}-{}-{}-{}", &hex[0..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
 }
 
 /// Go `etcdClient`: the command and notification clients over etcd.
@@ -402,7 +414,12 @@ impl CommandClient for EtcdCommandClient {
             .map_err(|error| error.to_string())
     }
 
-    fn response_command(&self, _ctx: &Context, req_id: &str, obj: CommandResult) -> Result<(), String> {
+    fn response_command(
+        &self,
+        _ctx: &Context,
+        req_id: &str,
+        obj: CommandResult,
+    ) -> Result<(), String> {
         let resp_json = CmdResponse::of(req_id, &obj).marshal();
         let (lease, _) = self
             .etcd_cli
@@ -439,7 +456,9 @@ pub struct MockClient {
 
 impl MockClient {
     pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, MockState> {
-        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `(*mockClient).sendCmd`.
@@ -456,13 +475,15 @@ impl MockClient {
             data: request.to_owned(),
         };
         let mut state = self.lock();
-        state
-            .store
-            .insert(format!("{TTL_CMD_KEY_REQUEST_PREFIX}{req_id}"), MockStoreValue::Request(req.clone()));
+        state.store.insert(
+            format!("{TTL_CMD_KEY_REQUEST_PREFIX}{req_id}"),
+            MockStoreValue::Request(req.clone()),
+        );
         let (resp_tx, resp_rx) = crossbeam_channel::bounded(1);
-        state
-            .store
-            .insert(format!("{TTL_CMD_KEY_RESPONSE_PREFIX}{req_id}"), MockStoreValue::Response(resp_tx));
+        state.store.insert(
+            format!("{TTL_CMD_KEY_RESPONSE_PREFIX}{req_id}"),
+            MockStoreValue::Response(resp_tx),
+        );
         for watcher in &state.command_watchers {
             if let Some(error) = ctx.err() {
                 return (req_id, Err(error.to_string()));
@@ -548,7 +569,12 @@ impl CommandClient for MockClient {
         Ok(state.store.remove(&key).is_some())
     }
 
-    fn response_command(&self, _ctx: &Context, req_id: &str, obj: CommandResult) -> Result<(), String> {
+    fn response_command(
+        &self,
+        _ctx: &Context,
+        req_id: &str,
+        obj: CommandResult,
+    ) -> Result<(), String> {
         let mut state = self.lock();
         let resp = CmdResponse::of(req_id, &obj);
         let resp_key = format!("{TTL_CMD_KEY_RESPONSE_PREFIX}{req_id}");
@@ -580,11 +606,17 @@ mod tests {
             let cli = Arc::clone(&cli);
             std::thread::spawn(move || {
                 let cmd = watcher.recv().expect("a command arrives");
-                let request = cmd.get_trigger_ttl_job_request().expect("a trigger request");
+                let request = cmd
+                    .get_trigger_ttl_job_request()
+                    .expect("a trigger request");
                 assert_eq!(request.db_name, "test");
                 assert_eq!(request.table_name, "t1");
-                assert!(cli.take_command(&Context::background(), &cmd.request_id).unwrap());
-                assert!(!cli.take_command(&Context::background(), &cmd.request_id).unwrap());
+                assert!(cli
+                    .take_command(&Context::background(), &cmd.request_id)
+                    .unwrap());
+                assert!(!cli
+                    .take_command(&Context::background(), &cmd.request_id)
+                    .unwrap());
                 let response = TriggerNewTTLJobResponse {
                     table_result: Some(vec![TriggerNewTTLJobTableResult {
                         table_id: 1,
@@ -603,7 +635,8 @@ mod tests {
             })
         };
 
-        let response = trigger_new_ttl_job(&Context::background(), cli.as_ref(), "test", "t1").unwrap();
+        let response =
+            trigger_new_ttl_job(&Context::background(), cli.as_ref(), "test", "t1").unwrap();
         responder.join().unwrap();
         let results = response.table_result.unwrap();
         assert_eq!(results.len(), 1);
@@ -616,12 +649,18 @@ mod tests {
             let cli = Arc::clone(&cli);
             std::thread::spawn(move || {
                 let cmd = watcher.recv().unwrap();
-                cli.take_command(&Context::background(), &cmd.request_id).unwrap();
-                cli.response_command(&Context::background(), &cmd.request_id, Err("mockErr".to_owned()))
+                cli.take_command(&Context::background(), &cmd.request_id)
                     .unwrap();
+                cli.response_command(
+                    &Context::background(),
+                    &cmd.request_id,
+                    Err("mockErr".to_owned()),
+                )
+                .unwrap();
             })
         };
-        let err = trigger_new_ttl_job(&Context::background(), cli.as_ref(), "test", "t2").unwrap_err();
+        let err =
+            trigger_new_ttl_job(&Context::background(), cli.as_ref(), "test", "t2").unwrap_err();
         responder.join().unwrap();
         assert_eq!(err, "mockErr");
         cancel.cancel();

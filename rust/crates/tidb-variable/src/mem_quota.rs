@@ -69,8 +69,6 @@ use tidb_sqlkiller::{KillSignal, SqlKiller};
 
 use tidb_vardef::OomAction;
 
-
-
 pub use tidb_memory::KillStop;
 
 /// Go `PanicOnExceed` in everything but its panic: it sends
@@ -97,7 +95,10 @@ impl ActionOnExceed for CancelOnExceed {
                 None => tidb_logutil::bg_logger().warn(
                     "memory exceeds quota",
                     &[
-                        tidb_log::Field::new("conn", tidb_log::Value::U64(t.session_id.load(SeqCst))),
+                        tidb_log::Field::new(
+                            "conn",
+                            tidb_log::Value::U64(t.session_id.load(SeqCst)),
+                        ),
                         tidb_logutil::zap_error(tidb_memory::mem_exceed_error(t)),
                     ],
                 ),
@@ -284,7 +285,8 @@ impl SessionMemory {
     /// Starts the cancellation lifetime for one wire command.
     #[must_use]
     pub fn begin_query_cancellation(&self) -> tidb_sqlkiller::StatementCancellation {
-        self.query_cancellation.begin(Arc::clone(&self.session.killer))
+        self.query_cancellation
+            .begin(Arc::clone(&self.session.killer))
     }
 
     /// Sets `@@tidb_enable_tmp_storage_on_oom` for subsequently created
@@ -501,15 +503,21 @@ struct CoprocessorScope {
 impl CoprocessorScope {
     /// Go `context.WithCancel`'s parent-child registration.
     fn new_generation(parent: Option<&Arc<Self>>) -> Arc<tidb_kv::CancelHandle> {
-        parent.map_or_else(|| Arc::new(tidb_kv::CancelHandle::default()), |parent| {
-            parent.request_child()
-        })
+        parent.map_or_else(
+            || Arc::new(tidb_kv::CancelHandle::default()),
+            |parent| parent.request_child(),
+        )
     }
 
     /// Go `executorBuilder.buildApply.constructSerialExec`: without a started parallel owner there is
     /// no WithCancel context, so requests inherit the live parent directly.
     fn request_child(&self) -> Arc<tidb_kv::CancelHandle> {
-        if let Some(current) = self.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+        if let Some(current) = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
             return current.request_child();
         }
         Self::new_generation(self.parent.as_ref())
@@ -563,7 +571,8 @@ impl StatementMemory {
     /// rotated only after all workers from the previous Open have joined.
     pub fn renew_coprocessor_worker_scope(&self) {
         if let Some(scope) = &self.coprocessor_scope {
-            *scope.current
+            *scope
+                .current
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(CoprocessorScope::new_generation(scope.parent.as_ref()));
@@ -572,7 +581,12 @@ impl StatementMemory {
     /// Go `ParallelNestedLoopApplyExec.Close` calls `cancelWorkers`.
     pub fn cancel_coprocessor_workers(&self) {
         if let Some(scope) = &self.coprocessor_scope {
-            if let Some(current) = scope.current.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+            if let Some(current) = scope
+                .current
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
                 current.cancel();
             }
         }
@@ -689,7 +703,9 @@ impl StatementMemory {
         self.lifetime
             .stmt
             .search_tracker_without_lock(label)
-            .filter(|tracker| tracker.label() == label && !Arc::ptr_eq(tracker, &self.lifetime.stmt))
+            .filter(|tracker| {
+                tracker.label() == label && !Arc::ptr_eq(tracker, &self.lifetime.stmt)
+            })
             .unwrap_or_else(|| self.operator_tracker(label))
     }
 
@@ -740,7 +756,6 @@ impl StatementMemory {
     pub fn check(&self) -> Result<(), KillStop> {
         KillStop::from_killer(&self.killer).map_or(Ok(()), Err)
     }
-
 
     /// Whether this statement's tracker lifetime has already retired.
     /// Rebuilding a context must share an active lifetime, while a completed
@@ -852,7 +867,6 @@ impl WriteMemory {
     }
 }
 
-
 #[cfg(test)]
 mod kill_stop_tests {
     use super::*;
@@ -860,7 +874,9 @@ mod kill_stop_tests {
     #[test]
     fn a_memory_kill_reports_the_killers_connection() {
         let memory = StatementMemory::new(1, OomAction::Cancel, 9);
-        memory.killer.send_kill_signal(KillSignal::QueryMemoryExceeded);
+        memory
+            .killer
+            .send_kill_signal(KillSignal::QueryMemoryExceeded);
         assert_eq!(
             memory.check(),
             Err(KillStop::MemoryExceedForQuery { conn_id: 9 })

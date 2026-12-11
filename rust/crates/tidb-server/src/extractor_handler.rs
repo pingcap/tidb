@@ -49,7 +49,9 @@ pub fn extract_task_serve_response(
         if let Some(disposition) = disposition {
             builder = builder.header("content-disposition", disposition);
         }
-        builder.body(axum::body::Body::from(body)).expect("status response headers")
+        builder
+            .body(axum::body::Body::from(body))
+            .expect("status response headers")
     };
     // Go `handler.WriteError`.
     let write_error = |message: String| respond(400, "text/plain", None, message.into_bytes());
@@ -57,7 +59,10 @@ pub fn extract_task_serve_response(
     let (task, is_dump) = match build_extract_task(&values) {
         Ok(built) => built,
         Err(error) => {
-            tidb_logutil::bg_logger().error("build extract task failed", &[tidb_logutil::zap_error(&error)]);
+            tidb_logutil::bg_logger().error(
+                "build extract task failed",
+                &[tidb_logutil::zap_error(&error)],
+            );
             return Some(write_error(error));
         }
     };
@@ -67,12 +72,20 @@ pub fn extract_task_serve_response(
     let name = match handler.extract_task(&task) {
         Ok(name) => name,
         Err(error) => {
-            tidb_logutil::bg_logger().error("extract task failed", &[tidb_logutil::zap_error(error.to_string())]);
+            tidb_logutil::bg_logger().error(
+                "extract task failed",
+                &[tidb_logutil::zap_error(error.to_string())],
+            );
             return Some(write_error(error.to_string()));
         }
     };
     if !is_dump {
-        return Some(respond(200, "text/plain; charset=utf-8", None, name.into_bytes()));
+        return Some(respond(
+            200,
+            "text/plain; charset=utf-8",
+            None,
+            name.into_bytes(),
+        ));
     }
     // For dump mode, stream the file content directly.
     match stream_extract_response(&name) {
@@ -83,7 +96,10 @@ pub fn extract_task_serve_response(
             body,
         )),
         Err(error) => {
-            tidb_logutil::bg_logger().warn("stream extract response failed", &[tidb_logutil::zap_error(&error)]);
+            tidb_logutil::bg_logger().warn(
+                "stream extract response failed",
+                &[tidb_logutil::zap_error(&error)],
+            );
             Some(write_error(error))
         }
     }
@@ -91,9 +107,14 @@ pub fn extract_task_serve_response(
 
 /// Go `streamExtractResponse`: the extract file from the global storage.
 fn stream_extract_response(name: &str) -> Result<Vec<u8>, String> {
-    let path = format!("{}/{name}", tidb_domain::extract::get_extract_task_dir_name());
+    let path = format!(
+        "{}/{name}",
+        tidb_domain::extract::get_extract_task_dir_name()
+    );
     let storage = tidb_planner_extstore::get_global_ext_storage()?;
-    storage.read_file(&tidb_gocontext::Context::background(), &path).map_err(|error| error.to_string())
+    storage
+        .read_file(&tidb_gocontext::Context::background(), &path)
+        .map_err(|error| error.to_string())
 }
 
 fn build_extract_task(values: &crate::mvcc_routes::Values) -> Result<(ExtractTask, bool), String> {
@@ -105,7 +126,9 @@ fn build_extract_task(values: &crate::mvcc_routes::Values) -> Result<(ExtractTas
     Err("unknown extract task type".to_owned())
 }
 
-fn build_extract_plan_task(values: &crate::mvcc_routes::Values) -> Result<(ExtractTask, bool), String> {
+fn build_extract_plan_task(
+    values: &crate::mvcc_routes::Values,
+) -> Result<(ExtractTask, bool), String> {
     let begin_str = query_get(values, BEGIN);
     let end_str = query_get(values, END);
     let now = || chrono::Local::now().fixed_offset();
@@ -153,11 +176,17 @@ fn build_extract_plan_task(values: &crate::mvcc_routes::Values) -> Result<(Extra
 fn parse_time_format(s: &str) -> Result<DateTime<FixedOffset>, String> {
     NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S")
         .map(|time| time.and_utc().fixed_offset())
-        .map_err(|_| format!("parsing time {s:?} as \"2006-01-02 15:04:05\": cannot parse {s:?} as \"2006\""))
+        .map_err(|_| {
+            format!("parsing time {s:?} as \"2006-01-02 15:04:05\": cannot parse {s:?} as \"2006\"")
+        })
 }
 
 /// Go `extractBoolParam`.
-fn extract_bool_param(param: &str, default_value: bool, values: &crate::mvcc_routes::Values) -> bool {
+fn extract_bool_param(
+    param: &str,
+    default_value: bool,
+    values: &crate::mvcc_routes::Values,
+) -> bool {
     let s = query_get(values, param);
     if s.is_empty() {
         return default_value;

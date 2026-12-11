@@ -51,14 +51,13 @@ use tidb_model::{ColumnInfo, GoShared, TableInfo};
 
 use tidb_ast::CiString;
 use tidb_codec::{decode_cmp_uint_to_int, encode_key};
+use tidb_kv::Key;
 use tidb_tablecodec::table_key::{
     encode_row_key, encode_row_key_with_handle, gen_table_prefix, gen_table_record_prefix,
     RecordHandle,
 };
 use tidb_ttl::cache::base::BaseCache;
-use tidb_ttl::cache::table::{
-    eval_expire_time, set_mock_expire_time, TimeUnitType,
-};
+use tidb_ttl::cache::table::{eval_expire_time, set_mock_expire_time, TimeUnitType};
 use tidb_ttl::cache::table::{
     get_ascii_prefix_datum_from_bytes, get_next_bytes_handle_datum,
     get_next_int_datum_from_common_handle, get_next_int_handle, new_physical_table, KeyLocation,
@@ -72,7 +71,6 @@ use tidb_ttl::cache::ttlstatus::{
     row_to_table_status, select_from_ttl_table_status_with_id, JobStatus,
 };
 use tidb_ttl::session::{ResultRow, TtlSession};
-use tidb_kv::Key;
 
 // -------------------------------------------------------------------------
 // base_test.go
@@ -213,7 +211,8 @@ fn test_get_next_bytes_handle_datum() {
     let tbl_id: i64 = 7;
     let record_prefix = gen_table_record_prefix(tbl_id);
     let build_handle_bytes = |data: &[u8]| {
-        encode_key(&[Datum::new_bytes_datum(data.to_vec())]).expect("a bytes datum is always encodable")
+        encode_key(&[Datum::new_bytes_datum(data.to_vec())])
+            .expect("a bytes datum is always encodable")
     };
     let build_row_key = |handle_bytes: &[u8]| encode_row_key(tbl_id, handle_bytes);
     let build_bytes_row_key = |data: &[u8]| build_row_key(&build_handle_bytes(data));
@@ -1188,15 +1187,20 @@ fn ttl_partition_lookup_retains_the_last_matching_definition() {
     use tidb_model::{PartitionDefinition, PartitionInfo};
     use tidb_ttl::cache::table::new_base_physical_table;
 
-    let definitions = [("JanUary", 10), ("February", 20), ("JANUARY", 30), ("March", 40)]
-        .into_iter()
-        .map(|(name, id)| PartitionDefinition {
-            name: CiString::new(name),
-            id,
-            comment: format!("definition {id}"),
-            ..Default::default()
-        })
-        .collect::<Vec<_>>();
+    let definitions = [
+        ("JanUary", 10),
+        ("February", 20),
+        ("JANUARY", 30),
+        ("March", 40),
+    ]
+    .into_iter()
+    .map(|(name, id)| PartitionDefinition {
+        name: CiString::new(name),
+        id,
+        comment: format!("definition {id}"),
+        ..Default::default()
+    })
+    .collect::<Vec<_>>();
     let tbl = GoShared::new(TableInfo {
         name: CiString::new("events"),
         state: tidb_model::SchemaState::PUBLIC,
@@ -1569,7 +1573,9 @@ fn test_ttl_task_statements() {
     assert_eq!(args, vec![SqlArg::Str("2026-01-01 00:00:00".to_owned())]);
 
     assert!(SELECT_FROM_TTL_TASK.starts_with("SELECT LOW_PRIORITY\n\tjob_id,"));
-    assert!(SELECT_FROM_TTL_TASK.ends_with("\tcreated_time,\n\tscan_index_id FROM mysql.tidb_ttl_task"));
+    assert!(
+        SELECT_FROM_TTL_TASK.ends_with("\tcreated_time,\n\tscan_index_id FROM mysql.tidb_ttl_task")
+    );
 
     let now = datetime("2026-01-01 00:00:00");
     let range_start = [Datum::new_int(1)];
@@ -1994,20 +2000,37 @@ fn test_find_ttl_index() {
     );
     type Mutate = fn(&mut TableInfo, &GoShared<tidb_model::IndexInfo>);
     let metadata_cases: [(&str, Mutate); 9] = [
-        ("non-public", |_, idx| idx.write().state = tidb_model::SchemaState::WRITE_ONLY),
+        ("non-public", |_, idx| {
+            idx.write().state = tidb_model::SchemaState::WRITE_ONLY
+        }),
         ("invisible", |_, idx| idx.write().invisible = true),
         ("global", |_, idx| idx.write().global = true),
         ("multi-valued", |_, idx| idx.write().mv_index = true),
-        ("columnar", |_, idx| idx.write().vector_info = Some(GoShared::new(Default::default()))),
-        ("conditional", |_, idx| idx.write().condition_expr_string = "a > 0".to_string()),
-        ("without-columns", |_, idx| idx.write().columns = Default::default()),
+        ("columnar", |_, idx| {
+            idx.write().vector_info = Some(GoShared::new(Default::default()))
+        }),
+        ("conditional", |_, idx| {
+            idx.write().condition_expr_string = "a > 0".to_string()
+        }),
+        ("without-columns", |_, idx| {
+            idx.write().columns = Default::default()
+        }),
         ("invalid-column-offset", |tbl, idx| {
             let column = idx.read().columns.get(1).expect("the second index column");
             column.write().offset = tbl.columns.handles().len() as i64;
         }),
         ("hidden-column", |tbl, idx| {
-            let offset = idx.read().columns.get(1).expect("the second index column").read().offset;
-            let column = tbl.columns.get(offset as usize).expect("the indexed column");
+            let offset = idx
+                .read()
+                .columns
+                .get(1)
+                .expect("the second index column")
+                .read()
+                .offset;
+            let column = tbl
+                .columns
+                .get(offset as usize)
+                .expect("the indexed column");
             column.write().hidden = true;
         }),
     ];
@@ -2018,13 +2041,18 @@ fn test_find_ttl_index() {
         let idx = indices[0].clone().expect("the index");
         mutate(&mut info, &idx);
         let info = GoShared::new(info);
-        let tbl = new_physical_table(CiString::new("test"), &info, CiString::new("")).expect("a TTL table");
+        let tbl = new_physical_table(CiString::new("test"), &info, CiString::new(""))
+            .expect("a TTL table");
         assert!(tbl.build_ttl_index_scan_plan(&idx).is_err(), "{name}");
         assert!(tbl.find_ttl_index().is_none(), "{name}");
     }
     // The clones left the source metadata usable.
-    let tbl = new_physical_table(CiString::new("test"), &base, CiString::new("")).expect("a TTL table");
-    assert_eq!(tbl.find_ttl_index().expect("idx_t").read().name.original(), "idx_t");
+    let tbl =
+        new_physical_table(CiString::new("test"), &base, CiString::new("")).expect("a TTL table");
+    assert_eq!(
+        tbl.find_ttl_index().expect("idx_t").read().name.original(),
+        "idx_t"
+    );
 }
 
 /// `types.NewTime(types.FromGoTime(t), tp, fsp)`: the wall clock of `t`.
@@ -2079,7 +2107,15 @@ fn require_scan_range(range: &ScanRange, start: &str, end: &str) {
 
 /// Go's `packTime` test helper: a packed temporal payload, including
 /// field values no legal calendar/clock value has.
-fn pack_time(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64, micros: u64) -> u64 {
+fn pack_time(
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    micros: u64,
+) -> u64 {
     let ymd = (year * 13 + month) << 5 | day;
     let hms = hour << 12 | minute << 6 | second;
     ((ymd << 17 | hms) << 24) | micros
@@ -2102,7 +2138,12 @@ fn test_split_index_scan_ranges() {
     );
     let idx = tbl.find_ttl_index().expect("idx_t");
     let idx = idx.read().clone();
-    let ft = tbl.time_column.as_ref().expect("time column").field_type.clone();
+    let ft = tbl
+        .time_column
+        .as_ref()
+        .expect("time column")
+        .field_type
+        .clone();
 
     let index_key = |s: &str| {
         let mut encoded = encode_key_in(&utc, &[index_time_datum(wall(s), &ft)]);
@@ -2117,12 +2158,15 @@ fn test_split_index_scan_ranges() {
         // binary splits.
         encode_index_seek_key(tbl.id, idx.id, &encoded[..encoded.len() - 1])
     };
-    let min_not_null_index_key = encode_index_seek_key(tbl.id, idx.id, &encode_key_in(&utc, &[Datum::MinNotNull]));
+    let min_not_null_index_key =
+        encode_index_seek_key(tbl.id, idx.id, &encode_key_in(&utc, &[Datum::MinNotNull]));
 
     let expire_time = utc.with_ymd_and_hms(2025, 5, 14, 0, 0, 0).unwrap();
     let mut store = MockRegionCache::default();
 
-    let ranges = tbl.split_index_scan_ranges(Some(&store), &idx, expire_time, &utc, 4).unwrap();
+    let ranges = tbl
+        .split_index_scan_ranges(Some(&store), &idx, expire_time, &utc, 4)
+        .unwrap();
     assert_eq!(ranges.len(), 1);
     require_scan_range(&ranges[0], "", "");
 
@@ -2132,15 +2176,23 @@ fn test_split_index_scan_ranges() {
     store.clear_regions();
     store.add_region(index_prefix.clone(), start_key.clone());
     store.add_region(start_key.clone(), index_key("2020-01-01 00:00:00"));
-    store.add_region(index_key("2020-01-01 00:00:00"), index_key("2021-01-01 00:00:00"));
-    store.add_region(index_key("2021-01-01 00:00:00"), index_key("2022-01-01 00:00:00"));
+    store.add_region(
+        index_key("2020-01-01 00:00:00"),
+        index_key("2021-01-01 00:00:00"),
+    );
+    store.add_region(
+        index_key("2021-01-01 00:00:00"),
+        index_key("2022-01-01 00:00:00"),
+    );
     store.add_region(index_key("2022-01-01 00:00:00"), end_key.clone());
     // The previous Region crosses the expire key because endKey also
     // contains a handle suffix. It must be retained, while this wholly
     // unexpired Region must not participate in subtask grouping.
     store.add_region(end_key.clone(), index_key("2030-01-01 00:00:00"));
 
-    let ranges = tbl.split_index_scan_ranges(Some(&store), &idx, expire_time, &utc, 4).unwrap();
+    let ranges = tbl
+        .split_index_scan_ranges(Some(&store), &idx, expire_time, &utc, 4)
+        .unwrap();
     assert_eq!(ranges.len(), 4, "{ranges:?}");
     require_scan_range(&ranges[0], "", "2020-01-01 00:00:00");
     require_scan_range(&ranges[1], "2020-01-01 00:00:00", "2021-01-01 00:00:00");
@@ -2153,11 +2205,19 @@ fn test_split_index_scan_ranges() {
     store.clear_regions();
     store.add_region(index_prefix.clone(), start_key.clone());
     store.add_region(start_key.clone(), partial_index_key("2020-01-01 00:00:00"));
-    store.add_region(partial_index_key("2020-01-01 00:00:00"), partial_index_key("2021-01-01 00:00:00"));
-    store.add_region(partial_index_key("2021-01-01 00:00:00"), partial_index_key("2022-01-01 00:00:00"));
+    store.add_region(
+        partial_index_key("2020-01-01 00:00:00"),
+        partial_index_key("2021-01-01 00:00:00"),
+    );
+    store.add_region(
+        partial_index_key("2021-01-01 00:00:00"),
+        partial_index_key("2022-01-01 00:00:00"),
+    );
     store.add_region(partial_index_key("2022-01-01 00:00:00"), end_key.clone());
 
-    let ranges = tbl.split_index_scan_ranges(Some(&store), &idx, expire_time, &utc, 4).unwrap();
+    let ranges = tbl
+        .split_index_scan_ranges(Some(&store), &idx, expire_time, &utc, 4)
+        .unwrap();
     assert_eq!(ranges.len(), 4, "{ranges:?}");
     require_scan_range(&ranges[0], "", "2019-12-31 23:59:59");
     require_scan_range(&ranges[1], "2019-12-31 23:59:59", "2020-12-31 23:59:59");
@@ -2174,20 +2234,51 @@ fn test_split_index_scan_ranges() {
     store.add_region(start_key.clone(), flag_only.clone());
     store.add_region(flag_only, index_key("2021-01-01 00:00:00"));
     store.add_region(index_key("2021-01-01 00:00:00"), end_key.clone());
-    let ranges = tbl.split_index_scan_ranges(Some(&store), &idx, expire_time, &utc, 3).unwrap();
+    let ranges = tbl
+        .split_index_scan_ranges(Some(&store), &idx, expire_time, &utc, 3)
+        .unwrap();
     assert_eq!(ranges.len(), 2, "{ranges:?}");
     require_scan_range(&ranges[0], "", "2021-01-01 00:00:00");
     require_scan_range(&ranges[1], "2021-01-01 00:00:00", "");
 
     tbl.time_column = None;
-    let ranges = tbl.split_index_scan_ranges(Some(&store), &idx, expire_time, &utc, 4).unwrap();
+    let ranges = tbl
+        .split_index_scan_ranges(Some(&store), &idx, expire_time, &utc, 4)
+        .unwrap();
     assert_eq!(ranges.len(), 1);
     require_scan_range(&ranges[0], "", "");
 
     let utc8 = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
-    split_index_scan_ranges_temporal(0, "date", &utc, chrono::NaiveDate::from_ymd_opt(2020, 1, 1).unwrap().and_hms_opt(0, 0, 0).unwrap(), "2019-12-31");
-    split_index_scan_ranges_temporal(1, "datetime(6)", &utc, chrono::NaiveDate::from_ymd_opt(2020, 1, 1).unwrap().and_hms_micro_opt(0, 0, 0, 123_392).unwrap(), "2020-01-01 00:00:00.123391");
-    split_index_scan_ranges_temporal(2, "timestamp(3)", &utc8, chrono::NaiveDate::from_ymd_opt(2020, 1, 1).unwrap().and_hms_micro_opt(0, 0, 0, 123_000).unwrap(), "2020-01-01 00:00:00.122");
+    split_index_scan_ranges_temporal(
+        0,
+        "date",
+        &utc,
+        chrono::NaiveDate::from_ymd_opt(2020, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap(),
+        "2019-12-31",
+    );
+    split_index_scan_ranges_temporal(
+        1,
+        "datetime(6)",
+        &utc,
+        chrono::NaiveDate::from_ymd_opt(2020, 1, 1)
+            .unwrap()
+            .and_hms_micro_opt(0, 0, 0, 123_392)
+            .unwrap(),
+        "2020-01-01 00:00:00.123391",
+    );
+    split_index_scan_ranges_temporal(
+        2,
+        "timestamp(3)",
+        &utc8,
+        chrono::NaiveDate::from_ymd_opt(2020, 1, 1)
+            .unwrap()
+            .and_hms_micro_opt(0, 0, 0, 123_000)
+            .unwrap(),
+        "2020-01-01 00:00:00.122",
+    );
 }
 
 /// Go `TestSplitIndexScanRanges`'s per-temporal-type subtests.
@@ -2205,16 +2296,34 @@ fn split_index_scan_ranges_temporal<Tz: chrono::TimeZone + 'static>(
     );
     let idx = tbl.find_ttl_index().expect("idx_t");
     let idx = idx.read().clone();
-    let ft = tbl.time_column.as_ref().expect("time column").field_type.clone();
+    let ft = tbl
+        .time_column
+        .as_ref()
+        .expect("time column")
+        .field_type
+        .clone();
 
-    let encode_time = |wall: chrono::NaiveDateTime| encode_key_in(loc, &[index_time_datum(wall, &ft)]);
+    let encode_time =
+        |wall: chrono::NaiveDateTime| encode_key_in(loc, &[index_time_datum(wall, &ft)]);
     let index_prefix = encode_index_seek_key(tbl.id, idx.id, &[]);
     let encoded_boundary = encode_time(boundary_wall);
     assert_eq!(encoded_boundary.len(), 9);
-    let partial_boundary = encode_index_seek_key(tbl.id, idx.id, &encoded_boundary[..encoded_boundary.len() - 1]);
-    let start_key = encode_index_seek_key(tbl.id, idx.id, &encode_key_in(loc, &[Datum::MinNotNull]));
-    let expire_wall = chrono::NaiveDate::from_ymd_opt(2025, 5, 14).unwrap().and_hms_opt(0, 0, 0).unwrap();
-    let expire_time = loc.from_local_datetime(&expire_wall).single().unwrap().with_timezone(&chrono::Utc);
+    let partial_boundary = encode_index_seek_key(
+        tbl.id,
+        idx.id,
+        &encoded_boundary[..encoded_boundary.len() - 1],
+    );
+    let start_key =
+        encode_index_seek_key(tbl.id, idx.id, &encode_key_in(loc, &[Datum::MinNotNull]));
+    let expire_wall = chrono::NaiveDate::from_ymd_opt(2025, 5, 14)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap();
+    let expire_time = loc
+        .from_local_datetime(&expire_wall)
+        .single()
+        .unwrap()
+        .with_timezone(&chrono::Utc);
     let end_key = encode_index_seek_key(tbl.id, idx.id, &encode_time(expire_wall));
 
     let mut store = MockRegionCache::default();
@@ -2222,7 +2331,9 @@ fn split_index_scan_ranges_temporal<Tz: chrono::TimeZone + 'static>(
     store.add_region(start_key.clone(), partial_boundary.clone());
     store.add_region(partial_boundary, end_key.clone());
 
-    let ranges = tbl.split_index_scan_ranges(Some(&store), &idx, expire_time, loc, 2).unwrap();
+    let ranges = tbl
+        .split_index_scan_ranges(Some(&store), &idx, expire_time, loc, 2)
+        .unwrap();
     assert_eq!(ranges.len(), 2, "{column_type}: {ranges:?}");
     assert_eq!(ranges[0].end.len(), 1);
     assert_eq!(time_string(&ranges[0].end[0]), expected, "{column_type}");
@@ -2238,7 +2349,9 @@ fn split_index_scan_ranges_temporal<Tz: chrono::TimeZone + 'static>(
         store.add_region(index_prefix.clone(), start_key.clone());
         store.add_region(start_key.clone(), boundary.clone());
         store.add_region(boundary.clone(), end_key.clone());
-        let ranges = tbl.split_index_scan_ranges(Some(&store), &idx, expire_time, loc, 2).unwrap();
+        let ranges = tbl
+            .split_index_scan_ranges(Some(&store), &idx, expire_time, loc, 2)
+            .unwrap();
         if ranges.len() == 1 {
             require_scan_range(&ranges[0], "", "");
             return;
@@ -2285,21 +2398,31 @@ fn test_index_scan_range_sql() {
         42,
         "create table ttl_index_range_sql(id bigint primary key, expired_at datetime not null, index idx_expired_at(expired_at)) ttl = `expired_at` + interval 1 day",
     );
-    let tbl = new_physical_table(CiString::new("test"), &info, CiString::new("")).expect("a TTL table");
+    let tbl =
+        new_physical_table(CiString::new("test"), &info, CiString::new("")).expect("a TTL table");
     let idx_handle = tbl.find_ttl_index().expect("idx_expired_at");
     let idx = idx_handle.read().clone();
-    let ft = tbl.time_column.as_ref().expect("time column").field_type.clone();
+    let ft = tbl
+        .time_column
+        .as_ref()
+        .expect("time column")
+        .field_type
+        .clone();
     let utc = chrono::Utc;
 
     let expire_time = utc.with_ymd_and_hms(2025, 1, 1, 0, 0, 0).unwrap();
     let expire_datum = index_time_datum(expire_time.naive_utc(), &ft);
     let encoded_expire = encode_key_in(&utc, &[expire_datum.clone()]);
     assert_eq!(encoded_expire.len(), 9);
-    let Datum::Time(expire) = &expire_datum else { unreachable!() };
+    let Datum::Time(expire) = &expire_datum else {
+        unreachable!()
+    };
     let expire_packed = expire.to_packed_uint().unwrap();
     assert!(expire_packed > 0);
 
-    let Datum::Time(valid) = index_time_datum(wall("2021-06-01 12:34:56"), &ft) else { unreachable!() };
+    let Datum::Time(valid) = index_time_datum(wall("2021-06-01 12:34:56"), &ft) else {
+        unreachable!()
+    };
     let valid_packed = valid.to_packed_uint().unwrap();
 
     let cases: [(&str, u64, usize); 4] = [
@@ -2310,10 +2433,14 @@ fn test_index_scan_range_sql() {
         ("complete valid time", valid_packed, 9),
         ("truncated valid time", valid_packed, 5),
     ];
-    let row_times: Vec<Datum> = ["2020-01-01 00:00:00", "2021-01-01 00:00:00", "2022-01-01 00:00:00"]
-        .iter()
-        .map(|s| index_time_datum(wall(s), &ft))
-        .collect();
+    let row_times: Vec<Datum> = [
+        "2020-01-01 00:00:00",
+        "2021-01-01 00:00:00",
+        "2022-01-01 00:00:00",
+    ]
+    .iter()
+    .map(|s| index_time_datum(wall(s), &ft))
+    .collect();
     let session_utc = SessionTimeZone::utc();
     for (name, packed, cut) in cases {
         assert!(packed < expire_packed, "{name}");
@@ -2322,7 +2449,8 @@ fn test_index_scan_range_sql() {
         encoded_boundary.truncate(cut);
 
         let index_prefix = encode_index_seek_key(tbl.id, idx.id, &[]);
-        let start_key = encode_index_seek_key(tbl.id, idx.id, &encode_key_in(&utc, &[Datum::MinNotNull]));
+        let start_key =
+            encode_index_seek_key(tbl.id, idx.id, &encode_key_in(&utc, &[Datum::MinNotNull]));
         let boundary = encode_index_seek_key(tbl.id, idx.id, &encoded_boundary);
         let end_key = encode_index_seek_key(tbl.id, idx.id, &encoded_expire);
         assert!(boundary > start_key, "{name}");
@@ -2332,7 +2460,9 @@ fn test_index_scan_range_sql() {
         store.add_region(index_prefix, start_key.clone());
         store.add_region(start_key, boundary.clone());
         store.add_region(boundary, end_key);
-        let ranges = tbl.split_index_scan_ranges(Some(&store), &idx, expire_time, &utc, 2).unwrap();
+        let ranges = tbl
+            .split_index_scan_ranges(Some(&store), &idx, expire_time, &utc, 2)
+            .unwrap();
         assert!(!ranges.is_empty(), "{name}");
         assert!(ranges[0].start.is_empty(), "{name}");
         assert!(ranges[ranges.len() - 1].end.is_empty(), "{name}");
@@ -2358,7 +2488,8 @@ fn test_index_scan_range_sql() {
             let decoded = tidb_codec::decode(&encoded, encoded.len()).unwrap();
             assert_eq!(decoded.len(), 1);
             let unflattened =
-                tidb_tablecodec::unflatten_datum(decoded[0].clone(), &ft, Some(&session_utc)).unwrap();
+                tidb_tablecodec::unflatten_datum(decoded[0].clone(), &ft, Some(&session_utc))
+                    .unwrap();
             vec![unflattened]
         };
 
@@ -2366,7 +2497,10 @@ fn test_index_scan_range_sql() {
         for range in &ranges {
             let mut generator = tidb_ttl::sql_builder::ScanQueryGenerator::new_index_scan(
                 &tbl,
-                &tidb_timer::go_time::GoTime::from_instant(expire_time, &tidb_timeutil::load_location("UTC").unwrap()),
+                &tidb_timer::go_time::GoTime::from_instant(
+                    expire_time,
+                    &tidb_timeutil::load_location("UTC").unwrap(),
+                ),
                 &round_trip(&range.start),
                 &round_trip(&range.end),
                 Some(&idx_handle),
@@ -2378,12 +2512,20 @@ fn test_index_scan_range_sql() {
 
             for (i, row_time) in row_times.iter().enumerate() {
                 if let Some(start) = range.start.first() {
-                    if row_time.compare(start, tidb_charset::Collation::Binary).unwrap() == std::cmp::Ordering::Less {
+                    if row_time
+                        .compare(start, tidb_charset::Collation::Binary)
+                        .unwrap()
+                        == std::cmp::Ordering::Less
+                    {
                         continue;
                     }
                 }
                 if let Some(end) = range.end.first() {
-                    if row_time.compare(end, tidb_charset::Collation::Binary).unwrap() != std::cmp::Ordering::Less {
+                    if row_time
+                        .compare(end, tidb_charset::Collation::Binary)
+                        .unwrap()
+                        != std::cmp::Ordering::Less
+                    {
                         continue;
                     }
                 }

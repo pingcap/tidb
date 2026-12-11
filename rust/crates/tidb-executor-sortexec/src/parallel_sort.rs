@@ -147,7 +147,11 @@ fn inject_fail_point_for_worker_id(worker_id_for_test: usize, trigger_factor: i3
 }
 
 impl ParallelSortWorker {
-    fn new<C: Columns>(worker_id_for_test: usize, keys: &SortKeys<C>, max_chunk_size: usize) -> Self {
+    fn new<C: Columns>(
+        worker_id_for_test: usize,
+        keys: &SortKeys<C>,
+        max_chunk_size: usize,
+    ) -> Self {
         Self {
             worker_id_for_test,
             batch: keys.new_run(),
@@ -304,7 +308,11 @@ impl ParallelSortSpillAction {
     fn action_impl(&self, t: &Tracker) -> bool {
         let mut status = lock(&self.helper.status);
         while *status == SpillStatus::InSpilling {
-            status = self.helper.cond.wait(status).unwrap_or_else(PoisonError::into_inner);
+            status = self
+                .helper
+                .cond
+                .wait(status)
+                .unwrap_or_else(PoisonError::into_inner);
         }
         if t.check_exceed()
             && *status == SpillStatus::NotSpilled
@@ -551,7 +559,9 @@ fn drain_in_flight(
             }
             Err(_) => {
                 *in_flight = 0;
-                first_error.get_or_insert_with(|| ExecError::internal("parallel sort worker exited without reporting"));
+                first_error.get_or_insert_with(|| {
+                    ExecError::internal("parallel sort worker exited without reporting")
+                });
                 break;
             }
         }
@@ -586,8 +596,8 @@ fn fetch_chunks_from_child<C: Columns + Send + Sync + 'static>(
         if row_count == 0 {
             return Ok(());
         }
-        let memory_usage =
-            chunk.memory_usage() + tidb_chunk::row::ROW_SIZE * i64::try_from(row_count).unwrap_or(i64::MAX);
+        let memory_usage = chunk.memory_usage()
+            + tidb_chunk::row::ROW_SIZE * i64::try_from(row_count).unwrap_or(i64::MAX);
         sort.tracker.consume(memory_usage)?;
 
         let mut worker = if *created < concurrency {
@@ -597,9 +607,9 @@ fn fetch_chunks_from_child<C: Columns + Send + Sync + 'static>(
         } else if let Some(worker) = idle.pop_front() {
             worker
         } else {
-            let (worker, result) = completed_rx
-                .recv()
-                .map_err(|_| ExecError::internal("parallel sort worker exited without reporting"))?;
+            let (worker, result) = completed_rx.recv().map_err(|_| {
+                ExecError::internal("parallel sort worker exited without reporting")
+            })?;
             *in_flight -= 1;
             if let Err(error) = result {
                 first_error.get_or_insert(error);
@@ -620,7 +630,8 @@ fn fetch_chunks_from_child<C: Columns + Send + Sync + 'static>(
             let tx = completed_tx.clone();
             *in_flight += 1;
             tidb_goruntime::worker_pool::enqueue_public(Box::new(move || {
-                let result = recover_worker_panic(|| worker.process_chunk(chunk, memory_usage, &keys));
+                let result =
+                    recover_worker_panic(|| worker.process_chunk(chunk, memory_usage, &keys));
                 // Channel capacity equals `concurrency`, so sending never blocks a pool thread.
                 let _ = tx.send((worker, result));
             }));
@@ -701,7 +712,9 @@ fn spill<C: Columns + Send + Sync + 'static>(
             return Err(error);
         }
         let merged = keys.merge(runs, |_| Ok(()))?;
-        spill_impl(sort, merged, sorted_rows_in_disk, || release_memory(sort.tracker, workers))
+        spill_impl(sort, merged, sorted_rows_in_disk, || {
+            release_memory(sort.tracker, workers)
+        })
     })
 }
 
@@ -773,7 +786,8 @@ mod tests {
         Schema::new(
             (0..2)
                 .map(|index| {
-                    let mut column = Column::new(index + 1, FieldType::new(FieldTypeCode::LongLong));
+                    let mut column =
+                        Column::new(index + 1, FieldType::new(FieldTypeCode::LongLong));
                     column.index = index;
                     column
                 })
@@ -790,9 +804,17 @@ mod tests {
     impl SortCase {
         fn new(rows: usize, ndvs: [i64; 2]) -> Self {
             let mut rand = tidb_go_rand::Rand::new(rows as i64);
-            let mut value = |ndv: i64| if ndv == 0 { rand.int63() } else { rand.intn(ndv) };
+            let mut value = |ndv: i64| {
+                if ndv == 0 {
+                    rand.int63()
+                } else {
+                    rand.intn(ndv)
+                }
+            };
             Self {
-                rows: (0..rows).map(|_| [value(ndvs[0]), value(ndvs[1])]).collect(),
+                rows: (0..rows)
+                    .map(|_| [value(ndvs[0]), value(ndvs[1])])
+                    .collect(),
             }
         }
 
@@ -852,7 +874,11 @@ mod tests {
     }
 
     /// Go `buildSortExec` with `InitChunkSize = MaxChunkSize = 32`.
-    fn build_sort_exec(case: &SortCase, memory: &StatementMemory, concurrency: usize) -> SortExec<NoColumns> {
+    fn build_sort_exec(
+        case: &SortCase,
+        memory: &StatementMemory,
+        concurrency: usize,
+    ) -> SortExec<NoColumns> {
         let source = MockDataSource {
             meta: ExecutorMeta::new(schema(), 1, 32, 32),
             rows: Arc::new(case.rows.clone()),
@@ -872,7 +898,10 @@ mod tests {
 
     /// Go `executeSortExecutor` (parallel), with `trigger` run after the
     /// eleventh `Next` as `executeSortExecutorAndManullyTriggerSpill` does.
-    fn execute_sort_executor(exec: &mut SortExec<NoColumns>, trigger: Option<&dyn Fn()>) -> Vec<[i64; 2]> {
+    fn execute_sort_executor(
+        exec: &mut SortExec<NoColumns>,
+        trigger: Option<&dyn Fn()>,
+    ) -> Vec<[i64; 2]> {
         exec.open().unwrap();
         let mut result = Vec::new();
         let mut chunk = exec.new_chunk();
@@ -900,12 +929,19 @@ mod tests {
         let mut expected = case.rows.clone();
         expected.sort_unstable();
         assert_eq!(result.len(), expected.len());
-        assert!(result == expected.as_slice(), "the parallel sort returned rows out of order");
+        assert!(
+            result == expected.as_slice(),
+            "the parallel sort returned rows out of order"
+        );
     }
 
     /// Go `executeInFailpoint`: drains until an error or the end; the test
     /// passes when nothing hangs.
-    fn execute_in_failpoint(exec: &mut SortExec<NoColumns>, hard_limit: i64, tracker: Option<&Arc<Tracker>>) {
+    fn execute_in_failpoint(
+        exec: &mut SortExec<NoColumns>,
+        hard_limit: i64,
+        tracker: Option<&Arc<Tracker>>,
+    ) {
         exec.open().unwrap();
         let mut chunk = exec.new_chunk();
         for i in 0.. {
@@ -927,11 +963,19 @@ mod tests {
     }
 
     /// Go `parallelSortTest`.
-    fn parallel_sort_test(exec: &mut SortExec<NoColumns>, case: &SortCase, memory: &StatementMemory) {
+    fn parallel_sort_test(
+        exec: &mut SortExec<NoColumns>,
+        case: &SortCase,
+        memory: &StatementMemory,
+    ) {
         let result = execute_sort_executor(exec, None);
         exec.close().unwrap();
         check_correctness(case, &result);
-        assert_eq!(memory.bytes_consumed(), 0, "close releases every byte the sort charged");
+        assert_eq!(
+            memory.bytes_consumed(),
+            0,
+            "close releases every byte the sort charged"
+        );
     }
 
     #[test]
@@ -973,13 +1017,20 @@ mod tests {
     fn one_spill_case(exec: &mut SortExec<NoColumns>, case: &SortCase) {
         let result = execute_sort_executor(exec, None);
         assert!(exec.is_spill_triggered_in_parallel_sort_for_test());
-        assert_eq!(exec.get_spilled_row_num_in_parallel_sort_for_test(), case.rows.len() as i64);
+        assert_eq!(
+            exec.get_spilled_row_num_in_parallel_sort_for_test(),
+            case.rows.len() as i64
+        );
         exec.close().unwrap();
         check_correctness(case, &result);
     }
 
     /// Go `inMemoryThenSpill`.
-    fn in_memory_then_spill(exec: &mut SortExec<NoColumns>, case: &SortCase, memory: &StatementMemory) {
+    fn in_memory_then_spill(
+        exec: &mut SortExec<NoColumns>,
+        case: &SortCase,
+        memory: &StatementMemory,
+    ) {
         let stmt_tracker = Arc::clone(memory.stmt_tracker());
         let trigger = move || {
             let _ = stmt_tracker.consume(HARD_LIMIT_2);
@@ -1086,8 +1137,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    static WORKER_THREADS: std::sync::OnceLock<Mutex<Option<std::collections::HashSet<(std::thread::ThreadId, Option<String>)>>>> =
-        std::sync::OnceLock::new();
+    static WORKER_THREADS: std::sync::OnceLock<
+        Mutex<Option<std::collections::HashSet<(std::thread::ThreadId, Option<String>)>>>,
+    > = std::sync::OnceLock::new();
 
     pub(super) fn record_worker_thread() {
         let cell = WORKER_THREADS.get_or_init(|| Mutex::new(None));
@@ -1127,8 +1179,13 @@ mod tests {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .unwrap();
-        assert!(!recorded.is_empty(), "expected parallel sort workers to run");
-        let pool_threads = std::thread::available_parallelism().map_or(4, usize::from).max(2);
+        assert!(
+            !recorded.is_empty(),
+            "expected parallel sort workers to run"
+        );
+        let pool_threads = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .max(2);
         let caller_id = std::thread::current().id();
         let mut saw_pool_worker = false;
         for (tid, name) in &recorded {
@@ -1141,7 +1198,10 @@ mod tests {
                 );
             }
         }
-        assert!(saw_pool_worker, "multi-chunk sort with concurrency=5 must execute on tidb-exec-pool");
+        assert!(
+            saw_pool_worker,
+            "multi-chunk sort with concurrency=5 must execute on tidb-exec-pool"
+        );
         let non_caller = recorded.iter().filter(|(tid, _)| *tid != caller_id).count();
         assert!(
             non_caller <= pool_threads,
@@ -1199,12 +1259,24 @@ mod tests {
                 self.idx += 1;
                 Ok(())
             }
-            fn close(&mut self) -> Result<(), ExecError> { Ok(()) }
-            fn schema(&self) -> &Schema { self.meta.schema() }
-            fn ret_field_types(&self) -> &[FieldType] { self.meta.ret_field_types() }
-            fn init_cap(&self) -> usize { self.meta.init_cap() }
-            fn max_chunk_size(&self) -> usize { self.meta.max_chunk_size() }
-            fn new_chunk(&self) -> Chunk { self.meta.new_chunk() }
+            fn close(&mut self) -> Result<(), ExecError> {
+                Ok(())
+            }
+            fn schema(&self) -> &Schema {
+                self.meta.schema()
+            }
+            fn ret_field_types(&self) -> &[FieldType] {
+                self.meta.ret_field_types()
+            }
+            fn init_cap(&self) -> usize {
+                self.meta.init_cap()
+            }
+            fn max_chunk_size(&self) -> usize {
+                self.meta.max_chunk_size()
+            }
+            fn new_chunk(&self) -> Chunk {
+                self.meta.new_chunk()
+            }
         }
 
         let mut str_ft = FieldType::new(FieldTypeCode::VarString);
@@ -1215,8 +1287,14 @@ mod tests {
         c1.index = 1;
         let mixed_schema = Schema::new(vec![c0.clone(), c1.clone()]);
         let by = vec![
-            ByItems { expr: Expression::Column(c0), desc: false },
-            ByItems { expr: Expression::Column(c1), desc: true },
+            ByItems {
+                expr: Expression::Column(c0),
+                desc: false,
+            },
+            ByItems {
+                expr: Expression::Column(c1),
+                desc: true,
+            },
         ];
         let mut mixed_exec = SortExec::new(
             ExecutorMeta::new(mixed_schema.clone(), 0, 32, 32),
@@ -1241,7 +1319,9 @@ mod tests {
             let mut chk = mixed_exec.new_chunk();
             loop {
                 mixed_exec.next(&mut chk).unwrap();
-                if chk.num_rows() == 0 { break; }
+                if chk.num_rows() == 0 {
+                    break;
+                }
                 for r in 0..chk.num_rows() {
                     let row = chk.get_row(r);
                     let s = if row.is_null(0) {
@@ -1249,22 +1329,41 @@ mod tests {
                     } else {
                         Some(row.get_string(0).to_string())
                     };
-                    let n = if row.is_null(1) { None } else { Some(row.get_int64(1)) };
+                    let n = if row.is_null(1) {
+                        None
+                    } else {
+                        Some(row.get_int64(1))
+                    };
                     out.push((s, n));
                 }
             }
             mixed_exec.close().unwrap();
             assert_eq!(out[0], (None, Some(5)));
             assert_eq!(out[1], (None, None));
-            assert_eq!(out[2].0.as_deref().map(str::to_ascii_lowercase), Some("a".to_owned()));
+            assert_eq!(
+                out[2].0.as_deref().map(str::to_ascii_lowercase),
+                Some("a".to_owned())
+            );
             assert_eq!(out[2].1, Some(9));
-            assert_eq!(out[3].0.as_deref().map(str::to_ascii_lowercase), Some("a".to_owned()));
+            assert_eq!(
+                out[3].0.as_deref().map(str::to_ascii_lowercase),
+                Some("a".to_owned())
+            );
             assert_eq!(out[3].1, Some(9));
-            assert_eq!(out[4].0.as_deref().map(str::to_ascii_lowercase), Some("a".to_owned()));
+            assert_eq!(
+                out[4].0.as_deref().map(str::to_ascii_lowercase),
+                Some("a".to_owned())
+            );
             assert_eq!(out[4].1, Some(2));
-            assert_eq!(out[5].0.as_deref().map(str::to_ascii_lowercase), Some("b".to_owned()));
+            assert_eq!(
+                out[5].0.as_deref().map(str::to_ascii_lowercase),
+                Some("b".to_owned())
+            );
             assert_eq!(out[5].1, Some(3));
-            assert_eq!(out[6].0.as_deref().map(str::to_ascii_lowercase), Some("b".to_owned()));
+            assert_eq!(
+                out[6].0.as_deref().map(str::to_ascii_lowercase),
+                Some("b".to_owned())
+            );
             assert_eq!(out[6].1, Some(1));
             assert_eq!(out[7], (Some("c".to_owned()), None));
         }
@@ -1306,7 +1405,10 @@ mod tests {
         err_exec.open().unwrap();
         let mut chk = err_exec.new_chunk();
         let err = err_exec.next(&mut chk).unwrap_err();
-        assert!(format!("{err:?}").contains("injected child error"), "unexpected error: {err:?}");
+        assert!(
+            format!("{err:?}").contains("injected child error"),
+            "unexpected error: {err:?}"
+        );
         err_exec.close().unwrap();
     }
 }

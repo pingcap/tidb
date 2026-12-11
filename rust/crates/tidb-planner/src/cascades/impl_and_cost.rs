@@ -21,7 +21,9 @@ use tidb_planner_core_operator_physicalop::task::Task;
 use tidb_planner_property::PhysicalProperty;
 
 use super::memo::{GroupId, Memo};
-use crate::find_best_task::dispatch::{compare_task_cost, find_best_task_4_group_expression, DispatchContext};
+use crate::find_best_task::dispatch::{
+    compare_task_cost, find_best_task_4_group_expression, DispatchContext,
+};
 
 /// Go `ImplementMemoAndCost(rootGroup)`'s search: the root group's best task
 /// for the root property (`TaskTp: RootTaskType, ExpectedCnt: MaxFloat64`).
@@ -37,8 +39,10 @@ pub fn implement_memo_and_cost(
     ctx: &mut DispatchContext<'_>,
 ) -> Result<Task, PlanError> {
     let root_prop = PhysicalProperty::default();
-    Ok(implement_group_and_cost(memo, root_group, &root_prop, f64::MAX, ctx)?
-        .unwrap_or_else(Task::invalid_task))
+    Ok(
+        implement_group_and_cost(memo, root_group, &root_prop, f64::MAX, ctx)?
+            .unwrap_or_else(Task::invalid_task),
+    )
 }
 
 /// Go `ImplementGroupAndCost(group, prop, costLimit)`: the group's memoized

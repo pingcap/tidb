@@ -49,8 +49,16 @@ fn show_tables_columns_and_create() {
 
     let create = strings(&mut session, "show create table t");
     assert_eq!(create[0][0], "t");
-    assert!(create[0][1].contains("CREATE TABLE `t`"), "{}", create[0][1]);
-    assert!(create[0][1].contains("`a` int NOT NULL"), "{}", create[0][1]);
+    assert!(
+        create[0][1].contains("CREATE TABLE `t`"),
+        "{}",
+        create[0][1]
+    );
+    assert!(
+        create[0][1].contains("`a` int NOT NULL"),
+        "{}",
+        create[0][1]
+    );
     assert!(
         create[0][1].contains("PRIMARY KEY (`a`) /*T![clustered_index] CLUSTERED */"),
         "{}",

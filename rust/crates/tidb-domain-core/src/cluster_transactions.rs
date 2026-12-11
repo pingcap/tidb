@@ -66,18 +66,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tidb_store_driver_txn::transaction::StoreClient;
 
-use tidb_store_driver_txn::cluster_table_storage::{
-    LockKeysOutcome, MaxTsSnapshot,
-    PreparedStatementSnapshot, SessionTransaction, StatementSnapshot,
-};
-use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
-use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::ClusterSnapshot;
-use tidb_store_driver_txn::cluster_storage::MutationBuffer;
-use tidb_kv::storage::StorageError;
 use tidb_kv::driver::transaction_error::{RedactArg, Redaction};
+use tidb_kv::storage::StorageError;
 use tidb_kv::transaction::SchemaLeaseChecker;
+use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
+use tidb_store_driver_txn::cluster_storage::MutationBuffer;
+use tidb_store_driver_txn::cluster_table_storage::{
+    LockKeysOutcome, MaxTsSnapshot, PreparedStatementSnapshot, SessionTransaction,
+    StatementSnapshot,
+};
+use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
+use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
@@ -156,7 +156,11 @@ fn add_table_name_in_table_id_field(
 pub trait ClusterTransactions: Send + Sync {
     /// Go `IngestConcurrencyHandler`'s metadata transaction. `None` reads;
     /// `Some` persists a value, with retry on the write transaction.
-    fn ingest_parameter(&self, _param: tidb_ingestor_ingestctrl::rate_limiter_param::IngestParam, _value: Option<f64>) -> Result<Option<f64>, String> {
+    fn ingest_parameter(
+        &self,
+        _param: tidb_ingestor_ingestctrl::rate_limiter_param::IngestParam,
+        _value: Option<f64>,
+    ) -> Result<Option<f64>, String> {
         Err("ingest parameter metadata is unavailable from this storage owner".into())
     }
     /// Go `Domain.initDistTaskLoop`'s `InitializeRateLimiterParam` transaction.
@@ -165,7 +169,9 @@ pub trait ClusterTransactions: Send + Sync {
     }
 
     /// Go `kv.Storage.GetCodec().GetKeyspaceID`; API V1 uses NullspaceID.
-    fn keyspace_id(&self) -> u32 { u32::MAX }
+    fn keyspace_id(&self) -> u32 {
+        u32::MAX
+    }
     /// Go `session.store`: the same transaction authority used by this owner.
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage>;
     /// A fresh TSO from the store's oracle (Go `GetOracle().GetTimestamp`):
@@ -215,12 +221,17 @@ pub trait ClusterTransactions: Send + Sync {
     }
 
     /// Go `StorageWithPD.GetPDClient().LoadKeyspace`: stores without PD skip this lookup.
-    fn load_keyspace(&self, _keyspace: &str) -> Result<(), String> { Ok(()) }
+    fn load_keyspace(&self, _keyspace: &str) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Go `NewManager(ctx, store, ...)`'s `store` as the DXF owner's daemons
     /// read it, for the domain's keyspace `keyspace`; `None` for a store
     /// without PD.
-    fn dxf_daemon_store(&self, _keyspace: &str) -> Option<Arc<dyn tidb_dxf_scheduler::DaemonStore>> {
+    fn dxf_daemon_store(
+        &self,
+        _keyspace: &str,
+    ) -> Option<Arc<dyn tidb_dxf_scheduler::DaemonStore>> {
         None
     }
 
@@ -362,7 +373,9 @@ pub trait OpenClusterTransaction: Send {
     /// Go `TxnCtx`'s pessimistic lock cache (`GetKeyInPessimisticLockCache`,
     /// `FlushStmtPessimisticLockCache`); `None` for a transaction without
     /// one.
-    fn pessimistic_lock_cache(&self) -> Option<std::sync::Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
+    fn pessimistic_lock_cache(
+        &self,
+    ) -> Option<std::sync::Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
         None
     }
 
@@ -627,7 +640,9 @@ impl MaxTsReadTransaction {
 
 impl fmt::Debug for MaxTsReadTransaction {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("MaxTsReadTransaction").finish_non_exhaustive()
+        formatter
+            .debug_struct("MaxTsReadTransaction")
+            .finish_non_exhaustive()
     }
 }
 
@@ -645,15 +660,24 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
     }
 
     fn note_statement(&self) {
-        self.statements.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.statements
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
-        name.clone_into(&mut self.resource_group.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        name.clone_into(
+            &mut self
+                .resource_group
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         Ok(())
     }
 
-    fn set_statement_assertion_level(&self, _level: tidb_proto::KvrpcAssertionLevel) -> Result<(), String> {
+    fn set_statement_assertion_level(
+        &self,
+        _level: tidb_proto::KvrpcAssertionLevel,
+    ) -> Result<(), String> {
         Ok(())
     }
 
@@ -922,9 +946,15 @@ where
                 })
                 .map_err(|error| error.to_string())
         } else if let Some(pipelined) = self.pipelined {
-            SessionTransaction::begin_pipelined_at(self.opener, start_ts, self.timeout, options, pipelined)
-                .map(|transaction| Box::new(transaction) as Box<dyn OpenClusterTransaction>)
-                .map_err(|error| error.to_string())
+            SessionTransaction::begin_pipelined_at(
+                self.opener,
+                start_ts,
+                self.timeout,
+                options,
+                pipelined,
+            )
+            .map(|transaction| Box::new(transaction) as Box<dyn OpenClusterTransaction>)
+            .map_err(|error| error.to_string())
         } else if self.read_only {
             SessionTransaction::begin_read_only_at(self.opener, start_ts, self.timeout, options)
                 .map(|transaction| Box::new(transaction) as Box<dyn OpenClusterTransaction>)
@@ -943,9 +973,16 @@ where
 {
     /// Go `kv.Storage.GetCodec().GetKeyspaceID` from the opened store.
     fn keyspace_id(&self) -> u32 {
-        self.opener.store().store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
+        self.opener
+            .store()
+            .store()
+            .keyspace()
+            .context_keyspace_id()
+            .unwrap_or(u32::MAX)
     }
-    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {self.opener.clone()}
+    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {
+        self.opener.clone()
+    }
     fn fresh_timestamp(&self) -> Result<u64, String> {
         self.opener.store().get_timestamp_async().wait()
     }
@@ -959,21 +996,34 @@ where
         self.opener.store().external_timestamp(value)
     }
 
-    fn ingest_parameter(&self, param: tidb_ingestor_ingestctrl::rate_limiter_param::IngestParam, value: Option<f64>) -> Result<Option<f64>, String> {
-        use tidb_store_driver_txn::meta_txn::{MetaTxnStorage, MetaTxnError};
+    fn ingest_parameter(
+        &self,
+        param: tidb_ingestor_ingestctrl::rate_limiter_param::IngestParam,
+        value: Option<f64>,
+    ) -> Result<Option<f64>, String> {
+        use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
         let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
         let mut result = None;
-        tidb_kv::run_in_new_txn(&tidb_kv::RunInNewTxnContext::default(), &mut storage, value.is_some(), |transaction| {
-            let m = tidb_meta::transaction::Mutator::new(&mut *transaction);
-            if let Some(value) = value { param.set(&m, value).map_err(MetaTxnError::from)?; }
-            else { result = param.get(&m).map_err(MetaTxnError::from)?; }
-            Ok(())
-        }).map_err(|error| error.to_string())?;
+        tidb_kv::run_in_new_txn(
+            &tidb_kv::RunInNewTxnContext::default(),
+            &mut storage,
+            value.is_some(),
+            |transaction| {
+                let m = tidb_meta::transaction::Mutator::new(&mut *transaction);
+                if let Some(value) = value {
+                    param.set(&m, value).map_err(MetaTxnError::from)?;
+                } else {
+                    result = param.get(&m).map_err(MetaTxnError::from)?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| error.to_string())?;
         Ok(result)
     }
 
     fn initialize_ingest_parameters(&self) -> Result<(), String> {
-        use tidb_store_driver_txn::meta_txn::{MetaTxnStorage, MetaTxnError};
+        use tidb_store_driver_txn::meta_txn::{MetaTxnError, MetaTxnStorage};
         let mut storage = MetaTxnStorage::new(&self.opener, self.timeout);
         // Go `kv.RunInNewTxn(ctx, ...)` under `initDistTaskLoop`'s
         // `kv.WithInternalSourceType(context.Background(), kv.InternalDistTask)`.
@@ -985,8 +1035,12 @@ where
             }),
         };
         tidb_kv::run_in_new_txn(&context, &mut storage, true, |transaction| {
-            tidb_ingestor_ingestctrl::rate_limiter_param::initialize_rate_limiter_param(&tidb_meta::transaction::Mutator::new(&mut *transaction)).map_err(MetaTxnError::from)
-        }).map_err(|error| error.to_string())
+            tidb_ingestor_ingestctrl::rate_limiter_param::initialize_rate_limiter_param(
+                &tidb_meta::transaction::Mutator::new(&mut *transaction),
+            )
+            .map_err(MetaTxnError::from)
+        })
+        .map_err(|error| error.to_string())
     }
 
     fn min_safe_ts(&self, txn_scope: &str) -> u64 {
@@ -1020,7 +1074,9 @@ where
         sql: &str,
         timeout: std::time::Duration,
     ) -> Result<Vec<u8>, String> {
-        self.opener.store().get_tiflash_system_table(address, sql, timeout)
+        self.opener
+            .store()
+            .get_tiflash_system_table(address, sql, timeout)
     }
 
     fn get_gc_state(&self) -> Result<tidb_kv::driver::tikv_store::GcState, String> {
@@ -1028,24 +1084,32 @@ where
     }
 
     fn dxf_daemon_store(&self, keyspace: &str) -> Option<Arc<dyn tidb_dxf_scheduler::DaemonStore>> {
-        Some(Arc::new(RealDaemonStore { opener: Arc::clone(&self.opener), keyspace: keyspace.to_owned() }))
+        Some(Arc::new(RealDaemonStore {
+            opener: Arc::clone(&self.opener),
+            keyspace: keyspace.to_owned(),
+        }))
     }
 
     fn load_keyspace(&self, keyspace: &str) -> Result<(), String> {
         let store = self.opener.store();
         let pd = store.store().pd_client();
-        store.block_on(async move { tikv_client::PdClient::load_keyspace(pd.as_ref(), keyspace).await })
-            .map(|_| ()).map_err(|error| error.to_string())
+        store
+            .block_on(
+                async move { tikv_client::PdClient::load_keyspace(pd.as_ref(), keyspace).await },
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
-
 
     /// Go `infoschema_reader.go`'s `DATA_LOCK_WAITS` source: the store's
     /// `GetLockWaits` plus its lock resolver's `Resolving()`.
     fn lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {
         let store = self.opener.store();
         let mut result = store.get_lock_waits()?;
-        let skip_resolving_locks =
-            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/dataLockWaitsSkipResolvingLocks").is_some();
+        let skip_resolving_locks = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/executor/dataLockWaitsSkipResolvingLocks",
+        )
+        .is_some();
         if skip_resolving_locks {
             return Ok(result);
         }
@@ -1070,10 +1134,8 @@ where
             self.timeout,
             low_resolution,
         )
-            .map(|snapshot| {
-                Box::new(RealPendingSnapshot(snapshot)) as Box<dyn PendingClusterSnapshot>
-            })
-            .map_err(|error| error.to_string())
+        .map(|snapshot| Box::new(RealPendingSnapshot(snapshot)) as Box<dyn PendingClusterSnapshot>)
+        .map_err(|error| error.to_string())
     }
 
     fn open_snapshot_at(
@@ -1174,7 +1236,13 @@ where
         options.apply(&mut transaction);
         // The statement's writes go into the MemBuffer, then Go `Commit`.
         let committed = match transaction.stage_mutations(mutations) {
-            Ok(()) => transaction.commit(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0),
+            Ok(()) => transaction.commit(
+                &tidb_gocontext::Context::with_timeout(
+                    &tidb_gocontext::Context::background(),
+                    self.timeout,
+                )
+                .0,
+            ),
             Err(error) => Err(error),
         };
         committed.map(|_| ()).map_err(|error| {
@@ -1212,8 +1280,12 @@ impl<S> OpenClusterTransaction for SessionTransaction<S>
 where
     S: StoreClient,
 {
-    fn pessimistic_lock_cache(&self) -> Option<std::sync::Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
-        Some(std::sync::Arc::clone(SessionTransaction::pessimistic_lock_cache(self)))
+    fn pessimistic_lock_cache(
+        &self,
+    ) -> Option<std::sync::Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
+        Some(std::sync::Arc::clone(
+            SessionTransaction::pessimistic_lock_cache(self),
+        ))
     }
 
     fn bind_mutation_buffer(&self, buffer: &MutationBuffer) {
@@ -1331,7 +1403,8 @@ where
         keys: Vec<Vec<u8>>,
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
     ) -> Result<LockKeysOutcome, String> {
-        SessionTransaction::lock_keys(self, lock_ctx, keys, duplicate_hints).map_err(|error| error.to_string())
+        SessionTransaction::lock_keys(self, lock_ctx, keys, duplicate_hints)
+            .map_err(|error| error.to_string())
     }
 
     fn finish_pessimistic_statement(&self, successful: bool) -> Result<(), String> {
@@ -1345,11 +1418,11 @@ where
 
 #[cfg(test)]
 mod write_conflict_rewrite_tests {
+    use tidb_kv::driver::transaction_error::{RedactArg, Redaction, WriteConflict};
+    use tidb_store_driver_txn::txn_error::{new_write_conflict_args, pretty_write_key};
     use tidb_tablecodec::table_key::{
         encode_index_seek_key, encode_row_key_with_handle, hex, RecordHandle,
     };
-    use tidb_store_driver_txn::txn_error::{new_write_conflict_args, pretty_write_key};
-    use tidb_kv::driver::transaction_error::{RedactArg, Redaction, WriteConflict};
 
     use super::try_replace_write_conflict_error;
     use tidb_store_driver_error::sql_query_error::SqlQueryError;
@@ -1522,11 +1595,16 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
         f: &mut dyn FnMut(u64, &mut dyn tidb_kv::storage::TableStorage) -> Result<(), StorageError>,
     ) -> Result<(), StorageError> {
         // Go's internal transactions run in the default resource group.
-        let snapshot = self.0.open_snapshot("default").map_err(StorageError::Backend)?;
+        let snapshot = self
+            .0
+            .open_snapshot("default")
+            .map_err(StorageError::Backend)?;
         let start_ts = snapshot.start_ts();
         let snapshot: Arc<dyn ClusterSnapshot> = Arc::from(snapshot);
-        let mut storage =
-            tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(MutationBuffer::new(), snapshot);
+        let mut storage = tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(
+            MutationBuffer::new(),
+            snapshot,
+        );
         f(start_ts, &mut storage)
     }
 
@@ -1542,9 +1620,12 @@ impl tidb_kv::storage::KvStorage for ClusterKvStorage {
                 ..tidb_kv::RequestSource::default()
             }),
         };
-        tidb_kv::run_in_new_txn(&context, &mut ClusterWriteTxnStorage(Arc::clone(&self.0)), true, |txn| {
-            f(txn.start_ts, &mut txn.storage).map_err(ClusterWriteTxnError)
-        })
+        tidb_kv::run_in_new_txn(
+            &context,
+            &mut ClusterWriteTxnStorage(Arc::clone(&self.0)),
+            true,
+            |txn| f(txn.start_ts, &mut txn.storage).map_err(ClusterWriteTxnError),
+        )
         .map_err(|error| error.0)
     }
 }
@@ -1577,14 +1658,19 @@ impl tidb_kv::NewTxnError for ClusterWriteTxnError {
         use tidb_errno::errcode::{ErrTxnRetryable, ErrWriteConflict, ErrWriteConflictInTiDB};
         match &self.0 {
             StorageError::Sql(error) => {
-                matches!(error.code, ErrTxnRetryable | ErrWriteConflict | ErrWriteConflictInTiDB)
+                matches!(
+                    error.code,
+                    ErrTxnRetryable | ErrWriteConflict | ErrWriteConflictInTiDB
+                )
             }
             _ => false,
         }
     }
 
     fn txn_retryable() -> Self {
-        Self(StorageError::Sql(tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE)))
+        Self(StorageError::Sql(tidb_terror::MysqlError::from_terror(
+            &tidb_kv::kv_errors::ERR_TXN_RETRYABLE,
+        )))
     }
 
     fn new_error(message: &str) -> Self {
@@ -1633,7 +1719,9 @@ impl tidb_kv::NewTxnTransaction for ClusterWriteTxn {
 
     fn commit(&mut self) -> Result<(), ClusterWriteTxnError> {
         let transaction = self.transaction.take().ok_or_else(|| {
-            ClusterWriteTxnError(StorageError::Backend("the transaction already ended".to_owned()))
+            ClusterWriteTxnError(StorageError::Backend(
+                "the transaction already ended".to_owned(),
+            ))
         })?;
         transaction
             .commit(&self.storage.buffer())
@@ -1673,7 +1761,9 @@ impl tidb_kv::NewTxnStorage for ClusterWriteTxnStorage {
         Ok(ClusterWriteTxn {
             transaction: Some(transaction),
             start_ts,
-            storage: tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(buffer, snapshot),
+            storage: tidb_store_driver_txn::cluster_storage::ClusterTableStorage::new(
+                buffer, snapshot,
+            ),
             request_source: tidb_kv::RequestSource::default(),
         })
     }
@@ -1723,11 +1813,16 @@ impl tidb_kv::NewTxnError for ClusterNewTxnError {
     /// Go `kv.IsTxnRetryableError`.
     fn is_retryable(&self) -> bool {
         use tidb_errno::errcode::{ErrTxnRetryable, ErrWriteConflict, ErrWriteConflictInTiDB};
-        matches!(self.0.code, ErrTxnRetryable | ErrWriteConflict | ErrWriteConflictInTiDB)
+        matches!(
+            self.0.code,
+            ErrTxnRetryable | ErrWriteConflict | ErrWriteConflictInTiDB
+        )
     }
 
     fn txn_retryable() -> Self {
-        Self(SqlQueryError::from(tidb_terror::MysqlError::from_terror(&tidb_kv::kv_errors::ERR_TXN_RETRYABLE)))
+        Self(SqlQueryError::from(tidb_terror::MysqlError::from_terror(
+            &tidb_kv::kv_errors::ERR_TXN_RETRYABLE,
+        )))
     }
 
     fn new_error(message: &str) -> Self {
@@ -1775,7 +1870,12 @@ impl tidb_kv::NewTxnTransaction for ClusterNewTxn {
         )
         .with_request_source(self.request_source.clone());
         self.transactions
-            .commit_optimistic_mutations(std::mem::take(&mut self.mutations), self.start_ts, &self.resource_group, options)
+            .commit_optimistic_mutations(
+                std::mem::take(&mut self.mutations),
+                self.start_ts,
+                &self.resource_group,
+                options,
+            )
             .map_err(ClusterNewTxnError)
     }
 }
@@ -1831,11 +1931,18 @@ impl<S: StoreClient> tidb_dxf_scheduler::DaemonStore for RealDaemonStore<S> {
     }
 
     fn keyspace_id(&self) -> u32 {
-        self.opener.store().store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
+        self.opener
+            .store()
+            .store()
+            .keyspace()
+            .context_keyspace_id()
+            .unwrap_or(u32::MAX)
     }
 
     fn pd_client(&self) -> Option<Arc<dyn tidb_dxf_scheduler::DaemonPdClient>> {
-        Some(Arc::new(RealDaemonPdClient { opener: Arc::clone(&self.opener) }))
+        Some(Arc::new(RealDaemonPdClient {
+            opener: Arc::clone(&self.opener),
+        }))
     }
 }
 
@@ -1873,7 +1980,14 @@ impl<S: StoreClient> tidb_dxf_scheduler::DaemonPdClient for RealDaemonPdClient<S
         let ttl_seconds = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
         store
             .block_on(async move {
-                tikv_client::PdClient::set_keyspace_gc_barrier(pd, keyspace_id, &barrier_id, barrier_ts, ttl_seconds).await
+                tikv_client::PdClient::set_keyspace_gc_barrier(
+                    pd,
+                    keyspace_id,
+                    &barrier_id,
+                    barrier_ts,
+                    ttl_seconds,
+                )
+                .await
             })
             .map(|_| ())
             .map_err(|error| error.to_string())

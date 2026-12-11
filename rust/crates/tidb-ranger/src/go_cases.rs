@@ -26,11 +26,11 @@
 
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_expr::column::Column;
+use tidb_expr::column_resolver::{rewrite_expr_resolved, ColumnResolver};
 use tidb_expr::expr_util::builder::RealFunctionBuilder;
 use tidb_expr::expr_util::normal_form::split_cnf_items;
 use tidb_expr::expr_util::push_not::push_down_not;
 use tidb_expr::expression::Expression;
-use tidb_expr::column_resolver::{rewrite_expr_resolved, ColumnResolver};
 
 use super::detacher::detach_conds_for_column;
 use super::ranger::build_table_range;
@@ -641,10 +641,14 @@ fn planner_rewriter_stage(expr: &Expression) -> Expression {
                     let column = rewritten.args[0].clone();
                     let cast = tidb_expr::expr_util::builder::FunctionBuilder::new_function(
                         {
-            static BUILDER: tidb_expr::expr_util::builder::RealFunctionBuilder<'static, tidb_exprctx::NoColumns> =
-                tidb_expr::expr_util::builder::RealFunctionBuilder::new(&tidb_exprctx::NoColumns);
-            &BUILDER
-        },
+                            static BUILDER: tidb_expr::expr_util::builder::RealFunctionBuilder<
+                                'static,
+                                tidb_exprctx::NoColumns,
+                            > = tidb_expr::expr_util::builder::RealFunctionBuilder::new(
+                                &tidb_exprctx::NoColumns,
+                            );
+                            &BUILDER
+                        },
                         "cast",
                         Some(FieldType::new(FieldTypeCode::Double)),
                         vec![column],
@@ -2434,8 +2438,16 @@ fn build_range_fallbacks_match_go() {
 fn append_ranges_to_point_ranges_matches_go() {
     use super::types::{Range, Ranges};
     let int_range = |low: &[i64], high: &[i64]| Range {
-        low_val: low.iter().map(|v| Datum::Int(*v)).collect::<Vec<_>>().into(),
-        high_val: high.iter().map(|v| Datum::Int(*v)).collect::<Vec<_>>().into(),
+        low_val: low
+            .iter()
+            .map(|v| Datum::Int(*v))
+            .collect::<Vec<_>>()
+            .into(),
+        high_val: high
+            .iter()
+            .map(|v| Datum::Int(*v))
+            .collect::<Vec<_>>()
+            .into(),
         collators: vec![tidb_charset::Collation::Binary; low.len()],
         low_exclude: false,
         high_exclude: false,

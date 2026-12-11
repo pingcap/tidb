@@ -88,7 +88,6 @@ impl Session {
             }
         }
     }
-
 }
 
 /// Whether this assignment is the ON that Go's `TiDBOptOn(normalizedValue)`

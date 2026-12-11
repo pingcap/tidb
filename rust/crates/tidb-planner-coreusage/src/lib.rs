@@ -18,8 +18,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_expression_aggregation::{AggDescError, AggFuncDesc, AggFunctionMode};
 use tidb_exprctx::Columns;
+use tidb_expression_aggregation::{AggDescError, AggFuncDesc, AggFunctionMode};
 
 /// Go `coreusage.WrapCastForAggFuncs`: cast aggregate arguments to the
 /// descriptor result type except when they already carry a partial result.

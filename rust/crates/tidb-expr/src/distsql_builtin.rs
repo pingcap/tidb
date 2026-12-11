@@ -559,7 +559,8 @@ mod tests {
             ] {
                 let local = Time::from_date_checked(2024, 1, 2, hour, 4, 5, 0, kind, 0).unwrap();
                 let literal = constant(Datum::Time(local), FieldType::new(code).with_decimal(0));
-                let converter = crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &zone);
+                let converter =
+                    crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &zone);
                 let pb = converter.expr_to_pb(&literal).unwrap();
                 let wire = Time::from_date_checked(
                     2024,
@@ -634,9 +635,13 @@ mod tests {
             )
         );
         let constant = constant(Datum::Float32(1.25), FieldType::new(FieldTypeCode::Double));
-        let pb = crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
-            .expr_to_pb(&constant)
-            .unwrap();
+        let pb = crate::expr_to_pb::PbConverter::new(
+            &crate::NoColumns,
+            false,
+            &tidb_datatype::SessionTimeZone::utc(),
+        )
+        .expr_to_pb(&constant)
+        .unwrap();
         assert_eq!(pb.tp(), tipb::ExprType::Float32);
     }
 
@@ -644,9 +649,15 @@ mod tests {
     fn bit_enum_and_vector_literals_decode_like_go() {
         let enum_type = FieldType::new(FieldTypeCode::Enum).with_elems(["red", "green"]);
         let literals = [
-            constant(Datum::Bit(vec![3].into()), FieldType::new(FieldTypeCode::Bit)),
             constant(
-                Datum::Enum(tidb_datatype::MysqlEnum::new("green", 2), enum_type.collation()),
+                Datum::Bit(vec![3].into()),
+                FieldType::new(FieldTypeCode::Bit),
+            ),
+            constant(
+                Datum::Enum(
+                    tidb_datatype::MysqlEnum::new("green", 2),
+                    enum_type.collation(),
+                ),
                 enum_type,
             ),
             constant(
@@ -656,9 +667,13 @@ mod tests {
         ];
         let row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(&[]);
         for literal in literals {
-            let pb = crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
-                .expr_to_pb(&literal)
-                .unwrap();
+            let pb = crate::expr_to_pb::PbConverter::new(
+                &crate::NoColumns,
+                false,
+                &tidb_datatype::SessionTimeZone::utc(),
+            )
+            .expr_to_pb(&literal)
+            .unwrap();
             let decoded = pb_to_expr(&pb, &[]).unwrap();
             let value = decoded.eval(&crate::NoColumns, row.to_row()).unwrap();
             let Expression::Constant(literal) = literal else {
@@ -672,9 +687,13 @@ mod tests {
     fn json_literals_follow_go_admission_and_decoder_kind_checks() {
         let value = tidb_datatype::BinaryJSON::parse("{\"a\":1}").unwrap();
         let literal = constant(Datum::Json(value), FieldType::new(FieldTypeCode::Json));
-        assert!(crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
-            .expr_to_pb(&literal)
-            .is_none());
+        assert!(crate::expr_to_pb::PbConverter::new(
+            &crate::NoColumns,
+            false,
+            &tidb_datatype::SessionTimeZone::utc()
+        )
+        .expr_to_pb(&literal)
+        .is_none());
         let pb = tipb::Expr {
             tp: Some(tipb::ExprType::MysqlJson as i32),
             val: Some(tidb_codec::encode_value(&[Datum::Int(1)]).unwrap()),
@@ -706,9 +725,13 @@ mod tests {
     fn protobuf_unary_not_and_week_with_mode_decode_in_their_own_domain() {
         use tipb::ScalarFuncSig::*;
         let value = |expression: &Expression| {
-            crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
-                .expr_to_pb(expression)
-                .unwrap()
+            crate::expr_to_pb::PbConverter::new(
+                &crate::NoColumns,
+                false,
+                &tidb_datatype::SessionTimeZone::utc(),
+            )
+            .expr_to_pb(expression)
+            .unwrap()
         };
         let real = |real: f64| {
             value(&constant(
@@ -783,10 +806,14 @@ mod tests {
     #[test]
     fn protobuf_extract_signatures_read_the_value_in_their_own_domain() {
         use tipb::ScalarFuncSig::*;
-        let datetime = tidb_datatype::parse_datetime("2019-04-12 14:00:00", &chrono::Utc, true, false)
-            .unwrap()
-            .time;
-        let datetime = constant(Datum::Time(datetime), FieldType::new(FieldTypeCode::Datetime));
+        let datetime =
+            tidb_datatype::parse_datetime("2019-04-12 14:00:00", &chrono::Utc, true, false)
+                .unwrap()
+                .time;
+        let datetime = constant(
+            Datum::Time(datetime),
+            FieldType::new(FieldTypeCode::Datetime),
+        );
         let duration = constant(
             Datum::Duration(
                 tidb_datatype::MySqlDuration::from_nanoseconds(-39_541_000_000_000, 0).unwrap(),
@@ -794,9 +821,13 @@ mod tests {
             FieldType::new(FieldTypeCode::Duration),
         );
         let value = |expression: &Expression| {
-            crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
-                .expr_to_pb(expression)
-                .unwrap()
+            crate::expr_to_pb::PbConverter::new(
+                &crate::NoColumns,
+                false,
+                &tidb_datatype::SessionTimeZone::utc(),
+            )
+            .expr_to_pb(expression)
+            .unwrap()
         };
         let result = tipb::FieldType {
             tp: Some(8),
@@ -816,7 +847,12 @@ mod tests {
                 text("2011-11-11 10:10:10.123456"),
                 1110,
             ),
-            (ExtractDatetimeFromString, "DAY_MINUTE", text("10:59:01"), 1059),
+            (
+                ExtractDatetimeFromString,
+                "DAY_MINUTE",
+                text("10:59:01"),
+                1059,
+            ),
         ] {
             let pb = call(signature, vec![text(unit), value], result.clone());
             assert_eq!(

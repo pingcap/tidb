@@ -36,8 +36,8 @@ use tidb_distsql::RequestBuilder;
 use tidb_kv::TransportRequest;
 use tidb_proto::tipb;
 
-use tidb_kv::storage::StorageError;
 use crate::{DriverError, ExecError, StmtContext};
+use tidb_kv::storage::StorageError;
 
 /// Go `checksumContext`: one table of the statement, with the metadata its
 /// requests are built from (Go reads them off `model.TableInfo`).
@@ -97,12 +97,22 @@ impl ChecksumContext {
             db_name: db_name.to_owned(),
             table_name: table.name().to_owned(),
             table_id: table.table_id(),
-            partition_ids: table.meta().read().get_partition_info().map_or_else(Vec::new, |pi| {
-                pi.read().definitions.map_visible(|definition| definition.id)
-            }),
+            partition_ids: table
+                .meta()
+                .read()
+                .get_partition_info()
+                .map_or_else(Vec::new, |pi| {
+                    pi.read()
+                        .definitions
+                        .map_visible(|definition| definition.id)
+                }),
             // `TableCommon::indexes` holds exactly the public ones; indexes a DDL
             // is still adding or dropping live apart.
-            public_index_ids: table.indexes().iter().map(|index| index.read().id).collect(),
+            public_index_ids: table
+                .indexes()
+                .iter()
+                .map(|index| index.read().id)
+                .collect(),
             is_common_handle: !table.common_handle_offsets().is_empty(),
             response: tipb::ChecksumResponse::default(),
         }
@@ -300,7 +310,9 @@ impl ChecksumTableExec {
             for _ in 0..concurrency.max(1) {
                 let result_tx = result_tx.clone();
                 let queue = &queue;
-                scope.spawn(tidb_cpuprofile::labels::inherit(move || exec.checksum_worker(queue, &result_tx)));
+                scope.spawn(tidb_cpuprofile::labels::inherit(move || {
+                    exec.checksum_worker(queue, &result_tx)
+                }));
             }
         });
         drop(result_tx);
@@ -446,7 +458,10 @@ mod tests {
                     tipb::ChecksumRequest::decode(task.request.metadata().data.as_deref().unwrap())
                         .unwrap();
                 let (start, _) = key_ranges(&task.request).remove(0);
-                (tidb_tablecodec::table_key::decode_table_id(&start), request.scan_on())
+                (
+                    tidb_tablecodec::table_key::decode_table_id(&start),
+                    request.scan_on(),
+                )
             })
             .collect();
         use tipb::ChecksumScanOn::{Index, Table};
@@ -582,18 +597,20 @@ mod tests {
 
     impl tidb_kv::Client for Regions {
         fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
-        // Go `Send` answers every failure as a response (`copErrorResponse`).
-        (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-            assert_eq!(
-                request.metadata().request_type,
-                tidb_kv::RequestType::Checksum
-            );
-            Ok(Box::new(Responses(
-                self.0.iter().map(Message::encode_to_vec).collect(),
-            )))
-        })()
-        .unwrap_or_else(|error| tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error)))
-    }
+            // Go `Send` answers every failure as a response (`copErrorResponse`).
+            (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
+                assert_eq!(
+                    request.metadata().request_type,
+                    tidb_kv::RequestType::Checksum
+                );
+                Ok(Box::new(Responses(
+                    self.0.iter().map(Message::encode_to_vec).collect(),
+                )))
+            })()
+            .unwrap_or_else(|error| {
+                tidb_kv::CopErrorResponse::boxed(tidb_kv::QueryResponseError::Source(error))
+            })
+        }
 
         fn is_request_type_supported(&self, _request_type: i64, _sub_type: i64) -> bool {
             true

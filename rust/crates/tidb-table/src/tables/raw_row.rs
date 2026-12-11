@@ -77,12 +77,19 @@ impl TableCommon {
                 let TableHandle::Int(h) = handle else {
                     return Err(KvTableError::Decode("int handle expected".to_owned()));
                 };
-                row[i] = if info.field_type.is_unsigned() { Datum::UInt(*h as u64) } else { Datum::Int(*h) };
+                row[i] = if info.field_type.is_unsigned() {
+                    Datum::UInt(*h as u64)
+                } else {
+                    Datum::Int(*h)
+                };
                 continue;
             }
             if let Some(idx) = self.common_handle_offsets.iter().position(|&o| o == offset) {
-                if !info.field_type.need_restored_data_with_collation(self.use_new_collation)
-                    && self.common_handle_prefix_lengths.get(idx).copied() == Some(UNSPECIFIED_LENGTH)
+                if !info
+                    .field_type
+                    .need_restored_data_with_collation(self.use_new_collation)
+                    && self.common_handle_prefix_lengths.get(idx).copied()
+                        == Some(UNSPECIFIED_LENGTH)
                 {
                     // Go `containFullColInHandle` and `h.EncodedCol(idxInHandle)`.
                     let TableHandle::Common(encoded) = handle else {
@@ -92,12 +99,11 @@ impl TableCommon {
                         Some(columns) => columns,
                         None => handle_columns.insert(common_handle_columns(encoded)?),
                     };
-                    let col = columns
-                        .get(idx)
-                        .copied()
-                        .flatten()
-                        .ok_or_else(|| KvTableError::Decode("common handle column out of range".to_owned()))?;
-                    let (_, datum) = tidb_codec::decode_one(col).map_err(|e| KvTableError::Decode(format!("{e:?}")))?;
+                    let col = columns.get(idx).copied().flatten().ok_or_else(|| {
+                        KvTableError::Decode("common handle column out of range".to_owned())
+                    })?;
+                    let (_, datum) = tidb_codec::decode_one(col)
+                        .map_err(|e| KvTableError::Decode(format!("{e:?}")))?;
                     row[i] = tidb_tablecodec::unflatten_datum(datum, &info.field_type, Some(&zone))
                         .map_err(|e| KvTableError::Decode(format!("{e:?}")))?;
                     continue;
@@ -198,8 +204,7 @@ mod tests {
         let handle = table.handle_of_row(&row, &zone, 0, None).unwrap();
         for v2 in [false, true] {
             let encoded =
-                tidb_tablecodec::encode_table_row(Some(&zone), &row[1..], &[2], v2, None)
-                    .unwrap();
+                tidb_tablecodec::encode_table_row(Some(&zone), &row[1..], &[2], v2, None).unwrap();
             let backing = encoded.as_ptr().addr()..encoded.as_ptr().addr() + encoded.len();
             let projection = [1, 0, 1];
             let expected = table
@@ -228,9 +233,13 @@ mod tests {
         let handle = TableHandle::Common(handle);
         let value = [tidb_codec::NIL_FLAG];
         assert_eq!(
-            table.decode_raw_row_data(&context, &handle, &[1], &value).unwrap(),
+            table
+                .decode_raw_row_data(&context, &handle, &[1], &value)
+                .unwrap(),
             [Datum::Null]
         );
-        assert!(table.decode_raw_row_data(&context, &handle, &[0], &value).is_err());
+        assert!(table
+            .decode_raw_row_data(&context, &handle, &[0], &value)
+            .is_err());
     }
 }

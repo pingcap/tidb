@@ -48,7 +48,9 @@ fn get_job_meta_from_table(se: &DdlSession, job_id: i64) -> Result<Job, MysqlErr
 
 /// Go `updateJobMeta2Table`.
 fn update_job_meta_2_table(se: &DdlSession, job: &mut Job) -> Result<(), MysqlError> {
-    let b = job.encode(false).map_err(|error| MysqlError::unknown(error.to_string()))?;
+    let b = job
+        .encode(false)
+        .map_err(|error| MysqlError::unknown(error.to_string()))?;
     let sql = format!(
         "update mysql.tidb_ddl_job set job_meta = {} where job_id = {}",
         tidb_ddl_jobsubmit::wrap_key_2_string(&b),
@@ -98,7 +100,9 @@ pub fn process_alter_ddl_job_config(
                     .gen_with_stack_by_args(&["Altering ADD INDEX job".into()]),
             ));
         }
-        if let Err(error) = update_reorg_meta(alter_opts, &mut job, AdminCommandOperator::BY_END_USER) {
+        if let Err(error) =
+            update_reorg_meta(alter_opts, &mut job, AdminCommandOperator::BY_END_USER)
+        {
             err = Some(error);
             continue;
         }
@@ -110,7 +114,9 @@ pub fn process_alter_ddl_job_config(
             .is_some_and(|val| val.bool())
         {
             ns.rollback();
-            return Err(MysqlError::unknown("mock commit failed on admin alter ddl jobs"));
+            return Err(MysqlError::unknown(
+                "mock commit failed on admin alter ddl jobs",
+            ));
         }
         if let Err(error) = ns.commit(&tidb_sqlexec::BackgroundContext) {
             ns.rollback();
@@ -145,7 +151,10 @@ fn update_reorg_meta(
                 job.admin_operator = by_who;
             }
             ALTER_DDL_JOB_MAX_WRITE_SPEED => {
-                let speed = tidb_planner::plan_builder::stmt_build::get_max_write_speed_from_expression(opt)
+                let speed =
+                    tidb_planner::plan_builder::stmt_build::get_max_write_speed_from_expression(
+                        opt,
+                    )
                     .map_err(MysqlError::unknown)?;
                 reorg_meta(job).set_max_write_speed(speed);
                 job.admin_operator = by_who;
@@ -162,5 +171,8 @@ fn update_reorg_meta(
 
 /// Go `job.ReorgMeta`, which every alterable job carries.
 fn reorg_meta(job: &Job) -> std::sync::RwLockReadGuard<'_, tidb_model::DDLReorgMeta> {
-    job.reorg_meta.as_ref().expect("an alterable job has reorg meta").read()
+    job.reorg_meta
+        .as_ref()
+        .expect("an alterable job has reorg meta")
+        .read()
 }

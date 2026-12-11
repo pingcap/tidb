@@ -21,7 +21,9 @@ pub fn open_reader(
             .open(ctx, &file_meta.path, None)
             .map_err(|e| e.to_string())
     } else {
-        store.open(ctx, &file_meta.path, None).map_err(|e| e.to_string())
+        store
+            .open(ctx, &file_meta.path, None)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -70,7 +72,10 @@ impl ParquetParser {
         meta: tidb_dumpformat_parquetfile::FileMeta,
     ) -> Result<Self, String> {
         let inner = tidb_dumpformat_parquetfile::Parser::new(ctx, store, path, file_size, meta)?;
-        Ok(Self { inner, last_row: crate::Row::default() })
+        Ok(Self {
+            inner,
+            last_row: crate::Row::default(),
+        })
     }
 }
 
@@ -79,11 +84,17 @@ impl crate::Parser for ParquetParser {
         match self.inner.read_row() {
             Ok(true) => {
                 let row = self.inner.last_row();
-                self.last_row = crate::Row { row_id: row.row_id, row: row.row.clone(), length: row.length };
+                self.last_row = crate::Row {
+                    row_id: row.row_id,
+                    row: row.row.clone(),
+                    length: row.length,
+                };
                 Ok(())
             }
             Ok(false) => Err(crate::CsvError::Eof),
-            Err(e) if e == tidb_dumpformat_parquetfile::ERR_ROW_TOO_LARGE => Err(crate::CsvError::RowTooLarge),
+            Err(e) if e == tidb_dumpformat_parquetfile::ERR_ROW_TOO_LARGE => {
+                Err(crate::CsvError::RowTooLarge)
+            }
             Err(e) => Err(crate::CsvError::Other(e)),
         }
     }
@@ -94,7 +105,9 @@ impl crate::Parser for ParquetParser {
         self.inner.pos()
     }
     fn set_pos(&mut self, pos: i64, row_id: i64) -> Result<(), crate::CsvError> {
-        self.inner.set_pos(pos, row_id).map_err(crate::CsvError::Other)
+        self.inner
+            .set_pos(pos, row_id)
+            .map_err(crate::CsvError::Other)
     }
     fn set_row_id(&mut self, row_id: i64) {
         self.inner.set_row_id(row_id);

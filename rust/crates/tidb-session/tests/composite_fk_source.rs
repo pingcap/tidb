@@ -32,6 +32,12 @@ fn composite_fk_checks_both_columns() {
     assert!(error.contains("a foreign key constraint fails"), "{error}");
 
     // The matching pair lands.
-    assert_eq!(try_sql(&mut session, "insert into c values (3, 2, 2)"), "affected 1");
-    assert_eq!(rows(&mut session, "select * from c order by id"), "i:1|i:1|i:1;i:3|i:2|i:2");
+    assert_eq!(
+        try_sql(&mut session, "insert into c values (3, 2, 2)"),
+        "affected 1"
+    );
+    assert_eq!(
+        rows(&mut session, "select * from c order by id"),
+        "i:1|i:1|i:1;i:3|i:2|i:2"
+    );
 }

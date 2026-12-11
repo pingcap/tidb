@@ -1422,7 +1422,8 @@ fn mem_arbitrator() {
             );
 
             m.mu_allocated.fetch_add(100_000, SeqCst);
-            m.entry_map.add_quota(&mut m.exec_mu.lock().unwrap(), &e5, 100_000);
+            m.entry_map
+                .add_quota(&mut m.exec_mu.lock().unwrap(), &e5, 100_000);
             h5.set_heap_used_cb(|| 100_000);
             {
                 let ke = Arc::clone(&kill_event);
@@ -1673,10 +1674,7 @@ fn mem_arbitrator() {
         tl_pre = tl_now;
         tl_now += DEF_UPDATE_MEM_MAGNIF_UTIME_ALIGN * KILO;
         m.prepare_alloc(&e1, DEF_MAX);
-        assert_eq!(
-            m.blocked_state(),
-            BlockedState::default()
-        );
+        assert_eq!(m.blocked_state(), BlockedState::default());
         m.set_unix_time_sec(tl_now / KILO + DEF_UPDATE_MEM_MAGNIF_UTIME_ALIGN - 1);
         m.hc_last_gc_heap_alloc.store(m.limit(), SeqCst);
         m.hc_last_gc_utime
@@ -1748,7 +1746,8 @@ fn mem_arbitrator() {
         m.set_unix_time_sec(tl_now / KILO + 1);
         {
             m.blocked_allocated.store(50000, SeqCst);
-            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
+            m.blocked_utime_sec
+                .store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(40000, SeqCst);
         m.hc_last_gc_utime
@@ -1813,7 +1812,8 @@ fn mem_arbitrator() {
         m.set_unix_time_sec(tl_now / KILO);
         {
             m.blocked_allocated.store(10000, SeqCst);
-            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
+            m.blocked_utime_sec
+                .store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(10000, SeqCst);
         m.hc_last_gc_utime
@@ -1828,7 +1828,8 @@ fn mem_arbitrator() {
         m.set_unix_time_sec(tl_now / KILO);
         {
             m.blocked_allocated.store(11111, SeqCst);
-            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
+            m.blocked_utime_sec
+                .store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(2222, SeqCst);
         m.hc_last_gc_utime
@@ -1845,7 +1846,8 @@ fn mem_arbitrator() {
         m.set_unix_time_sec(tl_now / KILO);
         {
             m.blocked_allocated.store(10000, SeqCst);
-            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
+            m.blocked_utime_sec
+                .store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(10000, SeqCst);
         m.hc_last_gc_utime
@@ -1862,7 +1864,8 @@ fn mem_arbitrator() {
         m.set_unix_time_sec(tl_now / KILO);
         {
             m.blocked_allocated.store(10000, SeqCst);
-            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
+            m.blocked_utime_sec
+                .store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(5000, SeqCst);
         m.hc_last_gc_utime
@@ -1880,7 +1883,8 @@ fn mem_arbitrator() {
         m.set_unix_time_sec(tl_now / KILO);
         {
             m.blocked_allocated.store(10000, SeqCst);
-            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
+            m.blocked_utime_sec
+                .store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(5000, SeqCst);
         m.hc_last_gc_utime
@@ -1895,7 +1899,8 @@ fn mem_arbitrator() {
         m.set_unix_time_sec(tl_now / KILO);
         {
             m.blocked_allocated.store(10000, SeqCst);
-            m.blocked_utime_sec.store(m.unix_time_sec.load(SeqCst), SeqCst);
+            m.blocked_utime_sec
+                .store(m.unix_time_sec.load(SeqCst), SeqCst);
         }
         m.hc_last_gc_heap_alloc.store(20000, SeqCst);
         m.hc_last_gc_utime

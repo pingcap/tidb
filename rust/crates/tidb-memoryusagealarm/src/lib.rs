@@ -888,7 +888,10 @@ pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo) -> Vec<Fiel
         let dur = mem_tracker.mem_arbitration();
         if !dur.is_zero() {
             // mem quota arbitration time of current SQL
-            s.push_str(&format!("cost_time {}s", format_go_float(dur.as_secs_f64())));
+            s.push_str(&format!(
+                "cost_time {}s",
+                format_go_float(dur.as_secs_f64())
+            ));
         }
         let (ts, sz) = mem_tracker.wait_arbitrate();
         if sz > 0 {
@@ -905,7 +908,10 @@ pub fn gen_log_fields(cost_time: ChronoDuration, info: &ProcessInfo) -> Vec<Fiel
             } else {
                 format!("{}.{millis} UTC", time.format("%Y-%m-%d %H:%M:%S"))
             };
-            s.push_str(&format!("wait_start {start}, wait_bytes {sz} Bytes ({})", format_bytes(sz)));
+            s.push_str(&format!(
+                "wait_start {start}, wait_bytes {sz} Bytes ({})",
+                format_bytes(sz)
+            ));
         }
         if !s.is_empty() {
             log_fields.push(Field::new("mem_arbitration", Value::Str(s)));

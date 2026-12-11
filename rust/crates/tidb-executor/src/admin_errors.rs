@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `util/admin.ErrAdminCheckTable` (`pkg/util/admin/admin.go:267`).
 pub static ERR_ADMIN_CHECK_TABLE: LazyLock<TerrorError> =

@@ -32,10 +32,11 @@ use crate::charset::{
     get_collation_by_name as charset_collation_by_name,
     get_supported_collations as charset_supported_collations,
 };
-pub use tidb_charset::charset::{
-    exact_new_collation, is_bin_collation, new_collation_enabled, set_new_collation_enabled_for_test,
-};
 use crate::{CharsetError, Collation, CollationInfo, Encoding};
+pub use tidb_charset::charset::{
+    exact_new_collation, is_bin_collation, new_collation_enabled,
+    set_new_collation_enabled_for_test,
+};
 
 /// Source `DefaultLen`, used when a string datum has no known length.
 pub const DEFAULT_LEN: usize = 0;
@@ -87,9 +88,10 @@ impl From<Collation> for Collator {
 
 #[inline]
 fn compare_binary_strings(left: &[u8], right: &[u8]) -> Ordering {
-    if let (Some((left, left_tail)), Some((right, right_tail))) =
-        (left.split_first_chunk::<8>(), right.split_first_chunk::<8>())
-    {
+    if let (Some((left, left_tail)), Some((right, right_tail))) = (
+        left.split_first_chunk::<8>(),
+        right.split_first_chunk::<8>(),
+    ) {
         // Big-endian words have the same order as their bytes.
         let prefix_order = u64::from_be_bytes(*left).cmp(&u64::from_be_bytes(*right));
         if prefix_order == Ordering::Equal && !(left_tail.is_empty() && right_tail.is_empty()) {
@@ -119,7 +121,10 @@ impl Collator {
                 compare_binary_strings(left, right)
             }
             Self::New(
-                Collation::AsciiBin | Collation::Latin1Bin | Collation::Utf8Bin | Collation::Utf8Mb4Bin,
+                Collation::AsciiBin
+                | Collation::Latin1Bin
+                | Collation::Utf8Bin
+                | Collation::Utf8Mb4Bin,
             ) => compare_binary_strings(trim_trailing_spaces(left), trim_trailing_spaces(right)),
             Self::New(collation) => collation.compare(left, right),
         }
@@ -220,7 +225,6 @@ pub fn get_collator_with_mode(use_new_collation: bool, name: &str) -> Collator {
     }
     Collator::New(exact_new_collation(name).unwrap_or(Collation::Utf8Mb4Bin))
 }
-
 
 /// Returns the legacy binary collator.
 pub const fn get_binary_collator() -> Collator {
@@ -350,7 +354,6 @@ pub fn binary_collation_name(name: &str) -> &str {
 pub fn binary_collator(name: &str) -> Collator {
     get_collator(binary_collation_name(name))
 }
-
 
 /// Whether the collation uses PAD SPACE semantics.
 pub fn is_pad_space_collation(name: &str) -> bool {

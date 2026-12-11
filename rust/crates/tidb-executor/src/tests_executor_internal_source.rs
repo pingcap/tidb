@@ -20,14 +20,14 @@
 use std::sync::Arc;
 use std::thread;
 
-use tidb_datatype::{BinaryJSON, Datum, Decimal, FieldType, FieldTypeCode};
 use tidb_charset::Collation;
+use tidb_datatype::{BinaryJSON, Datum, Decimal, FieldType, FieldTypeCode};
 use tidb_expr::{column::Column, expression::Expression};
 use tidb_exprctx::NoColumns;
 
+use tidb_chunk::chunk::Chunk;
 use tidb_executor_internal_applycache::{apply_cache_kv_mem, ApplyCache};
 use tidb_executor_internal_vecgroupchecker::VecGroupChecker;
-use tidb_chunk::chunk::Chunk;
 
 fn grouping_column(index: usize, field_type: FieldType) -> Expression {
     let mut column = Column::new(index as i64 + 1, field_type);

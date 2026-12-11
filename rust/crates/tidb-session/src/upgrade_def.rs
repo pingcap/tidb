@@ -328,7 +328,10 @@ fn upgrade_to_ver3(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     must_execute(
         s,
         "UPDATE HIGH_PRIORITY %n.%n SET variable_value = '0' WHERE variable_name = 'tx_read_only';",
-        &[SqlArg::String(b"mysql"), SqlArg::String(b"global_variables")],
+        &[
+            SqlArg::String(b"mysql"),
+            SqlArg::String(b"global_variables"),
+        ],
     )
 }
 
@@ -351,13 +354,16 @@ fn upgrade_to_ver6(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 fn upgrade_to_ver7(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `Process_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Drop_priv`", &[err_column_exists()])?;
     // For reasons of compatibility, set the non-exists privilege column value to 'Y', as TiDB doesn't check them in older versions.
-    must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET Process_priv='Y'", &[])
+    must_execute(
+        s,
+        "UPDATE HIGH_PRIORITY mysql.user SET Process_priv='Y'",
+        &[],
+    )
 }
 
 fn upgrade_to_ver8(s: &mut dyn UpgradeSession, ver: i64) -> UpgradeResult {
     // This is a dummy upgrade, it checks whether upgradeToVer7 success, if not, do it again.
-    if s
-        .execute_internal("SELECT HIGH_PRIORITY `Process_priv` FROM mysql.user LIMIT 0")
+    if s.execute_internal("SELECT HIGH_PRIORITY `Process_priv` FROM mysql.user LIMIT 0")
         .is_ok()
     {
         return Ok(());
@@ -368,7 +374,11 @@ fn upgrade_to_ver8(s: &mut dyn UpgradeSession, ver: i64) -> UpgradeResult {
 fn upgrade_to_ver9(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `Trigger_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Create_user_priv`", &[err_column_exists()])?;
     // For reasons of compatibility, set the non-exists privilege column value to 'Y', as TiDB doesn't check them in older versions.
-    must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET Trigger_priv='Y'", &[])
+    must_execute(
+        s,
+        "UPDATE HIGH_PRIORITY mysql.user SET Trigger_priv='Y'",
+        &[],
+    )
 }
 
 /// Go `doReentrantDDL`: one statement whose listed failures mean it already
@@ -380,22 +390,52 @@ pub(crate) fn do_reentrant_ddl(
 ) -> UpgradeResult {
     match s.execute_internal(sql) {
         Ok(_) => Ok(()),
-        Err(error) if ignorable_errs.iter().any(|ignorable| error_equal(&error, ignorable)) => Ok(()),
+        Err(error)
+            if ignorable_errs
+                .iter()
+                .any(|ignorable| error_equal(&error, ignorable)) =>
+        {
+            Ok(())
+        }
         Err(error) => Err(format!("doReentrantDDL error: {}", error.error_string())),
     }
 }
 
 fn upgrade_to_ver10(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_buckets CHANGE COLUMN `value` `upper_bound` BLOB NOT NULL", &[err_column_not_exists(), err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_buckets ADD COLUMN `lower_bound` BLOB", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `null_count` BIGINT(64) NOT NULL DEFAULT 0", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_histograms DROP COLUMN distinct_ratio", &[err_cant_drop_field_or_key()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_histograms DROP COLUMN use_count_to_estimate", &[err_cant_drop_field_or_key()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_buckets CHANGE COLUMN `value` `upper_bound` BLOB NOT NULL",
+        &[err_column_not_exists(), err_column_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_buckets ADD COLUMN `lower_bound` BLOB",
+        &[err_column_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_histograms ADD COLUMN `null_count` BIGINT(64) NOT NULL DEFAULT 0",
+        &[err_column_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_histograms DROP COLUMN distinct_ratio",
+        &[err_cant_drop_field_or_key()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_histograms DROP COLUMN use_count_to_estimate",
+        &[err_cant_drop_field_or_key()],
+    )
 }
 
 fn upgrade_to_ver11(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `References_priv` ENUM('N','Y') CHARACTER SET utf8 NOT NULL DEFAULT 'N' AFTER `Grant_priv`", &[err_column_exists()])?;
-    must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET References_priv='Y'", &[])
+    must_execute(
+        s,
+        "UPDATE HIGH_PRIORITY mysql.user SET References_priv='Y'",
+        &[],
+    )
 }
 
 fn upgrade_to_ver12(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -473,7 +513,11 @@ fn upgrade_to_ver15(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver16(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `cm_sketch` BLOB", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_histograms ADD COLUMN `cm_sketch` BLOB",
+        &[err_column_exists()],
+    )
 }
 
 fn upgrade_to_ver17(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -487,7 +531,11 @@ fn upgrade_to_ver18(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 fn upgrade_to_ver19(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     do_reentrant_ddl(s, "ALTER TABLE mysql.db MODIFY User CHAR(32)", &[])?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tables_priv MODIFY User CHAR(32)", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.columns_priv MODIFY User CHAR(32)", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.columns_priv MODIFY User CHAR(32)",
+        &[],
+    )
 }
 
 fn upgrade_to_ver20(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -498,17 +546,33 @@ fn upgrade_to_ver20(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 fn upgrade_to_ver21(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     must_execute(s, metadef::CREATE_GCDELETE_RANGE_DONE_TABLE, &[])?;
 
-    do_reentrant_ddl(s, "ALTER TABLE mysql.gc_delete_range DROP INDEX job_id", &[err_cant_drop_field_or_key()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.gc_delete_range DROP INDEX job_id",
+        &[err_cant_drop_field_or_key()],
+    )?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.gc_delete_range ADD UNIQUE INDEX delete_range_index (job_id, element_id)", &[err_dup_key_name()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.gc_delete_range DROP INDEX element_id", &[err_cant_drop_field_or_key()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.gc_delete_range DROP INDEX element_id",
+        &[err_cant_drop_field_or_key()],
+    )
 }
 
 fn upgrade_to_ver22(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `stats_ver` BIGINT(64) NOT NULL DEFAULT 0", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_histograms ADD COLUMN `stats_ver` BIGINT(64) NOT NULL DEFAULT 0",
+        &[err_column_exists()],
+    )
 }
 
 fn upgrade_to_ver23(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `flag` BIGINT(64) NOT NULL DEFAULT 0", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_histograms ADD COLUMN `flag` BIGINT(64) NOT NULL DEFAULT 0",
+        &[err_column_exists()],
+    )
 }
 
 /// Go `writeSystemTZ` writes system timezone info into mysql.tidb.
@@ -545,9 +609,21 @@ fn upgrade_to_ver25(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 fn upgrade_to_ver26(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     must_execute(s, metadef::CREATE_ROLE_EDGES_TABLE, &[])?;
     must_execute(s, metadef::CREATE_DEFAULT_ROLES_TABLE, &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `Create_role_priv` ENUM('N','Y') DEFAULT 'N'", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `Drop_role_priv` ENUM('N','Y') DEFAULT 'N'", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `Account_locked` ENUM('N','Y') DEFAULT 'N'", &[err_column_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user ADD COLUMN `Create_role_priv` ENUM('N','Y') DEFAULT 'N'",
+        &[err_column_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user ADD COLUMN `Drop_role_priv` ENUM('N','Y') DEFAULT 'N'",
+        &[err_column_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user ADD COLUMN `Account_locked` ENUM('N','Y') DEFAULT 'N'",
+        &[err_column_exists()],
+    )?;
     // user with Create_user_Priv privilege should have Create_view_priv and Show_view_priv after upgrade to v3.0
     must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_role_priv='Y',Drop_role_priv='Y' WHERE Create_user_priv='Y'", &[])?;
     // user with Create_Priv privilege should have Create_view_priv and Show_view_priv after upgrade to v3.0
@@ -555,7 +631,11 @@ fn upgrade_to_ver26(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver27(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `correlation` DOUBLE NOT NULL DEFAULT 0", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_histograms ADD COLUMN `correlation` DOUBLE NOT NULL DEFAULT 0",
+        &[err_column_exists()],
+    )
 }
 
 fn upgrade_to_ver28(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -567,9 +647,21 @@ fn upgrade_to_ver29(s: &mut dyn UpgradeSession, ver: i64) -> UpgradeResult {
     if ver != VERSION28 {
         return Ok(());
     }
-    do_reentrant_ddl(s, "ALTER TABLE mysql.bind_info CHANGE create_time create_time TIMESTAMP(3)", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.bind_info CHANGE update_time update_time TIMESTAMP(3)", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.bind_info ADD INDEX sql_index (original_sql(1024),default_db(1024))", &[err_dup_key_name()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.bind_info CHANGE create_time create_time TIMESTAMP(3)",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.bind_info CHANGE update_time update_time TIMESTAMP(3)",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.bind_info ADD INDEX sql_index (original_sql(1024),default_db(1024))",
+        &[err_dup_key_name()],
+    )
 }
 
 fn upgrade_to_ver30(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -577,7 +669,11 @@ fn upgrade_to_ver30(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver31(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_histograms ADD COLUMN `last_analyze_pos` BLOB DEFAULT NULL", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_histograms ADD COLUMN `last_analyze_pos` BLOB DEFAULT NULL",
+        &[err_column_exists()],
+    )
 }
 
 fn upgrade_to_ver32(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -601,9 +697,17 @@ fn upgrade_to_ver35(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver36(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `Shutdown_priv` ENUM('N','Y') DEFAULT 'N'", &[err_column_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user ADD COLUMN `Shutdown_priv` ENUM('N','Y') DEFAULT 'N'",
+        &[err_column_exists()],
+    )?;
     // A root user will have those privileges after upgrading.
-    must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET Shutdown_priv='Y' WHERE Super_priv='Y'", &[])?;
+    must_execute(
+        s,
+        "UPDATE HIGH_PRIORITY mysql.user SET Shutdown_priv='Y' WHERE Super_priv='Y'",
+        &[],
+    )?;
     must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_tmp_table_priv='Y',Lock_tables_priv='Y',Create_routine_priv='Y',Alter_routine_priv='Y',Event_priv='Y' WHERE Super_priv='Y'", &[])
 }
 
@@ -622,7 +726,10 @@ fn upgrade_to_ver38(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 /// Go `writeNewCollationParameter`.
-pub(crate) fn write_new_collation_parameter(s: &mut dyn UpgradeSession, flag: bool) -> UpgradeResult {
+pub(crate) fn write_new_collation_parameter(
+    s: &mut dyn UpgradeSession,
+    flag: bool,
+) -> UpgradeResult {
     let comment = "If the new collations are enabled. Do not edit it.";
     let b = if flag { VAR_TRUE } else { VAR_FALSE };
     must_execute(
@@ -645,8 +752,16 @@ fn upgrade_to_ver40(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver41(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user CHANGE `password` `authentication_string` TEXT", &[err_column_exists(), err_column_not_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `password` TEXT as (`authentication_string`)", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user CHANGE `password` `authentication_string` TEXT",
+        &[err_column_exists(), err_column_not_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user ADD COLUMN `password` TEXT as (`authentication_string`)",
+        &[err_column_exists()],
+    )
 }
 
 /// Go `writeDefaultExprPushDownBlacklist` writes default expr pushdown blacklist into mysql.expr_pushdown_blacklist.
@@ -660,7 +775,11 @@ fn write_default_expr_push_down_blacklist(s: &mut dyn UpgradeSession) -> Upgrade
 
 fn upgrade_to_ver42(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     do_reentrant_ddl(s, "ALTER TABLE mysql.expr_pushdown_blacklist ADD COLUMN `store_type` CHAR(100) NOT NULL DEFAULT 'tikv,tiflash,tidb'", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.expr_pushdown_blacklist ADD COLUMN `reason` VARCHAR(200)", &[err_column_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.expr_pushdown_blacklist ADD COLUMN `reason` VARCHAR(200)",
+        &[err_column_exists()],
+    )?;
     write_default_expr_push_down_blacklist(s)
 }
 
@@ -669,12 +788,30 @@ pub(crate) fn write_stmt_summary_vars(s: &mut dyn UpgradeSession) -> UpgradeResu
     let sql = "UPDATE %n.%n SET variable_value= %? WHERE variable_name= %? AND variable_value=''";
     let on_off = |b: bool| if b { "ON" } else { "OFF" };
     let pairs = [
-        (on_off(vardef_defaults::DEF_TIDB_ENABLE_STMT_SUMMARY).to_owned(), vardef::TIDB_ENABLE_STMT_SUMMARY),
-        (on_off(vardef_defaults::DEF_TIDB_STMT_SUMMARY_INTERNAL_QUERY).to_owned(), vardef::TIDB_STMT_SUMMARY_INTERNAL_QUERY),
-        (vardef_defaults::DEF_TIDB_STMT_SUMMARY_REFRESH_INTERVAL.to_string(), vardef::TIDB_STMT_SUMMARY_REFRESH_INTERVAL),
-        (vardef_defaults::DEF_TIDB_STMT_SUMMARY_HISTORY_SIZE.to_string(), vardef::TIDB_STMT_SUMMARY_HISTORY_SIZE),
-        (vardef_defaults::DEF_TIDB_STMT_SUMMARY_MAX_STMT_COUNT.to_string(), vardef::TIDB_STMT_SUMMARY_MAX_STMT_COUNT),
-        (vardef_defaults::DEF_TIDB_STMT_SUMMARY_MAX_SQL_LENGTH.to_string(), vardef::TIDB_STMT_SUMMARY_MAX_SQL_LENGTH),
+        (
+            on_off(vardef_defaults::DEF_TIDB_ENABLE_STMT_SUMMARY).to_owned(),
+            vardef::TIDB_ENABLE_STMT_SUMMARY,
+        ),
+        (
+            on_off(vardef_defaults::DEF_TIDB_STMT_SUMMARY_INTERNAL_QUERY).to_owned(),
+            vardef::TIDB_STMT_SUMMARY_INTERNAL_QUERY,
+        ),
+        (
+            vardef_defaults::DEF_TIDB_STMT_SUMMARY_REFRESH_INTERVAL.to_string(),
+            vardef::TIDB_STMT_SUMMARY_REFRESH_INTERVAL,
+        ),
+        (
+            vardef_defaults::DEF_TIDB_STMT_SUMMARY_HISTORY_SIZE.to_string(),
+            vardef::TIDB_STMT_SUMMARY_HISTORY_SIZE,
+        ),
+        (
+            vardef_defaults::DEF_TIDB_STMT_SUMMARY_MAX_STMT_COUNT.to_string(),
+            vardef::TIDB_STMT_SUMMARY_MAX_STMT_COUNT,
+        ),
+        (
+            vardef_defaults::DEF_TIDB_STMT_SUMMARY_MAX_SQL_LENGTH.to_string(),
+            vardef::TIDB_STMT_SUMMARY_MAX_SQL_LENGTH,
+        ),
     ];
     for (value, name) in &pairs {
         must_execute(
@@ -696,25 +833,57 @@ fn upgrade_to_ver43(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver44(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    must_execute(s, "DELETE FROM mysql.global_variables where variable_name = \"tidb_isolation_read_engines\"", &[])
+    must_execute(
+        s,
+        "DELETE FROM mysql.global_variables where variable_name = \"tidb_isolation_read_engines\"",
+        &[],
+    )
 }
 
 fn upgrade_to_ver45(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `Config_priv` ENUM('N','Y') DEFAULT 'N'", &[err_column_exists()])?;
-    must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET Config_priv='Y' WHERE Super_priv='Y'", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user ADD COLUMN `Config_priv` ENUM('N','Y') DEFAULT 'N'",
+        &[err_column_exists()],
+    )?;
+    must_execute(
+        s,
+        "UPDATE HIGH_PRIORITY mysql.user SET Config_priv='Y' WHERE Super_priv='Y'",
+        &[],
+    )
 }
 
 /// Go `upgradeToVer46`: in v3.1.1, we wrongly replace the context of upgradeToVer39 with upgradeToVer44. If we upgrade from v3.1.1 to a newer version,
 /// upgradeToVer39 will be missed. So we redo upgradeToVer39 here to make sure the upgrading from v3.1.1 succeed.
 fn upgrade_to_ver46(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `Reload_priv` ENUM('N','Y') DEFAULT 'N'", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `File_priv` ENUM('N','Y') DEFAULT 'N'", &[err_column_exists()])?;
-    must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET Reload_priv='Y' WHERE Super_priv='Y'", &[])?;
-    must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET File_priv='Y' WHERE Super_priv='Y'", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user ADD COLUMN `Reload_priv` ENUM('N','Y') DEFAULT 'N'",
+        &[err_column_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user ADD COLUMN `File_priv` ENUM('N','Y') DEFAULT 'N'",
+        &[err_column_exists()],
+    )?;
+    must_execute(
+        s,
+        "UPDATE HIGH_PRIORITY mysql.user SET Reload_priv='Y' WHERE Super_priv='Y'",
+        &[],
+    )?;
+    must_execute(
+        s,
+        "UPDATE HIGH_PRIORITY mysql.user SET File_priv='Y' WHERE Super_priv='Y'",
+        &[],
+    )
 }
 
 fn upgrade_to_ver47(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.bind_info ADD COLUMN `source` varchar(10) NOT NULL default 'unknown'", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.bind_info ADD COLUMN `source` varchar(10) NOT NULL default 'unknown'",
+        &[err_column_exists()],
+    )
 }
 
 fn upgrade_to_ver50(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -722,7 +891,11 @@ fn upgrade_to_ver50(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver52(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_histograms MODIFY cm_sketch BLOB(6291456)", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_histograms MODIFY cm_sketch BLOB(6291456)",
+        &[],
+    )
 }
 
 fn upgrade_to_ver53(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -873,11 +1046,17 @@ fn upgrade_to_ver67_in_txn(s: &mut dyn UpgradeSession) -> UpgradeResult {
 			ORDER BY update_time DESC",
         )
         .map_err(|error| format!("upgradeToVer67 error: {}", error.error_string()))?;
-    let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f").to_string();
+    let now = chrono::Local::now()
+        .format("%Y-%m-%d %H:%M:%S%.3f")
+        .to_string();
     let mut bind_map: Vec<(String, BindInfo)> = Vec::new();
     update_bind_info(&rows, &mut bind_map)?;
 
-    must_execute(s, "DELETE FROM mysql.bind_info where source != 'builtin'", &[])?;
+    must_execute(
+        s,
+        "DELETE FROM mysql.bind_info where source != 'builtin'",
+        &[],
+    )?;
     let quote = tidb_expr::quote_str;
     for (original, bind) in &bind_map {
         must_execute(
@@ -917,7 +1096,10 @@ fn update_bind_info(rows: &[Vec<Datum>], bind_map: &mut Vec<(String, BindInfo)>)
             .map_err(|error| format!("updateBindInfo error: {}", error.message))?;
         let restored = tidb_parser::util_parser::restore_with_default_db(&stmt, &db, &bind);
         let origin_with_db = tidb_parser::normalize(&restored, tidb_parser::RedactMode::Enabled);
-        if bind_map.iter().any(|(original, _)| *original == origin_with_db) {
+        if bind_map
+            .iter()
+            .any(|(original, _)| *original == origin_with_db)
+        {
             // The results are sorted in descending order of time.
             // And in the following cases, duplicate originWithDB may occur
             //      originalText         	|bindText                                   	|DB
@@ -963,12 +1145,24 @@ fn write_memory_quota_query(s: &mut dyn UpgradeSession) -> UpgradeResult {
 }
 
 fn upgrade_to_ver62(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_buckets ADD COLUMN `ndv` bigint not null default 0", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_buckets ADD COLUMN `ndv` bigint not null default 0",
+        &[err_column_exists()],
+    )
 }
 
 fn upgrade_to_ver63(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `Create_tablespace_priv` ENUM('N','Y') DEFAULT 'N'", &[err_column_exists()])?;
-    must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET Create_tablespace_priv='Y' where Super_priv='Y'", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user ADD COLUMN `Create_tablespace_priv` ENUM('N','Y') DEFAULT 'N'",
+        &[err_column_exists()],
+    )?;
+    must_execute(
+        s,
+        "UPDATE HIGH_PRIORITY mysql.user SET Create_tablespace_priv='Y' where Super_priv='Y'",
+        &[],
+    )
 }
 
 fn upgrade_to_ver64(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -994,8 +1188,16 @@ fn upgrade_to_ver69(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver70(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN plugin CHAR(64) AFTER authentication_string", &[err_column_exists()])?;
-    must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET plugin='mysql_native_password'", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user ADD COLUMN plugin CHAR(64) AFTER authentication_string",
+        &[err_column_exists()],
+    )?;
+    must_execute(
+        s,
+        "UPDATE HIGH_PRIORITY mysql.user SET plugin='mysql_native_password'",
+        &[],
+    )
 }
 
 fn upgrade_to_ver71(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1003,11 +1205,19 @@ fn upgrade_to_ver71(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver72(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_meta ADD COLUMN snapshot BIGINT(64) UNSIGNED NOT NULL DEFAULT 0", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_meta ADD COLUMN snapshot BIGINT(64) UNSIGNED NOT NULL DEFAULT 0",
+        &[err_column_exists()],
+    )
 }
 
 fn upgrade_to_ver73(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, metadef::CREATE_CAPTURE_PLAN_BASELINES_BLACKLIST_TABLE, &[])
+    do_reentrant_ddl(
+        s,
+        metadef::CREATE_CAPTURE_PLAN_BASELINES_BLACKLIST_TABLE,
+        &[],
+    )
 }
 
 fn upgrade_to_ver74(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1023,11 +1233,27 @@ fn upgrade_to_ver74(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver75(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user MODIFY COLUMN Host CHAR(255)", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.global_priv MODIFY COLUMN Host CHAR(255)", &[])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user MODIFY COLUMN Host CHAR(255)",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.global_priv MODIFY COLUMN Host CHAR(255)",
+        &[],
+    )?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.db MODIFY COLUMN Host CHAR(255)", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tables_priv MODIFY COLUMN Host CHAR(255)", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.columns_priv MODIFY COLUMN Host CHAR(255)", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tables_priv MODIFY COLUMN Host CHAR(255)",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.columns_priv MODIFY COLUMN Host CHAR(255)",
+        &[],
+    )
 }
 
 fn upgrade_to_ver76(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1039,9 +1265,21 @@ fn upgrade_to_ver77(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver78(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_buckets MODIFY upper_bound LONGBLOB NOT NULL", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_buckets MODIFY lower_bound LONGBLOB", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_histograms MODIFY last_analyze_pos LONGBLOB DEFAULT NULL", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_buckets MODIFY upper_bound LONGBLOB NOT NULL",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_buckets MODIFY lower_bound LONGBLOB",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_histograms MODIFY last_analyze_pos LONGBLOB DEFAULT NULL",
+        &[],
+    )
 }
 
 fn upgrade_to_ver79(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1118,7 +1356,10 @@ fn import_config_option(
     );
     tidb_logutil::bg_logger().warn(
         &message,
-        &[tidb_log::Field::new("value", tidb_log::Value::Str(val_str.to_owned()))],
+        &[tidb_log::Field::new(
+            "value",
+            tidb_log::Value::Str(val_str.to_owned()),
+        )],
     );
     // We use insert ignore, since if its a duplicate we don't want to overwrite any user-set values.
     let sql = format!(
@@ -1137,26 +1378,76 @@ fn bool_to_on_off(b: bool) -> &'static str {
 
 fn upgrade_to_ver90(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let config = tidb_config::config_tree::config::get_global_config();
-    import_config_option(s, "enable-batch-dml", vardef::TIDB_ENABLE_BATCH_DML, bool_to_on_off(config.enable_batch_dml))?;
-    import_config_option(s, "mem-quota-query", vardef::TIDB_MEM_QUOTA_QUERY, &config.mem_quota_query.to_string())?;
-    import_config_option(s, "query-log-max-len", vardef::TIDB_QUERY_LOG_MAX_LEN, &config.log.query_log_max_len.to_string())?;
-    import_config_option(s, "committer-concurrency", vardef::TIDB_COMMITTER_CONCURRENCY, &config.performance.committer_concurrency.to_string())?;
-    import_config_option(s, "run-auto-analyze", vardef::TIDB_ENABLE_AUTO_ANALYZE, bool_to_on_off(config.performance.run_auto_analyze))?;
-    import_config_option(s, "oom-action", vardef::TIDB_MEM_OOM_ACTION, &config.oom_action)
+    import_config_option(
+        s,
+        "enable-batch-dml",
+        vardef::TIDB_ENABLE_BATCH_DML,
+        bool_to_on_off(config.enable_batch_dml),
+    )?;
+    import_config_option(
+        s,
+        "mem-quota-query",
+        vardef::TIDB_MEM_QUOTA_QUERY,
+        &config.mem_quota_query.to_string(),
+    )?;
+    import_config_option(
+        s,
+        "query-log-max-len",
+        vardef::TIDB_QUERY_LOG_MAX_LEN,
+        &config.log.query_log_max_len.to_string(),
+    )?;
+    import_config_option(
+        s,
+        "committer-concurrency",
+        vardef::TIDB_COMMITTER_CONCURRENCY,
+        &config.performance.committer_concurrency.to_string(),
+    )?;
+    import_config_option(
+        s,
+        "run-auto-analyze",
+        vardef::TIDB_ENABLE_AUTO_ANALYZE,
+        bool_to_on_off(config.performance.run_auto_analyze),
+    )?;
+    import_config_option(
+        s,
+        "oom-action",
+        vardef::TIDB_MEM_OOM_ACTION,
+        &config.oom_action,
+    )
 }
 
 fn upgrade_to_ver91(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let config = tidb_config::config_tree::config::get_global_config();
-    import_config_option(s, "prepared-plan-cache.enable", vardef::TIDB_ENABLE_PREP_PLAN_CACHE, bool_to_on_off(config.prepared_plan_cache.enabled))?;
+    import_config_option(
+        s,
+        "prepared-plan-cache.enable",
+        vardef::TIDB_ENABLE_PREP_PLAN_CACHE,
+        bool_to_on_off(config.prepared_plan_cache.enabled),
+    )?;
 
-    import_config_option(s, "prepared-plan-cache.capacity", vardef::TIDB_PREP_PLAN_CACHE_SIZE, &(config.prepared_plan_cache.capacity as i64).to_string())?;
+    import_config_option(
+        s,
+        "prepared-plan-cache.capacity",
+        vardef::TIDB_PREP_PLAN_CACHE_SIZE,
+        &(config.prepared_plan_cache.capacity as i64).to_string(),
+    )?;
 
-    import_config_option(s, "prepared-plan-cache.memory-guard-ratio", vardef::TIDB_PREP_PLAN_CACHE_MEMORY_GUARD_RATIO, &config.prepared_plan_cache.memory_guard_ratio.to_string())
+    import_config_option(
+        s,
+        "prepared-plan-cache.memory-guard-ratio",
+        vardef::TIDB_PREP_PLAN_CACHE_MEMORY_GUARD_RATIO,
+        &config.prepared_plan_cache.memory_guard_ratio.to_string(),
+    )
 }
 
 fn upgrade_to_ver93(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let config = tidb_config::config_tree::config::get_global_config();
-    import_config_option(s, "oom-use-tmp-storage", vardef::TIDB_ENABLE_TMP_STORAGE_ON_OOM, bool_to_on_off(config.oom_use_tmp_storage))
+    import_config_option(
+        s,
+        "oom-use-tmp-storage",
+        vardef::TIDB_ENABLE_TMP_STORAGE_ON_OOM,
+        bool_to_on_off(config.oom_use_tmp_storage),
+    )
 }
 
 fn upgrade_to_ver94(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1164,7 +1455,11 @@ fn upgrade_to_ver94(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver95(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `User_attributes` JSON", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `User_attributes` JSON",
+        &[],
+    )
 }
 
 fn upgrade_to_ver97(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1174,7 +1469,11 @@ fn upgrade_to_ver97(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver98(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `Token_issuer` varchar(255)", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user ADD COLUMN IF NOT EXISTS `Token_issuer` varchar(255)",
+        &[],
+    )
 }
 
 /// Go `upgradeToVer99Before`.
@@ -1205,7 +1504,12 @@ pub(crate) fn upgrade_to_ver99_after(s: &mut dyn UpgradeSession) -> UpgradeResul
 fn upgrade_to_ver100(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let config = tidb_config::config_tree::config::get_global_config();
     let val_str = (config.performance.server_memory_quota as i64).to_string();
-    import_config_option(s, "performance.server-memory-quota", vardef::TIDB_SERVER_MEMORY_LIMIT, &val_str)
+    import_config_option(
+        s,
+        "performance.server-memory-quota",
+        vardef::TIDB_SERVER_MEMORY_LIMIT,
+        &val_str,
+    )
 }
 
 fn upgrade_to_ver101(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1221,8 +1525,16 @@ fn upgrade_to_ver103(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver104(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.bind_info ADD COLUMN IF NOT EXISTS `sql_digest` varchar(64)", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.bind_info ADD COLUMN IF NOT EXISTS `plan_digest` varchar(64)", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.bind_info ADD COLUMN IF NOT EXISTS `sql_digest` varchar(64)",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.bind_info ADD COLUMN IF NOT EXISTS `plan_digest` varchar(64)",
+        &[],
+    )
 }
 
 /// Go `upgradeToVer105`: for users that upgrade TiDB from a pre-6.0 version, we want to disable tidb cost model2 by default to keep plans unchanged.
@@ -1248,7 +1560,11 @@ fn upgrade_to_ver108(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 
 /// Go `upgradeToVer109`: for users that upgrade TiDB from a 6.2-6.4 version, we want to disable tidb gc_aware_memory_track by default.
 fn upgrade_to_ver109(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    replace_global_variable(s, vardef::TIDB_ENABLE_GC_AWARE_MEMORY_TRACK, SqlArg::Signed(0))
+    replace_global_variable(
+        s,
+        vardef::TIDB_ENABLE_GC_AWARE_MEMORY_TRACK,
+        SqlArg::Signed(0),
+    )
 }
 
 /// Go `upgradeToVer110`: for users that upgrade TiDB from a 5.4-6.4 version, we want to enable tidb tidb_stats_load_pseudo_timeout by default.
@@ -1258,7 +1574,11 @@ fn upgrade_to_ver110(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 
 /// Go's `REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);` over
 /// `mysql.global_variables`, spelled out in each Go caller.
-fn replace_global_variable(s: &mut dyn UpgradeSession, name: &str, value: SqlArg<'_>) -> UpgradeResult {
+fn replace_global_variable(
+    s: &mut dyn UpgradeSession,
+    name: &str,
+    value: SqlArg<'_>,
+) -> UpgradeResult {
     must_execute(
         s,
         "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);",
@@ -1301,8 +1621,16 @@ fn upgrade_to_ver133(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 fn upgrade_to_ver134(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     replace_global_variable(s, tidb_vardef::FOREIGN_KEY_CHECKS, SqlArg::String(b"ON"))?;
     replace_global_variable(s, vardef::TIDB_ENABLE_FOREIGN_KEY, SqlArg::String(b"ON"))?;
-    replace_global_variable(s, vardef::TIDB_ENABLE_HISTORICAL_STATS, SqlArg::String(b"ON"))?;
-    replace_global_variable(s, vardef::TIDB_ENABLE_PLAN_REPLAYER_CAPTURE, SqlArg::String(b"ON"))?;
+    replace_global_variable(
+        s,
+        vardef::TIDB_ENABLE_HISTORICAL_STATS,
+        SqlArg::String(b"ON"),
+    )?;
+    replace_global_variable(
+        s,
+        vardef::TIDB_ENABLE_PLAN_REPLAYER_CAPTURE,
+        SqlArg::String(b"ON"),
+    )?;
     must_execute(
         s,
         "UPDATE HIGH_PRIORITY %n.%n SET VARIABLE_VALUE = %? WHERE VARIABLE_NAME = %? AND VARIABLE_VALUE = %?;",
@@ -1323,8 +1651,16 @@ fn upgrade_to_ver135(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 
 fn upgrade_to_ver136(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     must_execute(s, metadef::CREATE_TI_DBGLOBAL_TASK_TABLE, &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask DROP INDEX namespace", &[err_cant_drop_field_or_key()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask ADD INDEX idx_task_key(task_key)", &[err_dup_key_name()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask DROP INDEX namespace",
+        &[err_cant_drop_field_or_key()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask ADD INDEX idx_task_key(task_key)",
+        &[err_dup_key_name()],
+    )
 }
 
 fn upgrade_to_ver137(_s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1342,8 +1678,16 @@ fn upgrade_to_ver139(_s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver140(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `task_key` VARCHAR(256) NOT NULL AFTER `id`", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task ADD UNIQUE KEY task_key(task_key)", &[err_dup_key_name()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_global_task ADD COLUMN `task_key` VARCHAR(256) NOT NULL AFTER `id`",
+        &[err_column_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_global_task ADD UNIQUE KEY task_key(task_key)",
+        &[err_dup_key_name()],
+    )
 }
 
 /// Go `upgradeToVer141` sets the value of `tidb_session_plan_cache_size` as `tidb_prepared_plan_cache_size` for compatibility,
@@ -1377,8 +1721,9 @@ fn upgrade_to_ver141(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
             SqlArg::String(val.as_bytes()),
         ],
     )?;
-    let threshold =
-        tidb_model::go_duration::format_go_duration(vardef_defaults::DEF_TIDB_LOAD_BASED_REPLICA_READ_THRESHOLD);
+    let threshold = tidb_model::go_duration::format_go_duration(
+        vardef_defaults::DEF_TIDB_LOAD_BASED_REPLICA_READ_THRESHOLD,
+    );
     replace_global_variable(
         s,
         vardef::TIDB_LOAD_BASED_REPLICA_READ_THRESHOLD,
@@ -1387,25 +1732,53 @@ fn upgrade_to_ver141(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver142(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_NON_PREPARED_PLAN_CACHE, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(
+        s,
+        vardef::TIDB_ENABLE_NON_PREPARED_PLAN_CACHE,
+        SqlArg::String(b"OFF"),
+    )
 }
 
 fn upgrade_to_ver143(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `error` BLOB", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `error` BLOB", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_global_task ADD COLUMN `error` BLOB",
+        &[err_column_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `error` BLOB",
+        &[err_column_exists()],
+    )
 }
 
 fn upgrade_to_ver144(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_PLAN_CACHE_INVALIDATION_ON_FRESH_STATS, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(
+        s,
+        vardef::TIDB_PLAN_CACHE_INVALIDATION_ON_FRESH_STATS,
+        SqlArg::String(b"OFF"),
+    )
 }
 
 fn upgrade_to_ver146(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_meta_history ADD INDEX idx_create_time (create_time)", &[err_dup_key_name()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.stats_history ADD INDEX idx_create_time (create_time)", &[err_dup_key_name()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_meta_history ADD INDEX idx_create_time (create_time)",
+        &[err_dup_key_name()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.stats_history ADD INDEX idx_create_time (create_time)",
+        &[err_dup_key_name()],
+    )
 }
 
 fn upgrade_to_ver167(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `step` INT AFTER `id`", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `step` INT AFTER `id`",
+        &[err_column_exists()],
+    )
 }
 
 fn upgrade_to_ver168(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1425,20 +1798,44 @@ fn upgrade_to_ver171(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver172(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    must_execute(s, "DROP TABLE IF EXISTS mysql.tidb_runaway_quarantined_watch", &[])?;
+    must_execute(
+        s,
+        "DROP TABLE IF EXISTS mysql.tidb_runaway_quarantined_watch",
+        &[],
+    )?;
     must_execute(s, metadef::CREATE_TI_DBRUNAWAY_WATCH_TABLE, &[])?;
     must_execute(s, metadef::CREATE_TI_DBRUNAWAY_WATCH_DONE_TABLE, &[])
 }
 
 fn upgrade_to_ver173(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `summary` JSON", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `summary` JSON",
+        &[err_column_exists()],
+    )
 }
 
 fn upgrade_to_ver174(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `step` INT AFTER `id`", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `error` BLOB", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask_history DROP INDEX `namespace`", &[err_cant_drop_field_or_key()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD INDEX `idx_task_key`(`task_key`)", &[err_dup_key_name()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `step` INT AFTER `id`",
+        &[err_column_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `error` BLOB",
+        &[err_column_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask_history DROP INDEX `namespace`",
+        &[err_cant_drop_field_or_key()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask_history ADD INDEX `idx_task_key`(`task_key`)",
+        &[err_dup_key_name()],
+    )?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD INDEX `idx_state_update_time`(`state_update_time`)", &[err_dup_key_name()])
 }
 
@@ -1449,7 +1846,9 @@ fn upgrade_to_ver174(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 fn upgrade_to_ver175(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     must_execute(s, "BEGIN PESSIMISTIC", &[])?;
     let rows = s
-        .execute_internal("SELECT original_sql, bind_sql FROM mysql.bind_info WHERE source != 'builtin'")
+        .execute_internal(
+            "SELECT original_sql, bind_sql FROM mysql.bind_info WHERE source != 'builtin'",
+        )
         .map_err(|error| format!("upgradeToVer175 error: {}", error.error_string()))?;
     let mut update_stmts = Vec::with_capacity(4);
     for row in &rows {
@@ -1478,7 +1877,11 @@ fn upgrade_to_ver176(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 
 fn upgrade_to_ver177(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     // ignore error when upgrading from v7.4 to higher version.
-    do_reentrant_ddl(s, metadef::CREATE_DIST_FRAMEWORK_META_TABLE, &[err_table_exists()])?;
+    do_reentrant_ddl(
+        s,
+        metadef::CREATE_DIST_FRAMEWORK_META_TABLE,
+        &[err_table_exists()],
+    )?;
     s.set_global_sys_var(vardef::TIDB_ENABLE_ASYNC_MERGE_GLOBAL_STATS, "OFF")
         .map_err(|error| format!("upgradeToVer177 error: {error}"))
 }
@@ -1504,36 +1907,88 @@ fn upgrade_to_ver178(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver179(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.global_variables MODIFY COLUMN `VARIABLE_VALUE` varchar(16383)", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.global_variables MODIFY COLUMN `VARIABLE_VALUE` varchar(16383)",
+        &[],
+    )
 }
 
 fn upgrade_to_ver190(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `priority` INT DEFAULT 1 AFTER `state`", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `create_time` TIMESTAMP AFTER `priority`", &[err_column_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_global_task ADD COLUMN `priority` INT DEFAULT 1 AFTER `state`",
+        &[err_column_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_global_task ADD COLUMN `create_time` TIMESTAMP AFTER `priority`",
+        &[err_column_exists()],
+    )?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `end_time` TIMESTAMP AFTER `state_update_time`", &[err_column_exists()])?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN `priority` INT DEFAULT 1 AFTER `state`", &[err_column_exists()])?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN `create_time` TIMESTAMP AFTER `priority`", &[err_column_exists()])?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN `end_time` TIMESTAMP AFTER `state_update_time`", &[err_column_exists()])?;
 
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `concurrency` INT AFTER `checkpoint`", &[err_column_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `concurrency` INT AFTER `checkpoint`",
+        &[err_column_exists()],
+    )?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `create_time` TIMESTAMP AFTER `concurrency`", &[err_column_exists()])?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `end_time` TIMESTAMP AFTER `state_update_time`", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `ordinal` int AFTER `meta`", &[err_column_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask ADD COLUMN `ordinal` int AFTER `meta`",
+        &[err_column_exists()],
+    )?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `concurrency` INT AFTER `checkpoint`", &[err_column_exists()])?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `create_time` TIMESTAMP AFTER `concurrency`", &[err_column_exists()])?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `end_time` TIMESTAMP AFTER `state_update_time`", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `ordinal` int AFTER `meta`", &[err_column_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `ordinal` int AFTER `meta`",
+        &[err_column_exists()],
+    )?;
 
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask ADD INDEX idx_exec_id(exec_id)", &[err_dup_key_name()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask ADD INDEX idx_exec_id(exec_id)",
+        &[err_dup_key_name()],
+    )?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask ADD UNIQUE INDEX uk_task_key_step_ordinal(task_key, step, ordinal)", &[err_dup_key_name()])?;
 
-    do_reentrant_ddl(s, "ALTER TABLE mysql.dist_framework_meta ADD COLUMN `cpu_count` INT DEFAULT 0 AFTER `role`", &[err_column_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.dist_framework_meta ADD COLUMN `cpu_count` INT DEFAULT 0 AFTER `role`",
+        &[err_column_exists()],
+    )?;
 
-    do_reentrant_ddl(s, "ALTER TABLE mysql.dist_framework_meta MODIFY COLUMN `host` VARCHAR(261)", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask MODIFY COLUMN `exec_id` VARCHAR(261)", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask_history MODIFY COLUMN `exec_id` VARCHAR(261)", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task MODIFY COLUMN `dispatcher_id` VARCHAR(261)", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task_history MODIFY COLUMN `dispatcher_id` VARCHAR(261)", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.dist_framework_meta MODIFY COLUMN `host` VARCHAR(261)",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask MODIFY COLUMN `exec_id` VARCHAR(261)",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask_history MODIFY COLUMN `exec_id` VARCHAR(261)",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_global_task MODIFY COLUMN `dispatcher_id` VARCHAR(261)",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_global_task_history MODIFY COLUMN `dispatcher_id` VARCHAR(261)",
+        &[],
+    )
 }
 
 fn upgrade_to_ver191(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1571,25 +2026,45 @@ fn upgrade_to_ver197(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver198(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_mdl_info ADD COLUMN owner_id VARCHAR(64) NOT NULL DEFAULT '';", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_mdl_info ADD COLUMN owner_id VARCHAR(64) NOT NULL DEFAULT '';",
+        &[err_column_exists()],
+    )
 }
 
 fn upgrade_to_ver209(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_RESOURCE_CONTROL_STRICT_MODE, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(
+        s,
+        vardef::TIDB_RESOURCE_CONTROL_STRICT_MODE,
+        SqlArg::String(b"OFF"),
+    )
 }
 
 fn upgrade_to_ver210(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     // Check if tidb_analyze_column_options exists in mysql.GLOBAL_VARIABLES.
     // If not, set tidb_analyze_column_options to ALL since this is the old behavior before we introduce this variable.
-    init_global_variable_if_not_exists(s, vardef::TIDB_ANALYZE_COLUMN_OPTIONS, SqlArg::String(b"ALL"))?;
+    init_global_variable_if_not_exists(
+        s,
+        vardef::TIDB_ANALYZE_COLUMN_OPTIONS,
+        SqlArg::String(b"ALL"),
+    )?;
 
     // Check if tidb_opt_projection_push_down exists in mysql.GLOBAL_VARIABLES.
     // If not, set tidb_opt_projection_push_down to Off since this is the old behavior before we introduce this variable.
-    init_global_variable_if_not_exists(s, vardef::TIDB_OPT_PROJECTION_PUSH_DOWN, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(
+        s,
+        vardef::TIDB_OPT_PROJECTION_PUSH_DOWN,
+        SqlArg::String(b"OFF"),
+    )
 }
 
 fn upgrade_to_ver211(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `summary` JSON", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_background_subtask_history ADD COLUMN `summary` JSON",
+        &[err_column_exists()],
+    )
 }
 
 fn upgrade_to_ver212(s: &mut dyn UpgradeSession, ver: i64) -> UpgradeResult {
@@ -1608,15 +2083,31 @@ fn upgrade_to_ver212(s: &mut dyn UpgradeSession, ver: i64) -> UpgradeResult {
     // add column `sql_digest`.
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_runaway_queries ADD COLUMN `sql_digest` varchar(64) DEFAULT '' AFTER `original_sql`;", &[err_column_exists()])?;
     // add column `repeats`.
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_runaway_queries ADD COLUMN `repeats` int DEFAULT 1 AFTER `time`;", &[err_column_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_runaway_queries ADD COLUMN `repeats` int DEFAULT 1 AFTER `time`;",
+        &[err_column_exists()],
+    )?;
     // rename column name from `time` to `start_time`, will auto rebuild the index.
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_runaway_queries RENAME COLUMN `time` TO `start_time`", &[err_column_not_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_runaway_queries RENAME COLUMN `time` TO `start_time`",
+        &[err_column_not_exists()],
+    )?;
     // rename column `original_sql` to `sample_sql`.
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_runaway_queries RENAME COLUMN `original_sql` TO `sample_sql`", &[err_column_not_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_runaway_queries RENAME COLUMN `original_sql` TO `sample_sql`",
+        &[err_column_not_exists()],
+    )?;
     // modify column type of `plan_digest`.
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_runaway_queries MODIFY COLUMN `plan_digest` varchar(64) DEFAULT '';", &[err_column_exists()])?;
     // 3. modify column length of `action`.
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_runaway_queries MODIFY COLUMN `action` VARCHAR(64) NOT NULL;", &[err_column_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_runaway_queries MODIFY COLUMN `action` VARCHAR(64) NOT NULL;",
+        &[err_column_exists()],
+    )?;
     // 4. add column `rule` to `mysql.tidb_runaway_watch`, `mysql.tidb_runaway_watch_done` and `mysql.tidb_runaway_queries`.
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_runaway_watch ADD COLUMN `rule` VARCHAR(512) DEFAULT '' AFTER `switch_group_name`;", &[err_column_exists()])?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_runaway_watch_done ADD COLUMN `rule` VARCHAR(512) DEFAULT '' AFTER `switch_group_name`;", &[err_column_exists()])?;
@@ -1633,7 +2124,11 @@ fn upgrade_to_ver214(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver215(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_INL_JOIN_INNER_MULTI_PATTERN, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(
+        s,
+        vardef::TIDB_ENABLE_INL_JOIN_INNER_MULTI_PATTERN,
+        SqlArg::String(b"OFF"),
+    )
 }
 
 fn upgrade_to_ver216(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1644,7 +2139,11 @@ fn upgrade_to_ver216(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 fn upgrade_to_ver217(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     // If tidb_schema_cache_size does not exist, insert a record and set the value to 0
     // Otherwise do nothing.
-    must_execute(s, "INSERT IGNORE INTO mysql.global_variables VALUES ('tidb_schema_cache_size', 0)", &[])
+    must_execute(
+        s,
+        "INSERT IGNORE INTO mysql.global_variables VALUES ('tidb_schema_cache_size', 0)",
+        &[],
+    )
 }
 
 fn upgrade_to_ver218(_s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1653,8 +2152,16 @@ fn upgrade_to_ver218(_s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver239(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN modify_params json AFTER `error`;", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN modify_params json AFTER `error`;", &[err_column_exists()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_global_task ADD COLUMN modify_params json AFTER `error`;",
+        &[err_column_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN modify_params json AFTER `error`;",
+        &[err_column_exists()],
+    )
 }
 
 /// Go `addAnalyzeJobsSchemaTableStateIndex` is a DDL statement that adds an index on (table_schema, table_name, state)
@@ -1667,18 +2174,54 @@ const ADD_ANALYZE_JOBS_SCHEMA_TABLE_STATE_INDEX: &str =
 const ADD_ANALYZE_JOBS_SCHEMA_TABLE_PARTITION_STATE_INDEX: &str = "ALTER TABLE mysql.analyze_jobs ADD INDEX idx_schema_table_partition_state (table_schema, table_name, partition_name, state)";
 
 fn upgrade_to_ver240(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, ADD_ANALYZE_JOBS_SCHEMA_TABLE_STATE_INDEX, &[err_dup_key_name()])?;
-    do_reentrant_ddl(s, ADD_ANALYZE_JOBS_SCHEMA_TABLE_PARTITION_STATE_INDEX, &[err_dup_key_name()])
+    do_reentrant_ddl(
+        s,
+        ADD_ANALYZE_JOBS_SCHEMA_TABLE_STATE_INDEX,
+        &[err_dup_key_name()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        ADD_ANALYZE_JOBS_SCHEMA_TABLE_PARTITION_STATE_INDEX,
+        &[err_dup_key_name()],
+    )
 }
 
 fn upgrade_to_ver241(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD INDEX i_user (user)", &[err_dup_key_name()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.global_priv ADD INDEX i_user (user)", &[err_dup_key_name()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.db ADD INDEX i_user (user)", &[err_dup_key_name()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tables_priv ADD INDEX i_user (user)", &[err_dup_key_name()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.columns_priv ADD INDEX i_user (user)", &[err_dup_key_name()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.global_grants ADD INDEX i_user (user)", &[err_dup_key_name()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.default_roles ADD INDEX i_user (user)", &[err_dup_key_name()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.user ADD INDEX i_user (user)",
+        &[err_dup_key_name()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.global_priv ADD INDEX i_user (user)",
+        &[err_dup_key_name()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.db ADD INDEX i_user (user)",
+        &[err_dup_key_name()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tables_priv ADD INDEX i_user (user)",
+        &[err_dup_key_name()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.columns_priv ADD INDEX i_user (user)",
+        &[err_dup_key_name()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.global_grants ADD INDEX i_user (user)",
+        &[err_dup_key_name()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.default_roles ADD INDEX i_user (user)",
+        &[err_dup_key_name()],
+    )
 }
 
 /// Go `writeClusterID` writes cluster id into mysql.tidb.
@@ -1706,7 +2249,11 @@ fn upgrade_to_ver242(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 fn upgrade_to_ver243(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN max_node_count INT DEFAULT 0 AFTER `modify_params`;", &[err_column_exists()])?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN max_node_count INT DEFAULT 0 AFTER `modify_params`;", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN extra_params json AFTER max_node_count;", &[err_column_exists()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_global_task ADD COLUMN extra_params json AFTER max_node_count;",
+        &[err_column_exists()],
+    )?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN extra_params json AFTER max_node_count;", &[err_column_exists()])
 }
 
@@ -1715,8 +2262,16 @@ fn upgrade_to_ver244(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver245(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.bind_info MODIFY COLUMN original_sql LONGTEXT NOT NULL", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.bind_info MODIFY COLUMN bind_sql LONGTEXT NOT NULL", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.bind_info MODIFY COLUMN original_sql LONGTEXT NOT NULL",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.bind_info MODIFY COLUMN bind_sql LONGTEXT NOT NULL",
+        &[],
+    )
 }
 
 fn upgrade_to_ver246(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1759,9 +2314,21 @@ fn upgrade_to_ver246(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
                          group by plan_digest, sql_digest having count(1) > 1)",
         &[],
     )?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.bind_info MODIFY COLUMN sql_digest VARCHAR(64) DEFAULT NULL", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.bind_info MODIFY COLUMN plan_digest VARCHAR(64) DEFAULT NULL", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.bind_info ADD UNIQUE INDEX digest_index(plan_digest, sql_digest)", &[err_dup_key_name()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.bind_info MODIFY COLUMN sql_digest VARCHAR(64) DEFAULT NULL",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.bind_info MODIFY COLUMN plan_digest VARCHAR(64) DEFAULT NULL",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.bind_info ADD UNIQUE INDEX digest_index(plan_digest, sql_digest)",
+        &[err_dup_key_name()],
+    )
 }
 
 fn upgrade_to_ver247(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1769,8 +2336,16 @@ fn upgrade_to_ver247(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver248(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_pitr_id_map ADD COLUMN restore_id BIGINT NOT NULL DEFAULT 0", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_pitr_id_map DROP PRIMARY KEY", &[])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_pitr_id_map ADD COLUMN restore_id BIGINT NOT NULL DEFAULT 0",
+        &[err_column_exists()],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_pitr_id_map DROP PRIMARY KEY",
+        &[],
+    )?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_pitr_id_map ADD PRIMARY KEY(restore_id, restored_ts, upstream_cluster_id, segment_id)", &[])
 }
 
@@ -1780,19 +2355,39 @@ fn upgrade_to_ver249(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 
 fn upgrade_to_ver250(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task ADD COLUMN `keyspace` varchar(64) DEFAULT '' AFTER `extra_params`", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task ADD INDEX idx_keyspace(keyspace)", &[err_dup_key_name()])?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_global_task ADD INDEX idx_keyspace(keyspace)",
+        &[err_dup_key_name()],
+    )?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task_history ADD COLUMN `keyspace` varchar(64) DEFAULT '' AFTER `extra_params`", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_global_task_history ADD INDEX idx_keyspace(keyspace)", &[err_dup_key_name()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_global_task_history ADD INDEX idx_keyspace(keyspace)",
+        &[err_dup_key_name()],
+    )
 }
 
 fn upgrade_to_ver251(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_import_jobs ADD COLUMN `group_key` VARCHAR(256) NOT NULL DEFAULT '' AFTER `created_by`", &[err_column_exists()])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_import_jobs ADD INDEX idx_group_key(group_key)", &[err_dup_key_name()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_import_jobs ADD INDEX idx_group_key(group_key)",
+        &[err_dup_key_name()],
+    )
 }
 
 fn upgrade_to_ver252(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, "ALTER TABLE mysql.bind_info CHANGE create_time create_time TIMESTAMP(6)", &[])?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.bind_info CHANGE update_time update_time TIMESTAMP(6)", &[])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.bind_info CHANGE create_time create_time TIMESTAMP(6)",
+        &[],
+    )?;
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.bind_info CHANGE update_time update_time TIMESTAMP(6)",
+        &[],
+    )
 }
 
 fn upgrade_to_ver253(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1807,7 +2402,11 @@ fn upgrade_to_ver254(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 /// The upgrade steps' `sqlexec.ExecSQL(ctx, s, sql, args...)`: the bootstrap
 /// session's `execute_internal` escapes `args` into `sql` and already hands
 /// back the drained rows, so no record set is left to drain here.
-fn exec_sql(s: &mut dyn UpgradeSession, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
+fn exec_sql(
+    s: &mut dyn UpgradeSession,
+    sql: &str,
+    args: &[SqlArg<'_>],
+) -> Result<Vec<Vec<Datum>>, String> {
     crate::bootstrap::execute_internal(s, sql, args).map_err(|error| error.error_string())
 }
 
@@ -1815,7 +2414,11 @@ fn upgrade_to_ver255(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let rows = exec_sql(
         s,
         "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;",
-        &[SqlArg::String(b"mysql"), SqlArg::String(b"global_variables"), SqlArg::String(vardef::TIDB_ANALYZE_VERSION.as_bytes())],
+        &[
+            SqlArg::String(b"mysql"),
+            SqlArg::String(b"global_variables"),
+            SqlArg::String(vardef::TIDB_ANALYZE_VERSION.as_bytes()),
+        ],
     )?;
     // The value should normally never be null, but check defensively to avoid a potential panic.
     let Some(row) = rows.first() else {
@@ -1850,19 +2453,31 @@ fn upgrade_to_ver255(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver256(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_PLAN_CACHE_SKIP_STATS_ON_BINDING, SqlArg::String(b"ON"))
+    init_global_variable_if_not_exists(
+        s,
+        vardef::TIDB_PLAN_CACHE_SKIP_STATS_ON_BINDING,
+        SqlArg::String(b"ON"),
+    )
 }
 
 fn upgrade_to_ver277(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     // Keep old behavior for upgraded clusters.
-    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_NO_BACKSLASH_ESCAPES_IN_LIKE, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(
+        s,
+        vardef::TIDB_ENABLE_NO_BACKSLASH_ESCAPES_IN_LIKE,
+        SqlArg::String(b"OFF"),
+    )
 }
 
 fn upgrade_to_ver278(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let rows = exec_sql(
         s,
         "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;",
-        &[SqlArg::String(b"mysql"), SqlArg::String(b"global_variables"), SqlArg::String(vardef::TIDB_DIST_SQL_SCAN_CONCURRENCY.as_bytes())],
+        &[
+            SqlArg::String(b"mysql"),
+            SqlArg::String(b"global_variables"),
+            SqlArg::String(vardef::TIDB_DIST_SQL_SCAN_CONCURRENCY.as_bytes()),
+        ],
     )?;
     let Some(row) = rows.first() else {
         return Ok(());
@@ -1879,7 +2494,11 @@ fn upgrade_to_ver278(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver279(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_IGNORE_INLIST_PLAN_DIGEST, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(
+        s,
+        vardef::TIDB_IGNORE_INLIST_PLAN_DIGEST,
+        SqlArg::String(b"OFF"),
+    )
 }
 
 fn upgrade_to_ver280(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1888,7 +2507,11 @@ fn upgrade_to_ver280(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 
 fn upgrade_to_ver281(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     // the prior default behavior is "0.8", keep it for compatibility for old clusters.
-    init_global_variable_if_not_exists(s, vardef::TIDB_DEFAULT_STR_MATCH_SELECTIVITY, SqlArg::String(b"0.8"))
+    init_global_variable_if_not_exists(
+        s,
+        vardef::TIDB_DEFAULT_STR_MATCH_SELECTIVITY,
+        SqlArg::String(b"0.8"),
+    )
 }
 
 /// Go `bindingDigestUpdate`.
@@ -1949,7 +2572,10 @@ fn upgrade_to_ver282(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         if original_sql.is_empty() || sql_digest.is_empty() {
             tidb_logutil::bg_logger().warn(
                 "skip refreshing binding digest because normalized binding SQL is empty",
-                &[tidb_log::Field::new("bind_sql", tidb_log::Value::Str(binding_sql.clone()))],
+                &[tidb_log::Field::new(
+                    "bind_sql",
+                    tidb_log::Value::Str(binding_sql.clone()),
+                )],
             );
             if plan_digest_not_null {
                 invalid_binding_row_ids.push(row_id);
@@ -2038,14 +2664,23 @@ fn upgrade_to_ver284(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         let rows = exec_sql(
             s,
             "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%? FOR UPDATE;",
-            &[SqlArg::String(b"mysql"), SqlArg::String(b"global_variables"), SqlArg::String(LEGACY_VARIABLE.as_bytes())],
+            &[
+                SqlArg::String(b"mysql"),
+                SqlArg::String(b"global_variables"),
+                SqlArg::String(LEGACY_VARIABLE.as_bytes()),
+            ],
         )?;
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Read", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Read",
+            &mut (),
+        );
         let Some(row) = rows.first() else {
             return Ok(());
         };
 
-        let enable = bool_to_on_off(!tidb_vardef::option_values::tidb_opt_on(&get_string(row, 0)));
+        let enable = bool_to_on_off(!tidb_vardef::option_values::tidb_opt_on(&get_string(
+            row, 0,
+        )));
         exec_sql(
             s,
             "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);",
@@ -2056,22 +2691,34 @@ fn upgrade_to_ver284(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
                 SqlArg::String(enable.as_bytes()),
             ],
         )?;
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Replace", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Replace",
+            &mut (),
+        );
         let mut result = Ok(());
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/mockUpgradeToVer284Error", |_| {
-            result = Err("context canceled".to_owned());
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/session/mockUpgradeToVer284Error",
+            |_| {
+                result = Err("context canceled".to_owned());
+            },
+        );
         result
     })();
     match result {
         Ok(()) => {
             must_execute(s, "COMMIT", &[])?;
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Commit", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Commit",
+                &mut (),
+            );
             Ok(())
         }
         Err(error) => {
             must_execute(s, "ROLLBACK", &[])?;
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Rollback", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Rollback",
+                &mut (),
+            );
             Err(format!("upgradeToVer284 error: {error}"))
         }
     }
@@ -2100,10 +2747,18 @@ fn upgrade_to_ver317(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     do_reentrant_ddl(s, "ALTER TABLE mysql.user ADD COLUMN `Operate_view_priv` ENUM('N','Y') NOT NULL DEFAULT 'N' AFTER `Show_view_priv`", &[err_column_exists()])?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.db ADD COLUMN `Operate_view_priv` ENUM('N','Y') NOT NULL DEFAULT 'N' AFTER `Show_view_priv`", &[err_column_exists()])?;
     do_reentrant_ddl(s, "ALTER TABLE mysql.tables_priv MODIFY COLUMN Table_priv SET('Select','Insert','Update','Delete','Create','Drop','Grant','Index','Alter','Create View','Show View','Operate View','Trigger','References')", &[])?;
-    must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET Operate_view_priv='Y' WHERE Super_priv='Y'", &[])?;
+    must_execute(
+        s,
+        "UPDATE HIGH_PRIORITY mysql.user SET Operate_view_priv='Y' WHERE Super_priv='Y'",
+        &[],
+    )?;
     // Preserve the old behavior for upgraded clusters that do not have a
     // persisted value.
-    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(
+        s,
+        vardef::TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN,
+        SqlArg::String(b"OFF"),
+    )
 }
 
 fn upgrade_to_ver318(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -2118,7 +2773,11 @@ fn upgrade_to_ver319(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     do_reentrant_ddl(s, "ALTER TABLE mysql.analyze_options ADD COLUMN IF NOT EXISTS ndv_rate DOUBLE NOT NULL DEFAULT -1", &[])?;
     // Keep sampled NDV off on upgraded clusters: old TiDB cannot read sampled
     // sketches, so it is turned on only after every node is upgraded.
-    init_global_variable_if_not_exists(s, vardef::TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD, SqlArg::Signed(0))
+    init_global_variable_if_not_exists(
+        s,
+        vardef::TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD,
+        SqlArg::Signed(0),
+    )
 }
 
 fn upgrade_to_ver320(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -2132,11 +2791,19 @@ fn upgrade_to_ver320(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 			filter_hash, route_hash, start_ts, restored_ts, upstream_cluster_id, with_sys_table, cmd(256))",
         &[err_dup_key_name()],
     )?;
-    do_reentrant_ddl(s, "ALTER TABLE mysql.tidb_restore_registry DROP INDEX unique_registration_params", &[err_cant_drop_field_or_key()])
+    do_reentrant_ddl(
+        s,
+        "ALTER TABLE mysql.tidb_restore_registry DROP INDEX unique_registration_params",
+        &[err_cant_drop_field_or_key()],
+    )
 }
 
 fn upgrade_to_ver321(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    do_reentrant_ddl(s, metadef::CREATE_TI_DBMVIEW_FAST_REFRESH_SOURCE_INFO_TABLE, &[])
+    do_reentrant_ddl(
+        s,
+        metadef::CREATE_TI_DBMVIEW_FAST_REFRESH_SOURCE_INFO_TABLE,
+        &[],
+    )
 }
 
 /// Go `upgradeToVer322`: a legacy next-gen keyspace (Classic layout) skips
@@ -2147,7 +2814,11 @@ fn upgrade_to_ver322(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         return Ok(());
     }
     if s.get_store().is_legacy_next_gen()? {
-        do_reentrant_ddl(s, metadef::CREATE_TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE, &[])?;
+        do_reentrant_ddl(
+            s,
+            metadef::CREATE_TI_DBSTORAGE_CLASS_TRANSITION_HISTORY_TABLE,
+            &[],
+        )?;
     }
     Ok(())
 }

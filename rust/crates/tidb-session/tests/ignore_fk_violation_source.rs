@@ -22,9 +22,15 @@ fn ignore_skips_fk_violating_rows() {
     assert!(error.contains("foreign key constraint fails"), "{error}");
 
     // Ignored: the violating row is skipped, not stored.
-    assert_eq!(try_sql(&mut session, "insert ignore into c values (1, 99)"), "affected 0");
+    assert_eq!(
+        try_sql(&mut session, "insert ignore into c values (1, 99)"),
+        "affected 0"
+    );
 
     // A valid ignored row still lands.
-    assert_eq!(try_sql(&mut session, "insert ignore into c values (1, 1)"), "affected 1");
+    assert_eq!(
+        try_sql(&mut session, "insert ignore into c values (1, 1)"),
+        "affected 1"
+    );
     assert_eq!(rows(&mut session, "select id, pid from c"), "i:1|i:1");
 }

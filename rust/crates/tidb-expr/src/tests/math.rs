@@ -56,7 +56,10 @@ fn conv_matches_go_prefix_and_base_semantics() {
         ("a6a", 1, 8, Datum::Null),
     ];
     for (n, from, to, want) in cases {
-        assert_eq!(call_conv(Datum::new_string_datum(n.to_string()), from, to), want);
+        assert_eq!(
+            call_conv(Datum::new_string_datum(n.to_string()), from, to),
+            want
+        );
     }
     assert_eq!(call_conv(Datum::Null, 10, 10), Datum::Null);
 }
@@ -379,10 +382,26 @@ fn transcendental_source_vectors() {
     // Go computes these values in TestTan with math.Tan. The arm64
     // compiler fuses multiply-adds and rounds these inputs differently.
     let arm64 = cfg!(target_arch = "aarch64");
-    let tan_quarter = if arm64 { "FLOAT:0.9999999999999998" } else { "FLOAT:1" };
-    let tan_negative_quarter = if arm64 { "FLOAT:-0.9999999999999998" } else { "FLOAT:-1" };
-    let tan_three_quarters = if arm64 { "FLOAT:-1.0000000000000002" } else { "FLOAT:-1" };
-    let cot_quarter = if arm64 { "FLOAT:1.0000000000000002" } else { "FLOAT:1" };
+    let tan_quarter = if arm64 {
+        "FLOAT:0.9999999999999998"
+    } else {
+        "FLOAT:1"
+    };
+    let tan_negative_quarter = if arm64 {
+        "FLOAT:-0.9999999999999998"
+    } else {
+        "FLOAT:-1"
+    };
+    let tan_three_quarters = if arm64 {
+        "FLOAT:-1.0000000000000002"
+    } else {
+        "FLOAT:-1"
+    };
+    let cot_quarter = if arm64 {
+        "FLOAT:1.0000000000000002"
+    } else {
+        "FLOAT:1"
+    };
     for (sql, want) in [
         // TestDegrees
         ("degrees(null)", "NULL"),

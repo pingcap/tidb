@@ -11,11 +11,11 @@
 //! cannot race the other suites' ordinary ON fixtures.
 
 // Runs on jemalloc, as the server binary does.
-use tidb_jemalloc as _;
 use std::sync::atomic::Ordering;
-use tidb_infoschema::TableEntry;
-use tidb_session::Session;
 use tidb_domain::global_sysvars::GlobalSysvars;
+use tidb_infoschema::TableEntry;
+use tidb_jemalloc as _;
+use tidb_session::Session;
 
 /// Go `tbl.Meta().ForeignKeys` (the public ones), in the shapes the
 /// assertions read.
@@ -34,7 +34,10 @@ struct ForeignKeyView {
 
 fn foreign_keys(table: &tidb_table::tables::TableCommon) -> Vec<ForeignKeyView> {
     let names = |names: Vec<tidb_ast::CiString>| -> Vec<String> {
-        names.iter().map(|name| name.original().to_owned()).collect()
+        names
+            .iter()
+            .map(|name| name.original().to_owned())
+            .collect()
     };
     table
         .meta()
@@ -104,15 +107,31 @@ fn foreign_key_global_policy_batch() {
     let mut session = Session::new();
     // Go TestAddForeignKey3's PUBLIC behavior belongs at the session boundary:
     // failed child writes roll back before a later parent cascade executes.
-    sql(&mut session, "CREATE TABLE cascade_parent(id INT PRIMARY KEY)");
+    sql(
+        &mut session,
+        "CREATE TABLE cascade_parent(id INT PRIMARY KEY)",
+    );
     sql(&mut session, "CREATE TABLE cascade_child(id INT)");
-    sql(&mut session, "INSERT INTO cascade_parent VALUES (1),(2),(3)");
+    sql(
+        &mut session,
+        "INSERT INTO cascade_parent VALUES (1),(2),(3)",
+    );
     sql(&mut session, "INSERT INTO cascade_child VALUES (1),(2),(3)");
     sql(&mut session, "ALTER TABLE cascade_child ADD FOREIGN KEY(id) REFERENCES cascade_parent(id) ON DELETE CASCADE");
     errno(&mut session, "INSERT INTO cascade_child VALUES (10)", 1452);
     sql(&mut session, "DELETE FROM cascade_parent WHERE id=1");
-    let tidb_session::StmtResult::Rows(rows) = session.run("SELECT id FROM cascade_child ORDER BY id").unwrap() else { panic!("child rows") };
-    assert_eq!(rows.iter().map(|row| String::from_utf8(row[0].to_bytes().unwrap()).unwrap()).collect::<Vec<_>>(), ["2", "3"]);
+    let tidb_session::StmtResult::Rows(rows) = session
+        .run("SELECT id FROM cascade_child ORDER BY id")
+        .unwrap()
+    else {
+        panic!("child rows")
+    };
+    assert_eq!(
+        rows.iter()
+            .map(|row| String::from_utf8(row[0].to_bytes().unwrap()).unwrap())
+            .collect::<Vec<_>>(),
+        ["2", "3"]
+    );
 
     sql(
         &mut session,
@@ -190,7 +209,10 @@ fn foreign_key_global_policy_batch() {
         assert_eq!(foreign_keys(&table)[0].ref_cols, ["k"]);
     }
     sql(&mut session, "ALTER TABLE parent RENAME COLUMN k2 TO k");
-    let tidb_session::StmtResult::Rows(rows) = session.run("SHOW CREATE TABLE legacy").unwrap() else { panic!("show create") };
+    let tidb_session::StmtResult::Rows(rows) = session.run("SHOW CREATE TABLE legacy").unwrap()
+    else {
+        panic!("show create")
+    };
     let definition = String::from_utf8(rows[0][1].to_bytes().unwrap()).unwrap();
     assert!(definition.contains("/* FOREIGN KEY INVALID */"));
     sql(&mut session, "RENAME TABLE parent TO renamed");
@@ -232,7 +254,7 @@ fn foreign_key_global_policy_batch() {
     errno(&mut session, "CREATE TABLE other.bad_null(id INT NOT NULL, FOREIGN KEY fk(id) REFERENCES other.absent(id) ON DELETE SET NULL)", 1830);
 
     use tidb_ddl::foreign_key_build::{
-        check_table_foreign_keys_valid, check_table_foreign_key_valid_in_owner,
+        check_table_foreign_key_valid_in_owner, check_table_foreign_keys_valid,
     };
     let parsed = tidb_parser::parse(
         "CREATE TABLE test.persisted(id INT, FOREIGN KEY fk(id) REFERENCES absent(id))",
@@ -263,8 +285,12 @@ fn foreign_key_global_policy_batch() {
 /// in schema `test` under TiDB's default DDL session, as
 /// `executor.CreateTable` makes it.
 fn create_table_build(statement: &tidb_ast::Stmt) -> tidb_ddl::cluster_ddl::CreateTableBuild {
-    let tidb_ast::Stmt::Ddl(ddl) = statement else { panic!("create") };
-    let tidb_ast::DdlStmt::CreateTable(create) = &**ddl else { panic!("create") };
+    let tidb_ast::Stmt::Ddl(ddl) = statement else {
+        panic!("create")
+    };
+    let tidb_ast::DdlStmt::CreateTable(create) = &**ddl else {
+        panic!("create")
+    };
     let context: tidb_ddl::cluster_ddl::DdlContext =
         std::sync::Arc::new(tidb_ddl_build::table_info_build::default_ddl_statement_context());
     let (schema, _) = tidb_ddl::cluster_ddl::split_name(&create.name, "test", "table").unwrap();

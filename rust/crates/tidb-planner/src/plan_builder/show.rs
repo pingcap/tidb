@@ -23,29 +23,32 @@
 use std::collections::BTreeMap;
 
 use tidb_ast::{Expr, ShowStmt, ShowStmtType};
-use tidb_expression_aggregation::ByItems;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
+use tidb_expression_aggregation::ByItems;
 use tidb_model::TempTableType;
 
-use tidb_infoschema::table_source::TableSource;
 use super::visit_info::{VisitAuthError, VisitInfo};
 use super::PlanBuilder;
-use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
-use tidb_planner_core_rule::flags;
-use tidb_planner_core_operator_logicalop::sort::LogicalSort;
 use crate::common_plans::{Plan, ShowNextRowID};
-use tidb_planner_core_operator_logicalop::show_ddl_jobs::LogicalShowDDLJobs;
-use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalShow, ShowContents};
-use tidb_planner_core_base::PlanError;
 use crate::show_predicate_extractor::ShowBaseExtractor;
 use crate::show_schema::{build_show_ddl_jobs_fields, build_show_next_row_id, build_show_schema};
+use tidb_infoschema::table_source::TableSource;
+use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
+use tidb_planner_core_operator_logicalop::show_ddl_jobs::LogicalShowDDLJobs;
+use tidb_planner_core_operator_logicalop::sort::LogicalSort;
+use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalShow, ShowContents};
+use tidb_planner_core_rule::flags;
 
 /// Go `show.Table.Schema.L` / `show.Table.Name.L`, empty when no table.
 fn table_names(show: &ShowStmt) -> (String, String) {
     match show.table.as_deref() {
-        Some([schema, name]) => (tidb_mysql::to_lowercase(schema), tidb_mysql::to_lowercase(name)),
+        Some([schema, name]) => (
+            tidb_mysql::to_lowercase(schema),
+            tidb_mysql::to_lowercase(name),
+        ),
         Some([name]) => (String::new(), tidb_mysql::to_lowercase(name)),
         _ => (String::new(), String::new()),
     }
@@ -110,7 +113,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             table: String::new(),
             column: String::new(),
             error,
-            dynamic_privs: privs.iter().map(|privilege| (*privilege).to_owned()).collect(),
+            dynamic_privs: privs
+                .iter()
+                .map(|privilege| (*privilege).to_owned())
+                .collect(),
             dynamic_with_grant: with_grant,
             alter_writable: false,
         });
@@ -119,13 +125,24 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Go master `materializedViewLogNameForBaseTable`, lowercased: the log
     /// of the base table as the schema spells it, else of the written name.
     fn materialized_view_log_name_for_base_table(&self, schema_l: &str, show: &ShowStmt) -> String {
-        let written = show.table.as_ref().map(|table| table.last().cloned().unwrap_or_default()).unwrap_or_default();
+        let written = show
+            .table
+            .as_ref()
+            .map(|table| table.last().cloned().unwrap_or_default())
+            .unwrap_or_default();
         let base = self
             .source
             .find_table(schema_l, &tidb_hack::go_to_lower(&written))
-            .and_then(|table| table.table_info.as_ref().map(|info| info.read().name.clone()))
+            .and_then(|table| {
+                table
+                    .table_info
+                    .as_ref()
+                    .map(|info| info.read().name.clone())
+            })
             .unwrap_or_else(|| tidb_ast::CiString::new(&written));
-        tidb_model::table::materialized_view_log_table_name(&base).lowercase().to_owned()
+        tidb_model::table::materialized_view_log_table_name(&base)
+            .lowercase()
+            .to_owned()
     }
 
     /// Go `buildShow`: a `LogicalShow` with `buildShowSchema`'s columns, under
@@ -142,7 +159,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     pub fn build_show(&mut self, show: &ShowStmt) -> Result<Plan, PlanError> {
         use ShowStmtType as T;
         // Go master f8ed56a44b8: the raw import job stats are NextGen-only.
-        if show.tp == T::ImportJobs && show.import_job_raw && !tidb_config_kerneltype::is_next_gen() {
+        if show.tp == T::ImportJobs && show.import_job_raw && !tidb_config_kerneltype::is_next_gen()
+        {
             return Err(PlanError::from(
                 tidb_dbterror::ERR_NOT_SUPPORTED_YET
                     .gen_with_stack_by_args(&["SHOW RAW IMPORT JOB(S) in classic kernel".into()]),
@@ -156,10 +174,19 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let (schema_l, table_l) = table_names(show);
 
         match show.tp {
-            T::Databases | T::Variables | T::Tables | T::MaterializedViews | T::MaterializedViewLogs
-            | T::Columns | T::TableStatus | T::Collation | T::Affinity => {
-                if matches!(show.tp, T::Tables | T::TableStatus | T::MaterializedViews | T::MaterializedViewLogs)
-                    && show.db_name.is_empty()
+            T::Databases
+            | T::Variables
+            | T::Tables
+            | T::MaterializedViews
+            | T::MaterializedViewLogs
+            | T::Columns
+            | T::TableStatus
+            | T::Collation
+            | T::Affinity => {
+                if matches!(
+                    show.tp,
+                    T::Tables | T::TableStatus | T::MaterializedViews | T::MaterializedViewLogs
+                ) && show.db_name.is_empty()
                 {
                     return Err(PlanError::from(
                         tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
@@ -170,7 +197,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     build_pattern = false;
                 }
             }
-            T::CreateTable | T::CreateSequence | T::PlacementForTable | T::PlacementForPartition => {
+            T::CreateTable
+            | T::CreateSequence
+            | T::PlacementForTable
+            | T::PlacementForPartition => {
                 // Go `b.is.TableByName` over the session's infoschema, which
                 // holds views and sequences beside tables (this source keeps
                 // them apart) and in which a local temporary table hides a
@@ -202,7 +232,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     let privilege = if is_temp_table_local {
                         tidb_mysql::AllPrivMask
                     } else {
-                        tidb_mysql::PrivilegeType(tidb_mysql::AllPrivMask.0 & !tidb_mysql::CreateTMPTablePriv.0)
+                        tidb_mysql::PrivilegeType(
+                            tidb_mysql::AllPrivMask.0 & !tidb_mysql::CreateTMPTablePriv.0,
+                        )
                     };
                     self.append_show_visit(
                         privilege,
@@ -219,27 +251,41 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 tidb_mysql::ConfigPriv,
                 "",
                 "",
-                VisitAuthError::SpecificAccessDenied { privilege: "CONFIG" },
+                VisitAuthError::SpecificAccessDenied {
+                    privilege: "CONFIG",
+                },
             ),
             // Go master: SHOW VIEW and SELECT on the base table's log.
             T::CreateMaterializedViewLog => {
                 let mlog = self.materialized_view_log_name_for_base_table(&schema_l, show);
-                for (privilege, command) in [(tidb_mysql::ShowViewPriv, "SHOW VIEW"), (tidb_mysql::SelectPriv, "SELECT")] {
+                for (privilege, command) in [
+                    (tidb_mysql::ShowViewPriv, "SHOW VIEW"),
+                    (tidb_mysql::SelectPriv, "SELECT"),
+                ] {
                     self.append_show_visit(
                         privilege,
                         &schema_l,
                         &mlog,
-                        VisitAuthError::TableAccessDenied { command, table: mlog.clone() },
+                        VisitAuthError::TableAccessDenied {
+                            command,
+                            table: mlog.clone(),
+                        },
                     );
                 }
             }
             T::CreateMaterializedView => {
-                for (privilege, command) in [(tidb_mysql::SelectPriv, "SELECT"), (tidb_mysql::ShowViewPriv, "SHOW VIEW")] {
+                for (privilege, command) in [
+                    (tidb_mysql::SelectPriv, "SELECT"),
+                    (tidb_mysql::ShowViewPriv, "SHOW VIEW"),
+                ] {
                     self.append_show_visit(
                         privilege,
                         &schema_l,
                         &table_l,
-                        VisitAuthError::TableAccessDenied { command, table: table_l.clone() },
+                        VisitAuthError::TableAccessDenied {
+                            command,
+                            table: table_l.clone(),
+                        },
                     );
                 }
             }
@@ -247,7 +293,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 tidb_mysql::ShowViewPriv,
                 &schema_l,
                 &table_l,
-                VisitAuthError::TableAccessDenied { command: "SHOW VIEW", table: table_l.clone() },
+                VisitAuthError::TableAccessDenied {
+                    command: "SHOW VIEW",
+                    table: table_l.clone(),
+                },
             ),
             T::MaterializedViewLogWaitPurge => {
                 let mlog = self.materialized_view_log_name_for_base_table(&schema_l, show);
@@ -255,7 +304,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     tidb_mysql::ShowViewPriv,
                     &schema_l,
                     &mlog,
-                    VisitAuthError::TableAccessDenied { command: "SHOW VIEW", table: mlog.clone() },
+                    VisitAuthError::TableAccessDenied {
+                        command: "SHOW VIEW",
+                        table: mlog.clone(),
+                    },
                 );
             }
             T::CreateView => {
@@ -306,7 +358,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     names,
                 }));
             }
-            T::StatsExtended | T::StatsHealthy | T::StatsTopN | T::HistogramsInFlight
+            T::StatsExtended
+            | T::StatsHealthy
+            | T::StatsTopN
+            | T::HistogramsInFlight
             | T::ColumnStatsUsage => {
                 self.append_show_visit(
                     tidb_mysql::SelectPriv,
@@ -357,13 +412,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     .is_some_and(|info| info.read().temp_table_type != TempTableType::NONE);
                 if is_temporary {
                     return Err(PlanError::from(
-                        tidb_plannererrors::ERR_OPT_ON_TEMPORARY_TABLE
-                            .gen_with_stack_by_args(&[(if show.tp == T::Regions {
+                        tidb_plannererrors::ERR_OPT_ON_TEMPORARY_TABLE.gen_with_stack_by_args(&[
+                            (if show.tp == T::Regions {
                                 "show table regions"
                             } else {
                                 "show table distributions"
                             })
-                            .into()]),
+                            .into(),
+                        ]),
                     ));
                 }
             }
@@ -390,7 +446,8 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let mut stacked = false;
         // Go: "If we have ShowPredicateExtractor, we do not buildSelection
         // with Pattern"; the pattern tests the first output column.
-        if let (Some(pattern), true, Some(first_name)) = (&show.pattern, build_pattern, first_name) {
+        if let (Some(pattern), true, Some(first_name)) = (&show.pattern, build_pattern, first_name)
+        {
             let like = Expr::Like {
                 expr: Box::new(Expr::Column(vec![first_name])),
                 pattern: Box::new(pattern.clone()),
@@ -463,7 +520,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     ) -> Result<LogicalPlan, PlanError> {
         // Go `proj.SetOutputNames(np.OutputNames())`: the Show's columns lead
         // the stacked plan's names.
-        let names = plan.output_names().iter().take(columns.len()).cloned().collect();
+        let names = plan
+            .output_names()
+            .iter()
+            .take(columns.len())
+            .cloned()
+            .collect();
         let exprs = columns.iter().cloned().map(Expression::Column).collect();
         let mut projected = columns;
         for column in &mut projected {
@@ -471,7 +533,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         }
         let mut projection = LogicalProjection::new(self.base(LogicalProjection::TYPE), exprs);
         projection.base.set_children(vec![plan]);
-        projection.base.base.set_schema(Some(Schema::new(projected)));
+        projection
+            .base
+            .base
+            .set_schema(Some(Schema::new(projected)));
         projection.base.base.set_output_names(names);
         Ok(LogicalPlan::Projection(projection))
     }

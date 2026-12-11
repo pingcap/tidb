@@ -113,22 +113,24 @@ use tidb_ast::{
     WindowFrame as AstWindowFrame, WindowOver, WindowSpec,
 };
 use tidb_datatype::{EvalType, FieldName, FieldType, FieldTypeCode};
-use tidb_expression_aggregation::{need_frame, use_default_frame, WindowFuncDesc};
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::get_uint64_from_constant;
 use tidb_expr::expression::Expression;
 use tidb_expr::new_function::new_function_base;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
+use tidb_expression_aggregation::{need_frame, use_default_frame, WindowFuncDesc};
 
 use super::aggregation::{has_window_flag, is_aggregate_call, visit_exprs, walk_exprs};
-use tidb_infoschema::table_source::TableSource;
 use super::marker::{self, MarkerKind, PlanMarker};
 use super::{snapshot_schema_and_names, ClauseCode, PlanBuilder, PlanError, ProjectionField};
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
-use tidb_planner_core_rule::flags;
-use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType, LogicalWindow, WindowFrame};
+use tidb_planner_core_operator_logicalop::window::{
+    BoundType, FrameBound, FrameType, LogicalWindow, WindowFrame,
+};
 use tidb_planner_core_operator_logicalop::LogicalPlan;
+use tidb_planner_core_rule::flags;
 
 // ***** the spec arena: Go's `*ast.WindowSpec` identity *****
 
@@ -267,18 +269,16 @@ pub fn merge_window_spec(
     }
     if !spec.spec.partition_by.is_empty() {
         return Err(PlanError::from(
-            tidb_plannererrors::ERR_WINDOW_NO_CHILD_PARTITIONING
-                .gen_with_stack_by_args(&[]),
+            tidb_plannererrors::ERR_WINDOW_NO_CHILD_PARTITIONING.gen_with_stack_by_args(&[]),
         ));
     }
     if !reference.def.spec.order_by.is_empty() {
         if !spec.spec.order_by.is_empty() {
             return Err(PlanError::from(
-                tidb_plannererrors::ERR_WINDOW_NO_REDEFINE_ORDER_BY
-                    .gen_with_stack_by_args(&[
-                        (window_name(spec_name)).into(),
-                        (&reference.name).into(),
-                    ]),
+                tidb_plannererrors::ERR_WINDOW_NO_REDEFINE_ORDER_BY.gen_with_stack_by_args(&[
+                    (window_name(spec_name)).into(),
+                    (&reference.name).into(),
+                ]),
             ));
         }
         spec.spec.order_by = reference.def.spec.order_by.clone();
@@ -309,8 +309,7 @@ fn resolve_window_spec(
 ) -> Result<(), PlanError> {
     if in_stack.contains(name_lower) {
         return Err(PlanError::from(
-            tidb_plannererrors::ERR_WINDOW_CIRCULARITY_IN_WINDOW_GRAPH
-                .gen_with_stack_by_args(&[]),
+            tidb_plannererrors::ERR_WINDOW_CIRCULARITY_IN_WINDOW_GRAPH.gen_with_stack_by_args(&[]),
         ));
     }
     let Some(entry) = specs.get(name_lower) else {
@@ -1232,7 +1231,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// reports `None` exactly as Go's `default: return 0, false, false` does.
     fn frame_offset_uint(&self, offset: &Expr) -> Option<(u64, bool)> {
         // `getUintFromNode`'s `if !v.InExecute { return 0, false, true }`.
-        if matches!(offset, Expr::ParamMarker { in_execute: false, .. }) {
+        if matches!(
+            offset,
+            Expr::ParamMarker {
+                in_execute: false,
+                ..
+            }
+        ) {
             return Some((0, false));
         }
         let expr = self
@@ -1519,8 +1524,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 ));
             }
             let args = self.build_args_for_window_func(&func.args, schema, names, markers)?;
-            let desc = WindowFuncDesc::new(self.ctx, &func.name, args, param_marker_in_prepare(&func.args))
-                .map_err(|error| PlanError::internal(error.to_string()))?;
+            let desc = WindowFuncDesc::new(
+                self.ctx,
+                &func.name,
+                args,
+                param_marker_in_prepare(&func.args),
+            )
+            .map_err(|error| PlanError::internal(error.to_string()))?;
             if desc.is_none() {
                 return Err(PlanError::from(
                     tidb_plannererrors::ERR_WRONG_ARGUMENTS
@@ -1570,11 +1580,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     Some(column) => Expression::Column(column.clone()),
                     None => {
                         return Err(PlanError::from(
-                            tidb_plannererrors::ERR_UNKNOWN_COLUMN
-                                .gen_with_stack_by_args(&[
-                                    tidb_hack::go_to_lower(text).into(),
-                                    (build_clause.message()).into(),
-                                ]),
+                            tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                                tidb_hack::go_to_lower(text).into(),
+                                (build_clause.message()).into(),
+                            ]),
                         ))
                     }
                 }
@@ -1805,12 +1814,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     func_args,
                     param_marker_in_prepare(&func.args),
                 )
-                    .map_err(|error| PlanError::internal(error.to_string()))?;
+                .map_err(|error| PlanError::internal(error.to_string()))?;
                 let Some(mut desc) = desc else {
                     return Err(PlanError::from(
-                        tidb_plannererrors::ERR_WRONG_ARGUMENTS.gen_with_stack_by_args(
-                            &[(func.name.to_ascii_lowercase()).into()],
-                        ),
+                        tidb_plannererrors::ERR_WRONG_ARGUMENTS
+                            .gen_with_stack_by_args(&[(func.name.to_ascii_lowercase()).into()]),
                     ));
                 };
                 desc.base

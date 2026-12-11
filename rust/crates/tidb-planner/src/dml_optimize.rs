@@ -33,12 +33,12 @@ use crate::optimize::{
     BuildVisits, BuilderParts, QueryBuild, ScalarSubqueryEvalCtx, ScalarSubqueryRegistry,
 };
 use crate::plan_builder::PlanBuilder;
-use crate::point_get_plan::{PointPlanKind, handed_point_plan};
+use crate::point_get_plan::{handed_point_plan, PointPlanKind};
 use crate::stmt_ctx::PlannerStmtCtx as _;
 use tidb_infoschema::TableEntry;
 use tidb_planner_core_base::PlanIdAllocator;
-use tidb_planner_core_operator_physicalop::FkTriggerNode;
 use tidb_planner_core_operator_physicalop::fk_plan::{FkPlanError, ForeignKeyCatalog};
+use tidb_planner_core_operator_physicalop::FkTriggerNode;
 
 pub use tidb_planner_core_operator_physicalop::fk_plan::FkPlanSpec;
 
@@ -71,8 +71,11 @@ impl ForeignKeyCatalog for CatalogForeignKeys<'_> {
     fn read_only_child_schema(&self, database: &str) -> Option<String> {
         let schema = self.0.schema_by_name(database)?;
         let schema = schema.read();
-        (schema.read_only && !self.1.can_write_read_only_schema(Some(schema.name.lowercase())))
-            .then(|| schema.name.original().to_owned())
+        (schema.read_only
+            && !self
+                .1
+                .can_write_read_only_schema(Some(schema.name.lowercase())))
+        .then(|| schema.name.original().to_owned())
     }
 
     fn lookup_index(
@@ -392,8 +395,8 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
     ),
     DriverError,
 > {
-    use BuildVisits;
     use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalDmlRoot, PhysicalPlan};
+    use BuildVisits;
 
     let mut scalar_subqueries = Vec::new();
     // A foreign-key cascade's statement continues the plan ids of the
@@ -524,26 +527,30 @@ pub fn physical_dml_plan_and_scalar_subqueries_with_cache_mode(
             // `_tidb_commit_ts`) leaves no fast plan, and the statement takes
             // the full build.
             let mut fast_update_parts = None;
-            let fast = match (fast, update.filter(|_| operator.eq_ignore_ascii_case("Update"))) {
+            let fast = match (
+                fast,
+                update.filter(|_| operator.eq_ignore_ascii_case("Update")),
+            ) {
                 (Some(point), Some(update)) => {
                     for _ in &update.assignments {
                         let _point_update_filler = plan_ids.alloc();
                     }
-                    let parts = update_assignments_for_plan(update, catalog, current_db, ctx).and_then(|assignments| {
-                        let assigns = single_update_assigns(&assignments);
-                        fast_update_ordered_list(
-                            hooks,
-                            update,
-                            &assignments,
-                            &point,
-                            catalog,
-                            current_db,
-                            ctx,
-                            &plan_ids,
-                            &column_ids,
-                        )
-                        .map(|expressions| (assigns, expressions))
-                    });
+                    let parts = update_assignments_for_plan(update, catalog, current_db, ctx)
+                        .and_then(|assignments| {
+                            let assigns = single_update_assigns(&assignments);
+                            fast_update_ordered_list(
+                                hooks,
+                                update,
+                                &assignments,
+                                &point,
+                                catalog,
+                                current_db,
+                                ctx,
+                                &plan_ids,
+                                &column_ids,
+                            )
+                            .map(|expressions| (assigns, expressions))
+                        });
                     match parts {
                         Ok(parts) => {
                             fast_update_parts = Some(parts);

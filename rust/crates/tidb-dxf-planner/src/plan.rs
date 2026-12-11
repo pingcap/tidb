@@ -101,7 +101,11 @@ impl PhysicalPlan {
     ///
     /// # Errors
     /// A pipeline does not encode its meta.
-    pub fn to_subtask_metas(&self, ctx: &PlanCtx<'_>, step: Step) -> Result<Vec<Vec<u8>>, PlanError> {
+    pub fn to_subtask_metas(
+        &self,
+        ctx: &PlanCtx<'_>,
+        step: Step,
+    ) -> Result<Vec<Vec<u8>>, PlanError> {
         let mut subtask_metas = Vec::with_capacity(self.processors.len());
         for processor in &self.processors {
             if processor.step != step {

@@ -51,7 +51,10 @@ impl RequestEvalContext {
     /// `mppExecBuilder` converts each executor's expressions against
     /// `child.getFieldTypes()` (`convertToExprs(b.sctx, fieldTps, ...)`)
     /// while every executor shares the one `sctx`, its warnings included.
-    pub(super) fn with_column_types(&self, column_types: Vec<tidb_datatype::FieldType>) -> Arc<Self> {
+    pub(super) fn with_column_types(
+        &self,
+        column_types: Vec<tidb_datatype::FieldType>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             zone: self.zone.clone(),
             division_precision: self.division_precision,
@@ -70,10 +73,13 @@ impl RequestEvalContext {
                 Datum::Bytes(value) => std::str::from_utf8(value).map_err(|err| err.to_string())?,
                 _ => return Err("unsupported condition conversion event".to_owned().into()),
             };
-            tidb_expr::expression_errors::handle_truncate(self, &format!(
-                "Truncated incorrect DOUBLE value: '{}'",
-                tidb_datatype::float_warning_input(text)
-            ))?;
+            tidb_expr::expression_errors::handle_truncate(
+                self,
+                &format!(
+                    "Truncated incorrect DOUBLE value: '{}'",
+                    tidb_datatype::float_warning_input(text)
+                ),
+            )?;
         }
         Ok(i128::from(converted.value))
     }
@@ -90,10 +96,17 @@ impl Columns for RequestEvalContext {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default();
-            (i64::try_from(now.as_secs()).unwrap_or(i64::MAX), now.subsec_nanos())
+            (
+                i64::try_from(now.as_secs()).unwrap_or(i64::MAX),
+                now.subsec_nanos(),
+            )
         });
         let at = chrono::DateTime::from_timestamp(secs, nanos)?.naive_utc();
-        let offset = self.zone.offset_from_utc_datetime(&at).fix().local_minus_utc();
+        let offset = self
+            .zone
+            .offset_from_utc_datetime(&at)
+            .fix()
+            .local_minus_utc();
         Some((secs, nanos, offset))
     }
 
@@ -522,8 +535,7 @@ mod next_boundary_audit {
         use std::io::Read;
         let mut input = String::new();
         flate2::read::GzDecoder::new(
-            include_bytes!("../testdata/pb-boundary-go.tsv.gz")
-                .as_slice(),
+            include_bytes!("../testdata/pb-boundary-go.tsv.gz").as_slice(),
         )
         .read_to_string(&mut input)
         .unwrap();
@@ -588,9 +600,7 @@ mod next_boundary_audit {
             }
             out
         }
-        let input = include_str!(
-            "../testdata/pb-systematic-go.tsv"
-        );
+        let input = include_str!("../testdata/pb-systematic-go.tsv");
         let mut differences = Vec::new();
         for line in input.lines() {
             let fields = line.split('\t').collect::<Vec<_>>();
@@ -771,7 +781,10 @@ mod next_boundary_audit {
                 if let Some(expected) = expected {
                     assert_eq!(result.unwrap(), Datum::Real(expected));
                 } else {
-                    assert!(matches!(result, Err(tidb_exprctx::EvalError::Conversion(_))));
+                    assert!(matches!(
+                        result,
+                        Err(tidb_exprctx::EvalError::Conversion(_))
+                    ));
                 }
                 assert!(context.take_warnings().is_empty());
                 // Go CastRealAsReal does not run the string producer.

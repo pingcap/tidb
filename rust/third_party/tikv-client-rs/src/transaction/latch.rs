@@ -488,8 +488,7 @@ mod tests {
         latches.release(&later);
         assert!(latches.slots.iter().any(|slot| !slot.entries.is_empty()));
 
-        let expiration =
-            go_time_to_ts(now + Duration::from_millis(EXPIRE_DURATION_MS as u64)) + 3;
+        let expiration = go_time_to_ts(now + Duration::from_millis(EXPIRE_DURATION_MS as u64)) + 3;
         latches.recycle(expiration);
         assert!(latches.slots.iter().all(|slot| slot.entries.is_empty()));
     }

@@ -131,15 +131,16 @@ impl GoDateTime {
     /// caller reproducing the vectorized arm passes `fsp: -1` and the
     /// datetime's own fsp wins.
     pub(crate) fn add(self, delta: GoDuration) -> Option<GoDateTime> {
-        let total = tidb_datatype::calc_daynr(self.year, i64::from(self.month), i64::from(self.day))
-            .checked_mul(86_400_000_000)?
-            .checked_add(
-                i64::from(self.hour) * 3_600_000_000
-                    + i64::from(self.minute) * 60_000_000
-                    + i64::from(self.second) * 1_000_000
-                    + i64::from(self.micros),
-            )?
-            .checked_add(delta.micros)?;
+        let total =
+            tidb_datatype::calc_daynr(self.year, i64::from(self.month), i64::from(self.day))
+                .checked_mul(86_400_000_000)?
+                .checked_add(
+                    i64::from(self.hour) * 3_600_000_000
+                        + i64::from(self.minute) * 60_000_000
+                        + i64::from(self.second) * 1_000_000
+                        + i64::from(self.micros),
+                )?
+                .checked_add(delta.micros)?;
         let total = total.abs();
         let seconds = total / 1_000_000;
         let micros = (total % 1_000_000) as u32;

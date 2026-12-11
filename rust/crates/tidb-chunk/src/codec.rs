@@ -487,9 +487,12 @@ fn offsets_out_of_order_tail(offsets: &[[u8; 8]]) -> bool {
     match offsets {
         [_] => false,
         [first, last] => read(*last) < read(*first),
-        _ => offsets[1..].iter().zip(offsets).fold(false, |invalid, (&next, &previous)| {
-            invalid | (read(next) < read(previous))
-        }),
+        _ => offsets[1..]
+            .iter()
+            .zip(offsets)
+            .fold(false, |invalid, (&next, &previous)| {
+                invalid | (read(next) < read(previous))
+            }),
     }
 }
 
@@ -634,7 +637,9 @@ impl Decoder {
                     fixed_prefix_len(type_size, rows)
                 };
                 append_decoded_bitmap(destination, rows, &source.null_bitmap[..bitmap_bytes]);
-                destination.data.extend_from_range(&source.data, 0..data_bytes);
+                destination
+                    .data
+                    .extend_from_range(&source.data, 0..data_bytes);
                 source.null_bitmap.advance(bitmap_bytes);
                 source.data.advance(data_bytes);
                 return;
@@ -1191,7 +1196,9 @@ mod tests {
 
         let input = bytes::Bytes::from(codec.encode(&source));
         let mut decoded = Chunk::new_chunk_with_capacity(&fields, 2);
-        codec.try_decode_bytes_to_chunk(&input, &mut decoded).unwrap();
+        codec
+            .try_decode_bytes_to_chunk(&input, &mut decoded)
+            .unwrap();
         drop(input);
 
         let left = decoded.get_row(0).get_string(0);
@@ -1224,7 +1231,10 @@ mod tests {
         let mut target = Chunk::new_empty_chunk(&fields);
         decoder.reuse_interm_chk(&mut target);
         assert_eq!(codec.encode(&target), image.as_ref());
-        assert_eq!(target.get_row(65).get_bytes(1), source.get_row(65).get_bytes(1));
+        assert_eq!(
+            target.get_row(65).get_bytes(1),
+            source.get_row(65).get_bytes(1)
+        );
         target.append_int64(0, 670);
         target.append_string(1, "appended");
         assert_eq!(target.get_row(67).get_bytes(1), b"appended");
@@ -1286,8 +1296,12 @@ mod tests {
         }
         let image = bytes::Bytes::from(codec.encode(&source));
         let mut target = Chunk::new_empty_chunk(&fields);
-        codec.try_decode_bytes_to_chunk(&image, &mut target).unwrap();
-        codec.try_decode_bytes_to_chunk(&image, &mut target).unwrap();
+        codec
+            .try_decode_bytes_to_chunk(&image, &mut target)
+            .unwrap();
+        codec
+            .try_decode_bytes_to_chunk(&image, &mut target)
+            .unwrap();
         assert_eq!(codec.encode(&target), image.as_ref());
 
         let mut corrupted = image.to_vec();

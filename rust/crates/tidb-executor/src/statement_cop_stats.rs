@@ -56,7 +56,10 @@ impl StatementCopStats {
 
     /// Go `StmtCtx.MergeExecDetails(nil, commitDetail)`, which `doCommit`
     /// runs after the commit.
-    pub fn merge_commit_details(&self, commit_details: &tidb_execdetails::exec_details::CommitDetails) {
+    pub fn merge_commit_details(
+        &self,
+        commit_details: &tidb_execdetails::exec_details::CommitDetails,
+    ) {
         self.exec_details.merge_exec_details(Some(commit_details));
     }
 
@@ -106,7 +109,11 @@ impl CopResponseSink for StatementCopStats {
             time_detail: sample.time_detail,
             callee_address: sample.callee_address.clone(),
             backoff_time: sample.backoff_time,
-            backoff_times: sample.backoff_times.iter().map(|(kind, times)| (kind.clone(), *times as i64)).collect(),
+            backoff_times: sample
+                .backoff_times
+                .iter()
+                .map(|(kind, times)| (kind.clone(), *times as i64))
+                .collect(),
             backoff_sleep,
         };
         self.exec_details
@@ -130,9 +137,8 @@ pub struct RuntimeStatsCollSink {
     inner: Option<std::sync::Arc<dyn CopResponseSink>>,
     /// Go `selectResult.stats`, by select result: registered on its root
     /// plan when the select result closes.
-    streams: std::sync::Mutex<
-        HashMap<u64, tidb_distsql::select_result_stats::SelectResultRuntimeStats>,
-    >,
+    streams:
+        std::sync::Mutex<HashMap<u64, tidb_distsql::select_result_stats::SelectResultRuntimeStats>>,
     /// Go `r.ctx.InRestrictedSQL`, which keeps internal reads out of the
     /// coprocessor-cache telemetry.
     in_restricted_sql: bool,
@@ -169,7 +175,9 @@ impl RuntimeStatsCollSink {
 
 /// Go `selectResult.fetchRespWithIntermediateResults`' deferred
 /// coprocessor-cache telemetry: the cumulative hit ratio after a response.
-fn record_copr_cache_hit_telemetry(stats: &tidb_distsql::select_result_stats::SelectResultRuntimeStats) {
+fn record_copr_cache_hit_telemetry(
+    stats: &tidb_distsql::select_result_stats::SelectResultRuntimeStats,
+) {
     use std::sync::atomic::Ordering::Relaxed;
     let ratio = stats.calc_cache_hit();
     if ratio >= 1.0 {
@@ -289,7 +297,8 @@ impl CopResponseSink for RuntimeStatsCollSink {
             // summary for each cop plan id. Record that expectation before
             // validating the returned summaries, so missing ones stay
             // explicit.
-            self.coll.record_expected_cop_response_summaries(&cop_plan_ids);
+            self.coll
+                .record_expected_cop_response_summaries(&cop_plan_ids);
         }
         if metadata.store_type == tidb_kv::StoreType::TiKv {
             if execution_summaries.is_empty() {
@@ -298,13 +307,20 @@ impl CopResponseSink for RuntimeStatsCollSink {
                 record_root(None);
                 return;
             }
-            if execution_summaries.len() != plan_ids.len() || !execution_summaries.iter().all(valid) {
+            if execution_summaries.len() != plan_ids.len() || !execution_summaries.iter().all(valid)
+            {
                 self.coll.invalidate_cop_response_summaries(&cop_plan_ids);
                 tidb_log::warn(
                     "invalid cop task execution summaries",
                     &[
-                        tidb_log::Field::new("expected", tidb_log::Value::I64(plan_ids.len() as i64)),
-                        tidb_log::Field::new("received", tidb_log::Value::I64(execution_summaries.len() as i64)),
+                        tidb_log::Field::new(
+                            "expected",
+                            tidb_log::Value::I64(plan_ids.len() as i64),
+                        ),
+                        tidb_log::Field::new(
+                            "received",
+                            tidb_log::Value::I64(execution_summaries.len() as i64),
+                        ),
                     ],
                 );
                 return;
@@ -366,7 +382,8 @@ impl CopResponseSink for RuntimeStatsCollSink {
             }
         }
         stats.fetch_rsp_duration = close.fetch_duration;
-        self.coll.register_stats(root_plan_id as i64, Box::new(stats));
+        self.coll
+            .register_stats(root_plan_id as i64, Box::new(stats));
     }
 }
 
@@ -430,7 +447,10 @@ mod runtime_stats_coll_sink_tests {
         );
         let scan = coll.get_cop_stats(5).unwrap();
         assert_eq!(scan.lock().unwrap().get_act_rows(), 12);
-        assert_eq!(scan.lock().unwrap().string(), "tikv_task:{time:1µs, loops:1}");
+        assert_eq!(
+            scan.lock().unwrap().string(),
+            "tikv_task:{time:1µs, loops:1}"
+        );
         let selection = coll.get_cop_stats(6).unwrap();
         assert_eq!(selection.lock().unwrap().get_act_rows(), 1);
         assert_eq!(
@@ -495,13 +515,25 @@ mod runtime_stats_coll_sink_tests {
             }),
             ..ResponseRuntimeStats::default()
         };
-        sink.record_cop_response(1, &one_plan, &with_size(0), Duration::ZERO, &[summary(1, 1)]);
+        sink.record_cop_response(
+            1,
+            &one_plan,
+            &with_size(0),
+            Duration::ZERO,
+            &[summary(1, 1)],
+        );
         let snapshot = coll.get_cop_rows_snapshot(1234);
         assert!(snapshot.complete());
         assert_eq!(snapshot.rows, 1);
 
         // multiple responses
-        sink.record_cop_response(1, &one_plan, &with_size(2), Duration::ZERO, &[summary(2, 1)]);
+        sink.record_cop_response(
+            1,
+            &one_plan,
+            &with_size(2),
+            Duration::ZERO,
+            &[summary(2, 1)],
+        );
         let snapshot = coll.get_cop_rows_snapshot(1234);
         assert!(snapshot.complete());
         assert_eq!(snapshot.rows, 3);
@@ -516,14 +548,29 @@ mod runtime_stats_coll_sink_tests {
         assert_eq!(snapshot.rows, 3);
         assert_eq!(snapshot.observed_summaries, 2);
         assert_eq!(snapshot.expected_summaries, 3);
-        assert_eq!(coll.get_cop_scan_detail(1234).unwrap().processed_keys_size, 5);
+        assert_eq!(
+            coll.get_cop_scan_detail(1234).unwrap().processed_keys_size,
+            5
+        );
 
         // A non-empty, truncated vector is contradictory rather than a
         // missing response: it poisons every plan slot even after an earlier
         // valid response.
         let two_plans = metadata(vec![1234, 1235], 1234);
-        sink.record_cop_response(2, &two_plans, &with_size(0), Duration::ZERO, &[summary(1, 1), summary(2, 1)]);
-        sink.record_cop_response(2, &two_plans, &with_size(0), Duration::ZERO, &[summary(1, 1)]);
+        sink.record_cop_response(
+            2,
+            &two_plans,
+            &with_size(0),
+            Duration::ZERO,
+            &[summary(1, 1), summary(2, 1)],
+        );
+        sink.record_cop_response(
+            2,
+            &two_plans,
+            &with_size(0),
+            Duration::ZERO,
+            &[summary(1, 1)],
+        );
         for plan_id in [1234, 1235] {
             let snapshot = coll.get_cop_rows_snapshot(plan_id);
             assert!(snapshot.invalid, "{plan_id}");
@@ -571,7 +618,11 @@ mod runtime_stats_coll_sink_tests {
             "{text}"
         );
         // A second close registers nothing more.
-        sink.close_select_result(3, &metadata, &tidb_distsql::select_response::SelectResultClose::default());
+        sink.close_select_result(
+            3,
+            &metadata,
+            &tidb_distsql::select_response::SelectResultClose::default(),
+        );
         assert_eq!(coll.root_group_runtime_info(7).unwrap(), text);
     }
 }

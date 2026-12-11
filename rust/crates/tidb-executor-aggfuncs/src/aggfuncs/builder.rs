@@ -16,12 +16,12 @@
 //! execution state without rerunning type inference or rebuilding its AST.
 
 use super::{AggFunc, AggKind, BitOp};
-use tidb_driver_error::ExecError;
 use tidb_datatype::{Datum, EvalType, FieldTypeCode};
-use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode};
-use tidb_expr::expression::Expression;
+use tidb_driver_error::ExecError;
 use tidb_expr::eval_expression_once;
+use tidb_expr::expression::Expression;
 use tidb_exprctx::Columns;
+use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode};
 
 impl AggFunc {
     /// Build one execution's aggregate from a resolved, type-inferred descriptor.

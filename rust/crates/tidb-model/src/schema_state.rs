@@ -103,7 +103,10 @@ mod tests {
         assert_eq!(SchemaState::PUBLIC.to_string(), "public");
         assert_eq!(SchemaState::REPLICA_ONLY.to_string(), "replica only");
         assert_eq!(SchemaState::GLOBAL_TXN_ONLY.to_string(), "global txn only");
-        assert_eq!(SchemaState::PENDING_READ_ONLY.to_string(), "pending read only");
+        assert_eq!(
+            SchemaState::PENDING_READ_ONLY.to_string(),
+            "pending read only"
+        );
         assert_eq!(SchemaState(200).to_string(), "none");
         assert_eq!(SchemaState(255).to_string(), "none");
         assert_eq!(SchemaState::default(), SchemaState::NONE);

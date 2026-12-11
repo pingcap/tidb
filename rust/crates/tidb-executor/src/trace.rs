@@ -312,16 +312,20 @@ pub fn result_columns(format: &str) -> Result<Vec<(String, FieldType)>, String> 
         "log" => &["time", "event", "tags", "spanName"],
         _ => return Err("trace format should be one of 'row', 'log' or 'json'".to_owned()),
     };
-    Ok(names.iter().enumerate().map(|(index, name)| {
-        let field = if format.eq_ignore_ascii_case("log") && index == 0 {
-            let mut timestamp = FieldType::new(FieldTypeCode::Timestamp);
-            timestamp.set_decimal(6);
-            timestamp
-        } else {
-            varchar()
-        };
-        ((*name).to_owned(), field)
-    }).collect())
+    Ok(names
+        .iter()
+        .enumerate()
+        .map(|(index, name)| {
+            let field = if format.eq_ignore_ascii_case("log") && index == 0 {
+                let mut timestamp = FieldType::new(FieldTypeCode::Timestamp);
+                timestamp.set_decimal(6);
+                timestamp
+            } else {
+                varchar()
+            };
+            ((*name).to_owned(), field)
+        })
+        .collect())
 }
 
 fn clock(started: std::time::SystemTime, offset: i64) -> chrono::DateTime<chrono::Local> {
@@ -377,10 +381,7 @@ pub fn row_format(
     }
     let mut rows = Vec::new();
     walk(root, "", false, started, &mut rows);
-    (
-        result_columns("row").expect("row schema"),
-        rows,
-    )
+    (result_columns("row").expect("row schema"), rows)
 }
 
 /// Go `generateLogResult` under the `ORDER BY time` its executor builder
@@ -649,7 +650,11 @@ pub trait TraceExecSession {
     /// # Errors
     ///
     /// The statement's failure before a record set exists.
-    fn execute_child(&mut self, sql: &str, stmt: &tidb_ast::Stmt) -> Result<TraceChild<'_>, TraceChildError>;
+    fn execute_child(
+        &mut self,
+        sql: &str,
+        stmt: &tidb_ast::Stmt,
+    ) -> Result<TraceChild<'_>, TraceChildError>;
 }
 
 /// Go `TraceExec.Next`: runs the traced statement under a recording tracer's
@@ -677,19 +682,27 @@ pub fn trace_exec_next(
             loop {
                 match rows.next_batch() {
                     Ok(0) => {
-                        recorder.event(&format!("execute done, ReturnRow: {returned}, ModifyRow: 0"));
+                        recorder.event(&format!(
+                            "execute done, ReturnRow: {returned}, ModifyRow: 0"
+                        ));
                         break;
                     }
                     Ok(batch) => returned += batch as u64,
                     Err(failure) => {
-                        recorder.event(&format!("execute with error({}): {}", failure.code, failure.message));
+                        recorder.event(&format!(
+                            "execute with error({}): {}",
+                            failure.code, failure.message
+                        ));
                         break;
                     }
                 }
             }
         }
         Err(failure) => {
-            recorder.event(&format!("execute with error({}): {}", failure.code, failure.message));
+            recorder.event(&format!(
+                "execute with error({}): {}",
+                failure.code, failure.message
+            ));
         }
     }
     drop(entered);

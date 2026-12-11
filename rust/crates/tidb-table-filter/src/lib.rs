@@ -100,7 +100,9 @@ struct LiteralTableRules {
 impl LiteralTableRules {
     fn new(rules: &[TableRule]) -> Option<Self> {
         if rules.len() < MIN_INDEXED_LITERAL_RULES
-            || rules.iter().any(|r| r.schema.literal().is_none() || r.table.literal().is_none())
+            || rules
+                .iter()
+                .any(|r| r.schema.literal().is_none() || r.table.literal().is_none())
         {
             return None;
         }

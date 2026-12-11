@@ -36,11 +36,16 @@ pub mod mock {
     /// Go `context.WithValue(ctx, "__mockInspectionTables", tables)` with the
     /// `mockMergeMockInspectionTables` failpoint on.
     pub fn set_inspection_tables(tables: Option<HashMap<String, TableSnapshot>>) {
-        *INSPECTION_TABLES.lock().unwrap_or_else(PoisonError::into_inner) = tables;
+        *INSPECTION_TABLES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = tables;
     }
 
     pub(super) fn inspection_tables() -> Option<HashMap<String, TableSnapshot>> {
-        INSPECTION_TABLES.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        INSPECTION_TABLES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -76,7 +81,10 @@ impl InspectionFilter<'_> {
 
 /// Go `QueryTimeRange.Condition`.
 fn condition(time_range: &QueryTimeRange) -> String {
-    format!("where time>='{}' and time<='{}'", time_range.from, time_range.to)
+    format!(
+        "where time>='{}' and time<='{}'",
+        time_range.from, time_range.to
+    )
 }
 
 /// Go `Row.GetString`.
@@ -188,7 +196,9 @@ pub fn inspection_result_rows(
     #[allow(unused_mut)]
     let mut tables: HashMap<String, TableSnapshot> = HashMap::new();
     // Merge mock snapshots injected from failpoint for test purpose
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockMergeMockInspectionTables").is_some() {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockMergeMockInspectionTables")
+        .is_some()
+    {
         for (name, snap) in mock::inspection_tables().unwrap_or_default() {
             tables.insert(name.to_lowercase(), snap);
         }
@@ -205,7 +215,10 @@ pub fn inspection_result_rows(
     let mut instance_to_status_address = HashMap::new();
     let mut status_to_instance_address = HashMap::new();
     let rows = inspection
-        .exec("select instance,status_address from information_schema.cluster_info;", &[])
+        .exec(
+            "select instance,status_address from information_schema.cluster_info;",
+            &[],
+        )
         .unwrap_or_else(|err| {
             (inspection.warn)(format!("get cluster info failed: {err}"));
             Vec::new()
@@ -223,12 +236,25 @@ pub fn inspection_result_rows(
         time_range,
     };
     // Go `inspectionRules`, in order.
-    let inspection_rules: [(&str, fn(&mut Inspection<'_>, &InspectionFilter<'_>) -> Vec<InspectionResult>); 5] = [
-        ("config", |inspection, filter| inspection.config_inspection(filter)),
-        ("version", |inspection, filter| inspection.version_inspection(filter)),
-        ("node-load", |inspection, filter| inspection.node_load_inspection(filter)),
-        ("critical-error", |inspection, filter| inspection.critical_error_inspection(filter)),
-        ("threshold-check", |inspection, filter| inspection.threshold_check_inspection(filter)),
+    let inspection_rules: [(
+        &str,
+        fn(&mut Inspection<'_>, &InspectionFilter<'_>) -> Vec<InspectionResult>,
+    ); 5] = [
+        ("config", |inspection, filter| {
+            inspection.config_inspection(filter)
+        }),
+        ("version", |inspection, filter| {
+            inspection.version_inspection(filter)
+        }),
+        ("node-load", |inspection, filter| {
+            inspection.node_load_inspection(filter)
+        }),
+        ("critical-error", |inspection, filter| {
+            inspection.critical_error_inspection(filter)
+        }),
+        ("threshold-check", |inspection, filter| {
+            inspection.threshold_check_inspection(filter)
+        }),
     ];
     let mut final_rows = Vec::new();
     for (name, inspect) in inspection_rules {
@@ -335,7 +361,10 @@ impl Inspection<'_> {
     /// Go `configInspection.inspectDiffConfig`.
     fn inspect_diff_config(&mut self, filter: &InspectionFilter<'_>) -> Vec<InspectionResult> {
         // check the configuration consistent
-        let ignore_config_key = IGNORE_CONFIG_KEY.iter().map(|key| key.as_bytes()).collect::<Vec<_>>();
+        let ignore_config_key = IGNORE_CONFIG_KEY
+            .iter()
+            .map(|key| key.as_bytes())
+            .collect::<Vec<_>>();
         let rows = self
             .exec(
                 "select type, `key`, count(distinct value) as c from information_schema.cluster_config where `key` not in (%?) group by type, `key` having c > 1",
@@ -429,7 +458,8 @@ impl Inspection<'_> {
             if !filter.enable(key) {
                 continue;
             }
-            let sql = format!("select type,instance,value from information_schema.{table} where {cond}");
+            let sql =
+                format!("select type,instance,value from information_schema.{table} where {cond}");
             match self.exec(&sql, &[]) {
                 Ok(case_rows) => rows = case_rows,
                 Err(err) => (self.warn)(format!("check configuration in reason failed: {err}")),
@@ -453,7 +483,10 @@ impl Inspection<'_> {
     }
 
     /// Go `configInspection.checkTiKVBlockCacheSizeConfig`.
-    fn check_tikv_block_cache_size_config(&mut self, filter: &InspectionFilter<'_>) -> Vec<InspectionResult> {
+    fn check_tikv_block_cache_size_config(
+        &mut self,
+        filter: &InspectionFilter<'_>,
+    ) -> Vec<InspectionResult> {
         let item = "storage.block-cache.capacity";
         if !filter.enable(item) {
             return Vec::new();
@@ -479,7 +512,9 @@ impl Inspection<'_> {
             let size = match convert_readable_size_to_byte_size(&get_string(row, 1)) {
                 Ok(size) => size,
                 Err(err) => {
-                    (self.warn)(format!("check TiKV block-cache configuration in reason failed: {err}"));
+                    (self.warn)(format!(
+                        "check TiKV block-cache configuration in reason failed: {err}"
+                    ));
                     return Vec::new();
                 }
             };
@@ -489,7 +524,10 @@ impl Inspection<'_> {
         }
 
         let rows = self
-            .exec("select instance, value from metrics_schema.node_total_memory where time=now()", &[])
+            .exec(
+                "select instance, value from metrics_schema.node_total_memory where time=now()",
+                &[],
+            )
             .unwrap_or_else(|err| {
                 (self.warn)(format!("check configuration in reason failed: {err}"));
                 Vec::new()
@@ -565,9 +603,18 @@ impl Inspection<'_> {
     /// have reached a high-level threshold.
     fn node_load_inspection(&mut self, filter: &InspectionFilter<'_>) -> Vec<InspectionResult> {
         let rules: [&dyn RuleChecker; 6] = [
-            &InspectCpuLoad { item: "load1", tbl: "node_load1" },
-            &InspectCpuLoad { item: "load5", tbl: "node_load5" },
-            &InspectCpuLoad { item: "load15", tbl: "node_load15" },
+            &InspectCpuLoad {
+                item: "load1",
+                tbl: "node_load1",
+            },
+            &InspectCpuLoad {
+                item: "load5",
+                tbl: "node_load5",
+            },
+            &InspectCpuLoad {
+                item: "load15",
+                tbl: "node_load15",
+            },
             &InspectVirtualMemUsage,
             &InspectSwapMemoryUsed,
             &InspectDiskUsage,
@@ -576,7 +623,11 @@ impl Inspection<'_> {
     }
 
     /// Go `checkRules`.
-    fn check_rules(&mut self, filter: &InspectionFilter<'_>, rules: &[&dyn RuleChecker]) -> Vec<InspectionResult> {
+    fn check_rules(
+        &mut self,
+        filter: &InspectionFilter<'_>,
+        rules: &[&dyn RuleChecker],
+    ) -> Vec<InspectionResult> {
         let mut results = Vec::new();
         for rule in rules {
             if !filter.enable(&rule.get_item()) {
@@ -595,7 +646,10 @@ impl Inspection<'_> {
 
     /// Go `criticalErrorInspection.inspect`: checks are there some critical
     /// errors occurred in the past.
-    fn critical_error_inspection(&mut self, filter: &InspectionFilter<'_>) -> Vec<InspectionResult> {
+    fn critical_error_inspection(
+        &mut self,
+        filter: &InspectionFilter<'_>,
+    ) -> Vec<InspectionResult> {
         let mut results = self.inspect_error(filter);
         results.extend(self.inspect_for_server_down(filter));
         results
@@ -608,8 +662,16 @@ impl Inspection<'_> {
             ("tikv", "critical-error", "tikv_critical_error_total_count"),
             ("tidb", "panic-count", "tidb_panic_count_total_count"),
             ("tidb", "binlog-error", "tidb_binlog_error_total_count"),
-            ("tikv", "scheduler-is-busy", "tikv_scheduler_is_busy_total_count"),
-            ("tikv", "coprocessor-is-busy", "tikv_coprocessor_is_busy_total_count"),
+            (
+                "tikv",
+                "scheduler-is-busy",
+                "tikv_scheduler_is_busy_total_count",
+            ),
+            (
+                "tikv",
+                "coprocessor-is-busy",
+                "tikv_coprocessor_is_busy_total_count",
+            ),
             ("tikv", "channel-is-full", "tikv_channel_full_total_count"),
             ("tikv", "tikv_engine_write_stall", "tikv_engine_write_stall"),
         ];
@@ -635,10 +697,16 @@ impl Inspection<'_> {
                         (format!("{:.2}", get_float64(row, 1)), get_float64(row, 1))
                     } else {
                         // `i+1` and `1+len(rest)` means skip the first field `instance`
-                        let values = (0..rest.len()).map(|i| get_string(row, i + 1)).collect::<Vec<_>>();
+                        let values = (0..rest.len())
+                            .map(|i| get_string(row, i + 1))
+                            .collect::<Vec<_>>();
                         // TODO: find a better way to construct the `actual` field
                         (
-                            format!("{:.2}({})", get_float64(row, 1 + rest.len()), values.join(", ")),
+                            format!(
+                                "{:.2}({})",
+                                get_float64(row, 1 + rest.len()),
+                                values.join(", ")
+                            ),
                             get_float64(row, 1 + rest.len()),
                         )
                     };
@@ -722,7 +790,10 @@ impl Inspection<'_> {
 
     /// Go `thresholdCheckInspection.inspect`: checks threshold of
     /// performance-related metrics have exceed the expected value.
-    fn threshold_check_inspection(&mut self, filter: &InspectionFilter<'_>) -> Vec<InspectionResult> {
+    fn threshold_check_inspection(
+        &mut self,
+        filter: &InspectionFilter<'_>,
+    ) -> Vec<InspectionResult> {
         let mut results = self.inspect_threshold1(filter);
         results.extend(self.inspect_threshold2(filter));
         results.extend(self.inspect_threshold3(filter));
@@ -734,16 +805,56 @@ impl Inspection<'_> {
     fn inspect_threshold1(&mut self, filter: &InspectionFilter<'_>) -> Vec<InspectionResult> {
         // item, component, configKey, threshold
         let rules = [
-            ("coprocessor-normal-cpu", "cop_normal%", "readpool.coprocessor.normal-concurrency", 0.9),
-            ("coprocessor-high-cpu", "cop_high%", "readpool.coprocessor.high-concurrency", 0.9),
-            ("coprocessor-low-cpu", "cop_low%", "readpool.coprocessor.low-concurrency", 0.9),
+            (
+                "coprocessor-normal-cpu",
+                "cop_normal%",
+                "readpool.coprocessor.normal-concurrency",
+                0.9,
+            ),
+            (
+                "coprocessor-high-cpu",
+                "cop_high%",
+                "readpool.coprocessor.high-concurrency",
+                0.9,
+            ),
+            (
+                "coprocessor-low-cpu",
+                "cop_low%",
+                "readpool.coprocessor.low-concurrency",
+                0.9,
+            ),
             ("grpc-cpu", "grpc%", "server.grpc-concurrency", 0.9),
-            ("raftstore-cpu", "raftstore_%", "raftstore.store-pool-size", 0.8),
+            (
+                "raftstore-cpu",
+                "raftstore_%",
+                "raftstore.store-pool-size",
+                0.8,
+            ),
             ("apply-cpu", "apply_%", "raftstore.apply-pool-size", 0.8),
-            ("storage-readpool-normal-cpu", "store_read_norm%", "readpool.storage.normal-concurrency", 0.9),
-            ("storage-readpool-high-cpu", "store_read_high%", "readpool.storage.high-concurrency", 0.9),
-            ("storage-readpool-low-cpu", "store_read_low%", "readpool.storage.low-concurrency", 0.9),
-            ("scheduler-worker-cpu", "sched_%", "storage.scheduler-worker-pool-size", 0.85),
+            (
+                "storage-readpool-normal-cpu",
+                "store_read_norm%",
+                "readpool.storage.normal-concurrency",
+                0.9,
+            ),
+            (
+                "storage-readpool-high-cpu",
+                "store_read_high%",
+                "readpool.storage.high-concurrency",
+                0.9,
+            ),
+            (
+                "storage-readpool-low-cpu",
+                "store_read_low%",
+                "readpool.storage.low-concurrency",
+                0.9,
+            ),
+            (
+                "scheduler-worker-cpu",
+                "sched_%",
+                "storage.scheduler-worker-pool-size",
+                0.85,
+            ),
             ("split-check-cpu", "split_check", "", 0.9),
         ];
 
@@ -773,9 +884,16 @@ impl Inspection<'_> {
                 let expected = if config_key.is_empty() {
                     format!("< {:.2}", get_float64(row, 2))
                 } else {
-                    format!("< {:.2}, config: {config_key}={}", get_float64(row, 2), get_string(row, 3))
+                    format!(
+                        "< {:.2}, config: {config_key}={}",
+                        get_float64(row, 2),
+                        get_string(row, 3)
+                    )
                 };
-                let detail = format!("the '{item}' max cpu-usage of {} tikv is too high", get_string(row, 0));
+                let detail = format!(
+                    "the '{item}' max cpu-usage of {} tikv is too high",
+                    get_string(row, 0)
+                );
                 results.push(InspectionResult {
                     tp: "tikv".to_owned(),
                     status_address: get_string(row, 0),
@@ -797,16 +915,106 @@ impl Inspection<'_> {
         // tp, item, tbl, condition, threshold, factor, isMin, detail; a zero
         // factor is one, and 10e5 is for a metric whose unit is microsecond.
         let rules = [
-            ("tidb", "tso-duration", "pd_tso_wait_duration", "quantile=0.999", 0.05, 1.0, false, ""),
-            ("tidb", "get-token-duration", "tidb_get_token_duration", "quantile=0.999", 0.001, 10e5, false, ""),
-            ("tidb", "load-schema-duration", "tidb_load_schema_duration", "quantile=0.99", 1.0, 1.0, false, ""),
-            ("tikv", "scheduler-cmd-duration", "tikv_scheduler_command_duration", "quantile=0.99", 0.1, 1.0, false, ""),
-            ("tikv", "handle-snapshot-duration", "tikv_handle_snapshot_duration", "", 30.0, 1.0, false, ""),
-            ("tikv", "storage-write-duration", "tikv_storage_async_request_duration", "type='write'", 0.1, 1.0, false, ""),
-            ("tikv", "storage-snapshot-duration", "tikv_storage_async_request_duration", "type='snapshot'", 0.05, 1.0, false, ""),
-            ("tikv", "rocksdb-write-duration", "tikv_engine_write_duration", "type='write_max'", 0.1, 10e5, false, ""),
-            ("tikv", "rocksdb-get-duration", "tikv_engine_max_get_duration", "type='get_max'", 0.05, 10e5, false, ""),
-            ("tikv", "rocksdb-seek-duration", "tikv_engine_max_seek_duration", "type='seek_max'", 0.05, 10e5, false, ""),
+            (
+                "tidb",
+                "tso-duration",
+                "pd_tso_wait_duration",
+                "quantile=0.999",
+                0.05,
+                1.0,
+                false,
+                "",
+            ),
+            (
+                "tidb",
+                "get-token-duration",
+                "tidb_get_token_duration",
+                "quantile=0.999",
+                0.001,
+                10e5,
+                false,
+                "",
+            ),
+            (
+                "tidb",
+                "load-schema-duration",
+                "tidb_load_schema_duration",
+                "quantile=0.99",
+                1.0,
+                1.0,
+                false,
+                "",
+            ),
+            (
+                "tikv",
+                "scheduler-cmd-duration",
+                "tikv_scheduler_command_duration",
+                "quantile=0.99",
+                0.1,
+                1.0,
+                false,
+                "",
+            ),
+            (
+                "tikv",
+                "handle-snapshot-duration",
+                "tikv_handle_snapshot_duration",
+                "",
+                30.0,
+                1.0,
+                false,
+                "",
+            ),
+            (
+                "tikv",
+                "storage-write-duration",
+                "tikv_storage_async_request_duration",
+                "type='write'",
+                0.1,
+                1.0,
+                false,
+                "",
+            ),
+            (
+                "tikv",
+                "storage-snapshot-duration",
+                "tikv_storage_async_request_duration",
+                "type='snapshot'",
+                0.05,
+                1.0,
+                false,
+                "",
+            ),
+            (
+                "tikv",
+                "rocksdb-write-duration",
+                "tikv_engine_write_duration",
+                "type='write_max'",
+                0.1,
+                10e5,
+                false,
+                "",
+            ),
+            (
+                "tikv",
+                "rocksdb-get-duration",
+                "tikv_engine_max_get_duration",
+                "type='get_max'",
+                0.05,
+                10e5,
+                false,
+                "",
+            ),
+            (
+                "tikv",
+                "rocksdb-seek-duration",
+                "tikv_engine_max_seek_duration",
+                "type='seek_max'",
+                0.05,
+                10e5,
+                false,
+                "",
+            ),
             (
                 "tikv",
                 "scheduler-pending-cmd-count",
@@ -817,9 +1025,36 @@ impl Inspection<'_> {
                 false,
                 " %s tikv scheduler has too many pending commands",
             ),
-            ("tikv", "index-block-cache-hit", "tikv_block_index_cache_hit", "value > 0", 0.95, 1.0, true, ""),
-            ("tikv", "filter-block-cache-hit", "tikv_block_filter_cache_hit", "value > 0", 0.95, 1.0, true, ""),
-            ("tikv", "data-block-cache-hit", "tikv_block_data_cache_hit", "value > 0", 0.80, 1.0, true, ""),
+            (
+                "tikv",
+                "index-block-cache-hit",
+                "tikv_block_index_cache_hit",
+                "value > 0",
+                0.95,
+                1.0,
+                true,
+                "",
+            ),
+            (
+                "tikv",
+                "filter-block-cache-hit",
+                "tikv_block_filter_cache_hit",
+                "value > 0",
+                0.95,
+                1.0,
+                true,
+                "",
+            ),
+            (
+                "tikv",
+                "data-block-cache-hit",
+                "tikv_block_data_cache_hit",
+                "value > 0",
+                0.80,
+                1.0,
+                true,
+                "",
+            ),
         ];
 
         let condition = condition(filter.time_range);
@@ -847,7 +1082,8 @@ impl Inspection<'_> {
             };
             for row in &rows {
                 let actual = format!("{:.3}", get_float64(row, 1));
-                let degree = (get_float64(row, 1) - threshold).abs() / get_float64(row, 1).max(threshold);
+                let degree =
+                    (get_float64(row, 1) - threshold).abs() / get_float64(row, 1).max(threshold);
                 let expected = if is_min {
                     format!("> {threshold:.3}")
                 } else {
@@ -856,7 +1092,10 @@ impl Inspection<'_> {
                 let detail = if !rule_detail.is_empty() {
                     rule_detail.replacen("%s", &get_string(row, 0), 1)
                 } else if item.ends_with("duration") {
-                    format!("max duration of {} {tp} {item} is too slow", get_string(row, 0))
+                    format!(
+                        "max duration of {} {tp} {item} is too slow",
+                        get_string(row, 0)
+                    )
                 } else if item.ends_with("hit") {
                     format!("min {item} rate of {} {tp} is too low", get_string(row, 0))
                 } else {
@@ -881,9 +1120,21 @@ impl Inspection<'_> {
     /// Go `thresholdCheckInspection.inspectThreshold3`.
     fn inspect_threshold3(&mut self, filter: &InspectionFilter<'_>) -> Vec<InspectionResult> {
         let rules: [&dyn RuleChecker; 5] = [
-            &CompareStoreStatus { item: "leader-score-balance", tp: "leader_score", threshold: 0.05 },
-            &CompareStoreStatus { item: "region-score-balance", tp: "region_score", threshold: 0.05 },
-            &CompareStoreStatus { item: "store-available-balance", tp: "store_available", threshold: 0.2 },
+            &CompareStoreStatus {
+                item: "leader-score-balance",
+                tp: "leader_score",
+                threshold: 0.05,
+            },
+            &CompareStoreStatus {
+                item: "region-score-balance",
+                tp: "region_score",
+                threshold: 0.05,
+            },
+            &CompareStoreStatus {
+                item: "store-available-balance",
+                tp: "store_available",
+                threshold: 0.2,
+            },
             &CheckRegionHealth,
             &CheckStoreRegionTooMuch,
         ];
@@ -947,10 +1198,16 @@ impl Inspection<'_> {
 /// Go `configInspection.convertReadableSizeToByteSize`.
 fn convert_readable_size_to_byte_size(size_str: &str) -> Result<u64, String> {
     const KB: u64 = 1 << 10;
-    let rate = [("KiB", KB), ("MiB", KB << 10), ("GiB", KB << 20), ("TiB", KB << 30), ("PiB", KB << 40)]
-        .into_iter()
-        .find(|(suffix, _)| size_str.ends_with(suffix))
-        .map_or(1, |(_, rate)| rate);
+    let rate = [
+        ("KiB", KB),
+        ("MiB", KB << 10),
+        ("GiB", KB << 20),
+        ("TiB", KB << 30),
+        ("PiB", KB << 40),
+    ]
+    .into_iter()
+    .find(|(suffix, _)| size_str.ends_with(suffix))
+    .map_or(1, |(_, rate)| rate);
     let mut size_str = size_str;
     if rate != 1 && size_str.len() > 3 {
         size_str = &size_str[..size_str.len() - 3];
@@ -1073,7 +1330,10 @@ impl RuleChecker for InspectCpuLoad {
             actual: format!("{:.1}", get_float64(row, 1)),
             expected: format!("< {:.1}", get_float64(row, 2)),
             severity: "warning".to_owned(),
-            detail: format!("{} should less than (cpu_logical_cores * 0.7)", self.get_item()),
+            detail: format!(
+                "{} should less than (cpu_logical_cores * 0.7)",
+                self.get_item()
+            ),
             ..InspectionResult::default()
         }
     }
@@ -1110,7 +1370,8 @@ impl RuleChecker for CompareStoreStatus {
         let value2 = get_float64(row, 3);
         let ratio = get_float64(row, 4);
         let tp = self.tp;
-        let detail = format!("{addr1} max {tp} is {value1:.2}, much more than {addr2} min {tp} {value2:.2}");
+        let detail =
+            format!("{addr1} max {tp} is {value1:.2}, much more than {addr2} min {tp} {value2:.2}");
         InspectionResult {
             tp: "tikv".to_owned(),
             instance: addr2,

@@ -205,7 +205,10 @@ mod tests {
         let column = ColumnInfo::decode(wire.clone()).unwrap();
         let default = column.default_val.as_ref().unwrap();
         assert_eq!(default.as_ptr(), wire[2..].as_ptr());
-        assert_eq!(column.clone().default_val.unwrap().as_ptr(), default.as_ptr());
+        assert_eq!(
+            column.clone().default_val.unwrap().as_ptr(),
+            default.as_ptr()
+        );
         assert_eq!(column.encode_to_vec(), wire);
 
         let empty = ColumnInfo::decode(&[0x42, 0][..]).unwrap();

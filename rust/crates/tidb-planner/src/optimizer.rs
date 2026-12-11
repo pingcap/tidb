@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 use tidb_planner_core_base::PlanCacheMarker;
 
 use crate::find_best_task::coster::{CostEnv, Ver2Coster};
-use crate::find_best_task::dispatch::{DispatchContext, find_best_task};
+use crate::find_best_task::dispatch::{find_best_task, DispatchContext};
 use crate::rule::{logical_optimize, normalize_optimize};
 use tidb_fixcontrol::OptimizerFixControl;
 use tidb_planner_core_base::ColumnIdAllocator;
@@ -47,9 +47,9 @@ use tidb_planner_core_operator_logicalop::plan_context::{
     CteOptimizer, DeriveStatsSink, DisabledLogicalRules, HintWarningSink, RuleContext,
     UsedStatsRecorder,
 };
-use tidb_planner_core_operator_logicalop::{LogicalPlan, prepare_possible_properties};
-use tidb_planner_core_operator_physicalop::PhysicalPlan;
+use tidb_planner_core_operator_logicalop::{prepare_possible_properties, LogicalPlan};
 use tidb_planner_core_operator_physicalop::enforce::MppWarningSink;
+use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_planner_core_rule::flags;
 use tidb_planner_property::PhysicalProperty;
 
@@ -414,7 +414,7 @@ pub fn check_partial_index_paths<C: OptimizeContext>(
     ctx: &C,
     use_plan_cache: bool,
 ) -> LogicalPlan {
-    use tidb_planner_core_operator_logicalop::fold::{Descend, OwnedRewrite, fold_owned};
+    use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite};
 
     struct PartialIndexChecker<'a> {
         resolver: &'a dyn tidb_expr::column_resolver::ColumnResolver,
@@ -561,7 +561,10 @@ pub fn physical_optimize<C: OptimizeContext>(
     .with_tiflash_pre_agg_mode(ctx.tiflash_pre_agg_mode())
     .with_partial_ordered_index_for_topn(ctx.is_partial_ordered_index_for_top_n_enabled())
     .with_opt_prefix_index_single_scan(ctx.opt_prefix_index_single_scan())
-    .with_skip_scan_session(optimizer_cost_env.session.enable_skip_scan, ctx.only_full_group_by())
+    .with_skip_scan_session(
+        optimizer_cost_env.session.enable_skip_scan,
+        ctx.only_full_group_by(),
+    )
     .with_allow_prefer_range_scan(ctx.allow_prefer_range_scan())
     .with_range_max_count(ctx.range_max_count())
     // Go `compareCandidates`: `fixcontrol.GetIntWithDefault(..., Fix45132, 1000)`.
@@ -725,12 +728,12 @@ pub fn physical_optimize<C: OptimizeContext>(
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
-use tidb_expr::expr_util::RealFunctionBuilder;
 use tidb_expr::expr_util::normal_form::extract_filters_from_dn_fs;
+use tidb_expr::expr_util::RealFunctionBuilder;
 use tidb_expr::simple_expr::compose_dnf_condition;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_planner_core_operator_logicalop::cte::CteClass;
-use tidb_planner_core_operator_logicalop::fold::{Descend, OwnedRewrite, fold_owned};
+use tidb_planner_core_operator_logicalop::fold::{fold_owned, Descend, OwnedRewrite};
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalSelection};
 use tidb_planner_property::stats_info::StatsInfo;
 use tidb_sessionctx::StmtContext;
@@ -813,7 +816,11 @@ pub fn record_used_item_stats_status(
     }
     let status = loaded_status.map_or_else(
         || {
-            if analyzed { "unInitialized" } else { "missing" }
+            if analyzed {
+                "unInitialized"
+            } else {
+                "missing"
+            }
         },
         tidb_stats::StatsLoadedStatus::status_to_string,
     );
@@ -1503,11 +1510,9 @@ mod predicate_column_tests {
             demanded: None,
             ..initializer
         };
-        assert!(
-            initializer
-                .predicate_loaded_items(&source, Some(&statistics))
-                .is_none()
-        );
+        assert!(initializer
+            .predicate_loaded_items(&source, Some(&statistics))
+            .is_none());
     }
 
     /// Go `recordUsedItemStatsStatus` reads the item from the collection the
@@ -1521,13 +1526,28 @@ mod predicate_column_tests {
         // The source's snapshot holds an uninitialized column 1; the cache
         // (the mock catalog's) holds nothing for the table.
         let statistics = tidb_stats::Table::from_analyzed_items(7, 0, 0, [], []);
-        statistics.hist_coll.set_column(1, tidb_stats::column::Column::default());
+        statistics
+            .hist_coll
+            .set_column(1, tidb_stats::column::Column::default());
         source.statistic_table = Some(std::sync::Arc::new(statistics));
         let catalog = tidb_infoschema_perfschema::mock_catalog();
         let context = tidb_sessionctx::StmtContext::default();
-        source.record_used_item(Some(&StatementUsedStats { catalog: &catalog, context: &context }), 1, false);
+        source.record_used_item(
+            Some(&StatementUsedStats {
+                catalog: &catalog,
+                context: &context,
+            }),
+            1,
+            false,
+        );
         let recorded = context.used_stats_info(7).expect("the item is recorded");
-        assert_eq!(recorded.column_stats_load_status.get(&1).map(String::as_str), Some("unInitialized"));
+        assert_eq!(
+            recorded
+                .column_stats_load_status
+                .get(&1)
+                .map(String::as_str),
+            Some("unInitialized")
+        );
     }
 }
 
@@ -2077,12 +2097,10 @@ mod statistics_initialization_tests {
                         panic!("lost datasource");
                     };
                     assert_eq!(returned.table_id(), 7);
-                    assert!(
-                        returned
-                            .path_by_index_id(9)
-                            .and_then(|path| path.count_after_access())
-                            .is_some()
-                    );
+                    assert!(returned
+                        .path_by_index_id(9)
+                        .and_then(|path| path.count_after_access())
+                        .is_some());
                 } else {
                     assert_eq!(optimized.err(), expected_error.clone());
                     if let Some(error) = expected_error {

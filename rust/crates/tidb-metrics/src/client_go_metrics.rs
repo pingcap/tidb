@@ -118,7 +118,9 @@ fn materialize_dashboard_series() {
     let _ = crate::gc_worker::GC_CONFIG
         .with_label_values(&["tikv_gc_run_interval"])
         .set(0.0);
-    let _ = crate::gc_worker::GC_CONFIG.with_label_values(&["tikv_gc_life_time"]).set(0.0);
+    let _ = crate::gc_worker::GC_CONFIG
+        .with_label_values(&["tikv_gc_life_time"])
+        .set(0.0);
     if let Some(counter_vec) = collector_counter_vec("TiKVLoadTxnSafePointCounter") {
         let _ = counter_vec.with_label_values(&["ok_compatible"]);
     }
@@ -273,7 +275,6 @@ pub fn init_embedded_store_series(store_id: u64) {
 pub fn is_internal_request(request_source: &str) -> bool {
     request_source.starts_with("internal")
 }
-
 
 /// Go `storeMetrics.updateRPCMetrics` (`client.go:894-928`): charges one RPC
 /// attempt's wall time to `tidb_tikvclient_request_seconds` (histogram) and

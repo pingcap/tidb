@@ -18,15 +18,16 @@
 use std::time::Duration;
 
 use tidb_kv::cluster_storage::ClusterSnapshot;
-use tidb_kv::storage::StorageError;
 use tidb_kv::kv_storage::{SnapshotScanRegion, Storage, Transaction};
+use tidb_kv::storage::StorageError;
 use tidb_kv::Key;
 
-use crate::catalog_reload::ReloadedCatalog;
 use crate::catalog_reload::load_info_schema;
-use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnapshot, PagedMetaSnapshot};
+use crate::catalog_reload::ReloadedCatalog;
+use tidb_infoschema::cluster_catalog::{
+    ClusterCatalogError, MetaPairs, MetaSnapshot, PagedMetaSnapshot,
+};
 use tidb_infoschema::SessionExtendedInfoSchema;
-
 
 /// A transaction's read failure as a catalog load reports it: a storage
 /// error Go's `ToTiDBErr` gives a SQL identity (`ErrTxnAbortedByGC`, an
@@ -83,7 +84,11 @@ impl MetaSnapshot for TransactionMetaSnapshot<'_> {
     }
 
     fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>, ClusterCatalogError> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
+        let call = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            self.timeout,
+        )
+        .0;
         self.transaction
             .get(key, &call)
             .map_err(coordinator_catalog_error)
@@ -92,14 +97,22 @@ impl MetaSnapshot for TransactionMetaSnapshot<'_> {
     fn scan_prefix(&mut self, prefix: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
         // Go `structure`'s `[prefix, prefix.PrefixNext())`.
         let end = Vec::from(tidb_kv::Key::from(prefix.to_vec()).prefix_next());
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
+        let call = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            self.timeout,
+        )
+        .0;
         self.transaction
             .scan(prefix, &end, None, &call)
             .map_err(coordinator_catalog_error)
     }
 
     fn scan_range(&mut self, start: &[u8], end: &[u8]) -> Result<MetaPairs, ClusterCatalogError> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
+        let call = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            self.timeout,
+        )
+        .0;
         self.transaction
             .scan(start, end, None, &call)
             .map_err(coordinator_catalog_error)
@@ -113,7 +126,11 @@ impl PagedMetaSnapshot for TransactionMetaSnapshot<'_> {
         end: &[u8],
         limit: usize,
     ) -> Result<MetaPairs, ClusterCatalogError> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
+        let call = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            self.timeout,
+        )
+        .0;
         self.transaction
             .scan(start, end, Some(limit), &call)
             .map_err(coordinator_catalog_error)
@@ -126,7 +143,11 @@ impl tidb_infoschema::cluster_catalog::RegionPagedMetaSnapshot for TransactionMe
         start: &[u8],
         end: &[u8],
     ) -> Result<Vec<SnapshotScanRegion>, ClusterCatalogError> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0;
+        let call = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            self.timeout,
+        )
+        .0;
         self.transaction
             .scan_regions(start, end, &call)
             .map_err(coordinator_catalog_error)
@@ -171,7 +192,10 @@ impl SnapshotMetaSnapshot {
     /// Lets a DDL executor statement read the node's latest schema image when
     /// it is at this snapshot's version.
     #[must_use]
-    pub fn with_latest_info_schema(mut self, latest: std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>) -> Self {
+    pub fn with_latest_info_schema(
+        mut self,
+        latest: std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>,
+    ) -> Self {
         self.latest = Some(latest);
         self
     }
@@ -194,7 +218,9 @@ impl MetaSnapshot for SnapshotMetaSnapshot {
         self.snapshot.start_ts()
     }
 
-    fn latest_info_schema(&self) -> Option<&std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>> {
+    fn latest_info_schema(
+        &self,
+    ) -> Option<&std::sync::Arc<tidb_infoschema::SessionExtendedInfoSchema>> {
         self.latest.as_ref()
     }
 
@@ -226,7 +252,9 @@ impl MetaSnapshot for SnapshotMetaSnapshot {
             .map_err(storage_catalog_error)
     }
 
-    fn auto_id_client(&self) -> Option<&std::sync::Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>> {
+    fn auto_id_client(
+        &self,
+    ) -> Option<&std::sync::Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>> {
         self.auto_ids.as_ref()
     }
 }
@@ -268,13 +296,20 @@ pub fn load_catalog_from_cluster_at(
     opener: &dyn Storage,
     timeout: Duration,
 ) -> Result<(SessionExtendedInfoSchema, u64), ClusterCatalogError> {
-    load_catalog_at_for_mode(opener, timeout, tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire) > 0)
+    load_catalog_at_for_mode(
+        opener,
+        timeout,
+        tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire) > 0,
+    )
 }
 
 /// Go Loader.shouldUseV2: domain startup may prepare a lazy image; raw
 /// metadata consumers without a table factory require the complete image.
-fn load_catalog_at_for_mode(opener: &dyn Storage, timeout: Duration, use_v2: bool)
-    -> Result<(SessionExtendedInfoSchema, u64), ClusterCatalogError> {
+fn load_catalog_at_for_mode(
+    opener: &dyn Storage,
+    timeout: Duration,
+    use_v2: bool,
+) -> Result<(SessionExtendedInfoSchema, u64), ClusterCatalogError> {
     let mut transaction = opener
         .begin_read_only()
         .map_err(coordinator_catalog_error)?;
@@ -284,11 +319,16 @@ fn load_catalog_at_for_mode(opener: &dyn Storage, timeout: Duration, use_v2: boo
         crate::catalog_reload::load_info_schema_for_mode(&mut snapshot, use_v2)?
     };
     if catalog.schema_meta_version() > 0 {
-        catalog.set_schema_commit_ts(tidb_meta::transaction::get_schema_diff_commit_ts(opener, catalog.schema_meta_version(), lease_grant_ts).unwrap_or(0));
+        catalog.set_schema_commit_ts(
+            tidb_meta::transaction::get_schema_diff_commit_ts(
+                opener,
+                catalog.schema_meta_version(),
+                lease_grant_ts,
+            )
+            .unwrap_or(0),
+        );
     }
-    transaction
-        .rollback()
-        .map_err(coordinator_catalog_error)?;
+    transaction.rollback().map_err(coordinator_catalog_error)?;
     Ok((catalog, lease_grant_ts))
 }
 
@@ -315,12 +355,11 @@ pub fn reload(
         // Go `getTimestampForSchemaVersionWithNonEmptyDiff`: the commit TS of
         // the version's schema diff, set before the image is built.
         cache.reload_with_ts_at(&mut snapshot, current, &|version| {
-            tidb_meta::transaction::get_schema_diff_commit_ts(opener, version, lease_grant_ts).unwrap_or(0)
+            tidb_meta::transaction::get_schema_diff_commit_ts(opener, version, lease_grant_ts)
+                .unwrap_or(0)
         })?
     };
-    transaction
-        .rollback()
-        .map_err(coordinator_catalog_error)?;
+    transaction.rollback().map_err(coordinator_catalog_error)?;
     Ok(ReloadedCatalogAt {
         lease_grant_ts,
         reloaded,
@@ -416,9 +455,9 @@ mod tests {
         let cache = tikv_client::tikv::TxnSafePointCache::new(450, std::time::Instant::now());
         let aborted = cache.check_visibility(449).unwrap_err();
         let expected = aborted.to_string();
-        let ClusterCatalogError::Sql(error) =
-            coordinator_catalog_error(tidb_store_driver_error::driver_error::into_tidb_err(Box::new(aborted)))
-        else {
+        let ClusterCatalogError::Sql(error) = coordinator_catalog_error(
+            tidb_store_driver_error::driver_error::into_tidb_err(Box::new(aborted)),
+        ) else {
             panic!("a GC-aborted meta read lost its SQL identity")
         };
         assert_eq!(

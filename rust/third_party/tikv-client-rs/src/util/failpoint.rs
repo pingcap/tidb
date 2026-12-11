@@ -43,7 +43,10 @@ pub async fn eval_failpoint_async<R>(
         return Err(FailpointsDisabled);
     }
     let name = format!("{FAILPOINT_PREFIX}{name}");
-    while fail::list().iter().any(|(point, actions)| *point == name && actions == "pause") {
+    while fail::list()
+        .iter()
+        .any(|(point, actions)| *point == name && actions == "pause")
+    {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
     Ok(fail::eval(&name, action))
@@ -74,7 +77,10 @@ mod tests {
         enable_failpoints();
         let _scenario = fail::FailScenario::setup();
         fail::cfg("tikvclient/pausedTask", "pause").unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         runtime.block_on(async {
             let paused = tokio::spawn(eval_failpoint_async("pausedTask", |_| 1));
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

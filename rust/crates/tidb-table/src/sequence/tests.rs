@@ -17,11 +17,11 @@
 //! derived from the ported formula.
 
 use super::*;
-use tidb_autoid::sequence::calc_sequence_batch_size;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use tidb_autoid::sequence::calc_sequence_batch_size;
 
 /// Go's option-free `CREATE SEQUENCE` (captured from `SHOW CREATE SEQUENCE`:
 /// `start with 1 minvalue 1 maxvalue 9223372036854775806 increment by 1

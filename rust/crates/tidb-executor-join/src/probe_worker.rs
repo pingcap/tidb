@@ -69,12 +69,20 @@ pub struct ProbeWorkerV2 {
     close: Receiver<()>,
     scan_ready: Receiver<()>,
     /// Go `HashJoinCtx.stats` and `startProbeJoinWorkers`' `start`.
-    stats: Option<(super::stats::SharedHashJoinRuntimeStatsV2, std::time::Instant)>,
+    stats: Option<(
+        super::stats::SharedHashJoinRuntimeStatsV2,
+        std::time::Instant,
+    )>,
     /// Go `runJoinWorker`'s `probeTime`.
     probe_time: std::cell::Cell<std::time::Duration>,
     /// This worker's `joinRowCounter` slot (Go `JoinProbe.joinedRows`),
     /// when runtime stats are collected.
-    joined_rows: Option<(std::sync::Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>, usize)>,
+    joined_rows: Option<(
+        std::sync::Arc<
+            Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>,
+        >,
+        usize,
+    )>,
 }
 
 enum Stop {
@@ -155,7 +163,10 @@ impl ProbeWorkerV2 {
     #[must_use]
     pub fn with_stats(
         mut self,
-        stats: Option<(super::stats::SharedHashJoinRuntimeStatsV2, std::time::Instant)>,
+        stats: Option<(
+            super::stats::SharedHashJoinRuntimeStatsV2,
+            std::time::Instant,
+        )>,
     ) -> Self {
         self.stats = stats;
         self
@@ -165,7 +176,12 @@ impl ProbeWorkerV2 {
     #[must_use]
     pub fn with_joined_rows(
         mut self,
-        joined_rows: Option<(std::sync::Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>, usize)>,
+        joined_rows: Option<(
+            std::sync::Arc<
+                Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>,
+            >,
+            usize,
+        )>,
     ) -> Self {
         self.joined_rows = joined_rows;
         self
@@ -333,7 +349,9 @@ impl ProbeWorkerV2 {
                         break;
                     }
                     let mut chunk = restored_chunk.take().expect("restored input buffer");
-                    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                    tidb_failpoint::eval(
+                        "github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic",
+                    );
                     disk.fill_chunk(index, &mut chunk)
                         .map_err(|error| ExecError::SpillFailed(error.to_string()))?;
                     crate::trigger_intest(2)?;
@@ -341,7 +359,9 @@ impl ProbeWorkerV2 {
                     chunk
                 } else {
                     let received = self.receive(&self.input, memory, killed)?;
-                    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic");
+                    tidb_failpoint::eval(
+                        "github.com/pingcap/tidb/pkg/executor/join/ConsumeRandomPanic",
+                    );
                     let Some(chunk) = received else {
                         break;
                     };
@@ -362,7 +382,9 @@ impl ProbeWorkerV2 {
                     let probed = probe.probe(&mut output, memory.sql_killer());
                     self.drain_joined_rows(probe);
                     probed?;
-                    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/join/processOneProbeChunkPanic");
+                    tidb_failpoint::eval(
+                        "github.com/pingcap/tidb/pkg/executor/join/processOneProbeChunkPanic",
+                    );
                     if output.is_full() {
                         let wait_started = std::time::Instant::now();
                         self.publish(output, memory, killed)?;
@@ -370,9 +392,8 @@ impl ProbeWorkerV2 {
                         wait += wait_started.elapsed();
                     }
                 }
-                self.probe_time.set(
-                    self.probe_time.get() + chunk_started.elapsed().saturating_sub(wait),
-                );
+                self.probe_time
+                    .set(self.probe_time.get() + chunk_started.elapsed().saturating_sub(wait));
                 let mut chunk = probe
                     .take_probe_chunk()
                     .expect("successful probe retains input");

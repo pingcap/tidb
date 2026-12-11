@@ -80,8 +80,11 @@ pub(crate) fn add_column_with_info<S: MetaSnapshot>(
     job.table_id = stored.id;
     job.schema_name = schema.go_to_lower().into();
     job.table_name = stored.name.lowercase().to_owned().into();
-    let involving =
-        super::materialized_view::materialized_view_log_involving_schema_info(catalog, &schema.go_to_lower(), &stored);
+    let involving = super::materialized_view::materialized_view_log_involving_schema_info(
+        catalog,
+        &schema.go_to_lower(),
+        &stored,
+    );
     if !involving.is_empty() {
         job.involving_schema_info = GoSharedSlice::from_vec(involving);
     }
@@ -203,11 +206,15 @@ fn refresh_mlog_added_column_from_base(
     column: Option<&GoShared<tidb_model::ColumnInfo>>,
     args: &GoShared<tidb_model::TableColumnArgs>,
 ) -> Result<(), DdlPlanError> {
-    let (Some(log), Some(from_args)) = (&mlog.materialized_view_log, args.read().col.clone()) else {
+    let (Some(log), Some(from_args)) = (&mlog.materialized_view_log, args.read().col.clone())
+    else {
         return Ok(());
     };
     if column.is_some_and(|column| {
-        !matches!(column.read().state, SchemaState::NONE | SchemaState::DELETE_ONLY | SchemaState::WRITE_ONLY)
+        !matches!(
+            column.read().state,
+            SchemaState::NONE | SchemaState::DELETE_ONLY | SchemaState::WRITE_ONLY
+        )
     }) {
         return Ok(());
     }
@@ -218,9 +225,11 @@ fn refresh_mlog_added_column_from_base(
         .table(active.job.schema_id, base_id)
         .map_err(|error| job_meta_error(&meta, error))?;
     let Some(base) = base else {
-        return Err(DdlPlanError::from(tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
-            "ALTER MATERIALIZED VIEW LOG with invalid base table metadata".into(),
-        ])));
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack_by_args(&[
+                "ALTER MATERIALIZED VIEW LOG with invalid base table metadata".into(),
+            ]),
+        ));
     };
     let name = from_args.read().name.clone();
     let base_column = tidb_model::column::find_column_info(&base.columns, name.lowercase())
@@ -285,15 +294,24 @@ fn acquire_mlog_base_mv_refresh_lock(
 /// pauses and owner changes."
 fn is_unstarted_mlog_add_column_job(job: &tidb_model::Job, info: &TableInfo) -> bool {
     job.schema_state == SchemaState::NONE
-        && info.columns.iter_deref().all(|column| column.read().state == SchemaState::PUBLIC)
+        && info
+            .columns
+            .iter_deref()
+            .all(|column| column.read().state == SchemaState::PUBLIC)
 }
 
 /// Go master `isMLogAddColumnRefreshLockWait`: "Refresh lock contention is an
 /// expected wait for an already-started MLog ADD COLUMN, including its
 /// multi-schema parent."
-pub(crate) fn is_mlog_add_column_refresh_lock_wait(job: &tidb_model::Job, error: &DdlPlanError) -> bool {
+pub(crate) fn is_mlog_add_column_refresh_lock_wait(
+    job: &tidb_model::Job,
+    error: &DdlPlanError,
+) -> bool {
     job.is_running()
-        && matches!(job.type_, ActionType::ACTION_ADD_COLUMN | ActionType::ACTION_MULTI_SCHEMA_CHANGE)
+        && matches!(
+            job.type_,
+            ActionType::ACTION_ADD_COLUMN | ActionType::ACTION_MULTI_SCHEMA_CHANGE
+        )
         && error.equal(&tidb_exeerrors::ERR_MV_ADVISORY_LOCK_CONFLICT)
 }
 
@@ -308,8 +326,12 @@ pub(super) fn on_add_column(
     if active.job.is_rollingback() {
         return drop_column::on_drop_column(txn, catalog, active, start_ts);
     }
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorBeforeDecodeArgs").is_some_and(|val| val.bool()) {
-        return Err(DdlPlanError::plain_refusal("occur an error before decode args"));
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/errorBeforeDecodeArgs")
+        .is_some_and(|val| val.bool())
+    {
+        return Err(DdlPlanError::plain_refusal(
+            "occur an error before decode args",
+        ));
     }
     let AddColumnTarget {
         mut info,
@@ -349,8 +371,10 @@ pub(super) fn on_add_column(
                     DdlPlanError::Encode("ADD COLUMN job has no column".to_owned())
                 })?;
             if info.materialized_view_log.is_some() {
-                tidb_ddl_build::materialized_view::set_mlog_added_column_origin_default(&mut added.write())
-                    .map_err(|error| cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)))?;
+                tidb_ddl_build::materialized_view::set_mlog_added_column_origin_default(
+                    &mut added.write(),
+                )
+                .map_err(|error| cancel_ddl_job(active, DdlPlanError::from_mysql_error(error)))?;
             }
             {
                 let mut added = added.write();
@@ -386,7 +410,10 @@ pub(super) fn on_add_column(
         }
     };
     if next == SchemaState::PUBLIC {
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/onAddColumnStateWriteReorg", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/onAddColumnStateWriteReorg",
+            &mut (),
+        );
         // Go `LocateOffsetToMove` then `MoveColumnInfo`.
         let offset = usize::try_from(column.read().offset).unwrap_or(0);
         let destination = locate_offset_to_move(offset, &position, &info)?;
@@ -409,13 +436,17 @@ pub(super) fn on_add_column(
         return Ok(action_step(write));
     }
     if !tidb_metadef::is_mem_or_sys_db(&active.job.schema_name.to_string().go_to_lower()) {
-        append_schema_change_mutations(txn, active.job.id, &[(
+        append_schema_change_mutations(
+            txn,
+            active.job.id,
+            &[(
                 notifier_sub_job_id(&active.job),
                 SchemaChangeEvent::add_columns(
                     info.clone_like_go(),
                     vec![column.read().clone_like_go()],
                 ),
-            )])?;
+            )],
+        )?;
     }
     active.job.finish_table_job(
         JobState::DONE,
@@ -453,7 +484,8 @@ pub(super) fn rollingback_add_column(
         },
     );
     let database_id = active.job.schema_id;
-    let write = update_version_and_table_info(txn,
+    let write = update_version_and_table_info(
+        txn,
         active,
         database_id,
         &info,

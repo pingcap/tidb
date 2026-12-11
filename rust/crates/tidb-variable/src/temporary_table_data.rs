@@ -18,7 +18,9 @@
 
 use std::collections::HashMap;
 
-use tidb_kv::storage::{MemTableStorage, StagingHandle, StorageError, StorageIterator, TableStorage};
+use tidb_kv::storage::{
+    MemTableStorage, StagingHandle, StorageError, StorageIterator, TableStorage,
+};
 use tidb_kv::Key;
 
 /// The session's [`TemporaryTableData`] (Go `SessionVars.TemporaryTableData`),
@@ -133,7 +135,10 @@ mod tests {
         let stage = data.staging();
         data.set_table_key(1, key(b"t1_b"), vec![2]).unwrap();
         data.cleanup(stage);
-        assert!(matches!(data.get(&key(b"t1_b")), Err(StorageError::NotFound)));
+        assert!(matches!(
+            data.get(&key(b"t1_b")),
+            Err(StorageError::NotFound)
+        ));
         let stage = data.staging();
         data.set_table_key(1, key(b"t1_c"), vec![3]).unwrap();
         data.release(stage);

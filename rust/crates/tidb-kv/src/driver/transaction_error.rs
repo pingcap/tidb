@@ -48,7 +48,6 @@ pub struct WriteConflict {
     pub reason: String,
 }
 
-
 /// One string argument of a generated error after Go `errors.RedactErrorArg`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RedactArg {

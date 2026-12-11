@@ -8,8 +8,11 @@ use tidb_dxf_storage::SessionContext;
 use tidb_gocontext::{CancelFunc, Context};
 
 /// Go `Manager.createSessionManager` supplied by the store/session composition.
-pub type SessionManagerFactory =
-    Arc<dyn Fn(&Context, &str) -> Result<Arc<dyn SessionManager<dyn SessionContext>>, String> + Send + Sync>;
+pub type SessionManagerFactory = Arc<
+    dyn Fn(&Context, &str) -> Result<Arc<dyn SessionManager<dyn SessionContext>>, String>
+        + Send
+        + Sync,
+>;
 
 /// Go `Domain.crossKSSessMgr` and the worker joined by `Domain.Close`.
 pub(super) struct CrossKsRuntimes {

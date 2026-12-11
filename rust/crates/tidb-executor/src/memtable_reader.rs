@@ -21,17 +21,17 @@
 //! `Next`), so what they need of the viewing session is a [`ViewerState`]
 //! the session snapshots when a scan first asks for one of them.
 
-use tidb_driver_error::sql_exec_driver_error;
-use tidb_ddl::ddl_history::DdlJobHistoryStore;
-use tidb_kv::lock_waits::DataLockWaitsProvider;
-use tidb_sessmgr as process;
 use crate::StatsStmtCtx as _;
 use std::sync::Arc;
+use tidb_ddl::ddl_history::DdlJobHistoryStore;
+use tidb_driver_error::sql_exec_driver_error;
+use tidb_kv::lock_waits::DataLockWaitsProvider;
+use tidb_sessmgr as process;
 
-use tidb_datatype::{Datum, FieldType};
 use crate::mem_table_retrieval::{MemTableRead, MemTableRetriever};
-use crate::SessionExtendedInfoSchema;
 use crate::DriverError;
+use crate::SessionExtendedInfoSchema;
+use tidb_datatype::{Datum, FieldType};
 use tidb_hack::GoCaseCompare;
 
 use crate::infoschema_reader::SchemaVisibility;
@@ -49,11 +49,17 @@ pub struct TableSnapshot {
 /// the non-inspection mode. The session shares it with the internal sessions
 /// its restricted SQL runs on.
 #[derive(Debug, Default)]
-pub struct InspectionTableCache(std::sync::Mutex<Option<std::collections::HashMap<String, TableSnapshot>>>);
+pub struct InspectionTableCache(
+    std::sync::Mutex<Option<std::collections::HashMap<String, TableSnapshot>>>,
+);
 
 impl InspectionTableCache {
-    fn tables(&self) -> std::sync::MutexGuard<'_, Option<std::collections::HashMap<String, TableSnapshot>>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn tables(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<std::collections::HashMap<String, TableSnapshot>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// `sctx.GetSessionVars().InspectionTableCache = tables`.
@@ -63,8 +69,14 @@ impl InspectionTableCache {
 
     /// Go `MemTableReaderExec.isInspectionCacheableTable`.
     fn is_inspection_cacheable_table(tbl_name: &str) -> bool {
-        ["cluster_config", "cluster_info", "cluster_systeminfo", "cluster_load", "cluster_hardware"]
-            .contains(&tbl_name)
+        [
+            "cluster_config",
+            "cluster_info",
+            "cluster_systeminfo",
+            "cluster_load",
+            "cluster_hardware",
+        ]
+        .contains(&tbl_name)
     }
 
     /// Go `MemTableReaderExec.Next`'s rows: in inspection mode a cacheable
@@ -84,7 +96,10 @@ impl InspectionTableCache {
         let cached = found.unwrap_or_else(|| {
             let cached = match retrieve() {
                 Ok(rows) => TableSnapshot { rows, err: None },
-                Err(err) => TableSnapshot { rows: Vec::new(), err: Some(err) },
+                Err(err) => TableSnapshot {
+                    rows: Vec::new(),
+                    err: Some(err),
+                },
             };
             if let Some(cache) = &mut *self.tables() {
                 cache.insert(tbl, cached.clone());
@@ -143,16 +158,17 @@ pub struct ViewerState {
     /// The DDL job store a node installs (Go reads the store's meta).
     pub ddl_job_history_store: Option<Arc<dyn DdlJobHistoryStore>>,
     /// The analyze-job reader, absent for a session with no statistics.
-    pub analyze_status: Option<Arc<dyn tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider>>,
+    pub analyze_status:
+        Option<Arc<dyn tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider>>,
     pub data_lock_waits: Option<Arc<dyn DataLockWaitsProvider>>,
     /// The store client the TiFlash system tables query TiFlash through.
-    pub tiflash_system_table: Option<Arc<dyn tidb_kv::tiflash_system_table::TiFlashSystemTableClient>>,
+    pub tiflash_system_table:
+        Option<Arc<dyn tidb_kv::tiflash_system_table::TiFlashSystemTableClient>>,
     /// The cluster's discovery and diagnostics clients; absent for a session
     /// no server front end owns, which reads these tables as empty.
     pub cluster_topology: Option<Arc<tidb_domain::cluster_topology::ClusterTopology>>,
     pub cluster_config: Option<Arc<crate::cluster_config::ClusterConfigClient>>,
-    pub cluster_diagnostics:
-        Option<Arc<crate::cluster_diagnostics::ClusterDiagnosticsClient>>,
+    pub cluster_diagnostics: Option<Arc<crate::cluster_diagnostics::ClusterDiagnosticsClient>>,
     pub cluster_peer: Option<Arc<crate::cluster_peer::ClusterPeerClient>>,
     pub server_info_syncer: Option<Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer>>,
     /// Go `RequestVerification("", "", "", mysql.ConfigPriv)`.
@@ -230,9 +246,20 @@ impl ViewerState {
         zone: &tidb_datatype::SessionTimeZone,
         mem_tracker: Option<&std::sync::Arc<tidb_memory::Tracker>>,
         concurrency: usize,
-    ) -> Result<(Vec<Vec<Datum>>, Vec<String>, crate::slow_query::SlowQueryRuntimeStats), DriverError> {
+    ) -> Result<
+        (
+            Vec<Vec<Datum>>,
+            Vec<String>,
+            crate::slow_query::SlowQueryRuntimeStats,
+        ),
+        DriverError,
+    > {
         if !extractors.is_empty() && extractors.iter().all(|extractor| extractor.skip_request) {
-            return Ok((Vec::new(), Vec::new(), crate::slow_query::SlowQueryRuntimeStats::default()));
+            return Ok((
+                Vec::new(),
+                Vec::new(),
+                crate::slow_query::SlowQueryRuntimeStats::default(),
+            ));
         }
         let mut checker = crate::slow_query::SlowLogChecker {
             has_process_priv: self.has_process,
@@ -255,8 +282,8 @@ impl ViewerState {
                 .map(|range| (range.start_time, range.end_time))
                 .collect();
         }
-        let columns =
-            tidb_infoschema::infoschema_meta::table_schema("SLOW_QUERY").expect("SLOW_QUERY is registered");
+        let columns = tidb_infoschema::infoschema_meta::table_schema("SLOW_QUERY")
+            .expect("SLOW_QUERY is registered");
         let read = crate::slow_query::retrieve_slow_query_rows(
             &columns,
             &checker,
@@ -284,7 +311,9 @@ impl ViewerState {
     ) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), DriverError> {
         self.ddl_job_history_store
             .as_ref()
-            .ok_or_else(|| DriverError::unsupported("this session has no store to read DDL jobs from"))?
+            .ok_or_else(|| {
+                DriverError::unsupported("this session has no store to read DDL jobs from")
+            })?
             .ddl_jobs_with_filter(filter)
             .map_err(|message| DriverError::unsupported(message))
     }
@@ -441,12 +470,22 @@ impl MemTableRetriever for InstanceStateRetriever {
             // the statement's own InfoSchema (the snapshot schema under
             // `tidb_snapshot`, the transaction's otherwise).
             let filter = match &read.extractor {
-                Some(Extractor::InfoSchema(extractor)) => tidb_ddl::ddl_history::DdlJobsFilter::new(
-                    extractor.col_predicates.get("state"),
-                    extractor.col_predicates.get("db_name").cloned().unwrap_or_default(),
-                    extractor.col_predicates.get("table_name").cloned().unwrap_or_default(),
-                    extractor.min_job_id,
-                ),
+                Some(Extractor::InfoSchema(extractor)) => {
+                    tidb_ddl::ddl_history::DdlJobsFilter::new(
+                        extractor.col_predicates.get("state"),
+                        extractor
+                            .col_predicates
+                            .get("db_name")
+                            .cloned()
+                            .unwrap_or_default(),
+                        extractor
+                            .col_predicates
+                            .get("table_name")
+                            .cloned()
+                            .unwrap_or_default(),
+                        extractor.min_job_id,
+                    )
+                }
                 _ => tidb_ddl::ddl_history::DdlJobsFilter::default(),
             };
             let (running, history) = self.viewer.ddl_jobs_with_filter(&filter)?;
@@ -584,8 +623,14 @@ impl MemTableRetriever for InstanceStateRetriever {
         let columns = tidb_infoschema::infoschema_meta::table_schema(table).ok_or_else(|| {
             DriverError::unsupported("a statement summary table has no declared schema")
         })?;
-        self.viewer
-            .statement_summary_rows(table, &columns, &ctx.session_zone(), false, None, Vec::new())
+        self.viewer.statement_summary_rows(
+            table,
+            &columns,
+            &ctx.session_zone(),
+            false,
+            None,
+            Vec::new(),
+        )
     }
 }
 
@@ -637,7 +682,6 @@ pub fn exec_restricted_sql_with_options(
         .map(|(rows, _)| rows)
         .map_err(sql_exec_driver_error)
 }
-
 
 pub fn memory_usage_table_rows() -> Vec<Vec<tidb_datatype::Datum>> {
     use std::sync::atomic::Ordering;
@@ -712,32 +756,43 @@ pub fn statement_summary_rows(
                     .gen_with_stack_by_args(&["PROCESS".into()]),
             ));
         }
-        let full: Vec<Vec<tidb_datatype::Datum>> = if tidb_config::config_tree::config::get_global_config()
-            .instance
-            .stmt_summary_enable_persistent
-        {
-            tidb_stmtsummary::v2::stmtsummary::global_stmt_summary()
-                .map(|summary| summary.evicted())
-                .filter(|row| !row.is_empty())
-                .into_iter()
-                .collect()
-        } else {
-            tidb_stmtsummary::statement_summary::STMT_SUMMARY_BY_DIGEST_MAP.to_evicted_count_datum()
-        };
+        let full: Vec<Vec<tidb_datatype::Datum>> =
+            if tidb_config::config_tree::config::get_global_config()
+                .instance
+                .stmt_summary_enable_persistent
+            {
+                tidb_stmtsummary::v2::stmtsummary::global_stmt_summary()
+                    .map(|summary| summary.evicted())
+                    .filter(|row| !row.is_empty())
+                    .into_iter()
+                    .collect()
+            } else {
+                tidb_stmtsummary::statement_summary::STMT_SUMMARY_BY_DIGEST_MAP
+                    .to_evicted_count_datum()
+            };
         // The caller asks for `columns` (a pruned scan reads only some of the
         // table's); the evicted row is produced at full width.
         let schema = tidb_infoschema::infoschema_meta::table_schema("STATEMENTS_SUMMARY_EVICTED")
             .unwrap_or_default();
         let positions: Vec<usize> = columns
             .iter()
-            .filter_map(|(name, _)| schema.iter().position(|(have, _)| have.eq_ignore_ascii_case(name)))
+            .filter_map(|(name, _)| {
+                schema
+                    .iter()
+                    .position(|(have, _)| have.eq_ignore_ascii_case(name))
+            })
             .collect();
         if positions.len() != columns.len() || positions.len() == schema.len() {
             return Ok(full);
         }
         return Ok(full
             .into_iter()
-            .map(|row| positions.iter().map(|position| row[*position].clone()).collect())
+            .map(|row| {
+                positions
+                    .iter()
+                    .map(|position| row[*position].clone())
+                    .collect()
+            })
             .collect());
     }
 
@@ -892,8 +947,8 @@ pub fn set_data_for_client_errors_summary(
             append_scoped(&mut rows, &host, stats);
         }
     } else {
-        let login_username = login_user
-            .and_then(|identity| identity.split_once('@').map(|(user, _)| user));
+        let login_username =
+            login_user.and_then(|identity| identity.split_once('@').map(|(user, _)| user));
         for (user, stats) in infoschema::user_stats() {
             if !has_process && login_username.is_some_and(|login| login != user) {
                 continue;
@@ -903,8 +958,6 @@ pub fn set_data_for_client_errors_summary(
     }
     Ok(rows)
 }
-
-
 
 /// Go `ProcessInfo.ToRow` for each row: the columns of
 /// `information_schema.PROCESSLIST`.
@@ -917,8 +970,8 @@ pub fn format_process_rows(
             let txn_start = if row.cur_txn_start_ts == 0 {
                 String::new()
             } else {
-                let time = tidb_sessionexpr::get_time_from_ts(row.cur_txn_start_ts)
-                    .with_timezone(zone);
+                let time =
+                    tidb_sessionexpr::get_time_from_ts(row.cur_txn_start_ts).with_timezone(zone);
                 format!(
                     "{}({})",
                     time.format("%m-%d %H:%M:%S%.3f"),
@@ -955,10 +1008,18 @@ pub fn format_process_rows(
                     let millis = time.format("%3f").to_string();
                     let millis = millis.trim_end_matches('0');
                     let base = time.format("%Y-%m-%d %H:%M:%S").to_string();
-                    Datum::Bytes(if millis.is_empty() { base } else { format!("{base}.{millis}") }.into_bytes())
+                    Datum::Bytes(
+                        if millis.is_empty() {
+                            base
+                        } else {
+                            format!("{base}.{millis}")
+                        }
+                        .into_bytes(),
+                    )
                 }),
                 // MEM_WAIT_ARBITRATE_BYTES
-                row.mem_wait_arbitrate.map_or(Datum::Null, |(_, size)| Datum::Int(size)),
+                row.mem_wait_arbitrate
+                    .map_or(Datum::Null, |(_, size)| Datum::Int(size)),
                 Datum::Int(row.disk_bytes),
                 Datum::Bytes(txn_start.into_bytes()),
                 Datum::Bytes(row.resource_group.into_bytes()),
@@ -994,7 +1055,9 @@ pub fn peer_cluster_table_rows(
         return Ok((rows, Vec::new()));
     };
     let local_id = syncer.get_local_server_info().static_info.id;
-    let discovered = syncer.get_all_server_info().map_err(DriverError::unsupported)?;
+    let discovered = syncer
+        .get_all_server_info()
+        .map_err(DriverError::unsupported)?;
     if !discovered
         .values()
         .any(|server| server.static_info.id == local_id && !server.static_info.is_disable_rpc())

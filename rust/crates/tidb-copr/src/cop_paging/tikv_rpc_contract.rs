@@ -15,13 +15,13 @@
 //! Wire-ready unary TiKV request/response contract without a transport.
 
 use prost::Message;
-use tidb_proto::{
-    CoprocessorRequest, CoprocessorResponse, KvrpcContext, KvrpcPeer, KvrpcRegionEpoch,
-    KvrpcRequestOrigin, KvrpcResourceControlContext,
-};
 use tidb_kv::{
     endpoint_type, inject_source_stmt, map_replica_read_type, ClientReplicaReadType, EndpointType,
     TraceInfo,
+};
+use tidb_proto::{
+    CoprocessorRequest, CoprocessorResponse, KvrpcContext, KvrpcPeer, KvrpcRegionEpoch,
+    KvrpcRequestOrigin, KvrpcResourceControlContext,
 };
 
 use super::{CopReadTaskResponse, PreparedCopReadTask};
@@ -179,7 +179,9 @@ pub fn decode_tikv_unary_response(
 ) -> Result<CopReadTaskResponse, prost::DecodeError> {
     // Decoded from the transport's own buffer: the response `data` is a
     // slice of it (`bytes` field), not a copy.
-    Ok(classify_tikv_unary_response(CoprocessorResponse::decode(raw_response)?))
+    Ok(classify_tikv_unary_response(CoprocessorResponse::decode(
+        raw_response,
+    )?))
 }
 
 pub(crate) fn classify_tikv_unary_response(response: CoprocessorResponse) -> CopReadTaskResponse {

@@ -800,11 +800,7 @@ pub(crate) fn snapshot_command_timer(
     }
 }
 
-pub(crate) fn observe_snapshot_command(
-    command: &'static str,
-    internal: bool,
-    elapsed: Duration,
-) {
+pub(crate) fn observe_snapshot_command(command: &'static str, internal: bool, elapsed: Duration) {
     TIKV_TXN_CMD_DURATION
         .with_label_values(&[command, if internal { "internal" } else { "general" }])
         .observe(duration_to_sec(elapsed));
@@ -1297,9 +1293,7 @@ impl StoreRpcMetrics {
 
         self.send_request.observe(command, stale, internal, seconds);
         if source.is_empty() {
-            let m = self
-                .source_empty
-                .get_or_init(|| self.source_metrics(""));
+            let m = self.source_empty.get_or_init(|| self.source_metrics(""));
             m.observe(command, stale, internal, seconds);
         } else if source == "external_oltp" {
             let m = self

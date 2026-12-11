@@ -35,9 +35,9 @@
 //!   (`integration_test.go:1473-1483`).
 
 use super::*;
+use crate::column_resolver::{rewrite_expr_resolved, ColumnResolver};
 use crate::constant::Constant;
 use crate::expression::Expression;
-use crate::column_resolver::{rewrite_expr_resolved, ColumnResolver};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use tidb_ast::{QueryStmt, SelectField, Stmt};
@@ -56,7 +56,11 @@ struct LockSession {
 struct HeldLocks(std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>);
 
 impl tidb_expropt::AdvisoryLockContext for HeldLocks {
-    fn get_advisory_lock(&self, name: &str, _: i64) -> Result<(), tidb_expropt::GetAdvisoryLockError> {
+    fn get_advisory_lock(
+        &self,
+        name: &str,
+        _: i64,
+    ) -> Result<(), tidb_expropt::GetAdvisoryLockError> {
         self.0.lock().unwrap().insert(name.to_owned());
         Ok(())
     }
@@ -87,8 +91,9 @@ impl Columns for LockSession {
         key: tidb_exprctx::OptionalEvalPropKey,
     ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
         (key == tidb_exprctx::OptionalEvalPropKey::AdvisoryLock).then(|| {
-            std::sync::Arc::new(tidb_expropt::AdvisoryLockPropProvider::new(std::sync::Arc::new(self.held.clone())))
-                as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
+            std::sync::Arc::new(tidb_expropt::AdvisoryLockPropProvider::new(
+                std::sync::Arc::new(self.held.clone()),
+            )) as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
         })
     }
 }

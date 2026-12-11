@@ -63,10 +63,15 @@ pub fn acquire_task_runtime(
         let current_ks = se.store_keyspace();
         let sql_server = se.sql_server();
         if task_ks != current_ks {
-            let handle = sql_server.acquire_ks_runtime(task_ks, holder_id).map_err(StorageError::Other)?;
+            let handle = sql_server
+                .acquire_ks_runtime(task_ks, holder_id)
+                .map_err(StorageError::Other)?;
             let release_handle = Arc::clone(&handle);
             // Go `releaseTaskRuntime`: a keyspace runtime handle is released.
-            acquired = Some((handle.as_runtime(), Box::new(move || release_handle.release(false))));
+            acquired = Some((
+                handle.as_runtime(),
+                Box::new(move || release_handle.release(false)),
+            ));
             return Ok(());
         }
         acquired = Some((sql_server.get_runtime(), Box::new(|| {})));
@@ -85,7 +90,9 @@ pub fn check_task_runtime(runtime: &dyn Runtime<dyn SessionContext>, task_ks: &s
     if store_ks != task_ks {
         // shouldn't happen normally, but since keyspace mismatch might cause
         // correctness error, we check it at runtime too.
-        return Err(StorageError::Other(format!("store keyspace mismatch with task: {store_ks} vs {task_ks}")));
+        return Err(StorageError::Other(format!(
+            "store keyspace mismatch with task: {store_ks} vs {task_ks}"
+        )));
     }
     let task_mgr = TaskManager::new(runtime.sys_session_pool());
     task_mgr.with_new_session(&mut |se| {
@@ -182,11 +189,18 @@ mod tests {
 
     /// Go `newCheckTaskRuntimeSessionPool`: one session of the store's
     /// keyspace.
-    fn new_check_task_runtime_session_pool(keyspace: &str) -> Arc<dyn tidb_syssession::Pool<dyn SessionContext>> {
+    fn new_check_task_runtime_session_pool(
+        keyspace: &str,
+    ) -> Arc<dyn tidb_syssession::Pool<dyn SessionContext>> {
         let keyspace = keyspace.to_owned();
-        Arc::new(tidb_syssession::AdvancedSessionPool::<dyn SessionContext>::new(1, move || {
-            Ok(Arc::new(MockSession { keyspace: keyspace.clone(), server: None }) as Arc<dyn SessionContext>)
-        }))
+        Arc::new(
+            tidb_syssession::AdvancedSessionPool::<dyn SessionContext>::new(1, move || {
+                Ok(Arc::new(MockSession {
+                    keyspace: keyspace.clone(),
+                    server: None,
+                }) as Arc<dyn SessionContext>)
+            }),
+        )
     }
 
     /// Go `sqlsvrapimock.MockRuntime` (and `MockKSRuntimeHandle`).
@@ -196,13 +210,28 @@ mod tests {
         released: AtomicBool,
     }
 
-    fn mock_runtime(keyspace: &str, se_pool: Option<Arc<dyn tidb_syssession::Pool<dyn SessionContext>>>) -> Arc<MockRuntime> {
-        Arc::new(MockRuntime { keyspace: keyspace.to_owned(), se_pool, released: AtomicBool::new(false) })
+    fn mock_runtime(
+        keyspace: &str,
+        se_pool: Option<Arc<dyn tidb_syssession::Pool<dyn SessionContext>>>,
+    ) -> Arc<MockRuntime> {
+        Arc::new(MockRuntime {
+            keyspace: keyspace.to_owned(),
+            se_pool,
+            released: AtomicBool::new(false),
+        })
     }
 
     impl Runtime<dyn SessionContext> for MockRuntime {
-        fn alter_table_mode(&self,_ctx:&tidb_gocontext::Context,_target:&tidb_model::AlterTableModeTarget)->std::result::Result<(),String> {panic!("unexpected Go mock AlterTableMode call")}
-    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected Go mock Store call")}
+        fn alter_table_mode(
+            &self,
+            _ctx: &tidb_gocontext::Context,
+            _target: &tidb_model::AlterTableModeTarget,
+        ) -> std::result::Result<(), String> {
+            panic!("unexpected Go mock AlterTableMode call")
+        }
+        fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {
+            panic!("unexpected Go mock Store call")
+        }
         fn store_keyspace(&self) -> String {
             self.keyspace.clone()
         }
@@ -228,11 +257,12 @@ mod tests {
     }
 
     impl Server<dyn SessionContext> for MockServer {
-    fn get_ddl_owner_mgr(&self) -> Option<std::sync::Arc<dyn tidb_owner::Manager>> {
-        panic!("the test does not expect GetDDLOwnerMgr")
-    }
+        fn get_ddl_owner_mgr(&self) -> Option<std::sync::Arc<dyn tidb_owner::Manager>> {
+            panic!("the test does not expect GetDDLOwnerMgr")
+        }
         fn get_runtime(&self) -> Arc<dyn Runtime<dyn SessionContext>> {
-            Arc::clone(self.runtime.as_ref().expect("the test expects GetRuntime")) as Arc<dyn Runtime<dyn SessionContext>>
+            Arc::clone(self.runtime.as_ref().expect("the test expects GetRuntime"))
+                as Arc<dyn Runtime<dyn SessionContext>>
         }
         fn acquire_ks_runtime(
             &self,
@@ -256,7 +286,10 @@ mod tests {
     }
 
     impl SessionProvider for TaskSessionProvider {
-        fn with_new_session(&self, f: &mut dyn FnMut(&dyn SessionContext) -> Result<()>) -> Result<()> {
+        fn with_new_session(
+            &self,
+            f: &mut dyn FnMut(&dyn SessionContext) -> Result<()>,
+        ) -> Result<()> {
             if let Some(err) = &self.err {
                 return Err(err.clone());
             }
@@ -267,7 +300,10 @@ mod tests {
     /// Go `newTaskSessionProvider`.
     fn new_task_session_provider(server: Arc<MockServer>, current_ks: &str) -> TaskSessionProvider {
         TaskSessionProvider {
-            se: Some(MockSession { keyspace: current_ks.to_owned(), server: Some(server) }),
+            se: Some(MockSession {
+                keyspace: current_ks.to_owned(),
+                server: Some(server),
+            }),
             err: None,
         }
     }
@@ -281,34 +317,64 @@ mod tests {
     fn test_acquire_task_runtime() {
         // current keyspace uses server runtime
         let runtime = mock_runtime("task_ks", None);
-        let server = Arc::new(MockServer { runtime: Some(Arc::clone(&runtime)), acquired: Mutex::new(None) });
-        let (got_runtime, release_runtime) =
-            acquire_task_runtime(&new_task_session_provider(server, "task_ks"), "task_ks", "holder").unwrap();
+        let server = Arc::new(MockServer {
+            runtime: Some(Arc::clone(&runtime)),
+            acquired: Mutex::new(None),
+        });
+        let (got_runtime, release_runtime) = acquire_task_runtime(
+            &new_task_session_provider(server, "task_ks"),
+            "task_ks",
+            "holder",
+        )
+        .unwrap();
         assert!(same(&got_runtime, &runtime));
         release_runtime();
 
         // different keyspace acquires and releases handle
         let runtime_handle = mock_runtime("task_ks", None);
-        let server = Arc::new(MockServer { runtime: None, acquired: Mutex::new(Some(Ok(Arc::clone(&runtime_handle)))) });
-        let (got_runtime, release_runtime) =
-            acquire_task_runtime(&new_task_session_provider(server, "current_ks"), "task_ks", "holder").unwrap();
+        let server = Arc::new(MockServer {
+            runtime: None,
+            acquired: Mutex::new(Some(Ok(Arc::clone(&runtime_handle)))),
+        });
+        let (got_runtime, release_runtime) = acquire_task_runtime(
+            &new_task_session_provider(server, "current_ks"),
+            "task_ks",
+            "holder",
+        )
+        .unwrap();
         assert!(same(&got_runtime, &runtime_handle));
         release_runtime();
         assert!(runtime_handle.released.load(Ordering::SeqCst));
 
         // acquire error
-        let server =
-            Arc::new(MockServer { runtime: None, acquired: Mutex::new(Some(Err("ks runtime not found".to_owned()))) });
-        let error = acquire_task_runtime(&new_task_session_provider(server, "current_ks"), "task_ks", "holder")
-            .err()
-            .unwrap();
-        assert_eq!(error, StorageError::Other("ks runtime not found".to_owned()));
+        let server = Arc::new(MockServer {
+            runtime: None,
+            acquired: Mutex::new(Some(Err("ks runtime not found".to_owned()))),
+        });
+        let error = acquire_task_runtime(
+            &new_task_session_provider(server, "current_ks"),
+            "task_ks",
+            "holder",
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            error,
+            StorageError::Other("ks runtime not found".to_owned())
+        );
 
         // session error
         let session_err = StorageError::Other("session error".to_owned());
-        let error = acquire_task_runtime(&TaskSessionProvider { se: None, err: Some(session_err.clone()) }, "task_ks", "holder")
-            .err()
-            .unwrap();
+        let error = acquire_task_runtime(
+            &TaskSessionProvider {
+                se: None,
+                err: Some(session_err.clone()),
+            },
+            "task_ks",
+            "holder",
+        )
+        .err()
+        .unwrap();
         assert_eq!(error, session_err);
     }
 
@@ -316,17 +382,33 @@ mod tests {
     #[test]
     fn test_check_task_runtime() {
         // valid runtime
-        let runtime = mock_runtime("task_ks", Some(new_check_task_runtime_session_pool("task_ks")));
+        let runtime = mock_runtime(
+            "task_ks",
+            Some(new_check_task_runtime_session_pool("task_ks")),
+        );
         check_task_runtime(runtime.as_ref(), "task_ks").unwrap();
 
         // store keyspace mismatch
         let runtime = mock_runtime("store_ks", None);
         let error = check_task_runtime(runtime.as_ref(), "task_ks").unwrap_err();
-        assert!(error.to_string().contains("store keyspace mismatch with task: store_ks vs task_ks"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("store keyspace mismatch with task: store_ks vs task_ks"),
+            "{error}"
+        );
 
         // session keyspace mismatch
-        let runtime = mock_runtime("task_ks", Some(new_check_task_runtime_session_pool("session_ks")));
+        let runtime = mock_runtime(
+            "task_ks",
+            Some(new_check_task_runtime_session_pool("session_ks")),
+        );
         let error = check_task_runtime(runtime.as_ref(), "task_ks").unwrap_err();
-        assert!(error.to_string().contains("invalid task runtime with mismatched keyspace: task_ks vs session_ks"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid task runtime with mismatched keyspace: task_ks vs session_ks"),
+            "{error}"
+        );
     }
 }

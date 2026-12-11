@@ -7,8 +7,12 @@ use tidb_session::Session;
 use crate::support::integer_rows as rows;
 
 fn setup(session: &mut Session) {
-    session.run("create table t (a int primary key, b int)").unwrap();
-    session.run("insert into t values (1, 1), (2, 2), (3, 3)").unwrap();
+    session
+        .run("create table t (a int primary key, b int)")
+        .unwrap();
+    session
+        .run("insert into t values (1, 1), (2, 2), (3, 3)")
+        .unwrap();
 }
 
 #[test]
@@ -21,5 +25,8 @@ fn case_driven_update_sets_each_row() {
         .unwrap();
 
     // Row 2's branch returns its own value: unchanged. Rows 1 and 3 update.
-    assert_eq!(rows(&mut session, "select a, b from t order by a"), "1|100;2|2;3|300");
+    assert_eq!(
+        rows(&mut session, "select a, b from t order by a"),
+        "1|100;2|2;3|300"
+    );
 }

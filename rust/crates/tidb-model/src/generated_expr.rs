@@ -300,11 +300,9 @@ mod tests {
         for sql in ["1", "b", "A + a", "B + a + b"] {
             assert!(simple_resolve_name(parse_expression(sql).unwrap(), &table).is_ok());
         }
-        assert!(
-            std::panic::catch_unwind(|| {
-                simple_resolve_name(parse_expression("a + absent").unwrap(), &table)
-            })
-            .is_err()
-        );
+        assert!(std::panic::catch_unwind(|| {
+            simple_resolve_name(parse_expression("a + absent").unwrap(), &table)
+        })
+        .is_err());
     }
 }

@@ -40,7 +40,10 @@ impl SetConfigExec {
     /// Go `executorBuilder.buildSetConfig`.
     #[must_use]
     pub fn new(p: SetConfig) -> Self {
-        Self { p, json_body: String::new() }
+        Self {
+            p,
+            json_body: String::new(),
+        }
     }
 
     /// Go `SetConfigExec.Open`.
@@ -50,16 +53,23 @@ impl SetConfigExec {
     pub fn open(&mut self, ctx: &dyn tidb_exprctx::context::Columns) -> Result<(), DriverError> {
         if !self.p.tp.is_empty() {
             self.p.tp = self.p.tp.to_lowercase();
-            if !matches!(self.p.tp.as_str(), "tikv" | "tidb" | "pd" | "tiflash" | "tso" | "scheduling") {
+            if !matches!(
+                self.p.tp.as_str(),
+                "tikv" | "tidb" | "pd" | "tiflash" | "tso" | "scheduling"
+            ) {
                 return Err(errorf(format!("unknown type {}", self.p.tp)));
             }
             if self.p.tp == "tidb" {
                 return Err(errorf(
-                    "TiDB doesn't support to change configs online, please use SQL variables".to_owned(),
+                    "TiDB doesn't support to change configs online, please use SQL variables"
+                        .to_owned(),
                 ));
             }
             if self.p.tp == "tso" || self.p.tp == "scheduling" {
-                return Err(errorf(format!("{} doesn't support to change configs online", self.p.tp)));
+                return Err(errorf(format!(
+                    "{} doesn't support to change configs online",
+                    self.p.tp
+                )));
             }
         }
         if !self.p.instance.is_empty() {
@@ -102,7 +112,10 @@ impl SetConfigExec {
             .filter(|server| self.p.instance.is_empty() || server.address == self.p.instance)
             .collect();
         if !self.p.instance.is_empty() && servers_info.is_empty() {
-            return Err(errorf(format!("instance {} is not found in this cluster", self.p.instance)));
+            return Err(errorf(format!(
+                "instance {} is not found in this cluster",
+                self.p.instance
+            )));
         }
         for server_info in &servers_info {
             let url = match server_info.server_type.as_str() {
@@ -110,7 +123,8 @@ impl SetConfigExec {
                 "tikv" | "tiflash" => format!("{scheme}://{}/config", server_info.status_address),
                 "tidb" => {
                     return Err(errorf(
-                        "TiDB doesn't support to change configs online, please use SQL variables".to_owned(),
+                        "TiDB doesn't support to change configs online, please use SQL variables"
+                            .to_owned(),
                     ))
                 }
                 other => return Err(errorf(format!("Unknown server type {other}"))),
@@ -171,7 +185,10 @@ pub fn convert_config_item_2_json(
         .cloned()
         .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Null));
     let eval_type = field_type.eval_type();
-    if !matches!(eval_type, EvalType::String | EvalType::Int | EvalType::Real | EvalType::Decimal) {
+    if !matches!(
+        eval_type,
+        EvalType::String | EvalType::Int | EvalType::Real | EvalType::Decimal
+    ) {
         return Err(errorf("unsupported config value type".to_owned()));
     }
     let value = val
@@ -180,7 +197,9 @@ pub fn convert_config_item_2_json(
     let text = match (&value, eval_type) {
         (Datum::Null, _) => return Err(errorf("can't set config to null".to_owned())),
         (_, EvalType::String) => tidb_go_strconv::quote_bytes(
-            &value.to_bytes().map_err(|error| errorf(error.to_string()))?,
+            &value
+                .to_bytes()
+                .map_err(|error| errorf(error.to_string()))?,
         ),
         (_, EvalType::Int) => {
             let i = value.get_int64();
@@ -213,17 +232,54 @@ mod tests {
         let d = tidb_datatype::Decimal::from_f64(123.456).unwrap();
         let mut ty_bool = FieldType::new(FieldTypeCode::Tiny);
         ty_bool.add_flags(tidb_datatype::FieldTypeFlags::IS_BOOLEAN);
-        let constant = |value: Datum, ret_type: FieldType| Expression::Constant(Constant::new(value, ret_type));
+        let constant = |value: Datum, ret_type: FieldType| {
+            Expression::Constant(Constant::new(value, ret_type))
+        };
         let cases: Vec<(Expression, &str, bool)> = vec![
-            (constant(Datum::Int(1), ty_bool.clone()), r#"{"k":true}"#, true),
-            (constant(Datum::Int(0), ty_bool.clone()), r#"{"k":false}"#, true),
-            (constant(Datum::Int(2333), FieldType::new(FieldTypeCode::Long)), r#"{"k":2333}"#, true),
-            (constant(Datum::Real(23.33), FieldType::new(FieldTypeCode::Double)), r#"{"k":23.33}"#, true),
-            (constant(Datum::new_string_datum("abcd"), FieldType::new(FieldTypeCode::String)), r#"{"k":"abcd"}"#, true),
-            (constant(Datum::Decimal(d), FieldType::new(FieldTypeCode::NewDecimal)), r#"{"k":123.456}"#, true),
-            (constant(Datum::Null, FieldType::new(FieldTypeCode::LongLong)), "", false),
+            (
+                constant(Datum::Int(1), ty_bool.clone()),
+                r#"{"k":true}"#,
+                true,
+            ),
+            (
+                constant(Datum::Int(0), ty_bool.clone()),
+                r#"{"k":false}"#,
+                true,
+            ),
+            (
+                constant(Datum::Int(2333), FieldType::new(FieldTypeCode::Long)),
+                r#"{"k":2333}"#,
+                true,
+            ),
+            (
+                constant(Datum::Real(23.33), FieldType::new(FieldTypeCode::Double)),
+                r#"{"k":23.33}"#,
+                true,
+            ),
+            (
+                constant(
+                    Datum::new_string_datum("abcd"),
+                    FieldType::new(FieldTypeCode::String),
+                ),
+                r#"{"k":"abcd"}"#,
+                true,
+            ),
+            (
+                constant(Datum::Decimal(d), FieldType::new(FieldTypeCode::NewDecimal)),
+                r#"{"k":123.456}"#,
+                true,
+            ),
+            (
+                constant(Datum::Null, FieldType::new(FieldTypeCode::LongLong)),
+                "",
+                false,
+            ),
             // unsupported type
-            (constant(Datum::Null, FieldType::new(FieldTypeCode::Json)), "", false),
+            (
+                constant(Datum::Null, FieldType::new(FieldTypeCode::Json)),
+                "",
+                false,
+            ),
             (
                 constant(
                     Datum::new_string_datum(r#"["no","no","lz4","lz4","lz4","zstd","zstd"]"#),

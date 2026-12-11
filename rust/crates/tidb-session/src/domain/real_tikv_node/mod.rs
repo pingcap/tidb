@@ -19,19 +19,19 @@ use std::time::Duration;
 
 use crate::GlobalSysvars;
 
-use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadError, Syncer, InfoCache};
 use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadError, InfoCache, Syncer};
 use tidb_infoschema_issyncer::real_tikv_catalog::reload;
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_pd_client::{EtcdClient, EtcdWatcher, PRIVILEGE_UPDATE_KEY, SYSVAR_UPDATE_KEY};
 use tidb_stats_handle::bootstrap::InitialStatsLoad;
 use tidb_stats_handle_syncload::stats_watch::{
     AsyncStatsLoader, SharedStats, StatsReloadError, StatsReloadReadResult, StatsReloader,
 };
-use tidb_pd_client::{EtcdClient, EtcdWatcher, PRIVILEGE_UPDATE_KEY, SYSVAR_UPDATE_KEY};
+use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 use tidb_store_driver_txn::transaction::StoreClient;
 
-use tidb_domain_core::cluster_privileges::PrivilegeReloader;
 use crate::domain::configured_user_store::ConfiguredUserStore;
+use tidb_domain_core::cluster_privileges::PrivilegeReloader;
 use tidb_domain_core::node_config::NodeConfig;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
@@ -82,7 +82,9 @@ pub fn node_accounts(config: &NodeConfig, global_vars: GlobalSysvars) -> Arc<Con
     let users = if config.skip_grant_table {
         ConfiguredUserStore::empty_for_skip_grant_table()
     } else {
-        ConfiguredUserStore::from_accounts(tidb_privilege::PrivilegeRegistry::bootstrapped_from(Vec::new()))
+        ConfiguredUserStore::from_accounts(tidb_privilege::PrivilegeRegistry::bootstrapped_from(
+            Vec::new(),
+        ))
     };
     let users = apply_account_policies(config, users.with_global_vars(global_vars));
     // The start timestamp pins before any listener starts, as Go's does.
@@ -167,7 +169,11 @@ where
     let store = crate::bootstrap::TxnUpgradeStore::new(opener, PRODUCTION_CONTROL_PLANE_TIMEOUT);
     let initialized = if start_mode == tidb_ddl::StartMode::Br {
         // Go `InitMDLVariableForBR`: BR must not enable MDL on its behalf.
-        crate::upgrade_run::init_mdl_variable(&store, crate::upgrade_run::MdlInitPolicy::KeepDisabledOnNull).map(drop)
+        crate::upgrade_run::init_mdl_variable(
+            &store,
+            crate::upgrade_run::MdlInitPolicy::KeepDisabledOnNull,
+        )
+        .map(drop)
     } else {
         crate::upgrade_run::init_mdl_for_bootstrap(&store, start_mode).map(drop)
     };
@@ -177,9 +183,12 @@ where
         )))
     })?;
     let mut skip_init_global_var_from_system_db = false;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/skipInitGlobalVarFromSystemDB", |val| {
-        skip_init_global_var_from_system_db = val.bool();
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/session/skipInitGlobalVarFromSystemDB",
+        |val| {
+            skip_init_global_var_from_system_db = val.bool();
+        },
+    );
     if !skip_init_global_var_from_system_db {
         init_global_var_from_system_db(opener)?;
     }
@@ -208,7 +217,9 @@ where
         PRODUCTION_CONTROL_PLANE_TIMEOUT,
     )
     .map_err(engine)?;
-    let domain = pool.store_domain().ok_or_else(|| engine("the global variable domain was not built".to_owned()))?;
+    let domain = pool
+        .store_domain()
+        .ok_or_else(|| engine("the global variable domain was not built".to_owned()))?;
     let loaded = crate::domain::cluster_session_node::load_global_vars_from_system_db(&domain);
     // Go `defer dom.Close()`.
     domain.close();
@@ -373,12 +384,10 @@ impl std::error::Error for RunConfiguredNodeError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_domain_core::node_config::NodeOptions;
     use crate::domain::secure_transport::TransportKind;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
-    
-    
+    use tidb_domain_core::node_config::NodeOptions;
 
     #[test]
     fn configured_account_policy_makes_skip_grant_table_a_real_login_authority() {
@@ -428,8 +437,11 @@ mod tests {
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         let timeout = Duration::from_secs(5);
         let set = |value: Option<bool>| {
-            let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(&opener, timeout);
-            let context = tidb_kv::RunInNewTxnContext { request_source: None };
+            let mut storage =
+                tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(&opener, timeout);
+            let context = tidb_kv::RunInNewTxnContext {
+                request_source: None,
+            };
             tidb_kv::run_in_new_txn(&context, &mut storage, true, |transaction| {
                 let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
                 if let Some(value) = value {

@@ -38,7 +38,11 @@ fn compare_col2_len_orders_by_size_then_dominance() {
     // dominates: every probed entry of the smaller map is no longer than its
     // counterpart (-1 outranks the concrete 10).
     let result = compare_col2_len(
-        &col2len(&[(1, UNSPECIFIED_LENGTH), (2, UNSPECIFIED_LENGTH), (3, UNSPECIFIED_LENGTH)]),
+        &col2len(&[
+            (1, UNSPECIFIED_LENGTH),
+            (2, UNSPECIFIED_LENGTH),
+            (3, UNSPECIFIED_LENGTH),
+        ]),
         &col2len(&[(1, UNSPECIFIED_LENGTH), (2, 10)]),
     );
     assert_eq!(result, (1, true));

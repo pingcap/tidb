@@ -43,8 +43,8 @@ mod json_envelope;
 mod stringify;
 
 pub use stringify::{
-    datums_to_bytes, datums_to_string, datums_to_str_no_err, datums_to_str_no_err_smart, is_printable,
-    unwrap_from_single_quotes, unwrap_from_single_quotes_ref, wrap_in_single_quotes,
+    datums_to_bytes, datums_to_str_no_err, datums_to_str_no_err_smart, datums_to_string,
+    is_printable, unwrap_from_single_quotes, unwrap_from_single_quotes_ref, wrap_in_single_quotes,
 };
 
 /// Go TiDB's complete datum-kind domain.
@@ -1010,9 +1010,9 @@ pub fn estimated_mem_usage(array: &[Datum], num_of_rows: usize) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        clone_row, datums_contain_null, datums_to_string, datums_to_str_no_err,
-        datums_to_str_no_err_smart, estimated_mem_usage, is_printable, sort_datums, Datum,
-        DatumKind, StringDatum,
+        clone_row, datums_contain_null, datums_to_str_no_err, datums_to_str_no_err_smart,
+        datums_to_string, estimated_mem_usage, is_printable, sort_datums, Datum, DatumKind,
+        StringDatum,
     };
     use crate::{
         parse_datetime, parse_enum_value, BinaryJSON, BinaryLiteral, Charset, Collation,
@@ -1046,7 +1046,10 @@ mod tests {
             let bytes: Vec<_> = (0..len).map(|i| (0xff ^ i) as u8).collect();
             let datum = StringDatum::from_slice(&bytes, Collation::Utf8Mb4Bin);
             assert_eq!(datum.collation(), Collation::Utf8Mb4Bin);
-            assert_eq!(datum, StringDatum::new(bytes.clone(), Collation::Utf8Mb4Bin));
+            assert_eq!(
+                datum,
+                StringDatum::new(bytes.clone(), Collation::Utf8Mb4Bin)
+            );
             assert_eq!(datum.clone().into_bytes(), bytes);
         }
     }
@@ -1321,7 +1324,8 @@ mod tests {
             Datum::new_enum(enum_value, Collation::Binary),
         ];
         // Go's sizes on 64-bit: a 72-byte Datum and a 40-byte MyDecimal.
-        let bytes_consumed = 10 * (row.len() as i64 * 72 + 40 + bytes.len() as i64 * 2 + "a".len() as i64);
+        let bytes_consumed =
+            10 * (row.len() as i64 * 72 + 40 + bytes.len() as i64 * 2 + "a".len() as i64);
         assert_eq!(bytes_consumed, 5_530);
         assert_eq!(estimated_mem_usage(&row, 10), bytes_consumed);
         assert_eq!(estimated_mem_usage(&row, 0), 0);
@@ -1336,8 +1340,14 @@ mod tests {
         assert_eq!(Datum::UInt(7).string(), "KindUint64 7");
         assert_eq!(Datum::Real(1e21).string(), "KindFloat64 1e+21");
         assert_eq!(Datum::Real(0.5).string(), "KindFloat64 0.5");
-        assert_eq!(Datum::new_string_datum("a\"b\n").string(), "KindString a\\\"b\\n");
-        assert_eq!(Datum::new_bytes_datum(b"\xff\x01".to_vec()).string(), "KindBytes \\xff\\x01");
+        assert_eq!(
+            Datum::new_string_datum("a\"b\n").string(),
+            "KindString a\\\"b\\n"
+        );
+        assert_eq!(
+            Datum::new_bytes_datum(b"\xff\x01".to_vec()).string(),
+            "KindBytes \\xff\\x01"
+        );
     }
 
     #[test]

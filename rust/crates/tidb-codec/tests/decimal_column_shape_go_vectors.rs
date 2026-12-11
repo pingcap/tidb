@@ -26,10 +26,8 @@
 use std::collections::BTreeMap;
 
 use tidb_codec::{encode_key, encode_value};
+use tidb_datatype::{Datum, Decimal, FieldType, FieldTypeCode, SessionTimeZone};
 use tidb_rowcodec::{decode_row_to_map, encode_row, ColumnInfo};
-use tidb_datatype::{
-    Datum, Decimal, FieldType, FieldTypeCode, SessionTimeZone,
-};
 
 const FIXTURE: &str =
     include_str!("../../../difftests/transaction-tests/fixtures/decimal_column_rows.hex");
@@ -51,7 +49,10 @@ fn declared_decimal_column_row_is_go_byte_exact() {
     assert_eq!(encoded, fixture("row_decimal_10_4_11_99"));
     // `07 00` value offset: a 7-byte payload, `0a 04` header plus five bytes of
     // `WriteBin(10, 4)`. The natural shape would have written four.
-    assert_eq!(&encoded[encoded.len() - 7..], &[0x0a, 0x04, 0x80, 0x00, 0x0b, 0x26, 0xac]);
+    assert_eq!(
+        &encoded[encoded.len() - 7..],
+        &[0x0a, 0x04, 0x80, 0x00, 0x0b, 0x26, 0xac]
+    );
 
     assert_eq!(decode(&encoded, &[decimal_column(1, 10, 4)]), ["11.9900"]);
 }
@@ -91,10 +92,7 @@ fn mixed_declared_and_natural_decimal_row_is_go_byte_exact() {
 #[test]
 fn wide_negative_declared_decimal_row_is_go_byte_exact() {
     let value = column_value("-0.5", 20, 10);
-    assert_eq!(
-        encode(&[1], &[value]),
-        fixture("row_decimal_20_10_neg_0_5")
-    );
+    assert_eq!(encode(&[1], &[value]), fixture("row_decimal_20_10_neg_0_5"));
 }
 
 /// Index keys and old-format row values take the declared shape too.

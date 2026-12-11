@@ -106,9 +106,7 @@ pub fn encode_uvarint(buffer: &mut Vec<u8>, mut value: u64) {
 pub fn decode_uvarint(input: &[u8]) -> Result<(&[u8], u64), CodecError> {
     let (remain, value) = match input {
         [a @ 0..=0x7f, rest @ ..] => (rest, u64::from(*a)),
-        [a, b @ 0..=0x7f, rest @ ..] => {
-            (rest, u64::from(a & 0x7f) | (u64::from(*b) << 7))
-        }
+        [a, b @ 0..=0x7f, rest @ ..] => (rest, u64::from(a & 0x7f) | (u64::from(*b) << 7)),
         [a, b, c @ 0..=0x7f, rest @ ..] => (
             rest,
             u64::from(a & 0x7f) | (u64::from(b & 0x7f) << 7) | (u64::from(*c) << 14),

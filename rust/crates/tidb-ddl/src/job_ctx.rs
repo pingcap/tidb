@@ -110,7 +110,9 @@ impl ReorgContext {
 
     /// Go `ReorgContext.getResourceGroupTaggerForTopSQL`: the tag the job's
     /// requests carry, its SQL digest, while Top SQL is on.
-    fn get_resource_group_tagger_for_top_sql(&self) -> Option<tidb_kv::StatementResourceGroupTagger> {
+    fn get_resource_group_tagger_for_top_sql(
+        &self,
+    ) -> Option<tidb_kv::StatementResourceGroupTagger> {
         if !tidb_topsql_state::top_sql_enabled() {
             return None;
         }
@@ -229,13 +231,22 @@ mod tests {
     /// first step fixes it.
     #[test]
     fn a_jobs_request_source_names_its_backfill() {
-        assert_eq!(set_ddl_source_for_diagnosis(9_100, ActionType::ACTION_ADD_INDEX), "ddl_add_index");
-        assert_eq!(set_ddl_source_for_diagnosis(9_100, ActionType::ACTION_CREATE_TABLE), "ddl_add_index");
+        assert_eq!(
+            set_ddl_source_for_diagnosis(9_100, ActionType::ACTION_ADD_INDEX),
+            "ddl_add_index"
+        );
+        assert_eq!(
+            set_ddl_source_for_diagnosis(9_100, ActionType::ACTION_CREATE_TABLE),
+            "ddl_add_index"
+        );
         assert_eq!(
             set_ddl_source_for_diagnosis(9_101, ActionType::ACTION_REORGANIZE_PARTITION),
             "ddl_reorganize_partition"
         );
-        assert_eq!(set_ddl_source_for_diagnosis(9_102, ActionType::ACTION_CREATE_TABLE), "ddl");
+        assert_eq!(
+            set_ddl_source_for_diagnosis(9_102, ActionType::ACTION_CREATE_TABLE),
+            "ddl"
+        );
         // Go `WithInternalSourceAndTaskType(ctx, ddlJobSourceType(),
         // ExplicitTypeDDL)` for the job's backfill.
         assert_eq!(
@@ -274,7 +285,10 @@ mod tests {
             assert_eq!(labelled_digest(), None);
 
             tidb_topsql_state::enable_top_sql();
-            assert!(get_resource_group_tagger_for_top_sql(job_id).is_none(), "no digest yet");
+            assert!(
+                get_resource_group_tagger_for_top_sql(job_id).is_none(),
+                "no digest yet"
+            );
             attach_top_profiling_info(job_id, "ALTER TABLE t ADD INDEX i (a)");
             let (_, add_index) = tidb_parser::normalize_digest("ALTER TABLE t ADD INDEX i (a)");
             assert_eq!(labelled_digest().as_deref(), Some(add_index.as_str()));
@@ -368,9 +382,15 @@ impl SchemaVersionManager {
             return;
         }
         let start = Instant::now();
-        let mut held = self.schema_version_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self
+            .schema_version_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         while held.is_some() {
-            held = self.unlocked.wait(held).unwrap_or_else(PoisonError::into_inner);
+            held = self
+                .unlocked
+                .wait(held)
+                .unwrap_or_else(PoisonError::into_inner);
         }
         tidb_metrics::ddl::DDL_WORKER_OPERATION_DURATION
             .with_label_values(&["lock_schema_ver", "*", "*"])
@@ -386,7 +406,10 @@ impl SchemaVersionManager {
             return;
         }
         self.lock_owner.store(0, Ordering::SeqCst);
-        let mut held = self.schema_version_mu.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self
+            .schema_version_mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(lock_start) = held.take() {
             tidb_metrics::ddl::DDL_WORKER_OPERATION_DURATION
                 .with_label_values(&["lock_ver_duration", "*", "*"])
@@ -420,7 +443,9 @@ mod schema_version_manager_tests {
             _: &tidb_gocontext::Context,
             _: &str,
             _: bool,
-            _: &mut dyn FnMut(&mut dyn tidb_meta::transaction::MetaTransaction) -> Result<(), tidb_meta::MetaError>,
+            _: &mut dyn FnMut(
+                &mut dyn tidb_meta::transaction::MetaTransaction,
+            ) -> Result<(), tidb_meta::MetaError>,
         ) -> Result<(), String> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -432,7 +457,9 @@ mod schema_version_manager_tests {
     /// multi-schema change), and an unlock by a non-holder does nothing.
     #[test]
     fn one_job_holds_the_schema_version_until_it_unlocks() {
-        let manager = Arc::new(SchemaVersionManager::new(Arc::new(CounterStore(AtomicI64::new(0)))));
+        let manager = Arc::new(SchemaVersionManager::new(Arc::new(CounterStore(
+            AtomicI64::new(0),
+        ))));
         manager.lock_schema_version(1);
         manager.lock_schema_version(1);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -444,11 +471,18 @@ mod schema_version_manager_tests {
                 manager.unlock_schema_version(2);
             }
         });
-        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "job 2 must wait for job 1");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "job 2 must wait for job 1"
+        );
         manager.unlock_schema_version(2);
-        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "only the holder unlocks");
+        assert!(
+            rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "only the holder unlocks"
+        );
         manager.unlock_schema_version(1);
-        rx.recv_timeout(Duration::from_secs(10)).expect("job 2 takes the lock after job 1");
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("job 2 takes the lock after job 1");
         waiter.join().unwrap();
     }
 }

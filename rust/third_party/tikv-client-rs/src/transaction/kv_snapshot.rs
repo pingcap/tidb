@@ -107,7 +107,8 @@ impl SnapshotCache {
         {
             return None;
         }
-        self.hit_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.hit_cnt
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(value.as_ref().map(|value| {
             let mut value = value.clone();
             if !return_commit_ts {
@@ -148,7 +149,9 @@ impl SnapshotCache {
         if let Some(old) = self.cached.get(&key) {
             self.cached_size -= old
                 .as_ref()
-                .map_or(std::mem::size_of::<ValueEntry>() as i64, |value| value.size() as i64);
+                .map_or(std::mem::size_of::<ValueEntry>() as i64, |value| {
+                    value.size() as i64
+                });
         }
         self.cached.insert(key, value);
     }
@@ -181,7 +184,9 @@ impl SnapshotCache {
             if let Some(value) = self.cached.remove(&key) {
                 self.cached_size -= value
                     .as_ref()
-                    .map_or(std::mem::size_of::<ValueEntry>() as i64, |value| value.size() as i64);
+                    .map_or(std::mem::size_of::<ValueEntry>() as i64, |value| {
+                        value.size() as i64
+                    });
             }
         }
     }
@@ -258,7 +263,10 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     /// version, from the snapshot's cache or else read from TiKV, resolving
     /// the locks the read meets. A read at `u64::MAX` is never cached.
     pub async fn get(&self, key: impl Into<Key>) -> Result<Option<Value>> {
-        Ok(self.get_with_options(key, &[]).await?.map(|entry| entry.value))
+        Ok(self
+            .get_with_options(key, &[])
+            .await?
+            .map(|entry| entry.value))
     }
 
     /// client-go `KVSnapshot.Get` with `GetOption`s: with
@@ -327,11 +335,15 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     }
 
     fn read_mu(&self) -> std::sync::RwLockReadGuard<'_, KvSnapshotMu> {
-        self.mu.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.mu
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn write_mu(&self) -> std::sync::RwLockWriteGuard<'_, KvSnapshotMu> {
-        self.mu.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.mu
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn point_get(&self, mu: &KvSnapshotMu) -> PointGet<PdC> {
@@ -511,7 +523,10 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
         self.batch_get_request_in(&self.read_mu())
     }
 
-    fn batch_get_request_in(&self, mu: &KvSnapshotMu) -> crate::transaction::transaction::BatchGet<PdC> {
+    fn batch_get_request_in(
+        &self,
+        mu: &KvSnapshotMu,
+    ) -> crate::transaction::transaction::BatchGet<PdC> {
         crate::transaction::transaction::BatchGet {
             settings: self.read_settings(mu),
             replica_read_adjuster: mu.replica_read_adjuster.clone(),
@@ -636,7 +651,10 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
 
     /// client-go `KVSnapshot.SnapCacheHitCount`.
     pub fn snap_cache_hit_count(&self) -> i64 {
-        self.read_mu().cache.hit_cnt.load(std::sync::atomic::Ordering::Relaxed)
+        self.read_mu()
+            .cache
+            .hit_cnt
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The existing value the snapshot already read for the physical `key`,
@@ -674,9 +692,10 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     /// client-go `KVSnapshot.CleanCache`, logical keys.
     pub fn clean_cache(&self, keys: impl IntoIterator<Item = Key>) {
         let keyspace = self.keyspace;
-        self.write_mu()
-            .cache
-            .clean(keys.into_iter().map(|key| key.encode_keyspace(keyspace, KeyMode::Txn)));
+        self.write_mu().cache.clean(
+            keys.into_iter()
+                .map(|key| key.encode_keyspace(keyspace, KeyMode::Txn)),
+        );
     }
 
     /// client-go `KVSnapshot.SnapCache`: a copy, logical keys, a cached miss
@@ -688,7 +707,10 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             .cached
             .iter()
             .map(|(key, value)| {
-                (key.clone().truncate_keyspace(keyspace), value.clone().unwrap_or_default())
+                (
+                    key.clone().truncate_keyspace(keyspace),
+                    value.clone().unwrap_or_default(),
+                )
             })
             .collect()
     }
@@ -1086,13 +1108,19 @@ mod tests {
             &[present.clone(), missing.clone()],
             &BTreeMap::from([(present.clone(), ValueEntry::new(b"first".to_vec(), 41))]),
         );
-        assert_eq!(cache.cached[&present], Some(ValueEntry::new(b"first".to_vec(), 41)));
+        assert_eq!(
+            cache.cached[&present],
+            Some(ValueEntry::new(b"first".to_vec(), 41))
+        );
         assert_eq!(cache.cached[&missing], None);
         cache.update(
             std::slice::from_ref(&present),
             &BTreeMap::from([(present.clone(), ValueEntry::new(b"second".to_vec(), 42))]),
         );
-        assert_eq!(cache.cached[&present], Some(ValueEntry::new(b"second".to_vec(), 42)));
+        assert_eq!(
+            cache.cached[&present],
+            Some(ValueEntry::new(b"second".to_vec(), 42))
+        );
         cache.clean([present.clone()]);
         assert_eq!(cache.cached, BTreeMap::from([(missing.clone(), None)]));
 
@@ -1112,7 +1140,10 @@ mod tests {
             &BTreeMap::from([(current.clone(), current_value.clone())]),
             current_size + 1,
         );
-        assert_eq!(cache.cached, BTreeMap::from([(current, Some(current_value))]));
+        assert_eq!(
+            cache.cached,
+            BTreeMap::from([(current, Some(current_value))])
+        );
         assert_eq!(cache.cached_size, current_size);
 
         // Replacement charges the key bytes cumulatively; CleanCache charges
@@ -1120,14 +1151,21 @@ mod tests {
         let mut cache = SnapshotCache::default();
         let absent = entry_key(b"absent");
         let second = Some(ValueEntry::new(b"second".to_vec(), 2));
-        cache.update_point_with_limit(present.clone(), Some(ValueEntry::new(b"first".to_vec(), 1)), i64::MAX);
+        cache.update_point_with_limit(
+            present.clone(),
+            Some(ValueEntry::new(b"first".to_vec(), 1)),
+            i64::MAX,
+        );
         cache.update_point_with_limit(present.clone(), second.clone(), i64::MAX);
         assert_eq!(
             cache.cached_size,
             snapshot_cache_entry_size(&present, &second) + present.len() as i64
         );
         cache.clean([present.clone(), absent.clone()]);
-        assert_eq!(cache.cached_size, present.len() as i64 - absent.len() as i64);
+        assert_eq!(
+            cache.cached_size,
+            present.len() as i64 - absent.len() as i64
+        );
         assert!(cache.cached.is_empty());
     }
 
@@ -1138,7 +1176,11 @@ mod tests {
         let mut cache = SnapshotCache::default();
         let old = entry_key(b"old");
         let current = entry_key(b"current-missing");
-        cache.update_point_with_limit(old, Some(ValueEntry::new(b"old-value".to_vec(), 1)), i64::MAX);
+        cache.update_point_with_limit(
+            old,
+            Some(ValueEntry::new(b"old-value".to_vec(), 1)),
+            i64::MAX,
+        );
         let current_size = snapshot_cache_entry_size(&current, &None);
         cache.update_point_with_limit(current.clone(), None, current_size + 1);
         assert_eq!(cache.cached, BTreeMap::from([(current, None)]));
@@ -1158,14 +1200,23 @@ mod tests {
             &BTreeMap::from([(key.clone(), ValueEntry::new(vec![42], 0))]),
         );
         assert_eq!(cache.get(&key, true), None);
-        assert_eq!(cache.get(&key, false), Some(Some(ValueEntry::new(vec![42], 0))));
+        assert_eq!(
+            cache.get(&key, false),
+            Some(Some(ValueEntry::new(vec![42], 0)))
+        );
         assert_eq!(cache.get(&missing, true), Some(None));
         cache.update(
             std::slice::from_ref(&key),
             &BTreeMap::from([(key.clone(), ValueEntry::new(vec![42], 7))]),
         );
-        assert_eq!(cache.get(&key, true), Some(Some(ValueEntry::new(vec![42], 7))));
-        assert_eq!(cache.get(&key, false), Some(Some(ValueEntry::new(vec![42], 0))));
+        assert_eq!(
+            cache.get(&key, true),
+            Some(Some(ValueEntry::new(vec![42], 7)))
+        );
+        assert_eq!(
+            cache.get(&key, false),
+            Some(Some(ValueEntry::new(vec![42], 0)))
+        );
     }
 
     type BatchRequests = Arc<Mutex<Vec<kvrpcpb::BatchGetRequest>>>;
@@ -1217,7 +1268,11 @@ mod tests {
             reader.set_snapshot_read_timeout(Duration::from_millis(250));
         });
         let keys = || vec![b"a".to_vec(), b"missing".to_vec(), b"b".to_vec()];
-        let mut from_transaction = transaction.batch_get(keys()).await.unwrap().collect::<Vec<_>>();
+        let mut from_transaction = transaction
+            .batch_get(keys())
+            .await
+            .unwrap()
+            .collect::<Vec<_>>();
         let mut from_snapshot = snapshot.batch_get(keys()).await.unwrap();
         from_transaction.sort_by(|a, b| a.0.cmp(&b.0));
         from_snapshot.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1276,7 +1331,10 @@ mod tests {
             .await
             .unwrap()
             .collect::<Vec<_>>();
-        let from_snapshot = snapshot.scan(b"a".to_vec()..b"z".to_vec(), 10, false).await.unwrap();
+        let from_snapshot = snapshot
+            .scan(b"a".to_vec()..b"z".to_vec(), 10, false)
+            .await
+            .unwrap();
         assert_eq!(from_transaction, from_snapshot);
         assert_eq!(from_snapshot.len(), 2);
         let requests = requests.lock().unwrap();
@@ -1298,7 +1356,10 @@ mod tests {
                 .batch_get([b"a".to_vec(), b"missing".to_vec()])
                 .await
                 .unwrap();
-            assert_eq!(pairs, [crate::KvPair(b"a".to_vec().into(), b"value".to_vec())]);
+            assert_eq!(
+                pairs,
+                [crate::KvPair(b"a".to_vec().into(), b"value".to_vec())]
+            );
         }
         assert_eq!(requests.lock().unwrap().len(), 1);
         assert_eq!(snapshot.snap_cache_hit_count(), 2);
@@ -1306,7 +1367,8 @@ mod tests {
 
         // Two readers of one snapshot read it at once, through `&self`.
         let (first, second) = (Arc::clone(&snapshot), Arc::clone(&snapshot));
-        let (left, right) = futures::join!(first.batch_get([b"c".to_vec()]), second.get(b"a".to_vec()));
+        let (left, right) =
+            futures::join!(first.batch_get([b"c".to_vec()]), second.get(b"a".to_vec()));
         assert_eq!(left.unwrap().len(), 1);
         assert_eq!(right.unwrap(), Some(b"value".to_vec()));
 

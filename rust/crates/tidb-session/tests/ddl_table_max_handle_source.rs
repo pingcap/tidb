@@ -40,9 +40,24 @@ fn create_clustered_index_pins_pk_is_handle_and_common_handle_flags() {
     // Go: tk.Session().GetSessionVars().EnableClusteredIndex = ClusteredIndexDefModeOn.
     tk.must_exec("set @@tidb_enable_clustered_index = ON");
     for (name, ddl, pk_is_handle, is_common_handle) in [
-        ("t1", "CREATE TABLE t1 (a int primary key, b int)", true, false),
-        ("t2", "CREATE TABLE t2 (a varchar(255) primary key, b int)", false, true),
-        ("t3", "CREATE TABLE t3 (a int, b int, c int, primary key (a, b))", false, true),
+        (
+            "t1",
+            "CREATE TABLE t1 (a int primary key, b int)",
+            true,
+            false,
+        ),
+        (
+            "t2",
+            "CREATE TABLE t2 (a varchar(255) primary key, b int)",
+            false,
+            true,
+        ),
+        (
+            "t3",
+            "CREATE TABLE t3 (a int, b int, c int, primary key (a, b))",
+            false,
+            true,
+        ),
         ("t4", "CREATE TABLE t4 (a int, b int, c int)", false, false),
         (
             "t5",
@@ -83,7 +98,10 @@ fn create_clustered_index_pins_pk_is_handle_and_common_handle_flags() {
     tk.must_exec("CREATE TABLE t7 (a varchar(255) primary key, b int)");
     let table = stored_table(&tk, "t7");
     assert!(table.pk_handle_offset().is_none(), "INT_ONLY: no PK handle");
-    assert!(table.common_handle_offsets().is_empty(), "INT_ONLY: no common handle");
+    assert!(
+        table.common_handle_offsets().is_empty(),
+        "INT_ONLY: no common handle"
+    );
 }
 
 /// Go `dom.InfoSchema().TableByName(ctx, "test", name).Meta()`.

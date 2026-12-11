@@ -9,15 +9,17 @@ use tidb_datatype::Datum;
 use tidb_dxf_execute::Collector as ProgressCollector;
 use tidb_executor_importer::kv_encode::TableKVEncoder;
 use tidb_gocontext::Context;
+use tidb_kv::kv_storage::Storage;
 use tidb_lightning_backend_kv::Pairs;
 use tidb_lightning_verification::KvChecksum;
 use tidb_log::{Field, Value};
 use tidb_objstore::objectio::Writer;
 use tidb_objstore::storeapi::{Storage as ObjStore, WriterOption};
 use tidb_table::tables::TableCommon;
-use tidb_kv::kv_storage::Storage;
 
-use crate::handler::{BaseHandler, ConflictKVHandler, EncodedRowHandler, PairReceiver, TrafficRecorder};
+use crate::handler::{
+    BaseHandler, ConflictKVHandler, EncodedRowHandler, PairReceiver, TrafficRecorder,
+};
 use crate::row_handle::{BoundedKeySet, KeyFilter};
 use crate::{other, Result};
 
@@ -115,9 +117,17 @@ impl Collector {
             writer: None,
             stop_recording: false,
         };
-        let base = BaseHandler::new(target_tbl, kv_group, keyspace, Some(encoder), progress_collector);
+        let base = BaseHandler::new(
+            target_tbl,
+            kv_group,
+            keyspace,
+            Some(encoder),
+            progress_collector,
+        );
         let filter = KeyFilter::new(global_set, local_set);
-        Self { handler: ConflictKVHandler::for_kv_group(base, store, traffic_rec, Some(filter), sink) }
+        Self {
+            handler: ConflictKVHandler::for_kv_group(base, store, traffic_rec, Some(filter), sink),
+        }
     }
 
     /// Go `Run`.
@@ -150,13 +160,21 @@ impl Collector {
 
     /// The local key set, to merge once the KV group is done.
     pub fn take_local_set(&mut self) -> Option<BoundedKeySet> {
-        self.handler.take_key_filter().map(KeyFilter::into_local_set)
+        self.handler
+            .take_key_filter()
+            .map(KeyFilter::into_local_set)
     }
 }
 
 impl EncodedRowHandler for CollectSink {
     /// Go `HandleEncodedRow`.
-    fn handle_encoded_row(&mut self, ctx: &Context, _: &[u8], row: &[Datum], pairs: &Pairs) -> Result<()> {
+    fn handle_encoded_row(
+        &mut self,
+        ctx: &Context,
+        _: &[u8],
+        row: &[Datum],
+        pairs: &Pairs,
+    ) -> Result<()> {
         self.record_row_to_file(ctx, row)?;
         self.result.row_count += 1;
         self.result.checksum.update(&pairs.pairs);
@@ -170,7 +188,8 @@ impl CollectSink {
         if self.stop_recording {
             return Ok(());
         }
-        let s = tidb_datatype::datums_to_string(row, true, false).map_err(|e| other(e.to_string()))?;
+        let s =
+            tidb_datatype::datums_to_string(row, true, false).map_err(|e| other(e.to_string()))?;
         let content_size = s.len() as i64 + 1;
         // The limit is checked after the add to keep the accounting across
         // collectors simple; a small overflow is accepted.
@@ -179,11 +198,16 @@ impl CollectSink {
             "github.com/pingcap/tidb/pkg/dxf/importinto/conflictedkv/mockTotalConflictRowFileSizeLimit",
             &mut limit,
         );
-        let global_total_size = self.shared_total_file_size.fetch_add(content_size, Ordering::SeqCst) + content_size;
+        let global_total_size = self
+            .shared_total_file_size
+            .fetch_add(content_size, Ordering::SeqCst)
+            + content_size;
         if global_total_size > limit {
             return self.on_total_size_limit_exceeded(ctx, global_total_size, content_size, limit);
         }
-        if self.writer.is_none() || self.curr_file_size >= MAX_CONFLICT_ROW_FILE_SIZE.load(Ordering::Relaxed) {
+        if self.writer.is_none()
+            || self.curr_file_size >= MAX_CONFLICT_ROW_FILE_SIZE.load(Ordering::Relaxed)
+        {
             self.switch_file(ctx)?;
             self.curr_file_size = 0;
         }
@@ -203,8 +227,10 @@ impl CollectSink {
     fn switch_file(&mut self, ctx: &Context) -> Result<()> {
         if let Some(mut w) = self.writer.take() {
             if let Err(e) = w.close(ctx) {
-                tidb_logutil::bg_logger()
-                    .warn("failed to close conflict row writer", &[Field::new("error", Value::Str(e.to_string()))]);
+                tidb_logutil::bg_logger().warn(
+                    "failed to close conflict row writer",
+                    &[Field::new("error", Value::Str(e.to_string()))],
+                );
                 return Err(other(e.to_string()));
             }
         }
@@ -214,7 +240,12 @@ impl CollectSink {
             "switch conflict row file",
             &[
                 Field::new("filename", Value::Str(filename.clone())),
-                Field::new("lastFileSize", Value::Str(tidb_config_configtypes::bytes_size(self.curr_file_size as f64))),
+                Field::new(
+                    "lastFileSize",
+                    Value::Str(tidb_config_configtypes::bytes_size(
+                        self.curr_file_size as f64,
+                    )),
+                ),
             ],
         );
         let writer = self
@@ -222,7 +253,10 @@ impl CollectSink {
             .create(
                 ctx,
                 &filename,
-                Some(&WriterOption { concurrency: 20, part_size: tidb_ingestor_simplesst::MIN_UPLOAD_PART_SIZE }),
+                Some(&WriterOption {
+                    concurrency: 20,
+                    part_size: tidb_ingestor_simplesst::MIN_UPLOAD_PART_SIZE,
+                }),
             )
             .map_err(|e| other(e.to_string()))?;
         self.result.filenames.push(filename);
@@ -231,7 +265,13 @@ impl CollectSink {
     }
 
     /// Go `onTotalSizeLimitExceeded`.
-    fn on_total_size_limit_exceeded(&mut self, ctx: &Context, total_size: i64, row_size: i64, limit: i64) -> Result<()> {
+    fn on_total_size_limit_exceeded(
+        &mut self,
+        ctx: &Context,
+        total_size: i64,
+        row_size: i64,
+        limit: i64,
+    ) -> Result<()> {
         if self.stop_recording {
             return Ok(());
         }
@@ -240,16 +280,27 @@ impl CollectSink {
         tidb_logutil::bg_logger().info(
             "conflicted row files reached the hardcoded total size limit, stop recording more rows",
             &[
-                Field::new("sizeLimit", Value::Str(tidb_config_configtypes::bytes_size(limit as f64))),
-                Field::new("currentTotalFileSize", Value::Str(tidb_config_configtypes::bytes_size(total_size as f64))),
-                Field::new("nextRowSize", Value::Str(tidb_config_configtypes::bytes_size(row_size as f64))),
+                Field::new(
+                    "sizeLimit",
+                    Value::Str(tidb_config_configtypes::bytes_size(limit as f64)),
+                ),
+                Field::new(
+                    "currentTotalFileSize",
+                    Value::Str(tidb_config_configtypes::bytes_size(total_size as f64)),
+                ),
+                Field::new(
+                    "nextRowSize",
+                    Value::Str(tidb_config_configtypes::bytes_size(row_size as f64)),
+                ),
             ],
         );
         if let Some(mut w) = self.writer.take() {
             self.curr_file_size = 0;
             if let Err(e) = w.close(ctx) {
-                tidb_logutil::bg_logger()
-                    .warn("failed to close conflict row writer", &[Field::new("error", Value::Str(e.to_string()))]);
+                tidb_logutil::bg_logger().warn(
+                    "failed to close conflict row writer",
+                    &[Field::new("error", Value::Str(e.to_string()))],
+                );
                 return Err(other(e.to_string()));
             }
         }
@@ -284,9 +335,17 @@ mod tests {
     }
 
     fn handle_rows(s: &mut CollectSink, ctx: &Context, rows: usize, sum: &mut KvChecksum) {
-        let row = [Datum::new_string_datum("id"), Datum::new_string_datum("value")];
+        let row = [
+            Datum::new_string_datum("id"),
+            Datum::new_string_datum("value"),
+        ];
         for i in 0..rows {
-            let pairs = Pairs { pairs: vec![KvPair { key: (123 * (i + 1)).to_string().into_bytes(), ..KvPair::default() }] };
+            let pairs = Pairs {
+                pairs: vec![KvPair {
+                    key: (123 * (i + 1)).to_string().into_bytes(),
+                    ..KvPair::default()
+                }],
+            };
             sum.update(&pairs.pairs);
             s.handle_encoded_row(ctx, &[i as u8], &row, &pairs).unwrap();
         }
@@ -313,9 +372,14 @@ mod tests {
             // Go's values: `("id", "value")` is 15 bytes and a newline.
             assert_eq!(s.result.row_count, 48);
             assert_eq!(s.result.total_file_size, 768);
-            assert_eq!((s.result.checksum.sum_size(), s.result.checksum.sum_kvs()), (184, 48));
+            assert_eq!(
+                (s.result.checksum.sum_size(), s.result.checksum.sum_kvs()),
+                (184, 48)
+            );
             assert_eq!(s.result.checksum.sum(), 14_672_641_476_652_606_594);
-            let want: Vec<String> = (1..=out_file_cnt).map(|i| format!("test/data-{i:04}.txt")).collect();
+            let want: Vec<String> = (1..=out_file_cnt)
+                .map(|i| format!("test/data-{i:04}.txt"))
+                .collect();
             assert_eq!(s.result.filenames, want, "max size {max_size}");
             let mut lines = 0;
             for f in &want {

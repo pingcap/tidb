@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/executor/aggfuncs/func_json_objectagg.go`: `JSON_OBJECTAGG`, and
 //! the value conversion (`getRealJSONValue`) and value bytes
 //! (`getValMemDelta`) `JSON_ARRAYAGG` shares.
@@ -27,7 +26,10 @@ use tidb_goruntime::GoString;
 use tidb_hack::MemAwareMap;
 use tidb_serialization::{self as util, InterfaceValue};
 
-use crate::agg_func::{deserialize_partial_result_common, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc, PartialResult};
+use crate::agg_func::{
+    deserialize_partial_result_common, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc,
+    PartialResult,
+};
 use crate::spill_serialize_helper::SerializeHelper;
 
 /// Go `DefPartialResult4JsonObjectAgg`.
@@ -53,7 +55,9 @@ pub(crate) fn get_val_mem_delta(val: &RealJSONValue) -> i64 {
         + match &val.0 {
             None => 0,
             Some(InterfaceValue::Bool(_)) => 1,
-            Some(InterfaceValue::Int64(_) | InterfaceValue::Uint64(_) | InterfaceValue::Float64(_)) => 8,
+            Some(
+                InterfaceValue::Int64(_) | InterfaceValue::Uint64(_) | InterfaceValue::Float64(_),
+            ) => 8,
             Some(InterfaceValue::String(v)) => v.len() as i64,
             // +1 for the type code.
             Some(InterfaceValue::BinaryJSON(v)) => v.value().len() as i64 + 1,
@@ -67,8 +71,16 @@ pub(crate) fn get_val_mem_delta(val: &RealJSONValue) -> i64 {
 /// Go `getRealJSONValue`: the Go value a datum appends to a JSON document --
 /// binary strings and bit values as opaque values of the argument's type,
 /// a `FLOAT` and a `DECIMAL` as `float64`.
-pub(crate) fn get_real_json_value(value: &Datum, ft: &FieldType) -> Result<RealJSONValue, ExecError> {
-    let opaque = |buf: Vec<u8>| InterfaceValue::Opaque(Opaque { type_code: ft.code().mysql_type(), bytes: buf });
+pub(crate) fn get_real_json_value(
+    value: &Datum,
+    ft: &FieldType,
+) -> Result<RealJSONValue, ExecError> {
+    let opaque = |buf: Vec<u8>| {
+        InterfaceValue::Opaque(Opaque {
+            type_code: ft.code().mysql_type(),
+            bytes: buf,
+        })
+    };
     let real = match value {
         Datum::Null => None,
         Datum::BinaryLiteral(b) | Datum::Bit(b) => Some(opaque(b.as_bytes().to_vec())),
@@ -81,7 +93,9 @@ pub(crate) fn get_real_json_value(value: &Datum, ft: &FieldType) -> Result<RealJ
             }
             Some(opaque(result_buf))
         }
-        Datum::String(text) => Some(InterfaceValue::String(GoString::from(text.bytes().to_vec()))),
+        Datum::String(text) => Some(InterfaceValue::String(GoString::from(
+            text.bytes().to_vec(),
+        ))),
         Datum::Int(v) => Some(InterfaceValue::Int64(*v)),
         Datum::UInt(v) => Some(InterfaceValue::Uint64(*v)),
         Datum::Float32(v) => Some(InterfaceValue::Float64(f64::from(*v as f32))),
@@ -94,7 +108,8 @@ pub(crate) fn get_real_json_value(value: &Datum, ft: &FieldType) -> Result<RealJ
             // Go: `ErrUnsupportedSecondArgumentType.GenWithStackByArgs(x)`.
             let text = String::from_utf8_lossy(&other.sql_bytes().unwrap_or_default()).into_owned();
             return Err(ExecError::Mysql(tidb_terror::MysqlError::from_terror(
-                &tidb_datatype::types_errors::ERR_UNSUPPORTED_SECOND_ARGUMENT_TYPE.gen_with_stack_by_args(&[text.into()]),
+                &tidb_datatype::types_errors::ERR_UNSUPPORTED_SECOND_ARGUMENT_TYPE
+                    .gen_with_stack_by_args(&[text.into()]),
             )));
         }
     };
@@ -118,11 +133,14 @@ pub(crate) fn binary_json_value(val: &RealJSONValue) -> Result<BinaryJSONValue, 
 }
 
 fn go_string_text(v: &GoString) -> Result<String, ExecError> {
-    String::from_utf8(v.as_bytes().to_vec()).map_err(|_| ExecError::unsupported("this JSON document cannot be encoded"))
+    String::from_utf8(v.as_bytes().to_vec())
+        .map_err(|_| ExecError::unsupported("this JSON document cannot be encoded"))
 }
 
 /// Go `types.CreateBinaryJSONWithCheck`.
-pub(crate) fn create_binary_json_with_check(value: &BinaryJSONValue) -> Result<BinaryJSON, ExecError> {
+pub(crate) fn create_binary_json_with_check(
+    value: &BinaryJSONValue,
+) -> Result<BinaryJSON, ExecError> {
     BinaryJSON::from_typed_value(value).map_err(|error| tidb_expr::binary_json_error(error).into())
 }
 
@@ -161,14 +179,22 @@ pub struct JsonObjectAgg {
 impl AggFunc for JsonObjectAgg {
     fn alloc_partial_result(&self) -> (PartialResult, i64) {
         let (entries, bytes) = new_entries();
-        (Box::new(PartialResult4JsonObjectAgg { entries }), DEF_PARTIAL_RESULT_4_JSON_OBJECT_AGG + bytes)
+        (
+            Box::new(PartialResult4JsonObjectAgg { entries }),
+            DEF_PARTIAL_RESULT_4_JSON_OBJECT_AGG + bytes,
+        )
     }
 
     fn reset_partial_result(&self, pr: &mut PartialResult) {
         partial::<PartialResult4JsonObjectAgg>(pr).entries = new_entries().0;
     }
 
-    fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final_result_2_chunk(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         let p = partial::<PartialResult4JsonObjectAgg>(pr);
         if p.entries.is_empty() {
             chk.append_null(self.base.ordinal);
@@ -183,36 +209,58 @@ impl AggFunc for JsonObjectAgg {
         Ok(())
     }
 
-    fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4JsonObjectAgg>(pr);
         let mut mem_delta = 0;
         let key_type = crate::agg_func::get_type(&self.base.args[0], sctx)?;
         let value_type = crate::agg_func::get_type(&self.base.args[1], sctx)?;
         for row in rows_in_group {
-            let key = match self.base.args[0].eval(sctx, *row).map_err(ExecError::Eval)? {
+            let key = match self.base.args[0]
+                .eval(sctx, *row)
+                .map_err(ExecError::Eval)?
+            {
                 Datum::Null => {
                     // Go `ErrJSONDocumentNULLKey`, with no warning beside it.
                     return Err(ExecError::Mysql(
-                        tidb_terror::MysqlError::from_terror(&tidb_datatype::types_errors::ERR_JSON_DOCUMENT_NULL_KEY.gen_with_stack_by_args(&[]))
-                            .from_evaluation(),
+                        tidb_terror::MysqlError::from_terror(
+                            &tidb_datatype::types_errors::ERR_JSON_DOCUMENT_NULL_KEY
+                                .gen_with_stack_by_args(&[]),
+                        )
+                        .from_evaluation(),
                     ));
                 }
                 // Go `EvalString`.
-                key => GoString::from(key.sql_bytes().map_err(|error| ExecError::internal(error.to_string()))?),
+                key => GoString::from(
+                    key.sql_bytes()
+                        .map_err(|error| ExecError::internal(error.to_string()))?,
+                ),
             };
             if key_type.charset_name() == "binary" {
                 return Err(ExecError::Mysql(tidb_terror::MysqlError::from_terror(
-                    &tidb_datatype::types_errors::ERR_INVALID_JSON_CHARSET.gen_with_stack_by_args(&["binary".to_owned().into()]),
+                    &tidb_datatype::types_errors::ERR_INVALID_JSON_CHARSET
+                        .gen_with_stack_by_args(&["binary".to_owned().into()]),
                 )));
             }
-            let value = self.base.args[1].eval(sctx, *row).map_err(ExecError::Eval)?;
+            let value = self.base.args[1]
+                .eval(sctx, *row)
+                .map_err(ExecError::Eval)?;
             let real_val = get_real_json_value(&value, &value_type)?;
             mem_delta += p.set(key, real_val);
         }
         Ok(mem_delta)
     }
 
-    fn merge_partial_result(&self, _sctx: &AggFuncUpdateContext, src: &mut PartialResult, dst: &mut PartialResult) -> Result<i64, ExecError> {
+    fn merge_partial_result(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        src: &mut PartialResult,
+        dst: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         // Go: a duplicate key keeps the last value.
         let source: Vec<(GoString, RealJSONValue)> = partial::<PartialResult4JsonObjectAgg>(src)
             .entries
@@ -227,7 +275,12 @@ impl AggFunc for JsonObjectAgg {
         Ok(mem_delta)
     }
 
-    fn serialize_partial_result(&self, partial_result: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+    fn serialize_partial_result(
+        &self,
+        partial_result: &mut PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
         let pr = partial::<PartialResult4JsonObjectAgg>(partial_result);
         let res_buf = spill_helper.serialize_partial_result_4_json_object_agg(pr);
         chk.append_bytes(self.base.ordinal, res_buf);
@@ -236,7 +289,10 @@ impl AggFunc for JsonObjectAgg {
     fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
         deserialize_partial_result_common(src, self.base.ordinal, |helper| {
             let (mut pr, mem_delta) = self.alloc_partial_result();
-            let deserialize_mem_delta = helper.deserialize_partial_result_4_json_object_agg(partial::<PartialResult4JsonObjectAgg>(&mut pr))?;
+            let deserialize_mem_delta =
+                helper.deserialize_partial_result_4_json_object_agg(partial::<
+                    PartialResult4JsonObjectAgg,
+                >(&mut pr))?;
             Some((pr, mem_delta + deserialize_mem_delta))
         })
     }

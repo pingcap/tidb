@@ -24,16 +24,16 @@
 
 use std::cmp::Ordering;
 
-use tidb_executor_sortexec::{eval_sort_key, less_row, build_key_columns};
-use tidb_expression_aggregation::ByItems;
-use tidb_goruntime::go_heap;
 use crate::ExecError;
 use crate::Executor;
 use crate::ExecutorMeta;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType};
+use tidb_executor_sortexec::{build_key_columns, eval_sort_key, less_row};
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
+use tidb_expression_aggregation::ByItems;
+use tidb_goruntime::go_heap;
 
 /// Go `sortedSelectResults.heap` element: `chunk.RowPtr` plus the evaluated
 /// key of that row.
@@ -132,7 +132,10 @@ where
 
     /// Go `NewSortedSelectResults`' `memTracker`.
     #[must_use]
-    pub fn with_mem_tracker(mut self, mem_tracker: Option<std::sync::Arc<tidb_memory::Tracker>>) -> Self {
+    pub fn with_mem_tracker(
+        mut self,
+        mem_tracker: Option<std::sync::Arc<tidb_memory::Tracker>>,
+    ) -> Self {
         self.mem_tracker = mem_tracker;
         self
     }
@@ -301,7 +304,9 @@ where
 /// or `NewSortedSelectResults` over a part's requests.
 pub(crate) enum ReaderResult {
     One(tidb_distsql::select_response::SelectResponseIter),
-    Sorted(SortedSelectResults<crate::StmtContext, tidb_distsql::select_response::SelectResponseIter>),
+    Sorted(
+        SortedSelectResults<crate::StmtContext, tidb_distsql::select_response::SelectResponseIter>,
+    ),
 }
 
 impl ReaderResult {

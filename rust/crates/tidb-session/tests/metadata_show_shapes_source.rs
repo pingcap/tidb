@@ -35,7 +35,10 @@ fn metadata_show_shapes() {
 
     let collation = rows(&mut session, "show collation like 'utf8mb4_general_ci'");
     assert_eq!(collation.len(), 1);
-    assert!(collation[0].contains("utf8mb4_general_ci|utf8mb4|"), "{collation:?}");
+    assert!(
+        collation[0].contains("utf8mb4_general_ci|utf8mb4|"),
+        "{collation:?}"
+    );
     assert!(collation[0].contains("|Yes|"), "{collation:?}");
     assert!(collation[0].contains("PAD SPACE"), "{collation:?}");
 

@@ -44,7 +44,10 @@ fn trigger_predicate_columns_collection(
     columns: &[&str],
 ) {
     for column in columns {
-        rows(session, &format!("SELECT * FROM {table} WHERE {column} = '1'"));
+        rows(
+            session,
+            &format!("SELECT * FROM {table} WHERE {column} = '1'"),
+        );
     }
     stack
         .factory
@@ -111,17 +114,25 @@ fn test_analyze_partition() {
         PARTITION p2 VALUES LESS THAN (16), PARTITION p3 VALUES LESS THAN (21))";
     rows(&mut session, create_table);
     for i in 1..21 {
-        rows(&mut session, &format!("insert into t values ({i}, {i}, \"hello\")"));
+        rows(
+            &mut session,
+            &format!("insert into t values ({i}, {i}, \"hello\")"),
+        );
     }
     trigger_predicate_columns_collection(&stack, &mut session, "t", &["c"]);
     rows(&mut session, "analyze table t");
     for id in partition_ids(&mut session, "t") {
-        let table = session.node().stats_table(id).expect("an analyzed partition");
+        let table = session
+            .node()
+            .stats_table(id)
+            .expect("an analyzed partition");
         assert!(!table.hist_coll.pseudo);
         assert_eq!(table.hist_coll.column_count(), 3);
         assert_eq!(table.hist_coll.index_count(), 1);
         table.hist_coll.for_each_column(|_, column| {
-            assert!(column.histogram.len() + column.top_n.as_ref().map_or(0, |topn| topn.num()) > 0);
+            assert!(
+                column.histogram.len() + column.top_n.as_ref().map_or(0, |topn| topn.num()) > 0
+            );
             false
         });
         table.hist_coll.for_each_index(|_, index| {
@@ -133,7 +144,10 @@ fn test_analyze_partition() {
     rows(&mut session, "drop table t");
     rows(&mut session, create_table);
     for i in 1..21 {
-        rows(&mut session, &format!("insert into t values ({i}, {i}, \"hello\")"));
+        rows(
+            &mut session,
+            &format!("insert into t values ({i}, {i}, \"hello\")"),
+        );
     }
     rows(&mut session, "alter table t analyze partition p0");
     for (i, id) in partition_ids(&mut session, "t").into_iter().enumerate() {
@@ -160,15 +174,27 @@ fn test_analyze_partition() {
 #[test]
 fn test_extract_topn() {
     let (_stack, _users, mut session) = stack_and_session(402);
-    rows(&mut session, "create database if not exists test_extract_topn");
+    rows(
+        &mut session,
+        "create database if not exists test_extract_topn",
+    );
     rows(&mut session, "use test_extract_topn");
-    rows(&mut session, "create table test_extract_topn(a int primary key, b int, index index_b(b))");
+    rows(
+        &mut session,
+        "create table test_extract_topn(a int primary key, b int, index index_b(b))",
+    );
     rows(&mut session, "set @@session.tidb_analyze_version=2");
     for i in 0..10 {
-        rows(&mut session, &format!("insert into test_extract_topn values ({i}, {i})"));
+        rows(
+            &mut session,
+            &format!("insert into test_extract_topn values ({i}, {i})"),
+        );
     }
     for i in 0..10 {
-        rows(&mut session, &format!("insert into test_extract_topn values ({}, 0)", i + 10));
+        rows(
+            &mut session,
+            &format!("insert into test_extract_topn values ({}, 0)", i + 10),
+        );
     }
     rows(&mut session, "analyze table test_extract_topn");
     let id: i64 = displayed(rows(
@@ -194,7 +220,10 @@ fn test_extract_topn() {
     want.push("test_extract_topn test_extract_topn  index_b 1 0 11".to_owned());
     want.extend((1..10).map(|i| format!("test_extract_topn test_extract_topn  index_b 1 {i} 1")));
     assert_eq!(
-        joined(sorted(displayed(rows(&mut session, "show stats_topn where column_name in ('b', 'index_b')")))),
+        joined(sorted(displayed(rows(
+            &mut session,
+            "show stats_topn where column_name in ('b', 'index_b')"
+        )))),
         want
     );
 }
@@ -203,13 +232,19 @@ fn test_extract_topn() {
 #[test]
 fn test_analyze_full_sampling_on_index_with_virtual_column_or_prefix_column() {
     let (_stack, _users, mut session) = stack_and_session(403);
-    rows(&mut session, "create table sampling_index_virtual_col(a int, b int as (a+1), index idx(b))");
+    rows(
+        &mut session,
+        "create table sampling_index_virtual_col(a int, b int as (a+1), index idx(b))",
+    );
     rows(
         &mut session,
         "insert into sampling_index_virtual_col (a) values (1), (2), (null), (3), (4), (null), (5), (5), (5), (5)",
     );
     rows(&mut session, "set @@session.tidb_analyze_version = 2");
-    rows(&mut session, "analyze table sampling_index_virtual_col with 1 topn");
+    rows(
+        &mut session,
+        "analyze table sampling_index_virtual_col with 1 topn",
+    );
     assert_eq!(
         joined(displayed(rows(
             &mut session,
@@ -236,9 +271,18 @@ fn test_analyze_full_sampling_on_index_with_virtual_column_or_prefix_column() {
     .remove(0);
     // The NDV and the NULLs.
     assert_eq!((row[6].as_str(), row[7].as_str()), ("5", "2"));
-    rows(&mut session, "create table sampling_index_prefix_col(a varchar(3), index idx(a(1)))");
-    rows(&mut session, "insert into sampling_index_prefix_col (a) values ('aa'), ('ab'), ('ac'), ('bb')");
-    rows(&mut session, "analyze table sampling_index_prefix_col with 1 topn");
+    rows(
+        &mut session,
+        "create table sampling_index_prefix_col(a varchar(3), index idx(a(1)))",
+    );
+    rows(
+        &mut session,
+        "insert into sampling_index_prefix_col (a) values ('aa'), ('ab'), ('ac'), ('bb')",
+    );
+    rows(
+        &mut session,
+        "analyze table sampling_index_prefix_col with 1 topn",
+    );
     assert_eq!(
         joined(displayed(rows(
             &mut session,
@@ -263,9 +307,15 @@ fn test_adjust_sample_rate_note() {
     // Go `statstestutil.HandleNextDDLEventWithTxn`.
     drain_stats_ddl_events(&stack.factory, &mut session);
     let id = table_id_of(&mut session, "t");
-    rows(&mut session, &format!("update mysql.stats_meta set count = 220000 where table_id={id}"));
+    rows(
+        &mut session,
+        &format!("update mysql.stats_meta set count = 220000 where table_id={id}"),
+    );
     session.update_stats_cache().expect("statsHandle.Update");
-    assert_eq!(displayed(rows(&mut session, "show stats_meta where table_name = 't'"))[0][5], "220000");
+    assert_eq!(
+        displayed(rows(&mut session, "show stats_meta where table_name = 't'"))[0][5],
+        "220000"
+    );
     rows(&mut session, "analyze table t");
     assert_eq!(
         joined(displayed(rows(&mut session, "show warnings"))),
@@ -274,7 +324,10 @@ fn test_adjust_sample_rate_note() {
     rows(&mut session, "insert into t values(1),(1),(1)");
     rows(&mut session, "flush stats_delta *.*");
     session.update_stats_cache().expect("statsHandle.Update");
-    assert_eq!(displayed(rows(&mut session, "show stats_meta where table_name = 't'"))[0][5], "3");
+    assert_eq!(
+        displayed(rows(&mut session, "show stats_meta where table_name = 't'"))[0][5],
+        "3"
+    );
     rows(&mut session, "analyze table t");
     assert_eq!(
         joined(displayed(rows(&mut session, "show warnings"))),
@@ -293,7 +346,10 @@ fn calc_sample_rate_by_storage_count_makes_pd_answer() {
     }
     drain_stats_ddl_events(&stack.factory, &mut session);
     for table in ["no_pd", "with_pd"] {
-        rows(&mut session, &format!("insert into {table} values (1), (2), (3)"));
+        rows(
+            &mut session,
+            &format!("insert into {table} values (1), (2), (3)"),
+        );
     }
     session.update_stats_cache().expect("statsHandle.Update");
     rows(&mut session, "analyze table no_pd");
@@ -321,10 +377,16 @@ fn test_issue_20874() {
         &mut session,
         "create table t (a char(10) collate utf8mb4_unicode_ci not null, b char(20) collate utf8mb4_general_ci not null, key idxa(a), key idxb(b))",
     );
-    rows(&mut session, "insert into t values ('#', 'C'), ('$', 'c'), ('a', 'a')");
+    rows(
+        &mut session,
+        "insert into t values ('#', 'C'), ('$', 'c'), ('a', 'a')",
+    );
     rows(&mut session, "set @@tidb_analyze_version=2");
     rows(&mut session, "analyze table t");
-    let mut topn = byte_rows(rows(&mut session, "show stats_topn where db_name = 'test' and table_name = 't'"));
+    let mut topn = byte_rows(rows(
+        &mut session,
+        "show stats_topn where db_name = 'test' and table_name = 't'",
+    ));
     topn.sort();
     let want: Vec<Vec<u8>> = [
         b"test t  a 0 \x02\xd2 1".as_slice(),
@@ -355,8 +417,14 @@ fn test_issue_20874() {
 #[test]
 fn test_analyze_clustered_index_primary() {
     let (_stack, _users, mut session) = stack_and_session(406);
-    rows(&mut session, "create table t0(a varchar(20), primary key(a) clustered)");
-    rows(&mut session, "create table t1(a varchar(20), primary key(a))");
+    rows(
+        &mut session,
+        "create table t0(a varchar(20), primary key(a) clustered)",
+    );
+    rows(
+        &mut session,
+        "create table t1(a varchar(20), primary key(a))",
+    );
     rows(&mut session, "insert into t0 values('1111')");
     rows(&mut session, "insert into t1 values('1111')");
     rows(&mut session, "set @@session.tidb_analyze_version = 2");
@@ -381,13 +449,18 @@ fn test_analyze_clustered_index_primary() {
 /// the region count and the pseudo row count sets the rate.
 #[test]
 fn test_small_table_analyze_v2() {
-    let _force_dynamic_prune =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/planner/core/forceDynamicPrune", "return(true)");
+    let _force_dynamic_prune = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/planner/core/forceDynamicPrune",
+        "return(true)",
+    );
     let (stack, _users, mut session) = stack_and_session(407);
     rows(&mut session, "set @@session.tidb_analyze_version = 2");
     rows(&mut session, "create table small_table_inject_pd(a int)");
     trigger_predicate_columns_collection(&stack, &mut session, "small_table_inject_pd", &["a"]);
-    rows(&mut session, "insert into small_table_inject_pd values(1), (2), (3), (4), (5)");
+    rows(
+        &mut session,
+        "insert into small_table_inject_pd values(1), (2), (3), (4), (5)",
+    );
     rows(&mut session, "analyze table small_table_inject_pd");
     assert_eq!(
         joined(displayed(rows(&mut session, "show warnings"))),
@@ -398,9 +471,20 @@ fn test_small_table_analyze_v2() {
         "create table small_table_inject_pd_with_partition(a int) partition by range(a) \
          (partition p0 values less than (5), partition p1 values less than (10), partition p2 values less than (15))",
     );
-    rows(&mut session, "insert into small_table_inject_pd_with_partition values(1), (6), (11)");
-    trigger_predicate_columns_collection(&stack, &mut session, "small_table_inject_pd_with_partition", &["a"]);
-    rows(&mut session, "analyze table small_table_inject_pd_with_partition");
+    rows(
+        &mut session,
+        "insert into small_table_inject_pd_with_partition values(1), (6), (11)",
+    );
+    trigger_predicate_columns_collection(
+        &stack,
+        &mut session,
+        "small_table_inject_pd_with_partition",
+        &["a"],
+    );
+    rows(
+        &mut session,
+        "analyze table small_table_inject_pd_with_partition",
+    );
     assert_eq!(
         joined(displayed(rows(&mut session, "show warnings"))),
         (0..3)
@@ -410,7 +494,11 @@ fn test_small_table_analyze_v2() {
             .collect::<Vec<_>>()
     );
     let at = |rows: Vec<Vec<String>>, columns: &[usize]| -> Vec<Vec<String>> {
-        sorted(rows.into_iter().map(|row| columns.iter().map(|&i| row[i].clone()).collect()).collect())
+        sorted(
+            rows.into_iter()
+                .map(|row| columns.iter().map(|&i| row[i].clone()).collect())
+                .collect(),
+        )
     };
     assert_eq!(
         at(
@@ -438,7 +526,9 @@ fn test_small_table_analyze_v2() {
 #[test]
 fn test_analyze_partition_verify() {
     let (stack, _users, mut session) = stack_and_session(408);
-    let mut sql = "create table t(a int,b varchar(100),c int,INDEX idx_c(c)) PARTITION BY RANGE ( a ) (".to_owned();
+    let mut sql =
+        "create table t(a int,b varchar(100),c int,INDEX idx_c(c)) PARTITION BY RANGE ( a ) ("
+            .to_owned();
     for n in (100..1000).step_by(100) {
         sql += &format!("PARTITION p{n} VALUES LESS THAN ({n}),");
     }
@@ -451,7 +541,10 @@ fn test_analyze_partition_verify() {
     rows(&mut session, &insert);
     trigger_predicate_columns_collection(&stack, &mut session, "t", &["a", "b", "c"]);
     rows(&mut session, "analyze table t");
-    let result = displayed(rows(&mut session, "show stats_histograms where Db_name='test'"));
+    let result = displayed(rows(
+        &mut session,
+        "show stats_histograms where Db_name='test'",
+    ));
     // 4 columns * 10 partitions + 4 global columns
     assert_eq!(result.len(), 4 + 4 * 10);
     for row in result {
@@ -482,13 +575,19 @@ fn test_issue_55438() {
 fn test_issue_61609() {
     let (stack, _users, mut session) = stack_and_session(410);
     rows(&mut session, "create table t (a int);");
-    rows(&mut session, "insert into t values (0),(0),(0),(0),(0),(0),(0),(0),(0),(0);");
+    rows(
+        &mut session,
+        "insert into t values (0),(0),(0),(0),(0),(0),(0),(0),(0),(0);",
+    );
     rows(&mut session, "explain select * from t where a = 0");
     trigger_predicate_columns_collection(&stack, &mut session, "t", &["a"]);
     rows(&mut session, "analyze table t with 1 topn, 1 samples");
     rows(&mut session, "explain select * from t where a = 0");
     assert_eq!(
-        joined(sorted(displayed(rows(&mut session, "show stats_topn where db_name = 'test' and table_name = 't'")))),
+        joined(sorted(displayed(rows(
+            &mut session,
+            "show stats_topn where db_name = 'test' and table_name = 't'"
+        )))),
         ["test t  a 0 0 10"]
     );
 }
@@ -501,7 +600,10 @@ fn test_issue_66918() {
         &mut session,
         "CREATE TABLE t (j JSON, g VARCHAR(255) GENERATED ALWAYS AS ((j->'$.v')) STORED, UNIQUE INDEX g_idx (g))",
     );
-    rows(&mut session, "INSERT INTO t(j) VALUES ('{\"v\":1}'), ('{\"v\":2}')");
+    rows(
+        &mut session,
+        "INSERT INTO t(j) VALUES ('{\"v\":1}'), ('{\"v\":2}')",
+    );
     rows(&mut session, "ANALYZE TABLE t");
     let id = table_id_of(&mut session, "t");
     assert_eq!(
@@ -512,7 +614,13 @@ fn test_issue_66918() {
         ["0 2", "1 2"]
     );
     let table = session.node().stats_table(id).expect("analyzed");
-    assert!(table.hist_coll.get_index(1).expect("g_idx").read().unwrap().is_analyzed());
+    assert!(table
+        .hist_coll
+        .get_index(1)
+        .expect("g_idx")
+        .read()
+        .unwrap()
+        .is_analyzed());
 }
 
 /// Go `TestNULLOnFullSampling` (`pkg/statistics`).
@@ -521,7 +629,10 @@ fn test_null_on_full_sampling() {
     let (_stack, _users, mut session) = stack_and_session(412);
     rows(&mut session, "set @@session.tidb_analyze_version = 2;");
     rows(&mut session, "create table t(a int, index idx(a))");
-    rows(&mut session, "insert into t values(1), (1), (1), (2), (2), (3), (4), (null), (null), (null)");
+    rows(
+        &mut session,
+        "insert into t values(1), (1), (1), (2), (2), (3), (4), (null), (null), (null)",
+    );
     rows(&mut session, "analyze table t with 2 topn");
     session.update_stats_cache().expect("statsHandle.Update");
     let id = table_id_of(&mut session, "t");
@@ -534,7 +645,12 @@ fn test_null_on_full_sampling() {
     // The topn and buckets contain no null values.
     assert_eq!(
         joined(displayed(rows(&mut session, "show stats_topn"))),
-        ["test t  a 0 1 3", "test t  a 0 2 2", "test t  idx 1 1 3", "test t  idx 1 2 2"]
+        [
+            "test t  a 0 1 3",
+            "test t  a 0 2 2",
+            "test t  idx 1 1 3",
+            "test t  idx 1 2 2"
+        ]
     );
     assert_eq!(
         joined(displayed(rows(&mut session, "show stats_buckets"))),
@@ -557,16 +673,21 @@ fn test_single_column_index_ndv() {
     );
     // Go `statstestutil.HandleNextDDLEventWithTxn`.
     drain_stats_ddl_events(&stack.factory, &mut session);
-    rows(&mut session, "insert into t values (1, 1, 'xxx', 'zzz'), (2, 2, 'yyy', 'zzz'), (1, 3, null, 'zzz')");
+    rows(
+        &mut session,
+        "insert into t values (1, 1, 'xxx', 'zzz'), (2, 2, 'yyy', 'zzz'), (1, 3, null, 'zzz')",
+    );
     for _ in 0..5 {
         rows(&mut session, "insert into t select * from t");
     }
     rows(&mut session, "analyze table t");
-    let got: Vec<[String; 3]> =
-        sorted(displayed(rows(&mut session, "show stats_histograms where db_name = 'test' and table_name = 't'")))
-            .into_iter()
-            .map(|row| [row[3].clone(), row[6].clone(), row[7].clone()])
-            .collect();
+    let got: Vec<[String; 3]> = sorted(displayed(rows(
+        &mut session,
+        "show stats_histograms where db_name = 'test' and table_name = 't'",
+    )))
+    .into_iter()
+    .map(|row| [row[3].clone(), row[6].clone(), row[7].clone()])
+    .collect();
     let want: Vec<[String; 3]> = [
         ["a", "2", "0"],
         ["b", "3", "0"],
@@ -587,12 +708,20 @@ fn test_single_column_index_ndv() {
 /// paces the background reload; the bucket count is read through SQL.
 #[test]
 fn test_analyze_partition_static_to_dynamic() {
-    let _force_dynamic_prune =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/planner/core/forceDynamicPrune", "return(true)");
+    let _force_dynamic_prune = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/planner/core/forceDynamicPrune",
+        "return(true)",
+    );
     let (stack, _users, mut session) = stack_and_session(409);
     rows(&mut session, "set @@session.tidb_analyze_version = 2");
-    rows(&mut session, "set @@session.tidb_stats_load_sync_wait = 20000");
-    rows(&mut session, "set @@session.tidb_skip_missing_partition_stats = 0");
+    rows(
+        &mut session,
+        "set @@session.tidb_stats_load_sync_wait = 20000",
+    );
+    rows(
+        &mut session,
+        "set @@session.tidb_skip_missing_partition_stats = 0",
+    );
     rows(
         &mut session,
         "CREATE TABLE t (a int, b int, c varchar(10), d int, primary key(a), index idx(b))
@@ -613,10 +742,22 @@ PARTITION BY RANGE ( a ) (
     let partitions = partition_ids(&mut session, "t");
 
     // generate old partition stats
-    rows(&mut session, "set global tidb_persist_analyze_options = false");
-    rows(&mut session, "set @@session.tidb_partition_prune_mode = 'static'");
-    rows(&mut session, "analyze table t partition p0 columns a,c with 1 topn, 3 buckets");
-    rows(&mut session, "select * from t where a > 1 and b > 1 and c > 1 and d > 1");
+    rows(
+        &mut session,
+        "set global tidb_persist_analyze_options = false",
+    );
+    rows(
+        &mut session,
+        "set @@session.tidb_partition_prune_mode = 'static'",
+    );
+    rows(
+        &mut session,
+        "analyze table t partition p0 columns a,c with 1 topn, 3 buckets",
+    );
+    rows(
+        &mut session,
+        "select * from t where a > 1 and b > 1 and c > 1 and d > 1",
+    );
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -629,8 +770,14 @@ PARTITION BY RANGE ( a ) (
     let missing = "Warning 8244 Build global-level stats failed due to missing partition-level column stats: table `t` partition `p0` column `d`, please run analyze table to refresh columns of all partitions";
     let ignored = "Warning 1105 Ignore columns and options when analyze partition in dynamic mode";
     // analyze partition with existing stats of other partitions under dynamic
-    rows(&mut session, "set @@session.tidb_partition_prune_mode = 'dynamic'");
-    rows(&mut session, "analyze table t partition p1 columns a,b,d with 1 topn, 3 buckets");
+    rows(
+        &mut session,
+        "set @@session.tidb_partition_prune_mode = 'dynamic'",
+    );
+    rows(
+        &mut session,
+        "analyze table t partition p1 columns a,b,d with 1 topn, 3 buckets",
+    );
     assert_eq!(
         joined(sorted(displayed(rows(&mut session, "show warnings")))),
         [
@@ -646,10 +793,19 @@ PARTITION BY RANGE ( a ) (
             "insert into mysql.analyze_options (table_id,sample_num,sample_rate,buckets,topn,column_choice,column_ids) values ({table_id},0,0,2,2,'DEFAULT','')"
         ),
     );
-    rows(&mut session, "set global tidb_persist_analyze_options = true");
-    rows(&mut session, "analyze table t partition p1 columns a,b,d with 1 topn, 3 buckets");
+    rows(
+        &mut session,
+        "set global tidb_persist_analyze_options = true",
+    );
+    rows(
+        &mut session,
+        "analyze table t partition p1 columns a,b,d with 1 topn, 3 buckets",
+    );
     let note = "Note 1105 Analyze use auto adjusted sample rate 1.000000 for table test.t's partition p1, reason to use this rate is \"use min(1, 110000/5) as the sample-rate=1\"";
-    assert_eq!(joined(sorted(displayed(rows(&mut session, "show warnings")))), [note, ignored, missing]);
+    assert_eq!(
+        joined(sorted(displayed(rows(&mut session, "show warnings")))),
+        [note, ignored, missing]
+    );
 
     // analyze partition with existing table-level & partition-level options and existing partition stats under dynamic
     rows(
@@ -659,8 +815,14 @@ PARTITION BY RANGE ( a ) (
             partitions[1]
         ),
     );
-    rows(&mut session, "analyze table t partition p1 columns a,b,d with 1 topn, 3 buckets");
-    assert_eq!(joined(sorted(displayed(rows(&mut session, "show warnings")))), [note, ignored, missing]);
+    rows(
+        &mut session,
+        "analyze table t partition p1 columns a,b,d with 1 topn, 3 buckets",
+    );
+    assert_eq!(
+        joined(sorted(displayed(rows(&mut session, "show warnings")))),
+        [note, ignored, missing]
+    );
 }
 
 /// Go `dealErrPartitionColumnStatsMissing` names the table, partition and
@@ -668,25 +830,46 @@ PARTITION BY RANGE ( a ) (
 /// statement use.
 #[test]
 fn global_stats_missing_column_warning_uses_lower_case_names() {
-    let _force_dynamic_prune =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/planner/core/forceDynamicPrune", "return(true)");
+    let _force_dynamic_prune = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/planner/core/forceDynamicPrune",
+        "return(true)",
+    );
     let (stack, _users, mut session) = stack_and_session(410);
-    rows(&mut session, "set @@session.tidb_skip_missing_partition_stats = 0");
+    rows(
+        &mut session,
+        "set @@session.tidb_skip_missing_partition_stats = 0",
+    );
     rows(
         &mut session,
         "CREATE TABLE MixedT (A int, B int, primary key(A)) PARTITION BY RANGE (A) (PARTITION P0 VALUES LESS THAN (10), PARTITION P1 VALUES LESS THAN (20))",
     );
     rows(&mut session, "insert into MixedT values (1,1),(11,11)");
     trigger_predicate_columns_collection(&stack, &mut session, "MixedT", &["A", "B"]);
-    rows(&mut session, "set @@session.tidb_partition_prune_mode = 'static'");
+    rows(
+        &mut session,
+        "set @@session.tidb_partition_prune_mode = 'static'",
+    );
     rows(&mut session, "analyze table MixedT partition P0 columns A");
-    rows(&mut session, "set @@session.tidb_partition_prune_mode = 'dynamic'");
-    rows(&mut session, "analyze table MixedT partition P1 columns A,B");
+    rows(
+        &mut session,
+        "set @@session.tidb_partition_prune_mode = 'dynamic'",
+    );
+    rows(
+        &mut session,
+        "analyze table MixedT partition P1 columns A,B",
+    );
     let warnings = joined(displayed(rows(&mut session, "show warnings")));
     // Go's order: the planner's warning, the builder's note, then the
     // executor's global-stats warning.
-    let kinds = warnings.iter().map(|warning| warning.split(' ').take(2).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
-    assert_eq!(kinds, ["Warning 1105", "Note 1105", "Warning 8244"], "{warnings:?}");
+    let kinds = warnings
+        .iter()
+        .map(|warning| warning.split(' ').take(2).collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        kinds,
+        ["Warning 1105", "Note 1105", "Warning 8244"],
+        "{warnings:?}"
+    );
     assert_eq!(
         warnings[2],
         "Warning 8244 Build global-level stats failed due to missing partition-level column stats: table `mixedt` partition `p0` column `b`, please run analyze table to refresh columns of all partitions"
@@ -705,7 +888,10 @@ fn test_panic_in_handle_result_error_with_single_goroutine() {
         "github.com/pingcap/tidb/pkg/executor/handleResultsErrorSingleThreadPanic",
         r#"panic("TestPanicInHandleResultErrorWithSingleGoroutine")"#,
     );
-    session.node_conn().execute_write("analyze table tbl_2;").expect_err("the handler panics");
+    session
+        .node_conn()
+        .execute_write("analyze table tbl_2;")
+        .expect_err("the handler panics");
 }
 
 /// Go `TestPanicInHandleAnalyzeWorkerPanic` (panictest).
@@ -730,7 +916,10 @@ fn test_panic_in_handle_analyze_worker_panic() {
         "github.com/pingcap/tidb/pkg/executor/handleAnalyzeWorkerPanic",
         r#"panic("TestPanicInHandleAnalyzeWorkerPanic")"#,
     );
-    session.node_conn().execute_write("analyze table tbl_2;").expect_err("the workers panic");
+    session
+        .node_conn()
+        .execute_write("analyze table tbl_2;")
+        .expect_err("the workers panic");
 }
 
 /// Go `TestAnalyzeSamplingWorkPanic`.
@@ -740,20 +929,32 @@ fn test_analyze_sampling_work_panic() {
     rows(&mut session, "set @@session.tidb_analyze_version = 2");
     rows(&mut session, "set @@tidb_build_stats_concurrency = 4");
     rows(&mut session, "create table t(a int, index idx(a))");
-    rows(&mut session, "insert into t values(1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12)");
-    rows(&mut session, "split table t between (-9223372036854775808) and (9223372036854775807) regions 12");
+    rows(
+        &mut session,
+        "insert into t values(1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12)",
+    );
+    rows(
+        &mut session,
+        "split table t between (-9223372036854775808) and (9223372036854775807) regions 12",
+    );
     {
         let _panic = tidb_failpoint::enable_for_test(
             "github.com/pingcap/tidb/pkg/executor/mockAnalyzeSamplingBuildWorkerPanic",
             "return(1)",
         );
-        session.node_conn().execute_write("analyze table t").expect_err("a build worker panics");
+        session
+            .node_conn()
+            .execute_write("analyze table t")
+            .expect_err("a build worker panics");
     }
     let _panic = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/executor/mockAnalyzeSamplingMergeWorkerPanic",
         "return(1)",
     );
-    session.node_conn().execute_write("analyze table t").expect_err("a merge worker panics");
+    session
+        .node_conn()
+        .execute_write("analyze table t")
+        .expect_err("a merge worker panics");
 }
 
 /// Go `TestFailedAnalyzeRequestV2`.
@@ -770,8 +971,14 @@ fn test_failed_analyze_request_v2() {
 	) partition by hash(a) partitions 2",
     );
     rows(&mut session, "insert into t values (1, 'abc'), (2, 'abd')");
-    let _fail = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/buildStatsFromResult", "return(true)");
-    let error = session.node_conn().execute_write("analyze table t index idx_b").expect_err("the index request fails");
+    let _fail = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/buildStatsFromResult",
+        "return(true)",
+    );
+    let error = session
+        .node_conn()
+        .execute_write("analyze table t index idx_b")
+        .expect_err("the index request fails");
     assert_eq!(error.message, "mock buildStatsFromResult error");
 }
 
@@ -781,7 +988,10 @@ fn test_failed_analyze_request_v2() {
 #[test]
 fn special_index_ndv_has_its_own_analyze_job() {
     let (_stack, _users, mut session) = stack_and_session(415);
-    rows(&mut session, "create table a2 (a int, b json, c int as (a+1), key(c))");
+    rows(
+        &mut session,
+        "create table a2 (a int, b json, c int as (a+1), key(c))",
+    );
     rows(&mut session, "insert into a2(a,b) values (1,'{}'),(2,'[]')");
     rows(&mut session, "analyze table a2");
     assert_eq!(
@@ -803,7 +1013,13 @@ fn special_index_ndv_has_its_own_analyze_job() {
 #[test]
 fn test_auto_analyze_aware_global_variable_change() {
     let (stack, _users, mut tk) = stack_and_session(2993);
-    assert_eq!(displayed(rows(&mut tk, "select @@global.tidb_enable_analyze_snapshot")), [["0"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "select @@global.tidb_enable_analyze_snapshot"
+        )),
+        [["0"]]
+    );
     // We want to test that HandleAutoAnalyze is aware of setting @@global.tidb_enable_analyze_snapshot to 1 and reads data from snapshot.
     rows(&mut tk, "set @@global.tidb_enable_analyze_snapshot = 1");
     rows(&mut tk, "set @@global.tidb_analyze_version = 2");
@@ -818,8 +1034,10 @@ fn test_auto_analyze_aware_global_variable_change() {
     let meta = format!("select count, modify_count from mysql.stats_meta where table_id = {tid}");
     assert_eq!(displayed(rows(&mut tk, &meta)), [["3", "0"]]);
 
-    let original_min_cnt = tidb_stats::AUTO_ANALYZE_MIN_CNT.swap(0, std::sync::atomic::Ordering::SeqCst);
-    let original_ratio = displayed(rows(&mut tk, "select @@global.tidb_auto_analyze_ratio"))[0][0].clone();
+    let original_min_cnt =
+        tidb_stats::AUTO_ANALYZE_MIN_CNT.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let original_ratio =
+        displayed(rows(&mut tk, "select @@global.tidb_auto_analyze_ratio"))[0][0].clone();
     rows(&mut tk, "set global tidb_auto_analyze_ratio = 0.001");
 
     rows(&mut tk, "begin");
@@ -835,9 +1053,14 @@ fn test_auto_analyze_aware_global_variable_change() {
             "github.com/pingcap/tidb/pkg/executor/injectAnalyzeSnapshot",
             &format!("return({start_ts})"),
         );
-        let _count = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseCount", "return(3)");
-        let _modify =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseModifyCount", "return(0)");
+        let _count = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/injectBaseCount",
+            "return(3)",
+        );
+        let _modify = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/injectBaseModifyCount",
+            "return(0)",
+        );
         let refresher = stack.factory.auto_analyze_refresher(Duration::ZERO);
         stack.factory.handle_auto_analyze_tick(true, Duration::ZERO);
         refresher
@@ -848,12 +1071,20 @@ fn test_auto_analyze_aware_global_variable_change() {
         assert_eq!(displayed(rows(&mut tk, &meta)), [["6", "3"]]);
         // Check the histogram is correct for the snapshot analyze.
         assert_eq!(
-            displayed(rows(&mut tk, &format!("select distinct_count from mysql.stats_histograms where table_id = {tid}"))),
+            displayed(rows(
+                &mut tk,
+                &format!(
+                    "select distinct_count from mysql.stats_histograms where table_id = {tid}"
+                )
+            )),
             [["3"]]
         );
     }
     tidb_stats::AUTO_ANALYZE_MIN_CNT.store(original_min_cnt, std::sync::atomic::Ordering::SeqCst);
-    rows(&mut tk, &format!("set global tidb_auto_analyze_ratio = {original_ratio}"));
+    rows(
+        &mut tk,
+        &format!("set global tidb_auto_analyze_ratio = {original_ratio}"),
+    );
 }
 
 /// Go `TestAutoAnalyzeHandlesEmptyExistenceMapInCache` (128073829d4): stats
@@ -864,7 +1095,10 @@ fn test_auto_analyze_aware_global_variable_change() {
 fn test_auto_analyze_handles_empty_existence_map_in_cache() {
     let (stack, _users, mut tk) = stack_and_session(2994);
     rows(&mut tk, "create table t(a int, b int)");
-    rows(&mut tk, "create table tp(a int, b int) partition by hash(a) partitions 2");
+    rows(
+        &mut tk,
+        "create table tp(a int, b int) partition by hash(a) partitions 2",
+    );
     rows(&mut tk, "insert into t values (1,1),(2,2)");
     rows(&mut tk, "insert into tp values (1,1),(2,2)");
     // Make sure the count and modify count are updated.
@@ -875,11 +1109,19 @@ fn test_auto_analyze_handles_empty_existence_map_in_cache() {
     tk.update_stats_cache().expect("statsHandle.Update");
     for name in ["t", "tp"] {
         let id = table_id_of(&mut tk, name);
-        let stats = tk.stats_table_for_test(id).expect("the table is in the stats cache");
-        let existence = stats.existence_map.as_ref().expect("an existence map").read().unwrap();
+        let stats = tk
+            .stats_table_for_test(id)
+            .expect("the table is in the stats cache");
+        let existence = stats
+            .existence_map
+            .as_ref()
+            .expect("an existence map")
+            .read()
+            .unwrap();
         assert!(existence.is_empty(), "{name}");
     }
-    let original_min_cnt = tidb_stats::AUTO_ANALYZE_MIN_CNT.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let original_min_cnt =
+        tidb_stats::AUTO_ANALYZE_MIN_CNT.swap(0, std::sync::atomic::Ordering::SeqCst);
     let refresher = stack.factory.auto_analyze_refresher(Duration::ZERO);
     stack.factory.handle_auto_analyze_tick(true, Duration::ZERO);
     refresher
@@ -889,7 +1131,10 @@ fn test_auto_analyze_handles_empty_existence_map_in_cache() {
     tidb_stats::AUTO_ANALYZE_MIN_CNT.store(original_min_cnt, std::sync::atomic::Ordering::SeqCst);
     // Go `require.True(t, h.AutoAnalyze().HandleAutoAnalyze())`: one table ran.
     assert_eq!(
-        displayed(rows(&mut tk, "select count(*) > 0 from mysql.analyze_jobs where state = 'finished'")),
+        displayed(rows(
+            &mut tk,
+            "select count(*) > 0 from mysql.analyze_jobs where state = 'finished'"
+        )),
         [["1"]]
     );
 }
@@ -903,9 +1148,15 @@ fn test_auto_analyze_handles_empty_existence_map_in_cache() {
 fn test_analyze_builds_request() {
     use std::sync::atomic::{AtomicI64, Ordering};
     let (_stack, _users, mut session) = stack_and_session(409);
-    assert_eq!(displayed(rows(&mut session, "select @@tidb_analyze_store_batch_size")), [["4"]]);
+    assert_eq!(
+        displayed(rows(&mut session, "select @@tidb_analyze_store_batch_size")),
+        [["4"]]
+    );
     rows(&mut session, "set @@tidb_analyze_store_batch_size = 9");
-    assert_eq!(displayed(rows(&mut session, "select @@tidb_analyze_store_batch_size")), [["8"]]);
+    assert_eq!(
+        displayed(rows(&mut session, "select @@tidb_analyze_store_batch_size")),
+        [["8"]]
+    );
     rows(&mut session, "set @@tidb_analyze_store_batch_size = 4");
 
     let request_count = Arc::new(AtomicI64::new(0));
@@ -914,17 +1165,31 @@ fn test_analyze_builds_request() {
     let _built = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/executor/analyzeColumnsRequestBuilt",
         move |arg| {
-            let request = arg.downcast_mut::<tidb_kv::KvRequestMetadata>().expect("the built request");
+            let request = arg
+                .downcast_mut::<tidb_kv::KvRequestMetadata>()
+                .expect("the built request");
             *last.lock().unwrap() = Some(request.clone());
             count.fetch_add(1, Ordering::SeqCst);
         },
     );
 
-    rows(&mut session, "set @@tidb_analyze_distsql_scan_concurrency = 6");
+    rows(
+        &mut session,
+        "set @@tidb_analyze_distsql_scan_concurrency = 6",
+    );
     rows(&mut session, "set @@tidb_store_batch_size = 8");
-    rows(&mut session, "create table tu(a bigint unsigned primary key)");
-    rows(&mut session, "insert into tu values (9223372036854775807), (9223372036854775808)");
-    rows(&mut session, "analyze table tu with 1 samplerate, 0 topn, 2 buckets");
+    rows(
+        &mut session,
+        "create table tu(a bigint unsigned primary key)",
+    );
+    rows(
+        &mut session,
+        "insert into tu values (9223372036854775807), (9223372036854775808)",
+    );
+    rows(
+        &mut session,
+        "analyze table tu with 1 samplerate, 0 topn, 2 buckets",
+    );
     assert_eq!(request_count.load(Ordering::SeqCst), 1);
     {
         let request = last_request.lock().unwrap();
@@ -951,7 +1216,10 @@ fn test_analyze_builds_request() {
     rows(&mut session, "set @@tidb_analyze_store_batch_size = 0");
     rows(&mut session, "truncate table tu");
     rows(&mut session, "insert into tu values (1)");
-    rows(&mut session, "analyze table tu with 1 samplerate, 0 topn, 2 buckets");
+    rows(
+        &mut session,
+        "analyze table tu with 1 samplerate, 0 topn, 2 buckets",
+    );
     assert_eq!(request_count.load(Ordering::SeqCst), 2);
     {
         let request = last_request.lock().unwrap();
@@ -960,7 +1228,10 @@ fn test_analyze_builds_request() {
         assert!(!request.execute_batch_tasks_serially);
         assert_eq!(request.store_batch_size, 0);
     }
-    let meta = displayed(rows(&mut session, "show stats_meta where db_name = 'test' and table_name = 'tu'"));
+    let meta = displayed(rows(
+        &mut session,
+        "show stats_meta where db_name = 'test' and table_name = 'tu'",
+    ));
     assert_eq!(meta.len(), 1);
     assert_eq!(meta[0][5], "1");
 }
@@ -970,19 +1241,34 @@ fn test_analyze_builds_request() {
 #[test]
 fn analyze_all_columns_over_split_partitions_completes_like_go() {
     let (_stack, _users, mut session) = stack_and_session(54969);
-    rows(&mut session, "create table t (id int auto_increment, c char(120), primary key(id))");
-    rows(&mut session, "insert into t (c) values ('abc'), ('def'), ('ghi'), ('jkl')");
+    rows(
+        &mut session,
+        "create table t (id int auto_increment, c char(120), primary key(id))",
+    );
+    rows(
+        &mut session,
+        "insert into t (c) values ('abc'), ('def'), ('ghi'), ('jkl')",
+    );
     for _ in 0..6 {
         rows(&mut session, "insert into t (c) select (c) from t");
     }
-    rows(&mut session, "split table t between (0) and (40960) regions 30");
+    rows(
+        &mut session,
+        "split table t between (0) and (40960) regions 30",
+    );
     rows(&mut session, "analyze table t");
     rows(&mut session, "create table pt (id int primary key auto_increment, val int) partition by range (id) (PARTITION p1 VALUES LESS THAN (100), PARTITION p2 VALUES LESS THAN (200), PARTITION p3 VALUES LESS THAN (300), PARTITION p4 VALUES LESS THAN (400), PARTITION p5 VALUES LESS THAN (500), PARTITION p6 VALUES LESS THAN (600), PARTITION p7 VALUES LESS THAN (700))");
-    rows(&mut session, "insert into pt (val) values (123),(456),(789),(1112)");
+    rows(
+        &mut session,
+        "insert into pt (val) values (123),(456),(789),(1112)",
+    );
     for _ in 0..6 {
         rows(&mut session, "insert into pt (val) select (val) from pt");
     }
-    rows(&mut session, "split table pt between (0) and (40960) regions 30");
+    rows(
+        &mut session,
+        "split table pt between (0) and (40960) regions 30",
+    );
     rows(&mut session, "analyze table pt all columns");
 }
 
@@ -997,8 +1283,14 @@ fn test_cleanup_predicate_columns() {
     rows(&mut session, "insert into t values (1, 1), (2, 2), (3, 3)");
     rows(&mut session, "select * from t where a > 1");
     rows(&mut session, "select * from t where b > 1");
-    stack.factory.dump_col_stats_usage_to_kv().expect("predicate-column usage dump");
-    assert_eq!(rows(&mut session, "select * from mysql.column_stats_usage").len(), 2);
+    stack
+        .factory
+        .dump_col_stats_usage_to_kv()
+        .expect("predicate-column usage dump");
+    assert_eq!(
+        rows(&mut session, "select * from mysql.column_stats_usage").len(),
+        2
+    );
     rows(&mut session, "alter table t drop column b");
     let table_info = || {
         stack
@@ -1011,19 +1303,40 @@ fn test_cleanup_predicate_columns() {
             .read()
             .clone_like_go()
     };
-    let service = crate::domain::cluster_session_node::statistics::analyze_plan_service(session.node().domain());
+    let service = crate::domain::cluster_session_node::statistics::analyze_plan_service(
+        session.node().domain(),
+    );
     let stale = table_info();
-    let columns = service.get_predicate_columns(&stale).expect("predicate columns");
+    let columns = service
+        .get_predicate_columns(&stale)
+        .expect("predicate columns");
     assert_eq!(columns.len(), 1);
     rows(&mut session, "alter table t add column c int");
     rows(&mut session, "select * from t where c > 1");
-    stack.factory.dump_col_stats_usage_to_kv().expect("predicate-column usage dump");
-    let first = stale.columns.iter_deref().next().expect("column a").read().id;
-    assert_eq!(service.get_predicate_columns(&stale).expect("predicate columns"), [first]);
+    stack
+        .factory
+        .dump_col_stats_usage_to_kv()
+        .expect("predicate-column usage dump");
+    let first = stale
+        .columns
+        .iter_deref()
+        .next()
+        .expect("column a")
+        .read()
+        .id;
+    assert_eq!(
+        service
+            .get_predicate_columns(&stale)
+            .expect("predicate columns"),
+        [first]
+    );
     assert_eq!(
         displayed(rows(
             &mut session,
-            &format!("select count(*) from mysql.column_stats_usage where table_id = {}", stale.id),
+            &format!(
+                "select count(*) from mysql.column_stats_usage where table_id = {}",
+                stale.id
+            ),
         )),
         [["2"]]
     );
@@ -1050,37 +1363,71 @@ fn test_analyze_ndv_rate() {
     }
     tk_err(&mut tk, "analyze table ndv with 0.1 NDVRATE, 0.2 SAMPLERATE", "0.1 NDVRATE must not be smaller than 0.2 SAMPLERATE, because TopN and histograms sample only the rows selected for NDV");
     rows(&mut tk, "set global tidb_analyze_sampled_ndv_threshold = 0");
-    tk_err(&mut tk, "analyze table ndv with 0.1 NDVRATE", "sampled NDV is disabled because tidb_analyze_sampled_ndv_threshold is 0");
+    tk_err(
+        &mut tk,
+        "analyze table ndv with 0.1 NDVRATE",
+        "sampled NDV is disabled because tidb_analyze_sampled_ndv_threshold is 0",
+    );
 
     rows(&mut tk, "set global tidb_analyze_sampled_ndv_threshold = 1");
     // The mock server is a legacy peer: a sampled request gets full-input
     // results. The SAMPLERATE keeps the tiny partitions from raising the rate.
-    rows(&mut tk, "analyze table ndv with 0.1 NDVRATE, 0.1 SAMPLERATE");
+    rows(
+        &mut tk,
+        "analyze table ndv with 0.1 NDVRATE, 0.1 SAMPLERATE",
+    );
     assert_eq!(
         displayed(rows(&mut tk, "select count(*) from mysql.analyze_jobs where table_name='ndv' and job_info like '%0.1 ndvrate%'")),
         [["2"]]
     );
-    assert_eq!(displayed(rows(&mut tk, "select count(*) from mysql.stats_fm_sketch where left(value,1)=x'00'")), [["0"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut tk,
+            "select count(*) from mysql.stats_fm_sketch where left(value,1)=x'00'"
+        )),
+        [["0"]]
+    );
     // Go: `analyze table ndv with default NDVRATE`.
     rows(&mut tk, "update mysql.analyze_options set ndv_rate=-1 where table_id=(select tidb_table_id from information_schema.tables where table_name='ndv')");
     // Partitions choose their rates independently, and a statement that
     // names partitions ignores NDVRATE in dynamic mode.
     rows(&mut tk, "insert into ndv values (3,3),(4,4)");
-    rows(&mut tk, "analyze table ndv partition p0, p1 with 0.2 NDVRATE");
-    assert!(last_rate(&mut tk, "p0").contains("0.25 ndvrate"), "{}", last_rate(&mut tk, "p0"));
-    assert!(last_rate(&mut tk, "p1").contains("0.5 ndvrate"), "{}", last_rate(&mut tk, "p1"));
+    rows(
+        &mut tk,
+        "analyze table ndv partition p0, p1 with 0.2 NDVRATE",
+    );
+    assert!(
+        last_rate(&mut tk, "p0").contains("0.25 ndvrate"),
+        "{}",
+        last_rate(&mut tk, "p0")
+    );
+    assert!(
+        last_rate(&mut tk, "p1").contains("0.5 ndvrate"),
+        "{}",
+        last_rate(&mut tk, "p1")
+    );
 
     // The rate falls with the row count until it reaches 0.05 at 20 times
     // the threshold.
     rows(&mut tk, "create table ndv_large (a int)");
     rows(&mut tk, "insert into ndv_large values (1)");
     rows(&mut tk, "analyze table ndv_large with 0.01 samplerate");
-    rows(&mut tk, "set global tidb_analyze_sampled_ndv_threshold = 500000000");
+    rows(
+        &mut tk,
+        "set global tidb_analyze_sampled_ndv_threshold = 500000000",
+    );
     let last_job = |tk: &mut Session| {
         joined(displayed(rows(tk, "select job_info from mysql.analyze_jobs where table_name='ndv_large' order by id desc limit 1"))).join("")
     };
-    for (count, rate) in [("500000000", ""), ("2000000000", "0.25 ndvrate"), ("40000000000", "0.05 ndvrate")] {
-        let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseCount", &format!("return({count})"));
+    for (count, rate) in [
+        ("500000000", ""),
+        ("2000000000", "0.25 ndvrate"),
+        ("40000000000", "0.05 ndvrate"),
+    ] {
+        let _guard = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/injectBaseCount",
+            &format!("return({count})"),
+        );
         rows(&mut tk, "analyze table ndv_large");
         let job = last_job(&mut tk);
         if rate.is_empty() {
@@ -1090,29 +1437,74 @@ fn test_analyze_ndv_rate() {
         }
     }
     // The NDV rate covers the rows that TopN and histograms sample.
-    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseCount", "return(40000000000)");
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/injectBaseCount",
+        "return(40000000000)",
+    );
     rows(&mut tk, "analyze table ndv_large with 0.001 NDVRATE");
     let warnings = joined(displayed(rows(&mut tk, "show warnings"))).join("\n");
-    assert!(warnings.contains("Analyze raised the NDV rate from 0.001 to 0.01 for table test.ndv_large"), "{warnings}");
-    assert!(last_job(&mut tk).contains("0.01 samplerate, 0.01 ndvrate"), "{}", last_job(&mut tk));
+    assert!(
+        warnings
+            .contains("Analyze raised the NDV rate from 0.001 to 0.01 for table test.ndv_large"),
+        "{warnings}"
+    );
+    assert!(
+        last_job(&mut tk).contains("0.01 samplerate, 0.01 ndvrate"),
+        "{}",
+        last_job(&mut tk)
+    );
     // Go: `analyze table ndv_large with default SAMPLERATE`.
     rows(&mut tk, "update mysql.analyze_options set sample_rate=-1 where table_id=(select tidb_table_id from information_schema.tables where table_name='ndv_large')");
     rows(&mut tk, "analyze table ndv_large");
     let warnings = joined(displayed(rows(&mut tk, "show warnings"))).join("\n");
-    assert!(warnings.contains("Analyze raised the NDV rate from 0.001 to 1 for table test.ndv_large"), "{warnings}");
+    assert!(
+        warnings.contains("Analyze raised the NDV rate from 0.001 to 1 for table test.ndv_large"),
+        "{warnings}"
+    );
     assert!(!warnings.contains("NDVRATE is not used"), "{warnings}");
-    assert!(last_job(&mut tk).contains(", 1 ndvrate"), "{}", last_job(&mut tk));
-    rows(&mut tk, "analyze table ndv_large with 0.0001 NDVRATE, 5000000 SAMPLES");
+    assert!(
+        last_job(&mut tk).contains(", 1 ndvrate"),
+        "{}",
+        last_job(&mut tk)
+    );
+    rows(
+        &mut tk,
+        "analyze table ndv_large with 0.0001 NDVRATE, 5000000 SAMPLES",
+    );
     let warnings = joined(displayed(rows(&mut tk, "show warnings"))).join("\n");
-    assert!(warnings.contains("Analyze raised the NDV rate from 0.0001 to 0.000125 for table test.ndv_large"), "{warnings}");
-    assert!(last_job(&mut tk).contains("0.000125 ndvrate"), "{}", last_job(&mut tk));
+    assert!(
+        warnings.contains(
+            "Analyze raised the NDV rate from 0.0001 to 0.000125 for table test.ndv_large"
+        ),
+        "{warnings}"
+    );
+    assert!(
+        last_job(&mut tk).contains("0.000125 ndvrate"),
+        "{}",
+        last_job(&mut tk)
+    );
     drop(_guard);
     // A rate of 1 already covers 5000000 samples of 2e6 rows.
-    rows(&mut tk, "set global tidb_analyze_sampled_ndv_threshold = 1000000");
-    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/injectBaseCount", "return(2000000)");
-    rows(&mut tk, "analyze table ndv_large with 1 NDVRATE, 5000000 SAMPLES");
-    assert!(!joined(displayed(rows(&mut tk, "show warnings"))).join("\n").contains("raised the NDV rate"));
-    assert!(!last_job(&mut tk).contains("ndvrate"), "{}", last_job(&mut tk));
+    rows(
+        &mut tk,
+        "set global tidb_analyze_sampled_ndv_threshold = 1000000",
+    );
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/injectBaseCount",
+        "return(2000000)",
+    );
+    rows(
+        &mut tk,
+        "analyze table ndv_large with 1 NDVRATE, 5000000 SAMPLES",
+    );
+    assert!(!joined(displayed(rows(&mut tk, "show warnings")))
+        .join("\n")
+        .contains("raised the NDV rate"));
+    assert!(
+        !last_job(&mut tk).contains("ndvrate"),
+        "{}",
+        last_job(&mut tk)
+    );
 
     // Go TestAnalyzeTableWithOptions: the warning when no table passes the
     // threshold, and locked partitions are left out first.

@@ -11,7 +11,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/parser/charset`: the character sets, their collations' registry
 //! and the encodings the parser and every later layer read.
 
@@ -19,22 +18,22 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod charset_errors;
 pub mod ascii_encoding;
 pub mod charset;
+pub mod charset_errors;
 pub mod encoding_base;
 mod encoding_table;
 mod multibyte_encoding;
 pub mod utf8_encoding;
 
 pub use charset::{
-    add_charset, add_collation, add_supported_collation, charset_known, get_charset_info,
-    collation_name, get_charset_info_by_id, get_collation_by_id, get_collation_by_name,
-    known_charset_name,
+    add_charset, add_collation, add_supported_collation, charset_known, collation_name,
+    get_charset_info, get_charset_info_by_id, get_collation_by_id, get_collation_by_name,
     get_default_charset_and_collate, get_default_collation, get_default_collation_legacy,
-    get_supported_charsets, get_supported_collations, is_new_collation_supported, remove_charset,
-    valid_charset_and_collation, Charset, CharsetError, CharsetInfo, CharsetName, Collation,
-    CollationInfo, PAD_NONE, PAD_SPACE, TIFLASH_SUPPORTED_CHARSETS,
+    get_supported_charsets, get_supported_collations, is_new_collation_supported,
+    known_charset_name, remove_charset, valid_charset_and_collation, Charset, CharsetError,
+    CharsetInfo, CharsetName, Collation, CollationInfo, PAD_NONE, PAD_SPACE,
+    TIFLASH_SUPPORTED_CHARSETS,
 };
 pub use encoding_base::{TransformOp, TransformResult};
 pub use encoding_table::{lookup_encoding, HtmlEncoding, HtmlEncodingError};

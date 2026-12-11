@@ -81,8 +81,13 @@ fn unescape_single_quoted_body(body: &[u8], first: usize) -> Cow<'_, [u8]> {
     // With frequent escape characters, searching for each individual match
     // costs more than collapsing the two kinds in separate passes.
     if tail[..32].iter().filter(|&&byte| is_escape(byte)).count() >= 4 {
-        return match (memmem::find(tail, b"\\\\").is_some(), memmem::find(tail, b"''").is_some()) {
-            (true, true) => Cow::Owned(collapse_byte_pair::<b'\''>(&collapse_byte_pair::<b'\\'>(body))),
+        return match (
+            memmem::find(tail, b"\\\\").is_some(),
+            memmem::find(tail, b"''").is_some(),
+        ) {
+            (true, true) => Cow::Owned(collapse_byte_pair::<b'\''>(&collapse_byte_pair::<b'\\'>(
+                body,
+            ))),
             (true, false) => Cow::Owned(collapse_byte_pair::<b'\\'>(body)),
             (false, true) => Cow::Owned(collapse_byte_pair::<b'\''>(body)),
             (false, false) => Cow::Borrowed(body),
@@ -241,7 +246,9 @@ impl Datum {
     fn format_diagnostic_text(&self) -> Result<Cow<'_, [u8]>, DatumStringError> {
         let value = match self {
             Self::Json(value) => {
-                return Ok(truncate_diagnostic_bytes(Cow::Owned(value.to_string().into_bytes())));
+                return Ok(truncate_diagnostic_bytes(Cow::Owned(
+                    value.to_string().into_bytes(),
+                )));
             }
             Self::VectorFloat32(value) => value.truncated_string().into_bytes(),
             Self::Int(value) => value.to_string().into_bytes(),
@@ -633,11 +640,17 @@ mod tests {
             ),
             (Datum::Duration(duration), "12:34:56.5"),
             (
-                Datum::Enum(crate::MysqlEnum::new("bb", 2), tidb_charset::Collation::Utf8Mb4Bin),
+                Datum::Enum(
+                    crate::MysqlEnum::new("bb", 2),
+                    tidb_charset::Collation::Utf8Mb4Bin,
+                ),
                 "bb",
             ),
             (
-                Datum::Set(crate::MysqlSet::new("a,bb", 3), tidb_charset::Collation::Utf8Mb4Bin),
+                Datum::Set(
+                    crate::MysqlSet::new("a,bb", 3),
+                    tidb_charset::Collation::Utf8Mb4Bin,
+                ),
                 "a,bb",
             ),
             (

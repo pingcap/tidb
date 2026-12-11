@@ -20,8 +20,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use tidb_errctx::{ErrGroup, Level};
 use tidb_context::PlanCacheTracker;
+use tidb_errctx::{ErrGroup, Level};
 use tidb_mathutil::MysqlRng;
 use tidb_vardef::defaults::{
     DEF_BLOCK_ENCRYPTION_MODE, DEF_GROUP_CONCAT_MAX_LEN, DEF_SYSDATE_IS_NOW,
@@ -921,7 +921,10 @@ mod tests {
         assert_eq!(ctx.get_sysdate_is_now(), session_vars.sysdate_is_now());
 
         assert_eq!(ctx.get_noop_funcs_mode(), WARN_INT);
-        assert_eq!(ctx.get_noop_funcs_mode(), SessionVarsSnapshot::noop_funcs_mode(&session_vars));
+        assert_eq!(
+            ctx.get_noop_funcs_mode(),
+            SessionVarsSnapshot::noop_funcs_mode(&session_vars)
+        );
 
         assert_eq!(ctx.get_block_encryption_mode(), "aes-256-cbc");
         assert_eq!(

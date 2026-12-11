@@ -41,11 +41,11 @@ pub use global::{
 };
 pub use log::{
     buffered_write_syncer, init_logger, init_logger_with_write_syncer, init_test_logger,
-    lock_with_timeout, lock_with_timeout_action, Logger, LoggerOptions, MemorySink, SugaredLogger, ZapProperties,
-    ZAP_ENCODING_NAME,
+    lock_with_timeout, lock_with_timeout_action, Logger, LoggerOptions, MemorySink, SugaredLogger,
+    ZapProperties, ZAP_ENCODING_NAME,
 };
 pub use text_encoder::{
-    get_caller_string, default_time_encoder, format_time, short_caller_encoder, Entry, Field, Level,
-    TextEncoder, Value,
+    default_time_encoder, format_time, get_caller_string, short_caller_encoder, Entry, Field,
+    Level, TextEncoder, Value,
 };
 pub use zap_text_core::{AtomicLevel, Core, TextIoCore, WriteSyncer};

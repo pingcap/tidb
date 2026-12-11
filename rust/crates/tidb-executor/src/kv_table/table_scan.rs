@@ -27,21 +27,18 @@
 //! the parent module, and this file is only the read direction.
 
 use super::row_decoder::RowDecoder;
+use super::{index_entry_handle, Index, KvTableError, RowDecodeContext, TableCommon, TableHandle};
 use tidb_ranger::types::Range;
-use super::{
-    index_entry_handle, Index, TableCommon, KvTableError, 
-    RowDecodeContext, TableHandle,
-};
 
-use tidb_kv::storage::{StorageIterator, TableStorage};
 use std::collections::BinaryHeap;
+use tidb_codec::Encoder;
+use tidb_datatype::{Datum, SessionTimeZone};
+use tidb_kv::storage::{StorageIterator, TableStorage};
+use tidb_kv::Key;
 use tidb_tablecodec::table_key::{
     cut_index_prefix, cut_row_key_prefix, decode_table_id, encode_index_seek_key,
     encode_row_key_with_handle, get_table_handle_key_range, RecordHandle,
 };
-use tidb_codec::Encoder;
-use tidb_datatype::{Datum, SessionTimeZone};
-use tidb_kv::Key;
 
 /// The read direction of [`TableCommon`]: the entry points that open a decoder
 /// or a cursor over the stored bytes.
@@ -207,16 +204,6 @@ pub trait KvTableReader {
     /// range would read the partitions pruning just proved cannot match.
     fn record_key_range(&self) -> Vec<(Key, Key)>;
 
-
-
-
-
-
-
-
-
-
-
     /// Scans the table's record-key range in key order, decoding each value.
     /// Returns rows as `Datum`s in schema order (a missing column decodes
     /// NULL, and the handle columns come from the key).
@@ -241,8 +228,6 @@ pub trait KvTableReader {
         context: &RowDecodeContext,
     ) -> Result<Vec<(TableHandle, Vec<Datum>)>, KvTableError>;
 
-
-
     /// [`TableCommon::scan_rows_with_handles_with_context`] narrowed to `handle_ranges`: the
     /// same intervals the read side offers a `TableRangeScan` through
     /// [`tidb_executor_internal_exec::table_access::TableAccess::accept_handle_ranges`]. `None`
@@ -260,7 +245,6 @@ pub trait KvTableReader {
         handle_ranges: Option<&[Range]>,
         context: &RowDecodeContext,
     ) -> Result<Vec<(TableHandle, Vec<Datum>)>, KvTableError>;
-
 
     /// Go `sampleFetcher.run` over one sampled range: the first record of
     /// the read snapshot in `[start, end)`, scanned forward whatever the
@@ -310,9 +294,6 @@ pub trait KvTableReader {
         descending: bool,
         ordered: bool,
     ) -> Result<IndexRangeCursor, KvTableError>;
-
-
-
 
     fn index_ranges_cursor_for_physical_ids(
         &mut self,
@@ -383,7 +364,14 @@ impl KvTableReader for TableCommon {
         handle_ranges: Option<&[Range]>,
         context: &RowDecodeContext,
     ) -> Result<RowCursor, KvTableError> {
-        self.row_cursor_projected_directed_with_context(store, keep, handle_ranges, false, false, context)
+        self.row_cursor_projected_directed_with_context(
+            store,
+            keep,
+            handle_ranges,
+            false,
+            false,
+            context,
+        )
     }
 
     fn row_cursor_projected_directed_with_context(
@@ -396,7 +384,14 @@ impl KvTableReader for TableCommon {
         context: &RowDecodeContext,
     ) -> Result<RowCursor, KvTableError> {
         let decoder = self.row_decoder_projected(keep, context)?;
-        self.row_cursor_with_decoder(store, decoder, handle_ranges, descending, ordered, context.zone())
+        self.row_cursor_with_decoder(
+            store,
+            decoder,
+            handle_ranges,
+            descending,
+            ordered,
+            context.zone(),
+        )
     }
 
     fn get_rows_by_handles_projected_with_context(
@@ -417,8 +412,8 @@ impl KvTableReader for TableCommon {
         keep: Option<&[usize]>,
         context: &RowDecodeContext,
     ) -> Result<Vec<Option<Vec<Datum>>>, KvTableError> {
-        self.get_located_rows_by_routed_handles_projected_with_context(store, 
-            handles, routes, keep, context,
+        self.get_located_rows_by_routed_handles_projected_with_context(
+            store, handles, routes, keep, context,
         )
         .map(|(rows, _)| rows)
     }
@@ -645,16 +640,6 @@ impl KvTableReader for TableCommon {
             .collect()
     }
 
-
-
-
-
-
-
-
-
-
-
     #[cfg(test)]
     fn scan_rows_with_context(
         &mut self,
@@ -677,8 +662,6 @@ impl KvTableReader for TableCommon {
         self.scan_rows_with_handles_in_with_context(store, None, context)
     }
 
-
-
     #[cfg(test)]
     fn scan_rows_with_handles_in_with_context(
         &mut self,
@@ -688,14 +671,14 @@ impl KvTableReader for TableCommon {
     ) -> Result<Vec<(TableHandle, Vec<Datum>)>, KvTableError> {
         // Go `tables.IterRecords`: the transaction's record keys, each row
         // decoded with the table's decoder.
-        let mut cursor = self.row_cursor_projected_with_context(store, None, handle_ranges, context)?;
+        let mut cursor =
+            self.row_cursor_projected_with_context(store, None, handle_ranges, context)?;
         let mut rows = Vec::new();
         while let Some(entry) = cursor.next_row()? {
             rows.push(entry);
         }
         Ok(rows)
     }
-
 
     fn first_snapshot_row_in_range(
         &mut self,
@@ -752,7 +735,8 @@ impl KvTableReader for TableCommon {
         descending: bool,
         ordered: bool,
     ) -> Result<IndexRangeCursor, KvTableError> {
-        self.index_ranges_cursor_for_physical_ids(store, 
+        self.index_ranges_cursor_for_physical_ids(
+            store,
             index_id,
             std::slice::from_ref(range),
             zone,
@@ -761,9 +745,6 @@ impl KvTableReader for TableCommon {
             ordered,
         )
     }
-
-
-
 
     fn index_ranges_cursor_for_physical_ids(
         &mut self,

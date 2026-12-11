@@ -19,8 +19,8 @@
 use std::borrow::Cow;
 use std::fmt::Write;
 
-use tidb_datatype::Datum;
 use crate::expression::Expression;
+use tidb_datatype::Datum;
 
 /// Which of Go's two expression renderers a caller needs.
 ///
@@ -329,16 +329,29 @@ mod tests {
             &context,
             "concat",
             field.clone(),
-            vec![expression("first".to_owned()), expression(format!("{}é", "x".repeat(63)))],
+            vec![
+                expression("first".to_owned()),
+                expression(format!("{}é", "x".repeat(63))),
+            ],
         )
         .unwrap();
         assert_eq!(
-            physical_expression_text_with_columns(&context, &concat, &[], ExpressionTextStyle::Explain),
+            physical_expression_text_with_columns(
+                &context,
+                &concat,
+                &[],
+                ExpressionTextStyle::Explain
+            ),
             None,
         );
         let mut output = "existing: ".to_owned();
         assert_eq!(
-            append_physical_expression_text(&context, &concat, ExpressionTextStyle::Explain, &mut output),
+            append_physical_expression_text(
+                &context,
+                &concat,
+                ExpressionTextStyle::Explain,
+                &mut output
+            ),
             None,
         );
         assert_eq!(output, "existing: ");

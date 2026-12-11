@@ -26,7 +26,10 @@ pub fn calculate_region_batch(
 /// Go `skipMergeSort`: the read step's files overlap little enough for the
 /// ingest step to read them directly.
 #[must_use]
-pub fn skip_merge_sort(stats: &[tidb_ingestor_simplesst::MultipleFilesStat], concurrency: i64) -> bool {
+pub fn skip_merge_sort(
+    stats: &[tidb_ingestor_simplesst::MultipleFilesStat],
+    concurrency: i64,
+) -> bool {
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/forceMergeSort").is_some() {
         return false;
     }

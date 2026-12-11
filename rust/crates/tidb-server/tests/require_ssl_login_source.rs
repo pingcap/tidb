@@ -35,15 +35,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sha1::{Digest, Sha1};
-use tidb_protocol::PacketReader;
-use tidb_protocol::PacketWriter;
-use tidb_server::command::COM_QUIT;
-use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::{serve_mysql_connection_with_tls, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, MysqlServerTls, QueryResult, QuerySession, QuerySessionFactory, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_domain::global_sysvars::GlobalSysvars;
 use tidb_privilege::encode_password;
 use tidb_privilege::loaded::LoadedUser;
-use tidb_domain::global_sysvars::GlobalSysvars;
+use tidb_protocol::PacketReader;
+use tidb_protocol::PacketWriter;
+use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
+use tidb_server::command::COM_QUIT;
+use tidb_server::{
+    serve_mysql_connection_with_tls, ConfiguredUserStore, ConnectionCancellation, ConnectionExit,
+    ConnectionTracker, MysqlServerTls, QueryResult, QuerySession, QuerySessionFactory,
+    SessionContext,
+};
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
 const CLIENT_SECURE_CONNECTION: u32 = 1 << 15;
@@ -85,7 +89,8 @@ impl QuerySession for Session {
         let started = std::time::Instant::now();
         while started.elapsed() < std::time::Duration::from_secs(seconds) {
             if let Some(error) = self.killer.handle_signal() {
-                self.interrupted.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.interrupted
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
                 return Err(tidb_terror::MysqlError::from_terror(&error).into());
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -117,7 +122,12 @@ fn store(global_vars: GlobalSysvars) -> ConfiguredUserStore {
     // `{"ssl_type":1}` (Go `SslTypeAny`).
     let rows = tidb_privilege::loaded::ClusterPrivileges {
         users: vec![
-            LoadedUser::new("secure", "%", "mysql_native_password", &encode_password("pw")),
+            LoadedUser::new(
+                "secure",
+                "%",
+                "mysql_native_password",
+                &encode_password("pw"),
+            ),
             LoadedUser::new("open", "%", "mysql_native_password", &encode_password("pw")),
         ],
         global_priv: vec![tidb_privilege::loaded::LoadedGlobalPriv {
@@ -160,10 +170,8 @@ fn handshake_salt(initial: &[u8]) -> [u8; 20] {
 }
 
 fn base_capabilities(with_ssl: bool) -> u32 {
-    let base = CLIENT_PROTOCOL_41
-        | CLIENT_SECURE_CONNECTION
-        | CLIENT_PLUGIN_AUTH
-        | CLIENT_DEPRECATE_EOF;
+    let base =
+        CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH | CLIENT_DEPRECATE_EOF;
     if with_ssl {
         base | CLIENT_SSL
     } else {
@@ -258,7 +266,8 @@ fn login_plaintext(address: SocketAddr, user: &str, password: &[u8]) -> Vec<u8> 
 /// Runs the real TLS upgrade and then the login over the encrypted stream,
 /// returning the server's reply packet.
 fn login_over_tls(address: SocketAddr, cert_path: &Path, user: &str, password: &[u8]) -> Vec<u8> {
-    let (mut connection, mut socket, payload) = open_tls_session(address, cert_path, user, password);
+    let (mut connection, mut socket, payload) =
+        open_tls_session(address, cert_path, user, password);
     if payload[0] == 0 {
         // A successful login: close politely so the server reports Quit.
         let mut stream = rustls::Stream::new(&mut connection, &mut socket);
@@ -322,7 +331,8 @@ fn open_tls_session(
 #[test]
 fn statements_over_tls_are_answered_while_the_reader_waits() {
     let server = serve("tls-statements", store(GlobalSysvars::default()));
-    let (mut connection, mut socket, ok) = open_tls_session(server.address, &server.cert_path, "open", b"pw");
+    let (mut connection, mut socket, ok) =
+        open_tls_session(server.address, &server.cert_path, "open", b"pw");
     assert_eq!(ok[0], 0, "{ok:?}");
     let mut stream = rustls::Stream::new(&mut connection, &mut socket);
     for _ in 0..8 {
@@ -359,7 +369,8 @@ fn statements_over_tls_are_answered_while_the_reader_waits() {
 #[test]
 fn a_tls_client_that_closes_mid_statement_interrupts_it() {
     let server = serve("tls-close-mid-statement", store(GlobalSysvars::default()));
-    let (mut connection, mut socket, ok) = open_tls_session(server.address, &server.cert_path, "open", b"pw");
+    let (mut connection, mut socket, ok) =
+        open_tls_session(server.address, &server.cert_path, "open", b"pw");
     assert_eq!(ok[0], 0, "{ok:?}");
     let mut framed = Vec::new();
     {
@@ -387,7 +398,11 @@ fn a_tls_client_that_closes_mid_statement_interrupts_it() {
         server.interrupted.load(std::sync::atomic::Ordering::SeqCst),
         "the statement ran out its five seconds after the client left",
     );
-    assert!(closed_at.elapsed() < std::time::Duration::from_secs(4), "{:?}", closed_at.elapsed());
+    assert!(
+        closed_at.elapsed() < std::time::Duration::from_secs(4),
+        "{:?}",
+        closed_at.elapsed()
+    );
     std::fs::remove_dir_all(&server.directory).ok();
 }
 
@@ -404,16 +419,13 @@ struct RestoreRequireSecureTransport(bool);
 
 impl RestoreRequireSecureTransport {
     fn snapshot() -> Self {
-        Self(tidb_tls::REQUIRE_SECURE_TRANSPORT.load(
-            std::sync::atomic::Ordering::SeqCst,
-        ))
+        Self(tidb_tls::REQUIRE_SECURE_TRANSPORT.load(std::sync::atomic::Ordering::SeqCst))
     }
 }
 
 impl Drop for RestoreRequireSecureTransport {
     fn drop(&mut self) {
-        tidb_tls::REQUIRE_SECURE_TRANSPORT
-            .store(self.0, std::sync::atomic::Ordering::SeqCst);
+        tidb_tls::REQUIRE_SECURE_TRANSPORT.store(self.0, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -428,7 +440,10 @@ fn a_require_ssl_account_is_refused_in_the_clear_and_admitted_over_tls() {
         1045,
         "Go's checkSSL failure reports the GENERIC access-denied, not its own errno",
     );
-    assert_eq!(server.worker.join().unwrap().exit, ConnectionExit::AuthenticationRejected);
+    assert_eq!(
+        server.worker.join().unwrap().exit,
+        ConnectionExit::AuthenticationRejected
+    );
 
     // The same account, the same password, over TLS.
     let server = serve("require-ssl-tls", store(GlobalSysvars::default()));
@@ -473,7 +488,10 @@ fn require_secure_transport_refuses_every_plaintext_login() {
         "Go's own message: {:?}",
         String::from_utf8_lossy(&refused[9..]),
     );
-    assert_eq!(server.worker.join().unwrap().exit, ConnectionExit::AuthenticationRejected);
+    assert_eq!(
+        server.worker.join().unwrap().exit,
+        ConnectionExit::AuthenticationRejected
+    );
     std::fs::remove_dir_all(&server.directory).ok();
 
     // Over TLS the same account is admitted, which is what makes this a

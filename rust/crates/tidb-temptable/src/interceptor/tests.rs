@@ -104,8 +104,14 @@ fn test_get_key_accessed_table_id() {
         assert_eq!(get_key_accessed_table_id(&key), None);
     }
     let prefix1 = encode_table_key(1, &[]);
-    assert_eq!(get_key_accessed_table_id(&prefix1[..prefix1.len() - 1]), None);
-    assert_eq!(get_key_accessed_table_id(&prefix1[..tb_prefix.len() + 1]), None);
+    assert_eq!(
+        get_key_accessed_table_id(&prefix1[..prefix1.len() - 1]),
+        None
+    );
+    assert_eq!(
+        get_key_accessed_table_id(&prefix1[..tb_prefix.len() + 1]),
+        None
+    );
     for (tbl_id, ok) in [
         (0, false),
         (i64::MAX, false),
@@ -116,7 +122,11 @@ fn test_get_key_accessed_table_id() {
     ] {
         for suffix in [&[][..], &[0], &[1], &[0xFF]] {
             let key = encode_table_key(tbl_id, suffix);
-            assert_eq!(get_key_accessed_table_id(&key), ok.then_some(tbl_id), "{tbl_id}");
+            assert_eq!(
+                get_key_accessed_table_id(&key),
+                ok.then_some(tbl_id),
+                "{tbl_id}"
+            );
         }
     }
 }
@@ -158,10 +168,18 @@ fn test_not_table_range() {
 #[test]
 fn test_on_get() {
     let tk = encode_table_key;
-    let snap_data = vec![(tk(1, &[]), "v1"), (tk(3, &[]), "snap3"), (tk(5, &[]), "snap5")];
+    let snap_data = vec![
+        (tk(1, &[]), "v1"),
+        (tk(3, &[]), "snap3"),
+        (tk(5, &[]), "snap5"),
+    ];
     // The session holding a global temporary table's key must not matter
     // (Go `TestGetSessionTemporaryTableKey`).
-    let session = session_data(&[(tk(3, &[]), "session3"), (tk(5, &[]), "v5"), (tk(5, &[1]), "")]);
+    let session = session_data(&[
+        (tk(3, &[]), "session3"),
+        (tk(5, &[]), "v5"),
+        (tk(5, &[1]), ""),
+    ]);
     let mut interceptor =
         TemporaryTableSnapshotInterceptor::new(snapshot(&snap_data), info_schema(), Some(session));
     let get = |interceptor: &mut TemporaryTableSnapshotInterceptor, key: Vec<u8>| {
@@ -243,15 +261,30 @@ fn test_on_iter() {
     let full = [all_normal.clone(), local.clone(), tail.clone()].concat();
     let cases: Vec<(bool, Vec<u8>, Vec<u8>, Vec<(Vec<u8>, String)>)> = vec![
         (false, vec![], vec![], full.clone()),
-        (false, vec![], b"s0".to_vec(), vec![(b"s".to_vec(), s("vs"))]),
+        (
+            false,
+            vec![],
+            b"s0".to_vec(),
+            vec![(b"s".to_vec(), s("vs"))],
+        ),
         (false, b"u".to_vec(), vec![], tail[2..].to_vec()),
-        (false, tk(1, &[]), vec![], [all_normal[5..].to_vec(), local.clone(), tail.clone()].concat()),
+        (
+            false,
+            tk(1, &[]),
+            vec![],
+            [all_normal[5..].to_vec(), local.clone(), tail.clone()].concat(),
+        ),
         (false, vec![], tk(1, &[1]), all_normal[..6].to_vec()),
         (false, tk(1, &[]), tk(2, &[]), all_normal[5..7].to_vec()),
         (false, tk(1, &[]), tk(3, &[]), all_normal[5..].to_vec()),
         (false, tk(3, &[]), tk(4, &[]), vec![]),
         (false, tk(5, &[]), tk(5, &[3]), local.clone()),
-        (true, vec![], vec![], [all_normal.clone(), tail.clone()].concat()),
+        (
+            true,
+            vec![],
+            vec![],
+            [all_normal.clone(), tail.clone()].concat(),
+        ),
         (true, tk(5, &[]), tk(5, &[3]), vec![]),
     ];
     for limit in [None, Some(1), Some(2), Some(3)] {
@@ -267,7 +300,11 @@ fn test_on_iter() {
             let mut start = k.clone();
             loop {
                 let batch = interceptor
-                    .scan(&Key::from_bytes(start.clone()), &Key::from_bytes(upper.clone()), limit)
+                    .scan(
+                        &Key::from_bytes(start.clone()),
+                        &Key::from_bytes(upper.clone()),
+                        limit,
+                    )
                     .unwrap();
                 let drained = limit.is_none_or(|limit| batch.len() < limit);
                 if let Some((last, _)) = batch.last() {

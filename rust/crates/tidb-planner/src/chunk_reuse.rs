@@ -23,11 +23,11 @@
 //! 1000 does too, unless the host has at least 120 GiB and the reusable
 //! chunk's estimated size stays within `MaxBlobWidth * 2`.
 
-use tidb_planner_property::stats_info::HistCollExt as _;
-use tidb_planner_core_operator_physicalop::PhysicalPlan;
-use tidb_planner_property::stats_info::StatsInfo;
 use tidb_datatype::FieldTypeCode;
 use tidb_expr::column::Column;
+use tidb_planner_core_operator_physicalop::PhysicalPlan;
+use tidb_planner_property::stats_info::HistCollExt as _;
+use tidb_planner_property::stats_info::StatsInfo;
 
 /// Go `MaxMemoryLimitForOverlongType`.
 const MAX_MEMORY_LIMIT_FOR_OVERLONG_TYPE: u64 = 120 << 30;
@@ -168,9 +168,10 @@ fn average_row_size(stats: Option<&StatsInfo>, columns: &[&Column]) -> f64 {
                 tidb_chunk::codec::estimate_type_width(field_type) as f64
             });
             match hist_coll.and_then(|hist_coll| hist_coll.column(column.unique_id)) {
-                Some(stats) => {
-                    tidb_planner_cardinality::row_size::RowSizeColumn::with_stats(stats, estimated_width)
-                }
+                Some(stats) => tidb_planner_cardinality::row_size::RowSizeColumn::with_stats(
+                    stats,
+                    estimated_width,
+                ),
                 None => tidb_planner_cardinality::row_size::RowSizeColumn {
                     stats: None,
                     estimated_width,

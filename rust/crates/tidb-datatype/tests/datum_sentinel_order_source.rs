@@ -31,7 +31,11 @@ fn signed(ordering: Ordering) -> i8 {
 fn test_compare_datum() {
     let rows = [
         (Datum::max_value(), Datum::new_string_datum("00:00:00"), 1),
-        (Datum::min_not_null_datum(), Datum::new_string_datum("00:00:00"), -1),
+        (
+            Datum::min_not_null_datum(),
+            Datum::new_string_datum("00:00:00"),
+            -1,
+        ),
         (Datum::default(), Datum::new_string_datum("00:00:00"), -1),
         (Datum::default(), Datum::default(), 0),
         (Datum::min_not_null_datum(), Datum::min_not_null_datum(), 0),
@@ -66,7 +70,10 @@ fn sentinel_constructors_kinds_and_setter_share_the_datum_authority() {
     assert_eq!(Datum::min_not_null_datum().label(), "SKIP:15");
     assert_eq!(Datum::max_value().label(), "SKIP:16");
     assert_eq!(
-        Datum::min_not_null_datum().sql_string().unwrap_err().to_string(),
+        Datum::min_not_null_datum()
+            .sql_string()
+            .unwrap_err()
+            .to_string(),
         "cannot convert <nil>(type <nil>) to string"
     );
 

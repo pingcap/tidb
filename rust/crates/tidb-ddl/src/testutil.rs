@@ -17,7 +17,11 @@ impl<T: Send + 'static> OperatorTestSource<T> {
     /// Go `NewOperatorTestSource`.
     #[must_use]
     pub fn new(to_be_sent: Vec<T>) -> Self {
-        Self { to_be_sent: Mutex::new(Some(to_be_sent)), ch: Mutex::new(None), err_group: Mutex::new(None) }
+        Self {
+            to_be_sent: Mutex::new(Some(to_be_sent)),
+            ch: Mutex::new(None),
+            err_group: Mutex::new(None),
+        }
     }
 }
 
@@ -29,7 +33,12 @@ impl<T: Send + 'static> WithSink<T> for OperatorTestSource<T> {
 
 impl<T: Send + 'static> Operator for OperatorTestSource<T> {
     fn open(&self) -> Result<(), OperatorError> {
-        let ch = self.ch.lock().unwrap().clone().expect("OperatorTestSource sink is required");
+        let ch = self
+            .ch
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("OperatorTestSource sink is required");
         let data = self.to_be_sent.lock().unwrap().take().unwrap_or_default();
         *self.err_group.lock().unwrap() = Some(std::thread::spawn(move || {
             for value in data {
@@ -44,7 +53,9 @@ impl<T: Send + 'static> Operator for OperatorTestSource<T> {
 
     fn close(&self) -> Result<(), OperatorError> {
         if let Some(handle) = self.err_group.lock().unwrap().take() {
-            handle.join().map_err(|_| OperatorError::new("test source panic"))?;
+            handle
+                .join()
+                .map_err(|_| OperatorError::new("test source panic"))?;
         }
         Ok(())
     }
@@ -63,7 +74,11 @@ pub struct OperatorTestSink<T: Send + 'static> {
 
 impl<T: Send + 'static> Default for OperatorTestSink<T> {
     fn default() -> Self {
-        Self { ch: Mutex::new(None), err_group: Mutex::new(None), collected: Mutex::new(Vec::new()) }
+        Self {
+            ch: Mutex::new(None),
+            err_group: Mutex::new(None),
+            collected: Mutex::new(Vec::new()),
+        }
     }
 }
 
@@ -88,14 +103,23 @@ impl<T: Send + 'static> WithSource<T> for OperatorTestSink<T> {
 
 impl<T: Send + 'static> Operator for OperatorTestSink<T> {
     fn open(&self) -> Result<(), OperatorError> {
-        let receiver = self.ch.lock().unwrap().clone().expect("OperatorTestSink source is required").receiver();
-        *self.err_group.lock().unwrap() = Some(std::thread::spawn(move || receiver.iter().collect()));
+        let receiver = self
+            .ch
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("OperatorTestSink source is required")
+            .receiver();
+        *self.err_group.lock().unwrap() =
+            Some(std::thread::spawn(move || receiver.iter().collect()));
         Ok(())
     }
 
     fn close(&self) -> Result<(), OperatorError> {
         if let Some(handle) = self.err_group.lock().unwrap().take() {
-            let collected = handle.join().map_err(|_| OperatorError::new("test sink panic"))?;
+            let collected = handle
+                .join()
+                .map_err(|_| OperatorError::new("test sink panic"))?;
             self.collected.lock().unwrap().extend(collected);
         }
         Ok(())

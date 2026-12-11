@@ -51,7 +51,10 @@
 
 use crate::go_append::GoAppend;
 use bytes::Buf;
-use tidb_datatype::{deserialize_vector_float32, BinaryJSON, Datum, EvalType, FieldType, FieldTypeCode, MyDecimal, MySqlDuration, MysqlEnum, MysqlSet, Time, VectorError, VectorFloat32, MYDECIMAL_STRUCT_SIZE};
+use tidb_datatype::{
+    deserialize_vector_float32, BinaryJSON, Datum, EvalType, FieldType, FieldTypeCode, MyDecimal,
+    MySqlDuration, MysqlEnum, MysqlSet, Time, VectorError, VectorFloat32, MYDECIMAL_STRUCT_SIZE,
+};
 use tidb_goruntime::GoString;
 use tidb_goruntime::GoStringSource;
 
@@ -296,17 +299,27 @@ impl Column {
     }
 
     /// Go `CalculateLenDeltaForAppendCellNTimesForNullBitMap`.
-    pub fn calculate_len_delta_for_append_cell_n_times_for_null_bit_map(&self, times: usize) -> usize {
+    pub fn calculate_len_delta_for_append_cell_n_times_for_null_bit_map(
+        &self,
+        times: usize,
+    ) -> usize {
         ((self.length + times + 7) >> 3).saturating_sub(self.null_bitmap.len())
     }
 
     /// Go `CalculateLenDeltaForAppendCellNTimesForFixedElem`.
-    pub fn calculate_len_delta_for_append_cell_n_times_for_fixed_elem(src: &Column, times: usize) -> usize {
+    pub fn calculate_len_delta_for_append_cell_n_times_for_fixed_elem(
+        src: &Column,
+        times: usize,
+    ) -> usize {
         src.elem_buffer_len().saturating_mul(times)
     }
 
     /// Go `CalculateLenDeltaForAppendCellNTimesForVarElem`.
-    pub fn calculate_len_delta_for_append_cell_n_times_for_var_elem(src: &Column, row: usize, times: usize) -> usize {
+    pub fn calculate_len_delta_for_append_cell_n_times_for_var_elem(
+        src: &Column,
+        row: usize,
+        times: usize,
+    ) -> usize {
         let cell_len = usize::try_from(src.offsets.at(row + 1) - src.offsets.at(row))
             .expect("column offsets are non-decreasing");
         cell_len.saturating_mul(times)
@@ -337,7 +350,10 @@ impl Column {
             let (start, end) = if fixed {
                 (row * width, (row + 1) * width)
             } else {
-                (src.offsets.at(row) as usize, src.offsets.at(row + 1) as usize)
+                (
+                    src.offsets.at(row) as usize,
+                    src.offsets.at(row + 1) as usize,
+                )
             };
             let cell = &source_data[start..end];
             if fixed {
@@ -423,7 +439,10 @@ impl Column {
                 let (start, end) = if fixed {
                     (row * width, (row + 1) * width)
                 } else {
-                    (src.offsets.at(row) as usize, src.offsets.at(row + 1) as usize)
+                    (
+                        src.offsets.at(row) as usize,
+                        src.offsets.at(row + 1) as usize,
+                    )
                 };
                 let cell = &source_data[start..end];
                 if fixed {
@@ -560,7 +579,11 @@ impl Column {
 
     #[inline]
     fn append_fixed<const N: usize>(&mut self, bytes: [u8; N]) {
-        if let Some(buffer) = self.elem_buf.as_deref_mut().filter(|buffer| buffer.len() == N) {
+        if let Some(buffer) = self
+            .elem_buf
+            .as_deref_mut()
+            .filter(|buffer| buffer.len() == N)
+        {
             // Go keeps these bytes in the scratch element for the next NULL.
             buffer.copy_from_slice(&bytes);
             self.data.extend_from_array(&bytes);
@@ -956,7 +979,8 @@ impl Column {
         row: usize,
         range: Option<std::ops::Range<usize>>,
     ) -> Option<RetainedBytes> {
-        self.data.retained_slice(self.retained_cell_range(row, range)?)
+        self.data
+            .retained_slice(self.retained_cell_range(row, range)?)
     }
 
     pub(crate) fn try_snapshot_var_cell(&self, row: usize) -> Option<ColumnBytes<'static>> {
@@ -991,7 +1015,9 @@ impl Column {
                     self.offsets
                         .get(row)
                         .zip(self.offsets.get(row + 1))
-                        .is_some_and(|(start, end)| end.saturating_sub(start) > INLINE_COPY_BYTES as i64)
+                        .is_some_and(|(start, end)| {
+                            end.saturating_sub(start) > INLINE_COPY_BYTES as i64
+                        })
                 });
         if has_wide_cell {
             self.data.retain_for_slices();
@@ -1090,14 +1116,16 @@ impl Column {
         let start = self.data.len();
         self.append_bytes(encoded);
         if encoded.len() >= Self::MIN_RETAINED_CELL_BYTES {
-            self.data.remember_json_layout(start..self.data.len(), layout);
+            self.data
+                .remember_json_layout(start..self.data.len(), layout);
         }
     }
 
     /// Records a checked layout for a JSON value written through a byte row.
     /// The layout must belong to the exact type tag and payload at `row`.
     pub fn remember_json_layout(&mut self, row: usize, layout: tidb_datatype::EncodedJSONLayout) {
-        self.data.remember_json_layout(self.var_byte_range(row), layout);
+        self.data
+            .remember_json_layout(self.var_byte_range(row), layout);
     }
 
     #[inline]
@@ -1110,7 +1138,9 @@ impl Column {
         row: usize,
         range: std::ops::Range<usize>,
     ) -> Option<(bytes::Bytes, Option<tidb_datatype::EncodedJSONLayout>)> {
-        let bytes = self.data.retained_json_slice(self.retained_cell_range(row, Some(range))?)?;
+        let bytes = self
+            .data
+            .retained_json_slice(self.retained_cell_range(row, Some(range))?)?;
         Some((bytes, self.known_json_layout(row)))
     }
 
@@ -1312,7 +1342,11 @@ impl Column {
     /// Go `chunkRowColDatum` / `Row.DatumWithBuffer` for a standalone
     /// column: the typed cell of `row_id` as a datum.
     pub fn datum_with_buffer(&self, row_id: usize, field_type: &FieldType, datum: &mut Datum) {
-        crate::row::DatumCell { column: self, row: row_id }.datum_with_buffer(field_type, datum);
+        crate::row::DatumCell {
+            column: self,
+            row: row_id,
+        }
+        .datum_with_buffer(field_type, datum);
     }
 
     /// Go `GetInt64`.
@@ -1716,8 +1750,11 @@ impl Column {
             self.set_null(row, is_null);
         }
         if aligned_begin < aligned_end {
-            self.null_bitmap[aligned_begin / 8..aligned_end / 8]
-                .fill(if is_null { 0 } else { u8::MAX });
+            self.null_bitmap[aligned_begin / 8..aligned_end / 8].fill(if is_null {
+                0
+            } else {
+                u8::MAX
+            });
         }
         for row in aligned_begin.max(aligned_end)..end {
             self.set_null(row, is_null);
@@ -1789,9 +1826,13 @@ impl Column {
         // but deliberately leaves `avoidReusing` untouched.
         destination.length = self.length;
         destination.null_bitmap.clear();
-        destination.null_bitmap.go_extend_from_slice(&self.null_bitmap);
+        destination
+            .null_bitmap
+            .go_extend_from_slice(&self.null_bitmap);
         destination.offsets.clear();
-        destination.offsets.append_with_delta(self.offsets.as_slice(), 0);
+        destination
+            .offsets
+            .append_with_delta(self.offsets.as_slice(), 0);
         destination.data.overwrite_from(&self.data);
         if let Some(source) = &self.elem_buf {
             let scratch = destination.elem_buf.get_or_insert_default();
@@ -1921,7 +1962,8 @@ impl Column {
             let finish = end
                 .checked_mul(elem_len)
                 .expect("fixed column offset overflow");
-            self.data.go_extend_from_slice(&src.data.read()[start..finish]);
+            self.data
+                .go_extend_from_slice(&src.data.read()[start..finish]);
         } else {
             let source_start = src.offsets.at(begin) as usize;
             let source_end = src.offsets.at(end) as usize;
@@ -1962,7 +2004,8 @@ impl Column {
                 self.offsets.go_push(self.data.len() as i64);
             } else {
                 let delta = destination as i64 - start as i64;
-                self.offsets.append_row_offsets_within(begin + 1..end + 1, delta);
+                self.offsets
+                    .append_row_offsets_within(begin + 1..end + 1, delta);
             }
         }
 
@@ -2143,7 +2186,8 @@ impl Column {
             return;
         }
         let wire = self.data.can_gather_wire_bytes();
-        let increasing = increasing.unwrap_or_else(|| wire && selection_is_strictly_increasing(sel));
+        let increasing =
+            increasing.unwrap_or_else(|| wire && selection_is_strictly_increasing(sel));
         if increasing && !sel.is_empty() {
             let prefix = sel.last() == Some(&(sel.len() - 1));
             if !prefix || !self.reconstruct_prefix(sel.len(), wire) {
@@ -2175,7 +2219,11 @@ impl Column {
             let source = if present { row * width } else { 0 };
             source..source + width
         } else {
-            let range = if present { self.var_byte_range(row) } else { 0..0 };
+            let range = if present {
+                self.var_byte_range(row)
+            } else {
+                0..0
+            };
             self.offsets.reconstruct_one(range.len() as i64);
             range
         };
@@ -2242,7 +2290,8 @@ impl Column {
     fn reconstruct_frozen(&mut self, sel: &[usize]) {
         let first = sel[0];
         let last = *sel.last().unwrap();
-        if last - first == sel.len() - 1 && self.reconstruct_frozen_variable_range(first, last + 1) {
+        if last - first == sel.len() - 1 && self.reconstruct_frozen_variable_range(first, last + 1)
+        {
             return;
         }
         if sel.iter().all(|&row| self.is_null(row)) {
@@ -2261,10 +2310,7 @@ impl Column {
         let capacity = self.data.capacity();
         // Small dense outputs can use one backing allocation and the ordinary
         // compaction loop. A gathered output might need to grow again for the tail.
-        if self.length <= 2048
-            && capacity <= 32 * 1024
-            && sel.len() >= self.length.div_ceil(2)
-        {
+        if self.length <= 2048 && capacity <= 32 * 1024 && sel.len() >= self.length.div_ceil(2) {
             self.reconstruct_in_place::<true>(sel);
             return;
         }
@@ -2361,7 +2407,8 @@ impl Column {
             let present = !self.is_null(src);
             set_bitmap_bit(&mut self.null_bitmap, dst, present);
         }
-        self.data.select_frozen_range(start_byte as usize..end_byte as usize);
+        self.data
+            .select_frozen_range(start_byte as usize..end_byte as usize);
         self.offsets = output;
         true
     }
@@ -2470,7 +2517,10 @@ impl Column {
                 let (start, end) = if fixed {
                     (row * width, (row + 1) * width)
                 } else {
-                    (src.offsets.at(row) as usize, src.offsets.at(row + 1) as usize)
+                    (
+                        src.offsets.at(row) as usize,
+                        src.offsets.at(row + 1) as usize,
+                    )
                 };
                 data.go_extend_from_slice(&source_data[start..end]);
                 if !fixed {
@@ -2524,7 +2574,10 @@ impl Column {
                 let (start, end) = if fixed {
                     (row * width, (row + 1) * width)
                 } else {
-                    (src.offsets.at(row) as usize, src.offsets.at(row + 1) as usize)
+                    (
+                        src.offsets.at(row) as usize,
+                        src.offsets.at(row + 1) as usize,
+                    )
                 };
                 data.go_extend_from_slice(&source_data[start..end]);
                 if !fixed {
@@ -2625,7 +2678,12 @@ fn append_fixed_copies<const N: usize>(data: &mut Vec<u8>, cell: &[u8], times: u
 
 /// Repeats one variable-width cell, as Go's `AppendCellNTimes` appends the
 /// cell and then its end offset for each copy.
-fn append_variable_copies(data: &mut Vec<u8>, offsets: &mut ColumnOffsets, cell: &[u8], times: usize) {
+fn append_variable_copies(
+    data: &mut Vec<u8>,
+    offsets: &mut ColumnOffsets,
+    cell: &[u8],
+    times: usize,
+) {
     for _ in 0..times {
         data.go_extend_from_slice(cell);
         offsets.go_push(i64::try_from(data.len()).expect("column offset overflow"));
@@ -3042,16 +3100,16 @@ impl RawCells<'_> {
     /// Gets the checked layout of a present JSON cell, reusing a layout already
     /// recorded for the same range in the column when available.
     #[inline]
-    pub fn checked_json_cell_layout(
-        &self,
-        row: usize,
-    ) -> tidb_datatype::EncodedJSONLayout {
+    pub fn checked_json_cell_layout(&self, row: usize) -> tidb_datatype::EncodedJSONLayout {
         let range = self.column.var_byte_range(row);
         self.json_layout(range.clone())
             .unwrap_or_else(|| BinaryJSON::check_encoded_layout(&self.data[range]))
     }
 
-    fn json_layout(&self, range: std::ops::Range<usize>) -> Option<tidb_datatype::EncodedJSONLayout> {
+    fn json_layout(
+        &self,
+        range: std::ops::Range<usize>,
+    ) -> Option<tidb_datatype::EncodedJSONLayout> {
         if range.len() < Column::MIN_RETAINED_CELL_BYTES {
             self.column.data.known_json_layout(&range)
         } else {

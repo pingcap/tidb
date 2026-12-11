@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `session.ErrForUpdateCantRetry` (`pkg/session/tidb.go:452`).
 pub static ERR_FOR_UPDATE_CANT_RETRY: LazyLock<TerrorError> =
@@ -62,9 +62,7 @@ mod go_class_code_tests {
             "session::ERR_NON_TRANSACTIONAL_JOB_FAILURE"
         );
         assert_eq!(
-            super::ERR_NON_TRANSACTIONAL_JOB_FAILURE
-                .code()
-                .value(),
+            super::ERR_NON_TRANSACTIONAL_JOB_FAILURE.code().value(),
             errcode::ErrNonTransactionalJobFailure as isize,
             "session::ERR_NON_TRANSACTIONAL_JOB_FAILURE"
         );

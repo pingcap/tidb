@@ -9,8 +9,8 @@ use tidb_proto::tipb::{Expr, ExprType, ScalarFuncSig};
 
 use tidb_kv::store_type::StoreType;
 
-use crate::scalar_function::ScalarFunction;
 use crate::expression::Expression;
+use crate::scalar_function::ScalarFunction;
 
 /// Go `PbConverter`.
 pub struct PbConverter<'a> {
@@ -156,19 +156,33 @@ impl<'a> PbConverter<'a> {
     }
 
     /// Go `PbConverter.columnToPBExpr`.
-    pub fn column_to_pb_expr(&self, column: &crate::column::Column, check_type: bool) -> Option<Expr> {
+    pub fn column_to_pb_expr(
+        &self,
+        column: &crate::column::Column,
+        check_type: bool,
+    ) -> Option<Expr> {
         let ret_type = column.get_static_type()?;
         if check_type {
             let blacklist = self.ctx.expr_pushdown_blacklist();
             match ret_type.code() {
                 FieldTypeCode::Bit => {
-                    if !crate::infer_pushdown::is_push_down_enabled(blacklist, "bit", StoreType::TiKv) {
+                    if !crate::infer_pushdown::is_push_down_enabled(
+                        blacklist,
+                        "bit",
+                        StoreType::TiKv,
+                    ) {
                         return None;
                     }
                 }
-                FieldTypeCode::Set | FieldTypeCode::Geometry | FieldTypeCode::Unspecified => return None,
+                FieldTypeCode::Set | FieldTypeCode::Geometry | FieldTypeCode::Unspecified => {
+                    return None
+                }
                 FieldTypeCode::Enum => {
-                    if !crate::infer_pushdown::is_push_down_enabled(blacklist, "enum", StoreType::Unspecified) {
+                    if !crate::infer_pushdown::is_push_down_enabled(
+                        blacklist,
+                        "enum",
+                        StoreType::Unspecified,
+                    ) {
                         return None;
                     }
                 }
@@ -271,7 +285,10 @@ pub fn projection_expressions_to_pb_list<'e>(
 
 /// Go `GroupByItemToPB`.
 #[must_use]
-pub fn group_by_item_to_pb(pc: &PbConverter<'_>, expr: &Expression) -> Option<tidb_proto::tipb::ByItem> {
+pub fn group_by_item_to_pb(
+    pc: &PbConverter<'_>,
+    expr: &Expression,
+) -> Option<tidb_proto::tipb::ByItem> {
     Some(tidb_proto::tipb::ByItem {
         expr: Some(pc.expr_to_pb(expr)?),
         desc: Some(false),
@@ -281,7 +298,11 @@ pub fn group_by_item_to_pb(pc: &PbConverter<'_>, expr: &Expression) -> Option<ti
 
 /// Go `SortByItemToPB`.
 #[must_use]
-pub fn sort_by_item_to_pb(pc: &PbConverter<'_>, expr: &Expression, desc: bool) -> Option<tidb_proto::tipb::ByItem> {
+pub fn sort_by_item_to_pb(
+    pc: &PbConverter<'_>,
+    expr: &Expression,
+    desc: bool,
+) -> Option<tidb_proto::tipb::ByItem> {
     Some(tidb_proto::tipb::ByItem {
         expr: Some(pc.expr_to_pb(expr)?),
         desc: Some(desc),
@@ -299,7 +320,11 @@ pub fn to_pb_field_type(ft: &FieldType) -> tidb_proto::tipb::FieldType {
         decimal: Some(ft.decimal() as i32),
         charset: Some(ft.charset_name().to_owned()),
         collate: Some(tidb_datatype::collation_to_proto(ft.collation_name())),
-        elems: ft.elems_snapshot().into_iter().map(|elem| elem.to_string()).collect(),
+        elems: ft
+            .elems_snapshot()
+            .into_iter()
+            .map(|elem| elem.to_string())
+            .collect(),
         // Upstream FieldType.array is gogoproto nullable=false.
         array: Some(false),
     }

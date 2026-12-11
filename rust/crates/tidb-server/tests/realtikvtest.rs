@@ -75,9 +75,16 @@ impl RealTiKV {
             "500ms".to_owned(),
         ])
         .expect("the realtikv node config");
-        let (stack, authority) = tidb_server::realtikv_test_stack(&config).expect("the realtikv domain");
+        let (stack, authority) =
+            tidb_server::realtikv_test_stack(&config).expect("the realtikv domain");
         let tikv_store = authority.tikv_store().clone();
-        let store = Self { stack, authority, tikv_store, pd, next_connection: std::sync::atomic::AtomicU64::new(7000) };
+        let store = Self {
+            stack,
+            authority,
+            tikv_store,
+            pd,
+            next_connection: std::sync::atomic::AtomicU64::new(7000),
+        };
         let mut tk = store.new_tk();
         // set it to default value.
         tk.must_exec("set global innodb_lock_wait_timeout = 50");
@@ -121,9 +128,14 @@ impl RealTiKV {
         let end = tidb_tablecodec::table_key::encode_table_index_prefix(table_id, index_id + 1);
         let runtime = tokio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let client = tikv_client::TransactionClient::new(vec![self.pd.clone()]).await.unwrap();
+            let client = tikv_client::TransactionClient::new(vec![self.pd.clone()])
+                .await
+                .unwrap();
             let ts = client.current_timestamp().await.unwrap();
-            let mut snapshot = client.snapshot(ts, tikv_client::TransactionOptions::new_optimistic().read_only());
+            let mut snapshot = client.snapshot(
+                ts,
+                tikv_client::TransactionOptions::new_optimistic().read_only(),
+            );
             snapshot.scan(prefix..end, u32::MAX).await.unwrap().count()
         })
     }
@@ -166,15 +178,21 @@ impl RealTiKV {
     }
 
     /// The DDL's system sessions (Go tests reach them through the domain).
-    pub(crate) fn ddl_session_pool(&self) -> &std::sync::Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool> {
+    pub(crate) fn ddl_session_pool(
+        &self,
+    ) -> &std::sync::Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool> {
         &self.stack.ddl_session_pool
     }
 
     /// Go `gcworker.RunResolveLocks` using this domain's shared storage authority.
     pub(crate) fn run_resolve_locks(&self, safe_point: u64) {
-        let deps = tidb_gcworker::node::gc_worker_deps(&self.stack.factory, &self.tikv_store,
-            std::sync::Arc::new(self.authority.transaction_opener()));
-        tidb_gcworker::run_resolve_locks(deps, safe_point, "gc-worker-test-batch-resolve-locks", 1).unwrap();
+        let deps = tidb_gcworker::node::gc_worker_deps(
+            &self.stack.factory,
+            &self.tikv_store,
+            std::sync::Arc::new(self.authority.transaction_opener()),
+        );
+        tidb_gcworker::run_resolve_locks(deps, safe_point, "gc-worker-test-batch-resolve-locks", 1)
+            .unwrap();
     }
 
     /// Go `startTiDBServer` / `openDB`: a real TCP connection over this domain.
@@ -185,9 +203,15 @@ impl RealTiKV {
         let users = self.stack.users.clone();
         let worker = std::thread::spawn(move || {
             let (stream, peer) = listener.accept().unwrap();
-            let _ = tidb_server::serve_mysql_connection(stream, peer, Default::default(),
-                factory.as_ref(), users.as_ref(), &std::sync::Arc::new(tidb_server::ConnectionTracker::default()),
-                tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET);
+            let _ = tidb_server::serve_mysql_connection(
+                stream,
+                peer,
+                Default::default(),
+                factory.as_ref(),
+                users.as_ref(),
+                &std::sync::Arc::new(tidb_server::ConnectionTracker::default()),
+                tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET,
+            );
         });
         (TcpTk::connect(address, multi_statements), worker)
     }
@@ -199,7 +223,9 @@ impl RealTiKV {
             .users
             .authenticate_native("root", "127.0.0.1", &[0; 20], &[])
             .expect("root with no password");
-        let connection_id = self.next_connection.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let connection_id = self
+            .next_connection
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let peer: std::net::SocketAddr = "127.0.0.1:4000".parse().unwrap();
         let session = self
             .stack
@@ -255,8 +281,14 @@ impl Tk {
     }
 
     /// Go `session.PrepareStmt` (the binary protocol's prepared handle).
-    pub(crate) fn prepare(&mut self, sql: &str) -> tidb_session::domain::session_api::PreparedGeneral {
-        self.session.node_conn().prepare_general(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"))
+    pub(crate) fn prepare(
+        &mut self,
+        sql: &str,
+    ) -> tidb_session::domain::session_api::PreparedGeneral {
+        self.session
+            .node_conn()
+            .prepare_general(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"))
     }
 
     /// Go `session.ExecutePreparedStmt` and `testkit.ResultSetToResult`.
@@ -266,15 +298,28 @@ impl Tk {
         values: &[tidb_param::PreparedValue],
     ) -> Result<Vec<Vec<String>>, String> {
         use tidb_session::domain::session_api::GeneralExecuteOutcome;
-        let outcome = self.session.node_conn().execute_general(statement, values)
+        let outcome = self
+            .session
+            .node_conn()
+            .execute_general(statement, values)
             .map_err(|error| error.error_string())?;
-        let GeneralExecuteOutcome::Rows(mut result) = outcome else { return Ok(Vec::new()); };
+        let GeneralExecuteOutcome::Rows(mut result) = outcome else {
+            return Ok(Vec::new());
+        };
         let source = result.source();
         let mut rows = Vec::new();
         loop {
-            let batch = source.next_batch(64).map_err(|error| error.error_string())?;
-            if batch.is_empty() { break; }
-            rows.extend(batch.into_iter().map(|row| row.iter().map(go_string).collect()));
+            let batch = source
+                .next_batch(64)
+                .map_err(|error| error.error_string())?;
+            if batch.is_empty() {
+                break;
+            }
+            rows.extend(
+                batch
+                    .into_iter()
+                    .map(|row| row.iter().map(go_string).collect()),
+            );
         }
         source.finish().map_err(|error| error.error_string())?;
         Ok(rows)
@@ -284,7 +329,11 @@ impl Tk {
     #[track_caller]
     pub(crate) fn check(&mut self, sql: &str, expected: &[&str]) {
         // Go Result.Check compares fmt.Sprintf("%s", row), whose cells are joined by spaces.
-        let actual: Vec<String> = self.must_query(sql).iter().map(|row| row.join(" ")).collect();
+        let actual: Vec<String> = self
+            .must_query(sql)
+            .iter()
+            .map(|row| row.join(" "))
+            .collect();
         assert_eq!(actual, expected, "{sql}");
     }
 
@@ -301,14 +350,20 @@ impl Tk {
     #[track_caller]
     pub(crate) fn must_contain_err_msg(&mut self, sql: &str, message: &str) {
         let error = self.exec_to_err(sql);
-        assert!(error.contains(message), "{sql}: expected {message:?}, got {error:?}");
+        assert!(
+            error.contains(message),
+            "{sql}: expected {message:?}, got {error:?}"
+        );
     }
 
     /// Go `testkit.TestKit.MustHavePlan`.
     #[track_caller]
     pub(crate) fn must_have_plan(&mut self, sql: &str, plan: &str) {
         let rows = self.must_query(&format!("explain {sql}"));
-        assert!(rows.iter().any(|row| row[0].contains(plan)), "{sql}: expected {plan}, got {rows:?}");
+        assert!(
+            rows.iter().any(|row| row[0].contains(plan)),
+            "{sql}: expected {plan}, got {rows:?}"
+        );
     }
 
     pub(crate) fn exec(&mut self, sql: &str) -> Result<Vec<Vec<String>>, String> {
@@ -317,10 +372,15 @@ impl Tk {
 
     /// Go `testkit.TestKit.ExecWithContext` with `interceptor.WithRPCInterceptor`.
     pub(crate) fn exec_with_interceptor(
-        &mut self, interceptor: tikv_client::RpcInterceptorHandle, sql: &str,
+        &mut self,
+        interceptor: tikv_client::RpcInterceptorHandle,
+        sql: &str,
     ) -> Result<Vec<Vec<String>>, String> {
         // Go `tk.ExecWithContext(interceptor.WithRPCInterceptor(ctx, ...))`.
-        let context = tikv_client::with_rpc_interceptor(&tikv_client::trace::TraceContext::new(), interceptor);
+        let context = tikv_client::with_rpc_interceptor(
+            &tikv_client::trace::TraceContext::new(),
+            interceptor,
+        );
         tikv_client::trace::with_trace_context_sync(context, || self.exec(sql))
     }
 
@@ -337,21 +397,30 @@ impl Tk {
             .parse_at_statement_boundary(sql)
             .map_err(|error| (1064, error.to_string()))?;
         let conn: ClusterServerSession<'_> = self.session.node_conn();
-        let Some(mut result) = conn.execute_stmt(sql, &stmt).map_err(|error| (error.code, error.error_string()))? else {
+        let Some(mut result) = conn
+            .execute_stmt(sql, &stmt)
+            .map_err(|error| (error.code, error.error_string()))?
+        else {
             return Ok(Vec::new());
         };
         let source = result.source();
         let mut rows = Vec::new();
         loop {
-            let batch = source.next_batch(64).map_err(|error| (error.code, error.error_string()))?;
+            let batch = source
+                .next_batch(64)
+                .map_err(|error| (error.code, error.error_string()))?;
             if batch.is_empty() {
                 break;
             }
-            rows.extend(batch.into_iter().map(|row| {
-                row.iter().map(go_string).collect()
-            }));
+            rows.extend(
+                batch
+                    .into_iter()
+                    .map(|row| row.iter().map(go_string).collect()),
+            );
         }
-        source.finish().map_err(|error| (error.code, error.error_string()))?;
+        source
+            .finish()
+            .map_err(|error| (error.code, error.error_string()))?;
         Ok(rows)
     }
 
@@ -416,13 +485,27 @@ impl TcpTk {
     /// Go `mysql.RegisterDialContext` / `openDB`: authenticate root without a password.
     fn connect(address: std::net::SocketAddr, multi_statements: bool) -> Self {
         let stream = std::net::TcpStream::connect(address).unwrap();
-        stream.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
         let mut reader = tidb_protocol::PacketReader::new(stream.try_clone().unwrap());
         let handshake = reader.read_packet().unwrap();
         let version_end = handshake[1..].iter().position(|b| *b == 0).unwrap() + 1;
-        let connection_id = u32::from_le_bytes(handshake[version_end+1..version_end+5].try_into().unwrap()) as u64;
-        let mut tk = Self { stream, reader, connection_id };
-        let capabilities: u32 = (1 << 9) | (1 << 15) | (1 << 19) | (1 << 17) | if multi_statements { 1 << 16 } else { 0 };
+        let connection_id = u32::from_le_bytes(
+            handshake[version_end + 1..version_end + 5]
+                .try_into()
+                .unwrap(),
+        ) as u64;
+        let mut tk = Self {
+            stream,
+            reader,
+            connection_id,
+        };
+        let capabilities: u32 = (1 << 9)
+            | (1 << 15)
+            | (1 << 19)
+            | (1 << 17)
+            | if multi_statements { 1 << 16 } else { 0 };
         let mut auth = capabilities.to_le_bytes().to_vec();
         auth.extend_from_slice(&(tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET as u32).to_le_bytes());
         auth.push(46);
@@ -472,8 +555,12 @@ impl TcpTk {
         let columns = u16::from_le_bytes(response[5..7].try_into().unwrap());
         let parameters = u16::from_le_bytes(response[7..9].try_into().unwrap());
         for count in [parameters, columns] {
-            for _ in 0..count { self.reader.read_packet().unwrap(); }
-            if count > 0 { assert_eq!(self.reader.read_packet().unwrap()[0], 0xfe); }
+            for _ in 0..count {
+                self.reader.read_packet().unwrap();
+            }
+            if count > 0 {
+                assert_eq!(self.reader.read_packet().unwrap()[0], 0xfe);
+            }
         }
         id
     }
@@ -491,13 +578,19 @@ impl TcpTk {
     /// Go `executeBlockingSQL`: the blocked request must fail when the raw socket closes.
     pub fn await_disconnect_error(&mut self) {
         match self.reader.read_packet() {
-            Err(_) => {},
-            Ok(reply) => assert_eq!(reply.first(), Some(&0xff), "blocked request unexpectedly succeeded: {reply:?}"),
+            Err(_) => {}
+            Ok(reply) => assert_eq!(
+                reply.first(),
+                Some(&0xff),
+                "blocked request unexpectedly succeeded: {reply:?}"
+            ),
         }
     }
 }
 
 impl Drop for TcpTk {
     /// Go `rawConn.Close`.
-    fn drop(&mut self) { let _ = self.stream.shutdown(std::net::Shutdown::Both); }
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
 }

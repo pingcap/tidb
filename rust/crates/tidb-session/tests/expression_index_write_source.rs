@@ -19,7 +19,9 @@ fn expression_index_enforces_the_computed_value() {
         .run("insert into t values (2, 'HELLO')")
         .expect_err("the lowercased duplicate must fail");
     assert!(
-        error.to_string().contains("Duplicate entry 'hello' for key 't.uq'"),
+        error
+            .to_string()
+            .contains("Duplicate entry 'hello' for key 't.uq'"),
         "{error}"
     );
 

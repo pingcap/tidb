@@ -30,7 +30,9 @@ fn strings(session: &mut Session, sql: &str) -> Vec<String> {
 }
 
 fn setup(session: &mut Session) {
-    session.run("create table t (a int primary key, b varchar(3))").unwrap();
+    session
+        .run("create table t (a int primary key, b varchar(3))")
+        .unwrap();
     session.run("set sql_mode = ''").unwrap();
     session.run("insert into t values (1, 'abcdef')").unwrap();
 }

@@ -369,7 +369,11 @@ pub fn new_common_handles_cols_without_cols_align(
     idx_info: tidb_model::GoShared<tidb_model::IndexInfo>,
     cols: Vec<tidb_expr::column::Column>,
 ) -> HandleCols {
-    HandleCols::Common(CommonHandleCols { tbl_info, idx_info, columns: cols })
+    HandleCols::Common(CommonHandleCols {
+        tbl_info,
+        idx_info,
+        columns: cols,
+    })
 }
 
 /// The error Go's `sc.HandleError(err)` passes on from encoding a handle.
@@ -416,7 +420,9 @@ impl CommonHandleCols {
             );
         }
         let handle_bytes = tidb_codec::encode_key_in_timezone(zone, &datum_buf)?;
-        Ok(tidb_kv::Handle::Common(tidb_kv::CommonHandle::new(handle_bytes)?))
+        Ok(tidb_kv::Handle::Common(tidb_kv::CommonHandle::new(
+            handle_bytes,
+        )?))
     }
 
     fn ret_type(&self, i: usize) -> tidb_datatype::FieldType {
@@ -464,8 +470,9 @@ impl HandleCols {
             Self::Int(_) => Ok(int_handle(row.get_int64(row.len() - 1))),
             Self::Common(cb) => {
                 let n = cb.columns.len();
-                let datum_buf =
-                    (0..n).map(|i| row.get_datum(row.len() - n + i, &cb.ret_type(i))).collect();
+                let datum_buf = (0..n)
+                    .map(|i| row.get_datum(row.len() - n + i, &cb.ret_type(i)))
+                    .collect();
                 cb.build_handle_by_datums_buffer(zone, datum_buf)
             }
         }
@@ -485,8 +492,9 @@ impl HandleCols {
             Self::Int(_) => int_handle(row.get_int64(row.len() - 2)),
             Self::Common(cb) => {
                 let n = cb.columns.len();
-                let datum_buf =
-                    (0..n).map(|i| row.get_datum(row.len() - 1 - n + i, &cb.ret_type(i))).collect();
+                let datum_buf = (0..n)
+                    .map(|i| row.get_datum(row.len() - 1 - n + i, &cb.ret_type(i)))
+                    .collect();
                 cb.build_handle_by_datums_buffer(zone, datum_buf)?
             }
         };
@@ -508,7 +516,11 @@ impl HandleCols {
         match self {
             Self::Int(ib) => Ok(int_handle(row[ib.col.index as usize].get_int64())),
             Self::Common(cb) => {
-                let datum_buf = cb.columns.iter().map(|col| row[col.index as usize].clone()).collect();
+                let datum_buf = cb
+                    .columns
+                    .iter()
+                    .map(|col| row[col.index as usize].clone())
+                    .collect();
                 cb.build_handle_by_datums_buffer(zone, datum_buf)
             }
         }
@@ -528,7 +540,9 @@ impl HandleCols {
         ctors: &[tidb_charset::Collation],
     ) -> Result<std::cmp::Ordering, String> {
         let compare = |offset: usize, collator: tidb_charset::Collation| {
-            a[offset].compare(&b[offset], collator).map_err(|error| format!("{error:?}"))
+            a[offset]
+                .compare(&b[offset], collator)
+                .map_err(|error| format!("{error:?}"))
         };
         match self {
             Self::Int(ib) => compare(ib.col.index as usize, ctors[ib.col.index as usize]),
@@ -570,7 +584,10 @@ impl HandleCols {
                 const EMPTY_COMMON_HANDLE_COLS_SIZE: i64 = 8 + 8 + 24;
                 EMPTY_COMMON_HANDLE_COLS_SIZE
                     + cb.columns.capacity() as i64 * 8
-                    + cb.columns.iter().map(tidb_expr::column::Column::memory_usage).sum::<i64>()
+                    + cb.columns
+                        .iter()
+                        .map(tidb_expr::column::Column::memory_usage)
+                        .sum::<i64>()
             }
         }
     }
@@ -589,7 +606,9 @@ impl HandleCols {
     #[must_use]
     pub fn get_fields_types(&self) -> Vec<tidb_datatype::FieldType> {
         match self {
-            Self::Int(_) => vec![tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)],
+            Self::Int(_) => vec![tidb_datatype::FieldType::new(
+                tidb_datatype::FieldTypeCode::LongLong,
+            )],
             Self::Common(cb) => (0..cb.columns.len()).map(|i| cb.ret_type(i)).collect(),
         }
     }
@@ -609,7 +628,9 @@ impl HandleCols {
             Ok(col)
         };
         Ok(match self {
-            Self::Int(ib) => Self::Int(IntHandleCols { col: resolve(&ib.col)? }),
+            Self::Int(ib) => Self::Int(IntHandleCols {
+                col: resolve(&ib.col)?,
+            }),
             Self::Common(cb) => Self::Common(CommonHandleCols {
                 tbl_info: cb.tbl_info.clone(),
                 idx_info: cb.idx_info.clone(),

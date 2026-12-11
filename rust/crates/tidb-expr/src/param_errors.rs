@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `param.ErrUnknownFieldType` (`pkg/param/binary_params.go:23`).
 pub static ERR_UNKNOWN_FIELD_TYPE: LazyLock<TerrorError> =

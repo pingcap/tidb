@@ -76,10 +76,10 @@ use crate::driver::DriverError;
 use tidb_datatype::{Datum, FieldType};
 use tidb_hack::GoCaseCompare;
 use tidb_infoschema::{SessionExtendedInfoSchema, TableEntry};
+use tidb_kv::Key;
 use tidb_planner_core_base::PlanIdAllocator;
 use tidb_planner_core_operator_physicalop::{FkTriggerKind, FkTriggerNode, PhysicalPlan};
 use tidb_table::tables::{TableCommon, TableHandle};
-use tidb_kv::Key;
 
 /// Go `maxForeignKeyCascadeDepth`: the deepest a cascade may recurse before
 /// Go raises `ErrForeignKeyCascadeDepthExceeded` (3008).
@@ -330,11 +330,13 @@ impl FkValueHelper {
             .iter()
             .map(|offset| {
                 row.get(*offset).cloned().ok_or_else(|| {
-                    DriverError::from(tidb_table::table_errors::ERR_INDEX_OUT_BOUND.gen_with_stack_by_args(&[
-                        "".into(),
-                        (*offset as i64).into(),
-                        format!("{row:?}").into(),
-                    ]))
+                    DriverError::from(
+                        tidb_table::table_errors::ERR_INDEX_OUT_BOUND.gen_with_stack_by_args(&[
+                            "".into(),
+                            (*offset as i64).into(),
+                            format!("{row:?}").into(),
+                        ]),
+                    )
                 })
             })
             .collect()
@@ -354,7 +356,9 @@ fn encode_key(
 ) -> Result<Vec<u8>, DriverError> {
     tidb_codec::Encoder::new(use_new_collation)
         .encode_key_in_timezone(&ctx.session_zone(), vals)
-        .map_err(|error| DriverError::unsupported(format!("foreign key value encoding failed: {error:?}")))
+        .map_err(|error| {
+            DriverError::unsupported(format!("foreign key value encoding failed: {error:?}"))
+        })
 }
 
 /// Go `oldVals[i].Compare(sc.TypeCtx(), &newVals[i], collate.GetCollator(...))`
@@ -433,7 +437,10 @@ impl FKCheckExec {
     }
 
     /// Go `FKCheck.Tbl`: the table whose keys are checked.
-    fn tbl<'c>(&self, catalog: &'c SessionExtendedInfoSchema) -> Result<&'c TableCommon, DriverError> {
+    fn tbl<'c>(
+        &self,
+        catalog: &'c SessionExtendedInfoSchema,
+    ) -> Result<&'c TableCommon, DriverError> {
         if self.check_exist() {
             kv_table(catalog, &self.plan.parent_database, &self.plan.parent_table)
         } else {
@@ -445,13 +452,19 @@ impl FKCheckExec {
     fn failed_err(&self) -> DriverError {
         if self.check_exist() {
             DriverError::from(
-                tidb_plannererrors::ERR_NO_REFERENCED_ROW2
-                    .fast_gen_by_args(&[self.plan.fk_string.clone().into()]),
+                tidb_plannererrors::ERR_NO_REFERENCED_ROW2.fast_gen_by_args(&[self
+                    .plan
+                    .fk_string
+                    .clone()
+                    .into()]),
             )
         } else {
             DriverError::from(
-                tidb_plannererrors::ERR_ROW_IS_REFERENCED2
-                    .gen_with_stack_by_args(&[self.plan.fk_string.clone().into()]),
+                tidb_plannererrors::ERR_ROW_IS_REFERENCED2.gen_with_stack_by_args(&[self
+                    .plan
+                    .fk_string
+                    .clone()
+                    .into()]),
             )
         }
     }
@@ -599,7 +612,8 @@ impl FKCheckExec {
         );
         let locked = store.stmt_for_update_ts().and_then(|for_update_ts| {
             let kv_context = ctx.statement_kv_context();
-            let mut lock_ctx = crate::select_lock::new_lock_ctx(for_update_ts, kv_context.as_ref(), wait, false);
+            let mut lock_ctx =
+                crate::select_lock::new_lock_ctx(for_update_ts, kv_context.as_ref(), wait, false);
             store.lock_keys(&mut lock_ctx, &keys)
         });
         if let Some(stats) = &mut self.stats {
@@ -632,7 +646,10 @@ impl FKCheckExec {
         let (key, distinct) = tbl
             .gen_index_key(index_id, vals, None, tbl.table_id(), &ctx.session_zone())
             .map_err(crate::driver::kv_write_error)?;
-        Ok((Key::from_bytes(key), !(distinct && self.plan.idx_is_exclusive)))
+        Ok((
+            Key::from_bytes(key),
+            !(distinct && self.plan.idx_is_exclusive),
+        ))
     }
 
     /// Go `buildHandleFromFKValues`.
@@ -660,7 +677,10 @@ impl FKCheckExec {
     }
 
     /// Go `checkKeys`.
-    fn check_keys(&mut self, store: &mut dyn tidb_kv::storage::TableStorage) -> Result<(), DriverError> {
+    fn check_keys(
+        &mut self,
+        store: &mut dyn tidb_kv::storage::TableStorage,
+    ) -> Result<(), DriverError> {
         if self.to_be_checked_keys.is_empty() {
             return Ok(());
         }
@@ -744,7 +764,9 @@ impl FKCheckExec {
                     &value,
                     !tbl.common_handle_offsets().is_empty(),
                 )
-                .map_err(|error| crate::driver::kv_read_error("foreign key index decode failed", error))?;
+                .map_err(|error| {
+                    crate::driver::kv_read_error("foreign key index decode failed", error)
+                })?;
                 self.to_be_locked_keys.push(Key::from_bytes(
                     tidb_tablecodec::table_key::encode_row_key_with_handle(
                         tbl.table_id(),
@@ -909,7 +931,10 @@ pub(crate) use tidb_planner::dml_optimize::FKCascadeStmt;
 
 impl FKCascadeExec {
     /// Go `executorBuilder.buildFKCascadeExec`.
-    fn build(plan: &FkTriggerNode, catalog: &SessionExtendedInfoSchema) -> Result<Self, DriverError> {
+    fn build(
+        plan: &FkTriggerNode,
+        catalog: &SessionExtendedInfoSchema,
+    ) -> Result<Self, DriverError> {
         let child = kv_table(catalog, &plan.child_database, &plan.child_table)?;
         let fk_cols = plan
             .child_offsets
@@ -948,13 +973,20 @@ impl FKCascadeExec {
     /// action of that event is `SET NULL` (else `CASCADE`).
     fn tp(&self) -> (bool, bool) {
         match self.plan.kind {
-            FkTriggerKind::Cascade { on_delete, set_null } => (on_delete, set_null),
+            FkTriggerKind::Cascade {
+                on_delete,
+                set_null,
+            } => (on_delete, set_null),
             _ => unreachable!("an FKCascadeExec is built from a cascade"),
         }
     }
 
     /// Go `onDeleteRow`.
-    fn on_delete_row(&mut self, row: &[Datum], ctx: &crate::StmtContext) -> Result<(), DriverError> {
+    fn on_delete_row(
+        &mut self,
+        row: &[Datum],
+        ctx: &crate::StmtContext,
+    ) -> Result<(), DriverError> {
         if let Some(vals) = self.helper.fetch_fk_values_with_check(row, ctx)? {
             self.fk_values.push(vals);
         }
@@ -1182,7 +1214,10 @@ fn gen_table_refs_ast(schema: &str, table: &str, idx: Option<&str>) -> tidb_ast:
 
 /// Go `genWhereConditionAst`: `col IN (v, ...)` or `(c1, c2) IN ((v1, v2),
 /// ...)`.
-fn gen_where_condition_ast(cols: &[(String, FieldType)], fk_values: Vec<Vec<Datum>>) -> tidb_ast::Expr {
+fn gen_where_condition_ast(
+    cols: &[(String, FieldType)],
+    fk_values: Vec<Vec<Datum>>,
+) -> tidb_ast::Expr {
     if cols.len() > 1 {
         return gen_where_condition_ast_for_multi_column(cols, fk_values);
     }
@@ -1257,11 +1292,13 @@ fn handle_foreign_key_trigger(
         fk_check.do_check(catalog, ctx)?;
     }
     for fk_cascade in &mut fk.fk_cascades {
-        let handled =
-            handle_foreign_key_cascade(fk_cascade, plan_ids, catalog, ctx, depth);
+        let handled = handle_foreign_key_cascade(fk_cascade, plan_ids, catalog, ctx, depth);
         // Go appends each cascade plan to `FKCascade.CascadePlans` as it
         // builds it.
-        if let Some(trigger) = triggers.iter_mut().find(|trigger| trigger.id == fk_cascade.plan.id) {
+        if let Some(trigger) = triggers
+            .iter_mut()
+            .find(|trigger| trigger.id == fk_cascade.plan.id)
+        {
             trigger.cascade_plans.append(&mut fk_cascade.cascade_plans);
         }
         handled?;
@@ -1306,16 +1343,26 @@ fn handle_foreign_key_cascade(
             };
             check_fk_cascade_table_lock(fkc, &stmt, catalog, ctx)?;
             ctx.set_plans_fk_cascade(true);
-            let planned = crate::driver::optimize_for_foreign_key_cascade(&crate::driver::planner_bridge::driver_hooks(catalog), &stmt, catalog, ctx, plan_ids);
+            let planned = crate::driver::optimize_for_foreign_key_cascade(
+                &crate::driver::planner_bridge::driver_hooks(catalog),
+                &stmt,
+                catalog,
+                ctx,
+                plan_ids,
+            );
             ctx.set_plans_fk_cascade(false);
             let mut plan = Box::new(planned?);
             let mut sub = crate::driver::run_fk_cascade(&stmt, &mut plan, catalog, ctx);
             // Go: after the cascade executor's `Next`.
             if sub.is_ok()
-                && tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/handleForeignKeyCascadeError")
-                    .is_some_and(|val| val.bool())
+                && tidb_failpoint::eval(
+                    "github.com/pingcap/tidb/pkg/executor/handleForeignKeyCascadeError",
+                )
+                .is_some_and(|val| val.bool())
             {
-                sub = Err(DriverError::from(crate::ExecError::internal("handleForeignKeyCascadeError")));
+                sub = Err(DriverError::from(crate::ExecError::internal(
+                    "handleForeignKeyCascadeError",
+                )));
             }
             let sub = sub?;
             let PhysicalPlan::Dml(root) = &mut *plan else {
@@ -1369,7 +1416,10 @@ fn check_fk_cascade_table_lock(
     let (db, table) = (&fkc.plan.child_database, &fkc.plan.child_table);
     tidb_lock::check_visits(
         &tidb_lock::Checker::new(locked_tables, catalog),
-        &[(db, table, tidb_mysql::SelectPriv, false), (db, table, write, false)],
+        &[
+            (db, table, tidb_mysql::SelectPriv, false),
+            (db, table, write, false),
+        ],
     )
 }
 
@@ -1465,18 +1515,23 @@ impl tidb_execdetails::RuntimeStats for FKCascadeRuntimeStats {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tidb_datatype::FieldTypeCode;
 
     fn restore_delete(stmt: tidb_ast::DeleteStmt) -> String {
-        tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::Delete(Box::new(stmt)))).restore()
+        tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::Delete(Box::new(
+            stmt,
+        ))))
+        .restore()
     }
 
     fn restore_update(stmt: tidb_ast::UpdateStmt) -> String {
-        tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::Update(Box::new(stmt)))).restore()
+        tidb_ast::Stmt::Dml(tidb_ast::NodeBox::new(tidb_ast::DmlStmt::Update(Box::new(
+            stmt,
+        ))))
+        .restore()
     }
 
     fn varchar() -> FieldType {
@@ -1543,7 +1598,10 @@ mod tests {
             lock: Duration::from_nanos(25_100),
             keys: 3,
         };
-        assert_eq!(check.string(), "total:37µs, check:11.8µs, lock:25.1µs, foreign_keys:3");
+        assert_eq!(
+            check.string(),
+            "total:37µs, check:11.8µs, lock:25.1µs, foreign_keys:3"
+        );
         assert_eq!(FKCheckRuntimeStats::default().string(), "total:0s");
         let mut merged = FKCheckRuntimeStats {
             keys: 3,

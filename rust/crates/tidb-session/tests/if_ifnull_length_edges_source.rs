@@ -31,7 +31,10 @@ fn control_and_length_edges() {
     let mut session = Session::new();
 
     assert_eq!(
-        rows(&mut session, "select if(1, 'a', 'b'), if(0, 'a', 'b'), if(null, 'a', 'b')"),
+        rows(
+            &mut session,
+            "select if(1, 'a', 'b'), if(0, 'a', 'b'), if(null, 'a', 'b')"
+        ),
         "s:a|s:b|s:b"
     );
     assert_eq!(

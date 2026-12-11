@@ -19,9 +19,9 @@ use std::sync::atomic::AtomicI32;
 use std::time::Instant;
 
 use tidb_dxf::{Task, TaskState, TaskType};
+use tidb_dxf_planner::LogicalPlan as _;
 use tidb_dxf_scheduler::mock::MockTaskManager;
 use tidb_dxf_scheduler::{DaemonPdClient, DaemonStore, TaskManager};
-use tidb_dxf_planner::LogicalPlan as _;
 use tidb_dxf_storage::StorageError;
 
 use super::*;
@@ -51,9 +51,20 @@ impl ExpiringPd {
         let now = Instant::now();
         let barriers = barriers
             .iter()
-            .map(|(ts, ttl)| (gc_barrier_id(*ts), ExpiringBarrierEntry { ts: *ts, expires_at: now + *ttl }))
+            .map(|(ts, ttl)| {
+                (
+                    gc_barrier_id(*ts),
+                    ExpiringBarrierEntry {
+                        ts: *ts,
+                        expires_at: now + *ttl,
+                    },
+                )
+            })
             .collect();
-        Self { state: Mutex::new((txn_safe_point, barriers)), ..Self::default() }
+        Self {
+            state: Mutex::new((txn_safe_point, barriers)),
+            ..Self::default()
+        }
     }
 
     /// Go `advanceGC`.
@@ -61,7 +72,11 @@ impl ExpiringPd {
         let now = Instant::now();
         let mut state = self.state.lock().unwrap();
         state.1.retain(|_, barrier| barrier.expires_at > now);
-        let new_safe_point = state.1.values().map(|barrier| barrier.ts).fold(target, u64::min);
+        let new_safe_point = state
+            .1
+            .values()
+            .map(|barrier| barrier.ts)
+            .fold(target, u64::min);
         if new_safe_point > state.0 {
             state.0 = new_safe_point;
         }
@@ -69,17 +84,31 @@ impl ExpiringPd {
     }
 
     fn has_barrier(&self, read_ts: u64) -> bool {
-        self.state.lock().unwrap().1.contains_key(&gc_barrier_id(read_ts))
+        self.state
+            .lock()
+            .unwrap()
+            .1
+            .contains_key(&gc_barrier_id(read_ts))
     }
 }
 
 impl DaemonPdClient for ExpiringPd {
     fn load_keyspace_id(&self, _: &Context, name: &str) -> Result<u32, String> {
         self.load_calls.fetch_add(1, Ordering::SeqCst);
-        self.ks_ids.get(name).copied().ok_or_else(|| format!("unknown keyspace {name}"))
+        self.ks_ids
+            .get(name)
+            .copied()
+            .ok_or_else(|| format!("unknown keyspace {name}"))
     }
 
-    fn set_gc_barrier(&self, ctx: &Context, _: u32, barrier_id: &str, barrier_ts: u64, ttl: Duration) -> Result<(), String> {
+    fn set_gc_barrier(
+        &self,
+        ctx: &Context,
+        _: u32,
+        barrier_id: &str,
+        barrier_ts: u64,
+        ttl: Duration,
+    ) -> Result<(), String> {
         if !self.delay.is_zero() {
             crossbeam_channel::select! {
                 recv(ctx.done()) -> _ => return Err("context canceled".to_owned()),
@@ -90,9 +119,18 @@ impl DaemonPdClient for ExpiringPd {
         let mut state = self.state.lock().unwrap();
         if barrier_ts < state.0 {
             self.rejected.fetch_add(1, Ordering::SeqCst);
-            return Err(format!("barrier ts {barrier_ts} is behind txn safe point {}", state.0));
+            return Err(format!(
+                "barrier ts {barrier_ts} is behind txn safe point {}",
+                state.0
+            ));
         }
-        state.1.insert(barrier_id.to_owned(), ExpiringBarrierEntry { ts: barrier_ts, expires_at: now + ttl });
+        state.1.insert(
+            barrier_id.to_owned(),
+            ExpiringBarrierEntry {
+                ts: barrier_ts,
+                expires_at: now + ttl,
+            },
+        );
         self.renewed.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -120,29 +158,58 @@ const STORE_KEYSPACE: &str = "";
 
 fn daemon(task_mgr: &Arc<MockTaskManager>, pd: Option<Arc<ExpiringPd>>) -> GcBarrierDaemon {
     GcBarrierDaemon::new(DaemonParam {
-        store: Some(Arc::new(TestStore { keyspace: STORE_KEYSPACE.to_owned(), pd })),
+        store: Some(Arc::new(TestStore {
+            keyspace: STORE_KEYSPACE.to_owned(),
+            pd,
+        })),
         task_manager: Some(Arc::clone(task_mgr) as Arc<dyn TaskManager>),
         logger: tidb_logutil::bg_logger(),
     })
 }
 
 fn base(id: i64, tp: TaskType, state: TaskState, step: tidb_dxf::Step, keyspace: &str) -> TaskBase {
-    TaskBase { id, tp, state, step, keyspace: keyspace.to_owned(), ..TaskBase::default() }
+    TaskBase {
+        id,
+        tp,
+        state,
+        step,
+        keyspace: keyspace.to_owned(),
+        ..TaskBase::default()
+    }
 }
 
 /// Go `makeQueryTask`.
 fn make_query_task(id: i64, keyspace: &str, state: TaskState, read_ts: u64) -> (TaskBase, Task) {
     let mut plan = crate::planner::LogicalPlan::default();
-    plan.plan.query_source = Some(tidb_executor_importer::query_source::QuerySource { read_ts, ..Default::default() });
+    plan.plan.query_source = Some(tidb_executor_importer::query_source::QuerySource {
+        read_ts,
+        ..Default::default()
+    });
     let meta = plan.to_task_meta().unwrap();
-    let basic = base(id, tidb_dxf::IMPORT_INTO, state, tidb_dxf::IMPORT_STEP_QUERY, keyspace);
-    (basic.clone(), Task { base: basic, meta, ..Task::default() })
+    let basic = base(
+        id,
+        tidb_dxf::IMPORT_INTO,
+        state,
+        tidb_dxf::IMPORT_STEP_QUERY,
+        keyspace,
+    );
+    (
+        basic.clone(),
+        Task {
+            base: basic,
+            meta,
+            ..Task::default()
+        },
+    )
 }
 
 type TaskAnswer = Box<dyn FnOnce() -> tidb_dxf_storage::Result<Task> + Send>;
 
 fn expect_task(task_mgr: &MockTaskManager, task: Task) {
-    task_mgr.expect(format!("GetTaskByID:{}", task.base.id), Ok::<Task, StorageError>(task));
+    task_mgr.expect(
+        format!("GetTaskByID:{}", task.base.id),
+        Ok::<Task, StorageError>(task),
+    );
 }
 
 /// A `GetTaskByID` that stalls past the task timeout (Go `<-ctx.Done()`).
@@ -159,9 +226,21 @@ fn expect_stalled_task(task_mgr: &MockTaskManager, id: i64, stall: Duration) {
 /// Go `overrideTiming`: restores the timing on drop.
 struct Timing(Duration, Duration, Duration);
 
-fn override_timing(interval: Option<Duration>, ttl: Option<Duration>, timeout: Option<Duration>) -> Timing {
-    let original = Timing(read(&GC_BARRIER_INTERVAL), read(&GC_BARRIER_TTL), read(&GC_BARRIER_TASK_TIMEOUT));
-    for (value, lock) in [(interval, &GC_BARRIER_INTERVAL), (ttl, &GC_BARRIER_TTL), (timeout, &GC_BARRIER_TASK_TIMEOUT)] {
+fn override_timing(
+    interval: Option<Duration>,
+    ttl: Option<Duration>,
+    timeout: Option<Duration>,
+) -> Timing {
+    let original = Timing(
+        read(&GC_BARRIER_INTERVAL),
+        read(&GC_BARRIER_TTL),
+        read(&GC_BARRIER_TASK_TIMEOUT),
+    );
+    for (value, lock) in [
+        (interval, &GC_BARRIER_INTERVAL),
+        (ttl, &GC_BARRIER_TTL),
+        (timeout, &GC_BARRIER_TASK_TIMEOUT),
+    ] {
         if let Some(value) = value {
             *lock.write().unwrap() = value;
         }
@@ -178,7 +257,10 @@ impl Drop for Timing {
 }
 
 /// Go `startAdvancingGC`: advances GC every `interval` until dropped.
-struct AdvancingGc(Option<crossbeam_channel::Sender<()>>, Option<std::thread::JoinHandle<()>>);
+struct AdvancingGc(
+    Option<crossbeam_channel::Sender<()>>,
+    Option<std::thread::JoinHandle<()>>,
+);
 
 fn start_advancing_gc(pd: &Arc<ExpiringPd>, interval: Duration, target: u64) -> AdvancingGc {
     let (stop_tx, stop) = crossbeam_channel::bounded::<()>(0);
@@ -209,37 +291,148 @@ impl Drop for AdvancingGc {
 /// finishes or advances before the lookup sets no barrier.
 #[test]
 fn test_gc_barrier_daemon_filter() {
-    let param = DaemonParam { store: None, task_manager: None, logger: tidb_logutil::bg_logger() };
-    assert_eq!(new_gc_barrier_daemon(param).is_some(), tidb_config_kerneltype::is_next_gen());
-    use tidb_dxf::{IMPORT_INTO, IMPORT_STEP_MERGE_SORT, IMPORT_STEP_QUERY, STEP_INIT, STEP_PREPARED, TASK_TYPE_EXAMPLE};
+    let param = DaemonParam {
+        store: None,
+        task_manager: None,
+        logger: tidb_logutil::bg_logger(),
+    };
+    assert_eq!(
+        new_gc_barrier_daemon(param).is_some(),
+        tidb_config_kerneltype::is_next_gen()
+    );
+    use tidb_dxf::{
+        IMPORT_INTO, IMPORT_STEP_MERGE_SORT, IMPORT_STEP_QUERY, STEP_INIT, STEP_PREPARED,
+        TASK_TYPE_EXAMPLE,
+    };
     for (name, tp, state, step, fresh_state, fresh_step, fetch, missing) in [
-        ("queued", IMPORT_INTO, tidb_dxf::TASK_STATE_PENDING, STEP_INIT, tidb_dxf::TASK_STATE_PENDING, STEP_INIT, true, false),
-        ("prepared", IMPORT_INTO, tidb_dxf::TASK_STATE_PENDING, STEP_PREPARED, tidb_dxf::TASK_STATE_PENDING, STEP_PREPARED, true, false),
-        ("paused", IMPORT_INTO, tidb_dxf::TASK_STATE_PAUSED, IMPORT_STEP_QUERY, tidb_dxf::TASK_STATE_PAUSED, IMPORT_STEP_QUERY, true, false),
-        ("finished", IMPORT_INTO, tidb_dxf::TASK_STATE_SUCCEED, IMPORT_STEP_QUERY, tidb_dxf::TASK_STATE_SUCCEED, IMPORT_STEP_QUERY, false, false),
-        ("later step", IMPORT_INTO, tidb_dxf::TASK_STATE_RUNNING, IMPORT_STEP_MERGE_SORT, tidb_dxf::TASK_STATE_RUNNING, IMPORT_STEP_MERGE_SORT, false, false),
-        ("other type", TASK_TYPE_EXAMPLE, tidb_dxf::TASK_STATE_PENDING, STEP_INIT, tidb_dxf::TASK_STATE_PENDING, STEP_INIT, false, false),
-        ("disappeared", IMPORT_INTO, tidb_dxf::TASK_STATE_PENDING, STEP_INIT, tidb_dxf::TASK_STATE_PENDING, STEP_INIT, true, true),
-        ("finished before refetch", IMPORT_INTO, tidb_dxf::TASK_STATE_RUNNING, IMPORT_STEP_QUERY, tidb_dxf::TASK_STATE_SUCCEED, IMPORT_STEP_QUERY, true, false),
-        ("advanced before refetch", IMPORT_INTO, tidb_dxf::TASK_STATE_RUNNING, IMPORT_STEP_QUERY, tidb_dxf::TASK_STATE_RUNNING, IMPORT_STEP_MERGE_SORT, true, false),
+        (
+            "queued",
+            IMPORT_INTO,
+            tidb_dxf::TASK_STATE_PENDING,
+            STEP_INIT,
+            tidb_dxf::TASK_STATE_PENDING,
+            STEP_INIT,
+            true,
+            false,
+        ),
+        (
+            "prepared",
+            IMPORT_INTO,
+            tidb_dxf::TASK_STATE_PENDING,
+            STEP_PREPARED,
+            tidb_dxf::TASK_STATE_PENDING,
+            STEP_PREPARED,
+            true,
+            false,
+        ),
+        (
+            "paused",
+            IMPORT_INTO,
+            tidb_dxf::TASK_STATE_PAUSED,
+            IMPORT_STEP_QUERY,
+            tidb_dxf::TASK_STATE_PAUSED,
+            IMPORT_STEP_QUERY,
+            true,
+            false,
+        ),
+        (
+            "finished",
+            IMPORT_INTO,
+            tidb_dxf::TASK_STATE_SUCCEED,
+            IMPORT_STEP_QUERY,
+            tidb_dxf::TASK_STATE_SUCCEED,
+            IMPORT_STEP_QUERY,
+            false,
+            false,
+        ),
+        (
+            "later step",
+            IMPORT_INTO,
+            tidb_dxf::TASK_STATE_RUNNING,
+            IMPORT_STEP_MERGE_SORT,
+            tidb_dxf::TASK_STATE_RUNNING,
+            IMPORT_STEP_MERGE_SORT,
+            false,
+            false,
+        ),
+        (
+            "other type",
+            TASK_TYPE_EXAMPLE,
+            tidb_dxf::TASK_STATE_PENDING,
+            STEP_INIT,
+            tidb_dxf::TASK_STATE_PENDING,
+            STEP_INIT,
+            false,
+            false,
+        ),
+        (
+            "disappeared",
+            IMPORT_INTO,
+            tidb_dxf::TASK_STATE_PENDING,
+            STEP_INIT,
+            tidb_dxf::TASK_STATE_PENDING,
+            STEP_INIT,
+            true,
+            true,
+        ),
+        (
+            "finished before refetch",
+            IMPORT_INTO,
+            tidb_dxf::TASK_STATE_RUNNING,
+            IMPORT_STEP_QUERY,
+            tidb_dxf::TASK_STATE_SUCCEED,
+            IMPORT_STEP_QUERY,
+            true,
+            false,
+        ),
+        (
+            "advanced before refetch",
+            IMPORT_INTO,
+            tidb_dxf::TASK_STATE_RUNNING,
+            IMPORT_STEP_QUERY,
+            tidb_dxf::TASK_STATE_RUNNING,
+            IMPORT_STEP_MERGE_SORT,
+            true,
+            false,
+        ),
     ] {
         let task_mgr = Arc::new(MockTaskManager::default());
         let basic = base(1, tp, state, step, "");
-        task_mgr.expect("GetAllTasks", Ok::<Vec<TaskBase>, StorageError>(vec![basic.clone()]));
+        task_mgr.expect(
+            "GetAllTasks",
+            Ok::<Vec<TaskBase>, StorageError>(vec![basic.clone()]),
+        );
         if fetch {
             if missing {
-                task_mgr.expect("GetTaskByID:1", Err::<Task, StorageError>(StorageError::TaskNotFound));
+                task_mgr.expect(
+                    "GetTaskByID:1",
+                    Err::<Task, StorageError>(StorageError::TaskNotFound),
+                );
             } else {
                 let mut fresh = basic.clone();
                 fresh.state = fresh_state;
                 fresh.step = fresh_step;
-                expect_task(&task_mgr, Task { base: fresh, meta: b"{}".to_vec(), ..Task::default() });
+                expect_task(
+                    &task_mgr,
+                    Task {
+                        base: fresh,
+                        meta: b"{}".to_vec(),
+                        ..Task::default()
+                    },
+                );
             }
         }
         let mut d = daemon(&task_mgr, Some(Arc::new(ExpiringPd::default())));
         d.run_once(&Context::background());
         task_mgr.assert_satisfied();
-        assert!(d.task_snapshots.lock().unwrap().values().all(|target| target.read_ts == 0), "{name}");
+        assert!(
+            d.task_snapshots
+                .lock()
+                .unwrap()
+                .values()
+                .all(|target| target.read_ts == 0),
+            "{name}"
+        );
     }
 }
 
@@ -252,10 +445,32 @@ fn test_gc_barrier_daemon_sets_barrier() {
     let run_for_query = |read_ts: Option<u64>, step: tidb_dxf::Step| {
         let task_mgr = Arc::new(MockTaskManager::default());
         let mut plan = crate::planner::LogicalPlan::default();
-        plan.plan.query_source = read_ts.map(|read_ts| tidb_executor_importer::query_source::QuerySource { read_ts, ..Default::default() });
-        let basic = base(1, tidb_dxf::IMPORT_INTO, tidb_dxf::TASK_STATE_RUNNING, step, STORE_KEYSPACE);
-        task_mgr.expect("GetAllTasks", Ok::<Vec<TaskBase>, StorageError>(vec![basic.clone()]));
-        expect_task(&task_mgr, Task { base: basic, meta: plan.to_task_meta().unwrap(), ..Task::default() });
+        plan.plan.query_source =
+            read_ts.map(
+                |read_ts| tidb_executor_importer::query_source::QuerySource {
+                    read_ts,
+                    ..Default::default()
+                },
+            );
+        let basic = base(
+            1,
+            tidb_dxf::IMPORT_INTO,
+            tidb_dxf::TASK_STATE_RUNNING,
+            step,
+            STORE_KEYSPACE,
+        );
+        task_mgr.expect(
+            "GetAllTasks",
+            Ok::<Vec<TaskBase>, StorageError>(vec![basic.clone()]),
+        );
+        expect_task(
+            &task_mgr,
+            Task {
+                base: basic,
+                meta: plan.to_task_meta().unwrap(),
+                ..Task::default()
+            },
+        );
         daemon(&task_mgr, Some(Arc::clone(&pd))).run_once(&Context::background());
         task_mgr.assert_satisfied();
     };
@@ -265,12 +480,25 @@ fn test_gc_barrier_daemon_sets_barrier() {
     assert!(pd.state.lock().unwrap().1.is_empty());
 
     run_for_query(Some(ver), tidb_dxf::IMPORT_STEP_QUERY);
-    assert_eq!(pd.state.lock().unwrap().1.keys().cloned().collect::<Vec<_>>(), [gc_barrier_id(ver)]);
+    assert_eq!(
+        pd.state
+            .lock()
+            .unwrap()
+            .1
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>(),
+        [gc_barrier_id(ver)]
+    );
     assert_eq!(pd.advance_gc(ver + 100), ver);
 
     let task_mgr = Arc::new(MockTaskManager::default());
     let d = daemon(&task_mgr, None);
-    assert_eq!(d.set_gc_barrier(&Context::background(), "", ver).unwrap_err(), "GC barrier requires a storage with PD");
+    assert_eq!(
+        d.set_gc_barrier(&Context::background(), "", ver)
+            .unwrap_err(),
+        "GC barrier requires a storage with PD"
+    );
 }
 
 /// Go "deduplicates tasks in same keyspace to min ReadTS".
@@ -280,7 +508,12 @@ fn test_gc_barrier_daemon_min_read_ts() {
     let task_mgr = Arc::new(MockTaskManager::default());
     let mut basics = Vec::new();
     for (i, ts) in [300, 100, 200].into_iter().enumerate() {
-        let (basic, full) = make_query_task(i as i64 + 1, STORE_KEYSPACE, tidb_dxf::TASK_STATE_PENDING, ts);
+        let (basic, full) = make_query_task(
+            i as i64 + 1,
+            STORE_KEYSPACE,
+            tidb_dxf::TASK_STATE_PENDING,
+            ts,
+        );
         basics.push(basic);
         expect_task(&task_mgr, full);
     }
@@ -297,7 +530,11 @@ fn test_gc_barrier_daemon_expired_minimum() {
     let pd = Arc::new(ExpiringPd::with(150, &[]));
     let task_mgr = Arc::new(MockTaskManager::default());
     let mut basics = Vec::new();
-    for (id, state, ts) in [(1, tidb_dxf::TASK_STATE_PAUSED, 100), (2, tidb_dxf::TASK_STATE_PENDING, 200), (3, tidb_dxf::TASK_STATE_PENDING, 300)] {
+    for (id, state, ts) in [
+        (1, tidb_dxf::TASK_STATE_PAUSED, 100),
+        (2, tidb_dxf::TASK_STATE_PENDING, 200),
+        (3, tidb_dxf::TASK_STATE_PENDING, 300),
+    ] {
         let (basic, full) = make_query_task(id, STORE_KEYSPACE, state, ts);
         basics.push(basic);
         expect_task(&task_mgr, full);
@@ -323,8 +560,16 @@ fn test_gc_barrier_daemon_stalled_fetch() {
     let pd = Arc::new(pd);
     let task_mgr = Arc::new(MockTaskManager::default());
     let (stalled, _) = make_query_task(1, "ks-stalled", tidb_dxf::TASK_STATE_PENDING, 100);
-    let (healthy, healthy_full) = make_query_task(2, "ks-healthy", tidb_dxf::TASK_STATE_PAUSED, healthy_read_ts);
-    task_mgr.expect("GetAllTasks", Ok::<Vec<TaskBase>, StorageError>(vec![stalled, healthy]));
+    let (healthy, healthy_full) = make_query_task(
+        2,
+        "ks-healthy",
+        tidb_dxf::TASK_STATE_PAUSED,
+        healthy_read_ts,
+    );
+    task_mgr.expect(
+        "GetAllTasks",
+        Ok::<Vec<TaskBase>, StorageError>(vec![stalled, healthy]),
+    );
     expect_stalled_task(&task_mgr, 1, task_timeout);
     expect_task(&task_mgr, healthy_full);
 
@@ -351,15 +596,21 @@ fn test_gc_barrier_daemon_many_keyspaces() {
     for i in 1..=KS_COUNT {
         let ks_name = format!("ks-{i}");
         pd.ks_ids.insert(ks_name.clone(), 1000 + i as u32);
-        let (read_ts, state) =
-            if i == KS_COUNT { (paused_read_ts, tidb_dxf::TASK_STATE_PAUSED) } else { (paused_read_ts + i as u64, tidb_dxf::TASK_STATE_PENDING) };
+        let (read_ts, state) = if i == KS_COUNT {
+            (paused_read_ts, tidb_dxf::TASK_STATE_PAUSED)
+        } else {
+            (paused_read_ts + i as u64, tidb_dxf::TASK_STATE_PENDING)
+        };
         let (basic, full) = make_query_task(i, &ks_name, state, read_ts);
         basics.push(basic);
         fulls.push(full);
     }
     let pd = Arc::new(pd);
     for _ in 0..2 {
-        task_mgr.expect("GetAllTasks", Ok::<Vec<TaskBase>, StorageError>(basics.clone()));
+        task_mgr.expect(
+            "GetAllTasks",
+            Ok::<Vec<TaskBase>, StorageError>(basics.clone()),
+        );
     }
     for full in fulls {
         expect_task(&task_mgr, full);
@@ -397,18 +648,38 @@ fn test_gc_barrier_daemon_backlog() {
     const STALLED: i64 = 64;
     let paused_read_ts = 100;
     let task_timeout = Duration::from_millis(30);
-    let _timing = override_timing(Some(Duration::from_millis(40)), Some(Duration::from_millis(200)), Some(task_timeout));
+    let _timing = override_timing(
+        Some(Duration::from_millis(40)),
+        Some(Duration::from_millis(200)),
+        Some(task_timeout),
+    );
     let mut pd = ExpiringPd::default();
     pd.ks_ids = HashMap::from([("ks-healthy".to_owned(), 1001)]);
     let pd = Arc::new(pd);
     let task_mgr = Arc::new(MockTaskManager::default());
-    let (paused, paused_full) = make_query_task(1, "ks-healthy", tidb_dxf::TASK_STATE_PAUSED, paused_read_ts);
-    let mut backlog: Vec<TaskBase> =
-        (2..=STALLED + 1).map(|i| make_query_task(i, &format!("ks-stalled-{i}"), tidb_dxf::TASK_STATE_PENDING, 500).0).collect();
+    let (paused, paused_full) =
+        make_query_task(1, "ks-healthy", tidb_dxf::TASK_STATE_PAUSED, paused_read_ts);
+    let mut backlog: Vec<TaskBase> = (2..=STALLED + 1)
+        .map(|i| {
+            make_query_task(
+                i,
+                &format!("ks-stalled-{i}"),
+                tidb_dxf::TASK_STATE_PENDING,
+                500,
+            )
+            .0
+        })
+        .collect();
     backlog.push(paused.clone());
-    task_mgr.expect("GetAllTasks", Ok::<Vec<TaskBase>, StorageError>(vec![paused]));
+    task_mgr.expect(
+        "GetAllTasks",
+        Ok::<Vec<TaskBase>, StorageError>(vec![paused]),
+    );
     for _ in 0..200 {
-        task_mgr.expect("GetAllTasks", Ok::<Vec<TaskBase>, StorageError>(backlog.clone()));
+        task_mgr.expect(
+            "GetAllTasks",
+            Ok::<Vec<TaskBase>, StorageError>(backlog.clone()),
+        );
     }
     expect_task(&task_mgr, paused_full);
     for _ in 0..200 {
@@ -418,7 +689,9 @@ fn test_gc_barrier_daemon_backlog() {
     }
     let _gc = start_advancing_gc(&pd, Duration::from_millis(10), paused_read_ts + 1000);
     let observed = Arc::clone(&pd);
-    run_until(daemon(&task_mgr, Some(Arc::clone(&pd))), move || observed.renewed.load(Ordering::SeqCst) >= 3);
+    run_until(daemon(&task_mgr, Some(Arc::clone(&pd))), move || {
+        observed.renewed.load(Ordering::SeqCst) >= 3
+    });
     drop(_gc);
     assert_eq!(pd.rejected.load(Ordering::SeqCst), 0);
     assert!(pd.advance_gc(paused_read_ts + 1000) <= paused_read_ts);
@@ -431,18 +704,39 @@ fn test_gc_barrier_daemon_scan_cursor() {
     let paused_read_ts = 100;
     let ttl = Duration::from_millis(250);
     let task_timeout = Duration::from_millis(30);
-    let _timing = override_timing(Some(Duration::from_millis(35)), Some(ttl), Some(task_timeout));
+    let _timing = override_timing(
+        Some(Duration::from_millis(35)),
+        Some(ttl),
+        Some(task_timeout),
+    );
     let mut pd = ExpiringPd::with(0, &[(paused_read_ts, ttl)]);
     pd.ks_ids = HashMap::from([("ks-healthy".to_owned(), 1001)]);
     let pd = Arc::new(pd);
     let task_mgr = Arc::new(MockTaskManager::default());
     let healthy_id = STALLED + 1;
-    let mut basics: Vec<TaskBase> =
-        (1..=STALLED).map(|i| make_query_task(i, &format!("ks-stalled-{i}"), tidb_dxf::TASK_STATE_PENDING, 500).0).collect();
-    let (healthy, healthy_full) = make_query_task(healthy_id, "ks-healthy", tidb_dxf::TASK_STATE_PAUSED, paused_read_ts);
+    let mut basics: Vec<TaskBase> = (1..=STALLED)
+        .map(|i| {
+            make_query_task(
+                i,
+                &format!("ks-stalled-{i}"),
+                tidb_dxf::TASK_STATE_PENDING,
+                500,
+            )
+            .0
+        })
+        .collect();
+    let (healthy, healthy_full) = make_query_task(
+        healthy_id,
+        "ks-healthy",
+        tidb_dxf::TASK_STATE_PAUSED,
+        paused_read_ts,
+    );
     basics.push(healthy);
     for _ in 0..200 {
-        task_mgr.expect("GetAllTasks", Ok::<Vec<TaskBase>, StorageError>(basics.clone()));
+        task_mgr.expect(
+            "GetAllTasks",
+            Ok::<Vec<TaskBase>, StorageError>(basics.clone()),
+        );
     }
     expect_task(&task_mgr, healthy_full);
     for _ in 0..200 {
@@ -452,9 +746,10 @@ fn test_gc_barrier_daemon_scan_cursor() {
     }
     let _gc = start_advancing_gc(&pd, Duration::from_millis(10), paused_read_ts + 1000);
     let observed = Arc::clone(&pd);
-    run_until(daemon(&task_mgr, Some(Arc::clone(&pd))), move || observed.renewed.load(Ordering::SeqCst) >= 2);
+    run_until(daemon(&task_mgr, Some(Arc::clone(&pd))), move || {
+        observed.renewed.load(Ordering::SeqCst) >= 2
+    });
     drop(_gc);
     assert_eq!(pd.rejected.load(Ordering::SeqCst), 0);
     assert!(pd.advance_gc(paused_read_ts + 1000) <= paused_read_ts);
 }
-

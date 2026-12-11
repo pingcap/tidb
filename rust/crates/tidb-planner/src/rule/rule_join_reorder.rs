@@ -26,13 +26,13 @@ use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::extract_columns;
 
-use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
+use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::PlanError;
+use tidb_planner_core_joinorder::JoinMethodHint;
 use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
+use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::selection::LogicalSelection;
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
-use tidb_planner_core_base::{PlanError};
-use tidb_planner_core_base::LogicalJoinType;
-use tidb_planner_core_joinorder::JoinMethodHint;
 
 #[derive(Clone, Debug)]
 struct JoinTypeWithExtMsg {
@@ -218,7 +218,8 @@ fn without_projection_inline<'a>(context: &RuleContext<'a>) -> RuleContext<'a> {
         index_merge_skip_range_scan_check: context.index_merge_skip_range_scan_check,
         index_lookup_push_down_session: context.index_lookup_push_down_session,
         isolation_read_engines: context.isolation_read_engines,
-        tiflash_engine_removed_due_to_strict_sql_mode: context.tiflash_engine_removed_due_to_strict_sql_mode,
+        tiflash_engine_removed_due_to_strict_sql_mode: context
+            .tiflash_engine_removed_due_to_strict_sql_mode,
         join_reorder_threshold: context.join_reorder_threshold,
         group_ndv_skew_ratio: context.group_ndv_skew_ratio,
         scale_ndv_skew_ratio: context.scale_ndv_skew_ratio,
@@ -234,7 +235,8 @@ fn without_projection_inline<'a>(context: &RuleContext<'a>) -> RuleContext<'a> {
         mpp_enforced: context.mpp_enforced,
         cte_optimizer: context.cte_optimizer,
         data_source_stats: &crate::stats::CoreDataSourceStats,
-        predicate_simplifier: &tidb_planner_core_rule::rule_predicate_simplification::RulePredicateSimplifier,
+        predicate_simplifier:
+            &tidb_planner_core_rule::rule_predicate_simplification::RulePredicateSimplifier,
         access_path_resolver: &crate::access_path::CoreAccessPathResolver,
     }
 }
@@ -341,9 +343,9 @@ fn extract_join_group(context: &RuleContext<'_>, plan: &mut LogicalPlan) -> Join
         }
     }
 
-    let left_preserved = current_leading
-        .as_ref()
-        .is_some_and(|hint| tidb_planner_core_joinorder::is_derived_table_in_leading_hint(left, hint));
+    let left_preserved = current_leading.as_ref().is_some_and(|hint| {
+        tidb_planner_core_joinorder::is_derived_table_in_leading_hint(left, hint)
+    });
     let mut left_result = if join_snapshot.join_type != LogicalJoinType::RightOuter
         && !left_has_hint
         && !left_preserved
@@ -363,9 +365,9 @@ fn extract_join_group(context: &RuleContext<'_>, plan: &mut LogicalPlan) -> Join
         return single_group(plan.clone());
     }
 
-    let right_preserved = current_leading
-        .as_ref()
-        .is_some_and(|hint| tidb_planner_core_joinorder::is_derived_table_in_leading_hint(right, hint));
+    let right_preserved = current_leading.as_ref().is_some_and(|hint| {
+        tidb_planner_core_joinorder::is_derived_table_in_leading_hint(right, hint)
+    });
     let mut right_result = if join_snapshot.join_type != LogicalJoinType::LeftOuter
         && !right_has_hint
         && !right_preserved
@@ -527,7 +529,9 @@ fn try_inline_projection(
         return None;
     }
     // Only record when projection inlining actually happens.
-    crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_JOIN_REORDER_THROUGH_PROJ);
+    crate::plan_cost_ver2::record_relevant_opt_var(
+        tidb_vardef::tidb_vars::TIDB_OPT_JOIN_REORDER_THROUGH_PROJ,
+    );
     let schema = projection.base.base.schema()?;
     let mut mappings = BTreeMap::new();
     for (output, expression) in schema.columns.iter().zip(&projection.exprs) {
@@ -730,9 +734,12 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
         for element in elements {
             let next = match element {
                 tidb_ast::LeadingElement::Table(table) => {
-                    let Some(index) =
-                        tidb_planner_core_joinorder::find_plan_by_ast_hint(&available, table, hints, |plan| Some(plan))
-                    else {
+                    let Some(index) = tidb_planner_core_joinorder::find_plan_by_ast_hint(
+                        &available,
+                        table,
+                        hints,
+                        |plan| Some(plan),
+                    ) else {
                         return Ok((None, original, false));
                     };
                     available.remove(index)
@@ -828,7 +835,9 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
                         continue;
                     };
                     if cartesian {
-                        crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD);
+                        crate::plan_cost_ver2::record_relevant_opt_var(
+                            tidb_vardef::tidb_vars::TIDB_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD,
+                        );
                     }
                     if cartesian && self.context.cartesian_join_order_threshold <= 0.0 {
                         continue;
@@ -1103,7 +1112,12 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
                 .schema()
                 .ok_or_else(|| PlanError::internal("join right child has no schema"))?;
             let Some((mut left_expr, mut right_expr, _)) =
-                tidb_planner_core_joinorder::align_join_edge_args(first, second, left_schema, right_schema)
+                tidb_planner_core_joinorder::align_join_edge_args(
+                    first,
+                    second,
+                    left_schema,
+                    right_schema,
+                )
             else {
                 return Err(PlanError::internal(
                     "join reorder dp: eq edge doesn't connect left/right plans",
@@ -1343,7 +1357,8 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
         right_conditions: Vec<Expression>,
         join_type: LogicalJoinType,
     ) -> Result<LogicalPlan, PlanError> {
-        let mut join = tidb_planner_core_joinorder::new_cartesian_join(self.context, join_type, left, right)?;
+        let mut join =
+            tidb_planner_core_joinorder::new_cartesian_join(self.context, join_type, left, right)?;
         tidb_planner_core_joinorder::set_new_join_with_hint(
             self.context,
             &mut join,
@@ -1379,11 +1394,12 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
     }
 
     fn derive_join(&self, plan: LogicalPlan) -> Result<LogicalPlan, PlanError> {
-        let (plan, result) = tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(
-            plan,
-            Vec::new(),
-            self.context,
-        );
+        let (plan, result) =
+            tidb_planner_core_operator_logicalop::rewrite::recursive_derive_stats_with_context(
+                plan,
+                Vec::new(),
+                self.context,
+            );
         result?;
         Ok(plan)
     }
@@ -1422,10 +1438,10 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
                     right,
                 )?;
                 tidb_planner_core_joinorder::set_new_join_with_hint(
-            self.context,
-            &mut join,
-            &self.info.join_method_hints,
-        );
+                    self.context,
+                    &mut join,
+                    &self.info.join_method_hints,
+                );
                 let schema = join.base.base.schema().cloned().unwrap_or_default();
                 self.info.other_conditions.retain(|condition| {
                     if extract_columns(condition)
@@ -1528,14 +1544,14 @@ fn find_node_for_column_nodes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_planner_core_operator_logicalop::data_source::DataSource;
-    use tidb_planner_core_base::PlanIdAllocator;
-    use tidb_planner_property::stats_info::StatsInfo;
     use tidb_ast::CiString;
     use tidb_datatype::{
         Datum, FieldName, FieldNameMetadata, FieldType, FieldTypeCode, IdentifierMetadata,
     };
     use tidb_expr::constant::Constant;
+    use tidb_planner_core_base::PlanIdAllocator;
+    use tidb_planner_core_operator_logicalop::data_source::DataSource;
+    use tidb_planner_property::stats_info::StatsInfo;
 
     fn column(id: i64) -> Column {
         let mut column = Column::new(id, FieldType::new(FieldTypeCode::LongLong));
@@ -1570,19 +1586,28 @@ mod tests {
         right: LogicalPlan,
         equality: Option<(i64, i64)>,
     ) -> LogicalPlan {
-        let mut join =
-            tidb_planner_core_joinorder::new_cartesian_join(context, LogicalJoinType::Inner, left, right)
-                .unwrap();
+        let mut join = tidb_planner_core_joinorder::new_cartesian_join(
+            context,
+            LogicalJoinType::Inner,
+            left,
+            right,
+        )
+        .unwrap();
         if let Some((left, right)) = equality {
-            join.equal_conditions.push(tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "eq",
-                FieldType::new(FieldTypeCode::Tiny),
-                vec![
-                    Expression::Column(column(left)),
-                    Expression::Column(column(right)),
-                ],
-            ).unwrap().into_scalar_function().unwrap());
+            join.equal_conditions.push(
+                tidb_expr::new_function_base(
+                    &tidb_exprctx::NoColumns,
+                    "eq",
+                    FieldType::new(FieldTypeCode::Tiny),
+                    vec![
+                        Expression::Column(column(left)),
+                        Expression::Column(column(right)),
+                    ],
+                )
+                .unwrap()
+                .into_scalar_function()
+                .unwrap(),
+            );
         }
         LogicalPlan::Join(join)
     }
@@ -1640,7 +1665,8 @@ mod tests {
                 "plus",
                 FieldType::new(FieldTypeCode::LongLong),
                 vec![Expression::Column(column(1)), Expression::Column(column(1))],
-            ).unwrap()],
+            )
+            .unwrap()],
         );
         let result = try_inline_projection(&context, &mut projection).unwrap();
         assert_eq!(result.group.len(), 2);
@@ -1651,7 +1677,8 @@ mod tests {
             "plus",
             FieldType::new(FieldTypeCode::LongLong),
             vec![Expression::Column(column(1)), Expression::Column(column(2))],
-        ).unwrap();
+        )
+        .unwrap();
         assert!(try_inline_projection(&context, &mut projection).is_none());
     }
 
@@ -1685,7 +1712,8 @@ mod tests {
                     FieldType::new(FieldTypeCode::LongLong),
                 )),
             ],
-        ).unwrap();
+        )
+        .unwrap();
         let (plan, first) = solver
             .inject_expression(plan, deterministic.clone())
             .unwrap();
@@ -1702,13 +1730,17 @@ mod tests {
                 "plus",
                 FieldType::new(FieldTypeCode::Double),
                 vec![
-                    tidb_expr::new_function_base(&tidb_exprctx::NoColumns, "rand",
+                    tidb_expr::new_function_base(
+                        &tidb_exprctx::NoColumns,
+                        "rand",
                         FieldType::new(FieldTypeCode::Double),
                         Vec::new(),
-                    ).unwrap(),
+                    )
+                    .unwrap(),
                     Expression::Column(column(1)),
                 ],
-            ).unwrap()
+            )
+            .unwrap()
         };
         let (plan, first_random) = solver.inject_expression(plan, random()).unwrap();
         let (plan, second_random) = solver.inject_expression(plan, random()).unwrap();

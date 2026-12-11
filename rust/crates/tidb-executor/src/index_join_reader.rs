@@ -20,9 +20,9 @@ use std::sync::Arc;
 
 use tidb_driver_error::ExecError;
 use tidb_executor_join::index_lookup::IndexJoinProbes;
+use tidb_kv::KeyRange;
 use tidb_planner_core_operator_physicalop::ColWithCmpFuncManager;
 use tidb_ranger::types::Range;
-use tidb_kv::KeyRange;
 
 /// Go `buildKvRangesForIndexJoin`: each lookup content's keys written into
 /// the join's template `ranges` at their index offsets (`keyOff2IdxOff`),
@@ -47,14 +47,21 @@ pub(crate) fn build_kv_ranges_for_index_join(
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
-    let mut idx_offs: Vec<usize> =
-        key_off2_idx_off.iter().filter_map(|off| usize::try_from(*off).ok()).collect();
+    let mut idx_offs: Vec<usize> = key_off2_idx_off
+        .iter()
+        .filter_map(|off| usize::try_from(*off).ok())
+        .collect();
     idx_offs.sort_unstable();
     let last_pos = ranges[0].low_val.len() - 1;
     let mut ranges = ranges.to_vec();
     let mut kv_ranges = Vec::with_capacity(ranges.len() * probes.keys.len());
     let mut tmp_datum_ranges = Vec::with_capacity(probes.keys.len());
-    for (keys, bounds) in probes.keys.iter().zip(probes.bound_values.iter().chain(std::iter::repeat(&Vec::new()))) {
+    for (keys, bounds) in probes.keys.iter().zip(
+        probes
+            .bound_values
+            .iter()
+            .chain(std::iter::repeat(&Vec::new())),
+    ) {
         for ran in &mut ranges {
             for (key, idx_off) in keys.iter().zip(&idx_offs) {
                 ran.low_val[*idx_off] = key.clone();
@@ -94,7 +101,9 @@ pub(crate) fn build_kv_ranges_for_index_join(
         tracker.consume((2 * first.start_key.len() * kv_ranges.len()) as i64)?;
     }
     if let (Some(first), Some(tracker)) = (tmp_datum_ranges.first(), mem_tracker) {
-        tracker.consume(2 * tidb_datatype::estimated_mem_usage(&first.low_val, tmp_datum_ranges.len()))?;
+        tracker.consume(
+            2 * tidb_datatype::estimated_mem_usage(&first.low_val, tmp_datum_ranges.len()),
+        )?;
     }
     if cwc.is_none() {
         kv_ranges.sort_by(|a, b| a.start_key.cmp(&b.start_key));
@@ -103,8 +112,12 @@ pub(crate) fn build_kv_ranges_for_index_join(
     let tmp_datum_ranges = tidb_ranger::ranger::union_ranges(tmp_datum_ranges, true)
         .map_err(|error| ExecError::internal(format!("index-join range union: {error}")))?;
     if index_id == -1 {
-        return tidb_distsql::common_handle_ranges_to_kv_ranges(Some(zone), table_id, &tmp_datum_ranges)
-            .map_err(encode_err);
+        return tidb_distsql::common_handle_ranges_to_kv_ranges(
+            Some(zone),
+            table_id,
+            &tmp_datum_ranges,
+        )
+        .map_err(encode_err);
     }
     index_ranges_to_kv_ranges(zone, table_id, index_id, &tmp_datum_ranges, mem_tracker)
         .map_err(encode_err)
@@ -124,14 +137,21 @@ pub(crate) fn build_ranges_for_index_join(
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
-    let mut idx_offs: Vec<usize> =
-        key_off2_idx_off.iter().filter_map(|off| usize::try_from(*off).ok()).collect();
+    let mut idx_offs: Vec<usize> = key_off2_idx_off
+        .iter()
+        .filter_map(|off| usize::try_from(*off).ok())
+        .collect();
     idx_offs.sort_unstable();
     let last_pos = ranges[0].low_val.len() - 1;
     let mut ranges = ranges.to_vec();
     let mut ret_ranges = Vec::with_capacity(ranges.len() * probes.keys.len());
     let mut tmp_datum_ranges = Vec::with_capacity(probes.keys.len());
-    for (keys, bounds) in probes.keys.iter().zip(probes.bound_values.iter().chain(std::iter::repeat(&Vec::new()))) {
+    for (keys, bounds) in probes.keys.iter().zip(
+        probes
+            .bound_values
+            .iter()
+            .chain(std::iter::repeat(&Vec::new())),
+    ) {
         for ran in &mut ranges {
             for (key, idx_off) in keys.iter().zip(&idx_offs) {
                 ran.low_val[*idx_off] = key.clone();
@@ -173,12 +193,20 @@ fn index_ranges_to_kv_ranges(
     mem_tracker: Option<&Arc<tidb_memory::Tracker>>,
 ) -> Result<Vec<KeyRange>, tidb_distsql::KvRequestBuildError> {
     match mem_tracker {
-        Some(tracker) => {
-            tidb_distsql::index_ranges_to_kv_ranges_with_mem_tracker(Some(zone), table_id, index_id, ranges, tracker)
+        Some(tracker) => tidb_distsql::index_ranges_to_kv_ranges_with_mem_tracker(
+            Some(zone),
+            table_id,
+            index_id,
+            ranges,
+            tracker,
+        ),
+        None => {
+            Ok(
+                tidb_distsql::index_ranges_to_kv_ranges(Some(zone), &[table_id], index_id, ranges)?
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            )
         }
-        None => Ok(tidb_distsql::index_ranges_to_kv_ranges(Some(zone), &[table_id], index_id, ranges)?
-            .into_iter()
-            .flatten()
-            .collect()),
     }
 }

@@ -51,8 +51,8 @@ fn to_table_info(create_table_stmt: &str) -> TableInfo {
         });
     }
 
-    let table_info = build_table_info(&create, "utf8mb4", "utf8mb4_bin")
-        .expect("the test SQL builds a table");
+    let table_info =
+        build_table_info(&create, "utf8mb4", "utf8mb4_bin").expect("the test SQL builds a table");
     for (name, expr, stored) in generated {
         let column = table_info
             .columns

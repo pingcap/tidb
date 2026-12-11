@@ -66,9 +66,7 @@ fn response41_owns_every_field_and_clones_without_aliasing() {
         collation: 45,
     };
     let mut clone = response.clone();
-    clone
-        .attrs
-        .insert("program_name".into(), "changed".into());
+    clone.attrs.insert("program_name".into(), "changed".into());
     clone.user.push_str("-changed");
     clone.db_name.push_str("-changed");
     clone.auth_plugin.push_str("-changed");

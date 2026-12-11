@@ -30,10 +30,10 @@
 //! MERGE`'s effect on planning.
 
 use crate::driver::DriverError;
-use tidb_infoschema::ViewDef;
-use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_ast::{CreateViewStmt, QueryStmt, SetOprTermBody, Stmt};
 use tidb_datatype::FieldType;
+use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_infoschema::ViewDef;
 
 /// Resolves a `CREATE VIEW` into the [`ViewDef`] it would register, without
 /// registering it: the shared first half of [`run_create_view_in`], split out
@@ -122,7 +122,8 @@ pub fn resolve_view_definition(
 ///
 /// `ErrViewSelectClause` for a SELECT with `INTO OUTFILE`.
 pub fn check_create_view_with_select(query: &mut QueryStmt) -> Result<Vec<bool>, DriverError> {
-    tidb_planner::preprocess::check_create_view_with_select(query).map_err(crate::driver::planner_error_to_driver)
+    tidb_planner::preprocess::check_create_view_with_select(query)
+        .map_err(crate::driver::planner_error_to_driver)
 }
 
 /// The SELECTs [`check_create_view_with_select`] visits, in its order, which
@@ -214,8 +215,13 @@ pub fn view_column_list(
 ) -> Result<Vec<(String, FieldType)>, DriverError> {
     let names: Vec<String> = view.columns.iter().map(|(name, _)| name.clone()).collect();
     let system_session = ctx.for_system_session();
-    let types =
-        crate::driver::try_fill_view_column_type(database, &view.name, &names, catalog, &system_session)?;
+    let types = crate::driver::try_fill_view_column_type(
+        database,
+        &view.name,
+        &names,
+        catalog,
+        &system_session,
+    )?;
     Ok(view
         .columns
         .iter()
@@ -235,9 +241,9 @@ pub(crate) fn current_tso() -> u64 {
 
 pub fn build_view_table_info(name: &str, view: &crate::ViewDef) -> tidb_model::TableInfo {
     use tidb_ast::CiString;
-    use tidb_model::{GoShared, SchemaState, TableInfo};
     use tidb_ast::{ViewAlgorithm, ViewCheckOption, ViewSecurity};
     use tidb_model::table::ViewInfo;
+    use tidb_model::{GoShared, SchemaState, TableInfo};
     use tidb_parser::auth::UserIdentity;
     let columns = view
         .columns

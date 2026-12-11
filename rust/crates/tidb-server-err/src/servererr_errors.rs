@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `server/err.ErrInvalidType` (`pkg/server/err/error.go:24`).
 pub static ERR_INVALID_TYPE: LazyLock<TerrorError> =
@@ -128,9 +128,7 @@ mod go_class_code_tests {
             "servererr::ERR_ACCESS_DENIED_NO_PASSWORD"
         );
         assert_eq!(
-            super::ERR_ACCESS_DENIED_NO_PASSWORD
-                .code()
-                .value(),
+            super::ERR_ACCESS_DENIED_NO_PASSWORD.code().value(),
             errcode::ErrAccessDeniedNoPassword as isize,
             "servererr::ERR_ACCESS_DENIED_NO_PASSWORD"
         );
@@ -150,9 +148,7 @@ mod go_class_code_tests {
             "servererr::ERR_TOO_MANY_USER_CONNECTIONS"
         );
         assert_eq!(
-            super::ERR_TOO_MANY_USER_CONNECTIONS
-                .code()
-                .value(),
+            super::ERR_TOO_MANY_USER_CONNECTIONS.code().value(),
             errcode::ErrTooManyUserConnections as isize,
             "servererr::ERR_TOO_MANY_USER_CONNECTIONS"
         );
@@ -162,9 +158,7 @@ mod go_class_code_tests {
             "servererr::ERR_SECURE_TRANSPORT_REQUIRED"
         );
         assert_eq!(
-            super::ERR_SECURE_TRANSPORT_REQUIRED
-                .code()
-                .value(),
+            super::ERR_SECURE_TRANSPORT_REQUIRED.code().value(),
             errcode::ErrSecureTransportRequired as isize,
             "servererr::ERR_SECURE_TRANSPORT_REQUIRED"
         );
@@ -184,9 +178,7 @@ mod go_class_code_tests {
             "servererr::ERR_MULTI_STATEMENT_DISABLED"
         );
         assert_eq!(
-            super::ERR_MULTI_STATEMENT_DISABLED
-                .code()
-                .value(),
+            super::ERR_MULTI_STATEMENT_DISABLED.code().value(),
             errcode::ErrMultiStatementDisabled as isize,
             "servererr::ERR_MULTI_STATEMENT_DISABLED"
         );
@@ -196,9 +188,7 @@ mod go_class_code_tests {
             "servererr::ERR_NEW_ABORTING_CONNECTION"
         );
         assert_eq!(
-            super::ERR_NEW_ABORTING_CONNECTION
-                .code()
-                .value(),
+            super::ERR_NEW_ABORTING_CONNECTION.code().value(),
             errcode::ErrNewAbortingConnection as isize,
             "servererr::ERR_NEW_ABORTING_CONNECTION"
         );
@@ -208,9 +198,7 @@ mod go_class_code_tests {
             "servererr::ERR_NOT_SUPPORTED_AUTH_MODE"
         );
         assert_eq!(
-            super::ERR_NOT_SUPPORTED_AUTH_MODE
-                .code()
-                .value(),
+            super::ERR_NOT_SUPPORTED_AUTH_MODE.code().value(),
             errcode::ErrNotSupportedAuthMode as isize,
             "servererr::ERR_NOT_SUPPORTED_AUTH_MODE"
         );

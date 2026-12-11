@@ -136,9 +136,13 @@ fn test_non_transactional_dml_ignore_max_execution_time() {
     for i in 0..100 {
         tk.must_exec(&format!("insert into t values ({i}, {})", i * 2));
     }
-    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/session/CheckMaxExecutionTime", "return(true)");
+    let _fp = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/session/CheckMaxExecutionTime",
+        "return(true)",
+    );
     tk.must_exec("batch on a limit 10 update t set b = b + 1 where b > 0");
-    tk.must_query("select @@max_execution_time, @@tidb_dml_max_execution_time").check(["1000 1000"]);
+    tk.must_query("select @@max_execution_time, @@tidb_dml_max_execution_time")
+        .check(["1000 1000"]);
 
     tk.must_exec("update t set b = b + 1 where a = 0");
 }

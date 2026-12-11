@@ -16,9 +16,9 @@
 use crate::util::{back_quote, push_name_path};
 use crate::CleanupTableLockStmt;
 use crate::{
-    AlterSequenceStmt, AlterTableStmt, CreateIndexStmt, CreateSequenceStmt,
-    CreateTableStmt, CreateViewStmt, DropIndexStmt, DropSequenceStmt, DropTableStmt, Expr,
-    RenameTableStmt, RestoreContext, TableLockType, UserSpec,
+    AlterSequenceStmt, AlterTableStmt, CreateIndexStmt, CreateSequenceStmt, CreateTableStmt,
+    CreateViewStmt, DropIndexStmt, DropSequenceStmt, DropTableStmt, Expr, RenameTableStmt,
+    RestoreContext, TableLockType, UserSpec,
 };
 
 /// One `old_user TO new_user` pair in `RENAME USER`.

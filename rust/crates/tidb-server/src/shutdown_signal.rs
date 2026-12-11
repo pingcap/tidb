@@ -79,7 +79,10 @@ pub fn setup_usr1_handler() -> std::io::Result<()> {
         .name("tidb-usr1-signal".to_owned())
         .spawn(move || {
             for _ in signals.forever() {
-                eprint!("{}", usr1_dump_message(chrono::Local::now(), &get_goroutine_stacks()));
+                eprint!(
+                    "{}",
+                    usr1_dump_message(chrono::Local::now(), &get_goroutine_stacks())
+                );
             }
         })?;
     Ok(())
@@ -125,11 +128,11 @@ mod tests {
         setup_usr1_handler().expect("SetupUSR1Handler");
         signal_hook::low_level::raise(SIGUSR1).expect("raise SIGUSR1");
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let message = usr1_dump_message(
-            chrono::Local::now(),
-            "thread main:",
+        let message = usr1_dump_message(chrono::Local::now(), "thread main:");
+        assert!(
+            message.starts_with(&chrono::Local::now().format("%Y/%m/%d ").to_string()),
+            "{message}"
         );
-        assert!(message.starts_with(&chrono::Local::now().format("%Y/%m/%d ").to_string()), "{message}");
         assert!(message.contains(" \n=== Got signal [user defined signal 1] to dump goroutine stack. ===\nthread main:\n=== Finished dumping goroutine stack. ===\n"), "{message}");
         assert!(!get_goroutine_stacks().is_empty());
     }

@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{plain_err, std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `sessionctx/variable.errWarnDeprecatedSyntax` (`pkg/sessionctx/variable/error.go:25`).
 pub static ERR_WARN_DEPRECATED_SYNTAX: LazyLock<TerrorError> =
@@ -161,9 +161,7 @@ mod go_class_code_tests {
             "variable::ERR_UNSUPPORTED_VALUE_FOR_VAR"
         );
         assert_eq!(
-            super::ERR_UNSUPPORTED_VALUE_FOR_VAR
-                .code()
-                .value(),
+            super::ERR_UNSUPPORTED_VALUE_FOR_VAR.code().value(),
             errcode::ErrUnsupportedValueForVar as isize,
             "variable::ERR_UNSUPPORTED_VALUE_FOR_VAR"
         );
@@ -243,9 +241,7 @@ mod go_class_code_tests {
             "variable::ERR_MAX_PREPARED_STMT_COUNT_REACHED"
         );
         assert_eq!(
-            super::ERR_MAX_PREPARED_STMT_COUNT_REACHED
-                .code()
-                .value(),
+            super::ERR_MAX_PREPARED_STMT_COUNT_REACHED.code().value(),
             errcode::ErrMaxPreparedStmtCountReached as isize,
             "variable::ERR_MAX_PREPARED_STMT_COUNT_REACHED"
         );
@@ -255,9 +251,7 @@ mod go_class_code_tests {
             "variable::ERR_UNSUPPORTED_ISOLATION_LEVEL"
         );
         assert_eq!(
-            super::ERR_UNSUPPORTED_ISOLATION_LEVEL
-                .code()
-                .value(),
+            super::ERR_UNSUPPORTED_ISOLATION_LEVEL.code().value(),
             errcode::ErrUnsupportedIsolationLevel as isize,
             "variable::ERR_UNSUPPORTED_ISOLATION_LEVEL"
         );
@@ -267,9 +261,7 @@ mod go_class_code_tests {
             "variable::ERR_UNKNOWN_SYSTEM_VARIABLE"
         );
         assert_eq!(
-            super::ERR_UNKNOWN_SYSTEM_VARIABLE
-                .code()
-                .value(),
+            super::ERR_UNKNOWN_SYSTEM_VARIABLE.code().value(),
             errcode::ErrUnknownSystemVariable as isize,
             "variable::ERR_UNKNOWN_SYSTEM_VARIABLE"
         );
@@ -299,9 +291,7 @@ mod go_class_code_tests {
             "variable::ERR_VALUE_NOT_SUPPORTED_WHEN"
         );
         assert_eq!(
-            super::ERR_VALUE_NOT_SUPPORTED_WHEN
-                .code()
-                .value(),
+            super::ERR_VALUE_NOT_SUPPORTED_WHEN.code().value(),
             errcode::ErrNotSupportedYet as isize,
             "variable::ERR_VALUE_NOT_SUPPORTED_WHEN"
         );
@@ -311,9 +301,7 @@ mod go_class_code_tests {
             "variable::ERR_SET_GLOBAL_MAX_ALLOWED_PACKET"
         );
         assert_eq!(
-            super::ERR_SET_GLOBAL_MAX_ALLOWED_PACKET
-                .code()
-                .value(),
+            super::ERR_SET_GLOBAL_MAX_ALLOWED_PACKET.code().value(),
             errcode::ErrNotSupportedYet as isize,
             "variable::ERR_SET_GLOBAL_MAX_ALLOWED_PACKET"
         );
@@ -323,9 +311,7 @@ mod go_class_code_tests {
             "variable::ERR_NOT_SUPPORTED_IN_NEXT_GEN"
         );
         assert_eq!(
-            super::ERR_NOT_SUPPORTED_IN_NEXT_GEN
-                .code()
-                .value(),
+            super::ERR_NOT_SUPPORTED_IN_NEXT_GEN.code().value(),
             errcode::ErrNotSupportedYet as isize,
             "variable::ERR_NOT_SUPPORTED_IN_NEXT_GEN"
         );
@@ -355,9 +341,7 @@ mod go_class_code_tests {
             "variable::ERR_VARIABLE_NO_LONGER_SUPPORTED"
         );
         assert_eq!(
-            super::ERR_VARIABLE_NO_LONGER_SUPPORTED
-                .code()
-                .value(),
+            super::ERR_VARIABLE_NO_LONGER_SUPPORTED.code().value(),
             errcode::ErrVariableNoLongerSupported as isize,
             "variable::ERR_VARIABLE_NO_LONGER_SUPPORTED"
         );
@@ -367,9 +351,7 @@ mod go_class_code_tests {
             "variable::ERR_INVALID_DEFAULT_UTF8_MB4_COLLATION"
         );
         assert_eq!(
-            super::ERR_INVALID_DEFAULT_UTF8_MB4_COLLATION
-                .code()
-                .value(),
+            super::ERR_INVALID_DEFAULT_UTF8_MB4_COLLATION.code().value(),
             errcode::ErrInvalidDefaultUTF8MB4Collation as isize,
             "variable::ERR_INVALID_DEFAULT_UTF8_MB4_COLLATION"
         );
@@ -391,9 +373,7 @@ mod go_class_code_tests {
             "variable::ERR_WARN_DEPRECATED_SYNTAX_SIMPLE_MSG"
         );
         assert_eq!(
-            super::ERR_WARN_DEPRECATED_SYNTAX_SIMPLE_MSG
-                .code()
-                .value(),
+            super::ERR_WARN_DEPRECATED_SYNTAX_SIMPLE_MSG.code().value(),
             errcode::ErrWarnDeprecatedSyntaxNoReplacement as isize,
             "variable::ERR_WARN_DEPRECATED_SYNTAX_SIMPLE_MSG"
         );

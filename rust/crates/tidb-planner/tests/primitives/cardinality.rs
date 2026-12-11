@@ -14,18 +14,18 @@
 
 //! Direct translation of `pkg/planner/cardinality/exponential_test.go`.
 
-use tidb_planner_property::stats_info::GroupNdv;
 use tidb_planner_cardinality::{
     apply_exponential_backoff,
     ndv::{estimate_cols_ndv_with_matched_len, scale_ndv},
     pseudo::{
         pseudo_avg_count_per_value, pseudo_between_count, pseudo_equal_count, pseudo_less_count,
         pseudo_row_count_by_index_ranges, pseudo_row_count_by_scalar_ranges,
-        pseudo_row_count_by_signed_int_ranges, pseudo_row_count_by_unsigned_int_ranges, Range,
-        PseudoBoundKind, ScalarRange, SignedIntRange, UnsignedIntRange, PSEUDO_BETWEEN_RATE,
+        pseudo_row_count_by_signed_int_ranges, pseudo_row_count_by_unsigned_int_ranges,
+        PseudoBoundKind, Range, ScalarRange, SignedIntRange, UnsignedIntRange, PSEUDO_BETWEEN_RATE,
         PSEUDO_EQUAL_RATE, PSEUDO_LESS_RATE,
     },
 };
+use tidb_planner_property::stats_info::GroupNdv;
 
 fn assert_close(
     name: &str,

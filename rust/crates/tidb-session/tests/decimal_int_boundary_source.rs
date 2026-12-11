@@ -22,5 +22,6 @@ fn rounding_and_boundary_clamping() {
 
     // IGNORE clamps both to their boundaries.
     tk.must_exec("insert ignore into t values (2, 100.00, 300)");
-    tk.must_query("select d, ti from t where a = 2").check(["99.99 255"]);
+    tk.must_query("select d, ti from t where a = 2")
+        .check(["99.99 255"]);
 }

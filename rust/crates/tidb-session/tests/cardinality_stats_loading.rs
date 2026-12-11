@@ -18,8 +18,8 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 use tidb_session::{Session, StmtResult};
+use tidb_stats_handle::catalog_statistics::CatalogStatistics;
 
 fn rows(session: &mut Session, sql: &str) -> Vec<String> {
     let StmtResult::Rows(rows) = session.run(sql).unwrap() else {
@@ -85,12 +85,28 @@ fn subset_index_cardinality_after_async_statistics_load() {
     assert!(queued(), "planning must enqueue evicted statistics");
     {
         let catalog = shared.lock().unwrap();
-        catalog.load_needed_histograms(&shared.stats_handle()).unwrap();
-        let loaded = catalog.table_statistics_in(&shared.stats_handle(), table_id).unwrap();
+        catalog
+            .load_needed_histograms(&shared.stats_handle())
+            .unwrap();
+        let loaded = catalog
+            .table_statistics_in(&shared.stats_handle(), table_id)
+            .unwrap();
         for id in column_ids {
-            assert!(loaded.hist_coll.get_column(id).unwrap().read().unwrap().is_full_load());
+            assert!(loaded
+                .hist_coll
+                .get_column(id)
+                .unwrap()
+                .read()
+                .unwrap()
+                .is_full_load());
         }
-        assert!(loaded.hist_coll.get_index(index_id).unwrap().read().unwrap().is_full_load());
+        assert!(loaded
+            .hist_coll
+            .get_index(index_id)
+            .unwrap()
+            .read()
+            .unwrap()
+            .is_full_load());
     }
     assert!(!queued(), "domain loading must consume the demand");
     let output: serde_json::Value = serde_json::from_str(include_str!(
@@ -154,7 +170,9 @@ fn datetime_range_overflow_survives_async_statistics_load() {
     assert!(queued(), "the first query must request evicted statistics");
     {
         let catalog = shared.lock().unwrap();
-        catalog.load_needed_histograms(&shared.stats_handle()).unwrap();
+        catalog
+            .load_needed_histograms(&shared.stats_handle())
+            .unwrap();
         assert!(catalog
             .table_statistics_in(&shared.stats_handle(), table_id)
             .unwrap()

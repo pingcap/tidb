@@ -25,7 +25,9 @@ use std::time::Duration;
 use tidb_log::{Field, Value};
 use tidb_terror::TerrorError;
 
-use super::error_handling::{handle_unknown_backup_error, ErrorContext, ErrorHandlingStrategy, CONTEXT_CANCELLED_MSG};
+use super::error_handling::{
+    handle_unknown_backup_error, ErrorContext, ErrorHandlingStrategy, CONTEXT_CANCELLED_MSG,
+};
 use crate::errors;
 
 const IMPORT_SST_RETRY_TIMES: i32 = 16;
@@ -94,7 +96,12 @@ impl RetryState {
     /// Go `InitialRetryState`.
     #[must_use]
     pub fn new(max_retry_times: i32, initial_backoff: Duration, max_backoff: Duration) -> Self {
-        Self { max_retry: max_retry_times, retry_times: 0, max_backoff, next_backoff: initial_backoff }
+        Self {
+            max_retry: max_retry_times,
+            retry_times: 0,
+            max_backoff,
+            next_backoff: initial_backoff,
+        }
     }
     /// Go `ShouldRetry`.
     #[must_use]
@@ -104,7 +111,11 @@ impl RetryState {
     /// Go `ExponentialBackoff`.
     pub fn exponential_backoff(&mut self) -> Duration {
         self.retry_times += 1;
-        if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/utils/set-remaining-attempts-to-one").is_some() {
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/br/pkg/utils/set-remaining-attempts-to-one",
+        )
+        .is_some()
+        {
             self.retry_times = self.max_retry;
         }
         let backoff = self.next_backoff;
@@ -148,15 +159,22 @@ impl Sentinel {
     #[must_use]
     pub fn matches(&self, cause: &(dyn StdError + 'static)) -> bool {
         match self {
-            Self::Terror(t) => cause.downcast_ref::<TerrorError>().is_some_and(|e| e.id() == t.id()),
+            Self::Terror(t) => cause
+                .downcast_ref::<TerrorError>()
+                .is_some_and(|e| e.id() == t.id()),
             Self::ContextCanceled => {
-                matches!(cause.downcast_ref::<tidb_gocontext::CtxError>(), Some(tidb_gocontext::CtxError::Canceled))
+                matches!(
+                    cause.downcast_ref::<tidb_gocontext::CtxError>(),
+                    Some(tidb_gocontext::CtxError::Canceled)
+                )
             }
             Self::ContextDeadlineExceeded => matches!(
                 cause.downcast_ref::<tidb_gocontext::CtxError>(),
                 Some(tidb_gocontext::CtxError::DeadlineExceeded)
             ),
-            Self::IoEof => cause.downcast_ref::<std::io::Error>().is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof),
+            Self::IoEof => cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::UnexpectedEof),
         }
     }
 }
@@ -227,7 +245,11 @@ pub fn new_backoff_strategy(opts: Vec<BackoffOption>) -> BackoffStrategyImpl {
 
 /// Go `NewBackoffRetryAllErrorStrategy`.
 #[must_use]
-pub fn new_backoff_retry_all_error_strategy(remaining: i32, delay: Duration, max_delay: Duration) -> BackoffStrategyImpl {
+pub fn new_backoff_retry_all_error_strategy(
+    remaining: i32,
+    delay: Duration,
+    max_delay: Duration,
+) -> BackoffStrategyImpl {
     new_backoff_strategy(vec![
         with_remaining_attempts(remaining),
         with_delay_time(delay),
@@ -346,8 +368,15 @@ pub fn new_backup_sst_backoff_strategy() -> BackoffStrategyImpl {
 
 /// Go `NewPDBackoffStrategy`.
 #[must_use]
-pub fn new_pd_backoff_strategy(max_retry: i32, delay: Duration, max_delay: Duration) -> BackoffStrategyImpl {
-    let retry_errs = vec![Sentinel::Terror(&errors::ERR_RESTORE_TOTAL_KV_MISMATCH), Sentinel::IoEof];
+pub fn new_pd_backoff_strategy(
+    max_retry: i32,
+    delay: Duration,
+    max_delay: Duration,
+) -> BackoffStrategyImpl {
+    let retry_errs = vec![
+        Sentinel::Terror(&errors::ERR_RESTORE_TOTAL_KV_MISMATCH),
+        Sentinel::IoEof,
+    ];
     let grpc_retry_codes = vec![
         tonic::Code::Cancelled,
         tonic::Code::DeadlineExceeded,
@@ -377,20 +406,30 @@ pub fn new_pd_backoff_strategy(max_retry: i32, delay: Duration, max_delay: Durat
 /// Go `NewAggressivePDBackoffStrategy`.
 #[must_use]
 pub fn new_aggressive_pd_backoff_strategy() -> BackoffStrategyImpl {
-    new_pd_backoff_strategy(RESET_TS_RETRY_TIME, RESET_TS_WAIT_INTERVAL, RESET_TS_MAX_WAIT_INTERVAL)
+    new_pd_backoff_strategy(
+        RESET_TS_RETRY_TIME,
+        RESET_TS_WAIT_INTERVAL,
+        RESET_TS_MAX_WAIT_INTERVAL,
+    )
 }
 
 /// Go `NewConservativePDBackoffStrategy`.
 #[must_use]
 pub fn new_conservative_pd_backoff_strategy() -> BackoffStrategyImpl {
-    new_pd_backoff_strategy(RESET_TS_RETRY_TIME_EXT, RESET_TS_WAIT_INTERVAL_EXT, RESET_TS_MAX_WAIT_INTERVAL_EXT)
+    new_pd_backoff_strategy(
+        RESET_TS_RETRY_TIME_EXT,
+        RESET_TS_WAIT_INTERVAL_EXT,
+        RESET_TS_MAX_WAIT_INTERVAL_EXT,
+    )
 }
 
 /// Go `NewDiskCheckBackoffStrategy`.
 #[must_use]
 pub fn new_disk_check_backoff_strategy() -> BackoffStrategyImpl {
-    let retry_errs =
-        vec![Sentinel::Terror(&errors::ERR_PD_INVALID_RESPONSE), Sentinel::Terror(&errors::ERR_KV_DISK_FULL)];
+    let retry_errs = vec![
+        Sentinel::Terror(&errors::ERR_PD_INVALID_RESPONSE),
+        Sentinel::Terror(&errors::ERR_KV_DISK_FULL),
+    ];
     new_backoff_strategy(vec![
         with_remaining_attempts(RESET_TS_RETRY_TIME),
         with_delay_time(RESET_TS_WAIT_INTERVAL),
@@ -460,7 +499,10 @@ impl BackoffStrategy for BackoffStrategyImpl {
         } else if res.reason == CONTEXT_CANCELLED_MSG {
             let e = errors::cause(last_err.as_ref());
             let std_canceled = Sentinel::ContextCanceled.matches(e);
-            if self.retry_grpc_canceled && !std_canceled && errors::grpc_code(e) == tonic::Code::Cancelled {
+            if self.retry_grpc_canceled
+                && !std_canceled
+                && errors::grpc_code(e) == tonic::Code::Cancelled
+            {
                 self.do_backoff();
             } else {
                 self.stop_backoff();
@@ -472,11 +514,17 @@ impl BackoffStrategy for BackoffStrategyImpl {
             } else if (self.is_retry_err)(e) {
                 self.do_backoff();
             } else {
-                tidb_log::warn("stop retrying on error", &[Field::new("error", Value::Str(err.to_string()))]);
+                tidb_log::warn(
+                    "stop retrying on error",
+                    &[Field::new("error", Value::Str(err.to_string()))],
+                );
                 self.stop_backoff();
             }
         }
-        if tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/utils/set-remaining-attempts-to-one").is_some()
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/br/pkg/utils/set-remaining-attempts-to-one",
+        )
+        .is_some()
             && self.remaining_attempts > 1
         {
             self.remaining_attempts = 1;
@@ -504,7 +552,8 @@ impl BackoffStrategyImpl {
 /// Go `buildIsRetryErrFunc`.
 fn build_is_retry_err_func(retry_errs: Vec<Sentinel>, grpc_codes: Vec<tonic::Code>) -> ErrFn {
     Arc::new(move |e| {
-        retry_errs.iter().any(|s| s.matches(e)) || grpc_status_code(e).is_some_and(|c| grpc_codes.contains(&c))
+        retry_errs.iter().any(|s| s.matches(e))
+            || grpc_status_code(e).is_some_and(|c| grpc_codes.contains(&c))
     })
 }
 

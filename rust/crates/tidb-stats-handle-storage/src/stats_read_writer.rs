@@ -126,11 +126,14 @@ fn update_stats_meta_ver_and_last_hist_update_ver(
 ) -> Result<u64, SqlQueryError> {
     wrap_txn(pool, |sctx| {
         let mut result = update::update_stats_meta_ver_and_last_hist_update_ver(sctx, physical_id);
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/storage/failToSaveStats", |value| {
-            if value.bool() {
-                result = Err("mock update stats meta version failed".into());
-            }
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/statistics/handle/storage/failToSaveStats",
+            |value| {
+                if value.bool() {
+                    result = Err("mock update stats meta version failed".into());
+                }
+            },
+        );
         result
     })
 }
@@ -158,11 +161,14 @@ pub fn handle_slow_stats_saving(
     let elapsed = start.elapsed();
     let mut is_load_interval_exceeded = is_stats_meta_write_too_slow(lease, elapsed);
     // Use failpoint to simulate slow saving.
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/storage/slowStatsSaving", |value| {
-        if value.bool() {
-            is_load_interval_exceeded = true;
-        }
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/statistics/handle/storage/slowStatsSaving",
+        |value| {
+            if value.bool() {
+                is_load_interval_exceeded = true;
+            }
+        },
+    );
     if !is_load_interval_exceeded {
         return Ok(());
     }
@@ -262,9 +268,17 @@ fn parse_time_or_nil(value: Option<&str>) -> Result<Option<Time>, SqlExecError> 
     let Some(value) = value else {
         return Ok(None);
     };
-    parse_time(value, TimeType::Timestamp, MAX_FSP, false, false, false, &chrono::Utc)
-        .map(|parsed| Some(parsed.time))
-        .map_err(|error| Box::new(error) as SqlExecError)
+    parse_time(
+        value,
+        TimeType::Timestamp,
+        MAX_FSP,
+        false,
+        false,
+        false,
+        &chrono::Utc,
+    )
+    .map(|parsed| Some(parsed.time))
+    .map_err(|error| Box::new(error) as SqlExecError)
 }
 
 #[cfg(test)]
@@ -310,8 +324,14 @@ mod tests {
     #[test]
     fn a_save_is_slow_from_five_leases_and_never_with_the_lease_disabled() {
         let lease = Duration::from_secs(3);
-        assert!(!is_stats_meta_write_too_slow(lease, Duration::from_secs(14)));
+        assert!(!is_stats_meta_write_too_slow(
+            lease,
+            Duration::from_secs(14)
+        ));
         assert!(is_stats_meta_write_too_slow(lease, Duration::from_secs(15)));
-        assert!(!is_stats_meta_write_too_slow(Duration::ZERO, Duration::from_secs(3600)));
+        assert!(!is_stats_meta_write_too_slow(
+            Duration::ZERO,
+            Duration::from_secs(3600)
+        ));
     }
 }

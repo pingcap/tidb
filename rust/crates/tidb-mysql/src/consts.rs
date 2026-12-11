@@ -656,7 +656,10 @@ pub fn get_sql_mode(input: &str) -> Result<SqlMode, InvalidSqlMode> {
                     ErrWrongValueForVar,
                     &[FormatArg::from("sql_mode"), FormatArg::from(value)],
                 );
-                return Err(InvalidSqlMode { partial: result, sql_error });
+                return Err(InvalidSqlMode {
+                    partial: result,
+                    sql_error,
+                });
             };
             result = result | mode;
         }

@@ -574,7 +574,9 @@ static GLOBAL_SLOW_LOG_RULES_NONEMPTY: std::sync::atomic::AtomicBool =
 pub fn set_global_slow_log_rules(raw: &str) -> Result<(), String> {
     let encoded = global_rules(raw)?;
     let nonempty = !encoded.is_empty();
-    *GLOBAL_SLOW_LOG_RULES.write().unwrap_or_else(std::sync::PoisonError::into_inner) = encoded;
+    *GLOBAL_SLOW_LOG_RULES
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = encoded;
     GLOBAL_SLOW_LOG_RULES_NONEMPTY.store(nonempty, std::sync::atomic::Ordering::Release);
     Ok(())
 }
@@ -592,7 +594,10 @@ pub fn global_slow_log_rules() -> String {
     if !has_global_slow_log_rules() {
         return String::new();
     }
-    GLOBAL_SLOW_LOG_RULES.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    GLOBAL_SLOW_LOG_RULES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
 }
 
 /// The rules visible to one session: its own (`SessionVars.SlowLogRules`)

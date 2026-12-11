@@ -21,11 +21,11 @@
 
 use super::traits::is_mutable_effects_function;
 use crate::column::Column;
-use tidb_exprctx::context::{Columns, EvalError};
 use crate::expression::{ConstLevel, Expression};
 use crate::scalar_function::is_unfoldable_function;
 use std::collections::BTreeSet;
 use tidb_datatype::{Datum, FieldTypeFlags};
+use tidb_exprctx::context::{Columns, EvalError};
 
 /// Go `GetExprInsideIsTruth` (`util.go:1129`): unwraps the `istrue` /
 /// `istrue_with_null` wrappers.
@@ -595,7 +595,8 @@ mod mutable_constant_tests {
             "plus",
             FieldType::new(FieldTypeCode::LongLong),
             vec![literal(Datum::Int(i64::MAX)), literal(Datum::Int(1))],
-        ).unwrap();
+        )
+        .unwrap();
         let mut nested_overflow = constant(&deferred(overflow.clone())).clone();
         nested_overflow.param_marker = None;
         let mut conversion = constant(&deferred(literal(Datum::new_string_datum("12ab")))).clone();
@@ -603,7 +604,10 @@ mod mutable_constant_tests {
         for (source, expected) in [
             (overflow, Datum::Null),
             (Expression::Constant(nested_overflow), Datum::Int(99)),
-            (Expression::Constant(conversion), Datum::new_string_datum("12ab")),
+            (
+                Expression::Constant(conversion),
+                Datum::new_string_datum("12ab"),
+            ),
         ] {
             let mut root = [
                 crate::new_function::new_function_base(
@@ -611,7 +615,8 @@ mod mutable_constant_tests {
                     "plus",
                     FieldType::new(FieldTypeCode::LongLong),
                     vec![deferred(literal(Datum::Int(7))), deferred(source)],
-                ).unwrap(),
+                )
+                .unwrap(),
                 deferred(literal(Datum::Int(8))),
             ];
             let error = remove_mutable_const(&mut root, &Strict).unwrap_err();

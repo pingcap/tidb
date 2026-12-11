@@ -41,7 +41,10 @@ fn multirow_insert_reports_first_generated_id() {
 
     // The three-row insert generates 2, 3, 4; LAST_INSERT_ID stays at 2 —
     // the FIRST id of the batch.
-    assert_eq!(try_sql(&mut session, "insert into t (v) values (2), (3), (4)"), "affected 3");
+    assert_eq!(
+        try_sql(&mut session, "insert into t (v) values (2), (3), (4)"),
+        "affected 3"
+    );
     assert_eq!(try_sql(&mut session, "select last_insert_id()"), "u:2");
     assert_eq!(
         try_sql(&mut session, "select id from t order by id"),

@@ -20,8 +20,8 @@ use std::fmt;
 use tidb_metadef::MAX_USER_GLOBAL_ID;
 
 use tidb_infoschema::cluster_catalog::ClusterCatalogError;
-use tidb_terror::TerrorError;
 use tidb_kv::transaction::MutationSetError;
+use tidb_terror::TerrorError;
 
 use crate::table_info_build::DdlAdmissionError;
 
@@ -297,12 +297,16 @@ mod from_cause_tests {
     /// any other error stays plain, with its own message.
     #[test]
     fn a_terror_cause_keeps_its_identity_and_a_plain_error_stays_plain() {
-        let terror = tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&["x".into(), "y".into()]);
+        let terror =
+            tidb_dbterror::ERR_INVALID_DDL_STATE.gen_with_stack_by_args(&["x".into(), "y".into()]);
         let code = terror.to_sql_error().code;
         let kept = DdlPlanError::from_cause(&Wrapped(terror));
         assert!(matches!(kept, DdlPlanError::Source(_)), "{kept:?}");
         assert_eq!(kept.mysql_error_code(), Some(code));
         let plain = DdlPlanError::from_cause(&std::io::Error::other("disk gone"));
-        assert!(matches!(&plain, DdlPlanError::Encode(message) if message == "disk gone"), "{plain:?}");
+        assert!(
+            matches!(&plain, DdlPlanError::Encode(message) if message == "disk gone"),
+            "{plain:?}"
+        );
     }
 }

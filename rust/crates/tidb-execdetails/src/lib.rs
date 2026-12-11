@@ -22,11 +22,11 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod ruv2_metrics;
 pub mod exec_details;
 pub mod runtime_stats;
-pub mod tiflash_stats;
+pub mod ruv2_metrics;
 pub mod tiflash_execution_units;
+pub mod tiflash_stats;
 
 /// The cop-side runtime info of one plan id: its actual rows and display
 /// text (Go `CopRuntimeStats.GetActRows` and `String`).

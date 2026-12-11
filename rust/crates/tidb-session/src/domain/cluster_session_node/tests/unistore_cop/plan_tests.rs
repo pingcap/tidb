@@ -193,20 +193,38 @@ fn plan_replayer_dump_writes_gos_archive_and_status() {
     )));
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut session = stack.factory.open_session(session_context(77)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(77))
+        .expect("session opens");
     rows(&mut session, "USE test");
-    rows(&mut session, "CREATE TABLE replayed (a INT, b INT, INDEX ia(a))");
+    rows(
+        &mut session,
+        "CREATE TABLE replayed (a INT, b INT, INDEX ia(a))",
+    );
     rows(&mut session, "INSERT INTO replayed VALUES (1, 1), (2, 2)");
     rows(&mut session, "ANALYZE TABLE replayed");
-    let answer = displayed(rows(&mut session, "PLAN REPLAYER DUMP EXPLAIN SELECT * FROM replayed WHERE a = 1"));
+    let answer = displayed(rows(
+        &mut session,
+        "PLAN REPLAYER DUMP EXPLAIN SELECT * FROM replayed WHERE a = 1",
+    ));
     assert_eq!(answer.len(), 1);
     assert_eq!(answer[0][0], "File token");
     let token = answer[0][1].clone();
-    assert!(token.starts_with("replayer_") && token.ends_with(".zip"), "{token}");
-    assert_eq!(displayed(rows(&mut session, "SELECT @@tidb_last_plan_replayer_token")), [[token.clone()]]);
-    let archive = std::fs::read(base.join("replayer").join(&token)).expect("the archive is written");
-    let files: std::collections::BTreeMap<String, Vec<u8>> =
-        tidb_replayer::zip::read_zip(&archive).unwrap().into_iter().collect();
+    assert!(
+        token.starts_with("replayer_") && token.ends_with(".zip"),
+        "{token}"
+    );
+    assert_eq!(
+        displayed(rows(&mut session, "SELECT @@tidb_last_plan_replayer_token")),
+        [[token.clone()]]
+    );
+    let archive =
+        std::fs::read(base.join("replayer").join(&token)).expect("the archive is written");
+    let files: std::collections::BTreeMap<String, Vec<u8>> = tidb_replayer::zip::read_zip(&archive)
+        .unwrap()
+        .into_iter()
+        .collect();
     for name in [
         "sql_meta.toml",
         "config.toml",
@@ -223,28 +241,61 @@ fn plan_replayer_dump_writes_gos_archive_and_status() {
         "explain.txt",
         "debug_trace/debug_trace0.json",
     ] {
-        assert!(files.contains_key(name), "missing {name}: {:?}", files.keys().collect::<Vec<_>>());
+        assert!(
+            files.contains_key(name),
+            "missing {name}: {:?}",
+            files.keys().collect::<Vec<_>>()
+        );
     }
     let text = |name: &str| String::from_utf8(files[name].clone()).unwrap();
     assert_eq!(text("sql/sql0.sql"), "SELECT * FROM replayed WHERE a = 1");
-    assert!(!text("sql_meta.toml").contains("enableHistoricalStats"), "{}", text("sql_meta.toml"));
-    assert!(text("schema/test.replayed.schema.txt").starts_with("create database if not exists `test`; use `test`;CREATE TABLE `replayed`"));
-    assert!(text("explain.txt").contains("IndexLookUp") || text("explain.txt").contains("Reader"), "{}", text("explain.txt"));
-    let stats: serde_json::Value = serde_json::from_slice(&files["stats/test.replayed.json"]).unwrap();
+    assert!(
+        !text("sql_meta.toml").contains("enableHistoricalStats"),
+        "{}",
+        text("sql_meta.toml")
+    );
+    assert!(text("schema/test.replayed.schema.txt")
+        .starts_with("create database if not exists `test`; use `test`;CREATE TABLE `replayed`"));
+    assert!(
+        text("explain.txt").contains("IndexLookUp") || text("explain.txt").contains("Reader"),
+        "{}",
+        text("explain.txt")
+    );
+    let stats: serde_json::Value =
+        serde_json::from_slice(&files["stats/test.replayed.json"]).unwrap();
     assert_eq!(stats["table_name"], "replayed", "{stats}");
-    assert!(text("statsMem/test.replayed.txt").starts_with("[INDEX]\nia="), "{}", text("statsMem/test.replayed.txt"));
+    assert!(
+        text("statsMem/test.replayed.txt").starts_with("[INDEX]\nia="),
+        "{}",
+        text("statsMem/test.replayed.txt")
+    );
     assert_eq!(
-        displayed(rows(&mut session, "SELECT origin_sql, token, fail_reason FROM mysql.plan_replayer_status")),
-        [["SELECT * FROM replayed WHERE a = 1".to_owned(), token, "NULL".to_owned()]]
+        displayed(rows(
+            &mut session,
+            "SELECT origin_sql, token, fail_reason FROM mysql.plan_replayer_status"
+        )),
+        [[
+            "SELECT * FROM replayed WHERE a = 1".to_owned(),
+            token,
+            "NULL".to_owned()
+        ]]
     );
 
     rows(&mut session, "PLAN REPLAYER CAPTURE '123' '123'");
     assert_eq!(
-        displayed(rows(&mut session, "SELECT sql_digest, plan_digest FROM mysql.plan_replayer_task")),
+        displayed(rows(
+            &mut session,
+            "SELECT sql_digest, plan_digest FROM mysql.plan_replayer_task"
+        )),
         [["123", "123"]]
     );
-    let again = session.run("PLAN REPLAYER CAPTURE '123' '123'").unwrap_err();
-    assert_eq!(again.to_mysql_error().message, "plan replayer capture task already exists");
+    let again = session
+        .run("PLAN REPLAYER CAPTURE '123' '123'")
+        .unwrap_err();
+    assert_eq!(
+        again.to_mysql_error().message,
+        "plan replayer capture task already exists"
+    );
     rows(&mut session, "PLAN REPLAYER CAPTURE REMOVE '123' '123'");
     assert!(rows(&mut session, "SELECT * FROM mysql.plan_replayer_task").is_empty());
     // Go master `buildPlanReplayer` (#72730): both digests reach internal SQL,
@@ -266,7 +317,9 @@ fn plan_replayer_dump_writes_gos_archive_and_status() {
         assert_eq!(session.run(sql).unwrap_err().to_mysql_error().message, message, "{sql}");
     }
     let long = "a".repeat(129);
-    assert!(session.run(&format!("PLAN REPLAYER CAPTURE '{long}' '*'")).is_err());
+    assert!(session
+        .run(&format!("PLAN REPLAYER CAPTURE '{long}' '*'"))
+        .is_err());
     rows(&mut session, "PLAN REPLAYER CAPTURE 'ABCdef0' '*'");
     rows(&mut session, "PLAN REPLAYER CAPTURE REMOVE 'ABCdef0' '*'");
     assert!(rows(&mut session, "SELECT * FROM mysql.plan_replayer_task").is_empty());
@@ -287,47 +340,108 @@ fn plan_replayer_dump_of_a_client_file_runs_gos_file_dump() {
     )));
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut session = stack.factory.open_session(session_context(79)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(79))
+        .expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE t1 (a INT, b INT)");
     let replayer_files = || std::fs::read_dir(base.join("replayer")).map_or(0, |dir| dir.count());
     let mut run_with_file = |session: &mut Session, sql: &str, data: &[u8]| {
         let stmt = session.parse_at_statement_boundary(sql).unwrap();
-        assert!(session.node_conn().execute_stmt(sql, &stmt).unwrap().is_none(), "{sql} answers no rows");
+        assert!(
+            session
+                .node_conn()
+                .execute_stmt(sql, &stmt)
+                .unwrap()
+                .is_none(),
+            "{sql} answers no rows"
+        );
         assert_eq!(session.local_infile_request().as_deref(), Some("a.txt"));
         session.node_conn().finish_local_infile(data)
     };
 
-    run_with_file(&mut session, "plan replayer dump explain 'a.txt'", b"select * from t1;").unwrap();
-    let token = displayed(rows(&mut session, "select @@tidb_last_plan_replayer_token"))[0][0].clone();
-    assert!(token.starts_with("replayer_") && token.ends_with(".zip"), "{token}");
-    let archive = std::fs::read(base.join("replayer").join(&token)).expect("the archive is written");
-    let files: std::collections::BTreeMap<String, Vec<u8>> =
-        tidb_replayer::zip::read_zip(&archive).unwrap().into_iter().collect();
-    assert_eq!(String::from_utf8(files["sql/sql0.sql"].clone()).unwrap(), "select * from t1");
-    assert!(files.contains_key("schema/test.t1.schema.txt"), "{:?}", files.keys().collect::<Vec<_>>());
+    run_with_file(
+        &mut session,
+        "plan replayer dump explain 'a.txt'",
+        b"select * from t1;",
+    )
+    .unwrap();
+    let token =
+        displayed(rows(&mut session, "select @@tidb_last_plan_replayer_token"))[0][0].clone();
+    assert!(
+        token.starts_with("replayer_") && token.ends_with(".zip"),
+        "{token}"
+    );
+    let archive =
+        std::fs::read(base.join("replayer").join(&token)).expect("the archive is written");
+    let files: std::collections::BTreeMap<String, Vec<u8>> = tidb_replayer::zip::read_zip(&archive)
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        String::from_utf8(files["sql/sql0.sql"].clone()).unwrap(),
+        "select * from t1"
+    );
+    assert!(
+        files.contains_key("schema/test.t1.schema.txt"),
+        "{:?}",
+        files.keys().collect::<Vec<_>>()
+    );
 
     // Two statements, newlines trimmed.
-    run_with_file(&mut session, "plan replayer dump explain 'a.txt'", b"select a from t1;\nselect b from t1;\n")
-        .unwrap();
-    let token = displayed(rows(&mut session, "select @@tidb_last_plan_replayer_token"))[0][0].clone();
+    run_with_file(
+        &mut session,
+        "plan replayer dump explain 'a.txt'",
+        b"select a from t1;\nselect b from t1;\n",
+    )
+    .unwrap();
+    let token =
+        displayed(rows(&mut session, "select @@tidb_last_plan_replayer_token"))[0][0].clone();
     let archive = std::fs::read(base.join("replayer").join(&token)).unwrap();
-    let files: std::collections::BTreeMap<String, Vec<u8>> =
-        tidb_replayer::zip::read_zip(&archive).unwrap().into_iter().collect();
-    assert_eq!(String::from_utf8(files["sql/sql0.sql"].clone()).unwrap(), "select a from t1");
-    assert_eq!(String::from_utf8(files["sql/sql1.sql"].clone()).unwrap(), "select b from t1");
+    let files: std::collections::BTreeMap<String, Vec<u8>> = tidb_replayer::zip::read_zip(&archive)
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert_eq!(
+        String::from_utf8(files["sql/sql0.sql"].clone()).unwrap(),
+        "select a from t1"
+    );
+    assert_eq!(
+        String::from_utf8(files["sql/sql1.sql"].clone()).unwrap(),
+        "select b from t1"
+    );
 
     // An empty file: the file was created, nothing is dumped, the token stays.
     let before = replayer_files();
     run_with_file(&mut session, "plan replayer dump explain 'a.txt'", b"").unwrap();
     assert_eq!(replayer_files(), before + 1);
-    assert_eq!(displayed(rows(&mut session, "select @@tidb_last_plan_replayer_token"))[0][0], token);
+    assert_eq!(
+        displayed(rows(&mut session, "select @@tidb_last_plan_replayer_token"))[0][0],
+        token
+    );
 
-    let error = run_with_file(&mut session, "plan replayer dump explain 'a.txt'", b"selec 1;").unwrap_err();
-    assert!(error.message.starts_with("parse sql error, sql:selec 1, err:[parser:1064]"), "{}", error.message);
+    let error = run_with_file(
+        &mut session,
+        "plan replayer dump explain 'a.txt'",
+        b"selec 1;",
+    )
+    .unwrap_err();
+    assert!(
+        error
+            .message
+            .starts_with("parse sql error, sql:selec 1, err:[parser:1064]"),
+        "{}",
+        error.message
+    );
 
-    let error = session.run("plan replayer dump explain slow query where a > 1 limit 2").unwrap_err();
-    assert_eq!(error.to_mysql_error().message, "plan replayer: sql is empty");
+    let error = session
+        .run("plan replayer dump explain slow query where a > 1 limit 2")
+        .unwrap_err();
+    assert_eq!(
+        error.to_mysql_error().message,
+        "plan replayer: sql is empty"
+    );
 
     tidb_planner_extstore::set_global_ext_storage_for_test(None);
     std::fs::remove_dir_all(&base).unwrap();
@@ -346,10 +460,19 @@ fn plan_replayer_load_restores_a_dump_like_go() {
     )));
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut session = stack.factory.open_session(session_context(80)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(80))
+        .expect("session opens");
     rows(&mut session, "USE test");
-    rows(&mut session, "CREATE TABLE replayed_load (a INT, b INT, INDEX ia(a))");
-    rows(&mut session, "INSERT INTO replayed_load VALUES (1, 1), (2, 2), (3, 3)");
+    rows(
+        &mut session,
+        "CREATE TABLE replayed_load (a INT, b INT, INDEX ia(a))",
+    );
+    rows(
+        &mut session,
+        "INSERT INTO replayed_load VALUES (1, 1), (2, 2), (3, 3)",
+    );
     rows(&mut session, "ANALYZE TABLE replayed_load");
     rows(
         &mut session,
@@ -357,23 +480,39 @@ fn plan_replayer_load_restores_a_dump_like_go() {
     );
     let bindings = displayed(rows(&mut session, "show global bindings"));
     assert!(
-        bindings.iter().any(|binding| binding[1].contains("USE INDEX (`ia`)") && binding[2] == "test"),
+        bindings
+            .iter()
+            .any(|binding| binding[1].contains("USE INDEX (`ia`)") && binding[2] == "test"),
         "{bindings:?}"
     );
     // Go `TestPlanReplayerLoadIgnoresLowResolutionTSO` (bfcc826f420): the dump
     // carries tidb_low_resolution_tso = "ON", which the load must ignore.
     rows(&mut session, "SET @@tidb_low_resolution_tso = 1");
-    let answer = displayed(rows(&mut session, "PLAN REPLAYER DUMP EXPLAIN SELECT * FROM replayed_load WHERE a = 1"));
+    let answer = displayed(rows(
+        &mut session,
+        "PLAN REPLAYER DUMP EXPLAIN SELECT * FROM replayed_load WHERE a = 1",
+    ));
     rows(&mut session, "SET @@tidb_low_resolution_tso = 0");
-    let archive = std::fs::read(base.join("replayer").join(&answer[0][1])).expect("the archive is written");
-    rows(&mut session, "DROP GLOBAL BINDING FOR SELECT * FROM replayed_load WHERE a = 1");
+    let archive =
+        std::fs::read(base.join("replayer").join(&answer[0][1])).expect("the archive is written");
+    rows(
+        &mut session,
+        "DROP GLOBAL BINDING FOR SELECT * FROM replayed_load WHERE a = 1",
+    );
     rows(&mut session, "DROP TABLE replayed_load");
     rows(&mut session, "SET GLOBAL tidb_enable_auto_analyze = ON");
     rows(&mut session, "USE mysql");
 
     let mut run_with_file = |session: &mut Session, sql: &str, data: &[u8]| {
         let stmt = session.parse_at_statement_boundary(sql).unwrap();
-        assert!(session.node_conn().execute_stmt(sql, &stmt).unwrap().is_none(), "{sql} answers no rows");
+        assert!(
+            session
+                .node_conn()
+                .execute_stmt(sql, &stmt)
+                .unwrap()
+                .is_none(),
+            "{sql} answers no rows"
+        );
         assert_eq!(session.local_infile_request().as_deref(), Some("r.zip"));
         session.node_conn().finish_local_infile(data)
     };
@@ -388,11 +527,26 @@ fn plan_replayer_load_restores_a_dump_like_go() {
         Some("`PLAN REPLAYER LOAD` sets @@global.tidb_enable_auto_analyze=OFF to keep restored statistics stable; re-enable it manually if needed"),
         "{warnings:?}"
     );
-    assert_eq!(displayed(rows(&mut session, "select @@global.tidb_enable_auto_analyze")), [["0"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "select @@global.tidb_enable_auto_analyze"
+        )),
+        [["0"]]
+    );
     // The schema file's `use` moved the session to the dump's database.
-    assert_eq!(displayed(rows(&mut session, "select database()")), [["test"]]);
-    assert_eq!(displayed(rows(&mut session, "select @@tidb_low_resolution_tso")), [["0"]]);
-    assert_eq!(displayed(rows(&mut session, "select count(*) from replayed_load")), [["0"]]);
+    assert_eq!(
+        displayed(rows(&mut session, "select database()")),
+        [["test"]]
+    );
+    assert_eq!(
+        displayed(rows(&mut session, "select @@tidb_low_resolution_tso")),
+        [["0"]]
+    );
+    assert_eq!(
+        displayed(rows(&mut session, "select count(*) from replayed_load")),
+        [["0"]]
+    );
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -411,24 +565,45 @@ fn plan_replayer_load_restores_a_dump_like_go() {
     );
 
     let error = session.run("plan replayer load ''").unwrap_err();
-    assert_eq!(error.to_mysql_error().message, "plan replayer: file path is empty");
-    let error = run_with_file(&mut session, "plan replayer load 'r.zip'", b"not a zip").unwrap_err();
+    assert_eq!(
+        error.to_mysql_error().message,
+        "plan replayer: file path is empty"
+    );
+    let error =
+        run_with_file(&mut session, "plan replayer load 'r.zip'", b"not a zip").unwrap_err();
     assert_eq!(error.message, "zip: not a valid zip file");
 
     // Go `TestPlanReplayerLoadReportsCreateDatabaseError` (bfcc826f420): the
     // create-database failure itself is reported, not the follow-on
     // "Unknown database" from the `use` statement.
     let mut zip = tidb_replayer::zip::ZipWriter::new(Vec::new());
-    zip.create_file("schema/bad_db.t.schema.txt", b"create database if not exists bad_db; use bad_db; create table t(a int);")
-        .unwrap();
+    zip.create_file(
+        "schema/bad_db.t.schema.txt",
+        b"create database if not exists bad_db; use bad_db; create table t(a int);",
+    )
+    .unwrap();
     zip.close().unwrap();
     let bad = zip.into_inner();
     rows(&mut session, "SET @@tidb_low_resolution_tso = 1");
     let error = run_with_file(&mut session, "plan replayer load 'r.zip'", &bad).unwrap_err();
     rows(&mut session, "SET @@tidb_low_resolution_tso = 0");
-    assert!(error.message.contains("plan replayer: failed to create database"), "{}", error.message);
-    assert!(error.message.contains("tidb_low_resolution_tso"), "{}", error.message);
-    assert!(!error.message.contains("Unknown database"), "{}", error.message);
+    assert!(
+        error
+            .message
+            .contains("plan replayer: failed to create database"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("tidb_low_resolution_tso"),
+        "{}",
+        error.message
+    );
+    assert!(
+        !error.message.contains("Unknown database"),
+        "{}",
+        error.message
+    );
 
     tidb_planner_extstore::set_global_ext_storage_for_test(None);
     std::fs::remove_dir_all(&base).unwrap();
@@ -449,14 +624,20 @@ fn extract_handle_dumps_the_summarized_plans_like_go() {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
     crate::domain::cluster_session_node::setup_extract_handle(&stack.factory);
-    let handle = stack.factory.get_extract_handle().expect("the extract handle is set up");
+    let handle = stack
+        .factory
+        .get_extract_handle()
+        .expect("the extract handle is set up");
     let now = || chrono::Local::now().fixed_offset();
 
     // Without the history view an empty range still dumps a package.
     let mut task = tidb_domain::extract::new_extract_plan_task(now(), now());
     task.use_history_view = false;
     let name = handle.extract_task(&task).unwrap();
-    assert!(name.starts_with("extract_") && name.ends_with(".zip"), "{name}");
+    assert!(
+        name.starts_with("extract_") && name.ends_with(".zip"),
+        "{name}"
+    );
     assert!(base.join("extract").join(&name).exists());
 
     // The history view needs persisted statement summaries.
@@ -466,10 +647,16 @@ fn extract_handle_dumps_the_summarized_plans_like_go() {
         "tidb_stmt_summary_enable_persistent should be enabled for extract task"
     );
 
-    let mut session = stack.factory.open_session(session_context(81)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(81))
+        .expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE extracted (id INT)");
-    rows(&mut session, "CREATE VIEW extracted_v AS SELECT id FROM extracted");
+    rows(
+        &mut session,
+        "CREATE VIEW extracted_v AS SELECT id FROM extracted",
+    );
     let start = now() - chrono::Duration::seconds(1);
     rows(&mut session, "SELECT * FROM extracted");
     rows(&mut session, "SELECT * FROM extracted_v");
@@ -478,8 +665,10 @@ fn extract_handle_dumps_the_summarized_plans_like_go() {
     task.use_history_view = false;
     let name = handle.extract_task(&task).unwrap();
     let archive = std::fs::read(base.join("extract").join(&name)).expect("the package is written");
-    let files: std::collections::BTreeMap<String, Vec<u8>> =
-        tidb_replayer::zip::read_zip(&archive).unwrap().into_iter().collect();
+    let files: std::collections::BTreeMap<String, Vec<u8>> = tidb_replayer::zip::read_zip(&archive)
+        .unwrap()
+        .into_iter()
+        .collect();
     let text = |name: &str| String::from_utf8(files[name].clone()).unwrap();
     for name in [
         "config.toml",
@@ -493,27 +682,42 @@ fn extract_handle_dumps_the_summarized_plans_like_go() {
         "global_bindings.sql",
         "stats/test.extracted.json",
     ] {
-        assert!(files.contains_key(name), "missing {name}: {:?}", files.keys().collect::<Vec<_>>());
+        assert!(
+            files.contains_key(name),
+            "missing {name}: {:?}",
+            files.keys().collect::<Vec<_>>()
+        );
     }
-    assert_eq!(text("extract_meta.txt"), "SkipStats = \"false\"\ntaskType = \"Plan\"\n");
+    assert_eq!(
+        text("extract_meta.txt"),
+        "SkipStats = \"false\"\ntaskType = \"Plan\"\n"
+    );
     let records: Vec<serde_json::Value> = files
         .iter()
         .filter(|(name, _)| name.starts_with("SQLs/"))
         .map(|(_, bytes)| serde_json::from_slice(bytes).unwrap())
         .collect();
-    let sqls: std::collections::BTreeSet<String> =
-        records.iter().map(|record| record["sql"].as_str().unwrap().to_owned()).collect();
+    let sqls: std::collections::BTreeSet<String> = records
+        .iter()
+        .map(|record| record["sql"].as_str().unwrap().to_owned())
+        .collect();
     assert!(sqls.contains("SELECT * FROM extracted"), "{records:?}");
     assert!(sqls.contains("SELECT * FROM extracted_v"), "{records:?}");
     for record in &records {
         assert_eq!(record["schema"], "test");
         assert!(!record["plan"].as_str().unwrap().is_empty(), "{record}");
-        assert!(!record["plan"].as_str().unwrap().ends_with('\n'), "{record}");
+        assert!(
+            !record["plan"].as_str().unwrap().ends_with('\n'),
+            "{record}"
+        );
     }
 
     // STATEMENTS_SUMMARY is the current window only: a statement an expired
     // window recorded is in the history view, not in this package.
-    rows(&mut session, "SET GLOBAL tidb_stmt_summary_refresh_interval = 1");
+    rows(
+        &mut session,
+        "SET GLOBAL tidb_stmt_summary_refresh_interval = 1",
+    );
     rows(&mut session, "SELECT id FROM extracted WHERE id = 42");
     std::thread::sleep(std::time::Duration::from_millis(2200));
     rows(&mut session, "SELECT 1");
@@ -522,30 +726,51 @@ fn extract_handle_dumps_the_summarized_plans_like_go() {
         "SELECT COUNT(*) FROM INFORMATION_SCHEMA.STATEMENTS_SUMMARY_HISTORY WHERE QUERY_SAMPLE_TEXT = 'SELECT id FROM extracted WHERE id = 42'",
     ));
     assert_eq!(expired, [["1"]]);
-    let mut current = tidb_domain::extract::new_extract_plan_task(start, now() + chrono::Duration::seconds(1));
+    let mut current =
+        tidb_domain::extract::new_extract_plan_task(start, now() + chrono::Duration::seconds(1));
     current.use_history_view = false;
     let name = handle.extract_task(&current).unwrap();
     let archive = std::fs::read(base.join("extract").join(&name)).unwrap();
-    let files: std::collections::BTreeMap<String, Vec<u8>> =
-        tidb_replayer::zip::read_zip(&archive).unwrap().into_iter().collect();
+    let files: std::collections::BTreeMap<String, Vec<u8>> = tidb_replayer::zip::read_zip(&archive)
+        .unwrap()
+        .into_iter()
+        .collect();
     let sqls: Vec<String> = files
         .iter()
         .filter(|(name, _)| name.starts_with("SQLs/"))
-        .map(|(_, bytes)| serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["sql"].as_str().unwrap().to_owned())
+        .map(|(_, bytes)| {
+            serde_json::from_slice::<serde_json::Value>(bytes).unwrap()["sql"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
         .collect();
     assert!(!sqls.iter().any(|sql| sql.contains("id = 42")), "{sqls:?}");
-    rows(&mut session, "SET GLOBAL tidb_stmt_summary_refresh_interval = DEFAULT");
-    let mut task = tidb_domain::extract::new_extract_plan_task(start, now() + chrono::Duration::seconds(1));
+    rows(
+        &mut session,
+        "SET GLOBAL tidb_stmt_summary_refresh_interval = DEFAULT",
+    );
+    let mut task =
+        tidb_domain::extract::new_extract_plan_task(start, now() + chrono::Duration::seconds(1));
     task.use_history_view = false;
 
     // SkipStats leaves the statistics out.
     task.skip_stats = true;
     let name = handle.extract_task(&task).unwrap();
     let archive = std::fs::read(base.join("extract").join(&name)).unwrap();
-    let files: std::collections::BTreeMap<String, Vec<u8>> =
-        tidb_replayer::zip::read_zip(&archive).unwrap().into_iter().collect();
-    assert!(!files.keys().any(|name| name.starts_with("stats/")), "{:?}", files.keys().collect::<Vec<_>>());
-    assert_eq!(String::from_utf8(files["extract_meta.txt"].clone()).unwrap(), "SkipStats = \"true\"\ntaskType = \"Plan\"\n");
+    let files: std::collections::BTreeMap<String, Vec<u8>> = tidb_replayer::zip::read_zip(&archive)
+        .unwrap()
+        .into_iter()
+        .collect();
+    assert!(
+        !files.keys().any(|name| name.starts_with("stats/")),
+        "{:?}",
+        files.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        String::from_utf8(files["extract_meta.txt"].clone()).unwrap(),
+        "SkipStats = \"true\"\ntaskType = \"Plan\"\n"
+    );
 
     tidb_planner_extstore::set_global_ext_storage_for_test(None);
     std::fs::remove_dir_all(&base).unwrap();
@@ -561,7 +786,9 @@ fn plan_replayer_capture_dumps_a_matching_statement_and_gc_expires_files() {
     let base = std::env::temp_dir().join(format!("plan-replayer-capture-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let storage = Arc::new(tidb_objstore::LocalStorage::new(&base.to_string_lossy()).unwrap());
-    tidb_planner_extstore::set_global_ext_storage_for_test(Some(storage.clone() as tidb_planner_extstore::ExtStorage));
+    tidb_planner_extstore::set_global_ext_storage_for_test(Some(
+        storage.clone() as tidb_planner_extstore::ExtStorage
+    ));
     let nanos = |at: chrono::DateTime<chrono::Utc>| at.timestamp_nanos_opt().unwrap();
     let month_ago = nanos(chrono::Utc::now() - chrono::Duration::days(30));
     let old_dump = format!("replayer/replayer_old_{month_ago}.zip");
@@ -575,19 +802,34 @@ fn plan_replayer_capture_dumps_a_matching_statement_and_gc_expires_files() {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
     crate::domain::cluster_session_node::start_plan_replayer_handle(&stack.factory);
-    let mut session = stack.factory.open_session(session_context(78)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(78))
+        .expect("session opens");
     rows(&mut session, "USE test");
-    rows(&mut session, "CREATE TABLE captured (a INT, b INT, INDEX ia(a))");
+    rows(
+        &mut session,
+        "CREATE TABLE captured (a INT, b INT, INDEX ia(a))",
+    );
     rows(&mut session, "INSERT INTO captured VALUES (1, 1), (2, 2)");
     let sql = "SELECT * FROM captured WHERE a = 1";
     let (_, digest) = tidb_parser::normalize_digest(sql);
     let digest = digest.as_str().to_owned();
-    rows(&mut session, &format!("PLAN REPLAYER CAPTURE '{digest}' '*'"));
+    rows(
+        &mut session,
+        &format!("PLAN REPLAYER CAPTURE '{digest}' '*'"),
+    );
     // Go `registerCaptureTask` reloads the handle's tasks at once.
-    let handle = stack.factory.plan_replayer_handle().expect("the handle started");
+    let handle = stack
+        .factory
+        .plan_replayer_handle()
+        .expect("the handle started");
     assert_eq!(
         handle.collector.get_tasks(),
-        [tidb_replayer::PlanReplayerTaskKey { sql_digest: digest.clone(), plan_digest: "*".to_owned() }]
+        [tidb_replayer::PlanReplayerTaskKey {
+            sql_digest: digest.clone(),
+            plan_digest: "*".to_owned()
+        }]
     );
     // The capturing session's own value reaches the dump.
     rows(&mut session, "SET @@tidb_opt_agg_push_down = ON");
@@ -599,34 +841,63 @@ fn plan_replayer_capture_dumps_a_matching_statement_and_gc_expires_files() {
         if let Some(row) = found.into_iter().next() {
             break row;
         }
-        assert!(std::time::Instant::now() < deadline, "no capture status record");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no capture status record"
+        );
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     assert_ne!(row[0], "");
     assert_eq!(row[1], sql);
     assert_eq!(row[3], "NULL");
     let token = row[2].clone();
-    assert!(token.starts_with("capture_normal_replayer_") && token.ends_with(".zip"), "{token}");
-    let archive = std::fs::read(base.join("replayer").join(&token)).expect("the archive is written");
-    let files: std::collections::BTreeMap<String, Vec<u8>> =
-        tidb_replayer::zip::read_zip(&archive).unwrap().into_iter().collect();
+    assert!(
+        token.starts_with("capture_normal_replayer_") && token.ends_with(".zip"),
+        "{token}"
+    );
+    let archive =
+        std::fs::read(base.join("replayer").join(&token)).expect("the archive is written");
+    let files: std::collections::BTreeMap<String, Vec<u8>> = tidb_replayer::zip::read_zip(&archive)
+        .unwrap()
+        .into_iter()
+        .collect();
     let text = |name: &str| String::from_utf8(files[name].clone()).unwrap();
     assert_eq!(text("sql/sql0.sql"), sql);
-    assert!(text("sql_meta.toml").contains("isCapture = \"true\""), "{}", text("sql_meta.toml"));
-    assert!(text("sql_meta.toml").contains(&format!("sqlDigest = \"{digest}\"")), "{}", text("sql_meta.toml"));
+    assert!(
+        text("sql_meta.toml").contains("isCapture = \"true\""),
+        "{}",
+        text("sql_meta.toml")
+    );
+    assert!(
+        text("sql_meta.toml").contains(&format!("sqlDigest = \"{digest}\"")),
+        "{}",
+        text("sql_meta.toml")
+    );
     assert!(text("variables.toml").contains("tidb_opt_agg_push_down = \"ON\""));
     // The encoded plan, decoded, instead of a fresh EXPLAIN.
     assert!(!files.contains_key("explain.txt"));
-    assert!(text("explain/sql.txt").contains("ia"), "{}", text("explain/sql.txt"));
+    assert!(
+        text("explain/sql.txt").contains("ia"),
+        "{}",
+        text("explain/sql.txt")
+    );
 
     // Go `checkPlanReplayerContinuesCapture`: every SELECT/DML sends once per
     // key; other statements send nothing.
-    rows(&mut session, "SET @@tidb_enable_plan_replayer_continuous_capture = ON");
+    rows(
+        &mut session,
+        "SET @@tidb_enable_plan_replayer_continuous_capture = ON",
+    );
     let continuous = "SELECT b FROM captured WHERE a = 2";
     rows(&mut session, continuous);
     rows(&mut session, continuous);
     rows(&mut session, "SET @unrelated = 1");
-    assert_eq!(session.vars.plan_replayer_finished_task_key.len(), 1, "{:?}", session.vars.plan_replayer_finished_task_key);
+    assert_eq!(
+        session.vars.plan_replayer_finished_task_key.len(),
+        1,
+        "{:?}",
+        session.vars.plan_replayer_finished_task_key
+    );
     let (_, continuous_digest) = tidb_parser::normalize_digest(continuous);
     let status = format!(
         "SELECT token FROM mysql.plan_replayer_status WHERE sql_digest = '{}'",
@@ -637,14 +908,20 @@ fn plan_replayer_capture_dumps_a_matching_statement_and_gc_expires_files() {
         if let Some(row) = displayed(rows(&mut session, &status)).into_iter().next() {
             break row[0].clone();
         }
-        assert!(std::time::Instant::now() < deadline, "no continuous capture status record");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no continuous capture status record"
+        );
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     assert!(token.starts_with("capture_normal_replayer_"), "{token}");
     // The GC lease passes: expired files go, fresh ones stay.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while base.join(&old_dump).exists() || base.join(&old_extract).exists() {
-        assert!(std::time::Instant::now() < deadline, "the dump-file GC never ran");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the dump-file GC never ran"
+        );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(base.join(&fresh_dump).exists());
@@ -659,18 +936,40 @@ fn plan_replayer_capture_dumps_a_matching_statement_and_gc_expires_files() {
 #[test]
 fn internal_sessions_use_the_default_coprocessor_encoding() {
     let (stack, _users) = cop_backed_stack();
-    let internal = stack.factory.open_system_session().expect("system session opens");
-    assert_eq!(internal.vars.get_system("tidb_enable_chunk_rpc").unwrap(), "OFF");
-    assert!(!internal.statement_context_of(false, false, true).enable_chunk_rpc());
-    let mut client = stack.factory.open_session(session_context(85)).expect("session opens");
-    assert_eq!(client.vars.get_system("tidb_enable_chunk_rpc").unwrap(), "ON");
-    assert!(client.statement_context_of(false, false, true).enable_chunk_rpc());
+    let internal = stack
+        .factory
+        .open_system_session()
+        .expect("system session opens");
+    assert_eq!(
+        internal.vars.get_system("tidb_enable_chunk_rpc").unwrap(),
+        "OFF"
+    );
+    assert!(!internal
+        .statement_context_of(false, false, true)
+        .enable_chunk_rpc());
+    let mut client = stack
+        .factory
+        .open_session(session_context(85))
+        .expect("session opens");
+    assert_eq!(
+        client.vars.get_system("tidb_enable_chunk_rpc").unwrap(),
+        "ON"
+    );
+    assert!(client
+        .statement_context_of(false, false, true)
+        .enable_chunk_rpc());
     // Go `SessionVars.EnableChunkRPC` follows `SET tidb_enable_chunk_rpc`.
-    assert!(client.statement_context_of(true, false, false).enable_chunk_rpc());
+    assert!(client
+        .statement_context_of(true, false, false)
+        .enable_chunk_rpc());
     rows(&mut client, "SET tidb_enable_chunk_rpc = 0");
     // A query's context and a write's (whose reads ask the stores too).
-    assert!(!client.statement_context_of(false, false, true).enable_chunk_rpc());
-    assert!(!client.statement_context_of(true, false, false).enable_chunk_rpc());
+    assert!(!client
+        .statement_context_of(false, false, true)
+        .enable_chunk_rpc());
+    assert!(!client
+        .statement_context_of(true, false, false)
+        .enable_chunk_rpc());
 }
 
 /// The probe-33 regression: a derived table whose inner SELECT plans as a
@@ -831,21 +1130,66 @@ fn pushed_conditional_signatures_evaluate_in_the_coprocessor_like_go() {
         .execute_write(
             "INSERT INTO test.pc VALUES (1, 1, NULL, '2024-01-02 03:04:05', '\"x\"'), \
          (2, 5, 7, NULL, NULL), (3, NULL, 2, '2020-05-06 00:00:00', '\"yy\"')",
-    )
-    .expect("insert");
+        )
+        .expect("insert");
     let ids = |s: &mut crate::Session, sql: &str| {
-        displayed(rows(s, sql)).into_iter().map(|row| row[0].clone()).collect::<Vec<_>>()
+        displayed(rows(s, sql))
+            .into_iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<_>>()
     };
-    assert_eq!(ids(&mut s, "SELECT id FROM test.pc WHERE CASE WHEN a > 2 THEN a ELSE 0 END > 1 ORDER BY id"), ["2"]);
-    assert_eq!(ids(&mut s, "SELECT id FROM test.pc WHERE IF(a IS NULL, b, a) = 2 ORDER BY id"), ["3"]);
-    assert_eq!(ids(&mut s, "SELECT id FROM test.pc WHERE IFNULL(b, 0) < 3 ORDER BY id"), ["1", "3"]);
-    assert_eq!(ids(&mut s, "SELECT id FROM test.pc WHERE CAST(d AS SIGNED) > 20210000000000 ORDER BY id"), ["1"]);
-    assert_eq!(ids(&mut s, "SELECT id FROM test.pc WHERE IFNULL(CAST(j AS CHAR), 'n') = '\"yy\"' ORDER BY id"), ["3"]);
-    assert_eq!(ids(&mut s, "SELECT id FROM test.pc WHERE IF(a > 2, 'yes', 'no') = 'yes' ORDER BY id"), ["2"]);
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT id FROM test.pc WHERE CASE WHEN a > 2 THEN a ELSE 0 END > 1 ORDER BY id"
+        ),
+        ["2"]
+    );
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT id FROM test.pc WHERE IF(a IS NULL, b, a) = 2 ORDER BY id"
+        ),
+        ["3"]
+    );
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT id FROM test.pc WHERE IFNULL(b, 0) < 3 ORDER BY id"
+        ),
+        ["1", "3"]
+    );
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT id FROM test.pc WHERE CAST(d AS SIGNED) > 20210000000000 ORDER BY id"
+        ),
+        ["1"]
+    );
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT id FROM test.pc WHERE IFNULL(CAST(j AS CHAR), 'n') = '\"yy\"' ORDER BY id"
+        ),
+        ["3"]
+    );
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT id FROM test.pc WHERE IF(a > 2, 'yes', 'no') = 'yes' ORDER BY id"
+        ),
+        ["2"]
+    );
     assert_eq!(ids(&mut s, "SELECT id FROM test.pc WHERE CASE WHEN a > 2 THEN 'yes' ELSE 'no' END = 'yes' ORDER BY id"), ["2"]);
     // Go wraps non-integer conditions with typed IsTrueWithNull before
     // the control builtin reads EvalInt, so a nonzero fraction stays TRUE.
-    assert_eq!(ids(&mut s, "SELECT id FROM test.pc WHERE CASE WHEN a / 10 THEN 1 ELSE 0 END = 1 ORDER BY id"), ["1", "2"]);
+    assert_eq!(
+        ids(
+            &mut s,
+            "SELECT id FROM test.pc WHERE CASE WHEN a / 10 THEN 1 ELSE 0 END = 1 ORDER BY id"
+        ),
+        ["1", "2"]
+    );
 }
 
 #[test]
@@ -885,11 +1229,13 @@ fn generated_write_policy_reaches_cluster_storage_and_prepared_execution() {
         [["1000", "127"]]
     );
     let prepared = session
-        .node_conn().prepare_general("UPDATE generated_policy SET a=? WHERE id=1")
+        .node_conn()
+        .prepare_general("UPDATE generated_policy SET a=? WHERE id=1")
         .unwrap();
     rows(&mut session, "SET sql_mode='STRICT_TRANS_TABLES'");
     let error = session
-        .node_conn().execute_general(
+        .node_conn()
+        .execute_general(
             &prepared,
             &[tidb_param::PreparedValue::SignedLongLong(2000)],
         )
@@ -902,7 +1248,8 @@ fn generated_write_policy_reaches_cluster_storage_and_prepared_execution() {
     );
     rows(&mut session, "SET sql_mode=''");
     session
-        .node_conn().execute_general(
+        .node_conn()
+        .execute_general(
             &prepared,
             &[tidb_param::PreparedValue::SignedLongLong(2000)],
         )
@@ -997,13 +1344,17 @@ fn deferred_uniqueness_batch_binary_prepared_dml_shares_abort_policy() {
         &mut session,
         "SET tidb_constraint_check_in_place_pessimistic=OFF",
     );
-    let insert = session.node_conn().prepare_general("INSERT INTO t VALUES (?)").unwrap();
+    let insert = session
+        .node_conn()
+        .prepare_general("INSERT INTO t VALUES (?)")
+        .unwrap();
     session
         .node_conn()
         .control_transaction("BEGIN PESSIMISTIC")
         .unwrap();
     session
-        .node_conn().execute_general(&insert, &[PreparedValue::SignedLongLong(1)])
+        .node_conn()
+        .execute_general(&insert, &[PreparedValue::SignedLongLong(1)])
         .unwrap();
     assert!(session
         .node_conn()
@@ -1013,7 +1364,10 @@ fn deferred_uniqueness_batch_binary_prepared_dml_shares_abort_policy() {
         session.in_transaction(),
         "ordinary query errors do not invoke DML abort policy"
     );
-    let error = match session.node_conn().execute_general(&insert, &[PreparedValue::SignedLongLong(1)]) {
+    let error = match session
+        .node_conn()
+        .execute_general(&insert, &[PreparedValue::SignedLongLong(1)])
+    {
         Err(error) => error,
         Ok(_) => panic!("a local duplicate must fail"),
     };
@@ -1401,7 +1755,10 @@ fn explain_plan_digest_explains_the_hinted_summary_statement() {
     let operators = |rows: Vec<Vec<String>>| -> Vec<String> {
         rows.into_iter().map(|row| row[0].clone()).collect()
     };
-    let plain = operators(displayed(rows(&mut session, "explain select * from b where y = 3")));
+    let plain = operators(displayed(rows(
+        &mut session,
+        "explain select * from b where y = 3",
+    )));
     rows(&mut session, "select * from b where y = 3");
     let digest = displayed(rows(
         &mut session,
@@ -1410,7 +1767,10 @@ fn explain_plan_digest_explains_the_hinted_summary_statement() {
     ));
     let digest = &digest[0][0];
     assert_eq!(
-        operators(displayed(rows(&mut session, &format!("explain '{digest}'")))),
+        operators(displayed(rows(
+            &mut session,
+            &format!("explain '{digest}'")
+        ))),
         plain
     );
     let error = match session.node_conn().execute("explain 'ffff'") {
@@ -1986,7 +2346,10 @@ fn non_eval_scalar_subquery_explains_placeholders_as_go() {
             .collect()
     };
     let scalar = "SELECT * FROM t WHERE a > (SELECT a FROM s)";
-    assert_eq!(query_error(&mut session, &format!("EXPLAIN {scalar}")).0, 1242);
+    assert_eq!(
+        query_error(&mut session, &format!("EXPLAIN {scalar}")).0,
+        1242
+    );
 
     session
         .node_conn()
@@ -2256,7 +2619,10 @@ fn statement_summary_records_plan_hint_and_binding_text_like_go() {
     ] {
         session.node_conn().execute_write(ddl).unwrap();
     }
-    rows(&mut session, "SELECT /*+ use_index(st, ib) max_execution_time(1000) */ * FROM st WHERE b > 1");
+    rows(
+        &mut session,
+        "SELECT /*+ use_index(st, ib) max_execution_time(1000) */ * FROM st WHERE b > 1",
+    );
     rows(&mut session, "INSERT INTO su SELECT a, b FROM st");
     let summary = displayed(rows(
         &mut session,
@@ -2323,11 +2689,29 @@ fn statement_summary_records_cop_task_details_like_go() {
             ["select * from `ct`", "1", "0", "0", "5", "5"],
             [
                 "select * from `ct` join `cu` on `ct` . `a` = `cu` . `a` where `ct` . `b` > ?",
-                "2", "0", "0", "7", "7"
+                "2",
+                "0",
+                "0",
+                "7",
+                "7"
             ],
             ["select * from `ct` where `a` = ?", "0", "0", "0", "0", "0"],
-            ["select `a` from `ct` where `b` > ?", "1", "0", "0", "4", "4"],
-            ["select count ( ? ) from `ct` group by `b`", "1", "0", "0", "5", "5"],
+            [
+                "select `a` from `ct` where `b` > ?",
+                "1",
+                "0",
+                "0",
+                "4",
+                "4"
+            ],
+            [
+                "select count ( ? ) from `ct` group by `b`",
+                "1",
+                "0",
+                "0",
+                "5",
+                "5"
+            ],
         ]
     );
 }
@@ -2718,7 +3102,10 @@ fn explain_for_connection_renders_the_previous_plan() {
     ));
     assert!(after.is_empty(), "{after:?}");
     rows(&mut session, "select * from efc where a = 1");
-    let (_, message) = query_error(&mut session, &format!("explain format='json' for connection {id}"));
+    let (_, message) = query_error(
+        &mut session,
+        &format!("explain format='json' for connection {id}"),
+    );
     assert!(
         message.contains("explain format 'json' for connection is not supported now"),
         "{message}"
@@ -2785,7 +3172,8 @@ fn prepare_shows_only_the_plan_cache_note() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1910)).unwrap();
     session
-        .node_conn().prepare_general("FLUSH STATS_DELTA test.nosuch")
+        .node_conn()
+        .prepare_general("FLUSH STATS_DELTA test.nosuch")
         .unwrap();
     assert_eq!(
         session
@@ -2805,7 +3193,10 @@ fn prepare_shows_only_the_plan_cache_note() {
 fn tiflash_replica_status_runs_as_a_persisted_job_like_go() {
     // Go `TestSetTableFlashReplica` enables `mockTiFlashStoreCount` so the
     // replica count passes `checkTiFlashReplicaCount` without TiFlash stores.
-    let _guard = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount", "return(true)");
+    let _guard = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/infoschema/mockTiFlashStoreCount",
+        "return(true)",
+    );
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1949)).unwrap();
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
@@ -2826,7 +3217,9 @@ fn tiflash_replica_status_runs_as_a_persisted_job_like_go() {
         )
     };
     let update = |available: bool| {
-        stack.factory.ddl.update_table_replica_info(table_id, available,
+        stack.factory.ddl.update_table_replica_info(
+            table_id,
+            available,
             &tidb_sessionctx::StmtContext::for_query(),
         )
     };
@@ -2837,8 +3230,18 @@ fn tiflash_replica_status_runs_as_a_persisted_job_like_go() {
     // port, which this in-process node does not serve; the replica info is
     // what that reader would return.
     let available = || {
-        let (_, info) = stack.factory.catalog_snapshot().table_info_by_name("test", "r").unwrap();
-        let available = info.read().tiflash_replica.as_ref().unwrap().read().available;
+        let (_, info) = stack
+            .factory
+            .catalog_snapshot()
+            .table_info_by_name("test", "r")
+            .unwrap();
+        let available = info
+            .read()
+            .tiflash_replica
+            .as_ref()
+            .unwrap()
+            .read()
+            .available;
         available
     };
     assert!(available());
@@ -2848,7 +3251,9 @@ fn tiflash_replica_status_runs_as_a_persisted_job_like_go() {
         updated,
         "the status already holds: no job"
     );
-    let missing = stack.factory.ddl.update_table_replica_info(table_id + 1000, true,
+    let missing = stack.factory.ddl.update_table_replica_info(
+        table_id + 1000,
+        true,
         &tidb_sessionctx::StmtContext::for_query(),
     );
     assert!(missing.is_err());
@@ -3117,10 +3522,13 @@ fn tiflash_reads_plan_as_go_mpp_fragments() {
             .collect(),
     ));
     for (query, expected) in cases {
-        let plan: Vec<String> = displayed(rows(&mut session, &format!("EXPLAIN FORMAT='brief' {query}")))
-            .into_iter()
-            .map(|row| row.join("|"))
-            .collect();
+        let plan: Vec<String> = displayed(rows(
+            &mut session,
+            &format!("EXPLAIN FORMAT='brief' {query}"),
+        ))
+        .into_iter()
+        .map(|row| row.join("|"))
+        .collect();
         assert_eq!(plan, expected, "{query}");
     }
     // countStarRewrite's fallbacks: no NOT NULL fixed-width column keeps the
@@ -3134,27 +3542,48 @@ fn tiflash_reads_plan_as_go_mpp_fragments() {
         session.node_conn().execute_write(sql).expect(sql);
     }
     for (query, expected) in [
-        ("SELECT count(*) FROM test.u", "funcs:count(test.u._tidb_rowid)->Column#7"),
-        ("SELECT count(*) FROM test.v", "funcs:count(test.v.z)->Column#6"),
+        (
+            "SELECT count(*) FROM test.u",
+            "funcs:count(test.u._tidb_rowid)->Column#7",
+        ),
+        (
+            "SELECT count(*) FROM test.v",
+            "funcs:count(test.v.z)->Column#6",
+        ),
     ] {
-        let plan = displayed(rows(&mut session, &format!("EXPLAIN FORMAT='brief' {query}")));
+        let plan = displayed(rows(
+            &mut session,
+            &format!("EXPLAIN FORMAT='brief' {query}"),
+        ));
         assert!(
-            plan.iter().any(|row| row[2] == "mpp[tiflash]" && row[4] == expected),
+            plan.iter()
+                .any(|row| row[2] == "mpp[tiflash]" && row[4] == expected),
             "{query}: {plan:?}"
         );
     }
     // The reader names the session's `ChooseMppVersion()`.
-    session.node_conn().execute_write("SET mpp_version = 1").unwrap();
+    session
+        .node_conn()
+        .execute_write("SET mpp_version = 1")
+        .unwrap();
     assert_eq!(
-        displayed(rows(&mut session, "EXPLAIN FORMAT='brief' SELECT * FROM test.t"))[0][4],
+        displayed(rows(
+            &mut session,
+            "EXPLAIN FORMAT='brief' SELECT * FROM test.t"
+        ))[0][4],
         "MppVersion: 1, data:ExchangeSender"
     );
-    session.node_conn().execute_write("SET mpp_version = UNSPECIFIED").unwrap();
+    session
+        .node_conn()
+        .execute_write("SET mpp_version = UNSPECIFIED")
+        .unwrap();
     // Neither side fits the broadcast thresholds: both sides hash-exchange
     // by the join keys, collated as the equal condition derives (binary).
     session
         .node_conn()
-        .execute_write("SET tidb_broadcast_join_threshold_size = 0, tidb_broadcast_join_threshold_count = 0")
+        .execute_write(
+            "SET tidb_broadcast_join_threshold_size = 0, tidb_broadcast_join_threshold_count = 0",
+        )
         .unwrap();
     let plan: Vec<String> = displayed(rows(
         &mut session,
@@ -3208,16 +3637,25 @@ fn a_tiflash_fallback_rerun_reads_tikv_and_carries_the_timeout() {
     assert!(!session.tiflash_fallback_allowed(tidb_errno::errcode::ErrWriteConflict));
 
     let reader_task = |session: &mut Session| {
-        displayed(rows(session, "EXPLAIN FORMAT='brief' SELECT * FROM test.fb"))
-            .into_iter()
-            .map(|row| row[2].clone())
-            .collect::<Vec<_>>()
+        displayed(rows(
+            session,
+            "EXPLAIN FORMAT='brief' SELECT * FROM test.fb",
+        ))
+        .into_iter()
+        .map(|row| row[2].clone())
+        .collect::<Vec<_>>()
     };
-    assert!(reader_task(&mut session).iter().any(|task| task == "mpp[tiflash]"));
+    assert!(reader_task(&mut session)
+        .iter()
+        .any(|task| task == "mpp[tiflash]"));
     session.set_tiflash_fallback(true);
-    assert!(reader_task(&mut session).iter().all(|task| task != "mpp[tiflash]"));
+    assert!(reader_task(&mut session)
+        .iter()
+        .all(|task| task != "mpp[tiflash]"));
     session.set_tiflash_fallback(false);
-    assert!(reader_task(&mut session).iter().any(|task| task == "mpp[tiflash]"));
+    assert!(reader_task(&mut session)
+        .iter()
+        .any(|task| task == "mpp[tiflash]"));
 
     // The statement alone: its parser warning.
     let sql = "SELECT /*+ WRONG_HINT_SYNTAX(xyz) */ 1";
@@ -3276,13 +3714,18 @@ fn a_tiflash_fallback_rerun_reads_tikv_and_carries_the_timeout() {
         source.finish().expect("finish");
         source.close().expect("close");
     }
-    session.append_statement_error(&tidb_store_driver_error::sql_query_error::SqlQueryError::new(
-        tidb_errno::errcode::ErrTiFlashServerTimeout,
-        *b"HY000",
-        "TiFlash server timeout",
-    ));
+    session.append_statement_error(
+        &tidb_store_driver_error::sql_query_error::SqlQueryError::new(
+            tidb_errno::errcode::ErrTiFlashServerTimeout,
+            *b"HY000",
+            "TiFlash server timeout",
+        ),
+    );
     session.set_tiflash_fallback(false);
-    assert_eq!(rows(&mut session, "SHOW WARNINGS"), expected[expected.len() - 1..]);
+    assert_eq!(
+        rows(&mut session, "SHOW WARNINGS"),
+        expected[expected.len() - 1..]
+    );
 }
 
 /// Go `SQLBindExec.reloadBindings`' full load (`LoadFromStorageToCache(true,
@@ -3292,7 +3735,10 @@ fn a_tiflash_fallback_rerun_reads_tikv_and_carries_the_timeout() {
 #[test]
 fn admin_reload_bindings_loads_every_stored_binding() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(96)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(96))
+        .expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE rb (a INT, b INT, KEY ia (a))");
     rows(
@@ -3300,14 +3746,26 @@ fn admin_reload_bindings_loads_every_stored_binding() {
         "CREATE GLOBAL BINDING FOR SELECT * FROM rb WHERE a = 1 USING SELECT /*+ use_index(rb, ia) */ * FROM rb WHERE a = 1",
     );
     rows(&mut session, "CREATE TABLE bind_copy LIKE mysql.bind_info");
-    rows(&mut session, "INSERT INTO bind_copy SELECT * FROM mysql.bind_info WHERE source = 'manual'");
-    rows(&mut session, "DROP GLOBAL BINDING FOR SELECT * FROM rb WHERE a = 1");
-    rows(&mut session, "DELETE FROM mysql.bind_info WHERE source = 'manual'");
+    rows(
+        &mut session,
+        "INSERT INTO bind_copy SELECT * FROM mysql.bind_info WHERE source = 'manual'",
+    );
+    rows(
+        &mut session,
+        "DROP GLOBAL BINDING FOR SELECT * FROM rb WHERE a = 1",
+    );
+    rows(
+        &mut session,
+        "DELETE FROM mysql.bind_info WHERE source = 'manual'",
+    );
     rows(
         &mut session,
         "UPDATE bind_copy SET update_time = '2000-01-01 00:00:00', create_time = '2000-01-01 00:00:00'",
     );
-    rows(&mut session, "INSERT INTO mysql.bind_info SELECT * FROM bind_copy");
+    rows(
+        &mut session,
+        "INSERT INTO mysql.bind_info SELECT * FROM bind_copy",
+    );
     assert!(displayed(rows(&mut session, "SHOW GLOBAL BINDINGS")).is_empty());
     rows(&mut session, "ADMIN RELOAD BINDINGS");
     let listed = displayed(rows(&mut session, "SHOW GLOBAL BINDINGS"));
@@ -3338,7 +3796,12 @@ fn a_prepared_point_write_caches_its_fast_point_plan_like_go() {
     rows(&mut session, "set @b=5, @i=1, @u=10, @a='a', @x=1");
     let id = displayed(rows(&mut session, "select connection_id()"))[0][0].clone();
     for (name, sql, args, plan) in [
-        ("s1", "update t set b=? where id=?", "@b, @i", [("Update_3", ""), ("└─Point_Get_1", "table:t")]),
+        (
+            "s1",
+            "update t set b=? where id=?",
+            "@b, @i",
+            [("Update_3", ""), ("└─Point_Get_1", "table:t")],
+        ),
         (
             "s2",
             "update t set b=? where uk=?",
@@ -3349,7 +3812,10 @@ fn a_prepared_point_write_caches_its_fast_point_plan_like_go() {
             "s3",
             "update c set b=? where a=? and x=?",
             "@b, @a, @x",
-            [("Update_3", ""), ("└─Point_Get_1", "table:c, clustered index:PRIMARY(a, x)")],
+            [
+                ("Update_3", ""),
+                ("└─Point_Get_1", "table:c, clustered index:PRIMARY(a, x)"),
+            ],
         ),
         (
             "s4",
@@ -3414,7 +3880,13 @@ fn explain_for_connection_follows_gos_process_plan() {
             .map(|row| row[0].clone())
             .collect()
     };
-    for sql in ["set @x=1", "use test", "create table if not exists t2 (a int)", "begin", "commit"] {
+    for sql in [
+        "set @x=1",
+        "use test",
+        "create table if not exists t2 (a int)",
+        "begin",
+        "commit",
+    ] {
         rows(&mut session, "select * from t where b > 0");
         rows(&mut session, sql);
         assert!(ids(&mut target).is_empty(), "{sql}: {:?}", ids(&mut target));
@@ -3422,17 +3894,34 @@ fn explain_for_connection_follows_gos_process_plan() {
     rows(&mut session, "do 1");
     assert_eq!(ids(&mut target), ["Projection_3", "└─TableDual_4"]);
     // The binary EXECUTEs keep `do 1`'s plan.
-    let update = session.node_conn().prepare_general("update t set b=? where id=?").unwrap();
-    let point = session.node_conn().prepare_general("select b from t where uk=?").unwrap();
+    let update = session
+        .node_conn()
+        .prepare_general("update t set b=? where id=?")
+        .unwrap();
+    let point = session
+        .node_conn()
+        .prepare_general("select b from t where uk=?")
+        .unwrap();
     for _ in 0..3 {
         drop(
             session
                 .node_conn()
-                .execute_general(&update, &[PreparedValue::SignedLongLong(5), PreparedValue::SignedLongLong(1)])
+                .execute_general(
+                    &update,
+                    &[
+                        PreparedValue::SignedLongLong(5),
+                        PreparedValue::SignedLongLong(1),
+                    ],
+                )
                 .unwrap(),
         );
         assert_eq!(ids(&mut target), ["Projection_3", "└─TableDual_4"]);
-        drop(session.node_conn().execute_general(&point, &[PreparedValue::SignedLongLong(10)]).unwrap());
+        drop(
+            session
+                .node_conn()
+                .execute_general(&point, &[PreparedValue::SignedLongLong(10)])
+                .unwrap(),
+        );
         assert_eq!(ids(&mut target), ["Projection_3", "└─TableDual_4"]);
     }
 }
@@ -3448,14 +3937,26 @@ fn information_functions_fold_into_the_plan_like_go() {
     let info = |session: &mut crate::Session, sql: &str| -> String {
         displayed(rows(session, sql))[0].last().unwrap().clone()
     };
-    assert_eq!(info(&mut session, "explain select connection_id()"), format!("{id}->Column#1"));
-    assert_eq!(info(&mut session, "explain select database()"), "<nil>->Column#1");
     assert_eq!(
-        info(&mut session, "explain select current_role(), current_resource_group()"),
+        info(&mut session, "explain select connection_id()"),
+        format!("{id}->Column#1")
+    );
+    assert_eq!(
+        info(&mut session, "explain select database()"),
+        "<nil>->Column#1"
+    );
+    assert_eq!(
+        info(
+            &mut session,
+            "explain select current_role(), current_resource_group()"
+        ),
         "NONE->Column#1, default->Column#2"
     );
     rows(&mut session, "use test");
-    assert_eq!(info(&mut session, "explain select database(), schema()"), "test->Column#1, test->Column#2");
+    assert_eq!(
+        info(&mut session, "explain select database(), schema()"),
+        "test->Column#1, test->Column#2"
+    );
 }
 
 /// Go's `plannercore.DefaultDisabledLogicalRulesList` is package-level and
@@ -3474,14 +3975,24 @@ fn the_pushdown_blacklists_are_the_servers_like_go() {
     rows(&mut writer, "CREATE TABLE s (a INT, b INT)");
     rows(&mut writer, "CREATE TABLE t (a INT, b INT, KEY (b))");
     let join = |session: &mut Session| {
-        displayed(rows(session, "EXPLAIN SELECT t._tidb_rowid FROM t JOIN s ON s.b = t.b"))[0][0].clone()
+        displayed(rows(
+            session,
+            "EXPLAIN SELECT t._tidb_rowid FROM t JOIN s ON s.b = t.b",
+        ))[0][0]
+            .clone()
     };
     assert_eq!(join(&mut reader), "HashJoin_9");
-    rows(&mut writer, "INSERT INTO mysql.opt_rule_blacklist VALUES ('join_reorder')");
+    rows(
+        &mut writer,
+        "INSERT INTO mysql.opt_rule_blacklist VALUES ('join_reorder')",
+    );
     rows(&mut writer, "ADMIN RELOAD OPT_RULE_BLACKLIST");
     assert_eq!(join(&mut reader), "HashJoin_7");
     // What `BootstrapSession` loads at start.
-    stack.factory.pushdown_blacklists.publish_rules(Default::default());
+    stack
+        .factory
+        .pushdown_blacklists
+        .publish_rules(Default::default());
     assert_eq!(join(&mut reader), "HashJoin_9");
     crate::domain::cluster_session_node::load_pushdown_blacklists(&stack.factory).unwrap();
     assert_eq!(join(&mut reader), "HashJoin_7");
@@ -3494,7 +4005,10 @@ fn the_pushdown_blacklists_are_the_servers_like_go() {
 #[test]
 fn fix_control_46177_off_skips_the_enforced_data_source_plan_as_go() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(46177)).expect("session opens");
+    let mut session = stack
+        .factory
+        .open_session(session_context(46177))
+        .expect("session opens");
     rows(&mut session, "use test");
     rows(
         &mut session,
@@ -3505,7 +4019,10 @@ fn fix_control_46177_off_skips_the_enforced_data_source_plan_as_go() {
     let window = "explain format='brief' select row_number() over(order by a.k) from (select * from sbtest where id<10) a";
     let stream_agg = "explain format='brief' select /*+ stream_agg() */ count(1) from sbtest where id<1 group by k";
     let explain = |session: &mut Session, sql: &str| -> Vec<String> {
-        displayed(rows(session, sql)).into_iter().map(|row| row.join("|")).collect()
+        displayed(rows(session, sql))
+            .into_iter()
+            .map(|row| row.join("|"))
+            .collect()
     };
     assert_eq!(
         explain(&mut session, window),
@@ -3565,7 +4082,10 @@ fn a_for_update_read_plans_over_a_tiflash_replica_like_go() {
     let mut session = stack.factory.open_session(session_context(4201)).unwrap();
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
     rows(&mut session, "USE test");
-    rows(&mut session, "create table t(id int primary key, a int, key(a))");
+    rows(
+        &mut session,
+        "create table t(id int primary key, a int, key(a))",
+    );
     rows(&mut session, "insert into t values (1,1),(2,2)");
     session
         .node_conn()
@@ -3576,7 +4096,10 @@ fn a_for_update_read_plans_over_a_tiflash_replica_like_go() {
         let mut result = match session.node_conn().execute(q) {
             Ok(result) => result,
             Err(error) => {
-                got.push(clip(format!("{q} => ERR {}", error.message).replace("[planner:1815]", ""), 150));
+                got.push(clip(
+                    format!("{q} => ERR {}", error.message).replace("[planner:1815]", ""),
+                    150,
+                ));
                 return;
             }
         };
@@ -3587,7 +4110,10 @@ fn a_for_update_read_plans_over_a_tiflash_replica_like_go() {
                 Ok(batch) if batch.is_empty() => break,
                 Ok(batch) => all.extend(batch),
                 Err(error) => {
-                    got.push(clip(format!("{q} => ERR {}", error.message).replace("[planner:1815]", ""), 150));
+                    got.push(clip(
+                        format!("{q} => ERR {}", error.message).replace("[planner:1815]", ""),
+                        150,
+                    ));
                     return;
                 }
             }
@@ -3607,11 +4133,17 @@ fn a_for_update_read_plans_over_a_tiflash_replica_like_go() {
             let id = fields.next().unwrap_or_default();
             let rest = fields
                 .filter(|field| {
-                    ["cop", "mpp", "batch", "root"].iter().any(|task| field.starts_with(task)) || field.contains("lock")
+                    ["cop", "mpp", "batch", "root"]
+                        .iter()
+                        .any(|task| field.starts_with(task))
+                        || field.contains("lock")
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
-            got.push(format!("   {:<45} {id} {rest}", clip(statement.clone(), 45)));
+            got.push(format!(
+                "   {:<45} {id} {rest}",
+                clip(statement.clone(), 45)
+            ));
         }
         for row in displayed(rows(&mut session, "show warnings")) {
             let warning = row.join(" ").replace(['[', ']'], "");
@@ -3658,19 +4190,48 @@ fn the_engine_restricted_rounds_pick_gos_plans() {
     rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
     rows(&mut session, "USE test");
     // Go `createEngineRoundTables`.
-    rows(&mut session, "create table alt_engine_flash(a int, b int, c int)");
-    let flash = (0..5000).map(|i| format!("({}, {i}, {})", i % 50, i % 10)).collect::<Vec<_>>().join(",");
-    rows(&mut session, &format!("insert into alt_engine_flash values {flash}"));
-    rows(&mut session, "create table alt_engine_kv(a int primary key, b int)");
-    let kv = (0..2000).map(|i| format!("({i}, {})", i % 50)).collect::<Vec<_>>().join(",");
-    rows(&mut session, &format!("insert into alt_engine_kv values {kv}"));
-    rows(&mut session, "create table alt_engine_norep(a int primary key, b int)");
-    rows(&mut session, "insert into alt_engine_norep values (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)");
-    rows(&mut session, "analyze table alt_engine_flash, alt_engine_kv, alt_engine_norep");
+    rows(
+        &mut session,
+        "create table alt_engine_flash(a int, b int, c int)",
+    );
+    let flash = (0..5000)
+        .map(|i| format!("({}, {i}, {})", i % 50, i % 10))
+        .collect::<Vec<_>>()
+        .join(",");
+    rows(
+        &mut session,
+        &format!("insert into alt_engine_flash values {flash}"),
+    );
+    rows(
+        &mut session,
+        "create table alt_engine_kv(a int primary key, b int)",
+    );
+    let kv = (0..2000)
+        .map(|i| format!("({i}, {})", i % 50))
+        .collect::<Vec<_>>()
+        .join(",");
+    rows(
+        &mut session,
+        &format!("insert into alt_engine_kv values {kv}"),
+    );
+    rows(
+        &mut session,
+        "create table alt_engine_norep(a int primary key, b int)",
+    );
+    rows(
+        &mut session,
+        "insert into alt_engine_norep values (1, 1), (2, 2), (3, 3), (4, 4), (5, 5)",
+    );
+    rows(
+        &mut session,
+        "analyze table alt_engine_flash, alt_engine_kv, alt_engine_norep",
+    );
     for table in ["alt_engine_flash", "alt_engine_kv"] {
         session
             .node_conn()
-            .execute_write(&format!("ALTER TABLE test.{table} SET HYPO TIFLASH REPLICA 1"))
+            .execute_write(&format!(
+                "ALTER TABLE test.{table} SET HYPO TIFLASH REPLICA 1"
+            ))
             .unwrap();
     }
     let suites: serde_json::Value = serde_json::from_str(include_str!(
@@ -3692,14 +4253,27 @@ fn the_engine_restricted_rounds_pick_gos_plans() {
             rows(&mut session, sql);
             continue;
         }
-        let got: Vec<String> = displayed(rows(&mut session, sql)).iter().map(|row| row.join(" ")).collect();
-        let want: Vec<String> =
-            case["Plan"].as_array().into_iter().flatten().map(|line| line.as_str().unwrap().to_owned()).collect();
+        let got: Vec<String> = displayed(rows(&mut session, sql))
+            .iter()
+            .map(|row| row.join(" "))
+            .collect();
+        let want: Vec<String> = case["Plan"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|line| line.as_str().unwrap().to_owned())
+            .collect();
         if got != want {
             failures.push(format!("{sql}\n  got  {got:#?}\n  want {want:#?}"));
         }
     }
-    assert!(failures.is_empty(), "{} of {} cases\n{}", failures.len(), cases.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} of {} cases\n{}",
+        failures.len(),
+        cases.len(),
+        failures.join("\n")
+    );
 }
 
 /// Go `getInternalSession`: the internal session a restricted statement runs
@@ -3720,7 +4294,10 @@ fn a_restricted_statement_inherits_from_and_warns_its_issuer_like_go() {
     let explain = |session: &mut Session| {
         displayed(
             session
-                .exec_restricted_sql_rows(source, "explain format='brief' select a from test.ri where a = 1")
+                .exec_restricted_sql_rows(
+                    source,
+                    "explain format='brief' select a from test.ri where a = 1",
+                )
                 .unwrap(),
         )
         .into_iter()
@@ -3751,12 +4328,23 @@ fn a_restricted_statement_inherits_from_and_warns_its_issuer_like_go() {
         Datum::UInt(1292),
         Datum::new_string_datum("Truncated incorrect INTEGER value: 'a'"),
     ]];
-    assert_eq!(displayed(session.exec_restricted_sql_rows(source, truncating).unwrap()), [["0"]]);
+    assert_eq!(
+        displayed(
+            session
+                .exec_restricted_sql_rows(source, truncating)
+                .unwrap()
+        ),
+        [["0"]]
+    );
     assert_eq!(rows(&mut session, "SHOW WARNINGS"), truncated);
 
     rows(&mut session, "select 1");
-    let context = tikv_client::util::with_internal_source_type(&tikv_client::trace::TraceContext::new(), source);
-    let ignore_warning: tidb_sqlexec::OptionFuncAlias = Arc::new(tidb_sqlexec::exec_option_ignore_warning);
+    let context = tikv_client::util::with_internal_source_type(
+        &tikv_client::trace::TraceContext::new(),
+        source,
+    );
+    let ignore_warning: tidb_sqlexec::OptionFuncAlias =
+        Arc::new(tidb_sqlexec::exec_option_ignore_warning);
     let (ignored, _) = session
         .restricted_sql_executor()
         .unwrap()
@@ -3882,8 +4470,14 @@ fn test_restricted_current_session() {
         exec.exec_restricted_sql(&context, &[cur.clone()], "set @x = %?", &[8_i64.into()])
             .unwrap();
     }
-    assert_eq!(session.vars.request_source_type, tidb_kv::INTERNAL_TXN_OTHERS);
-    assert!(Arc::ptr_eq(session.last_ruv2_metrics.as_ref().unwrap(), &outer_metrics));
+    assert_eq!(
+        session.vars.request_source_type,
+        tidb_kv::INTERNAL_TXN_OTHERS
+    );
+    assert!(Arc::ptr_eq(
+        session.last_ruv2_metrics.as_ref().unwrap(),
+        &outer_metrics
+    ));
     assert!(!outer_metrics.bypass());
     rows(&mut session, "CREATE TEMPORARY TABLE r01_temp (a INT)");
     rows(&mut session, "INSERT INTO r01_temp VALUES (9)");
@@ -3910,12 +4504,20 @@ fn test_restricted_current_session() {
     {
         use tidb_sqlexec::RestrictedSqlExecutor;
         let executor = session.get_restricted_sql_executor();
-        let statement = executor.parse_with_params(&context, "SELECT \"a\" FROM r01", &[]).unwrap();
-        let tidb_ast::Stmt::Query(query) = statement else { panic!("SELECT") };
-        let tidb_ast::QueryStmt::Select(select) = query.as_ref() else { panic!("SELECT") };
-        assert!(matches!(&select.fields.fields()[0], tidb_ast::SelectField::Expr {
+        let statement = executor
+            .parse_with_params(&context, "SELECT \"a\" FROM r01", &[])
+            .unwrap();
+        let tidb_ast::Stmt::Query(query) = statement else {
+            panic!("SELECT")
+        };
+        let tidb_ast::QueryStmt::Select(select) = query.as_ref() else {
+            panic!("SELECT")
+        };
+        assert!(
+            matches!(&select.fields.fields()[0], tidb_ast::SelectField::Expr {
             expr: tidb_ast::Expr::Column(parts), ..
-        } if parts == &["a"]));
+        } if parts == &["a"])
+        );
     }
     rows(&mut session, "SET sql_mode=DEFAULT");
     let options = [
@@ -3947,35 +4549,69 @@ fn test_restricted_current_session() {
 fn a_prepared_update_reads_at_the_for_update_ts_like_go() {
     let (stack, _users) = cop_backed_stack();
     let factory = &stack.factory;
-    let mut tmp = factory.open_session(session_context(2101)).expect("session");
+    let mut tmp = factory
+        .open_session(session_context(2101))
+        .expect("session");
     tmp.node_conn()
         .execute_write("set global tidb_enable_prepared_plan_cache=ON")
         .expect("set")
         .expect("set");
-    let mut tk = factory.open_session(session_context(2102)).expect("session");
-    let mut tk3 = factory.open_session(session_context(2103)).expect("session");
+    let mut tk = factory
+        .open_session(session_context(2102))
+        .expect("session");
+    let mut tk3 = factory
+        .open_session(session_context(2103))
+        .expect("session");
     for session in [&mut tk, &mut tk3] {
-        session.node_conn().execute_write("USE test").expect("use").expect("use");
+        session
+            .node_conn()
+            .execute_write("USE test")
+            .expect("use")
+            .expect("use");
     }
     let write = |session: &mut Session, sql: &str| {
-        session.node_conn().execute_write(sql).expect(sql).expect(sql).affected_rows
+        session
+            .node_conn()
+            .execute_write(sql)
+            .expect(sql)
+            .expect(sql)
+            .affected_rows
     };
-    write(&mut tk, "create table t (id int primary key, v int, unique index iv (v), vv int)");
-    write(&mut tk, "insert into t values(1, 1, 1), (2, 2, 2), (4, 4, 4)");
-    write(&mut tk, "prepare update_stmt from 'update t set vv = vv + 1 where v = ?'");
+    write(
+        &mut tk,
+        "create table t (id int primary key, v int, unique index iv (v), vv int)",
+    );
+    write(
+        &mut tk,
+        "insert into t values(1, 1, 1), (2, 2, 2), (4, 4, 4)",
+    );
+    write(
+        &mut tk,
+        "prepare update_stmt from 'update t set vv = vv + 1 where v = ?'",
+    );
     write(&mut tk, "set @v = 1");
     write(&mut tk, "execute update_stmt using @v");
-    tk.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
+    tk.node_conn()
+        .control_transaction("BEGIN PESSIMISTIC")
+        .expect("begin");
     write(&mut tk3, "alter table t drop index iv");
     write(&mut tk3, "update t set v = 3 where v = 2");
     write(&mut tk3, "update t set v = 5 where v = 4");
     write(&mut tk, "set @v = 2");
     assert_eq!(write(&mut tk, "execute update_stmt using @v"), 0);
-    assert_eq!(displayed(rows(&mut tk, "select @@last_plan_from_cache")), [["0"]]);
+    assert_eq!(
+        displayed(rows(&mut tk, "select @@last_plan_from_cache")),
+        [["0"]]
+    );
     write(&mut tk, "set @v = 3");
     assert_eq!(write(&mut tk, "execute update_stmt using @v"), 1);
-    assert_eq!(displayed(rows(&mut tk, "select @@last_plan_from_cache")), [["1"]]);
-    tk.node_conn().control_transaction("COMMIT").expect("commit");
+    assert_eq!(
+        displayed(rows(&mut tk, "select @@last_plan_from_cache")),
+        [["1"]]
+    );
+    tk.node_conn()
+        .control_transaction("COMMIT")
+        .expect("commit");
     assert_eq!(
         displayed(rows(&mut tk, "select * from t order by id")),
         [["1", "1", "2"], ["2", "3", "3"], ["4", "5", "4"]]
@@ -3988,7 +4624,10 @@ fn a_prepared_update_reads_at_the_for_update_ts_like_go() {
 #[test]
 fn execute_internal_runs_restricted_on_a_user_session() {
     let (stack, _users) = cop_backed_stack();
-    let mut tk = stack.factory.open_session(session_context(91)).expect("session opens");
+    let mut tk = stack
+        .factory
+        .open_session(session_context(91))
+        .expect("session opens");
     let group = tk.active_resource_group().to_owned();
     let select = || {
         tidb_metrics::server::QUERY_DURATION_HISTOGRAM
@@ -4001,7 +4640,8 @@ fn execute_internal_runs_restricted_on_a_user_session() {
     );
     assert!(!tk.vars.restricted_sql);
     let before = select();
-    crate::domain::cluster_session_node::execute_internal_under(&mut tk, &context, "select 1").unwrap();
+    crate::domain::cluster_session_node::execute_internal_under(&mut tk, &context, "select 1")
+        .unwrap();
     assert_eq!(select(), before);
     assert!(!tk.vars.restricted_sql);
     rows(&mut tk, "select 1");
@@ -4060,9 +4700,13 @@ fn statements_summary_coarse_time_range_is_conservative() {
     for (bound, info) in [
         ("2024-11-03 01:30:00", ""),
         ("2024-03-10 02:30:00", ""),
-        ("2024-11-03 03:30:00", "start_time: 2024-11-03 03:30:00.000000, end_time: 2024-11-03 03:30:00.000000"),
+        (
+            "2024-11-03 03:30:00",
+            "start_time: 2024-11-03 03:30:00.000000, end_time: 2024-11-03 03:30:00.000000",
+        ),
     ] {
-        let sql = format!("{history}summary_begin_time <= '{bound}' and summary_end_time >= '{bound}'");
+        let sql =
+            format!("{history}summary_begin_time <= '{bound}' and summary_end_time >= '{bound}'");
         assert_eq!(scan(&mut session, &sql), info, "{bound}");
     }
 
@@ -4074,9 +4718,13 @@ fn statements_summary_coarse_time_range_is_conservative() {
     rows(&mut session, "execute stmt using @end, @begin");
     let plan = displayed(rows(&mut session, &format!("explain for connection {id}")));
     // EXPLAIN FOR CONNECTION renders the analyze columns.
-    let scan_row = plan.iter().find(|row| row[0].contains("MemTableScan")).unwrap_or_else(|| panic!("{plan:?}"));
+    let scan_row = plan
+        .iter()
+        .find(|row| row[0].contains("MemTableScan"))
+        .unwrap_or_else(|| panic!("{plan:?}"));
     assert!(
-        scan_row.iter().any(|cell| cell == "start_time: 2020-01-01 00:00:00.000000, end_time: 2020-01-02 00:00:00.000000"),
+        scan_row.iter().any(|cell| cell
+            == "start_time: 2020-01-01 00:00:00.000000, end_time: 2020-01-02 00:00:00.000000"),
         "{scan_row:?}"
     );
 }
@@ -4090,7 +4738,10 @@ fn statements_summary_coarse_time_range_is_conservative() {
 fn test_ordering_idx_selectivity_ratio_for_semi_merge_join() {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut tk = stack.factory.open_session(session_context(7930)).expect("session opens");
+    let mut tk = stack
+        .factory
+        .open_session(session_context(7930))
+        .expect("session opens");
     for sql in [
         "use test",
         "drop table if exists t, s",
@@ -4107,7 +4758,10 @@ fn test_ordering_idx_selectivity_ratio_for_semi_merge_join() {
     rows(&mut tk, "analyze table t, s");
 
     let mut plan_cost = |query: &str, ratio: &str| -> f64 {
-        rows(&mut tk, &format!("set @@session.tidb_opt_ordering_index_selectivity_ratio = {ratio}"));
+        rows(
+            &mut tk,
+            &format!("set @@session.tidb_opt_ordering_index_selectivity_ratio = {ratio}"),
+        );
         let plan = displayed(rows(&mut tk, query));
         assert!(
             plan.iter().any(|row| row[0].contains("MergeJoin")),
@@ -4119,7 +4773,10 @@ fn test_ordering_idx_selectivity_ratio_for_semi_merge_join() {
         let cost_disabled = plan_cost(query, "-1");
         assert_eq!(cost_disabled, plan_cost(query, "0"), "{query}");
         let cost_half = plan_cost(query, "0.5");
-        assert!(cost_disabled < cost_half, "{query}: {cost_disabled} < {cost_half}");
+        assert!(
+            cost_disabled < cost_half,
+            "{query}: {cost_disabled} < {cost_half}"
+        );
         let cost_full = plan_cost(query, "1");
         assert!(cost_half < cost_full, "{query}: {cost_half} < {cost_full}");
     };
@@ -4135,7 +4792,10 @@ fn test_ordering_idx_selectivity_ratio_for_semi_merge_join() {
         "explain format=verbose select /*+ merge_join(t, s@sel_2) */ 1 from t where t.state = 'cancelled' \
          and exists (select 1 from s where s.t_id = t.id) limit 1",
     );
-    rows(&mut tk, "set @@session.tidb_opt_ordering_index_selectivity_ratio = 0.5");
+    rows(
+        &mut tk,
+        "set @@session.tidb_opt_ordering_index_selectivity_ratio = 0.5",
+    );
     assert_eq!(
         displayed(rows(
             &mut tk,
@@ -4147,12 +4807,18 @@ fn test_ordering_idx_selectivity_ratio_for_semi_merge_join() {
     // Once the ratio is large enough for this table size, the anti-semi
     // merge join is no longer the cheapest plan; the index join probing
     // uk_t_id wins.
-    rows(&mut tk, "set @@session.tidb_opt_ordering_index_selectivity_ratio = 0.1");
+    rows(
+        &mut tk,
+        "set @@session.tidb_opt_ordering_index_selectivity_ratio = 0.1",
+    );
     let plan = displayed(rows(
         &mut tk,
         "explain select 1 from t where t.state = 'pending' and not exists (select 1 from s where s.t_id = t.id) limit 1",
     ));
-    assert!(plan.iter().any(|row| row[0].contains("IndexJoin")), "{plan:?}");
+    assert!(
+        plan.iter().any(|row| row[0].contains("IndexJoin")),
+        "{plan:?}"
+    );
 }
 
 /// Go `planner_issue_test.go` "merge-join-order-with-constant-leading-key"
@@ -4162,7 +4828,10 @@ fn test_ordering_idx_selectivity_ratio_for_semi_merge_join() {
 #[test]
 fn test_merge_join_order_with_constant_leading_key() {
     let (stack, _users) = cop_backed_stack();
-    let mut tk = stack.factory.open_session(session_context(7931)).expect("session opens");
+    let mut tk = stack
+        .factory
+        .open_session(session_context(7931))
+        .expect("session opens");
     for sql in [
         "use test",
         "create table t1(a int not null, b int not null, c int, primary key(a, b))",
@@ -4199,7 +4868,10 @@ fn test_merge_join_order_with_constant_leading_key() {
 fn test_lateral_join_cardinality() {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut tk = stack.factory.open_session(session_context(7932)).expect("session opens");
+    let mut tk = stack
+        .factory
+        .open_session(session_context(7932))
+        .expect("session opens");
     let inner: Vec<String> = (0..30)
         .flat_map(|group| (0..50).map(move |i| format!("({group},{})", group * 1000 + i)))
         .collect();
@@ -4207,7 +4879,8 @@ fn test_lateral_join_cardinality() {
     let outer: Vec<String> = (0..600).map(|i| format!("({i},{})", i % 30)).collect();
     for sql in [
         "use test".to_owned(),
-        "create table tl_inner (k1 int not null, k2 int not null, primary key (k1, k2) clustered)".to_owned(),
+        "create table tl_inner (k1 int not null, k2 int not null, primary key (k1, k2) clustered)"
+            .to_owned(),
         "create table tl_outer (id int primary key, k1 int not null, key ik (k1))".to_owned(),
         format!("insert into tl_inner values {}", inner.join(",")),
         format!("insert into tl_outer values {}", outer.join(",")),
@@ -4219,7 +4892,10 @@ fn test_lateral_join_cardinality() {
     rows(&mut tk, "analyze table tl_outer all columns");
     let mut apply_row_counts = |sql: &str| -> (f64, f64) {
         let plan = displayed(rows(&mut tk, &format!("explain analyze {sql}")));
-        let row = plan.iter().find(|row| row[0].contains("Apply")).unwrap_or_else(|| panic!("no Apply in plan: {sql}: {plan:?}"));
+        let row = plan
+            .iter()
+            .find(|row| row[0].contains("Apply"))
+            .unwrap_or_else(|| panic!("no Apply in plan: {sql}: {plan:?}"));
         (row[1].parse().unwrap(), row[2].parse().unwrap())
     };
     for (sql, rows_per_outer, what) in [
@@ -4255,7 +4931,10 @@ fn test_lateral_join_cardinality() {
 fn test_clustered_primary_key_statistics_estimate_the_table_rows() {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    let mut tk = stack.factory.open_session(session_context(7933)).expect("session opens");
+    let mut tk = stack
+        .factory
+        .open_session(session_context(7933))
+        .expect("session opens");
     for sql in [
         "use test",
         "create table ct1 (a int, pk varchar(10), primary key(pk) clustered)",
@@ -4264,13 +4943,29 @@ fn test_clustered_primary_key_statistics_estimate_the_table_rows() {
         rows(&mut tk, sql);
     }
     tk.commit_wait_group().wait();
-    rows(&mut tk, "analyze table ct1 all columns with 2 topn, 3 buckets");
+    rows(
+        &mut tk,
+        "analyze table ct1 all columns with 2 topn, 3 buckets",
+    );
     for (sql, est) in [
-        ("explain format = 'brief' select * from ct1 where pk>='1' and pk <='4'", "3.00"),
-        ("explain format = 'brief' select * from ct1 where pk>='4' and pk <='6'", "3.00"),
-        ("explain format = 'brief' select * from ct1 where pk>='6' and pk <='8'", "4.00"),
+        (
+            "explain format = 'brief' select * from ct1 where pk>='1' and pk <='4'",
+            "3.00",
+        ),
+        (
+            "explain format = 'brief' select * from ct1 where pk>='4' and pk <='6'",
+            "3.00",
+        ),
+        (
+            "explain format = 'brief' select * from ct1 where pk>='6' and pk <='8'",
+            "4.00",
+        ),
     ] {
         let plan = displayed(rows(&mut tk, sql));
-        assert_eq!((plan[0][0].as_str(), plan[0][1].as_str()), ("TableReader", est), "{sql}: {plan:?}");
+        assert_eq!(
+            (plan[0][0].as_str(), plan[0][1].as_str()),
+            ("TableReader", est),
+            "{sql}: {plan:?}"
+        );
     }
 }

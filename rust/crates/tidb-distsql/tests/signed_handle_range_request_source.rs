@@ -16,9 +16,9 @@
 //! `pkg/distsql/request_builder.go` and `request_builder_test.go`.
 
 use tidb_codec::encode_int;
-use tidb_tablecodec::table_key::encode_row_key;
 use tidb_distsql::{signed_handle_ranges_to_kv_ranges, KvRequestBuildError, SignedHandleRange};
 use tidb_kv::Key;
+use tidb_tablecodec::table_key::encode_row_key;
 
 fn row_key(table_id: i64, value: i64, prefix_next: bool) -> Vec<u8> {
     let mut encoded = Vec::new();

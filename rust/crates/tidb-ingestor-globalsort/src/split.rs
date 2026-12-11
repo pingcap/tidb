@@ -33,7 +33,11 @@ fn exhausted_less(a: &ExhaustedHeapElem, b: &ExhaustedHeapElem) -> bool {
 /// Go `CalRangeSize`: the size and keys of a range job, from the memory per
 /// core and the region split size and keys.
 #[must_use]
-pub fn cal_range_size(mem_per_core: i64, region_split_size: i64, region_split_keys: i64) -> (i64, i64) {
+pub fn cal_range_size(
+    mem_per_core: i64,
+    region_split_size: i64,
+    region_split_keys: i64,
+) -> (i64, i64) {
     let ss = (mem_per_core as f64 / WRITE_STEP_MEM_SHARE_COUNT) as i64;
     let range_size = if ss < region_split_size {
         let range_cnt = (region_split_size as f64 / ss as f64).ceil() as i64;
@@ -121,7 +125,8 @@ impl RangeSplitter {
                 int_field("regionSplitKeyCnt", region_split_key_cnt),
             ],
         );
-        let prop_iter = MergePropIter::new(ctx, &mut multi_file_stat, external_storage).map_err(crate::sst)?;
+        let prop_iter =
+            MergePropIter::new(ctx, &mut multi_file_stat, external_storage).map_err(crate::sst)?;
         Ok(Self {
             ranges_group_size,
             ranges_group_keys: ranges_group_key_cnt,
@@ -156,7 +161,10 @@ impl RangeSplitter {
     /// A stat file failed to close.
     pub fn close(&mut self) -> Result<()> {
         if let Err(e) = self.prop_iter.close() {
-            tidb_log::error("close range splitter error", &[str_field("error", &e.to_string())]);
+            tidb_log::error(
+                "close range splitter error",
+                &[str_field("error", &e.to_string())],
+            );
             return Err(crate::sst(e));
         }
         tidb_log::info("close range splitter", &[]);
@@ -188,7 +196,10 @@ impl RangeSplitter {
 
             // The last property was the last of its file.
             if self.prop_iter.get_base_iter_close_reader_flag() {
-                let last = self.last_range_property.as_ref().expect("a property before a closed reader");
+                let last = self
+                    .last_range_property
+                    .as_ref()
+                    .expect("a property before a closed reader");
                 go_heap_push(
                     &mut self.will_exhaust_heap,
                     ExhaustedHeapElem {
@@ -202,14 +213,19 @@ impl RangeSplitter {
             let (idx, idx2) = self.prop_iter.reader_index();
             let file_pair = &self.multi_file_stat[idx].filenames[idx2];
             let (data_file_path, stat_file_path) = (file_pair[0].clone(), file_pair[1].clone());
-            self.active_data_files.insert(data_file_path.clone(), (idx, idx2));
-            self.active_stat_files.insert(stat_file_path.clone(), (idx, idx2));
+            self.active_data_files
+                .insert(data_file_path.clone(), (idx, idx2));
+            self.active_stat_files
+                .insert(stat_file_path.clone(), (idx, idx2));
             self.last_data_file = data_file_path;
             self.last_stat_file = stat_file_path;
             self.last_range_property = Some(prop.clone());
 
-            while !self.will_exhaust_heap.is_empty() && self.will_exhaust_heap[0].key < prop.first_key {
-                let e = go_heap::pop(&mut self.will_exhaust_heap, &mut exhausted_less).expect("non-empty heap");
+            while !self.will_exhaust_heap.is_empty()
+                && self.will_exhaust_heap[0].key < prop.first_key
+            {
+                let e = go_heap::pop(&mut self.will_exhaust_heap, &mut exhausted_less)
+                    .expect("non-empty heap");
                 exhausted_data_files.push(e.data_file);
                 exhausted_stat_files.push(e.stat_file);
             }
@@ -238,8 +254,11 @@ impl RangeSplitter {
                 self.record_region_split_after_next_prop = false;
             }
 
-            let range_mem_size = self.cur_range_job_size + self.cur_range_job_key_cnt * SIZE_OF_SLICE * 2;
-            if range_mem_size >= self.range_job_size || self.cur_range_job_key_cnt >= self.range_job_key_cnt {
+            let range_mem_size =
+                self.cur_range_job_size + self.cur_range_job_key_cnt * SIZE_OF_SLICE * 2;
+            if range_mem_size >= self.range_job_size
+                || self.cur_range_job_key_cnt >= self.range_job_key_cnt
+            {
                 self.cur_range_job_size = 0;
                 self.cur_range_job_key_cnt = 0;
                 self.record_range_job_after_next_prop = true;
@@ -251,7 +270,9 @@ impl RangeSplitter {
                 self.cur_region_split_key_cnt = 0;
                 self.record_region_split_after_next_prop = true;
             }
-            if self.cur_group_size >= self.ranges_group_size || self.cur_group_key_cnt >= self.ranges_group_keys {
+            if self.cur_group_size >= self.ranges_group_size
+                || self.cur_group_key_cnt >= self.ranges_group_keys
+            {
                 (ret_data_files, ret_stat_files) = self.clone_active_files();
                 self.cur_group_size = 0;
                 self.cur_group_key_cnt = 0;
@@ -280,7 +301,10 @@ impl RangeSplitter {
             v.sort_by_key(|(_, idx)| **idx);
             v.into_iter().map(|(p, _)| p.clone()).collect::<Vec<_>>()
         };
-        (sorted(&self.active_data_files), sorted(&self.active_stat_files))
+        (
+            sorted(&self.active_data_files),
+            sorted(&self.active_stat_files),
+        )
     }
 }
 

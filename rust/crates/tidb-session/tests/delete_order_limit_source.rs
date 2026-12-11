@@ -20,5 +20,8 @@ fn delete_honors_order_and_limit() {
         .run("delete from t order by v desc limit 2")
         .unwrap();
 
-    assert_eq!(rows(&mut session, "select id from t order by id"), "Int(1);Int(2)");
+    assert_eq!(
+        rows(&mut session, "select id from t order by id"),
+        "Int(1);Int(2)"
+    );
 }

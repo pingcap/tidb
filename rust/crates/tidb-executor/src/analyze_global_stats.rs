@@ -22,6 +22,7 @@ use std::time::Duration;
 use chrono::TimeZone;
 use tidb_datatype::SessionTimeZone;
 use tidb_model::table_info::TableInfo;
+use tidb_planner::plan_builder::analyze::{Analyze, AnalyzeOptionType, AnalyzeOpts};
 use tidb_sqlkiller::SqlKiller;
 use tidb_stats_handle_globalstats::global_stats::{
     merge_partition_stats_2_global_stats_by_table_id, write_global_stats_to_storage, GlobalStats,
@@ -29,10 +30,11 @@ use tidb_stats_handle_globalstats::global_stats::{
 };
 use tidb_stats_handle_globalstats::GlobalStatsMergeError;
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
-use tidb_planner::plan_builder::analyze::{Analyze, AnalyzeOptionType, AnalyzeOpts};
 
 use crate::analyze::AnalyzeStatement;
-use crate::real_tikv_analyze::{AnalyzeJobKind, AnalyzeJobLifecycle, AnalyzeJobSpec, ClusterAnalyzeError};
+use crate::real_tikv_analyze::{
+    AnalyzeJobKind, AnalyzeJobLifecycle, AnalyzeJobSpec, ClusterAnalyzeError,
+};
 
 /// Go `(*AnalyzeExec).handleGlobalStats`: one merge job per key of the
 /// `globalStatsMap`, keyed `(tableID, indexID)` with `-1` for the columns. A
@@ -54,12 +56,19 @@ pub(crate) fn handle_global_stats(
             .col_tasks
             .iter()
             .map(|task| (&task.tbl_info, &task.analyze_info))
-            .chain(plan.idx_tasks.iter().map(|task| (&task.tbl_info, &task.analyze_info)))
+            .chain(
+                plan.idx_tasks
+                    .iter()
+                    .map(|task| (&task.tbl_info, &task.analyze_info)),
+            )
             .find(|(tbl_info, _)| tbl_info.read().id == table_id)
         else {
             tidb_logutil::bg_logger().warn(
                 "cannot find the partitioned table, skip merging global stats",
-                &[tidb_log::Field::new("tableID", tidb_log::Value::I64(table_id))],
+                &[tidb_log::Field::new(
+                    "tableID",
+                    tidb_log::Value::I64(table_id),
+                )],
             );
             continue;
         };
@@ -73,7 +82,15 @@ pub(crate) fn handle_global_stats(
             .options_map
             .get(&table_id)
             .map_or(&plan.opts, |options| &options.filled_opts);
-        let merged = merge_and_write(stats_pool, &table, info, global_opts, vars, stats_lease, killer);
+        let merged = merge_and_write(
+            stats_pool,
+            &table,
+            info,
+            global_opts,
+            vars,
+            stats_lease,
+            killer,
+        );
         if let Err(error) = &merged {
             tidb_logutil::bg_logger().warn(
                 "merge global stats failed",
@@ -101,7 +118,11 @@ pub(crate) fn handle_global_stats(
 }
 
 /// Go `newAnalyzeHandleGlobalStatsJob`.
-fn new_analyze_handle_global_stats_job(table: &TableInfo, db_name: &str, index_id: i64) -> AnalyzeJobSpec {
+fn new_analyze_handle_global_stats_job(
+    table: &TableInfo,
+    db_name: &str,
+    index_id: i64,
+) -> AnalyzeJobSpec {
     let table_name = table.name.original();
     let job_info = if index_id == -1 {
         format!("merge global stats for {db_name}.{table_name} columns")
@@ -136,15 +157,27 @@ fn merge_and_write(
     killer: &SqlKiller,
 ) -> Result<(), ClusterAnalyzeError> {
     let global_stats = match &vars.eval_context.session_zone() {
-        SessionTimeZone::Local => merge(Some(&chrono::Local), stats_pool, table, info, opts, vars, killer),
-        SessionTimeZone::Named(zone) => merge(Some(zone), stats_pool, table, info, opts, vars, killer),
+        SessionTimeZone::Local => merge(
+            Some(&chrono::Local),
+            stats_pool,
+            table,
+            info,
+            opts,
+            vars,
+            killer,
+        ),
+        SessionTimeZone::Named(zone) => {
+            merge(Some(zone), stats_pool, table, info, opts, vars, killer)
+        }
         SessionTimeZone::Fixed { offset_secs, .. } => {
-            let zone = chrono::FixedOffset::east_opt(*offset_secs)
-                .ok_or_else(|| ClusterAnalyzeError::Other("invalid session timezone offset".to_owned()))?;
+            let zone = chrono::FixedOffset::east_opt(*offset_secs).ok_or_else(|| {
+                ClusterAnalyzeError::Other("invalid session timezone offset".to_owned())
+            })?;
             merge(Some(&zone), stats_pool, table, info, opts, vars, killer)
         }
     }?;
-    write_global_stats_to_storage(stats_pool, stats_lease, &global_stats, info, table.id).map_err(ClusterAnalyzeError::Sql)
+    write_global_stats_to_storage(stats_pool, stats_lease, &global_stats, info, table.id)
+        .map_err(ClusterAnalyzeError::Sql)
 }
 
 /// The merge under the statement's time zone, with what Go reads from the
@@ -162,17 +195,30 @@ fn merge<TZ: TimeZone + Sync + 'static>(
         skip_missing_partition_stats: vars.skip_missing_partition_stats,
         timezone,
         killer,
-        num_topn: opts.get(&AnalyzeOptionType::NumTopN).copied().unwrap_or_default() as u32,
-        num_buckets: opts.get(&AnalyzeOptionType::NumBuckets).copied().unwrap_or_default() as usize,
+        num_topn: opts
+            .get(&AnalyzeOptionType::NumTopN)
+            .copied()
+            .unwrap_or_default() as u32,
+        num_buckets: opts
+            .get(&AnalyzeOptionType::NumBuckets)
+            .copied()
+            .unwrap_or_default() as usize,
     };
-    merge_partition_stats_2_global_stats_by_table_id(&session, stats_pool, table, info.is_index, &info.hist_ids).map_err(
-        |error| match error {
-            GlobalStatsError::Exec(error) => ClusterAnalyzeError::StatsRead(error),
-            GlobalStatsError::Sql(error) => ClusterAnalyzeError::Sql(error),
-            GlobalStatsError::Mysql(error) => ClusterAnalyzeError::Mysql(error),
-            GlobalStatsError::Merge(GlobalStatsMergeError::Killed(error)) => ClusterAnalyzeError::Killed(error),
-            GlobalStatsError::Merge(error) => ClusterAnalyzeError::Other(error.to_string()),
-            GlobalStatsError::Other(detail) => ClusterAnalyzeError::Other(detail),
-        },
+    merge_partition_stats_2_global_stats_by_table_id(
+        &session,
+        stats_pool,
+        table,
+        info.is_index,
+        &info.hist_ids,
     )
+    .map_err(|error| match error {
+        GlobalStatsError::Exec(error) => ClusterAnalyzeError::StatsRead(error),
+        GlobalStatsError::Sql(error) => ClusterAnalyzeError::Sql(error),
+        GlobalStatsError::Mysql(error) => ClusterAnalyzeError::Mysql(error),
+        GlobalStatsError::Merge(GlobalStatsMergeError::Killed(error)) => {
+            ClusterAnalyzeError::Killed(error)
+        }
+        GlobalStatsError::Merge(error) => ClusterAnalyzeError::Other(error.to_string()),
+        GlobalStatsError::Other(detail) => ClusterAnalyzeError::Other(detail),
+    })
 }

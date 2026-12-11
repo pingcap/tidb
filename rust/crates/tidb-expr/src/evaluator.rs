@@ -489,7 +489,6 @@ fn apply_input_selection(input: &Chunk, selected: &mut [bool]) {
     }
 }
 
-
 /// Convenience form matching Go `VectorizedFilter` when the caller does not
 /// need the per-row NULL mask.
 pub fn vectorized_filter<C: Columns>(
@@ -1188,7 +1187,6 @@ mod tests {
         }
     }
 
-
     /// Go `SessionVars.SetUserVarVal` over a test's variable map.
     #[derive(Clone, Default)]
     struct VarMap(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Datum>>>);
@@ -1211,10 +1209,14 @@ mod tests {
         }
 
         /// Go `sessionexpr`'s session-vars provider over the map.
-        fn provider(&self, key: tidb_exprctx::OptionalEvalPropKey) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
+        fn provider(
+            &self,
+            key: tidb_exprctx::OptionalEvalPropKey,
+        ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
             (key == tidb_exprctx::OptionalEvalPropKey::SessionVars).then(|| {
-                std::sync::Arc::new(tidb_expropt::new_session_vars_provider(std::sync::Arc::new(self.clone())))
-                    as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
+                std::sync::Arc::new(tidb_expropt::new_session_vars_provider(
+                    std::sync::Arc::new(self.clone()),
+                )) as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
             })
         }
     }

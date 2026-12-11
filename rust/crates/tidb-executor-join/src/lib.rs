@@ -35,18 +35,18 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod merge_join_plan;
+pub mod base_join_probe;
+pub mod concurrent_entry_map;
 pub mod hash_join;
+pub mod hash_table_v2;
 pub mod index_lookup;
 pub mod join;
-pub mod base_join_probe;
-pub mod joiner;
-pub mod row_table_builder;
-pub mod hash_table_v2;
 pub mod join_row_table;
-pub mod join_table_meta;
 pub mod join_stats;
-pub mod concurrent_entry_map;
+pub mod join_table_meta;
+pub mod joiner;
+pub mod merge_join_plan;
+pub mod row_table_builder;
 pub mod tagged_ptr;
 
 use std::sync::Arc;
@@ -442,7 +442,8 @@ pub struct HashJoinCtxV2 {
     pub stats: Option<stats::SharedHashJoinRuntimeStatsV2>,
     /// Each probe worker's `joinRowCounter` (Go `ProbeWorkers[i].JoinProbe`),
     /// kept across probe rounds; present while runtime stats are collected.
-    pub joined_rows: Option<Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>>,
+    pub joined_rows:
+        Option<Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>>,
     /// Go `HashJoinV2Exec.hashStateStats`, which each build round adds to
     /// (`fetchAndBuildHashTable`); present while runtime stats are collected.
     pub hash_state_stats: Option<Arc<tidb_execdetails::runtime_stats::HashStateRuntimeStats>>,
@@ -1612,33 +1613,46 @@ fn collect_inner_join_candidates(
 /// Go `issue59377Intest`.
 pub(crate) fn issue59377_intest() -> Result<(), tidb_driver_error::ExecError> {
     let mut err = Ok(());
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/Issue59377", |_| {
-        err = Err(tidb_driver_error::ExecError::internal("Random failpoint error is triggered"));
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/executor/join/Issue59377",
+        |_| {
+            err = Err(tidb_driver_error::ExecError::internal(
+                "Random failpoint error is triggered",
+            ));
+        },
+    );
     err
 }
 
 /// Go `triggerIntest`.
 pub(crate) fn trigger_intest(err_probability: i32) -> Result<(), tidb_driver_error::ExecError> {
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/slowWorkers", |value| {
-        if value.bool() {
-            let num = tidb_go_rand::int31n(100_000);
-            if num < 2 {
-                std::thread::sleep(std::time::Duration::from_millis(num as u64));
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/executor/join/slowWorkers",
+        |value| {
+            if value.bool() {
+                let num = tidb_go_rand::int31n(100_000);
+                if num < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(num as u64));
+                }
             }
-        }
-    });
+        },
+    );
 
     let mut err = Ok(());
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/panicOrError", |value| {
-        if value.bool() {
-            let num = tidb_go_rand::int31n(100_000);
-            if num < err_probability / 2 {
-                panic!("Random failpoint panic");
-            } else if num < err_probability {
-                err = Err(tidb_driver_error::ExecError::internal("Random failpoint error is triggered"));
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/executor/join/panicOrError",
+        |value| {
+            if value.bool() {
+                let num = tidb_go_rand::int31n(100_000);
+                if num < err_probability / 2 {
+                    panic!("Random failpoint panic");
+                } else if num < err_probability {
+                    err = Err(tidb_driver_error::ExecError::internal(
+                        "Random failpoint error is triggered",
+                    ));
+                }
             }
-        }
-    });
+        },
+    );
     err
 }

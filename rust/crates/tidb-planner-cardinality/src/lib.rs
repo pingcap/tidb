@@ -18,8 +18,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod selectivity_greedy;
 pub mod ranger_stats_bridge;
+pub mod selectivity_greedy;
 
 pub mod cross_estimation;
 pub mod derive_stats;
@@ -114,5 +114,6 @@ pub fn apply_exponential_backoff(sorted_values: &[f64], lower_bound: f64, upper_
 
 /// A read guard on one statistics object Go's `HistColl` shares by pointer.
 pub(crate) fn read<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

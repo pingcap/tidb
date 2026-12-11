@@ -65,7 +65,10 @@ pub(super) fn build_multi_schema_job(
     for spec in specs {
         names.fill(&spec)?;
         sub_ops.push((spec.job.type_, spec.args.clone()));
-        append_involving_schema_info(&mut sub_involving, spec.job.involving_schema_info.snapshot());
+        append_involving_schema_info(
+            &mut sub_involving,
+            spec.job.involving_schema_info.snapshot(),
+        );
         if let JobArgsValue::AddForeignKey(Some(args)) = &spec.args {
             if let Some(fk) = &args.read().fk_info {
                 let fk = fk.read();
@@ -97,7 +100,13 @@ pub(super) fn build_multi_schema_job(
     }
     names.check(&stored)?;
     // Go `checkMultiSchemaInfo`'s `checkOperateBaseTableDependentMViewMinMaxIndexConstraints`.
-    check_operate_base_table_dependent_mview_min_max_index_constraints(catalog, job_context, schema, &stored, &sub_ops)?;
+    check_operate_base_table_dependent_mview_min_max_index_constraints(
+        catalog,
+        job_context,
+        schema,
+        &stored,
+        &sub_ops,
+    )?;
     merge_add_index(&mut sub_jobs);
     let set_reorg_param = sub_jobs.iter().any(|sub| {
         matches!(
@@ -113,9 +122,12 @@ pub(super) fn build_multi_schema_job(
             ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY
         ) || (sub.type_ == ActionType::ACTION_MODIFY_COLUMN && sub.need_reorg)
     });
-    let validate_dist_task_at_submit = sub_jobs
-        .iter()
-        .any(|sub| matches!(sub.type_, ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY));
+    let validate_dist_task_at_submit = sub_jobs.iter().any(|sub| {
+        matches!(
+            sub.type_,
+            ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY
+        )
+    });
     info.sub_jobs = GoSharedPointerSlice::from_handles(
         sub_jobs.into_iter().map(GoShared::new).map(Some).collect(),
     );
@@ -131,7 +143,11 @@ pub(super) fn build_multi_schema_job(
     append_involving_schema_info(&mut involving, sub_involving.clone());
     append_involving_schema_info(
         &mut involving,
-        super::materialized_view::materialized_view_log_base_involving_schema_info(catalog, &schema.go_to_lower(), &stored),
+        super::materialized_view::materialized_view_log_base_involving_schema_info(
+            catalog,
+            &schema.go_to_lower(),
+            &stored,
+        ),
     );
     append_involving_schema_info(&mut involving, foreign_key_refs);
     if !involving.is_empty() {
@@ -374,11 +390,17 @@ fn build_effective_base_table_info_for_mview_min_max_index_constraints(
 ) -> TableInfo {
     let mut effective = base.clone_like_go();
     let find = |effective: &TableInfo, name: &str| {
-        effective.indices.iter_deref().find(|index| index.read().name.lowercase() == name.go_to_lower())
+        effective
+            .indices
+            .iter_deref()
+            .find(|index| index.read().name.lowercase() == name.go_to_lower())
     };
     for (action, args) in sub_ops {
         match (*action, args) {
-            (ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY, JobArgsValue::ModifyIndex(Some(args))) => {
+            (
+                ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY,
+                JobArgsValue::ModifyIndex(Some(args)),
+            ) => {
                 for arg in args.read().index_args.iter_deref() {
                     let arg = arg.read();
                     let mut index = IndexInfo {
@@ -422,7 +444,10 @@ fn build_effective_base_table_info_for_mview_min_max_index_constraints(
                     }
                 }
             }
-            (ActionType::ACTION_DROP_INDEX | ActionType::ACTION_DROP_PRIMARY_KEY, JobArgsValue::ModifyIndex(Some(args))) => {
+            (
+                ActionType::ACTION_DROP_INDEX | ActionType::ACTION_DROP_PRIMARY_KEY,
+                JobArgsValue::ModifyIndex(Some(args)),
+            ) => {
                 for arg in args.read().index_args.iter_deref() {
                     let name = arg.read().index_name.lowercase().to_owned();
                     let kept: Vec<IndexInfo> = effective
@@ -439,7 +464,8 @@ fn build_effective_base_table_info_for_mview_min_max_index_constraints(
             }
             (ActionType::ACTION_RENAME_INDEX, JobArgsValue::ModifyIndex(Some(args))) => {
                 let args = args.read();
-                let (Some(from), Some(to)) = (args.index_args.get(0), args.index_args.get(1)) else {
+                let (Some(from), Some(to)) = (args.index_args.get(0), args.index_args.get(1))
+                else {
                     continue;
                 };
                 let (from, to) = (from.read().index_name.clone(), to.read().index_name.clone());
@@ -447,7 +473,10 @@ fn build_effective_base_table_info_for_mview_min_max_index_constraints(
                     index.write().name = to;
                 }
             }
-            (ActionType::ACTION_ALTER_INDEX_VISIBILITY, JobArgsValue::AlterIndexVisibility(Some(args))) => {
+            (
+                ActionType::ACTION_ALTER_INDEX_VISIBILITY,
+                JobArgsValue::AlterIndexVisibility(Some(args)),
+            ) => {
                 let args = args.read();
                 if let Some(index) = find(&effective, args.index_name.get().original()) {
                     index.write().invisible = args.invisible.get();
@@ -467,20 +496,26 @@ fn check_operate_base_table_dependent_mview_min_max_index_constraints(
     base: &TableInfo,
     sub_ops: &[(ActionType, JobArgsValue)],
 ) -> Result<(), DdlPlanError> {
-    if base.materialized_view_base.as_ref().is_none_or(|info| info.read().mview_ids.is_empty()) {
+    if base
+        .materialized_view_base
+        .as_ref()
+        .is_none_or(|info| info.read().mview_ids.is_empty())
+    {
         return Ok(());
     }
     let destructive = sub_ops.iter().any(|(action, args)| match (*action, args) {
         (ActionType::ACTION_DROP_INDEX | ActionType::ACTION_DROP_PRIMARY_KEY, _) => true,
-        (ActionType::ACTION_ALTER_INDEX_VISIBILITY, JobArgsValue::AlterIndexVisibility(Some(args))) => {
-            args.read().invisible.get()
-        }
+        (
+            ActionType::ACTION_ALTER_INDEX_VISIBILITY,
+            JobArgsValue::AlterIndexVisibility(Some(args)),
+        ) => args.read().invisible.get(),
         _ => false,
     });
     if !destructive {
         return Ok(());
     }
-    let effective = build_effective_base_table_info_for_mview_min_max_index_constraints(base, sub_ops);
+    let effective =
+        build_effective_base_table_info_for_mview_min_max_index_constraints(base, sub_ops);
     let check = |index_name: &str, op: &str| {
         crate::worker::executor_mview::check_base_table_dependent_mview_min_max_index_constraints_with_effective_table(
             Some(job_context),
@@ -496,12 +531,18 @@ fn check_operate_base_table_dependent_mview_min_max_index_constraints(
     };
     for (action, args) in sub_ops {
         match (*action, args) {
-            (ActionType::ACTION_DROP_INDEX | ActionType::ACTION_DROP_PRIMARY_KEY, JobArgsValue::ModifyIndex(Some(args))) => {
+            (
+                ActionType::ACTION_DROP_INDEX | ActionType::ACTION_DROP_PRIMARY_KEY,
+                JobArgsValue::ModifyIndex(Some(args)),
+            ) => {
                 for arg in args.read().index_args.iter_deref() {
                     check(arg.read().index_name.original(), "DROP INDEX")?;
                 }
             }
-            (ActionType::ACTION_ALTER_INDEX_VISIBILITY, JobArgsValue::AlterIndexVisibility(Some(args))) => {
+            (
+                ActionType::ACTION_ALTER_INDEX_VISIBILITY,
+                JobArgsValue::AlterIndexVisibility(Some(args)),
+            ) => {
                 let args = args.read();
                 if args.invisible.get() {
                     check(args.index_name.get().original(), "ALTER INDEX INVISIBLE")?;
@@ -608,17 +649,33 @@ fn run_sub_job_step(
     // step's panic is the step's result, not counted on the job.
     // Go `runOneJobStep` (741a24acaf2): the step's outcome starts empty and
     // is captured into its result; the parent's outcome is restored.
-    let prev_outcome =
-        txn.session().step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    let prev_outcome = txn
+        .session()
+        .step_ctx
+        .step_outcome
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     let planned = super::recover_ddl_action(|| {
         run_sub_job_step_body(txn, catalog, &mut proxy, seq, start_ts, outcomes, worker)
     });
     let outcome = std::mem::replace(
-        &mut *txn.session().step_ctx.step_outcome.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+        &mut *txn
+            .session()
+            .step_ctx
+            .step_outcome
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         prev_outcome,
     );
     match planned {
-        Ok((step, run_error)) => SubJobStep { proxy, step, run_error, panicked: false, outcome },
+        Ok((step, run_error)) => SubJobStep {
+            proxy,
+            step,
+            run_error,
+            panicked: false,
+            outcome,
+        },
         Err(()) => SubJobStep {
             proxy,
             step: job_control_step_for(ddl_job_id),
@@ -805,7 +862,9 @@ fn resolve_panicked_sub_job_err(
         .iter()
         .flatten()
         .next()
-        .map_or(default_err, |error| DdlPlanError::from(error.read().clone()))
+        .map_or(default_err, |error| {
+            DdlPlanError::from(error.read().clone())
+        })
 }
 
 /// Go `jobCtx.stepOutcome = outcome`.
@@ -826,11 +885,14 @@ fn preserve_retryable_sub_job_progress(
     post_sub: &SubJob,
     run_job_err: Option<&DdlPlanError>,
 ) {
-    let Some(dst_sub) = restored
-        .multi_schema_info
-        .as_ref()
-        .and_then(|info| info.read().sub_jobs.handles().get(sub_idx).cloned().flatten())
-    else {
+    let Some(dst_sub) = restored.multi_schema_info.as_ref().and_then(|info| {
+        info.read()
+            .sub_jobs
+            .handles()
+            .get(sub_idx)
+            .cloned()
+            .flatten()
+    }) else {
         return;
     };
     let reorg_element_not_exist = matches!(
@@ -848,7 +910,14 @@ fn preserve_retryable_sub_job_progress(
 fn sub_jobs_of(job: &Job) -> Vec<GoShared<SubJob>> {
     job.multi_schema_info
         .as_ref()
-        .map(|info| info.read().sub_jobs.handles().into_iter().flatten().collect())
+        .map(|info| {
+            info.read()
+                .sub_jobs
+                .handles()
+                .into_iter()
+                .flatten()
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -879,45 +948,67 @@ fn discard_revertible_sub_job_failure(
         )
     } else {
         run_error.unwrap_or_else(|| {
-            DdlPlanError::from(proxy_job.error.as_ref().expect("a failed proxy job").read().clone())
+            DdlPlanError::from(
+                proxy_job
+                    .error
+                    .as_ref()
+                    .expect("a failed proxy job")
+                    .read()
+                    .clone(),
+            )
         })
     };
-    let failed_sub_err = proxy_job.error.clone().unwrap_or_else(|| GoShared::new(err.to_job_error()));
+    let failed_sub_err = proxy_job
+        .error
+        .clone()
+        .unwrap_or_else(|| GoShared::new(err.to_job_error()));
     let post_sub = sub.read().clone();
     handle_revertible_exception(job, sub_jobs, sub, Some(failed_sub_err.clone()));
     let res_err = run_error_for_delta;
     let mut outcome = super::step_savepoint::discard_step_outcome(
-            Some(err.clone()),
-            Some(Box::new(move |restored: &mut Job, _post_step: &Job| {
-                if !panicked {
-                    preserve_retryable_sub_job_progress(restored, sub_idx, prev_snapshot_ver, &post_sub, res_err.as_ref());
-                }
-                if !post_sub.is_normal() && restored.multi_schema_info.is_some() {
-                    let restored_subs = sub_jobs_of(restored);
-                    if let Some(dst_sub) = restored_subs.get(sub_idx) {
-                        let mut dst_sub = dst_sub.write();
-                        if post_sub.state == JobState::CANCELLED
-                            || (post_sub.state == JobState::ROLLINGBACK && dst_sub.schema_state != SchemaState::NONE)
-                        {
-                            // Keep Rollingback when the failed sub-job
-                            // already published non-public metadata in an
-                            // earlier step (e.g. ActionAddForeignKey in
-                            // StateWriteOnly, whose cancel handler rolls
-                            // forward instead of dropping the FK). Sub-jobs
-                            // still at StateNone fall through to Cancelling
-                            // so convertJob2RollbackJob can cancel them
-                            // directly without publishing a no-op rollback
-                            // schema version.
-                            dst_sub.state = post_sub.state;
-                        }
+        Some(err.clone()),
+        Some(Box::new(move |restored: &mut Job, _post_step: &Job| {
+            if !panicked {
+                preserve_retryable_sub_job_progress(
+                    restored,
+                    sub_idx,
+                    prev_snapshot_ver,
+                    &post_sub,
+                    res_err.as_ref(),
+                );
+            }
+            if !post_sub.is_normal() && restored.multi_schema_info.is_some() {
+                let restored_subs = sub_jobs_of(restored);
+                if let Some(dst_sub) = restored_subs.get(sub_idx) {
+                    let mut dst_sub = dst_sub.write();
+                    if post_sub.state == JobState::CANCELLED
+                        || (post_sub.state == JobState::ROLLINGBACK
+                            && dst_sub.schema_state != SchemaState::NONE)
+                    {
+                        // Keep Rollingback when the failed sub-job
+                        // already published non-public metadata in an
+                        // earlier step (e.g. ActionAddForeignKey in
+                        // StateWriteOnly, whose cancel handler rolls
+                        // forward instead of dropping the FK). Sub-jobs
+                        // still at StateNone fall through to Cancelling
+                        // so convertJob2RollbackJob can cancel them
+                        // directly without publishing a no-op rollback
+                        // schema version.
+                        dst_sub.state = post_sub.state;
                     }
-                    let mut failed = SubJob::default();
-                    failed.state = post_sub.state;
-                    let failed = GoShared::new(failed);
-                    handle_revertible_exception(restored, &restored_subs, &failed, Some(failed_sub_err));
                 }
-            })),
-        );
+                let mut failed = SubJob::default();
+                failed.state = post_sub.state;
+                let failed = GoShared::new(failed);
+                handle_revertible_exception(
+                    restored,
+                    &restored_subs,
+                    &failed,
+                    Some(failed_sub_err),
+                );
+            }
+        })),
+    );
     outcome.panicked = panicked;
     set_step_outcome(txn, outcome);
     err
@@ -959,15 +1050,7 @@ pub(super) fn on_multi_schema_change(
                     panicked,
                     ..
                 } = run_sub_job_step(
-                    txn,
-                    catalog,
-                    active,
-                    sub,
-                    seq,
-                    false,
-                    start_ts,
-                    outcomes,
-                    worker,
+                    txn, catalog, active, sub, seq, false, start_ts, outcomes, worker,
                 );
                 update_parent_job_from_proxy(&active.job, &proxy.job);
                 if panicked {
@@ -1029,17 +1112,11 @@ pub(super) fn on_multi_schema_change(
                 panicked,
                 outcome: sub_outcome,
             } = run_sub_job_step(
-                txn,
-                catalog,
-                active,
-                sub,
-                seq,
-                false,
-                start_ts,
-                outcomes,
-                worker,
+                txn, catalog, active, sub, seq, false, start_ts, outcomes, worker,
             );
-            let sub_kept_rollback = sub_outcome.as_ref().is_some_and(|outcome| !outcome.discard_writes);
+            let sub_kept_rollback = sub_outcome
+                .as_ref()
+                .is_some_and(|outcome| !outcome.discard_writes);
             update_parent_job_from_proxy(&active.job, &proxy.job);
             if step.reorg.is_some() {
                 return Ok(step);
@@ -1049,7 +1126,15 @@ pub(super) fn on_multi_schema_change(
             active.job.resume_reason = proxy.job.resume_reason.clone();
             if panicked {
                 return Err(discard_revertible_sub_job_failure(
-                    txn, &mut active.job, &sub_jobs, seq, prev_snapshot_ver, sub, &proxy.job, run_error, true,
+                    txn,
+                    &mut active.job,
+                    &sub_jobs,
+                    seq,
+                    prev_snapshot_ver,
+                    sub,
+                    &proxy.job,
+                    run_error,
+                    true,
                 ));
             }
             if promote_proxy_kv_disk_full_pause(
@@ -1058,7 +1143,10 @@ pub(super) fn on_multi_schema_change(
                 prev_sub_state,
                 &proxy.job,
             ) {
-                set_step_outcome(txn, super::step_savepoint::keep_step_outcome(ver, true, None));
+                set_step_outcome(
+                    txn,
+                    super::step_savepoint::keep_step_outcome(ver, true, None),
+                );
                 step.update_raw_args = true;
                 return Ok(step);
             }
@@ -1071,18 +1159,32 @@ pub(super) fn on_multi_schema_change(
                 && !(proxy.job.error.is_some() && sub_cancelled)
             {
                 let update_raw_args = step.update_raw_args || !sub_normal;
-                set_step_outcome(txn, super::step_savepoint::keep_step_outcome(ver, update_raw_args, None));
+                set_step_outcome(
+                    txn,
+                    super::step_savepoint::keep_step_outcome(ver, update_raw_args, None),
+                );
                 step.update_raw_args = update_raw_args;
                 return Ok(step);
             }
             if run_error.is_some() && sub_rollingback && sub_kept_rollback {
-                set_step_outcome(txn, super::step_savepoint::keep_step_outcome(ver, true, None));
+                set_step_outcome(
+                    txn,
+                    super::step_savepoint::keep_step_outcome(ver, true, None),
+                );
                 step.update_raw_args = true;
                 step.run_error = run_error;
                 return Ok(step);
             }
             return Err(discard_revertible_sub_job_failure(
-                txn, &mut active.job, &sub_jobs, seq, prev_snapshot_ver, sub, &proxy.job, run_error, false,
+                txn,
+                &mut active.job,
+                &sub_jobs,
+                seq,
+                prev_snapshot_ver,
+                sub,
+                &proxy.job,
+                run_error,
+                false,
             ));
         }
 
@@ -1091,7 +1193,8 @@ pub(super) fn on_multi_schema_change(
         let finished = super::analyze::do_analyze_without_reorg(txn, &active.job, &saved_info);
         if !finished {
             let schema_id = active.job.schema_id;
-            let write = update_version_and_table_info(txn, active, schema_id, &saved_info, true, start_ts)?;
+            let write =
+                update_version_and_table_info(txn, active, schema_id, &saved_info, true, start_ts)?;
             return Ok(action_step(write));
         }
         // "Save every sub-job, including finished no-ops, before running the
@@ -1104,7 +1207,14 @@ pub(super) fn on_multi_schema_change(
         let involving_infos = collect_affected_table_infos_from_involving(catalog, &active.job);
         let step_ctx = std::sync::Arc::clone(&txn.session().step_ctx);
         *step_ctx.multi_schema_diff.lock().unwrap() = Some(Vec::new());
-        let take_multi_schema_infos = || step_ctx.multi_schema_diff.lock().unwrap().take().unwrap_or_default();
+        let take_multi_schema_infos = || {
+            step_ctx
+                .multi_schema_diff
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_default()
+        };
         // Step every sub-job past its revertible point at once, under the
         // one schema version the first of them publishes.
         let mut merged = job_only_write(active.job.id, Vec::new());
@@ -1180,16 +1290,27 @@ pub(super) fn on_multi_schema_change(
                         sub_action_types: action_types.clone().into(),
                         ..SchemaDiff::default()
                     };
-                    super::materialized_view::set_schema_diff_for_multi_infos(&mut diff, &involving_infos);
                     super::materialized_view::set_schema_diff_for_multi_infos(
                         &mut diff,
-                        &step_ctx.multi_schema_diff.lock().unwrap().clone().unwrap_or_default(),
+                        &involving_infos,
+                    );
+                    super::materialized_view::set_schema_diff_for_multi_infos(
+                        &mut diff,
+                        &step_ctx
+                            .multi_schema_diff
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .unwrap_or_default(),
                     );
                     let meta = subs.meta();
                     if let Err(error) = meta.set_schema_diff(&diff) {
                         let error = job_meta_error(&meta, error);
                         take_multi_schema_infos();
-                        set_step_outcome(txn, super::step_savepoint::discard_step_outcome(Some(error.clone()), None));
+                        set_step_outcome(
+                            txn,
+                            super::step_savepoint::discard_step_outcome(Some(error.clone()), None),
+                        );
                         return Err(error);
                     }
                     merged.diff = diff;
@@ -1215,7 +1336,10 @@ pub(super) fn on_multi_schema_change(
                 txn.stage(&written);
                 merged.schema_version = version;
                 take_multi_schema_infos();
-                set_step_outcome(txn, super::step_savepoint::keep_step_outcome(version, true, None));
+                set_step_outcome(
+                    txn,
+                    super::step_savepoint::keep_step_outcome(version, true, None),
+                );
                 let mut step = action_step(merged);
                 step.update_raw_args = true;
                 return Ok(step);
@@ -1224,7 +1348,15 @@ pub(super) fn on_multi_schema_change(
                 take_multi_schema_infos();
                 drop(subs);
                 return Err(discard_revertible_sub_job_failure(
-                    txn, &mut active.job, &sub_jobs, seq, prev_snapshot_ver, sub, &proxy.job, run_error, panicked,
+                    txn,
+                    &mut active.job,
+                    &sub_jobs,
+                    seq,
+                    prev_snapshot_ver,
+                    sub,
+                    &proxy.job,
+                    run_error,
+                    panicked,
                 ));
             }
             // Go's sub-jobs share the step's transaction: the next one reads
@@ -1251,17 +1383,25 @@ pub(super) fn on_multi_schema_change(
             super::materialized_view::set_schema_diff_for_multi_infos(&mut diff, &collected_infos);
             // Go `InjectCall("beforeSetMultiSchemaDiff", job, &err)`.
             let mut call = (active.job.clone(), None::<DdlPlanError>);
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeSetMultiSchemaDiff", &mut call);
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/beforeSetMultiSchemaDiff",
+                &mut call,
+            );
             let injected = call.1;
             let meta = txn.meta();
             let set = match injected {
                 Some(error) => Err(error),
-                None => meta.set_schema_diff(&diff).map_err(|error| job_meta_error(&meta, error)),
+                None => meta
+                    .set_schema_diff(&diff)
+                    .map_err(|error| job_meta_error(&meta, error)),
             };
             if let Err(error) = set {
                 // The outer step savepoint rolls the transaction and job
                 // state back so the whole batch retries cleanly.
-                set_step_outcome(txn, super::step_savepoint::discard_step_outcome(Some(error.clone()), None));
+                set_step_outcome(
+                    txn,
+                    super::step_savepoint::discard_step_outcome(Some(error.clone()), None),
+                );
                 return Err(error);
             }
             merged.diff = diff;
@@ -1284,15 +1424,7 @@ pub(super) fn on_multi_schema_change(
             panicked,
             ..
         } = run_sub_job_step(
-            txn,
-            catalog,
-            active,
-            sub,
-            seq,
-            false,
-            start_ts,
-            outcomes,
-            worker,
+            txn, catalog, active, sub, seq, false, start_ts, outcomes, worker,
         );
         update_parent_job_from_proxy(&active.job, &proxy.job);
         if step.reorg.is_some() {
@@ -1319,7 +1451,10 @@ pub(super) fn on_multi_schema_change(
             prev_sub_state,
             &proxy.job,
         ) {
-            set_step_outcome(txn, super::step_savepoint::keep_step_outcome(ver, true, None));
+            set_step_outcome(
+                txn,
+                super::step_savepoint::keep_step_outcome(ver, true, None),
+            );
             step.update_raw_args = true;
             return Ok(step);
         }
@@ -1353,7 +1488,9 @@ fn finish_multi_schema_job(
         .map(|sub| sub.read().schema_version)
         .max()
         .unwrap_or(0);
-    let info = checked_job_table(txn, active, false)?.read().clone_like_go();
+    let info = checked_job_table(txn, active, false)?
+        .read()
+        .clone_like_go();
     active.job.finish_table_job(
         JobState::DONE,
         SchemaState::NONE,
@@ -1384,8 +1521,7 @@ pub(super) fn rolling_back_multi_schema_change(
     flush_cancelling(&sub_jobs);
     active.job.state = JobState::ROLLINGBACK;
     Err(DdlPlanError::from(
-        tidb_dbterror::ERR_CANCELLED_DDL_JOB
-            .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
+        tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
     ))
 }
 
@@ -1490,7 +1626,10 @@ mod promote_proxy_kv_disk_full_pause_tests {
 
 /// Go master `collectAffectedTableInfosFromInvolving`: the tables the job's
 /// involving objects name (other than its own), from the latest schema.
-fn collect_affected_table_infos_from_involving(catalog: &SessionExtendedInfoSchema, job: &tidb_model::Job) -> Vec<(i64, i64)> {
+fn collect_affected_table_infos_from_involving(
+    catalog: &SessionExtendedInfoSchema,
+    job: &tidb_model::Job,
+) -> Vec<(i64, i64)> {
     let mut seen = vec![job.table_id];
     let mut infos = Vec::new();
     for involving in job.get_involving_schema_info().snapshot() {

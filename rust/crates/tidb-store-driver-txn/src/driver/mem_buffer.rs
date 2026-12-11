@@ -25,10 +25,10 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 
 use crate::batch_getter::BatchBufferGetter;
-use tidb_kv::{BatchGetOptions, GetOptions, Getter, ValueEntry};
 use crate::driver::read::{TransactionBuffer, TransactionReadError};
 use tidb_kv::KvIterator;
 use tidb_kv::{AssertionOp, FlagsOp, Key, KeyFlags, StagingHandle};
+use tidb_kv::{BatchGetOptions, GetOptions, Getter, ValueEntry};
 
 /// Concrete mutable storage operations required by [`MemBufferDriver`].
 ///

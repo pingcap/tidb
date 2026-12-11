@@ -53,10 +53,19 @@ fn modify_column_refusals_and_reorders_match_go() {
     let TableEntry::Kv(table) = tk.get_table_by_name("test", "t") else {
         panic!("expected a storage-backed table");
     };
-    let names: Vec<String> = table.columns().iter().map(|column| column.read().name.original().to_owned()).collect();
+    let names: Vec<String> = table
+        .columns()
+        .iter()
+        .map(|column| column.read().name.original().to_owned())
+        .collect();
     assert_eq!(names, vec!["bb", "a", "c"]);
-    assert_eq!(table.indexes().len(), 3, "Go: three indexes survive the change");
-    tk.must_query("select * from t").check(["2 1 3", "22 11 33"]);
+    assert_eq!(
+        table.indexes().len(),
+        3,
+        "Go: three indexes survive the change"
+    );
+    tk.must_query("select * from t")
+        .check(["2 1 3", "22 11 33"]);
     tk.must_exec("admin check table t");
 
     // Go inserts (111, 222, 333) in the CURRENT (bb, a, c) column order
@@ -68,7 +77,8 @@ fn modify_column_refusals_and_reorders_match_go() {
     // tries TINYINT here and requires the 1265 refusal -- that leg is not
     // reproduced, see above.)
     tk.must_exec("alter table t change column a aa mediumint after c");
-    tk.must_query("select * from t").check(["2 3 1", "22 33 11", "111 333 222"]);
+    tk.must_query("select * from t")
+        .check(["2 3 1", "22 33 11", "111 333 222"]);
     tk.must_exec("admin check table t");
 
     // Test unsupported statements: the partitioning column may not change,

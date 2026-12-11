@@ -32,7 +32,8 @@ mod session_vars {
     /// globals) within this test binary.
     fn process_switch_tests() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        LOCK.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     use super::*;
@@ -63,13 +64,19 @@ mod session_vars {
                 assert_eq!(tidb_tls::REQUIRE_SECURE_TRANSPORT.load(SeqCst), expected);
                 Err("sysvar cache fetch failed".into())
             });
-            globals.set("require_secure_transport", value.to_owned()).unwrap();
+            globals
+                .set("require_secure_transport", value.to_owned())
+                .unwrap();
             assert_eq!(tidb_tls::REQUIRE_SECURE_TRANSPORT.load(SeqCst), expected);
         }
-        assert!(globals.set("require_secure_transport", "2".to_owned()).is_err());
+        assert!(globals
+            .set("require_secure_transport", "2".to_owned())
+            .is_err());
         assert!(tidb_tls::REQUIRE_SECURE_TRANSPORT.load(SeqCst));
         let scratch = GlobalSysvars::from_cluster_rows([]);
-        scratch.set("require_secure_transport", "OFF".to_owned()).unwrap();
+        scratch
+            .set("require_secure_transport", "OFF".to_owned())
+            .unwrap();
         assert!(tidb_tls::REQUIRE_SECURE_TRANSPORT.load(SeqCst));
         executor.verify();
     }
@@ -101,24 +108,52 @@ mod session_vars {
         let old = tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire);
         let globals = GlobalSysvars::new();
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-        globals.register_set_global_hook(tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE, Arc::new({
-            let calls = calls.clone();
-            move |value| {
-                calls.lock().unwrap().push((value.to_owned(), tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire)));
-                if value == "384MB" || value == "402653184" { return Err("write failed".into()); }
-                Ok(())
-            }
-        }));
+        globals.register_set_global_hook(
+            tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE,
+            Arc::new({
+                let calls = calls.clone();
+                move |value| {
+                    calls.lock().unwrap().push((
+                        value.to_owned(),
+                        tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire),
+                    ));
+                    if value == "384MB" || value == "402653184" {
+                        return Err("write failed".into());
+                    }
+                    Ok(())
+                }
+            }),
+        );
         let mut vars = SessionVars::new();
         vars.swap_globals(Some(Arc::new(globals)));
-        vars.set_global_sys_var(tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE, "128MB".into()).unwrap();
+        vars.set_global_sys_var(
+            tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE,
+            "128MB".into(),
+        )
+        .unwrap();
         assert_eq!(calls.lock().unwrap()[0].1, old);
-        vars.set_instance_sys_var(tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE, "256MB".into()).unwrap();
+        vars.set_instance_sys_var(
+            tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE,
+            "256MB".into(),
+        )
+        .unwrap();
         assert_eq!(calls.lock().unwrap()[1].1, 134217728);
-        vars.set_instance_sys_var(tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE, "256MB".into()).unwrap();
+        vars.set_instance_sys_var(
+            tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE,
+            "256MB".into(),
+        )
+        .unwrap();
         assert_eq!(calls.lock().unwrap().len(), 2);
-        assert!(vars.set_instance_sys_var(tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE, "384MB".into()).is_err());
-        assert_eq!(tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire), 268435456);
+        assert!(vars
+            .set_instance_sys_var(
+                tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE,
+                "384MB".into()
+            )
+            .is_err());
+        assert_eq!(
+            tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire),
+            268435456
+        );
         tidb_vardef::SCHEMA_CACHE_SIZE.store(old, std::sync::atomic::Ordering::Release);
     }
 
@@ -268,10 +303,7 @@ mod session_vars {
                 tidb_kv::ReplicaReadType::ClosestAdaptive,
             ),
             ("learner", tidb_kv::ReplicaReadType::Learner),
-            (
-                "prefer-leader",
-                tidb_kv::ReplicaReadType::PreferLeader,
-            ),
+            ("prefer-leader", tidb_kv::ReplicaReadType::PreferLeader),
         ];
         for (name, expected) in modes {
             if tidb_config_kerneltype::is_next_gen() {
@@ -375,7 +407,8 @@ mod session_vars {
         let mut vars = session_vars();
         vars.set_system("time_zone", "+08:00".to_owned()).unwrap();
         let snapshot = "2020-01-02 03:04:05.123456";
-        vars.set_system("tidb_snapshot", snapshot.to_owned()).unwrap();
+        vars.set_system("tidb_snapshot", snapshot.to_owned())
+            .unwrap();
         assert_eq!(
             vars.get_session_states_system_var("tidb_snapshot").unwrap(),
             (snapshot.to_owned(), true)
@@ -384,15 +417,39 @@ mod session_vars {
         // ambiguous read timestamp: the second 01:30 of the DST rollback.
         let mut vars = session_vars();
         vars.set_system("time_zone", "+00:00".to_owned()).unwrap();
-        vars.set_system("tx_read_ts", "2020-11-01 06:30:00".to_owned()).unwrap();
-        vars.set_system("time_zone", "America/New_York".to_owned()).unwrap();
-        let error = vars.get_session_states_system_var("tx_read_ts").unwrap_err();
-        assert!(error.to_string().contains("tx_read_ts cannot be represented"), "{error}");
+        vars.set_system("tx_read_ts", "2020-11-01 06:30:00".to_owned())
+            .unwrap();
+        vars.set_system("time_zone", "America/New_York".to_owned())
+            .unwrap();
+        let error = vars
+            .get_session_states_system_var("tx_read_ts")
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("tx_read_ts cannot be represented"),
+            "{error}"
+        );
 
         for (name, sets) in [
-            ("snapshot timezone changed", &[("tidb_snapshot", "2020-01-02 03:04:05.123456"), ("time_zone", "+00:00")][..]),
-            ("numeric snapshot", &[("tidb_snapshot", "420000000000000123")][..]),
-            ("read timestamp timezone changed", &[("tx_read_ts", "2020-01-02 03:04:05.123456"), ("time_zone", "+00:00")][..]),
+            (
+                "snapshot timezone changed",
+                &[
+                    ("tidb_snapshot", "2020-01-02 03:04:05.123456"),
+                    ("time_zone", "+00:00"),
+                ][..],
+            ),
+            (
+                "numeric snapshot",
+                &[("tidb_snapshot", "420000000000000123")][..],
+            ),
+            (
+                "read timestamp timezone changed",
+                &[
+                    ("tx_read_ts", "2020-01-02 03:04:05.123456"),
+                    ("time_zone", "+00:00"),
+                ][..],
+            ),
         ] {
             let mut source = session_vars();
             source.set_system("time_zone", "+08:00".to_owned()).unwrap();
@@ -407,7 +464,11 @@ mod session_vars {
                 }
             }
             if source.snapshot_ts() != 0 {
-                assert_eq!(states.get("tidb_snapshot"), Some(&source.snapshot_ts().to_string()), "{name}");
+                assert_eq!(
+                    states.get("tidb_snapshot"),
+                    Some(&source.snapshot_ts().to_string()),
+                    "{name}"
+                );
             } else {
                 assert!(!states.contains_key("tidb_snapshot"), "{name}");
             }
@@ -421,7 +482,8 @@ mod session_vars {
                 let mut dest = session_vars();
                 dest.set_system("time_zone", "-07:00".to_owned()).unwrap();
                 for variable in tidb_variable::sysvar::order_by_dependency(&names) {
-                    dest.set_system(&variable, states[variable.as_str()].clone()).unwrap();
+                    dest.set_system(&variable, states[variable.as_str()].clone())
+                        .unwrap();
                 }
                 assert_eq!(dest.snapshot_ts(), source.snapshot_ts(), "{name}");
                 assert_eq!(dest.txn_read_ts(), source.txn_read_ts(), "{name}");
@@ -478,29 +540,36 @@ mod session_vars {
         // Go `GetSessionStatesSystemVar` asks a variable's `GetSession`
         // before its cached value, so a typed field is encoded untouched.
         assert_eq!(
-            vars.get_session_states_system_var("group_concat_max_len").unwrap(),
+            vars.get_session_states_system_var("group_concat_max_len")
+                .unwrap(),
             ("1024".to_owned(), true)
         );
         assert_eq!(
-            vars.get_session_states_system_var("tiflash_replica_read").unwrap(),
+            vars.get_session_states_system_var("tiflash_replica_read")
+                .unwrap(),
             ("all_replicas".to_owned(), true)
         );
         assert_eq!(
-            vars.get_session_states_system_var("tidb_opt_index_join_build_v2").unwrap(),
+            vars.get_session_states_system_var("tidb_opt_index_join_build_v2")
+                .unwrap(),
             ("ON".to_owned(), true)
         );
-        vars.set_system("tidb_session_alias", "alias1".to_owned()).unwrap();
+        vars.set_system("tidb_session_alias", "alias1".to_owned())
+            .unwrap();
         assert_eq!(
-            vars.get_session_states_system_var("tidb_session_alias").unwrap(),
+            vars.get_session_states_system_var("tidb_session_alias")
+                .unwrap(),
             ("alias1".to_owned(), true)
         );
         // `GetStateValue`: the rand seeds always, the one-shot level only
         // while set.
         assert_eq!(
-            vars.get_session_states_system_var("tx_isolation_one_shot").unwrap(),
+            vars.get_session_states_system_var("tx_isolation_one_shot")
+                .unwrap(),
             (String::new(), false)
         );
-        vars.set_system("rand_seed1", "10000000".to_owned()).unwrap();
+        vars.set_system("rand_seed1", "10000000".to_owned())
+            .unwrap();
         assert_eq!(
             vars.get_session_states_system_var("rand_seed1").unwrap(),
             ("10000000".to_owned(), true)
@@ -901,10 +970,8 @@ mod session_vars {
         assert_eq!(
             vars.set_system("version", "9".to_owned()),
             Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
-                    ("version".to_owned()).into(),
-                    "read only".into()
-                ])
+                &tidb_variable::variable_errors::ERR_INCORRECT_SCOPE
+                    .gen_with_stack_by_args(&[("version".to_owned()).into(), "read only".into()])
             ))
         );
     }
@@ -1000,13 +1067,12 @@ mod session_vars {
         assert_eq!(
             vars.set_system("tidb_enforce_mpp", "ON".to_owned()),
             Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_WRONG_VALUE_FOR_VAR
-                    .gen_with_stack_by_args(&[
-                        ("tidb_enforce_mpp".to_owned()).into(),
-                        ("1' but tidb_allow_mpp is 0, please activate tidb_allow_mpp at first."
-                            .to_owned())
-                        .into()
-                    ])
+                &tidb_variable::variable_errors::ERR_WRONG_VALUE_FOR_VAR.gen_with_stack_by_args(&[
+                    ("tidb_enforce_mpp".to_owned()).into(),
+                    ("1' but tidb_allow_mpp is 0, please activate tidb_allow_mpp at first."
+                        .to_owned())
+                    .into()
+                ])
             ))
         );
 
@@ -1056,8 +1122,7 @@ mod session_vars {
             .unwrap();
         assert!(!tidb_redact::need_redact());
 
-        globals
-            .load_from_cluster([("tidb_redact_log".to_owned(), "ON".to_owned())]);
+        globals.load_from_cluster([("tidb_redact_log".to_owned(), "ON".to_owned())]);
         assert!(tidb_redact::need_redact());
         globals.reset("tidb_redact_log").unwrap();
     }
@@ -1221,9 +1286,8 @@ mod session_vars {
         assert_eq!(
             vars.set_system("default_password_lifetime", "5".to_owned()),
             Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_GLOBAL_VARIABLE.gen_with_stack_by_args(&[
-                    ("default_password_lifetime".to_owned()).into()
-                ])
+                &tidb_variable::variable_errors::ERR_GLOBAL_VARIABLE
+                    .gen_with_stack_by_args(&[("default_password_lifetime".to_owned()).into()])
             ))
         );
     }
@@ -1234,10 +1298,8 @@ mod session_vars {
         assert_eq!(
             vars.get_global("debug_sync"),
             Err(tidb_terror::MysqlError::from_terror(
-                &tidb_variable::variable_errors::ERR_INCORRECT_SCOPE.gen_with_stack_by_args(&[
-                    ("debug_sync".to_owned()).into(),
-                    "SESSION".into()
-                ])
+                &tidb_variable::variable_errors::ERR_INCORRECT_SCOPE
+                    .gen_with_stack_by_args(&[("debug_sync".to_owned()).into(), "SESSION".into()])
             ))
         );
     }
@@ -1318,7 +1380,10 @@ mod pd_region_batch_tests {
         // notification calls it again. Captured by zzprobe/r01_transport:
         // explicit_set_and_rebuild_hooks=[ON ON OFF OFF]. The first OFF
         // below is the policy's initialization from the registry default.
-        assert_eq!(*policy.0.lock().unwrap(), vec![false, true, true, false, false]);
+        assert_eq!(
+            *policy.0.lock().unwrap(),
+            vec![false, true, true, false, false]
+        );
     }
 
     /// Go maps the `tidb_tso_client_rpc_mode` enum onto a concurrency and

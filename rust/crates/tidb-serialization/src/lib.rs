@@ -23,7 +23,10 @@ use tidb_jemalloc as _;
 
 use std::mem::size_of;
 
-use tidb_datatype::{deserialize_vector_float32, BinaryJSON, MyDecimal, MySqlDuration, MysqlEnum, MysqlSet, Opaque, Time, VectorFloat32, MYDECIMAL_STRUCT_SIZE};
+use tidb_datatype::{
+    deserialize_vector_float32, BinaryJSON, MyDecimal, MySqlDuration, MysqlEnum, MysqlSet, Opaque,
+    Time, VectorFloat32, MYDECIMAL_STRUCT_SIZE,
+};
 use tidb_goruntime::GoString;
 
 /// Runtime tag for a boolean interface value.

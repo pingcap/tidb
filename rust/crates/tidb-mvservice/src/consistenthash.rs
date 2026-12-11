@@ -39,7 +39,12 @@ impl ConsistentHash {
     #[must_use]
     pub fn new(replicas: i64) -> Self {
         let replicas = replicas.clamp(1, 200) as usize;
-        Self { ring: Vec::new(), data: HashMap::new(), hash_func: Box::new(tidb_murmur3::sum32), replicas }
+        Self {
+            ring: Vec::new(),
+            data: HashMap::new(),
+            hash_func: Box::new(tidb_murmur3::sum32),
+            replicas,
+        }
     }
 
     /// Go `Rebuild`: rebuilds the ring with the given nodes.
@@ -54,7 +59,8 @@ impl ConsistentHash {
 
     fn do_resort(&mut self) {
         // Keep the ring sorted for binary search.
-        self.ring.sort_by(|a, b| a.hash.cmp(&b.hash).then_with(|| a.node.cmp(&b.node)));
+        self.ring
+            .sort_by(|a, b| a.hash.cmp(&b.hash).then_with(|| a.node.cmp(&b.node)));
     }
 
     fn do_insert(&mut self, node: &str) -> bool {
@@ -65,7 +71,10 @@ impl ConsistentHash {
             // Create a virtual node identifier, e.g. "node1#0", "node1#1".
             let virtual_key = format!("{node}#{i}");
             let hash = (self.hash_func)(virtual_key.as_bytes());
-            self.ring.push(VirtualNode { hash, node: node.to_owned() });
+            self.ring.push(VirtualNode {
+                hash,
+                node: node.to_owned(),
+            });
         }
         self.data.insert(node.to_owned(), self.replicas);
         true
@@ -124,7 +133,10 @@ impl ConsistentHash {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_hash_func(&mut self, hash_func: impl Fn(&[u8]) -> u32 + Send + Sync + 'static) {
+    pub(crate) fn set_hash_func(
+        &mut self,
+        hash_func: impl Fn(&[u8]) -> u32 + Send + Sync + 'static,
+    ) {
         self.hash_func = Box::new(hash_func);
     }
 }

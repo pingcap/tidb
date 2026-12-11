@@ -18,8 +18,14 @@
 use std::collections::BTreeMap;
 
 use tidb_dxf::schstatus::{Flag, TtlFlag, PAUSE_SCALE_IN_FLAG};
-use tidb_dxf::{TaskBase, IMPORT_INTO, IMPORT_STEP_COLLECT_CONFLICTS, IMPORT_STEP_CONFLICT_RESOLUTION, IMPORT_STEP_POST_PROCESS};
-use tidb_dxf_storage::{get_dxf_cpu_count, get_dxf_svc_task_mgr, get_task_manager, ActiveTaskSummary, HistoryTaskPage, TaskManager};
+use tidb_dxf::{
+    TaskBase, IMPORT_INTO, IMPORT_STEP_COLLECT_CONFLICTS, IMPORT_STEP_CONFLICT_RESOLUTION,
+    IMPORT_STEP_POST_PROCESS,
+};
+use tidb_dxf_storage::{
+    get_dxf_cpu_count, get_dxf_svc_task_mgr, get_task_manager, ActiveTaskSummary, HistoryTaskPage,
+    TaskManager,
+};
 use tidb_log::{Field, Value};
 
 use crate::{HandleError, Result};
@@ -34,21 +40,29 @@ pub fn get_schedule_status(
     let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     let ctx = &ctx;
     let manager = get_task_manager()?;
-    let tasks = manager.get_task_bases_in_states(ctx, &[tidb_dxf::TASK_STATE_RUNNING, tidb_dxf::TASK_STATE_MODIFYING])?;
+    let tasks = manager.get_task_bases_in_states(
+        ctx,
+        &[tidb_dxf::TASK_STATE_RUNNING, tidb_dxf::TASK_STATE_MODIFYING],
+    )?;
     let (node_count, node_cpu) = get_nodes_info(ctx, &manager)?;
     let busy_nodes = get_busy_nodes(ctx, &manager, info_syncer)?;
     let flags = get_schedule_flags(ctx, &manager)?;
     let required_count = calculate_required_nodes(&tasks, node_cpu) as isize;
     Ok(Status {
         version: VERSION1,
-        task_queue: TaskQueue { scheduled_count: tasks.len() as isize },
+        task_queue: TaskQueue {
+            scheduled_count: tasks.len() as isize,
+        },
         tidb_worker: NodeGroup {
             cpu_count: node_cpu,
             required_count,
             current_count: node_count as isize,
             busy_nodes,
         },
-        tikv_worker: NodeGroup { required_count, ..NodeGroup::default() },
+        tikv_worker: NodeGroup {
+            required_count,
+            ..NodeGroup::default()
+        },
         flags,
     })
 }
@@ -61,20 +75,31 @@ pub fn get_busy_nodes(
 ) -> Result<Vec<tidb_dxf::schstatus::Node>> {
     let mut owner_id = String::new();
     manager.with_new_session(&mut |se| {
-        let owner = se.sql_server().get_ddl_owner_mgr()
-            .ok_or_else(|| tidb_dxf_storage::StorageError::Other("DDL owner manager is not initialized".into()))?;
+        let owner = se.sql_server().get_ddl_owner_mgr().ok_or_else(|| {
+            tidb_dxf_storage::StorageError::Other("DDL owner manager is not initialized".into())
+        })?;
         let owner_ctx = tidb_owner::Context::from_go_context(ctx);
-        owner_id = owner.get_owner_id(&owner_ctx).map_err(tidb_dxf_storage::StorageError::Other)?;
+        owner_id = owner
+            .get_owner_id(&owner_ctx)
+            .map_err(tidb_dxf_storage::StorageError::Other)?;
         Ok(())
     })?;
-    let server = info_syncer.get_server_info_by_id(&owner_id).map_err(HandleError::Other)?;
+    let server = info_syncer
+        .get_server_info_by_id(&owner_id)
+        .map_err(HandleError::Other)?;
     // Go `disttaskutil.GenerateExecID` uses net.JoinHostPort.
-    let owner_exec_id = tidb_domain_serverinfo::serverinfo_syncer::join_host_port(&server.static_info.ip, server.static_info.port);
+    let owner_exec_id = tidb_domain_serverinfo::serverinfo_syncer::join_host_port(
+        &server.static_info.ip,
+        server.static_info.port,
+    );
     let mut busy_nodes = manager.get_busy_nodes(ctx)?;
     if let Some(node) = busy_nodes.iter_mut().find(|node| node.id == owner_exec_id) {
         node.is_owner = true;
     } else {
-        busy_nodes.push(tidb_dxf::schstatus::Node { id: owner_exec_id, is_owner: true });
+        busy_nodes.push(tidb_dxf::schstatus::Node {
+            id: owner_exec_id,
+            is_owner: true,
+        });
     }
     Ok(busy_nodes)
 }
@@ -105,7 +130,12 @@ pub fn list_managed_nodes(ctx: &tidb_gocontext::Context) -> Result<Vec<tidb_dxf:
 /// # Errors
 /// No task manager is set, the page size is out of bounds, or the query
 /// failed.
-pub fn list_history_tasks(ctx: &tidb_gocontext::Context, page_size: isize, page_token: i64, keyspace: &str) -> Result<HistoryTaskPage> {
+pub fn list_history_tasks(
+    ctx: &tidb_gocontext::Context,
+    page_size: isize,
+    page_token: i64,
+    keyspace: &str,
+) -> Result<HistoryTaskPage> {
     let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     Ok(get_dxf_svc_task_mgr()?.list_history_tasks(&ctx, page_size, page_token, keyspace)?)
 }
@@ -114,7 +144,10 @@ pub fn list_history_tasks(ctx: &tidb_gocontext::Context, page_size: isize, page_
 ///
 /// # Errors
 /// The query failed.
-pub fn get_nodes_info(ctx: &tidb_gocontext::Context, manager: &TaskManager) -> Result<(usize, isize)> {
+pub fn get_nodes_info(
+    ctx: &tidb_gocontext::Context,
+    manager: &TaskManager,
+) -> Result<(usize, isize)> {
     let nodes = manager.get_all_nodes(ctx)?;
     let cpu_count = match nodes.first() {
         Some(node) => node.cpu_count,
@@ -183,7 +216,10 @@ pub(crate) fn get_needed_nodes(task: &TaskBase) -> isize {
 ///
 /// # Errors
 /// The query failed or the stored flag does not parse.
-pub fn get_schedule_flags(ctx: &tidb_gocontext::Context, manager: &TaskManager) -> Result<BTreeMap<Flag, TtlFlag>> {
+pub fn get_schedule_flags(
+    ctx: &tidb_gocontext::Context,
+    manager: &TaskManager,
+) -> Result<BTreeMap<Flag, TtlFlag>> {
     let mut flags = BTreeMap::new();
     let pause_scale_in = get_pause_scale_in_flag(ctx, manager)?;
     if pause_scale_in.enabled {
@@ -193,11 +229,17 @@ pub fn get_schedule_flags(ctx: &tidb_gocontext::Context, manager: &TaskManager) 
 }
 
 /// Go `getPauseScaleInFlag`: the stored flag, reset once expired.
-fn get_pause_scale_in_flag(ctx: &tidb_gocontext::Context, manager: &TaskManager) -> Result<TtlFlag> {
+fn get_pause_scale_in_flag(
+    ctx: &tidb_gocontext::Context,
+    manager: &TaskManager,
+) -> Result<TtlFlag> {
     let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
-    let rs = manager.execute_sql_with_new_session(&ctx,
+    let rs = manager.execute_sql_with_new_session(
+        &ctx,
         "SELECT VARIABLE_VALUE from mysql.tidb WHERE VARIABLE_NAME = %?",
-        &[tidb_sqlescape::SqlArg::String(tidb_meta_tidbvar::DXF_SCHEDULE_PAUSE_SCALE_IN.as_bytes())],
+        &[tidb_sqlescape::SqlArg::String(
+            tidb_meta_tidbvar::DXF_SCHEDULE_PAUSE_SCALE_IN.as_bytes(),
+        )],
     )?;
     let mut flag = match rs.first().and_then(|row| row.first()) {
         // not set before, use default
@@ -271,7 +313,11 @@ mod tests {
                     ..TaskBase::default()
                 })
                 .collect();
-            assert_eq!(calculate_required_nodes(&tasks, *cpu_count), *expected, "case-{i}");
+            assert_eq!(
+                calculate_required_nodes(&tasks, *cpu_count),
+                *expected,
+                "case-{i}"
+            );
         }
     }
 
@@ -279,32 +325,70 @@ mod tests {
     #[test]
     fn test_get_needed_nodes() {
         let cases = [
-            ("import-collect-conflicts", IMPORT_INTO, IMPORT_STEP_COLLECT_CONFLICTS, 8, 1),
-            ("import-conflict-resolution", IMPORT_INTO, IMPORT_STEP_CONFLICT_RESOLUTION, 8, 1),
-            ("import-post-process", IMPORT_INTO, IMPORT_STEP_POST_PROCESS, 8, 1),
-            ("import-regular-step", IMPORT_INTO, IMPORT_STEP_ENCODE_AND_SORT, 6, 6),
+            (
+                "import-collect-conflicts",
+                IMPORT_INTO,
+                IMPORT_STEP_COLLECT_CONFLICTS,
+                8,
+                1,
+            ),
+            (
+                "import-conflict-resolution",
+                IMPORT_INTO,
+                IMPORT_STEP_CONFLICT_RESOLUTION,
+                8,
+                1,
+            ),
+            (
+                "import-post-process",
+                IMPORT_INTO,
+                IMPORT_STEP_POST_PROCESS,
+                8,
+                1,
+            ),
+            (
+                "import-regular-step",
+                IMPORT_INTO,
+                IMPORT_STEP_ENCODE_AND_SORT,
+                6,
+                6,
+            ),
             ("non-import-type", TASK_TYPE_EXAMPLE, STEP_ONE, 5, 5),
         ];
         for (name, tp, step, max_nodes, expected) in cases {
-            let task = TaskBase { tp, step, max_node_count: max_nodes, ..TaskBase::default() };
+            let task = TaskBase {
+                tp,
+                step,
+                max_node_count: max_nodes,
+                ..TaskBase::default()
+            };
             assert_eq!(get_needed_nodes(&task), expected, "{name}");
         }
     }
 }
 
 /// Go `GetScheduleTuneFactors`.
-pub fn get_schedule_tune_factors(ctx: &tidb_gocontext::Context, keyspace: &str) -> Result<tidb_dxf::schstatus::TuneFactors> {
+pub fn get_schedule_tune_factors(
+    ctx: &tidb_gocontext::Context,
+    keyspace: &str,
+) -> Result<tidb_dxf::schstatus::TuneFactors> {
     let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     let manager = get_dxf_svc_task_mgr()?;
     let mut factors = None;
     manager.with_new_session(&mut |session| {
-        session.get_store().run_in_new_txn(&ctx, tidb_kv::INTERNAL_DIST_TASK, true, &mut |txn| {
-            factors = tidb_meta::transaction::Mutator::new(txn).get_dxf_schedule_tune_factors(keyspace)?;
-            Ok(())
-        }).map_err(tidb_dxf_storage::StorageError::Other)
+        session
+            .get_store()
+            .run_in_new_txn(&ctx, tidb_kv::INTERNAL_DIST_TASK, true, &mut |txn| {
+                factors = tidb_meta::transaction::Mutator::new(txn)
+                    .get_dxf_schedule_tune_factors(keyspace)?;
+                Ok(())
+            })
+            .map_err(tidb_dxf_storage::StorageError::Other)
     })?;
     Ok(match factors {
-        Some(factors) if factors.ttl_info.expire_time >= chrono::Local::now() => factors.tune_factors,
+        Some(factors) if factors.ttl_info.expire_time >= chrono::Local::now() => {
+            factors.tune_factors
+        }
         _ => tidb_dxf::schstatus::get_default_tune_factors(),
     })
 }

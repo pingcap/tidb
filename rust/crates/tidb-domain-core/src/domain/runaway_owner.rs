@@ -61,8 +61,15 @@ impl runaway::InfoCache for RunawayInfoCache {
         self.table_by_name(schema, table).is_some()
     }
 
-    fn table_by_name(&self, schema: &str, table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
-        self.0.get_latest().table_info_by_name(schema, table).map(|(_, table)| table)
+    fn table_by_name(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
+        self.0
+            .get_latest()
+            .table_info_by_name(schema, table)
+            .map(|(_, table)| table)
     }
 }
 
@@ -91,7 +98,10 @@ impl RunawayRuntime {
             .server_info()
             .map(|syncer| {
                 let info = syncer.get_local_server_info();
-                tidb_domain::plan_replayer::join_host_port(&info.static_info.ip, info.static_info.port as u64)
+                tidb_domain::plan_replayer::join_host_port(
+                    &info.static_info.ip,
+                    info.static_info.port as u64,
+                )
             })
             .unwrap_or_default();
         let exit = Arc::new(runaway::ExitSignal::default());
@@ -104,7 +114,9 @@ impl RunawayRuntime {
             Arc::new(RunawayDdl(Arc::clone(&domain.ddl))),
         );
         let spawn = |name: &str, run: Box<dyn FnOnce() + Send>| {
-            tidb_worker_stack::sql_worker_thread(name.to_owned()).spawn(run).expect("runaway thread spawns")
+            tidb_worker_stack::sql_worker_thread(name.to_owned())
+                .spawn(run)
+                .expect("runaway thread spawns")
         };
         let threads = vec![
             spawn("runaway-watch-list", {
@@ -120,7 +132,11 @@ impl RunawayRuntime {
                 Box::new(move || manager.runaway_watch_sync_loop())
             }),
         ];
-        Self { manager, exit, threads }
+        Self {
+            manager,
+            exit,
+            threads,
+        }
     }
 }
 
@@ -139,12 +155,19 @@ impl Domain {
     /// Go `initResourceGroupsController`'s runaway manager over the started
     /// resource-groups controller, with `Domain.Start`'s loops; a second call
     /// keeps the first manager.
-    pub fn start_runaway_manager(self: &Arc<Self>, controller: Arc<dyn runaway::ResourceGroupsController>) {
-        let _ = self.runaway.get_or_init(|| RunawayRuntime::start(self, controller));
+    pub fn start_runaway_manager(
+        self: &Arc<Self>,
+        controller: Arc<dyn runaway::ResourceGroupsController>,
+    ) {
+        let _ = self
+            .runaway
+            .get_or_init(|| RunawayRuntime::start(self, controller));
     }
 
     /// Go `RunawayManager()`, absent until started.
     pub fn runaway_manager(&self) -> Option<Arc<runaway::Manager>> {
-        self.runaway.get().map(|runtime| Arc::clone(&runtime.manager))
+        self.runaway
+            .get()
+            .map(|runtime| Arc::clone(&runtime.manager))
     }
 }

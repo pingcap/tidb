@@ -179,7 +179,10 @@ where
         barrier_ts: u64,
         ttl_seconds: i64,
     ) -> Result<crate::proto::pdpb::GcBarrierInfo> {
-        self.inner.clone().set_gc_barrier(barrier_id, barrier_ts, ttl_seconds).await
+        self.inner
+            .clone()
+            .set_gc_barrier(barrier_id, barrier_ts, ttl_seconds)
+            .await
     }
 
     async fn delete_gc_barrier(self: Arc<Self>, barrier_id: &str) -> Result<()> {
@@ -199,8 +202,15 @@ where
             .await
     }
 
-    async fn delete_keyspace_gc_barrier(self: Arc<Self>, keyspace_id: u32, barrier_id: &str) -> Result<()> {
-        self.inner.clone().delete_keyspace_gc_barrier(keyspace_id, barrier_id).await
+    async fn delete_keyspace_gc_barrier(
+        self: Arc<Self>,
+        keyspace_id: u32,
+        barrier_id: &str,
+    ) -> Result<()> {
+        self.inner
+            .clone()
+            .delete_keyspace_gc_barrier(keyspace_id, barrier_id)
+            .await
     }
 
     async fn scatter_regions(
@@ -275,7 +285,9 @@ where
         id: RegionVerId,
         reason: crate::region_cache::InvalidReason,
     ) {
-        self.inner.invalidate_cached_region_with_reason(id, reason).await;
+        self.inner
+            .invalidate_cached_region_with_reason(id, reason)
+            .await;
     }
 
     async fn invalidate_store_cache(&self, store_id: StoreId) {

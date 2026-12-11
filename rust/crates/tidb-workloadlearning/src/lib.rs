@@ -36,7 +36,11 @@ use tidb_sqlescape::SqlArg;
 pub trait Session {
     /// Go `GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil, sql,
     /// args...)` under `kv.InternalTxnWorkloadLearning`.
-    fn exec_restricted_sql(&self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String>;
+    fn exec_restricted_sql(
+        &self,
+        sql: &str,
+        args: &[SqlArg<'_>],
+    ) -> Result<Vec<Vec<Datum>>, String>;
     /// Go `sessiontxn.NewTxn`.
     fn new_txn(&self) -> Result<(), String>;
     /// Go `Txn(true).StartTS()`.
@@ -52,5 +56,8 @@ pub trait Session {
 pub trait SessionPool: Send + Sync {
     /// Runs `f` on a pooled session. An `Err` from getting the session is
     /// Go's failed `Get`.
-    fn with_session(&self, f: &mut dyn FnMut(&dyn Session) -> Result<(), String>) -> Result<(), String>;
+    fn with_session(
+        &self,
+        f: &mut dyn FnMut(&dyn Session) -> Result<(), String>,
+    ) -> Result<(), String>;
 }

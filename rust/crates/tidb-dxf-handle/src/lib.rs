@@ -29,7 +29,10 @@ pub use status::*;
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Duration;
 
-use tidb_dxf::{ExtraParams, Task, TaskBase, TaskType, TASK_STATE_FAILED, TASK_STATE_PAUSED, TASK_STATE_REVERTED, TASK_STATE_SUCCEED};
+use tidb_dxf::{
+    ExtraParams, Task, TaskBase, TaskType, TASK_STATE_FAILED, TASK_STATE_PAUSED,
+    TASK_STATE_REVERTED, TASK_STATE_SUCCEED,
+};
 use tidb_dxf_storage::{get_dxf_svc_task_mgr, get_task_manager, StorageError};
 use tidb_gocontext::{Context, CtxError};
 use tidb_log::{Field, Value};
@@ -39,8 +42,10 @@ pub static CHECK_TASK_FINISH_INTERVAL: RwLock<Duration> = RwLock::new(Duration::
 
 /// Go `TaskChangedCh`: speeds up task scheduling, such as when a task is
 /// submitted on the node of the scheduler manager.
-pub static TASK_CHANGED_CH: LazyLock<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)> =
-    LazyLock::new(|| crossbeam_channel::bounded(1));
+pub static TASK_CHANGED_CH: LazyLock<(
+    crossbeam_channel::Sender<()>,
+    crossbeam_channel::Receiver<()>,
+)> = LazyLock::new(|| crossbeam_channel::bounded(1));
 
 /// Go `DXFLogCategory`: the log category of DXF's sampled logs.
 pub const DXF_LOG_CATEGORY: &str = "dxf";
@@ -102,7 +107,10 @@ pub fn notify_task_change() {
 #[must_use]
 pub fn new_sample_err_verbose_logger(fields: &[Field]) -> tidb_logutil::SampledLogger {
     let mut all_fields = Vec::with_capacity(fields.len() + 1);
-    all_fields.push(Field::new(tidb_logutil::LOG_FIELD_CATEGORY, Value::Str(DXF_LOG_CATEGORY.into())));
+    all_fields.push(Field::new(
+        tidb_logutil::LOG_FIELD_CATEGORY,
+        Value::Str(DXF_LOG_CATEGORY.into()),
+    ));
     all_fields.extend_from_slice(fields);
     tidb_logutil::sample_err_verbose_logger_factory(SAMPLE_LOG_TICK, SAMPLE_LOG_FIRST, all_fields)()
 }
@@ -119,7 +127,8 @@ pub fn get_cpu_count_of_node(ctx: &tidb_gocontext::Context) -> Result<isize> {
 ///
 /// # Errors
 /// See [`submit_task_with_extra_params`].
-pub fn submit_task(ctx: &tidb_gocontext::Context, 
+pub fn submit_task(
+    ctx: &tidb_gocontext::Context,
     task_key: &str,
     task_type: &TaskType,
     keyspace: &str,
@@ -128,7 +137,8 @@ pub fn submit_task(ctx: &tidb_gocontext::Context,
     max_node_cnt: isize,
     task_meta: &[u8],
 ) -> Result<Task> {
-    submit_task_with_extra_params(ctx, 
+    submit_task_with_extra_params(
+        ctx,
         task_key,
         task_type,
         keyspace,
@@ -147,7 +157,8 @@ pub fn submit_task(ctx: &tidb_gocontext::Context,
 /// A task with the key exists (`TaskAlreadyExists`), or the task manager
 /// failed.
 #[allow(clippy::too_many_arguments)]
-pub fn submit_task_with_extra_params(ctx: &tidb_gocontext::Context, 
+pub fn submit_task_with_extra_params(
+    ctx: &tidb_gocontext::Context,
     task_key: &str,
     task_type: &TaskType,
     keyspace: &str,
@@ -164,7 +175,8 @@ pub fn submit_task_with_extra_params(ctx: &tidb_gocontext::Context,
         Err(_) => {}
     }
 
-    let task_id = task_manager.create_task(ctx, 
+    let task_id = task_manager.create_task(
+        ctx,
         task_key,
         task_type,
         keyspace,
@@ -177,7 +189,10 @@ pub fn submit_task_with_extra_params(ctx: &tidb_gocontext::Context,
 
     let task = task_manager.get_task_by_id(ctx, task_id)?;
 
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/framework/handle/afterDXFTaskSubmitted", &mut ());
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/dxf/framework/handle/afterDXFTaskSubmitted",
+        &mut (),
+    );
 
     notify_task_change();
     Ok(task)
@@ -207,19 +222,31 @@ pub fn wait_task_done_or_paused_with_result(ctx: &Context, id: i64) -> Result<Ta
     if found.base.state == TASK_STATE_SUCCEED {
         Ok(found)
     } else if found.base.state == TASK_STATE_REVERTED {
-        let error = found.error.as_ref().map_or_else(String::new, ToString::to_string);
+        let error = found
+            .error
+            .as_ref()
+            .map_or_else(String::new, ToString::to_string);
         logger.error("task reverted", &[Field::new("error", Value::Str(error))]);
         match &found.error {
             Some(error) => Err(HandleError::Task(Arc::clone(error))),
-            None => Err(HandleError::Other(format!("task stopped with state {}", found.base.state))),
+            None => Err(HandleError::Other(format!(
+                "task stopped with state {}",
+                found.base.state
+            ))),
         }
     } else if found.base.state == TASK_STATE_PAUSED {
         logger.info("task paused", &[]);
         Ok(found)
     } else if found.base.state == TASK_STATE_FAILED {
         // Go formats a nil error with %v as "<nil>".
-        let error = found.error.as_ref().map_or_else(|| "<nil>".to_owned(), ToString::to_string);
-        Err(HandleError::Other(format!("task stopped with state {}, err {error}", found.base.state)))
+        let error = found
+            .error
+            .as_ref()
+            .map_or_else(|| "<nil>".to_owned(), ToString::to_string);
+        Err(HandleError::Other(format!(
+            "task stopped with state {}, err {error}",
+            found.base.state
+        )))
     } else {
         Ok(found)
     }
@@ -241,13 +268,18 @@ pub fn wait_task_done_by_key(ctx: &Context, task_key: &str) -> Result<()> {
 /// `ctx` ended, or no task manager is set.
 pub fn wait_task(ctx: &Context, id: i64, match_fn: impl Fn(&TaskBase) -> bool) -> Result<TaskBase> {
     let task_manager = get_dxf_svc_task_mgr()?;
-    let interval = *CHECK_TASK_FINISH_INTERVAL.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let interval = *CHECK_TASK_FINISH_INTERVAL
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ticker = crossbeam_channel::tick(interval);
     let sample_logger = tidb_logutil::sample_logger_factory(
         SAMPLE_LOG_TICK,
         SAMPLE_LOG_FIRST,
         vec![
-            Field::new(tidb_logutil::LOG_FIELD_CATEGORY, Value::Str(DXF_LOG_CATEGORY.into())),
+            Field::new(
+                tidb_logutil::LOG_FIELD_CATEGORY,
+                Value::Str(DXF_LOG_CATEGORY.into()),
+            ),
             Field::new("task-id", Value::I64(id)),
         ],
     )();
@@ -280,7 +312,10 @@ pub fn cancel_task(ctx: &tidb_gocontext::Context, task_key: &str) -> Result<()> 
     let task = match task_manager.get_task_by_key(ctx, task_key) {
         Ok(task) => task,
         Err(error) if error.is(&StorageError::TaskNotFound) => {
-            tidb_logutil::bg_logger().info("task not exist", &[Field::new("taskKey", Value::Str(task_key.into()))]);
+            tidb_logutil::bg_logger().info(
+                "task not exist",
+                &[Field::new("taskKey", Value::Str(task_key.into()))],
+            );
             return Ok(());
         }
         Err(error) => return Err(error.into()),
@@ -296,7 +331,10 @@ pub fn pause_task(ctx: &tidb_gocontext::Context, task_key: &str) -> Result<()> {
     let task_manager = get_dxf_svc_task_mgr()?;
     // Go's `found` is false on an error, which the not-pausable branch hides.
     if !task_manager.pause_task(ctx, task_key).unwrap_or(false) {
-        tidb_logutil::bg_logger().info("task not pausable", &[Field::new("taskKey", Value::Str(task_key.into()))]);
+        tidb_logutil::bg_logger().info(
+            "task not pausable",
+            &[Field::new("taskKey", Value::Str(task_key.into()))],
+        );
     }
     Ok(())
 }
@@ -309,7 +347,10 @@ pub fn resume_task(ctx: &tidb_gocontext::Context, task_key: &str) -> Result<()> 
     let task_manager = get_dxf_svc_task_mgr()?;
     // Go's `found` is false on an error, which the not-resumable branch hides.
     if !task_manager.resume_task(ctx, task_key).unwrap_or(false) {
-        tidb_logutil::bg_logger().info("task not resumable", &[Field::new("taskKey", Value::Str(task_key.into()))]);
+        tidb_logutil::bg_logger().info(
+            "task not resumable",
+            &[Field::new("taskKey", Value::Str(task_key.into()))],
+        );
     }
     Ok(())
 }
@@ -354,7 +395,9 @@ pub fn run_with_retry<E: std::fmt::Display>(
             Err(err) if !retryable => return Err(RetryError::Func(err)),
             Err(err) => err,
         };
-        tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.with_label_values(&[&err.to_string()]).inc();
+        tidb_metrics::ddl::RETRYABLE_ERROR_COUNT
+            .with_label_values(&[&err.to_string()])
+            .inc();
         logger.warn(
             "met retryable error",
             &[
@@ -365,7 +408,8 @@ pub fn run_with_retry<E: std::fmt::Display>(
         );
         last_err = Some(err);
         // Go `time.After(backoffer.Backoff(i))`; the backoff is a Go duration.
-        let backoff = Duration::from_nanos(u64::try_from(backoffer.backoff(i as isize)).unwrap_or(0));
+        let backoff =
+            Duration::from_nanos(u64::try_from(backoffer.backoff(i as isize)).unwrap_or(0));
         if ctx.sleep(backoff) {
             return Err(RetryError::Context(ctx.err().unwrap_or(CtxError::Canceled)));
         }
@@ -394,26 +438,45 @@ pub fn cluster_id() -> Option<u64> {
 /// a cluster ID, the prefix is `dxf`.
 #[must_use]
 pub fn get_cloud_storage_uri(cluster_id: Option<u64>) -> String {
-    let cloud_uri = tidb_vardef::CLOUD_STORAGE_URI.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let cloud_uri = tidb_vardef::CLOUD_STORAGE_URI
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     if cloud_uri.is_empty() {
         return cloud_uri;
     }
-    let Ok(mut u) = tidb_objstore::parse_raw_url(&cloud_uri) else { return cloud_uri };
+    let Ok(mut u) = tidb_objstore::parse_raw_url(&cloud_uri) else {
+        return cloud_uri;
+    };
     let prefix = tidb_objstore::storeapi::Prefix::new(&String::from_utf8_lossy(&u.path));
     // Under SEM the URI has no cluster ID.
     let wants_cluster = !tidb_sem_compat::is_enabled() && !prefix.as_str().is_empty();
-    let cluster = if wants_cluster { cluster_id.map(|id| id.to_string()).unwrap_or_default() } else { String::new() };
+    let cluster = if wants_cluster {
+        cluster_id.map(|id| id.to_string()).unwrap_or_default()
+    } else {
+        String::new()
+    };
     if wants_cluster && cluster.is_empty() {
         tidb_logutil::bg_logger().warn(
             "Can't get cluster id from store, use default cloud storage uri",
             &[
-                Field::new("schema", Value::Str(String::from_utf8_lossy(&u.scheme).into_owned())),
-                Field::new("bucket", Value::Str(String::from_utf8_lossy(&u.host).into_owned())),
+                Field::new(
+                    "schema",
+                    Value::Str(String::from_utf8_lossy(&u.scheme).into_owned()),
+                ),
+                Field::new(
+                    "bucket",
+                    Value::Str(String::from_utf8_lossy(&u.host).into_owned()),
+                ),
                 Field::new("prefix", Value::Str(prefix.as_str().to_owned())),
             ],
         );
     }
-    let joined = if cluster.is_empty() { "dxf".to_owned() } else { format!("dxf/{cluster}") };
+    let joined = if cluster.is_empty() {
+        "dxf".to_owned()
+    } else {
+        format!("dxf/{cluster}")
+    };
     u.path = prefix.join_str(&joined).to_path().into_bytes();
     u.string()
 }
@@ -448,7 +511,10 @@ pub fn get_target_scope() -> String {
 ///
 /// # Errors
 /// No task manager is set, or the statement failed.
-pub fn update_pause_scale_in_flag(ctx: &tidb_gocontext::Context, flag: &tidb_dxf::schstatus::TtlFlag) -> Result<()> {
+pub fn update_pause_scale_in_flag(
+    ctx: &tidb_gocontext::Context,
+    flag: &tidb_dxf::schstatus::TtlFlag,
+) -> Result<()> {
     let manager = get_task_manager()?;
     let bytes = tidb_stringutil::go_json_marshal(flag);
     manager.with_new_txn(ctx, &mut |se| {
@@ -457,7 +523,9 @@ pub fn update_pause_scale_in_flag(ctx: &tidb_gocontext::Context, flag: &tidb_dxf
             se,
             "REPLACE INTO mysql.tidb(variable_name, variable_value) VALUES(%?, %?)",
             &[
-                tidb_sqlescape::SqlArg::String(tidb_meta_tidbvar::DXF_SCHEDULE_PAUSE_SCALE_IN.as_bytes()),
+                tidb_sqlescape::SqlArg::String(
+                    tidb_meta_tidbvar::DXF_SCHEDULE_PAUSE_SCALE_IN.as_bytes(),
+                ),
                 tidb_sqlescape::SqlArg::String(bytes.as_bytes()),
             ],
         )
@@ -497,7 +565,10 @@ mod tests {
         let logger = tidb_logutil::bg_logger();
 
         // retry count exceed
-        let err = run_with_retry(&ctx, 3, &mut backoffer(), &logger, |_| (true, Err("mock error"))).unwrap_err();
+        let err = run_with_retry(&ctx, 3, &mut backoffer(), &logger, |_| {
+            (true, Err("mock error"))
+        })
+        .unwrap_err();
         assert!(err.to_string().contains("mock error"));
 
         // non-retryable error
@@ -505,7 +576,9 @@ mod tests {
         let handle = {
             let (end, ctx, logger) = (Arc::clone(&end), ctx.clone(), logger.clone());
             std::thread::spawn(move || {
-                let err = run_with_retry(&ctx, usize::MAX, &mut backoffer(), &logger, |_| (false, Err("mock error")));
+                let err = run_with_retry(&ctx, usize::MAX, &mut backoffer(), &logger, |_| {
+                    (false, Err("mock error"))
+                });
                 end.store(true, Ordering::SeqCst);
                 assert!(err.is_err());
             })
@@ -536,8 +609,10 @@ mod tests {
         // context done
         let (subctx, cancel) = Context::with_cancel(&ctx);
         cancel.cancel();
-        let err =
-            run_with_retry(&subctx, usize::MAX, &mut backoffer(), &logger, |_| (true, Err("mock error"))).unwrap_err();
+        let err = run_with_retry(&subctx, usize::MAX, &mut backoffer(), &logger, |_| {
+            (true, Err("mock error"))
+        })
+        .unwrap_err();
         assert!(matches!(err, RetryError::Context(CtxError::Canceled)));
     }
 
@@ -575,10 +650,26 @@ mod tests {
             ("", "", ""),
             ("s3://bucket", "s3://bucket/dxf/", "s3://bucket/dxf/"),
             ("s3://bucket/", "s3://bucket/dxf/", "s3://bucket/dxf/"),
-            ("s3://bucket/path", "s3://bucket/path/dxf/", "s3://bucket/path/dxf/1/"),
-            ("s3://bucket/path/", "s3://bucket/path/dxf/", "s3://bucket/path/dxf/1/"),
-            ("s3://bucket/path/sub", "s3://bucket/path/sub/dxf/", "s3://bucket/path/sub/dxf/1/"),
-            ("s3://bucket/path/sub/", "s3://bucket/path/sub/dxf/", "s3://bucket/path/sub/dxf/1/"),
+            (
+                "s3://bucket/path",
+                "s3://bucket/path/dxf/",
+                "s3://bucket/path/dxf/1/",
+            ),
+            (
+                "s3://bucket/path/",
+                "s3://bucket/path/dxf/",
+                "s3://bucket/path/dxf/1/",
+            ),
+            (
+                "s3://bucket/path/sub",
+                "s3://bucket/path/sub/dxf/",
+                "s3://bucket/path/sub/dxf/1/",
+            ),
+            (
+                "s3://bucket/path/sub/",
+                "s3://bucket/path/sub/dxf/",
+                "s3://bucket/path/sub/dxf/1/",
+            ),
         ];
         for sem in [true, false] {
             for (input, sem_out, no_sem_out) in cases {
@@ -589,7 +680,11 @@ mod tests {
                     tidb_sem::disable();
                 }
                 let want = if sem { sem_out } else { no_sem_out };
-                assert_eq!(super::get_cloud_storage_uri(Some(1)), want, "sem={sem} uri={input}");
+                assert_eq!(
+                    super::get_cloud_storage_uri(Some(1)),
+                    want,
+                    "sem={sem} uri={input}"
+                );
             }
         }
         tidb_sem::disable();
@@ -605,12 +700,21 @@ mod tests {
 pub fn new_obj_store_with_recording(
     ctx: &tidb_gocontext::Context,
     uri: &str,
-) -> std::result::Result<(Arc<tidb_objstore_recording::AccessStats>, Arc<dyn tidb_objstore::storeapi::Storage>), String> {
+) -> std::result::Result<
+    (
+        Arc<tidb_objstore_recording::AccessStats>,
+        Arc<dyn tidb_objstore::storeapi::Storage>,
+    ),
+    String,
+> {
     let rec = Arc::new(tidb_objstore_recording::AccessStats::default());
     let store = new_obj_store_inner(
         ctx,
         uri,
-        Some(&tidb_objstore::storeapi::Options { access_recording: Some(Arc::clone(&rec)), ..Default::default() }),
+        Some(&tidb_objstore::storeapi::Options {
+            access_recording: Some(Arc::clone(&rec)),
+            ..Default::default()
+        }),
     )?;
     Ok((rec, store))
 }
@@ -660,15 +764,29 @@ pub fn send_row_and_size_meter_data(
     item.insert(metering::ROW_COUNT_FIELD.to_owned(), rows.into());
     // add-index tasks don't have data kv size.
     if data_kv_size > 0 {
-        item.insert(metering::DATA_KV_BYTES_FIELD.to_owned(), data_kv_size.into());
+        item.insert(
+            metering::DATA_KV_BYTES_FIELD.to_owned(),
+            data_kv_size.into(),
+        );
     }
-    item.insert(metering::INDEX_KV_BYTES_FIELD.to_owned(), index_kv_size.into());
+    item.insert(
+        metering::INDEX_KV_BYTES_FIELD.to_owned(),
+        index_kv_size.into(),
+    );
     // below 3 fields are for better analysis of the cost of the task.
-    item.insert(metering::REQUIRED_SLOTS_FIELD.to_owned(), (task.base.required_slots as i64).into());
-    item.insert(metering::MAX_NODE_COUNT_FIELD.to_owned(), (task.base.max_node_count as i64).into());
+    item.insert(
+        metering::REQUIRED_SLOTS_FIELD.to_owned(),
+        (task.base.required_slots as i64).into(),
+    );
+    item.insert(
+        metering::MAX_NODE_COUNT_FIELD.to_owned(),
+        (task.base.max_node_count as i64).into(),
+    );
     item.insert(
         metering::DURATION_SECONDS_FIELD.to_owned(),
-        (task.state_update_time - task.base.create_time).num_seconds().into(),
+        (task.state_update_time - task.base.create_time)
+            .num_seconds()
+            .into(),
     );
     // same as above reason, we use the task ID as the uuid, and we also need
     // to send different file as the metering service itself to avoid
@@ -683,7 +801,10 @@ pub fn send_row_and_size_meter_data(
         "send size and row metering data",
         &[
             tidb_log::Field::new("data", tidb_log::Value::Str(format!("{item:?}"))),
-            tidb_log::Field::new("error", tidb_log::Value::Str(result.clone().err().unwrap_or_default())),
+            tidb_log::Field::new(
+                "error",
+                tidb_log::Value::Str(result.clone().err().unwrap_or_default()),
+            ),
         ],
     );
     result?;

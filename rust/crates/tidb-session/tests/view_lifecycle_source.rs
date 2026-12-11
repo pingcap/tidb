@@ -9,8 +9,12 @@ use crate::support::integer_rows_with_sql as rows;
 #[test]
 fn view_create_read_replace_and_drop() {
     let mut session = Session::new();
-    session.run("create table base_t (a int primary key, b int)").unwrap();
-    session.run("insert into base_t values (1, 10), (2, 20)").unwrap();
+    session
+        .run("create table base_t (a int primary key, b int)")
+        .unwrap();
+    session
+        .run("insert into base_t values (1, 10), (2, 20)")
+        .unwrap();
 
     // The view's WHERE filters its base rows.
     session
@@ -19,7 +23,9 @@ fn view_create_read_replace_and_drop() {
     assert_eq!(rows(&mut session, "select * from v order by a"), "2|20");
 
     // CREATE OR REPLACE redefines it.
-    session.run("create or replace view v as select a from base_t").unwrap();
+    session
+        .run("create or replace view v as select a from base_t")
+        .unwrap();
     assert_eq!(rows(&mut session, "select * from v order by a"), "1;2");
 
     // Writes through the view are refused.
@@ -27,7 +33,9 @@ fn view_create_read_replace_and_drop() {
         .run("insert into v values (3, 30)")
         .expect_err("a view is not writable");
     assert!(
-        error.to_string().contains("insert into view v is not supported now"),
+        error
+            .to_string()
+            .contains("insert into view v is not supported now"),
         "{error}"
     );
 

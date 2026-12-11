@@ -20,16 +20,16 @@ use std::{borrow::Cow, sync::Arc};
 use smallvec::SmallVec;
 
 use tidb_chunk::chunk::Chunk;
-use tidb_rowcodec::RawRowValue;
-use tidb_tablecodec::table_key::RECORD_ROW_KEY_LEN;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, SessionTimeZone};
-use tidb_tablecodec::decode_table_row_to_map;
 use tidb_kv::CommonHandle;
+use tidb_rowcodec::RawRowValue;
+use tidb_tablecodec::decode_table_row_to_map;
+use tidb_tablecodec::table_key::RECORD_ROW_KEY_LEN;
 
-use tidb_datatype::UNSPECIFIED_LENGTH;
 use super::raw_row::common_handle_columns;
-use super::table_meta::{NOT_NULL_FLAG, PreparedPointGetDecodeContext};
+use super::table_meta::{PreparedPointGetDecodeContext, NOT_NULL_FLAG};
 use super::{KvTableError, RowDecodeContext, TableHandle};
+use tidb_datatype::UNSPECIFIED_LENGTH;
 
 /// Which generated columns a decoder evaluates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -233,7 +233,11 @@ impl PreparedPointGetRowDecoder {
             .collect();
         let common_handle_column_ids: Vec<i64> = common_handle_parts
             .iter()
-            .filter_map(|part| columns.get(common_handle_offsets[*part]).map(|column| column.read().id))
+            .filter_map(|part| {
+                columns
+                    .get(common_handle_offsets[*part])
+                    .map(|column| column.read().id)
+            })
             .collect();
         let mut projected = output_offsets
             .iter()
@@ -260,9 +264,10 @@ impl PreparedPointGetRowDecoder {
             .collect::<Result<Vec<_>, _>>()?;
         let mut seen = BTreeSet::new();
         for output in projected.iter_mut().rev() {
-            if output.common_handle_part.is_some_and(|part| {
-                common_handle_prefix_lengths[part] != UNSPECIFIED_LENGTH
-            }) {
+            if output
+                .common_handle_part
+                .is_some_and(|part| common_handle_prefix_lengths[part] != UNSPECIFIED_LENGTH)
+            {
                 output.common_handle_part = None;
             }
             if !output.from_handle && output.common_handle_part.is_none() {
@@ -272,7 +277,12 @@ impl PreparedPointGetRowDecoder {
         let stored_column_types = projected
             .iter()
             .filter(|column| !column.from_handle)
-            .map(|column| (column.column.read().id, column.column.read().field_type.clone()))
+            .map(|column| {
+                (
+                    column.column.read().id,
+                    column.column.read().field_type.clone(),
+                )
+            })
             .collect();
         let v2_columns: Vec<_> = projected
             .iter()
@@ -307,7 +317,9 @@ impl PreparedPointGetRowDecoder {
                     .common_handle_part
                     .filter(|&part| {
                         !field_type.need_restored_data()
-                            && v2_handle_column_ids.iter().position(|&column_id| column_id == id)
+                            && v2_handle_column_ids
+                                .iter()
+                                .position(|&column_id| column_id == id)
                                 == Some(part)
                     })
                     .map(|part| SingleHandleProjection {
@@ -331,10 +343,15 @@ impl PreparedPointGetRowDecoder {
                         DirectProjection::SignedInt
                     })
                 }
-                columns if !columns.is_empty() && columns.iter().all(|column| {
-                    let code = column.field_type.code();
-                    code.is_string() && !code.is_type_unspecified()
-                }) => Some(DirectProjection::Strings),
+                columns
+                    if !columns.is_empty()
+                        && columns.iter().all(|column| {
+                            let code = column.field_type.code();
+                            code.is_string() && !code.is_type_unspecified()
+                        }) =>
+                {
+                    Some(DirectProjection::Strings)
+                }
                 _ => None,
             }
         };
@@ -383,9 +400,10 @@ impl PreparedPointGetRowDecoder {
         if !tidb_rowcodec::is_new_format(value) {
             return Ok(false);
         }
-        self.append_v2_projection(projection, value, chunk).map_err(|error| {
-            KvTableError::Decode(format!("{:?}", tidb_rowcodec::RowPackageError::from(error)))
-        })
+        self.append_v2_projection(projection, value, chunk)
+            .map_err(|error| {
+                KvTableError::Decode(format!("{:?}", tidb_rowcodec::RowPackageError::from(error)))
+            })
     }
 
     fn append_v2_projection(
@@ -399,8 +417,12 @@ impl PreparedPointGetRowDecoder {
             match row.column(column.id)? {
                 RawRowValue::NotNull { bytes, .. } => match projection {
                     DirectProjection::Strings => chunk.append_bytes(0, bytes),
-                    DirectProjection::SignedInt => chunk.append_int64(0, tidb_rowcodec::decode_raw_int(bytes)?),
-                    DirectProjection::UnsignedInt => chunk.append_uint64(0, tidb_rowcodec::decode_raw_uint(bytes)?),
+                    DirectProjection::SignedInt => {
+                        chunk.append_int64(0, tidb_rowcodec::decode_raw_int(bytes)?)
+                    }
+                    DirectProjection::UnsignedInt => {
+                        chunk.append_uint64(0, tidb_rowcodec::decode_raw_uint(bytes)?)
+                    }
                 },
                 RawRowValue::Missing if self.has_origin_defaults => return Ok(false),
                 RawRowValue::Null | RawRowValue::Missing => chunk.append_null(0),
@@ -530,13 +552,11 @@ impl PreparedPointGetRowDecoder {
             Cow::Borrowed(bytes) => {
                 decode_table_row_to_map(bytes, &self.stored_column_types, Some(context.zone()))
             }
-            Cow::Owned(bytes) => {
-                tidb_tablecodec::decode_owned_table_row_to_map(
-                    bytes,
-                    &self.stored_column_types,
-                    Some(context.zone()),
-                )
-            }
+            Cow::Owned(bytes) => tidb_tablecodec::decode_owned_table_row_to_map(
+                bytes,
+                &self.stored_column_types,
+                Some(context.zone()),
+            ),
         }
         .map_err(|error| KvTableError::Decode(format!("{error:?}")))?;
         let mut handle_columns = None;
@@ -625,7 +645,7 @@ fn find_common_handle_part(encoded: &[u8], part: usize) -> Result<Option<&[u8]>,
 }
 
 fn project_fixed_integer_handle(encoded: &[u8], part: usize) -> Option<Datum> {
-    use tidb_codec::{INT_FLAG, UINT_FLAG, decode_cmp_uint_to_int};
+    use tidb_codec::{decode_cmp_uint_to_int, INT_FLAG, UINT_FLAG};
 
     // The general decoder uses wrapping 16-bit column endpoints.
     let (columns, tail) = encoded.as_chunks::<9>();
@@ -657,8 +677,7 @@ impl RowDecoder {
         generated: GeneratedColumnSelection,
         context: RowDecodeContext,
     ) -> Result<Self, KvTableError> {
-        let common_handle_prefix_lengths =
-            vec![UNSPECIFIED_LENGTH; common_handle_offsets.len()];
+        let common_handle_prefix_lengths = vec![UNSPECIFIED_LENGTH; common_handle_offsets.len()];
         Self::build(
             Arc::new(columns),
             pk_handle_offset,
@@ -681,8 +700,7 @@ impl RowDecoder {
         offsets: &[usize],
         context: RowDecodeContext,
     ) -> Result<Self, KvTableError> {
-        let common_handle_prefix_lengths =
-            vec![UNSPECIFIED_LENGTH; common_handle_offsets.len()];
+        let common_handle_prefix_lengths = vec![UNSPECIFIED_LENGTH; common_handle_offsets.len()];
         Self::build(
             Arc::new(columns),
             pk_handle_offset,
@@ -824,7 +842,12 @@ impl RowDecoder {
 
         let column_types = decoded_offsets
             .iter()
-            .map(|offset| (columns[*offset].read().id, columns[*offset].read().field_type.clone()))
+            .map(|offset| {
+                (
+                    columns[*offset].read().id,
+                    columns[*offset].read().field_type.clone(),
+                )
+            })
             .collect();
         // Only a DECODED virtual generated column needs evaluation. When
         // there is none -- the common table -- `evaluation_columns` stays
@@ -1024,7 +1047,8 @@ impl RowDecoder {
             let column = &self.columns[offset];
             if self.decoded_offsets.contains(&offset)
                 && !column
-                    .read().field_type
+                    .read()
+                    .field_type
                     .need_restored_data_with_collation(self.use_new_collation)
             {
                 by_id
@@ -1064,7 +1088,8 @@ impl RowDecoder {
 
     fn origin_default(&self, offset: usize) -> Result<Datum, KvTableError> {
         let column = &self.columns[offset];
-        if column.origin_default.is_none() && column.read().field_type.flags() & NOT_NULL_FLAG != 0 {
+        if column.origin_default.is_none() && column.read().field_type.flags() & NOT_NULL_FLAG != 0
+        {
             return Err(KvTableError::Decode("Miss column".to_owned()));
         }
         column
@@ -1172,9 +1197,7 @@ impl RowDecoder {
                                 self.common_handle_prefix_lengths.get(*position).copied()
                                     == Some(UNSPECIFIED_LENGTH)
                             })
-                            .filter_map(|(part, _)| {
-                                common.encoded_column(part).map(<[u8]>::to_vec)
-                            })
+                            .filter_map(|(part, _)| common.encoded_column(part).map(<[u8]>::to_vec))
                             .collect(),
                     )
                 }
@@ -1266,8 +1289,12 @@ fn fill_handle_columns_if(
     selected: impl Fn(usize) -> bool,
 ) -> Result<(), KvTableError> {
     let unflatten = |offset: usize, value: Datum| -> Result<Datum, KvTableError> {
-        tidb_tablecodec::unflatten_datum(value, &columns[offset].read().field_type, Some(context.zone))
-            .map_err(|error| KvTableError::Decode(format!("{error:?}")))
+        tidb_tablecodec::unflatten_datum(
+            value,
+            &columns[offset].read().field_type,
+            Some(context.zone),
+        )
+        .map_err(|error| KvTableError::Decode(format!("{error:?}")))
     };
     match handle {
         TableHandle::Int(value) => {
@@ -1300,7 +1327,8 @@ fn fill_handle_columns_if(
                 if prefix_length == UNSPECIFIED_LENGTH
                     && selected(*offset)
                     && !columns[*offset]
-                        .read().field_type
+                        .read()
+                        .field_type
                         .need_restored_data_with_collation(context.use_new_collation)
                 {
                     row[*offset] = unflatten(*offset, value)?;
@@ -1427,10 +1455,9 @@ mod tests {
         let key = [Datum::Int(i64::MIN), Datum::UInt(u64::MAX)];
         let encoded = tidb_codec::encode_key(&key).unwrap();
         for (part, expected) in key.into_iter().enumerate() {
-            let decoder = PreparedPointGetRowDecoder::new_with_handles(
-                &columns, None, &[0, 1], &[part],
-            )
-            .unwrap();
+            let decoder =
+                PreparedPointGetRowDecoder::new_with_handles(&columns, None, &[0, 1], &[part])
+                    .unwrap();
             let handle = TableHandle::Common(encoded.clone());
             assert_eq!(
                 decoder.decode(&handle, &empty_row, &context).unwrap(),
@@ -1456,19 +1483,18 @@ mod tests {
         );
         assert_eq!(
             decoder
-                .decode(&TableHandle::Common(encoded[..9].to_vec()), &empty_row, &context)
+                .decode(
+                    &TableHandle::Common(encoded[..9].to_vec()),
+                    &empty_row,
+                    &context
+                )
                 .unwrap(),
             [Datum::Null]
         );
 
-        let stored = tidb_tablecodec::encode_table_row(
-            Some(&zone),
-            &[Datum::UInt(10)],
-            &[2],
-            true,
-            None,
-        )
-        .unwrap();
+        let stored =
+            tidb_tablecodec::encode_table_row(Some(&zone), &[Datum::UInt(10)], &[2], true, None)
+                .unwrap();
         assert_eq!(
             decoder
                 .decode_owned(&TableHandle::Common(encoded), stored, &context)
@@ -1500,7 +1526,9 @@ mod tests {
         let mut key = tidb_codec::encode_key(&[Datum::Int(1), expected.clone()]).unwrap();
         let indexed = CommonHandle::new(key.clone()).unwrap();
         assert_eq!(
-            decoder.decode_indexed_common(&indexed, Cow::Borrowed(&empty_row), &context).unwrap(),
+            decoder
+                .decode_indexed_common(&indexed, Cow::Borrowed(&empty_row), &context)
+                .unwrap(),
             [expected.clone()]
         );
         assert_eq!(
@@ -1525,7 +1553,10 @@ mod tests {
             ..ColumnInfo::default()
         }));
         let decoder = PreparedPointGetRowDecoder::new_with_handles(
-            std::slice::from_ref(&column), None, &[0], &[0],
+            std::slice::from_ref(&column),
+            None,
+            &[0],
+            &[0],
         )
         .unwrap();
         let table = super::super::TableCommon::with_collation(21, vec![column], false);
@@ -1535,16 +1566,22 @@ mod tests {
         let handle = CommonHandle::new(encoded.clone()).unwrap();
         let table_handle = TableHandle::Common(encoded);
         let key = tidb_tablecodec::table_key::encode_row_key_with_handle(
-            21, &table_handle.record_handle(),
+            21,
+            &table_handle.record_handle(),
         );
         let zone = SessionTimeZone::utc();
         let context = PreparedPointGetDecodeContext::for_query(false, zone.clone());
         let row = tidb_tablecodec::encode_table_row(Some(&zone), &[], &[], true, None).unwrap();
         let mut store = MemTableStorage::new();
         store.set(tidb_kv::Key::from_bytes(key), row).unwrap();
-        let (_, value) = table.stored_record(&mut store, &table_handle).unwrap().unwrap();
+        let (_, value) = table
+            .stored_record(&mut store, &table_handle)
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            decoder.decode_indexed_common(&handle, Cow::Owned(value), &context).unwrap(),
+            decoder
+                .decode_indexed_common(&handle, Cow::Owned(value), &context)
+                .unwrap(),
             [expected]
         );
     }
@@ -1552,7 +1589,8 @@ mod tests {
     #[test]
     fn prepared_point_chunk_projection_preserves_defaults_and_decode_errors() {
         let field = FieldType::new(FieldTypeCode::Varchar).with_collation(Collation::Binary);
-        let string = |bytes: &[u8]| Datum::new_collation_string_datum(bytes.to_vec(), Collation::Binary);
+        let string =
+            |bytes: &[u8]| Datum::new_collation_string_datum(bytes.to_vec(), Collation::Binary);
         let mut columns: Vec<_> = (1..=3)
             .map(|id| {
                 Column::new(GoShared::new(ColumnInfo {
@@ -1574,7 +1612,11 @@ mod tests {
         let stored = [string(b"\0\xff"), Datum::Null, string(b"")];
         for (count, v2) in [(3, true), (2, true), (3, false)] {
             let encoded = tidb_tablecodec::encode_table_row(
-                Some(&zone), &stored[..count], &[1, 2, 3][..count], v2, None,
+                Some(&zone),
+                &stored[..count],
+                &[1, 2, 3][..count],
+                v2,
+                None,
             )
             .unwrap();
             chunk.reset();
@@ -1597,7 +1639,11 @@ mod tests {
         let malformed = [
             tidb_rowcodec::ROW_CODEC_VERSION,
             tidb_rowcodec::ROW_FLAG_CHECKSUM,
-            0, 0, 0, 0, 7,
+            0,
+            0,
+            0,
+            0,
+            7,
         ];
         let expected = decoder.decode(&handle, &malformed, &context).unwrap_err();
         let error = decoder
@@ -1616,13 +1662,19 @@ mod tests {
                 field.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
             }
             let column = Column::new(GoShared::new(ColumnInfo {
-                id: 1, field_type: field.clone(), ..Default::default()
+                id: 1,
+                field_type: field.clone(),
+                ..Default::default()
             }));
             let decoder =
                 PreparedPointGetRowDecoder::new_with_handles(&[column], None, &[], &[0]).unwrap();
             assert!(decoder.can_append_projected_row());
             let encoded = tidb_tablecodec::encode_table_row(
-                Some(&zone), std::slice::from_ref(&value), &[1], true, None,
+                Some(&zone),
+                std::slice::from_ref(&value),
+                &[1],
+                true,
+                None,
             )
             .unwrap();
             let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 1);
@@ -1644,13 +1696,11 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let decoder =
-            PreparedPointGetRowDecoder::new_with_handles(&columns, None, &[], &[0, 1, 2])
-                .unwrap();
+            PreparedPointGetRowDecoder::new_with_handles(&columns, None, &[], &[0, 1, 2]).unwrap();
         let zone = SessionTimeZone::utc();
         let context = PreparedPointGetDecodeContext::for_query(false, zone.clone());
-        let values = [64, 96, 16].map(|width| {
-            Datum::new_collation_string_datum(vec![0xf0; width], Collation::Binary)
-        });
+        let values = [64, 96, 16]
+            .map(|width| Datum::new_collation_string_datum(vec![0xf0; width], Collation::Binary));
         let encoded =
             tidb_tablecodec::encode_table_row(Some(&zone), &values, &[1, 2, 3], true, None)
                 .unwrap();
@@ -1715,4 +1765,3 @@ mod tests {
         }
     }
 }
-

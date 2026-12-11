@@ -197,7 +197,6 @@ pub struct BindingUsageTimes {
     last_saved_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-
 impl Binding {
     /// Go UpdateLastUsedAt on a successful global match.
     pub fn mark_used(&self) {
@@ -240,9 +239,7 @@ impl Binding {
             status,
             charset: text(6).unwrap_or_default(),
             collation: text(7).unwrap_or_default(),
-            source: crate::binding_utils::binding_source(
-                text(8).unwrap_or_default().as_str(),
-            ),
+            source: crate::binding_utils::binding_source(text(8).unwrap_or_default().as_str()),
             sql_digest: text(9)?,
             plan_digest: text(10).unwrap_or_default(),
             usage: Default::default(),
@@ -443,7 +440,9 @@ pub fn may_have_sql_binding(stmt: &Stmt) -> bool {
         // An EXPLAIN without a statement (EXPLAIN <plan_digest>) keeps the old
         // behavior and is no early-negative filter.
         Stmt::Admin(admin) => match &**admin {
-            tidb_ast::AdminStmt::Explain(explain) => explain.statement().is_none_or(may_have_sql_binding),
+            tidb_ast::AdminStmt::Explain(explain) => {
+                explain.statement().is_none_or(may_have_sql_binding)
+            }
             _ => true,
         },
         _ => true,
@@ -469,10 +468,15 @@ mod binding_tests {
     /// Go `TestMayHaveSQLBinding`.
     #[test]
     fn test_may_have_sql_binding() {
-        assert!(may_have_sql_binding(&tidb_parser::parse("explain '0123456789abcdef'").unwrap()));
+        assert!(may_have_sql_binding(
+            &tidb_parser::parse("explain '0123456789abcdef'").unwrap()
+        ));
         for (sql, want) in [
             ("insert into t values (1)", false),
-            ("insert into t values (1) on duplicate key update a = values(a)", false),
+            (
+                "insert into t values (1) on duplicate key update a = values(a)",
+                false,
+            ),
             ("insert into t set a = 1", false),
             ("replace into t values (1)", false),
             ("explain insert into t values (1)", false),
@@ -538,23 +542,36 @@ pub fn match_sql_binding_core<C: BindingMatchContext + ?Sized>(
     let current_db = ctx.current_db().to_owned();
     // Session bindings shadow global ones, which is Go's order:
     // `getBindingFromSession` first, the domain handle only on a miss.
-    let (hints, bind_sql) =
-        match ctx.session_bindings().match_session_binding(&no_db_digest, &table_names, &current_db, fuzzy_enabled) {
-            Some(matched) => (matched.hints.clone(), matched.bind_sql.clone()),
-            None if global.is_some() => {
-                let matched =
-                    global.as_ref()?.matching_binding(&no_db_digest, &table_names, &current_db, fuzzy_enabled)?;
-                if ctx.binding_usage_enabled() {
-                    matched.mark_used();
-                }
-                (matched.hints.clone(), matched.bind_sql.clone())
+    let (hints, bind_sql) = match ctx.session_bindings().match_session_binding(
+        &no_db_digest,
+        &table_names,
+        &current_db,
+        fuzzy_enabled,
+    ) {
+        Some(matched) => (matched.hints.clone(), matched.bind_sql.clone()),
+        None if global.is_some() => {
+            let matched = global.as_ref()?.matching_binding(
+                &no_db_digest,
+                &table_names,
+                &current_db,
+                fuzzy_enabled,
+            )?;
+            if ctx.binding_usage_enabled() {
+                matched.mark_used();
             }
-            None if source.is_some() => return None,
-            None => {
-                let global = ctx.load_global_bindings().ok()?;
-                let matched = global.match_session_binding(&no_db_digest, &table_names, &current_db, fuzzy_enabled)?;
-                (matched.hints.clone(), matched.bind_sql.clone())
-            }
-        };
+            (matched.hints.clone(), matched.bind_sql.clone())
+        }
+        None if source.is_some() => return None,
+        None => {
+            let global = ctx.load_global_bindings().ok()?;
+            let matched = global.match_session_binding(
+                &no_db_digest,
+                &table_names,
+                &current_db,
+                fuzzy_enabled,
+            )?;
+            (matched.hints.clone(), matched.bind_sql.clone())
+        }
+    };
     Some((hints, bind_sql))
 }

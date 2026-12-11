@@ -63,7 +63,14 @@ impl StoreManager {
         security: tidb_pd_client::ClusterSecurity,
         runtime: Arc<tokio::runtime::Runtime>,
     ) -> Self {
-        Self { pd_client, clis: Mutex::new(HashMap::new()), keepalive, security, runtime, dial_timeout: Duration::ZERO }
+        Self {
+            pd_client,
+            clis: Mutex::new(HashMap::new()),
+            keepalive,
+            security,
+            runtime,
+            dial_timeout: Duration::ZERO,
+        }
     }
 
     /// Go `GetKeepalive`.
@@ -107,22 +114,32 @@ impl StoreManager {
     /// Go `getGrpcConnLocked`: dials the store's peer address (its address
     /// without one).
     fn get_grpc_conn(&self, ctx: &Context, store_id: u64) -> Result<Channel> {
-        tidb_failpoint::inject("github.com/pingcap/tidb/br/pkg/utils/hint-get-backup-client", |v| {
-            tidb_log::info(
-                "failpoint hint-get-backup-client injected, process will notify the shell.",
-                &[Field::new("store", Value::U64(store_id))],
-            );
-            let file = v.string();
-            if !file.is_empty() {
-                let _ = std::fs::File::create(file);
-            }
-            std::thread::sleep(Duration::from_secs(3));
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/br/pkg/utils/hint-get-backup-client",
+            |v| {
+                tidb_log::info(
+                    "failpoint hint-get-backup-client injected, process will notify the shell.",
+                    &[Field::new("store", Value::U64(store_id))],
+                );
+                let file = v.string();
+                if !file.is_empty() {
+                    let _ = std::fs::File::create(file);
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            },
+        );
         let store = self.pd_client.get_store(ctx, store_id)?;
-        let addr = if store.peer_address.is_empty() { store.address.clone() } else { store.peer_address.clone() };
+        let addr = if store.peer_address.is_empty() {
+            store.address.clone()
+        } else {
+            store.peer_address.clone()
+        };
         tidb_log::info(
             "StoreManager: dialing to store.",
-            &[Field::new("address", Value::Str(addr.clone())), Field::new("store-id", Value::U64(store_id))],
+            &[
+                Field::new("address", Value::Str(addr.clone())),
+                Field::new("store-id", Value::U64(store_id)),
+            ],
         );
         let wrap = |err: String| -> errors::Error {
             Arc::new(
@@ -160,7 +177,12 @@ impl StoreManager {
     ///
     /// # Errors
     /// `ctx`'s error, the dial error, or `f`'s.
-    pub fn try_with_conn<T>(&self, ctx: &Context, store_id: u64, f: impl FnOnce(Channel) -> Result<T>) -> Result<T> {
+    pub fn try_with_conn<T>(
+        &self,
+        ctx: &Context,
+        store_id: u64,
+        f: impl FnOnce(Channel) -> Result<T>,
+    ) -> Result<T> {
         if let Some(err) = ctx.err() {
             return Err(Arc::new(err));
         }
@@ -178,7 +200,12 @@ impl StoreManager {
     ///
     /// # Errors
     /// `ctx`'s error or the dial error.
-    pub fn with_conn<T>(&self, ctx: &Context, store_id: u64, f: impl FnOnce(Channel) -> T) -> Result<T> {
+    pub fn with_conn<T>(
+        &self,
+        ctx: &Context,
+        store_id: u64,
+        f: impl FnOnce(Channel) -> T,
+    ) -> Result<T> {
         self.try_with_conn(ctx, store_id, |c| Ok(f(c)))
     }
 
@@ -204,7 +231,10 @@ impl StoreManager {
                 Err(err) => {
                     tidb_log::warn(
                         "failed to reset grpc connection, retry it",
-                        &[Field::new("retry time", Value::U64(retry)), Field::new("error", Value::Str(err.to_string()))],
+                        &[
+                            Field::new("retry time", Value::U64(retry)),
+                            Field::new("error", Value::Str(err.to_string())),
+                        ],
                     );
                     std::thread::sleep(Duration::from_secs(retry + 3));
                     last = Some(err);
@@ -222,6 +252,8 @@ impl StoreManager {
 
 /// Go `backuppb.NewBackupClient`, without a response size limit.
 #[must_use]
-pub fn new_backup_client(conn: Channel) -> tidb_proto::backup::backup_client::BackupClient<Channel> {
+pub fn new_backup_client(
+    conn: Channel,
+) -> tidb_proto::backup::backup_client::BackupClient<Channel> {
     tidb_proto::backup::backup_client::BackupClient::new(conn).max_decoding_message_size(usize::MAX)
 }

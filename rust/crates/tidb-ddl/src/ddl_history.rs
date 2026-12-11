@@ -39,7 +39,11 @@ pub trait DdlJobHistoryStore: Send + Sync {
     /// Go `ScanHistoryDDLJobs` over a fresh transaction's meta: the history
     /// newest first -- from `start_job_id` down when it is set -- up to
     /// `limit` jobs.
-    fn scan_history_ddl_jobs(&self, start_job_id: i64, limit: i32) -> Result<Vec<tidb_model::Job>, String>;
+    fn scan_history_ddl_jobs(
+        &self,
+        start_job_id: i64,
+        limit: i32,
+    ) -> Result<Vec<tidb_model::Job>, String>;
 
     /// Go `GetDDLInfoWithNewTxn`: in a new transaction, the first general
     /// and the first reorganization job of `mysql.tidb_ddl_job`
@@ -87,7 +91,13 @@ impl DdlJobsFilter {
                 }
             }
         }
-        Self { skip_running_jobs, skip_history_jobs, schema_names, table_names, min_job_id }
+        Self {
+            skip_running_jobs,
+            skip_history_jobs,
+            schema_names,
+            table_names,
+            min_job_id,
+        }
     }
 }
 
@@ -107,12 +117,18 @@ pub fn with_pool_session<T>(
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     read: impl FnOnce(&tidb_ddl_systable::DdlSession) -> Result<T, String>,
 ) -> Result<T, String> {
-    let pool = sess_pool.sess_pool().ok_or_else(|| "the DDL session pool has no sessions".to_owned())?;
-    pool.get().map_err(|error| error.to_string()).and_then(|sess_ctx| {
-        let result = read(&tidb_ddl_session::Session::new(std::sync::Arc::clone(&sess_ctx)));
-        pool.put(sess_ctx);
-        result
-    })
+    let pool = sess_pool
+        .sess_pool()
+        .ok_or_else(|| "the DDL session pool has no sessions".to_owned())?;
+    pool.get()
+        .map_err(|error| error.to_string())
+        .and_then(|sess_ctx| {
+            let result = read(&tidb_ddl_session::Session::new(std::sync::Arc::clone(
+                &sess_ctx,
+            )));
+            pool.put(sess_ctx);
+            result
+        })
 }
 
 /// Go `ddl.Info`, as `ADMIN SHOW DDL` reads it.
@@ -138,11 +154,14 @@ pub fn scan_history_ddl_jobs<T: tidb_meta::transaction::MetaTransaction>(
     let mut iterator = if start_job_id == 0 {
         if limit == 0 {
             limit = DEF_NUM_GET_DDL_HISTORY_JOBS;
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/history-ddl-jobs-limit", |val| {
-                if let Some(inject_limit) = val.as_int() {
-                    limit = i32::try_from(inject_limit).unwrap_or(limit);
-                }
-            });
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/ddl/history-ddl-jobs-limit",
+                |val| {
+                    if let Some(inject_limit) = val.as_int() {
+                        limit = i32::try_from(inject_limit).unwrap_or(limit);
+                    }
+                },
+            );
         }
         m.get_last_history_ddl_jobs_iterator::<tidb_model::Job>()
     } else {
@@ -153,7 +172,9 @@ pub fn scan_history_ddl_jobs<T: tidb_meta::transaction::MetaTransaction>(
     }
     .map_err(|error| error.to_string())?;
     let mut jobs = Vec::new();
-    iterator.get_last_jobs(limit, &mut jobs).map_err(|error| error.to_string())?;
+    iterator
+        .get_last_jobs(limit, &mut jobs)
+        .map_err(|error| error.to_string())?;
     Ok(jobs)
 }
 
@@ -166,16 +187,20 @@ pub fn compact_cancelled_job_args_for_history(job: &mut tidb_model::Job) -> bool
         if job.version != tidb_model::JobVersion::V1 && job.version != tidb_model::JobVersion::V2 {
             return false;
         }
-        let new_mlog_id = match tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(job) {
-            Ok(Some(args)) => args.read().new_mlog_id,
-            _ => return false,
-        };
+        let new_mlog_id =
+            match tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(job)
+            {
+                Ok(Some(args)) => args.read().new_mlog_id,
+                _ => return false,
+            };
         job.clear_decoded_args();
         job.raw_args = None;
-        job.fill_args(Some(tidb_model::GoShared::new(tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
-            new_mlog_id,
-            ..Default::default()
-        })));
+        job.fill_args(Some(tidb_model::GoShared::new(
+            tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+                new_mlog_id,
+                ..Default::default()
+            },
+        )));
         return true;
     }
     job.clear_decoded_args();
@@ -214,9 +239,15 @@ mod tests {
             job(5, ActionType::ACTION_ADD_PRIMARY_KEY),
             job(6, ActionType::ACTION_DROP_TABLE),
         ];
-        let ids: Vec<i64> = get_2_jobs_from_table(&jobs).iter().map(|job| job.id).collect();
+        let ids: Vec<i64> = get_2_jobs_from_table(&jobs)
+            .iter()
+            .map(|job| job.id)
+            .collect();
         assert_eq!(ids, [4, 3]);
-        let ids: Vec<i64> = get_2_jobs_from_table(&jobs[1..2]).iter().map(|job| job.id).collect();
+        let ids: Vec<i64> = get_2_jobs_from_table(&jobs[1..2])
+            .iter()
+            .map(|job| job.id)
+            .collect();
         assert_eq!(ids, [4]);
         assert!(get_2_jobs_from_table(&[]).is_empty());
     }
@@ -226,14 +257,20 @@ mod tests {
     /// runs down from it inclusively.
     #[test]
     fn scan_history_ddl_jobs_follows_gos_start_and_limit_rules() {
-        let meta = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::MemoryTransaction::default());
+        let meta = tidb_meta::transaction::Mutator::new(
+            tidb_meta::transaction::MemoryTransaction::default(),
+        );
         for id in 1..=5 {
             let mut job = tidb_model::Job::default();
             job.id = id;
             meta.add_history_ddl_job(&mut job, false).unwrap();
         }
-        let ids = |jobs: Vec<tidb_model::Job>| jobs.into_iter().map(|job| job.id).collect::<Vec<_>>();
-        assert_eq!(ids(scan_history_ddl_jobs(&meta, 0, 0).unwrap()), [5, 4, 3, 2, 1]);
+        let ids =
+            |jobs: Vec<tidb_model::Job>| jobs.into_iter().map(|job| job.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(scan_history_ddl_jobs(&meta, 0, 0).unwrap()),
+            [5, 4, 3, 2, 1]
+        );
         assert_eq!(ids(scan_history_ddl_jobs(&meta, 0, 2).unwrap()), [5, 4]);
         assert_eq!(ids(scan_history_ddl_jobs(&meta, 3, 2).unwrap()), [3, 2]);
         assert_eq!(
@@ -242,7 +279,10 @@ mod tests {
         );
         // Go `TestDDLHistoryBasic`'s `history-ddl-jobs-limit`: the injected
         // default limit.
-        let _limit = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/history-ddl-jobs-limit", "return(3)");
+        let _limit = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/history-ddl-jobs-limit",
+            "return(3)",
+        );
         assert_eq!(ids(scan_history_ddl_jobs(&meta, 0, 0).unwrap()), [5, 4, 3]);
         assert_eq!(ids(scan_history_ddl_jobs(&meta, 0, 2).unwrap()), [5, 4]);
     }
@@ -253,7 +293,11 @@ mod tests {
     #[test]
     fn compact_cancelled_job_args_follows_go() {
         use tidb_model::{ActionType, GoShared, Job, JobState, JobVersion};
-        let large = tidb_model::PersistedRawJson::from_string(format!(r#"{{"pad":"{}"}}"#, "a".repeat(5000))).unwrap();
+        let large = tidb_model::PersistedRawJson::from_string(format!(
+            r#"{{"pad":"{}"}}"#,
+            "a".repeat(5000)
+        ))
+        .unwrap();
         let mut multi = Job::default();
         multi.id = 3;
         multi.version = JobVersion::V2;
@@ -264,7 +308,9 @@ mod tests {
         sub.type_ = ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE;
         sub.raw_args = Some(large);
         let info = tidb_model::MultiSchemaInfo {
-            sub_jobs: tidb_model::GoSharedPointerSlice::from_handles(vec![Some(GoShared::new(sub))]),
+            sub_jobs: tidb_model::GoSharedPointerSlice::from_handles(vec![Some(GoShared::new(
+                sub,
+            ))]),
             ..Default::default()
         };
         multi.multi_schema_info = Some(GoShared::new(info));
@@ -273,35 +319,57 @@ mod tests {
         assert!(!encoded.contains("pad"), "{encoded}");
         assert!(encoded.contains(r#""raw_args":null"#), "{encoded}");
 
-        for (version, compacted) in [(JobVersion::V2, true), (JobVersion::V1, true), (JobVersion(3), false)] {
+        for (version, compacted) in [
+            (JobVersion::V2, true),
+            (JobVersion::V1, true),
+            (JobVersion(3), false),
+        ] {
             let mut cutover = Job::default();
             cutover.version = version;
             cutover.type_ = ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER;
             cutover.state = JobState::CANCELLED;
             if version == JobVersion(3) {
-                cutover.raw_args = Some(tidb_model::PersistedRawJson::from_string(r#"{"new_mlog_id":50}"#.to_owned()).unwrap());
-                assert_eq!(compact_cancelled_job_args_for_history(&mut cutover), compacted);
+                cutover.raw_args = Some(
+                    tidb_model::PersistedRawJson::from_string(r#"{"new_mlog_id":50}"#.to_owned())
+                        .unwrap(),
+                );
+                assert_eq!(
+                    compact_cancelled_job_args_for_history(&mut cutover),
+                    compacted
+                );
                 continue;
             }
-            cutover.fill_args(Some(GoShared::new(tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
-                old_mview_id: 20,
-                shadow_table_id: 30,
-                old_mlog_id: 40,
-                new_mlog_id: 50,
-                build_sources: Some(
-                    (0..200)
-                        .map(|i| tidb_model::MViewRefreshSource { table_id: 1000 + i, mlog_id: 2000 + i })
-                        .collect(),
-                ),
-                ..Default::default()
-            })));
+            cutover.fill_args(Some(GoShared::new(
+                tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs {
+                    old_mview_id: 20,
+                    shadow_table_id: 30,
+                    old_mlog_id: 40,
+                    new_mlog_id: 50,
+                    build_sources: Some(
+                        (0..200)
+                            .map(|i| tidb_model::MViewRefreshSource {
+                                table_id: 1000 + i,
+                                mlog_id: 2000 + i,
+                            })
+                            .collect(),
+                    ),
+                    ..Default::default()
+                },
+            )));
             cutover.encode(true).unwrap();
             cutover.clear_decoded_args();
-            assert_eq!(compact_cancelled_job_args_for_history(&mut cutover), compacted, "{version:?}");
+            assert_eq!(
+                compact_cancelled_job_args_for_history(&mut cutover),
+                compacted,
+                "{version:?}"
+            );
             let encoded = cutover.encode(true).unwrap();
             let mut decoded = Job::default();
             decoded.decode(&encoded).unwrap();
-            let args = tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(&mut decoded)
+            let args =
+                tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(
+                    &mut decoded,
+                )
                 .unwrap()
                 .unwrap();
             assert_eq!(args.read().new_mlog_id, 50);
@@ -310,7 +378,6 @@ mod tests {
         }
     }
 }
-
 
 #[cfg(test)]
 mod ddl_jobs_filter_tests {
@@ -322,7 +389,12 @@ mod ddl_jobs_filter_tests {
     #[test]
     fn state_predicates_choose_the_job_sets_like_go() {
         let skips = |states: Option<&[&str]>| {
-            let states = states.map(|states| states.iter().map(|state| (*state).to_owned()).collect::<BTreeSet<_>>());
+            let states = states.map(|states| {
+                states
+                    .iter()
+                    .map(|state| (*state).to_owned())
+                    .collect::<BTreeSet<_>>()
+            });
             let filter = DdlJobsFilter::new(states.as_ref(), BTreeSet::new(), BTreeSet::new(), 0);
             (filter.skip_running_jobs, filter.skip_history_jobs)
         };

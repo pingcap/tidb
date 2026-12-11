@@ -31,7 +31,11 @@ fn explicit_assignment_wins_then_on_update_fires() {
     session
         .run("update t set updated = '2000-01-01 00:00:00'")
         .unwrap();
-    assert!(updated(&mut session).contains("2000 1 1"), "{}", updated(&mut session));
+    assert!(
+        updated(&mut session).contains("2000 1 1"),
+        "{}",
+        updated(&mut session)
+    );
 
     // An update that OMITS the column fires ON UPDATE: the stamp changes.
     session.run("update t set id = id + 1").unwrap();

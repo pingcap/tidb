@@ -28,17 +28,17 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod domain_errors;
 pub mod cluster_discovery;
 pub mod cluster_topology;
+pub mod domain_errors;
 pub mod extract;
+pub mod global_sysvars;
 pub mod optimize_trace;
 pub mod plan_replayer;
 pub mod ru_stats;
 pub mod schema_checker;
 pub mod server_id;
 pub mod sysvar_cache;
-pub mod global_sysvars;
 pub mod topn_slow_query;
 
 #[cfg(test)]

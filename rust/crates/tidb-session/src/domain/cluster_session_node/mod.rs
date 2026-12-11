@@ -165,49 +165,51 @@
 //! [`StatementSnapshot`]: tidb_store_driver_txn::cluster_table_storage::StatementSnapshot
 //! [`SessionTransaction`]: tidb_store_driver_txn::cluster_table_storage::SessionTransaction
 
-use tidb_planner::optimize::PlanCacheContext as _;
-use tidb_executor::ddl_exec::TemporaryTableDdlExec;
 use crate::statement_lifecycle::CatalogFollowing as _;
 use crate::store_session::{sql_query_error, StoreTxnOps};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tidb_executor::compiler::PreparedAstCompile;
 use tidb_executor::compiler::PrepareExec;
+use tidb_executor::compiler::PreparedAstCompile;
 use tidb_executor::ddl_exec::DdlExec as _;
+use tidb_executor::ddl_exec::TemporaryTableDdlExec;
 use tidb_executor::stats_exec::StatsExec as _;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
+use tidb_planner::optimize::PlanCacheContext as _;
 
 use crate::domain::resultset_source::ResultSetSource;
 use crate::identity::CompiledExecutor;
-use tidb_privilege::PrivilegeRegistry;
 use crate::{GlobalSysvars, Session, StmtKind, StmtOutput};
 use tidb_ast::Stmt;
-use tidb_infoschema_issyncer::catalog_watch::InfoCache;
+use tidb_executor::access_path::StatementReadShape;
+use tidb_executor_lockstats::{prepare_cluster_stats_lock_parsed, ClusterStatsLockStatement};
 use tidb_infoschema::SessionExtendedInfoSchema;
+use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 use tidb_infoschema_isvalidator::SchemaValidator;
-use tidb_stats_handle_storage::cluster_load_stats::prepare_cluster_load_stats_parsed;
-use tidb_executor_lockstats::{prepare_cluster_stats_lock_parsed, ClusterStatsLockStatement};
-use tidb_stats_handle_syncload::stats_watch::SharedStats;
-use tidb_executor::access_path::StatementReadShape;
 use tidb_kv::cluster_storage::ClusterSnapshot;
-use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer, SwappableSnapshot};
-use tidb_planner::transaction_control::{
-    classify_transaction_control_stmt, TransactionControl,
-};
 use tidb_kv::transaction::SchemaLeaseChecker;
+use tidb_planner::transaction_control::{classify_transaction_control_stmt, TransactionControl};
+use tidb_privilege::PrivilegeRegistry;
+use tidb_stats_handle_storage::cluster_load_stats::prepare_cluster_load_stats_parsed;
+use tidb_stats_handle_syncload::stats_watch::SharedStats;
+use tidb_store_driver_txn::cluster_storage::{
+    ClusterTableStorage, MutationBuffer, SwappableSnapshot,
+};
 
+use crate::domain::pipeline_session::MaterializedResultSetSource;
+use crate::domain::session_api::{
+    ConnectionKillTarget, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext,
+};
 use tidb_domain_core::cluster_account_seam::ClusterAccountWriter;
-#[cfg(test)]
-use tidb_executor::cluster_analyze_seam::ClusterAnalyze;
 use tidb_domain_core::cluster_session::{cluster_session_catalog_with_templates, SkippedTable};
 use tidb_domain_core::cluster_sysvar_seam::ClusterSysvarWriter;
-use crate::domain::pipeline_session::MaterializedResultSetSource;
-use crate::domain::session_api::{ConnectionKillTarget, GeneralExecuteOutcome, PreparedGeneral, QueryResult, SessionContext};
-use tidb_store_driver_error::sql_query_error::SqlQueryError;
-use tidb_executor::ddl_exec::WriteOutcome;
-use tidb_variable::wire_status::WireStatus;
+#[cfg(test)]
+use tidb_executor::cluster_analyze_seam::ClusterAnalyze;
 use tidb_executor::ddl_exec::map_error;
+use tidb_executor::ddl_exec::WriteOutcome;
+use tidb_store_driver_error::sql_query_error::SqlQueryError;
+use tidb_variable::wire_status::WireStatus;
 
 /// The PD/TiKV control-plane deadline this node's boot and statements use.
 pub const CONTROL_PLANE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -220,10 +222,10 @@ pub const STATS_OWNER_PROMPT: &str = "stats";
 pub(crate) mod advisory_locks;
 mod binding_maintenance;
 mod catalog_follower;
-pub use binding_maintenance::init_binding_handle;
-use tidb_ddl::worker as ddl;
 use crate::statement_lifecycle::{ReadStatement, StatementLifecycle};
 use crate::txn_manager::{CommitHooks, CommitTxnRegions, TxnManager};
+pub use binding_maintenance::init_binding_handle;
+use tidb_ddl::worker as ddl;
 #[cfg(test)]
 use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
 mod node_services;
@@ -277,7 +279,10 @@ enum StatementRoute {
     /// `DDLExec.Next` over a LOCAL temporary table).
     SessionDdl,
     /// One `ANALYZE TABLE`, per table it named.
-    Analyze(Box<tidb_planner::plan_builder::analyze::Analyze>, Option<crate::identity::BuildContext>),
+    Analyze(
+        Box<tidb_planner::plan_builder::analyze::Analyze>,
+        Option<crate::identity::BuildContext>,
+    ),
     /// One LOAD STATS statement awaiting its client-local file bytes.
     LoadStats,
     /// One foreground dump of this node's pending statistics deltas.
@@ -321,19 +326,21 @@ use tidb_domain_core::domain::*;
 pub(crate) use tidb_domain_core::sys_session::stats_session_error;
 mod dxf_sessions;
 pub(crate) use dxf_sessions::run_import_query_on_worker;
+mod mv_service_sessions;
 mod sessions;
 mod ttl_sessions;
-mod mv_service_sessions;
 mod upgrade_session;
-pub use upgrade_session::{
-    check_bootstrapped, do_dml_works, init_privilege_loop_session, load_global_vars_from_system_db, provision_accounts,
-    run_upgrade, with_starter_session,
-};
 pub use login_policy::DomainLoginPolicy;
 pub use sessions::*;
+pub use upgrade_session::{
+    check_bootstrapped, do_dml_works, init_privilege_loop_session, load_global_vars_from_system_db,
+    provision_accounts, run_upgrade, with_starter_session,
+};
 mod cross_ks_session;
-pub use cross_ks_session::{CrossKsSessionResources, SchemaCoordinator, create_cross_ks_session, new_cross_ks_session_pool};
 pub(crate) use cross_ks_session::create_cross_ks_session_over;
+pub use cross_ks_session::{
+    create_cross_ks_session, new_cross_ks_session_pool, CrossKsSessionResources, SchemaCoordinator,
+};
 pub use settings::DomainSessionSettings;
 pub use test_session::DomainTestSessions;
 
@@ -463,12 +470,18 @@ impl Session {
 
 impl NodeConn {
     /// Go `session.GetStore().GetCodec().GetKeyspaceID`.
-    pub(crate) fn keyspace_id(&self) -> u32 { self.transactions.keyspace_id() }
+    pub(crate) fn keyspace_id(&self) -> u32 {
+        self.transactions.keyspace_id()
+    }
     /// Go `session.GetLatestInfoSchema`.
-    pub(crate) fn latest_info_schema(&self) -> Arc<SessionExtendedInfoSchema> {self.catalog.get_latest()}
+    pub(crate) fn latest_info_schema(&self) -> Arc<SessionExtendedInfoSchema> {
+        self.catalog.get_latest()
+    }
     /// Go `domain.GetDomain(sctx)`.
     pub(crate) fn domain(&self) -> &Arc<Domain> {
-        self.domain.as_ref().expect("Go domain.GetDomain requires a domain-bound session")
+        self.domain
+            .as_ref()
+            .expect("Go domain.GetDomain requires a domain-bound session")
     }
 
     /// The tables this connection's catalog left out, with their reasons.
@@ -480,7 +493,9 @@ impl NodeConn {
 
 impl<'s> ClusterServerSession<'s> {
     /// Go `Session.Txn(false)` formatted by `LazyTxn.GoString`.
-    pub fn txn_go_string(&self) -> String { self.node.txn.go_string() }
+    pub fn txn_go_string(&self) -> String {
+        self.node.txn.go_string()
+    }
 
     /// Go `TransactionContext.GetKeyInPessimisticLockCache`.
     pub fn get_key_in_pessimistic_lock_cache(&self, key: &[u8]) -> Option<Vec<u8>> {
@@ -656,7 +671,10 @@ impl CommitHooks for NodeCommitHooks {
     /// partition IDs, and `SetOptionsBeforeCommit` leaves temporary tables
     /// out of the skipped IDs it validates (fd418040e3b); both are read here
     /// off the transaction's infoschema.
-    fn schema_lease_checker(&self, skipped_mdl_table_ids: &[i64]) -> Option<Arc<dyn SchemaLeaseChecker>> {
+    fn schema_lease_checker(
+        &self,
+        skipped_mdl_table_ids: &[i64],
+    ) -> Option<Arc<dyn SchemaLeaseChecker>> {
         let mut skipped = Vec::new();
         if !skipped_mdl_table_ids.is_empty() {
             let catalog = self
@@ -665,15 +683,21 @@ impl CommitHooks for NodeCommitHooks {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for &table_id in skipped_mdl_table_ids {
                 let info = catalog.table_info_by_id(table_id);
-                if info
-                    .as_ref()
-                    .is_some_and(|info| info.read().temp_table_type != tidb_model::TempTableType::NONE)
-                {
+                if info.as_ref().is_some_and(|info| {
+                    info.read().temp_table_type != tidb_model::TempTableType::NONE
+                }) {
                     continue;
                 }
                 skipped.push(table_id);
                 if let Some(partition) = info.and_then(|info| info.read().get_partition_info()) {
-                    skipped.extend(partition.read().definitions.snapshot().iter().map(|def| def.id));
+                    skipped.extend(
+                        partition
+                            .read()
+                            .definitions
+                            .snapshot()
+                            .iter()
+                            .map(|def| def.id),
+                    );
                 }
             }
             skipped.sort_unstable();
@@ -734,7 +758,6 @@ impl CommitHooks for NodeCommitHooks {
 }
 
 impl<'s> ClusterServerSession<'s> {
-
     /// What a commit reads off the server, for the schema version the session
     /// is following now.
     #[must_use]
@@ -752,7 +775,10 @@ impl<'s> ClusterServerSession<'s> {
     }
 
     /// See [`StatementLifecycle::retry_after_query_error`].
-    pub fn retry_after_query_error(&mut self, error: &SqlQueryError) -> Result<bool, SqlQueryError> {
+    pub fn retry_after_query_error(
+        &mut self,
+        error: &SqlQueryError,
+    ) -> Result<bool, SqlQueryError> {
         self.lifecycle().retry_after_query_error(error)
     }
 
@@ -781,8 +807,12 @@ impl<'s> ClusterServerSession<'s> {
             follower: &mut node.follower,
             hooks,
         };
-        tidb_executor::simple::txn_control::TxnControlExec::control_transaction_stmt(&mut *self.session, stmt, &mut ops)
-            .map_err(sql_query_error)
+        tidb_executor::simple::txn_control::TxnControlExec::control_transaction_stmt(
+            &mut *self.session,
+            stmt,
+            &mut ops,
+        )
+        .map_err(sql_query_error)
     }
 
     /// Go `sessiontxn.NewTxn` (`pkg/ddl/session.Session.Begin`, `mode`
@@ -791,19 +821,22 @@ impl<'s> ClusterServerSession<'s> {
     /// API rather than a statement, so nothing reaches the statement
     /// observers (slow log, statement summary), as nothing does in Go.
     pub fn new_txn(&mut self, mode: tidb_ast::TransactionMode) -> Result<(), SqlQueryError> {
-        let begin = Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Begin(Box::new(
-            tidb_ast::BeginStmt {
+        let begin = Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Begin(
+            Box::new(tidb_ast::BeginStmt {
                 mode,
                 ..tidb_ast::BeginStmt::default()
-            },
-        ))));
+            }),
+        )));
         self.end_or_enter_txn(&begin)
     }
 
     /// Go `Session.Txn().StartTS()` of the transaction [`Self::new_txn`]
     /// opened.
     pub fn explicit_start_ts(&self) -> Option<u64> {
-        self.node.txn.explicit().map(|transaction| transaction.start_ts())
+        self.node
+            .txn
+            .explicit()
+            .map(|transaction| transaction.start_ts())
     }
 
     /// Go `store.CurrentVersion(kv.GlobalTxnScope).Ver`.
@@ -993,7 +1026,9 @@ impl<'s> ClusterServerSession<'s> {
         // `pkg/executor/point_get.go:612-624`): the executor locks the keys its
         // plan names through `TableStorage::lock_keys`, so nothing is
         // classified or locked here before the statement compiles.
-        let shape = self.autocommit_dml_shape(stmt).unwrap_or(StatementReadShape::Unknown);
+        let shape = self
+            .autocommit_dml_shape(stmt)
+            .unwrap_or(StatementReadShape::Unknown);
         // Go `executorBuilder.getSnapshotTS`: an INSERT / UPDATE / DELETE,
         // and Go master's materialized view merge and delta apply
         // (`inMViewDeltaMergeStmt`, `inMViewCompleteDeltaApplyStmt`), read at
@@ -1014,25 +1049,23 @@ impl<'s> ClusterServerSession<'s> {
         // Go `ExecuteStmt` compiles the statement once; its
         // `handlePessimisticLockError` re-executes the compiled plan.
         self.session.forget_exec_stmt();
-        let attempt = self.with_prelocked_statement(
-            shape,
-            &resource_group,
-            is_dml,
-            move |session| match match session.take_retry_exec_stmt().map(|kept| *kept) {
-                Some(crate::dispatch::ExecStmt::Dml(compiled)) => {
-                    session.exec_compiled_dml_retry(compiled, &owned)
+        let attempt =
+            self.with_prelocked_statement(shape, &resource_group, is_dml, move |session| {
+                match match session.take_retry_exec_stmt().map(|kept| *kept) {
+                    Some(crate::dispatch::ExecStmt::Dml(compiled)) => {
+                        session.exec_compiled_dml_retry(compiled, &owned)
+                    }
+                    _ => session.exec_statement_parsed(stmt.clone(), &owned),
                 }
-                _ => session.exec_statement_parsed(stmt.clone(), &owned),
-            }
-            .map_err(sql_query_error)?
-            {
-                StmtOutput::Affected(count) => Ok(count),
-                StmtOutput::Done(_) => Ok(0),
-                StmtOutput::Rows { .. } => Err(SqlQueryError::unknown(
-                    "a write statement unexpectedly produced rows",
-                )),
-            },
-        );
+                .map_err(sql_query_error)?
+                {
+                    StmtOutput::Affected(count) => Ok(count),
+                    StmtOutput::Done(_) => Ok(0),
+                    StmtOutput::Rows { .. } => Err(SqlQueryError::unknown(
+                        "a write statement unexpectedly produced rows",
+                    )),
+                }
+            });
         let affected_rows = attempt?;
         self.session.add_statement_read_keys(affected_rows);
         Ok((affected_rows, self.session.statement_insert_id()))
@@ -1040,7 +1073,6 @@ impl<'s> ClusterServerSession<'s> {
 }
 
 impl<'s> ClusterServerSession<'s> {
-
     /// The statement lifecycle proper; see
     /// [`StatementLifecycle::with_bound_statement`].
     fn with_bound_statement<T>(
@@ -1085,8 +1117,14 @@ impl<'s> ClusterServerSession<'s> {
     /// [`StatementLifecycle::may_retry_autocommit_statement`], for the tests
     /// that pin Go's retryable-error allowlist.
     #[cfg(test)]
-    fn may_retry_autocommit_statement(&mut self, error: &SqlQueryError, retried: u32, could_retry: bool) -> bool {
-        self.lifecycle().may_retry_autocommit_statement(error, retried, could_retry)
+    fn may_retry_autocommit_statement(
+        &mut self,
+        error: &SqlQueryError,
+        retried: u32,
+        could_retry: bool,
+    ) -> bool {
+        self.lifecycle()
+            .may_retry_autocommit_statement(error, retried, could_retry)
     }
 
     /// Drops the explicit transaction without publishing anything; see
@@ -1100,7 +1138,6 @@ impl<'s> ClusterServerSession<'s> {
     fn commit_if_session_left_transaction(&mut self) -> Result<(), SqlQueryError> {
         self.lifecycle().commit_if_session_left_transaction()
     }
-
 }
 
 impl<'s> ClusterServerSession<'s> {
@@ -1152,10 +1189,7 @@ impl<'s> ClusterServerSession<'s> {
         if control.is_some() {
             // Go `TiDBContext.checkSandBoxMode` gates every statement of a
             // session admitted with an expired password, BEGIN included.
-            self
-                .session
-                .check_sandbox_mode(sql)
-                .map_err(map_error)?;
+            self.session.check_sandbox_mode(sql).map_err(map_error)?;
             self.session.restore_statement_variables();
         }
         // Go `ExecStmt.handleNoDelayExecutor` -> `SimpleExec.Next`: the
@@ -1216,7 +1250,13 @@ impl<'s> ClusterServerSession<'s> {
                 let _commit_txn = CommitTxnRegions::begin(self.node.txn.explicit().is_some());
                 // Go `finishStmt`: a COMMIT's commit failure is annotated
                 // with the statement before it.
-                let previous = self.session.vars().prev_stmt_text.as_deref().unwrap_or_default().to_owned();
+                let previous = self
+                    .session
+                    .vars()
+                    .prev_stmt_text
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_owned();
                 self.commit_explicit()
                     .map_err(|error| error.annotate(&format!("previous statement: {previous}")))?;
             }
@@ -1250,7 +1290,6 @@ impl<'s> ClusterServerSession<'s> {
         })
     }
 
-
     fn observe_routed_write(
         &mut self,
         sql: &str,
@@ -1281,8 +1320,8 @@ impl<'s> ClusterServerSession<'s> {
         // those columns before any of the child's executors can take them.
         self.session.reset_chunk_allocator();
         let _ = self.session.statement_context(false);
-        let columns = tidb_executor::trace::result_columns(&trace.format)
-            .map_err(SqlQueryError::unknown)?;
+        let columns =
+            tidb_executor::trace::result_columns(&trace.format).map_err(SqlQueryError::unknown)?;
         let field_types: Vec<_> = columns.iter().map(|(_, field)| field.clone()).collect();
         let chunk = self.session.result_write_chunk_for(&field_types);
         let nested = std::mem::replace(&mut self.session.nested_chunk_alloc, true);
@@ -1323,10 +1362,7 @@ impl<'s> ClusterServerSession<'s> {
     /// the executor this node runs it with ([`Self::route_for`]).
     fn compile_route(&mut self, stmt: &tidb_ast::Stmt) -> Result<StatementRoute, SqlQueryError> {
         self.session.restore_statement_variables();
-        let executor = self
-            .session
-            .compile_statement(stmt)
-            .map_err(map_error)?;
+        let executor = self.session.compile_statement(stmt).map_err(map_error)?;
         self.route_for(stmt, &executor)
     }
 
@@ -1380,26 +1416,25 @@ impl<'s> ClusterServerSession<'s> {
                 if let Some(targets) = self.session.flush_stats_delta_targets(stmt) {
                     return Ok(StatementRoute::FlushStatsDelta(targets));
                 }
-                if let Some(physical_ids) =
-                    self.session.drop_stats_ids(stmt).map_err(map_error)?
-                {
+                if let Some(physical_ids) = self.session.drop_stats_ids(stmt).map_err(map_error)? {
                     return Ok(StatementRoute::DropStats(physical_ids));
                 }
                 Ok(StatementRoute::Ordinary)
             }
             CompiledExecutor::LoadStats => Ok(StatementRoute::LoadStats),
-            CompiledExecutor::Analyze(plan, build_ctx) => Ok(StatementRoute::Analyze(plan.clone(), build_ctx.clone())),
+            CompiledExecutor::Analyze(plan, build_ctx) => {
+                Ok(StatementRoute::Analyze(plan.clone(), build_ctx.clone()))
+            }
             CompiledExecutor::StatsLock => {
-                match prepare_cluster_stats_lock_parsed(
-                    stmt,
-                    self.session.current_database(),
-                ) {
+                match prepare_cluster_stats_lock_parsed(stmt, self.session.current_database()) {
                     Ok(Some(statement)) => Ok(StatementRoute::StatsLock(statement)),
                     Ok(None) => Err(SqlQueryError::unknown(
                         "this node could not lower the statistics lock statement",
                     )),
                     Err(refusal) => Err(
-                        tidb_stats_handle_lockstats::cluster_stats_lock::cluster_stats_lock_error(refusal),
+                        tidb_stats_handle_lockstats::cluster_stats_lock::cluster_stats_lock_error(
+                            refusal,
+                        ),
                     ),
                 }
             }
@@ -1420,9 +1455,9 @@ impl<'s> ClusterServerSession<'s> {
             // Go `reloadClusterBindings`: "broadcast the reload bindings
             // command to the entire cluster, including the current node
             // itself."
-            CompiledExecutor::ReloadClusterBindings => {
-                Ok(StatementRoute::Broadcast("ADMIN RELOAD BINDINGS".to_owned()))
-            }
+            CompiledExecutor::ReloadClusterBindings => Ok(StatementRoute::Broadcast(
+                "ADMIN RELOAD BINDINGS".to_owned(),
+            )),
             CompiledExecutor::Other => Ok(StatementRoute::Ordinary),
         }
     }
@@ -1443,8 +1478,7 @@ impl<'s> ClusterServerSession<'s> {
             self.new_txn_in_stmt()?;
             self.record_new_txn_in_stmt();
         }
-        self
-            .session
+        self.session
             .exec_statement_parsed(stmt.clone(), sql)
             .map_err(map_error)?;
         // Go answers an account statement with an OK packet carrying no rows,
@@ -1477,7 +1511,9 @@ impl<'s> ClusterServerSession<'s> {
                 self.observe_routed_write(sql, stmt, |node| node.run_session_ddl(sql, stmt))
             }
             StatementRoute::Analyze(plan, build_ctx) => {
-                self.observe_routed_write(sql, stmt, |node| node.run_analyze(&plan, build_ctx.as_ref().map(|ctx| &ctx.0)))
+                self.observe_routed_write(sql, stmt, |node| {
+                    node.run_analyze(&plan, build_ctx.as_ref().map(|ctx| &ctx.0))
+                })
             }
             // Go `LoadStatsExec` records the path and the connection reads the
             // file from the client; a session's own reader is that transfer.
@@ -1514,8 +1550,7 @@ impl<'s> ClusterServerSession<'s> {
     /// The services [`Domain::attach_connection`] installed on
     /// this connection's session.
     fn domain_services(&self) -> &crate::domain_services::DomainServices {
-        self
-            .session
+        self.session
             .domain_services()
             .expect("attach_connection installs the domain's services")
     }
@@ -1539,10 +1574,7 @@ impl<'s> ClusterServerSession<'s> {
             return;
         }
         let regions = self.session.region_store();
-        let scatter_scope = self
-            .session
-            .vars()
-            .scatter_region().to_owned();
+        let scatter_scope = self.session.vars().scatter_region().to_owned();
         let session_zone = self.session.vars().session_time_zone();
         let loaded = self.node.catalog.get_latest();
         for id in created {
@@ -1557,7 +1589,6 @@ impl<'s> ClusterServerSession<'s> {
             }
         }
     }
-
 }
 
 /// Go `session.Session`'s reads of the last statement a server connection
@@ -1603,7 +1634,8 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .is_ddl_job_in_queue;
-        let table_not_exists = error.identity == Some(tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.identity());
+        let table_not_exists = error.identity
+            == Some(tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS.identity());
         if in_queue && !table_not_exists {
             return error;
         }
@@ -1613,7 +1645,10 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
             Err(active_error) => {
                 tidb_logutil::bg_logger().error(
                     "active txn failed",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(active_error.to_string()))],
+                    &[tidb_log::Field::new(
+                        "error",
+                        tidb_log::Value::Str(active_error.to_string()),
+                    )],
                 );
                 return error;
             }
@@ -1622,7 +1657,9 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
             return error;
         };
         match checker.check_schema_ver(check_ts, stmt_schema_ver) {
-            Err(schema_info_err) => SqlQueryError::from(tidb_terror::MysqlError::from_terror(&schema_info_err.error)),
+            Err(schema_info_err) => {
+                SqlQueryError::from(tidb_terror::MysqlError::from_terror(&schema_info_err.error))
+            }
             Ok(()) => error,
         }
     }
@@ -1637,7 +1674,8 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         labels: &[String],
     ) -> Result<Option<i64>, tidb_driver_error::DriverError> {
         let service = Arc::clone(&self.domain_services().ddl);
-        tidb_executor::ddl_exec::DdlExecSession::run_set_tiflash_replica(&mut *self.session, 
+        tidb_executor::ddl_exec::DdlExecSession::run_set_tiflash_replica(
+            &mut *self.session,
             sql,
             parsed,
             schema,
@@ -1658,7 +1696,8 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         info: &tidb_model::TableInfo,
     ) -> Result<Option<i64>, tidb_driver_error::DriverError> {
         let service = Arc::clone(&self.domain_services().ddl);
-        tidb_executor::ddl_exec::DdlExecSession::run_create_view(&mut *self.session, 
+        tidb_executor::ddl_exec::DdlExecSession::run_create_view(
+            &mut *self.session,
             sql,
             parsed,
             schema,
@@ -1676,7 +1715,13 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         job: tidb_ddl::JobWrapper,
     ) -> Result<Option<i64>, tidb_driver_error::DriverError> {
         let service = Arc::clone(&self.domain_services().ddl);
-        tidb_executor::ddl_exec::DdlExecSession::run_ddl_job_wrapper(&mut *self.session, sql, parsed, job, service.as_ref())
+        tidb_executor::ddl_exec::DdlExecSession::run_ddl_job_wrapper(
+            &mut *self.session,
+            sql,
+            parsed,
+            job,
+            service.as_ref(),
+        )
     }
 
     fn begin_ddl_statement(&mut self, parsed: &Stmt) -> Result<(), tidb_driver_error::DriverError> {
@@ -1688,7 +1733,8 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         tables: &[Vec<String>],
         statement: &str,
     ) -> Result<(), tidb_driver_error::DriverError> {
-        self.session.refuse_local_temporary_lock_targets(tables, statement)
+        self.session
+            .refuse_local_temporary_lock_targets(tables, statement)
     }
 
     fn drop_table_job(
@@ -1719,8 +1765,10 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         self.session.ddl_target_checks(stmt)
     }
 
-
-    fn require_table_exists(&mut self, path: &[String]) -> Result<(), tidb_driver_error::DriverError> {
+    fn require_table_exists(
+        &mut self,
+        path: &[String],
+    ) -> Result<(), tidb_driver_error::DriverError> {
         self.session.require_table_exists(path)
     }
 
@@ -1743,12 +1791,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         self.session.sql_killer()
     }
 
-    fn append_warning(
-        &mut self,
-        level: tidb_context::WarningLevel,
-        code: u16,
-        message: String,
-    ) {
+    fn append_warning(&mut self, level: tidb_context::WarningLevel, code: u16, message: String) {
         self.session.append_warning(level, code, message);
     }
 
@@ -1871,7 +1914,12 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         parsed: &Stmt,
     ) -> Result<Option<i64>, tidb_driver_error::DriverError> {
         let service = Arc::clone(&self.domain_services().ddl);
-        tidb_executor::ddl_exec::DdlExecSession::run_executor_statement(&mut *self.session, sql, parsed, service.as_ref())
+        tidb_executor::ddl_exec::DdlExecSession::run_executor_statement(
+            &mut *self.session,
+            sql,
+            parsed,
+            service.as_ref(),
+        )
     }
 
     fn tiflash_store_count(&self) -> Result<u64, String> {
@@ -1896,13 +1944,13 @@ impl<'s> ClusterServerSession<'s> {
         // loaded here, then its target SQL is explored.
         if let Some(path) = explore_replayer_file(stmt) {
             let target_sql = tidb_executor::plan_replayer::PlanReplayerLoad::load_plan_replayer_for_explain_explore(&mut self, path)?;
-            let explore = Stmt::Admin(tidb_ast::NodeBox::new(tidb_ast::AdminStmt::Explain(Box::new(
-                tidb_ast::ExplainStmt {
+            let explore = Stmt::Admin(tidb_ast::NodeBox::new(tidb_ast::AdminStmt::Explain(
+                Box::new(tidb_ast::ExplainStmt {
                     analyze: false,
                     format: String::new(),
                     target: tidb_ast::ExplainTarget::ExploreDigest(target_sql),
-                },
-            ))));
+                }),
+            )));
             return self.execute_stmt(sql, &explore);
         }
         match self.run_statement(sql, stmt, true)? {
@@ -1926,7 +1974,9 @@ impl<'s> ClusterServerSession<'s> {
     ) -> Result<Executed, SqlQueryError> {
         // Go `PlanBuilder.Build` rejects DDL before reaching a Domain.
         if self.node.domain.is_none() && matches!(stmt, Stmt::Ddl(_)) {
-            return Err(SqlQueryError::unknown("DDL is not supported in cross keyspace session"));
+            return Err(SqlQueryError::unknown(
+                "DDL is not supported in cross keyspace session",
+            ));
         }
         // Go builds a fresh statement context per statement: the previous
         // statement's counts and any file exchange it left unfinished end here.
@@ -1968,13 +2018,18 @@ impl<'s> ClusterServerSession<'s> {
         // compiled, counted, logged and summarized.
         if let Stmt::Admin(admin) = stmt {
             if let tidb_ast::AdminStmt::Explain(explain) = admin.as_ref() {
-                if let Some(target @ Stmt::Ddl(_)) = explain.statement().filter(|_| explain.analyze) {
+                if let Some(target @ Stmt::Ddl(_)) = explain.statement().filter(|_| explain.analyze)
+                {
                     let executed = self
                         .compile(sql, target)
                         .and_then(|compiled| self.run_without_result(compiled, sql, target));
                     if let Err(error) = executed {
                         if record_failure {
-                            self.session.record_ddl_failure(error.code, error.message.clone(), error.identity);
+                            self.session.record_ddl_failure(
+                                error.code,
+                                error.message.clone(),
+                                error.identity,
+                            );
                         }
                         return Err(error);
                     }
@@ -2088,7 +2143,6 @@ impl<'s> ClusterServerSession<'s> {
         self.session.select_database(name).map_err(map_error)
     }
 
-
     pub fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, SqlQueryError> {
         // Transaction control carries no markers and answers with no columns,
         // so there is nothing to probe -- and probing it would RUN it, which
@@ -2171,9 +2225,13 @@ impl<'s> ClusterServerSession<'s> {
             // A variable error (Go's `variable` package) is the statement's
             // own failure and is reported at prepare time.
             Err(error)
-                if error.clone().to_mysql_error().identity.is_some_and(|identity| {
-                    identity.class() == tidb_terror::TerrorClass::Variable
-                }) =>
+                if error
+                    .clone()
+                    .to_mysql_error()
+                    .identity
+                    .is_some_and(|identity| {
+                        identity.class() == tidb_terror::TerrorClass::Variable
+                    }) =>
             {
                 return Err(map_error(error))
             }
@@ -2187,7 +2245,6 @@ impl<'s> ClusterServerSession<'s> {
             result_columns,
         ))
     }
-
 
     pub fn execute_general(
         mut self,
@@ -2214,7 +2271,10 @@ impl<'s> ClusterServerSession<'s> {
         // Go validates the prepared statement node for a stale read.
         if self.session.staleness_requires_read_only() {
             let parsed;
-            let prepared = match statement.template().or_else(|| statement.transaction_control()) {
+            let prepared = match statement
+                .template()
+                .or_else(|| statement.transaction_control())
+            {
                 Some(retained) => Some(retained),
                 None => {
                     parsed = (*self.session).parse_statement(statement.sql()).ok();
@@ -2241,7 +2301,9 @@ impl<'s> ClusterServerSession<'s> {
             let parsed = match statement.transaction_control() {
                 Some(retained) => retained,
                 None => {
-                    text_node = (*self.session).parse_statement(statement.sql()).map_err(map_error)?;
+                    text_node = (*self.session)
+                        .parse_statement(statement.sql())
+                        .map_err(map_error)?;
                     &text_node
                 }
             };
@@ -2271,12 +2333,14 @@ impl<'s> ClusterServerSession<'s> {
         let params = crate::domain::pipeline_session::prepared_parameters(values);
         let sql = statement.sql().to_owned();
         let prepared_ast = statement.prepared_ast().cloned();
-        let snapshot_ts_evaluator = prepared_ast.as_ref().and_then(crate::PreparedAst::snapshot_ts_evaluator);
-        self.session.set_executing_snapshot_ts_evaluator(snapshot_ts_evaluator);
+        let snapshot_ts_evaluator = prepared_ast
+            .as_ref()
+            .and_then(crate::PreparedAst::snapshot_ts_evaluator);
+        self.session
+            .set_executing_snapshot_ts_evaluator(snapshot_ts_evaluator);
         let retained = statement.template();
         let (effective_template, binding_sql) = retained.map_or((None, None), |template| {
-            let (effective, binding_sql) =
-                self.session.prepared_statement_with_binding(template);
+            let (effective, binding_sql) = self.session.prepared_statement_with_binding(template);
             (Some(effective), binding_sql)
         });
         let effective = effective_template.as_deref();
@@ -2318,11 +2382,12 @@ impl<'s> ClusterServerSession<'s> {
             if matches!(template, Stmt::Query(_)) {
                 // Go `executePlanCacheStmt`'s `ContextWithInitializedExecDetails`
                 // with `PlanCacheStmt`'s PREPARE-time NormalizedSQL & SQLDigest.
-                self.session.context_with_initialized_exec_details_with_digest(
-                    &sql,
-                    statement.normalized_sql(),
-                    statement.sql_digest(),
-                );
+                self.session
+                    .context_with_initialized_exec_details_with_digest(
+                        &sql,
+                        statement.normalized_sql(),
+                        statement.sql_digest(),
+                    );
                 self.session.on_stmt_start(template);
                 self.lifecycle().on_provider_stmt_start(template)?;
             } else if is_write {
@@ -2536,9 +2601,16 @@ impl<'s> ClusterServerSession<'s> {
                 let prepared = prepared_ast
                     .as_ref()
                     .expect("direct prepared DML has its retained definition");
-                match session.get_plan_from_plan_cache(plan, &params, template, binding_sql.as_deref()) {
+                match session.get_plan_from_plan_cache(
+                    plan,
+                    &params,
+                    template,
+                    binding_sql.as_deref(),
+                ) {
                     Ok(Some(cached)) => {
-                        return session.execute_cached_prepared_dml_for(&cached, prepared).map_err(map_error);
+                        return session
+                            .execute_cached_prepared_dml_for(&cached, prepared)
+                            .map_err(map_error);
                     }
                     // Go `generateNewPlan`'s error is the statement's.
                     Err(failure) => {
@@ -2550,7 +2622,9 @@ impl<'s> ClusterServerSession<'s> {
                     Ok(None) => {
                         let bound = tidb_executor::bind_statement(template.clone(), &params)
                             .map_err(|error| map_error(error.into()))?;
-                        return session.run_parsed_bound_owned_for(bound, prepared).map_err(map_error);
+                        return session
+                            .run_parsed_bound_owned_for(bound, prepared)
+                            .map_err(map_error);
                     }
                 }
             }
@@ -2708,10 +2782,17 @@ impl<'s> ClusterServerSession<'s> {
         if let Stmt::Admin(admin) = stmt {
             if let tidb_ast::AdminStmt::PlanReplayer(replayer) = admin.as_ref() {
                 // Go `PlanReplayerExec.Next` up to `prepare`.
-                return tidb_executor::plan_replayer::PlanReplayerExec::plan_replayer_stmt(&mut *self.session, replayer).map(drop).map_err(map_error);
+                return tidb_executor::plan_replayer::PlanReplayerExec::plan_replayer_stmt(
+                    &mut *self.session,
+                    replayer,
+                )
+                .map(drop)
+                .map_err(map_error);
             }
         }
-        self.session.preprocess_load_data_local(stmt).map_err(map_error)
+        self.session
+            .preprocess_load_data_local(stmt)
+            .map_err(map_error)
     }
 
     pub(crate) fn execute_local_infile_parsed(
@@ -2732,14 +2813,23 @@ impl<'s> ClusterServerSession<'s> {
             return outcome;
         }
         if plan_replayer_dump_file(stmt).is_some() {
-            tidb_executor::plan_replayer::PlanReplayerExec::handle_plan_replayer_dump(&mut *self.session, data).map_err(map_error)?;
+            tidb_executor::plan_replayer::PlanReplayerExec::handle_plan_replayer_dump(
+                &mut *self.session,
+                data,
+            )
+            .map_err(map_error)?;
             return Ok(WriteOutcome::default());
         }
         if plan_replayer_load_file(stmt).is_some() {
             // Go `handlePlanReplayerLoad`.
-            tidb_executor::plan_replayer::PlanReplayerExec::take_plan_replayer_load_info(&mut *self.session).map_err(map_error)?;
+            tidb_executor::plan_replayer::PlanReplayerExec::take_plan_replayer_load_info(
+                &mut *self.session,
+            )
+            .map_err(map_error)?;
             if !data.is_empty() {
-                tidb_executor::plan_replayer::PlanReplayerLoad::plan_replayer_load_update(self, data)?;
+                tidb_executor::plan_replayer::PlanReplayerLoad::plan_replayer_load_update(
+                    self, data,
+                )?;
             }
             return Ok(WriteOutcome::default());
         }
@@ -2912,18 +3002,13 @@ impl<'s> ClusterServerSession<'s> {
         // autocommit-off transaction once it activated -- not one a
         // statement that read nothing left pending.
         let in_txn = self.session.server_status_in_trans();
-        self
-            .session
+        self.session
             .validate_statement_in_txn(stmt, in_txn)
             .map_err(map_error)?;
-        self
-            .session
+        self.session
             .validate_statement_read_only_in_staleness(stmt)
             .map_err(map_error)?;
-        self
-            .session
-            .check_sem_stmt(sql, stmt)
-            .map_err(map_error)?;
+        self.session.check_sem_stmt(sql, stmt).map_err(map_error)?;
         self.session.restore_statement_variables();
         // Go `buildDDL` builds a CREATE VIEW body, whose non-correlated
         // subqueries `Build` evaluates (`EvalSubqueryFirstRow`), so that one
@@ -2935,10 +3020,7 @@ impl<'s> ClusterServerSession<'s> {
                 session.compile_statement(stmt).map_err(map_error)
             })?
         } else {
-            self
-                .session
-                .compile_statement(stmt)
-                .map_err(map_error)?
+            self.session.compile_statement(stmt).map_err(map_error)?
         };
         // An account statement's `SimpleExec` commits the user's transaction
         // after `Compile` ([`Self::run_account_executor`]).
@@ -3084,7 +3166,6 @@ impl<'s> ClusterServerSession<'s> {
     }
 }
 
-
 /// The cluster's [`ClusterDdl`] as the session's [`tidb_executor::ddl_exec::DdlService`]:
 /// the same publish-and-refresh call, with its client error carried across the
 /// crate boundary as the already-classified `(code, state, message)` triple.
@@ -3120,7 +3201,10 @@ impl crate::stored_state_service::AccountService for ClusterAccountService {
         Ok(Box::new(AccountSystemSession(session)))
     }
 
-    fn notify_update_privilege(&self, users: &[String]) -> Result<(), tidb_driver_error::DriverError> {
+    fn notify_update_privilege(
+        &self,
+        users: &[String],
+    ) -> Result<(), tidb_driver_error::DriverError> {
         self.accounts
             .notify_update_privilege(users)
             .map_err(tidb_driver_error::DriverError::unsupported)
@@ -3171,7 +3255,9 @@ impl NodeRestrictedSql {
         let factory = self.factory.upgrade().ok_or_else(|| {
             tidb_domain_core::sys_session::stats_session_error("cluster session factory is stopped")
         })?;
-        let mut session = factory.open_system_session().map_err(boxed_sql_query_error)?;
+        let mut session = factory
+            .open_system_session()
+            .map_err(boxed_sql_query_error)?;
         // Go's internal session is a `sysSessionPool` session that
         // `rebuildSysVarCache` ran every GLOBAL `SetGlobal` hook on, so it
         // carries the value `tidb_redact_log`'s hook last stored
@@ -3188,7 +3274,9 @@ impl NodeRestrictedSql {
         );
         self.issuer
             .inherit(&mut session)
-            .map_err(|error| -> tidb_sqlexec::SqlExecError { error.to_mysql_error().message.into() })?;
+            .map_err(|error| -> tidb_sqlexec::SqlExecError {
+                error.to_mysql_error().message.into()
+            })?;
         let result = with_exec_option(&mut session, option, |session| {
             execute_internal_under(session, context, sql)
         });
@@ -3240,7 +3328,11 @@ impl tidb_sqlexec::RestrictedSqlExecutor for NodeRestrictedSql {
         ),
         tidb_sqlexec::SqlExecError,
     > {
-        self.run(context, &tidb_sqlexec::exec_option(options), &sql_with_params(sql, arguments)?)
+        self.run(
+            context,
+            &tidb_sqlexec::exec_option(options),
+            &sql_with_params(sql, arguments)?,
+        )
     }
 }
 
@@ -3260,7 +3352,10 @@ impl SystemSqlExecutor {
         context: &dyn tidb_sqlexec::ExecutionContext,
         sql: &str,
     ) -> Result<Option<Box<dyn tidb_sqlexec::RecordSet>>, tidb_sqlexec::SqlExecError> {
-        let mut session = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut session = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (rows, fields) = execute_internal_under(&mut session, context, sql)?;
         Ok((!fields.is_empty()).then(|| {
             Box::new(tidb_sqlexec::SimpleRecordSet::new(fields, rows, 1024))
@@ -3272,13 +3367,19 @@ impl SystemSqlExecutor {
 impl SystemSqlExecutor {
     /// The session itself, for its non-statement API (transactions).
     pub(crate) fn with_session<T>(&self, run: impl FnOnce(&mut Session) -> T) -> T {
-        run(&mut self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        run(&mut self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 
     /// Go `GetSessionVars().StmtCtx.AffectedRows()` of the session's last
     /// statement.
     pub(crate) fn affected_rows(&self) -> u64 {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).affected_rows()
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .affected_rows()
     }
 
     /// Go `withRestrictedSQLExecutor`: the statement on this session under
@@ -3296,7 +3397,9 @@ impl SystemSqlExecutor {
         ),
         tidb_sqlexec::SqlExecError,
     > {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .execute_restricted_sql(context, options, sql, &[])
     }
 }
@@ -3419,18 +3522,26 @@ fn with_exec_option_of<H, T>(
 ) -> Result<T, tidb_sqlexec::SqlExecError> {
     let session = session_of(holder);
     use tidb_vardef::tidb_vars::{
-        TIDB_ANALYZE_VERSION, TIDB_ENABLE_ANALYZE_SNAPSHOT, TIDB_PARTITION_PRUNE_MODE, TIDB_SNAPSHOT,
+        TIDB_ANALYZE_VERSION, TIDB_ENABLE_ANALYZE_SNAPSHOT, TIDB_PARTITION_PRUNE_MODE,
+        TIDB_SNAPSHOT,
     };
     let set = |session: &mut Session, name: &str, value: String| {
         session
             .set_session_sys_var(name, value)
-            .map_err(|error| -> tidb_sqlexec::SqlExecError { Box::new(SqlQueryError::from(error.to_mysql_error())) })
+            .map_err(|error| -> tidb_sqlexec::SqlExecError {
+                Box::new(SqlQueryError::from(error.to_mysql_error()))
+            })
     };
-    let previous = |session: &Session, name: &str| session.vars.get_system(name).unwrap_or_default();
+    let previous =
+        |session: &Session, name: &str| session.vars.get_system(name).unwrap_or_default();
     let original_snapshot_ts = session.vars.snapshot_ts();
     let original_snapshot_schema = session.snapshot_schema.clone();
     let original_ruv2 = session.last_ruv2_metrics.clone();
-    let original_observation = if option.use_cur_session { session.statement_observation.take() } else { None };
+    let original_observation = if option.use_cur_session {
+        session.statement_observation.take()
+    } else {
+        None
+    };
     let prev_stats_ver = previous(session, TIDB_ANALYZE_VERSION);
     let prev_analyze_snapshot = previous(session, TIDB_ENABLE_ANALYZE_SNAPSHOT);
     let prev_prune_mode = previous(session, TIDB_PARTITION_PRUNE_MODE);
@@ -3439,14 +3550,26 @@ fn with_exec_option_of<H, T>(
             set(session, TIDB_SNAPSHOT, option.snapshot_ts.to_string())?;
         }
         if option.analyze_ver != 0 {
-            set(session, TIDB_ANALYZE_VERSION, option.analyze_ver.to_string())?;
+            set(
+                session,
+                TIDB_ANALYZE_VERSION,
+                option.analyze_ver.to_string(),
+            )?;
         }
         if let Some(analyze_snapshot) = option.analyze_snapshot {
-            set(session, TIDB_ENABLE_ANALYZE_SNAPSHOT, if analyze_snapshot { "ON" } else { "OFF" }.to_owned())?;
+            set(
+                session,
+                TIDB_ENABLE_ANALYZE_SNAPSHOT,
+                if analyze_snapshot { "ON" } else { "OFF" }.to_owned(),
+            )?;
         }
         session.vars.enable_ddl_analyze_exec_opt = option.enable_ddl_analyze;
         if !option.partition_prune_mode.is_empty() {
-            set(session, TIDB_PARTITION_PRUNE_MODE, option.partition_prune_mode.clone())?;
+            set(
+                session,
+                TIDB_PARTITION_PRUNE_MODE,
+                option.partition_prune_mode.clone(),
+            )?;
         }
         Ok(())
     })();
@@ -3459,10 +3582,13 @@ fn with_exec_option_of<H, T>(
     // with Status.RecordDBLabel on, the current database labels it).
     if result.is_ok() {
         let cost = started.elapsed().as_secs_f64();
-        let record_db_label =
-            tidb_config::config_tree::config::get_global_config().status.record_db_label;
+        let record_db_label = tidb_config::config_tree::config::get_global_config()
+            .status
+            .record_db_label;
         let resource_group = session.active_resource_group().to_owned();
-        for db in tidb_metrics::metricsutil::get_db_names(record_db_label, [], &session.vars.current_db) {
+        for db in
+            tidb_metrics::metricsutil::get_db_names(record_db_label, [], &session.vars.current_db)
+        {
             for histogram in [
                 &*tidb_metrics::server::QUERY_DURATION_HISTOGRAM,
                 &*tidb_metrics::server::COMMAND_DURATION_HISTOGRAM,
@@ -3482,7 +3608,10 @@ fn with_exec_option_of<H, T>(
         if let Err(error) = set(session, name, value) {
             tidb_logutil::bg_logger().error(
                 "restore restricted SQL session variable error",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::new(
+                    "error",
+                    tidb_log::Value::Str(error.to_string()),
+                )],
             );
         }
     }
@@ -3567,8 +3696,10 @@ struct ClusterPendingSysvarChange {
 impl crate::stored_state_service::SysvarService for ClusterSysvarService {
     fn begin(
         &self,
-    ) -> Result<Box<dyn crate::stored_state_service::PendingSysvarChange>, tidb_driver_error::DriverError>
-    {
+    ) -> Result<
+        Box<dyn crate::stored_state_service::PendingSysvarChange>,
+        tidb_driver_error::DriverError,
+    > {
         let pending = self
             .writer
             .begin()
@@ -3585,7 +3716,11 @@ impl crate::stored_state_service::PendingSysvarChange for ClusterPendingSysvarCh
         self.pending.table()
     }
 
-    fn commit(self: Box<Self>, name: &str, stored: &str) -> Result<(), tidb_driver_error::DriverError> {
+    fn commit(
+        self: Box<Self>,
+        name: &str,
+        stored: &str,
+    ) -> Result<(), tidb_driver_error::DriverError> {
         let pool = self
             .domain
             .upgrade()
@@ -3695,7 +3830,13 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
         context: &tidb_sessionctx::StmtContext,
     ) -> Result<tidb_ddl::real_tikv_ddl::ClusterDdlReport, tidb_driver_error::DriverError> {
         self.ddl
-            .refresh_materialized_view_complete_out_of_place_cutover(schema_id, schema_name, view_name, args, context)
+            .refresh_materialized_view_complete_out_of_place_cutover(
+                schema_id,
+                schema_name,
+                view_name,
+                args,
+                context,
+            )
             .map_err(sql_query_error_to_driver)
     }
 
@@ -3781,10 +3922,11 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
     }
 
     fn tiflash_store_count(&self) -> Result<u64, String> {
-        self.ddl.tiflash_store_count().map_err(|error| error.message)
+        self.ddl
+            .tiflash_store_count()
+            .map_err(|error| error.message)
     }
 }
-
 
 /// Spawns the TiFlash replica availability poller over the node's catalog
 /// watch and DDL executor; it reaches PD through the TiFlash replica manager
@@ -3809,7 +3951,10 @@ mod login_policy;
 mod settings;
 
 /// Go `executeStmtImpl`: honor a canceled restricted SQL caller.
-pub(crate) fn prepare_restricted_caller(session: &mut Session, context: &dyn tidb_sqlexec::ExecutionContext) -> tidb_sqlexec::Result<()> {
+pub(crate) fn prepare_restricted_caller(
+    session: &mut Session,
+    context: &dyn tidb_sqlexec::ExecutionContext,
+) -> tidb_sqlexec::Result<()> {
     if let Some(source) = sessions::context_request_source(context) {
         session.set_internal_request_source(&source.source_type);
     }
@@ -3825,7 +3970,10 @@ impl tidb_executor::trace::TraceChildRows for TraceChildQuery<'_> {
             .source()
             .next_batch(1024)
             .map(|batch| batch.len())
-            .map_err(|failure| tidb_executor::trace::TraceChildError { code: failure.code, message: failure.message })
+            .map_err(|failure| tidb_executor::trace::TraceChildError {
+                code: failure.code,
+                message: failure.message,
+            })
     }
 }
 
@@ -3842,15 +3990,23 @@ impl tidb_executor::trace::TraceExecSession for ClusterServerSession<'_> {
             message: failure.message,
         };
         match self.run_statement(sql, stmt, false).map_err(child_error)? {
-            Executed::Done(outcome) => Ok(tidb_executor::trace::TraceChild::Done(outcome.affected_rows)),
+            Executed::Done(outcome) => Ok(tidb_executor::trace::TraceChild::Done(
+                outcome.affected_rows,
+            )),
             Executed::Query(execute_stmt) => {
                 let opened = self.reborrow().open_query(sql, stmt);
                 drop(execute_stmt);
-                Ok(tidb_executor::trace::TraceChild::Rows(Box::new(TraceChildQuery(opened.map_err(child_error)?))))
+                Ok(tidb_executor::trace::TraceChild::Rows(Box::new(
+                    TraceChildQuery(opened.map_err(child_error)?),
+                )))
             }
-            Executed::Trace => Ok(tidb_executor::trace::TraceChild::Rows(Box::new(TraceChildQuery(
-                self.reborrow().execute_trace(trace_of(stmt)).map_err(child_error)?,
-            )))),
+            Executed::Trace => Ok(tidb_executor::trace::TraceChild::Rows(Box::new(
+                TraceChildQuery(
+                    self.reborrow()
+                        .execute_trace(trace_of(stmt))
+                        .map_err(child_error)?,
+                ),
+            ))),
         }
     }
 }

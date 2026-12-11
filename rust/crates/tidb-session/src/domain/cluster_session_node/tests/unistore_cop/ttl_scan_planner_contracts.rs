@@ -31,12 +31,24 @@ fn expire() -> tidb_timer::go_time::GoTime {
 }
 
 fn ttl_table(stack: &UnistoreClusterStack, name: &str) -> PhysicalTable {
-    let info = stack.factory.catalog.get_latest().v2().unwrap().table_by_name("test", name, None).unwrap().info.clone();
+    let info = stack
+        .factory
+        .catalog
+        .get_latest()
+        .v2()
+        .unwrap()
+        .table_by_name("test", name, None)
+        .unwrap()
+        .info
+        .clone();
     new_physical_table(CiString::new("test"), &info, CiString::new("")).expect("a TTL table")
 }
 
 fn create_table(session: &mut Session, name: &str, definition: &str, values: &str) {
-    rows(session, &format!("create table {name} {definition} TTL=`expired_at` + interval 1 day"));
+    rows(
+        session,
+        &format!("create table {name} {definition} TTL=`expired_at` + interval 1 day"),
+    );
     rows(session, &format!("insert into {name} values {values}"));
 }
 
@@ -61,7 +73,10 @@ fn run_ttl_scan_planner_contract(
             assert!(sql.contains("USE INDEX ()"), "{case}: {sql}");
         }
 
-        let plan_text = format!("{:?}", displayed(rows(session, &format!("explain format='brief' {sql}"))));
+        let plan_text = format!(
+            "{:?}",
+            displayed(rows(session, &format!("explain format='brief' {sql}")))
+        );
         assert!(!plan_text.contains("TopN"), "{case}: {sql}\n{plan_text}");
         assert!(!plan_text.contains("Sort"), "{case}: {sql}\n{plan_text}");
         let dual = plan_text.contains("TableDual");
@@ -69,29 +84,59 @@ fn run_ttl_scan_planner_contract(
         // ENUM. In that case the planner can prove the range is empty, and a
         // TableDual is preferable to issuing a physical range scan.
         if !dual {
-            assert!(plan_text.contains("keep order:true"), "{case}: {sql}\n{plan_text}");
+            assert!(
+                plan_text.contains("keep order:true"),
+                "{case}: {sql}\n{plan_text}"
+            );
         }
         if !index_name.is_empty() {
             if !dual {
-                assert!(plan_text.contains("IndexRangeScan"), "{case}: {sql}\n{plan_text}");
+                assert!(
+                    plan_text.contains("IndexRangeScan"),
+                    "{case}: {sql}\n{plan_text}"
+                );
                 assert!(plan_text.contains(index_name), "{case}: {sql}\n{plan_text}");
-                assert!(!plan_text.contains("IndexFullScan"), "{case}: {sql}\n{plan_text}");
-                assert!(!plan_text.contains("TableFullScan"), "{case}: {sql}\n{plan_text}");
+                assert!(
+                    !plan_text.contains("IndexFullScan"),
+                    "{case}: {sql}\n{plan_text}"
+                );
+                assert!(
+                    !plan_text.contains("TableFullScan"),
+                    "{case}: {sql}\n{plan_text}"
+                );
                 range_scan_count += 1;
             }
         } else if !dual {
             if query_count == 0 && plan_text.contains("TableFullScan") {
                 // Without a PK lower bound, the first page may need to scan
                 // the full clustered table.
-                assert!(!plan_text.contains("IndexRangeScan"), "{case}: {sql}\n{plan_text}");
-                assert!(!plan_text.contains("IndexFullScan"), "{case}: {sql}\n{plan_text}");
+                assert!(
+                    !plan_text.contains("IndexRangeScan"),
+                    "{case}: {sql}\n{plan_text}"
+                );
+                assert!(
+                    !plan_text.contains("IndexFullScan"),
+                    "{case}: {sql}\n{plan_text}"
+                );
             } else {
                 // Once a cursor exists, every nonempty PK page must seek from
                 // it, so the same clustered-key prefix is never rescanned.
-                assert!(plan_text.contains("TableRangeScan"), "{case}: {sql}\n{plan_text}");
-                assert!(!plan_text.contains("TableFullScan"), "{case}: {sql}\n{plan_text}");
-                assert!(!plan_text.contains("IndexRangeScan"), "{case}: {sql}\n{plan_text}");
-                assert!(!plan_text.contains("IndexFullScan"), "{case}: {sql}\n{plan_text}");
+                assert!(
+                    plan_text.contains("TableRangeScan"),
+                    "{case}: {sql}\n{plan_text}"
+                );
+                assert!(
+                    !plan_text.contains("TableFullScan"),
+                    "{case}: {sql}\n{plan_text}"
+                );
+                assert!(
+                    !plan_text.contains("IndexRangeScan"),
+                    "{case}: {sql}\n{plan_text}"
+                );
+                assert!(
+                    !plan_text.contains("IndexFullScan"),
+                    "{case}: {sql}\n{plan_text}"
+                );
                 range_scan_count += 1;
             }
         }
@@ -107,7 +152,10 @@ fn run_ttl_scan_planner_contract(
         query_count += 1;
     }
 
-    assert!(query_count < 128, "{case}: scan generator did not terminate");
+    assert!(
+        query_count < 128,
+        "{case}: scan generator did not terminate"
+    );
     assert!(generator.is_exhausted(), "{case}");
     assert_eq!(seen_table_keys.len(), expected_rows, "{case}");
     assert!(range_scan_count > 0, "{case}");
@@ -215,9 +263,12 @@ fn test_ttl_index_scan_planner_contracts() {
         let name = format!("ttl_index_plan_{i}");
         create_table(&mut session, &name, definition, values);
         let tbl = ttl_table(&stack, &name);
-        let idx = tbl.find_ttl_index().unwrap_or_else(|| panic!("{case}: no TTL index"));
+        let idx = tbl
+            .find_ttl_index()
+            .unwrap_or_else(|| panic!("{case}: no TTL index"));
         assert_eq!(idx.read().name.original(), expected_index, "{case}");
-        let mut generator = ScanQueryGenerator::new_index_scan(&tbl, &expire(), &[], &[], Some(&idx)).unwrap();
+        let mut generator =
+            ScanQueryGenerator::new_index_scan(&tbl, &expire(), &[], &[], Some(&idx)).unwrap();
         run_ttl_scan_planner_contract(&mut session, &mut generator, 3, expected_index, case);
     }
 }
@@ -247,17 +298,47 @@ fn test_ttl_clustered_pk_scan_planner_contracts() {
     ];
     for (name, key_type, first_key, second_key) in [
         ("signed integer", "bigint", "1", "2"),
-        ("unsigned integer", "bigint unsigned", "9223372036854775808", "18446744073709551614"),
+        (
+            "unsigned integer",
+            "bigint unsigned",
+            "9223372036854775808",
+            "18446744073709551614",
+        ),
         ("BIT", "bit(8)", "b'00000001'", "b'00000010'"),
         ("binary string", "varbinary(16)", "'a'", "'b'"),
-        ("ASCII string", "varchar(16) character set ascii collate ascii_bin", "'a'", "'b'"),
-        ("Latin1 string", "char(4) character set latin1 collate latin1_bin", "'a'", "'b'"),
-        ("UTF8 binary-collated", "varchar(16) character set utf8mb4 collate utf8mb4_bin", "'a'", "'b'"),
+        (
+            "ASCII string",
+            "varchar(16) character set ascii collate ascii_bin",
+            "'a'",
+            "'b'",
+        ),
+        (
+            "Latin1 string",
+            "char(4) character set latin1 collate latin1_bin",
+            "'a'",
+            "'b'",
+        ),
+        (
+            "UTF8 binary-collated",
+            "varchar(16) character set utf8mb4 collate utf8mb4_bin",
+            "'a'",
+            "'b'",
+        ),
         ("ENUM", "enum('a', 'b', 'c')", "'a'", "'b'"),
         ("DECIMAL", "decimal(10, 2)", "-1.50", "2.50"),
         ("DATE", "date", "'2024-01-01'", "'2024-01-02'"),
-        ("DATETIME", "datetime(6)", "'2024-01-01 00:00:00.000001'", "'2024-01-02 00:00:00.000002'"),
-        ("TIMESTAMP", "timestamp(3)", "'2024-01-01 00:00:00.001'", "'2024-01-02 00:00:00.002'"),
+        (
+            "DATETIME",
+            "datetime(6)",
+            "'2024-01-01 00:00:00.000001'",
+            "'2024-01-02 00:00:00.000002'",
+        ),
+        (
+            "TIMESTAMP",
+            "timestamp(3)",
+            "'2024-01-01 00:00:00.001'",
+            "'2024-01-02 00:00:00.002'",
+        ),
         ("TIME", "time(6)", "'01:02:03.000001'", "'02:03:04.000002'"),
         ("YEAR", "year", "2000", "2001"),
     ] {
@@ -361,10 +442,42 @@ fn test_timestamp_pagination_across_time_zones() {
     let cases = [
         // 05:30 and 06:30 UTC both display as 01:30 locally, but they are
         // different TIMESTAMP values and must produce different cursors.
-        ("dst_fold", "America/New_York", ["2024-11-03 05:30:00.123456", "2024-11-03 06:30:00.123456", "2024-11-03 07:30:00.123456"]),
-        ("dst_gap", "America/New_York", ["2024-03-10 06:30:00.123456", "2024-03-10 07:30:00.123456", "2024-03-10 08:30:00.123456"]),
-        ("fixed_offset", "+05:30", ["2024-01-01 00:00:00.123456", "2024-01-01 01:00:00.123456", "2024-01-01 02:00:00.123456"]),
-        ("shanghai", "Asia/Shanghai", ["2024-01-01 00:00:00.123456", "2024-01-01 01:00:00.123456", "2024-01-01 02:00:00.123456"]),
+        (
+            "dst_fold",
+            "America/New_York",
+            [
+                "2024-11-03 05:30:00.123456",
+                "2024-11-03 06:30:00.123456",
+                "2024-11-03 07:30:00.123456",
+            ],
+        ),
+        (
+            "dst_gap",
+            "America/New_York",
+            [
+                "2024-03-10 06:30:00.123456",
+                "2024-03-10 07:30:00.123456",
+                "2024-03-10 08:30:00.123456",
+            ],
+        ),
+        (
+            "fixed_offset",
+            "+05:30",
+            [
+                "2024-01-01 00:00:00.123456",
+                "2024-01-01 01:00:00.123456",
+                "2024-01-01 02:00:00.123456",
+            ],
+        ),
+        (
+            "shanghai",
+            "Asia/Shanghai",
+            [
+                "2024-01-01 00:00:00.123456",
+                "2024-01-01 01:00:00.123456",
+                "2024-01-01 02:00:00.123456",
+            ],
+        ),
     ];
     for (name, zone, instants) in cases {
         rows(&mut session, &format!("set @@global.time_zone='{zone}'"));
@@ -376,12 +489,16 @@ fn test_timestamp_pagination_across_time_zones() {
             ),
         );
         for (i, instant) in instants.iter().enumerate() {
-            rows(&mut session, &format!("insert into {table_name} values ('{instant}', {})", i + 1));
+            rows(
+                &mut session,
+                &format!("insert into {table_name} values ('{instant}', {})", i + 1),
+            );
         }
 
         let tbl = ttl_table(&stack, &table_name);
         let zone_location = tidb_timeutil::parse_time_zone(zone).unwrap();
-        let expire = tidb_timer::go_time::GoTime::date(2025, 1, 1, 0, 0, 0, 0, &utc).in_location(&zone_location);
+        let expire = tidb_timer::go_time::GoTime::date(2025, 1, 1, 0, 0, 0, 0, &utc)
+            .in_location(&zone_location);
         let mut generator = ScanQueryGenerator::new(&tbl, &expire, &[], &[]).unwrap();
         let mut previous: Vec<Vec<Datum>> = Vec::new();
         let mut ids = Vec::new();
@@ -390,8 +507,14 @@ fn test_timestamp_pagination_across_time_zones() {
             if sql.is_empty() {
                 break;
             }
-            let plan_text = format!("{:?}", displayed(rows(&mut session, &format!("explain format='brief' {sql}"))));
-            assert!(plan_text.contains("TableRangeScan"), "{name}: {sql}\n{plan_text}");
+            let plan_text = format!(
+                "{:?}",
+                displayed(rows(&mut session, &format!("explain format='brief' {sql}")))
+            );
+            assert!(
+                plan_text.contains("TableRangeScan"),
+                "{name}: {sql}\n{plan_text}"
+            );
             assert!(!plan_text.contains("TopN"), "{name}: {sql}\n{plan_text}");
             assert!(!plan_text.contains("Sort"), "{name}: {sql}\n{plan_text}");
             previous = rows(&mut session, &sql);
@@ -413,8 +536,8 @@ fn test_timestamp_pagination_across_time_zones() {
 /// global zone changes (pingcap/tidb#70032).
 #[test]
 fn test_ttl_expiration_predicates_in_utc_session() {
-    use tidb_ttl::sql_builder::build_delete_sql;
     use tidb_timer::go_time::GoTime;
+    use tidb_ttl::sql_builder::build_delete_sql;
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1)).unwrap();
     rows(&mut session, "use test");
@@ -438,10 +561,24 @@ fn test_ttl_expiration_predicates_in_utc_session() {
     );
     // Simulate a TTL value updated after scan but before delete. The DELETE
     // must recheck expiration and preserve this row.
-    rows(&mut session, "update ttl_timestamp_delete set expired_at='2024-11-03 07:45:00' where id=4");
-    let delete_sql = build_delete_sql(&ttl_table(&stack, "ttl_timestamp_delete"), &delete_keys, &fold_cutoff).unwrap();
+    rows(
+        &mut session,
+        "update ttl_timestamp_delete set expired_at='2024-11-03 07:45:00' where id=4",
+    );
+    let delete_sql = build_delete_sql(
+        &ttl_table(&stack, "ttl_timestamp_delete"),
+        &delete_keys,
+        &fold_cutoff,
+    )
+    .unwrap();
     rows(&mut session, &delete_sql);
-    assert_eq!(displayed(rows(&mut session, "select id from ttl_timestamp_delete order by id")), [["2"], ["3"], ["4"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "select id from ttl_timestamp_delete order by id"
+        )),
+        [["2"], ["3"], ["4"]]
+    );
 
     // DATETIME retains the global-zone wall clock even though the statement
     // is executed in UTC. Equality is not expired because TTL uses a strict
@@ -454,15 +591,29 @@ fn test_ttl_expiration_predicates_in_utc_session() {
         &mut session,
         "insert into ttl_datetime_delete values (1, '2024-11-03 01:29:59'), (2, '2024-11-03 01:30:00'), (3, '2024-11-03 01:30:01'), (4, '2024-11-03 01:00:00')",
     );
-    rows(&mut session, "update ttl_datetime_delete set expired_at='2024-11-03 02:00:00' where id=4");
-    let delete_sql = build_delete_sql(&ttl_table(&stack, "ttl_datetime_delete"), &delete_keys, &fold_cutoff).unwrap();
+    rows(
+        &mut session,
+        "update ttl_datetime_delete set expired_at='2024-11-03 02:00:00' where id=4",
+    );
+    let delete_sql = build_delete_sql(
+        &ttl_table(&stack, "ttl_datetime_delete"),
+        &delete_keys,
+        &fold_cutoff,
+    )
+    .unwrap();
     // Reproduce #70032: the global time zone changes after scan has captured
     // its cutoff but before delete. The pooled TTL session remains in UTC,
     // and the DATETIME predicate carries the captured New York wall-clock
     // value.
     rows(&mut session, "set @@global.time_zone='+08:00'");
     rows(&mut session, &delete_sql);
-    assert_eq!(displayed(rows(&mut session, "select id from ttl_datetime_delete order by id")), [["2"], ["3"], ["4"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "select id from ttl_datetime_delete order by id"
+        )),
+        [["2"], ["3"], ["4"]]
+    );
     rows(&mut session, "set @@global.time_zone='America/New_York'");
 
     // DATE uses the same wall-clock rule. A midnight cutoff gives an exact
@@ -475,9 +626,23 @@ fn test_ttl_expiration_predicates_in_utc_session() {
         &mut session,
         "insert into ttl_date_delete values (1, '2024-11-02'), (2, '2024-11-03'), (3, '2024-11-04'), (4, '2024-11-01')",
     );
-    rows(&mut session, "update ttl_date_delete set expired_at='2024-11-05' where id=4");
+    rows(
+        &mut session,
+        "update ttl_date_delete set expired_at='2024-11-05' where id=4",
+    );
     let date_cutoff = GoTime::date(2024, 11, 3, 0, 0, 0, 0, &ny);
-    let delete_sql = build_delete_sql(&ttl_table(&stack, "ttl_date_delete"), &delete_keys, &date_cutoff).unwrap();
+    let delete_sql = build_delete_sql(
+        &ttl_table(&stack, "ttl_date_delete"),
+        &delete_keys,
+        &date_cutoff,
+    )
+    .unwrap();
     rows(&mut session, &delete_sql);
-    assert_eq!(displayed(rows(&mut session, "select id from ttl_date_delete order by id")), [["2"], ["3"], ["4"]]);
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "select id from ttl_date_delete order by id"
+        )),
+        [["2"], ["3"], ["4"]]
+    );
 }

@@ -23,8 +23,8 @@
 use std::sync::LazyLock;
 
 use tidb_dbterror::catalog_support::{std_err, Class};
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Source `meta/autoid.errInvalidTableID` (`pkg/meta/autoid/errors.go:24`).
 pub static ERR_INVALID_TABLE_ID: LazyLock<TerrorError> =
@@ -74,9 +74,7 @@ mod go_class_code_tests {
             "autoid::ERR_INVALID_INCREMENT_AND_OFFSET"
         );
         assert_eq!(
-            super::ERR_INVALID_INCREMENT_AND_OFFSET
-                .code()
-                .value(),
+            super::ERR_INVALID_INCREMENT_AND_OFFSET.code().value(),
             errcode::ErrInvalidIncrementAndOffset as isize,
             "autoid::ERR_INVALID_INCREMENT_AND_OFFSET"
         );

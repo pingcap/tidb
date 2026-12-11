@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/util/gctuner`'s settings: the GOGC tuner's bounds and the memory
 //! limit tuner's GC-trigger percentage, which `tidb_gogc_tuner_max_value`,
 //! `tidb_gogc_tuner_min_value` and `tidb_server_memory_limit_gc_trigger`
@@ -35,7 +34,8 @@ const DEFAULT_MEMORY_LIMIT_PERCENTAGE: f64 = 0.7;
 
 static MAX_GC_PERCENT: AtomicU32 = AtomicU32::new(DEFAULT_MAX_GC_PERCENT);
 static MIN_GC_PERCENT: AtomicU32 = AtomicU32::new(DEFAULT_MIN_GC_PERCENT);
-static MEMORY_LIMIT_PERCENTAGE: AtomicU64 = AtomicU64::new(DEFAULT_MEMORY_LIMIT_PERCENTAGE.to_bits());
+static MEMORY_LIMIT_PERCENTAGE: AtomicU64 =
+    AtomicU64::new(DEFAULT_MEMORY_LIMIT_PERCENTAGE.to_bits());
 
 /// Go `gctuner.SetMaxGCPercent`.
 pub fn set_max_gc_percent(percent: u32) {
@@ -75,6 +75,9 @@ mod tests {
     #[test]
     fn the_defaults_are_gos() {
         assert_eq!(super::memory_limit_percentage(), 0.7);
-        assert_eq!((super::max_gc_percent(), super::min_gc_percent()), (500, 100));
+        assert_eq!(
+            (super::max_gc_percent(), super::min_gc_percent()),
+            (500, 100)
+        );
     }
 }

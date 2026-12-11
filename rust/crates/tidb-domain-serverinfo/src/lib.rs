@@ -20,4 +20,3 @@ use tidb_jemalloc as _;
 pub mod serverinfo;
 pub mod serverinfo_syncer;
 pub mod status_endpoint_claim;
-

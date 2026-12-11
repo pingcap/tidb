@@ -1,9 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ingestor/ingestctrl/region_job.go`: peer writes and leader ingest.
-use crate::{
-    Error, Result, local::BackendConfig, rate_limiter::IngestLimiter,
-    rate_limiter_param,
-};
+use crate::{local::BackendConfig, rate_limiter::IngestLimiter, rate_limiter_param, Error, Result};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -114,13 +111,17 @@ pub trait ImportClient: Send + Sync + crate::localhelper::SplitClient {
     /// Go `pdHTTPCli.GetStores`: each store's address and Go `StoreState`
     /// value (Up 0, Offline 1, Tombstone 2).
     fn get_stores(&self) -> Result<Vec<(String, i64)>> {
-        Err(Error::Other("this import client has no PD HTTP client".into()))
+        Err(Error::Other(
+            "this import client has no PD HTTP client".into(),
+        ))
     }
     /// Go `tikv.SwitchMode`: `ImportSST.SwitchMode` on the store at
     /// `address` over a new connection.
     fn switch_mode(&self, address: &str, request: sst::SwitchModeRequest) -> Result<()> {
         let _ = (address, request);
-        Err(Error::Other("this import client cannot switch TiKV mode".into()))
+        Err(Error::Other(
+            "this import client cannot switch TiKV mode".into(),
+        ))
     }
 }
 /// Go `importClientFactory`, over the connected store's PD client and runtime.
@@ -172,7 +173,10 @@ impl<S: tikv_client::PdClient> RemoteImportClient<S> {
 }
 impl<S: tikv_client::PdClient> RemoteImportClient<S> {
     /// An ImportSST client of the store at `address`.
-    fn connect(&self, address: &str) -> Result<sst::import_sst_client::ImportSstClient<tonic::transport::Channel>> {
+    fn connect(
+        &self,
+        address: &str,
+    ) -> Result<sst::import_sst_client::ImportSstClient<tonic::transport::Channel>> {
         let endpoint = tidb_pd_client::secure_endpoint(address, &self.security)
             .map_err(|e| Error::Source(std::sync::Arc::new(e)))?
             .connect_timeout(Duration::from_secs(30))
@@ -181,7 +185,8 @@ impl<S: tikv_client::PdClient> RemoteImportClient<S> {
             .store
             .block_on(endpoint.connect())
             .map_err(|e| Error::Source(std::sync::Arc::new(e)))?;
-        Ok(sst::import_sst_client::ImportSstClient::new(channel).max_decoding_message_size(usize::MAX))
+        Ok(sst::import_sst_client::ImportSstClient::new(channel)
+            .max_decoding_message_size(usize::MAX))
     }
 }
 impl<S: tikv_client::PdClient> crate::localhelper::SplitClient for RemoteImportClient<S> {
@@ -227,12 +232,19 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
             .store
             .block_on(async move { pd.get_stores().await })
             .map_err(|e| Error::Other(e.to_string()))?;
-        Ok(stores.stores.into_iter().map(|s| (s.store.address, s.store.state)).collect())
+        Ok(stores
+            .stores
+            .into_iter()
+            .map(|s| (s.store.address, s.store.state))
+            .collect())
     }
     /// Go `tikv.SwitchMode` over a new connection to the store.
     fn switch_mode(&self, address: &str, request: sst::SwitchModeRequest) -> Result<()> {
         let mut client = self.connect(address)?;
-        match self.store.block_on(async move { client.switch_mode(request).await }) {
+        match self
+            .store
+            .block_on(async move { client.switch_mode(request).await })
+        {
             Ok(_) => Ok(()),
             // Go `ignoreUnimplementedError`: a TiFlash store.
             Err(status) if status.code() == tonic::Code::Unimplemented => Ok(()),
@@ -270,8 +282,14 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
         struct Nested {
             coprocessor: Coprocessor,
         }
-        let host = host.trim_start_matches("http://").trim_start_matches("https://");
-        let scheme = if self.security.is_tls_enabled() { "https" } else { "http" };
+        let host = host
+            .trim_start_matches("http://")
+            .trim_start_matches("https://");
+        let scheme = if self.security.is_tls_enabled() {
+            "https"
+        } else {
+            "http"
+        };
         let client = tidb_store_driver_txn::cluster_http::internal_http_client(&self.security)
             .map_err(Error::Other)?;
         let response = client
@@ -284,9 +302,12 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
                 response.status()
             )));
         }
-        let nested: Nested = response.json().map_err(|error| Error::Other(error.to_string()))?;
-        let split_size = tidb_config_configtypes::from_human_size(&nested.coprocessor.region_split_size)
-            .map_err(Error::Other)?;
+        let nested: Nested = response
+            .json()
+            .map_err(|error| Error::Other(error.to_string()))?;
+        let split_size =
+            tidb_config_configtypes::from_human_size(&nested.coprocessor.region_split_size)
+                .map_err(Error::Other)?;
         Ok((split_size, nested.coprocessor.region_split_keys))
     }
     /// Go `ImportSSTClient.AddForcePartitionRange`.
@@ -315,9 +336,9 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
     }
     /// Go `Backend.pdHTTPCli`.
     fn pd_http_client(&self) -> Option<std::sync::Arc<dyn tidb_br::pdutil::LabelRuleClient>> {
-        self.store
-            .pd_http_client()
-            .map(|client| std::sync::Arc::new(client) as std::sync::Arc<dyn tidb_br::pdutil::LabelRuleClient>)
+        self.store.pd_http_client().map(|client| {
+            std::sync::Arc::new(client) as std::sync::Arc<dyn tidb_br::pdutil::LabelRuleClient>
+        })
     }
     fn get_ts(&self) -> Result<u64> {
         self.store
@@ -572,8 +593,13 @@ pub fn do_import(
     let retryer = RegionJobRetryer::new(&ctx, to_jobs.clone());
     let balancer = StoreBalancer::default();
     let write = |ctx: &Context, job: &mut RegionJob<'_>| {
-        let data = job.ingest_data.clone().expect("a region job has its ingest data");
-        let mut iter = data.new_iter(&job.key_range.0, &job.key_range.1).map_err(engine_error)?;
+        let data = job
+            .ingest_data
+            .clone()
+            .expect("a region job has its ingest data");
+        let mut iter = data
+            .new_iter(&job.key_range.0, &job.key_range.1)
+            .map_err(engine_error)?;
         let mut pairs = Vec::new();
         let mut bytes = 0;
         let mut remaining = None;
@@ -640,7 +666,9 @@ pub fn do_import(
     let regenerate = |ctx: &Context, job: &RegionJob<'static>| {
         generate_region_jobs(
             ctx,
-            job.ingest_data.as_ref().expect("a region job has its ingest data"),
+            job.ingest_data
+                .as_ref()
+                .expect("a region job has its ingest data"),
             client,
             &job.key_range,
             split_size,
@@ -706,12 +734,22 @@ pub fn do_import(
             // Go `generateJobForRange`: nothing to ingest in the batch.
             let ranges = &batch.sorted_ranges;
             let (start_of_all, end_of_all) = (&ranges[0].start, &ranges[ranges.len() - 1].end);
-            if batch.data.get_first_and_last_key(start_of_all, end_of_all)?.is_none() {
+            if batch
+                .data
+                .get_first_and_last_key(start_of_all, end_of_all)?
+                .is_none()
+            {
                 tidb_log::warn(
                     "There is no pairs in range",
                     &[
-                        tidb_log::Field::new("startOfAllRanges", tidb_log::Value::Str(hex::encode(start_of_all))),
-                        tidb_log::Field::new("endOfAllRanges", tidb_log::Value::Str(hex::encode(end_of_all))),
+                        tidb_log::Field::new(
+                            "startOfAllRanges",
+                            tidb_log::Value::Str(hex::encode(start_of_all)),
+                        ),
+                        tidb_log::Field::new(
+                            "endOfAllRanges",
+                            tidb_log::Value::Str(hex::encode(end_of_all)),
+                        ),
                     ],
                 );
                 return Ok(());
@@ -865,15 +903,18 @@ fn do_write(
         ..Default::default()
     };
     let mut meta = meta;
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/changeEpochVersion", |val| {
-        let epoch = meta.region_epoch.get_or_insert_with(Default::default);
-        let i = val.int();
-        if i >= 0 {
-            epoch.version += i as u64;
-        } else {
-            epoch.conf_ver = epoch.conf_ver.wrapping_sub(i.unsigned_abs());
-        }
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/changeEpochVersion",
+        |val| {
+            let epoch = meta.region_epoch.get_or_insert_with(Default::default);
+            let i = val.int();
+            if i >= 0 {
+                epoch.version += i as u64;
+            } else {
+                epoch.conf_ver = epoch.conf_ver.wrapping_sub(i.unsigned_abs());
+            }
+        },
+    );
     let mut requests = vec![new_write_request(
         meta,
         &cfg.resource_group_name,
@@ -911,7 +952,9 @@ fn do_write(
     }
     let mut metas = Vec::new();
     for peer in &region.region.peers {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/mockWritePeerErr").is_some() {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/mockWritePeerErr")
+            .is_some()
+        {
             let epoch = region.region.region_epoch.unwrap_or_default();
             return Err(Error::Other(format!(
                 "peer {}, store {}, region {}, epoch conf_ver:{} version:{} , when open write stream: mock write peer error",
@@ -930,15 +973,22 @@ fn do_write(
     if let Some(collector) = collector {
         for request in &requests {
             if let Some(sst::write_request::Chunk::Batch(batch)) = &request.chunk {
-                let size: usize = batch.pairs.iter().map(|pair| pair.key.len() + pair.value.len()).sum();
+                let size: usize = batch
+                    .pairs
+                    .iter()
+                    .map(|pair| pair.key.len() + pair.value.len())
+                    .sum();
                 collector(size as i64, batch.pairs.len() as i64);
             }
         }
     }
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/NoLeader", |_| {
-        tidb_log::warn("enter failpoint NoLeader", &[]);
-        metas.clear();
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/NoLeader",
+        |_| {
+            tidb_log::warn("enter failpoint NoLeader", &[]);
+            metas.clear();
+        },
+    );
     // If there is no leader currently, we don't forward the stage to wrote
     // and let caller handle the retry.
     if metas.is_empty() {
@@ -951,9 +1001,13 @@ fn do_write(
         );
         return Err(Error::Source(std::sync::Arc::new(tidb_terror::annotate(
             std::sync::Arc::new(
-                tidb_ingestor_errdef::ERR_NO_LEADER.gen_with_stack_by_args(&[(region.region.id as i64).into()]),
+                tidb_ingestor_errdef::ERR_NO_LEADER
+                    .gen_with_stack_by_args(&[(region.region.id as i64).into()]),
             ),
-            format!("write to tikv with no leader returned, expected leader id {}", leader.id),
+            format!(
+                "write to tikv with no leader returned, expected leader id {}",
+                leader.id
+            ),
         ))));
     }
     Ok(TiKVWriteResult {
@@ -1187,7 +1241,8 @@ mod tests {
         split_size: u64,
         split_keys: usize,
     ) -> Result<()> {
-        let mut local = crate::local::LocalEngine::new(std::sync::Arc::clone(engine), split_size, split_keys)?;
+        let mut local =
+            crate::local::LocalEngine::new(std::sync::Arc::clone(engine), split_size, split_keys)?;
         super::do_import(
             ctx,
             &mut local,
@@ -1467,7 +1522,8 @@ mod tests {
     #[test]
     fn test_partial_write_ingest_busy() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = std::sync::Arc::new(Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap());
+        let engine =
+            std::sync::Arc::new(Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap());
         engine
             .append_rows(
                 0,
@@ -1524,7 +1580,8 @@ mod tests {
     #[test]
     fn test_not_leader_error_need_update_peers() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = std::sync::Arc::new(Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap());
+        let engine =
+            std::sync::Arc::new(Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap());
         engine
             .append_rows(0, &[(b"a".to_vec(), b"a".to_vec(), vec![])])
             .unwrap();
@@ -1556,7 +1613,8 @@ mod tests {
     #[test]
     fn test_partial_write_ingest_error_wont_panic() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = std::sync::Arc::new(Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap());
+        let engine =
+            std::sync::Arc::new(Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap());
         engine
             .append_rows(
                 0,
@@ -1625,7 +1683,8 @@ mod tests {
             "return()",
         );
         let dir = tempfile::tempdir().unwrap();
-        let engine = std::sync::Arc::new(Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap());
+        let engine =
+            std::sync::Arc::new(Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap());
         for key in [b'a', b'b', b'c'] {
             engine
                 .append_rows(0, &[(vec![key], vec![key], vec![])])
@@ -1669,7 +1728,8 @@ mod tests {
             "return()",
         );
         let dir = tempfile::tempdir().unwrap();
-        let engine = std::sync::Arc::new(Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap());
+        let engine =
+            std::sync::Arc::new(Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap());
         engine
             .append_rows(0, &[(b"a".to_vec(), b"a".to_vec(), vec![])])
             .unwrap();
@@ -1707,7 +1767,10 @@ mod tests {
             region: metapb::Region {
                 id: 7,
                 peers: peers.clone(),
-                region_epoch: Some(metapb::RegionEpoch { conf_ver: 5, version: 9 }),
+                region_epoch: Some(metapb::RegionEpoch {
+                    conf_ver: 5,
+                    version: 9,
+                }),
                 ..Default::default()
             },
             leader: Some(peers[1]),
@@ -1717,7 +1780,18 @@ mod tests {
             value: b"a".to_vec(),
             ..Default::default()
         }];
-        let write = || do_write(&ctx, &client, &cfg, &region, &pairs, 42, &write_limiter, None);
+        let write = || {
+            do_write(
+                &ctx,
+                &client,
+                &cfg,
+                &region,
+                &pairs,
+                42,
+                &write_limiter,
+                None,
+            )
+        };
         for (terms, epoch) in [("return(3)", (5, 12)), ("return(-2)", (3, 9))] {
             let _fp = tidb_failpoint::enable_for_test(
                 "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/changeEpochVersion",
@@ -1727,10 +1801,17 @@ mod tests {
             let got = result.sst_meta[0].region_epoch.unwrap();
             assert_eq!((got.conf_ver, got.version), epoch, "{terms}");
         }
-        let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ingestor/ingestctrl/NoLeader", "return");
-        let Err(error) = write() else { panic!("NoLeader writes no SST") };
+        let _fp = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/NoLeader",
+            "return",
+        );
+        let Err(error) = write() else {
+            panic!("NoLeader writes no SST")
+        };
         assert!(
-            error.to_string().starts_with("write to tikv with no leader returned, expected leader id 2: "),
+            error
+                .to_string()
+                .starts_with("write to tikv with no leader returned, expected leader id 2: "),
             "{error}"
         );
         assert!(tidb_ingestor_errdef::ERR_NO_LEADER.equal(Some(&error as &dyn std::error::Error)));
@@ -1820,7 +1901,8 @@ mod tests {
     #[test]
     fn test_do_import() {
         let dir = tempfile::tempdir().unwrap();
-        let engine = std::sync::Arc::new(Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap());
+        let engine =
+            std::sync::Arc::new(Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap());
         let rows: Vec<_> = ["a", "b", "b2", "c", "c2"]
             .map(|key| (key.as_bytes().to_vec(), key.as_bytes().to_vec(), vec![]))
             .into();
@@ -1854,22 +1936,18 @@ mod tests {
         cfg.worker_concurrency = 2;
         do_import(&Context::background(), &engine, &client, &cfg, 1, 960_000).unwrap();
         assert_eq!(engine.imported_statistics().1, 5);
-        assert!(
-            client
-                .write_errors
-                .lock()
-                .unwrap()
-                .values()
-                .all(|errors| errors.is_empty())
-        );
-        assert!(
-            client
-                .ingest_errors
-                .lock()
-                .unwrap()
-                .values()
-                .all(|errors| errors.is_empty())
-        );
+        assert!(client
+            .write_errors
+            .lock()
+            .unwrap()
+            .values()
+            .all(|errors| errors.is_empty()));
+        assert!(client
+            .ingest_errors
+            .lock()
+            .unwrap()
+            .values()
+            .all(|errors| errors.is_empty()));
         for rescan in [false, true] {
             let client = MockImportClient {
                 region_fail_after: Some(usize::from(rescan)),
@@ -1904,9 +1982,19 @@ mod tests {
             if !mid_flight {
                 cancel.cancel();
             }
-            let result = do_import(&parent, &engine, &MockImportClient::default(), &cfg, 1, 960_000);
+            let result = do_import(
+                &parent,
+                &engine,
+                &MockImportClient::default(),
+                &cfg,
+                1,
+                960_000,
+            );
             let error = result.expect_err("a cancelled import is not done");
-            assert!(error.to_string().contains("context canceled"), "mid_flight={mid_flight}: {error}");
+            assert!(
+                error.to_string().contains("context canceled"),
+                "mid_flight={mid_flight}: {error}"
+            );
         }
 
         // Go "context cancellation waits for running workers" (3f3660863c5):
@@ -1919,7 +2007,9 @@ mod tests {
             tidb_failpoint::enable_call_for_test(
                 "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/beforeExecuteRegionJob",
                 move |ctx: &mut dyn std::any::Any| {
-                    let ctx = ctx.downcast_ref::<Context>().expect("beforeExecuteRegionJob passes the worker context");
+                    let ctx = ctx
+                        .downcast_ref::<Context>()
+                        .expect("beforeExecuteRegionJob passes the worker context");
                     let _ = started_tx.try_send(());
                     let _ = ctx.done().recv();
                     std::thread::sleep(Duration::from_millis(200));
@@ -1928,10 +2018,24 @@ mod tests {
             )
         };
         std::thread::scope(|scope| {
-            let import = scope.spawn(|| do_import(&parent, &engine, &MockImportClient::default(), &cfg, 1, 960_000));
-            started.recv_timeout(Duration::from_secs(10)).expect("a region job worker starts");
+            let import = scope.spawn(|| {
+                do_import(
+                    &parent,
+                    &engine,
+                    &MockImportClient::default(),
+                    &cfg,
+                    1,
+                    960_000,
+                )
+            });
+            started
+                .recv_timeout(Duration::from_secs(10))
+                .expect("a region job worker starts");
             cancel.cancel();
-            let error = import.join().unwrap().expect_err("a cancelled import is not done");
+            let error = import
+                .join()
+                .unwrap()
+                .expect_err("a cancelled import is not done");
             assert!(error.to_string().contains("context canceled"), "{error}");
             assert!(
                 exited.load(std::sync::atomic::Ordering::SeqCst),
@@ -2065,7 +2169,6 @@ mod tests {
     }
 }
 
-
 /// Go `tikvWriteResult`.
 #[derive(Default, Clone)]
 pub struct TiKVWriteResult {
@@ -2135,7 +2238,8 @@ impl<'a> RegionJob<'a> {
             JobStage::RegionScanned => self.write_result = None,
             JobStage::NeedRescan => self.region = None,
             JobStage::Ingested => {
-                if let (Some(data), Some(result)) = (&self.ingest_data, self.write_result.as_ref()) {
+                if let (Some(data), Some(result)) = (&self.ingest_data, self.write_result.as_ref())
+                {
                     data.finish(result.total_bytes as i64, result.count as i64);
                 }
             }
@@ -2163,7 +2267,14 @@ pub fn new_region_jobs<'a>(
                 range.1.clone().min(region.region.end_key.clone())
             };
             if crate::localhelper::before_end(&start, &end) {
-                jobs.push(RegionJob::new(region.clone(), data.clone(), start, end, size, keys));
+                jobs.push(RegionJob::new(
+                    region.clone(),
+                    data.clone(),
+                    start,
+                    end,
+                    size,
+                    keys,
+                ));
             }
         }
     }
@@ -2362,7 +2473,10 @@ impl Dispatcher<'_, '_> {
             match job.stage {
                 JobStage::RegionScanned | JobStage::Wrote => {
                     job.retry_count += 1;
-                    if job.retry_count > crate::local::MAX_WRITE_AND_INGEST_RETRY_TIMES.load(std::sync::atomic::Ordering::SeqCst) {
+                    if job.retry_count
+                        > crate::local::MAX_WRITE_AND_INGEST_RETRY_TIMES
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                    {
                         return Err(job
                             .last_retryable_error
                             .take()
@@ -2638,16 +2752,16 @@ pub(crate) struct JobRef(JobTracker);
 impl JobTracker {
     /// Go `regionJob.ref`.
     pub(crate) fn acquire(&self) -> JobRef {
-        *self.0.0.lock().unwrap() += 1;
+        *self.0 .0.lock().unwrap() += 1;
         JobRef(self.clone())
     }
     /// Go `jobWg.Wait`, interrupted by worker failure/cancellation.
     pub(crate) fn wait(&self, ctx: &Context) {
-        let mut count = self.0.0.lock().unwrap();
+        let mut count = self.0 .0.lock().unwrap();
         while *count != 0 && ctx.err().is_none() {
             count = self
                 .0
-                .1
+                 .1
                 .wait_timeout(count, Duration::from_millis(20))
                 .unwrap()
                 .0;
@@ -2663,10 +2777,10 @@ impl JobRef {
 impl Drop for JobRef {
     /// Go `regionJob.done`.
     fn drop(&mut self) {
-        let mut count = self.0.0.0.lock().unwrap();
+        let mut count = self.0 .0 .0.lock().unwrap();
         *count -= 1;
         if *count == 0 {
-            self.0.0.1.notify_all();
+            self.0 .0 .1.notify_all();
         }
     }
 }
@@ -2701,11 +2815,11 @@ mod job_reference_tests {
             scope.spawn(|| send_region_jobs(&Context::background(), &tracker, jobs(5), &sender));
             for remaining in (1..=5).rev() {
                 let job = receiver.recv().unwrap();
-                assert_eq!(*tracker.0.0.lock().unwrap(), remaining);
+                assert_eq!(*tracker.0 .0.lock().unwrap(), remaining);
                 drop(job);
             }
         });
-        assert_eq!(*tracker.0.0.lock().unwrap(), 0);
+        assert_eq!(*tracker.0 .0.lock().unwrap(), 0);
     }
     /// Go `TestGenerateAndSendJobDoneAllRefedJobsOnCancel`: cancel after first job.
     #[test]
@@ -2716,10 +2830,10 @@ mod job_reference_tests {
         std::thread::scope(|scope| {
             scope.spawn(|| send_region_jobs(&ctx, &tracker, jobs(4), &sender));
             let job = receiver.recv().unwrap();
-            assert_eq!(*tracker.0.0.lock().unwrap(), 4);
+            assert_eq!(*tracker.0 .0.lock().unwrap(), 4);
             drop(job);
             cancel.cancel();
         });
-        assert_eq!(*tracker.0.0.lock().unwrap(), 0);
+        assert_eq!(*tracker.0 .0.lock().unwrap(), 0);
     }
 }

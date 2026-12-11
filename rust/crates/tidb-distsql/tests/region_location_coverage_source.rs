@@ -15,8 +15,8 @@
 //! Exact generated cases from
 //! `pkg/store/copr/region_cache_test.go::TestValidateLocationCoverage`.
 
-use tidb_copr::region_task::RegionTaskEnvelope;
 use tidb_copr::region_location::RegionTaskLocation;
+use tidb_copr::region_task::RegionTaskEnvelope;
 use tidb_kv::KeyRange;
 
 fn kr(start: &str, end: &str) -> KeyRange {

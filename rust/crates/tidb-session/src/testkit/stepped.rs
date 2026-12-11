@@ -60,7 +60,13 @@ impl SteppedTestKit {
     /// on the store (`tk.new_tk()`).
     #[must_use]
     pub fn new(tk: TestKit) -> Self {
-        Self { tk: Some(tk), running: None, break_points: Vec::new(), cmd_stop_at: String::new(), cmd_result: None }
+        Self {
+            tk: Some(tk),
+            running: None,
+            break_points: Vec::new(),
+            cmd_stop_at: String::new(),
+            cmd_result: None,
+        }
     }
 
     /// Go `ExpectIdle`: no command is running.
@@ -80,7 +86,10 @@ impl SteppedTestKit {
 
     /// Go `SetBreakPoints`.
     pub fn set_break_points(&mut self, break_points: &[&str]) {
-        self.break_points = break_points.iter().map(|point| (*point).to_owned()).collect();
+        self.break_points = break_points
+            .iter()
+            .map(|point| (*point).to_owned())
+            .collect();
     }
 
     /// Go `handleCommandMsg`.
@@ -129,17 +138,21 @@ impl SteppedTestKit {
             let notify_tx = command_tx.clone();
             let continue_rx = Mutex::new(command_rx);
             // Go `notifyBreakPointAndWait`.
-            let notify: Arc<dyn Fn(String) + Send + Sync + 'static> = Arc::new(move |break_point: String| {
-                notify_tx
-                    .send_timeout_compat(CommandMsg::StopOnBreakPoint(break_point))
-                    .expect("send msg timeout");
-                continue_rx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .recv_timeout(DEFAULT_CHAN_TIMEOUT)
-                    .expect("recv continue timeout");
-            });
-            tk.session().set_value(tidb_breakpoint::NOTIFY_BREAK_POINT_FUNC_KEY, Box::new(notify));
+            let notify: Arc<dyn Fn(String) + Send + Sync + 'static> =
+                Arc::new(move |break_point: String| {
+                    notify_tx
+                        .send_timeout_compat(CommandMsg::StopOnBreakPoint(break_point))
+                        .expect("send msg timeout");
+                    continue_rx
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .recv_timeout(DEFAULT_CHAN_TIMEOUT)
+                        .expect("recv continue timeout");
+                });
+            tk.session().set_value(
+                tidb_breakpoint::NOTIFY_BREAK_POINT_FUNC_KEY,
+                Box::new(notify),
+            );
             let guards: Vec<_> = break_points
                 .iter()
                 .map(|point| {
@@ -149,13 +162,18 @@ impl SteppedTestKit {
                     )
                 })
                 .collect();
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command(&mut tk)));
-            tk.session().clear_value(tidb_breakpoint::NOTIFY_BREAK_POINT_FUNC_KEY);
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command(&mut tk)));
+            tk.session()
+                .clear_value(tidb_breakpoint::NOTIFY_BREAK_POINT_FUNC_KEY);
             drop(guards);
             let done = outcome.ok().map(|result| (tk, result));
             let _ = command_tx.send_timeout_compat(CommandMsg::Done(done));
         });
-        self.running = Some(RunningCommand { to_command, from_command });
+        self.running = Some(RunningCommand {
+            to_command,
+            from_command,
+        });
         self.handle_command_msg();
         self
     }
@@ -164,7 +182,10 @@ impl SteppedTestKit {
     pub fn continue_(&mut self) -> &mut Self {
         self.expect_stop_on_any_break_point();
         let running = self.running.as_ref().expect("a command is running");
-        running.to_command.send_timeout_compat(()).expect("send msg timeout");
+        running
+            .to_command
+            .send_timeout_compat(())
+            .expect("send msg timeout");
         self.handle_command_msg();
         self
     }
@@ -187,13 +208,20 @@ impl SteppedTestKit {
     /// Go `MustExec`.
     pub fn must_exec(&mut self, sql: &str) {
         self.before_command();
-        self.tk.as_mut().expect("no command is running").must_exec(sql);
+        self.tk
+            .as_mut()
+            .expect("no command is running")
+            .must_exec(sql);
     }
 
     /// Go `MustQuery`.
     pub fn must_query(&mut self, sql: &str) -> TkResult {
         self.before_command();
-        let result = self.tk.as_mut().expect("no command is running").must_query(sql);
+        let result = self
+            .tk
+            .as_mut()
+            .expect("no command is running")
+            .must_query(sql);
         self.cmd_result = Some(result.clone());
         result
     }
@@ -201,7 +229,9 @@ impl SteppedTestKit {
     /// Go `GetQueryResult`: the query result of the latest command.
     pub fn get_query_result(&self) -> &TkResult {
         self.expect_idle();
-        self.cmd_result.as_ref().expect("the latest command returned no query result")
+        self.cmd_result
+            .as_ref()
+            .expect("the latest command returned no query result")
     }
 }
 
@@ -217,7 +247,9 @@ impl<T> SendTimeout<T> for SyncSender<T> {
         loop {
             match self.try_send(value) {
                 Ok(()) => return Ok(()),
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return Err("channel closed".to_owned()),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    return Err("channel closed".to_owned())
+                }
                 Err(std::sync::mpsc::TrySendError::Full(back)) => {
                     if std::time::Instant::now() >= deadline {
                         return Err("send msg timeout".to_owned());

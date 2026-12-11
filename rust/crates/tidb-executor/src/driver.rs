@@ -28,16 +28,16 @@
 //! [`MemTableSourceExec`] remains the source for catalog-backed in-memory
 //! tables.
 
-use tidb_executor_internal_exec::Executor;
-use tidb_driver_error::ExecError;
-use tidb_table::tables::TableHandle;
-use tidb_variable::mem_quota;
 use std::sync::Arc;
 use tidb_ast::{QueryStmt, Stmt, Visitable, Visitor};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_driver_error::ExecError;
+use tidb_executor_internal_exec::Executor;
 use tidb_expr::column::Column;
-use tidb_expr::expression::Expression;
 use tidb_expr::column_resolver::{rewrite_expr_resolved, ColumnResolver};
+use tidb_expr::expression::Expression;
+use tidb_table::tables::TableHandle;
+use tidb_variable::mem_quota;
 
 use tidb_expr::schema::Schema;
 use tidb_planner::plan_builder::field_name::default_field_display_name;
@@ -45,13 +45,13 @@ use tidb_planner::plan_builder::field_name::default_field_display_name;
 pub mod access;
 use tidb_planner::point_get_plan;
 #[cfg(test)]
-mod catalog_planner_view_tests;
-#[cfg(test)]
-mod planner_mview_tests;
-#[cfg(test)]
 mod casetest_mview_tests;
 #[cfg(test)]
+mod catalog_planner_view_tests;
+#[cfg(test)]
 mod catalog_statistics_tests;
+#[cfg(test)]
+mod planner_mview_tests;
 mod table_resolver;
 pub(crate) use table_resolver::TableResolver;
 mod dml;
@@ -75,7 +75,13 @@ pub fn query_visit_info(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<Vec<tidb_planner::plan_builder::visit_info::VisitInfo>, DriverError> {
-    planner_bridge::query_visit_info(&planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx)
+    planner_bridge::query_visit_info(
+        &planner_bridge::driver_hooks(catalog),
+        query,
+        catalog,
+        current_db,
+        ctx,
+    )
 }
 mod record_set;
 pub use record_set::RecordSet;
@@ -91,13 +97,13 @@ pub(crate) mod write_cast;
 // Re-exported flat, so every caller inside this module keeps naming these as
 // `driver::…` exactly as before the split.
 pub(crate) use access::*;
-pub(crate) use point_get_plan::*;
-use tidb_infoschema::*;
-pub(crate) use tidb_planner::catalog_ctx::PlannerCatalogContext;
 pub use dml::*;
 pub(crate) use from::*;
-pub use tidb_planner::plan_cache::*;
+pub(crate) use point_get_plan::*;
 pub use set_opr::*;
+use tidb_infoschema::*;
+pub(crate) use tidb_planner::catalog_ctx::PlannerCatalogContext;
+pub use tidb_planner::plan_cache::*;
 pub(crate) use write_cast::*;
 
 pub mod error;
@@ -106,7 +112,11 @@ pub(crate) use error::{DriverError, MysqlError};
 
 /// Parses and runs a `FROM`-less `SELECT`, returning its rows as `Datum`s.
 pub fn run_select(sql: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
-    run_select_on(sql, &tidb_infoschema_perfschema::mock_catalog(), &crate::StmtContext::for_query())
+    run_select_on(
+        sql,
+        &tidb_infoschema_perfschema::mock_catalog(),
+        &crate::StmtContext::for_query(),
+    )
 }
 
 /// Parses and runs a single-table (or `FROM`-less) `SELECT` against `catalog`,
@@ -170,8 +180,15 @@ pub(crate) fn build_create_view(
 ) -> Result<Vec<FieldType>, DriverError> {
     validate_query_sequence_names(&create.query, ctx)?;
     tidb_planner::preprocess::validate_query_usage(&create.query, ctx)?;
-    planner_bridge::build_create_view(&crate::driver::planner_bridge::driver_hooks(catalog), create, view_schema, catalog, current_db, ctx)
-        .map_err(planner_error_to_driver)
+    planner_bridge::build_create_view(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        create,
+        view_schema,
+        catalog,
+        current_db,
+        ctx,
+    )
+    .map_err(planner_error_to_driver)
 }
 
 /// Go `tryFillViewColumnType`: the static type of each of the view's
@@ -184,8 +201,15 @@ pub(crate) fn try_fill_view_column_type(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<Vec<Option<FieldType>>, DriverError> {
-    planner_bridge::try_fill_view_column_type(&crate::driver::planner_bridge::driver_hooks(catalog), database, view_name, columns, catalog, ctx)
-        .map_err(planner_error_to_driver)
+    planner_bridge::try_fill_view_column_type(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        database,
+        view_name,
+        columns,
+        catalog,
+        ctx,
+    )
+    .map_err(planner_error_to_driver)
 }
 
 /// Go's expression builder resolves the name argument of every sequence
@@ -337,7 +361,6 @@ pub(crate) fn begin_dml_execution(executor: &'static str) -> DmlExecutionRegions
     }
 }
 
-
 /// Go `planner.Optimize` for a query statement: `TryFastPlan`, else the
 /// statement's one build and optimization.
 pub(crate) fn optimize_query_stmt(
@@ -366,7 +389,13 @@ pub(crate) fn optimize_query_stmt_with_scalar_subqueries(
     ),
     DriverError,
 > {
-    planner_bridge::optimize_query_stmt(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx)
+    planner_bridge::optimize_query_stmt(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        query,
+        catalog,
+        current_db,
+        ctx,
+    )
 }
 
 pub(super) fn run_physical_set_opr_stmt(
@@ -519,8 +548,14 @@ pub fn plan_show_stmt(
     ),
     DriverError,
 > {
-    planner_bridge::physical_show_plan(&crate::driver::planner_bridge::driver_hooks(catalog), show, catalog, current_db, ctx)
-        .map_err(planner_error_to_driver)
+    planner_bridge::physical_show_plan(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        show,
+        catalog,
+        current_db,
+        ctx,
+    )
+    .map_err(planner_error_to_driver)
 }
 
 /// Go `Compile`'s build for a statement that is not a query or DML:
@@ -543,8 +578,15 @@ pub fn plan_statement(
     ),
     DriverError,
 > {
-    planner_bridge::statement_plan(&crate::driver::planner_bridge::driver_hooks(catalog), stmt, catalog, current_db, ctx, session_ctx)
-        .map_err(planner_error_to_driver)
+    planner_bridge::statement_plan(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        stmt,
+        catalog,
+        current_db,
+        ctx,
+        session_ctx,
+    )
+    .map_err(planner_error_to_driver)
 }
 
 /// Go `buildRefreshMaterializedViewImplement`'s optimization of the
@@ -570,11 +612,21 @@ pub fn optimize_refresh_implement(
             // under the statement's provider, else the activated
             // transaction's `StartTS()`.
             let retained_upper_tso = retained_upper_tso()?;
-            let snapshot = |ts: u64| -> Result<tidb_planner::common_plans::DataReaderSnapshot, DriverError> {
-                let info_schema = session_ctx.refresh_snapshot_info_schema(ts).map_err(planner_error_to_driver)?;
-                Ok(tidb_planner::common_plans::DataReaderSnapshot { ts, info_schema })
-            };
-            mview_delta_merge::optimize_mview_delta_merge(merge, catalog, current_db, ctx, retained_upper_tso, &snapshot)
+            let snapshot =
+                |ts: u64| -> Result<tidb_planner::common_plans::DataReaderSnapshot, DriverError> {
+                    let info_schema = session_ctx
+                        .refresh_snapshot_info_schema(ts)
+                        .map_err(planner_error_to_driver)?;
+                    Ok(tidb_planner::common_plans::DataReaderSnapshot { ts, info_schema })
+                };
+            mview_delta_merge::optimize_mview_delta_merge(
+                merge,
+                catalog,
+                current_db,
+                ctx,
+                retained_upper_tso,
+                &snapshot,
+            )
         }
         tidb_planner::common_plans::Plan::MViewCompleteDeltaApply(apply) => {
             mview_delta_apply::optimize_mview_complete_delta_apply(apply, catalog, current_db, ctx)
@@ -596,7 +648,15 @@ pub fn plan_import_query(
     ctx: &crate::StmtContext,
     session_ctx: &dyn tidb_planner::plan_builder::stmt_build::SessionPlanContext,
 ) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
-    planner_bridge::import_query_plan(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx, session_ctx).map_err(planner_error_to_driver)
+    planner_bridge::import_query_plan(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        query,
+        catalog,
+        current_db,
+        ctx,
+        session_ctx,
+    )
+    .map_err(planner_error_to_driver)
 }
 
 /// Go `Compile` for `SET`: `buildSet` over this catalog, with the
@@ -619,7 +679,14 @@ pub fn plan_set_stmt(
     ),
     DriverError,
 > {
-    planner_bridge::set_plan(&crate::driver::planner_bridge::driver_hooks(catalog), set, catalog, current_db, ctx).map_err(planner_error_to_driver)
+    planner_bridge::set_plan(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        set,
+        catalog,
+        current_db,
+        ctx,
+    )
+    .map_err(planner_error_to_driver)
 }
 
 /// The `PhysicalShow` a planned SHOW reads: the node whose rows the session
@@ -647,7 +714,9 @@ pub fn plan_admin_show_ddl_jobs(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
-    planner_bridge::physical_admin_show_ddl_jobs_plan(&crate::driver::planner_bridge::driver_hooks(catalog), job_number,
+    planner_bridge::physical_admin_show_ddl_jobs_plan(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        job_number,
         where_clause,
         catalog,
         current_db,
@@ -694,8 +763,14 @@ pub fn plan_query_meta_stmt(
     ctx: &crate::StmtContext,
 ) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
     validate_query_sequence_names(query, ctx)?;
-    planner_bridge::physical_query_plan(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx)
-        .map_err(planner_error_to_driver)
+    planner_bridge::physical_query_plan(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        query,
+        catalog,
+        current_db,
+        ctx,
+    )
+    .map_err(planner_error_to_driver)
 }
 
 /// [`plan_query_meta_stmt`], also handing back the optimized child of every
@@ -715,7 +790,9 @@ pub fn plan_query_meta_stmt_with_subqueries(
     DriverError,
 > {
     validate_query_sequence_names(query, ctx)?;
-    planner_bridge::physical_query_plan_with_scalar_subqueries(&crate::driver::planner_bridge::driver_hooks(catalog), query,
+    planner_bridge::physical_query_plan_with_scalar_subqueries(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        query,
         catalog,
         current_db,
         ctx,
@@ -749,10 +826,10 @@ pub fn plan_query_result_columns(
 /// A planned query's result columns and the plan's output names (Go
 /// `p.Schema()` and `p.OutputNames()`), which `colNames2ResultFields` turns
 /// into the result fields.
-pub type PlannedResultColumns = (Vec<(String, FieldType)>, Vec<tidb_datatype::FieldNameMetadata>);
-
-
-
+pub type PlannedResultColumns = (
+    Vec<(String, FieldType)>,
+    Vec<tidb_datatype::FieldNameMetadata>,
+);
 
 pub(crate) use tidb_planner::from_scope::FromTable;
 
@@ -774,13 +851,18 @@ fn visit_executor_row_chunks(
     mut visit: impl FnMut(Vec<Datum>) -> Result<(), DriverError>,
 ) -> Result<(), DriverError> {
     let tracker = dml.filter(|_| charge_chunks).map(|dml| &dml.mem_tracker);
-    let timed = |phase: fn(&physical_builder::DmlExec, &mut dyn FnMut() -> Result<(), DriverError>) -> Result<(), DriverError>,
+    let timed = |phase: fn(
+        &physical_builder::DmlExec,
+        &mut dyn FnMut() -> Result<(), DriverError>,
+    ) -> Result<(), DriverError>,
                  run: &mut dyn FnMut() -> Result<(), DriverError>| match dml {
         Some(dml) => phase(dml, run),
         None => run(),
     };
     let result = (|| {
-        timed(|dml, run| dml.open(run), &mut || exec.open().map_err(DriverError::from))?;
+        timed(|dml, run| dml.open(run), &mut || {
+            exec.open().map_err(DriverError::from)
+        })?;
         let mut req = exec.new_chunk();
         let mut mem_usage_of_chk = 0;
         loop {
@@ -802,7 +884,9 @@ fn visit_executor_row_chunks(
         Ok(())
     })();
     // Close even after partial open, next, conversion or quota failure.
-    log_no_delay_close(timed(|dml, run| dml.close(run), &mut || exec.close().map_err(DriverError::from)));
+    log_no_delay_close(timed(|dml, run| dml.close(run), &mut || {
+        exec.close().map_err(DriverError::from)
+    }));
     result
 }
 
@@ -842,8 +926,12 @@ fn visit_executor_rows_writing<C: ?Sized>(
         dml.open(|| exec.open())?;
         dml.next(|| {
             let max_chunk_size = dml.max_chunk_size;
-            let mut req =
-                new_dml_child_chunk(dml.alloc_pool.as_ref(), types, max_chunk_size, exec.init_cap());
+            let mut req = new_dml_child_chunk(
+                dml.alloc_pool.as_ref(),
+                types,
+                max_chunk_size,
+                exec.init_cap(),
+            );
             let mut mem_usage_of_chk = 0;
             loop {
                 dml.mem_tracker.consume_checked(-mem_usage_of_chk)?;
@@ -974,7 +1062,8 @@ impl ImportSelectSource {
         ctx: &crate::StmtContext,
     ) -> Result<Self, DriverError> {
         let exec = physical_builder::build_dml_source(physical, catalog, ctx)?;
-        let cursor = DmlSourceCursor::open(exec, ctx.statement_memory(), None, ctx.chunk_allocator())?;
+        let cursor =
+            DmlSourceCursor::open(exec, ctx.statement_memory(), None, ctx.chunk_allocator())?;
         Ok(Self { cursor })
     }
 
@@ -1002,16 +1091,28 @@ fn new_dml_child_chunk(
 ) -> tidb_chunk::chunk::Chunk {
     let init_cap = estimate_dml_child_chunk_init_cap(fields, max_chunk_size, max_init_cap);
     // Go `dmlExec.NewChunkWithCapacity`: the DML executor's `AllocPool`.
-    tidb_executor_internal_exec::new_chunk_with_alloc_pool(alloc_pool, fields, init_cap, max_chunk_size)
+    tidb_executor_internal_exec::new_chunk_with_alloc_pool(
+        alloc_pool,
+        fields,
+        init_cap,
+        max_chunk_size,
+    )
 }
 
 /// Go `estimateDMLChildChunkInitCap`.
-fn estimate_dml_child_chunk_init_cap(fields: &[FieldType], max_chunk_size: usize, max_init_cap: usize) -> usize {
+fn estimate_dml_child_chunk_init_cap(
+    fields: &[FieldType],
+    max_chunk_size: usize,
+    max_init_cap: usize,
+) -> usize {
     if max_chunk_size == 0 || max_init_cap == 0 {
         // Go `chunk.ZeroCapacity`.
         return 0;
     }
-    let row_width: i64 = fields.iter().map(tidb_chunk::codec::estimate_type_width).sum();
+    let row_width: i64 = fields
+        .iter()
+        .map(tidb_chunk::codec::estimate_type_width)
+        .sum();
     if row_width <= 0 {
         return max_chunk_size.min(max_init_cap);
     }
@@ -1022,8 +1123,8 @@ fn estimate_dml_child_chunk_init_cap(fields: &[FieldType], max_chunk_size: usize
 #[cfg(test)]
 mod dml_batch_tests {
     use super::*;
-    use tidb_executor_internal_exec::ExecutorMeta;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use tidb_executor_internal_exec::ExecutorMeta;
     use tidb_expr::schema::Schema;
     struct Source {
         meta: ExecutorMeta,
@@ -1097,7 +1198,6 @@ fn next_executor(
     memory.check()?;
     Ok(())
 }
-
 
 #[cfg(test)]
 mod limit_bound_tests {

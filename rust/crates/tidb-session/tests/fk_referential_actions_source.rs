@@ -14,7 +14,9 @@ fn on_delete_cascade_removes_dependents() {
         .run("create table c (x int primary key, pa int, foreign key (pa) references p(a) on delete cascade)")
         .unwrap();
     session.run("insert into p values (1), (2)").unwrap();
-    session.run("insert into c values (10, 1), (11, 1), (12, 2)").unwrap();
+    session
+        .run("insert into c values (10, 1), (11, 1), (12, 2)")
+        .unwrap();
 
     session.run("delete from p where a = 1").unwrap();
     assert_eq!(
@@ -32,7 +34,9 @@ fn on_delete_set_null_nulls_the_reference() {
         .run("create table c (x int primary key, pa int, foreign key (pa) references p(a) on delete set null)")
         .unwrap();
     session.run("insert into p values (1), (2)").unwrap();
-    session.run("insert into c values (10, 1), (12, 2)").unwrap();
+    session
+        .run("insert into c values (10, 1), (12, 2)")
+        .unwrap();
 
     session.run("delete from p where a = 1").unwrap();
     assert_eq!(

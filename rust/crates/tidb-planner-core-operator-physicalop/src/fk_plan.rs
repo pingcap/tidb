@@ -152,7 +152,15 @@ pub fn build_fk_triggers(
                 _ => FkTriggerKind::ParentCheck,
             };
             let cascade = matches!(kind, FkTriggerKind::Cascade { .. });
-            if let Some(node) = compile_trigger(catalog, &child_db, &child_table, &fk, kind, action, plan_ids)? {
+            if let Some(node) = compile_trigger(
+                catalog,
+                &child_db,
+                &child_table,
+                &fk,
+                kind,
+                action,
+                plan_ids,
+            )? {
                 // Go (bf712cf67f6): a built cascade or SET NULL writes the
                 // child, so its database must not be read-only.
                 if cascade {
@@ -210,9 +218,11 @@ pub fn build_fk_triggers(
 
 /// Go `isMapContainAnyCols`.
 fn touches(updated: &[String], columns: &[CiString]) -> bool {
-    columns
-        .iter()
-        .any(|column| updated.iter().any(|name| name.go_lower_eq(column.lowercase())))
+    columns.iter().any(|column| {
+        updated
+            .iter()
+            .any(|name| name.go_lower_eq(column.lowercase()))
+    })
 }
 
 fn compile_trigger(
@@ -231,7 +241,9 @@ fn compile_trigger(
     let Some(child) = catalog.table(child_db, child_table) else {
         return Ok(None);
     };
-    let offsets = |table: &GoShared<TableInfo>, names: &[CiString]| -> Result<Vec<usize>, FkPlanError> {
+    let offsets = |table: &GoShared<TableInfo>,
+                   names: &[CiString]|
+     -> Result<Vec<usize>, FkPlanError> {
         let columns = public_columns(table);
         names
             .iter()
@@ -428,7 +440,11 @@ mod tests {
                 .cloned()
         }
 
-        fn referring(&self, database: &str, table: &str) -> Vec<(String, String, GoShared<FKInfo>)> {
+        fn referring(
+            &self,
+            database: &str,
+            table: &str,
+        ) -> Vec<(String, String, GoShared<FKInfo>)> {
             if (database, table) == ("test", "parent") {
                 vec![("test".to_owned(), "child".to_owned(), fk(self.action))]
             } else {
@@ -533,7 +549,9 @@ mod tests {
             let mut update = spec("child");
             update.updated_cols = vec!["PID".to_owned()];
             assert_eq!(
-                build_fk_triggers(&catalog, true, "Update", &update, &ids).unwrap().len(),
+                build_fk_triggers(&catalog, true, "Update", &update, &ids)
+                    .unwrap()
+                    .len(),
                 1,
                 "{state:?}"
             );

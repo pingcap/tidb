@@ -36,8 +36,8 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 
-use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_driver_error::ExecError;
+use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_executor_internal_vecgroupchecker::VecGroupChecker;
 
 enum ShuffleOutput {
@@ -120,7 +120,6 @@ impl InboxHandle {
             recv(available) -> chunk => chunk.ok(),
         }
     }
-
 }
 
 #[derive(Debug)]
@@ -770,7 +769,9 @@ fn fetch_data_and_split<C: Columns>(
     finish: &FinishFlag,
     output: &Sender<ShuffleOutput>,
 ) {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/shuffleExecFetchDataAndSplit").is_some_and(|val| val.bool()) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/shuffleExecFetchDataAndSplit")
+        .is_some_and(|val| val.bool())
+    {
         std::thread::sleep(std::time::Duration::from_millis(100));
         panic!("shuffleExecFetchDataAndSplitPanic");
     }
@@ -785,11 +786,7 @@ fn fetch_data_and_split<C: Columns>(
         if chk.num_rows() == 0 {
             break;
         }
-        let split = splitter.split(
-            ctx,
-            &chk,
-            &mut worker_indices,
-        );
+        let split = splitter.split(ctx, &chk, &mut worker_indices);
         if let Err(err) = split {
             let _ = output.send(ShuffleOutput::Err(err));
             return;
@@ -841,7 +838,9 @@ impl<C: Columns + Send + Sync + 'static> Executor for ShuffleExec<C> {
             worker.child_exec.open()?;
             for (inbox, source) in worker.inboxes.iter().zip(&self.data_sources) {
                 // Go `r.inputHolderCh <- exec.NewFirstChunk(e.dataSources[i])`.
-                inbox.recycle(tidb_executor_internal_exec::new_first_chunk(source.as_ref()));
+                inbox.recycle(tidb_executor_internal_exec::new_first_chunk(
+                    source.as_ref(),
+                ));
             }
         }
         Ok(())
@@ -859,7 +858,9 @@ impl<C: Columns + Send + Sync + 'static> Executor for ShuffleExec<C> {
         }
         // Go `shuffleError`: after launching sources/workers, before reading
         // their output.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/shuffleError").is_some_and(|val| val.bool()) {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/shuffleError")
+            .is_some_and(|val| val.bool())
+        {
             return Err(ExecError::internal("ShuffleExec.Next error"));
         }
         if self.executed {
@@ -1186,8 +1187,8 @@ mod tests {
 
     #[test]
     fn hash_splitter_uses_go_group_keys_for_unsigned_enum_and_decimal() {
+        use tidb_charset::Collation;
         use tidb_datatype::{Datum, Decimal, FieldTypeFlags, MysqlEnum};
-use tidb_charset::Collation;
         let mut unsigned = long();
         unsigned.add_flags(FieldTypeFlags::UNSIGNED);
         let mut enumeration = FieldType::new(FieldTypeCode::Enum);
@@ -1608,7 +1609,10 @@ use tidb_charset::Collation;
     fn shuffle_exit_preserves_caller_error_and_joins_panicking_threads() {
         let (mut exec, _) = hash_shuffle(5, vec![vec![1, 2, 3, 4]]);
         {
-            let _error = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/shuffleError", "return(true)");
+            let _error = tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/executor/shuffleError",
+                "return(true)",
+            );
             let _split = tidb_failpoint::enable_for_test(
                 "github.com/pingcap/tidb/pkg/executor/shuffleExecFetchDataAndSplit",
                 "return(true)",
@@ -1641,11 +1645,22 @@ use tidb_charset::Collation;
     #[test]
     fn a_source_or_worker_panic_is_the_shuffle_error() {
         for (name, terms, message) in [
-            ("shuffleExecFetchDataAndSplit", "return(true)", "shuffleExecFetchDataAndSplitPanic"),
-            ("shuffleWorkerRun", r#"panic("ShufflePanic")"#, "ShufflePanic"),
+            (
+                "shuffleExecFetchDataAndSplit",
+                "return(true)",
+                "shuffleExecFetchDataAndSplitPanic",
+            ),
+            (
+                "shuffleWorkerRun",
+                r#"panic("ShufflePanic")"#,
+                "ShufflePanic",
+            ),
         ] {
             let (mut exec, _) = hash_shuffle(5, vec![vec![1, 2, 3, 4]]);
-            let _fp = tidb_failpoint::enable_for_test(&format!("github.com/pingcap/tidb/pkg/executor/{name}"), terms);
+            let _fp = tidb_failpoint::enable_for_test(
+                &format!("github.com/pingcap/tidb/pkg/executor/{name}"),
+                terms,
+            );
             exec.open().unwrap();
             let error = drain(&mut exec).unwrap_err();
             assert!(format!("{error:?}").contains(message), "{name}: {error:?}");

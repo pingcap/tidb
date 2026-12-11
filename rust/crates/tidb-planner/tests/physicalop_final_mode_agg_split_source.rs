@@ -22,16 +22,18 @@
 
 use tidb_datatype::FieldType;
 use tidb_datatype::FieldTypeCode;
-use tidb_expression_aggregation::names;
-use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, ByItems};
+use tidb_datatype::SessionTimeZone;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::ZonedNoColumns;
-use tidb_datatype::SessionTimeZone;
+use tidb_expression_aggregation::names;
+use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, ByItems};
 
 use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_core_operator_physicalop::final_mode_agg::{build_final_mode_aggregation, AggInfo};
+use tidb_planner_core_operator_physicalop::final_mode_agg::{
+    build_final_mode_aggregation, AggInfo,
+};
 
 /// Go's expression context is consulted only for argument types during the
 /// split's `TypeInfer` calls, exactly as in the crate's own `final_mode_agg`
@@ -52,8 +54,13 @@ fn is_final_mode(mode: AggFunctionMode) -> bool {
 
 /// Go `NewAggFuncDesc` over one column argument.
 fn agg_func(name: &str, arg: &Column, distinct: bool) -> AggFuncDesc {
-    AggFuncDesc::new(&ctx(), name, vec![Expression::Column(arg.clone())], distinct)
-        .expect("NewAggFuncDesc")
+    AggFuncDesc::new(
+        &ctx(),
+        name,
+        vec![Expression::Column(arg.clone())],
+        distinct,
+    )
+    .expect("NewAggFuncDesc")
 }
 
 /// Go's `aggSchemaBuilder` (:535): one schema column per aggregate, carrying
@@ -97,10 +104,16 @@ fn build_final_mode_aggregation_splits_modes_across_cop_and_mpp_matrix() {
     let group_by_items: Vec<Expression> = vec![Expression::Column(gby_col.clone())];
 
     // Go :612-635 — five aggregates without distinct.
-    let agg_funcs: Vec<AggFuncDesc> = [names::MAX, names::FIRST_ROW, names::COUNT, names::SUM, names::AVG]
-        .iter()
-        .map(|name| agg_func(name, &agg_col, false))
-        .collect();
+    let agg_funcs: Vec<AggFuncDesc> = [
+        names::MAX,
+        names::FIRST_ROW,
+        names::COUNT,
+        names::SUM,
+        names::AVG,
+    ]
+    .iter()
+    .map(|name| agg_func(name, &agg_col, false))
+    .collect();
 
     // Go :637-645 — avg and count WITH distinct.
     let agg_funcs_with_distinct: Vec<AggFuncDesc> = [names::AVG, names::COUNT]
@@ -146,7 +159,13 @@ fn build_final_mode_aggregation_splits_modes_across_cop_and_mpp_matrix() {
                     group_by_items: group_by_items.to_vec(),
                     schema: original_schema(agg_funcs),
                 };
-                match build_final_mode_aggregation(&ctx(), &alloc, &original, partial_is_cop, is_mpp_task) {
+                match build_final_mode_aggregation(
+                    &ctx(),
+                    &alloc,
+                    &original,
+                    partial_is_cop,
+                    is_mpp_task,
+                ) {
                     Some(split) => {
                         for agg_func in &split.partial.agg_funcs {
                             if partial_is_cop {
@@ -198,7 +217,8 @@ fn build_final_mode_aggregation_splits_modes_across_cop_and_mpp_matrix() {
     // Case 4: group_concat, each variant alone and all four together. The
     // order-by-without-distinct variants must come back one-phase (`None`).
     for group_concat_agg in &group_concat_aggs {
-        let expect_none = !group_concat_agg.has_distinct && !group_concat_agg.order_by_items.is_empty();
+        let expect_none =
+            !group_concat_agg.has_distinct && !group_concat_agg.order_by_items.is_empty();
         for group_by in [&empty_group_by, &group_by_items] {
             let alloc = ColumnIdAllocator::new();
             let original = AggInfo {
@@ -261,7 +281,11 @@ fn build_final_mode_aggregation_max_min_count_schema_two_column_partial() {
 
     assert_eq!(split.partial.schema.columns.len(), 2);
     assert_eq!(
-        split.partial.schema.columns[0].ret_type.as_ref().unwrap().code(),
+        split.partial.schema.columns[0]
+            .ret_type
+            .as_ref()
+            .unwrap()
+            .code(),
         FieldTypeCode::LongLong
     );
     let value_type = split.partial.schema.columns[1].ret_type.as_ref().unwrap();

@@ -26,8 +26,8 @@ use std::time::Instant;
 
 use prometheus::{exponential_buckets, HistogramOpts, HistogramVec};
 use tidb_datatype::Datum;
-use tidb_sqlexec::{ExecutionContext, RecordSet};
 use tidb_sqlescape::SqlArg;
+use tidb_sqlexec::{ExecutionContext, RecordSet};
 
 /// Go `kv.InternalTxnDDL`.
 pub const INTERNAL_TXN_DDL: &str = "ddl";
@@ -81,7 +81,9 @@ pub struct Error(Arc<dyn StdError + Send + Sync>);
 impl Error {
     /// Creates an error with the source message.
     pub fn new(message: impl Into<String>) -> Self {
-        Self(Arc::from(Box::<dyn StdError + Send + Sync>::from(message.into())))
+        Self(Arc::from(Box::<dyn StdError + Send + Sync>::from(
+            message.into(),
+        )))
     }
 
     /// Go `errors.Trace(err)`: wraps the source error, keeping it.
@@ -366,16 +368,19 @@ pub static TEST_NOTIFY_BEGIN_TXN_CHANNEL: LazyLock<NotifyBeginTxnChannel> =
 
 #[cfg(feature = "failpoints")]
 fn notify_begin_txn_failpoint() {
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/session/NotifyBeginTxnCh", |value| {
-        let value = value.int();
-        if value == 1 {
-            MOCK_DDL_ONCE.store(1, Ordering::SeqCst);
-            TEST_NOTIFY_BEGIN_TXN_CHANNEL.send();
-        } else if value == 2 && MOCK_DDL_ONCE.load(Ordering::SeqCst) == 1 {
-            TEST_NOTIFY_BEGIN_TXN_CHANNEL.receive();
-            MOCK_DDL_ONCE.store(0, Ordering::SeqCst);
-        }
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/ddl/session/NotifyBeginTxnCh",
+        |value| {
+            let value = value.int();
+            if value == 1 {
+                MOCK_DDL_ONCE.store(1, Ordering::SeqCst);
+                TEST_NOTIFY_BEGIN_TXN_CHANNEL.send();
+            } else if value == 2 && MOCK_DDL_ONCE.load(Ordering::SeqCst) == 1 {
+                TEST_NOTIFY_BEGIN_TXN_CHANNEL.receive();
+                MOCK_DDL_ONCE.store(0, Ordering::SeqCst);
+            }
+        },
+    );
 }
 
 #[cfg(not(feature = "failpoints"))]

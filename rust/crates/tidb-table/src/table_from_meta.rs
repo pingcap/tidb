@@ -21,11 +21,11 @@
 //! plans against the table's indexes and handle, which a metadata-only
 //! stand-in does not carry.
 
+use crate::sequence::SequenceDef;
+use crate::tables::{Index, TableAutoId, TableCommon};
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 use tidb_datatype::FieldTypeFlags;
-use crate::sequence::SequenceDef;
-use crate::tables::{Index, TableCommon, TableAutoId};
 use tidb_model::{GoAnyView, GoShared, SchemaState, TableInfo};
 
 /// Go `mysql.PriKeyFlag`: what marks the column `PKIsHandle` points at.
@@ -308,10 +308,7 @@ pub fn new_temporary_table_from_table_info(
 /// builtins' `derived_collation` -- reads the column's REAL collation and
 /// runs under it. Refusing a `utf8mb4_general_ci` table here would deny a
 /// table that is served correctly.
-pub fn cluster_table(
-    table: &TableInfo,
-    auto: &AutoIdSource<'_>,
-) -> Result<TableCommon, String> {
+pub fn cluster_table(table: &TableInfo, auto: &AutoIdSource<'_>) -> Result<TableCommon, String> {
     cluster_table_impl(table, auto, None)
 }
 
@@ -330,7 +327,10 @@ fn cluster_table_impl(
     source: Option<&GoShared<TableInfo>>,
 ) -> Result<TableCommon, String> {
     if table.state != SchemaState::PUBLIC {
-        return Err(format!("its schema state is {} rather than public", table.state.0));
+        return Err(format!(
+            "its schema state is {} rather than public",
+            table.state.0
+        ));
     }
     table_from_meta_impl(table, auto, source)
 }
@@ -415,10 +415,7 @@ fn install_auto_ids(
 
 /// Go `tables.TableFromMeta`: build intermediate DDL states as well as public
 /// tables. Query visibility is checked by the planner, not the lazy loader.
-pub fn table_from_meta(
-    table: &TableInfo,
-    auto: &AutoIdSource<'_>,
-) -> Result<TableCommon, String> {
+pub fn table_from_meta(table: &TableInfo, auto: &AutoIdSource<'_>) -> Result<TableCommon, String> {
     table_from_meta_impl(table, auto, None)
 }
 
@@ -440,7 +437,8 @@ fn table_from_meta_impl(
 ) -> Result<TableCommon, String> {
     if table.state == SchemaState::NONE {
         return Err(crate::table_errors::ERR_TABLE_STATE_CANT_NONE
-            .gen_with_stack_by_args(&[table.name.original().into()]).to_string());
+            .gen_with_stack_by_args(&[table.name.original().into()])
+            .to_string());
     }
     if table.is_view() {
         return Err("it is a view".to_owned());
@@ -466,9 +464,14 @@ fn table_from_meta_impl(
                 .map(|b| b.to_ascii_lowercase())
                 .eq(table.name.lowercase().bytes())
     }) {
-        let meta = source.cloned().unwrap_or_else(|| GoShared::new(table.clone()));
+        let meta = source
+            .cloned()
+            .unwrap_or_else(|| GoShared::new(table.clone()));
         let mut runtime = TableCommon::loaded_public_columns_from_handle(
-            meta, table.id, plain.columns, plain.pk_handle_offset,
+            meta,
+            table.id,
+            plain.columns,
+            plain.pk_handle_offset,
         );
         install_auto_ids(&mut runtime, table, auto, plain.auto_increment_offset);
         return Ok(runtime);
@@ -518,17 +521,17 @@ fn table_from_meta_impl(
             .columns
             .iter_deref()
             .any(|column| column.read().is_generated()))
-        .then(|| {
-            let names: Vec<String> = columns
-                .iter()
-                .map(|column| column.read().name.original().to_owned())
-                .collect();
-            let types: Vec<_> = columns
-                .iter()
-                .map(|column| column.read().field_type.clone())
-                .collect();
-            (names, types)
-        });
+    .then(|| {
+        let names: Vec<String> = columns
+            .iter()
+            .map(|column| column.read().name.original().to_owned())
+            .collect();
+        let types: Vec<_> = columns
+            .iter()
+            .map(|column| column.read().field_type.clone())
+            .collect();
+        (names, types)
+    });
     // The row layout is keyed by column id, so a column's *offset* is only a
     // position in the tuple the driver builds; both must come from the same
     // public-column list, which is why the offsets below are indexes into it.
@@ -641,14 +644,14 @@ fn table_from_meta_impl(
                     ))
                 }
             };
-            Some(crate::column_default::ColumnDefault::Computed(
-                Box::new(crate::column_default::ComputedDefault {
+            Some(crate::column_default::ColumnDefault::Computed(Box::new(
+                crate::column_default::ComputedDefault {
                     text,
                     kind: crate::column_default::ComputedDefaultKind::Expression,
                     expr: rewritten,
                     added_origin_safety: crate::column_default::AddedOriginSafety::Safe,
-                }),
-            ))
+                },
+            )))
         } else {
             // The loader refuses a computed default above, so what survives
             // is always a settled value.
@@ -704,7 +707,9 @@ fn table_from_meta_impl(
     // Go `TableFromMeta` keeps every column of `TableInfo.Columns` in its
     // order, one a DDL is adding, dropping or changing included; a column in
     // `StateNone` refuses the table.
-    let plain_auto_increment = plain_columns.as_ref().map(|plain| plain.auto_increment_offset);
+    let plain_auto_increment = plain_columns
+        .as_ref()
+        .map(|plain| plain.auto_increment_offset);
     let mut kv_table = if let Some(plain) = plain_columns {
         TableCommon::loaded_public_columns(table.clone(), plain.columns, plain.pk_handle_offset)
     } else {
@@ -905,7 +910,10 @@ fn table_from_meta_impl(
         // clustered record corrupted tables shared with a Go TiDB node),
         // while multi-column join NDV estimation still reads its stats.
         let clustered_primary = (table.pk_is_handle || table.is_common_handle) && index.primary;
-        kv_table.add_index(kv_index(&shared, kv_table.deletable_columns())?, clustered_primary);
+        kv_table.add_index(
+            kv_index(&shared, kv_table.deletable_columns())?,
+            clustered_primary,
+        );
         // Go `IndexInfo.ConditionExprString`: a partial index's predicate,
         // built as `TableFromMeta` builds it, in the default context.
         if index.has_condition() {
@@ -968,7 +976,9 @@ fn table_from_meta_impl(
     if table.partition.is_none()
         && table.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE
     {
-        kv_table.new_cached_table(std::sync::Arc::new(crate::tables::cache::CachedTable::new(table.id)));
+        kv_table.new_cached_table(std::sync::Arc::new(crate::tables::cache::CachedTable::new(
+            table.id,
+        )));
     }
     Ok(kv_table)
 }
@@ -1001,7 +1011,8 @@ fn partition_double_write_for(
     // table's for REORGANIZE PARTITION.
     let copies = |definitions: &[tidb_model::partition::PartitionDefinition]| {
         let mut info = partition.clone();
-        info.definitions = tidb_goruntime::go_runtime::GoSharedSlice::from_vec(definitions.to_vec());
+        info.definitions =
+            tidb_goruntime::go_runtime::GoSharedSlice::from_vec(definitions.to_vec());
         if partition.new_table_id != 0 {
             info.partition_type = partition.ddl_type;
             info.expr = partition.ddl_expr.clone();
@@ -1273,7 +1284,9 @@ mod tests {
                     column.offset = offset as i64;
                     column.state = SchemaState::PUBLIC;
                     if offset == 1 {
-                        column.field_type.add_flags(PRI_KEY_FLAG | FieldTypeFlags::AUTO_INCREMENT);
+                        column
+                            .field_type
+                            .add_flags(PRI_KEY_FLAG | FieldTypeFlags::AUTO_INCREMENT);
                     }
                     column
                 })
@@ -1289,7 +1302,10 @@ mod tests {
             assert_eq!(table.pk_handle_offset(), Some(1));
             assert_eq!(table.auto_increment_column_offset(), Some(1));
             assert!(table.visible_offsets().iter().copied().eq(0..width));
-            assert!(table.writable_columns().map(|(offset, _)| offset).eq(0..width));
+            assert!(table
+                .writable_columns()
+                .map(|(offset, _)| offset)
+                .eq(0..width));
             for (runtime, stored) in table.columns().iter().zip(meta.columns.iter_deref()) {
                 assert!(runtime.info.ptr_eq(&stored));
             }

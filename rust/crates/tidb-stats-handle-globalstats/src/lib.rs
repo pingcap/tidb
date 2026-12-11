@@ -29,8 +29,10 @@ use tidb_mysql::errors::SqlError;
 use tidb_sqlkiller::SqlKiller;
 
 use tidb_stats::cmsketch::{CmsSketch, MergeError, TopN};
-use tidb_stats::histogram::{merge_part_top_n_and_hist_to_global, GlobalMergeError, Histogram, HistogramMergeError};
 use tidb_stats::fm_sketch_ndv;
+use tidb_stats::histogram::{
+    merge_part_top_n_and_hist_to_global, GlobalMergeError, Histogram, HistogramMergeError,
+};
 use tidb_stats::merge_fm_sketch;
 use tidb_stats::FmSketch;
 
@@ -145,8 +147,14 @@ pub fn merge_partition_stats_item<TZ: TimeZone + 'static>(
             .iter()
             .map(|partition| partition.cmsketch.as_ref()),
     )?;
-    let histograms: Vec<Option<&Histogram>> = partitions.iter().map(|partition| Some(&partition.histogram)).collect();
-    let topns: Vec<Option<&TopN>> = partitions.iter().map(|partition| partition.topn.as_ref()).collect();
+    let histograms: Vec<Option<&Histogram>> = partitions
+        .iter()
+        .map(|partition| Some(&partition.histogram))
+        .collect();
+    let topns: Vec<Option<&TopN>> = partitions
+        .iter()
+        .map(|partition| partition.topn.as_ref())
+        .collect();
     // Go's combined TopN + histogram merge; it leaves bucket NDV = 0 and the
     // caller sets the table-level NDV.
     let (topn, mut histogram) = merge_part_top_n_and_hist_to_global(
@@ -200,7 +208,6 @@ pub fn merge_partition_cmsketches<'a>(
     }
     Ok(cmsketch)
 }
-
 
 /// Go `uniqueGlobalNDV`: absent/empty partition histograms contribute zero;
 /// current rows bound old partition NDVs retained after deletes.

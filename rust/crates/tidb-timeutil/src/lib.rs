@@ -18,8 +18,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod timeutil_errors;
 mod time_zone;
+pub mod timeutil_errors;
 
 pub use time_zone::{
     construct_time_zone, get_system_tz, infer_system_tz, load_location, parse_time_zone,
@@ -29,12 +29,15 @@ pub use time_zone::{
 
 use std::sync::LazyLock;
 use std::time::Duration;
-use tidb_terror::TerrorError;
 use tidb_errno::errcode;
+use tidb_terror::TerrorError;
 
 /// Go `timeutil.Sleep`: blocks until `duration` elapses or `ctx` is done,
 /// whichever comes first; `ctx.Err()` when the context ended first.
-pub fn sleep(ctx: &tidb_gocontext::Context, duration: Duration) -> Result<(), tidb_gocontext::CtxError> {
+pub fn sleep(
+    ctx: &tidb_gocontext::Context,
+    duration: Duration,
+) -> Result<(), tidb_gocontext::CtxError> {
     if ctx.sleep(duration) {
         return Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled));
     }
@@ -54,8 +57,10 @@ mod tests {
     fn test_sleep() {
         let context_timeout = Duration::from_millis(10);
         let sleep_time = Duration::from_secs(10);
-        let (ctx, _cancel) =
-            tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), context_timeout);
+        let (ctx, _cancel) = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            context_timeout,
+        );
         let now = std::time::Instant::now();
 
         let err = sleep(&ctx, sleep_time);

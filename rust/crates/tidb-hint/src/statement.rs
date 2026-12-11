@@ -664,7 +664,8 @@ mod tests {
                     hint_table("t1", Some("DB1")),
                     hint_table("idx", Some("DB1")),
                     hint_table("c1", Some("DB1")),
-                ].into(),
+                ]
+                .into(),
             },
         }];
         let mut seen = Vec::new();
@@ -702,7 +703,8 @@ mod tests {
                     hint_table("t1", None),
                     hint_table("idx", None),
                     hint_table("c1", None),
-                ].into(),
+                ]
+                .into(),
             },
         }];
         let mut seen = Vec::new();

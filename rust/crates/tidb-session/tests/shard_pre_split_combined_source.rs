@@ -15,5 +15,8 @@ fn shard_and_pre_split_share_one_comment() {
         .unwrap();
 
     let shown = strings(&mut session, "show create table t");
-    assert!(shown.contains("/*T! SHARD_ROW_ID_BITS=2 PRE_SPLIT_REGIONS=2 */"), "{shown}");
+    assert!(
+        shown.contains("/*T! SHARD_ROW_ID_BITS=2 PRE_SPLIT_REGIONS=2 */"),
+        "{shown}"
+    );
 }

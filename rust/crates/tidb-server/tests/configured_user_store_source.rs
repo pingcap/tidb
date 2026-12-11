@@ -15,9 +15,9 @@
 #![allow(dead_code, missing_docs)]
 
 use sha1::{Digest, Sha1};
-use tidb_server::TransportKind;
 use tidb_privilege::load::registry_from_user_rows;
 use tidb_privilege::loaded::LoadedUser;
+use tidb_server::TransportKind;
 use tidb_server::{AuthenticationFailure, ConfiguredUserStore};
 
 const ABC_HASH: &str = "*0D3CED9BEC10A777AEC23CCC353A8C08A633045E";
@@ -130,9 +130,7 @@ fn skip_grant_table_bypasses_rows_and_passwords_but_not_secure_transport() {
     assert!(identity.privilege_bypassed());
     assert!(!identity.in_sandbox_mode());
     assert_eq!(
-        store
-            .match_identity("unknown", "192.0.2.7")
-            .as_deref(),
+        store.match_identity("unknown", "192.0.2.7").as_deref(),
         Some("mysql_native_password")
     );
 }
@@ -242,7 +240,9 @@ fn bob_row() -> LoadedUser {
 /// Go `MySQLPrivilege.LoadAll` after the `mysql.user` rows changed: the
 /// store's accounts are reloaded from `rows`.
 fn reload(store: &ConfiguredUserStore, rows: impl IntoIterator<Item = LoadedUser>) {
-    store.accounts().replace_from(&registry_from_user_rows(rows));
+    store
+        .accounts()
+        .replace_from(&registry_from_user_rows(rows));
 }
 
 /// A store over `rows`, loaded as Go loads `mysql.user`.
@@ -436,7 +436,13 @@ fn an_expired_password_reports_1862_or_opens_a_sandbox_session() {
     assert!(!login().expect("unexpired login").in_sandbox_mode());
 
     // `ALTER USER bob PASSWORD EXPIRE`.
-    reload(&store, [LoadedUser { password_expired: true, ..bob_row() }]);
+    reload(
+        &store,
+        [LoadedUser {
+            password_expired: true,
+            ..bob_row()
+        }],
+    );
     assert_eq!(login(), Err(AuthenticationFailure::PasswordExpired));
     tidb_vardef::IS_SAND_BOX_MODE_ENABLED.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(login().expect("sandboxed login").in_sandbox_mode());
@@ -448,7 +454,13 @@ fn an_expired_password_reports_1862_or_opens_a_sandbox_session() {
     assert!(!login().expect("unexpired login").in_sandbox_mode());
 
     // An INTERVAL only bites once it has elapsed.
-    reload(&store, [LoadedUser { password_lifetime: Some(2), ..changed.clone() }]);
+    reload(
+        &store,
+        [LoadedUser {
+            password_lifetime: Some(2),
+            ..changed.clone()
+        }],
+    );
     assert!(login().is_ok());
     accounts.clock().advance(3 * 24 * 60 * 60);
     assert_eq!(login(), Err(AuthenticationFailure::PasswordExpired));
@@ -456,9 +468,21 @@ fn an_expired_password_reports_1862_or_opens_a_sandbox_session() {
     // `PASSWORD EXPIRE NEVER` opts the account out for good, and so does the
     // NULL lifetime this tier always resolves against an unset
     // `default_password_lifetime`.
-    reload(&store, [LoadedUser { password_lifetime: Some(0), ..changed.clone() }]);
+    reload(
+        &store,
+        [LoadedUser {
+            password_lifetime: Some(0),
+            ..changed.clone()
+        }],
+    );
     assert!(login().is_ok());
-    reload(&store, [LoadedUser { password_lifetime: None, ..changed }]);
+    reload(
+        &store,
+        [LoadedUser {
+            password_lifetime: None,
+            ..changed
+        }],
+    );
     assert!(login().is_ok());
 }
 
@@ -478,7 +502,10 @@ fn default_password_lifetime_ages_out_a_password_expire_default_account() {
     let accounts = store.accounts();
     // `CREATE USER bob ... PASSWORD EXPIRE DEFAULT`: a NULL lifetime, the
     // password changed now.
-    reload(&store, [bob_row().with_password_last_changed(accounts.clock().now_unix())]);
+    reload(
+        &store,
+        [bob_row().with_password_last_changed(accounts.clock().now_unix())],
+    );
     let response = scramble(b"abc", &SOURCE_SALT);
     let login = || store.authenticate_native("bob", "127.0.0.1", &SOURCE_SALT, &response);
 
@@ -548,7 +575,11 @@ fn a_non_native_plugin_is_refused_rather_than_treated_as_passwordless() {
         LoadedUser::new("mapped", "%", "auth_socket", "osuser"),
         LoadedUser::new("sha2", "%", "caching_sha2_password", sha2),
     ];
-    for plugin in ["tidb_auth_token", "authentication_ldap_simple", "authentication_ldap_sasl"] {
+    for plugin in [
+        "tidb_auth_token",
+        "authentication_ldap_simple",
+        "authentication_ldap_sasl",
+    ] {
         rows.push(LoadedUser::new(plugin, "%", plugin, ""));
     }
     let store = store_of(rows.clone());
@@ -587,11 +618,7 @@ fn a_non_native_plugin_is_refused_rather_than_treated_as_passwordless() {
     // `auth_socket`: only the peer's OS user named as the account's user, or
     // as its authentication string, passes -- which for an empty string Go
     // compares as is (the wire never answers with an empty OS user).
-    for (user, response) in [
-        ("sock", &right[..]),
-        ("mapped", b"other"),
-        ("mapped", b""),
-    ] {
+    for (user, response) in [("sock", &right[..]), ("mapped", b"other"), ("mapped", b"")] {
         assert_eq!(
             store.authenticate_native(user, "localhost", &SOURCE_SALT, response),
             Err(AuthenticationFailure::AccessDenied),
@@ -662,8 +689,11 @@ fn admission_policy_batch_secondary_caching_sha2_password_is_verified() {
         &tidb_privilege::PluginCredential::By("old"),
     )
     .unwrap();
-    let users = store_of([LoadedUser::new("rotation", "%", "caching_sha2_password", &primary)
-        .with_user_attributes(&serde_json::json!({"additional_password": secondary}).to_string())]);
+    let users = store_of([
+        LoadedUser::new("rotation", "%", "caching_sha2_password", &primary).with_user_attributes(
+            &serde_json::json!({"additional_password": secondary}).to_string(),
+        ),
+    ]);
     assert!(users
         .authenticate(
             "rotation",
@@ -677,15 +707,21 @@ fn admission_policy_batch_secondary_caching_sha2_password_is_verified() {
 
 #[test]
 fn admission_policy_batch_rotation_guards_and_single_lockout_update() {
-    let locking = r#""Password_locking": {"failed_login_attempts": 3, "password_lock_time_days": 1}"#;
+    let locking =
+        r#""Password_locking": {"failed_login_attempts": 3, "password_lock_time_days": 1}"#;
     let row = |authentication_string: &str, secondary: bool| {
         let attributes = if secondary {
             format!(r#"{{"additional_password": "{ABC_HASH}", {locking}}}"#)
         } else {
             format!("{{{locking}}}")
         };
-        LoadedUser::new("rotation", "%", "mysql_native_password", authentication_string)
-            .with_user_attributes(&attributes)
+        LoadedUser::new(
+            "rotation",
+            "%",
+            "mysql_native_password",
+            authentication_string,
+        )
+        .with_user_attributes(&attributes)
     };
     let users = store_of([row(&tidb_privilege::encode_password("new"), true)]);
     let registry = users.accounts();
@@ -744,7 +780,9 @@ fn admission_policy_batch_secondary_sm3_and_non_password_plugins() {
         encode_password_for_plugin("tidb_sm3_password", &PluginCredential::By("old")).unwrap();
     let sm3 = |authentication_string: &str| {
         LoadedUser::new("sm3", "%", "tidb_sm3_password", authentication_string)
-            .with_user_attributes(&serde_json::json!({"additional_password": secondary}).to_string())
+            .with_user_attributes(
+                &serde_json::json!({"additional_password": secondary}).to_string(),
+            )
     };
     let plugins = [
         "auth_socket",
@@ -754,8 +792,9 @@ fn admission_policy_batch_secondary_sm3_and_non_password_plugins() {
     ];
     let with_plugins = |row: LoadedUser| {
         std::iter::once(row).chain(plugins.iter().map(|plugin| {
-            LoadedUser::new(plugin, "%", plugin, "")
-                .with_user_attributes(&serde_json::json!({"additional_password": ABC_HASH}).to_string())
+            LoadedUser::new(plugin, "%", plugin, "").with_user_attributes(
+                &serde_json::json!({"additional_password": ABC_HASH}).to_string(),
+            )
         }))
     };
     let users = store_of(with_plugins(sm3(&primary)));

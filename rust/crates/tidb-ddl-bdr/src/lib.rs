@@ -360,11 +360,27 @@ mod tests {
     #[test]
     fn affinity_actions_follow_go_is_denied() {
         for (role, action, denied) in [
-            (Some(BdrRole::Primary), ActionType::ACTION_ALTER_TABLE_AFFINITY, false),
-            (Some(BdrRole::Secondary), ActionType::ACTION_ALTER_TABLE_AFFINITY, true),
+            (
+                Some(BdrRole::Primary),
+                ActionType::ACTION_ALTER_TABLE_AFFINITY,
+                false,
+            ),
+            (
+                Some(BdrRole::Secondary),
+                ActionType::ACTION_ALTER_TABLE_AFFINITY,
+                true,
+            ),
             (None, ActionType::ACTION_ALTER_TABLE_AFFINITY, false),
-            (Some(BdrRole::Primary), ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY, true),
-            (Some(BdrRole::Secondary), ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY, true),
+            (
+                Some(BdrRole::Primary),
+                ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY,
+                true,
+            ),
+            (
+                Some(BdrRole::Secondary),
+                ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY,
+                true,
+            ),
             (None, ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY, false),
         ] {
             assert_eq!(is_denied(role, action, None), denied, "{role:?} {action:?}");
@@ -376,20 +392,22 @@ mod tests {
     #[test]
     fn the_primary_role_refuses_a_unique_index() {
         let primary = Some(BdrRole::Primary);
-        let unique_args =
-            JobArgsValue::ModifyIndex(Some(tidb_model::GoShared::new(tidb_model::ModifyIndexArgs {
+        let unique_args = JobArgsValue::ModifyIndex(Some(tidb_model::GoShared::new(
+            tidb_model::ModifyIndexArgs {
                 index_args: vec![tidb_model::IndexArg {
                     unique: true,
                     ..Default::default()
                 }]
                 .into(),
                 ..Default::default()
-            })));
-        let non_unique_args =
-            JobArgsValue::ModifyIndex(Some(tidb_model::GoShared::new(tidb_model::ModifyIndexArgs {
+            },
+        )));
+        let non_unique_args = JobArgsValue::ModifyIndex(Some(tidb_model::GoShared::new(
+            tidb_model::ModifyIndexArgs {
                 index_args: vec![tidb_model::IndexArg::default()].into(),
                 ..Default::default()
-            })));
+            },
+        )));
 
         for action in [
             ActionType::ACTION_ADD_INDEX,

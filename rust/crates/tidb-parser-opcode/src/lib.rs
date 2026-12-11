@@ -223,4 +223,3 @@ impl fmt::Display for Op {
         formatter.write_str(self.name())
     }
 }
-

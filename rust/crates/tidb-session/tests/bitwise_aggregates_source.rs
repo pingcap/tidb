@@ -31,7 +31,10 @@ fn bit_aggregates_combine_all_rows() {
     session.run("insert into t values (5), (3), (7)").unwrap();
 
     assert_eq!(
-        rows(&mut session, "select bit_and(v), bit_or(v), bit_xor(v) from t"),
+        rows(
+            &mut session,
+            "select bit_and(v), bit_or(v), bit_xor(v) from t"
+        ),
         "u:1|u:7|u:1"
     );
 }
@@ -43,7 +46,10 @@ fn bit_aggregates_empty_input() {
 
     // MySQL identities: AND starts all-ones, OR/XOR start at zero.
     assert_eq!(
-        rows(&mut session, "select bit_and(v), bit_or(v), bit_xor(v) from t"),
+        rows(
+            &mut session,
+            "select bit_and(v), bit_or(v), bit_xor(v) from t"
+        ),
         "u:18446744073709551615|u:0|u:0"
     );
 }

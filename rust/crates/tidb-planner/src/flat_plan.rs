@@ -25,14 +25,15 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_planner_core_access::{AccessObject, IndexAccess, OtherAccessObject, ScanAccessObject};
 use tidb_planner_core_operator_physicalop::{PhysicalPlan, RedactMode};
 use tidb_proto::tipb::{ExplainData, ExplainOperator as PbExplainOperator, OperatorLabel};
-use tidb_sessionctx::StmtContext;
 use tidb_sessionctx::explain_format::ExplainFormat;
+use tidb_sessionctx::StmtContext;
 
 // Go `FlatPhysicalPlan` / `FlattenPhysicalPlan`, part of `flat_plan.go`.
 #[path = "flat_plan_flatten.rs"]
 mod flatten;
 pub use flatten::{
-    flatten_analyze_plan, flatten_physical_plan, FlatOperator, FlatOperatorLabel, FlatOrigin, FlatPhysicalPlan, FlatPlanTree,
+    flatten_analyze_plan, flatten_physical_plan, FlatOperator, FlatOperatorLabel, FlatOrigin,
+    FlatPhysicalPlan, FlatPlanTree,
 };
 
 /// The plan a finished trace recorded, or the refusal a build site left in it.
@@ -149,7 +150,7 @@ fn expressions_text(
     eval_ctx: &dyn tidb_exprctx::Columns,
     expressions: &[tidb_expr::expression::Expression],
 ) -> String {
-    use tidb_expr::explain::{ExpressionTextStyle, append_physical_expression_text};
+    use tidb_expr::explain::{append_physical_expression_text, ExpressionTextStyle};
 
     let mut output = String::new();
     for (index, expression) in expressions.iter().enumerate() {
@@ -176,7 +177,7 @@ fn projection_text(
     schema: Option<&tidb_expr::schema::Schema>,
 ) -> String {
     use tidb_expr::explain::{
-        ExpressionTextStyle, append_physical_column_text, append_physical_expression_text,
+        append_physical_column_text, append_physical_expression_text, ExpressionTextStyle,
     };
     use tidb_expr::expression::Expression;
 
@@ -200,8 +201,10 @@ fn projection_text(
         let output_start = result.len();
         let _ = append_physical_column_text(eval_ctx, output, &mut result);
         // A direct column with the same identity is displayed once.
-        if matches!(expression, Expression::Column(_) | Expression::CorrelatedColumn(_))
-            && result[start..expression_end] == result[output_start..]
+        if matches!(
+            expression,
+            Expression::Column(_) | Expression::CorrelatedColumn(_)
+        ) && result[start..expression_end] == result[output_start..]
         {
             result.truncate(expression_end);
         }
@@ -684,14 +687,21 @@ fn scan_ranges_text(ranges: &tidb_ranger::types::Ranges, redact: &str) -> String
 /// Go `PhysicalTableScan/PhysicalIndexScan.OperatorInfo`'s order clause:
 /// `keep order:<bool>` followed by `, desc` only when the scan walks
 /// backwards (`physical_table_scan.go:512`, `physical_index_scan.go:296`).
-fn scan_keep_order_text(keep_order: bool, desc: bool, skip_scan: bool, skip_scan_prefix_column_count: usize) -> String {
+fn scan_keep_order_text(
+    keep_order: bool,
+    desc: bool,
+    skip_scan: bool,
+    skip_scan_prefix_column_count: usize,
+) -> String {
     let mut text = format!("keep order:{keep_order}");
     if desc {
         text.push_str(", desc");
     }
     // Go 5d9691285f3: `, skip scan:true, prefix column count:<n>`.
     if skip_scan {
-        text.push_str(&format!(", skip scan:true, prefix column count:{skip_scan_prefix_column_count}"));
+        text.push_str(&format!(
+            ", skip scan:true, prefix column count:{skip_scan_prefix_column_count}"
+        ));
     }
     text
 }
@@ -780,12 +790,15 @@ fn index_access(
     };
     // A hypothetical index's parts name the columns of the table EXPLAIN
     // planned (Go `GetHypoIndexTableInfo`, c09f6278deb).
-    let hypo_table = (!table.indexes().iter().any(|stored| stored.read().id == index_id))
-        .then(|| {
-            let database = catalog.physical_kv_table_database_by_id(table_id)?;
-            tidb_table::tables::hypo_table(hypo_indexes?, &database, &table)
-        })
-        .flatten();
+    let hypo_table = (!table
+        .indexes()
+        .iter()
+        .any(|stored| stored.read().id == index_id))
+    .then(|| {
+        let database = catalog.physical_kv_table_database_by_id(table_id)?;
+        tidb_table::tables::hypo_table(hypo_indexes?, &database, &table)
+    })
+    .flatten();
     let table: &tidb_table::tables::TableCommon = hypo_table.as_ref().unwrap_or(&table);
     // Go `PhysicalIndexScan.AccessObject`: a hidden expression-index column
     // prints its `GeneratedExprString`.
@@ -1024,7 +1037,13 @@ fn physical_access(
                     Ok(idx) => catalog
                         .physical_kv_table_by_id(point.table_id)
                         .and_then(|table| table.meta().read().get_partition_info())
-                        .and_then(|pi| pi.read().definitions.snapshot().get(idx).map(|d| d.name.original().to_owned()))
+                        .and_then(|pi| {
+                            pi.read()
+                                .definitions
+                                .snapshot()
+                                .get(idx)
+                                .map(|d| d.name.original().to_owned())
+                        })
                         .into_iter()
                         .collect(),
                 };
@@ -3318,7 +3337,12 @@ fn physical_normalized_info(
             format!(
                 "{}, {ranges}{pushed_down_filter}{}{columnar_indexes}",
                 access(plan),
-                scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count)
+                scan_keep_order_text(
+                    scan.keep_order,
+                    scan.desc,
+                    scan.skip_scan,
+                    scan.skip_scan_prefix_column_count
+                )
             )
         }
         PhysicalPlan::IndexScan(scan) => {
@@ -3326,7 +3350,12 @@ fn physical_normalized_info(
             format!(
                 "{}, {ranges}{}",
                 access(plan),
-                scan_keep_order_text(scan.keep_order, scan.desc, scan.skip_scan, scan.skip_scan_prefix_column_count)
+                scan_keep_order_text(
+                    scan.keep_order,
+                    scan.desc,
+                    scan.skip_scan,
+                    scan.skip_scan_prefix_column_count
+                )
             )
         }
         PhysicalPlan::PointGet(point) => {
@@ -3991,10 +4020,12 @@ mod tests {
                 conditions: vec![tidb_expr::expression::Expression::Constant(parameter)],
                 ..Default::default()
             });
-        assert!(
-            !super::brief_binary_plan(&ctx, &plan, &tidb_infoschema_perfschema::mock_catalog())
-                .is_empty()
-        );
+        assert!(!super::brief_binary_plan(
+            &ctx,
+            &plan,
+            &tidb_infoschema_perfschema::mock_catalog()
+        )
+        .is_empty());
     }
 }
 
@@ -4005,7 +4036,9 @@ mod expression_list_tests {
     #[test]
     fn explain_expression_lists_preserve_output_columns_and_empty_cells() {
         use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-        use tidb_expr::{column::Column, constant::Constant, expression::Expression, schema::Schema};
+        use tidb_expr::{
+            column::Column, constant::Constant, expression::Expression, schema::Schema,
+        };
         use tidb_exprctx::NoColumns;
 
         let column = |name: &str| {
@@ -4023,7 +4056,10 @@ mod expression_list_tests {
             Expression::Column(column("a")),
         ];
         let schema = Schema::new(vec![column("a"), column("b"), column("c")]);
-        assert_eq!(projection_text(&NoColumns, &expressions, Some(&schema)), "a, ->b, a->c");
+        assert_eq!(
+            projection_text(&NoColumns, &expressions, Some(&schema)),
+            "a, ->b, a->c"
+        );
         assert_eq!(expressions_text(&NoColumns, &expressions), "a, , a");
     }
 }

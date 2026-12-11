@@ -32,7 +32,9 @@ pub(crate) fn serve(
     request: &str,
     domain: Option<&std::sync::Arc<Domain>>,
 ) -> Option<axum::response::Response> {
-    if !tidb_config_kerneltype::is_next_gen() || path.split_once('?').map_or(path, |(route, _)| route) != ROUTE {
+    if !tidb_config_kerneltype::is_next_gen()
+        || path.split_once('?').map_or(path, |(route, _)| route) != ROUTE
+    {
         return None;
     }
     // Gorilla's route matches the path but not another method: 405 with no
@@ -54,16 +56,22 @@ pub(crate) fn serve(
         Err(error) => {
             tidb_logutil::bg_logger().error(
                 "unable to create session for global variables",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::new(
+                    "error",
+                    tidb_log::Value::Str(error.to_string()),
+                )],
             );
             return Some(failed());
         }
     };
     let globals = session.vars().global_sysvars();
-    let noop_enabled = tidb_vardef::ENABLE_NOOP_VARIABLES.load(std::sync::atomic::Ordering::Acquire);
+    let noop_enabled =
+        tidb_vardef::ENABLE_NOOP_VARIABLES.load(std::sync::atomic::Ordering::Acquire);
     let mut values = BTreeMap::new();
     for sys_var in tidb_variable::sysvar::sys_vars() {
-        if sys_var.scope == tidb_variable::sysvar::SCOPE_SESSION || (sys_var.is_noop() && !noop_enabled) {
+        if sys_var.scope == tidb_variable::sysvar::SCOPE_SESSION
+            || (sys_var.is_noop() && !noop_enabled)
+        {
             continue;
         }
         let value = match globals.get(sys_var.name) {

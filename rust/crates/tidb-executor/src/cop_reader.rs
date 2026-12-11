@@ -50,9 +50,11 @@
 
 use std::sync::Arc;
 
-use prost::{Message, bytes::Bytes};
+use prost::{bytes::Bytes, Message};
 
+use tidb_context::WarningCollector;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+use tidb_distsql::select_response::SelectResponseIter;
 use tidb_distsql::DistSqlContext;
 use tidb_distsql::ExecutorKind;
 use tidb_distsql::ExecutorShape;
@@ -60,9 +62,7 @@ use tidb_distsql::QueryResultContext;
 use tidb_distsql::RequestBuilder;
 use tidb_distsql::RequestEnvelope;
 use tidb_distsql::SelectInput;
-use tidb_distsql::select_response::SelectResponseIter;
 use tidb_kv::{CancelHandle, PartitionedKeyRanges};
-use tidb_context::WarningCollector;
 use tidb_planner_core_operator_logicalop::tikv_scan_spec::ScanColumnInfo;
 
 use tidb_distsql::remote_scan::PushdownScanColumn;
@@ -282,7 +282,11 @@ impl TableReadDag<'_> {
                     );
                 }
                 Self::Prepared(dag) => {
-                    builder.set_dag_request_bytes_with_row_count_upper_bound(&dag.envelope, dag.data.clone(), bound);
+                    builder.set_dag_request_bytes_with_row_count_upper_bound(
+                        &dag.envelope,
+                        dag.data.clone(),
+                        bound,
+                    );
                 }
                 Self::WithRowCountUpperBound(..) => unreachable!("a row count bound is set once"),
             },
@@ -314,10 +318,12 @@ pub(crate) fn open_table_read<'a>(
         tidb: (read.store_type == tidb_kv::store_type::StoreType::TiDb).then_some(TiDbRequest {
             server_id: read.tidb_server_id,
         }),
-        tiflash: (read.store_type == tidb_kv::store_type::StoreType::TiFlash).then(|| TiFlashRequest {
-            partition_id_and_ranges: read.partition_id_and_ranges,
-            batch_cop: read.batch_cop,
-            schema_version: read.schema_version,
+        tiflash: (read.store_type == tidb_kv::store_type::StoreType::TiFlash).then(|| {
+            TiFlashRequest {
+                partition_id_and_ranges: read.partition_id_and_ranges,
+                batch_cop: read.batch_cop,
+                schema_version: read.schema_version,
+            }
         }),
         connection_id: read.connection_id,
         connection_alias: read.connection_alias,
@@ -336,7 +342,9 @@ fn dag_envelope(dag: &tidb_proto::tipb::DagRequest) -> RequestEnvelope {
             .map(|executor| match executor.tp() {
                 ExecType::TypeTableScan => ExecutorShape::new(ExecutorKind::TableScan),
                 ExecType::TypeIndexScan => ExecutorShape::new(ExecutorKind::IndexScan),
-                ExecType::TypePartitionTableScan => ExecutorShape::new(ExecutorKind::PartitionTableScan),
+                ExecType::TypePartitionTableScan => {
+                    ExecutorShape::new(ExecutorKind::PartitionTableScan)
+                }
                 ExecType::TypeIndexLookUp => ExecutorShape::new(ExecutorKind::IndexLookup),
                 ExecType::TypeLimit => ExecutorShape::limit(
                     executor.limit.as_ref().map_or(0, |limit| limit.limit()),
@@ -584,12 +592,16 @@ fn open_scan(
     plan.dag.attach(&mut builder);
     // Go `distsql.Select`: force the CopLiteWorker to be used (0) or not (1)
     // for testing purposes.
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/distsql/TryCopLiteWorker", |val| {
-        let n = val
-            .as_int()
-            .unwrap_or_else(|| panic!("TryCopLiteWorker: expected int, got {val:?}"));
-        plan.cop_lite_worker.store(n != 0, std::sync::atomic::Ordering::SeqCst);
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/distsql/TryCopLiteWorker",
+        |val| {
+            let n = val
+                .as_int()
+                .unwrap_or_else(|| panic!("TryCopLiteWorker: expected int, got {val:?}"));
+            plan.cop_lite_worker
+                .store(n != 0, std::sync::atomic::Ordering::SeqCst);
+        },
+    );
     let request = builder
         .build_transport_request(Arc::clone(&cancellation))
         .map_err(|error| format!("{error:?}"))?
@@ -627,15 +639,22 @@ fn open_scan(
         .with_memory_tracker(memory_tracker))
 }
 
-pub(crate) fn select_response_error(error: tidb_copr::response_channel::ResponseChannelError) -> StorageError {
+pub(crate) fn select_response_error(
+    error: tidb_copr::response_channel::ResponseChannelError,
+) -> StorageError {
     match error {
         // Go `selectResult.fetchResp`: a `SelectResponse` error is
         // `ClassTiKV.Synthesize`d; the iterator's own error is returned as is.
         tidb_copr::response_channel::ResponseChannelError::SelectResponse { code, message } => {
-            StorageError::Sql(tidb_dbterror::ErrClass::synthesize_tikv(code as u16, message))
+            StorageError::Sql(tidb_dbterror::ErrClass::synthesize_tikv(
+                code as u16,
+                message,
+            ))
         }
         tidb_copr::response_channel::ResponseChannelError::Sql { code, message } => {
-            StorageError::Sql(tidb_dbterror::ErrClass::response_iterator_error(code, message))
+            StorageError::Sql(tidb_dbterror::ErrClass::response_iterator_error(
+                code, message,
+            ))
         }
         other => StorageError::Backend(other.to_string()),
     }
@@ -663,7 +682,9 @@ pub(crate) fn column_parts_to_proto(
     // Go `util.ColumnToProto`: the origin default fills rows written
     // before the column existed.
     let default_val = match origin_default {
-        Some(datum) => Some(tidb_codec::encode_value_as_bytes_in_timezone(&chrono::Utc, datum).ok()?),
+        Some(datum) => {
+            Some(tidb_codec::encode_value_as_bytes_in_timezone(&chrono::Utc, datum).ok()?)
+        }
         None => None,
     };
     Some(ScanColumnInfo {
@@ -772,7 +793,10 @@ mod tests {
         struct Capture(std::sync::Mutex<Vec<u64>>);
         struct Done;
         impl tidb_kv::Response for Done {
-            fn next(&mut self) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {
+            fn next(
+                &mut self,
+            ) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError>
+            {
                 Ok(None)
             }
             fn close(&mut self) -> Result<(), tidb_kv::QueryResponseError> {
@@ -780,8 +804,14 @@ mod tests {
             }
         }
         impl tidb_kv::Client for Capture {
-            fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
-                self.0.lock().unwrap().push(request.metadata().paging.size_bytes);
+            fn send(
+                &self,
+                request: &tidb_kv::TransportRequest,
+            ) -> Box<dyn tidb_kv::Response + Send> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(request.metadata().paging.size_bytes);
                 Box::new(Done)
             }
             fn is_request_type_supported(&self, _request_type: i64, _sub_type: i64) -> bool {
@@ -804,10 +834,12 @@ mod tests {
         let read = TableRead {
             store_type: tidb_kv::store_type::StoreType::TiKv,
             dag,
-            key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(vec![tidb_kv::KeyRange {
-                start_key: tidb_kv::Key::from_bytes(b"a".to_vec()),
-                end_key: tidb_kv::Key::from_bytes(b"b".to_vec()),
-            }])
+            key_ranges: tidb_kv::PartitionedKeyRanges::new_non_partitioned(vec![
+                tidb_kv::KeyRange {
+                    start_key: tidb_kv::Key::from_bytes(b"a".to_vec()),
+                    end_key: tidb_kv::Key::from_bytes(b"b".to_vec()),
+                },
+            ])
             .into(),
             partition_id_and_ranges: Vec::new(),
             batch_cop: false,
@@ -831,8 +863,8 @@ mod tests {
 
     #[test]
     fn ordered_range_requests_share_dag_bytes_and_keep_separate_ranges() {
-        use tidb_proto::tipb::{ColumnInfo, DagRequest, ExecType, IndexScan};
         use tidb_kv::{Key, KeyRange};
+        use tidb_proto::tipb::{ColumnInfo, DagRequest, ExecType, IndexScan};
 
         let dag = DagRequest {
             executors: vec![
@@ -880,7 +912,11 @@ mod tests {
             assert!(request.keep_order && request.cacheable);
         }
         for (request, key) in [(&first, b'a'), (&second, b'b'), (&fresh, b'b')] {
-            let range = &request.key_ranges.as_ref().unwrap().first_partition_ranges()[0];
+            let range = &request
+                .key_ranges
+                .as_ref()
+                .unwrap()
+                .first_partition_ranges()[0];
             assert_eq!(range.start_key.as_slice(), &[key]);
             assert_eq!(range.end_key.as_slice(), &[key + 1]);
         }
@@ -896,9 +932,13 @@ mod tests {
             origin_default: Some(Datum::new_bytes_datum(vec![0x80; 4096])),
         };
         let descriptor = column_to_proto(&column).unwrap();
-        let label = column.field_type.with_elems_visible(|labels| labels[0].as_bytes().as_ptr());
+        let label = column
+            .field_type
+            .with_elems_visible(|labels| labels[0].as_bytes().as_ptr());
         assert_eq!(
-            descriptor.elems.with_visible(|labels| labels[0].as_bytes().as_ptr()),
+            descriptor
+                .elems
+                .with_visible(|labels| labels[0].as_bytes().as_ptr()),
             label
         );
         let default = descriptor.default_val.as_ref().unwrap().as_ptr();
@@ -953,6 +993,4 @@ mod tests {
             assert!(closest_read_adjuster(mode, 1e9, 1, "z".into()).is_none());
         }
     }
-
 }
-

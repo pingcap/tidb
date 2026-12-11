@@ -61,7 +61,8 @@ impl ActiveProducerChecker for MissingActiveProducerChecker {
 }
 
 /// Go `storeFactory`.
-pub type StoreFactory = Box<dyn Fn(&Context, &str) -> Result<Arc<dyn Storage>, String> + Send + Sync>;
+pub type StoreFactory =
+    Box<dyn Fn(&Context, &str) -> Result<Arc<dyn Storage>, String> + Send + Sync>;
 
 /// Go `Cleaner`: measures and deletes orphan global-sort objects when no
 /// producer is active. Its gauge records the size observed before cleanup.
@@ -80,7 +81,9 @@ impl Cleaner {
     #[must_use]
     pub fn new(cfg: Config) -> Self {
         Self {
-            active_producer_checker: cfg.active_producer_checker.unwrap_or_else(|| Arc::new(MissingActiveProducerChecker)),
+            active_producer_checker: cfg
+                .active_producer_checker
+                .unwrap_or_else(|| Arc::new(MissingActiveProducerChecker)),
             get_storage_uri: cfg.get_storage_uri.unwrap_or_else(|| Box::new(String::new)),
             logger: cfg.logger,
             retained_prefixes: cfg.retained_prefixes,
@@ -116,7 +119,11 @@ impl Cleaner {
 
         match self.active_producer_checker.has_active_producers(ctx) {
             Err(err) => {
-                self.warn(ctx, "global sort orphan data cleaner failed to check active producers", &[error_field(err)]);
+                self.warn(
+                    ctx,
+                    "global sort orphan data cleaner failed to check active producers",
+                    &[error_field(err)],
+                );
                 return;
             }
             Ok(true) => return,
@@ -126,7 +133,11 @@ impl Cleaner {
         let storage = match (self.store_factory)(ctx, &storage_uri) {
             Ok(storage) => storage,
             Err(err) => {
-                self.warn(ctx, "global sort orphan data cleaner failed to create storage", &[error_field(err)]);
+                self.warn(
+                    ctx,
+                    "global sort orphan data cleaner failed to create storage",
+                    &[error_field(err)],
+                );
                 return;
             }
         };
@@ -135,7 +146,11 @@ impl Cleaner {
         let stats = match scan_orphan_data(ctx, storage.as_ref(), &self.retained_prefixes) {
             Ok(stats) => stats,
             Err(err) => {
-                self.warn(ctx, "global sort orphan data cleaner failed to scan storage", &[error_field(err)]);
+                self.warn(
+                    ctx,
+                    "global sort orphan data cleaner failed to scan storage",
+                    &[error_field(err)],
+                );
                 return;
             }
         };
@@ -148,12 +163,19 @@ impl Cleaner {
         // can recreate orphan keys; a future sweep will find them.
         match self.active_producer_checker.has_active_producers(ctx) {
             Err(err) => {
-                self.warn(ctx, "global sort orphan data cleaner failed to check active producers", &[error_field(err)]);
+                self.warn(
+                    ctx,
+                    "global sort orphan data cleaner failed to check active producers",
+                    &[error_field(err)],
+                );
                 return;
             }
             Ok(true) => {
                 if let Some(logger) = &self.logger {
-                    logger.info("global sort orphan data cleaner discarded scan because tasks appeared", &[]);
+                    logger.info(
+                        "global sort orphan data cleaner discarded scan because tasks appeared",
+                        &[],
+                    );
                 }
                 return;
             }
@@ -162,13 +184,22 @@ impl Cleaner {
 
         // Publish the complete observation before cleanup, even if deletion
         // fails or the batch limit leaves some objects for a future sweep.
-        tidb_metrics::globalsort::GLOBAL_SORT_ORPHAN_DATA_SIZE.with_label_values::<&str>(&[]).set(stats.size_bytes as f64);
-        if !stats.deletion_candidates.is_empty() && storage.delete_files(ctx, &stats.deletion_candidates).is_err() {
+        tidb_metrics::globalsort::GLOBAL_SORT_ORPHAN_DATA_SIZE
+            .with_label_values::<&str>(&[])
+            .set(stats.size_bytes as f64);
+        if !stats.deletion_candidates.is_empty()
+            && storage
+                .delete_files(ctx, &stats.deletion_candidates)
+                .is_err()
+        {
             // Storage errors can embed credentials from the supplied URI.
             self.warn(
                 ctx,
                 "global sort orphan data cleaner failed to delete objects",
-                &[int_field("deletion-candidate-count", stats.deletion_candidates.len() as i64)],
+                &[int_field(
+                    "deletion-candidate-count",
+                    stats.deletion_candidates.len() as i64,
+                )],
             );
         }
         if let Some(logger) = &self.logger {
@@ -177,10 +208,19 @@ impl Cleaner {
                 &[
                     int_field("size-bytes", stats.size_bytes),
                     int_field("object-count", stats.object_count),
-                    int_field("deletion-candidate-count", stats.deletion_candidates.len() as i64),
+                    int_field(
+                        "deletion-candidate-count",
+                        stats.deletion_candidates.len() as i64,
+                    ),
                     Field::new(
                         "sample-objects",
-                        Value::Array(stats.sample_objects.iter().map(|object| Value::Str(object.clone())).collect()),
+                        Value::Array(
+                            stats
+                                .sample_objects
+                                .iter()
+                                .map(|object| Value::Str(object.clone()))
+                                .collect(),
+                        ),
                     ),
                     Field::new("sample-truncated", Value::Bool(stats.truncated)),
                 ],
@@ -228,7 +268,9 @@ const CLEANUP_OBJECT_LIMIT: usize = 1000;
 
 /// Go `isRetainedObjectPath`.
 fn is_retained_object_path(path: &str, retained_prefixes: &[String]) -> bool {
-    retained_prefixes.iter().any(|prefix| path.starts_with(prefix.as_str()))
+    retained_prefixes
+        .iter()
+        .any(|prefix| path.starts_with(prefix.as_str()))
 }
 
 /// Go `scanStats`: the global-sort orphan objects a scan found.
@@ -244,27 +286,35 @@ struct ScanStats {
 /// Go `scanOrphanData`: walks all storage to measure orphan objects and
 /// captures a bounded set of exact keys for deletion, skipping
 /// `retained_prefixes`.
-fn scan_orphan_data(ctx: &Context, storage: &dyn Storage, retained_prefixes: &[String]) -> Result<ScanStats, String> {
+fn scan_orphan_data(
+    ctx: &Context,
+    storage: &dyn Storage,
+    retained_prefixes: &[String],
+) -> Result<ScanStats, String> {
     let mut stats = ScanStats::default();
     storage
-        .walk_dir(ctx, Some(&tidb_objstore::storeapi::WalkOption::default()), &mut |path, size| {
-            if is_retained_object_path(path, retained_prefixes) {
-                return Ok(());
-            }
-            stats.object_count += 1;
-            if stats.deletion_candidates.len() < CLEANUP_OBJECT_LIMIT {
-                stats.deletion_candidates.push(path.to_owned());
-            }
-            if stats.sample_objects.len() < SAMPLE_OBJECT_LIMIT {
-                stats.sample_objects.push(path.to_owned());
-            } else {
-                stats.truncated = true;
-            }
-            if size >= 0 {
-                stats.size_bytes += size;
-            }
-            Ok(())
-        })
+        .walk_dir(
+            ctx,
+            Some(&tidb_objstore::storeapi::WalkOption::default()),
+            &mut |path, size| {
+                if is_retained_object_path(path, retained_prefixes) {
+                    return Ok(());
+                }
+                stats.object_count += 1;
+                if stats.deletion_candidates.len() < CLEANUP_OBJECT_LIMIT {
+                    stats.deletion_candidates.push(path.to_owned());
+                }
+                if stats.sample_objects.len() < SAMPLE_OBJECT_LIMIT {
+                    stats.sample_objects.push(path.to_owned());
+                } else {
+                    stats.truncated = true;
+                }
+                if size >= 0 {
+                    stats.size_bytes += size;
+                }
+                Ok(())
+            },
+        )
         .map_err(|err| format!("scan global sort orphan objects: {err}"))?;
     Ok(stats)
 }

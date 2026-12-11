@@ -165,8 +165,7 @@ impl<S: StoreClient> DdlClient<S> {
             self.server_state.is_upgrading_state(),
         )
         .map_err(|error| error.to_string())?;
-        txn.rollback()
-            .map_err(|error| error.to_string())?;
+        txn.rollback().map_err(|error| error.to_string())?;
         if let Some(error) = ctx.err() {
             return Err(error.to_string());
         }

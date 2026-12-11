@@ -24,13 +24,16 @@ fn vector(value: &Datum) -> Result<Option<VectorFloat32>, EvalError> {
     }
     let target = FieldType::new(FieldTypeCode::VectorFloat32);
     match value
-        .convert_to_in_context(&target, &tidb_datatype::ConversionContext::strict(), &tidb_datatype::SessionTimeZone::utc())
+        .convert_to_in_context(
+            &target,
+            &tidb_datatype::ConversionContext::strict(),
+            &tidb_datatype::SessionTimeZone::utc(),
+        )
         .map_err(|error| EvalError::Vector(error.to_string()))
         .and_then(|converted| match converted.error {
             None => Ok(converted.value),
             Some(error) => Err(EvalError::Vector(error.message().to_owned())),
-        })?
-    {
+        })? {
         Datum::VectorFloat32(value) => Ok(Some(value)),
         _ => unreachable!("a VectorFloat32 conversion returns a vector datum"),
     }
@@ -82,7 +85,9 @@ pub(crate) fn from_text(value: &Datum) -> Result<Datum, EvalError> {
 }
 
 pub(crate) fn as_text(value: &Datum) -> Result<Datum, EvalError> {
-    Ok(vector(value)?.map_or(Datum::Null, |value| Datum::new_string_datum(value.to_string())))
+    Ok(vector(value)?.map_or(Datum::Null, |value| {
+        Datum::new_string_datum(value.to_string())
+    }))
 }
 
 #[cfg(test)]
@@ -141,7 +146,10 @@ mod tests {
 
     #[test]
     fn vector_functions_propagate_null_and_source_domain_errors() {
-        assert_eq!(eval_builtin_func("VEC_DIMS", &[Datum::Null]), Some(Ok(Datum::Null)));
+        assert_eq!(
+            eval_builtin_func("VEC_DIMS", &[Datum::Null]),
+            Some(Ok(Datum::Null))
+        );
         assert_eq!(
             eval_builtin_func(
                 "VEC_COSINE_DISTANCE",

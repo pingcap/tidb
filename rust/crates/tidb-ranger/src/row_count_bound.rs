@@ -56,7 +56,8 @@ pub fn row_count_upper_bound_by_unique_key(
     let mut fixed = HashSet::with_capacity(idx_cols.len());
     for ran in ranges {
         fixed.clear();
-        if !collect_fixed_not_null_columns(ran, idx_cols, idx_col_lens, &mut fixed) || !covers_any_key(&fixed, &unique_keys)
+        if !collect_fixed_not_null_columns(ran, idx_cols, idx_col_lens, &mut fixed)
+            || !covers_any_key(&fixed, &unique_keys)
         {
             return None;
         }
@@ -113,11 +114,18 @@ fn collect_fixed_not_null_columns(
     idx_col_lens: &[i64],
     fixed: &mut HashSet<i64>,
 ) -> bool {
-    let n = ran.low_val.len().min(ran.high_val.len()).min(idx_cols.len()).min(ran.collators.len());
+    let n = ran
+        .low_val
+        .len()
+        .min(ran.high_val.len())
+        .min(idx_cols.len())
+        .min(ran.collators.len());
     let mut all_fixed = true;
     for i in 0..n {
         let (low, high) = (&ran.low_val[i], &ran.high_val[i]);
-        if matches!(low, Datum::MinNotNull | Datum::MaxValue) || matches!(high, Datum::MinNotNull | Datum::MaxValue) {
+        if matches!(low, Datum::MinNotNull | Datum::MaxValue)
+            || matches!(high, Datum::MinNotNull | Datum::MaxValue)
+        {
             all_fixed = false;
             break;
         }
@@ -147,7 +155,8 @@ fn collect_fixed_not_null_columns(
 /// Go `coversAnyKey`: whether `fixed` contains every column of at least one
 /// key.
 fn covers_any_key(fixed: &HashSet<i64>, keys: &[Vec<i64>]) -> bool {
-    keys.iter().any(|key| key.iter().all(|id| fixed.contains(id)))
+    keys.iter()
+        .any(|key| key.iter().all(|id| fixed.contains(id)))
 }
 
 #[cfg(test)]
@@ -191,7 +200,11 @@ mod tests {
             state: SchemaState::PUBLIC,
             columns: cols
                 .iter()
-                .map(|&(offset, length)| IndexColumn { offset, length, ..IndexColumn::default() })
+                .map(|&(offset, length)| IndexColumn {
+                    offset,
+                    length,
+                    ..IndexColumn::default()
+                })
                 .collect::<Vec<_>>()
                 .into(),
             ..IndexInfo::default()
@@ -239,18 +252,30 @@ mod tests {
         partial.condition_expr_string = "a > 0".to_owned();
         let mut mv = new_bound_test_index(true, &[(2, FULL)]);
         mv.mv_index = true;
-        let mut no_handle_tbl = new_bound_test_table(vec![new_bound_test_index(false, &[(0, FULL)])]);
+        let mut no_handle_tbl =
+            new_bound_test_table(vec![new_bound_test_index(false, &[(0, FULL)])]);
         no_handle_tbl.pk_is_handle = false;
         let mut exclusive = point_range(int_datums(&[1]));
         exclusive.low_exclude = true;
 
-        let cases: Vec<(&str, TableInfo, Vec<Column>, Vec<i64>, Vec<Range>, Option<u64>)> = vec![
+        let cases: Vec<(
+            &str,
+            TableInfo,
+            Vec<Column>,
+            Vec<i64>,
+            Vec<Range>,
+            Option<u64>,
+        )> = vec![
             (
                 "points on a unique prefix",
                 new_bound_test_table(vec![uniq_a()]),
                 idx_a_cols.clone(),
                 idx_a_lens.clone(),
-                vec![point_range(int_datums(&[1])), point_range(int_datums(&[2])), point_range(int_datums(&[3]))],
+                vec![
+                    point_range(int_datums(&[1])),
+                    point_range(int_datums(&[2])),
+                    point_range(int_datums(&[3])),
+                ],
                 Some(3),
             ),
             (
@@ -272,7 +297,10 @@ mod tests {
                 new_bound_test_table(Vec::new()),
                 idx_a_cols.clone(),
                 idx_a_lens.clone(),
-                vec![point_range(int_datums(&[1, 10])), point_range(int_datums(&[1, 11]))],
+                vec![
+                    point_range(int_datums(&[1, 10])),
+                    point_range(int_datums(&[1, 11])),
+                ],
                 Some(2),
             ),
             (
@@ -280,7 +308,10 @@ mod tests {
                 new_bound_test_table(vec![uniq_a()]),
                 idx_a_cols.clone(),
                 idx_a_lens.clone(),
-                vec![point_range(int_datums(&[1])), point_range(vec![Datum::Null])],
+                vec![
+                    point_range(int_datums(&[1])),
+                    point_range(vec![Datum::Null]),
+                ],
                 None,
             ),
             (
@@ -297,7 +328,14 @@ mod tests {
                 }],
                 None,
             ),
-            ("exclusive point", new_bound_test_table(vec![uniq_a()]), idx_a_cols.clone(), idx_a_lens.clone(), vec![exclusive], None),
+            (
+                "exclusive point",
+                new_bound_test_table(vec![uniq_a()]),
+                idx_a_cols.clone(),
+                idx_a_lens.clone(),
+                vec![exclusive],
+                None,
+            ),
             (
                 "only the handle is fixed but a is not",
                 new_bound_test_table(vec![uniq_a()]),
@@ -386,7 +424,11 @@ mod tests {
             ),
         ];
         for (name, tbl, cols, lens, ranges, expected) in cases {
-            assert_eq!(row_count_upper_bound_by_unique_key(Some(&tbl), &cols, &lens, &ranges), expected, "{name}");
+            assert_eq!(
+                row_count_upper_bound_by_unique_key(Some(&tbl), &cols, &lens, &ranges),
+                expected,
+                "{name}"
+            );
         }
     }
 }

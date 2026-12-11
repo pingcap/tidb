@@ -209,10 +209,12 @@ impl BaseLogicalPlan {
     /// rule creates) reports its only child's.
     #[must_use]
     pub fn schema_or_child_schema(&self) -> Option<&Schema> {
-        self.base.schema().or_else(|| match self.children.as_slice() {
-            [child] => child.schema(),
-            _ => None,
-        })
+        self.base
+            .schema()
+            .or_else(|| match self.children.as_slice() {
+                [child] => child.schema(),
+                _ => None,
+            })
     }
 
     /// Go `Children()` (`<17th>`).
@@ -360,6 +362,7 @@ pub mod aggregation;
 pub mod apply;
 pub mod cte;
 pub mod data_source;
+pub mod data_source_paths;
 pub mod expand;
 pub mod fold;
 pub mod functional_dependencies;
@@ -370,12 +373,10 @@ pub mod limit;
 pub mod lock;
 pub mod max_one_row;
 pub mod mem_table;
+pub mod plan_context;
 pub mod possible_properties;
 pub mod projection;
 pub mod rewrite;
-pub mod data_source_paths;
-pub mod plan_context;
-pub mod tikv_scan_spec;
 pub mod schema_producer;
 pub mod selection;
 pub mod sequence;
@@ -384,6 +385,7 @@ pub mod show_ddl_jobs;
 pub mod sort;
 pub mod table_dual;
 pub mod table_scan;
+pub mod tikv_scan_spec;
 pub mod tikv_single_gather;
 pub mod topn;
 pub mod union_all;
@@ -873,7 +875,11 @@ impl LogicalPlan {
         allocator: &tidb_planner_core_base::PlanIdAllocator,
         topn: Option<LogicalTopN>,
     ) -> Self {
-        self.push_down_topn_with(&tidb_expr::expr_util::builder::RealFunctionBuilder::new(&tidb_exprctx::NoColumns), allocator, topn)
+        self.push_down_topn_with(
+            &tidb_expr::expr_util::builder::RealFunctionBuilder::new(&tidb_exprctx::NoColumns),
+            allocator,
+            topn,
+        )
     }
 
     /// Go `DeriveTopN()` (`<5th>`), gated on `AllowDeriveTopN`.
@@ -938,7 +944,9 @@ impl LogicalPlan {
                         let mut columns = tidb_expr::simple_expr::extract_columns(predicate);
                         columns.len() == 1 && replace.contains_key(columns[0].hash_code())
                     })
-                    .map(|predicate| tidb_planner_core_rule_util::resolve_expr_and_replace(&predicate, &replace))
+                    .map(|predicate| {
+                        tidb_planner_core_rule_util::resolve_expr_and_replace(&predicate, &replace)
+                    })
                     .collect()
             }
             Self::Join(_)

@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `executor.GlobalAnalyzeMemoryTracker` (`pkg/executor/select.go`): the
 //! ancestor of every ANALYZE job's memory tracker, whose limit is
 //! `tidb_mem_quota_analyze` and whose action is `globalPanicOnExceed`.
@@ -27,9 +26,7 @@
 use std::sync::{Arc, LazyLock};
 
 use crate::action::{ActionOnExceed, ArcAction, BaseOomAction, DEF_PANIC_PRIORITY};
-use crate::tracker::{
-    Tracker, LABEL_FOR_GLOBAL_ANALYZE_MEMORY, LABEL_FOR_GLOBAL_STORAGE,
-};
+use crate::tracker::{Tracker, LABEL_FOR_GLOBAL_ANALYZE_MEMORY, LABEL_FOR_GLOBAL_STORAGE};
 
 /// Go `memory.LabelForAnalyzeMemory`: the label of each ANALYZE statement's
 /// memory tracker.
@@ -54,7 +51,10 @@ pub struct GlobalPanicOnExceed {
 
 impl ActionOnExceed for GlobalPanicOnExceed {
     fn action(&self, t: &Arc<Tracker>) {
-        let _guard = self.mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = self
+            .mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let msg = match t.label() {
             LABEL_FOR_GLOBAL_STORAGE => GLOBAL_PANIC_STORAGE_EXCEED,
             LABEL_FOR_GLOBAL_MEMORY => GLOBAL_PANIC_MEMORY_EXCEED,
@@ -112,8 +112,12 @@ mod tests {
         let job = Tracker::new(LABEL_FOR_ANALYZE_MEMORY, -1);
         job.attach_to(&global);
         job.consume(99).unwrap();
-        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.consume(1))).unwrap_err();
-        assert_eq!(panic.downcast_ref::<String>().map(String::as_str), Some(GLOBAL_PANIC_ANALYZE_MEMORY_EXCEED));
+        let panic =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.consume(1))).unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<String>().map(String::as_str),
+            Some(GLOBAL_PANIC_ANALYZE_MEMORY_EXCEED)
+        );
         assert_eq!(global.bytes_consumed(), 100);
     }
 }

@@ -15,18 +15,21 @@
 //! Go `pkg/planner/core/rule/rule_max_min_eliminate.go`.
 
 use tidb_datatype::{FieldTypeCode, FieldTypeFlags};
-use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::substitute::{build_not_null_expr, SubstituteOptions};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::extract_columns;
+use tidb_expression_aggregation::ByItems;
 
-use tidb_planner_core_operator_logicalop::aggregation::{AGG_FUNC_MAX, AGG_FUNC_MIN};
-use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
-use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalAggregation, LogicalJoin, LogicalLimit, LogicalPlan, LogicalSelection, LogicalSort};
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::aggregation::{AGG_FUNC_MAX, AGG_FUNC_MIN};
+use tidb_planner_core_operator_logicalop::plan_context::{LogicalOptRule, RuleContext};
+use tidb_planner_core_operator_logicalop::{
+    BaseLogicalPlan, LogicalAggregation, LogicalJoin, LogicalLimit, LogicalPlan, LogicalSelection,
+    LogicalSort,
+};
 
 fn check_column_can_use_index(
     ctx: &RuleContext<'_>,
@@ -99,7 +102,8 @@ fn check_column_can_use_index(
                         continue;
                     };
                     index
-                        .read().columns
+                        .read()
+                        .columns
                         .iter_deref()
                         .map_while(|index_column| {
                             let index_column = index_column.read();
@@ -362,15 +366,15 @@ impl LogicalOptRule for MaxMinEliminator {
 #[cfg(test)]
 mod tests {
     use tidb_datatype::{FieldType, FieldTypeCode};
-    use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
     use tidb_expr::column::Column;
     use tidb_expr::expression::Expression;
     use tidb_expr::schema::Schema;
+    use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc};
 
     use super::*;
     use crate::test_support::test_context;
-    use tidb_planner_core_operator_logicalop::DataSource;
     use tidb_planner_core_base::PlanIdAllocator;
+    use tidb_planner_core_operator_logicalop::DataSource;
 
     fn column(id: i64, nullable: bool) -> Column {
         let mut field_type = FieldType::new(FieldTypeCode::Long);
@@ -423,64 +427,73 @@ mod tests {
             .set_schema(Some(Schema::new(vec![handle.clone(), other.clone()])));
         let table = AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None);
         let mut source = DataSource {
-            table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { indices: tidb_model::GoSharedPointerSlice::from_handles((vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
-                id: 11,
-                columns: vec![
-                    tidb_model::IndexColumn {
-                        name: tidb_ast::CiString::new("b"),
-                        offset: 1,
-                        length: -1,
-                        ..tidb_model::IndexColumn::default()
-                    },
-                    tidb_model::IndexColumn {
-                        name: tidb_ast::CiString::new("a"),
-                        offset: 0,
-                        length: -1,
-                        ..tidb_model::IndexColumn::default()
-                    },
-                ].into(),
-                ..tidb_model::IndexInfo::default()
-            })]).into_iter().map(Some).collect()), ..tidb_model::TableInfo::default() })),
+            table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo {
+                indices: tidb_model::GoSharedPointerSlice::from_handles(
+                    (vec![tidb_model::GoShared::new(tidb_model::IndexInfo {
+                        id: 11,
+                        columns: vec![
+                            tidb_model::IndexColumn {
+                                name: tidb_ast::CiString::new("b"),
+                                offset: 1,
+                                length: -1,
+                                ..tidb_model::IndexColumn::default()
+                            },
+                            tidb_model::IndexColumn {
+                                name: tidb_ast::CiString::new("a"),
+                                offset: 0,
+                                length: -1,
+                                ..tidb_model::IndexColumn::default()
+                            },
+                        ]
+                        .into(),
+                        ..tidb_model::IndexInfo::default()
+                    })])
+                    .into_iter()
+                    .map(Some)
+                    .collect(),
+                ),
+                ..tidb_model::TableInfo::default()
+            })),
             base,
             handle_is_int: true,
             handle_cols: vec![handle.clone()],
             columns: vec![
                 tidb_model::GoShared::new({
-                        let info = tidb_model::ColumnInfo {
-                            id: 1,
-                            name: tidb_ast::CiString::new("a"),
-                            state: tidb_model::SchemaState::PUBLIC,
-                            ..tidb_model::ColumnInfo::default()
-                        };
-                        info
-                    }),
+                    let info = tidb_model::ColumnInfo {
+                        id: 1,
+                        name: tidb_ast::CiString::new("a"),
+                        state: tidb_model::SchemaState::PUBLIC,
+                        ..tidb_model::ColumnInfo::default()
+                    };
+                    info
+                }),
                 tidb_model::GoShared::new({
-                        let info = tidb_model::ColumnInfo {
-                            id: 2,
-                            name: tidb_ast::CiString::new("b"),
-                            state: tidb_model::SchemaState::PUBLIC,
-                            ..tidb_model::ColumnInfo::default()
-                        };
-                        info
-                    }),
+                    let info = tidb_model::ColumnInfo {
+                        id: 2,
+                        name: tidb_ast::CiString::new("b"),
+                        state: tidb_model::SchemaState::PUBLIC,
+                        ..tidb_model::ColumnInfo::default()
+                    };
+                    info
+                }),
             ],
             ..DataSource::default()
         };
         let index = AccessPath::index_path(source.table_indices()[0].clone());
         source.all_possible_access_paths = vec![index.clone()];
-        let condition =
-            tidb_expr::new_function_base(
-                &tidb_exprctx::NoColumns,
-                "eq",
-                FieldType::new(FieldTypeCode::Tiny),
-                vec![
-                    Expression::Column(other),
-                    Expression::Constant(tidb_expr::constant::Constant::new(
-                        tidb_datatype::Datum::Int(1),
-                        FieldType::new(FieldTypeCode::Long),
-                    )),
-                ],
-            ).unwrap();
+        let condition = tidb_expr::new_function_base(
+            &tidb_exprctx::NoColumns,
+            "eq",
+            FieldType::new(FieldTypeCode::Tiny),
+            vec![
+                Expression::Column(other),
+                Expression::Constant(tidb_expr::constant::Constant::new(
+                    tidb_datatype::Datum::Int(1),
+                    FieldType::new(FieldTypeCode::Long),
+                )),
+            ],
+        )
+        .unwrap();
         assert!(check_column_can_use_index(
             &test_context(&allocator),
             &LogicalPlan::DataSource(source.clone()),

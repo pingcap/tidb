@@ -41,7 +41,9 @@ fn too_many_user_connections(target_user: &str) -> SqlQueryError {
 
 impl UserResource {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
-        self.connections.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.connections
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `clientConn.increaseUserConnectionsCount`, once a connection has
@@ -142,7 +144,10 @@ impl UserResource {
                 "the maximum allowed connections exceeded",
                 &[
                     tidb_log::Field::new("user", tidb_log::Value::Str(login.clone())),
-                    tidb_log::Field::new("max-user-connections", tidb_log::Value::U64(u64::from(limit))),
+                    tidb_log::Field::new(
+                        "max-user-connections",
+                        tidb_log::Value::U64(u64::from(limit)),
+                    ),
                     tidb_log::Field::new(
                         "error",
                         tidb_log::Value::Str(tidb_server_err::ERR_CON_COUNT.to_string()),
@@ -166,6 +171,7 @@ pub(crate) struct UserConnection<'a> {
 
 impl Drop for UserConnection<'_> {
     fn drop(&mut self) {
-        self.resource.decrease_user_connection_count(&self.auth_user, &self.auth_host);
+        self.resource
+            .decrease_user_connection_count(&self.auth_user, &self.auth_host);
     }
 }

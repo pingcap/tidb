@@ -30,11 +30,9 @@ use std::ops::ControlFlow;
 use tidb_ast::CiString;
 use tidb_datatype::FieldTypeFlags;
 
-use tidb_planner_cascades_base::Hasher;
 use crate::column::ColumnInfo;
 use crate::engine_attribute::{shared_storage_class_string, StorageClassTransitRule};
 use crate::go_runtime::{GoNullClonePolicy, GoPointerAny, GoShared, GoSharedPointerSlice, GoTime};
-use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::index::{IndexColumn, IndexInfo, RegionSplitPolicy};
 use crate::partition::PartitionInfo;
 use crate::placement::PolicyRefInfo;
@@ -45,6 +43,8 @@ use crate::table::{
     TiFlashReplicaInfo, ViewInfo,
 };
 use crate::table_mode::TableMode;
+use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_planner_cascades_base::Hasher;
 
 /// Go's `omitempty` check for `Mode TableMode`: the zero mode is omitted.
 fn is_default_table_mode(mode: &TableMode) -> bool {
@@ -193,16 +193,32 @@ pub struct TableInfo {
     pub view: Option<GoShared<ViewInfo>>,
     /// Go `MaterializedViewBase`: the materialized views and log of a base
     /// table.
-    #[serde(rename = "materialized_view_base", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "materialized_view_base",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub materialized_view_base: Option<GoShared<crate::table::MaterializedViewBaseInfo>>,
     /// Go `MaterializedView`: the metadata of a materialized view.
-    #[serde(rename = "materialized_view", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "materialized_view",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub materialized_view: Option<GoShared<crate::table::MaterializedViewInfo>>,
     /// Go `MaterializedViewShadow`: a complete refresh's shadow table.
-    #[serde(rename = "materialized_view_shadow", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "materialized_view_shadow",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub materialized_view_shadow: Option<GoShared<crate::table::MaterializedViewShadowInfo>>,
     /// Go `MaterializedViewLog`: the metadata of a materialized view log.
-    #[serde(rename = "materialized_view_log", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "materialized_view_log",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub materialized_view_log: Option<GoShared<crate::table::MaterializedViewLogInfo>>,
     /// The sequence metadata, if this is a sequence.
     #[serde(rename = "sequence", default)]
@@ -409,10 +425,22 @@ impl TableInfo {
             compression: self.compression.clone(),
             view: self.view.clone(),
             // Go `TableInfo.Clone` deep-copies the materialized-view metadata.
-            materialized_view_base: self.materialized_view_base.as_ref().map(|p| GoShared::new(p.read().clone())),
-            materialized_view: self.materialized_view.as_ref().map(|p| GoShared::new(p.read().clone())),
-            materialized_view_shadow: self.materialized_view_shadow.as_ref().map(|p| GoShared::new(p.read().clone())),
-            materialized_view_log: self.materialized_view_log.as_ref().map(|p| GoShared::new(p.read().clone())),
+            materialized_view_base: self
+                .materialized_view_base
+                .as_ref()
+                .map(|p| GoShared::new(p.read().clone())),
+            materialized_view: self
+                .materialized_view
+                .as_ref()
+                .map(|p| GoShared::new(p.read().clone())),
+            materialized_view_shadow: self
+                .materialized_view_shadow
+                .as_ref()
+                .map(|p| GoShared::new(p.read().clone())),
+            materialized_view_log: self
+                .materialized_view_log
+                .as_ref()
+                .map(|p| GoShared::new(p.read().clone())),
             sequence: self.sequence.clone(),
             lock: self.lock.clone(),
             version: self.version,
@@ -865,13 +893,16 @@ impl TableInfo {
     pub fn clear_placement(&mut self) {
         self.placement_policy_ref = None;
         if let Some(partition) = &self.partition {
-            partition.write().definitions.with_visible_mut(|definitions| {
-                for definition in definitions {
-                    if definition.placement_policy_ref.is_some() {
-                        definition.placement_policy_ref = None;
+            partition
+                .write()
+                .definitions
+                .with_visible_mut(|definitions| {
+                    for definition in definitions {
+                        if definition.placement_policy_ref.is_some() {
+                            definition.placement_policy_ref = None;
+                        }
                     }
-                }
-            });
+                });
         }
     }
 
@@ -1375,10 +1406,16 @@ mod tests {
             ..Default::default()
         };
         let last = table.columns.get(1).unwrap();
-        assert!(table.find_public_column_by_name("same").unwrap().ptr_eq(&last));
+        assert!(table
+            .find_public_column_by_name("same")
+            .unwrap()
+            .ptr_eq(&last));
 
         table.columns.get(0).unwrap().write().offset = 0;
-        assert!(table.find_public_column_by_name("same").unwrap().ptr_eq(&last));
+        assert!(table
+            .find_public_column_by_name("same")
+            .unwrap()
+            .ptr_eq(&last));
     }
 
     #[test]

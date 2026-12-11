@@ -1,6 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ddl/ingest/engine.go`.
-use crate::{Error, Result, mem_root::MemRootImpl};
+use crate::{mem_root::MemRootImpl, Error, Result};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, RwLock};
 use tidb_ingestor_ingestctrl::{engine::Engine, local::Backend};

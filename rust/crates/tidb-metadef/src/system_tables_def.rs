@@ -1134,7 +1134,8 @@ pub const TIDB_MASKING_POLICY_TABLE_NAME: &str = "tidb_masking_policy";
 /// Go `TiDBMViewRefreshInfoTableName`.
 pub const TIDB_MVIEW_REFRESH_INFO_TABLE_NAME: &str = "tidb_mview_refresh_info";
 /// Go `TiDBMViewFastRefreshSourceInfoTableName`.
-pub const TIDB_MVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_NAME: &str = "tidb_mview_fast_refresh_source_info";
+pub const TIDB_MVIEW_FAST_REFRESH_SOURCE_INFO_TABLE_NAME: &str =
+    "tidb_mview_fast_refresh_source_info";
 /// Go `TiDBMLogPurgeInfoTableName`.
 pub const TIDB_MLOG_PURGE_INFO_TABLE_NAME: &str = "tidb_mlog_purge_info";
 /// Go `TiDBMViewRefreshHistTableName`.
@@ -1144,7 +1145,8 @@ pub const TIDB_MVIEW_REFRESH_ALERT_TABLE_NAME: &str = "tidb_mview_refresh_alert"
 /// Go `TiDBMLogPurgeHistTableName`.
 pub const TIDB_MLOG_PURGE_HIST_TABLE_NAME: &str = "tidb_mlog_purge_hist";
 /// Go `TiDBStorageClassTransitionHistoryTableName`.
-pub const TIDB_STORAGE_CLASS_TRANSITION_HISTORY_TABLE_NAME: &str = "tidb_storage_class_transition_history";
+pub const TIDB_STORAGE_CLASS_TRANSITION_HISTORY_TABLE_NAME: &str =
+    "tidb_storage_class_transition_history";
 /// Go `TiDBDDLJobTableName`.
 pub const TIDB_DDL_JOB_TABLE_NAME: &str = "tidb_ddl_job";
 /// Go `TiDBDDLReorgTableName`.
@@ -1234,5 +1236,6 @@ const BUILTIN_MYSQL_TABLE_NAMES: &[&str] = &[
 /// Go `IsBuiltinSystemTable`: whether lower-case schema and table names
 /// identify a built-in mysql table, independently of its persisted object ID.
 pub fn is_builtin_system_table(schema_lower_name: &str, table_lower_name: &str) -> bool {
-    crate::db::is_system_db(schema_lower_name) && BUILTIN_MYSQL_TABLE_NAMES.contains(&table_lower_name)
+    crate::db::is_system_db(schema_lower_name)
+        && BUILTIN_MYSQL_TABLE_NAMES.contains(&table_lower_name)
 }

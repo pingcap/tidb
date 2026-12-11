@@ -16,15 +16,15 @@
 
 use tidb_ast::{QueryStmt, Stmt};
 use tidb_datatype::FieldTypeCode;
-use tidb_exprctx::ZonedNoColumns;
 use tidb_datatype::SessionTimeZone;
-use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_base::PlanIdAllocator;
-use tidb_planner::plan_builder::PlanBuilder;
-use tidb_infoschema::table_source::TableSource;
-use tidb_infoschema::table_source::SourceTable;
+use tidb_exprctx::ZonedNoColumns;
 use tidb_infoschema::table_source::SourceColumn;
+use tidb_infoschema::table_source::SourceTable;
+use tidb_infoschema::table_source::TableSource;
+use tidb_planner::plan_builder::PlanBuilder;
+use tidb_planner_core_base::ColumnIdAllocator;
+use tidb_planner_core_base::PlanIdAllocator;
+use tidb_planner_core_operator_logicalop::LogicalPlan;
 
 /// Go `point_get_plan_test.go:274`: `create table t (c1 int primary key, c2 int)`.
 struct PointGetCatalog {

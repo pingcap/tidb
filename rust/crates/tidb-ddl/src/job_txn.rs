@@ -19,8 +19,8 @@
 use std::collections::BTreeMap;
 
 use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnapshot};
-use tidb_structure::transaction::{RawRangeVisitor, RawTransaction};
 use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
+use tidb_structure::transaction::{RawRangeVisitor, RawTransaction};
 
 /// Go's job transaction: the snapshot's keys with this step's writes over
 /// them (Go's `MemBuffer`). It is the snapshot every handler reads (a
@@ -113,7 +113,14 @@ impl<'a> JobTxn<'a> {
     /// Go `updateVersionAndTableInfo`'s `if jobCtx.multiSchemaDiff != nil {
     /// SetSchemaDiffForMultiInfos(jobCtx.multiSchemaDiff, multiInfos...) }`.
     pub fn record_multi_schema_infos(&self, infos: &[(i64, i64)]) {
-        if let Some(collected) = self.session.step_ctx.multi_schema_diff.lock().unwrap().as_mut() {
+        if let Some(collected) = self
+            .session
+            .step_ctx
+            .multi_schema_diff
+            .lock()
+            .unwrap()
+            .as_mut()
+        {
             collected.extend_from_slice(infos);
         }
     }
@@ -125,7 +132,8 @@ impl<'a> JobTxn<'a> {
         label: &str,
         args: &[tidb_sqlescape::SqlArg<'_>],
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
-        self.session.execute_in_mview_maintenance(self.start_ts, sql, label, args)
+        self.session
+            .execute_in_mview_maintenance(self.start_ts, sql, label, args)
     }
 
     /// Go `meta.NewMutator(txn)`.
@@ -221,7 +229,8 @@ pub struct JobStepContext {
     pub multi_schema_diff: std::sync::Mutex<Option<Vec<(i64, i64)>>>,
     /// Go `jobCtx.stepOutcome` (2098c6222d2): the outcome a handler chose
     /// for the step; `None` lets the transit resolve it from the result.
-    pub(crate) step_outcome: std::sync::Mutex<Option<crate::cluster_ddl::step_savepoint::StepOutcome>>,
+    pub(crate) step_outcome:
+        std::sync::Mutex<Option<crate::cluster_ddl::step_savepoint::StepOutcome>>,
 }
 
 /// A shared [`JobStepContext`].
@@ -236,7 +245,10 @@ impl StepSession {
     /// # Errors
     ///
     /// The session's failure to open.
-    pub fn sess(&self, start_ts: u64) -> Result<tidb_ddl_session::DdlSession, tidb_terror::MysqlError> {
+    pub fn sess(
+        &self,
+        start_ts: u64,
+    ) -> Result<tidb_ddl_session::DdlSession, tidb_terror::MysqlError> {
         let mut slot = self
             .sql
             .lock()
@@ -286,7 +298,10 @@ impl StepSession {
 /// A meta error of a step: the snapshot's own when a read failed, else
 /// the meta error itself, as the Go `*terror.Error` it is raised as when it
 /// is one (`errors.Trace(meta.ErrDBNotExists...)`).
-pub fn job_meta_error(meta: &JobMeta<'_, '_>, error: tidb_meta::MetaError) -> tidb_ddl_build::plan_error::DdlPlanError {
+pub fn job_meta_error(
+    meta: &JobMeta<'_, '_>,
+    error: tidb_meta::MetaError,
+) -> tidb_ddl_build::plan_error::DdlPlanError {
     use tidb_ddl_build::plan_error::DdlPlanError;
     if let Some(failed) = meta.inspect(|txn| txn.failed.clone()).ok().flatten() {
         return DdlPlanError::Meta(failed);
@@ -322,7 +337,9 @@ impl MetaSnapshot for JobTxn<'_> {
         Ok(self.overlay(stored, start, Some(end)))
     }
 
-    fn auto_id_client(&self) -> Option<&std::sync::Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>> {
+    fn auto_id_client(
+        &self,
+    ) -> Option<&std::sync::Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>> {
         self.inner.auto_id_client()
     }
 }
@@ -386,7 +403,9 @@ pub(crate) fn unused_step_session(start_mode: crate::StartMode) -> StepSession {
             unreachable!("the test's step runs no statement")
         }
 
-        fn restricted_sql_executor(&self) -> std::sync::Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
+        fn restricted_sql_executor(
+            &self,
+        ) -> std::sync::Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
             unreachable!("the test's step runs no statement")
         }
     }
@@ -399,7 +418,9 @@ pub(crate) fn unused_step_session(start_mode: crate::StartMode) -> StepSession {
             _: &tidb_gocontext::Context,
             _: &str,
             _: bool,
-            _: &mut dyn FnMut(&mut dyn tidb_meta::transaction::MetaTransaction) -> Result<(), tidb_meta::MetaError>,
+            _: &mut dyn FnMut(
+                &mut dyn tidb_meta::transaction::MetaTransaction,
+            ) -> Result<(), tidb_meta::MetaError>,
         ) -> Result<(), String> {
             unreachable!("the test's step generates no schema version")
         }
@@ -411,7 +432,9 @@ pub(crate) fn unused_step_session(start_mode: crate::StartMode) -> StepSession {
         sql: Default::default(),
         start_mode,
         step_ctx: Default::default(),
-        schema_ver: std::sync::Arc::new(crate::SchemaVersionManager::new(std::sync::Arc::new(UnusedStore))),
+        schema_ver: std::sync::Arc::new(crate::SchemaVersionManager::new(std::sync::Arc::new(
+            UnusedStore,
+        ))),
         seq_allocator: Default::default(),
     }
 }

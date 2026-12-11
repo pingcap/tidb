@@ -30,9 +30,17 @@ pub(super) type Lookup<'a> = Option<&'a dyn VarsContext>;
 
 /// Appends a Go `vars.StmtCtx.AppendWarning(...)` through the context, if
 /// the caller collects warnings.
-pub(super) fn warn(lookup: Lookup<'_>, error: Option<&'static tidb_terror::TerrorError>, message: &str) {
+pub(super) fn warn(
+    lookup: Lookup<'_>,
+    error: Option<&'static tidb_terror::TerrorError>,
+    message: &str,
+) {
     if let Some(cx) = lookup {
-        cx.append_warning(VarWarning { error, message: message.to_owned(), is_error: false });
+        cx.append_warning(VarWarning {
+            error,
+            message: message.to_owned(),
+            is_error: false,
+        });
     }
 }
 
@@ -509,7 +517,11 @@ pub(super) fn tidb_disable_txn_auto_retry(
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
     if validated.value == "OFF" {
-        warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX), "'OFF' is deprecated and will be removed in a future release. Please use ON instead");
+        warn(
+            lookup,
+            Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX),
+            "'OFF' is deprecated and will be removed in a future release. Please use ON instead",
+        );
     }
     if validated.value == "OFF" {
         return Ok(Validated {
@@ -833,7 +845,11 @@ pub(super) fn tidb_enable_list_partition(
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
     // Appended for every assignment, including one this closure refuses.
-    warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX_NO_REPLACEMENT), "tidb_enable_list_partition is deprecated and will be removed in a future release.");
+    warn(
+        lookup,
+        Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX_NO_REPLACEMENT),
+        "tidb_enable_list_partition is deprecated and will be removed in a future release.",
+    );
     if validated.value != "ON" {
         return Err(ValidationError::Refused(
             "tidb_enable_list_partition is now always on, and cannot be turned off".into(),
@@ -946,7 +962,11 @@ pub(super) fn max_allowed_packet(
         }
         return Err(ValidationError::SqlError(
             crate::variable_errors::ERR_READ_ONLY
-                .gen_with_stack_by_args(&["SESSION".into(), def.name.to_owned().into(), "GLOBAL".into()])
+                .gen_with_stack_by_args(&[
+                    "SESSION".into(),
+                    def.name.to_owned().into(),
+                    "GLOBAL".into(),
+                ])
                 .to_sql_error(),
         ));
     }
@@ -1073,7 +1093,6 @@ pub(super) fn init_connect(
     }
     Ok(validated)
 }
-
 
 /// Go's mpp_version Validation (`sysvar.go:3335`): the value must
 /// parse (`ToMppVersion`); a miss is refused with the option list
@@ -1441,7 +1460,6 @@ pub(super) fn tidb_enable_ddl(
     Ok(validated)
 }
 
-
 /// Go `tidb_snapshot`: `parseTSFromNumberOrTime` accepts an unsigned TSO
 /// before datetime parsing, and `tidb_read_staleness` must be clear.
 pub(super) fn tidb_snapshot(
@@ -1464,7 +1482,9 @@ pub(super) fn tidb_snapshot(
     }
     if let Some(lookup) = lookup {
         if !validated.value.is_empty()
-            && lookup.read("tidb_read_staleness").is_some_and(|v| v.parse::<i64>().is_ok_and(|v| v != 0))
+            && lookup
+                .read("tidb_read_staleness")
+                .is_some_and(|v| v.parse::<i64>().is_ok_and(|v| v != 0))
         {
             return Err(conflict(
                 "tidb_read_staleness should be clear before setting tidb_snapshot",
@@ -1484,7 +1504,9 @@ pub(super) fn tidb_read_staleness(
 ) -> Result<Validated, ValidationError> {
     if let Some(lookup) = lookup {
         if validated.value.parse::<i64>().is_ok_and(|v| v != 0)
-            && lookup.read("tidb_snapshot").is_some_and(|v| !v.is_empty() && v.parse::<u64>() != Ok(0))
+            && lookup
+                .read("tidb_snapshot")
+                .is_some_and(|v| !v.is_empty() && v.parse::<u64>() != Ok(0))
         {
             return Err(conflict(
                 "tidb_snapshot should be clear before setting tidb_read_staleness",
@@ -1538,7 +1560,10 @@ pub(super) fn tidb_mlog_purge_min_rate(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    let rate = validated.value.parse::<u64>().map_err(|_| ValidationError::WrongType)?;
+    let rate = validated
+        .value
+        .parse::<u64>()
+        .map_err(|_| ValidationError::WrongType)?;
     if rate == 0 {
         return Err(ValidationError::WrongValue);
     }
@@ -1599,7 +1624,10 @@ pub(super) fn validate_float_not_nan(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    if parse_float(&validated.value).ok_or(ValidationError::WrongType)?.is_nan() {
+    if parse_float(&validated.value)
+        .ok_or(ValidationError::WrongType)?
+        .is_nan()
+    {
         return Err(ValidationError::WrongValue);
     }
     Ok(validated)
@@ -1634,9 +1662,15 @@ pub(super) fn tidb_mview_maintain_mem_quota(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    let quota = validated.value.parse::<i64>().unwrap_or(tidb_vardef::defaults::DEF_TIDB_MVIEW_MAINTAIN_MEM_QUOTA);
+    let quota = validated
+        .value
+        .parse::<i64>()
+        .unwrap_or(tidb_vardef::defaults::DEF_TIDB_MVIEW_MAINTAIN_MEM_QUOTA);
     if quota > 0 && quota < 128 {
-        return Ok(Validated { value: "128".to_owned(), truncated: true });
+        return Ok(Validated {
+            value: "128".to_owned(),
+            truncated: true,
+        });
     }
     Ok(validated)
 }
@@ -1650,7 +1684,8 @@ pub(super) fn tidb_mview_maintain_isolation_read_engines(
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
     Ok(Validated {
-        value: normalize_isolation_read_engines_value(&validated.value).map_err(|()| ValidationError::WrongValue)?,
+        value: normalize_isolation_read_engines_value(&validated.value)
+            .map_err(|()| ValidationError::WrongValue)?,
         truncated: validated.truncated,
     })
 }
@@ -1664,7 +1699,9 @@ pub(super) fn tidb_mview_maintain_import_disk_quota(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    if !validated.value.is_empty() && !crate::varsutil::ram_in_bytes(&validated.value).is_some_and(|bytes| bytes > 0) {
+    if !validated.value.is_empty()
+        && !crate::varsutil::ram_in_bytes(&validated.value).is_some_and(|bytes| bytes > 0)
+    {
         return Err(ValidationError::WrongValue);
     }
     Ok(validated)
@@ -1692,7 +1729,11 @@ pub(super) fn tidb_partition_prune_mode(
 ) -> Result<Validated, ValidationError> {
     let validated = tidb_partition_prune_mode_closure(def, validated, original, scope, lookup)?;
     if validated.value == "static" {
-        warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX_SIMPLE_MSG), "static prune mode is deprecated and will be removed in the future release.");
+        warn(
+            lookup,
+            Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX_SIMPLE_MSG),
+            "static prune mode is deprecated and will be removed in the future release.",
+        );
     }
     Ok(validated)
 }
@@ -1719,7 +1760,11 @@ pub(super) fn tidb_enable_tiflash_pipeline_model(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX_NO_REPLACEMENT), "tidb_enable_tiflash_pipeline_model is deprecated and will be removed in a future release.");
+    warn(
+        lookup,
+        Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX_NO_REPLACEMENT),
+        "tidb_enable_tiflash_pipeline_model is deprecated and will be removed in a future release.",
+    );
     Ok(validated)
 }
 
@@ -1774,9 +1819,16 @@ pub(super) fn tidb_enable_async_merge_global_stats(
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
     if !tidb_vardef::option_values::tidb_opt_on(&validated.value) {
-        warn(lookup, None, "global statistics are always merged asynchronously, so this will have no effect");
+        warn(
+            lookup,
+            None,
+            "global statistics are always merged asynchronously, so this will have no effect",
+        );
     }
-    Ok(Validated { value: "ON".to_owned(), ..validated })
+    Ok(Validated {
+        value: "ON".to_owned(),
+        ..validated
+    })
 }
 
 /// Go master `tidb_enable_async_merge_global_stats`'s `GetSession` /
@@ -1787,7 +1839,9 @@ pub(crate) fn always_on() -> Result<String, crate::vars::VarError> {
 }
 
 /// [`always_on`] as a `GetSession` hook.
-pub(crate) fn always_on_session(_: &crate::vars::SessionVars) -> Result<String, crate::vars::VarError> {
+pub(crate) fn always_on_session(
+    _: &crate::vars::SessionVars,
+) -> Result<String, crate::vars::VarError> {
     always_on()
 }
 
@@ -1820,7 +1874,8 @@ pub(super) fn tidb_historical_stats_duration(
     Ok(validated)
 }
 
-const HISTORICAL_STATS_REMOVED: &str = "the historical statistics feature has been removed, so this will have no effect";
+const HISTORICAL_STATS_REMOVED: &str =
+    "the historical statistics feature has been removed, so this will have no effect";
 
 /// Go `tidb_index_lookup_concurrency`'s `Validation`: the deprecation warning it appends.
 pub(super) fn tidb_index_lookup_concurrency(
@@ -1893,7 +1948,11 @@ pub(super) fn tidb_enable_new_cost_interface(
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
     if validated.value == "OFF" {
-        warn(lookup, Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX), "'OFF' is deprecated and will be removed in a future release. Please use ON instead");
+        warn(
+            lookup,
+            Some(&*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX),
+            "'OFF' is deprecated and will be removed in a future release. Please use ON instead",
+        );
     }
     deprecated_always_on(def, validated, original, scope, lookup)
 }
@@ -1914,7 +1973,10 @@ pub(super) fn tidb_enable_tiflash_read_for_write_stmt(
 
 /// Go `tidb_partition_prune_mode`'s `SetSession`: switching a session from
 /// static to dynamic asks for a re-analyze and warns against the session level.
-pub(super) fn tidb_partition_prune_mode_set_session(cx: &mut crate::vars::SessionVars, value: &str) -> Result<(), crate::error::VarError> {
+pub(super) fn tidb_partition_prune_mode_set_session(
+    cx: &mut crate::vars::SessionVars,
+    value: &str,
+) -> Result<(), crate::error::VarError> {
     let new_mode = value.trim().to_ascii_lowercase();
     if new_mode == "dynamic" && cx.partition_prune_mode() == "static" {
         cx.append_stmt_plain_warning(tidb_context::WarningLevel::Warning, "Please analyze all partition tables again for consistency between partition and global stats".to_owned());
@@ -1925,7 +1987,10 @@ pub(super) fn tidb_partition_prune_mode_set_session(cx: &mut crate::vars::Sessio
 }
 
 /// Go `tidb_partition_prune_mode`'s `SetGlobal`: dynamic asks for a re-analyze.
-pub(super) fn tidb_partition_prune_mode_set_global(cx: &mut crate::vars::SessionVars, value: &str) -> Result<(), crate::error::VarError> {
+pub(super) fn tidb_partition_prune_mode_set_global(
+    cx: &mut crate::vars::SessionVars,
+    value: &str,
+) -> Result<(), crate::error::VarError> {
     if value == "dynamic" {
         cx.append_stmt_plain_warning(tidb_context::WarningLevel::Warning, "Please analyze all partition tables again for consistency between partition and global stats".to_owned());
     }
@@ -1934,7 +1999,10 @@ pub(super) fn tidb_partition_prune_mode_set_global(cx: &mut crate::vars::Session
 
 /// Go `mpp_exchange_compression_mode`'s `SetSession`: a concrete mode warns
 /// under MPP version 0.
-pub(super) fn mpp_exchange_compression_mode_set_session(cx: &mut crate::vars::SessionVars, value: &str) -> Result<(), crate::error::VarError> {
+pub(super) fn mpp_exchange_compression_mode_set_session(
+    cx: &mut crate::vars::SessionVars,
+    value: &str,
+) -> Result<(), crate::error::VarError> {
     let Some(mode) = tidb_vardef::modes::to_exchange_compression_mode(value) else {
         return Ok(());
     };
@@ -1947,14 +2015,20 @@ pub(super) fn mpp_exchange_compression_mode_set_session(cx: &mut crate::vars::Se
         .and_then(|value| tidb_vardef::modes::to_mpp_version(&value))
         .unwrap_or(tidb_vardef::modes::NEWEST_MPP_VERSION);
     if mpp_version == 0 {
-        cx.append_stmt_plain_warning(tidb_context::WarningLevel::Warning, "mpp exchange compression won't work under current mpp version 0".to_owned());
+        cx.append_stmt_plain_warning(
+            tidb_context::WarningLevel::Warning,
+            "mpp exchange compression won't work under current mpp version 0".to_owned(),
+        );
     }
     Ok(())
 }
 
 /// Go `tidb_enable_parallel_hashagg_spill`'s `SetSession`: turning it OFF
 /// warns that the switch goes away.
-pub(super) fn tidb_enable_parallel_hashagg_spill_set_session(cx: &mut crate::vars::SessionVars, value: &str) -> Result<(), crate::error::VarError> {
+pub(super) fn tidb_enable_parallel_hashagg_spill_set_session(
+    cx: &mut crate::vars::SessionVars,
+    value: &str,
+) -> Result<(), crate::error::VarError> {
     if value == "OFF" {
         cx.append_stmt_warning(tidb_context::WarningLevel::Warning, &*crate::variable_errors::ERR_WARN_DEPRECATED_SYNTAX_SIMPLE_MSG, "tidb_enable_parallel_hashagg_spill will be removed in the future and hash aggregate spill will be enabled by default.".to_owned());
     }
@@ -1970,7 +2044,9 @@ pub(super) fn tidb_enforce_mpp(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    if validated.value == "ON" && lookup.and_then(|cx| cx.read("tidb_allow_mpp")).as_deref() != Some("ON") {
+    if validated.value == "ON"
+        && lookup.and_then(|cx| cx.read("tidb_allow_mpp")).as_deref() != Some("ON")
+    {
         return Err(ValidationError::WrongValueWith(
             "1' but tidb_allow_mpp is 0, please activate tidb_allow_mpp at first.".to_owned(),
         ));
@@ -1987,7 +2063,10 @@ pub(super) fn tidb_mem_quota_query(
     _scope: u8,
     _lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    let value = crate::varsutil::tidb_opt_int64(&validated.value, tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY);
+    let value = crate::varsutil::tidb_opt_int64(
+        &validated.value,
+        tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY,
+    );
     if value > 0 && value < 128 {
         validated.value = "128".to_owned();
         validated.truncated = true;
@@ -2029,7 +2108,11 @@ pub(super) fn check_read_only(
     match mode.as_str() {
         "ON" | "1" => Ok(validated),
         "WARN" => {
-            warn(lookup, Some(&crate::variable_errors::ERR_FUNCTIONS_NOOP_IMPL), &message);
+            warn(
+                lookup,
+                Some(&crate::variable_errors::ERR_FUNCTIONS_NOOP_IMPL),
+                &message,
+            );
             Ok(validated)
         }
         _ => {
@@ -2098,7 +2181,10 @@ pub(super) fn require_secure_transport(
         return Ok(validated);
     };
     if validated.value == "ON" {
-        if tidb_config::config_tree::config::get_global_config().security.enable_sem {
+        if tidb_config::config_tree::config::get_global_config()
+            .security
+            .enable_sem
+        {
             return Err(ValidationError::Refused(
                 "require_secure_transport can not be set to ON with SEM(security enhanced mode) enabled"
                     .to_owned(),
@@ -2123,13 +2209,17 @@ pub(super) fn tidb_gogc_tuner_max_value(
     _scope: u8,
     _lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    let max_value = crate::varsutil::tidb_opt_int64(original, tidb_vardef::defaults::DEF_TIDB_GOGC_MAX_VALUE);
+    let max_value =
+        crate::varsutil::tidb_opt_int64(original, tidb_vardef::defaults::DEF_TIDB_GOGC_MAX_VALUE);
     if max_value <= i64::from(tidb_memory::gctuner::min_gc_percent()) {
         return Err(ValidationError::Refused(
             "tidb_gogc_tuner_max_value should be more than tidb_gogc_tuner_min_value".to_owned(),
         ));
     }
-    Ok(Validated { value: original.to_owned(), truncated: validated.truncated })
+    Ok(Validated {
+        value: original.to_owned(),
+        truncated: validated.truncated,
+    })
 }
 
 /// Go `tidb_gogc_tuner_min_value`'s Validation: the new minimum must stay
@@ -2141,13 +2231,17 @@ pub(super) fn tidb_gogc_tuner_min_value(
     _scope: u8,
     _lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    let min_value = crate::varsutil::tidb_opt_int64(original, tidb_vardef::defaults::DEF_TIDB_GOGC_MIN_VALUE);
+    let min_value =
+        crate::varsutil::tidb_opt_int64(original, tidb_vardef::defaults::DEF_TIDB_GOGC_MIN_VALUE);
     if min_value >= i64::from(tidb_memory::gctuner::max_gc_percent()) {
         return Err(ValidationError::Refused(
             "tidb_gogc_tuner_min_value should be less than tidb_gogc_tuner_max_value".to_owned(),
         ));
     }
-    Ok(Validated { value: original.to_owned(), truncated: validated.truncated })
+    Ok(Validated {
+        value: original.to_owned(),
+        truncated: validated.truncated,
+    })
 }
 
 /// Go master's `tidb_storage_class_interval_recalc_period` Validation
@@ -2164,9 +2258,13 @@ pub(super) fn tidb_storage_class_interval_recalc_period(
         return Err(ValidationError::WrongValueWith(original.to_owned()));
     }
     const MIN_PERIOD: i64 = 10 * 60 * 1_000_000_000;
-    let period = tidb_config_configtypes::parse_duration(&validated.value).map_err(|_| ValidationError::WrongType)?;
+    let period = tidb_config_configtypes::parse_duration(&validated.value)
+        .map_err(|_| ValidationError::WrongType)?;
     if period > 0 && period < MIN_PERIOD {
-        return Ok(Validated { value: tidb_model::go_duration::format_go_duration(MIN_PERIOD), truncated: true });
+        return Ok(Validated {
+            value: tidb_model::go_duration::format_go_duration(MIN_PERIOD),
+            truncated: true,
+        });
     }
     Ok(validated)
 }
@@ -2180,7 +2278,9 @@ pub(super) fn tidb_enable_shared_lock_upgrade(
     scope: u8,
     lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    if tidb_vardef::option_values::tidb_opt_on(&validated.value) && !tidb_config_kerneltype::is_next_gen() {
+    if tidb_vardef::option_values::tidb_opt_on(&validated.value)
+        && !tidb_config_kerneltype::is_next_gen()
+    {
         return Err(ValidationError::WrongValueWith(original.to_owned()));
     }
     Ok(validated)
@@ -2195,7 +2295,10 @@ pub(super) fn tidb_txn_file_min_mutation_size(
     _scope: u8,
     _lookup: Lookup<'_>,
 ) -> Result<Validated, ValidationError> {
-    let val = crate::varsutil::tidb_opt_uint64(original, tidb_vardef::defaults::DEF_TIDB_TXN_FILE_MIN_MUTATION_SIZE);
+    let val = crate::varsutil::tidb_opt_uint64(
+        original,
+        tidb_vardef::defaults::DEF_TIDB_TXN_FILE_MIN_MUTATION_SIZE,
+    );
     if val > 0 && val < tidb_vardef::defaults::MIN_TIDB_TXN_FILE_MIN_MUTATION_SIZE {
         return Err(ValidationError::WrongValueWith(original.to_owned()));
     }

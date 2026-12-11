@@ -205,8 +205,10 @@ fn test_reject_control_characters() {
 #[test]
 fn url_escaped_path_borrows_only_matching_hints() {
     let mut url = crate::parse("https://example.invalid/a%2f%66").unwrap();
-    assert!(matches!(url.escaped_path_cow(), std::borrow::Cow::Borrowed(bytes)
-        if std::ptr::eq(bytes, url.raw_path.as_slice())));
+    assert!(
+        matches!(url.escaped_path_cow(), std::borrow::Cow::Borrowed(bytes)
+        if std::ptr::eq(bytes, url.raw_path.as_slice()))
+    );
 
     url.path = b"/new path".to_vec();
     assert_eq!(url.escaped_path_cow().as_ref(), b"/new%20path");

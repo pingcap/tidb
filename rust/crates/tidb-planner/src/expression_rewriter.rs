@@ -123,9 +123,7 @@
 //! plan node — the apply/join constructors, the quantifier aggregation plans,
 //! and `popExistsSubPlan`.
 
-use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_datatype::{FieldName, FieldType, FieldTypeCode, FieldTypeFlags, QualifiedColumnName};
-use tidb_expression_aggregation::AggFuncDesc;
 use tidb_expr::column::{Column, CorrelatedColumn};
 use tidb_expr::constant::Constant;
 use tidb_expr::expr_util::builder::{FunctionBuilder, RealFunctionBuilder};
@@ -140,8 +138,11 @@ use tidb_expr::find_field_name;
 use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::{compose_cnf_condition, compose_dnf_condition, extract_columns};
 use tidb_exprctx::Columns;
+use tidb_expression_aggregation::AggFuncDesc;
+use tidb_planner_core_base::ColumnIdAllocator;
 
 use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::PlanIdAllocator;
 use tidb_planner_core_operator_logicalop::aggregation::LogicalAggregation;
 use tidb_planner_core_operator_logicalop::apply::LogicalApply;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
@@ -150,7 +151,6 @@ use tidb_planner_core_operator_logicalop::max_one_row::LogicalMaxOneRow;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_operator_logicalop::table_dual::LogicalTableDual;
 use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalPlan};
-use tidb_planner_core_base::PlanIdAllocator;
 
 // ***** planbuilder.go: the two small enums the rewriter is keyed on *****
 
@@ -268,7 +268,6 @@ pub struct RewriterHints {
     pub prefer_limit_to_cop: bool,
 }
 
-
 impl RewriterHints {
     /// Adapts Go `PlanHints` to the fields the builder and rewriter consume.
     #[must_use]
@@ -279,7 +278,6 @@ impl RewriterHints {
             prefer_limit_to_cop: hints.prefer_limit_to_cop,
         }
     }
-
 }
 
 /// Everything the rewriter needs from its surroundings: the expression
@@ -1074,12 +1072,16 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             && join_type == LogicalJoinType::Semi
         {
             if let Some(signals) = self.env.alternative_logical_plan_signals() {
-                signals.semi_join_rewrite.store(true, std::sync::atomic::Ordering::Release);
+                signals
+                    .semi_join_rewrite
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
         }
         // Make the session variable behave like the hint by setting the same
         // prefer bit.
-        crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_SEMI_JOIN_REWRITE);
+        crate::plan_cost_ver2::record_relevant_opt_var(
+            tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_SEMI_JOIN_REWRITE,
+        );
         if force_rewrite || self.env.flags.enable_semi_join_rewrite {
             join.prefer_join_type |= tidb_hint::join_hint_flags::REWRITE_SEMI_JOIN;
             self.env
@@ -1294,7 +1296,9 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         let can_multi_col = (!all && op == CompareOp::Eq) || (all && op == CompareOp::Ne);
         let l_len = get_row_len(lexpr);
         if !can_multi_col && (l_len != 1 || np_schema.len() != 1) {
-            return Err(RewriteError::Eval(tidb_exprctx::EvalError::OperandColumns(1)));
+            return Err(RewriteError::Eval(tidb_exprctx::EvalError::OperandColumns(
+                1,
+            )));
         }
         if l_len != np_schema.len() {
             return Err(RewriteError::Eval(tidb_exprctx::EvalError::OperandColumns(
@@ -1484,8 +1488,11 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 self.new_function_internal("if", tiny(), vec![inner_has_null, null(), one()])?;
             let cond = compose_cnf_condition(vec![cond, inner_null_checker])
                 .expect("two conditions compose");
-            let empty_checker =
-                self.new_function_internal("eq", tiny(), vec![Expression::Column(col_count), zero()])?;
+            let empty_checker = self.new_function_internal(
+                "eq",
+                tiny(),
+                vec![Expression::Column(col_count), zero()],
+            )?;
             let outer_null_checker =
                 self.new_function_internal("if", tiny(), vec![outer_is_null, null(), zero()])?;
             compose_dnf_condition(vec![cond, empty_checker, outer_null_checker])
@@ -1496,8 +1503,11 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
                 self.new_function_internal("if", tiny(), vec![inner_has_null, null(), zero()])?;
             let cond = compose_dnf_condition(vec![cond, inner_null_checker])
                 .expect("two conditions compose");
-            let empty_checker =
-                self.new_function_internal("ne", tiny(), vec![Expression::Column(col_count), zero()])?;
+            let empty_checker = self.new_function_internal(
+                "ne",
+                tiny(),
+                vec![Expression::Column(col_count), zero()],
+            )?;
             let outer_null_checker =
                 self.new_function_internal("if", tiny(), vec![outer_is_null, null(), one()])?;
             compose_cnf_condition(vec![cond, empty_checker, outer_null_checker])
@@ -1691,7 +1701,9 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         // lookups the correlate alternative round wants. The SEMI_JOIN_REWRITE
         // hint is excluded because it explicitly asks for decorrelation.
         if !no_decorrelate && !cor_cols.is_empty() && !semi_join_rewrite_hint {
-            crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS);
+            crate::plan_cost_ver2::record_relevant_opt_var(
+                tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS,
+            );
             if self.env.flags.enable_correlate_subquery {
                 no_decorrelate = true;
             }
@@ -1784,7 +1796,8 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         // AntiSemiJoin, LeftOuterSemiJoin and AntiLeftOuterSemiJoin need to
         // distinguish UNKNOWN from FALSE when comparing nullable IN operands.
         let mark_in_operand = not || (as_scalar && !treat_in_subquery_as_exists_for_filter);
-        let on_conds = self.build_in_subquery_conditions(&lexpr, &np_schema.columns, mark_in_operand)?;
+        let on_conds =
+            self.build_in_subquery_conditions(&lexpr, &np_schema.columns, mark_in_operand)?;
 
         // The inner join rewrite adds a DISTINCT that groups by the inner key's
         // collation. If that groups values differently from the join comparison,
@@ -1798,7 +1811,8 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             rhs_collation = self.env.ctx.connection_charset_info().1.to_owned();
         }
         let lhs_collation = lexpr.static_type().map_or("", |ty| ty.collation_name());
-        let collations_compatible = tidb_datatype::compatible_collate(lhs_collation, &rhs_collation);
+        let collations_compatible =
+            tidb_datatype::compatible_collate(lhs_collation, &rhs_collation);
 
         let cor_cols = extract_cor_columns_by_schema_4_logical_plan(&mut np, &outer_schema);
         let mut no_decorrelate = is_no_decorrelate(
@@ -1810,9 +1824,13 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             &mut self.hint_warnings,
         );
         if !no_decorrelate && !cor_cols.is_empty() && !not {
-            crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS);
+            crate::plan_cost_ver2::record_relevant_opt_var(
+                tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS,
+            );
             if let Some(signals) = self.env.alternative_logical_plan_signals() {
-                signals.prefer_correlate.store(true, std::sync::atomic::Ordering::Release);
+                signals
+                    .prefer_correlate
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
             if self.env.flags.enable_correlate_subquery {
                 no_decorrelate = true;
@@ -1827,11 +1845,15 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         if can_rewrite_to_join_agg {
             // Go: toggling the variable changes whether the InnerJoin+Agg
             // path or the SemiApply path is taken.
-            crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS);
+            crate::plan_cost_ver2::record_relevant_opt_var(
+                tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS,
+            );
             // Go: "Signal that a correlate alternative round is worth
             // attempting."
             if let Some(signals) = self.env.alternative_logical_plan_signals() {
-                signals.prefer_correlate.store(true, std::sync::atomic::Ordering::Release);
+                signals
+                    .prefer_correlate
+                    .store(true, std::sync::atomic::Ordering::Release);
             }
         }
 
@@ -1851,7 +1873,9 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             // Go: mark an uncorrelated semi join so `CorrelateSolver` can turn
             // it into a correlated apply in the alternative round.
             if cor_cols.is_empty() && !not {
-                crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS);
+                crate::plan_cost_ver2::record_relevant_opt_var(
+                    tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS,
+                );
                 if self.env.flags.enable_correlate_subquery {
                     if let LogicalPlan::Apply(apply) = &mut plan {
                         apply.join.prefer_correlate = true;
@@ -1883,7 +1907,9 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         for (i, col) in inner_cols.iter().enumerate() {
             let mut lhs = left.clone();
             if inner_cols.len() > 1 {
-                lhs = get_func_arg(left, i).cloned().unwrap_or_else(|| left.clone());
+                lhs = get_func_arg(left, i)
+                    .cloned()
+                    .unwrap_or_else(|| left.clone());
             }
             let mut rhs = Expression::Column(col.clone());
             if mark_in_operand && (!expr_not_null(&lhs) || !expr_not_null(&rhs)) {
@@ -1978,12 +2004,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         {
             let builder = self.env.builder();
             let opts = SubstituteOptions::new(&builder);
-            join.attach_on_conds(
-                &on_conds,
-                &outer_schema,
-                &agg_schema,
-                &opts,
-            );
+            join.attach_on_conds(&on_conds, &outer_schema, &agg_schema, &opts);
         }
         // Go: inherit the left join's FullSchema/FullNames so a USING/NATURAL
         // name stays resolvable above the rewrite.
@@ -2109,16 +2130,12 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             let column = schema.columns[idx].clone();
             let name = self.names[idx].clone();
             if column.is_hidden {
-                return Err(RewriteError::Mysql(
-                    tidb_terror::MysqlError::from_terror(
-                        &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(
-                            &[
-                                tidb_hack::go_to_lower(v.column.original.clone()).into(),
-                                clause.message().into(),
-                            ],
-                        ),
-                    ),
-                ));
+                return Err(RewriteError::Mysql(tidb_terror::MysqlError::from_terror(
+                    &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                        tidb_hack::go_to_lower(v.column.original.clone()).into(),
+                        clause.message().into(),
+                    ]),
+                )));
             }
             let (column, name) = self.remap_redundant(plan, clause, column, name);
             self.ctx_stack_append(Expression::Column(column), name);
@@ -2168,14 +2185,12 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         } else {
             clause
         };
-        Err(RewriteError::Mysql(
-            tidb_terror::MysqlError::from_terror(
-                &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                    tidb_hack::go_to_lower(v.column.original.clone()).into(),
-                    clause.message().into(),
-                ]),
-            ),
-        ))
+        Err(RewriteError::Mysql(tidb_terror::MysqlError::from_terror(
+            &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                tidb_hack::go_to_lower(v.column.original.clone()).into(),
+                clause.message().into(),
+            ]),
+        )))
     }
 
     fn remap_redundant(
@@ -2328,7 +2343,9 @@ pub fn is_no_decorrelate(
         subquery_ctx == SubQueryCtx::Scalar || subquery_ctx == SubQueryCtx::Exists;
     if valid_subq_type && cur_clause == ClauseCode::FieldList {
         // The subquery is in the select list.
-        crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_NO_DECORRELATE_IN_SELECT);
+        crate::plan_cost_ver2::record_relevant_opt_var(
+            tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_NO_DECORRELATE_IN_SELECT,
+        );
         if !no_decorrelate && flags.enable_no_decorrelate_in_select {
             no_decorrelate = true;
         }
@@ -2442,14 +2459,12 @@ fn lookup_full_names<'p>(
         return Ok(None);
     };
     match find_field_name(full_names, column) {
-        Err(_) => Err(RewriteError::Mysql(
-            tidb_terror::MysqlError::from_terror(
-                &tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
-                    column.column.original.clone().into(),
-                    ClauseCode::FieldList.message().into(),
-                ]),
-            ),
-        )),
+        Err(_) => Err(RewriteError::Mysql(tidb_terror::MysqlError::from_terror(
+            &tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
+                column.column.original.clone().into(),
+                ClauseCode::FieldList.message().into(),
+            ]),
+        ))),
         Ok(Some(idx)) => Ok(Some((&schema.columns[idx], &full_names[idx]))),
         Ok(None) => Ok(None),
     }

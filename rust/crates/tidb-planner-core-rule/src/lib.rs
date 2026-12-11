@@ -164,7 +164,8 @@ impl LogicalOptRule for ColumnPruner {
             .schema()
             .map(|schema| schema.columns.clone())
             .unwrap_or_default();
-        let (plan, failure) = tidb_planner_core_operator_logicalop::rewrite::prune_columns(ctx, plan, root_cols);
+        let (plan, failure) =
+            tidb_planner_core_operator_logicalop::rewrite::prune_columns(ctx, plan, root_cols);
         match failure {
             // Go's `planChanged` is hard-coded `false` in this rule.
             None => {
@@ -198,7 +199,10 @@ impl LogicalOptRule for BuildKeySolver {
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
         Ok((
-            tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal_with_allocator(plan, _ctx.column_allocator),
+            tidb_planner_core_operator_logicalop::rewrite::build_key_info_portal_with_allocator(
+                plan,
+                _ctx.column_allocator,
+            ),
             false,
         ))
     }

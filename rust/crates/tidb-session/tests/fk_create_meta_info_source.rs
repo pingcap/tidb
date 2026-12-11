@@ -59,7 +59,10 @@ struct ForeignKeyView {
 
 fn foreign_keys(table: &tidb_table::tables::TableCommon) -> Vec<ForeignKeyView> {
     let names = |names: Vec<tidb_ast::CiString>| -> Vec<String> {
-        names.iter().map(|name| name.original().to_owned()).collect()
+        names
+            .iter()
+            .map(|name| name.original().to_owned())
+            .collect()
     };
     table
         .meta()
@@ -92,7 +95,11 @@ fn foreign_keys_of(tk: &TestKit, db: &str, table: &str) -> Vec<ForeignKeyView> {
 /// Go `getTableInfo(t, dom, db, table).Indices`, by name.
 fn index_names(tk: &TestKit, db: &str, table: &str) -> Vec<String> {
     match tk.get_table_by_name(db, table) {
-        TableEntry::Kv(table) => table.indexes().iter().map(|index| index.read().name.original().to_owned()).collect(),
+        TableEntry::Kv(table) => table
+            .indexes()
+            .iter()
+            .map(|index| index.read().name.original().to_owned())
+            .collect(),
         other => panic!("expected a storage-backed table {db}.{table}, got {other:?}"),
     }
 }
@@ -104,7 +111,11 @@ fn index_names(tk: &TestKit, db: &str, table: &str) -> Vec<String> {
 /// demand, so the same query is a scan over the schema's enumeration — which
 /// is sorted, while Go's list is registration-ordered. Every assertion below
 /// only orders children whose two orders coincide, or is order-agnostic.
-fn referred_foreign_keys(tk: &TestKit, db: &str, table: &str) -> Vec<(String, String, ForeignKeyView)> {
+fn referred_foreign_keys(
+    tk: &TestKit,
+    db: &str,
+    table: &str,
+) -> Vec<(String, String, ForeignKeyView)> {
     let catalog = tk.info_schema();
     let mut found = Vec::new();
     for child_db in catalog.database_names() {
@@ -158,9 +169,16 @@ fn create_table_fk_meta_lands_on_both_sides() {
     );
 
     // The parent: no declared FKs, one referred entry naming the child.
-    assert!(foreign_keys_of(&tk, "test", "t1").is_empty(), "Go: len(tb1Info.ForeignKeys) == 0");
+    assert!(
+        foreign_keys_of(&tk, "test", "t1").is_empty(),
+        "Go: len(tb1Info.ForeignKeys) == 0"
+    );
     let referred = referred_foreign_keys(&tk, "test", "t1");
-    assert_eq!(referred.len(), 1, "Go: GetTableReferredForeignKeys(test, t1) == 1");
+    assert_eq!(
+        referred.len(),
+        1,
+        "Go: GetTableReferredForeignKeys(test, t1) == 1"
+    );
     let (child_db, child_table, foreign_key) = &referred[0];
     assert_eq!(child_db, "test2");
     assert_eq!(child_table, "t2");
@@ -176,8 +194,14 @@ fn create_table_fk_meta_lands_on_both_sides() {
     assert_eq!(keys[0].ref_schema, "test");
     assert_eq!(keys[0].ref_table, "t1");
     assert_eq!(keys[0].ref_cols, vec!["id".to_owned()]);
-    assert!(matches!(keys[0].on_delete, tidb_ast::ReferOptionType::Cascade), "Go: OnDelete == ast.ReferOptionCascade (2)");
-    assert!(matches!(keys[0].on_update, tidb_ast::ReferOptionType::Restrict), "Go: OnUpdate == ast.ReferOptionRestrict (1)");
+    assert!(
+        matches!(keys[0].on_delete, tidb_ast::ReferOptionType::Cascade),
+        "Go: OnDelete == ast.ReferOptionCascade (2)"
+    );
+    assert!(
+        matches!(keys[0].on_update, tidb_ast::ReferOptionType::Restrict),
+        "Go: OnUpdate == ast.ReferOptionRestrict (1)"
+    );
     assert!(referred_foreign_keys(&tk, "test2", "t2").is_empty());
 
     // Auto-created supporting index: Go requires len(tb2Info.Indices) == 1
@@ -196,9 +220,19 @@ fn create_table_fk_meta_lands_on_both_sides() {
     assert_eq!(t3_keys[0].name, "fk_b");
     assert_eq!(t3_keys[0].ref_schema, "test2");
     assert_eq!(t3_keys[0].ref_table, "t2");
-    assert!(matches!(t3_keys[0].on_delete, tidb_ast::ReferOptionType::NoAction), "Go: ON DELETE NO ACTION");
-    assert!(matches!(t3_keys[0].on_update, tidb_ast::ReferOptionType::SetNull), "Go: ON UPDATE SET NULL");
-    assert_eq!(index_names(&tk, "test2", "t3"), vec!["idx_b".to_owned()], "Go: idx_b reused, none added");
+    assert!(
+        matches!(t3_keys[0].on_delete, tidb_ast::ReferOptionType::NoAction),
+        "Go: ON DELETE NO ACTION"
+    );
+    assert!(
+        matches!(t3_keys[0].on_update, tidb_ast::ReferOptionType::SetNull),
+        "Go: ON UPDATE SET NULL"
+    );
+    assert_eq!(
+        index_names(&tk, "test2", "t3"),
+        vec!["idx_b".to_owned()],
+        "Go: idx_b reused, none added"
+    );
 
     // t5: an UNNAMED self-referencing constraint is fk_1 (Go
     // `fk_{MaxForeignKeyID+1}`), with the auto-created fk_1 index. Go runs
@@ -262,19 +296,40 @@ fn child_first_fk_meta_resolves_once_the_parent_lands() {
     );
     let referred_t1 = referred_foreign_keys(&tk, "test", "t1");
     assert_eq!(referred_t1.len(), 2, "Go: t1 referred by t2 AND t3");
-    assert!(referred_t1.iter().any(|(db, table, fk)| (db.as_str(), table.as_str()) == ("test", "t3") && fk.name == "fk_a"));
-    assert!(referred_t1.iter().any(|(db, table, fk)| (db.as_str(), table.as_str()) == ("test2", "t2") && fk.name == "fk_b"));
+    assert!(referred_t1
+        .iter()
+        .any(
+            |(db, table, fk)| (db.as_str(), table.as_str()) == ("test", "t3") && fk.name == "fk_a"
+        ));
+    assert!(referred_t1
+        .iter()
+        .any(
+            |(db, table, fk)| (db.as_str(), table.as_str()) == ("test2", "t2") && fk.name == "fk_b"
+        ));
     let t3_keys = foreign_keys_of(&tk, "test", "t3");
     assert_eq!(t3_keys.len(), 2);
     assert_eq!(t3_keys[0].name, "fk_a");
     assert_eq!(t3_keys[0].ref_table, "t1");
-    assert!(matches!(t3_keys[0].on_delete, tidb_ast::ReferOptionType::Cascade));
-    assert!(matches!(t3_keys[0].on_update, tidb_ast::ReferOptionType::Restrict));
+    assert!(matches!(
+        t3_keys[0].on_delete,
+        tidb_ast::ReferOptionType::Cascade
+    ));
+    assert!(matches!(
+        t3_keys[0].on_update,
+        tidb_ast::ReferOptionType::Restrict
+    ));
     assert_eq!(t3_keys[1].name, "fk_a2");
     assert_eq!(t3_keys[1].ref_schema, "test2");
     assert_eq!(t3_keys[1].ref_table, "t2");
-    assert!(matches!(t3_keys[1].on_delete, tidb_ast::ReferOptionType::NoOption));
-    assert_eq!(index_names(&tk, "test", "t3"), vec!["fk_a".to_owned()], "Go: exactly one auto-created index");
+    assert!(matches!(
+        t3_keys[1].on_delete,
+        tidb_ast::ReferOptionType::NoOption
+    ));
+    assert_eq!(
+        index_names(&tk, "test", "t3"),
+        vec!["fk_a".to_owned()],
+        "Go: exactly one auto-created index"
+    );
 }
 
 // --- TestCreateTableWithForeignKeyMetaInfo3
@@ -299,7 +354,10 @@ fn the_captured_referred_list_is_immune_to_later_ddl() {
     // t2/t3/t4.)
     let snapshot = referred_foreign_keys(&tk, "test", "t1");
     assert_eq!(
-        snapshot.iter().map(|(_, table, _)| table.clone()).collect::<Vec<_>>(),
+        snapshot
+            .iter()
+            .map(|(_, table, _)| table.clone())
+            .collect::<Vec<_>>(),
         vec!["t2", "t3", "t4"],
         "Go: tb1ReferredFKs children are t2, t3, t4 in order"
     );
@@ -308,14 +366,19 @@ fn the_captured_referred_list_is_immune_to_later_ddl() {
     tk.must_exec("drop table test.t3");
     tk.must_exec("create table t5 (id int key, b int, foreign key fk_b(b) references test.t1(id))");
     assert_eq!(
-        snapshot.iter().map(|(_, table, _)| table.clone()).collect::<Vec<_>>(),
+        snapshot
+            .iter()
+            .map(|(_, table, _)| table.clone())
+            .collect::<Vec<_>>(),
         vec!["t2", "t3", "t4"],
         "Go: the captured list still reads t2/t3/t4 after t3 was dropped"
     );
     // The LIVE list now names t2, t4, t5.
     let live = referred_foreign_keys(&tk, "test", "t1");
     assert_eq!(live.len(), 3);
-    assert!(live.iter().all(|(_, table, _)| ["t2", "t4", "t5"].contains(&table.as_str())));
+    assert!(live
+        .iter()
+        .all(|(_, table, _)| ["t2", "t4", "t5"].contains(&table.as_str())));
 }
 
 // --- TestDropChildTableForeignKeyMetaInfo

@@ -52,7 +52,10 @@ impl AdvisoryLock {
         let escaped = tidb_sqlexec::sql_with_params(sql, args).map_err(|error| {
             tidb_store_driver_error::sql_query_error::SqlQueryError::unknown(error.to_string())
         })?;
-        self.session.node_conn().execute_internal(&escaped).map(|_| ())
+        self.session
+            .node_conn()
+            .execute_internal(&escaped)
+            .map(|_| ())
     }
 
     /// Go `advisoryLock.Close`: the transaction rolls back, so its lock goes.

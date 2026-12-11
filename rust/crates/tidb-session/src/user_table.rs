@@ -34,8 +34,8 @@
 //!    not reach the privilege cache until `FLUSH PRIVILEGES`, Go's own
 //!    behavior.
 
-use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use crate::*;
+use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
 /// Go `sysSession.GetSQLExecutor()` as an account executor uses it: the
 /// system session its `mysql.*` SQL runs on, inside the statement's own
@@ -153,7 +153,6 @@ impl tidb_executor::simple::account_tables::AccountSession for Session {
         self.privileges.as_ref()
     }
 
-
     fn in_account_statement(&self) -> bool {
         self.account_sql.is_some()
     }
@@ -175,15 +174,26 @@ impl tidb_executor::simple::account_tables::AccountSession for Session {
         Session::target_has_dynamic_privilege(self, user, host, name)
     }
 
-    fn exec_restricted_sql(&mut self, source: &str, sql: &str) -> Result<Vec<Vec<Datum>>, DriverError> {
+    fn exec_restricted_sql(
+        &mut self,
+        source: &str,
+        sql: &str,
+    ) -> Result<Vec<Vec<Datum>>, DriverError> {
         Session::exec_restricted_sql(self, source, sql)
     }
 
-    fn lock_catalog(&self) -> Result<std::sync::MutexGuard<'_, tidb_infoschema::SessionExtendedInfoSchema>, DriverError> {
+    fn lock_catalog(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, tidb_infoschema::SessionExtendedInfoSchema>, DriverError>
+    {
         Session::lock_catalog(self)
     }
 
-    fn user_resource_group_attribute(&self, name: &str, is_role: bool) -> Result<String, DriverError> {
+    fn user_resource_group_attribute(
+        &self,
+        name: &str,
+        is_role: bool,
+    ) -> Result<String, DriverError> {
         Session::user_resource_group_attribute(self, name, is_role)
     }
 }

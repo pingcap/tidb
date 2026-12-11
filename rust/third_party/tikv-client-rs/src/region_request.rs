@@ -1328,13 +1328,20 @@ mod send_req_tests {
                 None => trace,
             };
             crate::trace::with_trace_context(trace, async {
-                let backoffer = Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(
-                    crate::async_util::Cancellation::default(),
-                    1000,
-                )));
-                send_req(pd, Keyspace::Disable, request, backoffer, Duration::from_secs(1))
-                    .await
-                    .unwrap();
+                let backoffer =
+                    Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(
+                        crate::async_util::Cancellation::default(),
+                        1000,
+                    )));
+                send_req(
+                    pd,
+                    Keyspace::Disable,
+                    request,
+                    backoffer,
+                    Duration::from_secs(1),
+                )
+                .await
+                .unwrap();
             })
             .await;
         }
@@ -1456,7 +1463,9 @@ mod send_req_tests {
             pd,
             Keyspace::Disable,
             request_to_region1(0),
-            Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(scope, 20_000))),
+            Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(
+                scope, 20_000,
+            ))),
             std::time::Duration::from_secs(1),
         )
         .await
@@ -1700,9 +1709,10 @@ mod send_req_tests {
     #[tokio::test]
     async fn send_req_ctx_records_target_across_interceptor_modes() {
         let (pd, _) = client(move |_| coprocessor::Response::default());
-        let bo = std::sync::Arc::new(tokio::sync::Mutex::new(
-            crate::retry::RetryBackoffer::new(crate::async_util::Cancellation::default(), 1_000),
-        ));
+        let bo = std::sync::Arc::new(tokio::sync::Mutex::new(crate::retry::RetryBackoffer::new(
+            crate::async_util::Cancellation::default(),
+            1_000,
+        )));
         let (_, target) = super::send_req_ctx(
             pd,
             Keyspace::Disable,
@@ -1739,7 +1749,10 @@ mod send_req_tests {
         )
         .await
         .unwrap();
-        assert!(target.is_some(), "expected target with passthrough interceptor");
+        assert!(
+            target.is_some(),
+            "expected target with passthrough interceptor"
+        );
         assert_eq!(invoked.load(AtomicOrdering::SeqCst), 0);
 
         let (pd, _) = client(move |_| coprocessor::Response::default());
@@ -1764,7 +1777,10 @@ mod send_req_tests {
         )
         .await
         .unwrap();
-        assert!(target.is_some(), "expected target with forwarding interceptor");
+        assert!(
+            target.is_some(),
+            "expected target with forwarding interceptor"
+        );
         assert_eq!(invoked.load(AtomicOrdering::SeqCst), 1);
 
         let (pd, sent) = client(move |_| coprocessor::Response::default());
@@ -1772,9 +1788,7 @@ mod send_req_tests {
         chain.link(crate::interceptor::new_rpc_interceptor(
             "active-short-circuit",
             move |_target, _req, _next| {
-                Box::pin(async {
-                    Ok(Box::new(coprocessor::Response::default()) as Box<dyn Any>)
-                })
+                Box::pin(async { Ok(Box::new(coprocessor::Response::default()) as Box<dyn Any>) })
             },
         ));
         let backoffer =
@@ -1789,7 +1803,10 @@ mod send_req_tests {
         )
         .await
         .unwrap();
-        assert_eq!(target, None, "short-circuiting interceptor did not reach transport");
+        assert_eq!(
+            target, None,
+            "short-circuiting interceptor did not reach transport"
+        );
         assert_eq!(sent.load(AtomicOrdering::SeqCst), 0);
     }
 }

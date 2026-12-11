@@ -48,16 +48,16 @@
 use tidb_planner_property::ColumnSortItem;
 
 use tidb_datatype::EvalType;
-use tidb_expression_aggregation::WindowFuncDesc;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::normal_form::expr_from_schema;
 use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{extract_columns, extract_cor_columns};
+use tidb_expression_aggregation::WindowFuncDesc;
 
-use tidb_planner_cascades_base::{new_hash_equaler, Hasher, NIL_FLAG, NOT_NIL_FLAG};
 use crate::schema_producer;
 use crate::BaseLogicalPlan;
+use tidb_planner_cascades_base::{new_hash_equaler, Hasher, NIL_FLAG, NOT_NIL_FLAG};
 use tidb_planner_core_base::PossiblePropertiesInfo;
 use tidb_planner_property::stats_info::StatsInfo;
 
@@ -131,7 +131,11 @@ pub struct FrameBound {
 
 impl FrameBound {
     /// Go FrameBound.UpdateCompareCols, called by the window executor builder.
-    pub fn update_compare_cols(&mut self, ctx: &dyn tidb_exprctx::Columns, order_by: &[Column]) -> Result<(), tidb_exprctx::EvalError> {
+    pub fn update_compare_cols(
+        &mut self,
+        ctx: &dyn tidb_exprctx::Columns,
+        order_by: &[Column],
+    ) -> Result<(), tidb_exprctx::EvalError> {
         let Some(calc) = self.calc_funcs.first() else {
             return Ok(());
         };

@@ -22,14 +22,14 @@
 //! to the store's `SplitRegions`; the answer is how many regions they created
 //! and the fraction that finished scattering.
 
-use tidb_table::tables::TableHandle;
-use tidb_table::tables::TableCommon;
-use tidb_table::tables::Index;
 use crate::{DriverError, ExecError, MysqlError, StmtContext};
-use tidb_tablecodec::table_key::{encode_record_key, encode_table_index_prefix, RecordHandle};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone};
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
+use tidb_table::tables::Index;
+use tidb_table::tables::TableCommon;
+use tidb_table::tables::TableHandle;
+use tidb_tablecodec::table_key::{encode_record_key, encode_table_index_prefix, RecordHandle};
 
 /// Go `config.SplitRegionMaxNum`'s default.
 const SPLIT_REGION_MAX_NUM: i64 = 1000;
@@ -90,14 +90,18 @@ pub fn split_region(
     }
     if stmt.partition_syntax && table.partition().is_none() {
         return Err(DriverError::from(
-            tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED
-                .gen_with_stack_by_args(&[]),
+            tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED.gen_with_stack_by_args(&[]),
         ));
     }
     let columns: Vec<(String, FieldType)> = table
         .columns()
         .iter()
-        .map(|column| (column.read().name.original().to_owned(), column.read().field_type.clone()))
+        .map(|column| {
+            (
+                column.read().name.original().to_owned(),
+                column.read().field_type.clone(),
+            )
+        })
         .collect();
     let converter = ValueConverter {
         resolver: crate::driver::TableResolver {
@@ -185,9 +189,8 @@ fn plan_index_split<'a>(
     let clustered = table.pk_handle_offset().is_some() || !table.common_handle_offsets().is_empty();
     if index_name.go_lower_eq("primary") && clustered {
         return Err(DriverError::Mysql(MysqlError::from_terror(
-            &tidb_plannererrors::ERR_KEY_DOES_NOT_EXIST.gen_with_stack(
-                "unable to split clustered index, please split table instead.",
-            ),
+            &tidb_plannererrors::ERR_KEY_DOES_NOT_EXIST
+                .gen_with_stack("unable to split clustered index, please split table instead."),
         )));
     }
     let index = table
@@ -352,15 +355,19 @@ fn physical_ids(
         .map(|name| {
             definitions
                 .iter()
-                .find(|definition| definition.name.lowercase().go_equal_fold(&name.go_to_lower()))
+                .find(|definition| {
+                    definition
+                        .name
+                        .lowercase()
+                        .go_equal_fold(&name.go_to_lower())
+                })
                 .map(|definition| definition.id)
                 .ok_or_else(|| {
                     DriverError::from(
-                        tidb_table::table_errors::ERR_UNKNOWN_PARTITION
-                            .gen_with_stack_by_args(&[
-                                name.go_to_lower().into(),
-                                table_name.to_owned().into(),
-                            ]),
+                        tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
+                            name.go_to_lower().into(),
+                            table_name.to_owned().into(),
+                        ]),
                     )
                 })
         })
@@ -408,14 +415,15 @@ fn index_split_keys(
             let upper_key = index_key(upper)?;
             if lower_key >= upper_key {
                 return Err(DriverError::Mysql(MysqlError::from_terror(
-                    &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES
-                        .gen_with_stack_by_args(&[(format!(
+                    &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES.gen_with_stack_by_args(&[
+                        (format!(
                     "Split index `{}` region lower value {} should less than the upper value {}",
                     index.read().name,
                     datums_text(lower),
                     datums_text(upper)
                 ))
-                        .into()]),
+                        .into(),
+                    ]),
                 )));
             }
             tidb_util::split::get_values_list(&lower_key, &upper_key, *num, keys);
@@ -525,11 +533,12 @@ fn int_bound_and_step(
     let (low, step) = if table.unsigned_pk_handle() {
         if upper_bits <= lower_bits {
             return Err(DriverError::Mysql(MysqlError::from_terror(
-                &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES
-                    .gen_with_stack_by_args(&[(format!(
+                &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES.gen_with_stack_by_args(&[
+                    (format!(
                         "lower value {lower_bits} should less than the upper value {upper_bits}"
                     ))
-                    .into()]),
+                    .into(),
+                ]),
             )));
         }
         (
@@ -540,11 +549,9 @@ fn int_bound_and_step(
         let (low, up) = (lower_bits as i64, upper_bits as i64);
         if up <= low {
             return Err(DriverError::Mysql(MysqlError::from_terror(
-                &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES
-                    .gen_with_stack_by_args(&[(format!(
-                        "lower value {low} should less than the upper value {up}"
-                    ))
-                    .into()]),
+                &tidb_exeerrors::ERR_INVALID_SPLIT_REGION_RANGES.gen_with_stack_by_args(&[
+                    (format!("lower value {low} should less than the upper value {up}")).into(),
+                ]),
             )));
         }
         (low, (up.wrapping_sub(low) as u64 / num as u64) as i64)
@@ -592,7 +599,11 @@ struct ValueConverter<'a> {
 }
 
 impl ValueConverter<'_> {
-    fn convert(&self, value: &tidb_ast::Expr, column: &tidb_model::ColumnInfo) -> Result<Datum, DriverError> {
+    fn convert(
+        &self,
+        value: &tidb_ast::Expr,
+        column: &tidb_model::ColumnInfo,
+    ) -> Result<Datum, DriverError> {
         let built = tidb_expr::column_resolver::rewrite_expr_resolved(value, &self.resolver)
             .map_err(ExecError::Eval)?;
         if !matches!(built, tidb_expr::expression::Expression::Constant(_)) {
@@ -627,8 +638,7 @@ pub(crate) struct StatementWarnings<'a>(pub(crate) &'a StmtContext);
 impl tidb_context::ConversionWarningAppender for StatementWarnings<'_> {
     fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
         let reported = warning.to_sql_error();
-        self.0
-            .append_sql_warn(tidb_context::SqlWarn::from_error(
+        self.0.append_sql_warn(tidb_context::SqlWarn::from_error(
             tidb_context::WarningLevel::Warning,
             reported.code,
             reported.message.clone(),

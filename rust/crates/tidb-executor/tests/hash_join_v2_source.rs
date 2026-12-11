@@ -26,22 +26,28 @@ use tidb_codec::{JoinKeyColumns, SerializeMode};
 
 use tidb_datatype::{FieldType, FieldTypeCode};
 
-use tidb_executor_join::base_join_probe::{is_key_matched, new_join_probe, BaseJoinProbe, ProbeContext};
+use tidb_driver_error::ExecError;
+use tidb_executor::StatementMemory;
+use tidb_executor_internal_exec::Executor;
+use tidb_executor_internal_exec::ExecutorMeta;
+use tidb_executor_join::base_join_probe::{
+    is_key_matched, new_join_probe, BaseJoinProbe, ProbeContext,
+};
+use tidb_executor_join::hash_table_v2::{
+    get_hash_table_length_by_row_len, get_hash_table_memory_usage,
+};
+use tidb_executor_join::join_row_table::{RowLayoutMeta, RowTableSegment};
+use tidb_executor_join::join_table_meta::{ColumnType, JoinTableMeta, KeyMode};
+use tidb_executor_join::joiner::JoinType;
 use tidb_executor_join::probe_worker::{ProbeWorkerEvent, ProbeWorkerV2};
+use tidb_executor_join::row_table_builder::{
+    get_partition_mask_offset, BuildContext, PartitionInfo,
+};
 use tidb_executor_join::{
     new_join_build_worker_v_2, AntiLeftOuterSemiJoinProbe, AntiSemiJoinProbe, BuildTask,
     HashJoinCtxV2, HashJoinV2Exec, HashTableContext, InnerJoinProbe, LeftOuterSemiJoinProbe,
     OuterJoinProbe, ProbeV2, SemiJoinProbe, LABEL_FOR_HASH_TABLE_IN_HASH_JOIN_V2,
 };
-use tidb_executor_join::hash_table_v2::{get_hash_table_length_by_row_len, get_hash_table_memory_usage};
-use tidb_executor_join::join_row_table::{RowLayoutMeta, RowTableSegment};
-use tidb_executor_join::join_table_meta::{ColumnType, JoinTableMeta, KeyMode};
-use tidb_executor_join::row_table_builder::{get_partition_mask_offset, BuildContext, PartitionInfo};
-use tidb_executor_join::joiner::JoinType;
-use tidb_executor::StatementMemory;
-use tidb_executor_internal_exec::Executor;
-use tidb_executor_internal_exec::ExecutorMeta;
-use tidb_driver_error::ExecError;
 use tidb_vardef::OomAction;
 
 // ---------------------------------------------------------------------------
@@ -260,8 +266,10 @@ fn native_build_partition_spill_source() {
             let context = BuildContext::new(&layout, PartitionInfo::new(concurrency), &keys);
             let chunks: Vec<_> = (0..64)
                 .map(|batch| {
-                    let mut chunk =
-                        Chunk::new_chunk_with_capacity(&[FieldType::new(FieldTypeCode::LongLong)], 128);
+                    let mut chunk = Chunk::new_chunk_with_capacity(
+                        &[FieldType::new(FieldTypeCode::LongLong)],
+                        128,
+                    );
                     for row in 0..128 {
                         if row % 19 == 0 {
                             chunk.append_null(0);
@@ -395,8 +403,7 @@ fn native_build_partition_spill_source() {
                         for index in 0..files.build.num_chunks() {
                             let chunk = files.build.get_chunk(index).unwrap();
                             assert!(
-                                chunk.num_rows()
-                                    <= tidb_executor_join::spill::SPILL_CHUNK_SIZE
+                                chunk.num_rows() <= tidb_executor_join::spill::SPILL_CHUNK_SIZE
                             );
                             for row in 0..chunk.num_rows() {
                                 let row = chunk.get_row(row);
@@ -568,7 +575,8 @@ fn native_hash_join_recursive_restore_source() {
                                                 int.clone(),
                                             )),
                                         ],
-                                    ).unwrap()]
+                                    )
+                                    .unwrap()]
                                 } else {
                                     vec![]
                                 },
@@ -586,7 +594,8 @@ fn native_hash_join_recursive_restore_source() {
                                                 int.clone(),
                                             )),
                                         ],
-                                    ).unwrap()]
+                                    )
+                                    .unwrap()]
                                 } else {
                                     vec![]
                                 },
@@ -2568,7 +2577,8 @@ fn native_hash_join_executor_lifecycle_source() {
                     let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                     let int = FieldType::new(FieldTypeCode::LongLong);
                     let make_chunk = |values: &[Option<i64>]| {
-                        let mut chunk = Chunk::new_chunk_with_capacity(&[int.clone()], values.len() + 1);
+                        let mut chunk =
+                            Chunk::new_chunk_with_capacity(&[int.clone()], values.len() + 1);
                         for &value in values {
                             match value {
                                 Some(value) => chunk.append_int64(0, value),
@@ -2660,7 +2670,8 @@ fn native_hash_join_executor_lifecycle_source() {
                             name,
                             int.clone(),
                             args,
-                        ).unwrap()
+                        )
+                        .unwrap()
                     };
                     let mut plan = HashJoinV2Plan {
                         concurrency,
@@ -2983,7 +2994,10 @@ fn native_probe_stage_next_close_and_error_source() {
                                             FieldType::new(FieldTypeCode::LongLong),
                                         ),
                                     )],
-                                ).unwrap().into_scalar_function().unwrap(),
+                                )
+                                .unwrap()
+                                .into_scalar_function()
+                                .unwrap(),
                             )],
                             true,
                         );
@@ -3258,7 +3272,8 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
         "gt",
         FieldType::new(FieldTypeCode::Tiny),
         vec![make_column(1), make_column(left_types.len() + 3)],
-    ).unwrap();
+    )
+    .unwrap();
     // Go createSimpleFilter: column 0 > 10000, on the preserved outer
     // side (left for inner). Rejected preserved rows must still be emitted.
     let side_filter = tidb_executor_join::base_join_probe::JoinFilter::new(
@@ -3274,7 +3289,8 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
                     int.clone(),
                 )),
             ],
-        ).unwrap()],
+        )
+        .unwrap()],
         true,
     );
     let filter_right = join_type == JoinType::RightOuter;
@@ -3511,7 +3527,8 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
                         Datum::Int(-1),
                         int.clone(),
                     ))],
-                ).unwrap();
+                )
+                .unwrap();
                 let condition = JoinOtherCondition::new(
                     NoColumns,
                     vec![failure.clone()],
@@ -3552,9 +3569,12 @@ fn check_join_other_condition(join_type: JoinType, residual: bool, filtered: boo
 /// rows make duplicate, NULL and selected-row expectations independent of hashing.
 #[test]
 fn inner_join_probe_all_join_keys_source() {
+    use tidb_charset::Collation;
     use tidb_chunk::column::get_fixed_len;
-    use tidb_datatype::{BinaryJSON, BinaryJSONValue, BinaryLiteral, CoreTime, Datum, Decimal, FieldTypeFlags, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType};
-use tidb_charset::Collation;
+    use tidb_datatype::{
+        BinaryJSON, BinaryJSONValue, BinaryLiteral, CoreTime, Datum, Decimal, FieldTypeFlags,
+        MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType,
+    };
     let mut cases: Vec<(FieldType, ColumnType, Datum, Datum)> = Vec::new();
     for code in [FieldTypeCode::Tiny, FieldTypeCode::LongLong] {
         cases.push((

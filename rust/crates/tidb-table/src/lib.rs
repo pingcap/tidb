@@ -21,18 +21,18 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
-pub mod table_errors;
-pub mod tables_errors;
-pub mod table_write_policy;
-pub mod zero_date;
-pub mod column_default;
 pub mod bad_null;
 pub mod column;
+pub mod column_default;
 pub mod generated_column;
+pub mod origin_default;
 pub mod partition_fold;
 pub mod partition_metadata;
-pub mod table_from_meta;
 pub mod partition_routing;
-pub mod tables;
 pub mod sequence;
-pub mod origin_default;
+pub mod table_errors;
+pub mod table_from_meta;
+pub mod table_write_policy;
+pub mod tables;
+pub mod tables_errors;
+pub mod zero_date;

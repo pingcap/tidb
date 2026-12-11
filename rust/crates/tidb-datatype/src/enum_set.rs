@@ -116,7 +116,12 @@ impl EnumParseError {
 
 impl fmt::Display for EnumParseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{}: {}", self.context, *crate::types_errors::ERR_TRUNCATED)
+        write!(
+            formatter,
+            "{}: {}",
+            self.context,
+            *crate::types_errors::ERR_TRUNCATED
+        )
     }
 }
 

@@ -33,8 +33,8 @@ use tidb_domain_core::domain::Domain;
 use crate::domain::cluster_session_node::DomainSessions;
 
 use tidb_ddl_build::session_pool::DdlSessionPool;
-use tidb_terror::MysqlError;
 use tidb_sessionctx::StmtContext;
+use tidb_terror::MysqlError;
 
 /// The node's DDL session pool: system sessions of the node's domain.
 #[derive(Default)]
@@ -87,12 +87,15 @@ impl NodeDdlSessionPool {
     ) -> Result<Arc<Self>, String> {
         let lease = tidb_domain_core::node_config::parse_file_schema_lease(
             &tidb_config::config_tree::config::get_global_config().lease,
-        ).map_err(|error| error.to_string())?;
-        let row_ids = Arc::new(tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone(), timeout));
-        Self::for_store_with_mode(
-            opener, timeout, row_ids, false,
-            lease, true,
         )
+        .map_err(|error| error.to_string())?;
+        let row_ids = Arc::new(
+            tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(
+                opener.clone(),
+                timeout,
+            ),
+        );
+        Self::for_store_with_mode(opener, timeout, row_ids, false, lease, true)
     }
 
     /// Go `initGlobalVarFromSystemDB`'s `domap.GetOrCreateWithFilter(store,
@@ -106,8 +109,14 @@ impl NodeDdlSessionPool {
     ) -> Result<Arc<Self>, String> {
         let lease = tidb_domain_core::node_config::parse_file_schema_lease(
             &tidb_config::config_tree::config::get_global_config().lease,
-        ).map_err(|error| error.to_string())?;
-        let row_ids = Arc::new(tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(opener.clone(), timeout));
+        )
+        .map_err(|error| error.to_string())?;
+        let row_ids = Arc::new(
+            tidb_domain_core::cluster_auto_id_seam::ClusterTableAutoIds::new(
+                opener.clone(),
+                timeout,
+            ),
+        );
         Self::for_store_with_mode(opener, timeout, row_ids, false, lease, false)
     }
 
@@ -119,58 +128,112 @@ impl NodeDdlSessionPool {
         schema_lease: std::time::Duration,
         bootstrap: bool,
     ) -> Result<Arc<Self>, String> {
-        use tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at;
         use tidb_domain_core::cluster_transactions::RealClusterTransactions;
+        use tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster_at;
         // Go `NewDomain` / `Domain.Init`: the domain owns one validator,
         // grants its initial lease on reload, and shares it with DDL and
         // sessions. A DDL barrier's zero wait is not a domain schema lease.
-        let (startup, at) = load_catalog_from_cluster_at(&opener, timeout)
-            .map_err(|e| e.to_string())?;
+        let (startup, at) =
+            load_catalog_from_cluster_at(&opener, timeout).map_err(|e| e.to_string())?;
         let (catalog, reloader, schema_validator) =
             crate::domain::real_tikv_node::spawn_catalog_reloader(
-                startup, at, opener.clone(), schema_lease, Arc::clone(&row_ids),
-            ).map_err(|e| e.to_string())?;
+                startup,
+                at,
+                opener.clone(),
+                schema_lease,
+                Arc::clone(&row_ids),
+            )
+            .map_err(|e| e.to_string())?;
         // This internal-session domain reads variables without publishing
         // process-wide defaults over the owning DDL's current settings.
         let globals = tidb_domain::global_sysvars::GlobalSysvars::from_cluster_rows([]);
         let privileges = tidb_privilege::PrivilegeRegistry::default();
-        let stats = Arc::new(tidb_stats_handle_syncload::stats_watch::SharedStats::new(Default::default())
-            .map_err(|e| e.to_string())?);
-        let worker_pool = Arc::new(Self { mock_storage, ..Self::default() });
+        let stats = Arc::new(
+            tidb_stats_handle_syncload::stats_watch::SharedStats::new(Default::default())
+                .map_err(|e| e.to_string())?,
+        );
+        let worker_pool = Arc::new(Self {
+            mock_storage,
+            ..Self::default()
+        });
         let mut info = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
         info.static_info.id = tidb_domain_serverinfo::serverinfo_syncer::new_node_id();
         info.static_info.version_info.version = tidb_mysql::runtime_versions().tidb_release_version;
-        let server_info = Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(info, None));
-        let ddl = Arc::new(tidb_ddl::worker::RealClusterDdl::new_with_min_job_id_refresher(
-            opener.clone(), Arc::clone(&catalog), timeout, None, server_info, None,
-            Arc::clone(&schema_validator),
-            bootstrap, Arc::new(tidb_ddl_systable::MinJobIdRefresher::new()),
-            worker_pool.clone(), Arc::clone(&row_ids),
-            if bootstrap { tidb_ddl::StartMode::Bootstrap } else { tidb_ddl::StartMode::Normal },
-        )?);
+        let server_info = Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(
+            info, None,
+        ));
+        let ddl = Arc::new(
+            tidb_ddl::worker::RealClusterDdl::new_with_min_job_id_refresher(
+                opener.clone(),
+                Arc::clone(&catalog),
+                timeout,
+                None,
+                server_info,
+                None,
+                Arc::clone(&schema_validator),
+                bootstrap,
+                Arc::new(tidb_ddl_systable::MinJobIdRefresher::new()),
+                worker_pool.clone(),
+                Arc::clone(&row_ids),
+                if bootstrap {
+                    tidb_ddl::StartMode::Bootstrap
+                } else {
+                    tidb_ddl::StartMode::Normal
+                },
+            )?,
+        );
         let domain = Domain::new(
-            Arc::new(RealClusterTransactions::new(opener.clone(), timeout)), ddl,
-            Arc::new(tidb_domain_core::cluster_account_seam::RealClusterAccountWriter::new(
-                privileges.clone(), None,
-            )),
+            Arc::new(RealClusterTransactions::new(opener.clone(), timeout)),
+            ddl,
+            Arc::new(
+                tidb_domain_core::cluster_account_seam::RealClusterAccountWriter::new(
+                    privileges.clone(),
+                    None,
+                ),
+            ),
             Arc::new(crate::cluster_sysvar_writer::RealClusterSysvarWriter::new(
-                Arc::new(opener.clone()), globals.clone(), timeout, None, Default::default(), worker_pool.clone(),
+                Arc::new(opener.clone()),
+                globals.clone(),
+                timeout,
+                None,
+                Default::default(),
+                worker_pool.clone(),
             )),
-            catalog, privileges, globals, Arc::clone(&stats), row_ids,
+            catalog,
+            privileges,
+            globals,
+            Arc::clone(&stats),
+            row_ids,
             crate::domain::cluster_session_node::open_pool_session,
-        ).with_schema_validator(schema_validator)
+        )
+        .with_schema_validator(schema_validator)
         .with_kv_client(Arc::new(tidb_copr::cop_client::CopClient::new(Arc::new(
-            StoreReadSessionFactory { store: Arc::new(opener.store().clone()), timeout },
-        )))).shared();
+            StoreReadSessionFactory {
+                store: Arc::new(opener.store().clone()),
+                timeout,
+            },
+        ))))
+        .shared();
         crate::domain::cluster_session_node::NodeServices::new(Arc::new(
             tidb_executor::cluster_analyze_seam::RealClusterAnalyze::new(
-                Arc::new(opener), stats, timeout, std::time::Duration::ZERO,
+                Arc::new(opener),
+                stats,
+                timeout,
+                std::time::Duration::ZERO,
             ),
-        )).bind(&domain);
+        ))
+        .bind(&domain);
         worker_pool.bind(&domain);
         // The DDL's own pool retains only a Weak domain pointer, avoiding
         // a domain -> DDL -> pool -> domain cycle.
-        let pool = Arc::new(Self { mock_storage, store_domain: Some(StoreDomain { domain: Arc::clone(&domain), _reloader: reloader }), ..Self::default() });
+        let pool = Arc::new(Self {
+            mock_storage,
+            store_domain: Some(StoreDomain {
+                domain: Arc::clone(&domain),
+                _reloader: reloader,
+            }),
+            ..Self::default()
+        });
         pool.bind(&domain);
         Ok(pool)
     }
@@ -183,7 +246,11 @@ impl NodeDdlSessionPool {
         context: tidb_ddl::cluster_ddl::DdlContext,
     ) -> Result<(), String> {
         execute_bootstrap_ddl(
-            &self.store_domain.as_ref().expect("store-owned domain").domain,
+            &self
+                .store_domain
+                .as_ref()
+                .expect("store-owned domain")
+                .domain,
             statement,
             view,
             context,
@@ -195,16 +262,20 @@ impl NodeDdlSessionPool {
         if self.domain.set(Arc::downgrade(domain)).is_err() {
             panic!("a node's DDL session pool is bound once");
         }
-        let _ = self.sess_pool.set(Arc::new(tidb_ddl_session::Pool::new(Box::new(
-            NodeDdlResourcePool {
-                domain: Arc::downgrade(domain),
-            },
-        ))));
+        let _ = self
+            .sess_pool
+            .set(Arc::new(tidb_ddl_session::Pool::new(Box::new(
+                NodeDdlResourcePool {
+                    domain: Arc::downgrade(domain),
+                },
+            ))));
     }
 
     /// The domain [`Self::for_bootstrap`] built and owns.
     pub(crate) fn store_domain(&self) -> Option<Arc<Domain>> {
-        self.store_domain.as_ref().map(|owned| Arc::clone(&owned.domain))
+        self.store_domain
+            .as_ref()
+            .map(|owned| Arc::clone(&owned.domain))
     }
 }
 
@@ -221,9 +292,8 @@ pub(crate) fn execute_bootstrap_ddl(
     };
     let result = match &**ddl_statement {
         tidb_ast::DdlStmt::CreateView(create) => {
-            let (schema, name) =
-                tidb_ddl::cluster_ddl::split_name(&create.name, "mysql", "view")
-                    .map_err(|error| error.to_string())?;
+            let (schema, name) = tidb_ddl::cluster_ddl::split_name(&create.name, "mysql", "view")
+                .map_err(|error| error.to_string())?;
             ddl.create_view(
                 &schema,
                 &name,
@@ -263,18 +333,23 @@ struct StoreReadSessionFactory<S: tidb_store_driver_txn::transaction::StoreClien
 impl<S: tidb_store_driver_txn::transaction::StoreClient>
     tidb_copr::cop_client::RealTiKvSessionTransportFactory for StoreReadSessionFactory<S>
 {
-    type Transport = tidb_copr::cop_paging::NativeCopTransport<tidb_kv::driver::tikv_store::TikvStore<S>>;
+    type Transport =
+        tidb_copr::cop_paging::NativeCopTransport<tidb_kv::driver::tikv_store::TikvStore<S>>;
 
     fn open_session_transport(&self) -> Result<Self::Transport, String> {
         Ok(tidb_copr::cop_paging::NativeCopTransport::new(
-            Arc::clone(&self.store), tidb_copr::cop_paging::CopRuntimeConfig {
+            Arc::clone(&self.store),
+            tidb_copr::cop_paging::CopRuntimeConfig {
                 default_timeout: self.timeout,
                 ..Default::default()
             },
         ))
     }
 
-    fn send_batch(&self, request: &tidb_kv::TransportRequest) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
+    fn send_batch(
+        &self,
+        request: &tidb_kv::TransportRequest,
+    ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
         tidb_copr::batch_coprocessor::send_batch(&self.store, request)
     }
 }
@@ -294,10 +369,9 @@ struct NodeDdlResourcePool {
 
 impl tidb_ddl_session::ResourcePool<dyn tidb_ddl_session::SessionContext> for NodeDdlResourcePool {
     fn get(&self) -> tidb_ddl_session::Result<Arc<dyn tidb_ddl_session::SessionContext>> {
-        let domain = self
-            .domain
-            .upgrade()
-            .ok_or_else(|| tidb_ddl_session::Error::new("the DDL session pool has no running node"))?;
+        let domain = self.domain.upgrade().ok_or_else(|| {
+            tidb_ddl_session::Error::new("the DDL session pool has no running node")
+        })?;
         let mut session = domain
             .open_system_session()
             .map_err(|error| tidb_ddl_session::Error::new(error.message))?;
@@ -340,7 +414,11 @@ impl DdlSessionPool for NodeDdlSessionPool {
         &self,
     ) -> Option<Arc<dyn tidb_sessionctx::advisory_lock_state::AdvisoryLockService>> {
         let domain = self.domain.get()?.clone();
-        Some(Arc::new(crate::domain::cluster_session_node::advisory_locks::SessionAdvisoryLockService { domain }))
+        Some(Arc::new(
+            crate::domain::cluster_session_node::advisory_locks::SessionAdvisoryLockService {
+                domain,
+            },
+        ))
     }
 
     /// A fresh statement of a default session.
@@ -366,7 +444,9 @@ impl DdlSessionPool for NodeDdlSessionPool {
             .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
         let mut session = domain.open_system_session().map_err(sql_to_mysql)?;
         set_ddl_request_source(&mut session);
-        Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)))
+        Ok(Box::new(
+            crate::domain::cluster_session_node::SystemSqlExecutor::new(session),
+        ))
     }
 
     fn current_version(&self) -> Result<u64, MysqlError> {
@@ -375,7 +455,10 @@ impl DdlSessionPool for NodeDdlSessionPool {
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
-        domain.transactions.fresh_timestamp().map_err(MysqlError::unknown)
+        domain
+            .transactions
+            .fresh_timestamp()
+            .map_err(MysqlError::unknown)
     }
 
     fn min_safe_ts(&self) -> u64 {
@@ -458,10 +541,16 @@ impl CrossKsDdlSessionPool {
         current_keyspace: String,
         target: Arc<crate::domain::cluster_session_node::CrossKsSessionResources>,
     ) -> Self {
-        let resources = CrossKsDdlResourcePool { current_keyspace, target };
+        let resources = CrossKsDdlResourcePool {
+            current_keyspace,
+            target,
+        };
         let sess_pool = Arc::new(tidb_ddl_session::Pool::new(Box::new(resources.clone())
             as Box<dyn tidb_ddl_session::ResourcePool<dyn tidb_ddl_session::SessionContext>>));
-        Self { resources, sess_pool }
+        Self {
+            resources,
+            sess_pool,
+        }
     }
 }
 
@@ -532,11 +621,16 @@ impl tidb_ddl_session::ResourcePool<dyn tidb_ddl_session::SessionContext>
 struct CrossKsRestrictedSql(CrossKsDdlResourcePool);
 
 impl CrossKsRestrictedSql {
-    fn executor(&self) -> Result<crate::domain::cluster_session_node::SystemSqlExecutor, tidb_sqlexec::SqlExecError> {
+    fn executor(
+        &self,
+    ) -> Result<crate::domain::cluster_session_node::SystemSqlExecutor, tidb_sqlexec::SqlExecError>
+    {
         let session = self.0.open_fresh().map_err(|error| {
             tidb_domain_core::sys_session::stats_session_error(error.to_string())
         })?;
-        Ok(crate::domain::cluster_session_node::SystemSqlExecutor::new(session))
+        Ok(crate::domain::cluster_session_node::SystemSqlExecutor::new(
+            session,
+        ))
     }
 }
 
@@ -547,7 +641,12 @@ impl tidb_sqlexec::RestrictedSqlExecutor for CrossKsRestrictedSql {
         sql: &str,
         arguments: &[tidb_sqlescape::SqlArg<'_>],
     ) -> Result<tidb_ast::Stmt, tidb_sqlexec::SqlExecError> {
-        tidb_sqlexec::RestrictedSqlExecutor::parse_with_params(&self.executor()?, context, sql, arguments)
+        tidb_sqlexec::RestrictedSqlExecutor::parse_with_params(
+            &self.executor()?,
+            context,
+            sql,
+            arguments,
+        )
     }
 
     fn exec_restricted_stmt(
@@ -555,9 +654,19 @@ impl tidb_sqlexec::RestrictedSqlExecutor for CrossKsRestrictedSql {
         context: &dyn tidb_sqlexec::ExecutionContext,
         statement: &tidb_ast::Stmt,
         options: &[tidb_sqlexec::OptionFuncAlias],
-    ) -> Result<(Vec<Vec<tidb_datatype::Datum>>, Vec<tidb_resolve::ResultFieldRef>), tidb_sqlexec::SqlExecError>
-    {
-        tidb_sqlexec::RestrictedSqlExecutor::exec_restricted_stmt(&self.executor()?, context, statement, options)
+    ) -> Result<
+        (
+            Vec<Vec<tidb_datatype::Datum>>,
+            Vec<tidb_resolve::ResultFieldRef>,
+        ),
+        tidb_sqlexec::SqlExecError,
+    > {
+        tidb_sqlexec::RestrictedSqlExecutor::exec_restricted_stmt(
+            &self.executor()?,
+            context,
+            statement,
+            options,
+        )
     }
 
     fn exec_restricted_sql(
@@ -566,9 +675,20 @@ impl tidb_sqlexec::RestrictedSqlExecutor for CrossKsRestrictedSql {
         options: &[tidb_sqlexec::OptionFuncAlias],
         sql: &str,
         arguments: &[tidb_sqlescape::SqlArg<'_>],
-    ) -> Result<(Vec<Vec<tidb_datatype::Datum>>, Vec<tidb_resolve::ResultFieldRef>), tidb_sqlexec::SqlExecError>
-    {
-        tidb_sqlexec::RestrictedSqlExecutor::exec_restricted_sql(&self.executor()?, context, options, sql, arguments)
+    ) -> Result<
+        (
+            Vec<Vec<tidb_datatype::Datum>>,
+            Vec<tidb_resolve::ResultFieldRef>,
+        ),
+        tidb_sqlexec::SqlExecError,
+    > {
+        tidb_sqlexec::RestrictedSqlExecutor::exec_restricted_sql(
+            &self.executor()?,
+            context,
+            options,
+            sql,
+            arguments,
+        )
     }
 }
 
@@ -587,13 +707,19 @@ impl DdlSessionPool for CrossKsDdlSessionPool {
     }
 
     fn get(&self) -> Result<Box<dyn tidb_ddl_build::session_pool::DdlSysSession>, MysqlError> {
-        Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(
-            self.resources.open_fresh()?,
-        )))
+        Ok(Box::new(
+            crate::domain::cluster_session_node::SystemSqlExecutor::new(
+                self.resources.open_fresh()?,
+            ),
+        ))
     }
 
     fn current_version(&self) -> Result<u64, MysqlError> {
-        self.resources.target.transactions.fresh_timestamp().map_err(MysqlError::unknown)
+        self.resources
+            .target
+            .transactions
+            .fresh_timestamp()
+            .map_err(MysqlError::unknown)
     }
 
     fn min_safe_ts(&self) -> u64 {
@@ -601,7 +727,10 @@ impl DdlSessionPool for CrossKsDdlSessionPool {
     }
 
     fn open_sql_session(&self) -> Result<tidb_ddl_session::DdlSession, MysqlError> {
-        Ok(ddl_session(self.resources.open_fresh()?, self.resources.target.global_vars.clone()))
+        Ok(ddl_session(
+            self.resources.open_fresh()?,
+            self.resources.target.global_vars.clone(),
+        ))
     }
 
     fn open_step_session(
@@ -620,7 +749,10 @@ impl DdlSessionPool for CrossKsDdlSessionPool {
             .node_conn()
             .new_txn(tidb_ast::TransactionMode::Optimistic)
             .map_err(sql_to_mysql)?;
-        Ok(step_session(session, self.resources.target.global_vars.clone()))
+        Ok(step_session(
+            session,
+            self.resources.target.global_vars.clone(),
+        ))
     }
 }
 
@@ -645,7 +777,10 @@ fn step_session(
     global_vars: crate::GlobalSysvars,
 ) -> tidb_ddl_session::DdlSession {
     tidb_ddl_session::Session::new(Arc::new(
-        crate::domain::cluster_session_node::ClusterStatsSessionContext::new_step(session, global_vars),
+        crate::domain::cluster_session_node::ClusterStatsSessionContext::new_step(
+            session,
+            global_vars,
+        ),
     ))
 }
 
@@ -667,9 +802,13 @@ fn outside_the_step() -> String {
 
 impl ClusterTransactions for StepTransactions {
     /// Go `session.GetStore`: a DDL step retains its session's store.
-    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> { self.inner.kv_storage() }
+    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {
+        self.inner.kv_storage()
+    }
     /// Go `session.GetStore().GetCodec().GetKeyspaceID`.
-    fn keyspace_id(&self) -> u32 { self.inner.keyspace_id() }
+    fn keyspace_id(&self) -> u32 {
+        self.inner.keyspace_id()
+    }
     fn fresh_timestamp(&self) -> Result<u64, String> {
         self.inner.fresh_timestamp()
     }
@@ -686,7 +825,8 @@ impl ClusterTransactions for StepTransactions {
         &self,
         resource_group: &str,
         low_resolution: bool,
-    ) -> Result<Box<dyn tidb_domain_core::cluster_transactions::PendingClusterSnapshot>, String> {
+    ) -> Result<Box<dyn tidb_domain_core::cluster_transactions::PendingClusterSnapshot>, String>
+    {
         self.inner.prepare_snapshot(resource_group, low_resolution)
     }
 
@@ -720,7 +860,8 @@ impl ClusterTransactions for StepTransactions {
         _low_resolution: bool,
         _pipelined: Option<tikv_client::PipelinedTxnOptions>,
         _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
-    ) -> Result<Box<dyn tidb_domain_core::cluster_transactions::PendingClusterTransaction>, String> {
+    ) -> Result<Box<dyn tidb_domain_core::cluster_transactions::PendingClusterTransaction>, String>
+    {
         Err(outside_the_step())
     }
 
@@ -740,7 +881,8 @@ impl ClusterTransactions for StepTransactions {
         _fair_locking: bool,
         _resource_group: &str,
         _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
-    ) -> Result<Box<dyn tidb_domain_core::cluster_transactions::OpenClusterTransaction>, String> {
+    ) -> Result<Box<dyn tidb_domain_core::cluster_transactions::OpenClusterTransaction>, String>
+    {
         Ok(Box::new(StepTransaction {
             inner: Arc::clone(&self.inner),
             start_ts: self.start_ts,
@@ -749,7 +891,6 @@ impl ClusterTransactions for StepTransactions {
             statements: std::sync::atomic::AtomicU64::new(0),
         }))
     }
-
 }
 
 /// The step's transaction as one session statement sees it.
@@ -764,7 +905,10 @@ struct StepTransaction {
 impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTransaction {
     /// Go `sess.Begin` on `w.sess`: the session's `Txn()` is the step's
     /// transaction, so its statements write into the step's MemDB.
-    fn bind_mutation_buffer(&self, buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer) {
+    fn bind_mutation_buffer(
+        &self,
+        buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
+    ) {
         let Some((owner, memdb)) = &self.binding else {
             return;
         };
@@ -788,7 +932,8 @@ impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTran
     }
 
     fn note_statement(&self) {
-        self.statements.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.statements
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn set_resource_group_name(&self, _name: &str) -> Result<(), String> {
@@ -834,17 +979,26 @@ mod tests {
     fn test_domain_schema_lease() {
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         let pool = NodeDdlSessionPool::for_store(
-            opener, Duration::from_secs(20),
+            opener,
+            Duration::from_secs(20),
             Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
-            true, Duration::from_millis(500),
-        ).unwrap();
+            true,
+            Duration::from_millis(500),
+        )
+        .unwrap();
         let domain = &pool.store_domain.as_ref().unwrap().domain;
-        let validator = domain.schema_validator.as_ref().expect("Go domain owns the validator");
+        let validator = domain
+            .schema_validator
+            .as_ref()
+            .expect("Go domain owns the validator");
         assert_eq!(validator.lease(), Duration::from_millis(500));
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
         assert!(!validator.is_lease_expired(i64::try_from(now.as_nanos()).unwrap()));
         let session = pool.open_sql_session().unwrap();
-        let rows = tidb_ddl_build::session_pool::execute(&session, "select 1", "test", &[]).unwrap();
+        let rows =
+            tidb_ddl_build::session_pool::execute(&session, "select 1", "test", &[]).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0][0], tidb_datatype::Datum::Int(1));
     }
@@ -855,17 +1009,29 @@ mod tests {
     fn test_execute_internal_restores_labels() {
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         let pool = NodeDdlSessionPool::for_store(
-            opener, Duration::from_secs(20),
+            opener,
+            Duration::from_secs(20),
             Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
-            true, Duration::from_millis(500),
-        ).unwrap();
+            true,
+            Duration::from_millis(500),
+        )
+        .unwrap();
         let session = pool.open_sql_session().unwrap();
         tidb_topsql_state::enable_top_sql();
         let labels = tidb_cpuprofile::labels::with_labels(None, &[("outer", "ddl".to_owned())]);
         tidb_cpuprofile::labels::set_goroutine_labels(Some(labels.clone()));
         assert!(tidb_ddl_build::session_pool::execute(&session, "select 1", "test", &[]).is_ok());
-        assert_eq!(tidb_cpuprofile::labels::goroutine_labels(), Some(labels.clone()));
-        assert!(tidb_ddl_build::session_pool::execute(&session, "select * from test.missing_table", "test", &[]).is_err());
+        assert_eq!(
+            tidb_cpuprofile::labels::goroutine_labels(),
+            Some(labels.clone())
+        );
+        assert!(tidb_ddl_build::session_pool::execute(
+            &session,
+            "select * from test.missing_table",
+            "test",
+            &[]
+        )
+        .is_err());
         assert_eq!(tidb_cpuprofile::labels::goroutine_labels(), Some(labels));
         tidb_topsql_state::disable_top_sql();
         tidb_cpuprofile::labels::set_goroutine_labels(None);
@@ -879,10 +1045,16 @@ mod keyspace_tests {
     /// Go `session.NewSession` retains `GetStore` and its codec; zzprobe/o15_named_sql.
     #[test]
     fn test_named_keyspace_ddl_step_store() {
-        if !tidb_config_kerneltype::is_next_gen() { return; }
+        if !tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         let domain = crate::domain::mock_store::MockStoreDomain::create().unwrap();
         let inner = domain.domain().transactions.clone();
-        let step = StepTransactions { inner: inner.clone(), start_ts: 1, binding: None };
+        let step = StepTransactions {
+            inner: inner.clone(),
+            start_ts: 1,
+            binding: None,
+        };
         assert_eq!(step.keyspace_id(), 16777214);
         assert!(Arc::ptr_eq(&step.kv_storage(), &inner.kv_storage()));
     }

@@ -21,14 +21,14 @@
 //! transactions the Go statistics handle uses.
 
 use crate::json::{table_stats_from_json, LoadStatsError};
+use tidb_model::table_info::TableInfo;
+use tidb_stats::Table;
+use tidb_stats_util::JsonPredicateColumn;
 use tidb_stats_util::JsonTable;
 use tidb_stats_util::TIDB_GLOBAL_STATS;
-use tidb_model::table_info::TableInfo;
-use tidb_stats_util::JsonPredicateColumn;
-use tidb_stats::Table;
 
-use tidb_infoschema::SessionExtendedInfoSchema;
 use crate::cluster_stats_load::ClusterStatsItem;
+use tidb_infoschema::SessionExtendedInfoSchema;
 
 /// One parsed LOAD STATS command retained for the cluster route.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -144,7 +144,8 @@ pub(crate) fn resolve_cluster_load_stats(
     catalog: &SessionExtendedInfoSchema,
     json: &JsonTable,
 ) -> Result<ResolvedClusterLoadStats, ClusterLoadStatsError> {
-    let table = catalog.try_table_info_by_name(&json.database_name, &json.table_name)
+    let table = catalog
+        .try_table_info_by_name(&json.database_name, &json.table_name)
         .map_err(ClusterLoadStatsError::Catalog)?
         .map(|(_, table)| table)
         .ok_or_else(|| ClusterLoadStatsError::MissingTable {

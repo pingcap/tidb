@@ -72,7 +72,10 @@ pub struct TestDxfContext {
     id_allocator: AtomicI32,
     /// in real case, when node scale in/out, the node might use the same IP
     /// or host name such as using K8S, so we use this to simulate this case.
-    node_id_pool: (crossbeam_channel::Sender<String>, crossbeam_channel::Receiver<String>),
+    node_id_pool: (
+        crossbeam_channel::Sender<String>,
+        crossbeam_channel::Receiver<String>,
+    ),
     wg: Mutex<Vec<JoinHandle<()>>>,
     mu: RwLock<Nodes>,
     mock_cpu_num: isize,
@@ -81,10 +84,17 @@ pub struct TestDxfContext {
 
 /// Go `NewDXFContextWithRandomNodes`.
 #[must_use]
-pub fn new_dxf_context_with_random_nodes(task_mgr: Arc<TaskManager>, min_cnt: usize, max_cnt: usize) -> Arc<TestDxfContext> {
+pub fn new_dxf_context_with_random_nodes(
+    task_mgr: Arc<TaskManager>,
+    min_cnt: usize,
+    max_cnt: usize,
+) -> Arc<TestDxfContext> {
     let mut c = new_test_dxf_context0(task_mgr);
     let node_num = rand::random_range(min_cnt..=max_cnt);
-    tidb_logutil::bg_logger().info(&format!("dxf context with random node num: {node_num}"), &[]);
+    tidb_logutil::bg_logger().info(
+        &format!("dxf context with random node num: {node_num}"),
+        &[],
+    );
     c.init(node_num, 16, true);
     c
 }
@@ -92,7 +102,12 @@ pub fn new_dxf_context_with_random_nodes(task_mgr: Arc<TaskManager>, min_cnt: us
 /// Go `NewTestDXFContext`: `task_mgr` is the store's task manager (Go creates
 /// the store and a pool of 10 sessions over it).
 #[must_use]
-pub fn new_test_dxf_context(task_mgr: Arc<TaskManager>, node_num: usize, cpu_count: isize, reduce_check_interval: bool) -> Arc<TestDxfContext> {
+pub fn new_test_dxf_context(
+    task_mgr: Arc<TaskManager>,
+    node_num: usize,
+    cpu_count: isize,
+    reduce_check_interval: bool,
+) -> Arc<TestDxfContext> {
     let mut c = new_test_dxf_context0(task_mgr);
     c.init(node_num, cpu_count, reduce_check_interval);
     c
@@ -125,15 +140,29 @@ impl TestDxfContext {
             restore.push(Box::new(reduce_check_interval_for_test()));
         }
         // all nodes are isometric
-        Arc::get_mut(self).expect("the context is not shared yet").mock_cpu_num = cpu_count;
+        Arc::get_mut(self)
+            .expect("the context is not shared yet")
+            .mock_cpu_num = cpu_count;
         let origin_node_resource = tidb_dxf_storage::get_node_resource();
         tidb_dxf_storage::set_node_resource(node_resource(cpu_count));
-        restore.push(Box::new(move || tidb_dxf_storage::set_node_resource(origin_node_resource)));
-        tidb_failpoint::enable("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu", &format!("return({cpu_count})")).expect("the failpoint is valid");
-        tidb_failpoint::enable("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockTaskExecutorNodes", "return()").expect("the failpoint is valid");
+        restore.push(Box::new(move || {
+            tidb_dxf_storage::set_node_resource(origin_node_resource)
+        }));
+        tidb_failpoint::enable(
+            "github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu",
+            &format!("return({cpu_count})"),
+        )
+        .expect("the failpoint is valid");
+        tidb_failpoint::enable(
+            "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockTaskExecutorNodes",
+            "return()",
+        )
+        .expect("the failpoint is valid");
         restore.push(Box::new(|| {
             tidb_failpoint::disable("github.com/pingcap/tidb/pkg/util/cpu/mockNumCpu");
-            tidb_failpoint::disable("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockTaskExecutorNodes");
+            tidb_failpoint::disable(
+                "github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockTaskExecutorNodes",
+            );
         }));
         tidb_dxf_storage::set_task_manager(Some(Arc::clone(&self.task_mgr)));
         *self.restore.lock().unwrap() = restore;
@@ -148,7 +177,10 @@ impl TestDxfContext {
     fn get_node_id(&self) -> String {
         match self.node_id_pool.1.try_recv() {
             Ok(id) => id,
-            Err(_) => format!(":{}", 4000 - 1 + self.id_allocator.fetch_add(1, Ordering::SeqCst) + 1),
+            Err(_) => format!(
+                ":{}",
+                4000 - 1 + self.id_allocator.fetch_add(1, Ordering::SeqCst) + 1
+            ),
         }
     }
 
@@ -170,7 +202,10 @@ impl TestDxfContext {
     /// # Panics
     /// The node's executor manager cannot start.
     pub fn scale_out_by(&self, id: &str, owner: bool) {
-        tidb_logutil::bg_logger().info(&format!("scale out node of id = {id}, owner = {owner}"), &[]);
+        tidb_logutil::bg_logger().info(
+            &format!("scale out node of id = {id}, owner = {owner}"),
+            &[],
+        );
         let exe_mgr = tidb_dxf_taskexecutor::Manager::new(
             &self.ctx,
             id,
@@ -180,7 +215,12 @@ impl TestDxfContext {
         exe_mgr.init_meta().unwrap();
         exe_mgr.start().unwrap();
         let sch_mgr = owner.then(|| self.new_scheduler_manager(id));
-        let node = TidbNode { id: id.to_owned(), owner, exe_mgr, sch_mgr };
+        let node = TidbNode {
+            id: id.to_owned(),
+            owner,
+            exe_mgr,
+            sch_mgr,
+        };
 
         {
             let mut mu = self.mu.write().unwrap();
@@ -218,7 +258,14 @@ impl TestDxfContext {
     /// if required.
     pub fn scale_in(&self, node_num: usize) {
         for _ in 0..node_num {
-            let Some(id) = self.mu.read().unwrap().nodes.last().map(|node| node.id.clone()) else {
+            let Some(id) = self
+                .mu
+                .read()
+                .unwrap()
+                .nodes
+                .last()
+                .map(|node| node.id.clone())
+            else {
                 return;
             };
             self.scale_in_by(&id);
@@ -230,7 +277,8 @@ impl TestDxfContext {
         let node = {
             let mut mu = self.mu.write().unwrap();
             let Some(&idx) = mu.node_indices.get(id) else {
-                tidb_logutil::bg_logger().info(&format!("scale in failed, cannot find node {id}"), &[]);
+                tidb_logutil::bg_logger()
+                    .info(&format!("scale in failed, cannot find node {id}"), &[]);
                 return;
             };
             let node = mu.nodes.remove(idx);
@@ -252,7 +300,10 @@ impl TestDxfContext {
 
         self.update_live_exec_ids();
 
-        tidb_logutil::bg_logger().info(&format!("scale in node of id = {}, owner = {}", node.id, node.owner), &[]);
+        tidb_logutil::bg_logger().info(
+            &format!("scale in node of id = {}, owner = {}", node.id, node.owner),
+            &[],
+        );
         node.exe_mgr.stop();
         if let Some(sch_mgr) = node.sch_mgr.filter(|_| node.owner) {
             sch_mgr.stop();
@@ -359,7 +410,10 @@ impl TestDxfContext {
             (owner_id, new_owner_idx)
         };
 
-        tidb_logutil::bg_logger().info(&format!("new owner elected, id = {owner_id}, newOwnerIdx = {new_owner_idx}"), &[]);
+        tidb_logutil::bg_logger().info(
+            &format!("new owner elected, id = {owner_id}, newOwnerIdx = {new_owner_idx}"),
+            &[],
+        );
     }
 
     fn run_with_log(&self, f: impl FnOnce() + Send + 'static) {
@@ -401,7 +455,10 @@ impl Drop for TestDxfContext {
         if !std::thread::panicking() {
             self.mock_ctrl.finish();
         }
-        for restore in std::mem::take(&mut *self.restore.lock().unwrap()).into_iter().rev() {
+        for restore in std::mem::take(&mut *self.restore.lock().unwrap())
+            .into_iter()
+            .rev()
+        {
             restore();
         }
     }
@@ -420,14 +477,23 @@ impl TestContext {
     /// Go `CollectSubtask`.
     pub fn collect_subtask(&self, subtask: &Subtask) {
         let key = get_task_step_key(subtask.base.task_id, subtask.base.step);
-        self.subtasks_has_run.write().unwrap().entry(key).or_default().insert(subtask.base.id);
+        self.subtasks_has_run
+            .write()
+            .unwrap()
+            .entry(key)
+            .or_default()
+            .insert(subtask.base.id);
     }
 
     /// Go `CollectedSubtaskCnt`.
     #[must_use]
     pub fn collected_subtask_cnt(&self, task_id: i64, step: Step) -> usize {
         let key = get_task_step_key(task_id, step);
-        self.subtasks_has_run.read().unwrap().get(&key).map_or(0, HashSet::len)
+        self.subtasks_has_run
+            .read()
+            .unwrap()
+            .get(&key)
+            .map_or(0, HashSet::len)
     }
 }
 
@@ -454,8 +520,10 @@ pub fn reduce_check_interval_for_test() -> impl FnOnce() + Send {
         (&tidb_dxf_taskexecutor::SUBTASK_CHECK_INTERVAL, ms(10)),
         (&tidb_dxf_taskexecutor::DETECT_PARAM_MODIFY_INTERVAL, ms(10)),
     ];
-    let backups: Vec<(&'static RwLock<Duration>, Duration)> =
-        intervals.into_iter().map(|(interval, value)| (interval, set(interval, value))).collect();
+    let backups: Vec<(&'static RwLock<Duration>, Duration)> = intervals
+        .into_iter()
+        .map(|(interval, value)| (interval, set(interval, value)))
+        .collect();
     move || {
         for (interval, backup) in backups {
             set(interval, backup);

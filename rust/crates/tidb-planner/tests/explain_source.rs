@@ -11,10 +11,10 @@
 //! the real PlanBuilder, physical optimizer, and FlattenPhysicalPlan bridge.
 
 use tidb_ast::{DmlStmt, Stmt};
-use tidb_planner_core_access::{AccessObject, IndexAccess, ScanAccessObject};
 use tidb_planner::explain::{
     new_line_fields_info, Explain, ExplainContext, ExplainFormat, ExplainOperator, ExplainTask,
 };
+use tidb_planner_core_access::{AccessObject, IndexAccess, ScanAccessObject};
 
 #[test]
 fn explain_format_schema_and_context_leaf() {

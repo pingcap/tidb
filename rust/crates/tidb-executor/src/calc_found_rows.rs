@@ -69,7 +69,9 @@ impl CalcFoundRowsExec {
     /// branches' materialized data.
     fn release_data_cte_storage(&mut self) -> Result<(), ExecError> {
         for producer in &self.cte_producers {
-            let mut producer = producer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut producer = producer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !producer.has_result() {
                 continue;
             }
@@ -105,7 +107,10 @@ impl Executor for CalcFoundRowsExec {
         self.data_opened = false;
         self.data.close()?;
         self.release_data_cte_storage()?;
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/afterCalcFoundRowsData", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/executor/afterCalcFoundRowsData",
+            &mut (),
+        );
         self.count_opened = true;
         self.count.open()?;
         let mut chk = self.count.new_chunk();

@@ -34,9 +34,15 @@ fn try_sql(session: &mut Session, sql: &str) -> String {
 fn thousands_separators_and_negative_digits() {
     let mut session = Session::new();
 
-    assert_eq!(try_sql(&mut session, "select format(1234567.891, 2)"), "s:1,234,567.89");
+    assert_eq!(
+        try_sql(&mut session, "select format(1234567.891, 2)"),
+        "s:1,234,567.89"
+    );
     // Zero digits: rounded, no decimal point.
-    assert_eq!(try_sql(&mut session, "select format(1234567.891, 0)"), "s:1,234,568");
+    assert_eq!(
+        try_sql(&mut session, "select format(1234567.891, 0)"),
+        "s:1,234,568"
+    );
 
     // Negative digits zero out integer positions.
     assert_eq!(try_sql(&mut session, "select round(1234, -2)"), "i:1200");
@@ -45,5 +51,8 @@ fn thousands_separators_and_negative_digits() {
     assert_eq!(try_sql(&mut session, "select round(1250, -2)"), "i:1300");
 
     // The float path rounds half away from zero.
-    assert_eq!(try_sql(&mut session, "select round(2.5), round(-2.5)"), "d:3|d:-3");
+    assert_eq!(
+        try_sql(&mut session, "select round(2.5), round(-2.5)"),
+        "d:3|d:-3"
+    );
 }

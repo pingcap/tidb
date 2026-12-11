@@ -71,7 +71,9 @@ use tidb_domain_serverinfo::serverinfo::ServerInfo;
 
 /// Go `util.DDLAllSchemaVersions`, `DDLAllSchemaVersionsByJob` and
 /// `DDLGlobalSchemaVersion`.
-pub use tidb_ddl_util::{DDL_ALL_SCHEMA_VERSIONS, DDL_ALL_SCHEMA_VERSIONS_BY_JOB, DDL_GLOBAL_SCHEMA_VERSION};
+pub use tidb_ddl_util::{
+    DDL_ALL_SCHEMA_VERSIONS, DDL_ALL_SCHEMA_VERSIONS_BY_JOB, DDL_GLOBAL_SCHEMA_VERSION,
+};
 /// Go `util.SessionTTL`, seconds.
 pub const SESSION_TTL_SECONDS: i64 = tidb_ddl_util::SESSION_TTL;
 /// Go `InitialVersion`: the initial schema version for every server,

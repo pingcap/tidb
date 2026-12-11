@@ -34,13 +34,19 @@ fn zone_invariant_round_trip() {
     );
 
     assert_eq!(
-        rows(&mut session, "select extract(year from '2024-03-15'), extract(month from '2024-03-15')"),
+        rows(
+            &mut session,
+            "select extract(year from '2024-03-15'), extract(month from '2024-03-15')"
+        ),
         "i:2024|i:3"
     );
 
     // ADDDATE/SUBDATE: the DATE_ADD/DATE_SUB aliases.
     assert_eq!(
-        rows(&mut session, "select adddate('2024-01-31', interval 1 day), subdate('2024-02-01', interval 1 day)"),
+        rows(
+            &mut session,
+            "select adddate('2024-01-31', interval 1 day), subdate('2024-02-01', interval 1 day)"
+        ),
         "s:2024-02-01|s:2024-01-31"
     );
 }

@@ -137,12 +137,7 @@ pub trait DdlExec {
     /// The session's statement-kill switch.
     fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller>;
     /// Appends one warning to the statement context.
-    fn append_warning(
-        &mut self,
-        level: tidb_context::WarningLevel,
-        code: u16,
-        message: String,
-    );
+    fn append_warning(&mut self, level: tidb_context::WarningLevel, code: u16, message: String);
     /// The statement's OK-packet message.
     fn set_statement_message(&mut self, message: String);
     /// Go `ExecStmt`'s `tidb_snapshot` write refusal.
@@ -202,8 +197,11 @@ pub trait DdlExec {
         // table is locked.
         if let Stmt::Ddl(ddl) = stmt {
             if let tidb_ast::DdlStmt::CleanupTableLock(cleanup) = ddl.as_ref() {
-                self.refuse_local_temporary_lock_targets(&cleanup.tables, "ADMIN CLEANUP TABLE LOCK")
-                    .map_err(map_error)?;
+                self.refuse_local_temporary_lock_targets(
+                    &cleanup.tables,
+                    "ADMIN CLEANUP TABLE LOCK",
+                )
+                .map_err(map_error)?;
                 self.run_executor_statement(sql, stmt).map_err(map_error)?;
                 return Ok(());
             }
@@ -390,7 +388,10 @@ pub trait DdlExec {
                 if let Some(policy) = resolved.placement_policy {
                     parts.push(vec![tidb_ast::DatabaseOption::PlacementPolicy(policy)]);
                 }
-                if parts.is_empty() && resolved.tiflash_replica.is_none() && resolved.read_only.is_none() {
+                if parts.is_empty()
+                    && resolved.tiflash_replica.is_none()
+                    && resolved.read_only.is_none()
+                {
                     parts.push(Vec::new());
                 }
                 for options in parts {
@@ -612,10 +613,13 @@ pub trait DdlExec {
         // Go `tiflashCheckPendingTablesRetry` / `tiflashCheckPendingTablesWaitTime`.
         let mut retry: usize = 7;
         let mut wait = std::time::Duration::from_millis(3000);
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/FastFailCheckTiFlashPendingTables", |value| {
-            retry = value.int() as usize;
-            wait = std::time::Duration::from_millis(200);
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/ddl/FastFailCheckTiFlashPendingTables",
+            |value| {
+                retry = value.int() as usize;
+                wait = std::time::Duration::from_millis(200);
+            },
+        );
         for _ in 0..retry {
             let (done, killed) = tidb_ddl_build::ddl_executor::is_session_done(killer);
             if done {
@@ -737,9 +741,10 @@ pub trait TemporaryTableDdlExec:
     /// order; `DROP TEMPORARY TABLE` must name nothing else; a DROP left
     /// naming nothing returns without a job.
     fn drop_table_next<'a>(&self, drop: &tidb_ast::DropTableStmt) -> DdlExecNext<'a> {
-        let (persistent, local) = tidb_ddl_build::table_lifecycle::split_drop_table_targets(drop, |path| {
-            self.local_temporary_path(path)
-        });
+        let (persistent, local) =
+            tidb_ddl_build::table_lifecycle::split_drop_table_targets(drop, |path| {
+                self.local_temporary_path(path)
+            });
         if drop.temporary == tidb_ast::DropTemporary::Local && !persistent.names.is_empty() {
             return DdlExecNext::DropTemporaryNonLocal {
                 names: persistent.names,
@@ -797,8 +802,7 @@ pub trait TemporaryTableDdlExec:
             }
             DdlExecNext::TruncateLocalTemporaryTable(path) => {
                 let current_db = self.session_vars().current_db.clone();
-                let (schema, table) =
-                    tidb_infoschema::split_table_path_pub(path, &current_db)?;
+                let (schema, table) = tidb_infoschema::split_table_path_pub(path, &current_db)?;
                 tidb_temptable::get_temporary_table_ddl(self)
                     .truncate_local_temporary_table(schema, table)?;
             }
@@ -815,10 +819,7 @@ pub trait TemporaryTableDdlExec:
     }
 
     /// Go `DDLExec.dropLocalTemporaryTables`.
-    fn drop_local_temporary_tables(
-        &mut self,
-        local: &[Vec<String>],
-    ) -> Result<(), DriverError> {
+    fn drop_local_temporary_tables(&mut self, local: &[Vec<String>]) -> Result<(), DriverError> {
         let current_db = self.session_vars().current_db.clone();
         for path in local {
             let (schema, name) = tidb_infoschema::split_table_path_pub(path, &current_db)?;
@@ -834,8 +835,7 @@ pub trait TemporaryTableDdlExec:
         create: &tidb_ast::CreateTableStmt,
     ) -> Result<(), DriverError> {
         let current_db = self.session_vars().current_db.clone();
-        let (schema, table) =
-            tidb_infoschema::split_table_path_pub(&create.name, &current_db)?;
+        let (schema, table) = tidb_infoschema::split_table_path_pub(&create.name, &current_db)?;
         let info_schema = self.session_info_schema().ok_or_else(|| {
             DriverError::unsupported("a LOCAL temporary table needs the session's infoschema")
         })?;
@@ -880,7 +880,8 @@ pub trait TemporaryTableDdlExec:
             &database.read(),
             create,
             table,
-            like.as_ref().map(|(source_schema, source)| (*source_schema, &**source)),
+            like.as_ref()
+                .map(|(source_schema, source)| (*source_schema, &**source)),
             &ctx,
             &mut warnings,
         );
@@ -1023,7 +1024,9 @@ pub trait DdlService {
         _shadow: tidb_model::TableInfo,
         _context: &StmtContext,
     ) -> Result<ClusterDdlReport, DriverError> {
-        Err(DriverError::unsupported("materialized view complete out-of-place refresh"))
+        Err(DriverError::unsupported(
+            "materialized view complete out-of-place refresh",
+        ))
     }
 
     /// Go master `executor.DropMaterializedViewShadowTable`.
@@ -1033,7 +1036,9 @@ pub trait DdlService {
         _shadow_name: &str,
         _context: &StmtContext,
     ) -> Result<ClusterDdlReport, DriverError> {
-        Err(DriverError::unsupported("materialized view complete out-of-place refresh"))
+        Err(DriverError::unsupported(
+            "materialized view complete out-of-place refresh",
+        ))
     }
 
     /// Go master `executor.RefreshMaterializedViewCompleteOutOfPlaceCutover`.
@@ -1045,7 +1050,9 @@ pub trait DdlService {
         _args: tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
         _context: &StmtContext,
     ) -> Result<ClusterDdlReport, DriverError> {
-        Err(DriverError::unsupported("materialized view complete out-of-place refresh"))
+        Err(DriverError::unsupported(
+            "materialized view complete out-of-place refresh",
+        ))
     }
 
     /// Go `ddl.CancelJobs` / `PauseJobs` / `ResumeJobs` on a system session
@@ -1075,7 +1082,9 @@ pub trait DdlService {
         &self,
         plan: &tidb_planner::common_plans::AlterDdlJob,
     ) -> Result<(), DriverError> {
-        Err(DriverError::Mysql(crate::operate_ddl_jobs::ddl_job_not_running(plan.job_id)))
+        Err(DriverError::Mysql(
+            crate::operate_ddl_jobs::ddl_job_not_running(plan.job_id),
+        ))
     }
 }
 
@@ -1222,8 +1231,14 @@ pub trait DdlExecSession {
         }
         if drop_database.is_some_and(|name| self.current_database().go_lower_eq(name)) {
             self.deselect_database();
-            self.set_system_var("character_set_database", tidb_mysql::DefaultCharset.to_owned())?;
-            self.set_system_var("collation_database", tidb_mysql::DefaultCollationName.to_owned())?;
+            self.set_system_var(
+                "character_set_database",
+                tidb_mysql::DefaultCharset.to_owned(),
+            )?;
+            self.set_system_var(
+                "collation_database",
+                tidb_mysql::DefaultCollationName.to_owned(),
+            )?;
         }
         Ok(created_id)
     }

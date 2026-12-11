@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Point and batch-point reads and the prepared plan cache, as the executor's
 //! in-memory tier used to check them, over the cop-backed TestKit stack
 //! (X11): the shapes Go plans as Point_Get / Batch_Point_Get, constants keyed
@@ -31,7 +30,11 @@ fn execute(tk: &mut Session, name: &str, params: &[&str]) -> (Vec<Vec<String>>, 
         rows(tk, &format!("SET @p{position} = {value}"));
         using.push(format!("@p{position}"));
     }
-    let sql = if using.is_empty() { format!("EXECUTE {name}") } else { format!("EXECUTE {name} USING {}", using.join(", ")) };
+    let sql = if using.is_empty() {
+        format!("EXECUTE {name}")
+    } else {
+        format!("EXECUTE {name} USING {}", using.join(", "))
+    };
     let answered = q(tk, &sql);
     let hit = q(tk, "SELECT @@last_plan_from_cache")[0][0] == "1";
     (answered, hit)
@@ -46,8 +49,14 @@ fn cached_physical_plan_rebuilds_and_executes_the_retained_tree() {
         "INSERT INTO cache_no_replan VALUES (1,10),(2,20),(3,30)",
         "PREPARE st FROM 'SELECT value FROM cache_no_replan WHERE id BETWEEN ? AND ? ORDER BY id'",
     ]);
-    assert_eq!(execute(&mut tk, "st", &["1", "2"]), (vec![vec!["10".to_owned()], vec!["20".to_owned()]], false));
-    assert_eq!(execute(&mut tk, "st", &["2", "3"]), (vec![vec!["20".to_owned()], vec!["30".to_owned()]], true));
+    assert_eq!(
+        execute(&mut tk, "st", &["1", "2"]),
+        (vec![vec!["10".to_owned()], vec!["20".to_owned()]], false)
+    );
+    assert_eq!(
+        execute(&mut tk, "st", &["2", "3"]),
+        (vec![vec!["20".to_owned()], vec!["30".to_owned()]], true)
+    );
 }
 
 #[test]
@@ -61,15 +70,33 @@ fn prepared_in_predicate_caches_and_rebinds_analyzed_rows() {
         "PREPARE st FROM 'SELECT id, v FROM prepared_in_stats WHERE k IN (?,?,?,?,?,?,?,?,?,?)'",
     ]);
     let first = (1..=10).map(|v| v.to_string()).collect::<Vec<_>>();
-    let (mut got, hit) = execute(&mut tk, "st", &first.iter().map(String::as_str).collect::<Vec<_>>());
+    let (mut got, hit) = execute(
+        &mut tk,
+        "st",
+        &first.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
     got.sort_by_key(|row| row[0].parse::<i64>().unwrap());
     assert!(!hit);
-    assert_eq!(got, (1..=10).map(|id| vec![id.to_string(), (id * 11).to_string()]).collect::<Vec<_>>());
+    assert_eq!(
+        got,
+        (1..=10)
+            .map(|id| vec![id.to_string(), (id * 11).to_string()])
+            .collect::<Vec<_>>()
+    );
     let second = (5..=14).map(|v| v.to_string()).collect::<Vec<_>>();
-    let (mut got, hit) = execute(&mut tk, "st", &second.iter().map(String::as_str).collect::<Vec<_>>());
+    let (mut got, hit) = execute(
+        &mut tk,
+        "st",
+        &second.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
     got.sort_by_key(|row| row[0].parse::<i64>().unwrap());
     assert!(hit);
-    assert_eq!(got, (5..=10).map(|id| vec![id.to_string(), (id * 11).to_string()]).collect::<Vec<_>>());
+    assert_eq!(
+        got,
+        (5..=10)
+            .map(|id| vec![id.to_string(), (id * 11).to_string()])
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -81,15 +108,36 @@ fn cached_composite_handle_range_rebuilds_every_tuple_bound() {
         "INSERT INTO cache_tuple_range VALUES (1,-1,10),(2,-1,20),(3,-1,30)",
         "PREPARE st FROM 'SELECT a, b FROM cache_tuple_range WHERE (a, b) > (?, ?) ORDER BY a, b LIMIT 2'",
     ]);
-    assert_eq!(q(&mut tk, "SELECT a, b FROM cache_tuple_range WHERE (a, b) > (2, -1) ORDER BY a, b LIMIT 2"), [["3", "-1"]]);
-    assert_eq!(execute(&mut tk, "st", &["0", "0"]), (vec![vec!["1".to_owned(), "-1".to_owned()], vec!["2".to_owned(), "-1".to_owned()]], false));
-    assert_eq!(execute(&mut tk, "st", &["2", "-1"]), (vec![vec!["3".to_owned(), "-1".to_owned()]], true));
+    assert_eq!(
+        q(
+            &mut tk,
+            "SELECT a, b FROM cache_tuple_range WHERE (a, b) > (2, -1) ORDER BY a, b LIMIT 2"
+        ),
+        [["3", "-1"]]
+    );
+    assert_eq!(
+        execute(&mut tk, "st", &["0", "0"]),
+        (
+            vec![
+                vec!["1".to_owned(), "-1".to_owned()],
+                vec!["2".to_owned(), "-1".to_owned()]
+            ],
+            false
+        )
+    );
+    assert_eq!(
+        execute(&mut tk, "st", &["2", "-1"]),
+        (vec![vec!["3".to_owned(), "-1".to_owned()]], true)
+    );
 }
 
 /// A prepared execution answers what the same statement with literals
 /// answers, from the cache on its second execution.
 fn assert_prepared_matches(tk: &mut Session, prepared: &str, executions: &[(&[&str], &str)]) {
-    rows(tk, &format!("PREPARE st FROM '{}'", prepared.replace('\'', "''")));
+    rows(
+        tk,
+        &format!("PREPARE st FROM '{}'", prepared.replace('\'', "''")),
+    );
     for (index, (params, ordinary)) in executions.iter().enumerate() {
         let expected = q(tk, ordinary);
         let (got, hit) = execute(tk, "st", params);
@@ -143,16 +191,28 @@ fn prepared_select_plan_reuses_shape_and_rebinds_parameters() {
         &mut tk,
         "SELECT id FROM range_cache WHERE id BETWEEN ? AND ? AND c = ? ORDER BY id",
         &[
-            (&["1", "4", "'b'"], "SELECT id FROM range_cache WHERE id BETWEEN 1 AND 4 AND c = 'b' ORDER BY id"),
-            (&["1", "4", "'c'"], "SELECT id FROM range_cache WHERE id BETWEEN 1 AND 4 AND c = 'c' ORDER BY id"),
+            (
+                &["1", "4", "'b'"],
+                "SELECT id FROM range_cache WHERE id BETWEEN 1 AND 4 AND c = 'b' ORDER BY id",
+            ),
+            (
+                &["1", "4", "'c'"],
+                "SELECT id FROM range_cache WHERE id BETWEEN 1 AND 4 AND c = 'c' ORDER BY id",
+            ),
         ],
     );
-    rows(&mut tk, "PREPARE lim FROM 'SELECT id FROM range_cache ORDER BY id LIMIT ?'");
+    rows(
+        &mut tk,
+        "PREPARE lim FROM 'SELECT id FROM range_cache ORDER BY id LIMIT ?'",
+    );
     for (value, hit) in [("2", false), ("3", false), ("2", true)] {
         assert_eq!(execute(&mut tk, "lim", &[value]).1, hit, "LIMIT {value}");
     }
     for _ in 0..2 {
-        assert!(!execute(&mut tk, "lim", &["10001"]).1, "a LIMIT above 10000 is never cached");
+        assert!(
+            !execute(&mut tk, "lim", &["10001"]).1,
+            "a LIMIT above 10000 is never cached"
+        );
     }
     rows(&mut tk, "SET sql_mode = 'ANSI_QUOTES'");
     assert!(!execute(&mut tk, "lim", &["2"]).1);
@@ -165,23 +225,38 @@ fn prepared_select_plan_reuses_shape_and_rebinds_parameters() {
 fn point_get_is_chosen_only_for_the_shapes_go_accepts() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 785);
-    exec_all(&mut tk, &["CREATE TABLE d (id BIGINT PRIMARY KEY, code VARCHAR(8) UNIQUE, v BIGINT)", "INSERT INTO d VALUES (1, 'a', 10)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE d (id BIGINT PRIMARY KEY, code VARCHAR(8) UNIQUE, v BIGINT)",
+            "INSERT INTO d VALUES (1, 'a', 10)",
+        ],
+    );
     for (sql, point) in [
         ("SELECT v FROM d WHERE id = 1", Some("handle:1")),
         ("SELECT v FROM d WHERE 1 = id", Some("handle:1")),
         ("SELECT v FROM d WHERE code = 'a'", Some("index:code(code)")),
         ("SELECT v FROM d WHERE id = 7", Some("handle:7")),
         ("SELECT v FROM d WHERE code = 'z'", Some("index:code(code)")),
-        ("SELECT v FROM d WHERE code = 'a' AND v = 10", Some("index:code(code)")),
+        (
+            "SELECT v FROM d WHERE code = 'a' AND v = 10",
+            Some("index:code(code)"),
+        ),
         ("SELECT v FROM d WHERE v = 10", None),
         ("SELECT v FROM d WHERE id > 1", None),
         ("SELECT v FROM d", None),
     ] {
         let plan = plan_lines(&mut tk, sql);
-        let has_point = plan.iter().any(|line| line.contains("Point_Get") && !line.contains("Batch_Point_Get"));
+        let has_point = plan
+            .iter()
+            .any(|line| line.contains("Point_Get") && !line.contains("Batch_Point_Get"));
         assert_eq!(has_point, point.is_some(), "{sql}: {plan:?}");
         if let Some(target) = point {
-            assert!(plan.iter().any(|line| line.contains("Point_Get") && line.contains(target)), "{sql}: {plan:?}");
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("Point_Get") && line.contains(target)),
+                "{sql}: {plan:?}"
+            );
         }
     }
 }
@@ -190,13 +265,25 @@ fn point_get_is_chosen_only_for_the_shapes_go_accepts() {
 fn prepared_point_plan_binds_common_handle_without_cloning_template() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 786);
-    exec_all(&mut tk, &[
-        "CREATE TABLE prepared_y (id VARCHAR(64) PRIMARY KEY, v VARCHAR(32))",
-        "INSERT INTO prepared_y VALUES ('user-0001', 'value-1')",
-        "PREPARE st FROM 'SELECT * FROM prepared_y WHERE id = ?'",
-    ]);
-    assert_eq!(execute(&mut tk, "st", &["'user-0001'"]).0, [["user-0001", "value-1"]]);
-    assert_eq!(execute(&mut tk, "st", &["'user-0001'"]), (vec![vec!["user-0001".to_owned(), "value-1".to_owned()]], true));
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE prepared_y (id VARCHAR(64) PRIMARY KEY, v VARCHAR(32))",
+            "INSERT INTO prepared_y VALUES ('user-0001', 'value-1')",
+            "PREPARE st FROM 'SELECT * FROM prepared_y WHERE id = ?'",
+        ],
+    );
+    assert_eq!(
+        execute(&mut tk, "st", &["'user-0001'"]).0,
+        [["user-0001", "value-1"]]
+    );
+    assert_eq!(
+        execute(&mut tk, "st", &["'user-0001'"]),
+        (
+            vec![vec!["user-0001".to_owned(), "value-1".to_owned()]],
+            true
+        )
+    );
 }
 
 #[test]
@@ -208,10 +295,22 @@ fn prepared_point_cache_answers_a_unique_secondary_index() {
         "INSERT INTO idx_pin VALUES ('k1','a1','b1',10),('k2','a1','b2',20),('k3','a2','b1',30)",
         "PREPARE st FROM 'SELECT id, v FROM idx_pin WHERE a = ? AND b = ? AND v = ?'",
     ]);
-    let plan = plan_lines(&mut tk, "SELECT id, v FROM idx_pin WHERE a = 'a1' AND b = 'b2' AND v = 20");
-    assert!(plan.iter().any(|line| line.contains("Point_Get") && line.contains("index:ia(a, b)")), "{plan:?}");
-    assert_eq!(execute(&mut tk, "st", &["'a1'", "'b2'", "20"]).0, [["k2", "20"]]);
-    assert!(execute(&mut tk, "st", &["'a1'", "'b1'", "999"]).0.is_empty());
+    let plan = plan_lines(
+        &mut tk,
+        "SELECT id, v FROM idx_pin WHERE a = 'a1' AND b = 'b2' AND v = 20",
+    );
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("Point_Get") && line.contains("index:ia(a, b)")),
+        "{plan:?}"
+    );
+    assert_eq!(
+        execute(&mut tk, "st", &["'a1'", "'b2'", "20"]).0,
+        [["k2", "20"]]
+    );
+    assert!(execute(&mut tk, "st", &["'a1'", "'b1'", "999"])
+        .0
+        .is_empty());
     assert!(execute(&mut tk, "st", &["NULL", "'b1'", "10"]).0.is_empty());
 }
 
@@ -221,9 +320,15 @@ fn prepared_point_cache_declines_partial_and_non_unique_keys() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 788);
     rows(&mut tk, "CREATE TABLE partial_pin (custacc VARCHAR(8) NOT NULL COLLATE utf8mb4_bin, seq BIGINT NOT NULL, stsrcd VARCHAR(4) NOT NULL COLLATE utf8mb4_bin, v BIGINT NOT NULL, PRIMARY KEY (custacc, seq) CLUSTERED, INDEX by_status (stsrcd, v))");
-    for sql in ["SELECT seq, v FROM partial_pin WHERE custacc = 'x'", "SELECT seq, v FROM partial_pin WHERE stsrcd = 'x' AND v = 1"] {
+    for sql in [
+        "SELECT seq, v FROM partial_pin WHERE custacc = 'x'",
+        "SELECT seq, v FROM partial_pin WHERE stsrcd = 'x' AND v = 1",
+    ] {
         let plan = plan_lines(&mut tk, sql);
-        assert!(plan.iter().all(|line| !line.contains("Point_Get")), "{sql}: {plan:?}");
+        assert!(
+            plan.iter().all(|line| !line.contains("Point_Get")),
+            "{sql}: {plan:?}"
+        );
     }
 }
 
@@ -237,8 +342,13 @@ fn prepared_point_cache_answers_an_is_null_residual() {
         "ANALYZE TABLE null_pin",
         "PREPARE st FROM 'SELECT alwcobj, alwcnum, lmtdms, flgval FROM null_pin WHERE alwcobj = ? AND alwcnum = ? AND lmtdms IS NULL AND flgval = ?'",
     ]);
-    assert_eq!(execute(&mut tk, "st", &["'o1'", "'n1'", "'1'"]).0, [["o1", "n1", "NULL", "1"]]);
-    assert!(execute(&mut tk, "st", &["'o1'", "'n2'", "'1'"]).0.is_empty());
+    assert_eq!(
+        execute(&mut tk, "st", &["'o1'", "'n1'", "'1'"]).0,
+        [["o1", "n1", "NULL", "1"]]
+    );
+    assert!(execute(&mut tk, "st", &["'o1'", "'n2'", "'1'"])
+        .0
+        .is_empty());
 }
 
 /// A bounded clustered handle range reads through Limit over a TableReader;
@@ -251,16 +361,53 @@ fn shared_planner_reads_the_bounded_clustered_handle_range() {
         "CREATE TABLE ycsb_scan (id VARCHAR(32) PRIMARY KEY CLUSTERED, v VARCHAR(32))",
         "INSERT INTO ycsb_scan VALUES ('user-0001','value-1'),('user-0002','value-2'),('user-0003','value-3')",
     ]);
-    assert_eq!(q(&mut tk, "SELECT * FROM ycsb_scan WHERE id >= 'user-0002' LIMIT 1"), [["user-0002", "value-2"]]);
-    assert_eq!(q(&mut tk, "SELECT * FROM ycsb_scan WHERE id >= 'user-0002' LIMIT 2").len(), 2);
+    assert_eq!(
+        q(
+            &mut tk,
+            "SELECT * FROM ycsb_scan WHERE id >= 'user-0002' LIMIT 1"
+        ),
+        [["user-0002", "value-2"]]
+    );
+    assert_eq!(
+        q(
+            &mut tk,
+            "SELECT * FROM ycsb_scan WHERE id >= 'user-0002' LIMIT 2"
+        )
+        .len(),
+        2
+    );
     let point = explain_brief(&mut tk, "SELECT * FROM ycsb_scan WHERE id = 'user-0002'");
     assert_eq!(point.len(), 1, "{point:?}");
-    assert!(point[0][0] == "Point_Get" && point[0][3].contains("clustered index:PRIMARY(id)"), "{point:?}");
-    let scan = explain_brief(&mut tk, "SELECT * FROM ycsb_scan WHERE id >= 'user-0002' LIMIT 1").iter().map(|row| row[0].clone()).collect::<Vec<_>>();
-    assert!(scan[0].starts_with("Limit") && scan[1].contains("TableReader") && scan[2].contains("Limit") && scan[3].contains("TableRangeScan"), "{scan:?}");
-    let update = explain_brief(&mut tk, "UPDATE ycsb_scan SET v = 'updated' WHERE id = 'user-0002'").iter().map(|row| row[0].clone()).collect::<Vec<_>>();
+    assert!(
+        point[0][0] == "Point_Get" && point[0][3].contains("clustered index:PRIMARY(id)"),
+        "{point:?}"
+    );
+    let scan = explain_brief(
+        &mut tk,
+        "SELECT * FROM ycsb_scan WHERE id >= 'user-0002' LIMIT 1",
+    )
+    .iter()
+    .map(|row| row[0].clone())
+    .collect::<Vec<_>>();
+    assert!(
+        scan[0].starts_with("Limit")
+            && scan[1].contains("TableReader")
+            && scan[2].contains("Limit")
+            && scan[3].contains("TableRangeScan"),
+        "{scan:?}"
+    );
+    let update = explain_brief(
+        &mut tk,
+        "UPDATE ycsb_scan SET v = 'updated' WHERE id = 'user-0002'",
+    )
+    .iter()
+    .map(|row| row[0].clone())
+    .collect::<Vec<_>>();
     assert_eq!(update.len(), 2, "{update:?}");
-    assert!(update[0].starts_with("Update") && update[1].contains("Point_Get"), "{update:?}");
+    assert!(
+        update[0].starts_with("Update") && update[1].contains("Point_Get"),
+        "{update:?}"
+    );
 }
 
 /// Go plans Batch_Point_Get only for a bare IN over a full key; the reads
@@ -269,7 +416,13 @@ fn shared_planner_reads_the_bounded_clustered_handle_range() {
 fn batch_point_get_is_chosen_only_for_the_shapes_go_accepts() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 791);
-    exec_all(&mut tk, &["CREATE TABLE bd (id BIGINT PRIMARY KEY, code VARCHAR(8) UNIQUE, v BIGINT)", "INSERT INTO bd VALUES (1, 'a', 10)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE bd (id BIGINT PRIMARY KEY, code VARCHAR(8) UNIQUE, v BIGINT)",
+            "INSERT INTO bd VALUES (1, 'a', 10)",
+        ],
+    );
     for (sql, batch) in [
         ("SELECT v FROM bd WHERE id IN (1, 2)", true),
         ("SELECT v FROM bd WHERE code IN ('a', 'zz')", true),
@@ -278,17 +431,31 @@ fn batch_point_get_is_chosen_only_for_the_shapes_go_accepts() {
         ("SELECT v FROM bd WHERE id = 1", false),
     ] {
         let plan = plan_lines(&mut tk, sql);
-        assert_eq!(plan.iter().any(|line| line.contains("Batch_Point_Get")), batch, "{sql}: {plan:?}");
+        assert_eq!(
+            plan.iter().any(|line| line.contains("Batch_Point_Get")),
+            batch,
+            "{sql}: {plan:?}"
+        );
     }
-    assert_eq!(q(&mut tk, "SELECT v FROM bd WHERE code IN ('a', 'zz')"), [["10"]]);
+    assert_eq!(
+        q(&mut tk, "SELECT v FROM bd WHERE code IN ('a', 'zz')"),
+        [["10"]]
+    );
     for primary in ["PRIMARY KEY(id)", "PRIMARY KEY(id, v) CLUSTERED"] {
         exec_all(&mut tk, &[
             "DROP TABLE IF EXISTS bp",
             &format!("CREATE TABLE bp (id BIGINT, v BIGINT, {primary}) PARTITION BY HASH(id) PARTITIONS 4"),
             "INSERT INTO bp VALUES (1,10),(2,20),(3,30),(4,40)",
         ]);
-        let predicate = if primary == "PRIMARY KEY(id)" { "id IN (4,1,3,2,1,99)" } else { "(id,v) IN ((4,40),(1,10),(3,30),(2,20),(1,10),(99,990))" };
-        let mut got = q(&mut tk, &format!("SELECT id FROM bp WHERE {predicate}")).into_iter().map(|row| row[0].parse::<i64>().unwrap()).collect::<Vec<_>>();
+        let predicate = if primary == "PRIMARY KEY(id)" {
+            "id IN (4,1,3,2,1,99)"
+        } else {
+            "(id,v) IN ((4,40),(1,10),(3,30),(2,20),(1,10),(99,990))"
+        };
+        let mut got = q(&mut tk, &format!("SELECT id FROM bp WHERE {predicate}"))
+            .into_iter()
+            .map(|row| row[0].parse::<i64>().unwrap())
+            .collect::<Vec<_>>();
         got.sort_unstable();
         assert_eq!(got, [1, 2, 3, 4], "{primary}");
     }
@@ -300,22 +467,45 @@ fn batch_point_get_is_chosen_only_for_the_shapes_go_accepts() {
 fn a_point_plan_keys_by_the_constant_in_the_columns_domain() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 792);
-    exec_all(&mut tk, &[
-        "CREATE TABLE pk1 (pk BIGINT PRIMARY KEY, v BIGINT)",
-        "INSERT INTO pk1 VALUES (1, 10)",
-        "CREATE TABLE uq (id BIGINT PRIMARY KEY, u BIGINT UNIQUE)",
-        "INSERT INTO uq VALUES (7, 1)",
-    ]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE pk1 (pk BIGINT PRIMARY KEY, v BIGINT)",
+            "INSERT INTO pk1 VALUES (1, 10)",
+            "CREATE TABLE uq (id BIGINT PRIMARY KEY, u BIGINT UNIQUE)",
+            "INSERT INTO uq VALUES (7, 1)",
+        ],
+    );
     for (predicate, found) in [
-        ("pk = 1.0", true), ("pk = 1.00", true), ("pk = 1e0", true), ("pk = '1'", true), ("pk = '1.0'", true),
-        ("pk IN (1.0, 2.0)", true), ("pk = 1.5", false), ("pk = 0.5", false), ("pk = '1.5'", false),
-        ("pk IN (1.5, 2.5)", false), ("pk <> 1.0", false), ("pk <> 1.5", true), ("pk < 1.5", true),
-        ("pk <= 1.0", true), ("pk > 0.5", true), ("pk >= 1.0", true), ("pk BETWEEN 0.5 AND 1.5", true),
+        ("pk = 1.0", true),
+        ("pk = 1.00", true),
+        ("pk = 1e0", true),
+        ("pk = '1'", true),
+        ("pk = '1.0'", true),
+        ("pk IN (1.0, 2.0)", true),
+        ("pk = 1.5", false),
+        ("pk = 0.5", false),
+        ("pk = '1.5'", false),
+        ("pk IN (1.5, 2.5)", false),
+        ("pk <> 1.0", false),
+        ("pk <> 1.5", true),
+        ("pk < 1.5", true),
+        ("pk <= 1.0", true),
+        ("pk > 0.5", true),
+        ("pk >= 1.0", true),
+        ("pk BETWEEN 0.5 AND 1.5", true),
     ] {
-        assert_eq!(!q(&mut tk, &format!("SELECT pk FROM pk1 WHERE {predicate}")).is_empty(), found, "{predicate}");
+        assert_eq!(
+            !q(&mut tk, &format!("SELECT pk FROM pk1 WHERE {predicate}")).is_empty(),
+            found,
+            "{predicate}"
+        );
     }
     assert_eq!(q(&mut tk, "SELECT id FROM uq WHERE u = 1.0"), [["7"]]);
-    assert_eq!(q(&mut tk, "SELECT id FROM uq WHERE u IN (1.0, 2.0)"), [["7"]]);
+    assert_eq!(
+        q(&mut tk, "SELECT id FROM uq WHERE u IN (1.0, 2.0)"),
+        [["7"]]
+    );
     assert!(q(&mut tk, "SELECT id FROM uq WHERE u = 1.5").is_empty());
 }
 
@@ -323,9 +513,21 @@ fn a_point_plan_keys_by_the_constant_in_the_columns_domain() {
 fn fast_point_get_replaces_selection_and_projection_like_go() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 793);
-    exec_all(&mut tk, &["CREATE TABLE fast_point (id INT PRIMARY KEY, c CHAR(8) NOT NULL)", "INSERT INTO fast_point VALUES (1, 'one')"]);
-    assert_eq!(plan_lines(&mut tk, "SELECT c FROM fast_point WHERE id = 1"), ["Point_Get\t1.00\troot\ttable:fast_point\thandle:1"]);
-    assert_eq!(q(&mut tk, "SELECT c FROM fast_point WHERE id = 1"), [["one"]]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE fast_point (id INT PRIMARY KEY, c CHAR(8) NOT NULL)",
+            "INSERT INTO fast_point VALUES (1, 'one')",
+        ],
+    );
+    assert_eq!(
+        plan_lines(&mut tk, "SELECT c FROM fast_point WHERE id = 1"),
+        ["Point_Get\t1.00\troot\ttable:fast_point\thandle:1"]
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT c FROM fast_point WHERE id = 1"),
+        [["one"]]
+    );
 }
 
 #[test]
@@ -337,13 +539,48 @@ fn fast_point_writes_remove_only_the_consumed_selection_like_go() {
     }
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 794);
-    exec_all(&mut tk, &["CREATE TABLE fast_write (id INT PRIMARY KEY, c CHAR(8) NOT NULL)", "INSERT INTO fast_write VALUES (1, 'one')"]);
-    assert_eq!(plan_lines(&mut tk, "UPDATE fast_write SET c = 'two' WHERE id = 1"), ["Update\tN/A\troot\t\tN/A", "└─Point_Get\t1.00\troot\ttable:fast_write\thandle:1"]);
-    assert!(plan_lines(&mut tk, "UPDATE fast_write SET c = 'bad' WHERE id = 1 AND c = 'missing'").iter().any(|line| line.contains("Selection")));
-    assert_eq!(affected(&mut tk, "UPDATE fast_write SET c = 'bad' WHERE id = 1 AND c = 'missing'"), 0);
-    assert_eq!(affected(&mut tk, "UPDATE fast_write SET c = 'two' WHERE id = 1"), 1);
-    assert_eq!(q(&mut tk, "SELECT c FROM fast_write WHERE id = 1"), [["two"]]);
-    assert_eq!(plan_lines(&mut tk, "DELETE FROM fast_write WHERE id = 1"), ["Delete\tN/A\troot\t\tN/A", "└─Point_Get\t1.00\troot\ttable:fast_write\thandle:1"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE fast_write (id INT PRIMARY KEY, c CHAR(8) NOT NULL)",
+            "INSERT INTO fast_write VALUES (1, 'one')",
+        ],
+    );
+    assert_eq!(
+        plan_lines(&mut tk, "UPDATE fast_write SET c = 'two' WHERE id = 1"),
+        [
+            "Update\tN/A\troot\t\tN/A",
+            "└─Point_Get\t1.00\troot\ttable:fast_write\thandle:1"
+        ]
+    );
+    assert!(plan_lines(
+        &mut tk,
+        "UPDATE fast_write SET c = 'bad' WHERE id = 1 AND c = 'missing'"
+    )
+    .iter()
+    .any(|line| line.contains("Selection")));
+    assert_eq!(
+        affected(
+            &mut tk,
+            "UPDATE fast_write SET c = 'bad' WHERE id = 1 AND c = 'missing'"
+        ),
+        0
+    );
+    assert_eq!(
+        affected(&mut tk, "UPDATE fast_write SET c = 'two' WHERE id = 1"),
+        1
+    );
+    assert_eq!(
+        q(&mut tk, "SELECT c FROM fast_write WHERE id = 1"),
+        [["two"]]
+    );
+    assert_eq!(
+        plan_lines(&mut tk, "DELETE FROM fast_write WHERE id = 1"),
+        [
+            "Delete\tN/A\troot\t\tN/A",
+            "└─Point_Get\t1.00\troot\ttable:fast_write\thandle:1"
+        ]
+    );
     assert_eq!(affected(&mut tk, "DELETE FROM fast_write WHERE id = 1"), 1);
     assert!(q(&mut tk, "SELECT c FROM fast_write WHERE id = 1").is_empty());
 }
@@ -360,8 +597,14 @@ fn residual_selection_uses_logical_rows_over_access_rows() {
         "ANALYZE TABLE customer",
     ]);
     let plan = explain_brief(&mut tk, "SELECT c_balance, c_first, c_middle, c_id FROM customer IGNORE INDEX(idx_customer) WHERE c_w_id=1 AND c_d_id=1 AND c_last='Able' ORDER BY c_first");
-    let selection = plan.iter().find(|row| row[0].contains("Selection")).unwrap_or_else(|| panic!("{plan:#?}"));
-    let scan = plan.iter().find(|row| row[0].contains("TableRangeScan")).unwrap_or_else(|| panic!("{plan:#?}"));
+    let selection = plan
+        .iter()
+        .find(|row| row[0].contains("Selection"))
+        .unwrap_or_else(|| panic!("{plan:#?}"));
+    let scan = plan
+        .iter()
+        .find(|row| row[0].contains("TableRangeScan"))
+        .unwrap_or_else(|| panic!("{plan:#?}"));
     assert_ne!(selection[1], scan[1], "{plan:#?}");
 }
 
@@ -369,21 +612,35 @@ fn residual_selection_uses_logical_rows_over_access_rows() {
 fn prepared_point_plan_answers_an_out_of_range_handle_without_reading() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 796);
-    exec_all(&mut tk, &[
-        "CREATE TABLE prepared_overflow (id BIGINT PRIMARY KEY, v BIGINT)",
-        "INSERT INTO prepared_overflow VALUES (1, 10)",
-        "PREPARE st FROM 'SELECT v FROM prepared_overflow WHERE id = ?'",
-    ]);
-    assert!(execute(&mut tk, "st", &["'99999999999999999999999999'"]).0.is_empty());
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE prepared_overflow (id BIGINT PRIMARY KEY, v BIGINT)",
+            "INSERT INTO prepared_overflow VALUES (1, 10)",
+            "PREPARE st FROM 'SELECT v FROM prepared_overflow WHERE id = ?'",
+        ],
+    );
+    assert!(execute(&mut tk, "st", &["'99999999999999999999999999'"])
+        .0
+        .is_empty());
 }
 
 #[test]
 fn out_of_range_point_literal_plans_a_table_dual() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 797);
-    exec_all(&mut tk, &["CREATE TABLE plain_overflow (id BIGINT PRIMARY KEY, v BIGINT)", "INSERT INTO plain_overflow VALUES (1, 10)"]);
+    exec_all(
+        &mut tk,
+        &[
+            "CREATE TABLE plain_overflow (id BIGINT PRIMARY KEY, v BIGINT)",
+            "INSERT INTO plain_overflow VALUES (1, 10)",
+        ],
+    );
     let sql = "SELECT v FROM plain_overflow WHERE id = '99999999999999999999999999'";
     assert!(q(&mut tk, sql).is_empty());
     let plan = plan_lines(&mut tk, sql);
-    assert!(plan.iter().any(|line| line.contains("TableDual")), "{plan:?}");
+    assert!(
+        plan.iter().any(|line| line.contains("TableDual")),
+        "{plan:?}"
+    );
 }

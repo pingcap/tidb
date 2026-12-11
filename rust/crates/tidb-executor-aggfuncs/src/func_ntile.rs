@@ -46,7 +46,13 @@ pub struct Ntile {
 
 impl AggFunc for Ntile {
     fn alloc_partial_result(&self) -> (PartialResult, i64) {
-        let p = PartialResult4Ntile { cur_idx: 0, cur_group_idx: 1, remainder: 0, quotient: 0, num_rows: 0 };
+        let p = PartialResult4Ntile {
+            cur_idx: 0,
+            cur_group_idx: 1,
+            remainder: 0,
+            quotient: 0,
+            num_rows: 0,
+        };
         (Box::new(p), DEF_PARTIAL_RESULT_4_NTILE)
     }
 
@@ -57,7 +63,12 @@ impl AggFunc for Ntile {
         p.num_rows = 0;
     }
 
-    fn update_partial_result(&self, _sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4Ntile>(pr);
         p.num_rows += rows_in_group.len() as u64;
         // Update the quotient and remainder.
@@ -68,7 +79,12 @@ impl AggFunc for Ntile {
         Ok(0)
     }
 
-    fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final_result_2_chunk(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         let p = partial::<PartialResult4Ntile>(pr);
         // A zero divisor is a NULL argument: NULL.
         if self.n == 0 {

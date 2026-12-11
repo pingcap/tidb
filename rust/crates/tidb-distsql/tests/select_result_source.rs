@@ -14,21 +14,21 @@
 
 //! Connected source-derived tests for DistSQL select-response consumption.
 
-use tidb_distsql::select_response::SelectResult;
 use std::collections::BTreeMap;
+use tidb_distsql::select_response::SelectResult;
 
 use prost::Message;
 use tidb_chunk::chunk::Chunk as DecodedChunk;
 use tidb_chunk::codec::Codec as ChunkCodec;
 use tidb_codec::{VALUE_COMPACT_BYTES_FLAG, VALUE_VARINT_FLAG};
-use tidb_datatype::{BinaryJSON, Datum, FieldType, FieldTypeCode, VectorFloat32};
-use tidb_distsql::select_with_runtime_stats;
+use tidb_context::WarningClass;
+use tidb_context::WarningCollector;
 use tidb_copr::response_channel::ResponseChannel;
 use tidb_copr::response_channel::ResponseChannelError;
+use tidb_datatype::{BinaryJSON, Datum, FieldType, FieldTypeCode, VectorFloat32};
+use tidb_distsql::select_with_runtime_stats;
 use tidb_distsql::SelectInput;
 use tidb_kv::ResponseRuntimeStats;
-use tidb_context::WarningCollector;
-use tidb_context::WarningClass;
 use tidb_kv::StoreType;
 use tidb_proto::{
     Chunk, EncodeType, Error as TipbError, ExecutorExecutionSummary, IntermediateOutput,
@@ -556,7 +556,9 @@ fn default_response_appends_json_and_vector_rows_to_reused_chunks() {
         ..Default::default()
     };
     let mut iter = response_source([response]).into_select_iter(
-        fields.to_vec(), Vec::new(), WarningCollector::new(),
+        fields.to_vec(),
+        Vec::new(),
+        WarningCollector::new(),
     );
     let mut output = DecodedChunk::new(&fields, 1, 1);
     iter.fill_chunk_with_required_rows(1, &mut output).unwrap();
@@ -565,7 +567,10 @@ fn default_response_appends_json_and_vector_rows_to_reused_chunks() {
     output.reset();
     iter.fill_chunk_with_required_rows(1, &mut output).unwrap();
     assert_eq!(output.num_rows(), 1);
-    assert_eq!(output.get_row(0).get_datum_row(&fields), [Datum::Null, Datum::Null]);
+    assert_eq!(
+        output.get_row(0).get_datum_row(&fields),
+        [Datum::Null, Datum::Null]
+    );
 }
 
 #[test]
@@ -886,8 +891,8 @@ fn consumed_responses_only_record_present_runtime_samples_losslessly() {
                 callee_address: String::new(),
                 request_rpc_stats_present: false,
                 backoff_sleep_ns: vec![("Ignored".to_owned(), 20)],
-            ..ResponseRuntimeStats::default()
-        },
+                ..ResponseRuntimeStats::default()
+            },
         )
         .unwrap();
     source
@@ -902,8 +907,8 @@ fn consumed_responses_only_record_present_runtime_samples_losslessly() {
                 callee_address: String::new(),
                 request_rpc_stats_present: true,
                 backoff_sleep_ns: vec![("RegionMiss".to_owned(), 10)],
-            ..ResponseRuntimeStats::default()
-        },
+                ..ResponseRuntimeStats::default()
+            },
         )
         .unwrap();
     source
@@ -918,8 +923,8 @@ fn consumed_responses_only_record_present_runtime_samples_losslessly() {
                 callee_address: "callee".to_owned(),
                 request_rpc_stats_present: false,
                 backoff_sleep_ns: Vec::new(),
-            ..ResponseRuntimeStats::default()
-        },
+                ..ResponseRuntimeStats::default()
+            },
         )
         .unwrap();
     source.finish().unwrap();

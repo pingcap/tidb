@@ -27,10 +27,10 @@ use std::collections::HashMap;
 
 use tidb_ast::{PartitionDefinition, PartitionDefinitionClause, PartitionType, PartitionValue};
 use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_terror::MysqlError;
 use tidb_hack::GoCaseCompare;
+use tidb_terror::MysqlError;
 
-use crate::partition_routing::{PartitionKind, PartitionExpr, RangeBound, RangeColumnBound};
+use crate::partition_routing::{PartitionExpr, PartitionKind, RangeBound, RangeColumnBound};
 
 /// Go's `partitionMaxValue`, stored as that literal word and matched back
 /// with `strings.EqualFold`.
@@ -55,11 +55,11 @@ fn partition_metadata_context() -> tidb_metabuild::Context {
     // over that evaluation context; every other metabuild option keeps its
     // `NewContext` default.
     let eval = crate::partition_routing::partition_expr_build_ctx();
-    tidb_metabuild::Context::new([tidb_metabuild::with_expr_ctx(
-        std::sync::Arc::new(tidb_exprstatic::ExprContext::new([
-            tidb_exprstatic::with_eval_ctx(std::sync::Arc::new(eval)),
-        ])),
-    )])
+    tidb_metabuild::Context::new([tidb_metabuild::with_expr_ctx(std::sync::Arc::new(
+        tidb_exprstatic::ExprContext::new([tidb_exprstatic::with_eval_ctx(std::sync::Arc::new(
+            eval,
+        ))]),
+    ))])
 }
 
 /// Go `dataForRangePruning` (`table/tables/partition.go`): how the LOADER
@@ -105,9 +105,7 @@ fn stored_clause(
         .collect();
     let parse = |text: &String| {
         tidb_model::generated_expr::parse_expression(text).map_err(|error| {
-            tidb_terror::MysqlError::from_terror(&tidb_util::misc::syntax_error(
-                error.message,
-            ))
+            tidb_terror::MysqlError::from_terror(&tidb_util::misc::syntax_error(error.message))
         })
     };
     if !less_than.is_empty() {
@@ -227,8 +225,7 @@ pub fn partition_spec_from_metadata(
             for column in columns {
                 if !names.iter().any(|candidate| candidate.go_lower_eq(column)) {
                     return Err(tidb_terror::MysqlError::from_terror(
-                        &tidb_dbterror::ERR_FIELD_NOT_FOUND_PART
-                            .gen_with_stack_by_args(&[]),
+                        &tidb_dbterror::ERR_FIELD_NOT_FOUND_PART.gen_with_stack_by_args(&[]),
                     ));
                 }
             }
@@ -303,8 +300,7 @@ pub fn partition_spec_from_metadata(
                     // `ForRangePruning`, but that one only steers pruning --
                     // Go routes a row through the built `UpperBounds`
                     // comparisons, which use the expression's real type.
-                    let unsigned =
-                        crate::partition_fold::is_part_expr_unsigned(&built);
+                    let unsigned = crate::partition_fold::is_part_expr_unsigned(&built);
                     let less_than = match stored {
                         Some(less_than) => less_than,
                         None => load_range_bounds(&ast_definitions()?, ctx)?,
@@ -358,7 +354,6 @@ pub fn partition_spec_from_metadata(
     }
 }
 
-
 /// Go `generateHashPartitionExpr`'s build of the stored `PartitionInfo.Expr`
 /// against the table's own columns: parsed and built, never re-judged (the
 /// whitelist and the no-column rule are `checkPartitionFuncValid`'s, which
@@ -384,15 +379,16 @@ fn build_stored_expression(
             ]),
         )
     };
-    let built = tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver).map_err(|_| {
-        match resolver.missing_name() {
-            // Go's `extractColumns` quotes the folded name.
-            Some(name) => unknown_column(&name),
-            None => tidb_terror::MysqlError::unknown(
-                "this partition expression is not supported yet".to_owned(),
-            ),
-        }
-    })?;
+    let built =
+        tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver).map_err(|_| {
+            match resolver.missing_name() {
+                // Go's `extractColumns` quotes the folded name.
+                Some(name) => unknown_column(&name),
+                None => tidb_terror::MysqlError::unknown(
+                    "this partition expression is not supported yet".to_owned(),
+                ),
+            }
+        })?;
     // A rewrite can succeed while a branch failed to resolve only if the
     // resolver was never consulted, so the missing name is still the
     // authority on 1054.
@@ -446,9 +442,8 @@ fn load_range_bounds(
             ),
             PartitionValue::Default | PartitionValue::Tuple(_) => {
                 return Err(tidb_terror::MysqlError::from_terror(
-                    &tidb_dbterror::ERR_VALUES_IS_NOT_INT_TYPE.gen_with_stack_by_args(
-                        &[(definition.name.clone()).to_string().into()],
-                    ),
+                    &tidb_dbterror::ERR_VALUES_IS_NOT_INT_TYPE
+                        .gen_with_stack_by_args(&[(definition.name.clone()).to_string().into()]),
                 ))
             }
         });
@@ -509,12 +504,10 @@ fn load_range_columns_bounds(
     for definition in definitions {
         let PartitionDefinitionClause::LessThan(values) = &definition.clause else {
             return match &definition.clause {
-                PartitionDefinitionClause::In(_) => {
-                    Err(tidb_terror::MysqlError::from_terror(
-                        &tidb_ast::ast_errors::ERR_PARTITION_WRONG_VALUES
-                            .gen_with_stack_by_args(&["LIST".into(), "IN".into()]),
-                    ))
-                }
+                PartitionDefinitionClause::In(_) => Err(tidb_terror::MysqlError::from_terror(
+                    &tidb_ast::ast_errors::ERR_PARTITION_WRONG_VALUES
+                        .gen_with_stack_by_args(&["LIST".into(), "IN".into()]),
+                )),
                 _ => Err(tidb_terror::MysqlError::from_terror(
                     &tidb_ast::ast_errors::ERR_PARTITIONS_MUST_BE_DEFINED
                         .gen_with_stack_by_args(&["RANGE".into()]),
@@ -538,8 +531,7 @@ fn load_range_columns_bounds(
                 }
                 PartitionValue::Default | PartitionValue::Tuple(_) => {
                     Err(tidb_terror::MysqlError::from_terror(
-                        &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE
-                            .gen_with_stack_by_args(&[]),
+                        &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[]),
                     ))
                 }
             })
@@ -604,8 +596,7 @@ fn load_list_columns_values(
                     )
                     .map_err(|_| {
                         tidb_terror::MysqlError::from_terror(
-                            &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE
-                                .gen_with_stack_by_args(&[]),
+                            &tidb_dbterror::ERR_WRONG_TYPE_COLUMN_VALUE.gen_with_stack_by_args(&[]),
                         )
                     })?;
                     keys.insert(key, ordinal);

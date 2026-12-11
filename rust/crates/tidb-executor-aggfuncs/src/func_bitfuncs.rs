@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/executor/aggfuncs/func_bitfuncs.go`: `BIT_OR`, `BIT_XOR` and
 //! `BIT_AND` over the argument's `uint64` bit pattern.
 
@@ -42,35 +41,61 @@ pub struct BaseBitAggFunc {
 
 impl BaseBitAggFunc {
     /// Go `EvalInt`: the argument's bit pattern, `None` for NULL.
-    fn eval_int(&self, sctx: &AggFuncUpdateContext, row: Row<'_>) -> Result<Option<u64>, ExecError> {
-        Ok(match self.base.args[0].eval(sctx, row).map_err(ExecError::Eval)? {
-            Datum::Null => None,
-            Datum::Int(value) => Some(value as u64),
-            Datum::UInt(value) => Some(value),
-            _ => return Err(ExecError::internal("a bit function read a non-integer argument")),
-        })
+    fn eval_int(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        row: Row<'_>,
+    ) -> Result<Option<u64>, ExecError> {
+        Ok(
+            match self.base.args[0].eval(sctx, row).map_err(ExecError::Eval)? {
+                Datum::Null => None,
+                Datum::Int(value) => Some(value as u64),
+                Datum::UInt(value) => Some(value),
+                _ => {
+                    return Err(ExecError::internal(
+                        "a bit function read a non-integer argument",
+                    ))
+                }
+            },
+        )
     }
 
     fn append_final_result_2_chunk(&self, pr: &mut PartialResult, chk: &mut Chunk) {
         chk.append_uint64(self.base.ordinal, *partial::<PartialResult4BitFunc>(pr));
     }
 
-    fn serialize_partial_result(&self, partial_result: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+    fn serialize_partial_result(
+        &self,
+        partial_result: &mut PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
         let pr = *partial::<PartialResult4BitFunc>(partial_result);
         let res_buf = spill_helper.serialize_partial_result_4_bit_func(pr);
         chk.append_bytes(self.base.ordinal, res_buf);
     }
 
-    fn deserialize_partial_result(&self, src: &Chunk, alloc: impl Fn() -> (PartialResult, i64)) -> (Vec<PartialResult>, i64) {
+    fn deserialize_partial_result(
+        &self,
+        src: &Chunk,
+        alloc: impl Fn() -> (PartialResult, i64),
+    ) -> (Vec<PartialResult>, i64) {
         deserialize_partial_result_common(src, self.base.ordinal, |helper| {
             let (mut pr, mem_delta) = alloc();
-            *partial::<PartialResult4BitFunc>(&mut pr) = helper.deserialize_partial_result_4_bit_func()?;
+            *partial::<PartialResult4BitFunc>(&mut pr) =
+                helper.deserialize_partial_result_4_bit_func()?;
             Some((pr, mem_delta))
         })
     }
 
     /// Folds every non-NULL row of the group into `p` with `op`.
-    fn update(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult, op: impl Fn(u64, u64) -> u64) -> Result<i64, ExecError> {
+    fn update(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+        op: impl Fn(u64, u64) -> u64,
+    ) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4BitFunc>(pr);
         if let Some(index) = self.base.integer_column_index() {
             for rows in rows_in_group.chunk_by(|a, b| {
@@ -86,7 +111,12 @@ impl BaseBitAggFunc {
         Ok(0)
     }
 
-    fn fold_packed_column(rows: &[Row<'_>], index: usize, p: &mut u64, op: impl Fn(u64, u64) -> u64) -> bool {
+    fn fold_packed_column(
+        rows: &[Row<'_>],
+        index: usize,
+        p: &mut u64,
+        op: impl Fn(u64, u64) -> u64,
+    ) -> bool {
         let Some(chunk) = rows[0].chunk().filter(|chunk| index < chunk.num_cols()) else {
             return false;
         };
@@ -107,7 +137,13 @@ impl BaseBitAggFunc {
         true
     }
 
-    fn update_rows(&self, sctx: &AggFuncUpdateContext, rows: &[Row<'_>], p: &mut u64, op: impl Fn(u64, u64) -> u64) -> Result<(), ExecError> {
+    fn update_rows(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows: &[Row<'_>],
+        p: &mut u64,
+        op: impl Fn(u64, u64) -> u64,
+    ) -> Result<(), ExecError> {
         for row in rows {
             if let Some(input_value) = self.eval_int(sctx, *row)? {
                 *p = op(*p, input_value);
@@ -180,8 +216,19 @@ bit_func!(BitXorUint64, init: 0, op: |a, b| a ^ b);
 bit_func!(BitAndUint64, init: u64::MAX, op: |a, b| a & b);
 
 impl SlidingWindowAggFunc for BitXorUint64 {
-    fn slide<'a>(&self, sctx: &AggFuncUpdateContext, get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>, last_start: u64, last_end: u64, shift_start: u64, shift_end: u64, pr: &mut PartialResult) -> Result<(), ExecError> {
-        let rows = (0..shift_start).map(|i| last_start.wrapping_add(i)).chain((0..shift_end).map(|i| last_end.wrapping_add(i)));
+    fn slide<'a>(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>,
+        last_start: u64,
+        last_end: u64,
+        shift_start: u64,
+        shift_end: u64,
+        pr: &mut PartialResult,
+    ) -> Result<(), ExecError> {
+        let rows = (0..shift_start)
+            .map(|i| last_start.wrapping_add(i))
+            .chain((0..shift_end).map(|i| last_end.wrapping_add(i)));
         let p = partial::<PartialResult4BitFunc>(pr);
         let column = self.0.base.integer_column_index();
         for row in rows {

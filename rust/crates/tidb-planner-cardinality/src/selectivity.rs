@@ -24,21 +24,21 @@
 //! does, through the access-path generator's own `CollectFilters4MVIndex` and
 //! `BuildPartialPaths4MVIndex` halves.
 
-use tidb_planner_property::stats_info::HistCollExt as _;
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::{Expression, ScalarFunction};
+use tidb_planner_property::stats_info::HistCollExt as _;
 
-use super::pseudo::{PSEUDO_EQUAL_RATE, hist_coll_pseudo_selectivity};
+use super::pseudo::{hist_coll_pseudo_selectivity, PSEUDO_EQUAL_RATE};
 use super::row_count_estimator::{
-    ColumnRange, EstimationError, EstimatorOptions, get_index_row_count,
-    get_row_count_by_column_ranges,
+    get_index_row_count, get_row_count_by_column_ranges, ColumnRange, EstimationError,
+    EstimatorOptions,
 };
-use tidb_ranger::Range;
-use tidb_ranger::points::{ExpressionEvaluator, PointBuilderError};
-use crate::selectivity_greedy::{StatsNode, StatsNodeType, get_usable_sets_by_greedy};
-use tidb_planner_property::stats_info::HistColl;
 use crate::row_count_estimator::IndexEstimationPins;
+use crate::selectivity_greedy::{get_usable_sets_by_greedy, StatsNode, StatsNodeType};
+use tidb_planner_property::stats_info::HistColl;
+use tidb_ranger::points::{ExpressionEvaluator, PointBuilderError};
+use tidb_ranger::Range;
 
 /// The `PlanContext` state `Selectivity` reads.
 pub struct SelectivityContext<'a> {
@@ -184,7 +184,9 @@ pub fn selectivity(
     let realtime = realtime as f64;
     if exprs.len() > 63 || coll.has_no_column_or_index() {
         let ret = hist_coll_pseudo_selectivity(coll, exprs, ctx.options.selectivity_factor);
-        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_SELECTIVITY_FACTOR);
+        tidb_variable::relevant_opt::record_relevant_opt_var(
+            tidb_vardef::tidb_vars::TIDB_OPT_SELECTIVITY_FACTOR,
+        );
         return Ok(ret);
     }
 
@@ -312,7 +314,11 @@ pub fn selectivity(
         // in column statistics."
         let rebuild_common_handle =
             filled_path.is_some_and(|path| path.is_common_handle_path && path.idx_cols.is_empty());
-        let filled_path = if rebuild_common_handle { None } else { filled_path };
+        let filled_path = if rebuild_common_handle {
+            None
+        } else {
+            filled_path
+        };
         let mut index_columns = match filled_path {
             Some(path) => find_prefix_of_index_by_col(&extracted, path.idx_cols),
             None => find_prefix_of_index(&extracted, coll.index_columns(index_id)),
@@ -356,7 +362,10 @@ pub fn selectivity(
         // at full length: these lengths only shape the ranges built for
         // estimation, which compare against the handle columns' untruncated
         // statistics. A filled path's ranges come from the path instead.
-        lengths.resize(index_columns.len().max(lengths.len()), tidb_ranger::checker::UNSPECIFIED_LENGTH);
+        lengths.resize(
+            index_columns.len().max(lengths.len()),
+            tidb_ranger::checker::UNSPECIFIED_LENGTH,
+        );
         // Go `getMaskAndRanges`: a filled access path's own ranges and
         // conditions (`cachedPath`), or ranges built here.
         let detached;
@@ -572,7 +581,10 @@ pub fn selectivity(
 
     // Cover the remaining string matches by evaluating them over TopN.
     if ctx.options.enable_eval_top_n_estimation_for_str_match() {
-        for list in [&mut not_covered_str_match, &mut not_covered_negate_str_match] {
+        for list in [
+            &mut not_covered_str_match,
+            &mut not_covered_negate_str_match,
+        ] {
             list.retain(|(offset, condition)| {
                 match get_selectivity_by_filter(ctx, coll, condition) {
                     Ok(Some(filter_selectivity)) => {
@@ -594,13 +606,17 @@ pub fn selectivity(
             min_selectivity = min_selectivity.min(ctx.options.selectivity_factor);
         }
         for (_, condition) in &not_covered_str_match {
-            min_selectivity = min_selectivity.min(str_match_default_selectivity(ctx, condition, false));
+            min_selectivity =
+                min_selectivity.min(str_match_default_selectivity(ctx, condition, false));
         }
         for (_, condition) in &not_covered_negate_str_match {
-            min_selectivity = min_selectivity.min(str_match_default_selectivity(ctx, condition, true));
+            min_selectivity =
+                min_selectivity.min(str_match_default_selectivity(ctx, condition, true));
         }
         ret *= min_selectivity;
-        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_SELECTIVITY_FACTOR);
+        tidb_variable::relevant_opt::record_relevant_opt_var(
+            tidb_vardef::tidb_vars::TIDB_OPT_SELECTIVITY_FACTOR,
+        );
     }
 
     // Don't allow the result to be less than one row.
@@ -625,7 +641,8 @@ fn is_col_eq_cor_col(expr: &Expression) -> Option<&Column> {
 /// Go `colStats.IsHandle`: the table's single integer handle (`PKIsHandle`
 /// and the column's `PriKeyFlag`, as the loader and `PseudoTable` set it).
 pub(crate) fn column_is_handle(coll: &HistColl, column: &Column) -> bool {
-    coll.column(column.unique_id).is_some_and(|stats| stats.is_handle)
+    coll.column(column.unique_id)
+        .is_some_and(|stats| stats.is_handle)
 }
 
 /// Go `getMaskAndRanges(..., ranger.ColumnRangeType, ...)`.
@@ -718,7 +735,9 @@ fn mask_and_selectivity_for_mv_index(
     if cols.is_empty() {
         return None;
     }
-    let access_conds = ctx.mv_index.collect_access_filters(ctx.evaluate, exprs, cols, column_lengths);
+    let access_conds =
+        ctx.mv_index
+            .collect_access_filters(ctx.evaluate, exprs, cols, column_lengths);
     let (filter_sets, is_intersection) = ctx
         .mv_index
         .partial_access_filters(ctx.evaluate, &access_conds, cols)
@@ -736,12 +755,16 @@ fn mask_and_selectivity_for_mv_index(
             return None;
         }
         ctx.record_used_item(index_id, true);
-        let count =
-            get_row_count_by_index_ranges(coll, index_id, &detached.ranges, cols, ctx.options, &|column_id| {
-                ctx.record_used_item(column_id, false)
-            })
-                .ok()?
-                .est;
+        let count = get_row_count_by_index_ranges(
+            coll,
+            index_id,
+            &detached.ranges,
+            cols,
+            ctx.options,
+            &|column_id| ctx.record_used_item(column_id, false),
+        )
+        .ok()?
+        .est;
         let selectivity = (count / realtime).clamp(0.0, 1.0);
         total = if is_intersection {
             total * selectivity
@@ -849,7 +872,14 @@ pub fn get_row_count_by_index_ranges(
             record_column(column.id);
         }
     };
-    get_index_row_count(&stats, &virtual_columns, &recursive, ranges, options, &record_position)
+    get_index_row_count(
+        &stats,
+        &virtual_columns,
+        &recursive,
+        ranges,
+        options,
+        &record_position,
+    )
 }
 
 /// Go `AdjustRowCountForAppendedHandleColumns` (`row_count_index.go`, Go
@@ -870,11 +900,16 @@ pub fn adjust_row_count_for_appended_handle_columns(
     options: &EstimatorOptions,
 ) -> tidb_stats::RowEstimate {
     let realtime_count = coll.realtime_count() as f64;
-    if realtime_count <= 0.0 || ranges.is_empty() || idx_cols_with_handle.len() <= declared_col_cnt {
+    if realtime_count <= 0.0 || ranges.is_empty() || idx_cols_with_handle.len() <= declared_col_cnt
+    {
         return prefix_count;
     }
     let mut sels = Vec::with_capacity(idx_cols_with_handle.len() - declared_col_cnt);
-    for (dim, col) in idx_cols_with_handle.iter().enumerate().skip(declared_col_cnt) {
+    for (dim, col) in idx_cols_with_handle
+        .iter()
+        .enumerate()
+        .skip(declared_col_cnt)
+    {
         // Go `ColumnStatsIsInvalid(coll.GetCol(col.UniqueID), ...)`.
         let Some(column_stats) = coll.histogram_for_estimation(col.unique_id) else {
             continue;
@@ -911,14 +946,26 @@ pub fn adjust_row_count_for_appended_handle_columns(
         let column_ranges = merged
             .iter()
             .map(|range| {
-                ColumnRange::new(range.low_val[0].clone(), range.high_val[0].clone(), range.low_exclude, range.high_exclude)
+                ColumnRange::new(
+                    range.low_val[0].clone(),
+                    range.high_val[0].clone(),
+                    range.low_exclude,
+                    range.high_exclude,
+                )
             })
             .collect::<Vec<_>>();
         // Go reads the collator each range carries for the dimension.
-        let Some(collation) = ranges[0].collators.get(dim).cloned().or_else(|| col.ret_type.as_ref().map(|ft| ft.collation())) else {
+        let Some(collation) = ranges[0]
+            .collators
+            .get(dim)
+            .cloned()
+            .or_else(|| col.ret_type.as_ref().map(|ft| ft.collation()))
+        else {
             continue;
         };
-        let is_handle = coll.column(col.unique_id).is_some_and(|stats| stats.is_handle);
+        let is_handle = coll
+            .column(col.unique_id)
+            .is_some_and(|stats| stats.is_handle);
         let stats = crate::read(&column_stats);
         let Ok(count) = get_row_count_by_column_ranges(
             Some(&stats),
@@ -1021,7 +1068,9 @@ pub fn get_selectivity_by_filter(
     if stats.stats_ver != 2 {
         return Ok(None);
     }
-    let topn_total = stats.topn.map_or(0, tidb_stats::cmsketch::TopN::total_count) as f64;
+    let topn_total = stats
+        .topn
+        .map_or(0, tidb_stats::cmsketch::TopN::total_count) as f64;
     let hist_total = stats.histogram.not_null_count();
     let null_count = stats.histogram.null_count;
     let total = topn_total + hist_total + null_count as f64;
@@ -1154,15 +1203,21 @@ fn new_sort_key_like_matcher(
         return None;
     }
     let (pattern, escape) = const_like_pattern(ctx, function)?;
-    let mut sort_key_pattern = tidb_datatype::sort_key_pattern::new_sort_key_pattern(column_collation)?;
+    let mut sort_key_pattern =
+        tidb_datatype::sort_key_pattern::new_sort_key_pattern(column_collation)?;
     sort_key_pattern.compile(&pattern, escape);
-    Some(SortKeyLikeMatcher { pattern: sort_key_pattern, negate })
+    Some(SortKeyLikeMatcher {
+        pattern: sort_key_pattern,
+        negate,
+    })
 }
 
 /// Go `constLikePattern`: the pattern and escape character of a LIKE or
 /// ILIKE whose pattern and escape arguments are non-NULL constants.
 fn const_like_pattern(ctx: &SelectivityContext<'_>, like: &ScalarFunction) -> Option<(String, u8)> {
-    let [_, pattern_arg @ Expression::Constant(_), escape_arg @ Expression::Constant(_)] = like.args.as_slice() else {
+    let [_, pattern_arg @ Expression::Constant(_), escape_arg @ Expression::Constant(_)] =
+        like.args.as_slice()
+    else {
         return None;
     };
     let pattern = ctx.evaluate.eval(pattern_arg).ok()?;
@@ -1174,7 +1229,10 @@ fn const_like_pattern(ctx: &SelectivityContext<'_>, like: &ScalarFunction) -> Op
         return None;
     }
     let escape = escape.to_i64().ok()?.value;
-    Some((String::from_utf8_lossy(pattern.go_bytes()).into_owned(), escape as u8))
+    Some((
+        String::from_utf8_lossy(pattern.go_bytes()).into_owned(),
+        escape as u8,
+    ))
 }
 
 /// Go `likeExtraCharSelectivity`: applied for every literal character after
@@ -1220,7 +1278,11 @@ fn like_pattern_selectivity(pattern: &str, escape: u8) -> f64 {
 /// or `NOT(condition)` when `negate`. With TopN-assisted estimation enabled,
 /// a LIKE with a constant pattern is guessed from the pattern; everything
 /// else gets the session default.
-fn str_match_default_selectivity(ctx: &SelectivityContext<'_>, condition: &Expression, negate: bool) -> f64 {
+fn str_match_default_selectivity(
+    ctx: &SelectivityContext<'_>,
+    condition: &Expression,
+    negate: bool,
+) -> f64 {
     if ctx.options.enable_eval_top_n_estimation_for_str_match() {
         let like = match condition {
             Expression::ScalarFunction(function) if negate => function
@@ -1233,7 +1295,11 @@ fn str_match_default_selectivity(ctx: &SelectivityContext<'_>, condition: &Expre
             if matches!(like.func_name.lowercase(), "like" | "ilike") {
                 if let Some((pattern, escape)) = const_like_pattern(ctx, like) {
                     let selectivity = like_pattern_selectivity(&pattern, escape);
-                    return if negate { 1.0 - selectivity } else { selectivity };
+                    return if negate {
+                        1.0 - selectivity
+                    } else {
+                        selectivity
+                    };
                 }
             }
         }
@@ -1293,7 +1359,10 @@ impl AvailableStatsGuard<'_> {
 /// Go `findAvailableStatsForCol(...)` returning the column's own statistics
 /// (`isIndex == false`), as `canEstimateFromBaseColumn` asks.
 pub(crate) fn find_available_column_stats(coll: &HistColl, unique_id: i64) -> bool {
-    matches!(find_available_stats_for_col(coll, unique_id), Some(AvailableStats::Column(_)))
+    matches!(
+        find_available_stats_for_col(coll, unique_id),
+        Some(AvailableStats::Column(_))
+    )
 }
 
 /// Go `findAvailableStatsForCol`: the column's own fully loaded statistics,
@@ -1311,7 +1380,12 @@ fn find_available_stats_for_col(coll: &HistColl, unique_id: i64) -> Option<Avail
         }
         let prefix = coll
             .index_info(index_id)
-            .and_then(|info| info.read().columns.get(0).map(|column| column.read().length))
+            .and_then(|info| {
+                info.read()
+                    .columns
+                    .get(0)
+                    .map(|column| column.read().length)
+            })
             .is_some_and(|length| length != tidb_ranger::checker::UNSPECIFIED_LENGTH);
         if prefix || coll.pseudo || !coll.index_is_full_load(index_id) {
             return None;
@@ -1354,8 +1428,8 @@ mod index_range_estimate_tests {
     use std::sync::Arc;
     use tidb_planner_property::stats_info::loaded_hist_coll_for_test;
 
+    use tidb_charset::Collation;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
-use tidb_charset::Collation;
     use tidb_expr::column::Column;
     use tidb_stats::{Bucket, Histogram, TopN};
 
@@ -1396,7 +1470,8 @@ use tidb_charset::Collation;
                     upper_bound: Datum::Bytes(
                         tidb_codec::encode_key(&[Datum::Int(first_high), Datum::Int(100)]).unwrap(),
                     ),
-                }].into(),
+                }]
+                .into(),
                 ..Histogram::default()
             },
             top_n: None,
@@ -1449,7 +1524,8 @@ use tidb_charset::Collation;
             7,
             &ranges,
             &columns,
-            &options, &|_| {},
+            &options,
+            &|_| {},
         )
         .unwrap();
         let with_nonleading = get_row_count_by_index_ranges(
@@ -1457,7 +1533,8 @@ use tidb_charset::Collation;
             7,
             &ranges,
             &columns,
-            &options, &|_| {},
+            &options,
+            &|_| {},
         )
         .unwrap();
         assert_eq!(with_nonleading.est, baseline.est);
@@ -1468,7 +1545,8 @@ use tidb_charset::Collation;
             7,
             &ranges,
             &columns,
-            &options, &|_| {},
+            &options,
+            &|_| {},
         )
         .unwrap();
         // Two contributing columns activate Go's index-NDV bound: 1000 / 100.
@@ -1508,8 +1586,13 @@ use tidb_charset::Collation;
             })),
             ..Default::default()
         });
-        let collection =
-            loaded_hist_coll_for_test(false, 20, 10, [], [(7, Arc::unwrap_or_clone(index), vec![1, 2])]);
+        let collection = loaded_hist_coll_for_test(
+            false,
+            20,
+            10,
+            [],
+            [(7, Arc::unwrap_or_clone(index), vec![1, 2])],
+        );
         let columns = [column(1), column(2)];
         let estimate = |low, high| {
             get_row_count_by_index_ranges(
@@ -1517,7 +1600,8 @@ use tidb_charset::Collation;
                 7,
                 &[range(vec![Datum::Int(low)], vec![Datum::Int(high)])],
                 &columns,
-                &EstimatorOptions::default(), &|_| {},
+                &EstimatorOptions::default(),
+                &|_| {},
             )
             .unwrap()
             .est
@@ -1543,7 +1627,8 @@ use tidb_charset::Collation;
                     ndv: 50,
                     lower_bound: Datum::Bytes(tidb_codec::encode_key(&[Datum::Int(1)]).unwrap()),
                     upper_bound: Datum::Bytes(tidb_codec::encode_key(&[Datum::Int(50)]).unwrap()),
-                }].into(),
+                }]
+                .into(),
                 ..Default::default()
             },
             top_n: None,
@@ -1562,8 +1647,13 @@ use tidb_charset::Collation;
             })),
             ..Default::default()
         });
-        let collection =
-            loaded_hist_coll_for_test(false, 80, 0, [], [(7, Arc::unwrap_or_clone(index), vec![1])]);
+        let collection = loaded_hist_coll_for_test(
+            false,
+            80,
+            0,
+            [],
+            [(7, Arc::unwrap_or_clone(index), vec![1])],
+        );
         let columns = [column(1)];
         let estimate = |low: Datum, high: Datum| {
             get_row_count_by_index_ranges(
@@ -1571,7 +1661,8 @@ use tidb_charset::Collation;
                 7,
                 &[range(vec![low], vec![high])],
                 &columns,
-                &EstimatorOptions::default(), &|_| {},
+                &EstimatorOptions::default(),
+                &|_| {},
             )
             .unwrap()
             .est

@@ -44,7 +44,9 @@ pub(crate) static GC_BARRIER_TTL: RwLock<Duration> = RwLock::new(Duration::from_
 pub(crate) static GC_BARRIER_TASK_TIMEOUT: RwLock<Duration> = RwLock::new(Duration::from_secs(15));
 
 fn read(duration: &RwLock<Duration>) -> Duration {
-    *duration.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+    *duration
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Go `querySnapshotTarget`.
@@ -71,7 +73,9 @@ pub(crate) struct GcBarrierDaemon {
 pub(crate) fn is_eligible_task(task: &TaskBase) -> bool {
     task.tp == tidb_dxf::IMPORT_INTO
         && !task.is_done()
-        && (task.step == tidb_dxf::STEP_INIT || task.step == tidb_dxf::STEP_PREPARED || task.step == tidb_dxf::IMPORT_STEP_QUERY)
+        && (task.step == tidb_dxf::STEP_INIT
+            || task.step == tidb_dxf::STEP_PREPARED
+            || task.step == tidb_dxf::IMPORT_STEP_QUERY)
 }
 
 /// Go `gcBarrierID`.
@@ -88,7 +92,12 @@ impl Daemon for GcBarrierDaemon {
 
 impl GcBarrierDaemon {
     pub(crate) fn new(param: DaemonParam) -> Self {
-        Self { param, ks_ids: Mutex::default(), task_snapshots: Mutex::default(), next_fetch_id: 0 }
+        Self {
+            param,
+            ks_ids: Mutex::default(),
+            task_snapshots: Mutex::default(),
+            next_fetch_id: 0,
+        }
     }
 
     fn warn(&self, message: &str, fields: &[Field]) {
@@ -97,11 +106,16 @@ impl GcBarrierDaemon {
 
     /// Go `runOnce`.
     pub(crate) fn run_once(&mut self, ctx: &Context) {
-        let Some(task_mgr) = self.param.task_manager.clone() else { return };
+        let Some(task_mgr) = self.param.task_manager.clone() else {
+            return;
+        };
         let tasks = match task_mgr.get_all_tasks(ctx) {
             Ok(tasks) => tasks,
             Err(err) => {
-                self.warn("get tasks for gc barrier daemon failed", &[error_field(err)]);
+                self.warn(
+                    "get tasks for gc barrier daemon failed",
+                    &[error_field(err)],
+                );
                 return;
             }
         };
@@ -110,7 +124,10 @@ impl GcBarrierDaemon {
         let mut known = Vec::with_capacity(tasks.len());
         let mut unknown = Vec::with_capacity(tasks.len());
         {
-            let mut snapshots = self.task_snapshots.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut snapshots = self
+                .task_snapshots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for basic in &tasks {
                 if !is_eligible_task(basic) {
                     continue;
@@ -138,10 +155,16 @@ impl GcBarrierDaemon {
     }
 
     /// Go `fetchSnapshots`.
-    fn fetch_snapshots(&mut self, ctx: &Context, mut unknown: Vec<i64>) -> Vec<QuerySnapshotTarget> {
+    fn fetch_snapshots(
+        &mut self,
+        ctx: &Context,
+        mut unknown: Vec<i64>,
+    ) -> Vec<QuerySnapshotTarget> {
         unknown.sort_unstable();
         if self.next_fetch_id != 0 {
-            let idx = unknown.binary_search(&self.next_fetch_id).unwrap_or_else(|idx| idx);
+            let idx = unknown
+                .binary_search(&self.next_fetch_id)
+                .unwrap_or_else(|idx| idx);
             if idx > 0 && idx < unknown.len() {
                 unknown.rotate_left(idx);
             }
@@ -151,31 +174,41 @@ impl GcBarrierDaemon {
         // severely degraded on takeover, deferred barrier expiry is expected.
         let (fetch_ctx, _cancel) = Context::with_timeout(ctx, read(&GC_BARRIER_INTERVAL));
         let next_id = AtomicI64::new(0);
-        let results = tidb_lightning_mydump::parallel_process(ctx, &unknown, GC_BARRIER_CONCURRENCY, |_, task_id| {
-            if fetch_ctx.err().is_some() {
-                let _ = next_id.compare_exchange(0, *task_id, Ordering::SeqCst, Ordering::SeqCst);
-                return Ok(QuerySnapshotTarget::default());
-            }
-            let (call_ctx, _cancel) = Context::with_timeout(&fetch_ctx, read(&GC_BARRIER_TASK_TIMEOUT));
-            match self.read_task_snapshot(&call_ctx, *task_id) {
-                Err(err) => {
-                    self.warn(
-                        "read query snapshot metadata failed",
-                        &[Field::new("task-id", Value::I64(*task_id)), error_field(err)],
-                    );
-                    Ok(QuerySnapshotTarget::default())
+        let results = tidb_lightning_mydump::parallel_process(
+            ctx,
+            &unknown,
+            GC_BARRIER_CONCURRENCY,
+            |_, task_id| {
+                if fetch_ctx.err().is_some() {
+                    let _ =
+                        next_id.compare_exchange(0, *task_id, Ordering::SeqCst, Ordering::SeqCst);
+                    return Ok(QuerySnapshotTarget::default());
                 }
-                Ok(target) => {
-                    if target.task_id != 0 {
-                        self.task_snapshots
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(*task_id, target.clone());
+                let (call_ctx, _cancel) =
+                    Context::with_timeout(&fetch_ctx, read(&GC_BARRIER_TASK_TIMEOUT));
+                match self.read_task_snapshot(&call_ctx, *task_id) {
+                    Err(err) => {
+                        self.warn(
+                            "read query snapshot metadata failed",
+                            &[
+                                Field::new("task-id", Value::I64(*task_id)),
+                                error_field(err),
+                            ],
+                        );
+                        Ok(QuerySnapshotTarget::default())
                     }
-                    Ok(target)
+                    Ok(target) => {
+                        if target.task_id != 0 {
+                            self.task_snapshots
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .insert(*task_id, target.clone());
+                        }
+                        Ok(target)
+                    }
                 }
-            }
-        });
+            },
+        );
         self.next_fetch_id = next_id.load(Ordering::SeqCst);
         if self.next_fetch_id != 0 {
             self.warn(
@@ -194,7 +227,10 @@ impl GcBarrierDaemon {
         if results.is_empty() || ctx.err().is_some() {
             return;
         }
-        let mut targets: Vec<QuerySnapshotTarget> = results.into_iter().filter(|target| target.read_ts != 0).collect();
+        let mut targets: Vec<QuerySnapshotTarget> = results
+            .into_iter()
+            .filter(|target| target.read_ts != 0)
+            .collect();
         if targets.is_empty() {
             return;
         }
@@ -208,10 +244,15 @@ impl GcBarrierDaemon {
                 _ => groups.push(vec![target]),
             }
         }
-        let _ = tidb_lightning_mydump::parallel_process(ctx, &groups, GC_BARRIER_CONCURRENCY, |ctx, group| {
-            self.renew_keyspace(ctx, group);
-            Ok(())
-        });
+        let _ = tidb_lightning_mydump::parallel_process(
+            ctx,
+            &groups,
+            GC_BARRIER_CONCURRENCY,
+            |ctx, group| {
+                self.renew_keyspace(ctx, group);
+                Ok(())
+            },
+        );
     }
 
     /// Go `renewKeyspace`: the group's smallest ReadTS that PD accepts holds
@@ -242,11 +283,21 @@ impl GcBarrierDaemon {
     }
 
     /// Go `readTaskSnapshot`.
-    fn read_task_snapshot(&self, ctx: &Context, task_id: i64) -> Result<QuerySnapshotTarget, String> {
-        let task_mgr = self.param.task_manager.as_ref().ok_or_else(|| "no task manager".to_owned())?;
+    fn read_task_snapshot(
+        &self,
+        ctx: &Context,
+        task_id: i64,
+    ) -> Result<QuerySnapshotTarget, String> {
+        let task_mgr = self
+            .param
+            .task_manager
+            .as_ref()
+            .ok_or_else(|| "no task manager".to_owned())?;
         let task = match task_mgr.get_task_by_id(ctx, task_id) {
             Ok(task) => task,
-            Err(err) if err.is(&tidb_dxf_storage::StorageError::TaskNotFound) => return Ok(QuerySnapshotTarget::default()),
+            Err(err) if err.is(&tidb_dxf_storage::StorageError::TaskNotFound) => {
+                return Ok(QuerySnapshotTarget::default())
+            }
             Err(err) => return Err(err.to_string()),
         };
         if !is_eligible_task(&task.base) {
@@ -256,12 +307,21 @@ impl GcBarrierDaemon {
         Ok(QuerySnapshotTarget {
             keyspace: task.base.keyspace.clone(),
             task_id: task.base.id,
-            read_ts: task_meta.plan.query_source.as_ref().map_or(0, |query| query.read_ts),
+            read_ts: task_meta
+                .plan
+                .query_source
+                .as_ref()
+                .map_or(0, |query| query.read_ts),
         })
     }
 
     /// Go `setGCBarrier`.
-    pub(crate) fn set_gc_barrier(&self, ctx: &Context, keyspace_name: &str, read_ts: u64) -> Result<(), String> {
+    pub(crate) fn set_gc_barrier(
+        &self,
+        ctx: &Context,
+        keyspace_name: &str,
+        read_ts: u64,
+    ) -> Result<(), String> {
         let store = self.param.store.as_ref();
         let Some(pd_cli) = store.and_then(|store| store.pd_client()) else {
             return Err("GC barrier requires a storage with PD".to_owned());
@@ -270,17 +330,31 @@ impl GcBarrierDaemon {
         let ks_id = if keyspace_name.is_empty() || keyspace_name == store.get_keyspace() {
             store.keyspace_id()
         } else {
-            let cached = self.ks_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(keyspace_name).copied();
+            let cached = self
+                .ks_ids
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(keyspace_name)
+                .copied();
             match cached {
                 Some(id) => id,
                 None => {
                     let id = pd_cli.load_keyspace_id(ctx, keyspace_name)?;
-                    self.ks_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(keyspace_name.to_owned(), id);
+                    self.ks_ids
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(keyspace_name.to_owned(), id);
                     id
                 }
             }
         };
-        pd_cli.set_gc_barrier(ctx, ks_id, &gc_barrier_id(read_ts), read_ts, read(&GC_BARRIER_TTL))
+        pd_cli.set_gc_barrier(
+            ctx,
+            ks_id,
+            &gc_barrier_id(read_ts),
+            read_ts,
+            read(&GC_BARRIER_TTL),
+        )
     }
 }
 

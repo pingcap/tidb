@@ -573,8 +573,14 @@ mod tests {
         // Go: strconv.Quote("\x89\a\xba%") over the raw bytes.
         assert_eq!(quote_bytes(b"\x89\x07\xba%"), r#""\x89\a\xba%""#);
         assert_eq!(quote_bytes(b"a\"b\\c"), r#""a\"b\\c""#);
-        assert_eq!(quote_bytes("\u{8}\u{c}\u{b}\u{1}\u{7f}".as_bytes()), r#""\b\f\v\x01\x7f""#);
-        assert_eq!(quote_bytes("猫\u{a0}\u{feff}\u{e0001}".as_bytes()), r#""猫\u00a0\ufeff\U000e0001""#);
+        assert_eq!(
+            quote_bytes("\u{8}\u{c}\u{b}\u{1}\u{7f}".as_bytes()),
+            r#""\b\f\v\x01\x7f""#
+        );
+        assert_eq!(
+            quote_bytes("猫\u{a0}\u{feff}\u{e0001}".as_bytes()),
+            r#""猫\u00a0\ufeff\U000e0001""#
+        );
         assert!(is_print('猫') && !is_print('\u{ad}'));
         assert_eq!(quote_bytes("\u{1e6c0}".as_bytes()), "\"\u{1e6c0}\"");
     }
@@ -616,18 +622,39 @@ mod tests {
         assert_eq!(ok("1_000", 0), 1000);
         assert_eq!(ok("9223372036854775807", 10), i64::MAX);
         assert_eq!(ok("-9223372036854775808", 10), i64::MIN);
-        assert_eq!(err("abc", 0), "strconv.ParseInt: parsing \"abc\": invalid syntax");
+        assert_eq!(
+            err("abc", 0),
+            "strconv.ParseInt: parsing \"abc\": invalid syntax"
+        );
         assert_eq!(err("", 0), "strconv.ParseInt: parsing \"\": invalid syntax");
-        assert_eq!(err("1_000", 10), "strconv.ParseInt: parsing \"1_000\": invalid syntax");
-        assert_eq!(err("_1", 0), "strconv.ParseInt: parsing \"_1\": invalid syntax");
-        assert_eq!(err("08", 0), "strconv.ParseInt: parsing \"08\": invalid syntax");
+        assert_eq!(
+            err("1_000", 10),
+            "strconv.ParseInt: parsing \"1_000\": invalid syntax"
+        );
+        assert_eq!(
+            err("_1", 0),
+            "strconv.ParseInt: parsing \"_1\": invalid syntax"
+        );
+        assert_eq!(
+            err("08", 0),
+            "strconv.ParseInt: parsing \"08\": invalid syntax"
+        );
         assert_eq!(
             err("9223372036854775808", 10),
             "strconv.ParseInt: parsing \"9223372036854775808\": value out of range"
         );
-        assert_eq!(parse_int("9223372036854775808", 10, 64).unwrap_err().0, i64::MAX);
-        assert_eq!(parse_int("-9223372036854775809", 10, 64).unwrap_err().0, i64::MIN);
-        assert_eq!(parse_uint("18446744073709551616", 10, 64).unwrap_err().0, u64::MAX);
+        assert_eq!(
+            parse_int("9223372036854775808", 10, 64).unwrap_err().0,
+            i64::MAX
+        );
+        assert_eq!(
+            parse_int("-9223372036854775809", 10, 64).unwrap_err().0,
+            i64::MIN
+        );
+        assert_eq!(
+            parse_uint("18446744073709551616", 10, 64).unwrap_err().0,
+            u64::MAX
+        );
         assert_eq!(parse_int("128", 10, 8).unwrap_err().0, 127);
     }
 

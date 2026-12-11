@@ -22,8 +22,8 @@ use std::sync::Arc;
 
 use prost::Message;
 use tidb_datatype::Datum;
-use tidb_proto::tipb::{self, DagRequest, ExecType, Executor, Expr, ExprType};
 use tidb_kv::{QueryResponseError, QueryResultSubset, TransportRequest};
+use tidb_proto::tipb::{self, DagRequest, ExecType, Executor, Expr, ExprType};
 
 /// One request a [`TestRegion`] was sent, decoded.
 #[derive(Clone, Debug)]
@@ -73,21 +73,24 @@ impl SentRequest {
             .as_ref()
             .map(|ranges| ranges.row_count_hints().iter().flatten().copied().collect())
             .unwrap_or_default();
-        let estimated_net_bytes = metadata.closest_replica_read_adjuster.as_ref().map(|adjuster| {
-            // Under a one-byte threshold a task of `count` passes exactly when
-            // `bytes / count >= 1`; the largest such count is `floor(bytes)`.
-            let (mut low, mut high) = (0_u64, 1_u64 << 48);
-            while low < high {
-                let middle = low + (high - low).div_ceil(2);
-                let mut probe = tidb_kv::Request::clone(metadata);
-                if adjuster.adjust(&mut probe, middle as usize) {
-                    low = middle;
-                } else {
-                    high = middle - 1;
+        let estimated_net_bytes = metadata
+            .closest_replica_read_adjuster
+            .as_ref()
+            .map(|adjuster| {
+                // Under a one-byte threshold a task of `count` passes exactly when
+                // `bytes / count >= 1`; the largest such count is `floor(bytes)`.
+                let (mut low, mut high) = (0_u64, 1_u64 << 48);
+                while low < high {
+                    let middle = low + (high - low).div_ceil(2);
+                    let mut probe = tidb_kv::Request::clone(metadata);
+                    if adjuster.adjust(&mut probe, middle as usize) {
+                        low = middle;
+                    } else {
+                        high = middle - 1;
+                    }
                 }
-            }
-            low
-        });
+                low
+            });
         Self {
             dag,
             keep_order: metadata.keep_order,
@@ -99,7 +102,10 @@ impl SentRequest {
     }
 
     fn executor(&self, tp: ExecType) -> Option<&Executor> {
-        self.dag.executors.iter().find(|executor| executor.tp() == tp)
+        self.dag
+            .executors
+            .iter()
+            .find(|executor| executor.tp() == tp)
     }
 
     /// Whether the DAG reads an index.
@@ -145,7 +151,12 @@ impl SentRequest {
             .map(|topn| {
                 topn.order_by
                     .iter()
-                    .flat_map(|item| item.expr.as_ref().map(column_ref_offsets).unwrap_or_default())
+                    .flat_map(|item| {
+                        item.expr
+                            .as_ref()
+                            .map(column_ref_offsets)
+                            .unwrap_or_default()
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -180,10 +191,13 @@ impl SentRequest {
         scan.tbl_scan
             .as_ref()
             .map(|scan| scan.primary_column_ids.clone())
-            .or_else(|| scan.idx_scan.as_ref().map(|scan| scan.primary_column_ids.clone()))
+            .or_else(|| {
+                scan.idx_scan
+                    .as_ref()
+                    .map(|scan| scan.primary_column_ids.clone())
+            })
             .unwrap_or_default()
     }
-
 
     /// The scan executor's own direction.
     pub(crate) fn scan_desc(&self) -> bool {
@@ -260,7 +274,10 @@ pub(crate) fn committed_store(
     let Some(primary) = mutations.first().map(|mutation| mutation.key.clone()) else {
         return store;
     };
-    let keys: Vec<Vec<u8>> = mutations.iter().map(|mutation| mutation.key.clone()).collect();
+    let keys: Vec<Vec<u8>> = mutations
+        .iter()
+        .map(|mutation| mutation.key.clone())
+        .collect();
     store
         .prewrite(&tidb_unistore_tikv::mvcc_store::PrewriteReq {
             mutations,
@@ -400,8 +417,12 @@ impl tidb_kv::Response for Subsets {
 }
 
 /// The committed bytes of an in-process table store.
-pub(crate) fn storage_pairs(store: &mut dyn tidb_kv::storage::TableStorage) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut iter = store.iter(None, None).expect("an in-process store iterates");
+pub(crate) fn storage_pairs(
+    store: &mut dyn tidb_kv::storage::TableStorage,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let mut iter = store
+        .iter(None, None)
+        .expect("an in-process store iterates");
     let mut pairs = Vec::new();
     while iter.valid() {
         pairs.push((iter.key().as_bytes().to_vec(), iter.value().to_vec()));

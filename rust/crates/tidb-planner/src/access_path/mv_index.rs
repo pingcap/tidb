@@ -31,16 +31,18 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use super::index_merge::{enumerated_indexes, estimate_partial_index_ranges, is_in_index_merge_hints};
+use super::index_merge::{
+    enumerated_indexes, estimate_partial_index_ranges, is_in_index_merge_hints,
+};
 
-use tidb_planner_util::path::AccessPath;
 use super::AccessPathDerivationContext;
-use tidb_planner_core_operator_logicalop::DataSource;
-use tidb_planner_core_base::PlanError;
-use tidb_ranger::points::ExpressionEvaluator;
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
+use tidb_planner_core_base::PlanError;
+use tidb_planner_core_operator_logicalop::DataSource;
+use tidb_planner_util::path::AccessPath;
+use tidb_ranger::points::ExpressionEvaluator;
 
 /// Go's access-filter types (`unspecifiedFilterTp` is the absent value).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,9 +108,7 @@ fn unwrap_json_cast(expr: &Expression) -> Option<&Expression> {
     let Expression::ScalarFunction(function) = expr else {
         return None;
     };
-    if !function.is_cast()
-        || function.get_static_type()?.eval_type() != EvalType::Json
-    {
+    if !function.is_cast() || function.get_static_type()?.eval_type() != EvalType::Json {
         return None;
     }
     function.args.first()
@@ -238,9 +238,7 @@ pub(crate) fn check_access_filter_4_idx_col(
             },
         );
     }
-    let is_idx_col = |expr: &Expression| {
-        matches!(expr, Expression::Column(column) if column.unique_id == idx_col.unique_id)
-    };
+    let is_idx_col = |expr: &Expression| matches!(expr, Expression::Column(column) if column.unique_id == idx_col.unique_id);
     match function.func_name.lowercase() {
         "in" => {
             let [first, rest @ ..] = function.args.as_slice() else {
@@ -248,7 +246,9 @@ pub(crate) fn check_access_filter_4_idx_col(
             };
             (!rest.is_empty()
                 && is_idx_col(first)
-                && rest.iter().all(|arg| matches!(arg, Expression::Constant(_))))
+                && rest
+                    .iter()
+                    .all(|arg| matches!(arg, Expression::Constant(_))))
             .then_some(AccessFilterType::EqOrInOnNonMvCol)
         }
         name @ ("eq" | "gt" | "ge" | "lt" | "le") => {
@@ -273,7 +273,12 @@ pub(crate) fn check_access_filter_4_idx_col(
 
 /// Go `idxInfo.Columns[i].Length` for each index column.
 pub(crate) fn declared_lengths(index: &tidb_model::GoShared<tidb_model::IndexInfo>) -> Vec<i64> {
-    index.read().columns.iter_deref().map(|column| column.read().length).collect()
+    index
+        .read()
+        .columns
+        .iter_deref()
+        .map(|column| column.read().length)
+        .collect()
 }
 
 fn is_mv_virtual_column(column: &Column) -> bool {
@@ -287,7 +292,10 @@ fn is_mv_virtual_column(column: &Column) -> bool {
 /// Go `arrayColOffset`: the position of the array column in `idx_cols`,
 /// or `idx_cols.len()` if there is none.
 fn array_col_offset(idx_cols: &[Column]) -> usize {
-    idx_cols.iter().position(is_mv_virtual_column).unwrap_or(idx_cols.len())
+    idx_cols
+        .iter()
+        .position(is_mv_virtual_column)
+        .unwrap_or(idx_cols.len())
 }
 
 /// Go `isPrefixIdxCol`: whether the `i`-th index column is a prefix
@@ -300,7 +308,13 @@ fn is_prefix_idx_col(declared_lengths: Option<&[i64]>, i: usize, col: &Column) -
         return false;
     };
     length != i64::from(tidb_datatype::UNSPECIFIED_LENGTH)
-        && length != col.ret_type.as_ref().map_or(i64::from(tidb_datatype::UNSPECIFIED_LENGTH), |tp| i64::from(tp.flen()))
+        && length
+            != col
+                .ret_type
+                .as_ref()
+                .map_or(i64::from(tidb_datatype::UNSPECIFIED_LENGTH), |tp| {
+                    i64::from(tp.flen())
+                })
 }
 
 /// Go `collectFilters4MVIndex`: for `idx(x, cast(a as array), z)`, the
@@ -344,7 +358,9 @@ pub(crate) fn collect_filters_4_mv_index(
                 // An access filter on the MV column overrides a normal one.
                 if matches!(
                     access_type,
-                    None | Some(AccessFilterType::EqOrInOnNonMvCol | AccessFilterType::RangeOnNonMvCol)
+                    None | Some(
+                        AccessFilterType::EqOrInOnNonMvCol | AccessFilterType::RangeOnNonMvCol
+                    )
                 ) {
                     access_type = Some(filter_type);
                 }
@@ -431,7 +447,12 @@ fn build_partial_path_for_mv_index(
     idx_cols: &[Column],
     index: &tidb_model::GoShared<tidb_model::IndexInfo>,
 ) -> Result<Option<AccessPath>, PlanError> {
-    let declared_lengths = index.read().columns.iter_deref().map(|key| key.read().length).collect::<Vec<_>>();
+    let declared_lengths = index
+        .read()
+        .columns
+        .iter_deref()
+        .map(|key| key.read().length)
+        .collect::<Vec<_>>();
     let columns = idx_cols
         .iter()
         .cloned()
@@ -446,16 +467,19 @@ fn build_partial_path_for_mv_index(
                 tidb_plannererrors::ERR_INTERNAL
                     .gen_with_stack_by_args(&[(error.to_string()).into()]),
             ),
-            tidb_ranger::points::PointBuilderError::Unsupported(message) => PlanError::from(
-                tidb_plannererrors::ERR_UNSUPPORTED_TYPE.gen_with_stack(message),
-            ),
+            tidb_ranger::points::PointBuilderError::Unsupported(message) => {
+                PlanError::from(tidb_plannererrors::ERR_UNSUPPORTED_TYPE.gen_with_stack(message))
+            }
             // Go returns `ConvertTo`'s typed error as it is.
             tidb_ranger::points::PointBuilderError::Terror(error) => PlanError::from(error),
             // Go's `errInvalidTimestampRange` never leaves the ranger: it becomes
             // a range fallback there.
-            error @ tidb_ranger::points::PointBuilderError::InvalidTimestampRange => PlanError::from(
-                tidb_plannererrors::ERR_INTERNAL.gen_with_stack_by_args(&[error.to_string().into()]),
-            ),
+            error @ tidb_ranger::points::PointBuilderError::InvalidTimestampRange => {
+                PlanError::from(
+                    tidb_plannererrors::ERR_INTERNAL
+                        .gen_with_stack_by_args(&[error.to_string().into()]),
+                )
+            }
         })?;
     // Not all filters are used in this case.
     if detached.access_conds.len() != access_filters.len() || !detached.remained_conds.is_empty() {
@@ -500,12 +524,13 @@ fn build_partial_paths_for_mv_index(
         .position(is_mv_virtual_column)
         .and_then(|vir_col_id| access_filters.get(vir_col_id))
     {
-        if matches!(function.func_name.lowercase(), "json_contains" | "json_overlaps")
-            && tidb_expr::expr_util::predicates::maybe_over_optimized_4_plan_cache(
-                use_plan_cache,
-                &function.args,
-            )
-        {
+        if matches!(
+            function.func_name.lowercase(),
+            "json_contains" | "json_overlaps"
+        ) && tidb_expr::expr_util::predicates::maybe_over_optimized_4_plan_cache(
+            use_plan_cache,
+            &function.args,
+        ) {
             *noncacheable = Some(format!(
                 "{} function with immutable parameters can affect index selection",
                 function.func_name.lowercase()
@@ -550,8 +575,7 @@ pub(crate) fn mv_index_partial_access_filters(
     let Some(json_type) = vir_col.get_static_type().map(FieldType::array_type) else {
         return Ok(None);
     };
-    let Some(target_json_path) = vir_col.virtual_expr.as_deref().and_then(unwrap_json_cast)
-    else {
+    let Some(target_json_path) = vir_col.virtual_expr.as_deref().and_then(unwrap_json_cast) else {
         return Ok(None);
     };
     let Some((values, filter_type)) =
@@ -591,7 +615,10 @@ pub(crate) fn mv_index_column_lengths(idx_cols: &[Column], declared_lengths: &[i
         .iter()
         .zip(declared_lengths)
         .map(|(column, &length)| {
-            if column.get_static_type().is_some_and(|field| field.flen() == length) {
+            if column
+                .get_static_type()
+                .is_some_and(|field| field.flen() == length)
+            {
                 tidb_datatype::UNSPECIFIED_LENGTH
             } else {
                 length
@@ -608,7 +635,10 @@ fn calc_total_selectivity_for_mv_idx_path(
     partials: &[AccessPath],
     is_intersection: bool,
 ) -> f64 {
-    let realtime_count = ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count());
+    let realtime_count = ds
+        .table_stats
+        .as_ref()
+        .map_or(0.0, |stats| stats.row_count());
     let selectivities = partials.iter().map(|partial| {
         let rows = partial.count_after_access().unwrap_or(0.0);
         if realtime_count > 0.0 {
@@ -632,7 +662,10 @@ fn build_partial_path_up_for_mv_index(
     table_filters: Vec<Expression>,
     noncacheable_reason: Option<String>,
 ) -> AccessPath {
-    let realtime_count = ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count());
+    let realtime_count = ds
+        .table_stats
+        .as_ref()
+        .map_or(0.0, |stats| stats.row_count());
     let count_after_access =
         realtime_count * calc_total_selectivity_for_mv_idx_path(ds, &partials, is_intersection);
     AccessPath {
@@ -670,7 +703,9 @@ fn split_index_filter_conditions(
 /// The enumerated MV indexes an IndexMerge may read, in path order.
 fn possible_mv_indexes(ds: &DataSource) -> Vec<&tidb_model::GoShared<tidb_model::IndexInfo>> {
     enumerated_indexes(ds)
-        .filter(|index| index.read().mv_index && is_in_index_merge_hints(ds, index.read().name.original()))
+        .filter(|index| {
+            index.read().mv_index && is_in_index_merge_hints(ds, index.read().name.original())
+        })
         .collect()
 }
 
@@ -693,13 +728,16 @@ pub(crate) fn generate_and_index_merge_4_mv_index(
 ) -> Result<Vec<AccessPath>, PlanError> {
     let mut paths = Vec::new();
     for index in possible_mv_indexes(ds) {
-        let Some(idx_cols) = prepare_idx_cols_and_unwrap_array_type(ds, index, true)
-        else {
+        let Some(idx_cols) = prepare_idx_cols_and_unwrap_array_type(ds, index, true) else {
             continue;
         };
         let lengths = declared_lengths(index);
-        let (access_filters, remaining, _) =
-            collect_filters_4_mv_index(ctx.expression_evaluator, filters, &idx_cols, Some(&lengths));
+        let (access_filters, remaining, _) = collect_filters_4_mv_index(
+            ctx.expression_evaluator,
+            filters,
+            &idx_cols,
+            Some(&lengths),
+        );
         if access_filters.is_empty() {
             continue;
         }
@@ -733,7 +771,8 @@ pub(crate) fn generate_and_index_merge_4_mv_index(
             noncacheable,
         );
         if covers {
-            index_merge_path.index_merge_mv_covered_conds = collect_mv_covered_json_conds(&access_filters);
+            index_merge_path.index_merge_mv_covered_conds =
+                collect_mv_covered_json_conds(&access_filters);
         }
         paths.push(index_merge_path);
     }
@@ -764,7 +803,10 @@ fn mv_index_range_covers_json_predicates(
         if !col_meta.field_type.is_array() {
             continue;
         }
-        if matches!(col_meta.field_type.array_type().code(), FieldTypeCode::Float | FieldTypeCode::Double) {
+        if matches!(
+            col_meta.field_type.array_type().code(),
+            FieldTypeCode::Float | FieldTypeCode::Double
+        ) {
             return false;
         }
         if !partial_paths
@@ -837,12 +879,15 @@ fn generate_mv_index_merge_partial_paths_for_and(
     let mut used_access_conds = HashMap::new();
     let mut by_access_filters: BTreeMap<Vec<u8>, Record> = BTreeMap::new();
     for (origin_offset, index) in possible_mv_indexes(ds).into_iter().enumerate() {
-        let Some(idx_cols) = prepare_idx_cols_and_unwrap_array_type(ds, index, true)
-        else {
+        let Some(idx_cols) = prepare_idx_cols_and_unwrap_array_type(ds, index, true) else {
             continue;
         };
-        let (mut access_filters, mv_col_offset, mutations) =
-            collect_filters_for_mv_index_mutations(ctx.expression_evaluator, filters, &idx_cols, Some(&declared_lengths(index)));
+        let (mut access_filters, mv_col_offset, mutations) = collect_filters_for_mv_index_mutations(
+            ctx.expression_evaluator,
+            filters,
+            &idx_cols,
+            Some(&declared_lengths(index)),
+        );
         if access_filters.is_empty() {
             continue;
         }
@@ -850,7 +895,12 @@ fn generate_mv_index_merge_partial_paths_for_and(
         let mut all_hash_codes = access_filters
             .iter()
             .map(Expression::canonical_hash_code)
-            .chain(mutations.iter().skip(1).map(Expression::canonical_hash_code))
+            .chain(
+                mutations
+                    .iter()
+                    .skip(1)
+                    .map(Expression::canonical_hash_code),
+            )
             .collect::<Vec<_>>();
         let mut paths_for_index = Vec::new();
         for mutation in &mutations {
@@ -880,7 +930,10 @@ fn generate_mv_index_merge_partial_paths_for_and(
         }
         all_hash_codes.sort();
         let key = all_hash_codes.concat();
-        let count_after_access = ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count())
+        let count_after_access = ds
+            .table_stats
+            .as_ref()
+            .map_or(0.0, |stats| stats.row_count())
             * calc_total_selectivity_for_mv_idx_path(ds, &paths_for_index, true);
         let replace = by_access_filters
             .get(&key)
@@ -899,7 +952,10 @@ fn generate_mv_index_merge_partial_paths_for_and(
     let mut records = by_access_filters.into_values().collect::<Vec<_>>();
     records.sort_by_key(|record| record.origin_offset);
     Ok((
-        records.into_iter().flat_map(|record| record.paths).collect(),
+        records
+            .into_iter()
+            .flat_map(|record| record.paths)
+            .collect(),
         used_access_conds,
     ))
 }
@@ -932,8 +988,13 @@ pub(crate) fn generate_and_index_merge_4_composed_index(
         return Ok(None);
     }
     let mut noncacheable = None;
-    let (mv_partials, mut used_access) =
-        generate_mv_index_merge_partial_paths_for_and(ds, ctx, filters, use_plan_cache, &mut noncacheable)?;
+    let (mv_partials, mut used_access) = generate_mv_index_merge_partial_paths_for_and(
+        ds,
+        ctx,
+        filters,
+        use_plan_cache,
+        &mut noncacheable,
+    )?;
     if mv_partials.is_empty() {
         return Ok(None);
     }
@@ -941,8 +1002,7 @@ pub(crate) fn generate_and_index_merge_4_composed_index(
         super::index_merge::generate_normal_index_partial_path_4_and(ds, ctx, &mut used_access);
     // A multi-normal-index merge was handled before; this is a multi-MV or a
     // mixed one.
-    let composed =
-        mv_partials.len() > 1 || (mv_partials.len() == 1 && !normal_partials.is_empty());
+    let composed = mv_partials.len() > 1 || (mv_partials.len() == 1 && !normal_partials.is_empty());
     if !composed {
         return Ok(None);
     }
@@ -957,8 +1017,15 @@ pub(crate) fn generate_and_index_merge_4_composed_index(
     // one path, so a filter some path evaluates leaves the table filters.
     let mut in_index_filter = std::collections::HashSet::new();
     for partial in &mut combined {
-        let (index_filters, _) =
-            split_index_filter_conditions(ds, &partial.index.clone().expect("an index merge partial reads an index"), remained.clone(), ctx);
+        let (index_filters, _) = split_index_filter_conditions(
+            ds,
+            &partial
+                .index
+                .clone()
+                .expect("an index merge partial reads an index"),
+            remained.clone(),
+            ctx,
+        );
         for filter in &index_filters {
             in_index_filter.insert(filter.canonical_hash_code());
         }
@@ -1000,15 +1067,16 @@ pub(crate) fn clean_access_path_for_mv_index_hint(
     if forced.is_empty() {
         return;
     }
-    let reads_forced = |path: &tidb_planner_core_operator_logicalop::data_source::PossibleAccessPath| {
-        matches!(
-            path,
-            tidb_planner_core_operator_logicalop::data_source::PossibleAccessPath::IndexMerge(path)
-                if path.partial_index_paths.iter().any(|partial| {
-                    partial.index.as_ref().is_some_and(|index| forced.contains(&index.read().id))
-                })
-        )
-    };
+    let reads_forced =
+        |path: &tidb_planner_core_operator_logicalop::data_source::PossibleAccessPath| {
+            matches!(
+                path,
+                tidb_planner_core_operator_logicalop::data_source::PossibleAccessPath::IndexMerge(path)
+                    if path.partial_index_paths.iter().any(|partial| {
+                        partial.index.as_ref().is_some_and(|index| forced.contains(&index.read().id))
+                    })
+            )
+        };
     if paths.iter().any(reads_forced) {
         paths.retain(reads_forced);
     }
@@ -1023,12 +1091,15 @@ pub(crate) fn build_mv_alternative(
     usable_filters: &[Expression],
     use_plan_cache: bool,
 ) -> Result<Option<(Vec<AccessPath>, bool)>, PlanError> {
-    let Some(idx_cols) = prepare_idx_cols_and_unwrap_array_type(ds, index, true)
-    else {
+    let Some(idx_cols) = prepare_idx_cols_and_unwrap_array_type(ds, index, true) else {
         return Ok(None);
     };
-    let (access, remaining, _) =
-        collect_filters_4_mv_index(ctx.expression_evaluator, usable_filters, &idx_cols, Some(&declared_lengths(index)));
+    let (access, remaining, _) = collect_filters_4_mv_index(
+        ctx.expression_evaluator,
+        usable_filters,
+        &idx_cols,
+        Some(&declared_lengths(index)),
+    );
     if access.is_empty() {
         return Ok(None);
     }
@@ -1048,16 +1119,16 @@ pub(crate) fn build_mv_alternative(
     if is_intersection && partials.len() > 1 {
         return Ok(None);
     }
-    Ok(Some((
-        partials,
-        !remaining.is_empty(),
-    )))
+    Ok(Some((partials, !remaining.is_empty())))
 }
 
 /// Go `CalcTotalSelectivityForMVIdxPath(..., isIntersection = false)` over
 /// the decided partial paths of an OR IndexMerge, as row counts.
 pub(crate) fn union_selectivity(ds: &DataSource, rows: impl Iterator<Item = f64>) -> f64 {
-    let realtime_count = ds.table_stats.as_ref().map_or(0.0, |stats| stats.row_count());
+    let realtime_count = ds
+        .table_stats
+        .as_ref()
+        .map_or(0.0, |stats| stats.row_count());
     rows.map(|rows| {
         if realtime_count > 0.0 {
             (rows / realtime_count).clamp(0.0, 1.0)

@@ -18,9 +18,9 @@
 
 use std::cmp::Ordering;
 
+use crate::key_ranges::KeyRanges;
 use tidb_kv::Key;
 use tidb_kv::KeyRange;
-use crate::key_ranges::KeyRanges;
 
 /// Counts every source diagnostic category for one key-range sequence.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

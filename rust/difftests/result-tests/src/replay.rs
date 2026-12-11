@@ -25,10 +25,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
-use crate::plan_statement::{plan_statement, PlanStatement};
 use crate::mysqltest_script::{
     align_bytes, parse_test, recording_path, split_warnings_bytes, ConnectionCmd, Item, Stmt,
 };
+use crate::plan_statement::{plan_statement, PlanStatement};
 use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
 use tidb_executor::StmtOutput;
@@ -126,7 +126,9 @@ pub fn gomaster_recordings_dir() -> PathBuf {
 /// # Errors
 ///
 /// A vendored script or recording that does not parse or align.
-pub fn master_recordings(topic: &str) -> Result<std::collections::HashMap<(String, usize), Vec<Vec<u8>>>, String> {
+pub fn master_recordings(
+    topic: &str,
+) -> Result<std::collections::HashMap<(String, usize), Vec<Vec<u8>>>, String> {
     let dir = gomaster_recordings_dir();
     let script_path = dir.join(format!("t/{topic}.test"));
     let recorded_path = recording_path(&dir, topic);
@@ -181,9 +183,7 @@ pub fn run_topics_in_parallel<R: Send>(
         .ok()
         .and_then(|jobs| jobs.parse::<usize>().ok())
         .filter(|jobs| *jobs > 0)
-        .unwrap_or_else(|| {
-            (std::thread::available_parallelism().map_or(2, usize::from) / 2).max(1)
-        })
+        .unwrap_or_else(|| (std::thread::available_parallelism().map_or(2, usize::from) / 2).max(1))
         .min(topics.len().max(1));
     let dir = integrationtest_dir();
     let mut order: Vec<usize> = (0..topics.len()).collect();
@@ -210,7 +210,12 @@ pub fn run_topics_in_parallel<R: Send>(
     });
     results
         .into_iter()
-        .map(|result| result.into_inner().unwrap().expect("every topic was replayed"))
+        .map(|result| {
+            result
+                .into_inner()
+                .unwrap()
+                .expect("every topic was replayed")
+        })
         .collect()
 }
 
@@ -342,7 +347,11 @@ fn render_rows(
     // each one to `maxColumnNameSize` bytes.
     let mut out = vec![columns
         .iter()
-        .map(|(name, _)| &name.as_bytes()[..name.len().min(tidb_server_internal_column::MAX_COLUMN_NAME_SIZE)])
+        .map(|(name, _)| {
+            &name.as_bytes()[..name
+                .len()
+                .min(tidb_server_internal_column::MAX_COLUMN_NAME_SIZE)]
+        })
         .collect::<Vec<_>>()
         .join(&b'\t')];
     out.extend(rows.iter().map(|row| {
@@ -511,7 +520,10 @@ fn session_warnings(session: &mut dyn ReplaySession) -> Result<Vec<Vec<u8>>, Str
 /// `want` is `None` when the recorder appended no block at all, which says the
 /// statement warned about NOTHING -- an assertion in its own right, so it is
 /// read as the empty list rather than waived.
-fn warning_difference(ours: &Result<Vec<Vec<u8>>, String>, want: Option<&[Vec<u8>]>) -> Option<String> {
+fn warning_difference(
+    ours: &Result<Vec<Vec<u8>>, String>,
+    want: Option<&[Vec<u8>]>,
+) -> Option<String> {
     let ours = match ours {
         Ok(ours) => ours,
         Err(detail) => return Some(detail.clone()),
@@ -693,7 +705,10 @@ fn produce(
     if traced {
         eprintln!("SQL< {}ms", started.elapsed().as_millis());
     }
-    Ok(Produced { outcome, output_names })
+    Ok(Produced {
+        outcome,
+        output_names,
+    })
 }
 
 /// Whether `recorded` holds a rejection rather than rows.
@@ -840,7 +855,8 @@ fn run_topic_on_this_stack<B: ReplayBackend>(topic: &str) -> Result<TopicReport,
             Item::Echo(_) => continue,
             // mysqltest fails the script when the file is missing.
             Item::RemoveFile(path) => {
-                std::fs::remove_file(path).map_err(|error| format!("remove_file {path}: {error}"))?;
+                std::fs::remove_file(path)
+                    .map_err(|error| format!("remove_file {path}: {error}"))?;
                 continue;
             }
         };
@@ -851,7 +867,13 @@ fn run_topic_on_this_stack<B: ReplayBackend>(topic: &str) -> Result<TopicReport,
         *occurrence += 1;
         let statement_started = std::time::Instant::now();
         let outcome = connections.with_current(&mut |session| {
-            compare(session, stmt, &block, master_block.map(Vec::as_slice), &mut report)
+            compare(
+                session,
+                stmt,
+                &block,
+                master_block.map(Vec::as_slice),
+                &mut report,
+            )
         });
         let spent = report
             .statement_time

@@ -56,12 +56,22 @@ impl ServerDiscovery for MockServerHelper {
 }
 
 fn info(id: &str) -> ServerInfo {
-    ServerInfo { id: id.to_owned(), ..ServerInfo::default() }
+    ServerInfo {
+        id: id.to_owned(),
+        ..ServerInfo::default()
+    }
 }
 
 fn mapping_hash(mapping: &[(&str, u32)]) -> impl Fn(&[u8]) -> u32 + Send + Sync + 'static {
-    let mapping: HashMap<Vec<u8>, u32> = mapping.iter().map(|(k, v)| (k.as_bytes().to_vec(), *v)).collect();
-    move |data: &[u8]| *mapping.get(data).unwrap_or_else(|| panic!("missing hash mapping for {data:?}"))
+    let mapping: HashMap<Vec<u8>, u32> = mapping
+        .iter()
+        .map(|(k, v)| (k.as_bytes().to_vec(), *v))
+        .collect();
+    move |data: &[u8]| {
+        *mapping
+            .get(data)
+            .unwrap_or_else(|| panic!("missing hash mapping for {data:?}"))
+    }
 }
 
 /// Go `newServerConsistentHashForTest`.
@@ -75,7 +85,13 @@ fn new_server_consistent_hash_for_test(
     let mut state = sch.mu.write().unwrap();
     state.chash.set_hash_func(mapping_hash(mapping));
     state.id = self_id.to_owned();
-    ServerConsistentHash::rebuild_locked(&mut state, server_ids.iter().map(|id| ((*id).to_owned(), info(id))).collect());
+    ServerConsistentHash::rebuild_locked(
+        &mut state,
+        server_ids
+            .iter()
+            .map(|id| ((*id).to_owned(), info(id)))
+            .collect(),
+    );
     drop(state);
     sch
 }
@@ -90,8 +106,18 @@ fn node_count(sch: &ServerConsistentHash) -> usize {
 
 #[test]
 fn test_server_consistent_hash_rebuild_maintains_sorted_server_ids_and_ring() {
-    let mapping = [("nodeA#0", 10), ("nodeB#0", 20), ("key-low", 5), ("key-mid", 15)];
-    let sch = new_server_consistent_hash_for_test(&mapping, Arc::new(MockServerHelper::default()), "nodeB", &["nodeA", "nodeB"]);
+    let mapping = [
+        ("nodeA#0", 10),
+        ("nodeB#0", 20),
+        ("key-low", 5),
+        ("key-mid", 15),
+    ];
+    let sch = new_server_consistent_hash_for_test(
+        &mapping,
+        Arc::new(MockServerHelper::default()),
+        "nodeB",
+        &["nodeA", "nodeB"],
+    );
     {
         let state = sch.mu.read().unwrap();
         assert_eq!(state.servers.len(), 2);
@@ -101,7 +127,10 @@ fn test_server_consistent_hash_rebuild_maintains_sorted_server_ids_and_ring() {
     assert_eq!(owner(&sch, b"key-low"), "nodeA");
     assert_eq!(owner(&sch, b"key-mid"), "nodeB");
 
-    ServerConsistentHash::rebuild_locked(&mut sch.mu.write().unwrap(), HashMap::from([("nodeA".to_owned(), info("nodeA"))]));
+    ServerConsistentHash::rebuild_locked(
+        &mut sch.mu.write().unwrap(),
+        HashMap::from([("nodeA".to_owned(), info("nodeA"))]),
+    );
     {
         let state = sch.mu.read().unwrap();
         assert_eq!(state.servers.len(), 1);
@@ -115,7 +144,11 @@ fn test_server_consistent_hash_rebuild_maintains_sorted_server_ids_and_ring() {
 fn test_server_consistent_hash_available_supports_different_key_types() {
     let key: i64 = 123_456_789;
     let key_bytes = key.to_be_bytes();
-    let cases: Vec<(&str, AvailableKey<'_>, Box<dyn Fn(&[u8]) -> u32 + Send + Sync>)> = vec![
+    let cases: Vec<(
+        &str,
+        AvailableKey<'_>,
+        Box<dyn Fn(&[u8]) -> u32 + Send + Sync>,
+    )> = vec![
         (
             "int64",
             AvailableKey::Int64(key),
@@ -139,13 +172,20 @@ fn test_server_consistent_hash_available_supports_different_key_types() {
         ),
     ];
     for (name, key, hash) in cases {
-        let sch = ServerConsistentHash::new(Context::background(), 1, Arc::new(MockServerHelper::default()));
+        let sch = ServerConsistentHash::new(
+            Context::background(),
+            1,
+            Arc::new(MockServerHelper::default()),
+        );
         {
             let mut state = sch.mu.write().unwrap();
             state.chash.set_hash_func(hash);
             ServerConsistentHash::rebuild_locked(
                 &mut state,
-                HashMap::from([("nodeA".to_owned(), info("nodeA")), ("nodeB".to_owned(), info("nodeB"))]),
+                HashMap::from([
+                    ("nodeA".to_owned(), info("nodeA")),
+                    ("nodeB".to_owned(), info("nodeB")),
+                ]),
             );
         }
         sch.mu.write().unwrap().id = "nodeB".to_owned();
@@ -159,7 +199,10 @@ fn test_server_consistent_hash_available_supports_different_key_types() {
 fn test_server_consistent_hash_fetch_applies_filter() {
     let mapping = [("nodeA#0", 10), ("nodeB#0", 20), ("key-mid", 15)];
     let helper = MockServerHelper {
-        all_infos: HashMap::from([("nodeA".to_owned(), info("nodeA")), ("nodeB".to_owned(), info("nodeB"))]),
+        all_infos: HashMap::from([
+            ("nodeA".to_owned(), info("nodeA")),
+            ("nodeB".to_owned(), info("nodeB")),
+        ]),
         filter_fn: Some(Box::new(|s: &ServerInfo| s.id == "nodeA")),
         ..MockServerHelper::default()
     };
@@ -182,10 +225,19 @@ fn test_server_consistent_hash_fetch_no_change() {
         ..MockServerHelper::default()
     });
     let sch = new_server_consistent_hash_for_test(&mapping, helper.clone(), "", &[]);
-    assert!(sch.refresh().unwrap(), "expected changed=true in first refresh");
+    assert!(
+        sch.refresh().unwrap(),
+        "expected changed=true in first refresh"
+    );
     let before = (node_count(&sch), sch.mu.read().unwrap().chash.ring.len());
-    assert!(!sch.refresh().unwrap(), "expected changed=false in second refresh");
-    assert_eq!((node_count(&sch), sch.mu.read().unwrap().chash.ring.len()), before);
+    assert!(
+        !sch.refresh().unwrap(),
+        "expected changed=false in second refresh"
+    );
+    assert_eq!(
+        (node_count(&sch), sch.mu.read().unwrap().chash.ring.len()),
+        before
+    );
     assert_eq!(helper.calls.lock().unwrap().1, 2);
     assert_eq!(owner(&sch, b"key-mid"), "nodeA");
 }
@@ -227,7 +279,10 @@ fn test_server_consistent_hash_init_canceled() {
 
 #[test]
 fn test_server_consistent_hash_fetch_error() {
-    let helper = MockServerHelper { all_err: Some("boom".to_owned()), ..MockServerHelper::default() };
+    let helper = MockServerHelper {
+        all_err: Some("boom".to_owned()),
+        ..MockServerHelper::default()
+    };
     let sch = ServerConsistentHash::new(Context::background(), 1, Arc::new(helper));
     assert!(sch.refresh().is_err());
 }

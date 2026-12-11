@@ -18,19 +18,19 @@
 
 use std::borrow::Cow;
 
-use memchr::memmem;
-use tidb_datatype::{CollationCollator, Collator};
 use crate::coerce::{borrow_str_bytes, coerce_str, coerce_str_bytes};
 use crate::ops::to_f64_with_mysql_string;
 use crate::string_signature::{go_utf8_text, StrUnits};
 use crate::{Datum, EvalError};
-use tidb_datatype::FieldType;
+use memchr::memmem;
 use tidb_charset::find_encoding;
 use tidb_charset::get_default_collation;
 use tidb_charset::Collation;
 use tidb_charset::Encoding;
-use tidb_goruntime::{go_chars, go_hex, GoString};
 use tidb_charset::TransformOp;
+use tidb_datatype::FieldType;
+use tidb_datatype::{CollationCollator, Collator};
+use tidb_goruntime::{go_chars, go_hex, GoString};
 
 /// CONCAT: `NULL` if any argument is `NULL`, else the concatenation.
 pub(crate) fn concat(vals: &[Datum]) -> Result<Datum, EvalError> {
@@ -162,7 +162,9 @@ pub(crate) fn soundex(s: &[u8], mode: SoundexMode) -> Vec<u8> {
             let window = &rest[..rest.len().min(4)];
             let valid = match std::str::from_utf8(window) {
                 Ok(text) => text,
-                Err(error) => std::str::from_utf8(&window[..error.valid_up_to()]).expect("a valid prefix"),
+                Err(error) => {
+                    std::str::from_utf8(&window[..error.valid_up_to()]).expect("a valid prefix")
+                }
             };
             match valid.chars().next() {
                 // Not valid UTF-8: the byte is a character of its own and is
@@ -238,8 +240,8 @@ fn soundex_code(r: u32) -> u8 {
 mod case_convert_tests {
     use crate::tests::builtin;
     use crate::Datum;
+    use tidb_charset::Collation;
     use tidb_datatype::MysqlEnum;
-use tidb_charset::Collation;
 
     #[test]
     fn enum_names_follow_the_selected_binary_or_unicode_signature() {
@@ -572,7 +574,11 @@ pub(crate) fn position_with_collation(
     if substr.is_empty() {
         return Datum::Int(1);
     }
-    Datum::Int(locate_string_with_collation(&str, substr.as_bytes(), collation))
+    Datum::Int(locate_string_with_collation(
+        &str,
+        substr.as_bytes(),
+        collation,
+    ))
 }
 
 /// Go `locateStringWithCollation` (`util.go:821`): the needle's collation
@@ -674,12 +680,7 @@ pub(crate) fn replace(vals: &[Datum]) -> Result<Datum, EvalError> {
 /// Replaces non-overlapping byte occurrences, matching Go's
 /// `strings.ReplaceAll` over an arbitrary Go string. A false return indicates
 /// the caller can reuse `value` directly.
-pub(crate) fn replace_bytes_into(
-    value: &[u8],
-    from: &[u8],
-    to: &[u8],
-    out: &mut Vec<u8>,
-) -> bool {
+pub(crate) fn replace_bytes_into(value: &[u8], from: &[u8], to: &[u8], out: &mut Vec<u8>) -> bool {
     if from.is_empty() || from == to {
         return false;
     }
@@ -820,7 +821,9 @@ fn hex_string_value(value: &Datum) -> Result<Datum, EvalError> {
             }));
         }
     };
-    Ok(Datum::new_string_datum(go_hex::encode_uppercase_to_string(bytes)))
+    Ok(Datum::new_string_datum(go_hex::encode_uppercase_to_string(
+        bytes,
+    )))
 }
 
 /// Go `hexFunctionClass.getFunction`: select the string or integer signature
@@ -911,8 +914,9 @@ pub(crate) fn bin(vals: &[Datum], ctx: &dyn crate::Columns) -> Result<Datum, Eva
             );
         }
     }
-    Ok(radix_integer_bits(&vals[0])?
-        .map_or(Datum::Null, |bits| Datum::new_string_datum(format!("{bits:b}"))))
+    Ok(radix_integer_bits(&vals[0])?.map_or(Datum::Null, |bits| {
+        Datum::new_string_datum(format!("{bits:b}"))
+    }))
 }
 
 /// `OCT(n)`: the base-8 form of an integer as an unsigned 64-bit value.
@@ -947,11 +951,13 @@ pub(crate) fn oct(vals: &[Datum]) -> Result<Datum, EvalError> {
         Datum::Null => Ok(Datum::Null),
         Datum::Int(value) => Ok(Datum::new_string_datum(format!("{:o}", *value as u64))),
         Datum::UInt(value) => Ok(Datum::new_string_datum(format!("{value:o}"))),
-        Datum::Bit(bits) | Datum::BinaryLiteral(bits) => {
-            Ok(Datum::new_string_datum(format!("{:o}", bits.to_int().value())))
-        }
-        value => Ok(oct_string_bits(value)?
-            .map_or(Datum::Null, |bits| Datum::new_string_datum(format!("{bits:o}")))),
+        Datum::Bit(bits) | Datum::BinaryLiteral(bits) => Ok(Datum::new_string_datum(format!(
+            "{:o}",
+            bits.to_int().value()
+        ))),
+        value => Ok(oct_string_bits(value)?.map_or(Datum::Null, |bits| {
+            Datum::new_string_datum(format!("{bits:o}"))
+        })),
     }
 }
 
@@ -1377,7 +1383,9 @@ pub(crate) fn substring_index_byte_slice<'a>(
         return value;
     }
     match usize::try_from(count.unsigned_abs()) {
-        Ok(n) if n <= value.len() / delim.len() => substring_index_slice(value, delim, n, count < 0),
+        Ok(n) if n <= value.len() / delim.len() => {
+            substring_index_slice(value, delim, n, count < 0)
+        }
         _ => value,
     }
 }
@@ -1515,7 +1523,10 @@ pub(crate) fn str_insert(vals: &[Datum]) -> Result<Datum, EvalError> {
 /// even when their bit is set (matching MySQL). `NULL` if `bits` is `NULL`.
 /// Go `builtinInsertSig` / `builtinInsertUTF8Sig`: a result longer than
 /// `max_allowed_packet` is NULL with the packet-overflow warning.
-pub(crate) fn insert_with_context(vals: &[Datum], ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
+pub(crate) fn insert_with_context(
+    vals: &[Datum],
+    ctx: &dyn crate::Columns,
+) -> Result<Datum, EvalError> {
     let result = str_insert(vals)?;
     let result_len = match &result {
         Datum::String(value) => value.bytes().len(),
@@ -1739,7 +1750,11 @@ mod from_base64_tests {
     #[test]
     fn malformed_padding_and_arity_return_null_or_error() {
         for input in ["asc", "YWJj=", "YWI", "YQ===", "YQ=A", "Y!Jj", "YW\x0cJj"] {
-            assert_eq!(builtin("from_base64", &[s(input)]).unwrap(), Datum::Null, "{input:?}");
+            assert_eq!(
+                builtin("from_base64", &[s(input)]).unwrap(),
+                Datum::Null,
+                "{input:?}"
+            );
         }
         assert_eq!(
             builtin("from_base64", &[s("YQ==")]).unwrap(),
@@ -1811,7 +1826,9 @@ fn ord_prefix(bytes: &[u8], encoding: impl FnOnce() -> Encoding) -> i64 {
     }
     let utf8_first = Encoding::Utf8.peek(bytes);
     let fold = |bytes: &[u8]| {
-        bytes.iter().fold(0_i64, |acc, &byte| acc * 256 + i64::from(byte))
+        bytes
+            .iter()
+            .fold(0_i64, |acc, &byte| acc * 256 + i64::from(byte))
     };
     if encoding == Encoding::Utf8 {
         return if encoding.is_valid(utf8_first) {
@@ -2104,7 +2121,10 @@ fn format_number_text(
         // and answered `2.00`.
         other => {
             let mut output = Vec::new();
-            append_format_real(crate::ops::to_f64_with_mysql_string(other, ctx)?, &mut output);
+            append_format_real(
+                crate::ops::to_f64_with_mysql_string(other, ctx)?,
+                &mut output,
+            );
             Some(output)
         }
     })
@@ -2394,7 +2414,11 @@ pub(crate) fn trim_space_range(
             while let Some(rest) = trimmed.strip_suffix(SPACES) {
                 trimmed = rest;
             }
-            let suffix = trimmed.iter().rev().take_while(|&&byte| byte == b' ').count();
+            let suffix = trimmed
+                .iter()
+                .rev()
+                .take_while(|&&byte| byte == b' ')
+                .count();
             trimmed = &trimmed[..trimmed.len() - suffix];
         }
     }

@@ -72,27 +72,49 @@ pub struct PartialResult4AvgDistinctFloat64 {
 }
 
 /// Go `EvalInt` of a partial average's count argument.
-fn eval_count(base: &BaseAggFunc, sctx: &AggFuncUpdateContext, row: Row<'_>) -> Result<Option<i64>, ExecError> {
-    Ok(match base.args[0].eval(sctx, row).map_err(ExecError::Eval)? {
-        Datum::Null => None,
-        Datum::Int(value) => Some(value),
-        Datum::UInt(value) => Some(value as i64),
-        _ => return Err(ExecError::internal("a partial AVG's count is not an integer")),
-    })
+fn eval_count(
+    base: &BaseAggFunc,
+    sctx: &AggFuncUpdateContext,
+    row: Row<'_>,
+) -> Result<Option<i64>, ExecError> {
+    Ok(
+        match base.args[0].eval(sctx, row).map_err(ExecError::Eval)? {
+            Datum::Null => None,
+            Datum::Int(value) => Some(value),
+            Datum::UInt(value) => Some(value as i64),
+            _ => {
+                return Err(ExecError::internal(
+                    "a partial AVG's count is not an integer",
+                ))
+            }
+        },
+    )
 }
 
 /// Go's final `DecimalDiv(sum, count, result, divPrecisionIncrement)` and
 /// `Round(frac, ModeHalfUp)` to the return type's scale.
-fn append_decimal_average(base: &BaseAggFunc, sctx: &AggFuncUpdateContext, sum: &Decimal, count: i64, chk: &mut Chunk) -> Result<(), ExecError> {
+fn append_decimal_average(
+    base: &BaseAggFunc,
+    sctx: &AggFuncUpdateContext,
+    sum: &Decimal,
+    count: i64,
+    chk: &mut Chunk,
+) -> Result<(), ExecError> {
     // Go returns `DecimalDiv`'s error, its `ErrTruncated` included.
     let (final_result, error) = sum
         .div_mysql_with_warning(&Decimal::from_int(count), sctx.div_precision_increment())
         .ok_or_else(|| ExecError::internal("AVG divided by a zero count"))?;
     if let Some(error) = error {
-        return Err(ExecError::Eval(tidb_exprctx::EvalError::Conversion(match error {
-            tidb_datatype::DecimalCodecWarning::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
-            tidb_datatype::DecimalCodecWarning::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
-        })));
+        return Err(ExecError::Eval(tidb_exprctx::EvalError::Conversion(
+            match error {
+                tidb_datatype::DecimalCodecWarning::Overflow => {
+                    tidb_datatype::types_errors::ERR_OVERFLOW.clone()
+                }
+                tidb_datatype::DecimalCodecWarning::Truncated => {
+                    tidb_datatype::types_errors::ERR_TRUNCATED.clone()
+                }
+            },
+        )));
     }
     let mut frac = base.ret_tp.decimal();
     if frac == -1 {
@@ -112,14 +134,22 @@ pub struct BaseAvgDecimal {
 
 impl BaseAvgDecimal {
     fn alloc(&self) -> (PartialResult, i64) {
-        (Box::new(PartialResult4AvgDecimal::default()), DEF_PARTIAL_RESULT_4_AVG_DECIMAL_SIZE)
+        (
+            Box::new(PartialResult4AvgDecimal::default()),
+            DEF_PARTIAL_RESULT_4_AVG_DECIMAL_SIZE,
+        )
     }
 
     fn reset(&self, pr: &mut PartialResult) {
         *partial::<PartialResult4AvgDecimal>(pr) = PartialResult4AvgDecimal::default();
     }
 
-    fn append_final(&self, sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         let p = partial::<PartialResult4AvgDecimal>(pr).clone();
         if p.count == 0 {
             chk.append_null(self.base.ordinal);
@@ -128,7 +158,12 @@ impl BaseAvgDecimal {
         append_decimal_average(&self.base, sctx, &p.sum, p.count, chk)
     }
 
-    fn serialize(&self, partial_result: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+    fn serialize(
+        &self,
+        partial_result: &mut PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
         let pr = partial::<PartialResult4AvgDecimal>(partial_result).clone();
         let sum = my_decimal(&pr.sum).expect("an averaged decimal has Go's MyDecimal form");
         let res_buf = spill_helper.serialize_partial_result_4_avg_decimal(&sum, pr.count);
@@ -165,10 +200,20 @@ macro_rules! base_avg_decimal_methods {
         fn reset_partial_result(&self, pr: &mut PartialResult) {
             self.0.reset(pr)
         }
-        fn append_final_result_2_chunk(&self, sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+        fn append_final_result_2_chunk(
+            &self,
+            sctx: &AggFuncUpdateContext,
+            pr: &mut PartialResult,
+            chk: &mut Chunk,
+        ) -> Result<(), ExecError> {
             self.0.append_final(sctx, pr, chk)
         }
-        fn serialize_partial_result(&self, partial_result: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+        fn serialize_partial_result(
+            &self,
+            partial_result: &mut PartialResult,
+            chk: &mut Chunk,
+            spill_helper: &mut SerializeHelper,
+        ) {
             self.0.serialize(partial_result, chk, spill_helper)
         }
         fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
@@ -180,7 +225,12 @@ macro_rules! base_avg_decimal_methods {
 impl AggFunc for AvgOriginal4Decimal {
     base_avg_decimal_methods!();
 
-    fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4AvgDecimal>(pr);
         for row in rows_in_group {
             let Some(input) = eval_decimal(&self.0.base, sctx, *row)? else {
@@ -198,17 +248,29 @@ impl AggFunc for AvgOriginal4Decimal {
 }
 
 impl SlidingWindowAggFunc for AvgOriginal4Decimal {
-    fn slide<'a>(&self, sctx: &AggFuncUpdateContext, get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>, last_start: u64, last_end: u64, shift_start: u64, shift_end: u64, pr: &mut PartialResult) -> Result<(), ExecError> {
+    fn slide<'a>(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>,
+        last_start: u64,
+        last_end: u64,
+        shift_start: u64,
+        shift_end: u64,
+        pr: &mut PartialResult,
+    ) -> Result<(), ExecError> {
         let p = partial::<PartialResult4AvgDecimal>(pr);
         for i in 0..shift_end {
-            let Some(input) = eval_decimal(&self.0.base, sctx, get_row(last_end.wrapping_add(i))?)? else {
+            let Some(input) = eval_decimal(&self.0.base, sctx, get_row(last_end.wrapping_add(i))?)?
+            else {
                 continue;
             };
             p.sum = decimal_add(&p.sum, &input);
             p.count += 1;
         }
         for i in 0..shift_start {
-            let Some(input) = eval_decimal(&self.0.base, sctx, get_row(last_start.wrapping_add(i))?)? else {
+            let Some(input) =
+                eval_decimal(&self.0.base, sctx, get_row(last_start.wrapping_add(i))?)?
+            else {
                 continue;
             };
             p.sum = decimal_sub(&p.sum, &input);
@@ -221,10 +283,18 @@ impl SlidingWindowAggFunc for AvgOriginal4Decimal {
 impl AggFunc for AvgPartial4Decimal {
     base_avg_decimal_methods!();
 
-    fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4AvgDecimal>(pr);
         for row in rows_in_group {
-            let input_sum = match self.0.base.args[1].eval(sctx, *row).map_err(ExecError::Eval)? {
+            let input_sum = match self.0.base.args[1]
+                .eval(sctx, *row)
+                .map_err(ExecError::Eval)?
+            {
                 Datum::Null => continue,
                 Datum::Decimal(value) => value,
                 _ => return Err(ExecError::internal("a partial AVG's sum is not a decimal")),
@@ -238,7 +308,12 @@ impl AggFunc for AvgPartial4Decimal {
         Ok(0)
     }
 
-    fn merge_partial_result(&self, _sctx: &AggFuncUpdateContext, src: &mut PartialResult, dst: &mut PartialResult) -> Result<i64, ExecError> {
+    fn merge_partial_result(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        src: &mut PartialResult,
+        dst: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let p1 = partial::<PartialResult4AvgDecimal>(src).clone();
         if p1.count == 0 {
             return Ok(0);
@@ -260,10 +335,18 @@ pub struct BaseAvgDistinct4Decimal {
 impl BaseAvgDistinct4Decimal {
     fn alloc(&self) -> (PartialResult, i64) {
         let (val_set, set_size) = StringToDecimalMapWithMemoryUsage::new();
-        (Box::new(PartialResult4AvgDistinctDecimal { val_set }), DEF_PARTIAL_RESULT_4_AVG_DISTINCT_DECIMAL_SIZE + set_size)
+        (
+            Box::new(PartialResult4AvgDistinctDecimal { val_set }),
+            DEF_PARTIAL_RESULT_4_AVG_DISTINCT_DECIMAL_SIZE + set_size,
+        )
     }
 
-    fn update(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4AvgDistinctDecimal>(pr);
         let mut mem_delta = 0;
         for row in rows_in_group {
@@ -285,7 +368,12 @@ impl BaseAvgDistinct4Decimal {
         Ok(mem_delta)
     }
 
-    fn append_final(&self, sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         let p = partial::<PartialResult4AvgDistinctDecimal>(pr);
         let count = p.val_set.len() as i64;
         if count == 0 {
@@ -300,9 +388,17 @@ impl BaseAvgDistinct4Decimal {
     }
 
     /// Go `SerializePartialResult`.
-    fn serialize(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+    fn serialize(
+        &self,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
         let p = partial::<PartialResult4AvgDistinctDecimal>(pr);
-        let buf = spill_helper.serialize_string_decimal_map(p.val_set.len(), p.val_set.iter().map(|(key, val)| (key, &**val)));
+        let buf = spill_helper.serialize_string_decimal_map(
+            p.val_set.len(),
+            p.val_set.iter().map(|(key, val)| (key, &**val)),
+        );
         chk.append_bytes(self.base.ordinal, buf);
     }
 
@@ -346,7 +442,10 @@ pub struct BaseAvgFloat64 {
 
 impl BaseAvgFloat64 {
     fn alloc(&self) -> (PartialResult, i64) {
-        (Box::new(PartialResult4AvgFloat64::default()), DEF_PARTIAL_RESULT_4_AVG_FLOAT64_SIZE)
+        (
+            Box::new(PartialResult4AvgFloat64::default()),
+            DEF_PARTIAL_RESULT_4_AVG_FLOAT64_SIZE,
+        )
     }
 
     fn reset(&self, pr: &mut PartialResult) {
@@ -362,7 +461,12 @@ impl BaseAvgFloat64 {
         }
     }
 
-    fn update_original(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_original(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4AvgFloat64>(pr);
         for row in rows_in_group {
             let Some(input) = eval_real(&self.base, sctx, *row)? else {
@@ -374,7 +478,12 @@ impl BaseAvgFloat64 {
         Ok(0)
     }
 
-    fn serialize(&self, partial_result: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+    fn serialize(
+        &self,
+        partial_result: &mut PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
         let pr = *partial::<PartialResult4AvgFloat64>(partial_result);
         let res_buf = spill_helper.serialize_partial_result_4_avg_float64(pr.sum, pr.count);
         chk.append_bytes(self.base.ordinal, res_buf);
@@ -399,11 +508,21 @@ macro_rules! base_avg_float64_methods {
         fn reset_partial_result(&self, pr: &mut PartialResult) {
             self.0.reset(pr)
         }
-        fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+        fn append_final_result_2_chunk(
+            &self,
+            _sctx: &AggFuncUpdateContext,
+            pr: &mut PartialResult,
+            chk: &mut Chunk,
+        ) -> Result<(), ExecError> {
             self.0.append_final(pr, chk);
             Ok(())
         }
-        fn serialize_partial_result(&self, partial_result: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+        fn serialize_partial_result(
+            &self,
+            partial_result: &mut PartialResult,
+            chk: &mut Chunk,
+            spill_helper: &mut SerializeHelper,
+        ) {
             self.0.serialize(partial_result, chk, spill_helper)
         }
         fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
@@ -427,7 +546,12 @@ pub struct AvgPartial4Float64(pub BaseAvgFloat64);
 impl AggFunc for AvgOriginal4Float64HighPrecision {
     base_avg_float64_methods!();
 
-    fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         self.0.update_original(sctx, rows_in_group, pr)
     }
 }
@@ -435,7 +559,12 @@ impl AggFunc for AvgOriginal4Float64HighPrecision {
 impl AggFunc for AvgOriginal4Float64 {
     base_avg_float64_methods!();
 
-    fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         self.0.update_original(sctx, rows_in_group, pr)
     }
 
@@ -445,17 +574,28 @@ impl AggFunc for AvgOriginal4Float64 {
 }
 
 impl SlidingWindowAggFunc for AvgOriginal4Float64 {
-    fn slide<'a>(&self, sctx: &AggFuncUpdateContext, get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>, last_start: u64, last_end: u64, shift_start: u64, shift_end: u64, pr: &mut PartialResult) -> Result<(), ExecError> {
+    fn slide<'a>(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        get_row: &dyn Fn(u64) -> Result<Row<'a>, ExecError>,
+        last_start: u64,
+        last_end: u64,
+        shift_start: u64,
+        shift_end: u64,
+        pr: &mut PartialResult,
+    ) -> Result<(), ExecError> {
         let p = partial::<PartialResult4AvgFloat64>(pr);
         for i in 0..shift_end {
-            let Some(input) = eval_real(&self.0.base, sctx, get_row(last_end.wrapping_add(i))?)? else {
+            let Some(input) = eval_real(&self.0.base, sctx, get_row(last_end.wrapping_add(i))?)?
+            else {
                 continue;
             };
             p.sum += input;
             p.count += 1;
         }
         for i in 0..shift_start {
-            let Some(input) = eval_real(&self.0.base, sctx, get_row(last_start.wrapping_add(i))?)? else {
+            let Some(input) = eval_real(&self.0.base, sctx, get_row(last_start.wrapping_add(i))?)?
+            else {
                 continue;
             };
             p.sum -= input;
@@ -468,10 +608,18 @@ impl SlidingWindowAggFunc for AvgOriginal4Float64 {
 impl AggFunc for AvgPartial4Float64 {
     base_avg_float64_methods!();
 
-    fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update_partial_result(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4AvgFloat64>(pr);
         for row in rows_in_group {
-            let input_sum = match self.0.base.args[1].eval(sctx, *row).map_err(ExecError::Eval)? {
+            let input_sum = match self.0.base.args[1]
+                .eval(sctx, *row)
+                .map_err(ExecError::Eval)?
+            {
                 Datum::Null => continue,
                 Datum::Real(value) | Datum::Float32(value) => value,
                 _ => return Err(ExecError::internal("a partial AVG's sum is not a real")),
@@ -485,7 +633,12 @@ impl AggFunc for AvgPartial4Float64 {
         Ok(0)
     }
 
-    fn merge_partial_result(&self, _sctx: &AggFuncUpdateContext, src: &mut PartialResult, dst: &mut PartialResult) -> Result<i64, ExecError> {
+    fn merge_partial_result(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        src: &mut PartialResult,
+        dst: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let p1 = *partial::<PartialResult4AvgFloat64>(src);
         let p2 = partial::<PartialResult4AvgFloat64>(dst);
         p2.sum += p1.sum;
@@ -504,10 +657,18 @@ pub struct BaseAvgDistinct4Float64 {
 impl BaseAvgDistinct4Float64 {
     fn alloc(&self) -> (PartialResult, i64) {
         let (val_set, set_size) = Float64SetWithMemoryUsage::new(std::iter::empty());
-        (Box::new(PartialResult4AvgDistinctFloat64 { val_set }), DEF_PARTIAL_RESULT_4_AVG_DISTINCT_FLOAT64_SIZE + set_size)
+        (
+            Box::new(PartialResult4AvgDistinctFloat64 { val_set }),
+            DEF_PARTIAL_RESULT_4_AVG_DISTINCT_FLOAT64_SIZE + set_size,
+        )
     }
 
-    fn update(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+    fn update(
+        &self,
+        sctx: &AggFuncUpdateContext,
+        rows_in_group: &[Row<'_>],
+        pr: &mut PartialResult,
+    ) -> Result<i64, ExecError> {
         let p = partial::<PartialResult4AvgDistinctFloat64>(pr);
         let mut mem_delta = 0;
         for row in rows_in_group {
@@ -522,7 +683,12 @@ impl BaseAvgDistinct4Float64 {
         Ok(mem_delta)
     }
 
-    fn append_final(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+    fn append_final(
+        &self,
+        _sctx: &AggFuncUpdateContext,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+    ) -> Result<(), ExecError> {
         let p = partial::<PartialResult4AvgDistinctFloat64>(pr);
         let count = p.val_set.len();
         if count == 0 {
@@ -535,7 +701,12 @@ impl BaseAvgDistinct4Float64 {
     }
 
     /// Go `SerializePartialResult`.
-    fn serialize(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+    fn serialize(
+        &self,
+        pr: &mut PartialResult,
+        chk: &mut Chunk,
+        spill_helper: &mut SerializeHelper,
+    ) {
         let p = partial::<PartialResult4AvgDistinctFloat64>(pr);
         let buf = spill_helper.serialize_float64_set(p.val_set.len(), p.val_set.iter());
         chk.append_bytes(self.base.ordinal, buf);
@@ -552,7 +723,10 @@ impl BaseAvgDistinct4Float64 {
     }
 
     fn merge(&self, src: &mut PartialResult, dst: &mut PartialResult) -> i64 {
-        let source: Vec<f64> = partial::<PartialResult4AvgDistinctFloat64>(src).val_set.iter().collect();
+        let source: Vec<f64> = partial::<PartialResult4AvgDistinctFloat64>(src)
+            .val_set
+            .iter()
+            .collect();
         let d = partial::<PartialResult4AvgDistinctFloat64>(dst);
         let mut mem_delta = 0;
         for val in source {
@@ -584,16 +758,36 @@ macro_rules! avg_distinct {
             fn reset_partial_result(&self, pr: &mut PartialResult) {
                 *pr = self.0.alloc().0;
             }
-            fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+            fn update_partial_result(
+                &self,
+                sctx: &AggFuncUpdateContext,
+                rows_in_group: &[Row<'_>],
+                pr: &mut PartialResult,
+            ) -> Result<i64, ExecError> {
                 self.0.update(sctx, rows_in_group, pr)
             }
-            fn merge_partial_result(&self, _sctx: &AggFuncUpdateContext, src: &mut PartialResult, dst: &mut PartialResult) -> Result<i64, ExecError> {
+            fn merge_partial_result(
+                &self,
+                _sctx: &AggFuncUpdateContext,
+                src: &mut PartialResult,
+                dst: &mut PartialResult,
+            ) -> Result<i64, ExecError> {
                 Ok(self.0.merge(src, dst))
             }
-            fn append_final_result_2_chunk(&self, sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+            fn append_final_result_2_chunk(
+                &self,
+                sctx: &AggFuncUpdateContext,
+                pr: &mut PartialResult,
+                chk: &mut Chunk,
+            ) -> Result<(), ExecError> {
                 self.0.append_final(sctx, pr, chk)
             }
-            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+            fn serialize_partial_result(
+                &self,
+                pr: &mut PartialResult,
+                chk: &mut Chunk,
+                spill_helper: &mut SerializeHelper,
+            ) {
                 self.0.serialize(pr, chk, spill_helper);
             }
             fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
@@ -608,13 +802,28 @@ macro_rules! avg_distinct {
             fn reset_partial_result(&self, pr: &mut PartialResult) {
                 *pr = self.0.alloc().0;
             }
-            fn update_partial_result(&self, sctx: &AggFuncUpdateContext, rows_in_group: &[Row<'_>], pr: &mut PartialResult) -> Result<i64, ExecError> {
+            fn update_partial_result(
+                &self,
+                sctx: &AggFuncUpdateContext,
+                rows_in_group: &[Row<'_>],
+                pr: &mut PartialResult,
+            ) -> Result<i64, ExecError> {
                 self.0.update(sctx, rows_in_group, pr)
             }
-            fn append_final_result_2_chunk(&self, sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
+            fn append_final_result_2_chunk(
+                &self,
+                sctx: &AggFuncUpdateContext,
+                pr: &mut PartialResult,
+                chk: &mut Chunk,
+            ) -> Result<(), ExecError> {
                 self.0.append_final(sctx, pr, chk)
             }
-            fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
+            fn serialize_partial_result(
+                &self,
+                pr: &mut PartialResult,
+                chk: &mut Chunk,
+                spill_helper: &mut SerializeHelper,
+            ) {
                 self.0.serialize(pr, chk, spill_helper);
             }
             fn deserialize_partial_result(&self, src: &Chunk) -> (Vec<PartialResult>, i64) {
@@ -624,5 +833,13 @@ macro_rules! avg_distinct {
     };
 }
 
-avg_distinct!(AvgPartial4DistinctDecimal, AvgOriginal4DistinctDecimal, BaseAvgDistinct4Decimal);
-avg_distinct!(AvgPartial4DistinctFloat64, AvgOriginal4DistinctFloat64, BaseAvgDistinct4Float64);
+avg_distinct!(
+    AvgPartial4DistinctDecimal,
+    AvgOriginal4DistinctDecimal,
+    BaseAvgDistinct4Decimal
+);
+avg_distinct!(
+    AvgPartial4DistinctFloat64,
+    AvgOriginal4DistinctFloat64,
+    BaseAvgDistinct4Float64
+);

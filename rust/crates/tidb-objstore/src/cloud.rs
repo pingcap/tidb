@@ -19,7 +19,9 @@ use tidb_proto::backup::{AzureBlobStorage, Gcs, S3};
 use crate::error::{berrors, check_ctx, Error, ErrorKind, Result};
 use crate::gopath;
 use crate::objectio::{BufferedWriter, Reader, Writer};
-use crate::storeapi::{self, BucketPrefix, Options, ReaderOption, Storage, WalkOption, WriterOption};
+use crate::storeapi::{
+    self, BucketPrefix, Options, ReaderOption, Storage, WalkOption, WriterOption,
+};
 
 pub(crate) static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     tokio::runtime::Builder::new_multi_thread()
@@ -31,12 +33,19 @@ pub(crate) static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| 
 
 /// An `opendal` failure without its request details.
 pub(crate) fn native_error(error: &opendal::Error) -> Error {
-    let kind = if error.kind() == opendal::ErrorKind::NotFound { ErrorKind::NotFound } else { ErrorKind::Other };
+    let kind = if error.kind() == opendal::ErrorKind::NotFound {
+        ErrorKind::NotFound
+    } else {
+        ErrorKind::Other
+    };
     Error::new(kind, format!("object storage: {}", error.kind()))
 }
 
 /// Runs `future` on the storage runtime, stopping when `ctx` is done.
-pub(crate) fn run<T>(ctx: &Context, future: impl std::future::Future<Output = opendal::Result<T>>) -> Result<T> {
+pub(crate) fn run<T>(
+    ctx: &Context,
+    future: impl std::future::Future<Output = opendal::Result<T>>,
+) -> Result<T> {
     check_ctx(ctx)?;
     RUNTIME.block_on(async {
         tokio::pin!(future);
@@ -108,9 +117,21 @@ impl CloudStorage {
 
     fn file_info(&self, name: &str) -> String {
         match self.flavor {
-            Flavor::S3 | Flavor::Ks3 => format!("file info: input.bucket='{}', input.key='{}'", self.bucket, self.key(name)),
-            Flavor::Gcs => format!("file info: input.bucket='{}', input.key='{}'", self.bucket, self.key(name)),
-            Flavor::Azure => format!("file info: bucket(container)='{}', key='{}'", self.bucket, self.key(name)),
+            Flavor::S3 | Flavor::Ks3 => format!(
+                "file info: input.bucket='{}', input.key='{}'",
+                self.bucket,
+                self.key(name)
+            ),
+            Flavor::Gcs => format!(
+                "file info: input.bucket='{}', input.key='{}'",
+                self.bucket,
+                self.key(name)
+            ),
+            Flavor::Azure => format!(
+                "file info: bucket(container)='{}', key='{}'",
+                self.bucket,
+                self.key(name)
+            ),
         }
     }
 
@@ -165,7 +186,10 @@ impl Storage for CloudStorage {
             .map_err(|e| e.annotate(format!("failed to open file, {}", self.file_info(path))))?
             .content_length() as i64;
         let start = o.and_then(|o| o.start_offset).unwrap_or(0);
-        let end = o.and_then(|o| o.end_offset).filter(|e| *e != 0).unwrap_or(size);
+        let end = o
+            .and_then(|o| o.end_offset)
+            .filter(|e| *e != 0)
+            .unwrap_or(size);
         if start > size || (end > size && size > 0) || (start > 0 && start == size && end > start) {
             return Err(berrors::annotate(
                 berrors::ERR_STORAGE_UNKNOWN,
@@ -185,12 +209,18 @@ impl Storage for CloudStorage {
         }))
     }
 
-    fn walk_dir(&self, ctx: &Context, opt: Option<&WalkOption>, f: &mut dyn FnMut(&str, i64) -> Result<()>) -> Result<()> {
+    fn walk_dir(
+        &self,
+        ctx: &Context,
+        opt: Option<&WalkOption>,
+        f: &mut dyn FnMut(&str, i64) -> Result<()>,
+    ) -> Result<()> {
         let default = WalkOption::default();
         let opt = opt.unwrap_or(&default);
         let (list_prefix, trim) = match self.flavor {
             Flavor::S3 | Flavor::Ks3 => (
-                self.bucket_prefix.object_key(&storeapi::Prefix::new(&opt.sub_dir).object_key(&opt.obj_prefix)),
+                self.bucket_prefix
+                    .object_key(&storeapi::Prefix::new(&opt.sub_dir).object_key(&opt.obj_prefix)),
                 self.bucket_prefix.prefix_str().to_owned(),
             ),
             Flavor::Gcs | Flavor::Azure => {
@@ -202,10 +232,17 @@ impl Storage for CloudStorage {
                     prefix.push('/');
                 }
                 prefix.push_str(&opt.obj_prefix);
-                (prefix.trim_start_matches('/').to_owned(), self.raw_prefix.clone())
+                (
+                    prefix.trim_start_matches('/').to_owned(),
+                    self.raw_prefix.clone(),
+                )
             }
         };
-        let page = if opt.list_count > 0 { opt.list_count as usize } else { 1000 };
+        let page = if opt.list_count > 0 {
+            opt.list_count as usize
+        } else {
+            1000
+        };
         let start_after = match self.flavor {
             Flavor::S3 if !opt.start_after.is_empty() => Some(self.key(&opt.start_after)),
             Flavor::Gcs if !opt.start_after.is_empty() => Some(self.key(&opt.start_after)),
@@ -229,10 +266,16 @@ impl Storage for CloudStorage {
             check_ctx(ctx)?;
             let trimmed = key.strip_prefix(&trim).unwrap_or(&key);
             let trimmed = trimmed.strip_prefix('/').unwrap_or(trimmed);
-            if matches!(self.flavor, Flavor::S3 | Flavor::Ks3) && size <= 0 && trimmed.ends_with('/') {
+            if matches!(self.flavor, Flavor::S3 | Flavor::Ks3)
+                && size <= 0
+                && trimmed.ends_with('/')
+            {
                 continue;
             }
-            if self.flavor != Flavor::Azure && !opt.start_after.is_empty() && trimmed <= opt.start_after.as_str() {
+            if self.flavor != Flavor::Azure
+                && !opt.start_after.is_empty()
+                && trimmed <= opt.start_after.as_str()
+            {
                 continue;
             }
             f(trimmed, size)?;
@@ -254,11 +297,24 @@ impl Storage for CloudStorage {
         }
     }
 
-    fn create(&self, ctx: &Context, path: &str, option: Option<&WriterOption>) -> Result<Box<dyn Writer>> {
+    fn create(
+        &self,
+        ctx: &Context,
+        path: &str,
+        option: Option<&WriterOption>,
+    ) -> Result<Box<dyn Writer>> {
         let part_size = option.map_or(0, |o| o.part_size);
         let concurrency = option.map_or(1, |o| o.concurrency.max(1));
-        let default_chunk = if self.flavor == Flavor::Azure { AZBLOB_CHUNK_SIZE } else { tidb_objstore_s3like::WRITE_BUFFER_SIZE };
-        let mut chunk = if part_size > 0 { part_size as usize } else { default_chunk };
+        let default_chunk = if self.flavor == Flavor::Azure {
+            AZBLOB_CHUNK_SIZE
+        } else {
+            tidb_objstore_s3like::WRITE_BUFFER_SIZE
+        };
+        let mut chunk = if part_size > 0 {
+            part_size as usize
+        } else {
+            default_chunk
+        };
         // Go `GCSStorage.Create`: a concurrent upload goes through
         // `GCSWriter` under a buffered writer of at least GCS's 5 MB minimum
         // part, one part per write.
@@ -271,12 +327,29 @@ impl Storage for CloudStorage {
         let s3_parts = self.flavor == Flavor::S3 && matches!(self.client, CloudClient::S3(_));
         let max_parts = (s3_parts || gcs_parts).then_some(crate::storeapi::MAX_UPLOAD_PARTS);
         let key = self.key(path);
-        let writer = run(ctx, self.op.writer_with(&key).chunk(chunk).concurrent(concurrency).into_future_writer())
-            .map_err(|e| e.annotate(format!("failed to create file, {}", self.file_info(path))))?;
-        let inner = Box::new(CloudWriter { writer: Some(writer), err: None, ctx: ctx.clone(), max_parts, parts: 0 });
+        let writer = run(
+            ctx,
+            self.op
+                .writer_with(&key)
+                .chunk(chunk)
+                .concurrent(concurrency)
+                .into_future_writer(),
+        )
+        .map_err(|e| e.annotate(format!("failed to create file, {}", self.file_info(path))))?;
+        let inner = Box::new(CloudWriter {
+            writer: Some(writer),
+            err: None,
+            ctx: ctx.clone(),
+            max_parts,
+            parts: 0,
+        });
         if matches!(self.flavor, Flavor::S3 | Flavor::Ks3) || gcs_parts {
             // Go's GCS buffered writer records no access (`nil`).
-            let access_rec = if gcs_parts { None } else { self.access_rec.clone() };
+            let access_rec = if gcs_parts {
+                None
+            } else {
+                self.access_rec.clone()
+            };
             Ok(Box::new(BufferedWriter::new(
                 inner,
                 chunk,
@@ -299,7 +372,9 @@ impl Storage for CloudStorage {
     fn presign_file(&self, ctx: &Context, file_name: &str, expire: Duration) -> Result<String> {
         if self.flavor == Flavor::Azure {
             // Go `AzureBlobStorage.PresignFile`.
-            return Err(Error::other("AzureBlobStorage backend does not support PresignFile"));
+            return Err(Error::other(
+                "AzureBlobStorage backend does not support PresignFile",
+            ));
         }
         if expire.is_zero() {
             return Err(Error::other("presign expiration must be positive"));
@@ -312,7 +387,8 @@ impl Storage for CloudStorage {
             check_ctx(ctx)?;
             return client.presign(&self.bucket, &self.key(file_name), expire);
         }
-        run(ctx, self.op.presign_read(&self.key(file_name), expire)).map(|req| req.uri().to_string())
+        run(ctx, self.op.presign_read(&self.key(file_name), expire))
+            .map(|req| req.uri().to_string())
     }
 
     /// Go `OSSStore.Close`; the other storages close nothing.
@@ -324,11 +400,15 @@ impl Storage for CloudStorage {
 
     fn features(&self) -> storeapi::Features {
         match self.flavor {
-            Flavor::S3 => storeapi::FEATURE_STRONG_CONSISTENCY | storeapi::FEATURE_SUPPORTS_START_AFTER,
+            Flavor::S3 => {
+                storeapi::FEATURE_STRONG_CONSISTENCY | storeapi::FEATURE_SUPPORTS_START_AFTER
+            }
             // Go `KS3Storage` is no `FeatureProvider`.
             Flavor::Ks3 => 0,
             // Go `GCSStorage.Features` / `AzureBlobStorage.Features`.
-            Flavor::Gcs => storeapi::FEATURE_STRONG_CONSISTENCY | storeapi::FEATURE_SUPPORTS_START_AFTER,
+            Flavor::Gcs => {
+                storeapi::FEATURE_STRONG_CONSISTENCY | storeapi::FEATURE_SUPPORTS_START_AFTER
+            }
             Flavor::Azure => storeapi::FEATURE_STRONG_CONSISTENCY,
         }
     }
@@ -349,15 +429,29 @@ impl storeapi::Copier for CloudStorage {
     /// `AzureBlobStorage.CopyFrom` (`StartCopyFromURL`, waited on), each
     /// from a storage of its own kind in any bucket or container.
     fn copy_from(&self, ctx: &Context, e: &dyn Storage, spec: &storeapi::CopySpec) -> Result<()> {
-        let source = e.as_any().and_then(|a| a.downcast_ref::<CloudStorage>()).filter(|s| s.flavor == self.flavor);
+        let source = e
+            .as_any()
+            .and_then(|a| a.downcast_ref::<CloudStorage>())
+            .filter(|s| s.flavor == self.flavor);
         let Some(source) = source else {
             return Err(berrors::annotate(
                 berrors::ERR_STORAGE_INVALID_CONFIG,
                 match self.flavor {
-                    Flavor::S3 => format!("CopyFrom is only supported by S3 storage, get {}", e.uri()),
-                    Flavor::Ks3 => format!("S3Storage.CopyFrom supports S3 storage only, get {}", e.uri()),
-                    Flavor::Gcs => format!("GCSStorage.CopyFrom supports only GCSStorage, get {}", e.uri()),
-                    Flavor::Azure => format!("AzureBlobStorage.CopyFrom supports *AzureBlobStorage only, got {}", e.uri()),
+                    Flavor::S3 => {
+                        format!("CopyFrom is only supported by S3 storage, get {}", e.uri())
+                    }
+                    Flavor::Ks3 => format!(
+                        "S3Storage.CopyFrom supports S3 storage only, get {}",
+                        e.uri()
+                    ),
+                    Flavor::Gcs => format!(
+                        "GCSStorage.CopyFrom supports only GCSStorage, get {}",
+                        e.uri()
+                    ),
+                    Flavor::Azure => format!(
+                        "AzureBlobStorage.CopyFrom supports *AzureBlobStorage only, got {}",
+                        e.uri()
+                    ),
                 },
             ));
         };
@@ -369,31 +463,58 @@ impl storeapi::Copier for CloudStorage {
                 // bucket.
                 (CloudClient::S3(_), _) if self.flavor == Flavor::Ks3 => {
                     if source.bucket != self.bucket {
-                        return Err(Error::other("a KS3 CopyFrom across buckets is not supported by this storage"));
+                        return Err(Error::other(
+                            "a KS3 CopyFrom across buckets is not supported by this storage",
+                        ));
                     }
-                    self.op
-                        .copy(&from, &to)
-                        .await
-                        .map_err(|e| native_error(&e).annotate(format!("failed to copy object, bucket={} from={from} to={to}", self.bucket)))
+                    self.op.copy(&from, &to).await.map_err(|e| {
+                        native_error(&e).annotate(format!(
+                            "failed to copy object, bucket={} from={from} to={to}",
+                            self.bucket
+                        ))
+                    })
                 }
                 (CloudClient::Oss(client), _) => client
                     .copy_object(&source.bucket, &from, &self.bucket, &to)
                     .await
-                    .map_err(|e| e.annotate(format!("failed to copy object, bucket={} from={from} to={to}", self.bucket))),
+                    .map_err(|e| {
+                        e.annotate(format!(
+                            "failed to copy object, bucket={} from={from} to={to}",
+                            self.bucket
+                        ))
+                    }),
                 (CloudClient::S3(client), _) => client
                     .copy_object(&source.bucket_prefix.bucket, &from, &to)
                     .await
-                    .map_err(|e| e.annotate(format!("failed to copy object, bucket={} from={from} to={to}", self.bucket))),
+                    .map_err(|e| {
+                        e.annotate(format!(
+                            "failed to copy object, bucket={} from={from} to={to}",
+                            self.bucket
+                        ))
+                    }),
                 (CloudClient::Gcs(client), _) => client
                     .rewrite(&source.bucket, &from, &self.bucket, &to)
                     .await
-                    .map_err(|e| e.annotate(format!("failed to copy {}/{from} to {}/{to}", source.bucket, self.bucket))),
+                    .map_err(|e| {
+                        e.annotate(format!(
+                            "failed to copy {}/{from} to {}/{to}",
+                            source.bucket, self.bucket
+                        ))
+                    }),
                 (CloudClient::Azure(client), CloudClient::Azure(source_client)) => {
-                    let url = crate::azclient::url_of_object_by_endpoint(&source_client.endpoint, &source.bucket, &from)
-                        .map_err(|e| e.annotate(format!("failed to get url of object {}", spec.from)))?;
+                    let url = crate::azclient::url_of_object_by_endpoint(
+                        &source_client.endpoint,
+                        &source.bucket,
+                        &from,
+                    )
+                    .map_err(|e| {
+                        e.annotate(format!("failed to get url of object {}", spec.from))
+                    })?;
                     client.copy_from_url(&url, &to).await
                 }
-                (CloudClient::Azure(_), _) => Err(Error::other("an Azure storage's source is not Azure")),
+                (CloudClient::Azure(_), _) => {
+                    Err(Error::other("an Azure storage's source is not Azure"))
+                }
             }
         };
         check_ctx(ctx)?;
@@ -408,11 +529,15 @@ impl storeapi::Copier for CloudStorage {
 
 /// Helper so `writer_with(..)` builders resolve to a writer future.
 pub(crate) trait IntoFutureWriter {
-    fn into_future_writer(self) -> impl std::future::Future<Output = opendal::Result<opendal::Writer>>;
+    fn into_future_writer(
+        self,
+    ) -> impl std::future::Future<Output = opendal::Result<opendal::Writer>>;
 }
 
 impl<F: std::future::IntoFuture<Output = opendal::Result<opendal::Writer>>> IntoFutureWriter for F {
-    fn into_future_writer(self) -> impl std::future::Future<Output = opendal::Result<opendal::Writer>> {
+    fn into_future_writer(
+        self,
+    ) -> impl std::future::Future<Output = opendal::Result<opendal::Writer>> {
         self.into_future()
     }
 }
@@ -441,7 +566,12 @@ impl Read for CloudReader {
             }
             let upto = (self.pos + READ_CHUNK).min(self.end);
             let range = self.pos as u64..upto as u64;
-            self.buf = run(&self.ctx, self.op.read_with(&self.key).range(range).into_future()).map_err(io::Error::from)?.to_vec();
+            self.buf = run(
+                &self.ctx,
+                self.op.read_with(&self.key).range(range).into_future(),
+            )
+            .map_err(io::Error::from)?
+            .to_vec();
             self.buf_pos = 0;
             if self.buf.is_empty() {
                 return Ok(0);
@@ -526,7 +656,10 @@ impl Writer for CloudWriter {
             self.err = Some(err.clone());
             return Err(err);
         }
-        let w = self.writer.as_mut().ok_or_else(|| Error::other("writer closed"))?;
+        let w = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| Error::other("writer closed"))?;
         if let Err(err) = run(ctx, w.write(p.to_vec())) {
             self.err = Some(err.clone());
             return Err(err);
@@ -544,12 +677,17 @@ impl Writer for CloudWriter {
         let _ = &self.ctx;
         let result = match self.err.take() {
             Some(err) => Err(err),
-            None => run(ctx, w.close()).map(drop).map_err(|e| e.annotate("failed to finalize multipart upload")),
+            None => run(ctx, w.close())
+                .map(drop)
+                .map_err(|e| e.annotate("failed to finalize multipart upload")),
         };
         // Go's `cancel` sends its DELETE without the writer's context.
         result.map_err(|err| match run(&Context::background(), w.abort()) {
             Ok(()) => err,
-            Err(c) => err.annotate(format!("failed to cancel multipart upload: {}", c.message())),
+            Err(c) => err.annotate(format!(
+                "failed to cancel multipart upload: {}",
+                c.message()
+            )),
         })
     }
 
@@ -566,20 +704,37 @@ pub fn new_s3_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<CloudSto
     // expose the full URL, so a malformed one is refused before any request.
     let ks3 = s3.provider == tidb_objstore_s3like::KS3_SDK_PROVIDER;
     if tidb_go_url::parse(&s3.endpoint).is_err() {
-        let message = if ks3 { "invalid KS3 endpoint URL" } else { "invalid S3 endpoint URL" };
-        return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, message));
+        let message = if ks3 {
+            "invalid KS3 endpoint URL"
+        } else {
+            "invalid S3 endpoint URL"
+        };
+        return Err(berrors::annotate(
+            berrors::ERR_STORAGE_INVALID_CONFIG,
+            message,
+        ));
     }
     check_ctx(ctx)?;
     if s3.bucket.is_empty() {
-        return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, "bucket name is empty"));
+        return Err(berrors::annotate(
+            berrors::ERR_STORAGE_INVALID_CONFIG,
+            "bucket name is empty",
+        ));
     }
     if ks3 && s3.region.is_empty() {
         return Err(Error::other("ks3 region is empty"));
     }
     if ks3 && !s3.role_arn.is_empty() {
-        return Err(Error::other(format!("ks3 does not support role arn, arn: {}", s3.role_arn)));
+        return Err(Error::other(format!(
+            "ks3 does not support role arn, arn: {}",
+            s3.role_arn
+        )));
     }
-    let region = if s3.region.is_empty() { "us-east-1" } else { &s3.region };
+    let region = if s3.region.is_empty() {
+        "us-east-1"
+    } else {
+        &s3.region
+    };
     let http = crate::s3client::http_client()?;
     let credentials = crate::s3client::credentials(s3, region, opts, &http, ks3)?;
     let build = |region: &str| -> Result<opendal::Operator> {
@@ -594,7 +749,9 @@ pub fn new_s3_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<CloudSto
             ks3,
             acl: s3.acl.clone(),
         };
-        let mut builder = opendal::services::S3::default().bucket(&s3.bucket).region(region);
+        let mut builder = opendal::services::S3::default()
+            .bucket(&s3.bucket)
+            .region(region);
         if ks3 {
             builder = builder.disable_list_objects_v2();
         }
@@ -605,9 +762,16 @@ pub fn new_s3_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<CloudSto
             builder = builder.enable_virtual_host_style();
         }
         match &credentials {
-            None => builder = builder.allow_anonymous().disable_config_load().disable_ec2_metadata(),
+            None => {
+                builder = builder
+                    .allow_anonymous()
+                    .disable_config_load()
+                    .disable_ec2_metadata()
+            }
             Some(loader) => {
-                builder = builder.customized_credential_load(Box::new(crate::s3client::SharedCredentials(Arc::clone(loader))));
+                builder = builder.customized_credential_load(Box::new(
+                    crate::s3client::SharedCredentials(Arc::clone(loader)),
+                ));
             }
         }
         if !s3.storage_class.is_empty() {
@@ -621,7 +785,9 @@ pub fn new_s3_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<CloudSto
         }
         Ok(opendal::Operator::new(builder)
             .map_err(|e| native_error(&e))?
-            .layer(opendal::layers::HttpClientLayer::new(opendal::raw::HttpClient::with(transport)))
+            .layer(opendal::layers::HttpClientLayer::new(
+                opendal::raw::HttpClient::with(transport),
+            ))
             .finish())
     };
     let mut op = build(region)?;
@@ -679,13 +845,17 @@ fn detect_bucket_region(
 ) -> Result<String> {
     let bucket_url = {
         let signed = run(ctx, op.presign_stat("", Duration::from_secs(60)))?;
-        let mut url = reqwest12::Url::parse(&signed.uri().to_string()).map_err(|_| Error::other("invalid bucket URL"))?;
+        let mut url = reqwest12::Url::parse(&signed.uri().to_string())
+            .map_err(|_| Error::other("invalid bucket URL"))?;
         url.set_query(None);
         url
     };
     check_ctx(ctx)?;
     let head = async {
-        let mut request = http.head(bucket_url).build().map_err(|_| Error::other("invalid bucket request"))?;
+        let mut request = http
+            .head(bucket_url)
+            .build()
+            .map_err(|_| Error::other("invalid bucket request"))?;
         if let Some(loader) = credentials {
             let credential = loader
                 .load_credential(http.clone())
@@ -696,7 +866,9 @@ fn detect_bucket_region(
                 .sign(&mut request, &credential)
                 .map_err(|_| Error::other("S3 signing failed"))?;
         }
-        http.execute(request).await.map_err(|_| Error::other("HTTP request failed"))
+        http.execute(request)
+            .await
+            .map_err(|_| Error::other("HTTP request failed"))
     };
     let response = RUNTIME.block_on(async {
         tokio::pin!(head);
@@ -725,7 +897,10 @@ pub fn new_gcs_storage(ctx: &Context, gcs: &Gcs, opts: &Options) -> Result<Cloud
     // `url.Parse` only checks syntax; the error is not kept, since it quotes
     // the credential-bearing URL.
     if tidb_go_url::parse(&gcs.endpoint).is_err() {
-        return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, "invalid GCS endpoint URL"));
+        return Err(berrors::annotate(
+            berrors::ERR_STORAGE_INVALID_CONFIG,
+            "invalid GCS endpoint URL",
+        ));
     }
     check_ctx(ctx)?;
     let mut builder = opendal::services::Gcs::default().bucket(&gcs.bucket);
@@ -736,14 +911,25 @@ pub fn new_gcs_storage(ctx: &Context, gcs: &Gcs, opts: &Options) -> Result<Cloud
     let token = crate::gcsclient::token_loader(&gcs.credentials_blob, opts.no_credentials, &http)?;
     match &token {
         Some(loader) => {
-            builder = builder.customized_token_loader(Box::new(crate::gcsclient::SharedTokenLoader(Arc::clone(loader))));
+            builder = builder.customized_token_loader(Box::new(
+                crate::gcsclient::SharedTokenLoader(Arc::clone(loader)),
+            ));
         }
-        None => builder = builder.allow_anonymous().disable_vm_metadata().disable_config_load(),
+        None => {
+            builder = builder
+                .allow_anonymous()
+                .disable_vm_metadata()
+                .disable_config_load()
+        }
     }
     let gcs_client = crate::gcsclient::GcsClient {
         http: http.clone(),
         token,
-        endpoint: if gcs.endpoint.is_empty() { "https://storage.googleapis.com".to_owned() } else { gcs.endpoint.clone() },
+        endpoint: if gcs.endpoint.is_empty() {
+            "https://storage.googleapis.com".to_owned()
+        } else {
+            gcs.endpoint.clone()
+        },
     };
     if !gcs.predefined_acl.is_empty() {
         builder = builder.predefined_acl(&gcs.predefined_acl);
@@ -755,7 +941,9 @@ pub fn new_gcs_storage(ctx: &Context, gcs: &Gcs, opts: &Options) -> Result<Cloud
         let _guard = RUNTIME.enter();
         opendal::Operator::new(builder)
             .map_err(|e| native_error(&e))?
-            .layer(opendal::layers::HttpClientLayer::new(opendal::raw::HttpClient::with(http)))
+            .layer(opendal::layers::HttpClientLayer::new(
+                opendal::raw::HttpClient::with(http),
+            ))
             .finish()
     };
     let storage = CloudStorage {
@@ -775,10 +963,16 @@ pub fn new_gcs_storage(ctx: &Context, gcs: &Gcs, opts: &Options) -> Result<Cloud
 /// (an explicit SAS, an explicit shared key, the environment's service
 /// principal, `AZURE_STORAGE_KEY`, else `DefaultAzureCredential`), the
 /// container's `GetProperties`, and the access tier and encryption checks.
-pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Options) -> Result<CloudStorage> {
+pub fn new_azure_blob_storage(
+    ctx: &Context,
+    az: &AzureBlobStorage,
+    opts: &Options,
+) -> Result<CloudStorage> {
     check_ctx(ctx)?;
     if az.bucket.is_empty() {
-        return Err(Error::other("bucket(container) cannot be empty to access azure blob storage"));
+        return Err(Error::other(
+            "bucket(container) cannot be empty to access azure blob storage",
+        ));
     }
     let explicit_sas = !az.account_name.is_empty() && !az.access_sig.is_empty();
     let explicit_key = !az.account_name.is_empty() && !az.shared_key.is_empty();
@@ -788,14 +982,19 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
         az.account_name.clone()
     };
     if account.is_empty() {
-        return Err(Error::other("account name cannot be empty to access azure blob storage"));
+        return Err(Error::other(
+            "account name cannot be empty to access azure blob storage",
+        ));
     }
     // Go: an explicit SAS without an endpoint goes into the service URL; a
     // custom endpoint is used as given, its query being the SAS.
     let endpoint = if !az.endpoint.is_empty() {
         az.endpoint.clone()
     } else if explicit_sas {
-        format!("https://{account}.blob.core.windows.net/?{}", az.access_sig.trim_start_matches('?'))
+        format!(
+            "https://{account}.blob.core.windows.net/?{}",
+            az.access_sig.trim_start_matches('?')
+        )
     } else {
         format!("https://{account}.blob.core.windows.net")
     };
@@ -807,27 +1006,45 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
         None
     } else if explicit_sas {
         config.sas_token = Some(
-            reqwest12::Url::parse(&endpoint).ok().and_then(|url| url.query().map(str::to_owned)).unwrap_or_default(),
+            reqwest12::Url::parse(&endpoint)
+                .ok()
+                .and_then(|url| url.query().map(str::to_owned))
+                .unwrap_or_default(),
         );
         Some(tidb_azure_sdk::Credentials::new(config, false).map_err(Error::other)?)
     } else if explicit_key {
         config.account_key = Some(az.shared_key.clone());
-        Some(tidb_azure_sdk::Credentials::new(config, false).map_err(|e| Error::other(format!("Failed to get azure sharedKey credential: {e}")))?)
+        Some(
+            tidb_azure_sdk::Credentials::new(config, false).map_err(|e| {
+                Error::other(format!("Failed to get azure sharedKey credential: {e}"))
+            })?,
+        )
     } else {
         // Go tries the service principal first and falls back when its
         // constructor rejects the configuration.
         let principal = [&config.client_id, &config.client_secret, &config.tenant_id]
             .iter()
             .all(|value| value.as_ref().is_some_and(|s| !s.is_empty()));
-        let direct = principal.then(|| tidb_azure_sdk::Credentials::new(config.clone(), true).ok()).flatten();
+        let direct = principal
+            .then(|| tidb_azure_sdk::Credentials::new(config.clone(), true).ok())
+            .flatten();
         match direct {
             Some(credential) => Some(credential),
-            None => match std::env::var("AZURE_STORAGE_KEY").ok().filter(|key| !key.is_empty()) {
+            None => match std::env::var("AZURE_STORAGE_KEY")
+                .ok()
+                .filter(|key| !key.is_empty())
+            {
                 Some(key) => {
                     config.account_key = Some(key);
-                    Some(tidb_azure_sdk::Credentials::new(config, false).map_err(|e| Error::other(format!("Failed to get azure sharedKey credential: {e}")))?)
+                    Some(
+                        tidb_azure_sdk::Credentials::new(config, false).map_err(|e| {
+                            Error::other(format!("Failed to get azure sharedKey credential: {e}"))
+                        })?,
+                    )
                 }
-                None => Some(tidb_azure_sdk::Credentials::new(config, false).map_err(Error::other)?),
+                None => {
+                    Some(tidb_azure_sdk::Credentials::new(config, false).map_err(Error::other)?)
+                }
             },
         }
     }
@@ -835,12 +1052,16 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
     // Go `newAzureBlobStorageWithClientBuilder`: the service URL must parse;
     // neither the parser's nor the SDK's error is kept, both quote the URL.
     if tidb_go_url::parse(&endpoint).is_err() {
-        return Err(berrors::annotate(berrors::ERR_STORAGE_INVALID_CONFIG, "invalid Azure endpoint URL"));
+        return Err(berrors::annotate(
+            berrors::ERR_STORAGE_INVALID_CONFIG,
+            "invalid Azure endpoint URL",
+        ));
     }
     let http = crate::s3client::http_client()?;
     // Go `containerClient.GetProperties`.
     if let Some(credentials) = &credentials {
-        let mut target = reqwest12::Url::parse(&endpoint).map_err(|_| Error::other("invalid Azure endpoint"))?;
+        let mut target =
+            reqwest12::Url::parse(&endpoint).map_err(|_| Error::other("invalid Azure endpoint"))?;
         let path = format!("{}/{}", target.path().trim_end_matches('/'), az.bucket);
         target.set_path(&path);
         let mut query = target.query().map(str::to_owned).unwrap_or_default();
@@ -853,18 +1074,32 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
             if credentials.is_bearer() && target.scheme() != "https" {
                 return Err(Error::other("Azure bearer credentials require HTTPS"));
             }
-            let cred = credentials.load().await.map_err(|_| Error::other("cannot load Azure credentials"))?;
+            let cred = credentials
+                .load()
+                .await
+                .map_err(|_| Error::other("cannot load Azure credentials"))?;
             let mut request = http
                 .get(target)
                 .header("x-ms-version", "2022-11-02")
                 .build()
                 .map_err(|_| Error::other("invalid Azure request"))?;
-            if !matches!(cred, reqsign::AzureStorageCredential::SharedAccessSignature(..)) {
-                reqsign::AzureStorageSigner::new().sign(&mut request, &cred).map_err(|_| Error::other("Azure signing failed"))?;
+            if !matches!(
+                cred,
+                reqsign::AzureStorageCredential::SharedAccessSignature(..)
+            ) {
+                reqsign::AzureStorageSigner::new()
+                    .sign(&mut request, &cred)
+                    .map_err(|_| Error::other("Azure signing failed"))?;
             }
-            let response = http.execute(request).await.map_err(|_| Error::other("Azure container properties request failed"))?;
+            let response = http
+                .execute(request)
+                .await
+                .map_err(|_| Error::other("Azure container properties request failed"))?;
             if !response.status().is_success() {
-                return Err(Error::other(format!("Azure container properties: HTTP {}", response.status().as_u16())));
+                return Err(Error::other(format!(
+                    "Azure container properties: HTTP {}",
+                    response.status().as_u16()
+                )));
             }
             Ok(())
         };
@@ -897,7 +1132,8 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
     };
     // The SAS is sent as the endpoint's query; the data endpoint drops it
     // and the transport's credential appends it once.
-    let mut data_endpoint = reqwest12::Url::parse(&endpoint).map_err(|_| Error::other("invalid Azure endpoint"))?;
+    let mut data_endpoint =
+        reqwest12::Url::parse(&endpoint).map_err(|_| Error::other("invalid Azure endpoint"))?;
     if explicit_sas {
         data_endpoint.set_query(None);
     }
@@ -929,7 +1165,9 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
         };
         opendal::Operator::new(builder)
             .map_err(|e| native_error(&e))?
-            .layer(opendal::layers::HttpClientLayer::new(opendal::raw::HttpClient::with(transport)))
+            .layer(opendal::layers::HttpClientLayer::new(
+                opendal::raw::HttpClient::with(transport),
+            ))
             .finish()
     };
     let azure_client = crate::azclient::AzureClient {
@@ -955,7 +1193,11 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
 /// `permissionCheckFnKS3`), as `NewS3Storage` / `NewKS3Storage` run it: each
 /// permission one request whose status decides, in the caller's order. Go's
 /// GCS and Azure storages check nothing.
-fn check_permissions(ctx: &Context, storage: &CloudStorage, perms: &[storeapi::Permission]) -> Result<()> {
+fn check_permissions(
+    ctx: &Context,
+    storage: &CloudStorage,
+    perms: &[storeapi::Permission],
+) -> Result<()> {
     let CloudClient::S3(client) = &storage.client else {
         return Ok(());
     };
@@ -965,7 +1207,10 @@ fn check_permissions(ctx: &Context, storage: &CloudStorage, perms: &[storeapi::P
             let message = if storage.flavor == Flavor::Ks3 {
                 format!("check permission {} failed due to {e}", perm.as_str())
             } else {
-                format!("check permission failed due to permission {}: {e}", perm.as_str())
+                format!(
+                    "check permission failed due to permission {}: {e}",
+                    perm.as_str()
+                )
             };
             berrors::annotate(berrors::ERR_STORAGE_INVALID_PERMISSION, message)
         })?;

@@ -26,14 +26,19 @@ fn insert_mock_job_2_table(tk: &mut Session, job: &mut Job) {
         &format!(
             "insert into mysql.tidb_ddl_job(job_id, job_meta) values({}, x'{}');",
             job.id,
-            b.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+            b.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
         ),
     );
 }
 
 /// Go `getJobMetaByID`.
 fn get_job_meta_by_id(tk: &mut Session, job_id: i64) -> Job {
-    let res = rows(tk, &format!("select job_meta from mysql.tidb_ddl_job where job_id = {job_id}"));
+    let res = rows(
+        tk,
+        &format!("select job_meta from mysql.tidb_ddl_job where job_id = {job_id}"),
+    );
     assert_eq!(res.len(), 1);
     assert_eq!(res[0].len(), 1);
     let mut job = Job::default();
@@ -43,7 +48,10 @@ fn get_job_meta_by_id(tk: &mut Session, job_id: i64) -> Job {
 
 /// Go `deleteJobMetaByID`.
 fn delete_job_meta_by_id(tk: &mut Session, job_id: i64) {
-    rows(tk, &format!("delete from mysql.tidb_ddl_job where job_id = {job_id}"));
+    rows(
+        tk,
+        &format!("delete from mysql.tidb_ddl_job where job_id = {job_id}"),
+    );
 }
 
 fn reorg_meta(concurrency: i64, batch_size: i64) -> DDLReorgMeta {
@@ -73,22 +81,62 @@ fn test_admin_alter_ddl_job_update_sys_table() {
         let mut meta = reorg_meta(4, 128);
         meta.use_cloud_storage = use_cloud_storage;
         let mut job = Job::default();
-    job.id = 1;
-    job.type_ = ActionType::ACTION_ADD_INDEX;
+        job.id = 1;
+        job.type_ = ActionType::ACTION_ADD_INDEX;
         job.reorg_meta = Some(GoShared::new(meta));
         insert_mock_job_2_table(&mut tk, &mut job);
-        rows(&mut tk, &format!("admin alter ddl jobs {} thread = 8;", job.id));
+        rows(
+            &mut tk,
+            &format!("admin alter ddl jobs {} thread = 8;", job.id),
+        );
         let j = get_job_meta_by_id(&mut tk, job.id);
-        assert_eq!(j.reorg_meta.as_ref().unwrap().read().get_concurrency(defaults()), 8);
+        assert_eq!(
+            j.reorg_meta
+                .as_ref()
+                .unwrap()
+                .read()
+                .get_concurrency(defaults()),
+            8
+        );
 
-        rows(&mut tk, &format!("admin alter ddl jobs {} batch_size = 256;", job.id));
+        rows(
+            &mut tk,
+            &format!("admin alter ddl jobs {} batch_size = 256;", job.id),
+        );
         let j = get_job_meta_by_id(&mut tk, job.id);
-        assert_eq!(j.reorg_meta.as_ref().unwrap().read().get_batch_size(defaults()), 256);
+        assert_eq!(
+            j.reorg_meta
+                .as_ref()
+                .unwrap()
+                .read()
+                .get_batch_size(defaults()),
+            256
+        );
 
-        rows(&mut tk, &format!("admin alter ddl jobs {} thread = 16, batch_size = 512;", job.id));
+        rows(
+            &mut tk,
+            &format!(
+                "admin alter ddl jobs {} thread = 16, batch_size = 512;",
+                job.id
+            ),
+        );
         let j = get_job_meta_by_id(&mut tk, job.id);
-        assert_eq!(j.reorg_meta.as_ref().unwrap().read().get_concurrency(defaults()), 16);
-        assert_eq!(j.reorg_meta.as_ref().unwrap().read().get_batch_size(defaults()), 512);
+        assert_eq!(
+            j.reorg_meta
+                .as_ref()
+                .unwrap()
+                .read()
+                .get_concurrency(defaults()),
+            16
+        );
+        assert_eq!(
+            j.reorg_meta
+                .as_ref()
+                .unwrap()
+                .read()
+                .get_batch_size(defaults()),
+            512
+        );
         delete_job_meta_by_id(&mut tk, job.id);
     }
 }
@@ -153,7 +201,11 @@ fn test_admin_alter_ddl_job_unsupported_cases() {
         // invalid job id
         "admin alter ddl jobs 1 thread = 8;",
     ] {
-        assert_eq!(super::query_error(&mut tk, sql), (1105, "ddl job 1 is not running".to_owned()), "{sql}");
+        assert_eq!(
+            super::query_error(&mut tk, sql),
+            (1105, "ddl job 1 is not running".to_owned()),
+            "{sql}"
+        );
     }
 
     let mut job = Job::default();
@@ -191,13 +243,29 @@ fn test_admin_alter_ddl_job_commit_failed() {
     job.reorg_meta = Some(GoShared::new(reorg_meta(4, 128)));
     insert_mock_job_2_table(&mut tk, &mut job);
     assert_eq!(
-        super::query_error(&mut tk, &format!("admin alter ddl jobs {} thread = 8, batch_size = 256;", job.id)).1,
+        super::query_error(
+            &mut tk,
+            &format!(
+                "admin alter ddl jobs {} thread = 8, batch_size = 256;",
+                job.id
+            )
+        )
+        .1,
         "mock commit failed on admin alter ddl jobs"
     );
     let j = get_job_meta_by_id(&mut tk, job.id);
     let (got, want) = (j.reorg_meta.unwrap(), job.reorg_meta.unwrap());
-    assert_eq!(got.read().get_concurrency(defaults()), want.read().get_concurrency(defaults()));
-    assert_eq!(got.read().get_batch_size(defaults()), want.read().get_batch_size(defaults()));
-    assert_eq!(got.read().get_max_write_speed(), want.read().get_max_write_speed());
+    assert_eq!(
+        got.read().get_concurrency(defaults()),
+        want.read().get_concurrency(defaults())
+    );
+    assert_eq!(
+        got.read().get_batch_size(defaults()),
+        want.read().get_batch_size(defaults())
+    );
+    assert_eq!(
+        got.read().get_max_write_speed(),
+        want.read().get_max_write_speed()
+    );
     delete_job_meta_by_id(&mut tk, job.id);
 }

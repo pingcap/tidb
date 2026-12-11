@@ -81,7 +81,8 @@ fn cached_prepared_index_lookup_uses_one_timestamp() {
         .execute_write("INSERT INTO indexed_read VALUES (1, 7, 10), (2, 7, 20), (3, 8, 30)")
         .unwrap();
     let statement = session
-        .node_conn().prepare_general("SELECT id, v FROM indexed_read WHERE a = ?")
+        .node_conn()
+        .prepare_general("SELECT id, v FROM indexed_read WHERE a = ?")
         .unwrap();
     assert!(
         statement.prepared_ast().unwrap().select_plan().is_some(),
@@ -100,7 +101,8 @@ fn cached_prepared_index_lookup_uses_one_timestamp() {
     ] {
         let observed = opens_of(&node, || {
             let GeneralExecuteOutcome::Rows(mut result) = session
-                .node_conn().execute_general(&statement, &[PreparedValue::SignedLongLong(value)])
+                .node_conn()
+                .execute_general(&statement, &[PreparedValue::SignedLongLong(value)])
                 .unwrap()
             else {
                 panic!("expected rows");
@@ -139,10 +141,8 @@ fn prepared_cursor_retains_its_statement_overlay() {
         "SELECT /*+ SET_VAR(tidb_init_chunk_size=8) SET_VAR(tidb_max_chunk_size=128) */ v FROM t WHERE id=?",
     ).unwrap();
     let GeneralExecuteOutcome::Rows(mut result) = session
-        .node_conn().execute_general(
-            &prepared,
-            &[tidb_param::PreparedValue::SignedLongLong(1)],
-        )
+        .node_conn()
+        .execute_general(&prepared, &[tidb_param::PreparedValue::SignedLongLong(1)])
         .unwrap()
     else {
         panic!("expected rows")
@@ -225,7 +225,8 @@ fn a_bounded_single_row_cluster_scan_keeps_its_statement_timestamp() {
         for value in [1, 2] {
             let opens = opens_of(&node, || {
                 let GeneralExecuteOutcome::Rows(mut result) = session
-                    .node_conn().execute_general(&prepared, &[PreparedValue::SignedLongLong(value)])
+                    .node_conn()
+                    .execute_general(&prepared, &[PreparedValue::SignedLongLong(value)])
                     .unwrap()
                 else {
                     panic!("expected rows");
@@ -258,14 +259,16 @@ fn a_prepared_point_get_takes_no_timestamp_either() {
     let (mut session, node) = open_session();
     seed(&mut session);
     let statement = session
-        .node_conn().prepare_general("SELECT v FROM t WHERE id = ?")
+        .node_conn()
+        .prepare_general("SELECT v FROM t WHERE id = ?")
         .expect("prepare");
     let prepared = node.prepared.load(Ordering::Acquire);
 
     let mut answer = Vec::new();
     let opens = opens_of(&node, || {
         let outcome = session
-            .node_conn().execute_general(&statement, &[PreparedValue::SignedLongLong(2)])
+            .node_conn()
+            .execute_general(&statement, &[PreparedValue::SignedLongLong(2)])
             .expect("execute");
         let GeneralExecuteOutcome::Rows(mut result) = outcome else {
             panic!("a query must answer with rows");
@@ -295,12 +298,14 @@ fn a_prepared_point_get_reuses_the_plan_with_each_executions_handle() {
     let (mut session, _) = open_session();
     seed(&mut session);
     let statement = session
-        .node_conn().prepare_general("SELECT id, v, v FROM t WHERE id = ?")
+        .node_conn()
+        .prepare_general("SELECT id, v, v FROM t WHERE id = ?")
         .expect("prepare");
 
     let execute = |session: &mut Session, id| {
         let outcome = session
-            .node_conn().execute_general(&statement, &[PreparedValue::SignedLongLong(id)])
+            .node_conn()
+            .execute_general(&statement, &[PreparedValue::SignedLongLong(id)])
             .expect("execute");
         let GeneralExecuteOutcome::Rows(mut result) = outcome else {
             panic!("a query must answer with rows");
@@ -348,13 +353,15 @@ fn a_prepared_range_executes_the_general_cached_plan() {
     let (mut session, node) = open_session();
     seed(&mut session);
     let statement = session
-        .node_conn().prepare_general("SELECT v FROM t WHERE id BETWEEN ? AND ? ORDER BY id")
+        .node_conn()
+        .prepare_general("SELECT v FROM t WHERE id BETWEEN ? AND ? ORDER BY id")
         .expect("prepare");
 
     let mut answer = Vec::new();
     let opens = opens_of(&node, || {
         let outcome = session
-            .node_conn().execute_general(
+            .node_conn()
+            .execute_general(
                 &statement,
                 &[
                     PreparedValue::SignedLongLong(1),
@@ -393,7 +400,8 @@ fn preparing_a_range_only_plans_metadata() {
 
     let opens = opens_of(&node, || {
         let statement = session
-            .node_conn().prepare_general("SELECT v FROM t WHERE id BETWEEN ? AND ? ORDER BY id")
+            .node_conn()
+            .prepare_general("SELECT v FROM t WHERE id BETWEEN ? AND ? ORDER BY id")
             .expect("prepare");
         assert_eq!(statement.result_fields().len(), 1);
     });
@@ -506,13 +514,15 @@ fn fix_52592_preserves_max_ts_for_a_complete_clustered_key() {
     );
 
     let statement = session
-        .node_conn().prepare_general(
+        .node_conn()
+        .prepare_general(
             "SELECT /*+ SET_VAR(tidb_opt_fix_control='52592:ON') */ v FROM t WHERE id=?",
         )
         .expect("prepare hinted point");
     let opens = opens_of(&node, || {
         let outcome = session
-            .node_conn().execute_general(&statement, &[PreparedValue::SignedLongLong(2)])
+            .node_conn()
+            .execute_general(&statement, &[PreparedValue::SignedLongLong(2)])
             .expect("execute hinted point");
         let GeneralExecuteOutcome::Rows(mut result) = outcome else {
             panic!("a query must answer with rows");
@@ -755,12 +765,15 @@ fn the_plan_predicate_admits_only_a_single_read_point_get() {
     seed(&mut session);
     let mut takes = |sql: &str| {
         let opens = opens_of(&node, || {
-            let is_query = tidb_parser::parse(sql)
-                .is_ok_and(|stmt| matches!(stmt, tidb_ast::Stmt::Query(_)));
+            let is_query =
+                tidb_parser::parse(sql).is_ok_and(|stmt| matches!(stmt, tidb_ast::Stmt::Query(_)));
             if is_query {
                 rows(&mut session, sql);
             } else {
-                session.node_conn().execute_write(sql).expect("the statement runs");
+                session
+                    .node_conn()
+                    .execute_write(sql)
+                    .expect("the statement runs");
             }
         });
         opens == FREE
@@ -919,14 +932,16 @@ fn a_prepared_unique_index_point_get_does_not_take_the_shortcut() {
         .execute_write("INSERT INTO u (id, uk, v) VALUES (1, 10, 100), (2, 20, 200)")
         .expect("seed");
     let statement = session
-        .node_conn().prepare_general("SELECT v FROM u WHERE uk = ?")
+        .node_conn()
+        .prepare_general("SELECT v FROM u WHERE uk = ?")
         .expect("prepare");
 
     for (key, expected) in [(10, 100), (20, 200)] {
         let mut answer = Vec::new();
         let opens = opens_of(&node, || {
             let outcome = session
-                .node_conn().execute_general(&statement, &[PreparedValue::SignedLongLong(key)])
+                .node_conn()
+                .execute_general(&statement, &[PreparedValue::SignedLongLong(key)])
                 .expect("execute");
             let GeneralExecuteOutcome::Rows(mut result) = outcome else {
                 panic!("a query must answer with rows");
@@ -1160,13 +1175,19 @@ fn replica_read_serves_only_read_only_statements_off_check_ts() {
         .node_conn()
         .execute_write("SET tidb_replica_read = 'follower'")
         .unwrap();
-    session.node_conn().execute_write("BEGIN PESSIMISTIC").unwrap();
+    session
+        .node_conn()
+        .execute_write("BEGIN PESSIMISTIC")
+        .unwrap();
     assert_eq!(
         last_replica_read(&mut session, "SELECT v FROM t WHERE id IN (1, 2)"),
         tidb_kv::ReplicaReadType::Follower
     );
     assert_eq!(
-        last_replica_read(&mut session, "SELECT v FROM t WHERE id IN (1, 2) FOR UPDATE"),
+        last_replica_read(
+            &mut session,
+            "SELECT v FROM t WHERE id IN (1, 2) FOR UPDATE"
+        ),
         tidb_kv::ReplicaReadType::Leader
     );
     session.node_conn().execute_write("ROLLBACK").unwrap();
@@ -1204,7 +1225,10 @@ fn replica_read_serves_only_read_only_statements_off_check_ts() {
             Datum::new_string_datum("Ignore replica read hint for non-read-only statement"),
         ]]
     );
-    let _ = rows(&mut session, "SELECT /*+ read_consistent_replica() */ v FROM t WHERE v > 0");
+    let _ = rows(
+        &mut session,
+        "SELECT /*+ read_consistent_replica() */ v FROM t WHERE v > 0",
+    );
     assert!(rows(&mut session, "SHOW WARNINGS").is_empty());
 }
 
@@ -1223,5 +1247,11 @@ fn an_autocommit_write_refused_while_planning_takes_no_timestamp() {
             .expect_err("unknown column");
         assert!(format!("{error:?}").contains("1054"), "{error:?}");
     });
-    assert_eq!(opens, Opens { timestamped: 0, max_ts: 0 });
+    assert_eq!(
+        opens,
+        Opens {
+            timestamped: 0,
+            max_ts: 0
+        }
+    );
 }

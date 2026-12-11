@@ -26,12 +26,11 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-pub mod embedded_resource_groups;
 pub mod cluster;
+pub mod embedded_resource_groups;
 pub mod mock;
 pub mod pd;
 pub mod redirector;
 pub mod rpc;
 #[cfg(test)]
 mod tests_mockstore_part1_go_parity;
-

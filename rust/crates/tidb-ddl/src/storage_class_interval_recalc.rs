@@ -25,7 +25,9 @@ use chrono::{DateTime, Utc};
 use tidb_ddl_build::storage_class::{StorageClassPartitionEvaluator, StorageClassPartitionKey};
 use tidb_ddl_jobsubmit::JobSpec;
 use tidb_infoschema_issyncer::catalog_watch::InfoCache;
-use tidb_model::engine_attribute::{STORAGE_CLASS_TIER_DEFAULT, STORAGE_CLASS_TIER_IA, STORAGE_CLASS_TIER_STANDARD};
+use tidb_model::engine_attribute::{
+    STORAGE_CLASS_TIER_DEFAULT, STORAGE_CLASS_TIER_IA, STORAGE_CLASS_TIER_STANDARD,
+};
 use tidb_model::{ActionType, GoField, GoShared, JobArgsValue, StorageClassTransitRule, TableInfo};
 use tidb_store_driver_txn::transaction::{RealOptimisticTransactionOpener, StoreClient};
 use tidb_terror::MysqlError;
@@ -83,8 +85,9 @@ pub(crate) fn eval_storage_class_interval_changes(
     if tbl_info.engine_attribute.is_empty() {
         return Ok(changes);
     }
-    let Some(settings) =
-        tidb_ddl_build::storage_class::get_storage_class_settings_from_table_info(&tbl_info.engine_attribute)?
+    let Some(settings) = tidb_ddl_build::storage_class::get_storage_class_settings_from_table_info(
+        &tbl_info.engine_attribute,
+    )?
     else {
         return Ok(changes);
     };
@@ -96,7 +99,10 @@ pub(crate) fn eval_storage_class_interval_changes(
     // Go matches under a fresh `exprstatic.NewExprContext()`.
     let ctx = tidb_metabuild::Context::new([]);
     let evaluator = StorageClassPartitionEvaluator::new(
-        StorageClassPartitionKey { kind: &spec.kind, expr: &partition.expr },
+        StorageClassPartitionKey {
+            kind: &spec.kind,
+            expr: &partition.expr,
+        },
         &partition_refs,
         &settings,
         now,
@@ -135,11 +141,13 @@ pub(crate) fn apply_storage_class_interval_changes(
     let partition = partition.read();
     let mut names = Vec::with_capacity(changes.to_ia.len());
     for change in &changes.to_ia {
-        partition.definitions.update(change.partition, |definition| {
-            definition.storage_class_tier.clone_from(&change.tier);
-            definition.storage_class_transitions = change.transitions.clone().into();
-            names.push(definition.name.original().to_owned());
-        });
+        partition
+            .definitions
+            .update(change.partition, |definition| {
+                definition.storage_class_tier.clone_from(&change.tier);
+                definition.storage_class_transitions = change.transitions.clone().into();
+                names.push(definition.name.original().to_owned());
+            });
     }
     names
 }
@@ -229,7 +237,10 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
                     Err(error) => {
                         warn(
                             "storage class interval recalculation cannot check a pending job",
-                            &[field("jobID", tidb_log::Value::I64(job.job_id)), field("error", tidb_log::Value::Str(error))],
+                            &[
+                                field("jobID", tidb_log::Value::I64(job.job_id)),
+                                field("error", tidb_log::Value::Str(error)),
+                            ],
                         );
                         false
                     }
@@ -245,9 +256,13 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
 
     /// Go `isJobInHistory`.
     fn is_job_in_history(&self, job_id: i64) -> Result<bool, String> {
-        crate::real_tikv_ddl::load_history_persisted_ddl_job(Arc::clone(&self.opener), job_id, self.timeout)
-            .map(|job| job.is_some())
-            .map_err(|error| error.to_string())
+        crate::real_tikv_ddl::load_history_persisted_ddl_job(
+            Arc::clone(&self.opener),
+            job_id,
+            self.timeout,
+        )
+        .map(|job| job.is_some())
+        .map_err(|error| error.to_string())
     }
 
     /// Go `run`.
@@ -263,11 +278,15 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
             // default rather than the value saved for the cluster, which can be
             // zero. The rebuild stores the period before it publishes
             // readiness, so readiness is read first.
-            let sys_var_cache_loaded = tidb_vardef::SYS_VAR_CACHE_LOADED.load(std::sync::atomic::Ordering::SeqCst);
-            let period_nanos =
-                tidb_vardef::STORAGE_CLASS_INTERVAL_RECALC_PERIOD.load(std::sync::atomic::Ordering::SeqCst);
+            let sys_var_cache_loaded =
+                tidb_vardef::SYS_VAR_CACHE_LOADED.load(std::sync::atomic::Ordering::SeqCst);
+            let period_nanos = tidb_vardef::STORAGE_CLASS_INTERVAL_RECALC_PERIOD
+                .load(std::sync::atomic::Ordering::SeqCst);
             let mut period = Duration::from_nanos(u64::try_from(period_nanos).unwrap_or(0));
-            tidb_failpoint::inject_call(&format!("{FAILPOINT_PREFIX}mockStorageClassIntervalRecalcPeriod"), &mut period);
+            tidb_failpoint::inject_call(
+                &format!("{FAILPOINT_PREFIX}mockStorageClassIntervalRecalcPeriod"),
+                &mut period,
+            );
             if sys_var_cache_loaded
                 && !period.is_zero()
                 && last_round.is_none_or(|last| last.elapsed() >= period)
@@ -275,7 +294,10 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
             {
                 last_round = Some(Instant::now());
                 self.run_round(ctx);
-                tidb_failpoint::inject_call(&format!("{FAILPOINT_PREFIX}afterStorageClassIntervalRecalcRound"), &mut ());
+                tidb_failpoint::inject_call(
+                    &format!("{FAILPOINT_PREFIX}afterStorageClassIntervalRecalcRound"),
+                    &mut (),
+                );
             }
             let mut check_interval = STORAGE_CLASS_INTERVAL_RECALC_CHECK_INTERVAL;
             tidb_failpoint::inject_call(
@@ -289,11 +311,15 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
 
     /// Go `runRound`.
     fn run_round(&mut self, ctx: &tidb_gocontext::Context) {
-        let round = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_round_inner(ctx)));
+        let round =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_round_inner(ctx)));
         if let Err(panic) = round {
             warn(
                 "storage class interval recalculation panicked",
-                &[field("recover", tidb_log::Value::Str(panic_message(&panic)))],
+                &[field(
+                    "recover",
+                    tidb_log::Value::Str(panic_message(&panic)),
+                )],
             );
             count_failed();
         }
@@ -304,7 +330,9 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
         self.forget_finished_jobs(ctx);
         let now = tidb_ddl_build::storage_class_interval::storage_class_interval_now();
         let (mut tables, mut submitted, mut failed) = (0_i64, 0_i64, 0_i64);
-        'schemas: for (db_name, table_infos) in is.list_tables_with_special_attribute(|table| table.partition.is_some()) {
+        'schemas: for (db_name, table_infos) in
+            is.list_tables_with_special_attribute(|table| table.partition.is_some())
+        {
             let Some(db_info) = is.schema_by_name(db_name.original()) else {
                 continue;
             };
@@ -325,7 +353,10 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
                             "storage class interval recalculation failed",
                             &[
                                 field("tableID", tidb_log::Value::I64(tbl_info.id)),
-                                field("table", tidb_log::Value::Str(tbl_info.name.original().to_owned())),
+                                field(
+                                    "table",
+                                    tidb_log::Value::Str(tbl_info.name.original().to_owned()),
+                                ),
                                 field("error", tidb_log::Value::Str(error)),
                             ],
                         );
@@ -355,15 +386,21 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
         now: DateTime<Utc>,
     ) -> (bool, Option<String>) {
         let recalc = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if self.pending_jobs.contains_key(&tbl_info.id) || tbl_info.mode != tidb_model::TableMode::NORMAL {
+            if self.pending_jobs.contains_key(&tbl_info.id)
+                || tbl_info.mode != tidb_model::TableMode::NORMAL
+            {
                 return Ok(false);
             }
-            let changes = eval_storage_class_interval_changes(tbl_info, now).map_err(|error| error.to_string())?;
+            let changes = eval_storage_class_interval_changes(tbl_info, now)
+                .map_err(|error| error.to_string())?;
             if !changes.has_interval || changes.to_ia.is_empty() {
                 return Ok(false);
             }
             let mut table_id = tbl_info.id;
-            tidb_failpoint::inject_call(&format!("{FAILPOINT_PREFIX}beforeStorageClassIntervalRecalcSubmit"), &mut table_id);
+            tidb_failpoint::inject_call(
+                &format!("{FAILPOINT_PREFIX}beforeStorageClassIntervalRecalcSubmit"),
+                &mut table_id,
+            );
             self.submit(ctx, db_info, tbl_info, changes.to_ia.len())?;
             Ok(true)
         }));
@@ -372,7 +409,13 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
             Ok(Err(error)) => (false, Some(error)),
             Err(panic) => {
                 warn("storage class interval recalculation panicked", &[]);
-                (false, Some(format!("storage class interval recalculation panicked: {}", panic_message(&panic))))
+                (
+                    false,
+                    Some(format!(
+                        "storage class interval recalculation panicked: {}",
+                        panic_message(&panic)
+                    )),
+                )
             }
         }
     }
@@ -413,11 +456,19 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
             ctx,
             &self.executor_ctx,
             &self.ddl_job_done_ch_map,
-            JobSpec { job, args, id_allocated: false },
+            JobSpec {
+                job,
+                args,
+                id_allocated: false,
+            },
         )
         .map_err(|error| error.to_string())?;
-        tidb_failpoint::inject_call(&format!("{FAILPOINT_PREFIX}afterStorageClassIntervalRecalcSubmit"), &mut done);
-        self.pending_jobs.insert(tbl_info.id, StorageClassIntervalPendingJob { job_id, done });
+        tidb_failpoint::inject_call(
+            &format!("{FAILPOINT_PREFIX}afterStorageClassIntervalRecalcSubmit"),
+            &mut done,
+        );
+        self.pending_jobs
+            .insert(tbl_info.id, StorageClassIntervalPendingJob { job_id, done });
         tidb_ddl_logutil::ddl_logger().info(
             "storage class interval recalculation submitted",
             &[
@@ -425,9 +476,16 @@ impl<S: StoreClient> StorageClassIntervalRecalculator<S> {
                 field("tableID", tidb_log::Value::I64(tbl_info.id)),
                 field(
                     "table",
-                    tidb_log::Value::Str(format!("{}.{}", db_info.name.original(), tbl_info.name.original())),
+                    tidb_log::Value::Str(format!(
+                        "{}.{}",
+                        db_info.name.original(),
+                        tbl_info.name.original()
+                    )),
                 ),
-                field("toIA", tidb_log::Value::I64(i64::try_from(to_ia).unwrap_or(i64::MAX))),
+                field(
+                    "toIA",
+                    tidb_log::Value::I64(i64::try_from(to_ia).unwrap_or(i64::MAX)),
+                ),
             ],
         );
         Ok(())
@@ -448,13 +506,19 @@ mod tests {
     use chrono::NaiveDateTime;
 
     fn utc(text: &str) -> DateTime<Utc> {
-        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap().and_utc()
+        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
+            .unwrap()
+            .and_utc()
     }
 
     /// Go `buildStorageClassTableInfo`.
     fn table_info(sql: &str) -> TableInfo {
-        let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(sql).unwrap() else { panic!("{sql} is DDL") };
-        let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else { panic!("{sql} creates a table") };
+        let tidb_ast::Stmt::Ddl(ddl) = tidb_parser::parse(sql).unwrap() else {
+            panic!("{sql} is DDL")
+        };
+        let tidb_ast::DdlStmt::CreateTable(create) = ddl.as_ref() else {
+            panic!("{sql} creates a table")
+        };
         tidb_ddl_build::table_info_build::build_table_info_from_ast(
             create,
             "utf8mb4",
@@ -468,9 +532,10 @@ mod tests {
     /// Go `BuildStorageClassForPartitions(tbInfo.Partition.Definitions,
     /// tbInfo, settings)`.
     fn build_for_partitions(info: &TableInfo, storage_class: &str) {
-        let defs =
-            tidb_ddl_build::storage_class::build_storage_class_settings_from_json(Some(storage_class.as_bytes()))
-                .unwrap();
+        let defs = tidb_ddl_build::storage_class::build_storage_class_settings_from_json(Some(
+            storage_class.as_bytes(),
+        ))
+        .unwrap();
         let partition = info.partition.as_ref().unwrap().read().clone();
         let columns = info.columns.iter_deref().collect::<Vec<_>>();
         let spec = tidb_table::table_from_meta::partition_spec_for(&columns, &partition).unwrap();
@@ -478,7 +543,10 @@ mod tests {
         let refs = definitions.iter().collect::<Vec<_>>();
         let classes = tidb_ddl_build::storage_class::build_storage_class_for_partitions(
             &defs,
-            StorageClassPartitionKey { kind: &spec.kind, expr: &partition.expr },
+            StorageClassPartitionKey {
+                kind: &spec.kind,
+                expr: &partition.expr,
+            },
             &refs,
             &tidb_metabuild::Context::new([]),
         )
@@ -514,15 +582,21 @@ partition p3 values less than ('2026-03-01'))"#,
         );
         build_for_partitions(&info, r#"{"tier":"IA","less_than":"2026-01-01"}"#);
 
-        let changes = eval_storage_class_interval_changes(&info, utc("2026-02-15 00:00:00")).unwrap();
+        let changes =
+            eval_storage_class_interval_changes(&info, utc("2026-02-15 00:00:00")).unwrap();
         assert!(changes.has_interval);
         assert!(changes.to_ia.is_empty());
 
-        let changes = eval_storage_class_interval_changes(&info, utc("2026-03-01 00:00:00")).unwrap();
-        assert_eq!(apply_storage_class_interval_changes(&info.clone_like_go(), &changes), ["p2"]);
+        let changes =
+            eval_storage_class_interval_changes(&info, utc("2026-03-01 00:00:00")).unwrap();
+        assert_eq!(
+            apply_storage_class_interval_changes(&info.clone_like_go(), &changes),
+            ["p2"]
+        );
 
         // The clock moved backwards: p1 would leave IA, which is not a change to IA.
-        let changes = eval_storage_class_interval_changes(&info, utc("2025-12-01 00:00:00")).unwrap();
+        let changes =
+            eval_storage_class_interval_changes(&info, utc("2025-12-01 00:00:00")).unwrap();
         assert!(changes.to_ia.is_empty());
 
         // A partition the rules would move out of IA, here a recent one left
@@ -534,9 +608,15 @@ partition p3 values less than ('2026-03-01'))"#,
             .unwrap()
             .read()
             .definitions
-            .update(2, |definition| definition.storage_class_tier = STORAGE_CLASS_TIER_IA.to_owned());
-        let changes = eval_storage_class_interval_changes(&stale, utc("2026-03-01 00:00:00")).unwrap();
-        assert_eq!(apply_storage_class_interval_changes(&stale, &changes), ["p2"]);
+            .update(2, |definition| {
+                definition.storage_class_tier = STORAGE_CLASS_TIER_IA.to_owned()
+            });
+        let changes =
+            eval_storage_class_interval_changes(&stale, utc("2026-03-01 00:00:00")).unwrap();
+        assert_eq!(
+            apply_storage_class_interval_changes(&stale, &changes),
+            ["p2"]
+        );
         assert_eq!(partition_tiers(&stale), ["IA", "IA", "IA"]);
 
         // A rule that names a partition STANDARD does not move it, even when
@@ -545,7 +625,8 @@ partition p3 values less than ('2026-03-01'))"#,
         let mut named = named;
         named.engine_attribute =
             r#"{"storage_class":[{"tier":"STANDARD","names_in":["p3"]},{"tier":"IA","less_than":"INTERVAL 1 MONTH"}]}"#.to_owned();
-        let changes = eval_storage_class_interval_changes(&named, utc("2026-03-01 00:00:00")).unwrap();
+        let changes =
+            eval_storage_class_interval_changes(&named, utc("2026-03-01 00:00:00")).unwrap();
         assert!(changes.to_ia.is_empty(), "{changes:?}");
 
         info.engine_attribute = r#"{"storage_class":{"tier":"IA","names_in":["p1"]}}"#.to_owned();
@@ -561,8 +642,15 @@ partition p3 values less than ('2026-03-01'))"#,
         assert!(changes.has_interval);
         build_for_partitions(&info.clone_like_go(), stored);
         let error =
-            tidb_ddl_build::storage_class_interval::check_storage_class_less_than_partition_key(&info.engine_attribute, &info)
-                .unwrap_err();
-        assert!(error.message.contains("invalid 'less_than' value"), "{}", error.message);
+            tidb_ddl_build::storage_class_interval::check_storage_class_less_than_partition_key(
+                &info.engine_attribute,
+                &info,
+            )
+            .unwrap_err();
+        assert!(
+            error.message.contains("invalid 'less_than' value"),
+            "{}",
+            error.message
+        );
     }
 }

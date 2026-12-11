@@ -56,50 +56,88 @@ fn test_multi_schema_change_two_indexes() {
         let run_dml_before_scan = Arc::new(AtomicBool::new(false));
         let tk1 = Arc::new(Mutex::new(store.new_tk()));
         let _scan = {
-            let (tk1, errors, hex_key, run) = (Arc::clone(&tk1), Arc::clone(&errors), Arc::clone(&hex_key), Arc::clone(&run_dml_before_scan));
-            tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeAddIndexScan", move |_| {
-                if run.swap(true, Ordering::SeqCst) {
-                    return;
-                }
-                let mut tk1 = tk1.lock().unwrap();
-                tk1.must_exec("use test;");
-                let key = tk1.must_query("select tidb_encode_index_key('test', 't', 'b', 1, null);")[0][0].clone();
-                *hex_key.lock().unwrap() = key.clone();
-                for sql in ["delete from t where id = 1;", "insert into t values (2,1,1);"] {
-                    if let Err(err) = tk1.exec(sql) {
+            let (tk1, errors, hex_key, run) = (
+                Arc::clone(&tk1),
+                Arc::clone(&errors),
+                Arc::clone(&hex_key),
+                Arc::clone(&run_dml_before_scan),
+            );
+            tidb_failpoint::enable_call_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/beforeAddIndexScan",
+                move |_| {
+                    if run.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let mut tk1 = tk1.lock().unwrap();
+                    tk1.must_exec("use test;");
+                    let key = tk1
+                        .must_query("select tidb_encode_index_key('test', 't', 'b', 1, null);")[0]
+                        [0]
+                    .clone();
+                    *hex_key.lock().unwrap() = key.clone();
+                    for sql in [
+                        "delete from t where id = 1;",
+                        "insert into t values (2,1,1);",
+                    ] {
+                        if let Err(err) = tk1.exec(sql) {
+                            errors.lock().unwrap().push(err);
+                        }
+                    }
+                    eprintln!(
+                        "after first insertion {}",
+                        tk1.must_query(&format!("select tidb_mvcc_info('{key}')"))[0][0]
+                    );
+                    if let Err(err) = tk1.exec("delete from t where id = 2;") {
                         errors.lock().unwrap().push(err);
                     }
-                }
-                eprintln!("after first insertion {}", tk1.must_query(&format!("select tidb_mvcc_info('{key}')"))[0][0]);
-                if let Err(err) = tk1.exec("delete from t where id = 2;") {
-                    errors.lock().unwrap().push(err);
-                }
-                eprintln!("after second insertion {}", tk1.must_query(&format!("select tidb_mvcc_info('{key}')"))[0][0]);
-            })
+                    eprintln!(
+                        "after second insertion {}",
+                        tk1.must_query(&format!("select tidb_mvcc_info('{key}')"))[0][0]
+                    );
+                },
+            )
         };
         let run_dml_before_merge = Arc::new(AtomicBool::new(false));
         let tk2 = Arc::new(Mutex::new(store.new_tk()));
         let _merge = {
-            let (tk2, errors, hex_key, run) = (Arc::clone(&tk2), Arc::clone(&errors), Arc::clone(&hex_key), Arc::clone(&run_dml_before_merge));
-            tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge", move |_| {
-                if run.swap(true, Ordering::SeqCst) {
-                    return;
-                }
-                let mut tk2 = tk2.lock().unwrap();
-                tk2.must_exec("use test;");
-                if let Err(err) = tk2.exec("insert into t values (3, 1, 1);") {
-                    errors.lock().unwrap().push(err);
-                }
-                let key = hex_key.lock().unwrap().clone();
-                eprintln!("after third insertion {}", tk2.must_query(&format!("select tidb_mvcc_info('{key}')"))[0][0]);
-            })
+            let (tk2, errors, hex_key, run) = (
+                Arc::clone(&tk2),
+                Arc::clone(&errors),
+                Arc::clone(&hex_key),
+                Arc::clone(&run_dml_before_merge),
+            );
+            tidb_failpoint::enable_call_for_test(
+                "github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge",
+                move |_| {
+                    if run.swap(true, Ordering::SeqCst) {
+                        return;
+                    }
+                    let mut tk2 = tk2.lock().unwrap();
+                    tk2.must_exec("use test;");
+                    if let Err(err) = tk2.exec("insert into t values (3, 1, 1);") {
+                        errors.lock().unwrap().push(err);
+                    }
+                    let key = hex_key.lock().unwrap().clone();
+                    eprintln!(
+                        "after third insertion {}",
+                        tk2.must_query(&format!("select tidb_mvcc_info('{key}')"))[0][0]
+                    );
+                },
+            )
         };
 
-        let _skip = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex", "return(false)");
+        let _skip = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex",
+            "return(false)",
+        );
 
         tk.must_exec(create_indexes[i]);
         tk.must_exec("admin check table t;");
-        assert!(errors.lock().unwrap().is_empty(), "{:?}", errors.lock().unwrap());
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "{:?}",
+            errors.lock().unwrap()
+        );
     }
 }
 
@@ -112,7 +150,10 @@ fn test_fix_admin_alter_ddl_jobs() {
     tk1.must_exec("create table t (a int);");
     tk1.must_exec("insert into t values (1);");
     tk1.must_exec("set @@global.tidb_enable_dist_task=off;");
-    let _interval = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/updateProgressIntervalInMs", "return(100)");
+    let _interval = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/updateProgressIntervalInMs",
+        "return(100)",
+    );
 
     struct TestCase {
         stuck_fp: &'static str,
@@ -160,8 +201,11 @@ fn test_fix_admin_alter_ddl_jobs() {
         std::thread::scope(|wg| {
             let ddl = wg.spawn(|| tk1.must_exec(tc.sql));
             let _check = {
-                let (worker_cnt, batch_size, max_write_speed) =
-                    (Arc::clone(&real_worker_cnt), Arc::clone(&real_batch_size), Arc::clone(&real_max_write_speed));
+                let (worker_cnt, batch_size, max_write_speed) = (
+                    Arc::clone(&real_worker_cnt),
+                    Arc::clone(&real_batch_size),
+                    Arc::clone(&real_max_write_speed),
+                );
                 tidb_failpoint::enable_call_for_test(tc.check_reorg_meta_fp, move |job| {
                     let job = job.downcast_ref::<tidb_model::Job>().unwrap();
                     let meta = job.reorg_meta.as_ref().unwrap().read();
@@ -182,9 +226,15 @@ fn test_fix_admin_alter_ddl_jobs() {
                 }
             };
             let (worker_cnt, batch_size, max_write_speed) = (7, 89, 1011);
-            tk2.must_exec(&format!("admin alter ddl jobs {job_id} thread = {worker_cnt}"));
-            tk2.must_exec(&format!("admin alter ddl jobs {job_id} batch_size = {batch_size}"));
-            tk2.must_exec(&format!("admin alter ddl jobs {job_id} max_write_speed = {max_write_speed}"));
+            tk2.must_exec(&format!(
+                "admin alter ddl jobs {job_id} thread = {worker_cnt}"
+            ));
+            tk2.must_exec(&format!(
+                "admin alter ddl jobs {job_id} batch_size = {batch_size}"
+            ));
+            tk2.must_exec(&format!(
+                "admin alter ddl jobs {job_id} max_write_speed = {max_write_speed}"
+            ));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
             while !(real_worker_cnt.load(Ordering::SeqCst) == worker_cnt
                 && real_batch_size.load(Ordering::SeqCst) == batch_size
@@ -239,23 +289,50 @@ fn test_multi_schema_change_analyze_only_once() {
             return;
         }
         assert_eq!(analyze_status_rs.len(), 1, "{sql}: {analyze_status_rs:?}");
-        assert!(analyze_status_rs[0][3].contains(contain_res), "{sql}: {analyze_status_rs:?}");
+        assert!(
+            analyze_status_rs[0][3].contains(contain_res),
+            "{sql}: {analyze_status_rs:?}"
+        );
     };
 
     // Index reorg.
     check_fn(&mut tk1, "alter table t modify column a int unsigned", "a");
     check_fn(&mut tk1, "alter table t add index i_a_2(a), add index i_b_2(b), modify column c char(5), modify column d char(5)", "all columns");
-    check_fn(&mut tk1, "alter table t modify column c int, modify column a char(5), add index i_d_1(d)", "all columns");
-    check_fn(&mut tk1, "alter table t modify column c char(5), modify column a int, modify column b int", "all columns");
+    check_fn(
+        &mut tk1,
+        "alter table t modify column c int, modify column a char(5), add index i_d_1(d)",
+        "all columns",
+    );
+    check_fn(
+        &mut tk1,
+        "alter table t modify column c char(5), modify column a int, modify column b int",
+        "all columns",
+    );
     check_fn(&mut tk1, "alter table t modify column a bigint, modify column c char(5), modify column b int unsigned", "all columns");
-    check_fn(&mut tk1, "alter table t modify column a char(5), modify column d char(5)", "all columns");
-    check_fn(&mut tk1, "alter table t modify column a int, modify column b int unsigned", "all columns");
+    check_fn(
+        &mut tk1,
+        "alter table t modify column a char(5), modify column d char(5)",
+        "all columns",
+    );
+    check_fn(
+        &mut tk1,
+        "alter table t modify column a int, modify column b int unsigned",
+        "all columns",
+    );
 
     // No index reorg.
     check_fn(&mut tk1, "alter table t modify column a int", "");
     check_fn(&mut tk1, "alter table t modify column a bigint", "");
-    check_fn(&mut tk1, "alter table t modify column a int, modify column d char(5)", "");
-    check_fn(&mut tk1, "alter table t modify column a int, modify column d int unsigned", "");
+    check_fn(
+        &mut tk1,
+        "alter table t modify column a int, modify column d char(5)",
+        "",
+    );
+    check_fn(
+        &mut tk1,
+        "alter table t modify column a int, modify column d int unsigned",
+        "",
+    );
 }
 
 /// Go `setupAddIndexClassicVars`.
@@ -349,12 +426,17 @@ fn test_add_index_show_analyze_progress() {
     let job_id = Arc::new(AtomicI64::new(0));
     let modify_column_job = |job_id: &Arc<AtomicI64>| {
         let job_id = Arc::clone(job_id);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
-            let job = job.downcast_ref::<tidb_model::Job>().unwrap();
-            if job_id.load(Ordering::SeqCst) == 0 && job.type_ == tidb_model::ActionType::ACTION_MODIFY_COLUMN {
-                job_id.store(job.id, Ordering::SeqCst);
-            }
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+            move |job| {
+                let job = job.downcast_ref::<tidb_model::Job>().unwrap();
+                if job_id.load(Ordering::SeqCst) == 0
+                    && job.type_ == tidb_model::ActionType::ACTION_MODIFY_COLUMN
+                {
+                    job_id.store(job.id, Ordering::SeqCst);
+                }
+            },
+        )
     };
     let _step = modify_column_job(&job_id);
     // Go's `require` runs in the analyze goroutine; here its observations
@@ -362,19 +444,28 @@ fn test_add_index_show_analyze_progress() {
     let observed = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
     let tk2 = Mutex::new(store.new_tk());
     let _save = {
-        let (observed, job_id, begin) = (Arc::clone(&observed), Arc::clone(&job_id), Arc::clone(&begin));
+        let (observed, job_id, begin) = (
+            Arc::clone(&observed),
+            Arc::clone(&job_id),
+            Arc::clone(&begin),
+        );
         tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/statistics/handle/storage/saveAnalyzeResultToStorage",
             move |_| {
                 let mut tk2 = tk2.lock().unwrap();
                 tk2.must_exec("use test");
                 let begin = begin.lock().unwrap().clone();
-                let analyze_status_rs = tk2.must_query(&format!("show analyze status where start_time >= '{begin}';"));
+                let analyze_status_rs = tk2.must_query(&format!(
+                    "show analyze status where start_time >= '{begin}';"
+                ));
                 let show_rs = tk2.must_query(&format!(
                     "admin show ddl jobs where job_id = {}",
                     job_id.load(Ordering::SeqCst)
                 ));
-                observed.lock().unwrap().push((analyze_status_rs[0][7].clone(), show_rs[0][12].clone()));
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((analyze_status_rs[0][7].clone(), show_rs[0][12].clone()));
             },
         )
     };
@@ -394,12 +485,20 @@ fn test_add_index_show_analyze_progress() {
     tk1.must_exec("insert into t values (1, 1), (2, 2), (3, 3);");
     *begin.lock().unwrap() = tk1.must_query("select now();")[0][0].clone();
     job_id.store(0, Ordering::SeqCst);
-    let _after = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterAnalyzeTable", |err| {
-        *err.downcast_mut::<Option<tidb_terror::MysqlError>>().unwrap() = Some(tidb_terror::MysqlError::unknown("mock err"));
-    });
+    let _after = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterAnalyzeTable",
+        |err| {
+            *err.downcast_mut::<Option<tidb_terror::MysqlError>>()
+                .unwrap() = Some(tidb_terror::MysqlError::unknown("mock err"));
+        },
+    );
     tk1.must_exec("alter table t modify column b char(16);");
     check_observed();
-    let show = tk1.must_query(&format!("admin show ddl jobs where job_id = {}", job_id.load(Ordering::SeqCst)))[0][12].clone();
+    let show = tk1.must_query(&format!(
+        "admin show ddl jobs where job_id = {}",
+        job_id.load(Ordering::SeqCst)
+    ))[0][12]
+        .clone();
     assert!(show.contains("analyze_failed"), "{show}");
 }
 
@@ -417,12 +516,15 @@ fn test_analyze_timeout() {
     let job_id = Arc::new(AtomicI64::new(0));
     let job_of = |job_id: &Arc<AtomicI64>, tp: tidb_model::ActionType| {
         let job_id = Arc::clone(job_id);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
-            let job = job.downcast_ref::<tidb_model::Job>().unwrap();
-            if job_id.load(Ordering::SeqCst) == 0 && job.type_ == tp {
-                job_id.store(job.id, Ordering::SeqCst);
-            }
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+            move |job| {
+                let job = job.downcast_ref::<tidb_model::Job>().unwrap();
+                if job_id.load(Ordering::SeqCst) == 0 && job.type_ == tp {
+                    job_id.store(job.id, Ordering::SeqCst);
+                }
+            },
+        )
     };
     let step = job_of(&job_id, tidb_model::ActionType::ACTION_MODIFY_COLUMN);
 
@@ -432,29 +534,40 @@ fn test_analyze_timeout() {
             tidb_ddl::DEFAULT_ANALYZE_CHECK_INTERVAL_MILLIS.store(self.0, Ordering::SeqCst);
         }
     }
-    let _restore = Restore(tidb_ddl::DEFAULT_ANALYZE_CHECK_INTERVAL_MILLIS.swap(10, Ordering::SeqCst));
+    let _restore =
+        Restore(tidb_ddl::DEFAULT_ANALYZE_CHECK_INTERVAL_MILLIS.swap(10, Ordering::SeqCst));
 
     let (analyzed_tx, analyzed_notify) = crossbeam_channel::bounded::<()>(0);
     let analyzed_tx = Mutex::new(Some(analyzed_tx));
-    let _after = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterAnalyzeTable", move |_| {
-        // wait an extra second because analyze start_time is compared at second granularity
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        analyzed_tx.lock().unwrap().take();
-    });
-    let _before = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeAnalyzeTable", |_| {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    });
-    let _timeout = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockAnalyzeTimeout", "return(1)");
+    let _after = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterAnalyzeTable",
+        move |_| {
+            // wait an extra second because analyze start_time is compared at second granularity
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            analyzed_tx.lock().unwrap().take();
+        },
+    );
+    let _before = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeAnalyzeTable",
+        |_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        },
+    );
+    let _timeout = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/mockAnalyzeTimeout",
+        "return(1)",
+    );
 
     tk1.must_exec("alter table t_timeout modify column b char(16);");
 
-    let eventually = |tk1: &mut Tk, timeout_secs: u64, mut f: Box<dyn FnMut(&mut Tk) -> bool + '_>| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-        while !f(tk1) {
-            assert!(std::time::Instant::now() < deadline, "condition never held");
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-    };
+    let eventually =
+        |tk1: &mut Tk, timeout_secs: u64, mut f: Box<dyn FnMut(&mut Tk) -> bool + '_>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+            while !f(tk1) {
+                assert!(std::time::Instant::now() < deadline, "condition never held");
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        };
     let show_has_timeout = |tk1: &mut Tk, job_id: i64| {
         if job_id == 0 {
             return false;
@@ -462,17 +575,48 @@ fn test_analyze_timeout() {
         let rows = tk1.must_query(&format!("admin show ddl jobs where job_id = {job_id}"));
         !rows.is_empty() && rows[0][12].contains("analyze_timeout")
     };
-    eventually(&mut tk1, 30, Box::new(|tk1| show_has_timeout(tk1, job_id.load(Ordering::SeqCst))));
-    eventually(&mut tk1, 60, Box::new(|tk1| !tk1.must_query("show stats_meta where table_name = 't_timeout'").is_empty()));
-    eventually(&mut tk1, 30, Box::new(|_| matches!(analyzed_notify.try_recv(), Err(crossbeam_channel::TryRecvError::Disconnected))));
+    eventually(
+        &mut tk1,
+        30,
+        Box::new(|tk1| show_has_timeout(tk1, job_id.load(Ordering::SeqCst))),
+    );
+    eventually(
+        &mut tk1,
+        60,
+        Box::new(|tk1| {
+            !tk1.must_query("show stats_meta where table_name = 't_timeout'")
+                .is_empty()
+        }),
+    );
+    eventually(
+        &mut tk1,
+        30,
+        Box::new(|_| {
+            matches!(
+                analyzed_notify.try_recv(),
+                Err(crossbeam_channel::TryRecvError::Disconnected)
+            )
+        }),
+    );
 
     drop(step);
     job_id.store(0, Ordering::SeqCst);
     let _step = job_of(&job_id, tidb_model::ActionType::ACTION_ADD_INDEX);
     tk1.must_exec("alter table t_timeout add index new_idx_b(b);");
     assert!(job_id.load(Ordering::SeqCst) > 0);
-    eventually(&mut tk1, 30, Box::new(|tk1| show_has_timeout(tk1, job_id.load(Ordering::SeqCst))));
-    eventually(&mut tk1, 60, Box::new(|tk1| !tk1.must_query("show stats_meta where table_name = 't_timeout'").is_empty()));
+    eventually(
+        &mut tk1,
+        30,
+        Box::new(|tk1| show_has_timeout(tk1, job_id.load(Ordering::SeqCst))),
+    );
+    eventually(
+        &mut tk1,
+        60,
+        Box::new(|tk1| {
+            !tk1.must_query("show stats_meta where table_name = 't_timeout'")
+                .is_empty()
+        }),
+    );
 }
 
 /// Go `TestCancelAfterReorgTimeout`.
@@ -500,36 +644,54 @@ fn test_cancel_after_reorg_timeout() {
             }
         },
     );
-    let _interval = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/updateProgressIntervalInMs", "return(10)"); // Speed up the test.
+    let _interval = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/updateProgressIntervalInMs",
+        "return(10)",
+    ); // Speed up the test.
     let job_id = Arc::new(AtomicI64::new(0));
     let _step = {
         let job_id = Arc::clone(&job_id);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
-            let job = job.downcast_ref::<tidb_model::Job>().unwrap();
-            if job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX {
-                job_id.store(job.id, Ordering::SeqCst);
-            }
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+            move |job| {
+                let job = job.downcast_ref::<tidb_model::Job>().unwrap();
+                if job.type_ == tidb_model::ActionType::ACTION_ADD_INDEX {
+                    job_id.store(job.id, Ordering::SeqCst);
+                }
+            },
+        )
     };
     let (timeout_tx, timeout) = crossbeam_channel::bounded::<()>(0);
     let tk1 = Mutex::new(store.new_tk());
     let _submitted = {
         let job_id = Arc::clone(&job_id);
-        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/dxf/framework/handle/afterDXFTaskSubmitted", move |_| {
-            let _ = meet_err.recv();
-            let _ = timeout.recv();
-            let mut tk1 = tk1.lock().unwrap();
-            tk1.must_exec("use test;");
-            tk1.must_exec(&format!("admin cancel ddl jobs {};", job_id.load(Ordering::SeqCst)));
-        })
+        tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/dxf/framework/handle/afterDXFTaskSubmitted",
+            move |_| {
+                let _ = meet_err.recv();
+                let _ = timeout.recv();
+                let mut tk1 = tk1.lock().unwrap();
+                tk1.must_exec("use test;");
+                tk1.must_exec(&format!(
+                    "admin cancel ddl jobs {};",
+                    job_id.load(Ordering::SeqCst)
+                ));
+            },
+        )
     };
     let after_timeout = AtomicBool::new(false);
-    let _timeout = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onRunReorgJobTimeout", move |_| {
-        if !after_timeout.swap(true, Ordering::SeqCst) {
-            let _ = timeout_tx.send(());
-        }
-    });
-    tk.must_get_err_code("alter table t add index idx(a);", tidb_errno::errcode::ErrCancelledDDLJob);
+    let _timeout = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/onRunReorgJobTimeout",
+        move |_| {
+            if !after_timeout.swap(true, Ordering::SeqCst) {
+                let _ = timeout_tx.send(());
+            }
+        },
+    );
+    tk.must_get_err_code(
+        "alter table t add index idx(a);",
+        tidb_errno::errcode::ErrCancelledDDLJob,
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         let result = tk.must_query("select state from all_global_tasks;");
@@ -550,7 +712,10 @@ fn validate_partial_index_exists(tk: &mut Tk, table_name: &str, index_name: &str
         "select predicate from information_schema.tidb_indexes where table_schema = 'test' and table_name = '{table_name}' and key_name = '{index_name}'"
     ));
     assert!(!rows.is_empty(), "{table_name}.{index_name} exists");
-    assert!(!rows[0][0].is_empty() && rows[0][0] != "<nil>", "{table_name}.{index_name}: {rows:?}");
+    assert!(
+        !rows[0][0].is_empty() && rows[0][0] != "<nil>",
+        "{table_name}.{index_name}: {rows:?}"
+    );
 }
 
 /// Go `findIndex(...) == nil`.
@@ -567,12 +732,18 @@ fn test_partial_index_ddl() {
     let store = realtikv!();
     let mut tk = store.new_tk();
     let check_kv = |tk: &mut Tk, table: &str, index: &str, expected: usize| {
-        assert_eq!(store.index_kv_count(tk, table, index), expected, "{table}.{index}");
+        assert_eq!(
+            store.index_kv_count(tk, table, index),
+            expected,
+            "{table}.{index}"
+        );
     };
 
     // TestCreatePartialIndex
     tk.must_exec("use test");
-    tk.must_exec("create table t1 (col1 int primary key, col2 int, key idx(col2) where col1 > 100);");
+    tk.must_exec(
+        "create table t1 (col1 int primary key, col2 int, key idx(col2) where col1 > 100);",
+    );
     validate_partial_index_exists(&mut tk, "t1", "idx");
     tk.must_exec("create table t2 (col1 int primary key, col2 int);");
     tk.must_exec("create index idx on t2(col2) where col1 > 100;");
@@ -651,7 +822,9 @@ fn test_partial_index_ddl() {
     tk.must_get_err_code("alter table t change column col2 col4 int;", referenced);
     tk.must_get_err_code("alter table t modify column col2 int unsigned;", referenced);
     tk.must_exec("drop table t;");
-    tk.must_exec("create table t(col1 int primary key, col2 int, col3 int, key t(col3) where col2 = 1);");
+    tk.must_exec(
+        "create table t(col1 int primary key, col2 int, col3 int, key t(col3) where col2 = 1);",
+    );
     tk.must_get_err_code("alter table t drop column col2;", referenced);
     tk.must_get_err_code("alter table t change column col2 col4 int;", referenced);
     tk.must_get_err_code("alter table t modify column col2 int unsigned;", referenced);
@@ -691,7 +864,9 @@ fn test_partial_index_ddl() {
     tk.must_exec("ADMIN reload expr_pushdown_blacklist;");
     tk.must_exec("alter table t add index idx7(a) where b is not null;");
     check_kv(&mut tk, "t", "idx7", 3);
-    tk.must_exec("DELETE FROM mysql.expr_pushdown_blacklist WHERE name='not' AND store_type='tikv';");
+    tk.must_exec(
+        "DELETE FROM mysql.expr_pushdown_blacklist WHERE name='not' AND store_type='tikv';",
+    );
     // Multi-schema change add multiple indexes, including partial index and normal index
     tk.must_exec("alter table t add index idx8(a), add index idx9(a) where c >= 5");
     check_kv(&mut tk, "t", "idx8", 3);

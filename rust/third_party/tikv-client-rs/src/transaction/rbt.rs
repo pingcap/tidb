@@ -860,7 +860,10 @@ mod tests {
         db.remove_from_buffer(b"a");
         assert_eq!(db.memory_footprint(), walked(&db));
         db.discard_values();
-        assert_eq!(db.memory_footprint(), db.entries.keys().map(|key| key.len() as u64).sum::<u64>());
+        assert_eq!(
+            db.memory_footprint(),
+            db.entries.keys().map(|key| key.len() as u64).sum::<u64>()
+        );
         db.reset();
         assert_eq!(db.memory_footprint(), 0);
     }

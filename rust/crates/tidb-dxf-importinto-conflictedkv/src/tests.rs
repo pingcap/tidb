@@ -19,12 +19,12 @@ use tidb_executor_importer::kv_encode::TableKVEncoder;
 use tidb_executor_importer::{ASTArgs, LoadDataController, Plan};
 use tidb_gocontext::Context;
 use tidb_ingestor_simplesst::KVPair;
+use tidb_kv::kv_storage::{Storage, Transaction};
+use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 use tidb_lightning_backend_encode::EncodingConfig;
 use tidb_lightning_backend_kv::{Pairs, PanickingAllocators};
 use tidb_table::tables::TableCommon;
 use tidb_tablecodec::table_key::RecordHandle;
-use tidb_kv::kv_storage::{Storage, Transaction};
-use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 use super::*;
 
@@ -99,7 +99,10 @@ impl Transaction for MemTxn {
     ) -> TxnResult<Vec<tidb_kv::kv_storage::SnapshotScanRegion>> {
         Err(unsupported())
     }
-    fn stage(&mut self, mutation: BufferMutation) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    fn stage(
+        &mut self,
+        mutation: BufferMutation,
+    ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.staged.push(mutation);
         Ok(())
     }
@@ -134,15 +137,23 @@ fn table(name: &str) -> (tidb_model::TableInfo, TableCommon) {
         _ => unreachable!(),
     };
     let meta = tidb_meta::value::parse_table_info(json.as_bytes(), 0).unwrap();
-    let table =
-        tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
+    let table = tidb_table::table_from_meta::table_from_meta(
+        &meta,
+        &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+    )
+    .unwrap();
     (meta, table)
 }
 
 /// Go `getEncoder`.
 fn encoder(meta: &tidb_model::TableInfo, table: &TableCommon) -> TableKVEncoder {
-    let tidb_ast::Stmt::Dml(dml) = tidb_parser::parse("import into t from '/x.csv'").unwrap() else { unreachable!() };
-    let tidb_ast::DmlStmt::ImportInto(stmt) = dml.as_ref() else { unreachable!() };
+    let tidb_ast::Stmt::Dml(dml) = tidb_parser::parse("import into t from '/x.csv'").unwrap()
+    else {
+        unreachable!()
+    };
+    let tidb_ast::DmlStmt::ImportInto(stmt) = dml.as_ref() else {
+        unreachable!()
+    };
     let plan = Plan::new_import_plan(stmt, 1, "").unwrap();
     let ctrl = LoadDataController::new(plan, table.clone(), ASTArgs::default()).unwrap();
     let cfg = EncodingConfig {
@@ -151,11 +162,13 @@ fn encoder(meta: &tidb_model::TableInfo, table: &TableCommon) -> TableKVEncoder 
         table: meta.clone(),
         use_identity_auto_row_id: true,
     };
-    TableKVEncoder::new_for_dup_resolve(&cfg, &ctrl, PanickingAllocators::new(meta.sep_auto_inc())).unwrap()
+    TableKVEncoder::new_for_dup_resolve(&cfg, &ctrl, PanickingAllocators::new(meta.sep_auto_inc()))
+        .unwrap()
 }
 
 fn row_pairs(enc: &mut TableKVEncoder, id: i64, b: i64, c: i64) -> Pairs {
-    enc.encode(&[Datum::Int(id), Datum::Int(b), Datum::Int(c)], id).unwrap()
+    enc.encode(&[Datum::Int(id), Datum::Int(b), Datum::Int(c)], id)
+        .unwrap()
 }
 
 fn index_id(key: &[u8]) -> Option<i64> {
@@ -176,7 +189,13 @@ struct Recorder {
 }
 
 impl EncodedRowHandler for Recorder {
-    fn handle_encoded_row(&mut self, _: &Context, row_key: &[u8], _: &[Datum], pairs: &Pairs) -> Result<()> {
+    fn handle_encoded_row(
+        &mut self,
+        _: &Context,
+        row_key: &[u8],
+        _: &[Datum],
+        pairs: &Pairs,
+    ) -> Result<()> {
         if self.fail > 0 {
             self.fail -= 1;
             return Err(other("handle row"));
@@ -253,7 +272,10 @@ fn bounded_key_set() {
             Some(tidb_kv::Handle::Int(tidb_kv::IntHandle::new(1))),
         ))
     };
-    let (k1, k2) = (handler::encode_data_row_key(100, &p(101)), handler::encode_data_row_key(100, &p(102)));
+    let (k1, k2) = (
+        handler::encode_data_row_key(100, &p(101)),
+        handler::encode_data_row_key(100, &p(102)),
+    );
     assert_eq!(k1, row_key(101, 1));
     assert_eq!(k2, row_key(102, 1));
     // String keys honor the size limit.
@@ -300,15 +322,35 @@ fn data_kv_handler() {
     for (name, want_kvs) in [("tc", 30), ("tn", 40)] {
         let (meta, tbl) = table(name);
         let mut enc = encoder(&meta, &tbl);
-        let record = row_pairs(&mut enc, 100, 100, 100).pairs.into_iter().find(|p| index_id(&p.key).is_none()).unwrap();
+        let record = row_pairs(&mut enc, 100, 100, 100)
+            .pairs
+            .into_iter()
+            .find(|p| index_id(&p.key).is_none())
+            .unwrap();
         let progress = Arc::new(Progress::default());
-        let base = BaseHandler::new(tbl.clone(), "data", &[], Some(encoder(&meta, &tbl)), Some(progress.clone()));
+        let base = BaseHandler::new(
+            tbl.clone(),
+            "data",
+            &[],
+            Some(encoder(&meta, &tbl)),
+            Some(progress.clone()),
+        );
         let mut h = ConflictKVHandler::new_data(base, Recorder::default());
         h.pre_run().unwrap();
-        let rx = receiver(vec![KVPair { key: record.key.clone(), value: record.val.clone() }; 10]);
+        let rx = receiver(vec![
+            KVPair {
+                key: record.key.clone(),
+                value: record.val.clone()
+            };
+            10
+        ]);
         h.run(&Context::background(), &rx).unwrap();
         h.close(&Context::background()).unwrap();
-        assert_eq!(h.row_handler.rows, vec![row_key(meta.id, 100); 10], "{name}");
+        assert_eq!(
+            h.row_handler.rows,
+            vec![row_key(meta.id, 100); 10],
+            "{name}"
+        );
         assert_eq!(h.row_handler.kv_pairs, want_kvs, "{name}");
         assert_eq!(progress.0.load(Ordering::SeqCst), 10, "{name}");
     }
@@ -322,8 +364,18 @@ fn data_kv_handler() {
 fn data_kv_handler_visible_columns() {
     struct Check(BTreeMap<Vec<u8>, Vec<u8>>, bool);
     impl EncodedRowHandler for Check {
-        fn handle_encoded_row(&mut self, _: &Context, _: &[u8], row: &[Datum], pairs: &Pairs) -> Result<()> {
-            let got: BTreeMap<Vec<u8>, Vec<u8>> = pairs.pairs.iter().map(|p| (p.key.clone(), p.val.clone())).collect();
+        fn handle_encoded_row(
+            &mut self,
+            _: &Context,
+            _: &[u8],
+            row: &[Datum],
+            pairs: &Pairs,
+        ) -> Result<()> {
+            let got: BTreeMap<Vec<u8>, Vec<u8>> = pairs
+                .pairs
+                .iter()
+                .map(|p| (p.key.clone(), p.val.clone()))
+                .collect();
             assert_eq!(got, self.0);
             assert_eq!(row.len(), 3);
             assert!(row[2].is_null());
@@ -332,14 +384,31 @@ fn data_kv_handler_visible_columns() {
         }
     }
     let (meta, tbl) = table("tf");
-    let fixture = encoder(&meta, &tbl).encode(&[Datum::Int(1), Datum::Int(10), Datum::Null], 1).unwrap();
-    let want: BTreeMap<Vec<u8>, Vec<u8>> = fixture.pairs.iter().map(|p| (p.key.clone(), p.val.clone())).collect();
+    let fixture = encoder(&meta, &tbl)
+        .encode(&[Datum::Int(1), Datum::Int(10), Datum::Null], 1)
+        .unwrap();
+    let want: BTreeMap<Vec<u8>, Vec<u8>> = fixture
+        .pairs
+        .iter()
+        .map(|p| (p.key.clone(), p.val.clone()))
+        .collect();
     // uk_tail=NULL is among them.
     assert!(fixture.pairs.iter().any(|p| index_id(&p.key) == Some(2)));
-    let record = fixture.pairs.iter().find(|p| index_id(&p.key).is_none()).unwrap();
+    let record = fixture
+        .pairs
+        .iter()
+        .find(|p| index_id(&p.key).is_none())
+        .unwrap();
     let base = BaseHandler::new(tbl.clone(), "data", &[], Some(encoder(&meta, &tbl)), None);
     let mut h = ConflictKVHandler::new_data(base, Check(want, false));
-    h.handle(&Context::background(), &KVPair { key: record.key.clone(), value: record.val.clone() }).unwrap();
+    h.handle(
+        &Context::background(),
+        &KVPair {
+            key: record.key.clone(),
+            value: record.val.clone(),
+        },
+    )
+    .unwrap();
     assert!(h.row_handler.1);
 }
 
@@ -351,26 +420,67 @@ fn data_kv_handler_decodes_keyspace_keys() {
     /// Records the row key it is handed and checks the re-encoded KVs.
     struct Check(BTreeMap<Vec<u8>, Vec<u8>>, Option<Vec<u8>>);
     impl EncodedRowHandler for Check {
-        fn handle_encoded_row(&mut self, _: &Context, row_key: &[u8], _: &[Datum], pairs: &Pairs) -> Result<()> {
-            let got: BTreeMap<Vec<u8>, Vec<u8>> = pairs.pairs.iter().map(|p| (p.key.clone(), p.val.clone())).collect();
+        fn handle_encoded_row(
+            &mut self,
+            _: &Context,
+            row_key: &[u8],
+            _: &[Datum],
+            pairs: &Pairs,
+        ) -> Result<()> {
+            let got: BTreeMap<Vec<u8>, Vec<u8>> = pairs
+                .pairs
+                .iter()
+                .map(|p| (p.key.clone(), p.val.clone()))
+                .collect();
             assert_eq!(got, self.0);
             self.1 = Some(row_key.to_vec());
             Ok(())
         }
     }
     let (meta, tbl) = table("tf");
-    let fixture = encoder(&meta, &tbl).encode(&[Datum::Int(1), Datum::Int(10), Datum::Null], 1).unwrap();
-    let want: BTreeMap<Vec<u8>, Vec<u8>> = fixture.pairs.iter().map(|p| (p.key.clone(), p.val.clone())).collect();
-    let record = fixture.pairs.iter().find(|p| index_id(&p.key).is_none()).unwrap();
+    let fixture = encoder(&meta, &tbl)
+        .encode(&[Datum::Int(1), Datum::Int(10), Datum::Null], 1)
+        .unwrap();
+    let want: BTreeMap<Vec<u8>, Vec<u8>> = fixture
+        .pairs
+        .iter()
+        .map(|p| (p.key.clone(), p.val.clone()))
+        .collect();
+    let record = fixture
+        .pairs
+        .iter()
+        .find(|p| index_id(&p.key).is_none())
+        .unwrap();
     let keyspace = b"x\0\0\x01".to_vec();
-    let base = BaseHandler::new(tbl.clone(), "data", &keyspace, Some(encoder(&meta, &tbl)), None);
+    let base = BaseHandler::new(
+        tbl.clone(),
+        "data",
+        &keyspace,
+        Some(encoder(&meta, &tbl)),
+        None,
+    );
     let mut h = ConflictKVHandler::new_data(base, Check(want, None));
     let encoded = [keyspace.as_slice(), &record.key].concat();
-    h.handle(&Context::background(), &KVPair { key: encoded, value: record.val.clone() }).unwrap();
+    h.handle(
+        &Context::background(),
+        &KVPair {
+            key: encoded,
+            value: record.val.clone(),
+        },
+    )
+    .unwrap();
     // The row handler is given the decoded row key, as Go's.
     assert_eq!(h.row_handler.1.as_deref(), Some(record.key.as_slice()));
     let other = [b"x\0\0\x02".as_slice(), &record.key].concat();
-    assert!(h.handle(&Context::background(), &KVPair { key: other, value: record.val.clone() }).is_err());
+    assert!(h
+        .handle(
+            &Context::background(),
+            &KVPair {
+                key: other,
+                value: record.val.clone()
+            }
+        )
+        .is_err());
 }
 
 /// Go `TestHandler/test index kv handler`: of 16 rows conflicting in pairs
@@ -393,7 +503,13 @@ fn index_kv_handler() {
         global.write().unwrap().add(&row_key(meta.id, 3));
         let progress = Arc::new(Progress::default());
         let traffic = Arc::new(Traffic::default());
-        let base = BaseHandler::new(tbl.clone(), "2", &[], Some(encoder(&meta, &tbl)), Some(progress.clone()));
+        let base = BaseHandler::new(
+            tbl.clone(),
+            "2",
+            &[],
+            Some(encoder(&meta, &tbl)),
+            Some(progress.clone()),
+        );
         let snapshot = LazyRefreshedSnapshot::new(Arc::new(store), Some(traffic.clone()));
         let filter = KeyFilter::new(Arc::clone(&global), new_set(&size, 1 << 20));
         let mut h = ConflictKVHandler::new_index(base, snapshot, Some(filter), Recorder::default());
@@ -402,7 +518,10 @@ fn index_kv_handler() {
         for id in 1..=16 {
             for p in row_pairs(&mut enc, id, id, (id + 1) / 2).pairs {
                 if index_id(&p.key) == Some(2) {
-                    pairs.push(KVPair { key: p.key, value: p.val });
+                    pairs.push(KVPair {
+                        key: p.key,
+                        value: p.val,
+                    });
                 }
             }
         }
@@ -434,23 +553,44 @@ fn index_row_marked_local_after_success() {
     let mut index_kv = None;
     for p in row_pairs(&mut enc, 1, 1, 1).pairs {
         if index_id(&p.key) == Some(2) {
-            index_kv = Some(KVPair { key: p.key.clone(), value: p.val.clone() });
+            index_kv = Some(KVPair {
+                key: p.key.clone(),
+                value: p.val.clone(),
+            });
         }
         store.0.data.lock().unwrap().insert(p.key, p.val);
     }
     let old = BUFFERED_HANDLE_LIMIT.swap(1, Ordering::SeqCst);
     let size = Arc::new(AtomicI64::new(0));
-    let filter = KeyFilter::new(Arc::new(RwLock::new(new_set(&size, 1 << 20))), new_set(&size, 1 << 20));
+    let filter = KeyFilter::new(
+        Arc::new(RwLock::new(new_set(&size, 1 << 20))),
+        new_set(&size, 1 << 20),
+    );
     let base = BaseHandler::new(tbl.clone(), "2", &[], Some(encoder(&meta, &tbl)), None);
     let snapshot = LazyRefreshedSnapshot::new(Arc::new(store), None);
-    let mut h = ConflictKVHandler::new_index(base, snapshot, Some(filter), Recorder { fail: 1, ..Recorder::default() });
+    let mut h = ConflictKVHandler::new_index(
+        base,
+        snapshot,
+        Some(filter),
+        Recorder {
+            fail: 1,
+            ..Recorder::default()
+        },
+    );
     h.pre_run().unwrap();
     let ctx = Context::background();
-    assert_eq!(h.handle(&ctx, &index_kv.unwrap()).unwrap_err().to_string(), "handle row");
+    assert_eq!(
+        h.handle(&ctx, &index_kv.unwrap()).unwrap_err().to_string(),
+        "handle row"
+    );
     h.close(&ctx).unwrap();
     BUFFERED_HANDLE_LIMIT.store(old, Ordering::SeqCst);
     assert_eq!(h.row_handler.rows, vec![row_key(meta.id, 1)]);
-    assert!(h.take_key_filter().unwrap().into_local_set().contains(&row_key(meta.id, 1)));
+    assert!(h
+        .take_key_filter()
+        .unwrap()
+        .into_local_set()
+        .contains(&row_key(meta.id, 1)));
 }
 
 /// Go `TestDeleter`: rows 1-10 in the store, the KVs of the first rows of
@@ -472,8 +612,14 @@ fn deleter() {
                 };
                 if i <= conflicted && in_group {
                     // Removed by the import, recorded as conflicted.
-                    conflicted_kvs.push(KVPair { key: p.key.clone(), value: p.val.clone() });
-                    conflicted_kvs.push(KVPair { key: p.key, value: p.val });
+                    conflicted_kvs.push(KVPair {
+                        key: p.key.clone(),
+                        value: p.val.clone(),
+                    });
+                    conflicted_kvs.push(KVPair {
+                        key: p.key,
+                        value: p.val,
+                    });
                     continue;
                 }
                 if i > conflicted {
@@ -485,8 +631,18 @@ fn deleter() {
         let old = BUFFERED_KEY_COUNT_LIMIT.swap(2, Ordering::SeqCst);
         let traffic = Arc::new(Traffic::default());
         let storage: Arc<dyn Storage> = Arc::new(store.clone());
-        let deleter = Deleter::new(tbl.clone(), storage, &[], kv_group, encoder(&meta, &tbl), None, Some(traffic.clone()));
-        deleter.run(&Context::background(), &receiver(conflicted_kvs)).unwrap();
+        let deleter = Deleter::new(
+            tbl.clone(),
+            storage,
+            &[],
+            kv_group,
+            encoder(&meta, &tbl),
+            None,
+            Some(traffic.clone()),
+        );
+        deleter
+            .run(&Context::background(), &receiver(conflicted_kvs))
+            .unwrap();
         BUFFERED_KEY_COUNT_LIMIT.store(old, Ordering::SeqCst);
         assert_eq!(*store.0.data.lock().unwrap(), kept, "{kv_group}");
         assert!(traffic.read.load(Ordering::SeqCst) > 0);
@@ -506,9 +662,19 @@ fn collect_result_merge() {
     other.checksum = tidb_lightning_verification::KvChecksum::make(1, 2, 3);
     r.merge(&other);
     r.merge(&other);
-    assert_eq!((r.row_count, r.total_file_size, r.row_recording_capped), (4, 20, true));
+    assert_eq!(
+        (r.row_count, r.total_file_size, r.row_recording_capped),
+        (4, 20, true)
+    );
     assert_eq!(r.filenames, ["a", "a"]);
-    assert_eq!((r.checksum.sum_size(), r.checksum.sum_kvs(), r.checksum.sum()), (2, 4, 0));
+    assert_eq!(
+        (
+            r.checksum.sum_size(),
+            r.checksum.sum_kvs(),
+            r.checksum.sum()
+        ),
+        (2, 4, 0)
+    );
 }
 
 fn local_store() -> (tempfile::TempDir, Arc<dyn tidb_objstore::storeapi::Storage>) {
@@ -530,8 +696,15 @@ fn collector_records_rows() {
     for i in 1..=3 {
         let row = row_pairs(&mut enc, i, i * 10, i * 100);
         want.update(&row.pairs);
-        let rec = row.pairs.into_iter().find(|p| index_id(&p.key).is_none()).unwrap();
-        pairs.push(KVPair { key: rec.key, value: rec.val });
+        let rec = row
+            .pairs
+            .into_iter()
+            .find(|p| index_id(&p.key).is_none())
+            .unwrap();
+        pairs.push(KVPair {
+            key: rec.key,
+            value: rec.val,
+        });
     }
     let size = Arc::new(AtomicI64::new(0));
     let storage: Arc<dyn Storage> = Arc::new(SharedStore(Arc::default()));
@@ -556,7 +729,8 @@ fn collector_records_rows() {
     assert_eq!(r.row_count, 3);
     assert_eq!(r.filenames, ["conflicted-rows/1/2-x/data-0001.txt"]);
     assert!(r.checksum == want);
-    let text = std::fs::read_to_string(dir.path().join("conflicted-rows/1/2-x/data-0001.txt")).unwrap();
+    let text =
+        std::fs::read_to_string(dir.path().join("conflicted-rows/1/2-x/data-0001.txt")).unwrap();
     assert_eq!(text, "(1, 10, 100)\n(2, 20, 200)\n(3, 30, 300)\n");
     assert_eq!(r.total_file_size, text.len() as i64);
     assert!(!r.row_recording_capped);

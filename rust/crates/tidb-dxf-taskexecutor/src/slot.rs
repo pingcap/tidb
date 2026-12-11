@@ -40,15 +40,23 @@ impl SlotManager {
     /// Go `newSlotManager`.
     #[must_use]
     pub fn new(capacity: isize) -> Self {
-        Self { inner: RwLock::default(), capacity, available: AtomicIsize::new(capacity) }
+        Self {
+            inner: RwLock::default(),
+            capacity,
+            available: AtomicIsize::new(capacity),
+        }
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, SlotInner> {
-        self.inner.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn write(&self) -> std::sync::RwLockWriteGuard<'_, SlotInner> {
-        self.inner.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Go `alloc`: the subtasks of a task run in serial, so they take the
@@ -63,12 +71,16 @@ impl SlotManager {
         inner.executor_tasks.push(task.clone());
         inner.executor_tasks.sort_by(|a, b| b.compare(a));
         Self::reindex(&mut inner);
-        self.available.fetch_sub(task.required_slots, Ordering::SeqCst);
+        self.available
+            .fetch_sub(task.required_slots, Ordering::SeqCst);
         true
     }
 
     fn reindex(inner: &mut SlotInner) {
-        let SlotInner { task_id2_index, executor_tasks } = inner;
+        let SlotInner {
+            task_id2_index,
+            executor_tasks,
+        } = inner;
         for (index, slot_info) in executor_tasks.iter().enumerate() {
             task_id2_index.insert(slot_info.id, index);
         }
@@ -80,7 +92,8 @@ impl SlotManager {
         let Some(&index) = inner.task_id2_index.get(&task_id) else {
             return;
         };
-        self.available.fetch_add(inner.executor_tasks[index].required_slots, Ordering::SeqCst);
+        self.available
+            .fetch_add(inner.executor_tasks[index].required_slots, Ordering::SeqCst);
         inner.executor_tasks.remove(index);
 
         inner.task_id2_index.remove(&task_id);
@@ -181,7 +194,12 @@ mod tests {
     use super::*;
 
     fn task(id: i64, priority: isize, required_slots: isize) -> TaskBase {
-        TaskBase { id, priority, required_slots, ..TaskBase::default() }
+        TaskBase {
+            id,
+            priority,
+            required_slots,
+            ..TaskBase::default()
+        }
     }
 
     fn ids(tasks: &[TaskBase]) -> Vec<i64> {
@@ -247,7 +265,10 @@ mod tests {
         assert!(sm.alloc(&task5));
         assert_eq!(sm.executor_tasks().len(), 4);
         // test the order of executorTasks
-        assert_eq!(ids(&sm.executor_tasks()), vec![task4.id, task1.id, task5.id, task3.id]);
+        assert_eq!(
+            ids(&sm.executor_tasks()),
+            vec![task4.id, task1.id, task5.id, task3.id]
+        );
         assert_eq!(sm.available_slots(), 6);
 
         // rank: task3(1), task2(10), task5(1), task6(8), task1(1), task4(1)
@@ -316,9 +337,21 @@ mod tests {
     /// Go `TestSlotManagerExchangeSlots`.
     #[test]
     fn test_slot_manager_exchange_slots() {
-        let task1 = TaskBase { id: 1, required_slots: 4, ..TaskBase::default() };
-        let task2 = TaskBase { id: 2, required_slots: 8, ..TaskBase::default() };
-        let slots = |id: i64, required_slots: isize| TaskBase { id, required_slots, ..TaskBase::default() };
+        let task1 = TaskBase {
+            id: 1,
+            required_slots: 4,
+            ..TaskBase::default()
+        };
+        let task2 = TaskBase {
+            id: 2,
+            required_slots: 8,
+            ..TaskBase::default()
+        };
+        let slots = |id: i64, required_slots: isize| TaskBase {
+            id,
+            required_slots,
+            ..TaskBase::default()
+        };
 
         // not exist
         {

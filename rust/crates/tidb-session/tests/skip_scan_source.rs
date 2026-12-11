@@ -32,7 +32,9 @@ fn setup() -> TestKit {
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table t(a int not null, b int not null, c int, key ab(a, b))");
-    tk.must_exec("insert into t values (1,1,1),(1,2,2),(2,1,3),(2,5,4),(3,3,3),(3,4,4),(4,4,4),(5,5,5)");
+    tk.must_exec(
+        "insert into t values (1,1,1),(1,2,2),(2,1,3),(2,5,4),(3,3,3),(3,4,4),(4,4,4),(5,5,5)",
+    );
     tk.must_exec("analyze table t");
     tk
 }
@@ -124,15 +126,24 @@ fn test_stream_agg_skip_scan() {
     for i in 0..40 {
         // The first group has a NULL key and a mix of NULL and non-NULL
         // targets; the second group has only NULL targets.
-        let c = if i % 2 == 0 { "null".to_owned() } else { i.to_string() };
+        let c = if i % 2 == 0 {
+            "null".to_owned()
+        } else {
+            i.to_string()
+        };
         values.push(format!("(null, 1, {c}, {i})"));
         values.push(format!("(1, 1, null, {i})"));
         values.push(format!("(2, null, {i}, {i})"));
     }
-    tk.must_exec(&format!("insert into skip_nullable values {}", values.join(",")));
+    tk.must_exec(&format!(
+        "insert into skip_nullable values {}",
+        values.join(",")
+    ));
     tk.must_exec("analyze table skip_nullable");
     let explain_rows = |tk: &mut TestKit, sql: &str| -> Vec<Vec<String>> {
-        tk.must_query(&format!("explain format='verbose' {sql}")).rows().to_vec()
+        tk.must_query(&format!("explain format='verbose' {sql}"))
+            .rows()
+            .to_vec()
     };
     let explain = |tk: &mut TestKit, sql: &str| format!("{:?}", explain_rows(tk, sql));
     let index_sql = "select /*+ stream_agg() */ g from skip_idx group by g";
@@ -142,68 +153,129 @@ fn test_stream_agg_skip_scan() {
     assert!(!explain(&mut tk, table_sql).contains("skip scan:true"));
 
     tk.must_exec("set session tidb_opt_enable_skip_scan = ON");
-    let scan_cost = |tk: &mut TestKit, sql: &str, name: &str, expect_skip: bool, desc: bool| -> f64 {
-        let rows = explain_rows(tk, sql);
-        let row = rows
-            .iter()
-            .find(|row| row[0].contains(name))
-            .unwrap_or_else(|| panic!("missing scan {name} in {rows:?}"));
-        let text = format!("{row:?}");
-        if expect_skip {
-            assert!(text.contains("skip scan:true, prefix column count:1"), "{sql}: {text}");
-            assert_eq!(text.contains("keep order:true, desc"), desc, "{sql}: {text}");
-            assert_eq!(row[1], "3.00", "{sql}");
-        } else {
-            assert!(!text.contains("skip scan:true"), "{sql}: {text}");
-            assert_eq!(row[1], "120.00", "{sql}");
-        }
-        row[2].parse().unwrap()
-    };
+    let scan_cost =
+        |tk: &mut TestKit, sql: &str, name: &str, expect_skip: bool, desc: bool| -> f64 {
+            let rows = explain_rows(tk, sql);
+            let row = rows
+                .iter()
+                .find(|row| row[0].contains(name))
+                .unwrap_or_else(|| panic!("missing scan {name} in {rows:?}"));
+            let text = format!("{row:?}");
+            if expect_skip {
+                assert!(
+                    text.contains("skip scan:true, prefix column count:1"),
+                    "{sql}: {text}"
+                );
+                assert_eq!(
+                    text.contains("keep order:true, desc"),
+                    desc,
+                    "{sql}: {text}"
+                );
+                assert_eq!(row[1], "3.00", "{sql}");
+            } else {
+                assert!(!text.contains("skip scan:true"), "{sql}: {text}");
+                assert_eq!(row[1], "120.00", "{sql}");
+            }
+            row[2].parse().unwrap()
+        };
     for version in [1, 2] {
         tk.must_exec(&format!("set tidb_cost_model_version = {version}"));
         for (sql, scan, desc) in [
             (index_sql, "IndexFullScan", false),
             (table_sql, "TableFullScan", false),
-            ("select /*+ stream_agg() */ g, min(g) from skip_idx group by g", "IndexFullScan", false),
-            ("select /*+ stream_agg() */ g, min(g), max(g) from skip_pk_only group by g", "TableFullScan", false),
-            ("select /*+ stream_agg() */ g, min(n) from skip_idx group by g", "IndexFullScan", false),
-            ("select /*+ stream_agg() */ g, max(n) from skip_idx group by g", "IndexFullScan", true),
-            ("select /*+ stream_agg() */ g, min(n) from skip_pk_only group by g", "TableFullScan", false),
-            ("select /*+ stream_agg() */ g, max(n) from skip_pk_only group by g", "TableFullScan", true),
+            (
+                "select /*+ stream_agg() */ g, min(g) from skip_idx group by g",
+                "IndexFullScan",
+                false,
+            ),
+            (
+                "select /*+ stream_agg() */ g, min(g), max(g) from skip_pk_only group by g",
+                "TableFullScan",
+                false,
+            ),
+            (
+                "select /*+ stream_agg() */ g, min(n) from skip_idx group by g",
+                "IndexFullScan",
+                false,
+            ),
+            (
+                "select /*+ stream_agg() */ g, max(n) from skip_idx group by g",
+                "IndexFullScan",
+                true,
+            ),
+            (
+                "select /*+ stream_agg() */ g, min(n) from skip_pk_only group by g",
+                "TableFullScan",
+                false,
+            ),
+            (
+                "select /*+ stream_agg() */ g, max(n) from skip_pk_only group by g",
+                "TableFullScan",
+                true,
+            ),
         ] {
             let skip_cost = scan_cost(&mut tk, sql, scan, true, desc);
             tk.must_exec("set session tidb_opt_enable_skip_scan = OFF");
             let normal_cost = scan_cost(&mut tk, sql, scan, false, false);
             tk.must_exec("set session tidb_opt_enable_skip_scan = ON");
-            assert!(skip_cost < normal_cost, "{sql}: {skip_cost} vs {normal_cost}");
+            assert!(
+                skip_cost < normal_cost,
+                "{sql}: {skip_cost} vs {normal_cost}"
+            );
         }
     }
-    for (select_list, desc) in
-        [("a, b", false), ("a, b, min(c)", false), ("a, b, max(c)", true), ("a, b, min(a), max(c)", true)]
-    {
+    for (select_list, desc) in [
+        ("a, b", false),
+        ("a, b, min(c)", false),
+        ("a, b, max(c)", true),
+        ("a, b, min(a), max(c)", true),
+    ] {
         let rows = explain_rows(
             &mut tk,
             &format!("select /*+ stream_agg() */ {select_list} from skip_nullable group by a, b"),
         );
-        let row = rows.iter().find(|row| row[0].contains("IndexFullScan")).unwrap_or_else(|| panic!("{rows:?}"));
+        let row = rows
+            .iter()
+            .find(|row| row[0].contains("IndexFullScan"))
+            .unwrap_or_else(|| panic!("{rows:?}"));
         let text = format!("{row:?}");
-        assert!(text.contains("skip scan:true, prefix column count:2"), "{select_list}: {text}");
-        assert_eq!(text.contains("keep order:true, desc"), desc, "{select_list}: {text}");
+        assert!(
+            text.contains("skip scan:true, prefix column count:2"),
+            "{select_list}: {text}"
+        );
+        assert_eq!(
+            text.contains("keep order:true, desc"),
+            desc,
+            "{select_list}: {text}"
+        );
         assert_eq!(row[1], "3.00", "{select_list}");
     }
     tk.must_exec("set session sql_mode = ''");
     assert!(!explain(&mut tk, index_sql).contains("skip scan:true"));
     assert!(!explain(&mut tk, table_sql).contains("skip scan:true"));
-    assert!(!explain(&mut tk, "select /*+ stream_agg() */ a, b, c from skip_nullable group by a, b").contains("skip scan:true"));
+    assert!(!explain(
+        &mut tk,
+        "select /*+ stream_agg() */ a, b, c from skip_nullable group by a, b"
+    )
+    .contains("skip scan:true"));
     tk.must_exec("set session sql_mode = 'ONLY_FULL_GROUP_BY'");
-    let ordered_max = explain(&mut tk, "select /*+ stream_agg() */ g, max(n) from skip_idx group by g order by g asc");
+    let ordered_max = explain(
+        &mut tk,
+        "select /*+ stream_agg() */ g, max(n) from skip_idx group by g order by g asc",
+    );
     if ordered_max.contains("skip scan:true") {
         // A reverse skip scan needs an upper sort for ascending order.
-        assert!(ordered_max.contains("keep order:true, desc"), "{ordered_max}");
+        assert!(
+            ordered_max.contains("keep order:true, desc"),
+            "{ordered_max}"
+        );
         assert!(ordered_max.contains("Sort"), "{ordered_max}");
     }
     // Apply keeps the outer aggregation at root, while its scan can skip.
-    for (table, scan) in [("skip_idx", "IndexFullScan"), ("skip_pk_only", "TableFullScan")] {
+    for (table, scan) in [
+        ("skip_idx", "IndexFullScan"),
+        ("skip_pk_only", "TableFullScan"),
+    ] {
         let sql = format!(
             "select q.g, (select /*+ no_decorrelate() */ count(*) from skip_pseudo where n = q.n) \
              from (select /*+ stream_agg() */ g, min(n) as n from {table} group by g) q"
@@ -215,17 +287,31 @@ fn test_stream_agg_skip_scan() {
     // Both paths satisfy the same required property and compete on cost.
     tk.must_exec("set tidb_opt_index_scan_cost_factor = 1000");
     let plan = explain(&mut tk, both_sql);
-    assert!(plan.contains("TableFullScan") && plan.contains("skip scan:true"), "{plan}");
+    assert!(
+        plan.contains("TableFullScan") && plan.contains("skip scan:true"),
+        "{plan}"
+    );
     tk.must_exec("set tidb_opt_index_scan_cost_factor = 0.001");
     let plan = explain(&mut tk, both_sql);
-    assert!(plan.contains("IndexFullScan") && plan.contains("skip scan:true"), "{plan}");
+    assert!(
+        plan.contains("IndexFullScan") && plan.contains("skip scan:true"),
+        "{plan}"
+    );
     // timestamp extrema
     tk.must_exec("create table skip_timestamp (g int, ts timestamp null, key idx(g, ts))");
-    let values: Vec<String> =
-        (0..120).map(|i| format!("({}, '2024-01-01 00:00:{:02}')", i % 3, i / 3)).collect();
-    tk.must_exec(&format!("insert into skip_timestamp values {}", values.join(",")));
+    let values: Vec<String> = (0..120)
+        .map(|i| format!("({}, '2024-01-01 00:00:{:02}')", i % 3, i / 3))
+        .collect();
+    tk.must_exec(&format!(
+        "insert into skip_timestamp values {}",
+        values.join(",")
+    ));
     tk.must_exec("analyze table skip_timestamp");
-    assert!(explain(&mut tk, "select /*+ stream_agg() */ g from skip_timestamp group by g").contains("skip scan:true"));
+    assert!(explain(
+        &mut tk,
+        "select /*+ stream_agg() */ g from skip_timestamp group by g"
+    )
+    .contains("skip scan:true"));
     for agg in ["min", "max"] {
         let sql = format!("select /*+ stream_agg() */ g, {agg}(ts) from skip_timestamp group by g");
         assert!(!explain(&mut tk, &sql).contains("skip scan:true"), "{sql}");
@@ -246,6 +332,8 @@ fn test_stream_agg_skip_scan() {
     }
     tk.must_exec("set tidb_opt_stream_agg_cost_factor = 10000");
     let plan = explain(&mut tk, "select g from skip_pk group by g");
-    assert!(plan.contains("HashAgg") && !plan.contains("skip scan:true"), "{plan}");
+    assert!(
+        plan.contains("HashAgg") && !plan.contains("skip scan:true"),
+        "{plan}"
+    );
 }
-

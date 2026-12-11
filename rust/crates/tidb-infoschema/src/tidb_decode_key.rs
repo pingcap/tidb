@@ -14,14 +14,14 @@
 
 use std::collections::HashMap;
 
-use tidb_hack::GoToLower as _;
 use std::fmt::Write as _;
+use tidb_hack::GoToLower as _;
 
 use serde_json::{Map, Number, Value};
-use tidb_tablecodec::table_key::{decode_index_key, decode_key_head, decode_record_key, KeyHead};
-use tidb_rowcodec::ColumnInfo;
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_hack::GoToLower;
+use tidb_rowcodec::ColumnInfo;
+use tidb_tablecodec::table_key::{decode_index_key, decode_key_head, decode_record_key, KeyHead};
 use tidb_tablecodec::{decode_column_value, decode_index_kv_refs, HandleStatus};
 
 use tidb_table::tables::TableCommon;
@@ -62,20 +62,38 @@ pub struct TidbDecodeKeySnapshot {
 }
 
 impl TidbDecodeKeySnapshot {
-    pub(crate) fn set_lazy_reader(&mut self, reader: Option<crate::infoschema_v2::InfoSchemaV2>) { self.lazy = reader; }
+    pub(crate) fn set_lazy_reader(&mut self, reader: Option<crate::infoschema_v2::InfoSchemaV2>) {
+        self.lazy = reader;
+    }
 
-    pub(crate) fn insert_name(&mut self, database: &str, table: &str, entry: std::sync::Arc<crate::TableEntry>) {
-        self.by_name.insert((database.go_to_lower(), table.go_to_lower()), entry);
+    pub(crate) fn insert_name(
+        &mut self,
+        database: &str,
+        table: &str,
+        entry: std::sync::Arc<crate::TableEntry>,
+    ) {
+        self.by_name
+            .insert((database.go_to_lower(), table.go_to_lower()), entry);
     }
 
     /// Go `is.TableByName(db, table)` over this version: the table entry.
     #[must_use]
-    pub fn table_by_name(&self, database: &str, table: &str) -> Option<std::sync::Arc<crate::TableEntry>> {
-        if let Some(entry) = self.by_name.get(&(database.go_to_lower(), table.go_to_lower())) {
+    pub fn table_by_name(
+        &self,
+        database: &str,
+        table: &str,
+    ) -> Option<std::sync::Arc<crate::TableEntry>> {
+        if let Some(entry) = self
+            .by_name
+            .get(&(database.go_to_lower(), table.go_to_lower()))
+        {
             return Some(std::sync::Arc::clone(entry));
         }
         let reader = self.lazy.as_ref()?;
-        reader.table_by_name(database, table, Some(false)).ok().map(|cached| std::sync::Arc::clone(&cached.table))
+        reader
+            .table_by_name(database, table, Some(false))
+            .ok()
+            .map(|cached| std::sync::Arc::clone(&cached.table))
     }
 
     pub fn insert_table(&mut self, table: &TableCommon) {
@@ -106,7 +124,11 @@ impl TidbDecodeKeySnapshot {
         };
         self.tables.insert(table.table_id(), metadata.clone());
         if let Some(pi) = table.meta().read().get_partition_info() {
-            for id in pi.read().definitions.map_visible(|definition| definition.id) {
+            for id in pi
+                .read()
+                .definitions
+                .map_visible(|definition| definition.id)
+            {
                 self.tables.insert(id, metadata.clone());
             }
         }
@@ -125,13 +147,20 @@ impl TidbDecodeKeySnapshot {
         let mut loaded = Self::default();
         if !self.tables.contains_key(&physical_table_id) {
             if let Some(reader) = &self.lazy {
-                let logical_id = reader.table_id_by_partition_id(physical_table_id).unwrap_or(physical_table_id);
+                let logical_id = reader
+                    .table_id_by_partition_id(physical_table_id)
+                    .unwrap_or(physical_table_id);
                 if let Some(entry) = reader.table_by_id(logical_id, Some(false)) {
-                    if let crate::TableEntry::Kv(table) = entry.table.as_ref() { loaded.insert_table(table); }
+                    if let crate::TableEntry::Kv(table) = entry.table.as_ref() {
+                        loaded.insert_table(table);
+                    }
                 }
             }
         }
-        let table = self.tables.get(&physical_table_id).or_else(|| loaded.tables.get(&physical_table_id));
+        let table = self
+            .tables
+            .get(&physical_table_id)
+            .or_else(|| loaded.tables.get(&physical_table_id));
         let output = if tidb_tablecodec::is_record_key(&key) {
             decode_record(&key, physical_table_id, table, zone)?
         } else if tidb_tablecodec::table_key::is_index_key(&key) {

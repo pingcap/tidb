@@ -30,26 +30,28 @@
 //! post-order, which is exactly a stack discipline. Each rewriter keeps its
 //! own `Vec` and pushes in `descend`, pops in `ascend`.
 
-use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::constant::Constant;
 use tidb_expr::expr_util::normal_form::{expr_from_schema, split_cnf_items};
 use tidb_expr::expr_util::predicates::is_mutable_effects_expr;
-use tidb_expr::expr_util::substitute::{SubstituteOptions, column_substitute};
+use tidb_expr::expr_util::substitute::{column_substitute, SubstituteOptions};
 use tidb_expr::expression::{Expression, ScalarFunction};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{compose_cnf_condition, extract_columns};
+use tidb_expression_aggregation::ByItems;
 
 use tidb_planner_cardinality::join::{
-    FullJoinRowCountInput, JoinKeyEstimate, estimate_full_join_row_count,
+    estimate_full_join_row_count, FullJoinRowCountInput, JoinKeyEstimate,
 };
 use tidb_planner_core_base::ColumnIdAllocator;
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_property::stats_info::StatsInfo;
 
-use super::fold::{Descend, OwnedRewrite, RewriteFailure, fold_owned};
-use super::plan_context::{RuleContext, add_selection, apply_predicate_simplification, conds_to_table_dual};
+use super::fold::{fold_owned, Descend, OwnedRewrite, RewriteFailure};
+use super::plan_context::{
+    add_selection, apply_predicate_simplification, conds_to_table_dual, RuleContext,
+};
 use super::schema_producer;
 use super::{
     BaseLogicalPlan, LogicalExpand, LogicalLimit, LogicalMaxOneRow, LogicalPlan, LogicalProjection,
@@ -165,10 +167,7 @@ fn all_join_leaf_schemas(node: &LogicalPlan) -> Vec<Schema> {
 
 /// Go `LogicalJoin.getProj`: make a child projection that initially exposes
 /// the child's complete schema through identity expressions.
-pub fn get_proj(
-    ctx: &RuleContext<'_>,
-    child: &mut LogicalPlan,
-) -> Result<(), PlanError> {
+pub fn get_proj(ctx: &RuleContext<'_>, child: &mut LogicalPlan) -> Result<(), PlanError> {
     if matches!(child, LogicalPlan::Projection(_)) {
         return Ok(());
     }
@@ -352,7 +351,9 @@ fn update_join_equal_conditions(
     // mixing normal and NA keys.
     let can_use_na_keys = matches!(
         join.join_type,
-        LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiSemi | LogicalJoinType::AntiLeftOuterSemi
+        LogicalJoinType::LeftOuterSemi
+            | LogicalJoinType::AntiSemi
+            | LogicalJoinType::AntiLeftOuterSemi
     );
     if !can_use_na_keys || !join.equal_conditions.is_empty() || !ctx.enable_null_aware_anti_join {
         return Ok(());
@@ -1882,7 +1883,12 @@ impl OwnedRewrite for PushDownTopN<'_> {
 #[must_use]
 pub(crate) fn push_down_topn(plan: LogicalPlan, topn: Option<LogicalTopN>) -> LogicalPlan {
     let allocator = tidb_planner_core_base::PlanIdAllocator::new();
-    push_down_topn_with_builder(&tidb_expr::expr_util::builder::RealFunctionBuilder::new(&tidb_exprctx::NoColumns), &allocator, plan, topn)
+    push_down_topn_with_builder(
+        &tidb_expr::expr_util::builder::RealFunctionBuilder::new(&tidb_exprctx::NoColumns),
+        &allocator,
+        plan,
+        topn,
+    )
 }
 
 /// Go `base.LogicalPlan.PushDownTopN(topN)` over a whole tree, Go rule #21's
@@ -2123,7 +2129,6 @@ fn stats_arity(go_symbol: &str) -> PlanError {
     ))
 }
 
-
 impl OwnedRewrite for DeriveStatsFold<'_> {
     /// Go's `cumColGroups`, one copy per child.
     type Down = Vec<Vec<tidb_expr::column::Column>>;
@@ -2147,7 +2152,11 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
         }
         // Go: `cumColGroups := p.self.ExtractColGroups(colGroups)`, handed to
         // EVERY child.
-        let cum = if self.memo { Vec::new() } else { node.extract_col_groups(&down) };
+        let cum = if self.memo {
+            Vec::new()
+        } else {
+            node.extract_col_groups(&down)
+        };
         Descend::Children(vec![cum; node.children().len()])
     }
 
@@ -2190,17 +2199,21 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
         let source_had_stats = node.base().base.stats_info().is_some();
         let outcome = match &mut node {
             // -- Overrides that exist in this port -------------------------
-            LogicalPlan::DataSource(op) => StatsOutcome::Done(
-                self.data_source_stats.derive_stats_4_data_source(
+            LogicalPlan::DataSource(op) => {
+                StatsOutcome::Done(self.data_source_stats.derive_stats_4_data_source(
                     op,
                     &self_schema,
                     source_had_stats,
                     &self.env,
-                ),
-            ),
+                ))
+            }
             LogicalPlan::Selection(op) => StatsOutcome::Done(
-                op.derive_stats_with_scale_ndv_skew_ratio(&child_stats, &reloads, self.env.scale_ndv_skew_ratio)
-                    .ok_or_else(|| stats_arity("LogicalSelection.DeriveStats")),
+                op.derive_stats_with_scale_ndv_skew_ratio(
+                    &child_stats,
+                    &reloads,
+                    self.env.scale_ndv_skew_ratio,
+                )
+                .ok_or_else(|| stats_arity("LogicalSelection.DeriveStats")),
             ),
             LogicalPlan::Projection(op) => StatsOutcome::Done(
                 op.derive_stats_with_group_ndv_skew_ratio(
@@ -2290,16 +2303,18 @@ impl OwnedRewrite for DeriveStatsFold<'_> {
                                     self.env.group_ndv_skew_ratio,
                                 ),
                                 // Go passes nil NA keys for LogicalApply.
-                                left_non_equi_keys: tidb_planner_cardinality::join::join_key_estimate(
-                                    &[],
-                                    left,
-                                    self.env.group_ndv_skew_ratio,
-                                ),
-                                right_non_equi_keys: tidb_planner_cardinality::join::join_key_estimate(
-                                    &[],
-                                    right,
-                                    self.env.group_ndv_skew_ratio,
-                                ),
+                                left_non_equi_keys:
+                                    tidb_planner_cardinality::join::join_key_estimate(
+                                        &[],
+                                        left,
+                                        self.env.group_ndv_skew_ratio,
+                                    ),
+                                right_non_equi_keys:
+                                    tidb_planner_cardinality::join::join_key_estimate(
+                                        &[],
+                                        right,
+                                        self.env.group_ndv_skew_ratio,
+                                    ),
                                 join_reorder_threshold: self.env.join_reorder_threshold,
                             };
                             Some(estimate_full_join_row_count(&input))
@@ -2632,7 +2647,7 @@ fn recursive_derive_stats_with_range_quota(
             selectivity_factor,
             range_fallback_handler,
             rule_context,
-            },
+        },
         failure: RewriteFailure::default(),
         data_source_stats,
         memo,

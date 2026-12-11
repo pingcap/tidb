@@ -21,9 +21,9 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tidb_proto::{CoprocessorRequest, CoprocessorResponse};
 use tidb_kv::driver::tikv_store::TikvStore;
 use tidb_kv::lock::LockRecoveryResult;
+use tidb_proto::{CoprocessorRequest, CoprocessorResponse};
 
 use crate::coprocessor_request::CoprocessorRequestEnvelope;
 
@@ -189,9 +189,14 @@ fn send_coprocessor_request<PdC: tikv_client::PdClient>(
         conf_ver: region.1,
         ver: region.2,
     };
-    let send = store
-        .store()
-        .send_req_ctx_with_stats(Arc::clone(backoffer), request, &region, timeout, stats, predicted_read_bytes);
+    let send = store.store().send_req_ctx_with_stats(
+        Arc::clone(backoffer),
+        request,
+        &region,
+        timeout,
+        stats,
+        predicted_read_bytes,
+    );
     match store.block_on(with_statement_kv_context(kv_context, send)) {
         Ok((response, address)) => Ok(NativeCopSend::Response(response, address)),
         Err(tikv_client::Error::RegionError(error)) => {
@@ -214,9 +219,12 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         self.block_on(with_statement_kv_context(kv_context, async {
             let pd = self.store().pd_client();
             let codec = match self.store().keyspace() {
-                tikv_client::request::Keyspace::Enable { keyspace_id } => Some(
-                    tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)?,
-                ),
+                tikv_client::request::Keyspace::Enable { keyspace_id } => {
+                    Some(tikv_client::request::ApiV2Codec::new(
+                        tikv_client::request::KeyMode::Txn,
+                        keyspace_id,
+                    )?)
+                }
                 _ => None,
             };
             let prefix = codec.as_ref().map(tikv_client::request::ApiV2Codec::prefix);
@@ -225,9 +233,10 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
             // The physical bounds of the location in use (Go's `loc`).
             let mut current: Option<(Vec<u8>, Vec<u8>)> = None;
             for (start, end) in ranges {
-                if current.as_ref().is_some_and(|bounds| {
-                    location_covers_logical_range(bounds, start, end, prefix)
-                }) {
+                if current
+                    .as_ref()
+                    .is_some_and(|bounds| location_covers_logical_range(bounds, start, end, prefix))
+                {
                     continue;
                 }
                 // Go `CodecPDClient`: TiDB sees logical boundaries, while
@@ -263,26 +272,38 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
                     // A location refreshed since the previous one was read may
                     // begin before that one ends; it is used from this key on.
                     if region.region.start_key.as_slice() < located_from
-                        && current.as_ref().is_some_and(|(_, current_end)| {
-                            region.region.start_key < *current_end
-                        })
+                        && current
+                            .as_ref()
+                            .is_some_and(|(_, current_end)| region.region.start_key < *current_end)
                     {
                         region.region.start_key.clear();
                         region.region.start_key.extend_from_slice(located_from);
                     }
                     current = Some((region.region.start_key.clone(), region_end.clone()));
-                    if regions.last().is_none_or(|last| last.region.id != region.region.id) {
-                        if let Some(codec)=&codec {
-                            (region.region.start_key,region.region.end_key)=codec.decode_range(&region.region.start_key,&region.region.end_key)?;
-                            if let Some(buckets)=&mut region.buckets {
-                                let wire=tikv_client::request::ApiV1Codec::new(tikv_client::request::KeyMode::Txn);
-                                let encoded=buckets.keys.iter().map(|key|wire.encode_region_key(key)).collect::<Vec<_>>();
-                                buckets.keys=codec.decode_bucket_keys(&encoded)?;
+                    if regions
+                        .last()
+                        .is_none_or(|last| last.region.id != region.region.id)
+                    {
+                        if let Some(codec) = &codec {
+                            (region.region.start_key, region.region.end_key) = codec
+                                .decode_range(&region.region.start_key, &region.region.end_key)?;
+                            if let Some(buckets) = &mut region.buckets {
+                                let wire = tikv_client::request::ApiV1Codec::new(
+                                    tikv_client::request::KeyMode::Txn,
+                                );
+                                let encoded = buckets
+                                    .keys
+                                    .iter()
+                                    .map(|key| wire.encode_region_key(key))
+                                    .collect::<Vec<_>>();
+                                buckets.keys = codec.decode_bucket_keys(&encoded)?;
                             }
                         }
                         regions.push(region);
                     }
-                    if region_end.is_empty() || (!end.is_empty() && region_end.as_slice() >= end.as_ref()) {
+                    if region_end.is_empty()
+                        || (!end.is_empty() && region_end.as_slice() >= end.as_ref())
+                    {
                         break;
                     }
                     next = Cow::Owned(region_end);
@@ -305,12 +326,17 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         // range before dispatch. The native plan decodes response key fields.
         let request = match self.store().keyspace() {
             tikv_client::request::Keyspace::Enable { keyspace_id } => {
-                tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, keyspace_id)?
-                    .encode_owned_coprocessor_request(request)
+                tikv_client::request::ApiV2Codec::new(
+                    tikv_client::request::KeyMode::Txn,
+                    keyspace_id,
+                )?
+                .encode_owned_coprocessor_request(request)
             }
             _ => request,
         };
-        send_coprocessor_request(self, backoffer, request, region, timeout, kv_context, stats, 0)
+        send_coprocessor_request(
+            self, backoffer, request, region, timeout, kv_context, stats, 0,
+        )
     }
 
     fn send_prepared(
@@ -326,7 +352,16 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
     ) -> Result<NativeCopSend, tikv_client::Error> {
         let mut request = request.to_proto_for_keyspace(self.store().keyspace())?;
         request.context = Some(context.clone());
-        send_coprocessor_request(self, backoffer, request, region, timeout, kv_context, stats, predicted_read_bytes)
+        send_coprocessor_request(
+            self,
+            backoffer,
+            request,
+            region,
+            timeout,
+            kv_context,
+            stats,
+            predicted_read_bytes,
+        )
     }
 
     fn resolve_lock(
@@ -463,8 +498,8 @@ mod location_tests {
 
     #[test]
     fn logical_keyspace_coverage_matches_encoded_boundaries() {
-        let codec = tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, 42)
-            .unwrap();
+        let codec =
+            tikv_client::request::ApiV2Codec::new(tikv_client::request::KeyMode::Txn, 42).unwrap();
         let prefix = codec.prefix();
         let regions = [
             (vec![], vec![]),

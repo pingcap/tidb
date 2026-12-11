@@ -26,7 +26,8 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use tidb_model::TableInfo;
 
 const DDL: &str = "github.com/pingcap/tidb/pkg/ddl/";
-const MOCK_GET_ALL_SERVER_INFO: &str = "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo";
+const MOCK_GET_ALL_SERVER_INFO: &str =
+    "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo";
 const NOT_UPGRADED_NODES: &str = r#"return(`{"new":{"storage_class_interval":true},"old":{}}`)"#;
 const NOT_UPGRADED: &str = "some TiDB nodes do not support storage class interval selectors";
 
@@ -76,15 +77,22 @@ fn tiers(tk: &mut crate::testkit::TestKit, schema: &str, table: &str) -> BTreeMa
 }
 
 fn tier(tk: &mut crate::testkit::TestKit, table: &str, partition: &str) -> String {
-    tiers(tk, "test", table).remove(partition).unwrap_or_default()
+    tiers(tk, "test", table)
+        .remove(partition)
+        .unwrap_or_default()
 }
 
 fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
-    pairs.iter().map(|(key, value)| ((*key).to_owned(), (*value).to_owned())).collect()
+    pairs
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect()
 }
 
 fn utc(text: &str) -> DateTime<Utc> {
-    NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap().and_utc()
+    NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S")
+        .unwrap()
+        .and_utc()
 }
 
 /// Go `require.Eventually(t, f, 10*time.Second, tick)`.
@@ -99,14 +107,15 @@ fn eventually(mut f: impl FnMut() -> bool, what: &str) {
 /// Go `mockStorageClassIntervalNow`.
 fn mock_now() -> (Arc<Mutex<Option<DateTime<Utc>>>>, tidb_failpoint::Guard) {
     let now: Arc<Mutex<Option<DateTime<Utc>>>> = Arc::default();
-    let guard = tidb_failpoint::enable_call_for_test(&format!("{DDL}mockStorageClassIntervalNow"), {
-        let now = Arc::clone(&now);
-        move |current| {
-            if let Some(mocked) = *now.lock().unwrap() {
-                *current.downcast_mut::<DateTime<Utc>>().unwrap() = mocked;
+    let guard =
+        tidb_failpoint::enable_call_for_test(&format!("{DDL}mockStorageClassIntervalNow"), {
+            let now = Arc::clone(&now);
+            move |current| {
+                if let Some(mocked) = *now.lock().unwrap() {
+                    *current.downcast_mut::<DateTime<Utc>>().unwrap() = mocked;
+                }
             }
-        }
-    });
+        });
     (now, guard)
 }
 
@@ -138,38 +147,59 @@ fn enable_hooks() -> Hooks {
     let before_submit: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>> = Arc::default();
     let guards = vec![
         now_guard,
-        tidb_failpoint::enable_call_for_test(&format!("{DDL}mockStorageClassIntervalRecalcCheckInterval"), {
-            let ticks = Arc::clone(&ticks);
-            move |interval| {
-                ticks.fetch_add(1, Ordering::SeqCst);
-                *interval.downcast_mut::<Duration>().unwrap() = Duration::from_millis(10);
-            }
-        }),
-        tidb_failpoint::enable_call_for_test(&format!("{DDL}mockStorageClassIntervalRecalcPeriod"), {
-            let period = Arc::clone(&period);
-            move |current| {
-                let overridden = period.load(Ordering::SeqCst);
-                if overridden >= 0 {
-                    *current.downcast_mut::<Duration>().unwrap() = Duration::from_nanos(overridden as u64);
+        tidb_failpoint::enable_call_for_test(
+            &format!("{DDL}mockStorageClassIntervalRecalcCheckInterval"),
+            {
+                let ticks = Arc::clone(&ticks);
+                move |interval| {
+                    ticks.fetch_add(1, Ordering::SeqCst);
+                    *interval.downcast_mut::<Duration>().unwrap() = Duration::from_millis(10);
                 }
-            }
-        }),
-        tidb_failpoint::enable_call_for_test(&format!("{DDL}afterStorageClassIntervalRecalcRound"), move |_| {
-            let _ = rounds_tx.send(());
-        }),
-        tidb_failpoint::enable_call_for_test(&format!("{DDL}beforeStorageClassIntervalRecalcSubmit"), {
-            let submitted = Arc::clone(&submitted);
-            let before_submit = Arc::clone(&before_submit);
+            },
+        ),
+        tidb_failpoint::enable_call_for_test(
+            &format!("{DDL}mockStorageClassIntervalRecalcPeriod"),
+            {
+                let period = Arc::clone(&period);
+                move |current| {
+                    let overridden = period.load(Ordering::SeqCst);
+                    if overridden >= 0 {
+                        *current.downcast_mut::<Duration>().unwrap() =
+                            Duration::from_nanos(overridden as u64);
+                    }
+                }
+            },
+        ),
+        tidb_failpoint::enable_call_for_test(
+            &format!("{DDL}afterStorageClassIntervalRecalcRound"),
             move |_| {
-                submitted.fetch_add(1, Ordering::SeqCst);
-                let hook = before_submit.lock().unwrap().take();
-                if let Some(hook) = hook {
-                    hook();
+                let _ = rounds_tx.send(());
+            },
+        ),
+        tidb_failpoint::enable_call_for_test(
+            &format!("{DDL}beforeStorageClassIntervalRecalcSubmit"),
+            {
+                let submitted = Arc::clone(&submitted);
+                let before_submit = Arc::clone(&before_submit);
+                move |_| {
+                    submitted.fetch_add(1, Ordering::SeqCst);
+                    let hook = before_submit.lock().unwrap().take();
+                    if let Some(hook) = hook {
+                        hook();
+                    }
                 }
-            }
-        }),
+            },
+        ),
     ];
-    Hooks { now, ticks, period, submitted, rounds, before_submit, _guards: guards }
+    Hooks {
+        now,
+        ticks,
+        period,
+        submitted,
+        rounds,
+        before_submit,
+        _guards: guards,
+    }
 }
 
 impl Hooks {
@@ -191,7 +221,10 @@ impl Hooks {
     /// Go `waitTicks`.
     fn wait_ticks(&self, n: i64) {
         let before = self.ticks.load(Ordering::SeqCst);
-        eventually(|| self.ticks.load(Ordering::SeqCst) >= before + n, "the recalculation loop ticks");
+        eventually(
+            || self.ticks.load(Ordering::SeqCst) >= before + n,
+            "the recalculation loop ticks",
+        );
     }
 
     /// Go `waitTicksWithoutRounds`.
@@ -212,14 +245,23 @@ impl Hooks {
 /// Go `waitStorageClassJobsDone`.
 fn wait_jobs_done(tk: &mut crate::testkit::TestKit) {
     eventually(
-        || tk.must_query("SELECT COUNT(*) FROM mysql.tidb_ddl_job").rows()[0][0] == "0",
+        || {
+            tk.must_query("SELECT COUNT(*) FROM mysql.tidb_ddl_job")
+                .rows()[0][0]
+                == "0"
+        },
         "the DDL job queue drains",
     );
 }
 
 fn assert_err_contains(error: Option<tidb_terror::MysqlError>, expected: &str, what: &str) {
-    let error = error.unwrap_or_else(|| panic!("{what}: expected an error containing {expected:?}"));
-    assert!(error.error_string().contains(expected), "{what}: {}", error.error_string());
+    let error =
+        error.unwrap_or_else(|| panic!("{what}: expected an error containing {expected:?}"));
+    assert!(
+        error.error_string().contains(expected),
+        "{what}: {}",
+        error.error_string()
+    );
 }
 
 /// Go `TestStorageClassIntervalSelector`.
@@ -236,7 +278,12 @@ fn test_storage_class_interval_selector() {
     tk.must_exec(STORAGE_CLASS_INTERVAL_TABLE);
     assert_eq!(
         tiers(&mut tk, "test", "t"),
-        map(&[("p202310", "IA"), ("p202311", "STANDARD"), ("p202312", "STANDARD"), ("pmax", "STANDARD")])
+        map(&[
+            ("p202310", "IA"),
+            ("p202311", "STANDARD"),
+            ("p202312", "STANDARD"),
+            ("pmax", "STANDARD")
+        ])
     );
 
     // ADD PARTITION evaluates new partitions at the current time.
@@ -244,13 +291,22 @@ fn test_storage_class_interval_selector() {
     tk.must_exec("ALTER TABLE t REORGANIZE PARTITION pmax INTO (PARTITION p202401 VALUES LESS THAN ('2024-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))");
     let current = tiers(&mut tk, "test", "t");
     assert_eq!(current["p202401"], "STANDARD");
-    assert_eq!(current["p202311"], "STANDARD", "existing partitions keep their tier until recalculated");
+    assert_eq!(
+        current["p202311"], "STANDARD",
+        "existing partitions keep their tier until recalculated"
+    );
 
     // ALTER evaluates the whole table at the current time.
     tk.must_exec(r#"ALTER TABLE t ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}'"#);
     assert_eq!(
         tiers(&mut tk, "test", "t"),
-        map(&[("p202310", "IA"), ("p202311", "IA"), ("p202312", "IA"), ("p202401", "STANDARD"), ("pmax", "STANDARD")])
+        map(&[
+            ("p202310", "IA"),
+            ("p202311", "IA"),
+            ("p202312", "IA"),
+            ("p202401", "STANDARD"),
+            ("pmax", "STANDARD")
+        ])
     );
 
     tk.must_exec(
@@ -258,7 +314,10 @@ fn test_storage_class_interval_selector() {
 	PARTITION p0 VALUES LESS THAN (TO_DAYS('2023-11-01')), PARTITION p1 VALUES LESS THAN (TO_DAYS('2023-12-02')))",
     );
     tk.must_exec(r#"ALTER TABLE days ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}'"#);
-    assert_eq!(tiers(&mut tk, "test", "days"), map(&[("p0", "IA"), ("p1", "STANDARD")]));
+    assert_eq!(
+        tiers(&mut tk, "test", "days"),
+        map(&[("p0", "IA"), ("p1", "STANDARD")])
+    );
 
     // UNIX_TIMESTAMP boundaries are fixed in the session time zone at CREATE
     // time and compared with the less_than time as absolute seconds.
@@ -268,24 +327,63 @@ fn test_storage_class_interval_selector() {
 	PARTITION p0 VALUES LESS THAN (UNIX_TIMESTAMP('2023-12-01 00:00:00')), PARTITION p1 VALUES LESS THAN (UNIX_TIMESTAMP('2023-12-01 00:00:01')))",
     );
     tk.must_exec(r#"ALTER TABLE seconds ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 36 MONTH"}}'"#);
-    assert_eq!(tiers(&mut tk, "test", "seconds"), map(&[("p0", "IA"), ("p1", "STANDARD")]));
+    assert_eq!(
+        tiers(&mut tk, "test", "seconds"),
+        map(&[("p0", "IA"), ("p1", "STANDARD")])
+    );
 
-    tk.must_exec("CREATE TABLE ints (id INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10))");
+    tk.must_exec(
+        "CREATE TABLE ints (id INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10))",
+    );
     tk.must_exec("CREATE TABLE strs (s VARCHAR(10)) PARTITION BY RANGE COLUMNS (s) (PARTITION p0 VALUES LESS THAN ('2023-01-01'))");
     tk.must_exec("CREATE TABLE plain (dt DATE)");
     let tiers_before = tiers(&mut tk, "test", "t");
     for (table, storage_class, message) in [
-        ("t", r#"{"tier": "STANDARD", "less_than": "INTERVAL 3 YEAR"}"#, "only supports tier 'IA'"),
-        ("t", r#"{"tier": "IA", "less_than": "INTERVAL 3 YEAR", "transitions": [{"tier": "IA", "after_days": 1}]}"#, "transition"),
-        ("t", r#"{"tier": "IA", "less_than": "INTERVAL 3 HOUR"}"#, "invalid 'less_than' interval"),
-        ("t", r#"{"tier": "IA", "less_than": "INTERVAL 0 DAY"}"#, "invalid 'less_than' interval"),
-        ("t", r#"{"tier": "IA", "less_than": "INTERVAL 1 DAY + INTERVAL 1 DAY"}"#, "invalid 'less_than' interval"),
-        ("t", r#"{"tier": "IA", "less_than": "INTERVAL @n DAY"}"#, "invalid 'less_than' interval"),
-        ("ints", r#"{"tier": "IA", "less_than": "INTERVAL 3 YEAR"}"#, "only supports RANGE COLUMNS"),
-        ("strs", r#"{"tier": "IA", "less_than": "INTERVAL 3 YEAR"}"#, "only supports RANGE COLUMNS"),
+        (
+            "t",
+            r#"{"tier": "STANDARD", "less_than": "INTERVAL 3 YEAR"}"#,
+            "only supports tier 'IA'",
+        ),
+        (
+            "t",
+            r#"{"tier": "IA", "less_than": "INTERVAL 3 YEAR", "transitions": [{"tier": "IA", "after_days": 1}]}"#,
+            "transition",
+        ),
+        (
+            "t",
+            r#"{"tier": "IA", "less_than": "INTERVAL 3 HOUR"}"#,
+            "invalid 'less_than' interval",
+        ),
+        (
+            "t",
+            r#"{"tier": "IA", "less_than": "INTERVAL 0 DAY"}"#,
+            "invalid 'less_than' interval",
+        ),
+        (
+            "t",
+            r#"{"tier": "IA", "less_than": "INTERVAL 1 DAY + INTERVAL 1 DAY"}"#,
+            "invalid 'less_than' interval",
+        ),
+        (
+            "t",
+            r#"{"tier": "IA", "less_than": "INTERVAL @n DAY"}"#,
+            "invalid 'less_than' interval",
+        ),
+        (
+            "ints",
+            r#"{"tier": "IA", "less_than": "INTERVAL 3 YEAR"}"#,
+            "only supports RANGE COLUMNS",
+        ),
+        (
+            "strs",
+            r#"{"tier": "IA", "less_than": "INTERVAL 3 YEAR"}"#,
+            "only supports RANGE COLUMNS",
+        ),
     ] {
         assert_err_contains(
-            tk.exec_to_err(&format!(r#"ALTER TABLE {table} ENGINE_ATTRIBUTE = '{{"storage_class": {storage_class}}}'"#)),
+            tk.exec_to_err(&format!(
+                r#"ALTER TABLE {table} ENGINE_ATTRIBUTE = '{{"storage_class": {storage_class}}}'"#
+            )),
             message,
             storage_class,
         );
@@ -329,7 +427,9 @@ PARTITION BY RANGE COLUMNS (dt) (PARTITION p0 VALUES LESS THAN ('2020-01-01'), P
             let job = job.downcast_mut::<tidb_model::Job>().unwrap();
             if job.type_ == tidb_model::ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE
                 && job.table_name.to_string() == "t_race"
-                && alter_blocked.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+                && alter_blocked
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
             {
                 let _ = release_rx.recv();
             }
@@ -342,17 +442,28 @@ PARTITION BY RANGE COLUMNS (dt) (PARTITION p0 VALUES LESS THAN ('2020-01-01'), P
             .exec_to_err(r#"ALTER TABLE t_race ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}'"#)
             .map(|error| error.error_string())
     });
-    eventually(|| alter_blocked.load(Ordering::SeqCst), "the ALTER job is blocked");
+    eventually(
+        || alter_blocked.load(Ordering::SeqCst),
+        "the ALTER job is blocked",
+    );
     let repartition = std::thread::spawn(move || {
         tk_repartition.exec_to_err("ALTER TABLE t_race PARTITION BY RANGE COLUMNS (ds) (PARTITION p0 VALUES LESS THAN ('2020-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))")
     });
     eventually(
-        || tk.must_query("SELECT COUNT(*) FROM mysql.tidb_ddl_job").rows()[0][0] == "2",
+        || {
+            tk.must_query("SELECT COUNT(*) FROM mysql.tidb_ddl_job")
+                .rows()[0][0]
+                == "2"
+        },
         "both jobs are queued",
     );
     drop(release_tx);
     assert_eq!(alter.join().unwrap(), None);
-    assert_err_contains(repartition.join().unwrap(), "interval only supports", "t_race");
+    assert_err_contains(
+        repartition.join().unwrap(),
+        "interval only supports",
+        "t_race",
+    );
     drop(block_guard);
     // An out-of-range interval is rejected even when no partition reaches it.
     assert_err_contains(
@@ -363,12 +474,16 @@ PARTITION BY RANGE COLUMNS (dt) (PARTITION p0 VALUES LESS THAN ('2020-01-01'), P
 
     // CREATE TABLE ... LIKE copies the interval rule.
     tk.must_exec("CREATE TABLE t_like LIKE t");
-    assert_eq!(tiers_before["p202310"], tiers(&mut tk, "test", "t_like")["p202310"]);
+    assert_eq!(
+        tiers_before["p202310"],
+        tiers(&mut tk, "test", "t_like")["p202310"]
+    );
 
     // While a TiDB node does not support interval selectors, new interval
     // rules are rejected and literal rules are not.
     {
-        let _old_node = tidb_failpoint::enable_for_test(MOCK_GET_ALL_SERVER_INFO, NOT_UPGRADED_NODES);
+        let _old_node =
+            tidb_failpoint::enable_for_test(MOCK_GET_ALL_SERVER_INFO, NOT_UPGRADED_NODES);
         assert_err_contains(
             tk.exec_to_err(r#"ALTER TABLE t ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 2 YEAR"}}'"#),
             NOT_UPGRADED,
@@ -387,7 +502,8 @@ PARTITION BY RANGE COLUMNS (dt) (PARTITION p0 VALUES LESS THAN ('2023-01-01'), P
     // PARTITION BY onto a key that activates a stored interval rule is gated too.
     tk.must_exec(r#"CREATE TABLE plain_interval (dt DATE) ENGINE_ATTRIBUTE = '{"storage_class": {"tier": "IA", "less_than": "INTERVAL 3 YEAR"}}'"#);
     {
-        let _old_node = tidb_failpoint::enable_for_test(MOCK_GET_ALL_SERVER_INFO, NOT_UPGRADED_NODES);
+        let _old_node =
+            tidb_failpoint::enable_for_test(MOCK_GET_ALL_SERVER_INFO, NOT_UPGRADED_NODES);
         assert_err_contains(
             tk.exec_to_err("ALTER TABLE plain_interval PARTITION BY RANGE COLUMNS (dt) (PARTITION p0 VALUES LESS THAN ('2020-01-01'), PARTITION pmax VALUES LESS THAN (MAXVALUE))"),
             NOT_UPGRADED,
@@ -406,7 +522,10 @@ PARTITION BY RANGE COLUMNS (dt) (PARTITION p0 VALUES LESS THAN ('2023-01-01'), P
             if job.type_ == tidb_model::ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE {
                 let mut old_node = old_node.lock().unwrap();
                 if old_node.is_none() {
-                    *old_node = Some(tidb_failpoint::enable_for_test(MOCK_GET_ALL_SERVER_INFO, NOT_UPGRADED_NODES));
+                    *old_node = Some(tidb_failpoint::enable_for_test(
+                        MOCK_GET_ALL_SERVER_INFO,
+                        NOT_UPGRADED_NODES,
+                    ));
                 }
             }
         }
@@ -428,25 +547,39 @@ fn test_storage_class_interval_recalc_period_variable() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = new_tk(&stack, 3110);
     let period = |tk: &mut crate::testkit::TestKit| {
-        tk.must_query("SELECT @@global.tidb_storage_class_interval_recalc_period").rows()[0][0].clone()
+        tk.must_query("SELECT @@global.tidb_storage_class_interval_recalc_period")
+            .rows()[0][0]
+            .clone()
     };
     let stored = || {
-        Duration::from_nanos(tidb_vardef::STORAGE_CLASS_INTERVAL_RECALC_PERIOD.load(Ordering::SeqCst) as u64)
+        Duration::from_nanos(
+            tidb_vardef::STORAGE_CLASS_INTERVAL_RECALC_PERIOD.load(Ordering::SeqCst) as u64,
+        )
     };
     assert_eq!(period(&mut tk), "24h0m0s");
     tk.must_exec("SET GLOBAL tidb_storage_class_interval_recalc_period = '0s'");
     assert_eq!(period(&mut tk), "0s");
     tk.must_exec("SET GLOBAL tidb_storage_class_interval_recalc_period = '1m'");
-    tk.must_query("SHOW WARNINGS").check_contain("Truncated incorrect tidb_storage_class_interval_recalc_period");
+    tk.must_query("SHOW WARNINGS")
+        .check_contain("Truncated incorrect tidb_storage_class_interval_recalc_period");
     assert_eq!(period(&mut tk), "10m0s");
     assert_eq!(stored(), Duration::from_secs(600));
     tk.must_exec("SET GLOBAL tidb_storage_class_interval_recalc_period = '400h'");
     assert_eq!(period(&mut tk), "400h0m0s");
     tk.must_exec("SET GLOBAL tidb_storage_class_interval_recalc_period = '9000h'");
     assert_eq!(period(&mut tk), "8760h0m0s");
-    tk.must_get_err_code("SET SESSION tidb_storage_class_interval_recalc_period = '1h'", 1229);
-    tk.must_get_err_code("SET GLOBAL tidb_storage_class_interval_recalc_period = 'abc'", 1232);
-    tk.must_get_err_code("SET GLOBAL tidb_storage_class_interval_recalc_period = '-1h'", 1231);
+    tk.must_get_err_code(
+        "SET SESSION tidb_storage_class_interval_recalc_period = '1h'",
+        1229,
+    );
+    tk.must_get_err_code(
+        "SET GLOBAL tidb_storage_class_interval_recalc_period = 'abc'",
+        1232,
+    );
+    tk.must_get_err_code(
+        "SET GLOBAL tidb_storage_class_interval_recalc_period = '-1h'",
+        1231,
+    );
     assert_eq!(period(&mut tk), "8760h0m0s");
     assert_eq!(stored(), Duration::from_secs(8760 * 3600));
     tk.must_exec("SET GLOBAL tidb_storage_class_interval_recalc_period = DEFAULT");
@@ -462,7 +595,9 @@ fn test_storage_class_interval_recalc() {
     let mut tk = new_tk(&stack, 3120);
     tk.must_exec(STORAGE_CLASS_INTERVAL_TABLE);
     let schema_version = |tk: &mut crate::testkit::TestKit| -> i64 {
-        tk.must_query("admin show ddl").rows()[0][0].parse().unwrap()
+        tk.must_query("admin show ddl").rows()[0][0]
+            .parse()
+            .unwrap()
     };
 
     // Nothing crossed the less_than time, so nothing is submitted.
@@ -472,11 +607,19 @@ fn test_storage_class_interval_recalc() {
 
     // p202311 crosses the less_than time at 2026-11-01 UTC.
     h.set_now("2026-11-01 00:00:00");
-    eventually(|| tier(&mut tk, "t", "p202311") == "IA", "p202311 moves to IA");
+    eventually(
+        || tier(&mut tk, "t", "p202311") == "IA",
+        "p202311 moves to IA",
+    );
     wait_jobs_done(&mut tk);
     assert_eq!(
         tiers(&mut tk, "test", "t"),
-        map(&[("p202310", "IA"), ("p202311", "IA"), ("p202312", "STANDARD"), ("pmax", "STANDARD")])
+        map(&[
+            ("p202310", "IA"),
+            ("p202311", "IA"),
+            ("p202312", "STANDARD"),
+            ("pmax", "STANDARD")
+        ])
     );
     // The job has its own type and no query, so an older owner cancels it and
     // BR incremental restore does not replay it.
@@ -510,7 +653,10 @@ fn test_storage_class_interval_recalc() {
     h.submitted.store(0, Ordering::SeqCst);
     let schema_version_before = schema_version(&mut tk);
     h.set_now("2026-12-01 00:00:00");
-    eventually(|| h.submitted.load(Ordering::SeqCst) == 1, "one job is submitted");
+    eventually(
+        || h.submitted.load(Ordering::SeqCst) == 1,
+        "one job is submitted",
+    );
     h.wait_fresh_rounds(3);
     assert_eq!(h.submitted.load(Ordering::SeqCst), 1);
     // The blocked worker holds the hook until the release.
@@ -528,17 +674,28 @@ fn test_storage_class_interval_recalc() {
     wait_jobs_done(&mut tk);
     assert_eq!(
         tiers(&mut tk, "test", "t"),
-        map(&[("p202310", "IA"), ("p202311", "STANDARD"), ("p202312", "STANDARD"), ("pmax", "STANDARD")])
+        map(&[
+            ("p202310", "IA"),
+            ("p202311", "STANDARD"),
+            ("p202312", "STANDARD"),
+            ("pmax", "STANDARD")
+        ])
     );
 
     // A READ ONLY database does not block recalculation jobs.
     {
-        let _ddl = tidb_failpoint::enable_for_test(&format!("{DDL}mockModifySchemaReadOnlyDDL"), "return");
-        let _executor =
-            tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return");
+        let _ddl =
+            tidb_failpoint::enable_for_test(&format!("{DDL}mockModifySchemaReadOnlyDDL"), "return");
+        let _executor = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL",
+            "return",
+        );
         tk.must_exec("ALTER DATABASE test READ ONLY = 1");
         h.set_now("2026-11-01 00:00:00");
-        eventually(|| tier(&mut tk, "t", "p202311") == "IA", "p202311 moves to IA in a read-only database");
+        eventually(
+            || tier(&mut tk, "t", "p202311") == "IA",
+            "p202311 moves to IA in a read-only database",
+        );
         wait_jobs_done(&mut tk);
         tk.must_exec("ALTER DATABASE test READ ONLY = 0");
     }
@@ -552,15 +709,23 @@ fn test_storage_class_interval_recalc() {
         let tk_cancel = Arc::clone(&tk_cancel);
         move |job| {
             if job.type_ == tidb_model::ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL
-                && cancelled.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+                && cancelled
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
             {
-                tk_cancel.lock().unwrap().must_query(&format!("ADMIN CANCEL DDL JOBS {}", job.id));
+                tk_cancel
+                    .lock()
+                    .unwrap()
+                    .must_query(&format!("ADMIN CANCEL DDL JOBS {}", job.id));
             }
         }
     }));
     h.submitted.store(0, Ordering::SeqCst);
     h.set_now("2026-12-01 00:00:00");
-    eventually(|| tier(&mut tk, "t", "p202312") == "IA", "p202312 moves to IA after the cancel");
+    eventually(
+        || tier(&mut tk, "t", "p202312") == "IA",
+        "p202312 moves to IA after the cancel",
+    );
     assert!(cancelled.load(Ordering::SeqCst));
     assert!(h.submitted.load(Ordering::SeqCst) >= 2);
     wait_jobs_done(&mut tk);
@@ -577,21 +742,34 @@ fn test_storage_class_interval_recalc() {
         move || {
             let mut tk_drop = tk_drop.lock().unwrap();
             tk_drop.must_exec("ALTER TABLE test.t DROP PARTITION p202401");
-            let version: i64 = tk_drop.must_query("admin show ddl").rows()[0][0].parse().unwrap();
+            let version: i64 = tk_drop.must_query("admin show ddl").rows()[0][0]
+                .parse()
+                .unwrap();
             ver_after_drop.store(version, Ordering::SeqCst);
         }
     });
     h.submitted.store(0, Ordering::SeqCst);
     h.set_now("2027-01-01 00:00:00");
-    eventually(|| ver_after_drop.load(Ordering::SeqCst) != 0, "the partition is dropped before the submit");
+    eventually(
+        || ver_after_drop.load(Ordering::SeqCst) != 0,
+        "the partition is dropped before the submit",
+    );
     wait_jobs_done(&mut tk);
     h.wait_fresh_rounds(2);
     assert_eq!(h.submitted.load(Ordering::SeqCst), 1);
     assert_eq!(
         tiers(&mut tk, "test", "t"),
-        map(&[("p202310", "IA"), ("p202311", "IA"), ("p202312", "IA"), ("pmax", "STANDARD")])
+        map(&[
+            ("p202310", "IA"),
+            ("p202311", "IA"),
+            ("p202312", "IA"),
+            ("pmax", "STANDARD")
+        ])
     );
-    assert_eq!(ver_after_drop.load(Ordering::SeqCst), schema_version(&mut tk));
+    assert_eq!(
+        ver_after_drop.load(Ordering::SeqCst),
+        schema_version(&mut tk)
+    );
 }
 
 /// Go `TestStorageClassIntervalRecalcDisabled`.
@@ -643,17 +821,23 @@ fn test_storage_class_interval_recalc_waits_for_sys_var_cache() {
     // loop read a nonzero period: no round runs on that stale period.
     let published = Arc::new(AtomicBool::new(false));
     let submitted_before = h.submitted.load(Ordering::SeqCst);
-    let period_guard = tidb_failpoint::enable_call_for_test(&format!("{DDL}mockStorageClassIntervalRecalcPeriod"), {
-        let published = Arc::clone(&published);
-        move |period| {
-            if published.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                // The loop read a nonzero period before the saved zero was stored.
-                *period.downcast_mut::<Duration>().unwrap() = Duration::from_millis(1);
-                tidb_vardef::STORAGE_CLASS_INTERVAL_RECALC_PERIOD.store(0, Ordering::SeqCst);
-                tidb_vardef::SYS_VAR_CACHE_LOADED.store(true, Ordering::SeqCst);
+    let period_guard = tidb_failpoint::enable_call_for_test(
+        &format!("{DDL}mockStorageClassIntervalRecalcPeriod"),
+        {
+            let published = Arc::clone(&published);
+            move |period| {
+                if published
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    // The loop read a nonzero period before the saved zero was stored.
+                    *period.downcast_mut::<Duration>().unwrap() = Duration::from_millis(1);
+                    tidb_vardef::STORAGE_CLASS_INTERVAL_RECALC_PERIOD.store(0, Ordering::SeqCst);
+                    tidb_vardef::SYS_VAR_CACHE_LOADED.store(true, Ordering::SeqCst);
+                }
             }
-        }
-    });
+        },
+    );
     h.wait_ticks(5);
     assert!(published.load(Ordering::SeqCst));
     assert_eq!(submitted_before, h.submitted.load(Ordering::SeqCst));
@@ -662,10 +846,16 @@ fn test_storage_class_interval_recalc_waits_for_sys_var_cache() {
     drop(period_guard);
 
     // A nonzero period after the cache is loaded runs a round.
-    let _period = tidb_failpoint::enable_call_for_test(&format!("{DDL}mockStorageClassIntervalRecalcPeriod"), |period| {
-        *period.downcast_mut::<Duration>().unwrap() = Duration::from_millis(1);
-    });
-    eventually(|| tier(&mut tk, "t", "p202311") == "IA", "p202311 moves to IA");
+    let _period = tidb_failpoint::enable_call_for_test(
+        &format!("{DDL}mockStorageClassIntervalRecalcPeriod"),
+        |period| {
+            *period.downcast_mut::<Duration>().unwrap() = Duration::from_millis(1);
+        },
+    );
+    eventually(
+        || tier(&mut tk, "t", "p202311") == "IA",
+        "p202311 moves to IA",
+    );
 }
 
 /// Go `TestStorageClassIntervalRecalcFindsFinishedJobsInHistory`: a job that
@@ -680,28 +870,46 @@ fn test_storage_class_interval_recalc_finds_finished_jobs_in_history() {
     tk.must_exec(STORAGE_CLASS_INTERVAL_TABLE);
 
     let lost = Arc::new(AtomicBool::new(false));
-    let _lost_guard = tidb_failpoint::enable_call_for_test(&format!("{DDL}afterStorageClassIntervalRecalcSubmit"), {
-        let lost = Arc::clone(&lost);
-        move |done| {
-            if lost.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-                *done.downcast_mut::<Arc<tidb_ddl::real_tikv_ddl::JobDoneCh>>().unwrap() = Arc::default();
+    let _lost_guard = tidb_failpoint::enable_call_for_test(
+        &format!("{DDL}afterStorageClassIntervalRecalcSubmit"),
+        {
+            let lost = Arc::clone(&lost);
+            move |done| {
+                if lost
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    *done
+                        .downcast_mut::<Arc<tidb_ddl::real_tikv_ddl::JobDoneCh>>()
+                        .unwrap() = Arc::default();
+                }
             }
-        }
-    });
+        },
+    );
     h.set_now("2026-11-01 00:00:00");
-    eventually(|| tier(&mut tk, "t", "p202311") == "IA", "p202311 moves to IA");
+    eventually(
+        || tier(&mut tk, "t", "p202311") == "IA",
+        "p202311 moves to IA",
+    );
     wait_jobs_done(&mut tk);
 
     h.set_now("2026-12-01 00:00:00");
-    eventually(|| tier(&mut tk, "t", "p202312") == "IA", "p202312 moves to IA");
+    eventually(
+        || tier(&mut tk, "t", "p202312") == "IA",
+        "p202312 moves to IA",
+    );
 }
 
 /// Go `TestStorageClassIntervalRecalcMovesPartitionsInReadOnlySchema`.
 #[test]
 fn test_storage_class_interval_recalc_moves_partitions_in_read_only_schema() {
     let _config = enable_storage_class();
-    let _ddl = tidb_failpoint::enable_for_test(&format!("{DDL}mockModifySchemaReadOnlyDDL"), "return");
-    let _executor = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL", "return");
+    let _ddl =
+        tidb_failpoint::enable_for_test(&format!("{DDL}mockModifySchemaReadOnlyDDL"), "return");
+    let _executor = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/mockModifySchemaReadOnlyDDL",
+        "return",
+    );
     let h = enable_hooks();
     let (stack, _users) = cop_backed_stack();
     let mut tk = testkit(&stack, 3160);
@@ -715,7 +923,10 @@ fn test_storage_class_interval_recalc_moves_partitions_in_read_only_schema() {
     );
 
     h.set_now("2026-11-01 00:00:00");
-    eventually(|| tiers(&mut tk, "ro", "t")["p202311"] == "IA", "p202311 moves to IA");
+    eventually(
+        || tiers(&mut tk, "ro", "t")["p202311"] == "IA",
+        "p202311 moves to IA",
+    );
 }
 
 /// Go `TestStorageClassIntervalRecalcDeniedByBDRDoesNotFailOtherDDL`.
@@ -738,23 +949,30 @@ fn test_storage_class_interval_recalc_denied_by_bdr_does_not_fail_other_ddl() {
     // The submitter takes a recalculation job and a CREATE TABLE in one batch.
     let batching = Arc::new(AtomicBool::new(true));
     let batched = Arc::new(AtomicBool::new(false));
-    let _batch_guard = tidb_failpoint::enable_call_for_test(&format!("{DDL}afterGetJobFromLimitCh"), {
-        let batching = Arc::clone(&batching);
-        let batched = Arc::clone(&batched);
-        move |ch| {
-            if batching.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-                return;
+    let _batch_guard =
+        tidb_failpoint::enable_call_for_test(&format!("{DDL}afterGetJobFromLimitCh"), {
+            let batching = Arc::clone(&batching);
+            let batched = Arc::clone(&batched);
+            move |ch| {
+                if batching
+                    .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+                {
+                    return;
+                }
+                let ch = ch.downcast_mut::<tidb_ddl::LimitJobCh>().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while ch.is_empty() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                batched.store(!ch.is_empty(), Ordering::SeqCst);
             }
-            let ch = ch.downcast_mut::<tidb_ddl::LimitJobCh>().unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while ch.is_empty() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            batched.store(!ch.is_empty(), Ordering::SeqCst);
-        }
-    });
+        });
     h.set_now("2026-11-01 00:00:00");
-    eventually(|| h.submitted.load(Ordering::SeqCst) >= 1, "a recalculation job is submitted");
+    eventually(
+        || h.submitted.load(Ordering::SeqCst) >= 1,
+        "a recalculation job is submitted",
+    );
     let mut tk2 = new_tk(&stack, 3171);
     tk2.must_exec("CREATE TABLE test.t2 (id INT)");
     assert!(batched.load(Ordering::SeqCst));
@@ -764,7 +982,9 @@ fn test_storage_class_interval_recalc_denied_by_bdr_does_not_fail_other_ddl() {
     // read above can precede the job running).
     let jobs = tk.must_query("ADMIN SHOW DDL JOBS").rows().to_vec();
     assert!(
-        !jobs.iter().any(|row| row.iter().any(|cell| cell == "recalculate storage class interval")),
+        !jobs.iter().any(|row| row
+            .iter()
+            .any(|cell| cell == "recalculate storage class interval")),
         "{jobs:?}"
     );
 }
@@ -789,21 +1009,28 @@ fn test_storage_class_interval_recalc_skips_tables_not_in_normal_mode() {
     let table_meta = move |mode: Option<tidb_model::TableMode>| -> TableInfo {
         let mut read = None;
         meta_store
-            .run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, false, &mut |txn| {
-                let m = tidb_meta::transaction::Mutator::new(txn);
-                let mut info = m.table(db_id, table_id)?.expect("the table exists");
-                if let Some(mode) = mode {
-                    info.mode = mode;
-                    m.update_table(db_id, &mut info)?;
-                }
-                read = Some(info);
-                Ok(())
-            })
+            .run_in_new_txn(
+                &tidb_gocontext::Context::background(),
+                tidb_kv::INTERNAL_TXN_DDL,
+                false,
+                &mut |txn| {
+                    let m = tidb_meta::transaction::Mutator::new(txn);
+                    let mut info = m.table(db_id, table_id)?.expect("the table exists");
+                    if let Some(mode) = mode {
+                        info.mode = mode;
+                        m.update_table(db_id, &mut info)?;
+                    }
+                    read = Some(info);
+                    Ok(())
+                },
+            )
             .unwrap();
         read.unwrap()
     };
     let schema_version = |tk: &mut crate::testkit::TestKit| -> i64 {
-        tk.must_query("admin show ddl").rows()[0][0].parse().unwrap()
+        tk.must_query("admin show ddl").rows()[0][0]
+            .parse()
+            .unwrap()
     };
     let version_before = Arc::new(AtomicI64::new(0));
     let (mode_set_tx, mode_set) = crossbeam_channel::bounded::<()>(1);
@@ -818,7 +1045,9 @@ fn test_storage_class_interval_recalc_skips_tables_not_in_normal_mode() {
         }
     });
     h.set_now("2026-11-01 00:00:00");
-    mode_set.recv_timeout(Duration::from_secs(10)).expect("no recalculation job was submitted");
+    mode_set
+        .recv_timeout(Duration::from_secs(10))
+        .expect("no recalculation job was submitted");
     // Wait for the job submitted after the mode change to finish.
     eventually(
         || {
@@ -829,16 +1058,28 @@ fn test_storage_class_interval_recalc_skips_tables_not_in_normal_mode() {
         },
         "the recalculation job finishes",
     );
-    assert_eq!(schema_version(&mut tk), version_before.load(Ordering::SeqCst));
+    assert_eq!(
+        schema_version(&mut tk),
+        version_before.load(Ordering::SeqCst)
+    );
     let info = table_meta(None);
     assert_eq!(info.mode, tidb_model::TableMode::RESTORE);
     let tier_of = |info: &TableInfo, name: &str| {
-        info.partition.as_ref().unwrap().read().definitions.snapshot().into_iter()
+        info.partition
+            .as_ref()
+            .unwrap()
+            .read()
+            .definitions
+            .snapshot()
+            .into_iter()
             .find(|definition| definition.name.lowercase() == name)
             .map(|definition| definition.storage_class_tier)
     };
     assert_eq!(tier_of(&info, "p202311").as_deref(), Some("STANDARD"));
     // Once the restore ends, a job moves the partition.
     table_meta(Some(tidb_model::TableMode::NORMAL));
-    eventually(|| tier(&mut tk, "t", "p202311") == "IA", "p202311 moves to IA");
+    eventually(
+        || tier(&mut tk, "t", "p202311") == "IA",
+        "p202311 moves to IA",
+    );
 }

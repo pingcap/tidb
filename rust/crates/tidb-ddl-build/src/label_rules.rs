@@ -56,11 +56,15 @@ impl LabelRuleTable {
         Self {
             name: table.name().go_to_lower(),
             id: table.table_id(),
-            partitions: table.meta().read().get_partition_info().map_or_else(Vec::new, |pi| {
-                pi.read().definitions.map_visible(|definition| {
-                    (definition.name.lowercase().to_owned(), definition.id)
-                })
-            }),
+            partitions: table
+                .meta()
+                .read()
+                .get_partition_info()
+                .map_or_else(Vec::new, |pi| {
+                    pi.read().definitions.map_visible(|definition| {
+                        (definition.name.lowercase().to_owned(), definition.id)
+                    })
+                }),
         }
     }
 

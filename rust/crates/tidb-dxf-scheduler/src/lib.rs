@@ -35,17 +35,22 @@ mod slots;
 mod state_transform;
 
 pub use autoscaler::{calc_dist_sql_concurrency, get_exec_cpu_node, ResourceCalc};
+pub use daemon::{
+    register_daemon, run_periodic, Daemon, DaemonFactory, DaemonParam, DaemonPdClient, DaemonStore,
+};
 pub use interface::{
-    clear_cleaner_factory, clear_scheduler_clean_up_factory, clear_scheduler_factory, register_cleaner_factory,
-    register_scheduler_clean_up_factory, register_scheduler_factory, BatchCleanUpRoutine, BatchCleaner, CleanUpRoutine, Cleaner, CleanerFactoryFn, Error, Extension, Param, SchedulerFactoryFn, TaskManager,
+    clear_cleaner_factory, clear_scheduler_clean_up_factory, clear_scheduler_factory,
+    register_cleaner_factory, register_scheduler_clean_up_factory, register_scheduler_factory,
+    BatchCleanUpRoutine, BatchCleaner, CleanUpRoutine, Cleaner, CleanerFactoryFn, Error, Extension,
+    Param, SchedulerFactoryFn, TaskManager,
 };
 pub use nodes::NodeManager;
-pub use scheduler_manager::{Manager, CHECK_TASK_RUNNING_INTERVAL, DEFAULT_CLEAN_UP_INTERVAL};
-pub use daemon::{register_daemon, run_periodic, Daemon, DaemonFactory, DaemonParam, DaemonPdClient, DaemonStore};
 pub use scheduler::{
-    get_live_exec_ids, is_cancelled_err, BaseScheduler, Scheduler, ServerInfoSource, CHECK_TASK_FINISHED_INTERVAL, RETRY_SQL_INTERVAL, RETRY_SQL_MAX_INTERVAL,
-    RETRY_SQL_TIMES, retry_sql_times, new_retry_backoffer,
+    get_live_exec_ids, is_cancelled_err, new_retry_backoffer, retry_sql_times, BaseScheduler,
+    Scheduler, ServerInfoSource, CHECK_TASK_FINISHED_INTERVAL, RETRY_SQL_INTERVAL,
+    RETRY_SQL_MAX_INTERVAL, RETRY_SQL_TIMES,
 };
 pub use scheduler::{set_mock_server_info, MOCK_SERVER_INFO};
+pub use scheduler_manager::{Manager, CHECK_TASK_RUNNING_INTERVAL, DEFAULT_CLEAN_UP_INTERVAL};
 pub use slots::SlotManager;
 pub use state_transform::verify_task_state_transform;

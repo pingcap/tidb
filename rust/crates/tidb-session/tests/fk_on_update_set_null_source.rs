@@ -25,6 +25,9 @@ fn parent_key_update_nulls_children() {
     session.run("update p set id = 10 where id = 1").unwrap();
 
     // The child's pid NULLs; the parent carries the new key.
-    assert_eq!(rows(&mut session, "select id, pid from c order by id"), "i:1|Null");
+    assert_eq!(
+        rows(&mut session, "select id, pid from c order by id"),
+        "i:1|Null"
+    );
     assert_eq!(rows(&mut session, "select id from p"), "i:10");
 }

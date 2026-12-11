@@ -24,5 +24,6 @@ fn ignore_null_into_not_null_stores_the_implicit_default() {
     // IGNORE downgrades the 1048 to a warning.
     tk.must_exec("insert ignore into t values (1, NULL)");
     // The implicit default '' is stored.
-    tk.must_query("select a, b from t").check_with_sep("|", ["1|"]);
+    tk.must_query("select a, b from t")
+        .check_with_sep("|", ["1|"]);
 }

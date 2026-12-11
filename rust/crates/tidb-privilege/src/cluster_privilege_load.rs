@@ -185,7 +185,10 @@ const DB_COLUMNS: &[&str] = &[
     "trigger_priv",
 ];
 
-pub use crate::loaded::{LoadedUser, LoadedDbGrant, LoadedTableGrant, LoadedColumnGrant, LoadedDynamicGrant, LoadedRoleEdge, LoadedDefaultRole, LoadedGlobalPriv, ClusterPrivileges};
+pub use crate::loaded::{
+    ClusterPrivileges, LoadedColumnGrant, LoadedDbGrant, LoadedDefaultRole, LoadedDynamicGrant,
+    LoadedGlobalPriv, LoadedRoleEdge, LoadedTableGrant, LoadedUser,
+};
 
 /// Where [`load_all`] reads `mysql.<table>` from: Go's `loadTable` statements
 /// on a system session.
@@ -264,7 +267,10 @@ pub fn load_role_graph(
 /// Go `findUserAndAllRoles`: `user_list` and, transitively, every role
 /// granted to one of them.
 #[must_use]
-pub fn find_user_and_all_roles(user_list: &[String], role_edges: &[LoadedRoleEdge]) -> BTreeSet<String> {
+pub fn find_user_and_all_roles(
+    user_list: &[String],
+    role_edges: &[LoadedRoleEdge],
+) -> BTreeSet<String> {
     let mut all: BTreeSet<String> = user_list.iter().cloned().collect();
     let mut queue: std::collections::VecDeque<String> = user_list.iter().cloned().collect();
     while let Some(user) = queue.pop_front() {

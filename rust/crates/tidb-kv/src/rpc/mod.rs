@@ -20,7 +20,7 @@ mod call_context;
 mod execution;
 pub mod trace;
 
-pub use call_context::{get_rpc_interceptor_from_ctx, time_until_deadline, with_rpc_interceptor, CancelHandle};
-pub use execution::{
-    execution_runtime, go_max_procs, query_worker_runtime, wait_with_call,
+pub use call_context::{
+    get_rpc_interceptor_from_ctx, time_until_deadline, with_rpc_interceptor, CancelHandle,
 };
+pub use execution::{execution_runtime, go_max_procs, query_worker_runtime, wait_with_call};

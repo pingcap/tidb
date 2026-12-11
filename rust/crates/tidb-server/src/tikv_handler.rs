@@ -23,8 +23,8 @@ use std::sync::{Arc, Weak};
 use serde::{Deserialize, Serialize};
 use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_domain_core::domain::Domain;
-use tidb_model::table_info::TableInfo;
 use tidb_model::serde_helpers::GoValueSlice;
+use tidb_model::table_info::TableInfo;
 
 /// Go `FlashReplicaDeprecatedHandler`'s store as the handler reaches it.
 #[derive(Clone)]
@@ -98,10 +98,11 @@ pub fn flash_replica_deprecated_response(
             append_tiflash_replica_info(&mut replica_infos, &tbl.read());
         }
     }
-    let dropped_or_truncate_replica_infos = match handler.get_drop_or_truncate_table_tiflash(&domain, &schema) {
-        Ok(infos) => infos,
-        Err(error) => return Some(Err(error)),
-    };
+    let dropped_or_truncate_replica_infos =
+        match handler.get_drop_or_truncate_table_tiflash(&domain, &schema) {
+            Ok(infos) => infos,
+            Err(error) => return Some(Err(error)),
+        };
     replica_infos.extend(dropped_or_truncate_replica_infos);
     Some(
         serde_json::to_string(&replica_infos)
@@ -110,14 +111,19 @@ pub fn flash_replica_deprecated_response(
     )
 }
 
-fn append_tiflash_replica_info(replica_infos: &mut Vec<TableFlashReplicaInfo>, tbl_info: &TableInfo) {
+fn append_tiflash_replica_info(
+    replica_infos: &mut Vec<TableFlashReplicaInfo>,
+    tbl_info: &TableInfo,
+) {
     let Some(replica) = &tbl_info.tiflash_replica else {
         return;
     };
     let replica = replica.read();
     if let Some(pi) = tbl_info.get_partition_info() {
         let pi = pi.read();
-        for (definitions, high_priority) in [(&pi.definitions, false), (&pi.adding_definitions, true)] {
+        for (definitions, high_priority) in
+            [(&pi.definitions, false), (&pi.adding_definitions, true)]
+        {
             for p in definitions.snapshot() {
                 let id = p.id;
                 replica_infos.push(TableFlashReplicaInfo {
@@ -163,15 +169,16 @@ impl FlashReplicaDeprecated {
         };
         // Go `executor.GetDropOrTruncateTableInfoFromJobs`' `getTable`.
         let get_table = |start_ts: u64, schema_id: i64, table_id: i64| {
-            let mut snap_meta = domain
-                .get_snapshot_meta(start_ts)
-                .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error)))?;
-            tidb_infoschema::cluster_catalog::with_meta_reader(&mut snap_meta, |reader| {
-                match reader.table(schema_id, table_id) {
+            let mut snap_meta = domain.get_snapshot_meta(start_ts).map_err(|error| {
+                DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error))
+            })?;
+            tidb_infoschema::cluster_catalog::with_meta_reader(
+                &mut snap_meta,
+                |reader| match reader.table(schema_id, table_id) {
                     Err(tidb_meta::MetaError::DatabaseNotExists) => Ok(None),
                     other => other,
-                }
-            })
+                },
+            )
             .map_err(DdlPlanError::Meta)
         };
         let history = domain
@@ -193,7 +200,11 @@ impl FlashReplicaDeprecated {
                 // The err indicate that current ddl job and remain DDL jobs
                 // was been deleted by GC, just ignore the error and return
                 // directly.
-                Err(error) if error.equal(&tidb_variable::variable_errors::ERR_SNAPSHOT_TOO_OLD) => break,
+                Err(error)
+                    if error.equal(&tidb_variable::variable_errors::ERR_SNAPSHOT_TOO_OLD) =>
+                {
+                    break
+                }
                 Err(error) => return Err(error.to_string()),
             }
         }
@@ -244,7 +255,9 @@ impl FlashReplicaDeprecated {
 /// caller's body runs with one session's SQL runner.
 pub(crate) type MetricsProfileSession = Arc<
     dyn Fn(
-            &mut dyn FnMut(&dyn Fn(&str) -> Result<Vec<Vec<tidb_datatype::Datum>>, String>) -> Result<Vec<u8>, String>,
+            &mut dyn FnMut(
+                &dyn Fn(&str) -> Result<Vec<Vec<tidb_datatype::Datum>>, String>,
+            ) -> Result<Vec<u8>, String>,
         ) -> Result<Vec<u8>, String>
         + Send
         + Sync,
@@ -252,19 +265,27 @@ pub(crate) type MetricsProfileSession = Arc<
 
 /// The session location's abbreviation at `time` when `time` is in its
 /// offset (Go `ParseInLocation`'s zone naming), else none.
-fn local_profile_time(time: chrono::DateTime<chrono::FixedOffset>) -> tidb_executor::inspection_profile::ProfileTime {
+fn local_profile_time(
+    time: chrono::DateTime<chrono::FixedOffset>,
+) -> tidb_executor::inspection_profile::ProfileTime {
     use chrono::Offset as _;
     let offset = time.offset().local_minus_utc();
     let zone_abbreviation = match tidb_timeutil::system_location() {
         tidb_timeutil::TimeZone::Named(tz) => {
             let local = time.with_timezone(&tz);
-            (local.offset().fix().local_minus_utc() == offset).then(|| local.format("%Z").to_string())
+            (local.offset().fix().local_minus_utc() == offset)
+                .then(|| local.format("%Z").to_string())
         }
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => (offset_secs == offset).then_some(name),
+        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => {
+            (offset_secs == offset).then_some(name)
+        }
         // chrono names no abbreviation for the process-local zone.
         tidb_timeutil::TimeZone::Local => None,
     };
-    tidb_executor::inspection_profile::ProfileTime { time, zone_abbreviation }
+    tidb_executor::inspection_profile::ProfileTime {
+        time,
+        zone_abbreviation,
+    }
 }
 
 /// Go `ProfileHandler.ServeHTTP` (`/metrics/profile`): the metric profile of
@@ -272,7 +293,10 @@ fn local_profile_time(time: chrono::DateTime<chrono::FixedOffset>) -> tidb_execu
 /// and `start` to ten minutes before it) by `type` (`sum`, `avg` or
 /// `count`), as graphviz `dot`. Go `handler.WriteError` answers 400 with the
 /// error text.
-pub(crate) fn metrics_profile_response(path: &str, session: Option<&MetricsProfileSession>) -> Option<(u16, String)> {
+pub(crate) fn metrics_profile_response(
+    path: &str,
+    session: Option<&MetricsProfileSession>,
+) -> Option<(u16, String)> {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
     if route != "/metrics/profile" {
         return None;
@@ -284,8 +308,12 @@ pub(crate) fn metrics_profile_response(path: &str, session: Option<&MetricsProfi
         query
             .split('&')
             .filter_map(|pair| pair.split_once('=').or(Some((pair, ""))))
-            .find(|(name, _)| crate::mvcc_routes::query_unescape(name).is_ok_and(|name| name == key))
-            .map_or(Ok(String::new()), |(_, value)| crate::mvcc_routes::query_unescape(value))
+            .find(|(name, _)| {
+                crate::mvcc_routes::query_unescape(name).is_ok_and(|name| name == key)
+            })
+            .map_or(Ok(String::new()), |(_, value)| {
+                crate::mvcc_routes::query_unescape(value)
+            })
     };
     let parse = |key: &str| -> Result<Option<chrono::DateTime<chrono::FixedOffset>>, String> {
         let value = form_value(key)?;
@@ -294,7 +322,9 @@ pub(crate) fn metrics_profile_response(path: &str, session: Option<&MetricsProfi
         }
         chrono::DateTime::parse_from_rfc3339(&value)
             .map(Some)
-            .map_err(|error| format!("parsing time {value:?} as \"2006-01-02T15:04:05Z07:00\": {error}"))
+            .map_err(|error| {
+                format!("parsing time {value:?} as \"2006-01-02T15:04:05Z07:00\": {error}")
+            })
     };
     let result = (|| -> Result<Vec<u8>, String> {
         let end = parse("end")?.unwrap_or_else(|| chrono::Local::now().fixed_offset());

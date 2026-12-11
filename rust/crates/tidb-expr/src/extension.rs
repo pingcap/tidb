@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/expression/extension.go`: the function class an extension's
 //! [`FunctionDef`] registers, and the signature it builds.
 
@@ -25,7 +24,9 @@ use tidb_exprctx::optional::OptionalEvalPropKey;
 use tidb_extension::{FunctionContext, FunctionDef};
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
 
-use crate::builtin::{new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass, SigFields};
+use crate::builtin::{
+    new_base_builtin_func_with_tp, BaseBuiltinFunc, BuildContext, FunctionClass, SigFields,
+};
 use crate::builtin_registry::FunctionArity;
 use crate::expression::Expression;
 use crate::scalar_function::ScalarFunction;
@@ -68,7 +69,10 @@ pub fn register_extension_func(def: &FunctionDef) -> Result<(), EvalError> {
             def.name
         )));
     }
-    extensions.insert(Box::leak(lower_name.into_boxed_str()), Box::leak(Box::new(class)));
+    extensions.insert(
+        Box::leak(lower_name.into_boxed_str()),
+        Box::leak(Box::new(class)),
+    );
     Ok(())
 }
 
@@ -157,13 +161,21 @@ impl FunctionClass for ExtensionFuncClass {
         ctx: &dyn BuildContext,
         args: Vec<Expression>,
     ) -> Result<BaseBuiltinFunc, EvalError> {
-        let columns = ctx.columns().ok_or_else(|| missing_property(OptionalEvalPropKey::PrivilegeChecker))?;
+        let columns = ctx
+            .columns()
+            .ok_or_else(|| missing_property(OptionalEvalPropKey::PrivilegeChecker))?;
         check_privileges(columns, self.func_def)?;
         if !self.arity.accepts(args.len()) {
             return Err(EvalError::WrongParameterCount(self.func_name));
         }
         let arg_tps = &self.func_def.arg_tps[..args.len()];
-        let mut bf = new_base_builtin_func_with_tp(ctx, self.func_name, args, self.func_def.eval_tp, arg_tps)?;
+        let mut bf = new_base_builtin_func_with_tp(
+            ctx,
+            self.func_name,
+            args,
+            self.func_def.eval_tp,
+            arg_tps,
+        )?;
         // Go: "we still skip the plan cache for extension functions because
         // there are no strong requirements to do it".
         columns.set_skip_plan_cache("extension function should not be cached");
@@ -189,7 +201,9 @@ impl Eq for ExtensionSig {}
 /// Go `GetPrivilegeChecker` / `GetSessionVars` on a context without the
 /// property: `getPropProvider`'s error.
 fn missing_property(key: OptionalEvalPropKey) -> EvalError {
-    EvalError::Raw(format!("optional property: '{key}' not exists in EvalContext"))
+    EvalError::Raw(format!(
+        "optional property: '{key}' not exists in EvalContext"
+    ))
 }
 
 /// Go `checkPrivileges`, after `GetPrivilegeChecker` found the property.
@@ -220,9 +234,15 @@ fn check_privileges(ctx: &dyn Columns, def: &FunctionDef) -> Result<(), EvalErro
 /// Go `extensionFuncSig.evalString` / `evalInt`: the privileges again (a
 /// cached plan's signature outlives a REVOKE), then the definition's
 /// evaluation with Go's `extensionFnContext`.
-fn eval_extension_func(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
+fn eval_extension_func(
+    function: &ScalarFunction,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Datum, EvalError> {
     let Some(def) = function.extension_def() else {
-        return Err(EvalError::Unsupported("an extension signature is built by extensionFuncClass"));
+        return Err(EvalError::Unsupported(
+            "an extension signature is built by extensionFuncClass",
+        ));
     };
     check_privileges(ctx, def)?;
     // Go `extensionFnContext`'s `vars`, which `SessionVarsPropReader` read:
@@ -239,16 +259,32 @@ fn eval_extension_func(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_
     };
     match def.eval_tp {
         EvalType::String => {
-            let eval = def.eval_string_func.as_ref().expect("newExtensionFuncClass checked EvalStringFunc");
+            let eval = def
+                .eval_string_func
+                .as_ref()
+                .expect("newExtensionFuncClass checked EvalStringFunc");
             let (value, is_null) = eval(&fn_ctx, row)?;
-            Ok(if is_null { Datum::Null } else { Datum::new_string_datum(value) })
+            Ok(if is_null {
+                Datum::Null
+            } else {
+                Datum::new_string_datum(value)
+            })
         }
         EvalType::Int => {
-            let eval = def.eval_int_func.as_ref().expect("newExtensionFuncClass checked EvalIntFunc");
+            let eval = def
+                .eval_int_func
+                .as_ref()
+                .expect("newExtensionFuncClass checked EvalIntFunc");
             let (value, is_null) = eval(&fn_ctx, row)?;
-            Ok(if is_null { Datum::Null } else { Datum::Int(value) })
+            Ok(if is_null {
+                Datum::Null
+            } else {
+                Datum::Int(value)
+            })
         }
-        _ => Err(EvalError::Unsupported("newExtensionFuncClass admits only string and int results")),
+        _ => Err(EvalError::Unsupported(
+            "newExtensionFuncClass admits only string and int results",
+        )),
     }
 }
 
@@ -275,7 +311,10 @@ impl FunctionContext for ExtensionFnContext<'_> {
     }
 
     fn active_roles(&self) -> Vec<RoleIdentity> {
-        self.active_roles.iter().map(|role| RoleIdentity::clone(role)).collect()
+        self.active_roles
+            .iter()
+            .map(|role| RoleIdentity::clone(role))
+            .collect()
     }
 
     fn current_db(&self) -> String {
@@ -283,6 +322,9 @@ impl FunctionContext for ExtensionFnContext<'_> {
     }
 
     fn eval_args(&self, row: Row<'_>) -> Result<Vec<Datum>, EvalError> {
-        self.args.iter().map(|arg| arg.eval(self.ctx, row)).collect()
+        self.args
+            .iter()
+            .map(|arg| arg.eval(self.ctx, row))
+            .collect()
     }
 }

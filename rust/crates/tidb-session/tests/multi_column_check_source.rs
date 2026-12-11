@@ -23,14 +23,23 @@ fn multi_column_check_three_valued() {
     setup(&mut session);
 
     // lo < hi: passes.
-    assert_eq!(try_sql(&mut session, "insert into t values (1, 5)"), "affected 1");
+    assert_eq!(
+        try_sql(&mut session, "insert into t values (1, 5)"),
+        "affected 1"
+    );
 
     // lo > hi: violates.
     let error = try_sql(&mut session, "insert into t values (5, 1)");
     assert!(error.contains("is violated"), "{error}");
 
     // NULL lo: UNKNOWN passes.
-    assert_eq!(try_sql(&mut session, "insert into t values (null, 5)"), "affected 1");
+    assert_eq!(
+        try_sql(&mut session, "insert into t values (null, 5)"),
+        "affected 1"
+    );
 
-    assert_eq!(rows(&mut session, "select lo, hi from t"), "i:1|i:5;Null|i:5");
+    assert_eq!(
+        rows(&mut session, "select lo, hi from t"),
+        "i:1|i:5;Null|i:5"
+    );
 }

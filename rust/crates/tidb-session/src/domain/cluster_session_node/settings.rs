@@ -78,7 +78,8 @@ impl DomainSessionSettings for Domain {
                         // broadcast again.
                         session.from_remote = true;
                         let result = (|| -> Result<(), String> {
-                            let mut result = session.node_conn().execute(query).map_err(|e| e.message)?;
+                            let mut result =
+                                session.node_conn().execute(query).map_err(|e| e.message)?;
                             let source = result.source();
                             source.finish().map_err(|e| e.to_string())?;
                             source.close().map_err(|e| e.to_string())?;
@@ -100,46 +101,46 @@ impl DomainSessionSettings for Domain {
     ) -> Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync> {
         let factory = Arc::downgrade(self);
         Arc::new(move |name: &str, value: &str| {
-                // Only the fixed handler names and validated ON/OFF values enter SQL.
-                if !matches!(
-                    name,
-                    "tidb_enable_async_commit" | "tidb_enable_1pc" | "tidb_enable_mutation_checker"
-                ) || !matches!(value, "ON" | "OFF")
-                {
-                    return Err("invalid HTTP global setting".into());
-                }
-                let factory = factory
-                    .upgrade()
-                    .ok_or("settings session factory is stopped")?;
-                factory
-                    .advanced_sys_session_pool()
-                    .with_session(|lease| {
-                        lease.with_session_context(|context| {
-                            let mut slot = cluster_stats_session(context)
-                                .state
-                                .session
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            let session = slot.as_mut().ok_or_else(|| {
-                                tidb_syssession::SysSessionError::new("settings session is closed")
-                            })?;
-                            let result = (|| -> Result<(), String> {
-                                let mut result = session
-                                    .node_conn()
-                                    .execute(&format!("SET GLOBAL {name} = '{value}'"))
-                                    .map_err(|e| e.message)?;
-                                let source = result.source();
-                                source.finish().map_err(|e| e.to_string())?;
-                                source.close().map_err(|e| e.to_string())?;
-                                Ok(())
-                            })();
-                            if result.is_err() {
-                                lease.avoid_reuse();
-                            }
-                            Ok(result)
-                        })
+            // Only the fixed handler names and validated ON/OFF values enter SQL.
+            if !matches!(
+                name,
+                "tidb_enable_async_commit" | "tidb_enable_1pc" | "tidb_enable_mutation_checker"
+            ) || !matches!(value, "ON" | "OFF")
+            {
+                return Err("invalid HTTP global setting".into());
+            }
+            let factory = factory
+                .upgrade()
+                .ok_or("settings session factory is stopped")?;
+            factory
+                .advanced_sys_session_pool()
+                .with_session(|lease| {
+                    lease.with_session_context(|context| {
+                        let mut slot = cluster_stats_session(context)
+                            .state
+                            .session
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let session = slot.as_mut().ok_or_else(|| {
+                            tidb_syssession::SysSessionError::new("settings session is closed")
+                        })?;
+                        let result = (|| -> Result<(), String> {
+                            let mut result = session
+                                .node_conn()
+                                .execute(&format!("SET GLOBAL {name} = '{value}'"))
+                                .map_err(|e| e.message)?;
+                            let source = result.source();
+                            source.finish().map_err(|e| e.to_string())?;
+                            source.close().map_err(|e| e.to_string())?;
+                            Ok(())
+                        })();
+                        if result.is_err() {
+                            lease.avoid_reuse();
+                        }
+                        Ok(result)
                     })
-                    .map_err(|e| e.to_string())?
-            })
+                })
+                .map_err(|e| e.to_string())?
+        })
     }
 }

@@ -16,10 +16,10 @@
 
 use std::sync::{Arc, Mutex};
 
-use tidb_store_driver::real_tikv_read::ReadProcessShutdownError;
 use tidb_server::{
     run_with_process_shutdown, ProcessReadAuthority, RunConfiguredNodeError, SqlNodeError,
 };
+use tidb_store_driver::real_tikv_read::ReadProcessShutdownError;
 
 struct FactoryLease {
     events: Arc<Mutex<Vec<&'static str>>>,
@@ -121,8 +121,8 @@ fn post_connect_early_node_failure_still_shuts_down_authority() {
         |factory| {
             drop(factory);
             Err(RunConfiguredNodeError::Node(Box::new(
-            SqlNodeError::WorkerQueueClosed,
-        )))
+                SqlNodeError::WorkerQueueClosed,
+            )))
         },
     );
 

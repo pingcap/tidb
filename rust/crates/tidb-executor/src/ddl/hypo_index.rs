@@ -18,7 +18,7 @@
 use tidb_hack::GoToLower;
 use tidb_model::index::{IndexColumn, IndexInfo};
 
-use crate::{SessionExtendedInfoSchema, DriverError};
+use crate::{DriverError, SessionExtendedInfoSchema};
 use tidb_variable::hypo_index::HypoIndexes;
 
 /// The Index Advisor's `addHypoIndex` (`pkg/planner/indexadvisor/optimizer.go`):
@@ -71,6 +71,3 @@ pub fn set_advisor_hypo_index(
         .add(database, table_name, index, Vec::new())
         .map_err(DriverError::Mysql)
 }
-
-
-

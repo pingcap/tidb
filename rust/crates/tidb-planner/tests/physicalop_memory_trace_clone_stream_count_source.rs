@@ -14,9 +14,9 @@
 
 //! Behavioral tests retained from the Go source inventory.
 
-use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
+use tidb_expression_aggregation::ByItems;
 use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalPlan, PhysicalSort};
 use tidb_planner_property::{MppPartitionColumn, PhysicalProperty};
 
@@ -37,10 +37,7 @@ fn physical_sort_memory_usage_grows_with_each_by_item() {
     let size = empty.memory_usage();
     let with_item = PhysicalPlan::Sort(PhysicalSort {
         base: BasePhysicalPlan::with_id(1, "Sort", 0),
-        by_items: vec![ByItems::new(
-            Expression::Column(Column::default()),
-            false,
-        )],
+        by_items: vec![ByItems::new(Expression::Column(Column::default()), false)],
         is_partial_sort: false,
     });
     assert!(with_item.memory_usage() > size);
@@ -56,6 +53,8 @@ fn physical_sort_memory_usage_grows_with_each_by_item() {
 fn physical_property_memory_usage_grows_with_mpp_partition_cols() {
     let mut property = PhysicalProperty::default();
     let empty = property.memory_usage();
-    property.mpp_partition_cols.push(MppPartitionColumn::new(1, 0));
+    property
+        .mpp_partition_cols
+        .push(MppPartitionColumn::new(1, 0));
     assert!(property.memory_usage() > empty);
 }

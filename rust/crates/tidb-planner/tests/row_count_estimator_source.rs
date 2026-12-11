@@ -43,15 +43,18 @@
 //! matches to the last printed digit except where f64 addition order differs,
 //! which stays inside 1e-12 relative.
 
+use tidb_charset::Collation;
 use tidb_codec::encode_key;
 use tidb_datatype::Datum;
-use tidb_charset::Collation;
-use tidb_planner_cardinality::row_count_estimator::{equal_row_count_on_column, get_index_row_count_for_stats_v2, get_row_count_by_column_ranges, ColumnRange, EstimatorOptions};
-use tidb_planner_property::stats_info::IndexRowCounts;
-use tidb_ranger::Range;
+use tidb_planner_cardinality::row_count_estimator::{
+    equal_row_count_on_column, get_index_row_count_for_stats_v2, get_row_count_by_column_ranges,
+    ColumnRange, EstimatorOptions,
+};
 use tidb_planner_cardinality::selectivity_greedy::{
     combine_selectivity, ConditionKind, SelectivityDefaults, StatsNode, StatsNodeType,
 };
+use tidb_planner_property::stats_info::IndexRowCounts;
+use tidb_ranger::Range;
 use tidb_stats::cmsketch::{encode_integer_datum_value, CmsSketch, TopN};
 use tidb_stats::histogram::{Bucket, Histogram};
 
@@ -124,7 +127,8 @@ fn column_a() -> tidb_stats::column::Column {
                 int_bucket(34, 3, 16, 23),
                 int_bucket(52, 3, 24, 32),
                 int_bucket(65, 1, 33, 39),
-            ].into(),
+            ]
+            .into(),
             ..Histogram::default()
         },
         top_n: Some(topn_of(&[
@@ -152,7 +156,8 @@ fn column_b() -> tidb_stats::column::Column {
                 int_bucket(34, 3, 32, 46),
                 int_bucket(52, 3, 48, 64),
                 int_bucket(65, 1, 66, 78),
-            ].into(),
+            ]
+            .into(),
             ..Histogram::default()
         },
         top_n: Some(topn_of(&[
@@ -200,7 +205,8 @@ fn index_ab() -> tidb_stats::index::Index {
                     "038000000000000021038000000000000042",
                     "03800000000000002703800000000000004e",
                 ),
-            ].into(),
+            ]
+            .into(),
             ..Histogram::default()
         },
         top_n: Some(topn_of(&[
@@ -608,16 +614,19 @@ fn source_pseudo_estimates_when_the_column_has_no_statistics() {
     }
 }
 
-fn index_range(
-    low: &[i64],
-    high: &[i64],
-    low_exclude: bool,
-    high_exclude: bool,
-) -> Range {
+fn index_range(low: &[i64], high: &[i64], low_exclude: bool, high_exclude: bool) -> Range {
     Range {
         collators: vec![tidb_charset::Collation::Binary; low.len()],
-        low_val: low.iter().map(|v| Datum::Int(*v)).collect::<Vec<_>>().into(),
-        high_val: high.iter().map(|v| Datum::Int(*v)).collect::<Vec<_>>().into(),
+        low_val: low
+            .iter()
+            .map(|v| Datum::Int(*v))
+            .collect::<Vec<_>>()
+            .into(),
+        high_val: high
+            .iter()
+            .map(|v| Datum::Int(*v))
+            .collect::<Vec<_>>()
+            .into(),
         low_exclude,
         high_exclude,
     }
@@ -783,7 +792,8 @@ fn source_composite_index_prefix_matching_the_first_bound_is_in_range() {
                 ndv: 0,
                 lower_bound: Datum::Bytes(key_of(&[Datum::Int(1), Datum::Int(1)])),
                 upper_bound: Datum::Bytes(key_of(&[Datum::Int(10), Datum::Int(10)])),
-            }].into(),
+            }]
+            .into(),
             ..Histogram::default()
         },
         top_n: Some(index_topn),
@@ -994,7 +1004,6 @@ fn equal_row_count_prefers_topn_over_every_later_source() {
     .unwrap();
     assert_close(result.est, 22.0, "TopN count is exact");
 }
-
 
 #[test]
 fn selectivity_estimates_only_conditions_left_uncovered_by_statistics() {

@@ -36,13 +36,13 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
-use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
-use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
-use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_kv::storage::StorageError;
 use tidb_kv::transaction::{LockWaitTime, SchemaLeaseChecker};
 use tidb_kv::Key;
+use tidb_store_driver_txn::cluster_storage::MutationBuffer;
+use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
+use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 
 use tidb_domain_core::cluster_transactions::{OpenClusterTransaction, TxnFuturePreparer};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
@@ -118,8 +118,12 @@ impl Shared {
         };
         // Go `ActivateTxn`: "Inject delay before TSO wait for testing
         // maxExecutionTime".
-        if let Some(delay) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay") {
-            std::thread::sleep(std::time::Duration::from_millis(u64::try_from(delay.int()).unwrap_or(0)));
+        if let Some(delay) = tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectTSOWaitDelay",
+        ) {
+            std::thread::sleep(std::time::Duration::from_millis(
+                u64::try_from(delay.int()).unwrap_or(0),
+            ));
         }
         match opener(state.options.clone()) {
             Ok(transaction) => {
@@ -269,7 +273,11 @@ impl LazyClusterTransaction {
     /// An autocommit read's implicit transaction: it never takes the SQL
     /// buffer over (a read stages nothing; a commit is handed the buffer).
     #[must_use]
-    pub fn new_implicit_read(options: SessionTransactionOptions, buffer: MutationBuffer, opener: TransactionOpener) -> Self {
+    pub fn new_implicit_read(
+        options: SessionTransactionOptions,
+        buffer: MutationBuffer,
+        opener: TransactionOpener,
+    ) -> Self {
         let transaction = Self::new(false, options, buffer, opener);
         transaction.shared.state().buffer = None;
         transaction
@@ -349,8 +357,14 @@ impl fmt::Debug for LazyClusterTransaction {
 }
 
 impl OpenClusterTransaction for LazyClusterTransaction {
-    fn pessimistic_lock_cache(&self) -> Option<std::sync::Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
-        self.shared.state().open.as_ref().and_then(|txn| txn.pessimistic_lock_cache())
+    fn pessimistic_lock_cache(
+        &self,
+    ) -> Option<std::sync::Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
+        self.shared
+            .state()
+            .open
+            .as_ref()
+            .and_then(|txn| txn.pessimistic_lock_cache())
     }
 
     fn bind_mutation_buffer(&self, buffer: &MutationBuffer) {
@@ -517,7 +531,11 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     fn set_for_update_ts(&self, timestamp: u64) -> Result<(), String> {
         let mut state = self.shared.state();
         Shared::activate_in(&mut state)?;
-        state.open.as_ref().expect("just activated").set_for_update_ts(timestamp)
+        state
+            .open
+            .as_ref()
+            .expect("just activated")
+            .set_for_update_ts(timestamp)
     }
 
     fn retry_fair_locking(&self) -> Result<(), String> {
@@ -532,7 +550,9 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         locking: bool,
         source: tidb_domain_core::cluster_transactions::ForUpdateTsSource,
     ) -> Result<Box<dyn ClusterSnapshot>, String> {
-        self.lazy_snapshot(move |transaction| transaction.deferred_statement_snapshot(locking, source))
+        self.lazy_snapshot(move |transaction| {
+            transaction.deferred_statement_snapshot(locking, source)
+        })
     }
 
     fn take_statement_lock_failure(
@@ -565,7 +585,8 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     ) -> Result<LockKeysOutcome, String> {
         // Go `LazyTxn.LockKeysFunc`.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/beforeLockKeys");
-        self.shared.with_open(|transaction| transaction.lock_keys(lock_ctx, keys, duplicate_hints))
+        self.shared
+            .with_open(|transaction| transaction.lock_keys(lock_ctx, keys, duplicate_hints))
     }
 
     fn txn_future_preparer(&self) -> Option<Arc<dyn TxnFuturePreparer>> {
@@ -669,11 +690,7 @@ impl ClusterSnapshot for LazySnapshot {
             .map_or((0, 0), |opened| opened.point_rpc_counts())
     }
 
-    fn lock_keys(
-        &self,
-        lock_ctx: &mut tidb_kv::LockCtx,
-        keys: &[Key],
-    ) -> Result<(), StorageError> {
+    fn lock_keys(&self, lock_ctx: &mut tidb_kv::LockCtx, keys: &[Key]) -> Result<(), StorageError> {
         self.state().open()?.lock_keys(lock_ctx, keys)
     }
 

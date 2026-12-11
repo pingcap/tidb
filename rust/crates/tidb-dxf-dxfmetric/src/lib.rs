@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-
 //! Go `pkg/dxf/framework/dxfmetric`: the distributed execution framework's
 //! metrics (`metric.go`) and its task and subtask collector
 //! (`collector.go`).
@@ -72,7 +71,9 @@ pub static USED_SLOTS_GAUGE: &LazyLock<GaugeVec> = &tidb_metrics::globalsort::US
 /// Go `WorkerCount`.
 pub static WORKER_COUNT: LazyLock<GaugeVec> = LazyLock::new(|| {
     register(GaugeVec::new(
-        Opts::new("worker_count", "Gauge of DXF worker count.").namespace(NAMESPACE_TIDB).subsystem(SUBSYSTEM_DXF),
+        Opts::new("worker_count", "Gauge of DXF worker count.")
+            .namespace(NAMESPACE_TIDB)
+            .subsystem(SUBSYSTEM_DXF),
         &[LBL_TYPE],
     ))
 });
@@ -90,9 +91,12 @@ pub static FINISHED_TASK_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
 /// Go `ScheduleEventCounter`.
 pub static SCHEDULE_EVENT_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
     register(CounterVec::new(
-        Opts::new("schedule_event_total", "Counter of DXF schedule events fo tasks.")
-            .namespace(NAMESPACE_TIDB)
-            .subsystem(SUBSYSTEM_DXF),
+        Opts::new(
+            "schedule_event_total",
+            "Counter of DXF schedule events fo tasks.",
+        )
+        .namespace(NAMESPACE_TIDB)
+        .subsystem(SUBSYSTEM_DXF),
         &[LBL_TASK_ID, LBL_EVENT],
     ))
 });
@@ -101,9 +105,12 @@ pub static SCHEDULE_EVENT_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
 /// series few.
 pub static EXECUTE_EVENT_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
     register(CounterVec::new(
-        Opts::new("execute_event_total", "Counter of DXF execute events fo tasks.")
-            .namespace(NAMESPACE_TIDB)
-            .subsystem(SUBSYSTEM_DXF),
+        Opts::new(
+            "execute_event_total",
+            "Counter of DXF execute events fo tasks.",
+        )
+        .namespace(NAMESPACE_TIDB)
+        .subsystem(SUBSYSTEM_DXF),
         &[LBL_TASK_ID, LBL_EVENT],
     ))
 });
@@ -145,12 +152,17 @@ fn gauge(desc: &Desc, value: f64, label_values: &[String]) -> Metric {
         .const_label_pairs
         .iter()
         .cloned()
-        .chain(desc.variable_labels.iter().zip(label_values).map(|(name, value)| {
-            let mut pair = LabelPair::default();
-            pair.set_name(name.clone());
-            pair.set_value(value.clone());
-            pair
-        }))
+        .chain(
+            desc.variable_labels
+                .iter()
+                .zip(label_values)
+                .map(|(name, value)| {
+                    let mut pair = LabelPair::default();
+                    pair.set_name(name.clone());
+                    pair.set_value(value.clone());
+                    pair
+                }),
+        )
         .collect();
     labels.sort_by(|left, right| left.name().cmp(right.name()));
     let mut gauge = Gauge::default();
@@ -177,7 +189,12 @@ impl Collector {
     pub fn new(const_labels: HashMap<String, String>) -> Self {
         Self {
             info: Mutex::new((None, None)),
-            tasks: desc("tidb_disttask_task_status", "Number of tasks.", &["task_type", "status"], &const_labels),
+            tasks: desc(
+                "tidb_disttask_task_status",
+                "Number of tasks.",
+                &["task_type", "status"],
+                &const_labels,
+            ),
             subtasks: desc(
                 "tidb_disttask_subtasks",
                 "Number of subtasks.",
@@ -195,14 +212,19 @@ impl Collector {
 
     /// Go `UpdateInfo`.
     pub fn update_info(&self, tasks: Vec<TaskBase>, subtasks: Vec<SubtaskBase>) {
-        *self.info.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (Some(tasks), Some(subtasks));
+        *self
+            .info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (Some(tasks), Some(subtasks));
     }
 
     /// Go `collectTasks`: the number of tasks of each type in each state.
     fn collect_tasks(&self, tasks: &[TaskBase]) -> Vec<Metric> {
         let mut counts: HashMap<(String, String), usize> = HashMap::new();
         for task in tasks {
-            *counts.entry((task.tp.to_string(), task.state.to_string())).or_default() += 1;
+            *counts
+                .entry((task.tp.to_string(), task.state.to_string()))
+                .or_default() += 1;
         }
         counts
             .into_iter()
@@ -219,7 +241,11 @@ impl Collector {
         let now = chrono::Utc::now();
         for subtask in subtasks {
             *counts
-                .entry((subtask.task_id, subtask.exec_id.clone(), subtask.state.to_string()))
+                .entry((
+                    subtask.task_id,
+                    subtask.exec_id.clone(),
+                    subtask.state.to_string(),
+                ))
                 .or_default() += 1;
             task_type.insert(subtask.task_id, subtask.tp.to_string());
             // Go `setDistSubtaskDuration`.
@@ -231,7 +257,8 @@ impl Collector {
                 None
             };
             if let Some(since) = since {
-                let seconds = (now - since.with_timezone(&chrono::Utc)).num_milliseconds() as f64 / 1000.0;
+                let seconds =
+                    (now - since.with_timezone(&chrono::Utc)).num_milliseconds() as f64 / 1000.0;
                 durations.push(gauge(
                     &self.subtask_duration,
                     seconds,
@@ -249,7 +276,11 @@ impl Collector {
             .into_iter()
             .map(|((task_id, exec_id, state), count)| {
                 let tp = task_type.get(&task_id).cloned().unwrap_or_default();
-                gauge(&self.subtasks, count as f64, &[tp, task_id.to_string(), state, exec_id])
+                gauge(
+                    &self.subtasks,
+                    count as f64,
+                    &[tp, task_id.to_string(), state, exec_id],
+                )
             })
             .collect();
         (metrics, durations)
@@ -264,7 +295,10 @@ impl PromCollector for Collector {
 
     /// Go `Collect`.
     fn collect(&self) -> Vec<MetricFamily> {
-        let info = self.info.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let info = self
+            .info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut families = Vec::new();
         if let Some(tasks) = &info.0 {
             families.push(family(&self.tasks, self.collect_tasks(tasks)));
@@ -313,21 +347,41 @@ mod tests {
         );
         let families = collector.collect();
         let names: Vec<_> = families.iter().map(MetricFamily::name).collect();
-        assert_eq!(names, ["tidb_disttask_task_status", "tidb_disttask_subtasks", "tidb_disttask_subtask_duration"]);
+        assert_eq!(
+            names,
+            [
+                "tidb_disttask_task_status",
+                "tidb_disttask_subtasks",
+                "tidb_disttask_subtask_duration"
+            ]
+        );
         let value = |family: &MetricFamily, labels: &[(&str, &str)]| {
             family
                 .get_metric()
                 .iter()
                 .find(|metric| {
                     labels.iter().all(|(name, value)| {
-                        metric.get_label().iter().any(|pair| pair.name() == *name && pair.value() == *value)
+                        metric
+                            .get_label()
+                            .iter()
+                            .any(|pair| pair.name() == *name && pair.value() == *value)
                     })
                 })
                 .map(|metric| metric.get_gauge().get_value())
         };
         assert_eq!(value(&families[0], &[("status", "running")]), Some(2.0));
         assert_eq!(value(&families[0], &[("status", "pending")]), Some(1.0));
-        assert_eq!(value(&families[1], &[("exec_id", "n1"), ("status", "running"), ("task_id", "7")]), Some(2.0));
-        assert_eq!(families[2].get_metric().len(), 3, "only pending and running subtasks have a duration");
+        assert_eq!(
+            value(
+                &families[1],
+                &[("exec_id", "n1"), ("status", "running"), ("task_id", "7")]
+            ),
+            Some(2.0)
+        );
+        assert_eq!(
+            families[2].get_metric().len(),
+            3,
+            "only pending and running subtasks have a duration"
+        );
     }
 }

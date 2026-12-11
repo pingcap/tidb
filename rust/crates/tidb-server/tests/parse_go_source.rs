@@ -15,14 +15,13 @@
 #![allow(missing_docs)]
 
 use std::sync::atomic::Ordering;
+use tidb_domain::global_sysvars::GlobalSysvars;
 use tidb_server::handshake::{
-    parse_response, parse_response_body_into, parse_response_header_into,
-    CLIENT_CONNECT_ATTRS, CLIENT_CONNECT_WITH_DB, CLIENT_PLUGIN_AUTH,
-    CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA, CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION,
-    CLIENT_ZSTD_COMPRESSION_ALGORITHM,
+    parse_response, parse_response_body_into, parse_response_header_into, CLIENT_CONNECT_ATTRS,
+    CLIENT_CONNECT_WITH_DB, CLIENT_PLUGIN_AUTH, CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA,
+    CLIENT_PROTOCOL_41, CLIENT_SECURE_CONNECTION, CLIENT_ZSTD_COMPRESSION_ALGORITHM,
 };
 use tidb_server::{HandshakeResponse41, WireString};
-use tidb_domain::global_sysvars::GlobalSysvars;
 
 /// Go's tests store `vardef.ConnectAttrsSize` and zero the counters they
 /// read before parsing.
@@ -113,10 +112,7 @@ fn shared_global_connection_attr_limit_reaches_the_parse_state() {
         .expect("SET GLOBAL limit");
     let response = parse_response(&packet).expect("limited response");
     assert_eq!(attr(&response, b"ab"), Some(b"cd".as_slice()));
-    assert_eq!(
-        attr(&response, b"_truncated"),
-        Some(b"4".as_slice())
-    );
+    assert_eq!(attr(&response, b"_truncated"), Some(b"4".as_slice()));
 
     globals
         .set(
@@ -124,8 +120,7 @@ fn shared_global_connection_attr_limit_reaches_the_parse_state() {
             "-1".to_owned(),
         )
         .expect("SET GLOBAL autosize");
-    let response =
-        parse_response(&packet).expect("autosized response");
+    let response = parse_response(&packet).expect("autosized response");
     assert_eq!(attr(&response, b"ef"), Some(b"gh".as_slice()));
 }
 
@@ -139,10 +134,7 @@ fn default_attribute_limit_truncates_at_the_first_overflowing_pair() {
 
     let response = parse_response(&response_with_attrs(&attrs)).expect("Go returns nil error");
     assert_eq!(response.attrs.len(), 1);
-    assert_eq!(
-        attr(&response, b"_truncated"),
-        Some(b"4097".as_slice())
-    );
+    assert_eq!(attr(&response, b"_truncated"), Some(b"4097".as_slice()));
     assert!(!response.attrs.contains_key(b"k".as_slice()));
 }
 
@@ -204,10 +196,7 @@ fn header_and_body_mutation_order_matches_go_on_failure() {
     truncated_auth.extend_from_slice(b"new-user\0");
     truncated_auth.extend_from_slice(&[3, 1, 2]);
     connect_attrs_size(4096);
-    assert!(
-        parse_response_body_into(&mut response, &truncated_auth, 32)
-            .is_err()
-    );
+    assert!(parse_response_body_into(&mut response, &truncated_auth, 32).is_err());
     assert_eq!(response.user.as_bytes(), b"new-user");
     assert_eq!(
         response.auth,
@@ -271,27 +260,22 @@ fn null_auth_and_single_byte_no_auth_marker_preserve_go_semantics() {
 fn attribute_policy_warnings_and_metrics_match_go_boundaries() {
     let attrs = [2, b'a', b'b', 2, b'c', b'd', 2, b'e', b'f', 2, b'g', b'h'];
     connect_attrs_size(5);
-    let response = parse_response(&response_with_attrs(&attrs))
-        .expect("framed attributes");
+    let response = parse_response(&response_with_attrs(&attrs)).expect("framed attributes");
     assert_eq!(attr(&response, b"ab"), Some(b"cd".as_slice()));
-    assert_eq!(
-        attr(&response, b"_truncated"),
-        Some(b"4".as_slice())
-    );
+    assert_eq!(attr(&response, b"_truncated"), Some(b"4".as_slice()));
     assert!(!response.attrs.contains_key(b"ef".as_slice()));
     assert_eq!(lost(), 1);
     assert_eq!(longest_seen(), 8);
 
     connect_attrs_size(0);
-    let response = parse_response(&response_with_attrs(&attrs))
-        .expect("disabled collection");
+    let response = parse_response(&response_with_attrs(&attrs)).expect("disabled collection");
     assert!(response.attrs.is_empty());
     assert_eq!(lost(), 0);
     assert_eq!(longest_seen(), 0);
 
     connect_attrs_size(4);
     let response = parse_response(&response_with_attrs(&[2, b'a', b'b', 2, b'c', b'd']))
-    .expect("aggregate exactly at the configured limit");
+        .expect("aggregate exactly at the configured limit");
     assert_eq!(attr(&response, b"ab"), Some(b"cd".as_slice()));
     assert!(!response.attrs.contains_key(b"_truncated".as_slice()));
     assert_eq!(lost(), 0);
@@ -313,12 +297,9 @@ fn sixty_four_kib_metric_boundary_does_not_update_longest_seen() {
     attrs.extend_from_slice(&lenenc(65_536));
     attrs.extend(std::iter::repeat_n(0, 65_536));
     connect_attrs_size(-1);
-    let response = parse_response(&response_with_attrs(&attrs))
-        .expect("exact auto-size limit is accepted");
-    assert_eq!(
-        attr(&response, b"").map(<[u8]>::len),
-        Some(65_536)
-    );
+    let response =
+        parse_response(&response_with_attrs(&attrs)).expect("exact auto-size limit is accepted");
+    assert_eq!(attr(&response, b"").map(<[u8]>::len), Some(65_536));
     assert_eq!(longest_seen(), 0);
     assert_eq!(lost(), 0);
 }
@@ -452,20 +433,17 @@ fn warning_combination_duplicate_keys_and_longest_seen_cas_match_go() {
         attrs.extend_from_slice(value.as_bytes());
     }
     connect_attrs_size(1_000);
-    let response = parse_response(&response_with_attrs(&attrs))
-        .expect("valid attributes");
+    let response = parse_response(&response_with_attrs(&attrs)).expect("valid attributes");
     assert_eq!(attr(&response, b"dup"), Some(b"last".as_slice()));
     let first_longest = longest_seen();
     assert!(first_longest > 0);
 
     let smaller = [1, b'a', 1, b'b'];
-    parse_response(&response_with_attrs(&smaller))
-        .expect("smaller aggregate");
+    parse_response(&response_with_attrs(&smaller)).expect("smaller aggregate");
     assert_eq!(longest_seen(), first_longest);
 
     tidb_vardef::CONNECT_ATTRS_SIZE.store(5, Ordering::Relaxed);
-    let _response = parse_response(&response_with_attrs(&attrs))
-        .expect("truncated custom attrs");
+    let _response = parse_response(&response_with_attrs(&attrs)).expect("truncated custom attrs");
     assert_eq!(lost(), 1);
 }
 
@@ -484,10 +462,7 @@ fn server_overwrites_a_client_reserved_truncation_marker() {
         attr(&response, b"_truncated"),
         Some(b"client-value".as_slice())
     );
-    assert_eq!(
-        attr(&response, b"_truncated"),
-        Some(b"18".as_slice())
-    );
+    assert_eq!(attr(&response, b"_truncated"), Some(b"18".as_slice()));
     assert_eq!(lost(), 1);
 }
 
@@ -515,8 +490,7 @@ fn standard_underscore_attributes_do_not_warn() {
         attrs.extend_from_slice(&[1, b'v']);
     }
     connect_attrs_size(-1);
-    let _response = parse_response(&response_with_attrs(&attrs))
-        .expect("standard attributes");
+    let _response = parse_response(&response_with_attrs(&attrs)).expect("standard attributes");
 }
 
 #[test]
@@ -527,10 +501,7 @@ fn negative_attribute_limit_normalizes_to_sixty_four_kib() {
     connect_attrs_size(-7);
     let response = parse_response(&response_with_attrs(&attrs))
         .expect("every negative value uses Go's autosize cap");
-    assert_eq!(
-        attr(&response, b"_truncated"),
-        Some(b"65537".as_slice())
-    );
+    assert_eq!(attr(&response, b"_truncated"), Some(b"65537".as_slice()));
     assert_eq!(lost(), 1);
 }
 

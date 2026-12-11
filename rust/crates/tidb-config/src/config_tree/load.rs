@@ -434,7 +434,8 @@ impl Config {
             && self.deploy_mode != Mode::Starter
         {
             return Err(LoadError::Other(
-                "starter-params.bootstrap-file can only be configured for starter deploy mode".into(),
+                "starter-params.bootstrap-file can only be configured for starter deploy mode"
+                    .into(),
             ));
         }
         if self.deploy_mode == Mode::Starter
@@ -711,7 +712,8 @@ mod tests {
                 if !tidb_config_kerneltype::is_next_gen() {
                     let err = conf.load_str("config.toml", &content).unwrap_err();
                     assert!(
-                        err.to_string().contains("maintenance-mode can only be configured for nextgen TiDB"),
+                        err.to_string()
+                            .contains("maintenance-mode can only be configured for nextgen TiDB"),
                         "{err}"
                     );
                     let mut conf = new_config();
@@ -730,7 +732,10 @@ mod tests {
                 conf.valid().unwrap();
                 assert_eq!(conf.maintenance_mode, enabled);
                 let encoded = serde_json::to_string(&conf).unwrap();
-                assert!(encoded.contains(&format!(r#""maintenance-mode":{enabled}"#)), "{encoded}");
+                assert!(
+                    encoded.contains(&format!(r#""maintenance-mode":{enabled}"#)),
+                    "{encoded}"
+                );
             }
         }
     }

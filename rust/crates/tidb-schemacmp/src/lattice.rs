@@ -100,7 +100,11 @@ impl fmt::Display for IncompatibleError {
             match context {
                 ErrorContext::TupleIndex(index) => write!(formatter, "at tuple index {index}: ")?,
                 ErrorContext::MapKey(key) => {
-                    write!(formatter, "at map key {}: ", tidb_mysql::errors::go_quote_string(key))?;
+                    write!(
+                        formatter,
+                        "at map key {}: ",
+                        tidb_mysql::errors::go_quote_string(key)
+                    )?;
                 }
             }
         }
@@ -152,7 +156,10 @@ pub(crate) fn incompatible_collation_error(a: &str, b: &str) -> IncompatibleErro
     IncompatibleError::raw(format!("incompatible collation ({a} vs {b})"))
 }
 
-pub(crate) fn wrap_tuple_index_error(index: usize, mut inner: IncompatibleError) -> IncompatibleError {
+pub(crate) fn wrap_tuple_index_error(
+    index: usize,
+    mut inner: IncompatibleError,
+) -> IncompatibleError {
     inner.detail.path.push(ErrorContext::TupleIndex(index));
     inner
 }

@@ -104,11 +104,14 @@ impl<C: StatsSessionContext + ?Sized> StatsLockTransaction for SessionStatsLockT
         modify_count_delta: i64,
     ) -> Result<(), Self::Error> {
         let mut version = get_start_ts(self.sctx)?;
-        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/lockstats/mockStatsVersion", |value| {
-            if value.bool() {
-                version = 1000;
-            }
-        });
+        tidb_failpoint::inject(
+            "github.com/pingcap/tidb/pkg/statistics/handle/lockstats/mockStatsVersion",
+            |value| {
+                if value.bool() {
+                    version = 1000;
+                }
+            },
+        );
         exec_rows(
             self.sctx,
             UPDATE_DELTA_SQL,

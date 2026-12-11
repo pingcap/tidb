@@ -17,7 +17,10 @@ fn alter_rebases_the_allocator() {
     session.run("insert into t (v) values (1)").unwrap();
     session.run("alter table t auto_increment = 100").unwrap();
     session.run("insert into t (v) values (2)").unwrap();
-    assert_eq!(rows(&mut session, "select id from t order by id"), "1;30001");
+    assert_eq!(
+        rows(&mut session, "select id from t order by id"),
+        "1;30001"
+    );
 }
 
 #[test]
@@ -39,7 +42,9 @@ fn auto_random_implicit_allocates_explicit_is_refused() {
         "{error}"
     );
     assert!(
-        error.to_string().contains("allow_auto_random_explicit_insert"),
+        error
+            .to_string()
+            .contains("allow_auto_random_explicit_insert"),
         "{error}"
     );
 }

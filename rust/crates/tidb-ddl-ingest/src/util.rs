@@ -28,7 +28,12 @@ pub fn key_exists_err_of(
     table: &tidb_model::TableInfo,
 ) -> Option<Error> {
     let (key, value) = tidb_ingestor_simplesst::duplicate_key_and_value(error)?;
-    Some(gen_key_exists_err(key.to_vec(), value.to_vec(), index, table))
+    Some(gen_key_exists_err(
+        key.to_vec(),
+        value.to_vec(),
+        index,
+        table,
+    ))
 }
 
 /// Go `ddlutil.GenKeyExistsErr`.
@@ -59,7 +64,9 @@ fn gen_key_exists_err(
             Some(tidb_rowcodec::ColumnInfo {
                 id: column.id,
                 is_pk_handle: table.pk_is_handle
-                    && column.field_type.has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
+                    && column
+                        .field_type
+                        .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY),
                 virtual_generated: false,
                 field_type: field_type.clone(),
             })

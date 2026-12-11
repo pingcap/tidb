@@ -52,7 +52,12 @@ impl MockTaskManager {
     /// Queues `answer` for the next call of `method` (`Method:id` for one
     /// task).
     pub fn expect<T: Send + 'static>(&self, method: impl Into<String>, answer: T) {
-        self.expected.lock().unwrap().entry(method.into()).or_default().push_back(Box::new(answer));
+        self.expected
+            .lock()
+            .unwrap()
+            .entry(method.into())
+            .or_default()
+            .push_back(Box::new(answer));
     }
 
     fn answer<T: 'static>(&self, method: &str) -> T {
@@ -65,14 +70,21 @@ impl MockTaskManager {
             .unwrap_or_else(|| panic!("unexpected call of {method}"));
         match answer.downcast::<Box<dyn FnOnce() -> T + Send>>() {
             Ok(answer) => answer(),
-            Err(answer) => *answer.downcast::<T>().unwrap_or_else(|_| panic!("{method} answered with the wrong type")),
+            Err(answer) => *answer
+                .downcast::<T>()
+                .unwrap_or_else(|_| panic!("{method} answered with the wrong type")),
         }
     }
 
     /// The answer queued for the task (`Method:id`), else for the method.
     fn answer_for<T: 'static>(&self, method: &str, task_id: i64) -> T {
         let keyed = format!("{method}:{task_id}");
-        let has_keyed = self.expected.lock().unwrap().get(&keyed).is_some_and(|answers| !answers.is_empty());
+        let has_keyed = self
+            .expected
+            .lock()
+            .unwrap()
+            .get(&keyed)
+            .is_some_and(|answers| !answers.is_empty());
         if has_keyed {
             return self.answer(&keyed);
         }
@@ -106,7 +118,11 @@ impl MockTaskManager {
     /// Go `ctrl.Satisfied()`.
     pub fn assert_satisfied(&self) {
         for (method, answers) in self.expected.lock().unwrap().iter() {
-            assert!(answers.is_empty(), "{} expected call(s) of {method} missing", answers.len());
+            assert!(
+                answers.is_empty(),
+                "{} expected call(s) of {method} missing",
+                answers.len()
+            );
         }
     }
 
@@ -135,7 +151,9 @@ impl MockTaskManager {
             .unwrap_or_else(|| panic!("unexpected call of {method}"));
         match answer.downcast::<TaskAnswer<T>>() {
             Ok(answer) => answer(task),
-            Err(answer) => *answer.downcast::<T>().unwrap_or_else(|_| panic!("{method} answered with the wrong type")),
+            Err(answer) => *answer
+                .downcast::<T>()
+                .unwrap_or_else(|_| panic!("{method} answered with the wrong type")),
         }
     }
 }
@@ -152,7 +170,11 @@ impl SessionExecutor for MockTaskManager {
             None => self.answer("WithNewSession"),
         }
     }
-    fn with_new_txn(&self, _ctx: &tidb_gocontext::Context, _: &mut dyn FnMut(&dyn SessionContext) -> Result<()>) -> Result<()> {
+    fn with_new_txn(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _: &mut dyn FnMut(&dyn SessionContext) -> Result<()>,
+    ) -> Result<()> {
         self.answer("WithNewTxn")
     }
 }
@@ -171,13 +193,19 @@ impl TaskManager for MockTaskManager {
     fn get_top_unfinished_tasks(&self, _ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>> {
         self.answer("GetTopUnfinishedTasks")
     }
-    fn get_top_no_need_resource_tasks(&self, _ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>> {
+    fn get_top_no_need_resource_tasks(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+    ) -> Result<Vec<TaskBase>> {
         self.answer("GetTopNoNeedResourceTasks")
     }
     fn get_all_tasks(&self, _ctx: &tidb_gocontext::Context) -> Result<Vec<TaskBase>> {
         self.answer("GetAllTasks")
     }
-    fn get_active_task_counts_by_keyspace(&self, _ctx: &tidb_gocontext::Context) -> Result<tidb_dxf_storage::ActiveTaskSummary> {
+    fn get_active_task_counts_by_keyspace(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+    ) -> Result<tidb_dxf_storage::ActiveTaskSummary> {
         self.answer("GetActiveTaskCountsByKeyspace")
     }
     fn get_all_subtasks(&self, _ctx: &tidb_gocontext::Context) -> Result<Vec<SubtaskBase>> {
@@ -193,13 +221,19 @@ impl TaskManager for MockTaskManager {
             .unwrap_or_else(|| panic!("unexpected call of GetCleanupTasks"));
         match answer.downcast::<Box<dyn FnOnce() -> Result<Vec<Task>> + Send>>() {
             Ok(answer) => answer(),
-            Err(answer) => *answer.downcast::<Result<Vec<Task>>>().expect("GetCleanupTasks answered with the wrong type"),
+            Err(answer) => *answer
+                .downcast::<Result<Vec<Task>>>()
+                .expect("GetCleanupTasks answered with the wrong type"),
         }
     }
     fn get_task_by_id(&self, _ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Task> {
         self.answer_for("GetTaskByID", task_id)
     }
-    fn get_task_base_by_id(&self, _ctx: &tidb_gocontext::Context, task_id: i64) -> Result<TaskBase> {
+    fn get_task_base_by_id(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        task_id: i64,
+    ) -> Result<TaskBase> {
         self.answer_for("GetTaskBaseByID", task_id)
     }
     fn gc_subtasks(&self, _ctx: &tidb_gocontext::Context) -> Result<()> {
@@ -211,7 +245,11 @@ impl TaskManager for MockTaskManager {
     fn delete_dead_nodes(&self, _ctx: &tidb_gocontext::Context, _: &[String]) -> Result<()> {
         self.answer("DeleteDeadNodes")
     }
-    fn transfer_tasks2_history(&self, _ctx: &tidb_gocontext::Context, tasks: &[Task]) -> Result<()> {
+    fn transfer_tasks2_history(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        tasks: &[Task],
+    ) -> Result<()> {
         let ids: Vec<i64> = tasks.iter().map(|task| task.base.id).collect();
         self.record(format!("TransferTasks2History({ids:?})"));
         self.answer("TransferTasks2History")
@@ -219,16 +257,37 @@ impl TaskManager for MockTaskManager {
     fn cancel_task(&self, _ctx: &tidb_gocontext::Context, _: i64) -> Result<()> {
         self.answer("CancelTask")
     }
-    fn fail_task(&self, _ctx: &tidb_gocontext::Context, task_id: i64, state: &TaskState, err: Option<&(dyn Error + 'static)>) -> Result<()> {
+    fn fail_task(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        state: &TaskState,
+        err: Option<&(dyn Error + 'static)>,
+    ) -> Result<()> {
         self.record(format!("FailTask({task_id}, {state}, {})", err_text(err)));
         self.answer("FailTask")
     }
-    fn revert_task(&self, _ctx: &tidb_gocontext::Context, task_id: i64, state: &TaskState, err: Option<&(dyn Error + 'static)>) -> Result<()> {
+    fn revert_task(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        state: &TaskState,
+        err: Option<&(dyn Error + 'static)>,
+    ) -> Result<()> {
         self.record(format!("RevertTask({task_id}, {state}, {})", err_text(err)));
         self.answer("RevertTask")
     }
-    fn awaiting_resolve_task(&self, _ctx: &tidb_gocontext::Context, task_id: i64, state: &TaskState, err: Option<&(dyn Error + 'static)>) -> Result<()> {
-        self.record(format!("AwaitingResolveTask({task_id}, {state}, {})", err_text(err)));
+    fn awaiting_resolve_task(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        state: &TaskState,
+        err: Option<&(dyn Error + 'static)>,
+    ) -> Result<()> {
+        self.record(format!(
+            "AwaitingResolveTask({task_id}, {state}, {})",
+            err_text(err)
+        ));
         self.answer("AwaitingResolveTask")
     }
     fn reverted_task(&self, _ctx: &tidb_gocontext::Context, _: i64) -> Result<()> {
@@ -237,8 +296,19 @@ impl TaskManager for MockTaskManager {
     fn pause_task(&self, _ctx: &tidb_gocontext::Context, _: &str) -> Result<bool> {
         self.answer("PauseTask")
     }
-    fn pause_task_on_error(&self, _ctx: &tidb_gocontext::Context, task_id: i64, state: &TaskState, step: Step, err: Option<&(dyn Error + 'static)>) -> Result<()> {
-        self.record(format!("PauseTaskOnError({task_id}, {state}, {}, {})", step.0, err_text(err)));
+    fn pause_task_on_error(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        task_id: i64,
+        state: &TaskState,
+        step: Step,
+        err: Option<&(dyn Error + 'static)>,
+    ) -> Result<()> {
+        self.record(format!(
+            "PauseTaskOnError({task_id}, {state}, {}, {})",
+            step.0,
+            err_text(err)
+        ));
         self.answer("PauseTaskOnError")
     }
     fn paused_task(&self, _ctx: &tidb_gocontext::Context, _: i64) -> Result<()> {
@@ -253,30 +323,65 @@ impl TaskManager for MockTaskManager {
     fn succeed_task(&self, _ctx: &tidb_gocontext::Context, _: i64) -> Result<()> {
         self.answer("SucceedTask")
     }
-    fn switch_task_step(&self, _ctx: &tidb_gocontext::Context, _: &Task, state: &TaskState, step: Step, subtasks: &[Subtask]) -> Result<()> {
-        self.record(format!("SwitchTaskStep({state}, {}, {})", step.0, subtasks.len()));
+    fn switch_task_step(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _: &Task,
+        state: &TaskState,
+        step: Step,
+        subtasks: &[Subtask],
+    ) -> Result<()> {
+        self.record(format!(
+            "SwitchTaskStep({state}, {}, {})",
+            step.0,
+            subtasks.len()
+        ));
         self.answer("SwitchTaskStep")
     }
-    fn switch_task_step_in_batch(&self, _ctx: &tidb_gocontext::Context, _: &Task, _: &TaskState, _: Step, _: &[Subtask]) -> Result<()> {
+    fn switch_task_step_in_batch(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _: &Task,
+        _: &TaskState,
+        _: Step,
+        _: &[Subtask],
+    ) -> Result<()> {
         self.answer("SwitchTaskStepInBatch")
     }
-    fn switch_task_step_after_prepare(&self, _ctx: &tidb_gocontext::Context, task: &Task) -> Result<bool> {
+    fn switch_task_step_after_prepare(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        task: &Task,
+    ) -> Result<bool> {
         self.answer_with_task("SwitchTaskStepAfterPrepare", task)
     }
-    fn get_used_slots_on_nodes(&self, _ctx: &tidb_gocontext::Context) -> Result<HashMap<String, isize>> {
+    fn get_used_slots_on_nodes(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+    ) -> Result<HashMap<String, isize>> {
         if *self.used_slots_any_times.lock().unwrap() {
             return Ok(HashMap::new());
         }
         self.answer("GetUsedSlotsOnNodes")
     }
-    fn get_active_subtasks(&self, _ctx: &tidb_gocontext::Context, _: i64) -> Result<Vec<SubtaskBase>> {
+    fn get_active_subtasks(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _: i64,
+    ) -> Result<Vec<SubtaskBase>> {
         self.answer("GetActiveSubtasks")
     }
-    fn get_subtask_cnt_group_by_states(&self, _ctx: &tidb_gocontext::Context, _: i64, _: Step) -> Result<HashMap<SubtaskState, i64>> {
+    fn get_subtask_cnt_group_by_states(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _: i64,
+        _: Step,
+    ) -> Result<HashMap<SubtaskState, i64>> {
         self.answer("GetSubtaskCntGroupByStates")
     }
     fn get_subtask_state_cnt_and_errors_by_step(
-        &self, _ctx: &tidb_gocontext::Context,
+        &self,
+        _ctx: &tidb_gocontext::Context,
         _: i64,
         _: Step,
     ) -> Result<(HashMap<SubtaskState, i64>, Vec<SubtaskError>)> {
@@ -288,17 +393,39 @@ impl TaskManager for MockTaskManager {
     fn cancel_paused_subtasks(&self, _ctx: &tidb_gocontext::Context, _: i64) -> Result<()> {
         self.answer("CancelPausedSubtasks")
     }
-    fn get_subtask_errors(&self, _ctx: &tidb_gocontext::Context, _: i64) -> Result<Vec<Option<SubtaskError>>> {
+    fn get_subtask_errors(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _: i64,
+    ) -> Result<Vec<Option<SubtaskError>>> {
         self.answer("GetSubtaskErrors")
     }
-    fn update_subtasks_exec_ids(&self, _ctx: &tidb_gocontext::Context, subtasks: &[SubtaskBase]) -> Result<()> {
-        self.updated_exec_ids.lock().unwrap().extend_from_slice(subtasks);
+    fn update_subtasks_exec_ids(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        subtasks: &[SubtaskBase],
+    ) -> Result<()> {
+        self.updated_exec_ids
+            .lock()
+            .unwrap()
+            .extend_from_slice(subtasks);
         self.answer("UpdateSubtasksExecIDs")
     }
-    fn get_all_subtasks_by_step_and_state(&self, _ctx: &tidb_gocontext::Context, _: i64, _: Step, _: &SubtaskState) -> Result<Vec<Subtask>> {
+    fn get_all_subtasks_by_step_and_state(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _: i64,
+        _: Step,
+        _: &SubtaskState,
+    ) -> Result<Vec<Subtask>> {
         self.answer("GetAllSubtasksByStepAndState")
     }
-    fn get_all_subtask_summary_by_step(&self, _ctx: &tidb_gocontext::Context, _: i64, _: Step) -> Result<Vec<SubtaskSummary>> {
+    fn get_all_subtask_summary_by_step(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _: i64,
+        _: Step,
+    ) -> Result<Vec<SubtaskSummary>> {
         self.answer("GetAllSubtaskSummaryByStep")
     }
 }
@@ -361,15 +488,27 @@ impl MockExtension {
     /// Go `GetTestSchedulerExt`: no ticks' work, all instances eligible,
     /// retryable errors, and the task done after its init step.
     pub(crate) fn test_scheduler_ext() -> Self {
-        Self { test_defaults: true, ..Self::default() }
+        Self {
+            test_defaults: true,
+            ..Self::default()
+        }
     }
 
     pub(crate) fn has_answer(&self, method: &'static str) -> bool {
-        self.expected.lock().unwrap().get(method).is_some_and(|answers| !answers.is_empty())
+        self.expected
+            .lock()
+            .unwrap()
+            .get(method)
+            .is_some_and(|answers| !answers.is_empty())
     }
 
     pub(crate) fn expect<T: Send + 'static>(&self, method: &'static str, answer: T) {
-        self.expected.lock().unwrap().entry(method).or_default().push_back(Box::new(answer));
+        self.expected
+            .lock()
+            .unwrap()
+            .entry(method)
+            .or_default()
+            .push_back(Box::new(answer));
     }
 
     fn take(&self, method: &'static str) -> Box<dyn Any + Send> {
@@ -382,13 +521,18 @@ impl MockExtension {
     }
 
     fn answer<T: 'static>(&self, method: &'static str) -> T {
-        *self.take(method).downcast::<T>().unwrap_or_else(|_| panic!("{method} answered with the wrong type"))
+        *self
+            .take(method)
+            .downcast::<T>()
+            .unwrap_or_else(|_| panic!("{method} answered with the wrong type"))
     }
 
     fn answer_with_task<T: 'static>(&self, method: &'static str, task: &mut Task) -> T {
         match self.take(method).downcast::<TaskMutAnswer<T>>() {
             Ok(answer) => answer(task),
-            Err(answer) => *answer.downcast::<T>().unwrap_or_else(|_| panic!("{method} answered with the wrong type")),
+            Err(answer) => *answer
+                .downcast::<T>()
+                .unwrap_or_else(|_| panic!("{method} answered with the wrong type")),
         }
     }
 
@@ -407,7 +551,11 @@ impl MockExtension {
     /// Go `ctrl.Satisfied()`.
     pub fn assert_satisfied(&self) {
         for (method, answers) in self.expected.lock().unwrap().iter() {
-            assert!(answers.is_empty(), "{} expected call(s) of {method} missing", answers.len());
+            assert!(
+                answers.is_empty(),
+                "{} expected call(s) of {method} missing",
+                answers.len()
+            );
         }
     }
 }
@@ -432,13 +580,22 @@ impl crate::Extension for MockExtension {
         }
         self.answer("OnNextSubtasksBatch")
     }
-    fn on_done(&self, _: &tidb_gocontext::Context, _: &dyn tidb_dxf_storage::TaskHandle, _: &mut Task) -> std::result::Result<(), crate::Error> {
+    fn on_done(
+        &self,
+        _: &tidb_gocontext::Context,
+        _: &dyn tidb_dxf_storage::TaskHandle,
+        _: &mut Task,
+    ) -> std::result::Result<(), crate::Error> {
         if self.test_defaults && !self.has_answer("OnDone") {
             return Ok(());
         }
         self.answer("OnDone")
     }
-    fn get_eligible_instances(&self, _: &tidb_gocontext::Context, _: &Task) -> std::result::Result<Vec<String>, crate::Error> {
+    fn get_eligible_instances(
+        &self,
+        _: &tidb_gocontext::Context,
+        _: &Task,
+    ) -> std::result::Result<Vec<String>, crate::Error> {
         if let Some(instances) = self.eligible_instances.lock().unwrap().clone() {
             return Ok(instances);
         }
@@ -463,10 +620,19 @@ impl crate::Extension for MockExtension {
         }
         self.answer("GetNextStep")
     }
-    fn on_prepare(&self, _: &tidb_gocontext::Context, _: &dyn tidb_dxf_storage::TaskHandle, task: &mut Task) -> std::result::Result<(), crate::Error> {
+    fn on_prepare(
+        &self,
+        _: &tidb_gocontext::Context,
+        _: &dyn tidb_dxf_storage::TaskHandle,
+        task: &mut Task,
+    ) -> std::result::Result<(), crate::Error> {
         self.answer_with_task("OnPrepare", task)
     }
-    fn modify_meta(&self, _: &[u8], _: &[tidb_dxf::Modification]) -> std::result::Result<Vec<u8>, crate::Error> {
+    fn modify_meta(
+        &self,
+        _: &[u8],
+        _: &[tidb_dxf::Modification],
+    ) -> std::result::Result<Vec<u8>, crate::Error> {
         self.answer("ModifyMeta")
     }
 }
@@ -475,7 +641,8 @@ impl crate::Extension for MockExtension {
 /// `sessionWithSQLServer` when it has a server.
 pub(crate) struct MockSession {
     pub(crate) keyspace: String,
-    pub(crate) server: Option<std::sync::Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>>>,
+    pub(crate) server:
+        Option<std::sync::Arc<dyn tidb_domain_sqlsvrapi::Server<dyn SessionContext>>>,
 }
 
 impl tidb_syssession::SessionContext for MockSession {
@@ -536,11 +703,18 @@ impl SessionContext for MockSession {
 }
 
 /// Go `newSessionPoolForStore`: one session of the store's keyspace.
-pub(crate) fn new_session_pool_for_store(keyspace: &str) -> std::sync::Arc<dyn tidb_syssession::Pool<dyn SessionContext>> {
+pub(crate) fn new_session_pool_for_store(
+    keyspace: &str,
+) -> std::sync::Arc<dyn tidb_syssession::Pool<dyn SessionContext>> {
     let keyspace = keyspace.to_owned();
-    std::sync::Arc::new(tidb_syssession::AdvancedSessionPool::<dyn SessionContext>::new(1, move || {
-        Ok(std::sync::Arc::new(MockSession { keyspace: keyspace.clone(), server: None }) as std::sync::Arc<dyn SessionContext>)
-    }))
+    std::sync::Arc::new(
+        tidb_syssession::AdvancedSessionPool::<dyn SessionContext>::new(1, move || {
+            Ok(std::sync::Arc::new(MockSession {
+                keyspace: keyspace.clone(),
+                server: None,
+            }) as std::sync::Arc<dyn SessionContext>)
+        }),
+    )
 }
 
 /// Go `sqlsvrapimock.MockRuntime` over a store of the keyspace.
@@ -550,8 +724,16 @@ pub(crate) struct MockRuntime {
 }
 
 impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for MockRuntime {
-    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected Go mock Store call")}
-    fn alter_table_mode(&self,_ctx:&tidb_gocontext::Context,_target:&tidb_model::AlterTableModeTarget)->std::result::Result<(),String> {panic!("unexpected Go mock AlterTableMode call")}
+    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {
+        panic!("unexpected Go mock Store call")
+    }
+    fn alter_table_mode(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _target: &tidb_model::AlterTableModeTarget,
+    ) -> std::result::Result<(), String> {
+        panic!("unexpected Go mock AlterTableMode call")
+    }
     fn store_keyspace(&self) -> String {
         self.keyspace.clone()
     }
@@ -571,7 +753,11 @@ pub(crate) struct MockScheduler {
 
 impl MockScheduler {
     pub(crate) fn new(task: Task) -> Self {
-        Self { task: Mutex::new(task), ext: MockExtension::default(), on_schedule_task: Mutex::new(None) }
+        Self {
+            task: Mutex::new(task),
+            ext: MockExtension::default(),
+            on_schedule_task: Mutex::new(None),
+        }
     }
 }
 
@@ -587,12 +773,22 @@ impl crate::Extension for MockScheduler {
         node_cnt: usize,
         next_step: Step,
     ) -> std::result::Result<Vec<Vec<u8>>, crate::Error> {
-        self.ext.on_next_subtasks_batch(ctx, h, task, node_cnt, next_step)
+        self.ext
+            .on_next_subtasks_batch(ctx, h, task, node_cnt, next_step)
     }
-    fn on_done(&self, ctx: &tidb_gocontext::Context, h: &dyn tidb_dxf_storage::TaskHandle, task: &mut Task) -> std::result::Result<(), crate::Error> {
+    fn on_done(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        h: &dyn tidb_dxf_storage::TaskHandle,
+        task: &mut Task,
+    ) -> std::result::Result<(), crate::Error> {
         self.ext.on_done(ctx, h, task)
     }
-    fn get_eligible_instances(&self, ctx: &tidb_gocontext::Context, task: &Task) -> std::result::Result<Vec<String>, crate::Error> {
+    fn get_eligible_instances(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        task: &Task,
+    ) -> std::result::Result<Vec<String>, crate::Error> {
         self.ext.get_eligible_instances(ctx, task)
     }
     fn is_retryable_err(&self, err: &(dyn Error + 'static)) -> bool {
@@ -601,10 +797,19 @@ impl crate::Extension for MockScheduler {
     fn get_next_step(&self, task: &TaskBase) -> Step {
         self.ext.get_next_step(task)
     }
-    fn on_prepare(&self, ctx: &tidb_gocontext::Context, h: &dyn tidb_dxf_storage::TaskHandle, task: &mut Task) -> std::result::Result<(), crate::Error> {
+    fn on_prepare(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        h: &dyn tidb_dxf_storage::TaskHandle,
+        task: &mut Task,
+    ) -> std::result::Result<(), crate::Error> {
         self.ext.on_prepare(ctx, h, task)
     }
-    fn modify_meta(&self, old_meta: &[u8], modifies: &[tidb_dxf::Modification]) -> std::result::Result<Vec<u8>, crate::Error> {
+    fn modify_meta(
+        &self,
+        old_meta: &[u8],
+        modifies: &[tidb_dxf::Modification],
+    ) -> std::result::Result<Vec<u8>, crate::Error> {
         self.ext.modify_meta(old_meta, modifies)
     }
 }
@@ -634,8 +839,16 @@ pub(crate) struct MockRuntimeHandle {
 }
 
 impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for MockRuntimeHandle {
-    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {panic!("unexpected Go mock Store call")}
-    fn alter_table_mode(&self,_ctx:&tidb_gocontext::Context,_target:&tidb_model::AlterTableModeTarget)->std::result::Result<(),String> {panic!("unexpected Go mock AlterTableMode call")}
+    fn store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {
+        panic!("unexpected Go mock Store call")
+    }
+    fn alter_table_mode(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _target: &tidb_model::AlterTableModeTarget,
+    ) -> std::result::Result<(), String> {
+        panic!("unexpected Go mock AlterTableMode call")
+    }
     fn store_keyspace(&self) -> String {
         self.keyspace.clone()
     }
@@ -647,9 +860,12 @@ impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for MockRuntimeHandle {
 impl tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext> for MockRuntimeHandle {
     fn release(&self, close_if_idle: bool) {
         assert!(!close_if_idle, "Go expects Release(false)");
-        self.released.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.released
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
-    fn as_runtime(self: std::sync::Arc<Self>) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>> {
+    fn as_runtime(
+        self: std::sync::Arc<Self>,
+    ) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>> {
         self
     }
 }
@@ -657,8 +873,10 @@ impl tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext> for MockRuntimeH
 /// Go `sqlsvrapimock.MockServer`.
 #[derive(Default)]
 pub(crate) struct MockServer {
-    pub(crate) runtime: Option<std::sync::Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>>>,
-    pub(crate) acquire: Mutex<VecDeque<std::result::Result<std::sync::Arc<MockRuntimeHandle>, String>>>,
+    pub(crate) runtime:
+        Option<std::sync::Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>>>,
+    pub(crate) acquire:
+        Mutex<VecDeque<std::result::Result<std::sync::Arc<MockRuntimeHandle>, String>>>,
     pub(crate) acquired: Mutex<Vec<(String, String)>>,
 }
 
@@ -666,20 +884,33 @@ impl tidb_domain_sqlsvrapi::Server<dyn SessionContext> for MockServer {
     fn get_ddl_owner_mgr(&self) -> Option<std::sync::Arc<dyn tidb_owner::Manager>> {
         panic!("the test does not expect GetDDLOwnerMgr")
     }
-    fn get_runtime(&self) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>> {
+    fn get_runtime(
+        &self,
+    ) -> std::sync::Arc<dyn tidb_domain_sqlsvrapi::Runtime<dyn SessionContext>> {
         std::sync::Arc::clone(self.runtime.as_ref().expect("the test expects GetRuntime"))
     }
     fn acquire_ks_runtime(
         &self,
         target_ks: &str,
         holder_id: &str,
-    ) -> std::result::Result<std::sync::Arc<dyn tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext>>, String> {
-        self.acquired.lock().unwrap().push((target_ks.to_owned(), holder_id.to_owned()));
+    ) -> std::result::Result<
+        std::sync::Arc<dyn tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext>>,
+        String,
+    > {
+        self.acquired
+            .lock()
+            .unwrap()
+            .push((target_ks.to_owned(), holder_id.to_owned()));
         self.acquire
             .lock()
             .unwrap()
             .pop_front()
             .expect("the test expects AcquireKSRuntime")
-            .map(|handle| handle as std::sync::Arc<dyn tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext>>)
+            .map(|handle| {
+                handle
+                    as std::sync::Arc<
+                        dyn tidb_domain_sqlsvrapi::KsRuntimeHandle<dyn SessionContext>,
+                    >
+            })
     }
 }

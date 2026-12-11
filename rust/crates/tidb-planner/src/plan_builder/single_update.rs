@@ -19,9 +19,9 @@ use tidb_ast::{Expr, UpdateKind, UpdateStmt};
 use tidb_datatype::{FieldName, FieldNameMetadata, IdentifierMetadata};
 use tidb_exprctx::Columns;
 
-use tidb_infoschema::table_source::TableSource;
 use super::update_build::WRITE_ROW_ID_REFUSED;
 use super::{find_field_name, PlanBuilder};
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
 
 /// One resolved `SET` item of a single-table UPDATE.
@@ -63,10 +63,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             )
         };
         let unknown_column = |assignment: &tidb_ast::Assignment| {
-            PlanError::from(tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                tidb_hack::go_to_lower(assignment.col.join(".")).into(),
-                "field list".into(),
-            ]))
+            PlanError::from(
+                tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
+                    tidb_hack::go_to_lower(assignment.col.join(".")).into(),
+                    "field list".into(),
+                ]),
+            )
         };
         let source_name = |column: &str| {
             FieldName::new(FieldNameMetadata {
@@ -82,29 +84,40 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         let found = self.source.try_find_table(&database, &written)?;
         if self.source.find_sequence(&database, &written).is_some()
             || found.is_some_and(|table| {
-                table.table_info.as_ref().is_some_and(|info| info.read().is_sequence())
+                table
+                    .table_info
+                    .as_ref()
+                    .is_some_and(|info| info.read().is_sequence())
             })
         {
             let assignment = update.assignments.first().ok_or_else(not_updatable)?;
             return Err(unknown_column(assignment));
         }
         let non_updatable_columns = match found {
-            None => self.source.try_find_view(&database, &written)?.map(|view| &view.columns),
+            None => self
+                .source
+                .try_find_view(&database, &written)?
+                .map(|view| &view.columns),
             Some(_) => None,
         };
         if let Some(columns) = non_updatable_columns {
-            let names: Vec<FieldName> =
-                columns.iter().map(|column| source_name(column.read().name.original())).collect();
+            let names: Vec<FieldName> = columns
+                .iter()
+                .map(|column| source_name(column.read().name.original()))
+                .collect();
             let assignment = update.assignments.first().ok_or_else(not_updatable)?;
             return Err(find_field_name(&names, &assignment.col)
                 .map_or_else(|| unknown_column(assignment), |_| not_updatable()));
         }
-        let table = self.source.try_find_table(&database, &written)?.ok_or_else(|| {
-            PlanError::from(
-                tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
-                    .fast_gen_by_args(&[(&database).into(), (&written).into()]),
-            )
-        })?;
+        let table = self
+            .source
+            .try_find_table(&database, &written)?
+            .ok_or_else(|| {
+                PlanError::from(
+                    tidb_infoschema::infoschema_errors::ERR_TABLE_NOT_EXISTS
+                        .fast_gen_by_args(&[(&database).into(), (&written).into()]),
+                )
+            })?;
         let field = |column: &str| {
             FieldName::new(FieldNameMetadata {
                 original_table: IdentifierMetadata::new(written.as_str()),
@@ -122,10 +135,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 !column.hidden && column.state == tidb_model::SchemaState::PUBLIC
             })
             .collect();
-        let mut names: Vec<FieldName> = columns.iter().map(|column| field(column.read().name.original())).collect();
+        let mut names: Vec<FieldName> = columns
+            .iter()
+            .map(|column| field(column.read().name.original()))
+            .collect();
         // Go exposes the heap handle to assignment admission, independently of
         // whether anything else names it.
-        let extra_handle = !table.pk_is_handle() && !table.is_common_handle() && !table.is_memory_table;
+        let extra_handle =
+            !table.pk_is_handle() && !table.is_common_handle() && !table.is_memory_table;
         if extra_handle {
             names.push(field(tidb_model::column::EXTRA_HANDLE_NAME));
         }
@@ -142,16 +159,25 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         };
         let mut resolved = Vec::with_capacity(update.assignments.len());
         for assignment in &update.assignments {
-            let column = find_field_name(&names, &assignment.col).ok_or_else(|| unknown_column(assignment))?;
+            let column = find_field_name(&names, &assignment.col)
+                .ok_or_else(|| unknown_column(assignment))?;
             // Go master `buildUpdateLists`: the assignment's table, by its
             // visible name.
             if let Some(info) = &table.table_info {
-                crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(self.ctx), &info.read(), visible, "UPDATE")?;
+                crate::util::check_mview_updatable(
+                    &crate::util::MViewSessionVars::of(self.ctx),
+                    &info.read(),
+                    visible,
+                    "UPDATE",
+                )?;
             }
             if extra_handle && column == columns.len() && !allow_write_row_id {
                 return Err(PlanError::internal(WRITE_ROW_ID_REFUSED));
             }
-            if columns.get(column).is_some_and(|column| column.read().is_generated()) {
+            if columns
+                .get(column)
+                .is_some_and(|column| column.read().is_generated())
+            {
                 let own_default = match &assignment.value {
                     Expr::Default(None) => true,
                     Expr::Default(Some(path)) => find_field_name(&names, path) == Some(column),
@@ -159,11 +185,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 };
                 if !own_default {
                     return Err(PlanError::from(
-                        tidb_plannererrors::ERR_BAD_GENERATED_COLUMN
-                            .gen_with_stack_by_args(&[
-                                (columns[column].read().name.original().to_owned()).into(),
-                                written.into(),
-                            ]),
+                        tidb_plannererrors::ERR_BAD_GENERATED_COLUMN.gen_with_stack_by_args(&[
+                            (columns[column].read().name.original().to_owned()).into(),
+                            written.into(),
+                        ]),
                     ));
                 }
                 resolved.push(SingleUpdateAssignment {

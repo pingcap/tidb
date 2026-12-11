@@ -5,20 +5,24 @@
 
 #![allow(missing_docs)]
 
-use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::collections::VecDeque;
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
+use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 
 use sha1::{Digest, Sha1};
 use tidb_datatype::Datum;
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;
+use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
 use tidb_server::command::COM_PING;
 use tidb_server::command::COM_QUERY;
 use tidb_server::command::COM_QUIT;
-use tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET;
-use tidb_server::{serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation, ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory, ResultSetSource, SessionContext};
+use tidb_server::{
+    serve_mysql_connection, AuthSwitchRequest, ConfiguredUserStore, ConnectionCancellation,
+    ConnectionExit, ConnectionTracker, QueryResult, QuerySession, QuerySessionFactory,
+    ResultSetSource, SessionContext,
+};
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 const CLIENT_PROTOCOL_41: u32 = 1 << 9;
@@ -94,10 +98,7 @@ struct Rows {
 }
 
 impl ResultSetSource for Rows {
-    fn next_batch(
-        &mut self,
-        max_rows: usize,
-    ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
+    fn next_batch(&mut self, max_rows: usize) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
         Ok((0..max_rows).map_while(|_| self.rows.pop_front()).collect())
     }
 
@@ -152,7 +153,10 @@ impl QuerySession for Session {
         sql: &str,
         _stmt: &tidb_ast::Stmt,
     ) -> Result<Option<QueryResult<'a>>, SqlQueryError> {
-        assert!(self.initialized, "the handshake collation precedes every command");
+        assert!(
+            self.initialized,
+            "the handshake collation precedes every command"
+        );
         assert_eq!(sql, "select id from campaign21.rows");
         Ok(Some(QueryResult::new(Box::new(Rows {
             rows: [vec![Datum::Int(42)]].into(),
@@ -320,8 +324,16 @@ fn nonnative_client_plugin_runs_real_auth_switch_packet_sequence() {
 #[test]
 fn fake_user_and_fake_auth_switch_like_go() {
     let first_reply = |fake_switch: bool| -> Vec<u8> {
-        let _user = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/FakeUser", r#"return("caching_sha2_password")"#);
-        let _switch = fake_switch.then(|| tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/server/FakeAuthSwitch", "return(1)"));
+        let _user = tidb_failpoint::enable_for_test(
+            "github.com/pingcap/tidb/pkg/server/FakeUser",
+            r#"return("caching_sha2_password")"#,
+        );
+        let _switch = fake_switch.then(|| {
+            tidb_failpoint::enable_for_test(
+                "github.com/pingcap/tidb/pkg/server/FakeAuthSwitch",
+                "return(1)",
+            )
+        });
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let tracker = Arc::new(ConnectionTracker::default());
@@ -341,11 +353,17 @@ fn fake_user_and_fake_auth_switch_like_go() {
             );
         });
         let mut client = TcpStream::connect(address).unwrap();
-        client.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let mut reader = PacketReader::new(client.try_clone().unwrap());
         reader.set_sequence(0);
         let salt = handshake_salt(&reader.read_packet().unwrap());
-        write_packet(&mut client, 1, &handshake_response("alice", NATIVE_PLUGIN, &native_response(b"secret", &salt)));
+        write_packet(
+            &mut client,
+            1,
+            &handshake_response("alice", NATIVE_PLUGIN, &native_response(b"secret", &salt)),
+        );
         reader.set_sequence(2);
         let reply = reader.read_packet().unwrap();
         client.shutdown(std::net::Shutdown::Both).unwrap();

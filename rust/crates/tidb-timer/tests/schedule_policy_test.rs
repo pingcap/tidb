@@ -89,7 +89,9 @@ fn overwrite_ttl_job_interval_replaces_the_interval() {
         "github.com/pingcap/tidb/pkg/timer/api/overwrite-ttl-job-interval",
         "return(1000000000)",
     );
-    let SchedPolicy::Interval(policy) = create_sched_event_policy(&SchedPolicyType::interval(), "1h").unwrap() else {
+    let SchedPolicy::Interval(policy) =
+        create_sched_event_policy(&SchedPolicyType::interval(), "1h").unwrap()
+    else {
         panic!("an interval policy");
     };
     assert_eq!(policy.interval(), 1_000_000_000);

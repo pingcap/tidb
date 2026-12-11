@@ -13,9 +13,8 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 
 use super::{
-    add_wrapping_nanoseconds, extract_physical, get_physical, get_time_from_ts,
-    go_time_to_ts, Oracle, OracleError, OracleOption, OracleResult,
-    ReadTimestampValidator, TimestampFuture,
+    add_wrapping_nanoseconds, extract_physical, get_physical, get_time_from_ts, go_time_to_ts,
+    Oracle, OracleError, OracleOption, OracleResult, ReadTimestampValidator, TimestampFuture,
 };
 
 /// Enables source-compatible validation of user-supplied read timestamps by
@@ -1735,10 +1734,7 @@ mod tests {
             .get_all_tso_keyspace_group_min_timestamp()
             .await
             .unwrap();
-        assert_eq!(
-            minimum,
-            super::super::compose_ts(1_699_999_999_999, 7)
-        );
+        assert_eq!(minimum, super::super::compose_ts(1_699_999_999_999, 7));
         oracle.set_external_timestamp(42).await.unwrap();
         assert_eq!(oracle.get_external_timestamp().await.unwrap(), 42);
         assert!(oracle
@@ -2069,8 +2065,7 @@ mod tests {
         .await
         .unwrap();
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let timestamp =
-            |before: Duration| super::super::compose_ts(get_physical(now - before), 1);
+        let timestamp = |before: Duration| super::super::compose_ts(get_physical(now - before), 1);
 
         oracle.adjust_update_interval_for_staleness(
             timestamp(Duration::from_secs(3)),

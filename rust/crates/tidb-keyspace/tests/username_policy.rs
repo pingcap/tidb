@@ -1,7 +1,6 @@
 //! Go `pkg/keyspace/keyspace_test.go`.
 
 /// Go `TestUsernamePolicy`.
-
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 #[test]

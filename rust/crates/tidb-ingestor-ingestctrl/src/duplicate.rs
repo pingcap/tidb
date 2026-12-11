@@ -1,9 +1,9 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ingestor/ingestctrl/duplicate.go`'s ErrorOnDup index scan.
 use crate::{
-    Error, Result,
     local::BackendConfig,
-    region_job::{ImportClient, ingest_api_error},
+    region_job::{ingest_api_error, ImportClient},
+    Error, Result,
 };
 use tidb_gocontext::Context;
 use tidb_proto::{import_sstpb as sst, kvrpcpb};
@@ -288,20 +288,30 @@ fn decoder_session() -> tidb_lightning_backend_kv::Session {
 fn handle_string(handle: &tidb_table::tables::TableHandle) -> String {
     match handle {
         tidb_table::tables::TableHandle::Int(h) => h.to_string(),
-        tidb_table::tables::TableHandle::Common(encoded) => tidb_kv::CommonHandle::new(encoded.clone())
-            .map_or_else(|error| format!("{error:?}"), |h| h.to_string()),
+        tidb_table::tables::TableHandle::Common(encoded) => {
+            tidb_kv::CommonHandle::new(encoded.clone())
+                .map_or_else(|error| format!("{error:?}"), |h| h.to_string())
+        }
     }
 }
 
 /// Go `newErrFoundConflictRecords`: the error for a duplicated data or
 /// index KV.
-fn new_err_found_conflict_records(key: &[u8], value: Vec<u8>, tbl: &tidb_table::tables::TableCommon) -> Error {
+fn new_err_found_conflict_records(
+    key: &[u8],
+    value: Vec<u8>,
+    tbl: &tidb_table::tables::TableCommon,
+) -> Error {
     let table_name = tbl.meta().read().name.original().to_owned();
     if tidb_tablecodec::is_record_key(key) {
         // For a data KV.
         let handle = match tidb_tablecodec::table_key::decode_row_key(key) {
-            Ok(tidb_tablecodec::table_key::RecordHandle::Int(h)) => tidb_table::tables::TableHandle::Int(h),
-            Ok(tidb_tablecodec::table_key::RecordHandle::Common(h)) => tidb_table::tables::TableHandle::Common(h),
+            Ok(tidb_tablecodec::table_key::RecordHandle::Int(h)) => {
+                tidb_table::tables::TableHandle::Int(h)
+            }
+            Ok(tidb_tablecodec::table_key::RecordHandle::Common(h)) => {
+                tidb_table::tables::TableHandle::Common(h)
+            }
             Ok(tidb_tablecodec::table_key::RecordHandle::Partition { .. }) => {
                 return Error::Other("partition handle in a row key".to_owned());
             }
@@ -314,21 +324,28 @@ fn new_err_found_conflict_records(key: &[u8], value: Vec<u8>, tbl: &tidb_table::
             .decode_owned_raw_row_data(session.context(), &handle, &offsets, value)
             .map_err(|error| error.into_mysql_error().to_string())
             .and_then(|row: Vec<tidb_datatype::Datum>| {
-                tidb_datatype::datums_to_string(&row, true, false).map_err(|error| error.to_string())
+                tidb_datatype::datums_to_string(&row, true, false)
+                    .map_err(|error| error.to_string())
             })
             .unwrap_or_else(|error| format!("/* ERROR: {error} */"));
-        return Error::Ingest(tidb_lightning_common::errors::ERR_FOUND_DATA_CONFLICT_RECORDS.fast_gen_by_args(&[
-            table_name.as_str().into(),
-            handle_string(&handle).as_str().into(),
-            row_data.as_str().into(),
-        ]));
+        return Error::Ingest(
+            tidb_lightning_common::errors::ERR_FOUND_DATA_CONFLICT_RECORDS.fast_gen_by_args(&[
+                table_name.as_str().into(),
+                handle_string(&handle).as_str().into(),
+                row_data.as_str().into(),
+            ]),
+        );
     }
     // For an index KV.
     let index_id = match tidb_tablecodec::table_key::decode_index_key_bytes(key) {
         Ok((_, index_id, _)) => index_id,
         Err(error) => return Error::Other(error.to_string()),
     };
-    let Some(index) = tbl.indexes().iter().find(|index| index.read().id == index_id) else {
+    let Some(index) = tbl
+        .indexes()
+        .iter()
+        .find(|index| index.read().id == index_id)
+    else {
         // Go dereferences the missing index; report it instead.
         return Error::Other(format!("index {index_id} of table {table_name} not found"));
     };
@@ -353,32 +370,48 @@ fn new_err_found_index_conflict_records(
                     tidb_log::Field::new("index", tidb_log::Value::Str(index_name.clone())),
                     tidb_log::Field::new("key", tidb_log::Value::Str(hex::encode(key))),
                     tidb_log::Field::new("value", tidb_log::Value::Str(hex::encode(value))),
-                    tidb_log::Field::new("error", tidb_log::Value::Str(error.into_mysql_error().to_string())),
+                    tidb_log::Field::new(
+                        "error",
+                        tidb_log::Value::Str(error.into_mysql_error().to_string()),
+                    ),
                 ],
             );
-            return Error::Ingest(tidb_lightning_common::errors::ERR_FOUND_INDEX_CONFLICT_RECORDS.fast_gen_by_args(&[
-                table_name.as_str().into(),
-                index_name.as_str().into(),
-                String::from_utf8_lossy(key).as_ref().into(),
-                String::from_utf8_lossy(value).as_ref().into(),
-            ]));
+            return Error::Ingest(
+                tidb_lightning_common::errors::ERR_FOUND_INDEX_CONFLICT_RECORDS.fast_gen_by_args(
+                    &[
+                        table_name.as_str().into(),
+                        index_name.as_str().into(),
+                        String::from_utf8_lossy(key).as_ref().into(),
+                        String::from_utf8_lossy(value).as_ref().into(),
+                    ],
+                ),
+            );
         }
     };
     // Go `fmt.Sprintf("%s", []string)`.
-    let value_str =
-        format!("[{}]", values.iter().map(|v| String::from_utf8_lossy(v)).collect::<Vec<_>>().join(" "));
+    let value_str = format!(
+        "[{}]",
+        values
+            .iter()
+            .map(|v| String::from_utf8_lossy(v))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
     // Go `TableKVDecoder.DecodeHandleFromIndex`.
-    let handle = match tidb_tablecodec::decode_index_handle(key, value, index.column_offsets.len()) {
+    let handle = match tidb_tablecodec::decode_index_handle(key, value, index.column_offsets.len())
+    {
         Ok(Some(handle)) => handle,
         Ok(None) => return Error::Other("no handle in index key or value".to_owned()),
         Err(error) => return Error::Other(error.to_string()),
     };
-    Error::Ingest(tidb_lightning_common::errors::ERR_FOUND_INDEX_CONFLICT_RECORDS.fast_gen_by_args(&[
-        table_name.as_str().into(),
-        index_name.as_str().into(),
-        value_str.as_str().into(),
-        handle.to_string().as_str().into(),
-    ]))
+    Error::Ingest(
+        tidb_lightning_common::errors::ERR_FOUND_INDEX_CONFLICT_RECORDS.fast_gen_by_args(&[
+            table_name.as_str().into(),
+            index_name.as_str().into(),
+            value_str.as_str().into(),
+            handle.to_string().as_str().into(),
+        ]),
+    )
 }
 
 #[cfg(test)]
@@ -479,11 +512,18 @@ mod task_tests {
             retrieve_key_and_value_from_err_found_duplicate_keys(&local),
             Some((b"key".to_vec(), b"value".to_vec()))
         );
-        let external = Error::Source(std::sync::Arc::new(tidb_ingestor_simplesst::found_duplicate_keys(b"k", b"v")));
+        let external = Error::Source(std::sync::Arc::new(
+            tidb_ingestor_simplesst::found_duplicate_keys(b"k", b"v"),
+        ));
         assert_eq!(
             retrieve_key_and_value_from_err_found_duplicate_keys(&external),
             Some((b"k".to_vec(), b"v".to_vec()))
         );
-        assert_eq!(retrieve_key_and_value_from_err_found_duplicate_keys(&Error::Other("other error".into())), None);
+        assert_eq!(
+            retrieve_key_and_value_from_err_found_duplicate_keys(&Error::Other(
+                "other error".into()
+            )),
+            None
+        );
     }
 }

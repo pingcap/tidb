@@ -31,28 +31,29 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_ast::CiString;
+use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 use tidb_meta::{key, value};
 use tidb_model::db::DBInfo;
 use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
 use tidb_model::JobVersion;
-use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 use super::{
-    build_bootstrap_table, build_bootstrap_view, encode_error,
-    get_schema_cache_size, schema_cache_size_kv_key, BootstrapEnvironment, BootstrapError,
-    BootstrapLayout, BootstrapSplits, BootstrapWrite, BOOTSTRAP_VIEWS, SYSTEM_DB,
-    SYSTEM_DB_CHARSET, SYSTEM_DB_COLLATION, SYS_DB,
+    build_bootstrap_table, build_bootstrap_view, encode_error, get_schema_cache_size,
+    schema_cache_size_kv_key, BootstrapEnvironment, BootstrapError, BootstrapLayout,
+    BootstrapSplits, BootstrapWrite, BOOTSTRAP_VIEWS, SYSTEM_DB, SYSTEM_DB_CHARSET,
+    SYSTEM_DB_COLLATION, SYS_DB,
 };
-use tidb_infoschema::cluster_catalog::{load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot};
 use tidb_ddl::cluster_ddl::add_index::AddIndexSubmission;
 use tidb_ddl::cluster_ddl::{
     plan_persisted_ddl_job_step, PersistedDdlJobPlan, ResourceGroupUpdate,
 };
 use tidb_ddl_jobsubmit::plan_assign_global_ids;
+use tidb_infoschema::cluster_catalog::{
+    load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot,
+};
 use tidb_metadef::system::SYSTEM_DATABASE_ID;
 use tidb_metadef::{BOOTSTRAP_TABLES, DDL_TABLE_VERSION_TABLES, NEXT_GEN_ONLY_BOOTSTRAP_TABLES};
-
 
 /// The writes a planner has made on top of a snapshot, readable through the
 /// snapshot interface, so one job's planners see the previous job's commit.
@@ -232,67 +233,104 @@ fn run_ddl_job<S: MetaSnapshot>(
         detail,
     };
     let context: tidb_ddl::cluster_ddl::DdlContext = std::sync::Arc::new(bootstrap_context(sql));
-    let tidb_ast::Stmt::Ddl(statement) = parse_statement(sql)? else { return Err(job_error("bootstrap statement is not DDL".to_owned())); };
+    let tidb_ast::Stmt::Ddl(statement) = parse_statement(sql)? else {
+        return Err(job_error("bootstrap statement is not DDL".to_owned()));
+    };
     let start_ts = clock.tick();
     // Go `doDDLWorks`: the same typed executor builders as ordinary SQL.
     let submission = match &*statement {
-        tidb_ast::DdlStmt::CreateDatabase { name, if_not_exists, options } => {
+        tidb_ast::DdlStmt::CreateDatabase {
+            name,
+            if_not_exists,
+            options,
+        } => {
             let (charset, collate) = tidb_ddl::cluster_ddl::database_charset_collation(&options)
                 .map_err(|error| job_error(error.to_string()))?;
             tidb_ddl::cluster_ddl::create_schema::create_schema_with_info(
                 overlay,
-                tidb_ddl::cluster_ddl::create_schema::build_db_info(&name, &charset, &collate, None),
-                if *if_not_exists { tidb_ddl::OnExist::Ignore } else { tidb_ddl::OnExist::Error },
-                context.as_ref(), start_ts, false)
+                tidb_ddl::cluster_ddl::create_schema::build_db_info(
+                    &name, &charset, &collate, None,
+                ),
+                if *if_not_exists {
+                    tidb_ddl::OnExist::Ignore
+                } else {
+                    tidb_ddl::OnExist::Error
+                },
+                context.as_ref(),
+                start_ts,
+                false,
+            )
         }
         tidb_ast::DdlStmt::CreateTable(create) => {
-            let (schema, name) = tidb_ddl::cluster_ddl::split_name(&create.name, SYSTEM_DB, "table")
-                .map_err(|error| job_error(error.to_string()))?;
+            let (schema, name) =
+                tidb_ddl::cluster_ddl::split_name(&create.name, SYSTEM_DB, "table")
+                    .map_err(|error| job_error(error.to_string()))?;
             let build = tidb_ddl::cluster_ddl::CreateTableBuild::new(&create, &schema, &context)
                 .map_err(|error| job_error(error.to_string()))?;
             tidb_ddl::cluster_ddl::create_table::create_table_job(
-                overlay, &schema, &name, create.if_not_exists, &build, context.as_ref(), &|| Ok(0), start_ts, false)
+                overlay,
+                &schema,
+                &name,
+                create.if_not_exists,
+                &build,
+                context.as_ref(),
+                &|| Ok(0),
+                start_ts,
+                false,
+            )
         }
         tidb_ast::DdlStmt::CreateView(create) => {
             let (schema, name) = tidb_ddl::cluster_ddl::split_name(&create.name, SYSTEM_DB, "view")
                 .map_err(|error| job_error(error.to_string()))?;
             tidb_ddl::cluster_ddl::create_object::create_view(
-                overlay, &schema, &name, create.or_replace, view.expect("bootstrap view metadata"),
-                context.as_ref(), &|| Ok(0), start_ts, false)
+                overlay,
+                &schema,
+                &name,
+                create.or_replace,
+                view.expect("bootstrap view metadata"),
+                context.as_ref(),
+                &|| Ok(0),
+                start_ts,
+                false,
+            )
         }
         _ => return Err(job_error("unexpected bootstrap DDL".to_owned())),
-    }.map_err(|error| job_error(error.to_string()))?;
+    }
+    .map_err(|error| job_error(error.to_string()))?;
     let Some(AddIndexSubmission::Job(mut spec, _)) = submission else {
         return Err(job_error("the statement queued no DDL job".to_owned()));
     };
     spec.job.version = JobVersion::V2;
     let row_ids = std::sync::Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default());
-    let sessions = crate::ddl_session_pool::recorded::RecordedDdlSession::new(overlay, row_ids.clone())
-        .map_err(|error| job_error(error.to_string()))?;
+    let sessions =
+        crate::ddl_session_pool::recorded::RecordedDdlSession::new(overlay, row_ids.clone())
+            .map_err(|error| job_error(error.to_string()))?;
     let mut mutations = plan_assign_global_ids(overlay, std::slice::from_mut(&mut spec))
         .map_err(|error| job_error(error.to_string()))?;
-    sessions.insert_jobs(clock.0, std::slice::from_mut(&mut spec))
+    sessions
+        .insert_jobs(clock.0, std::slice::from_mut(&mut spec))
         .map_err(|error| job_error(error.to_string()))?;
-    sessions.append_mutations(&mut mutations).map_err(|error| job_error(error.to_string()))?;
+    sessions
+        .append_mutations(&mut mutations)
+        .map_err(|error| job_error(error.to_string()))?;
     overlay.apply(&mutations);
     let job_id = spec.job.id;
     drop(sessions);
 
     let mut outcome = JobOutcome::default();
     loop {
-        let sessions = crate::ddl_session_pool::recorded::RecordedDdlSession::new(overlay, row_ids.clone())
-            .map_err(|error| job_error(error.to_string()))?;
-        let mut schema_state = sessions.schema_state(job_id, true)
+        let sessions =
+            crate::ddl_session_pool::recorded::RecordedDdlSession::new(overlay, row_ids.clone())
+                .map_err(|error| job_error(error.to_string()))?;
+        let mut schema_state = sessions
+            .schema_state(job_id, true)
             .map_err(|error| job_error(error.to_string()))?;
         schema_state.worker.seq_allocator = clock.seq_allocator();
-        let plan = plan_persisted_ddl_job_step(
-            overlay,
-            job_id,
-            clock.tick(),
-            schema_state,
-            &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
-        )
-        .map_err(|error| job_error(error.to_string()))?;
+        let plan =
+            plan_persisted_ddl_job_step(overlay, job_id, clock.tick(), schema_state, &|| {
+                tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT
+            })
+            .map_err(|error| job_error(error.to_string()))?;
         let PersistedDdlJobPlan::Step(step) = plan else {
             return Err(job_error(
                 "the job needs a worker the bootstrap does not run".to_owned(),
@@ -302,7 +340,9 @@ fn run_ddl_job<S: MetaSnapshot>(
             return Err(job_error(error.to_string()));
         }
         let mut write = step.write;
-        sessions.append_writes(&mut write).map_err(|error| job_error(error.to_string()))?;
+        sessions
+            .append_writes(&mut write)
+            .map_err(|error| job_error(error.to_string()))?;
         // The side effects the owner makes beside the commit have no object
         // in the bootstrap: system tables carry no placement, label rule or
         // affinity group, and the bootstrap's statements create no index.
@@ -395,10 +435,16 @@ pub(crate) fn execute_on<S: tidb_store_driver_txn::transaction::StoreClient>(
     environment: &BootstrapEnvironment,
     layout: BootstrapLayout,
     domain: Option<&tidb_domain_core::domain::Domain>,
-) -> Result<(BootstrapWrite, Option<std::sync::Arc<crate::ddl_session_pool::NodeDdlSessionPool>>), BootstrapError> {
+) -> Result<
+    (
+        BootstrapWrite,
+        Option<std::sync::Arc<crate::ddl_session_pool::NodeDdlSessionPool>>,
+    ),
+    BootstrapError,
+> {
     use std::sync::Arc;
-    use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
     use tidb_domain_core::cluster_transactions::{ClusterTransactions, RealClusterTransactions};
+    use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
     let error = |error: String| BootstrapError::Encode(error);
     let transactions = RealClusterTransactions::new(opener.clone(), timeout);
     let snapshot = || {
@@ -409,38 +455,75 @@ pub(crate) fn execute_on<S: tidb_store_driver_txn::transaction::StoreClient>(
     let (start_ts, mut current) = snapshot()?;
     let mut pool: Option<Arc<crate::ddl_session_pool::NodeDdlSessionPool>> = None;
     let mut started = false;
-    let write = plan_with_executor(&mut current, start_ts, environment, layout, false, true,
+    let write = plan_with_executor(
+        &mut current,
+        start_ts,
+        environment,
+        layout,
+        false,
+        true,
         &mut |overlay, _, last, sql, view| {
             if !started {
                 let mut txn = opener.begin().map_err(|e| error(e.to_string()))?;
-                txn.stage_mutations(overlay.net_mutations()?).map_err(|e| error(e.to_string()))?;
-                txn.commit(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0)
-                    .map_err(|e| error(tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*e).message))?;
+                txn.stage_mutations(overlay.net_mutations()?)
+                    .map_err(|e| error(e.to_string()))?;
+                txn.commit(
+                    &tidb_gocontext::Context::with_timeout(
+                        &tidb_gocontext::Context::background(),
+                        timeout,
+                    )
+                    .0,
+                )
+                .map_err(|e| {
+                    error(
+                        tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*e).message,
+                    )
+                })?;
                 overlay.writes.clear();
                 if domain.is_none() {
-                    pool = Some(crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(opener.clone(), timeout)
-                        .map_err(error)?);
+                    pool = Some(
+                        crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(
+                            opener.clone(),
+                            timeout,
+                        )
+                        .map_err(error)?,
+                    );
                 }
                 started = true;
             }
             let statement = parse_statement(sql)?;
             let context = std::sync::Arc::new(bootstrap_context(sql));
             match domain {
-                Some(domain) => crate::ddl_session_pool::execute_bootstrap_ddl(domain, &statement, view, context),
-                None => pool.as_ref().expect("the bootstrap pool started").execute_bootstrap(&statement, view, context),
+                Some(domain) => crate::ddl_session_pool::execute_bootstrap_ddl(
+                    domain, &statement, view, context,
+                ),
+                None => pool
+                    .as_ref()
+                    .expect("the bootstrap pool started")
+                    .execute_bootstrap(&statement, view, context),
             }
-                .map_err(|detail| BootstrapError::Job {
-                    statement: sql.lines().next().unwrap_or(sql).trim().to_owned(), detail,
-                })?;
+            .map_err(|detail| BootstrapError::Job {
+                statement: sql.lines().next().unwrap_or(sql).trim().to_owned(),
+                detail,
+            })?;
             *overlay.base = snapshot()?.1;
-            let version = overlay.get(&key::schema_version_kv_key())?
-                .as_deref().map(value::parse_int_value).transpose()
-                .map_err(|e| error(e.to_string()))?.unwrap_or_default();
-            last.diff = overlay.get(&key::schema_diff_kv_key(version))?
-                .as_deref().map(value::get_schema_diff).transpose()
-                .map_err(|e| error(e.to_string()))?.flatten();
+            let version = overlay
+                .get(&key::schema_version_kv_key())?
+                .as_deref()
+                .map(value::parse_int_value)
+                .transpose()
+                .map_err(|e| error(e.to_string()))?
+                .unwrap_or_default();
+            last.diff = overlay
+                .get(&key::schema_diff_kv_key(version))?
+                .as_deref()
+                .map(value::get_schema_diff)
+                .transpose()
+                .map_err(|e| error(e.to_string()))?
+                .flatten();
             Ok(())
-        })?;
+        },
+    )?;
     Ok((write, pool))
 }
 
@@ -487,7 +570,15 @@ fn plan_with<S: MetaSnapshot>(
     layout: BootstrapLayout,
     withhold_created_tables: bool,
 ) -> Result<BootstrapWrite, BootstrapError> {
-    plan_with_executor(snapshot, start_ts, environment, layout, withhold_created_tables, false, &mut run)
+    plan_with_executor(
+        snapshot,
+        start_ts,
+        environment,
+        layout,
+        withhold_created_tables,
+        false,
+        &mut run,
+    )
 }
 
 /// Go `doDDLWorks`: the ordered statements shared by bootstrap publication
@@ -499,12 +590,20 @@ fn plan_with_executor<S: MetaSnapshot>(
     layout: BootstrapLayout,
     withhold_created_tables: bool,
     resume: bool,
-    run: &mut impl FnMut(&mut Overlay<'_, S>, &mut Clock, &mut JobOutcome, &str, Option<&TableInfo>) -> Result<(), BootstrapError>,
+    run: &mut impl FnMut(
+        &mut Overlay<'_, S>,
+        &mut Clock,
+        &mut JobOutcome,
+        &str,
+        Option<&TableInfo>,
+    ) -> Result<(), BootstrapError>,
 ) -> Result<BootstrapWrite, BootstrapError> {
     let classic = layout == BootstrapLayout::Classic;
     let existing_database = if resume {
         let catalog = load_info_schema(snapshot)?;
-        catalog.schema_by_name(SYSTEM_DB).map(|database| database.read().id)
+        catalog
+            .schema_by_name(SYSTEM_DB)
+            .map(|database| database.read().id)
     } else {
         refuse_if_present(snapshot)?;
         None
@@ -606,26 +705,14 @@ fn plan_with_executor<S: MetaSnapshot>(
         // `systemDatabases`: `mysql` exists, so its `IF NOT EXISTS` queues no
         // job; `sys` does. Then one `CREATE TABLE` per `mysql.*` table.
         let create_sys = format!("CREATE DATABASE IF NOT EXISTS `{SYS_DB}`");
-        run(
-            &mut overlay,
-            &mut clock,
-            &mut last,
-            &create_sys,
-            None,
-        )?;
+        run(&mut overlay, &mut clock, &mut last, &create_sys, None)?;
         // Go classic `doDDLWorks`: every `versionedBootstrapSchemas` group
         // but the `nextGenOnly` ones.
         for table in BOOTSTRAP_TABLES
             .iter()
             .filter(|table| !NEXT_GEN_ONLY_BOOTSTRAP_TABLES.contains(&table.name))
         {
-            run(
-                &mut overlay,
-                &mut clock,
-                &mut last,
-                table.create_sql,
-                None,
-            )?;
+            run(&mut overlay, &mut clock, &mut last, table.create_sql, None)?;
             table_names.push(table.name);
         }
     }
@@ -642,13 +729,7 @@ fn plan_with_executor<S: MetaSnapshot>(
         )?;
     }
     let create_test = "CREATE DATABASE IF NOT EXISTS test";
-    run(
-        &mut overlay,
-        &mut clock,
-        &mut last,
-        create_test,
-        None,
-    )?;
+    run(&mut overlay, &mut clock, &mut last, create_test, None)?;
     let diff = last
         .diff
         .ok_or_else(|| BootstrapError::Encode("the bootstrap published no schema".to_owned()))?;
@@ -767,8 +848,9 @@ mod tests {
         .unwrap();
         // A history row carries the process-wide history sequence number, which
         // the second plan continues from: compare those rows by count only.
-        let history_prefix =
-            tidb_tablecodec::table_key::gen_table_prefix(tidb_metadef::system::TI_DBDDLHISTORY_TABLE_ID);
+        let history_prefix = tidb_tablecodec::table_key::gen_table_prefix(
+            tidb_metadef::system::TI_DBDDLHISTORY_TABLE_ID,
+        );
         let is_history = |raw_key: &[u8]| {
             raw_key.starts_with(&history_prefix)
                 || tidb_tablecodec::table_key::decode_meta_key(raw_key)

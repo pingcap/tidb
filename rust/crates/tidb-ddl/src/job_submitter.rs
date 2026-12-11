@@ -55,7 +55,9 @@ impl JobWrapper {
                 Ok(()) => Ok(JobSubmitResult {
                     job_id: self.spec.job.id,
                     action: self.spec.job.type_,
-                    merged_table_id: merged.then(|| merged_table_id(&self.spec, position)).flatten(),
+                    merged_table_id: merged
+                        .then(|| merged_table_id(&self.spec, position))
+                        .flatten(),
                 }),
                 Err(error) => Err(error.clone()),
             };
@@ -140,10 +142,12 @@ impl JobSubmitter {
                 spec,
                 result_ch: vec![result_ch],
             })
-            .map_err(|_| ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned()))?;
-        result
-            .recv()
-            .map_err(|_| ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned()))?
+            .map_err(|_| {
+                ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned())
+            })?;
+        result.recv().map_err(|_| {
+            ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned())
+        })?
     }
 }
 
@@ -162,7 +166,10 @@ pub(crate) fn submit_job_without_waiting(
 ) -> Result<(i64, Arc<crate::real_tikv_ddl::JobDoneCh>), ClusterDdlError> {
     let stopped = || ClusterDdlError::NotCommitted("the DDL job submitter is stopped".to_owned());
     let ctx_err = |ctx: &tidb_gocontext::Context| {
-        ClusterDdlError::NotCommitted(ctx.err().map_or_else(|| "context canceled".to_owned(), |error| error.to_string()))
+        ClusterDdlError::NotCommitted(
+            ctx.err()
+                .map_or_else(|| "context canceled".to_owned(), |error| error.to_string()),
+        )
     };
     // Buffered, so the submitter never blocks on a caller that left.
     let (result_ch, result) = crossbeam_channel::bounded(1);
@@ -214,7 +221,10 @@ fn submit_loop<S: StoreClient>(
 ) {
     let mut ch = LimitJobCh(receiver);
     while let Ok(job_w) = ch.0.recv() {
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", &mut ch);
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh",
+            &mut ch,
+        );
         let job_len = ch.len();
         let mut job_ws = Vec::with_capacity(job_len + 1);
         job_ws.push(job_w);
@@ -224,7 +234,14 @@ fn submit_loop<S: StoreClient>(
                 Err(_) => break,
             }
         }
-        add_batch_ddl_jobs(job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
+        add_batch_ddl_jobs(
+            job_ws,
+            opener,
+            sess_pool,
+            timeout,
+            ddl_job_done_ch_map,
+            server_state,
+        );
     }
 }
 
@@ -242,8 +259,22 @@ fn add_batch_ddl_jobs<S: StoreClient>(
     // DDL.
     let (recalc_job_ws, other_job_ws) = split_storage_class_interval_recalc_jobs(job_ws);
     if !recalc_job_ws.is_empty() && !other_job_ws.is_empty() {
-        add_batch_ddl_jobs(other_job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
-        add_batch_ddl_jobs(recalc_job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
+        add_batch_ddl_jobs(
+            other_job_ws,
+            opener,
+            sess_pool,
+            timeout,
+            ddl_job_done_ch_map,
+            server_state,
+        );
+        add_batch_ddl_jobs(
+            recalc_job_ws,
+            opener,
+            sess_pool,
+            timeout,
+            ddl_job_done_ch_map,
+            server_state,
+        );
         return;
     }
     if !recalc_job_ws.is_empty() {
@@ -261,14 +292,18 @@ fn add_batch_ddl_jobs<S: StoreClient>(
         return;
     }
     job_ws = other_job_ws;
-    let fast_create = tidb_vardef::ENABLE_FAST_CREATE_TABLE.load(std::sync::atomic::Ordering::SeqCst);
+    let fast_create =
+        tidb_vardef::ENABLE_FAST_CREATE_TABLE.load(std::sync::atomic::Ordering::SeqCst);
     if fast_create {
         match merge_create_table_jobs(job_ws) {
             Ok(merged) => job_ws = merged,
             Err((error, unmerged)) => {
                 tidb_ddl_logutil::ddl_logger().warn(
                     "failed to merge create table jobs",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(format!("{error:?}")))],
+                    &[tidb_log::Field::new(
+                        "error",
+                        tidb_log::Value::Str(format!("{error:?}")),
+                    )],
                 );
                 job_ws = unmerged;
             }
@@ -285,10 +320,7 @@ fn insert_ddl_jobs<S: StoreClient>(
     timeout: Duration,
     ddl_job_done_ch_map: &DdlJobDoneChMap,
 ) {
-    let mut specs: Vec<JobSpec> = job_ws
-        .iter_mut()
-        .map(|job_w| job_w.spec.clone())
-        .collect();
+    let mut specs: Vec<JobSpec> = job_ws.iter_mut().map(|job_w| job_w.spec.clone()).collect();
     let result = crate::real_tikv_ddl::gen_gid_and_insert_jobs_with_retry(
         Arc::clone(opener),
         sess_pool,
@@ -313,11 +345,16 @@ fn admit_recalc_jobs<S: StoreClient>(
 ) -> Result<(), ClusterDdlError> {
     use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
     use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
-    let preparation =
-        SessionTransaction::begin(Arc::clone(opener), timeout, crate::real_tikv_ddl::ddl_transaction_options())?;
+    let preparation = SessionTransaction::begin(
+        Arc::clone(opener),
+        timeout,
+        crate::real_tikv_ddl::ddl_transaction_options(),
+    )?;
     let admitted = (|| {
         let mut snapshot = SnapshotMetaSnapshot::new(
-            preparation.snapshot().map_err(|error| ClusterDdlError::NotCommitted(error.to_string()))?,
+            preparation
+                .snapshot()
+                .map_err(|error| ClusterDdlError::NotCommitted(error.to_string()))?,
         );
         let mut specs: Vec<JobSpec> = job_ws.iter().map(|job_w| job_w.spec.clone()).collect();
         tidb_ddl_jobsubmit::prepare_submit_batch(
@@ -336,10 +373,12 @@ fn admit_recalc_jobs<S: StoreClient>(
 }
 
 /// Go `splitStorageClassIntervalRecalcJobs`.
-fn split_storage_class_interval_recalc_jobs(job_ws: Vec<JobWrapper>) -> (Vec<JobWrapper>, Vec<JobWrapper>) {
-    job_ws
-        .into_iter()
-        .partition(|job_w| job_w.spec.job.type_ == ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL)
+fn split_storage_class_interval_recalc_jobs(
+    job_ws: Vec<JobWrapper>,
+) -> (Vec<JobWrapper>, Vec<JobWrapper>) {
+    job_ws.into_iter().partition(|job_w| {
+        job_w.spec.job.type_ == ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL
+    })
 }
 
 /// Go `mergeCreateTableJobs`: the CREATE TABLE jobs of one schema, without
@@ -401,7 +440,10 @@ fn merge_create_table_jobs(
                         &[
                             tidb_log::Field::new("schema", tidb_log::Value::Str(schema.clone())),
                             tidb_log::Field::new("total", tidb_log::Value::I64(total as i64)),
-                            tidb_log::Field::new("batch_size", tidb_log::Value::I64(batch_size as i64)),
+                            tidb_log::Field::new(
+                                "batch_size",
+                                tidb_log::Value::I64(batch_size as i64),
+                            ),
                         ],
                     );
                     res_job_ws.push(merged);
@@ -450,7 +492,10 @@ fn build_query_string_from_jobs(jobs: &[JobWrapper]) -> String {
 fn merge_create_table_jobs_of_same_schema(
     mut job_ws: Vec<JobWrapper>,
 ) -> Result<JobWrapper, (ClusterDdlError, Vec<JobWrapper>)> {
-    let Some(mut combined_job) = job_ws.first_mut().and_then(|first| first.spec.job.deep_clone()) else {
+    let Some(mut combined_job) = job_ws
+        .first_mut()
+        .and_then(|first| first.spec.job.deep_clone())
+    else {
         return Err((
             ClusterDdlError::NotCommitted("expect non-empty jobs".to_owned()),
             job_ws,
@@ -463,7 +508,9 @@ fn merge_create_table_jobs_of_same_schema(
     for job in &job_ws {
         let JobArgsValue::CreateTable(Some(args)) = &job.spec.args else {
             return Err((
-                ClusterDdlError::NotCommitted("a CREATE TABLE job without its arguments".to_owned()),
+                ClusterDdlError::NotCommitted(
+                    "a CREATE TABLE job without its arguments".to_owned(),
+                ),
                 job_ws,
             ));
         };
@@ -515,7 +562,15 @@ mod tests {
     use super::*;
     use tidb_model::{CreateTableArgs, Job, TableInfo};
 
-    fn create_table(schema: &str, table: &str, query: &str, foreign_key: bool) -> (JobWrapper, crossbeam_channel::Receiver<Result<JobSubmitResult, ClusterDdlError>>) {
+    fn create_table(
+        schema: &str,
+        table: &str,
+        query: &str,
+        foreign_key: bool,
+    ) -> (
+        JobWrapper,
+        crossbeam_channel::Receiver<Result<JobSubmitResult, ClusterDdlError>>,
+    ) {
         let mut info = TableInfo {
             name: tidb_ast::CiString::new(table),
             ..TableInfo::default()
@@ -575,18 +630,33 @@ mod tests {
             job_ws.push(job_w);
             results.push(result);
         }
-        let (mut allocated, _allocated_result) = create_table("db", "t4", "create table t4(a int)", false);
+        let (mut allocated, _allocated_result) =
+            create_table("db", "t4", "create table t4(a int)", false);
         allocated.spec.id_allocated = true;
         job_ws.push(allocated);
-        let merged = merge_create_table_jobs(job_ws).map_err(|(error, _)| error).unwrap();
+        let merged = merge_create_table_jobs(job_ws)
+            .map_err(|(error, _)| error)
+            .unwrap();
         let mut summary = summary(&merged);
         summary.sort();
         assert_eq!(
             summary,
             [
-                ("create table".to_owned(), "create table fk(a int)".to_owned(), 1),
-                ("create table".to_owned(), "create table t3(a int)".to_owned(), 1),
-                ("create table".to_owned(), "create table t4(a int)".to_owned(), 1),
+                (
+                    "create table".to_owned(),
+                    "create table fk(a int)".to_owned(),
+                    1
+                ),
+                (
+                    "create table".to_owned(),
+                    "create table t3(a int)".to_owned(),
+                    1
+                ),
+                (
+                    "create table".to_owned(),
+                    "create table t4(a int)".to_owned(),
+                    1
+                ),
                 (
                     "create tables".to_owned(),
                     "create table t1(a int); create table t2(a int);".to_owned(),
@@ -607,11 +677,17 @@ mod tests {
                 .iter()
                 .map(|info| (info.database.to_string(), info.table.to_string()))
                 .collect::<Vec<_>>(),
-            [("db".to_owned(), "t1".to_owned()), ("db".to_owned(), "t2".to_owned())]
+            [
+                ("db".to_owned(), "t1".to_owned()),
+                ("db".to_owned(), "t2".to_owned())
+            ]
         );
     }
 
-    fn merged_groups<K: Ord>(merged: &[JobWrapper], key: impl Fn(&Job) -> K) -> std::collections::BTreeMap<K, Vec<String>> {
+    fn merged_groups<K: Ord>(
+        merged: &[JobWrapper],
+        key: impl Fn(&Job) -> K,
+    ) -> std::collections::BTreeMap<K, Vec<String>> {
         let mut groups = std::collections::BTreeMap::<K, Vec<String>>::new();
         for job_w in merged {
             let names: Vec<String> = match &job_w.spec.args {
@@ -620,16 +696,36 @@ mod tests {
                     .tables
                     .get()
                     .iter_deref()
-                    .map(|arg| arg.read().table_info.get().unwrap().read().name.lowercase().to_owned())
+                    .map(|arg| {
+                        arg.read()
+                            .table_info
+                            .get()
+                            .unwrap()
+                            .read()
+                            .name
+                            .lowercase()
+                            .to_owned()
+                    })
                     .collect(),
                 JobArgsValue::CreateTable(Some(args)) => {
-                    vec![args.read().table_info.get().unwrap().read().name.lowercase().to_owned()]
+                    vec![args
+                        .read()
+                        .table_info
+                        .get()
+                        .unwrap()
+                        .read()
+                        .name
+                        .lowercase()
+                        .to_owned()]
                 }
                 _ => unreachable!(),
             };
             let mut names = names;
             names.sort();
-            groups.entry(key(&job_w.spec.job)).or_default().extend(names);
+            groups
+                .entry(key(&job_w.spec.job))
+                .or_default()
+                .extend(names);
         }
         groups
     }
@@ -642,17 +738,22 @@ mod tests {
         for (i, mode) in ["", "0", "3", "3"].into_iter().enumerate() {
             let (mut job_w, _) = create_table("db", &format!("t{i}"), "create table", false);
             if !mode.is_empty() {
-                job_w.spec.job.session_vars = Some(GoShared::new(std::collections::BTreeMap::from([(
-                    "default_week_format".to_owned(),
-                    mode.into(),
-                )])));
+                job_w.spec.job.session_vars =
+                    Some(GoShared::new(std::collections::BTreeMap::from([(
+                        "default_week_format".to_owned(),
+                        mode.into(),
+                    )])));
             }
             job_ws.push(job_w);
         }
-        let merged = merge_create_table_jobs(job_ws).map_err(|(error, _)| error).unwrap();
+        let merged = merge_create_table_jobs(job_ws)
+            .map_err(|(error, _)| error)
+            .unwrap();
         assert_eq!(merged.len(), 3);
         let groups = merged_groups(&merged, |job| {
-            job.get_system_var("default_week_format").map(|mode| mode.to_string()).unwrap_or_default()
+            job.get_system_var("default_week_format")
+                .map(|mode| mode.to_string())
+                .unwrap_or_default()
         });
         assert_eq!(groups[""], ["t0"]);
         assert_eq!(groups["0"], ["t1"]);
@@ -669,7 +770,9 @@ mod tests {
             job_w.spec.job.check_schema_read_only = check;
             job_ws.push(job_w);
         }
-        let merged = merge_create_table_jobs(job_ws).map_err(|(error, _)| error).unwrap();
+        let merged = merge_create_table_jobs(job_ws)
+            .map_err(|(error, _)| error)
+            .unwrap();
         assert_eq!(merged.len(), 2);
         for job_w in &merged {
             let want = if job_w.spec.job.check_schema_read_only {
@@ -693,7 +796,10 @@ mod tests {
         let Err((error, unmerged)) = merge_create_table_jobs(vec![first, second]) else {
             panic!("the merge is refused");
         };
-        assert!(format!("{error:?}").contains("can not batch create tables with same name"), "{error:?}");
+        assert!(
+            format!("{error:?}").contains("can not batch create tables with same name"),
+            "{error:?}"
+        );
         assert_eq!(summary(&unmerged).len(), 2);
     }
 
@@ -703,7 +809,9 @@ mod tests {
     fn a_merged_job_answers_each_submission_with_its_table() {
         let (first, first_result) = create_table("db", "t1", "create table t1(a int)", false);
         let (second, second_result) = create_table("db", "t2", "create table t2(a int)", false);
-        let mut merged = merge_create_table_jobs(vec![first, second]).map_err(|(error, _)| error).unwrap();
+        let mut merged = merge_create_table_jobs(vec![first, second])
+            .map_err(|(error, _)| error)
+            .unwrap();
         let batch = merged.pop().unwrap();
         let JobArgsValue::BatchCreateTable(Some(args)) = &batch.spec.args else {
             panic!("a CREATE TABLES job");
@@ -742,15 +850,29 @@ mod tests {
         let (limit_job_ch, receiver) = crossbeam_channel::bounded(1);
         let submitter = JobSubmitter { limit_job_ch };
         let done_map = Arc::new(DdlJobDoneChMap::default());
-        let (executor_ctx, _cancel_executor) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
-        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let (executor_ctx, _cancel_executor) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        let (ctx, cancel) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let submitted = std::thread::spawn({
             let done_map = Arc::clone(&done_map);
-            move || submit_job_without_waiting(&submitter, &ctx, &executor_ctx, &done_map, recalc_spec(0)).err()
+            move || {
+                submit_job_without_waiting(
+                    &submitter,
+                    &ctx,
+                    &executor_ctx,
+                    &done_map,
+                    recalc_spec(0),
+                )
+                .err()
+            }
         });
         let job_w = receiver.recv().unwrap();
         cancel.cancel();
-        assert!(submitted.join().unwrap().is_some(), "the cancelled caller gets an error");
+        assert!(
+            submitted.join().unwrap().is_some(),
+            "the cancelled caller gets an error"
+        );
         // The submitter writes the job and registers its done signal afterwards.
         let _keep = done_map.register_job_done_channels(&[recalc_spec(1)]);
         job_w.result_ch[0]
@@ -762,7 +884,10 @@ mod tests {
             .unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while done_map.load(1).is_some() {
-            assert!(std::time::Instant::now() < deadline, "the late acknowledgement removes the done signal");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the late acknowledgement removes the done signal"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -774,11 +899,21 @@ mod tests {
     fn storage_class_interval_recalc_jobs_split_from_user_ddl() {
         let (create, _create_result) = create_table("db", "t1", "create table t1(a int)", false);
         let (recalc_ch, _recalc_result) = crossbeam_channel::bounded(1);
-        let recalc = JobWrapper { spec: recalc_spec(0), result_ch: vec![recalc_ch] };
-        let (recalc_jobs, other_jobs) = split_storage_class_interval_recalc_jobs(vec![recalc, create]);
+        let recalc = JobWrapper {
+            spec: recalc_spec(0),
+            result_ch: vec![recalc_ch],
+        };
+        let (recalc_jobs, other_jobs) =
+            split_storage_class_interval_recalc_jobs(vec![recalc, create]);
         assert_eq!(recalc_jobs.len(), 1);
-        assert_eq!(recalc_jobs[0].spec.job.type_, ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL);
+        assert_eq!(
+            recalc_jobs[0].spec.job.type_,
+            ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL
+        );
         assert_eq!(other_jobs.len(), 1);
-        assert_eq!(other_jobs[0].spec.job.type_, ActionType::ACTION_CREATE_TABLE);
+        assert_eq!(
+            other_jobs[0].spec.job.type_,
+            ActionType::ACTION_CREATE_TABLE
+        );
     }
 }

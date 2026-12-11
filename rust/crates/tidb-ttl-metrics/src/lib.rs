@@ -69,7 +69,8 @@ fn query_duration(sql_type: &str, result: &str) -> Histogram {
 }
 
 fn processed_rows(sql_type: &str, result: &str) -> GenericCounter<AtomicF64> {
-    TIDB_SERVER_TTL_PROCESSED_EXPIRED_ROWS.with(&labels(&[("sql_type", sql_type), ("result", result)]))
+    TIDB_SERVER_TTL_PROCESSED_EXPIRED_ROWS
+        .with(&labels(&[("sql_type", sql_type), ("result", result)]))
 }
 
 /// Go `SelectSuccessDuration`.
@@ -121,15 +122,39 @@ const HOUR: Duration = Duration::from_secs(3600);
 /// Go `WaterMarkScheduleDelayNames` (its "one week" entry carries Go's
 /// 72-hour delay).
 pub const WATER_MARK_SCHEDULE_DELAY_NAMES: [WaterMarkScheduleDelayName; 8] = [
-    WaterMarkScheduleDelayName { name: "01 hour", delay: HOUR },
-    WaterMarkScheduleDelayName { name: "02 hour", delay: HOUR },
-    WaterMarkScheduleDelayName { name: "06 hour", delay: Duration::from_secs(6 * 3600) },
-    WaterMarkScheduleDelayName { name: "12 hour", delay: Duration::from_secs(12 * 3600) },
-    WaterMarkScheduleDelayName { name: "24 hour", delay: Duration::from_secs(24 * 3600) },
-    WaterMarkScheduleDelayName { name: "72 hour", delay: Duration::from_secs(72 * 3600) },
-    WaterMarkScheduleDelayName { name: "one week", delay: Duration::from_secs(72 * 3600) },
+    WaterMarkScheduleDelayName {
+        name: "01 hour",
+        delay: HOUR,
+    },
+    WaterMarkScheduleDelayName {
+        name: "02 hour",
+        delay: HOUR,
+    },
+    WaterMarkScheduleDelayName {
+        name: "06 hour",
+        delay: Duration::from_secs(6 * 3600),
+    },
+    WaterMarkScheduleDelayName {
+        name: "12 hour",
+        delay: Duration::from_secs(12 * 3600),
+    },
+    WaterMarkScheduleDelayName {
+        name: "24 hour",
+        delay: Duration::from_secs(24 * 3600),
+    },
+    WaterMarkScheduleDelayName {
+        name: "72 hour",
+        delay: Duration::from_secs(72 * 3600),
+    },
+    WaterMarkScheduleDelayName {
+        name: "one week",
+        delay: Duration::from_secs(72 * 3600),
+    },
     // Go `math.MaxInt64` nanoseconds.
-    WaterMarkScheduleDelayName { name: "others", delay: Duration::from_nanos(i64::MAX as u64) },
+    WaterMarkScheduleDelayName {
+        name: "others",
+        delay: Duration::from_nanos(i64::MAX as u64),
+    },
 ];
 
 const WORKER_PHASES: [&str; 9] = [
@@ -151,7 +176,8 @@ fn init_worker_phases(worker_type: &str) -> HashMap<&'static str, GenericCounter
         .map(|phase| {
             (
                 *phase,
-                TIDB_SERVER_TTL_PHASE_TIME.with(&labels(&[("type", worker_type), ("phase", phase)])),
+                TIDB_SERVER_TTL_PHASE_TIME
+                    .with(&labels(&[("type", worker_type), ("phase", phase)])),
             )
         })
         .collect()
@@ -175,20 +201,26 @@ pub struct PhaseTracer {
 
 /// Go `NewScanWorkerPhaseTracer`.
 pub fn new_scan_worker_phase_tracer() -> PhaseTracer {
-    new_phase_tracer(Box::new(Instant::now), Box::new(|status, duration| {
-        if let Some(counter) = SCAN_WORKER_PHASES.get(status) {
-            counter.inc_by(duration.as_secs_f64());
-        }
-    }))
+    new_phase_tracer(
+        Box::new(Instant::now),
+        Box::new(|status, duration| {
+            if let Some(counter) = SCAN_WORKER_PHASES.get(status) {
+                counter.inc_by(duration.as_secs_f64());
+            }
+        }),
+    )
 }
 
 /// Go `NewDeleteWorkerPhaseTracer`.
 pub fn new_delete_worker_phase_tracer() -> PhaseTracer {
-    new_phase_tracer(Box::new(Instant::now), Box::new(|status, duration| {
-        if let Some(counter) = DELETE_WORKER_PHASES.get(status) {
-            counter.inc_by(duration.as_secs_f64());
-        }
-    }))
+    new_phase_tracer(
+        Box::new(Instant::now),
+        Box::new(|status, duration| {
+            if let Some(counter) = DELETE_WORKER_PHASES.get(status) {
+                counter.inc_by(duration.as_secs_f64());
+            }
+        }),
+    )
 }
 
 /// Go `newPhaseTracer`.
@@ -215,7 +247,12 @@ impl PhaseTracerExt for Option<&PhaseTracer> {
     fn phase(&self) -> String {
         match self {
             None => String::new(),
-            Some(tracer) => tracer.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0.clone(),
+            Some(tracer) => tracer
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0
+                .clone(),
         }
     }
 
@@ -224,7 +261,10 @@ impl PhaseTracerExt for Option<&PhaseTracer> {
             return;
         };
         let now = (tracer.get_time)();
-        let mut state = tracer.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut state = tracer
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !state.0.is_empty() {
             (tracer.record_duration)(&state.0, now.saturating_duration_since(state.1));
         }
@@ -299,7 +339,9 @@ mod tests {
             },
             {
                 let records = Arc::clone(&records);
-                Box::new(move |phase, duration| records.lock().unwrap().push((phase.to_owned(), duration)))
+                Box::new(move |phase, duration| {
+                    records.lock().unwrap().push((phase.to_owned(), duration))
+                })
             },
         );
         let tracer = Some(&tracer);
@@ -313,16 +355,25 @@ mod tests {
 
         advance(5);
         tracer.enter_phase("p2");
-        assert_eq!(*records.lock().unwrap(), vec![("p1".to_owned(), Duration::from_secs(5))]);
+        assert_eq!(
+            *records.lock().unwrap(),
+            vec![("p1".to_owned(), Duration::from_secs(5))]
+        );
 
         advance(10);
         tracer.enter_phase("p2");
-        assert_eq!(records.lock().unwrap().last(), Some(&("p2".to_owned(), Duration::from_secs(10))));
+        assert_eq!(
+            records.lock().unwrap().last(),
+            Some(&("p2".to_owned(), Duration::from_secs(10)))
+        );
 
         advance(3);
         tracer.end_phase();
         assert_eq!(tracer.phase(), "");
-        assert_eq!(records.lock().unwrap().last(), Some(&("p2".to_owned(), Duration::from_secs(3))));
+        assert_eq!(
+            records.lock().unwrap().last(),
+            Some(&("p2".to_owned(), Duration::from_secs(3)))
+        );
 
         advance(9);
         tracer.enter_phase("p3");
@@ -336,9 +387,18 @@ mod tests {
     /// Go `getWaterMarkScheduleDelayName`'s first-fit bucket order.
     #[test]
     fn delay_names_take_the_first_bucket_that_fits() {
-        assert_eq!(get_water_mark_schedule_delay_name(Duration::ZERO), "01 hour");
+        assert_eq!(
+            get_water_mark_schedule_delay_name(Duration::ZERO),
+            "01 hour"
+        );
         assert_eq!(get_water_mark_schedule_delay_name(HOUR), "01 hour");
-        assert_eq!(get_water_mark_schedule_delay_name(HOUR + Duration::from_secs(1)), "06 hour");
-        assert_eq!(get_water_mark_schedule_delay_name(Duration::from_secs(73 * 3600)), "others");
+        assert_eq!(
+            get_water_mark_schedule_delay_name(HOUR + Duration::from_secs(1)),
+            "06 hour"
+        );
+        assert_eq!(
+            get_water_mark_schedule_delay_name(Duration::from_secs(73 * 3600)),
+            "others"
+        );
     }
 }

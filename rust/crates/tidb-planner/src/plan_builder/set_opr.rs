@@ -80,8 +80,10 @@
 //!   half names its own uses.
 
 use tidb_ast::{SetOp, SetOprStmt, SetOprTerm, SetOprTermBody};
-use tidb_datatype::{agg_field_type, FieldName, FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH};
 use tidb_charset::Charset;
+use tidb_datatype::{
+    agg_field_type, FieldName, FieldType, FieldTypeCode, FieldTypeFlags, UNSPECIFIED_LENGTH,
+};
 use tidb_expr::collation_derive::check_and_derive_collation_from_exprs;
 use tidb_expr::column::Column;
 use tidb_expr::expr_collation::Coercibility;
@@ -92,15 +94,15 @@ use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 
 use tidb_planner_core_base::LogicalJoinType;
+use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::join::LogicalJoin;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
-use tidb_planner_core_rule::flags;
 use tidb_planner_core_operator_logicalop::union_all::LogicalUnionAll;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
-use tidb_planner_core_base::PlanError;
+use tidb_planner_core_rule::flags;
 
-use tidb_infoschema::table_source::TableSource;
 use super::{snapshot_schema_and_names, PlanBuilder};
+use tidb_infoschema::table_source::TableSource;
 
 /// Go `mysql.MaxIntWidth` (`parser/mysql/type.go`).
 const MAX_INT_WIDTH: i64 = 20;
@@ -130,7 +132,11 @@ pub fn union_join_field_type(a: &FieldType, b: &FieldType) -> FieldType {
     // A pure NULL branch does not change the value type, but makes the union
     // nullable. Do not rely on branch CASTs mutating the shared result type.
     if a.code() == FieldTypeCode::Null || b.code() == FieldTypeCode::Null {
-        let mut result = if a.code() == FieldTypeCode::Null { b.clone() } else { a.clone() };
+        let mut result = if a.code() == FieldTypeCode::Null {
+            b.clone()
+        } else {
+            a.clone()
+        };
         result.del_flag(FieldTypeFlags::NOT_NULL);
         return result;
     }
@@ -208,8 +214,7 @@ fn divide_union_select_plans(
 /// Go `plannererrors.ErrWrongNumberOfColumnsInSelect` (MySQL 1222).
 fn wrong_number_of_columns() -> PlanError {
     PlanError::from(
-        tidb_plannererrors::ERR_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
-            .gen_with_stack_by_args(&[]),
+        tidb_plannererrors::ERR_WRONG_NUMBER_OF_COLUMNS_IN_SELECT.gen_with_stack_by_args(&[]),
     )
 }
 

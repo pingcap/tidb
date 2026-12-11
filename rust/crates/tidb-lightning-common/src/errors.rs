@@ -9,7 +9,10 @@ fn normalize(message: &str, rfc_code: &str) -> TerrorError {
 
 /// Go `ErrEncodeKV`.
 pub static ERR_ENCODE_KV: LazyLock<TerrorError> = LazyLock::new(|| {
-    normalize("encode kv error in file %s at offset %d", "Lightning:Restore:ErrEncodeKV")
+    normalize(
+        "encode kv error in file %s at offset %d",
+        "Lightning:Restore:ErrEncodeKV",
+    )
 });
 
 /// Go `ErrCastValue`. Go marks the received value (argument 2) for log
@@ -32,7 +35,10 @@ pub static ERR_CHECKSUM_MISMATCH: LazyLock<TerrorError> = LazyLock::new(|| {
 /// Go `ErrFoundDuplicateKeys`. The arguments are byte strings formatted
 /// with `%x`, so callers pass the hex text to `generate`.
 pub static ERR_FOUND_DUPLICATE_KEYS: LazyLock<TerrorError> = LazyLock::new(|| {
-    normalize("found duplicate key '%x', value '%x'", "Lightning:Restore:ErrFoundDuplicateKey")
+    normalize(
+        "found duplicate key '%x', value '%x'",
+        "Lightning:Restore:ErrFoundDuplicateKey",
+    )
 });
 
 /// Go `ErrFoundDataConflictRecords`.

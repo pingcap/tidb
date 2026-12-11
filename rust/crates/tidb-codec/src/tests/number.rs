@@ -17,8 +17,14 @@ use std::cmp::Ordering;
 
 #[test]
 fn go_varint_distinguishes_truncation_from_overflow() {
-    assert_eq!(decode_uvarint(&[0x80; 10]), Err(CodecError::InsufficientBytes));
-    assert_eq!(decode_varint(&[0x80; 10]), Err(CodecError::InsufficientBytes));
+    assert_eq!(
+        decode_uvarint(&[0x80; 10]),
+        Err(CodecError::InsufficientBytes)
+    );
+    assert_eq!(
+        decode_varint(&[0x80; 10]),
+        Err(CodecError::InsufficientBytes)
+    );
     assert_eq!(
         decode_uvarint(&[0x80; 11]),
         Err(CodecError::InvalidEncoding("varint larger than 64 bits")),

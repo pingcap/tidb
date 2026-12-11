@@ -19,12 +19,12 @@
 use tidb_sessionctx::StmtContext;
 
 pub fn new_metabuild_context_with_sctx(ctx: &StmtContext) -> tidb_metabuild::Context {
+    use tidb_infoschema_context::MetaOnlyInfoSchema;
     use tidb_metabuild::{
         with_clustered_index_def_mode, with_enable_auto_increment_in_generated, with_expr_ctx,
         with_info_schema, with_pre_split_regions, with_primary_key_required,
         with_shard_row_id_bits, Context,
     };
-    use tidb_infoschema_context::MetaOnlyInfoSchema;
     Context::new([
         with_expr_ctx(std::sync::Arc::new(ctx.clone())),
         with_enable_auto_increment_in_generated(ctx.auto_increment_in_generated()),
@@ -142,7 +142,8 @@ impl crate::session_context::DdlSessionContext for StmtContext {
     }
 
     fn request_dynamic_verification(&self, privilege: &str) -> Option<bool> {
-        self.dynamic_privilege().map(|check| check(privilege, false))
+        self.dynamic_privilege()
+            .map(|check| check(privilege, false))
     }
 
     fn request_verification(

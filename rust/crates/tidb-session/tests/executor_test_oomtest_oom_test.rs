@@ -141,7 +141,9 @@ fn test_mem_tracker4_insert_and_replace_exec() {
     tk.must_exec("create table t (id int, a int, b int, index idx_a(`a`))");
     tk.must_exec("insert into t values (1,1,1), (2,2,2), (3,3,3)");
 
-    tk.must_exec("create table t_MemTracker4InsertAndReplaceExec (id int, a int, b int, index idx_a(`a`))");
+    tk.must_exec(
+        "create table t_MemTracker4InsertAndReplaceExec (id int, a int, b int, index idx_a(`a`))",
+    );
 
     tidb_log::set_level(tidb_log::Level::Info);
 
@@ -237,7 +239,9 @@ fn test_mem_tracker4_delete_exec() {
 
     // delete from single table
     tidb_log::set_level(tidb_log::Level::Info);
-    tk.must_exec("insert into MemTracker4DeleteExec1 values(1,1,1), (2,2,2), (3,3,3), (4,4,4), (5,5,5)");
+    tk.must_exec(
+        "insert into MemTracker4DeleteExec1 values(1,1,1), (2,2,2), (3,3,3), (4,4,4), (5,5,5)",
+    );
 
     oom.set_tracker("");
     oom.clear_message_filter();
@@ -278,7 +282,10 @@ fn test_mem_tracker4_delete_exec() {
     let _ = tk.exec_to_err(
         "delete MemTracker4DeleteExec1, MemTracker4DeleteExec2 from MemTracker4DeleteExec1 join MemTracker4DeleteExec2 on MemTracker4DeleteExec1.a=MemTracker4DeleteExec2.a",
     );
-    assert_eq!(oom.get_tracker(), "memory exceeds quota, rateLimitAction delegate to fallback action");
+    assert_eq!(
+        oom.get_tracker(),
+        "memory exceeds quota, rateLimitAction delegate to fallback action"
+    );
 }
 
 /// Go `TestOOMActionPriority`.
@@ -304,7 +311,10 @@ fn test_oom_action_priority() {
     tk.must_exec("insert into t4 values(1)");
     tk.must_query("select * from t0 join t1 join t2 join t3 join t4 order by t0.a")
         .check(["1 1 1 1 1"]);
-    let (stmt_tracker, _) = tk.session().stmt_ctx_trackers().expect("the query's trackers");
+    let (stmt_tracker, _) = tk
+        .session()
+        .stmt_ctx_trackers()
+        .expect("the query's trackers");
     let action = stmt_tracker.get_fallback_for_test(true).expect("an action");
     // All actions are finished and removed.
     assert_eq!(action.get_priority(), tidb_memory::DEF_LOG_PRIORITY);

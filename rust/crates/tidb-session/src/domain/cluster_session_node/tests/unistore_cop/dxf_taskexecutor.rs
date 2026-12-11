@@ -26,21 +26,37 @@ use tidb_gomock::Controller;
 
 /// Go `runOneTask`.
 fn run_one_task(ctx: &Context, mgr: &Arc<TaskManager>, task_key: &str, subtask_cnt: usize) {
-    let task_id = mgr.create_task(&ctx, task_key, &TASK_TYPE_EXAMPLE, "", 1, "", 0, &ExtraParams::default(), &[]).unwrap();
+    let task_id = mgr
+        .create_task(
+            &ctx,
+            task_key,
+            &TASK_TYPE_EXAMPLE,
+            "",
+            1,
+            "",
+            0,
+            &ExtraParams::default(),
+            &[],
+        )
+        .unwrap();
     let task = mgr.get_task_by_id(&ctx, task_id).unwrap();
 
     let check_subtasks = |step: Step, state: SubtaskState| {
-        let subtasks = mgr.get_all_subtasks_by_step_and_state(&ctx, task_id, step, &state).unwrap();
+        let subtasks = mgr
+            .get_all_subtasks_by_step_and_state(&ctx, task_id, step, &state)
+            .unwrap();
         assert_eq!(subtasks.len(), subtask_cnt);
     };
     // 1. stepOne
-    mgr.switch_task_step(&ctx, &task, &TASK_STATE_RUNNING, STEP_ONE, &[]).unwrap();
+    mgr.switch_task_step(&ctx, &task, &TASK_STATE_RUNNING, STEP_ONE, &[])
+        .unwrap();
     for _ in 0..subtask_cnt {
         testutil::create_sub_task(mgr, task_id, STEP_ONE, ":4000", None, &TASK_TYPE_EXAMPLE, 1);
     }
     check_subtasks(STEP_ONE, SUBTASK_STATE_PENDING);
     let task = mgr.get_task_by_id(&ctx, task_id).unwrap();
-    let factory = tidb_dxf_taskexecutor::get_task_executor_factory(&task.base.tp).expect("the example task executor is registered");
+    let factory = tidb_dxf_taskexecutor::get_task_executor_factory(&task.base.tp)
+        .expect("the example task executor is registered");
     // Go's `NewParamForTest` passes a nil slot manager: a plain run never
     // exchanges slots.
     let executor = factory(
@@ -48,7 +64,9 @@ fn run_one_task(ctx: &Context, mgr: &Arc<TaskManager>, task_key: &str, subtask_c
         task.clone(),
         tidb_dxf_taskexecutor::Param::new_for_test(
             Arc::clone(mgr) as Arc<dyn tidb_dxf_taskexecutor::TaskTable>,
-            Arc::new(tidb_dxf_taskexecutor::SlotManager::new(NODE_RESOURCE_FOR_TEST.total_cpu)),
+            Arc::new(tidb_dxf_taskexecutor::SlotManager::new(
+                NODE_RESOURCE_FOR_TEST.total_cpu,
+            )),
             *NODE_RESOURCE_FOR_TEST,
             ":4000",
         ),
@@ -56,9 +74,18 @@ fn run_one_task(ctx: &Context, mgr: &Arc<TaskManager>, task_key: &str, subtask_c
     executor.run();
     check_subtasks(STEP_ONE, SUBTASK_STATE_SUCCEED);
     // 2. stepTwo
-    mgr.switch_task_step(&ctx, &task, &TASK_STATE_RUNNING, STEP_TWO, &[]).unwrap();
+    mgr.switch_task_step(&ctx, &task, &TASK_STATE_RUNNING, STEP_TWO, &[])
+        .unwrap();
     for _ in 0..subtask_cnt {
-        testutil::create_sub_task(mgr, task_id, STEP_TWO, ":4000", None, &TASK_TYPE_EXAMPLE, 11);
+        testutil::create_sub_task(
+            mgr,
+            task_id,
+            STEP_TWO,
+            ":4000",
+            None,
+            &TASK_TYPE_EXAMPLE,
+            11,
+        );
     }
     check_subtasks(STEP_TWO, SUBTASK_STATE_PENDING);
     executor.run();
@@ -71,7 +98,10 @@ struct ReducedCheckInterval(Vec<(&'static RwLock<Duration>, Duration)>);
 
 fn reduce_check_interval() -> ReducedCheckInterval {
     let set = |interval: &'static RwLock<Duration>| {
-        (interval, std::mem::replace(&mut *interval.write().unwrap(), Duration::from_millis(1)))
+        (
+            interval,
+            std::mem::replace(&mut *interval.write().unwrap(), Duration::from_millis(1)),
+        )
     };
     ReducedCheckInterval(vec![
         set(&tidb_dxf_taskexecutor::TASK_CHECK_INTERVAL),

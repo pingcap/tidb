@@ -1,9 +1,9 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 
-use super::{ScalarFunction, vec_eval};
+use super::{vec_eval, ScalarFunction};
 use crate::{Columns, EvalError};
 use tidb_chunk::{chunk::Chunk, column::Column};
-use tidb_datatype::{EvalType, MAX_TIME_NANOS, TIME_MAX_HOUR, parse_frac};
+use tidb_datatype::{parse_frac, EvalType, MAX_TIME_NANOS, TIME_MAX_HOUR};
 use tidb_goruntime::go_strconv::append_float;
 use tidb_proto::tipb::ScalarFuncSig;
 
@@ -202,11 +202,11 @@ fn invalid_duration(hour: std::fmt::Arguments<'_>, minute: i64, seconds: &[u8]) 
 mod tests {
     use super::*;
     use crate::{
-        EvalErrorSql, NoColumns,
         column::Column as ExpressionColumn,
         evaluator::{EvaluatorError, EvaluatorSuite},
         expression::Expression,
         new_function::new_function_base,
+        EvalErrorSql, NoColumns,
     };
     use tidb_datatype::{FieldType, FieldTypeCode};
 

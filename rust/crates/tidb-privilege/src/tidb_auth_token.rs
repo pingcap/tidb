@@ -101,16 +101,26 @@ fn b64url(input: &str) -> Result<Vec<u8>, String> {
 }
 
 fn big(field: &serde_json::Value, name: &str) -> Result<BigNum, String> {
-    let text = field.get(name).and_then(serde_json::Value::as_str).ok_or_else(|| format!("missing {name}"))?;
+    let text = field
+        .get(name)
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| format!("missing {name}"))?;
     BigNum::from_slice(&b64url(text)?).map_err(|error| error.to_string())
 }
 
 /// Go `jwk.ParseKey` of one key of the set.
 fn parse_jwk(value: &serde_json::Value) -> Result<Jwk, String> {
-    let text = |name: &str| value.get(name).and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
+    let text = |name: &str| {
+        value
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
     let key = match text("kty").as_str() {
         "RSA" => {
-            let rsa = Rsa::from_public_components(big(value, "n")?, big(value, "e")?).map_err(|error| error.to_string())?;
+            let rsa = Rsa::from_public_components(big(value, "n")?, big(value, "e")?)
+                .map_err(|error| error.to_string())?;
             KeyMaterial::Public(PKey::from_rsa(rsa).map_err(|error| error.to_string())?)
         }
         "EC" => {
@@ -130,7 +140,8 @@ fn parse_jwk(value: &serde_json::Value) -> Result<Jwk, String> {
             let x = b64url(&text("x"))?;
             match text("crv").as_str() {
                 "Ed25519" => KeyMaterial::Public(
-                    PKey::public_key_from_raw_bytes(&x, openssl::pkey::Id::ED25519).map_err(|error| error.to_string())?,
+                    PKey::public_key_from_raw_bytes(&x, openssl::pkey::Id::ED25519)
+                        .map_err(|error| error.to_string())?,
                 ),
                 other => return Err(format!("unsupported curve {other}")),
             }
@@ -138,16 +149,23 @@ fn parse_jwk(value: &serde_json::Value) -> Result<Jwk, String> {
         "oct" => KeyMaterial::Symmetric(b64url(&text("k"))?),
         other => return Err(format!("unsupported key type {other}")),
     };
-    Ok(Jwk { kid: text("kid"), alg: text("alg"), usage: text("use"), key })
+    Ok(Jwk {
+        kid: text("kid"),
+        alg: text("alg"),
+        usage: text("use"),
+        key,
+    })
 }
 
 /// Go `jwk.ReadFile`: the set's keys.
 fn read_file(path: &str) -> Result<Vec<Jwk>, String> {
     let bytes = std::fs::read(path).map_err(|error| go_open_error(path, &error))?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|error| format!("failed to unmarshal JWK set: {error}"))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("failed to unmarshal JWK set: {error}"))?;
     let keys = match value.get("keys") {
-        Some(serde_json::Value::Array(keys)) => keys.iter().map(parse_jwk).collect::<Result<Vec<_>, _>>()?,
+        Some(serde_json::Value::Array(keys)) => {
+            keys.iter().map(parse_jwk).collect::<Result<Vec<_>, _>>()?
+        }
         // A single key is a set of one.
         _ => vec![parse_jwk(&value)?],
     };
@@ -174,18 +192,33 @@ fn digest(alg: &str) -> Option<MessageDigest> {
 }
 
 /// Go `jws.NewVerifier(alg).Verify(payload, signature, key)`.
-fn verify_signature(alg: &str, key: &KeyMaterial, payload: &[u8], signature: &[u8]) -> Result<(), String> {
+fn verify_signature(
+    alg: &str,
+    key: &KeyMaterial,
+    payload: &[u8],
+    signature: &[u8],
+) -> Result<(), String> {
     let failed = || "failed to verify signature".to_owned();
     match (alg, key) {
         ("RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512", KeyMaterial::Public(pkey)) => {
             let md = digest(alg).ok_or_else(failed)?;
             let mut verifier = Verifier::new(md, pkey).map_err(|error| error.to_string())?;
             if alg.starts_with("PS") {
-                verifier.set_rsa_padding(Padding::PKCS1_PSS).map_err(|error| error.to_string())?;
-                verifier.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH).map_err(|error| error.to_string())?;
+                verifier
+                    .set_rsa_padding(Padding::PKCS1_PSS)
+                    .map_err(|error| error.to_string())?;
+                verifier
+                    .set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH)
+                    .map_err(|error| error.to_string())?;
             }
-            verifier.update(payload).map_err(|error| error.to_string())?;
-            verifier.verify(signature).map_err(|error| error.to_string())?.then_some(()).ok_or_else(failed)
+            verifier
+                .update(payload)
+                .map_err(|error| error.to_string())?;
+            verifier
+                .verify(signature)
+                .map_err(|error| error.to_string())?
+                .then_some(())
+                .ok_or_else(failed)
         }
         ("ES256" | "ES384" | "ES512", KeyMaterial::Public(pkey)) => {
             let md = digest(alg).ok_or_else(failed)?;
@@ -198,19 +231,30 @@ fn verify_signature(alg: &str, key: &KeyMaterial, payload: &[u8], signature: &[u
             let s = BigNum::from_slice(&signature[size..]).map_err(|error| error.to_string())?;
             let sig = EcdsaSig::from_private_components(r, s).map_err(|error| error.to_string())?;
             let hashed = openssl::hash::hash(md, payload).map_err(|error| error.to_string())?;
-            sig.verify(&hashed, &ec).map_err(|error| error.to_string())?.then_some(()).ok_or_else(failed)
+            sig.verify(&hashed, &ec)
+                .map_err(|error| error.to_string())?
+                .then_some(())
+                .ok_or_else(failed)
         }
         ("EdDSA", KeyMaterial::Public(pkey)) => {
-            let mut verifier = Verifier::new_without_digest(pkey).map_err(|error| error.to_string())?;
-            verifier.verify_oneshot(signature, payload).map_err(|error| error.to_string())?.then_some(()).ok_or_else(failed)
+            let mut verifier =
+                Verifier::new_without_digest(pkey).map_err(|error| error.to_string())?;
+            verifier
+                .verify_oneshot(signature, payload)
+                .map_err(|error| error.to_string())?
+                .then_some(())
+                .ok_or_else(failed)
         }
         ("HS256" | "HS384" | "HS512", KeyMaterial::Symmetric(secret)) => {
             let md = digest(alg).ok_or_else(failed)?;
             let pkey = PKey::hmac(secret).map_err(|error| error.to_string())?;
-            let mut signer = openssl::sign::Signer::new(md, &pkey).map_err(|error| error.to_string())?;
+            let mut signer =
+                openssl::sign::Signer::new(md, &pkey).map_err(|error| error.to_string())?;
             signer.update(payload).map_err(|error| error.to_string())?;
             let mac = signer.sign_to_vec().map_err(|error| error.to_string())?;
-            openssl::memcmp::eq(&mac, signature).then_some(()).ok_or_else(failed)
+            openssl::memcmp::eq(&mac, signature)
+                .then_some(())
+                .ok_or_else(failed)
         }
         _ => Err(format!("failed to create verifier for algorithm {alg:?}")),
     }
@@ -219,7 +263,11 @@ fn verify_signature(alg: &str, key: &KeyMaterial, payload: &[u8], signature: &[u
 impl JwksImpl {
     /// Go `load`.
     fn load(&self) -> Result<(), String> {
-        let path = self.filepath.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let path = self
+            .filepath
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let cur = read_file(&path)?;
         *self.set.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(cur));
         Ok(())
@@ -227,7 +275,12 @@ impl JwksImpl {
 
     /// Go `verify`: `jws.Verify(tokenBytes, jws.WithKeySet(*s))`.
     fn verify(&self, token: &str) -> Result<Vec<u8>, String> {
-        let Some(set) = self.set.read().unwrap_or_else(PoisonError::into_inner).clone() else {
+        let Some(set) = self
+            .set
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
             return Err("No valid JWKS yet".to_owned());
         };
         let parts: Vec<&str> = token.split('.').collect();
@@ -237,14 +290,21 @@ impl JwksImpl {
         let protected: serde_json::Value = b64url(header)
             .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
             .map_err(|error| format!("failed to parse jws: {error}"))?;
-        let payload_bytes = b64url(payload).map_err(|error| format!("failed to parse jws: {error}"))?;
-        let signature = b64url(signature).map_err(|error| format!("failed to parse jws: {error}"))?;
-        let wanted_kid = protected.get("kid").and_then(serde_json::Value::as_str).unwrap_or_default();
+        let payload_bytes =
+            b64url(payload).map_err(|error| format!("failed to parse jws: {error}"))?;
+        let signature =
+            b64url(signature).map_err(|error| format!("failed to parse jws: {error}"))?;
+        let wanted_kid = protected
+            .get("kid")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
         if wanted_kid.is_empty() {
             return Err(r#"key provider 0 failed: failed to find matching key: no key ID ("kid") specified in token"#.to_owned());
         }
         let Some(key) = set.iter().find(|key| key.kid == wanted_kid) else {
-            return Err(format!("key provider 0 failed: failed to find key with key ID {wanted_kid:?} in key set"));
+            return Err(format!(
+                "key provider 0 failed: failed to find key with key ID {wanted_kid:?} in key set"
+            ));
         };
         let signing_input = format!("{header}.{payload}");
         // `selectKey`: a key for another use, or with no algorithm, offers
@@ -282,7 +342,10 @@ impl JwksImpl {
                             "Fail to load JWKS",
                             &[
                                 tidb_log::Field::new("path", tidb_log::Value::Str(path.clone())),
-                                tidb_log::Field::new("interval", tidb_log::Value::Str(format!("{interval:?}"))),
+                                tidb_log::Field::new(
+                                    "interval",
+                                    tidb_log::Value::Str(format!("{interval:?}")),
+                                ),
                             ],
                         );
                     }
@@ -294,7 +357,11 @@ impl JwksImpl {
 
     /// Go `checkSigWithRetry` verifies the signature in the jwt, and returns
     /// the claims.
-    pub fn check_sig_with_retry(&self, token_string: &str, mut retry_time: i32) -> Result<BTreeMap<String, Claim>, String> {
+    pub fn check_sig_with_retry(
+        &self,
+        token_string: &str,
+        mut retry_time: i32,
+    ) -> Result<BTreeMap<String, Claim>, String> {
         if token_string.split('.').count() != 3 {
             return Err("Invalid JWT".to_owned());
         }
@@ -322,7 +389,8 @@ impl JwksImpl {
 /// Go `jwt.New().UnmarshalJSON(payload)` then `AsMap`: the registered time
 /// claims become times.
 fn parse_claims(payload: &[u8]) -> Result<BTreeMap<String, Claim>, String> {
-    let value: serde_json::Value = serde_json::from_slice(payload).map_err(|error| error.to_string())?;
+    let value: serde_json::Value =
+        serde_json::from_slice(payload).map_err(|error| error.to_string())?;
     let serde_json::Value::Object(object) = value else {
         return Err("failed to unmarshal JWT payload".to_owned());
     };
@@ -335,7 +403,9 @@ fn parse_claims(payload: &[u8]) -> Result<BTreeMap<String, Claim>, String> {
                     serde_json::Value::String(text) => text.parse::<f64>().ok(),
                     _ => None,
                 }
-                .ok_or_else(|| format!("failed to accept value for {name}: invalid numeric date"))?;
+                .ok_or_else(|| {
+                    format!("failed to accept value for {name}: invalid numeric date")
+                })?;
                 let time = if seconds >= 0.0 {
                     UNIX_EPOCH + Duration::from_secs_f64(seconds)
                 } else {
@@ -368,7 +438,9 @@ pub fn check_auth_token_claims(
 ) -> Result<(), String> {
     match claims.get("sub") {
         None => return Err("lack 'sub'".to_owned()),
-        Some(sub) if sub.as_str() != Some(record.user) => return Err(format!("Wrong 'sub': {}", sub.display())),
+        Some(sub) if sub.as_str() != Some(record.user) => {
+            return Err(format!("Wrong 'sub': {}", sub.display()))
+        }
         Some(_) => {}
     }
     match claims.get("email") {
@@ -388,7 +460,12 @@ pub fn check_auth_token_claims(
                 return Err("the token is issued at a future time".to_owned());
             }
         }
-        Some(other) => return Err(format!("iat: {} is not a value of time.Time", other.display())),
+        Some(other) => {
+            return Err(format!(
+                "iat: {} is not a value of time.Time",
+                other.display()
+            ))
+        }
     }
     match claims.get("exp") {
         None => return Err("lack 'exp'".to_owned()),
@@ -397,11 +474,18 @@ pub fn check_auth_token_claims(
                 return Err("the token has been expired".to_owned());
             }
         }
-        Some(other) => return Err(format!("exp: {} is not a value of time.Time", other.display())),
+        Some(other) => {
+            return Err(format!(
+                "exp: {} is not a value of time.Time",
+                other.display()
+            ))
+        }
     }
     // `iss` is not required if `token_issuer` is empty in `mysql.user`
     match claims.get("iss") {
-        Some(iss) if iss.as_str() != Some(record.auth_token_issuer) => Err(format!("Wrong 'iss': {}", iss.display())),
+        Some(iss) if iss.as_str() != Some(record.auth_token_issuer) => {
+            Err(format!("Wrong 'iss': {}", iss.display()))
+        }
         None if !record.auth_token_issuer.is_empty() => Err("lack 'iss'".to_owned()),
         _ => Ok(()),
     }

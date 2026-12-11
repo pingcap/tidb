@@ -38,16 +38,28 @@ pub struct TaskMeta {
 
 fn chunk_map_json(m: &Option<BTreeMap<i32, Vec<Chunk>>>) -> Value {
     m.as_ref().map_or(Value::Null, |m| {
-        Value::Object(m.iter().map(|(k, v)| (k.to_string(), serde_json::to_value(v).unwrap_or(Value::Null))).collect())
+        Value::Object(
+            m.iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string(),
+                        serde_json::to_value(v).unwrap_or(Value::Null),
+                    )
+                })
+                .collect(),
+        )
     })
 }
 
 fn parse_chunk_map(v: Option<&Value>) -> Result<Option<BTreeMap<i32, Vec<Chunk>>>, Error> {
-    let Some(Value::Object(m)) = v else { return Ok(None) };
+    let Some(Value::Object(m)) = v else {
+        return Ok(None);
+    };
     let mut out = BTreeMap::new();
     for (k, chunks) in m {
         let id = k.parse::<i32>().map_err(|e| plain(e.to_string()))?;
-        let chunks: Option<Vec<Chunk>> = serde_json::from_value(chunks.clone()).map_err(|e| plain(e.to_string()))?;
+        let chunks: Option<Vec<Chunk>> =
+            serde_json::from_value(chunks.clone()).map_err(|e| plain(e.to_string()))?;
         out.insert(id, chunks.unwrap_or_default());
     }
     Ok(Some(out))
@@ -84,14 +96,21 @@ impl TaskMeta {
         Ok(Self {
             job_id: v.get("JobID").and_then(Value::as_i64).unwrap_or_default(),
             plan,
-            stmt: v.get("Stmt").and_then(Value::as_str).unwrap_or_default().to_owned(),
+            stmt: v
+                .get("Stmt")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
             summary: v
                 .get("Summary")
                 .map(|s| serde_json::from_value(s.clone()))
                 .transpose()
                 .map_err(|e| plain(e.to_string()))?
                 .unwrap_or_default(),
-            eligible_instances: v.get("EligibleInstances").and_then(Value::as_array).cloned(),
+            eligible_instances: v
+                .get("EligibleInstances")
+                .and_then(Value::as_array)
+                .cloned(),
             chunk_map: parse_chunk_map(v.get("ChunkMap"))?,
             prepared_meta_external_path: v
                 .get("prepared_meta_external_path")
@@ -124,7 +143,11 @@ impl Checksum {
     /// Go `newFromKVChecksum`.
     #[must_use]
     pub fn from_kv_checksum(sum: &tidb_lightning_verification::KvChecksum) -> Self {
-        Self { sum: sum.sum(), kvs: sum.sum_kvs(), size: sum.sum_size() }
+        Self {
+            sum: sum.sum(),
+            kvs: sum.sum_kvs(),
+            size: sum.sum_size(),
+        }
     }
 
     /// Go `ToKVChecksum`.
@@ -183,7 +206,11 @@ pub struct ImportStepMeta {
     #[serde(rename = "SortedIndexMetas", default)]
     pub sorted_index_metas: Option<BTreeMap<i64, SortedKVMeta>>,
     /// Go `RecordedConflictKVCount`.
-    #[serde(rename = "RecordedConflictKVCount", default, skip_serializing_if = "is_zero")]
+    #[serde(
+        rename = "RecordedConflictKVCount",
+        default,
+        skip_serializing_if = "is_zero"
+    )]
     pub recorded_conflict_kv_count: u64,
 }
 
@@ -201,12 +228,22 @@ impl GoFields {
     }
 
     fn add(mut self, name: &'static str, v: &impl serde::Serialize, external: bool) -> Self {
-        self.0.push((name, serde_json::to_string(v).expect("JSON value"), external));
+        self.0.push((
+            name,
+            serde_json::to_string(v).expect("JSON value"),
+            external,
+        ));
         self
     }
 
     /// A field Go tags `omitempty`, present when `present`.
-    fn add_if(self, present: bool, name: &'static str, v: &impl serde::Serialize, external: bool) -> Self {
+    fn add_if(
+        self,
+        present: bool,
+        name: &'static str,
+        v: &impl serde::Serialize,
+        external: bool,
+    ) -> Self {
         if present {
             self.add(name, v, external)
         } else {
@@ -220,7 +257,9 @@ impl GoFields {
             .0
             .iter()
             .filter(|(_, _, external)| keep(*external))
-            .map(|(name, json, _)| format!("{}:{json}", serde_json::to_string(name).expect("JSON key")))
+            .map(|(name, json, _)| {
+                format!("{}:{json}", serde_json::to_string(name).expect("JSON key"))
+            })
             .collect();
         tidb_stringutil::go_json_html_escape(&format!("{{{}}}", body.join(","))).into_bytes()
     }
@@ -247,7 +286,9 @@ struct GoIntMap<'a, V>(&'a Option<BTreeMap<i64, V>>);
 impl<V: serde::Serialize> serde::Serialize for GoIntMap<'_, V> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
-        let Some(m) = self.0 else { return s.serialize_none() };
+        let Some(m) = self.0 else {
+            return s.serialize_none();
+        };
         let mut entries: Vec<(String, &V)> = m.iter().map(|(k, v)| (k.to_string(), v)).collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let mut map = s.serialize_map(Some(entries.len()))?;
@@ -264,7 +305,9 @@ struct GoBytesList<'a>(&'a Option<Vec<Vec<u8>>>);
 impl serde::Serialize for GoBytesList<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
-        let Some(list) = self.0 else { return s.serialize_none() };
+        let Some(list) = self.0 else {
+            return s.serialize_none();
+        };
         let mut seq = s.serialize_seq(Some(list.len()))?;
         for k in list {
             seq.serialize_element(&GoBytes(k))?;
@@ -288,7 +331,9 @@ fn de_bytes_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<Ve
         l.into_iter()
             .map(|k| {
                 k.map_or(Ok(Vec::new()), |k| {
-                    base64::engine::general_purpose::STANDARD.decode(k).map_err(serde::de::Error::custom)
+                    base64::engine::general_purpose::STANDARD
+                        .decode(k)
+                        .map_err(serde::de::Error::custom)
                 })
             })
             .collect()
@@ -303,7 +348,9 @@ fn read_external<T: serde::de::DeserializeOwned>(
     store: &dyn tidb_objstore::storeapi::Storage,
     path: &str,
 ) -> Result<T, Error> {
-    let data = store.read_file(ctx, path).map_err(|e| plain(e.to_string()))?;
+    let data = store
+        .read_file(ctx, path)
+        .map_err(|e| plain(e.to_string()))?;
     unmarshal(&data)
 }
 
@@ -317,7 +364,9 @@ fn write_external(
     if path.is_empty() {
         return Ok(());
     }
-    store.write_file(ctx, path, data).map_err(|e| plain(e.to_string()))
+    store
+        .write_file(ctx, path, data)
+        .map_err(|e| plain(e.to_string()))
 }
 
 impl ImportStepMeta {
@@ -329,8 +378,17 @@ impl ImportStepMeta {
             .add("Checksum", &GoIntMap(&self.checksum), false)
             .add("MaxIDs", &self.max_ids, false)
             .add("SortedDataMeta", &self.sorted_data_meta, true)
-            .add("SortedIndexMetas", &GoIntMap(&self.sorted_index_metas), true)
-            .add_if(self.recorded_conflict_kv_count != 0, "RecordedConflictKVCount", &self.recorded_conflict_kv_count, false)
+            .add(
+                "SortedIndexMetas",
+                &GoIntMap(&self.sorted_index_metas),
+                true,
+            )
+            .add_if(
+                self.recorded_conflict_kv_count != 0,
+                "RecordedConflictKVCount",
+                &self.recorded_conflict_kv_count,
+                false,
+            )
     }
 
     /// Go `Marshal`.
@@ -343,7 +401,11 @@ impl ImportStepMeta {
     ///
     /// # Errors
     /// The file could not be written.
-    pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+    pub fn write_external(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        store: &dyn tidb_objstore::storeapi::Storage,
+    ) -> Result<(), Error> {
         write_external(ctx, store, &self.external_path, &self.fields().external())
     }
 
@@ -351,7 +413,11 @@ impl ImportStepMeta {
     ///
     /// # Errors
     /// The file could not be read.
-    pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+    pub fn read_external(
+        &mut self,
+        ctx: &tidb_gocontext::Context,
+        store: &dyn tidb_objstore::storeapi::Storage,
+    ) -> Result<(), Error> {
         if self.external_path.is_empty() {
             return Ok(());
         }
@@ -417,7 +483,11 @@ impl MergeSortStepMeta {
     ///
     /// # Errors
     /// The file could not be written.
-    pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+    pub fn write_external(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        store: &dyn tidb_objstore::storeapi::Storage,
+    ) -> Result<(), Error> {
         write_external(ctx, store, &self.external_path, &self.fields().external())
     }
 
@@ -425,7 +495,11 @@ impl MergeSortStepMeta {
     ///
     /// # Errors
     /// The file could not be read.
-    pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+    pub fn read_external(
+        &mut self,
+        ctx: &tidb_gocontext::Context,
+        store: &dyn tidb_objstore::storeapi::Storage,
+    ) -> Result<(), Error> {
         if self.external_path.is_empty() {
             return Ok(());
         }
@@ -461,7 +535,11 @@ pub struct WriteIngestStepMeta {
     #[serde(rename = "range-job-keys", default, deserialize_with = "de_bytes_list")]
     pub range_job_keys: Option<Vec<Vec<u8>>>,
     /// Go `RangeSplitKeys` (external).
-    #[serde(rename = "range-split-keys", default, deserialize_with = "de_bytes_list")]
+    #[serde(
+        rename = "range-split-keys",
+        default,
+        deserialize_with = "de_bytes_list"
+    )]
     pub range_split_keys: Option<Vec<Vec<u8>>>,
     /// Go `TS`.
     #[serde(rename = "ts", default)]
@@ -474,11 +552,20 @@ impl WriteIngestStepMeta {
             .add("ExternalPath", &self.external_path, false)
             .add("kv-group", &self.kv_group, false)
             .add("sorted-kv-meta", &self.sorted_kv_meta, true)
-            .add_if(self.recorded_conflict_kv_count != 0, "recorded-conflict-kv-count", &self.recorded_conflict_kv_count, false)
+            .add_if(
+                self.recorded_conflict_kv_count != 0,
+                "recorded-conflict-kv-count",
+                &self.recorded_conflict_kv_count,
+                false,
+            )
             .add("data-files", &self.data_files, true)
             .add("stat-files", &self.stat_files, true)
             .add("range-job-keys", &GoBytesList(&self.range_job_keys), true)
-            .add("range-split-keys", &GoBytesList(&self.range_split_keys), true)
+            .add(
+                "range-split-keys",
+                &GoBytesList(&self.range_split_keys),
+                true,
+            )
             .add("ts", &self.ts, false)
     }
 
@@ -492,7 +579,11 @@ impl WriteIngestStepMeta {
     ///
     /// # Errors
     /// The file could not be written.
-    pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+    pub fn write_external(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        store: &dyn tidb_objstore::storeapi::Storage,
+    ) -> Result<(), Error> {
         write_external(ctx, store, &self.external_path, &self.fields().external())
     }
 
@@ -500,7 +591,11 @@ impl WriteIngestStepMeta {
     ///
     /// # Errors
     /// The file could not be read.
-    pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+    pub fn read_external(
+        &mut self,
+        ctx: &tidb_gocontext::Context,
+        store: &dyn tidb_objstore::storeapi::Storage,
+    ) -> Result<(), Error> {
         if self.external_path.is_empty() {
             return Ok(());
         }
@@ -518,7 +613,11 @@ impl WriteIngestStepMeta {
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KVGroupConflictInfos {
     /// Go `ConflictInfos`, by KV group.
-    #[serde(rename = "conflict-infos", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "conflict-infos",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub conflict_infos: Option<BTreeMap<String, ConflictInfo>>,
 }
 
@@ -530,7 +629,10 @@ impl KVGroupConflictInfos {
 
     /// Go `addIndexConflictInfo`.
     pub fn add_index_conflict_info(&mut self, index_id: i64, other: &ConflictInfo) {
-        self.add_conflict_info(&tidb_ingestor_globalsort::index_id_2_kv_group(index_id), other);
+        self.add_conflict_info(
+            &tidb_ingestor_globalsort::index_id_2_kv_group(index_id),
+            other,
+        );
     }
 
     /// Go `addConflictInfo`.
@@ -538,7 +640,11 @@ impl KVGroupConflictInfos {
         if other.count == 0 {
             return;
         }
-        self.conflict_infos.get_or_insert_with(BTreeMap::new).entry(kv_group.to_owned()).or_default().merge(other);
+        self.conflict_infos
+            .get_or_insert_with(BTreeMap::new)
+            .entry(kv_group.to_owned())
+            .or_default()
+            .merge(other);
     }
 
     /// The infos, empty for Go's nil map.
@@ -584,12 +690,37 @@ impl CollectConflictsStepMeta {
         GoFields::new()
             .add("ExternalPath", &self.external_path, false)
             .add("infos", &self.infos, true)
-            .add_if(self.recorded_data_kv_conflicts != 0, "recorded-data-kv-conflicts", &self.recorded_data_kv_conflicts, false)
+            .add_if(
+                self.recorded_data_kv_conflicts != 0,
+                "recorded-data-kv-conflicts",
+                &self.recorded_data_kv_conflicts,
+                false,
+            )
             .add_if(self.checksum.is_some(), "checksum", &self.checksum, false)
-            .add_if(self.conflicted_row_count != 0, "conflicted-row-count", &self.conflicted_row_count, false)
-            .add_if(!filenames.is_empty(), "conflicted-row-filenames", &filenames, false)
-            .add_if(self.conflicted_row_recording_capped, "conflicted-row-recording-capped", &true, false)
-            .add_if(self.too_many_conflicts_from_index, "too-many-conflicts-from-index", &true, false)
+            .add_if(
+                self.conflicted_row_count != 0,
+                "conflicted-row-count",
+                &self.conflicted_row_count,
+                false,
+            )
+            .add_if(
+                !filenames.is_empty(),
+                "conflicted-row-filenames",
+                &filenames,
+                false,
+            )
+            .add_if(
+                self.conflicted_row_recording_capped,
+                "conflicted-row-recording-capped",
+                &true,
+                false,
+            )
+            .add_if(
+                self.too_many_conflicts_from_index,
+                "too-many-conflicts-from-index",
+                &true,
+                false,
+            )
     }
 
     /// Go `Marshal`.
@@ -602,7 +733,11 @@ impl CollectConflictsStepMeta {
     ///
     /// # Errors
     /// The file could not be written.
-    pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+    pub fn write_external(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        store: &dyn tidb_objstore::storeapi::Storage,
+    ) -> Result<(), Error> {
         write_external(ctx, store, &self.external_path, &self.fields().external())
     }
 
@@ -610,7 +745,11 @@ impl CollectConflictsStepMeta {
     ///
     /// # Errors
     /// The file could not be read.
-    pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+    pub fn read_external(
+        &mut self,
+        ctx: &tidb_gocontext::Context,
+        store: &dyn tidb_objstore::storeapi::Storage,
+    ) -> Result<(), Error> {
         if self.external_path.is_empty() {
             return Ok(());
         }
@@ -632,13 +771,18 @@ pub struct PreparedMeta {
 
 impl PreparedMeta {
     fn fields(&self) -> GoFields {
-        let chunk_map = self.chunk_map.as_ref().map(|m| m.iter().map(|(k, v)| (i64::from(*k), v.clone())).collect());
-        GoFields::new().add("ExternalPath", &self.external_path, false).add_if(
-            self.chunk_map.as_ref().is_some_and(|m| !m.is_empty()),
-            "chunk_map",
-            &GoIntMap(&chunk_map),
-            true,
-        )
+        let chunk_map = self
+            .chunk_map
+            .as_ref()
+            .map(|m| m.iter().map(|(k, v)| (i64::from(*k), v.clone())).collect());
+        GoFields::new()
+            .add("ExternalPath", &self.external_path, false)
+            .add_if(
+                self.chunk_map.as_ref().is_some_and(|m| !m.is_empty()),
+                "chunk_map",
+                &GoIntMap(&chunk_map),
+                true,
+            )
     }
 
     /// Go `Marshal`.
@@ -651,7 +795,11 @@ impl PreparedMeta {
     ///
     /// # Errors
     /// The file could not be written.
-    pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+    pub fn write_external(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        store: &dyn tidb_objstore::storeapi::Storage,
+    ) -> Result<(), Error> {
         write_external(ctx, store, &self.external_path, &self.fields().external())
     }
 
@@ -659,11 +807,17 @@ impl PreparedMeta {
     ///
     /// # Errors
     /// The file could not be read.
-    pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+    pub fn read_external(
+        &mut self,
+        ctx: &tidb_gocontext::Context,
+        store: &dyn tidb_objstore::storeapi::Storage,
+    ) -> Result<(), Error> {
         if self.external_path.is_empty() {
             return Ok(());
         }
-        let data = store.read_file(ctx, &self.external_path).map_err(|e| plain(e.to_string()))?;
+        let data = store
+            .read_file(ctx, &self.external_path)
+            .map_err(|e| plain(e.to_string()))?;
         let v: Value = serde_json::from_slice(&data).map_err(|e| plain(e.to_string()))?;
         self.chunk_map = parse_chunk_map(v.get("chunk_map"))?;
         Ok(())
@@ -683,7 +837,9 @@ pub struct ConflictResolutionStepMeta {
 
 impl ConflictResolutionStepMeta {
     fn fields(&self) -> GoFields {
-        GoFields::new().add("ExternalPath", &self.external_path, false).add("infos", &self.infos, true)
+        GoFields::new()
+            .add("ExternalPath", &self.external_path, false)
+            .add("infos", &self.infos, true)
     }
 
     /// Go `Marshal`.
@@ -696,7 +852,11 @@ impl ConflictResolutionStepMeta {
     ///
     /// # Errors
     /// The file could not be written.
-    pub fn write_external(&self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+    pub fn write_external(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        store: &dyn tidb_objstore::storeapi::Storage,
+    ) -> Result<(), Error> {
         write_external(ctx, store, &self.external_path, &self.fields().external())
     }
 
@@ -704,7 +864,11 @@ impl ConflictResolutionStepMeta {
     ///
     /// # Errors
     /// The file could not be read.
-    pub fn read_external(&mut self, ctx: &tidb_gocontext::Context, store: &dyn tidb_objstore::storeapi::Storage) -> Result<(), Error> {
+    pub fn read_external(
+        &mut self,
+        ctx: &tidb_gocontext::Context,
+        store: &dyn tidb_objstore::storeapi::Storage,
+    ) -> Result<(), Error> {
         if self.external_path.is_empty() {
             return Ok(());
         }
@@ -724,7 +888,11 @@ pub struct PostProcessStepMeta {
     #[serde(rename = "DeletedRowsChecksum", default)]
     pub deleted_rows_checksum: Checksum,
     /// Go `TooManyConflictsFromIndex`.
-    #[serde(rename = "too-many-conflicts-from-index", default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(
+        rename = "too-many-conflicts-from-index",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub too_many_conflicts_from_index: bool,
     /// Go `MaxIDs`.
     #[serde(rename = "MaxIDs", default)]
@@ -765,15 +933,32 @@ mod tests {
                 filenames: vec![["p1/1/2/data/u/0".into(), "p0/1/2/data/u_stat/0".into()]],
                 max_overlapping_num: 1,
             }]),
-            conflict_info: ConflictInfo { count: 1, files: vec!["1/2/dup".into()] },
+            conflict_info: ConflictInfo {
+                count: 1,
+                files: vec!["1/2/dup".into()],
+            },
         }
     }
 
     fn infos() -> KVGroupConflictInfos {
         let mut m = BTreeMap::new();
-        m.insert("data".to_owned(), ConflictInfo { count: 2, files: vec!["x".into()] });
-        m.insert("2".to_owned(), ConflictInfo { count: 1, files: vec![] });
-        KVGroupConflictInfos { conflict_infos: Some(m) }
+        m.insert(
+            "data".to_owned(),
+            ConflictInfo {
+                count: 2,
+                files: vec!["x".into()],
+            },
+        );
+        m.insert(
+            "2".to_owned(),
+            ConflictInfo {
+                count: 1,
+                files: vec![],
+            },
+        );
+        KVGroupConflictInfos {
+            conflict_infos: Some(m),
+        }
     }
 
     /// Each meta's Go `Marshal` with and without `ExternalPath`, and its
@@ -784,7 +969,10 @@ mod tests {
         let ctx = tidb_gocontext::Context::background();
         let dir = tempfile::tempdir().unwrap();
         let store = tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap();
-        let idx = SortedKVMeta { conflict_info: ConflictInfo::default(), ..kv() };
+        let idx = SortedKVMeta {
+            conflict_info: ConflictInfo::default(),
+            ..kv()
+        };
         type Encode<'a> = Box<dyn FnMut(&str) -> (Vec<u8>, Option<Vec<u8>>) + 'a>;
         let mut cases: Vec<(&str, Encode<'_>)> = Vec::new();
         macro_rules! case {
@@ -800,52 +988,104 @@ mod tests {
                             return (m.marshal(), None);
                         }
                         m.write_external(ctx, store).unwrap();
-                        (m.marshal(), Some(tidb_objstore::storeapi::Storage::read_file(store, ctx, path).unwrap()))
+                        (
+                            m.marshal(),
+                            Some(
+                                tidb_objstore::storeapi::Storage::read_file(store, ctx, path)
+                                    .unwrap(),
+                            ),
+                        )
                     }),
                 ));
             }};
         }
         let idx2 = idx.clone();
-        case!("import", ImportStepMeta {
-            id: 3,
-            chunks: Some(vec![Chunk {
-                path: "s3://b/t.csv".into(),
-                file_size: 100,
-                offset: 0,
-                end_offset: 100,
-                row_id_max: 9,
-                ..Chunk::default()
-            }]),
-            checksum: Some(BTreeMap::from([
-                (-1, Checksum { sum: 1, kvs: 2, size: 3 }),
-                (2, Checksum { sum: 4, kvs: 5, size: 6 }),
-                (10, Checksum { sum: 7, kvs: 8, size: 9 }),
-            ])),
-            max_ids: Some(BTreeMap::from([(0, 9), (1, 0), (2, 0)])),
-            sorted_data_meta: Some(kv()),
-            sorted_index_metas: Some(BTreeMap::from([(2, idx2.clone()), (10, SortedKVMeta::default())])),
-            recorded_conflict_kv_count: 1,
-            ..ImportStepMeta::default()
-        });
-        case!("merge", MergeSortStepMeta {
-            kv_group: "2".into(),
-            data_files: Some(vec!["a".into(), "b".into()]),
-            sorted_kv_meta: kv(),
-            recorded_conflict_kv_count: 1,
-            ..MergeSortStepMeta::default()
-        });
-        case!("ingest", WriteIngestStepMeta {
-            kv_group: "data".into(),
-            sorted_kv_meta: kv(),
-            data_files: Some(vec!["d".into()]),
-            stat_files: Some(vec!["s".into()]),
-            range_job_keys: Some(vec![b"a".to_vec(), vec![], b"z".to_vec()]),
-            range_split_keys: Some(vec![b"a".to_vec()]),
-            ts: 42,
-            ..WriteIngestStepMeta::default()
-        });
-        case!("collect", CollectConflictsStepMeta { infos: infos(), recorded_data_kv_conflicts: 2, ..CollectConflictsStepMeta::default() });
-        case!("resolve", ConflictResolutionStepMeta { infos: infos(), ..ConflictResolutionStepMeta::default() });
+        case!(
+            "import",
+            ImportStepMeta {
+                id: 3,
+                chunks: Some(vec![Chunk {
+                    path: "s3://b/t.csv".into(),
+                    file_size: 100,
+                    offset: 0,
+                    end_offset: 100,
+                    row_id_max: 9,
+                    ..Chunk::default()
+                }]),
+                checksum: Some(BTreeMap::from([
+                    (
+                        -1,
+                        Checksum {
+                            sum: 1,
+                            kvs: 2,
+                            size: 3
+                        }
+                    ),
+                    (
+                        2,
+                        Checksum {
+                            sum: 4,
+                            kvs: 5,
+                            size: 6
+                        }
+                    ),
+                    (
+                        10,
+                        Checksum {
+                            sum: 7,
+                            kvs: 8,
+                            size: 9
+                        }
+                    ),
+                ])),
+                max_ids: Some(BTreeMap::from([(0, 9), (1, 0), (2, 0)])),
+                sorted_data_meta: Some(kv()),
+                sorted_index_metas: Some(BTreeMap::from([
+                    (2, idx2.clone()),
+                    (10, SortedKVMeta::default())
+                ])),
+                recorded_conflict_kv_count: 1,
+                ..ImportStepMeta::default()
+            }
+        );
+        case!(
+            "merge",
+            MergeSortStepMeta {
+                kv_group: "2".into(),
+                data_files: Some(vec!["a".into(), "b".into()]),
+                sorted_kv_meta: kv(),
+                recorded_conflict_kv_count: 1,
+                ..MergeSortStepMeta::default()
+            }
+        );
+        case!(
+            "ingest",
+            WriteIngestStepMeta {
+                kv_group: "data".into(),
+                sorted_kv_meta: kv(),
+                data_files: Some(vec!["d".into()]),
+                stat_files: Some(vec!["s".into()]),
+                range_job_keys: Some(vec![b"a".to_vec(), vec![], b"z".to_vec()]),
+                range_split_keys: Some(vec![b"a".to_vec()]),
+                ts: 42,
+                ..WriteIngestStepMeta::default()
+            }
+        );
+        case!(
+            "collect",
+            CollectConflictsStepMeta {
+                infos: infos(),
+                recorded_data_kv_conflicts: 2,
+                ..CollectConflictsStepMeta::default()
+            }
+        );
+        case!(
+            "resolve",
+            ConflictResolutionStepMeta {
+                infos: infos(),
+                ..ConflictResolutionStepMeta::default()
+            }
+        );
         case!("empty_ingest", WriteIngestStepMeta::default());
         case!("empty_import", ImportStepMeta::default());
         let want: Vec<serde_json::Value> = include_str!("../testdata/global_sort_metas_go.jsonl")
@@ -856,10 +1096,22 @@ mod tests {
         for ((name, f), want) in cases.iter_mut().zip(&want) {
             assert_eq!(want["case"], *name);
             let (full, _) = f("");
-            assert_eq!(String::from_utf8(full).unwrap(), want["full"].as_str().unwrap(), "{name} full");
+            assert_eq!(
+                String::from_utf8(full).unwrap(),
+                want["full"].as_str().unwrap(),
+                "{name} full"
+            );
             let (internal, external) = f("7/plan/x/1/meta.json");
-            assert_eq!(String::from_utf8(internal).unwrap(), want["internal"].as_str().unwrap(), "{name} internal");
-            assert_eq!(String::from_utf8(external.unwrap()).unwrap(), want["external"].as_str().unwrap(), "{name} external");
+            assert_eq!(
+                String::from_utf8(internal).unwrap(),
+                want["internal"].as_str().unwrap(),
+                "{name} internal"
+            );
+            assert_eq!(
+                String::from_utf8(external.unwrap()).unwrap(),
+                want["external"].as_str().unwrap(),
+                "{name} external"
+            );
         }
     }
 
@@ -915,19 +1167,37 @@ mod tests {
         for line in include_str!("../testdata/prepared_meta_go.jsonl").lines() {
             let rec: Value = serde_json::from_str(line).unwrap();
             let name = rec["case"].as_str().unwrap();
-            let mut m = PreparedMeta { chunk_map: (name == "chunks").then(|| map.clone()), ..PreparedMeta::default() };
-            assert_eq!(String::from_utf8(m.marshal()).unwrap(), rec["full"].as_str().unwrap(), "{name} full");
+            let mut m = PreparedMeta {
+                chunk_map: (name == "chunks").then(|| map.clone()),
+                ..PreparedMeta::default()
+            };
+            assert_eq!(
+                String::from_utf8(m.marshal()).unwrap(),
+                rec["full"].as_str().unwrap(),
+                "{name} full"
+            );
             m.external_path = tidb_ingestor_globalsort::prepared_meta_path(42);
             assert_eq!(m.external_path, rec["path"].as_str().unwrap());
-            assert_eq!(String::from_utf8(m.marshal()).unwrap(), rec["internal"].as_str().unwrap(), "{name} internal");
+            assert_eq!(
+                String::from_utf8(m.marshal()).unwrap(),
+                rec["internal"].as_str().unwrap(),
+                "{name} internal"
+            );
             let dir = tempfile::tempdir().unwrap();
             let store = tidb_objstore::LocalStorage::new(dir.path().to_str().unwrap()).unwrap();
             m.write_external(&ctx, &store).unwrap();
             let file = std::fs::read_to_string(dir.path().join(&m.external_path)).unwrap();
             assert_eq!(file, rec["external"].as_str().unwrap(), "{name} external");
-            let mut back = PreparedMeta { external_path: m.external_path.clone(), ..PreparedMeta::default() };
+            let mut back = PreparedMeta {
+                external_path: m.external_path.clone(),
+                ..PreparedMeta::default()
+            };
             back.read_external(&ctx, &store).unwrap();
-            assert_eq!(back.chunk_map.unwrap_or_default(), m.chunk_map.clone().unwrap_or_default(), "{name}");
+            assert_eq!(
+                back.chunk_map.unwrap_or_default(),
+                m.chunk_map.clone().unwrap_or_default(),
+                "{name}"
+            );
         }
     }
 }

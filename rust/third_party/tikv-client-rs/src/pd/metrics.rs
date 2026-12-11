@@ -32,7 +32,10 @@ struct WrappedCollector {
 }
 
 impl WrappedCollector {
-    fn new(inner: Box<dyn Collector>, labels: &HashMap<String, String>) -> prometheus::Result<Self> {
+    fn new(
+        inner: Box<dyn Collector>,
+        labels: &HashMap<String, String>,
+    ) -> prometheus::Result<Self> {
         let descs = inner
             .desc()
             .into_iter()
@@ -43,7 +46,12 @@ impl WrappedCollector {
                     .map(|pair| (pair.get_name().to_owned(), pair.get_value().to_owned()))
                     .collect();
                 const_labels.extend(labels.clone());
-                Desc::new(desc.fq_name.clone(), desc.help.clone(), desc.variable_labels.clone(), const_labels)
+                Desc::new(
+                    desc.fq_name.clone(),
+                    desc.help.clone(),
+                    desc.variable_labels.clone(),
+                    const_labels,
+                )
             })
             .collect::<prometheus::Result<Vec<_>>>()?;
         let labels = labels
@@ -55,7 +63,11 @@ impl WrappedCollector {
                 pair
             })
             .collect();
-        Ok(Self { inner, labels, descs })
+        Ok(Self {
+            inner,
+            labels,
+            descs,
+        })
     }
 }
 

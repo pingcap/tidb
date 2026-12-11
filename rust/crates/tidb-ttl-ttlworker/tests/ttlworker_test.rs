@@ -30,13 +30,21 @@ use tidb_timer::go_time::GoTime;
 use tidb_ttl::cache::table::PhysicalTable;
 use tidb_ttl::cache::task::{TTLTask, TTLTaskState, TaskStatus};
 use tidb_ttl_client::context::Context;
-use tidb_ttl_ttlworker::del::{new_ttl_del_retry_buffer, TtlDelRetryItem, TtlDeleteTask, DEL_MAX_RETRY, DEL_RETRY_BUFFER_SIZE, DEL_RETRY_INTERVAL};
-use tidb_ttl_ttlworker::job_manager::{gc_ttl_table_status_gc_sql, summarize_task_result_with_error, TtlSummary};
+use tidb_ttl_ttlworker::del::{
+    new_ttl_del_retry_buffer, TtlDelRetryItem, TtlDeleteTask, DEL_MAX_RETRY, DEL_RETRY_BUFFER_SIZE,
+    DEL_RETRY_INTERVAL,
+};
+use tidb_ttl_ttlworker::job_manager::{
+    gc_ttl_table_status_gc_sql, summarize_task_result_with_error, TtlSummary,
+};
 use tidb_ttl_ttlworker::scan::{Task, TtlScanTask, TtlStatistics};
 use tidb_ttl_ttlworker::task_manager::{
-    get_max_running_tasks_limit, marshal_task_state, RunningScanTask, WAIT_TASK_PROCESS_ROWS_TIMEOUT,
+    get_max_running_tasks_limit, marshal_task_state, RunningScanTask,
+    WAIT_TASK_PROCESS_ROWS_TIMEOUT,
 };
-use tidb_ttl_ttlworker::timer_sync::{build_timer_key_with_id, get_timer_tags, get_ttl_schedule_policy};
+use tidb_ttl_ttlworker::timer_sync::{
+    build_timer_key_with_id, get_timer_tags, get_ttl_schedule_policy,
+};
 
 /// Go `newMockTTLTbl`'s name, which is all these tests read of the table.
 fn new_mock_ttl_tbl(name: &str) -> PhysicalTable {
@@ -51,7 +59,11 @@ fn new_mock_ttl_tbl(name: &str) -> PhysicalTable {
 }
 
 /// Go `newMockDeleteTask`.
-fn new_mock_delete_task(tbl: PhysicalTable, rows: Vec<Vec<Datum>>, expire: GoTime) -> TtlDeleteTask {
+fn new_mock_delete_task(
+    tbl: PhysicalTable,
+    rows: Vec<Vec<Datum>>,
+    expire: GoTime,
+) -> TtlDeleteTask {
     TtlDeleteTask {
         job_id: "test_job".to_owned(),
         scan_id: 1,
@@ -66,12 +78,17 @@ fn new_mock_delete_task(tbl: PhysicalTable, rows: Vec<Vec<Datum>>, expire: GoTim
 #[test]
 fn test_ttl_del_retry_buffer() {
     let create_task = |name: &str| {
-        let task = new_mock_delete_task(new_mock_ttl_tbl(name), vec![Vec::new(); 10], GoTime::from_unix_milli(0));
+        let task = new_mock_delete_task(
+            new_mock_ttl_tbl(name),
+            vec![Vec::new(); 10],
+            GoTime::from_unix_milli(0),
+        );
         let rows = task.rows.clone();
         let statistics = Arc::clone(&task.statistics);
         (task, rows, statistics)
     };
-    let should_not_do_retry = |_: &TtlDelRetryItem| -> Vec<Vec<Datum>> { panic!("should not do retry") };
+    let should_not_do_retry =
+        |_: &TtlDelRetryItem| -> Vec<Vec<Datum>> { panic!("should not do retry") };
 
     let start = Instant::now();
     let tm = Arc::new(Mutex::new(start));
@@ -81,7 +98,12 @@ fn test_ttl_del_retry_buffer() {
     assert_eq!(DEL_MAX_RETRY, 3);
     assert_eq!(DEL_RETRY_INTERVAL, Duration::from_secs(5));
     let clock = Arc::clone(&tm);
-    buffer.configure(3, 2, Duration::from_secs(10), Box::new(move || *clock.lock().unwrap()));
+    buffer.configure(
+        3,
+        2,
+        Duration::from_secs(10),
+        Box::new(move || *clock.lock().unwrap()),
+    );
 
     // add success task
     let (task1, rows1, statics1) = create_task("t1");
@@ -167,7 +189,10 @@ fn test_ttl_del_retry_buffer() {
     let retry_cnt = Mutex::new(0);
     let do_retry_fail = |item: &TtlDelRetryItem| -> Vec<Vec<Datum>> {
         *retry_cnt.lock().unwrap() += 1;
-        item.task.statistics.success_rows.fetch_add(1, Ordering::SeqCst);
+        item.task
+            .statistics
+            .success_rows
+            .fetch_add(1, Ordering::SeqCst);
         item.task.rows[1..].to_vec()
     };
     let (task5, rows5, statics5) = create_task("t5");
@@ -252,7 +277,8 @@ fn test_task_finished_condition() {
 
         // result != nil but time out means it is finished
         let mut result = task.scan_task.result(result_err.clone());
-        result.time = GoTime::now().add(-(WAIT_TASK_PROCESS_ROWS_TIMEOUT.as_nanos() as i64) - 1_000_000_000);
+        result.time =
+            GoTime::now().add(-(WAIT_TASK_PROCESS_ROWS_TIMEOUT.as_nanos() as i64) - 1_000_000_000);
         task.result = Some(result);
         assert!(task.finished(&logger));
 
@@ -273,12 +299,24 @@ fn dump_new_task_state_adds_the_previous_owners_progress() {
         error_rows: 10,
         ..TTLTaskState::default()
     }));
-    task.scan_task.statistics.total_rows.store(5, Ordering::SeqCst);
-    task.scan_task.statistics.success_rows.store(4, Ordering::SeqCst);
-    task.scan_task.statistics.error_rows.store(1, Ordering::SeqCst);
+    task.scan_task
+        .statistics
+        .total_rows
+        .store(5, Ordering::SeqCst);
+    task.scan_task
+        .statistics
+        .success_rows
+        .store(4, Ordering::SeqCst);
+    task.scan_task
+        .statistics
+        .error_rows
+        .store(1, Ordering::SeqCst);
     task.result = Some(task.scan_task.result(Some("mockErr".to_owned())));
     let state = task.dump_new_task_state();
-    assert_eq!((state.total_rows, state.success_rows, state.error_rows), (75, 64, 11));
+    assert_eq!(
+        (state.total_rows, state.success_rows, state.error_rows),
+        (75, 64, 11)
+    );
     assert_eq!(state.scan_task_err, "mockErr");
     // Go `json.Marshal(state)`: `prev_owner` is `omitempty`.
     assert_eq!(
@@ -300,7 +338,12 @@ fn dump_new_task_state_adds_the_previous_owners_progress() {
 struct MockTikvStore(Option<usize>);
 
 impl tidb_kv::region_map::RegionStore for MockTikvStore {
-    fn split_regions(&self, _keys: Vec<Vec<u8>>, _scatter: bool, _table_id: Option<i64>) -> (Vec<u64>, Option<String>) {
+    fn split_regions(
+        &self,
+        _keys: Vec<Vec<u8>>,
+        _scatter: bool,
+        _table_id: Option<i64>,
+    ) -> (Vec<u64>, Option<String>) {
         (Vec::new(), None)
     }
 
@@ -328,7 +371,9 @@ impl tidb_kv::region_map::RegionStore for MockTikvStore {
 /// Go `TestGetMaxRunningTasksLimit`.
 #[test]
 fn test_get_max_running_tasks_limit() {
-    let store = |count: Option<usize>| -> tidb_ttl_ttlworker::Store { Some(Arc::new(MockTikvStore(count))) };
+    let store = |count: Option<usize>| -> tidb_ttl_ttlworker::Store {
+        Some(Arc::new(MockTikvStore(count)))
+    };
     tidb_vardef::TTL_RUNNING_TASKS.store(1, Ordering::SeqCst);
     assert_eq!(get_max_running_tasks_limit(&store(None)), 1);
 
@@ -343,8 +388,14 @@ fn test_get_max_running_tasks_limit() {
     assert_eq!(get_max_running_tasks_limit(&store(Some(2))), 2);
     // Go `getScanSplitCnt`: one range per TiKV store once there are more
     // than `splitScanCount`.
-    assert_eq!(tidb_ttl_ttlworker::config::get_scan_split_cnt(&store(Some(2))), 64);
-    assert_eq!(tidb_ttl_ttlworker::config::get_scan_split_cnt(&store(Some(100))), 100);
+    assert_eq!(
+        tidb_ttl_ttlworker::config::get_scan_split_cnt(&store(Some(2))),
+        64
+    );
+    assert_eq!(
+        tidb_ttl_ttlworker::config::get_scan_split_cnt(&store(Some(100))),
+        100
+    );
 }
 
 /// Go `TestGetTTLSchedulePolicy`.
@@ -369,12 +420,18 @@ fn test_get_ttl_schedule_policy() {
 /// Go `buildTimerKeyWithID` and `getTimerTags`.
 #[test]
 fn timer_keys_and_tags_are_gos() {
-    assert_eq!(build_timer_key_with_id(1, 2), "/tidb/ttl/physical_table/1/2");
+    assert_eq!(
+        build_timer_key_with_id(1, 2),
+        "/tidb/ttl/physical_table/1/2"
+    );
     let tbl = TableInfo {
         name: CiString::new("T1"),
         ..TableInfo::default()
     };
-    assert_eq!(get_timer_tags(&CiString::new("Db"), &tbl, None), ["db=Db", "table=T1"]);
+    assert_eq!(
+        get_timer_tags(&CiString::new("Db"), &tbl, None),
+        ["db=Db", "table=T1"]
+    );
 }
 
 /// Go `summarizeTaskResultWithError` and `gcTTLTableStatusGCSQL`.
@@ -402,7 +459,8 @@ fn summaries_and_gc_sql_are_gos() {
         task(TaskStatus::RUNNING, None),
         task(TaskStatus::WAITING, None),
     ];
-    let summary = summarize_task_result_with_error(&tasks, Some("job is timeout".to_owned())).unwrap();
+    let summary =
+        summarize_task_result_with_error(&tasks, Some("job is timeout".to_owned())).unwrap();
     assert_eq!(
         summary.summary_text,
         r#"{"total_rows":3,"success_rows":2,"error_rows":1,"total_scan_task":3,"scheduled_scan_task":2,"finished_scan_task":1,"scan_task_err":"job is timeout; err1"}"#

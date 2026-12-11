@@ -453,8 +453,14 @@ fn a_held_record_lock_does_not_suppress_a_new_duplicate_assertion() {
 #[test]
 fn a_serializable_pessimistic_transaction_reads_and_locks_at_its_start_timestamp() {
     let (stack, _users) = cop_backed_stack();
-    let mut reader = stack.factory.open_session(session_context(127)).expect("reader");
-    let mut writer = stack.factory.open_session(session_context(128)).expect("writer");
+    let mut reader = stack
+        .factory
+        .open_session(session_context(127))
+        .expect("reader");
+    let mut writer = stack
+        .factory
+        .open_session(session_context(128))
+        .expect("writer");
     for sql in [
         "CREATE TABLE test.ser (id INT PRIMARY KEY, v INT)",
         "INSERT INTO test.ser VALUES (1, 1), (2, 1)",
@@ -466,30 +472,73 @@ fn a_serializable_pessimistic_transaction_reads_and_locks_at_its_start_timestamp
     let conflict = |result: Result<(), tidb_store_driver_error::sql_query_error::SqlQueryError>| {
         let error = result.err().expect("the lock meets a newer commit");
         assert_eq!(error.code, 9007, "{}", error.message);
-        assert!(error.message.starts_with("Write conflict, txnStartTS="), "{}", error.message);
+        assert!(
+            error.message.starts_with("Write conflict, txnStartTS="),
+            "{}",
+            error.message
+        );
     };
     let read = "SELECT v FROM test.ser WHERE id = 1";
-    reader.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
+    reader
+        .node_conn()
+        .control_transaction("BEGIN PESSIMISTIC")
+        .expect("begin");
     assert_eq!(displayed(rows(&mut reader, read)), vec![vec!["1"]]);
-    writer.node_conn().execute_write("UPDATE test.ser SET v = 2 WHERE id = 1").expect("peer");
+    writer
+        .node_conn()
+        .execute_write("UPDATE test.ser SET v = 2 WHERE id = 1")
+        .expect("peer");
     assert_eq!(displayed(rows(&mut reader, read)), vec![vec!["1"]]);
-    conflict(reader.node_conn().execute("SELECT v FROM test.ser WHERE id = 1 FOR UPDATE").and_then(|mut result| {
-        crate::domain::resultset_source::ResultSetSource::next_batch(result.source(), 8)
-            .map(|_| ())
-            .map_err(|error| tidb_store_driver_error::sql_query_error::SqlQueryError::new(error.code, *b"HY000", &error.message))
-    }));
-    conflict(reader.node_conn().execute_write("UPDATE test.ser SET v = v + 10 WHERE id = 1").map(|_| ()));
+    conflict(
+        reader
+            .node_conn()
+            .execute("SELECT v FROM test.ser WHERE id = 1 FOR UPDATE")
+            .and_then(|mut result| {
+                crate::domain::resultset_source::ResultSetSource::next_batch(result.source(), 8)
+                    .map(|_| ())
+                    .map_err(|error| {
+                        tidb_store_driver_error::sql_query_error::SqlQueryError::new(
+                            error.code,
+                            *b"HY000",
+                            &error.message,
+                        )
+                    })
+            }),
+    );
+    conflict(
+        reader
+            .node_conn()
+            .execute_write("UPDATE test.ser SET v = v + 10 WHERE id = 1")
+            .map(|_| ()),
+    );
     assert_eq!(displayed(rows(&mut reader, read)), vec![vec!["1"]]);
-    reader.node_conn().control_transaction("COMMIT").expect("commit");
+    reader
+        .node_conn()
+        .control_transaction("COMMIT")
+        .expect("commit");
     assert_eq!(displayed(rows(&mut reader, read)), vec![vec!["2"]]);
 
     let read = "SELECT v FROM test.ser WHERE id = 2";
-    reader.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
+    reader
+        .node_conn()
+        .control_transaction("BEGIN PESSIMISTIC")
+        .expect("begin");
     assert_eq!(displayed(rows(&mut reader, read)), vec![vec!["1"]]);
-    writer.node_conn().execute_write("UPDATE test.ser SET v = 5 WHERE id = 2").expect("peer");
-    conflict(reader.node_conn().execute_write("UPDATE test.ser SET v = v + 10 WHERE id = 2").map(|_| ()));
+    writer
+        .node_conn()
+        .execute_write("UPDATE test.ser SET v = 5 WHERE id = 2")
+        .expect("peer");
+    conflict(
+        reader
+            .node_conn()
+            .execute_write("UPDATE test.ser SET v = v + 10 WHERE id = 2")
+            .map(|_| ()),
+    );
     assert_eq!(displayed(rows(&mut reader, read)), vec![vec!["1"]]);
-    reader.node_conn().control_transaction("COMMIT").expect("commit");
+    reader
+        .node_conn()
+        .control_transaction("COMMIT")
+        .expect("commit");
     assert_eq!(displayed(rows(&mut reader, read)), vec![vec!["5"]]);
 }
 
@@ -511,10 +560,7 @@ fn low_resolution_tso_refuses_writes_and_locking_reads() {
         session.node_conn().execute_write(sql).expect("setup");
     }
     let refused = |session: &mut Session, sql: &str| {
-        let error = session
-            .node_conn()
-            .execute_write(sql)
-            .expect_err("refused");
+        let error = session.node_conn().execute_write(sql).expect_err("refused");
         (error.code, error.message)
     };
     assert_eq!(
@@ -556,14 +602,22 @@ fn low_resolution_tso_refuses_writes_and_locking_reads() {
     // timestamp, which every TSO fetch also advances (client-go `setLastTS`),
     // so a background fetch may land between one pair -- not between all.
     let start_ts = |session: &mut Session| {
-        session.node_conn().control_transaction("BEGIN").expect("begin");
+        session
+            .node_conn()
+            .control_transaction("BEGIN")
+            .expect("begin");
         rows(session, "SELECT * FROM test.lowres");
         let ts = displayed(rows(session, "SELECT @@tidb_current_ts"))[0][0].clone();
-        session.node_conn().control_transaction("ROLLBACK").expect("rollback");
+        session
+            .node_conn()
+            .control_transaction("ROLLBACK")
+            .expect("rollback");
         ts
     };
     let pairs = |session: &mut Session| -> Vec<bool> {
-        (0..5).map(|_| start_ts(session) == start_ts(session)).collect()
+        (0..5)
+            .map(|_| start_ts(session) == start_ts(session))
+            .collect()
     };
     let low_resolution = pairs(&mut session);
     assert!(low_resolution.contains(&true), "{low_resolution:?}");
@@ -602,11 +656,20 @@ fn lock_unchanged_keys_locks_the_unique_keys_an_update_kept() {
         .expect("bounded lock wait");
     for lock in [true, false] {
         for (case, update) in [
-            ("unchanged", "UPDATE test.uk_lock FORCE INDEX(sk) SET v = 10 WHERE k = 1"),
-            ("changed", "UPDATE test.uk_lock FORCE INDEX(sk) SET v = 11 WHERE k = 1"),
+            (
+                "unchanged",
+                "UPDATE test.uk_lock FORCE INDEX(sk) SET v = 10 WHERE k = 1",
+            ),
+            (
+                "changed",
+                "UPDATE test.uk_lock FORCE INDEX(sk) SET v = 11 WHERE k = 1",
+            ),
         ] {
             for sql in [
-                format!("SET tidb_lock_unchanged_keys = {}", if lock { "ON" } else { "OFF" }),
+                format!(
+                    "SET tidb_lock_unchanged_keys = {}",
+                    if lock { "ON" } else { "OFF" }
+                ),
                 "DROP TABLE IF EXISTS test.uk_lock".to_owned(),
                 "CREATE TABLE test.uk_lock (k INT, v INT, UNIQUE KEY uk(k), KEY sk(k))".to_owned(),
                 "INSERT INTO test.uk_lock VALUES (1, 10)".to_owned(),
@@ -859,8 +922,9 @@ fn an_internal_transaction_takes_its_callers_request_source() {
     let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
-        if let Some(request) =
-            request.as_any().downcast_ref::<tikv_client::proto::kvrpcpb::PrewriteRequest>()
+        if let Some(request) = request
+            .as_any()
+            .downcast_ref::<tikv_client::proto::kvrpcpb::PrewriteRequest>()
         {
             recorded.lock().unwrap().push(
                 request
@@ -888,16 +952,22 @@ fn an_internal_transaction_takes_its_callers_request_source() {
                 tidb_kv::INTERNAL_DDL_NOTIFIER,
                 "INSERT INTO test.internal_request_source VALUES (1)",
             )?;
-            sctx.commit_txn().map_err(tidb_domain_core::sys_session::stats_session_error)
+            sctx.commit_txn()
+                .map_err(tidb_domain_core::sys_session::stats_session_error)
         },
         &[],
     )
     .expect("the internal transaction commits");
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
-    assert!(sent.iter().any(|source| source == "internal_DDLNotifier"), "{sent:?}");
     assert!(
-        !sent.iter().any(|source| source == "internal_TTL" || source == "unknown"),
+        sent.iter().any(|source| source == "internal_DDLNotifier"),
+        "{sent:?}"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|source| source == "internal_TTL" || source == "unknown"),
         "{sent:?}"
     );
 }
@@ -911,7 +981,10 @@ fn session_activation_checks_existence_for_pessimistic_locks() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(904)).unwrap();
     rows(&mut session, "USE test");
-    rows(&mut session, "CREATE TABLE assert_existence (id INT PRIMARY KEY, v VARCHAR(10))");
+    rows(
+        &mut session,
+        "CREATE TABLE assert_existence (id INT PRIMARY KEY, v VARCHAR(10))",
+    );
     for (id, (level, fair)) in [
         ("FAST", "ON"),
         ("STRICT", "ON"),
@@ -928,8 +1001,14 @@ fn session_activation_checks_existence_for_pessimistic_locks() {
         if tidb_config_kerneltype::is_next_gen() && fair == "ON" {
             continue;
         }
-        rows(&mut session, &format!("SET tidb_txn_assertion_level = '{level}'"));
-        rows(&mut session, &format!("SET tidb_pessimistic_txn_fair_locking = {fair}"));
+        rows(
+            &mut session,
+            &format!("SET tidb_txn_assertion_level = '{level}'"),
+        );
+        rows(
+            &mut session,
+            &format!("SET tidb_pessimistic_txn_fair_locking = {fair}"),
+        );
         for statement in [
             format!("INSERT INTO assert_existence VALUES ({id}, 'inserted')"),
             format!("UPDATE assert_existence SET v = 'updated' WHERE id = {id}"),
@@ -942,8 +1021,19 @@ fn session_activation_checks_existence_for_pessimistic_locks() {
             session.node_conn().control_transaction("COMMIT").unwrap();
         }
     }
-    let rounds = if tidb_config_kerneltype::is_next_gen() { 3 } else { 6 };
-    assert_eq!(rows(&mut session, "SELECT id FROM assert_existence WHERE v = 'updated'").len(), rounds);
+    let rounds = if tidb_config_kerneltype::is_next_gen() {
+        3
+    } else {
+        6
+    };
+    assert_eq!(
+        rows(
+            &mut session,
+            "SELECT id FROM assert_existence WHERE v = 'updated'"
+        )
+        .len(),
+        rounds
+    );
 }
 
 /// A `DATETIME(n)`/`TIMESTAMP(n) DEFAULT CURRENT_TIMESTAMP(n)` column must
@@ -1252,7 +1342,10 @@ fn a_lock_retry_keeps_the_statement_context_like_go() {
             .expect("begin"),
         Some(true)
     );
-    rows(&mut first, "UPDATE test.retry_ctx SET v = v + 1 WHERE v > 0");
+    rows(
+        &mut first,
+        "UPDATE test.retry_ctx SET v = v + 1 WHERE v > 0",
+    );
 
     let second = std::thread::scope(|scope| {
         let contender = scope.spawn(|| {
@@ -1536,7 +1629,8 @@ fn a_pessimistic_autocommit_point_update_locks_from_its_plan() {
         .execute_write("SET SESSION innodb_lock_wait_timeout = 1")
         .expect("set lock wait");
     let statement = writer
-        .node_conn().prepare_general("UPDATE test.acpess SET v = v + 1 WHERE id = ?")
+        .node_conn()
+        .prepare_general("UPDATE test.acpess SET v = v + 1 WHERE id = ?")
         .expect("prepare");
 
     holder
@@ -1552,7 +1646,10 @@ fn a_pessimistic_autocommit_point_update_locks_from_its_plan() {
         config.pessimistic_txn.pessimistic_auto_commit =
             tidb_config::config_tree::AtomicBool::new(true);
     });
-    let error = match writer.node_conn().execute_general(&statement, &[PreparedValue::SignedLongLong(1)]) {
+    let error = match writer
+        .node_conn()
+        .execute_general(&statement, &[PreparedValue::SignedLongLong(1)])
+    {
         Err(error) => error,
         Ok(_) => panic!("the held row makes the pessimistic autocommit UPDATE wait"),
     };
@@ -1577,24 +1674,45 @@ fn a_pessimistic_autocommit_write_times_out_on_a_held_row() {
     impl Drop for ConfigGuard {
         fn drop(&mut self) {
             tidb_config::config_tree::config::update_global(|config| {
-                config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(false);
+                config.pessimistic_txn.pessimistic_auto_commit =
+                    tidb_config::config_tree::AtomicBool::new(false);
             });
         }
     }
 
     let (stack, _users) = cop_backed_stack();
     let factory = &stack.factory;
-    let mut holder = factory.open_session(session_context(106)).expect("session opens");
-    rows(&mut holder, "CREATE TABLE test.acwait (id int primary key, v int)");
-    rows(&mut holder, "INSERT INTO test.acwait VALUES (1, 10), (2, 20)");
-    let mut writer = factory.open_session(session_context(107)).expect("session opens");
-    writer.node_conn().execute_write("SET SESSION innodb_lock_wait_timeout = 1").expect("set lock wait");
+    let mut holder = factory
+        .open_session(session_context(106))
+        .expect("session opens");
+    rows(
+        &mut holder,
+        "CREATE TABLE test.acwait (id int primary key, v int)",
+    );
+    rows(
+        &mut holder,
+        "INSERT INTO test.acwait VALUES (1, 10), (2, 20)",
+    );
+    let mut writer = factory
+        .open_session(session_context(107))
+        .expect("session opens");
+    writer
+        .node_conn()
+        .execute_write("SET SESSION innodb_lock_wait_timeout = 1")
+        .expect("set lock wait");
 
-    holder.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin holder");
-    rows(&mut holder, "SELECT * FROM test.acwait WHERE id = 1 FOR UPDATE");
+    holder
+        .node_conn()
+        .control_transaction("BEGIN PESSIMISTIC")
+        .expect("begin holder");
+    rows(
+        &mut holder,
+        "SELECT * FROM test.acwait WHERE id = 1 FOR UPDATE",
+    );
     let _guard = ConfigGuard;
     tidb_config::config_tree::config::update_global(|config| {
-        config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(true);
+        config.pessimistic_txn.pessimistic_auto_commit =
+            tidb_config::config_tree::AtomicBool::new(true);
     });
     for sql in [
         "UPDATE test.acwait SET v = v + 1 WHERE v = 10",
@@ -1607,8 +1725,17 @@ fn a_pessimistic_autocommit_write_times_out_on_a_held_row() {
             Ok(outcome) => panic!("{sql}: the held row makes the statement wait, got {outcome:?}"),
         }
     }
-    holder.node_conn().control_transaction("ROLLBACK").expect("rollback holder");
-    assert_eq!(displayed(rows(&mut holder, "SELECT id, v FROM test.acwait ORDER BY id")), [["1", "10"], ["2", "20"]]);
+    holder
+        .node_conn()
+        .control_transaction("ROLLBACK")
+        .expect("rollback holder");
+    assert_eq!(
+        displayed(rows(
+            &mut holder,
+            "SELECT id, v FROM test.acwait ORDER BY id"
+        )),
+        [["1", "10"], ["2", "20"]]
+    );
 }
 
 /// Go with `pessimistic-auto-commit = true`: plain autocommit DML runs in a
@@ -1621,15 +1748,20 @@ fn pessimistic_autocommit_dml_writes_and_locks_its_rows() {
     impl Drop for ConfigGuard {
         fn drop(&mut self) {
             tidb_config::config_tree::config::update_global(|config| {
-                config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(false);
+                config.pessimistic_txn.pessimistic_auto_commit =
+                    tidb_config::config_tree::AtomicBool::new(false);
             });
         }
     }
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(127)).expect("session");
+    let mut session = stack
+        .factory
+        .open_session(session_context(127))
+        .expect("session");
     let _guard = ConfigGuard;
     tidb_config::config_tree::config::update_global(|config| {
-        config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(true);
+        config.pessimistic_txn.pessimistic_auto_commit =
+            tidb_config::config_tree::AtomicBool::new(true);
     });
     for sql in [
         "CREATE TABLE test.pac (id INT PRIMARY KEY, v INT)",
@@ -1637,9 +1769,15 @@ fn pessimistic_autocommit_dml_writes_and_locks_its_rows() {
         "UPDATE test.pac SET v = v + 10 WHERE id = 1",
         "DELETE FROM test.pac WHERE id = 2",
     ] {
-        session.node_conn().execute_write(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        session
+            .node_conn()
+            .execute_write(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
     }
-    assert_eq!(displayed(rows(&mut session, "SELECT id, v FROM test.pac")), [["1", "11"]]);
+    assert_eq!(
+        displayed(rows(&mut session, "SELECT id, v FROM test.pac")),
+        [["1", "11"]]
+    );
 }
 
 /// Go with `pessimistic-auto-commit = true`: an autocommit UPDATE waiting on
@@ -1653,7 +1791,8 @@ fn a_pessimistic_autocommit_lock_retry_keeps_its_transaction() {
     impl Drop for ConfigGuard {
         fn drop(&mut self) {
             tidb_config::config_tree::config::update_global(|config| {
-                config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(false);
+                config.pessimistic_txn.pessimistic_auto_commit =
+                    tidb_config::config_tree::AtomicBool::new(false);
             });
         }
     }
@@ -1664,18 +1803,32 @@ fn a_pessimistic_autocommit_lock_retry_keeps_its_transaction() {
     };
     let (stack, _users) = cop_backed_stack();
     let factory = &stack.factory;
-    let mut holder = factory.open_session(session_context(110)).expect("session opens");
-    rows(&mut holder, "CREATE TABLE test.acretry (id int primary key, v int)");
+    let mut holder = factory
+        .open_session(session_context(110))
+        .expect("session opens");
+    rows(
+        &mut holder,
+        "CREATE TABLE test.acretry (id int primary key, v int)",
+    );
     rows(&mut holder, "INSERT INTO test.acretry VALUES (1, 1)");
     let _guard = ConfigGuard;
     tidb_config::config_tree::config::update_global(|config| {
-        config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(true);
+        config.pessimistic_txn.pessimistic_auto_commit =
+            tidb_config::config_tree::AtomicBool::new(true);
     });
-    holder.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin holder");
-    rows(&mut holder, "UPDATE test.acretry SET v = v + 1 WHERE id = 1");
+    holder
+        .node_conn()
+        .control_transaction("BEGIN PESSIMISTIC")
+        .expect("begin holder");
+    rows(
+        &mut holder,
+        "UPDATE test.acretry SET v = v + 1 WHERE id = 1",
+    );
     let writer_start_ts = std::thread::scope(|scope| {
         let contender = scope.spawn(|| {
-            let mut writer = factory.open_session(session_context(111)).expect("session opens");
+            let mut writer = factory
+                .open_session(session_context(111))
+                .expect("session opens");
             writer
                 .node_conn()
                 .execute_write("UPDATE test.acretry SET v = v + 10 WHERE id = 1")
@@ -1683,12 +1836,21 @@ fn a_pessimistic_autocommit_lock_retry_keeps_its_transaction() {
             last_txn_info(&mut writer, "start_ts")
         });
         std::thread::sleep(std::time::Duration::from_millis(300));
-        holder.node_conn().control_transaction("COMMIT").expect("commit holder");
+        holder
+            .node_conn()
+            .control_transaction("COMMIT")
+            .expect("commit holder");
         contender.join().expect("contender joins")
     });
     let holder_commit_ts = last_txn_info(&mut holder, "commit_ts");
-    assert!(writer_start_ts < holder_commit_ts, "{writer_start_ts} vs {holder_commit_ts}");
-    assert_eq!(displayed(rows(&mut holder, "SELECT v FROM test.acretry")), [["12"]]);
+    assert!(
+        writer_start_ts < holder_commit_ts,
+        "{writer_start_ts} vs {holder_commit_ts}"
+    );
+    assert_eq!(
+        displayed(rows(&mut holder, "SELECT v FROM test.acretry")),
+        [["12"]]
+    );
 }
 
 /// Go with `pessimistic-auto-commit = true`: an autocommit INSERT whose
@@ -1701,36 +1863,57 @@ fn a_pessimistic_autocommit_insert_racing_a_unique_value_is_a_duplicate() {
     impl Drop for ConfigGuard {
         fn drop(&mut self) {
             tidb_config::config_tree::config::update_global(|config| {
-                config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(false);
+                config.pessimistic_txn.pessimistic_auto_commit =
+                    tidb_config::config_tree::AtomicBool::new(false);
             });
         }
     }
 
     let (stack, _users) = cop_backed_stack();
     let factory = &stack.factory;
-    let mut holder = factory.open_session(session_context(108)).expect("session opens");
-    rows(&mut holder, "CREATE TABLE test.acuniq (id int primary key, u int, unique key uk (u))");
+    let mut holder = factory
+        .open_session(session_context(108))
+        .expect("session opens");
+    rows(
+        &mut holder,
+        "CREATE TABLE test.acuniq (id int primary key, u int, unique key uk (u))",
+    );
     let _guard = ConfigGuard;
     tidb_config::config_tree::config::update_global(|config| {
-        config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(true);
+        config.pessimistic_txn.pessimistic_auto_commit =
+            tidb_config::config_tree::AtomicBool::new(true);
     });
-    holder.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin holder");
+    holder
+        .node_conn()
+        .control_transaction("BEGIN PESSIMISTIC")
+        .expect("begin holder");
     rows(&mut holder, "INSERT INTO test.acuniq VALUES (1, 5)");
     let outcome = std::thread::scope(|scope| {
         let contender = scope.spawn(|| {
-            let mut writer = factory.open_session(session_context(109)).expect("session opens");
-            let outcome = writer.node_conn().execute_write("INSERT INTO test.acuniq VALUES (2, 5)").map(|_| ());
+            let mut writer = factory
+                .open_session(session_context(109))
+                .expect("session opens");
+            let outcome = writer
+                .node_conn()
+                .execute_write("INSERT INTO test.acuniq VALUES (2, 5)")
+                .map(|_| ());
             outcome
         });
         std::thread::sleep(std::time::Duration::from_millis(300));
-        holder.node_conn().control_transaction("COMMIT").expect("commit holder");
+        holder
+            .node_conn()
+            .control_transaction("COMMIT")
+            .expect("commit holder");
         contender.join().expect("contender joins")
     });
     match outcome {
         Err(error) => assert_eq!(error.code, 1062, "{}", error.message),
         Ok(()) => panic!("the committed unique value makes the racing INSERT a duplicate"),
     }
-    assert_eq!(displayed(rows(&mut holder, "SELECT id, u FROM test.acuniq")), [["1", "5"]]);
+    assert_eq!(
+        displayed(rows(&mut holder, "SELECT id, u FROM test.acuniq")),
+        [["1", "5"]]
+    );
 }
 
 /// Go `LazyTxn.LockKeys` marks the transaction `LockWaiting` while its lock
@@ -1859,7 +2042,10 @@ fn pessimistic_point_writes_keep_the_for_update_ts_as_go_advises() {
         .factory
         .open_session(session_context(110))
         .expect("session opens");
-    rows(&mut session, "CREATE TABLE test.adv (a int primary key, b int)");
+    rows(
+        &mut session,
+        "CREATE TABLE test.adv (a int primary key, b int)",
+    );
     rows(&mut session, "INSERT INTO test.adv VALUES (1, 1), (2, 2)");
     // (start_ts, for_update_ts) of the statement before.
     let last_query_ts = |session: &mut Session| {
@@ -1951,7 +2137,10 @@ fn a_kept_for_update_ts_is_the_latest_fetched_one() {
         .factory
         .open_session(session_context(112))
         .expect("peer opens");
-    rows(&mut session, "CREATE TABLE test.keep (a int primary key, b int)");
+    rows(
+        &mut session,
+        "CREATE TABLE test.keep (a int primary key, b int)",
+    );
     rows(&mut session, "INSERT INTO test.keep VALUES (1, 1), (2, 2)");
     session
         .node_conn()
@@ -1966,10 +2155,17 @@ fn a_kept_for_update_ts_is_the_latest_fetched_one() {
     rows(&mut session, "INSERT IGNORE INTO test.keep VALUES (3, 300)");
     assert_eq!(
         displayed(rows(&mut session, "SHOW WARNINGS")),
-        [["Warning", "1062", "Duplicate entry '3' for key 'keep.PRIMARY'"]]
+        [[
+            "Warning",
+            "1062",
+            "Duplicate entry '3' for key 'keep.PRIMARY'"
+        ]]
     );
     assert_eq!(
-        displayed(rows(&mut session, "SELECT b FROM test.keep WHERE a = 3 FOR UPDATE")),
+        displayed(rows(
+            &mut session,
+            "SELECT b FROM test.keep WHERE a = 3 FOR UPDATE"
+        )),
         [["30"]]
     );
     session
@@ -2179,10 +2375,12 @@ fn a_prepared_point_update_locks_its_row_before_reading_it() {
         Some(true)
     );
     let statement = first
-        .node_conn().prepare_general("UPDATE test.fold SET v = v + 5 WHERE id = ?")
+        .node_conn()
+        .prepare_general("UPDATE test.fold SET v = v + 5 WHERE id = ?")
         .expect("prepare");
     let affected = match first
-        .node_conn().execute_general(&statement, &[PreparedValue::SignedLongLong(1)])
+        .node_conn()
+        .execute_general(&statement, &[PreparedValue::SignedLongLong(1)])
         .expect("execute")
     {
         crate::domain::session_api::GeneralExecuteOutcome::Write(outcome) => outcome.affected_rows,
@@ -2353,7 +2551,10 @@ fn a_strict_point_write_whose_key_does_not_convert_takes_no_prelock() {
         .expect("set lock wait");
     for (sql, value) in [
         ("UPDATE test.noprelock SET v = 9 WHERE id = 'abc'", "abc"),
-        ("UPDATE test.noprelock SET v = 9 WHERE id IN ('a', 'b')", "a"),
+        (
+            "UPDATE test.noprelock SET v = 9 WHERE id IN ('a', 'b')",
+            "a",
+        ),
         ("DELETE FROM test.noprelock WHERE id = 'abc'", "abc"),
         ("DELETE FROM test.noprelock WHERE id IN ('a', 'b')", "a"),
     ] {
@@ -2562,7 +2763,8 @@ fn a_pessimistic_batch_point_write_folds_its_read_into_one_lock() {
     // Only this table's row reads and locks count: the session's own system
     // reads (statistics, catalog) share the store.
     fn is_row_of(table_id: i64, key: &[u8]) -> bool {
-        tidb_tablecodec::table_key::decode_record_key(logical_rpc_key(key)).is_ok_and(|(table, _)| table == table_id)
+        tidb_tablecodec::table_key::decode_record_key(logical_rpc_key(key))
+            .is_ok_and(|(table, _)| table == table_id)
     }
     let sent: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::default();
     let recorded = Arc::clone(&sent);
@@ -2634,9 +2836,18 @@ fn a_pessimistic_batch_point_write_folds_its_read_into_one_lock() {
 fn pessimistic_lock_requests_carry_the_statement_sql_digest() {
     use prost::Message as _;
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(1321)).expect("session opens");
-    rows(&mut session, "CREATE TABLE test.locktag (id int primary key, v int)");
-    rows(&mut session, "INSERT INTO test.locktag VALUES (1, 10), (2, 20)");
+    let mut session = stack
+        .factory
+        .open_session(session_context(1321))
+        .expect("session opens");
+    rows(
+        &mut session,
+        "CREATE TABLE test.locktag (id int primary key, v int)",
+    );
+    rows(
+        &mut session,
+        "INSERT INTO test.locktag VALUES (1, 10), (2, 20)",
+    );
     let table_id: i64 = displayed(rows(
         &mut session,
         "SELECT TIDB_TABLE_ID FROM information_schema.tables \
@@ -2645,20 +2856,31 @@ fn pessimistic_lock_requests_carry_the_statement_sql_digest() {
         .parse()
         .expect("table id");
     fn is_row_of(table_id: i64, key: &[u8]) -> bool {
-        tidb_tablecodec::table_key::decode_record_key(logical_rpc_key(key)).is_ok_and(|(table, _)| table == table_id)
+        tidb_tablecodec::table_key::decode_record_key(logical_rpc_key(key))
+            .is_ok_and(|(table, _)| table == table_id)
     }
     let tags: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
     let recorded = Arc::clone(&tags);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         use tikv_client::proto::kvrpcpb;
-        if let Some(lock) = request.as_any().downcast_ref::<kvrpcpb::PessimisticLockRequest>() {
+        if let Some(lock) = request
+            .as_any()
+            .downcast_ref::<kvrpcpb::PessimisticLockRequest>()
+        {
             if lock.mutations.iter().any(|m| is_row_of(table_id, &m.key)) {
-                let tag = lock.context.as_ref().map(|context| context.resource_group_tag.clone()).unwrap_or_default();
+                let tag = lock
+                    .context
+                    .as_ref()
+                    .map(|context| context.resource_group_tag.clone())
+                    .unwrap_or_default();
                 recorded.lock().unwrap().push(tag);
             }
         }
     })));
-    session.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
+    session
+        .node_conn()
+        .control_transaction("BEGIN PESSIMISTIC")
+        .expect("begin");
     for sql in [
         "UPDATE test.locktag SET v = v + 1 WHERE v = 20",
         "SELECT * FROM test.locktag WHERE id = 1 FOR UPDATE",
@@ -2668,12 +2890,20 @@ fn pessimistic_lock_requests_carry_the_statement_sql_digest() {
         assert!(!sent.is_empty(), "{sql}: no lock request");
         let digest = tidb_parser::normalize_digest(sql).1;
         for tag in sent {
-            let decoded = tidb_proto::ResourceGroupTag::decode(tag.as_slice()).expect("a resource group tag");
-            assert_eq!(decoded.sql_digest.as_deref(), Some(digest.as_bytes()), "{sql}");
+            let decoded =
+                tidb_proto::ResourceGroupTag::decode(tag.as_slice()).expect("a resource group tag");
+            assert_eq!(
+                decoded.sql_digest.as_deref(),
+                Some(digest.as_bytes()),
+                "{sql}"
+            );
         }
     }
     stack.rpc.set_send_hook(None);
-    session.node_conn().control_transaction("ROLLBACK").expect("rollback");
+    session
+        .node_conn()
+        .control_transaction("ROLLBACK")
+        .expect("rollback");
 }
 
 /// Go `TxnCtx`'s pessimistic lock cache across statements: a successful
@@ -2685,9 +2915,18 @@ fn pessimistic_lock_requests_carry_the_statement_sql_digest() {
 #[test]
 fn the_pessimistic_lock_cache_keeps_only_successful_statements_values() {
     let (stack, _users) = cop_backed_stack();
-    let mut session = stack.factory.open_session(session_context(1331)).expect("session opens");
-    rows(&mut session, "CREATE TABLE test.lockcache (id int primary key, v int)");
-    rows(&mut session, "INSERT INTO test.lockcache VALUES (1, 10), (2, 20)");
+    let mut session = stack
+        .factory
+        .open_session(session_context(1331))
+        .expect("session opens");
+    rows(
+        &mut session,
+        "CREATE TABLE test.lockcache (id int primary key, v int)",
+    );
+    rows(
+        &mut session,
+        "INSERT INTO test.lockcache VALUES (1, 10), (2, 20)",
+    );
     let table_id: i64 = displayed(rows(
         &mut session,
         "SELECT TIDB_TABLE_ID FROM information_schema.tables \
@@ -2696,7 +2935,8 @@ fn the_pessimistic_lock_cache_keeps_only_successful_statements_values() {
         .parse()
         .expect("table id");
     fn is_row_of(table_id: i64, key: &[u8]) -> bool {
-        tidb_tablecodec::table_key::decode_record_key(logical_rpc_key(key)).is_ok_and(|(table, _)| table == table_id)
+        tidb_tablecodec::table_key::decode_record_key(logical_rpc_key(key))
+            .is_ok_and(|(table, _)| table == table_id)
     }
     let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counted = Arc::clone(&reads);
@@ -2719,10 +2959,19 @@ fn the_pessimistic_lock_cache_keeps_only_successful_statements_values() {
         let result = displayed(rows(session, sql));
         (result, reads.load(std::sync::atomic::Ordering::SeqCst))
     };
-    session.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
-    reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 1 FOR UPDATE");
+    session
+        .node_conn()
+        .control_transaction("BEGIN PESSIMISTIC")
+        .expect("begin");
+    reads_of(
+        &mut session,
+        "SELECT * FROM test.lockcache WHERE id = 1 FOR UPDATE",
+    );
     assert_eq!(
-        reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 1 FOR UPDATE"),
+        reads_of(
+            &mut session,
+            "SELECT * FROM test.lockcache WHERE id = 1 FOR UPDATE"
+        ),
         (vec![vec!["1".to_owned(), "10".to_owned()]], 0),
         "a successful statement's locked value answers the next one"
     );
@@ -2732,11 +2981,17 @@ fn the_pessimistic_lock_cache_keeps_only_successful_statements_values() {
         .execute_write("UPDATE test.lockcache SET id = 1 WHERE id = 2")
         .expect_err("a duplicate key");
     assert_eq!(error.code, 1062, "{error:?}");
-    let (result, read) = reads_of(&mut session, "SELECT * FROM test.lockcache WHERE id = 2 FOR UPDATE");
+    let (result, read) = reads_of(
+        &mut session,
+        "SELECT * FROM test.lockcache WHERE id = 2 FOR UPDATE",
+    );
     assert_eq!(result, vec![vec!["2".to_owned(), "20".to_owned()]]);
     assert!(read > 0, "a failed statement's locked value is not cached");
     stack.rpc.set_send_hook(None);
-    session.node_conn().control_transaction("ROLLBACK").expect("rollback");
+    session
+        .node_conn()
+        .control_transaction("ROLLBACK")
+        .expect("rollback");
 }
 
 /// Go SelectLockExec locks the rows the range produces, including a LIMIT
@@ -3014,13 +3269,15 @@ fn a_locking_batch_locks_missing_primary_keys() {
         }
         let selected = if prepared {
             let statement = first
-                .node_conn().prepare_general(&format!(
+                .node_conn()
+                .prepare_general(&format!(
                     "SELECT id FROM {table} WHERE (k,id) IN ((?,?),(?,?),(?,?)) FOR UPDATE"
                 ))
                 .expect("prepare batch");
             let params = [10, 1, 20, 2, 20, 2].map(PreparedValue::SignedLongLong);
             let crate::domain::session_api::GeneralExecuteOutcome::Rows(mut result) = first
-                .node_conn().execute_general(&statement, &params)
+                .node_conn()
+                .execute_general(&statement, &params)
                 .expect("execute batch")
             else {
                 panic!("batch returns rows")
@@ -3119,12 +3376,15 @@ fn a_failed_prelocked_update_releases_its_row() {
         Some(true)
     );
     let statement = first
-        .node_conn().prepare_general("UPDATE test.foldfail SET v = 'not-a-number' WHERE id = ?")
+        .node_conn()
+        .prepare_general("UPDATE test.foldfail SET v = 'not-a-number' WHERE id = ?")
         .expect("prepare");
     // The execute outcome borrows the session for its row source, so the
     // error check happens inside a scope that ends before the rollback.
     let failed = {
-        let outcome = first.node_conn().execute_general(&statement, &[PreparedValue::SignedLongLong(1)]);
+        let outcome = first
+            .node_conn()
+            .execute_general(&statement, &[PreparedValue::SignedLongLong(1)]);
         outcome.is_err()
     };
     if !failed {
@@ -3202,14 +3462,24 @@ fn login_durability_batch_locks_unlocks_and_checks_stale_cache() {
     assert_eq!(attributes["Password_locking"]["auto_account_locked"], "Y");
     // Go `autolockAction`: the lock change reloads the privileges
     // (`NotifyUpdatePrivilege`).
-    assert!(users.accounts().password_locking("durable_lock", "%").unwrap().auto_account_locked);
+    assert!(
+        users
+            .accounts()
+            .password_locking("durable_lock", "%")
+            .unwrap()
+            .auto_account_locked
+    );
     // The loaded privileges go stale as Go's do: a row loaded unlocked by
     // FLUSH PRIVILEGES, then locked again by a write no reload follows.
     rows(&mut session, "UPDATE mysql.user SET user_attributes=JSON_MERGE_PATCH(user_attributes, '{\"Password_locking\": {\"auto_account_locked\": \"N\"}}') WHERE User='durable_lock' AND Host='%'");
     rows(&mut session, "FLUSH PRIVILEGES");
     rows(&mut session, "UPDATE mysql.user SET user_attributes=JSON_MERGE_PATCH(user_attributes, '{\"Password_locking\": {\"auto_account_locked\": \"Y\"}}') WHERE User='durable_lock' AND Host='%'");
     assert!(
-        !users.accounts().password_locking("durable_lock", "%").unwrap().auto_account_locked,
+        !users
+            .accounts()
+            .password_locking("durable_lock", "%")
+            .unwrap()
+            .auto_account_locked,
         "the loaded privileges are stale"
     );
     assert!(
@@ -3555,7 +3825,10 @@ fn last_txn_info_is_recorded_only_by_the_transaction_that_ended() {
         .execute_write("INSERT INTO test.t_info VALUES (1)")
         .unwrap();
     let committed = info(&mut session);
-    assert!(committed.contains("\"txn_commit_mode\":\"2pc\""), "{committed}");
+    assert!(
+        committed.contains("\"txn_commit_mode\":\"2pc\""),
+        "{committed}"
+    );
     rows(&mut session, "USE test");
     rows(&mut session, "SET @x = 2");
     rows(&mut session, "PREPARE p2 FROM 'SELECT 1'");
@@ -3635,7 +3908,11 @@ fn new_txn_in_stmt_statements_record_a_fresh_start_only_txn_info() {
         .node_conn()
         .execute_write("CREATE TEMPORARY TABLE test.tt_new_txn (a INT)")
         .unwrap();
-    assert_eq!(start(&mut session), last, "a local temporary table is not one");
+    assert_eq!(
+        start(&mut session),
+        last,
+        "a local temporary table is not one"
+    );
 }
 
 /// Go `PrepareTxnCtx` enters the `autocommit = 0` transaction with
@@ -3651,7 +3928,10 @@ fn autocommit_off_transaction_is_pending_until_a_statement_activates_it() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1015)).unwrap();
     let mut peer = stack.factory.open_session(session_context(1016)).unwrap();
-    rows(&mut session, "CREATE TABLE test.t_pending (a INT PRIMARY KEY)");
+    rows(
+        &mut session,
+        "CREATE TABLE test.t_pending (a INT PRIMARY KEY)",
+    );
     let active = |session: &mut Session| {
         displayed(rows(session, "SELECT @@tidb_current_ts > 0"))[0][0].clone()
     };
@@ -3732,8 +4012,10 @@ fn a_transaction_moves_off_a_dropped_resource_group_as_go() {
     rows(&mut root, "create resource group rg3 ru_per_sec=1000");
     rows(&mut tk, "use test");
     rows(&mut tk, "set resource group rg3");
-    let checker =
-        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/kv/TxnResourceGroupChecker", r#"return("default")"#);
+    let checker = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/kv/TxnResourceGroupChecker",
+        r#"return("default")"#,
+    );
     rows(&mut tk, "begin pessimistic");
     assert!(rows(&mut tk, "select * from t").is_empty());
     drop(checker);
@@ -3741,9 +4023,16 @@ fn a_transaction_moves_off_a_dropped_resource_group_as_go() {
     rows(&mut tk, "insert into t values (1)");
     assert_eq!(
         displayed(rows(&mut tk, "show warnings")),
-        [["Warning", "1105", "resource group rg3 no longer exists, the session now uses resource group default"]]
+        [[
+            "Warning",
+            "1105",
+            "resource group rg3 no longer exists, the session now uses resource group default"
+        ]]
     );
-    assert_eq!(displayed(rows(&mut tk, "select current_resource_group()")), [["default"]]);
+    assert_eq!(
+        displayed(rows(&mut tk, "select current_resource_group()")),
+        [["default"]]
+    );
     rows(&mut tk, "commit");
     assert_eq!(displayed(rows(&mut root, "select id from t")), [["1"]]);
 }
@@ -3772,28 +4061,49 @@ fn test_resource_group_hint_in_txn() {
     rows(&mut tk, "insert into t values (1, 1);");
     drop(fp);
     let fp = checker("rg1");
-    rows(&mut tk, "insert /*+ RESOURCE_GROUP(rg1) */ into t values (2, 2);");
+    rows(
+        &mut tk,
+        "insert /*+ RESOURCE_GROUP(rg1) */ into t values (2, 2);",
+    );
     rows(&mut tk, "BEGIN;");
     // for pessimistic lock the resource group should be rg1
-    rows(&mut tk, "insert /*+ RESOURCE_GROUP(rg1) */ into t values (3, 3);");
+    rows(
+        &mut tk,
+        "insert /*+ RESOURCE_GROUP(rg1) */ into t values (3, 3);",
+    );
     drop(fp);
     let fp = checker("rg2");
     // for final prewrite/commit the resource group should be rg2
-    rows(&mut tk, "update /*+ RESOURCE_GROUP(rg2) */ t set val = val + 1 where id = 3;");
+    rows(
+        &mut tk,
+        "update /*+ RESOURCE_GROUP(rg2) */ t set val = val + 1 where id = 3;",
+    );
     rows(&mut tk, "COMMIT;");
     drop(fp);
 
     rows(&mut tk, "SET @@autocommit=1;");
     let fp = checker("default");
-    rows(&mut tk, "insert /*+ RESOURCE_GROUP(not_exist_group) */ into t values (4, 4);");
+    rows(
+        &mut tk,
+        "insert /*+ RESOURCE_GROUP(not_exist_group) */ into t values (4, 4);",
+    );
     rows(&mut tk, "BEGIN;");
-    rows(&mut tk, "insert /*+ RESOURCE_GROUP(unknown_1) */ into t values (5, 5);");
-    rows(&mut tk, "update /*+ RESOURCE_GROUP(unknown_2) */ t set val = val + 1 where id = 5;");
+    rows(
+        &mut tk,
+        "insert /*+ RESOURCE_GROUP(unknown_1) */ into t values (5, 5);",
+    );
+    rows(
+        &mut tk,
+        "update /*+ RESOURCE_GROUP(unknown_2) */ t set val = val + 1 where id = 5;",
+    );
     rows(&mut tk, "COMMIT;");
     drop(fp);
 
     let _fp = checker("rg1");
-    rows(&mut tk, "insert /*+ RESOURCE_GROUP(RG1) */ into t values (6, 6);");
+    rows(
+        &mut tk,
+        "insert /*+ RESOURCE_GROUP(RG1) */ into t values (6, 6);",
+    );
     rows(&mut tk, "select /*+ RESOURCE_GROUP(RG1) */ * from t;");
 }
 
@@ -3813,7 +4123,10 @@ fn a_transaction_keeps_its_hinted_resource_group_without_a_hint() {
         r#"return("rg1")"#,
     );
     rows(&mut tk, "BEGIN;");
-    rows(&mut tk, "update /*+ RESOURCE_GROUP(rg1) */ t set val = val + 1 where id = 1;");
+    rows(
+        &mut tk,
+        "update /*+ RESOURCE_GROUP(rg1) */ t set val = val + 1 where id = 1;",
+    );
     rows(&mut tk, "update t set val = val + 1 where id = 1;");
     rows(&mut tk, "COMMIT;");
 }
@@ -4155,7 +4468,10 @@ fn locking_point_reads_in_a_transaction_plan_as_point_get_with_lock() {
     );
     // The lock is taken: a second session cannot lock the row without waiting.
     assert_eq!(
-        displayed(rows(&mut session, "SELECT b FROM tlk WHERE a = 1 FOR UPDATE")),
+        displayed(rows(
+            &mut session,
+            "SELECT b FROM tlk WHERE a = 1 FOR UPDATE"
+        )),
         [["1"]]
     );
     let mut contender = stack.factory.open_session(session_context(1122)).unwrap();
@@ -4591,7 +4907,10 @@ fn table_locks_run_as_persisted_jobs_like_go() {
     // The cleanup did not touch this session's own list: its UNLOCK still
     // queues a job, and holding nothing, the next one queues none.
     let (delta, last, kind, _) = step(&mut first, "unlock tables");
-    assert_eq!((delta, kind.as_str()), (0, "test|t2|unlock table|none|synced"));
+    assert_eq!(
+        (delta, kind.as_str()),
+        (0, "test|t2|unlock table|none|synced")
+    );
     let (delta, id, _, _) = step(&mut first, "unlock tables");
     assert_eq!((delta, id), (0, last));
     // Another session's WRITE lock refuses before any job.
@@ -4786,7 +5105,10 @@ fn a_non_point_pessimistic_write_locks_inside_select_lock_next() {
             vec![select, update, update, select, lock],
         ),
         ("UPDATE test.sllock SET w = 1 WHERE v = 99", vec![select]),
-        ("DELETE FROM test.sllock WHERE v = 2", vec![select, select, lock]),
+        (
+            "DELETE FROM test.sllock WHERE v = 2",
+            vec![select, select, lock],
+        ),
         (
             "SELECT * FROM test.sllock WHERE v = 2 FOR UPDATE",
             vec![select, select, lock],
@@ -4977,15 +5299,38 @@ fn a_pessimistic_retry_does_not_compile_the_statement_again() {
     let mut other = factory
         .open_session(session_context(2014))
         .expect("session opens");
-    session.node_conn().execute_write("USE test").expect("use").expect("use");
-    other.node_conn().execute_write("USE test").expect("use").expect("use");
-    rows(&mut session, "CREATE TABLE rwarn (id int primary key, v int, key iv(v))");
+    session
+        .node_conn()
+        .execute_write("USE test")
+        .expect("use")
+        .expect("use");
+    other
+        .node_conn()
+        .execute_write("USE test")
+        .expect("use")
+        .expect("use");
+    rows(
+        &mut session,
+        "CREATE TABLE rwarn (id int primary key, v int, key iv(v))",
+    );
     rows(&mut session, "INSERT INTO rwarn VALUES (1, 10)");
     for (statement, retry) in [
-        ("UPDATE /*+ use_index(rwarn, nonexist) */ rwarn SET v = 12 WHERE id = 1", false),
-        ("UPDATE /*+ use_index(rwarn, nonexist) */ rwarn SET v = 12 WHERE id = 1", true),
-        ("SELECT /*+ use_index(rwarn, nonexist) */ * FROM rwarn WHERE id = 1 FOR UPDATE", false),
-        ("SELECT /*+ use_index(rwarn, nonexist) */ * FROM rwarn WHERE id = 1 FOR UPDATE", true),
+        (
+            "UPDATE /*+ use_index(rwarn, nonexist) */ rwarn SET v = 12 WHERE id = 1",
+            false,
+        ),
+        (
+            "UPDATE /*+ use_index(rwarn, nonexist) */ rwarn SET v = 12 WHERE id = 1",
+            true,
+        ),
+        (
+            "SELECT /*+ use_index(rwarn, nonexist) */ * FROM rwarn WHERE id = 1 FOR UPDATE",
+            false,
+        ),
+        (
+            "SELECT /*+ use_index(rwarn, nonexist) */ * FROM rwarn WHERE id = 1 FOR UPDATE",
+            true,
+        ),
     ] {
         session
             .node_conn()
@@ -5010,9 +5355,17 @@ fn a_pessimistic_retry_does_not_compile_the_statement_again() {
         let expected: &[[&str; 3]] = if retry {
             &[]
         } else {
-            &[["Warning", "1176", "Key 'nonexist' doesn't exist in table 'rwarn'"]]
+            &[[
+                "Warning",
+                "1176",
+                "Key 'nonexist' doesn't exist in table 'rwarn'",
+            ]]
         };
-        assert_eq!(displayed(rows(&mut session, "SHOW WARNINGS")), expected, "{statement} retry={retry}");
+        assert_eq!(
+            displayed(rows(&mut session, "SHOW WARNINGS")),
+            expected,
+            "{statement} retry={retry}"
+        );
         session
             .node_conn()
             .control_transaction("ROLLBACK")
@@ -5080,7 +5433,10 @@ fn a_non_point_pessimistic_update_retries_after_a_conflict_found_by_its_lock() {
     });
     assert_eq!(affected, 3);
     assert_eq!(
-        displayed(rows(&mut holder, "SELECT id, w FROM test.slretry ORDER BY id")),
+        displayed(rows(
+            &mut holder,
+            "SELECT id, w FROM test.slretry ORDER BY id"
+        )),
         [["1", "1"], ["2", "101"], ["3", "0"], ["4", "1"]]
     );
 }
@@ -5100,10 +5456,15 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
     let pool = crate::ddl_session_pool::NodeDdlSessionPool::default();
     pool.bind(&stack.factory);
     let domain = &stack.factory;
-    let options = || tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars);
+    let options = || {
+        tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars)
+    };
     // Go's step transaction: begun first, its MemDB the step session's.
     let step_txn = || {
-        let txn = domain.transactions.begin(false, false, "", options()).unwrap();
+        let txn = domain
+            .transactions
+            .begin(false, false, "", options())
+            .unwrap();
         let buffer = MutationBuffer::new();
         txn.bind_mutation_buffer(&buffer);
         (txn.start_ts(), txn, buffer)
@@ -5113,11 +5474,15 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
 
     // Staged, then dropped: nothing is published.
     let (start_ts, txn, buffer) = step_txn();
-    exec_in_step_txn(&pool, 
+    exec_in_step_txn(
+        &pool,
         start_ts,
         &buffer,
         insert,
-        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::String(b"two")],
+        &[
+            tidb_sqlescape::SqlArg::Signed(2),
+            tidb_sqlescape::SqlArg::String(b"two"),
+        ],
     )
     .unwrap();
     assert!(!buffer.is_empty());
@@ -5128,11 +5493,15 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
 
     // Staged, then committed with the step.
     let (start_ts, txn, buffer) = step_txn();
-    exec_in_step_txn(&pool, 
+    exec_in_step_txn(
+        &pool,
         start_ts,
         &buffer,
         insert,
-        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::String(b"two")],
+        &[
+            tidb_sqlescape::SqlArg::Signed(2),
+            tidb_sqlescape::SqlArg::String(b"two"),
+        ],
     )
     .unwrap();
     txn.commit(&buffer).unwrap();
@@ -5143,12 +5512,19 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
 
     // A delete staged by the step session commits with the step.
     let (start_ts, txn, buffer) = step_txn();
-    exec_in_step_txn(&pool, start_ts, &buffer, "DELETE FROM test.st WHERE a = 2", &[])
-        .unwrap();
+    exec_in_step_txn(
+        &pool,
+        start_ts,
+        &buffer,
+        "DELETE FROM test.st WHERE a = 2",
+        &[],
+    )
+    .unwrap();
     assert!(!buffer.is_empty());
     txn.commit(&buffer).unwrap();
     assert_eq!(displayed(rows(&mut session, select)), [["1", "one"]]);
-    exec_in_step_txn(&pool, 
+    exec_in_step_txn(
+        &pool,
         domain.transactions.fresh_timestamp().unwrap(),
         &MutationBuffer::new(),
         "SELECT 1",
@@ -5156,11 +5532,15 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
     )
     .unwrap();
     let (start_ts, txn, buffer) = step_txn();
-    exec_in_step_txn(&pool, 
+    exec_in_step_txn(
+        &pool,
         start_ts,
         &buffer,
         insert,
-        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::String(b"two")],
+        &[
+            tidb_sqlescape::SqlArg::Signed(2),
+            tidb_sqlescape::SqlArg::String(b"two"),
+        ],
     )
     .unwrap();
     txn.commit(&buffer).unwrap();
@@ -5168,11 +5548,15 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
     // A duplicate staged by the optimistic statement is refused when the
     // step commits it.
     let (start_ts, txn, buffer) = step_txn();
-    let staged = exec_in_step_txn(&pool, 
+    let staged = exec_in_step_txn(
+        &pool,
         start_ts,
         &buffer,
         insert,
-        &[tidb_sqlescape::SqlArg::Signed(1), tidb_sqlescape::SqlArg::String(b"dup")],
+        &[
+            tidb_sqlescape::SqlArg::Signed(1),
+            tidb_sqlescape::SqlArg::String(b"dup"),
+        ],
     );
     let committed = staged.map(|_| txn.commit(&buffer));
     let refused = match committed {
@@ -5209,7 +5593,9 @@ fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
             false,
             false,
             "",
-            tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars),
+            tidb_domain_core::session_transaction::restricted_transaction_options(
+                &domain.global_vars,
+            ),
         )
         .unwrap();
     let start_ts = txn.start_ts();
@@ -5223,7 +5609,10 @@ fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
             start_mode: tidb_ddl::StartMode::Normal,
             step_ctx: Default::default(),
             schema_ver: Arc::new(tidb_ddl::SchemaVersionManager::new(Arc::new(
-                tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::new(stack.opener.clone()), std::time::Duration::from_secs(20)),
+                tidb_store_driver_txn::meta_txn::MetaStore::new(
+                    Arc::new(stack.opener.clone()),
+                    std::time::Duration::from_secs(20),
+                ),
             ))),
             seq_allocator: Default::default(),
         };
@@ -5359,7 +5748,9 @@ fn advisory_locks_are_internal_sessions_holding_a_row_lock_as_go() {
     rows(&mut second, "begin pessimistic");
     let error = second
         .node_conn()
-        .execute("select * from mysql.advisory_locks where lock_name = 'cluster-lock' for update nowait")
+        .execute(
+            "select * from mysql.advisory_locks where lock_name = 'cluster-lock' for update nowait",
+        )
         .map(|_| ())
         .unwrap_err();
     assert_eq!(error.code, 3572, "{}", error.message);
@@ -5392,12 +5783,18 @@ fn a_kept_for_update_ts_is_the_transactions_not_its_start_as_go() {
     let (stack, _users) = cop_backed_stack();
     let mut s1 = stack.factory.open_session(session_context(301)).unwrap();
     let mut s2 = stack.factory.open_session(session_context(302)).unwrap();
-    rows(&mut s1, "CREATE TABLE test.kept (id BIGINT PRIMARY KEY CLUSTERED, v INT)");
+    rows(
+        &mut s1,
+        "CREATE TABLE test.kept (id BIGINT PRIMARY KEY CLUSTERED, v INT)",
+    );
     rows(&mut s1, "BEGIN PESSIMISTIC");
     rows(&mut s1, "SELECT 1");
     rows(&mut s2, "INSERT INTO test.kept VALUES (1, 10)");
     assert_eq!(
-        displayed(rows(&mut s1, "SELECT * FROM test.kept WHERE id IN (1) FOR UPDATE")),
+        displayed(rows(
+            &mut s1,
+            "SELECT * FROM test.kept WHERE id IN (1) FOR UPDATE"
+        )),
         [["1", "10"]]
     );
     rows(
@@ -5405,7 +5802,10 @@ fn a_kept_for_update_ts_is_the_transactions_not_its_start_as_go() {
         "INSERT INTO test.kept VALUES (1, 20) ON DUPLICATE KEY UPDATE v = v + 1",
     );
     rows(&mut s1, "COMMIT");
-    assert_eq!(displayed(rows(&mut s2, "SELECT * FROM test.kept")), [["1", "11"]]);
+    assert_eq!(
+        displayed(rows(&mut s2, "SELECT * FROM test.kept")),
+        [["1", "11"]]
+    );
 }
 
 /// Go `doCommit`'s `CommitDetailCtxKey`: client-go fills the committing
@@ -5488,7 +5888,10 @@ fn test_history_read_in_txn() {
     }
     let ts1 = session.current_tso().value() as u64;
     rows(&mut session, "ROLLBACK");
-    rows(&mut session, "CREATE TABLE his_t1 (id INT PRIMARY KEY, v INT)");
+    rows(
+        &mut session,
+        "CREATE TABLE his_t1 (id INT PRIMARY KEY, v INT)",
+    );
     rows(&mut session, "UPDATE his_t0 SET v=11");
     rows(&mut session, "BEGIN");
     rows(&mut session, "SELECT * FROM his_t0");
@@ -5551,7 +5954,13 @@ fn test_history_read_in_txn() {
             assert_eq!(session.vars.snapshot_ts(), ts1);
             // Go useCurrentSession's clean clears the system-variable text
             // before restoring SnapshotTS, even when ParseWithParams fails.
-            assert_eq!(session.vars.get_system(tidb_vardef::tidb_vars::TIDB_SNAPSHOT).unwrap(), "");
+            assert_eq!(
+                session
+                    .vars
+                    .get_system(tidb_vardef::tidb_vars::TIDB_SNAPSHOT)
+                    .unwrap(),
+                ""
+            );
             assert!(session
                 .execute_restricted_sql(
                     &tidb_sqlexec::BackgroundContext,
@@ -5586,7 +5995,11 @@ fn test_non_transactional_with_check_constraint() {
     let (stack, _users) = cop_backed_stack();
     let mut tk = stack.factory.open_session(session_context(938)).unwrap();
     let err = |tk: &mut Session, sql: &str| -> (u16, String) {
-        let error = tk.node_conn().execute(sql).err().unwrap_or_else(|| panic!("{sql} is refused"));
+        let error = tk
+            .node_conn()
+            .execute(sql)
+            .err()
+            .unwrap_or_else(|| panic!("{sql} is refused"));
         (error.code, error.message)
     };
     let check_fn = |tk: &mut Session| {
@@ -5688,9 +6101,16 @@ fn test_non_transactional_with_check_constraint() {
         );
     }
 
-    assert_eq!(err(&mut tk, "batch limit 1 insert into t select 1, 1").1, "table reference is nil");
     assert_eq!(
-        err(&mut tk, "batch limit 1 insert into t select * from (select 1, 2) tmp").1,
+        err(&mut tk, "batch limit 1 insert into t select 1, 1").1,
+        "table reference is nil"
+    );
+    assert_eq!(
+        err(
+            &mut tk,
+            "batch limit 1 insert into t select * from (select 1, 2) tmp"
+        )
+        .1,
         "Non-transactional DML, table name not found in join"
     );
 }
@@ -5700,20 +6120,29 @@ fn test_non_transactional_with_check_constraint() {
 /// pending, keeps the kill reason, and leaves later writes under the quota.
 #[test]
 fn test_panic_on_stmt_rollback_killed_txn() {
-    use tidb_sqlkiller::KillSignal;
     use tidb_kv::Key;
+    use tidb_sqlkiller::KillSignal;
     let (stack, _users) = cop_backed_stack();
     for signal in [
         KillSignal::UnspecifiedKillSignal,
         KillSignal::QueryInterrupted,
         KillSignal::QueryMemoryExceeded,
     ] {
-        let mut session = stack.factory.open_session(session_context(84)).expect("session opens");
+        let mut session = stack
+            .factory
+            .open_session(session_context(84))
+            .expect("session opens");
         rows(&mut session, "use test");
         rows(&mut session, "drop table if exists t_stmt_rollback");
-        rows(&mut session, "create table t_stmt_rollback(id int primary key, v mediumblob)");
+        rows(
+            &mut session,
+            "create table t_stmt_rollback(id int primary key, v mediumblob)",
+        );
         rows(&mut session, "begin pessimistic");
-        rows(&mut session, "insert into t_stmt_rollback values(1, 'first statement')");
+        rows(
+            &mut session,
+            "insert into t_stmt_rollback values(1, 'first statement')",
+        );
         let buf = session.node.as_ref().unwrap().txn.buffer().clone();
         let killer = session.sql_killer();
         let footprint = session.mem_db_footprint().expect("the footprint tracker");
@@ -5736,7 +6165,12 @@ fn test_panic_on_stmt_rollback_killed_txn() {
                 &[tikv_client::kv::FlagsOp::SetNeedLocked],
             );
         }
-        assert!(mem() > footprint.bytes_consumed(), "{} {}", mem(), footprint.bytes_consumed());
+        assert!(
+            mem() > footprint.bytes_consumed(),
+            "{} {}",
+            mem(),
+            footprint.bytes_consumed()
+        );
         if signal != KillSignal::UnspecifiedKillSignal {
             killer.send_kill_signal(signal);
         }
@@ -5758,7 +6192,10 @@ fn test_panic_on_stmt_rollback_killed_txn() {
         // preserve the kill reason and keep tracking the surviving transaction.
         killer.reset();
         let before = footprint.bytes_consumed();
-        rows(&mut session, "insert into t_stmt_rollback values(2, repeat('x', 131072))");
+        rows(
+            &mut session,
+            "insert into t_stmt_rollback values(2, repeat('x', 131072))",
+        );
         assert!(footprint.bytes_consumed() > before);
         assert_eq!(mem(), footprint.bytes_consumed());
 
@@ -5782,7 +6219,10 @@ fn test_panic_on_stmt_rollback_killed_txn() {
         killer.reset();
         rows(&mut session, "commit");
         assert_eq!(
-            displayed(rows(&mut session, "select id, length(v) from t_stmt_rollback order by id")),
+            displayed(rows(
+                &mut session,
+                "select id, length(v) from t_stmt_rollback order by id"
+            )),
             [["1", "15"], ["2", "131072"]]
         );
     }
@@ -5835,21 +6275,45 @@ fn test_unchanged_replace_locks_the_physical_row() {
 fn a_pessimistic_deadlock_rolls_the_victim_transaction_back() {
     let (stack, _users) = cop_backed_stack();
     let factory = &stack.factory;
-    let mut victim = factory.open_session(session_context(1301)).expect("session opens");
-    rows(&mut victim, "CREATE TABLE test.deadlock_rb (id INT PRIMARY KEY, v INT)");
-    rows(&mut victim, "INSERT INTO test.deadlock_rb VALUES (1, 0), (2, 0)");
+    let mut victim = factory
+        .open_session(session_context(1301))
+        .expect("session opens");
+    rows(
+        &mut victim,
+        "CREATE TABLE test.deadlock_rb (id INT PRIMARY KEY, v INT)",
+    );
+    rows(
+        &mut victim,
+        "INSERT INTO test.deadlock_rb VALUES (1, 0), (2, 0)",
+    );
     // Go server start: `GlobalDeadlockHistory.Resize(DeadlockHistoryCapacity)`.
     tidb_deadlockhistory::recording::configure_deadlock_history(10, false);
     tidb_deadlockhistory::GLOBAL_DEADLOCK_HISTORY.clear();
     let survivor_result = std::thread::scope(|scope| {
-        let mut survivor = factory.open_session(session_context(1302)).expect("session opens");
-        survivor.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
-        rows(&mut survivor, "UPDATE test.deadlock_rb SET v = 1 WHERE id = 1");
-        victim.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
-        rows(&mut victim, "UPDATE test.deadlock_rb SET v = 2 WHERE id = 2");
+        let mut survivor = factory
+            .open_session(session_context(1302))
+            .expect("session opens");
+        survivor
+            .node_conn()
+            .control_transaction("BEGIN PESSIMISTIC")
+            .expect("begin");
+        rows(
+            &mut survivor,
+            "UPDATE test.deadlock_rb SET v = 1 WHERE id = 1",
+        );
+        victim
+            .node_conn()
+            .control_transaction("BEGIN PESSIMISTIC")
+            .expect("begin");
+        rows(
+            &mut victim,
+            "UPDATE test.deadlock_rb SET v = 2 WHERE id = 2",
+        );
         let survivor = scope.spawn(move || {
             // Waits on the victim's lock of row 2.
-            let result = survivor.node_conn().execute_write("UPDATE test.deadlock_rb SET v = 1 WHERE id = 2");
+            let result = survivor
+                .node_conn()
+                .execute_write("UPDATE test.deadlock_rb SET v = 1 WHERE id = 2");
             let commit = survivor.node_conn().control_transaction("COMMIT");
             (result.map(|_| ()), commit.map(|_| ()))
         });
@@ -5860,16 +6324,28 @@ fn a_pessimistic_deadlock_rolls_the_victim_transaction_back() {
             .execute_write("UPDATE test.deadlock_rb SET v = 2 WHERE id = 1")
             .expect_err("the cycle is a deadlock");
         assert_eq!(error.code, 1213, "{error:?}");
-        assert!(!victim.in_transaction(), "the deadlock rolled the transaction back");
+        assert!(
+            !victim.in_transaction(),
+            "the deadlock rolled the transaction back"
+        );
         let history = tidb_deadlockhistory::GLOBAL_DEADLOCK_HISTORY.get_all();
         assert_eq!(history.len(), 1, "the deadlock is recorded once");
-        assert!(!history[0].is_retryable && !history[0].wait_chain.is_empty(), "{:?}", history[0].wait_chain.len());
+        assert!(
+            !history[0].is_retryable && !history[0].wait_chain.is_empty(),
+            "{:?}",
+            history[0].wait_chain.len()
+        );
         survivor.join().unwrap()
     });
-    survivor_result.0.expect("the survivor's update proceeds once the victim rolled back");
+    survivor_result
+        .0
+        .expect("the survivor's update proceeds once the victim rolled back");
     survivor_result.1.expect("the survivor commits");
     assert_eq!(
-        displayed(rows(&mut victim, "SELECT id, v FROM test.deadlock_rb ORDER BY id")),
+        displayed(rows(
+            &mut victim,
+            "SELECT id, v FROM test.deadlock_rb ORDER BY id"
+        )),
         vec![vec!["1", "1"], vec!["2", "1"]]
     );
 }

@@ -208,11 +208,14 @@ fn kill_sess_if_needed(s: &mut SessionToBeKilled, bt: u64, sm: &dyn SessionManag
     #[allow(unused_mut)]
     let mut bt = bt;
     #[cfg(feature = "failpoints")]
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/util/servermemorylimit/issue42662_2", |value| {
-        if value.bool() {
-            bt = 1;
-        }
-    });
+    tidb_failpoint::inject(
+        "github.com/pingcap/tidb/pkg/util/servermemorylimit/issue42662_2",
+        |value| {
+            if value.bool() {
+                bt = 1;
+            }
+        },
+    );
 
     let instance_stats = tidb_memory::read_mem_stats();
     let heap_inuse = u64::try_from(instance_stats.heap_inuse).unwrap_or(0);
@@ -224,8 +227,7 @@ fn kill_sess_if_needed(s: &mut SessionToBeKilled, bt: u64, sm: &dyn SessionManag
         return;
     }
 
-    let limit_sess_min_size =
-        tidb_memory::SERVER_MEMORY_LIMIT_SESS_MIN_SIZE.load(Ordering::SeqCst);
+    let limit_sess_min_size = tidb_memory::SERVER_MEMORY_LIMIT_SESS_MIN_SIZE.load(Ordering::SeqCst);
     if heap_inuse > bt {
         let mut t = tidb_memory::MEM_USAGE_TOP1_TRACKER.load();
         if let Some(tracker) = t.clone() {
@@ -399,18 +401,18 @@ impl MemoryOpsHistoryManager {
             )
             .expect("fsp 0 is always valid");
             rows.push(vec![
-                Datum::new_time(kill_time),           // TIME
-                Datum::new_string_datum("SessionKill"),     // OPS
-                Datum::new_uint(info.memory_limit),   // MEMORY_LIMIT
-                Datum::new_uint(info.memory_current), // MEMORY_CURRENT
-                info.process_id.clone(),              // PROCESSID
-                info.mem.clone(),                     // MEM
-                info.disk.clone(),                    // DISK
-                info.client.clone(),                  // CLIENT
-                info.db.clone(),                      // DB
-                info.user.clone(),                    // USER
-                info.sql_digest.clone(),              // SQL_DIGEST
-                info.sql_text.clone(),                // SQL_TEXT
+                Datum::new_time(kill_time),             // TIME
+                Datum::new_string_datum("SessionKill"), // OPS
+                Datum::new_uint(info.memory_limit),     // MEMORY_LIMIT
+                Datum::new_uint(info.memory_current),   // MEMORY_CURRENT
+                info.process_id.clone(),                // PROCESSID
+                info.mem.clone(),                       // MEM
+                info.disk.clone(),                      // DISK
+                info.client.clone(),                    // CLIENT
+                info.db.clone(),                        // DB
+                info.user.clone(),                      // USER
+                info.sql_digest.clone(),                // SQL_DIGEST
+                info.sql_text.clone(),                  // SQL_TEXT
             ]);
         }
         rows

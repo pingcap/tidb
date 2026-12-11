@@ -22,10 +22,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tidb_ast::{CiString, Expr, IndexType, IsTarget};
 use tidb_datatype::{FieldType, FieldTypeCode};
 
-use tidb_planner_cascades_base::Hasher;
 use crate::column::{removing_origin_name, REMOVING_OBJ_PREFIX};
 use crate::go_runtime::{GoNullClonePolicy, GoPointerAny, GoShared, GoSharedPointerSlice};
-use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::reorg::BackfillState;
 use crate::schema_state::SchemaState;
 use crate::serde_helpers::{
@@ -34,6 +32,8 @@ use crate::serde_helpers::{
     SharedPointerSliceSeed, SharedStringSliceSeed, ValueMergeSeed,
 };
 use crate::table_info::TableInfo;
+use tidb_goruntime::go_runtime::GoSharedSlice;
+use tidb_planner_cascades_base::Hasher;
 
 /// Distance-metric values for a vector index (Go `DistanceMetric`, a string).
 pub mod distance_metric {
@@ -84,7 +84,8 @@ pub const GLOBAL_INDEX_VERSION_V2: u8 = 2;
 /// Go `globalIndexV1Supported`. Go's `init` sets it on the NextGen kernel,
 /// which has no older TiDB to stay compatible with; classic TiDB detects it
 /// when DDL starts.
-static GLOBAL_INDEX_V1_SUPPORTED: AtomicBool = AtomicBool::new(tidb_config_kerneltype::is_next_gen());
+static GLOBAL_INDEX_V1_SUPPORTED: AtomicBool =
+    AtomicBool::new(tidb_config_kerneltype::is_next_gen());
 
 /// Go `SetGlobalIndexV1Supported`.
 pub fn set_global_index_v_1_supported(supported: bool) {
@@ -276,7 +277,11 @@ pub struct RegionSplitPolicy {
     /// Go `TimeZone` (fa3d56e6c65): the session time zone that defined this
     /// policy, in which temporal bounds are interpreted when it is applied;
     /// empty for a policy stored before the zone was persisted.
-    #[serde(rename = "time_zone", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "time_zone",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub time_zone: String,
 }
 
@@ -456,12 +461,20 @@ pub fn field_type_to_inverted_index_info(
 pub struct FullTextIndexInfo {
     /// Go `ParserType`: the legacy parser metadata for indexes that have one
     /// parser shared by all indexed columns (see [`full_text_parser_type`]).
-    #[serde(rename = "parser_type", default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "parser_type",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub parser_type: String,
     /// Go `IndexFields`: the canonical analyzer metadata. Entries preserve
     /// the SQL column declaration order and, within each column, the parser
     /// declaration order. Each array position is a Tantivy field ID.
-    #[serde(rename = "index_fields", default, skip_serializing_if = "option_vec_is_empty")]
+    #[serde(
+        rename = "index_fields",
+        default,
+        skip_serializing_if = "option_vec_is_empty"
+    )]
     pub index_fields: Option<Vec<FullTextIndexFieldInfo>>,
 }
 
@@ -517,7 +530,11 @@ pub struct FullTextIndexFieldOption {
     #[serde(rename = "ngram", default, skip_serializing_if = "Option::is_none")]
     pub ngram: Option<Box<FullTextNgramOption>>,
     /// Go `PathHierarchy`.
-    #[serde(rename = "path_hierarchy", default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "path_hierarchy",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub path_hierarchy: Option<Box<FullTextPathHierarchyOption>>,
 }
 
@@ -595,8 +612,15 @@ impl FullTextIndexInfo {
     /// Legacy metadata synthesizes one from the shared parser.
     #[must_use]
     pub fn primary_index_field_for_column(&self, column_id: i64) -> Option<FullTextIndexFieldInfo> {
-        if let Some(fields) = self.index_fields.as_ref().filter(|fields| !fields.is_empty()) {
-            return fields.iter().find(|field| field.column_id == column_id).cloned();
+        if let Some(fields) = self
+            .index_fields
+            .as_ref()
+            .filter(|fields| !fields.is_empty())
+        {
+            return fields
+                .iter()
+                .find(|field| field.column_id == column_id)
+                .cloned();
         }
         if self.parser_type.is_empty() || self.parser_type == full_text_parser_type::INVALID {
             return None;
@@ -615,8 +639,15 @@ impl FullTextIndexInfo {
     /// order. Legacy metadata is expanded into one synthetic field.
     #[must_use]
     pub fn index_fields_for_column(&self, column_id: i64) -> Vec<FullTextIndexFieldInfo> {
-        match self.index_fields.as_ref().filter(|fields| !fields.is_empty()) {
-            None => self.primary_index_field_for_column(column_id).into_iter().collect(),
+        match self
+            .index_fields
+            .as_ref()
+            .filter(|fields| !fields.is_empty())
+        {
+            None => self
+                .primary_index_field_for_column(column_id)
+                .into_iter()
+                .collect(),
             Some(fields) => fields
                 .iter()
                 .filter(|field| field.column_id == column_id)
@@ -1162,7 +1193,10 @@ mod tests {
         assert!(region.upper.is_allocated());
         // Go `TimeZone string `json:"time_zone,omitempty"`` (fa3d56e6c65):
         // decoded, cloned, and written only when set.
-        assert!(serde_json::to_value(&region).unwrap().get("time_zone").is_none());
+        assert!(serde_json::to_value(&region)
+            .unwrap()
+            .get("time_zone")
+            .is_none());
         let zoned: RegionSplitPolicy =
             serde_json::from_str(r#"{"regions":4,"time_zone":"+08:00"}"#).unwrap();
         assert_eq!(zoned.clone_like_go().time_zone, "+08:00");
@@ -2038,11 +2072,17 @@ mod full_text_index_info_tests {
                 },
             }]),
         };
-        assert_eq!(crate::serde_helpers::to_go_json(&info).unwrap(), expected_json.as_bytes());
+        assert_eq!(
+            crate::serde_helpers::to_go_json(&info).unwrap(),
+            expected_json.as_bytes()
+        );
         let decoded: FullTextIndexInfo = serde_json::from_str(expected_json).unwrap();
         assert_eq!(decoded, info);
         let primary = decoded.primary_index_field_for_column(1).unwrap();
-        assert_eq!(primary.index_field_option.analyzer_type, full_text_parser_type::NGRAM_V1);
+        assert_eq!(
+            primary.index_field_option.analyzer_type,
+            full_text_parser_type::NGRAM_V1
+        );
         // Go `omitempty`: neither an empty parser type nor empty fields are
         // written.
         assert_eq!(
@@ -2060,7 +2100,10 @@ mod full_text_index_info_tests {
         };
         let field = info.primary_index_field_for_column(42).unwrap();
         assert_eq!(field.column_id, 42);
-        assert_eq!(field.index_field_option.analyzer_type, full_text_parser_type::STANDARD_V1);
+        assert_eq!(
+            field.index_field_option.analyzer_type,
+            full_text_parser_type::STANDARD_V1
+        );
         assert!(field.index_field_option.enable_bm25);
         // An empty or invalid legacy parser has no field.
         for parser_type in ["", full_text_parser_type::INVALID] {
@@ -2069,7 +2112,10 @@ mod full_text_index_info_tests {
                 index_fields: None,
             };
             assert!(info.primary_index_field_for_column(42).is_none());
-            assert_eq!(info.analyzer_type_for_column(42), full_text_parser_type::INVALID);
+            assert_eq!(
+                info.analyzer_type_for_column(42),
+                full_text_parser_type::INVALID
+            );
         }
     }
 
@@ -2085,7 +2131,10 @@ mod full_text_index_info_tests {
         };
         let primary = info.primary_index_field_for_column(1).unwrap();
         assert_eq!(primary, info.index_fields.as_ref().unwrap()[0]);
-        assert_eq!(primary.index_field_option.analyzer_type, full_text_parser_type::MULTILINGUAL_V1);
+        assert_eq!(
+            primary.index_field_option.analyzer_type,
+            full_text_parser_type::MULTILINGUAL_V1
+        );
         assert!(info.primary_index_field_for_column(2).is_none());
     }
 
@@ -2101,14 +2150,32 @@ mod full_text_index_info_tests {
         ] {
             assert_eq!(full_text_parser_sql_name(parser_type), sql_name);
             assert_eq!(get_full_text_parser_type_by_sql_name(sql_name), parser_type);
-            assert_eq!(get_full_text_parser_type_by_sql_name(&sql_name.to_lowercase()), parser_type);
+            assert_eq!(
+                get_full_text_parser_type_by_sql_name(&sql_name.to_lowercase()),
+                parser_type
+            );
             // Go `GetFullTextParserTypeByName` also takes the stored name.
-            assert_eq!(get_full_text_parser_type_by_name(&parser_type.to_lowercase()), parser_type);
+            assert_eq!(
+                get_full_text_parser_type_by_name(&parser_type.to_lowercase()),
+                parser_type
+            );
         }
-        assert_eq!(get_full_text_parser_type_by_sql_name("unknown"), full_text_parser_type::INVALID);
-        assert_eq!(get_full_text_parser_type_by_sql_name("PREFIX"), full_text_parser_type::INVALID);
-        assert_eq!(get_full_text_parser_type_by_sql_name("NGRAM_V1"), full_text_parser_type::INVALID);
-        assert_eq!(get_full_text_ngram_granularity_by_sql_name("char"), Some(full_text_ngram_granularity::CHAR));
+        assert_eq!(
+            get_full_text_parser_type_by_sql_name("unknown"),
+            full_text_parser_type::INVALID
+        );
+        assert_eq!(
+            get_full_text_parser_type_by_sql_name("PREFIX"),
+            full_text_parser_type::INVALID
+        );
+        assert_eq!(
+            get_full_text_parser_type_by_sql_name("NGRAM_V1"),
+            full_text_parser_type::INVALID
+        );
+        assert_eq!(
+            get_full_text_ngram_granularity_by_sql_name("char"),
+            Some(full_text_ngram_granularity::CHAR)
+        );
         assert_eq!(get_full_text_ngram_granularity_by_sql_name("line"), None);
     }
 
@@ -2116,8 +2183,9 @@ mod full_text_index_info_tests {
     #[test]
     fn test_full_text_index_info_multiple_fields_for_column() {
         let mut path = field(1, full_text_parser_type::PATH_HIERARCHY_V1, true);
-        path.index_field_option.path_hierarchy =
-            Some(Box::new(FullTextPathHierarchyOption { delimiter: "/".to_owned() }));
+        path.index_field_option.path_hierarchy = Some(Box::new(FullTextPathHierarchyOption {
+            delimiter: "/".to_owned(),
+        }));
         let info = FullTextIndexInfo {
             parser_type: String::new(),
             index_fields: Some(vec![
@@ -2131,9 +2199,23 @@ mod full_text_index_info_tests {
         assert_eq!(decoded, info);
         let fields = decoded.index_fields_for_column(1);
         assert_eq!(fields.len(), 2);
-        assert_eq!(fields[0].index_field_option.analyzer_type, full_text_parser_type::EXACT_VALUE_V1);
-        assert_eq!(fields[1].index_field_option.analyzer_type, full_text_parser_type::PATH_HIERARCHY_V1);
-        assert_eq!(fields[1].index_field_option.path_hierarchy.as_ref().unwrap().delimiter, "/");
+        assert_eq!(
+            fields[0].index_field_option.analyzer_type,
+            full_text_parser_type::EXACT_VALUE_V1
+        );
+        assert_eq!(
+            fields[1].index_field_option.analyzer_type,
+            full_text_parser_type::PATH_HIERARCHY_V1
+        );
+        assert_eq!(
+            fields[1]
+                .index_field_option
+                .path_hierarchy
+                .as_ref()
+                .unwrap()
+                .delimiter,
+            "/"
+        );
         assert!(decoded.has_analyzer_type_for_column(1, full_text_parser_type::EXACT_VALUE_V1));
         assert!(!decoded.has_analyzer_type_for_column(2, full_text_parser_type::EXACT_VALUE_V1));
     }
@@ -2146,8 +2228,12 @@ mod full_text_index_info_tests {
         let index: IndexInfo = serde_json::from_str(go_json).unwrap();
         let full_text = index.full_text_info.as_ref().unwrap().read().clone();
         assert!(full_text.parser_type.is_empty());
-        assert_eq!(full_text.analyzer_type_for_column(2), full_text_parser_type::PATH_HIERARCHY_V1);
-        let reencoded = String::from_utf8(crate::serde_helpers::to_go_json(&index).unwrap()).unwrap();
+        assert_eq!(
+            full_text.analyzer_type_for_column(2),
+            full_text_parser_type::PATH_HIERARCHY_V1
+        );
+        let reencoded =
+            String::from_utf8(crate::serde_helpers::to_go_json(&index).unwrap()).unwrap();
         assert!(
             reencoded.contains(r#""full_text_index":{"index_fields":[{"column_id":2,"index_field_option":{"analyzer_type":"PATH_HIERARCHY_V1","enable_bm25":true,"path_hierarchy":{"delimiter":"."}}}]}"#),
             "{reencoded}"
@@ -2175,7 +2261,11 @@ impl Serialize for HypoIndexInfo {
             #[serde(skip_serializing_if = "<[_]>::is_empty")]
             hidden_columns: &'a [crate::ColumnInfo],
         }
-        Embedded { index: &self.index, hidden_columns: &self.hidden_columns }.serialize(serializer)
+        Embedded {
+            index: &self.index,
+            hidden_columns: &self.hidden_columns,
+        }
+        .serialize(serializer)
     }
 }
 
@@ -2185,14 +2275,20 @@ impl<'de> Deserialize<'de> for HypoIndexInfo {
         // The model decoders read raw JSON text, so each part is decoded
         // from its own text.
         let mut object =
-            std::collections::BTreeMap::<String, Box<serde_json::value::RawValue>>::deserialize(deserializer)?;
+            std::collections::BTreeMap::<String, Box<serde_json::value::RawValue>>::deserialize(
+                deserializer,
+            )?;
         let hidden_columns = match object.remove("hidden_columns") {
             None => Vec::new(),
             Some(raw) if raw.get() == "null" => Vec::new(),
-            Some(raw) => serde_json::from_str::<Vec<crate::ColumnInfo>>(raw.get()).map_err(D::Error::custom)?,
+            Some(raw) => serde_json::from_str::<Vec<crate::ColumnInfo>>(raw.get())
+                .map_err(D::Error::custom)?,
         };
         let text = serde_json::to_string(&object).map_err(D::Error::custom)?;
         let index = serde_json::from_str::<IndexInfo>(&text).map_err(D::Error::custom)?;
-        Ok(Self { index, hidden_columns })
+        Ok(Self {
+            index,
+            hidden_columns,
+        })
     }
 }

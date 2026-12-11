@@ -54,7 +54,7 @@
 use tidb_datatype::{Datum, FieldType};
 
 use super::duration_parse::{
-    get_fsp_4_time_add_sub, get_fsp, is_duration, parse_datetime, parse_duration, GoDateTime,
+    get_fsp, get_fsp_4_time_add_sub, is_duration, parse_datetime, parse_duration, GoDateTime,
     GoDuration, Truncated, MAX_FSP, MIN_FSP,
 };
 use crate::coerce::coerce_str;
@@ -400,9 +400,7 @@ fn str_datetime_add_duration(
         let trimmed = text.trim();
         if !trimmed.is_empty()
             && trimmed.bytes().all(|b| b.is_ascii_digit())
-            && trimmed
-                .parse::<i64>()
-                .map_or(true, |n| n > 99_991_231)
+            && trimmed.parse::<i64>().map_or(true, |n| n > 99_991_231)
         {
             cols.append_go_warning(
                 &tidb_datatype::types_errors::ERR_WRONG_VALUE,
@@ -433,7 +431,9 @@ fn str_datetime_add_duration(
         return Ok(Datum::Null);
     }
     let fsp = if result.micros == 0 { MIN_FSP } else { MAX_FSP };
-    Ok(Datum::new_string_datum(GoDateTime { fsp, ..result }.format()))
+    Ok(Datum::new_string_datum(
+        GoDateTime { fsp, ..result }.format(),
+    ))
 }
 
 /// The tail of `builtinAddStringAndStringSig.evalString`: a second argument
@@ -656,7 +656,9 @@ pub(crate) fn timestamp_add(vals: &[Datum], cols: &dyn Columns) -> Result<Datum,
             }
         }
     }
-    Ok(Datum::new_string_datum(GoDateTime { fsp, ..result }.format()))
+    Ok(Datum::new_string_datum(
+        GoDateTime { fsp, ..result }.format(),
+    ))
 }
 
 /// Go `addUnitToTime`. The outer `None` is an unknown unit (Go's
@@ -680,12 +682,13 @@ fn add_unit_to_time(unit: &str, base: GoDateTime, amount: f64) -> Option<Option<
     };
     // Go `validAddTime`: the sum, in floating point, must stay within
     // `0001-01-01 00:00:00`..`9999-12-31 23:59:59.999999`.
-    let base_micros = tidb_datatype::calc_daynr(base.year, i64::from(base.month), i64::from(base.day)) as f64
-        * 86_400_000_000.0
-        + f64::from(base.hour) * 3_600_000_000.0
-        + f64::from(base.minute) * 60_000_000.0
-        + f64::from(base.second) * 1_000_000.0
-        + f64::from(base.micros);
+    let base_micros =
+        tidb_datatype::calc_daynr(base.year, i64::from(base.month), i64::from(base.day)) as f64
+            * 86_400_000_000.0
+            + f64::from(base.hour) * 3_600_000_000.0
+            + f64::from(base.minute) * 60_000_000.0
+            + f64::from(base.second) * 1_000_000.0
+            + f64::from(base.micros);
     let min_micros = tidb_datatype::calc_daynr(1, 1, 1) as f64 * 86_400_000_000.0;
     let max_micros = (tidb_datatype::calc_daynr(9999, 12, 31) + 1) as f64 * 86_400_000_000.0 - 1.0;
     let sum = micros + base_micros;
@@ -785,12 +788,16 @@ pub(crate) fn sysdate(vals: &[Datum], cols: &dyn Columns) -> Result<Datum, EvalE
     let elapsed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| EvalError::Unsupported("the host clock is before the Unix epoch"))?;
-    let instant = chrono::DateTime::from_timestamp(elapsed.as_secs() as i64, elapsed.subsec_nanos())
-        .ok_or(EvalError::Unsupported("the host clock is out of range"))?
-        .naive_utc();
+    let instant =
+        chrono::DateTime::from_timestamp(elapsed.as_secs() as i64, elapsed.subsec_nanos())
+            .ok_or(EvalError::Unsupported("the host clock is out of range"))?
+            .naive_utc();
     let tz_offset = {
         use chrono::{Offset, TimeZone};
-        cols.time_zone().offset_from_utc_datetime(&instant).fix().local_minus_utc()
+        cols.time_zone()
+            .offset_from_utc_datetime(&instant)
+            .fix()
+            .local_minus_utc()
     };
     let secs = elapsed.as_secs() as i64 + i64::from(tz_offset);
     Ok(Datum::new_string_datum(super::format_datetime(

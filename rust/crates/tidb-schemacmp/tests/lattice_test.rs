@@ -24,8 +24,8 @@ use tidb_mysql::types::{
     TypeTiny, TypeTinyBlob,
 };
 use tidb_schemacmp::{
-    equality_singleton, field_tp, map_lattice, maybe, singleton, BitSet, Bool, Byte, Equality, IncompatibleError, Int64,
-    Lattice, LatticeMap, StringList, Tuple, Uint, Value,
+    equality_singleton, field_tp, map_lattice, maybe, singleton, BitSet, Bool, Byte, Equality,
+    IncompatibleError, Int64, Lattice, LatticeMap, StringList, Tuple, Uint, Value,
 };
 
 /// Go `eqBytes`: a sample type used for testing `EqualitySingleton`.

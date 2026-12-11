@@ -26,7 +26,9 @@ use std::time::Duration;
 
 use tidb_pd_client::{secure_endpoint, ClusterSecurity};
 use tidb_proto::etcdserverpb::kv_server::{Kv, KvServer};
-use tidb_proto::etcdserverpb::{PutRequest, PutResponse, RangeRequest, RangeResponse, DeleteRangeRequest, DeleteRangeResponse};
+use tidb_proto::etcdserverpb::{
+    DeleteRangeRequest, DeleteRangeResponse, PutRequest, PutResponse, RangeRequest, RangeResponse,
+};
 use tokio::net::TcpListener;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Identity, Server, ServerTlsConfig};

@@ -23,7 +23,10 @@ fn with_conn(f: impl FnOnce(&dyn tidb_dxf_storage::SessionContext, &tidb_goconte
 }
 
 fn mock_summary(rows: i64) -> Summary {
-    Summary { imported_rows: rows, ..Summary::default() }
+    Summary {
+        imported_rows: rows,
+        ..Summary::default()
+    }
 }
 
 fn params() -> ImportParameters {
@@ -31,7 +34,12 @@ fn params() -> ImportParameters {
         columns_and_vars: "(a, b, c)".to_owned(),
         set_clause: "d = 1".to_owned(),
         format: "csv".to_owned(),
-        options: [("skip_rows".to_owned(), json!(1.0)), ("detached".to_owned(), json!(null))].into_iter().collect(),
+        options: [
+            ("skip_rows".to_owned(), json!(1.0)),
+            ("detached".to_owned(), json!(null)),
+        ]
+        .into_iter()
+        .collect(),
         ..ImportParameters::default()
     }
 }
@@ -59,13 +67,33 @@ fn job_info_equal(expected: &JobInfo, got: &JobInfo) {
     assert_eq!(&cloned, got);
 }
 
-fn create(se: &dyn tidb_dxf_storage::SessionContext, ctx: &tidb_gocontext::Context, info: &JobInfo) -> i64 {
+fn create(
+    se: &dyn tidb_dxf_storage::SessionContext,
+    ctx: &tidb_gocontext::Context,
+    info: &JobInfo,
+) -> i64 {
     let conn = se.sql_executor();
-    job::create_job(ctx, conn.as_ref(), &info.table_schema, &info.table_name, info.table_id, &info.created_by, "", &info.parameters, info.source_file_size)
-        .unwrap()
+    job::create_job(
+        ctx,
+        conn.as_ref(),
+        &info.table_schema,
+        &info.table_name,
+        info.table_id,
+        &info.created_by,
+        "",
+        &info.parameters,
+        info.source_file_size,
+    )
+    .unwrap()
 }
 
-fn get(se: &dyn tidb_dxf_storage::SessionContext, ctx: &tidb_gocontext::Context, id: i64, user: &str, sup: bool) -> JobInfo {
+fn get(
+    se: &dyn tidb_dxf_storage::SessionContext,
+    ctx: &tidb_gocontext::Context,
+    id: i64,
+    user: &str,
+    sup: bool,
+) -> JobInfo {
     job::get_job(ctx, se.sql_executor().as_ref(), id, user, sup).unwrap()
 }
 
@@ -81,9 +109,18 @@ fn test_job_happy_path() {
         let conn = conn.as_ref();
         type Action = fn(&dyn tidb_sqlexec::SqlExecutor, &tidb_gocontext::Context, i64);
         let cases: [(Action, bool, &str, &str, i64, &str); 2] = [
-            (|c, ctx, id| job::finish_job(ctx, c, id, Some(&mock_summary(111))).unwrap(), true, "finished", "", 111, ""),
             (
-                |c, ctx, id| job::fail_job(ctx, c, id, "some error", Some(&mock_summary(111))).unwrap(),
+                |c, ctx, id| job::finish_job(ctx, c, id, Some(&mock_summary(111))).unwrap(),
+                true,
+                "finished",
+                "",
+                111,
+                "",
+            ),
+            (
+                |c, ctx, id| {
+                    job::fail_job(ctx, c, id, "some error", Some(&mock_summary(111))).unwrap()
+                },
                 false,
                 "failed",
                 job::JOB_STEP_VALIDATING,
@@ -96,7 +133,9 @@ fn test_job_happy_path() {
             let id = create(se, ctx, &info);
             info.id = id;
             let got = get(se, ctx, id, "root@%", false);
-            assert!(got.create_time.is_some() && got.start_time.is_none() && got.end_time.is_none());
+            assert!(
+                got.create_time.is_some() && got.start_time.is_none() && got.end_time.is_none()
+            );
             job_info_equal(&info, &got);
             assert_eq!(active(se, ctx), 1);
             if pre_start_no_op {
@@ -105,7 +144,9 @@ fn test_job_happy_path() {
             }
             job::start_job(ctx, conn, id, job::JOB_STEP_IMPORTING).unwrap();
             let got = get(se, ctx, id, "root@%", false);
-            assert!(got.create_time.is_some() && got.start_time.is_some() && got.end_time.is_none());
+            assert!(
+                got.create_time.is_some() && got.start_time.is_some() && got.end_time.is_none()
+            );
             info.status = "running".to_owned();
             info.step = job::JOB_STEP_IMPORTING.to_owned();
             job_info_equal(&info, &got);
@@ -114,7 +155,9 @@ fn test_job_happy_path() {
             assert_eq!(active(se, ctx), 1);
             action(conn, ctx, id);
             let got = get(se, ctx, id, "root@%", false);
-            assert!(got.create_time.is_some() && got.start_time.is_some() && got.end_time.is_some());
+            assert!(
+                got.create_time.is_some() && got.start_time.is_some() && got.end_time.is_some()
+            );
             info.status = status.to_owned();
             info.step = step.to_owned();
             info.summary = Some(mock_summary(rows));
@@ -129,13 +172,21 @@ fn test_job_happy_path() {
         let created = ImportParameters {
             file_location: "s3://bucket/path.csv".to_owned(),
             format: "auto".to_owned(),
-            options: [("detached".to_owned(), json!(null)), ("thread".to_owned(), json!(16.0))].into_iter().collect(),
+            options: [
+                ("detached".to_owned(), json!(null)),
+                ("thread".to_owned(), json!(16.0)),
+            ]
+            .into_iter()
+            .collect(),
             ..ImportParameters::default()
         };
         let id = job::create_job(ctx, conn, "test", "t", 1, "root@%", "", &created, 123).unwrap();
         job::start_job(ctx, conn, id, job::JOB_STEP_PREPARING).unwrap();
         let info = get(se, ctx, id, "root@%", true);
-        assert_eq!((info.status.as_str(), info.step.as_str()), ("running", job::JOB_STEP_PREPARING));
+        assert_eq!(
+            (info.status.as_str(), info.step.as_str()),
+            ("running", job::JOB_STEP_PREPARING)
+        );
         let start_time = info.start_time.clone();
         assert!(start_time.is_some());
         job::update_job_prepared_info(ctx, conn, id, 456, "csv").unwrap();
@@ -146,7 +197,10 @@ fn test_job_happy_path() {
         assert_eq!(info.parameters.options, created.options);
         job::job_2_step(ctx, conn, id, job::JOB_STEP_GLOBAL_SORTING).unwrap();
         let info = get(se, ctx, id, "root@%", true);
-        assert_eq!((info.status.as_str(), info.step.as_str()), ("running", job::JOB_STEP_GLOBAL_SORTING));
+        assert_eq!(
+            (info.status.as_str(), info.step.as_str()),
+            ("running", job::JOB_STEP_GLOBAL_SORTING)
+        );
         assert_eq!(info.start_time, start_time);
     });
 }
@@ -210,8 +264,12 @@ fn test_cancel_pending_job() {
     with_conn(|se, ctx| {
         let conn = se.sql_executor();
         let conn = conn.as_ref();
-        let parameters = ImportParameters { format: "csv".to_owned(), ..ImportParameters::default() };
-        let pending = job::create_job(ctx, conn, "test", "t", 1, "root@%", "", &parameters, 123).unwrap();
+        let parameters = ImportParameters {
+            format: "csv".to_owned(),
+            ..ImportParameters::default()
+        };
+        let pending =
+            job::create_job(ctx, conn, "test", "t", 1, "root@%", "", &parameters, 123).unwrap();
         assert_eq!(active(se, ctx), 1);
         job::cancel_pending_job(ctx, conn, pending).unwrap();
         assert_eq!(se.affected_rows(), 1);
@@ -220,12 +278,16 @@ fn test_cancel_pending_job() {
         assert_eq!(job.error_message, "cancelled by user");
         assert!(job.start_time.is_none() && job.end_time.is_none());
         assert_eq!(active(se, ctx), 0);
-        let running = job::create_job(ctx, conn, "test", "t", 1, "root@%", "", &parameters, 123).unwrap();
+        let running =
+            job::create_job(ctx, conn, "test", "t", 1, "root@%", "", &parameters, 123).unwrap();
         job::start_job(ctx, conn, running, job::JOB_STEP_IMPORTING).unwrap();
         job::cancel_pending_job(ctx, conn, running).unwrap();
         assert_eq!(se.affected_rows(), 0);
         let job = get(se, ctx, running, "root@%", true);
-        assert_eq!((job.status.as_str(), job.step.as_str()), ("running", job::JOB_STEP_IMPORTING));
+        assert_eq!(
+            (job.status.as_str(), job.step.as_str()),
+            ("running", job::JOB_STEP_IMPORTING)
+        );
         assert!(!job.is_cancelled() && job.error_message.is_empty());
         assert_eq!(active(se, ctx), 1);
     });
@@ -236,11 +298,18 @@ fn test_fail_job_before_start() {
     with_conn(|se, ctx| {
         let conn = se.sql_executor();
         let conn = conn.as_ref();
-        let parameters = ImportParameters { format: "csv".to_owned(), ..ImportParameters::default() };
-        let id = job::create_job(ctx, conn, "test", "t", 1, "root@%", "", &parameters, 123).unwrap();
+        let parameters = ImportParameters {
+            format: "csv".to_owned(),
+            ..ImportParameters::default()
+        };
+        let id =
+            job::create_job(ctx, conn, "test", "t", 1, "root@%", "", &parameters, 123).unwrap();
         job::fail_job(ctx, conn, id, "failed before start", Some(&mock_summary(0))).unwrap();
         let got = get(se, ctx, id, "root@%", false);
-        assert_eq!((got.status.as_str(), got.error_message.as_str()), ("failed", "failed before start"));
+        assert_eq!(
+            (got.status.as_str(), got.error_message.as_str()),
+            ("failed", "failed before start")
+        );
         assert!(got.start_time.is_none() && got.end_time.is_some());
         assert_eq!(got.summary, Some(mock_summary(0)));
         assert_eq!(active(se, ctx), 0);
@@ -260,7 +329,11 @@ fn test_job_info_can_cancel() {
         ("canceled", false, false, false),
     ] {
         info.status = status.to_owned();
-        assert_eq!((info.can_cancel(), info.is_cancelled(), info.is_success()), (can_cancel, is_cancelled, is_success), "{status}");
+        assert_eq!(
+            (info.can_cancel(), info.is_cancelled(), info.is_success()),
+            (can_cancel, is_cancelled, is_success),
+            "{status}"
+        );
     }
 }
 

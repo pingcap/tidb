@@ -18,9 +18,9 @@ use super::{txn_start_ts, ProviderSessionVars};
 use crate::{EnterNewTxnType, TxnContext, TxnContextProvider};
 use std::sync::atomic::{AtomicBool, Ordering};
 use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_planner::common_plans::is_point_get_with_pk_or_unique_key_by_auto_commit;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
-use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
 /// Go `OptimisticTxnContextProvider`: every statement reads and writes at the
@@ -60,14 +60,18 @@ impl TxnContextProvider for OptimisticTxnContextProvider {
         &mut self,
         cx: &mut dyn TxnContext,
     ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(SqlQueryError::unknown)
+        self.txn
+            .snapshot_for(cx.locking_read())
+            .map_err(SqlQueryError::unknown)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,
     ) -> Result<Box<dyn ClusterSnapshot>, SqlQueryError> {
-        self.txn.snapshot_for(cx.locking_read()).map_err(SqlQueryError::unknown)
+        self.txn
+            .snapshot_for(cx.locking_read())
+            .map_err(SqlQueryError::unknown)
     }
 
     fn plan_advisor(
@@ -145,7 +149,10 @@ impl tidb_sessionctx::TxnPlanAdvisor for OptimisticPlanAdvisor {
     fn advise_warmup(&self) {
         crate::advise_warmup(Some(&self.future));
     }
-    fn prepare_txn_pipelined(&self, pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>) {
+    fn prepare_txn_pipelined(
+        &self,
+        pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>,
+    ) {
         crate::prepare_txn_pipelined(Some(&self.future), pipelined);
     }
 }
@@ -230,15 +237,50 @@ mod tests {
         };
         let before = EnterNewTxnType::BeforeStmt;
         assert!(is_optimistic_txn_retryable(&autocommit, before, false));
-        assert!(!is_optimistic_txn_retryable(&autocommit, EnterNewTxnType::Default, false));
+        assert!(!is_optimistic_txn_retryable(
+            &autocommit,
+            EnterNewTxnType::Default,
+            false
+        ));
         assert!(!is_optimistic_txn_retryable(&autocommit, before, true));
-        assert!(!is_optimistic_txn_retryable(&Vars { retry_limit: 0, ..autocommit }, before, false));
-        assert!(!is_optimistic_txn_retryable(&Vars { snapshot_ts: 7, ..autocommit }, before, false));
+        assert!(!is_optimistic_txn_retryable(
+            &Vars {
+                retry_limit: 0,
+                ..autocommit
+            },
+            before,
+            false
+        ));
+        assert!(!is_optimistic_txn_retryable(
+            &Vars {
+                snapshot_ts: 7,
+                ..autocommit
+            },
+            before,
+            false
+        ));
 
-        let explicit = Vars { in_txn: true, ..autocommit };
+        let explicit = Vars {
+            in_txn: true,
+            ..autocommit
+        };
         let begin = EnterNewTxnType::WithBeginStmt;
         assert!(!is_optimistic_txn_retryable(&explicit, begin, false));
-        assert!(is_optimistic_txn_retryable(&Vars { in_restricted_sql: true, ..explicit }, begin, false));
-        assert!(is_optimistic_txn_retryable(&Vars { disable_txn_auto_retry: false, ..explicit }, begin, false));
+        assert!(is_optimistic_txn_retryable(
+            &Vars {
+                in_restricted_sql: true,
+                ..explicit
+            },
+            begin,
+            false
+        ));
+        assert!(is_optimistic_txn_retryable(
+            &Vars {
+                disable_txn_auto_retry: false,
+                ..explicit
+            },
+            begin,
+            false
+        ));
     }
 }

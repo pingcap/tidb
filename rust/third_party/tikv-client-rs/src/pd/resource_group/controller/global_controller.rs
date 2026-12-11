@@ -781,7 +781,9 @@ impl ResourceGroupsController {
                 std::cell::RefCell::new((0, 0, String::new(), None));
         }
         let cid = self.controller_id;
-        let gen = self.groups_generation.load(std::sync::atomic::Ordering::Acquire);
+        let gen = self
+            .groups_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         LAST_GROUP.with(|cell| {
             if let Ok(cached) = cell.try_borrow() {
                 if cached.0 == cid && cached.1 == gen && cached.2 == name {
@@ -794,7 +796,8 @@ impl ResourceGroupsController {
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
                 (
-                    self.groups_generation.load(std::sync::atomic::Ordering::Acquire),
+                    self.groups_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
                     guard.get(name).cloned(),
                 )
             };
@@ -815,7 +818,9 @@ impl ResourceGroupsController {
                 std::cell::RefCell::new((0, 0, String::new(), None));
         }
         let cid = self.controller_id;
-        let gen = self.groups_generation.load(std::sync::atomic::Ordering::Acquire);
+        let gen = self
+            .groups_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         LAST_GROUP.with(|cell| {
             if let Ok(cached) = cell.try_borrow() {
                 if cached.0 == cid && cached.1 == gen && cached.2 == name {
@@ -828,7 +833,8 @@ impl ResourceGroupsController {
                     .read()
                     .unwrap_or_else(|e| e.into_inner());
                 (
-                    self.groups_generation.load(std::sync::atomic::Ordering::Acquire),
+                    self.groups_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
                     guard.get(name).cloned(),
                 )
             };
@@ -858,7 +864,8 @@ impl ResourceGroupsController {
             Some(existing) => (existing.clone(), true),
             None => {
                 groups.insert(name.to_owned(), gc.clone());
-                self.groups_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+                self.groups_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
                 (gc, false)
             }
         }
@@ -870,7 +877,8 @@ impl ResourceGroupsController {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         groups.insert(name.to_owned(), gc);
-        self.groups_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.groups_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     pub(crate) fn delete_group_controller(&self, name: &str) {
@@ -879,7 +887,8 @@ impl ResourceGroupsController {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         groups.remove(name);
-        self.groups_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.groups_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Go `sync.Map.CompareAndSwap` by controller identity.
@@ -896,7 +905,8 @@ impl ResourceGroupsController {
         match groups.get(name) {
             Some(current) if Arc::ptr_eq(current, old) => {
                 groups.insert(name.to_owned(), new);
-                self.groups_generation.fetch_add(1, std::sync::atomic::Ordering::Release);
+                self.groups_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
                 true
             }
             _ => false,

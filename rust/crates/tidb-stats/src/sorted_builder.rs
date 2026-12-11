@@ -14,8 +14,8 @@
 
 //! Incremental sorted histogram construction from `builder.go`.
 
-use tidb_datatype::{Datum, DatumValueError, FieldType};
 use tidb_charset::Collation;
+use tidb_datatype::{Datum, DatumValueError, FieldType};
 
 use crate::Histogram;
 
@@ -127,7 +127,11 @@ impl SortedHistogramBuilder {
         let count = self.histogram.buckets[self.bucket_index as usize]
             .count
             .wrapping_add(1);
-        self.histogram
-            .update_last_bucket(std::borrow::Cow::Owned(value), count, 1, self.need_bucket_ndv);
+        self.histogram.update_last_bucket(
+            std::borrow::Cow::Owned(value),
+            count,
+            1,
+            self.need_bucket_ndv,
+        );
     }
 }

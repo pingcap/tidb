@@ -1,10 +1,10 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `backfilling.go:addIndexWithLocalIngest` and the local ingest operators.
-use super::*;
 use super::operators::{new_add_index_ingest_pipeline, ScanContext};
+use super::*;
 use operator::{AsyncPipeline, Context, OperatorError};
 use tidb_ddl_ingest::backend::{BackendCtx, UnregisterOpt};
-use tidb_ddl_ingest::backend_mgr::{BackendCtxBuilder, create_local_backend};
+use tidb_ddl_ingest::backend_mgr::{create_local_backend, BackendCtxBuilder};
 
 /// How an ingest pipeline failed.
 #[derive(Debug)]
@@ -124,7 +124,9 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
                 .iter_deref()
                 .find(|i| i.read().id == *id)
                 .map(|i| i.read().unique)
-                .ok_or_else(|| ClusterDdlError::backfill_message(format!("index info not found: {id}")))
+                .ok_or_else(|| {
+                    ClusterDdlError::backfill_message(format!("index info not found: {id}"))
+                })
         })
         .collect::<Result<Vec<_>, _>>()?;
     let ctx = tidb_gocontext::Context::background();
@@ -148,30 +150,37 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
         None
     };
     // Go `estimateTableRowSize`.
-    let avg_row_size = crate::index::estimate_table_row_size(opener.store(), sess_pool.as_ref(), reorg.table.id).max(0) as usize;
+    let avg_row_size =
+        crate::index::estimate_table_row_size(opener.store(), sess_pool.as_ref(), reorg.table.id)
+            .max(0) as usize;
     // Go `reorgInfo.UpdateConfigFromSysTbl`: the job's reorg meta takes the
     // running job's alterable config.
     let update_pool = Arc::clone(&sess_pool);
-    let update_config = move || match super::add_index_reorg::latest_job(update_pool.as_ref(), job.id) {
-        Ok(Some(latest)) if latest.state == tidb_model::JobState::RUNNING && latest.is_alterable() => {
-            if let (Some(meta), Some(latest_meta)) = (job.reorg_meta.as_ref(), latest.reorg_meta.as_ref()) {
-                let defaults = crate::index::reorg_defaults();
-                let latest_meta = latest_meta.read();
-                let meta = meta.read();
-                meta.set_concurrency(latest_meta.get_concurrency(defaults));
-                meta.set_batch_size(latest_meta.get_batch_size(defaults));
-                meta.set_max_write_speed(latest_meta.get_max_write_speed());
+    let update_config =
+        move || match super::add_index_reorg::latest_job(update_pool.as_ref(), job.id) {
+            Ok(Some(latest))
+                if latest.state == tidb_model::JobState::RUNNING && latest.is_alterable() =>
+            {
+                if let (Some(meta), Some(latest_meta)) =
+                    (job.reorg_meta.as_ref(), latest.reorg_meta.as_ref())
+                {
+                    let defaults = crate::index::reorg_defaults();
+                    let latest_meta = latest_meta.read();
+                    let meta = meta.read();
+                    meta.set_concurrency(latest_meta.get_concurrency(defaults));
+                    meta.set_batch_size(latest_meta.get_batch_size(defaults));
+                    meta.set_max_write_speed(latest_meta.get_max_write_speed());
+                }
             }
-        }
-        Ok(_) => {}
-        Err(error) => tidb_ddl_logutil::ddl_logger().warn(
-            "failed to get latest job from system table",
-            &[
-                tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
-            ],
-        ),
-    };
+            Ok(_) => {}
+            Err(error) => tidb_ddl_logutil::ddl_logger().warn(
+                "failed to get latest job from system table",
+                &[
+                    tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
+                    tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string())),
+                ],
+            ),
+        };
     let bc = BackendCtxBuilder::new(ctx.clone(), opener.store().clone(), job.clone())
         .with_checkpoint_manager_param(sess_pool, handle.physical_id)
         .build(backend.clone())
@@ -224,7 +233,10 @@ pub(super) fn add_index_with_local_ingest<S: StoreClient>(
         }
     })();
     wctx.cancel();
-    super::super::backfilling::merge_warnings(warnings, std::mem::take(&mut scan.warnings.lock().unwrap()));
+    super::super::backfilling::merge_warnings(
+        warnings,
+        std::mem::take(&mut scan.warnings.lock().unwrap()),
+    );
     let rows = bc.total_key_count();
     bc.close();
     let close = backend.as_ref().map_or(Ok(()), |backend| backend.close());
@@ -257,7 +269,8 @@ pub(super) fn tune_pipeline(
     let (Some(reader), Some(writer)) = pipe.get_reader_and_writer() else {
         return Err("failed to get local ingest mode reader or writer".to_owned());
     };
-    let (target_reader_cnt, target_writer_cnt) = expected_ingest_worker_cnt(concurrency, avg_row_size, global_sort);
+    let (target_reader_cnt, target_writer_cnt) =
+        expected_ingest_worker_cnt(concurrency, avg_row_size, global_sort);
     if target_reader_cnt as i32 != reader.worker_pool_size() {
         reader.tune_worker_pool_size(target_reader_cnt as i32, wait);
     }
@@ -300,11 +313,21 @@ pub(super) fn execute_and_close_pipeline(
         if let (Some((job, update_config)), Some(bc)) = (reorg_info, bc) {
             let adjust_pipe = Arc::clone(pipe);
             scope.spawn(move || {
-                adjust_worker_cnt_and_max_write_speed(&done_rx, &adjust_pipe, bc, avg_row_size, job, update_config)
+                adjust_worker_cnt_and_max_write_speed(
+                    &done_rx,
+                    &adjust_pipe,
+                    bc,
+                    avg_row_size,
+                    job,
+                    update_config,
+                )
             });
         }
         let result = pipe.close();
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterPipeLineClose", &mut Arc::clone(pipe));
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/afterPipeLineClose",
+            &mut Arc::clone(pipe),
+        );
         drop(done_tx);
         result
     });
@@ -312,7 +335,9 @@ pub(super) fn execute_and_close_pipeline(
         Some(error) => Err(PipelineError::of(&error)),
         None => close_result.map_err(|error| PipelineError::of(&error)),
     };
-    if result.is_err() && !reorg_runnable(step_cancelled, check_owner).map_err(PipelineError::Storage)? {
+    if result.is_err()
+        && !reorg_runnable(step_cancelled, check_owner).map_err(PipelineError::Storage)?
+    {
         return Err(PipelineError::Interrupted);
     }
     result
@@ -353,7 +378,10 @@ fn adjust_worker_cnt_and_max_write_speed(
                     "adjust ddl job config success",
                     &[
                         tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                        tidb_log::Field::new("max write speed", tidb_log::Value::I64(backend.get_write_speed_limit())),
+                        tidb_log::Field::new(
+                            "max write speed",
+                            tidb_log::Value::I64(backend.get_write_speed_limit()),
+                        ),
                     ],
                 );
             }
@@ -366,20 +394,32 @@ fn adjust_worker_cnt_and_max_write_speed(
             );
             return;
         };
-        let (target_reader_cnt, target_writer_cnt) = expected_ingest_worker_cnt(concurrency, avg_row_size, use_cloud_storage);
-        if reader.worker_pool_size() != target_reader_cnt as i32 || writer.worker_pool_size() != target_writer_cnt as i32 {
+        let (target_reader_cnt, target_writer_cnt) =
+            expected_ingest_worker_cnt(concurrency, avg_row_size, use_cloud_storage);
+        if reader.worker_pool_size() != target_reader_cnt as i32
+            || writer.worker_pool_size() != target_writer_cnt as i32
+        {
             reader.tune_worker_pool_size(target_reader_cnt as i32, false);
             writer.tune_worker_pool_size(target_writer_cnt as i32, false);
             tidb_ddl_logutil::ddl_ingest_logger().info(
                 "adjust ddl job config success",
                 &[
                     tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)),
-                    tidb_log::Field::new("table scan operator count", tidb_log::Value::I64(i64::from(reader.worker_pool_size()))),
-                    tidb_log::Field::new("index ingest operator count", tidb_log::Value::I64(i64::from(writer.worker_pool_size()))),
+                    tidb_log::Field::new(
+                        "table scan operator count",
+                        tidb_log::Value::I64(i64::from(reader.worker_pool_size())),
+                    ),
+                    tidb_log::Field::new(
+                        "index ingest operator count",
+                        tidb_log::Value::I64(i64::from(writer.worker_pool_size())),
+                    ),
                 ],
             );
         }
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/checkReorgConcurrency", &mut job.clone());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/checkReorgConcurrency",
+            &mut job.clone(),
+        );
     }
 }
 
@@ -393,21 +433,35 @@ mod tests {
     fn test_alter_job_on_dxf() {
         let ctx = Arc::new(Context::new());
         let op = |workers| {
-            Arc::new(operator::AsyncOperator::<Task, Task>::new_async_operator_with_transform(
-                Arc::clone(&ctx),
-                "test",
-                workers,
-                |task| task,
-            ))
+            Arc::new(
+                operator::AsyncOperator::<Task, Task>::new_async_operator_with_transform(
+                    Arc::clone(&ctx),
+                    "test",
+                    workers,
+                    |task| task,
+                ),
+            )
         };
         let (source, reader, writer, sink) = (op(1), op(1), op(2), op(1));
         let pipe = AsyncPipeline::new(vec![source, reader, writer, sink]);
         tune_pipeline(&pipe, 8, 0, false, true).unwrap();
         let (reader, writer) = pipe.get_reader_and_writer();
-        assert_eq!((reader.unwrap().worker_pool_size(), writer.unwrap().worker_pool_size()), (4, 6));
+        assert_eq!(
+            (
+                reader.unwrap().worker_pool_size(),
+                writer.unwrap().worker_pool_size()
+            ),
+            (4, 6)
+        );
         tune_pipeline(&pipe, 1, 0, false, true).unwrap();
         let (reader, writer) = pipe.get_reader_and_writer();
-        assert_eq!((reader.unwrap().worker_pool_size(), writer.unwrap().worker_pool_size()), (1, 2));
+        assert_eq!(
+            (
+                reader.unwrap().worker_pool_size(),
+                writer.unwrap().worker_pool_size()
+            ),
+            (1, 2)
+        );
         assert!(tune_pipeline(&AsyncPipeline::new(Vec::new()), 8, 0, false, true).is_err());
     }
     struct Task;

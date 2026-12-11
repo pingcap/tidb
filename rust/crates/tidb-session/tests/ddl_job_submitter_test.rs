@@ -26,14 +26,21 @@ fn test_submit_job_after_ddl_is_closed() {
     let ddl = tk.session().ddl_for_test();
     let tk = Arc::new(Mutex::new(tk));
     let ddl_err = Arc::new(Mutex::new(None));
-    let _cancel = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterDDLCloseCancel", {
-        let tk = Arc::clone(&tk);
-        let ddl_err = Arc::clone(&ddl_err);
-        move |_| {
-            *ddl_err.lock().unwrap() = tk.lock().unwrap().exec_to_err("create database test2;");
-        }
-    });
+    let _cancel = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/afterDDLCloseCancel",
+        {
+            let tk = Arc::clone(&tk);
+            let ddl_err = Arc::clone(&ddl_err);
+            move |_| {
+                *ddl_err.lock().unwrap() = tk.lock().unwrap().exec_to_err("create database test2;");
+            }
+        },
+    );
     ddl.stop();
-    let ddl_err = ddl_err.lock().unwrap().take().expect("the DDL fails once the DDL is closed");
+    let ddl_err = ddl_err
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the DDL fails once the DDL is closed");
     assert_eq!(ddl_err.error_string(), "context canceled");
 }

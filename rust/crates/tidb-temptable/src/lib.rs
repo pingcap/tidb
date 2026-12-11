@@ -20,15 +20,15 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+use std::sync::{Arc, Mutex};
 use tidb_driver_error::DriverError;
 use tidb_hack::go_to_lower;
 use tidb_infoschema::session_tables::{self, SessionTables};
-use std::sync::{Arc, Mutex};
 
 use tidb_kv::storage::StorageError;
+use tidb_kv::Key;
 use tidb_model::db::DBInfo;
 use tidb_tablecodec::table_key::encode_table_prefix;
-use tidb_kv::Key;
 use tidb_variable::temporary_table_data::TemporaryTableData;
 
 pub mod interceptor;
@@ -92,7 +92,11 @@ impl<C: TemporaryTableContext + ?Sized> TemporaryTableDdl<'_, C> {
 
     /// Go `DropLocalTemporaryTable`: the table leaves the session, and its
     /// rows with it.
-    pub fn drop_local_temporary_table(&mut self, schema: &str, name: &str) -> Result<(), DriverError> {
+    pub fn drop_local_temporary_table(
+        &mut self,
+        schema: &str,
+        name: &str,
+    ) -> Result<(), DriverError> {
         let tables = self.sctx.local_temporary_tables();
         let position = session_tables::position(tables, schema, name)
             .ok_or_else(|| local_temporary_not_exists(schema, name))?;
@@ -142,7 +146,9 @@ impl<C: TemporaryTableContext + ?Sized> TemporaryTableDdl<'_, C> {
         }
         iter.close();
         for key in keys {
-            session_data.delete_table_key(tbl_id, key).map_err(storage_error)?;
+            session_data
+                .delete_table_key(tbl_id, key)
+                .map_err(storage_error)?;
         }
         Ok(())
     }

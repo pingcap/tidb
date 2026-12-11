@@ -24,7 +24,10 @@ fn anti_join_and_cartesian_product() {
 
     // CROSS JOIN: every left row pairs with every right row.
     assert_eq!(
-        rows(&mut session, "select l.id, r.id from l cross join r order by l.id"),
+        rows(
+            &mut session,
+            "select l.id, r.id from l cross join r order by l.id"
+        ),
         "1|2;2|2;3|2"
     );
 }

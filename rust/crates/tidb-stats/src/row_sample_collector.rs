@@ -68,8 +68,8 @@
 use std::borrow::Cow;
 
 use tidb_datatype::Datum;
-use tidb_kv::Handle;
 use tidb_fastrand as fastrand;
+use tidb_kv::Handle;
 
 use crate::cmsketch::hash_bytes;
 use crate::fmsketch::{FmSketch, MAX_SKETCH_SIZE};
@@ -197,7 +197,10 @@ impl SamplePolicy {
 /// has no row there at all; `approximate_count` is PD's region-derived
 /// estimate, `None` when PD/storage could not provide one. The branches are
 /// Go's, in Go's order.
-pub fn get_adjusted_sample_rate(realtime_count: Option<i64>, approximate_count: Option<f64>) -> f64 {
+pub fn get_adjusted_sample_rate(
+    realtime_count: Option<i64>,
+    approximate_count: Option<f64>,
+) -> f64 {
     if realtime_count.is_none() && approximate_count.is_none() {
         return 0.001;
     }
@@ -227,11 +230,13 @@ mod adjusted_sample_rate_tests {
     fn follows_go_row_count_fallbacks_and_stale_stats_rule() {
         assert_eq!(get_adjusted_sample_rate(None, None), 0.001);
         assert_eq!(get_adjusted_sample_rate(Some(0), None), 1.0);
-        assert_eq!(get_adjusted_sample_rate(Some(10_000), Some(1_000_000.0)), 0.15);
+        assert_eq!(
+            get_adjusted_sample_rate(Some(10_000), Some(1_000_000.0)),
+            0.15
+        );
         assert_eq!(get_adjusted_sample_rate(Some(10_000), Some(40_000.0)), 1.0);
     }
 }
-
 
 /// What one collector slot counted over the whole scan.
 #[derive(Clone, Debug, Default)]
@@ -314,7 +319,11 @@ impl RowSampleCollector {
 
     /// Creates a collector with Go `RowSampleBuilder.MaxFMSketchSize`.
     #[must_use]
-    pub fn with_fm_sketch_size(slot_count: usize, policy: SamplePolicy, max_fm_sketch_size: usize) -> Self {
+    pub fn with_fm_sketch_size(
+        slot_count: usize,
+        policy: SamplePolicy,
+        max_fm_sketch_size: usize,
+    ) -> Self {
         Self {
             policy,
             count: 0,
@@ -360,11 +369,7 @@ impl RowSampleCollector {
     }
 
     /// Offers one row using the caller-owned Go-compatible random stream.
-    pub fn collect_with_rng(
-        &mut self,
-        row: &ScannedRow<'_>,
-        rng: &mut impl RowSampleRng,
-    ) {
+    pub fn collect_with_rng(&mut self, row: &ScannedRow<'_>, rng: &mut impl RowSampleRng) {
         self.collect_row(row.slots, || row.columns.to_vec(), rng);
     }
 
@@ -456,7 +461,11 @@ impl RowSampleCollector {
                     }
                     self.merge_reservoir_samples(incoming, std::convert::identity);
                 }
-                self.merge_reservoir_memory(old_sample_count, source_sample_count, other.go_mem_size);
+                self.merge_reservoir_memory(
+                    old_sample_count,
+                    source_sample_count,
+                    other.go_mem_size,
+                );
             }
             SamplePolicy::Bernoulli { .. } => {
                 self.append_samples(&mut other.samples);
@@ -608,8 +617,7 @@ impl RowSampleCollector {
         &mut self,
         proto: RowSampleCollectorProto<B>,
         mem_tracker: &std::sync::Arc<tidb_memory::Tracker>,
-    )
-    where
+    ) where
         B: AsRef<[u8]> + Into<Vec<u8>>,
     {
         let (sketches, source_size) = restore_proto_facts(&proto, mem_tracker);
@@ -641,7 +649,9 @@ impl RowSampleCollector {
                 null_counts: proto.null_counts,
                 total_sizes: proto.total_sizes,
                 sketches,
-                samples: incoming.map(|(weight, row)| (weight, into_columns(row))).collect(),
+                samples: incoming
+                    .map(|(weight, row)| (weight, into_columns(row)))
+                    .collect(),
                 go_mem_size: source_size,
             });
         }
@@ -667,13 +677,22 @@ impl RowSampleCollector {
                         )
                     })
                     .collect();
-                (samples, proto.null_counts.clone(), proto.total_sizes.clone())
+                (
+                    samples,
+                    proto.null_counts.clone(),
+                    proto.total_sizes.clone(),
+                )
             }
             Cow::Owned(proto) => {
                 let samples = proto
                     .samples
                     .into_iter()
-                    .map(|sample| (sample.weight, sample.row.into_iter().map(Datum::Bytes).collect()))
+                    .map(|sample| {
+                        (
+                            sample.weight,
+                            sample.row.into_iter().map(Datum::Bytes).collect(),
+                        )
+                    })
                     .collect();
                 (samples, proto.null_counts, proto.total_sizes)
             }
@@ -701,7 +720,11 @@ impl RowSampleCollector {
         self.go_mem_size
     }
 
-    fn sample_row(&mut self, into_columns: impl FnOnce() -> Vec<Datum>, rng: &mut impl RowSampleRng) {
+    fn sample_row(
+        &mut self,
+        into_columns: impl FnOnce() -> Vec<Datum>,
+        rng: &mut impl RowSampleRng,
+    ) {
         match self.policy {
             SamplePolicy::Bernoulli { sample_rate } => {
                 if rng.float64() > sample_rate {
@@ -888,7 +911,11 @@ fn restore_proto_facts<B: AsRef<[u8]>>(
                     pb.mask,
                     &pb.hashset,
                     &pb.multi_hashset,
-                    crate::NdvCounts { rows: proto.count, samples, nulls: proto.null_counts[i] },
+                    crate::NdvCounts {
+                        rows: proto.count,
+                        samples,
+                        nulls: proto.null_counts[i],
+                    },
                 )
             }),
             None => fm_sketch_from_proto(sketch.as_ref()),
@@ -913,7 +940,8 @@ mod special_index_tests {
     use super::*;
     #[test]
     fn special_index_overrides_only_ndv_and_nulls() {
-        let mut collector = RowSampleCollector::new(1, SamplePolicy::new_row_sample_collector(10, 0.0).unwrap());
+        let mut collector =
+            RowSampleCollector::new(1, SamplePolicy::new_row_sample_collector(10, 0.0).unwrap());
         let mut sketch = FmSketch::new(1000);
         sketch.insert_hash(17);
         collector.replace_special_index_stats(0, 2, sketch);

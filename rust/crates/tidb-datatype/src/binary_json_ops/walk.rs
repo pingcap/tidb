@@ -9,10 +9,10 @@ use smallvec::SmallVec;
 
 use super::normalize_index;
 use crate::binary_json::{BinaryJSONRef, JSONContainer};
-use crate::json_path::{JSONPathLocation, format_concrete_path};
+use crate::json_path::{format_concrete_path, JSONPathLocation};
 use crate::{
-    BinaryJSONError, JSON_TYPE_CODE_ARRAY, JSON_TYPE_CODE_OBJECT, JSONPathArraySelection,
-    JSONPathExpression, JSONPathLeg,
+    BinaryJSONError, JSONPathArraySelection, JSONPathExpression, JSONPathLeg, JSON_TYPE_CODE_ARRAY,
+    JSON_TYPE_CODE_OBJECT,
 };
 
 #[derive(Clone, Copy)]

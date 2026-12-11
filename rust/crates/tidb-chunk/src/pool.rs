@@ -61,9 +61,12 @@ impl PooledShard {
                 .take_reordered_batch(fields, prefix)
                 .or_else(|| self.take_partial_batch(fields));
         }
-        if !self.order.iter().zip(fields).all(|(&bucket, field)| {
-            usize::from(bucket) == width_index(get_fixed_len(field))
-        }) {
+        if !self
+            .order
+            .iter()
+            .zip(fields)
+            .all(|(&bucket, field)| usize::from(bucket) == width_index(get_fixed_len(field)))
+        {
             return self.take_reordered_batch(fields, 0);
         }
         let mut slots = std::mem::take(&mut self.batch);
@@ -186,7 +189,9 @@ impl PooledShard {
 
     fn can_save_batch(&self, slots: &[ColumnSlot]) -> bool {
         self.columns.iter().all(Vec::is_empty)
-            && slots.iter().all(|slot| matches!(slot, ColumnSlot::Owned(_)))
+            && slots
+                .iter()
+                .all(|slot| matches!(slot, ColumnSlot::Owned(_)))
     }
 
     fn save_batch(&mut self, mut slots: Vec<ColumnSlot>) {
@@ -318,7 +323,8 @@ impl Pool {
     }
 
     fn columns(&self) -> &ThreadShards<ColumnShard> {
-        self.columns.get_or_init(|| ThreadShards::new(ColumnShard::default))
+        self.columns
+            .get_or_init(|| ThreadShards::new(ColumnShard::default))
     }
 
     #[cfg(test)]
@@ -346,7 +352,10 @@ impl Pool {
             ..
         } = &mut *columns;
         let list = &mut lists[width_index(width)];
-        if list.len() >= fields.len() && fields[1..].iter().all(|field| get_fixed_len(field) == width)
+        if list.len() >= fields.len()
+            && fields[1..]
+                .iter()
+                .all(|field| get_fixed_len(field) == width)
         {
             let mut slots = if list.len() == fields.len() {
                 std::mem::take(list)
@@ -362,9 +371,10 @@ impl Pool {
             if let Some(slots) = columns.take_batch(fields) {
                 return Chunk::from_reusable_slots(slots, self.init_capacity, self.init_capacity);
             }
-            if fields.iter().any(|field| {
-                !columns.positions[width_index(get_fixed_len(field))].is_empty()
-            }) {
+            if fields
+                .iter()
+                .any(|field| !columns.positions[width_index(get_fixed_len(field))].is_empty())
+            {
                 columns.materialize_batch();
             }
         }
@@ -386,7 +396,10 @@ impl Pool {
                 }
                 exhausted[bucket] = true;
             }
-            ColumnSlot::new(Column::new_column_with_type_size(type_size, self.init_capacity))
+            ColumnSlot::new(Column::new_column_with_type_size(
+                type_size,
+                self.init_capacity,
+            ))
         });
         Chunk::from_reusable_slots(values.collect(), self.init_capacity, self.init_capacity)
     }
@@ -409,9 +422,9 @@ impl Pool {
             if let ColumnSlot::Owned(first) = &slots[0] {
                 let width = first.type_size();
                 let list = &mut columns.columns[width_index(width)];
-                if slots[1..].iter().all(|slot| {
-                    matches!(slot, ColumnSlot::Owned(column) if column.type_size() == width)
-                }) {
+                if slots[1..].iter().all(
+                    |slot| matches!(slot, ColumnSlot::Owned(column) if column.type_size() == width),
+                ) {
                     for slot in &mut slots {
                         slot.owned_mut().unwrap().reset();
                     }
@@ -430,7 +443,10 @@ impl Pool {
             }
         }
         if !columns.batch.is_empty() {
-            if slots.iter().all(|slot| matches!(slot, ColumnSlot::Owned(_))) {
+            if slots
+                .iter()
+                .all(|slot| matches!(slot, ColumnSlot::Owned(_)))
+            {
                 columns.append_batch(slots);
                 return;
             }
@@ -668,7 +684,11 @@ mod tests {
                 pool.put_chunk(&fields, &mut source);
                 assert_eq!(source.num_cols(), 0);
 
-                let mid = if split { fields.len() / 2 } else { fields.len() };
+                let mid = if split {
+                    fields.len() / 2
+                } else {
+                    fields.len()
+                };
                 let verify = |part: &[FieldType], expected: &mut HashMap<i64, Vec<usize>>| {
                     let chunk = pool.get_chunk(part);
                     for (index, field) in part.iter().enumerate() {
@@ -708,15 +728,21 @@ mod tests {
     fn returning_a_second_width_mix_keeps_existing_buffers_in_pop_order() {
         let small = FieldType::new(FieldTypeCode::Float);
         let wide = FieldType::new(FieldTypeCode::LongLong);
-        let fields: Vec<_> = (0..16).flat_map(|_| [small.clone(), wide.clone()]).collect();
+        let fields: Vec<_> = (0..16)
+            .flat_map(|_| [small.clone(), wide.clone()])
+            .collect();
         let pool = Pool::new(1);
         let mut first = Chunk::from_reusable_columns(
-            fields.iter().map(|field| Column::new_column_with_type_size(get_fixed_len(field), 3)),
+            fields
+                .iter()
+                .map(|field| Column::new_column_with_type_size(get_fixed_len(field), 3)),
             3,
             3,
         );
         let mut second = Chunk::from_reusable_columns(
-            fields.iter().map(|field| Column::new_column_with_type_size(get_fixed_len(field), 5)),
+            fields
+                .iter()
+                .map(|field| Column::new_column_with_type_size(get_fixed_len(field), 5)),
             5,
             5,
         );
@@ -841,7 +867,12 @@ mod tests {
     fn partial_takes_reuse_an_empty_slot_allocation() {
         let fixed = FieldType::new(FieldTypeCode::LongLong);
         let variable = FieldType::new(FieldTypeCode::Varchar);
-        let mixed = vec![fixed.clone(), variable.clone(), fixed.clone(), variable.clone()];
+        let mixed = vec![
+            fixed.clone(),
+            variable.clone(),
+            fixed.clone(),
+            variable.clone(),
+        ];
         for (fields, subset) in [
             (vec![fixed.clone(); 2], vec![fixed.clone()]),
             (vec![fixed.clone(), variable.clone()], vec![fixed.clone()]),
@@ -1013,11 +1044,8 @@ mod tests {
 
         // Field types use 8-byte time columns. The pool still accepts a
         // column whose physical width is 16 bytes when it is returned.
-        let mut wide = Chunk::from_reusable_columns(
-            [Column::new_column_with_type_size(16, 1024)],
-            1024,
-            1024,
-        );
+        let mut wide =
+            Chunk::from_reusable_columns([Column::new_column_with_type_size(16, 1024)], 1024, 1024);
         pool.put_chunk(&fields[..1], &mut wide);
         assert_eq!(pool.cached(16), 1);
     }

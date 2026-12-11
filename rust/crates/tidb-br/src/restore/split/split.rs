@@ -576,9 +576,11 @@ pub fn get_split_keys_of_regions(
                     Field::new("lastKey", Value::Str(key_owned(last_key))),
                     Field::new(
                         "firstRegionStartKey",
-                        Value::Str(key_owned(sorted_regions
-                            .first()
-                            .map_or(&[][..], |r| r.region.start_key.as_slice()))),
+                        Value::Str(key_owned(
+                            sorted_regions
+                                .first()
+                                .map_or(&[][..], |r| r.region.start_key.as_slice()),
+                        )),
                     ),
                     Field::new("lastRegionEndKey", Value::Str(key_owned(&end))),
                 ],

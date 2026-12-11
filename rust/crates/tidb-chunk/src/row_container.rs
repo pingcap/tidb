@@ -1152,7 +1152,8 @@ impl RowContainer {
                 return Ok(records.in_memory.get_chunk_mut(chk_idx).alias());
             }
         }
-        self.get_chunk(chk_idx).map(RowContainerChunk::into_snapshot)
+        self.get_chunk(chk_idx)
+            .map(RowContainerChunk::into_snapshot)
     }
 
     pub(crate) fn get_chunk_snapshot(&self, chk_idx: usize) -> Result<Chunk, DiskError> {

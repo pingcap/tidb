@@ -28,8 +28,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use prost::Message;
 use tidb_codec::encode_key;
 use tidb_datatype::{BinaryLiteral, Datum, Decimal};
-use tidb_proto::{CoprocessorKeyRange, ResourceGroupTag};
 use tidb_kv::*;
+use tidb_proto::{CoprocessorKeyRange, ResourceGroupTag};
 use tidb_resourcegrouptag::FirstKeyRequest;
 
 #[test]
@@ -134,12 +134,10 @@ async fn TestCoprRequestLimiterWaitsUntilRelease() {
     assert!(!waiting.is_finished());
 
     limiter.release();
-    assert!(
-        !tokio::time::timeout(Duration::from_secs(1), waiting)
-            .await
-            .expect("waiting acquire completes after release")
-            .expect("waiting acquire task")
-    );
+    assert!(!tokio::time::timeout(Duration::from_secs(1), waiting)
+        .await
+        .expect("waiting acquire completes after release")
+        .expect("waiting acquire task"));
     assert!(limiter.try_acquire());
     limiter.release();
 }
@@ -264,10 +262,16 @@ fn TestQueryCopStoreLimiter() {
 
 #[test]
 fn TestPartialNext() {
-    let key_a = tidb_codec::encode_value(&[Datum::new_string_datum("abc"), Datum::new_string_datum("def")])
-        .expect("encode key A");
-    let key_b = tidb_codec::encode_value(&[Datum::new_string_datum("abca"), Datum::new_string_datum("def")])
-        .expect("encode key B");
+    let key_a = tidb_codec::encode_value(&[
+        Datum::new_string_datum("abc"),
+        Datum::new_string_datum("def"),
+    ])
+    .expect("encode key A");
+    let key_b = tidb_codec::encode_value(&[
+        Datum::new_string_datum("abca"),
+        Datum::new_string_datum("def"),
+    ])
+    .expect("encode key B");
     let seek = tidb_codec::encode_value(&[Datum::new_string_datum("abc")]).expect("encode seek");
     let seek = Key::from_bytes(seek);
     assert!(seek.next().as_bytes() < key_a.as_slice());
@@ -378,7 +382,10 @@ fn TestHandleMap() {
     );
     map.set(common.clone(), 1000);
     assert_eq!(map.get(&common), Some(&1000));
-    assert_eq!(map.mem_usage(), 32 + 16 + common.encoded().len() as i64 + 32);
+    assert_eq!(
+        map.mem_usage(),
+        32 + 16 + common.encoded().len() as i64 + 32
+    );
     assert_eq!(map.delete(&common), Some(1000));
     assert_eq!(map.get(&common), None);
 
@@ -500,8 +507,14 @@ fn TestKeyRangeDefinition() {
     assert!(protobuf.end.is_empty());
     assert!(protobuf.encode_to_vec().is_empty());
     let ranges = vec![
-        KeyRange::new(Key::from_bytes(b"s1".as_slice()), Key::from_bytes(b"e1".as_slice())),
-        KeyRange::new(Key::from_bytes(b"s2".as_slice()), Key::from_bytes(b"e2".as_slice())),
+        KeyRange::new(
+            Key::from_bytes(b"s1".as_slice()),
+            Key::from_bytes(b"e1".as_slice()),
+        ),
+        KeyRange::new(
+            Key::from_bytes(b"s2".as_slice()),
+            Key::from_bytes(b"e2".as_slice()),
+        ),
     ];
     assert_eq!(key_range_slice_mem_usage(&ranges, ranges.capacity()), 104);
 }
@@ -530,9 +543,8 @@ fn TestResourceGroupTagEncoding() {
     let mut keyspace_builder = ResourceGroupTagBuilder::new(Some(b"123"));
     let digest = vec![b'a'; 64];
     keyspace_builder.set_sql_digest(&digest);
-    let decoded =
-        ResourceGroupTag::decode(keyspace_builder.encode_tag_with_key(&[]).as_slice())
-            .expect("decode");
+    let decoded = ResourceGroupTag::decode(keyspace_builder.encode_tag_with_key(&[]).as_slice())
+        .expect("decode");
     assert_eq!(decoded.sql_digest.as_deref(), Some(digest.as_slice()));
     assert_eq!(decoded.keyspace_name.as_deref(), Some(b"123".as_slice()));
 
@@ -542,10 +554,7 @@ fn TestResourceGroupTagEncoding() {
         builder.set_sql_digest(&long_digest);
         let decoded = ResourceGroupTag::decode(builder.encode_tag_with_key(&[]).as_slice())
             .expect("decode long digest");
-        assert_eq!(
-            decoded.sql_digest.as_deref(),
-            Some(long_digest.as_slice())
-        );
+        assert_eq!(decoded.sql_digest.as_deref(), Some(long_digest.as_slice()));
         assert_eq!(decoded.keyspace_name.as_deref(), keyspace_name);
     }
 }
@@ -740,9 +749,10 @@ fn TestBackOff() {
     assert_eq!(retry_backoff_upper_bound_ms(3), 8);
     assert_eq!(retry_backoff_upper_bound_ms(100_000), 100);
     for attempt in [1, 2, 3, 100_000] {
-        assert!(back_off_duration(attempt) < Duration::from_millis(
-            retry_backoff_upper_bound_ms(attempt)
-        ));
+        assert!(
+            back_off_duration(attempt)
+                < Duration::from_millis(retry_backoff_upper_bound_ms(attempt))
+        );
     }
 }
 
@@ -939,7 +949,8 @@ fn TestIncInt64() {
     assert_eq!(inc_int64(&mut map, &key, 10).expect("increment"), 11);
     map.set(&key, b"not int").expect("store");
     assert!(inc_int64(&mut map, &key, 1).is_err());
-    map.set(&key, u32::MAX.to_string().as_bytes()).expect("store");
+    map.set(&key, u32::MAX.to_string().as_bytes())
+        .expect("store");
     assert_eq!(
         inc_int64(&mut map, &key, 1).expect("increment"),
         i64::from(u32::MAX) + 1
@@ -993,7 +1004,12 @@ impl BatchGetter for FaultRead {
     ) -> Result<HashMap<Key, ValueEntry>, Self::Error> {
         Ok(keys
             .iter()
-            .filter_map(|key| self.values.get(key).cloned().map(|value| (key.clone(), value)))
+            .filter_map(|key| {
+                self.values
+                    .get(key)
+                    .cloned()
+                    .map(|value| (key.clone(), value))
+            })
             .collect())
     }
 }
@@ -1088,12 +1104,10 @@ fn TestSetCDCWriteSource() {
                 assert_eq!(is_cdc_write_source_set(source), expected != 0);
                 assert_eq!(get_cdc_write_source(source), expected);
             }
-            None => assert!(
-                result
-                    .expect_err("invalid source")
-                    .to_string()
-                    .contains("out of TiCDC write source range")
-            ),
+            None => assert!(result
+                .expect_err("invalid source")
+                .to_string()
+                .contains("out of TiCDC write source range")),
         }
     }
 }
@@ -1114,12 +1128,10 @@ fn TestSetLossyDDLReorgSource() {
                 assert_eq!(is_lossy_ddl_reorg_source_set(source), expected != 0);
                 assert_eq!(get_lossy_ddl_reorg_source(source), expected);
             }
-            None => assert!(
-                result
-                    .expect_err("invalid source")
-                    .to_string()
-                    .contains("out of lossy DDL reorg source range")
-            ),
+            None => assert!(result
+                .expect_err("invalid source")
+                .to_string()
+                .contains("out of lossy DDL reorg source range")),
         }
     }
 }
@@ -1191,7 +1203,9 @@ fn cache_db_preserves_empty_values_and_table_deletion() {
     );
     assert_eq!(snapshot.reads, 1);
     cache.delete(1);
-    cache.union_get(1, &mut snapshot, &key).expect("after delete");
+    cache
+        .union_get(1, &mut snapshot, &key)
+        .expect("after delete");
     assert_eq!(snapshot.reads, 2);
 }
 

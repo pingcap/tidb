@@ -33,28 +33,41 @@ struct TelemetrySession {
 }
 
 impl TelemetrySession {
-    fn with_context<T>(&self, callback: impl FnOnce(&dyn DomainSysSession) -> Result<T, String>) -> Result<T, String> {
+    fn with_context<T>(
+        &self,
+        callback: impl FnOnce(&dyn DomainSysSession) -> Result<T, String>,
+    ) -> Result<T, String> {
         self.session
-            .with_session_context(|context| callback(context).map_err(tidb_syssession::SysSessionError::new))
+            .with_session_context(|context| {
+                callback(context).map_err(tidb_syssession::SysSessionError::new)
+            })
             .map_err(|error| error.to_string())
     }
 }
 
 impl tidb_telemetry::Session for TelemetrySession {
     fn get_global_sys_var(&self, name: &str) -> Result<String, String> {
-        self.with_context(|context| context.global_system_var(name).map_err(|error| error.to_string()))
+        self.with_context(|context| {
+            context
+                .global_system_var(name)
+                .map_err(|error| error.to_string())
+        })
     }
 
     fn cost_model_version(&self) -> i64 {
-        self.with_context(|context| Ok(context.cost_model_version())).unwrap_or(0)
+        self.with_context(|context| Ok(context.cost_model_version()))
+            .unwrap_or(0)
     }
 
     fn enable_paging(&self) -> bool {
-        self.with_context(|context| Ok(context.enable_paging())).unwrap_or(false)
+        self.with_context(|context| Ok(context.enable_paging()))
+            .unwrap_or(false)
     }
 
     fn exec_restricted_sql(&self, sql: &str) -> Result<Vec<Vec<Datum>>, String> {
-        self.with_context(|context| crate::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_TELEMETRY, sql, &[]))
+        self.with_context(|context| {
+            crate::sys_session::exec_sql(context, tidb_kv::INTERNAL_TXN_TELEMETRY, sql, &[])
+        })
     }
 
     fn refresh_txn_ctx(&mut self) -> Result<(), String> {
@@ -113,7 +126,9 @@ impl TelemetryWorker {
                 let mut next_sub_window = Instant::now() + tidb_telemetry::SUB_WINDOW_SIZE;
                 loop {
                     let now = Instant::now();
-                    let wait = next_report.min(next_sub_window).saturating_duration_since(now);
+                    let wait = next_report
+                        .min(next_sub_window)
+                        .saturating_duration_since(now);
                     if running.wait(wait) || weak.strong_count() == 0 {
                         break;
                     }

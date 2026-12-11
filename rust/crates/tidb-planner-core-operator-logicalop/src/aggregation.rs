@@ -24,8 +24,6 @@
 //! descriptors and expressions, as [`LogicalAggregation::hash64`] /
 //! [`LogicalAggregation::equals`], and the adapter module is gone.
 
-use tidb_expression_aggregation::AggFuncDesc;
-use tidb_expression_aggregation::AggFunctionMode;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::substitute::{evaluate_expr_with_null, SubstituteOptions};
 use tidb_expr::expr_util::RealFunctionBuilder;
@@ -33,10 +31,12 @@ use tidb_expr::expression::{ConstLevel, CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{extract_columns, extract_cor_columns};
 use tidb_exprctx::NoColumns;
+use tidb_expression_aggregation::AggFuncDesc;
+use tidb_expression_aggregation::AggFunctionMode;
 
-use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
 use crate::schema_producer;
 use crate::BaseLogicalPlan;
+use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
 use tidb_planner_core_base::{
     hash_possible_properties, possible_properties_equal, PossiblePropertiesInfo,
 };
@@ -162,9 +162,7 @@ impl LogicalAggregation {
     /// columns.  Keep the complete column, including its type and collation,
     /// because exchange matching uses the collation-aware partition key.
     #[must_use]
-    pub fn get_potential_partition_keys(
-        &self,
-    ) -> Vec<tidb_planner_property::MppPartitionColumn> {
+    pub fn get_potential_partition_keys(&self) -> Vec<tidb_planner_property::MppPartitionColumn> {
         self.group_by_items
             .iter()
             .filter_map(|item| match item {
@@ -582,7 +580,9 @@ impl LogicalAggregation {
         let group_by_cols = self.get_group_by_cols();
         let mut orders = Vec::with_capacity(child_props.orders.len());
         for candidate in &child_props.orders {
-            if tidb_planner_util::misc::max_sort_prefix_len(candidate, &group_by_cols) == group_by_cols.len() {
+            if tidb_planner_util::misc::max_sort_prefix_len(candidate, &group_by_cols)
+                == group_by_cols.len()
+            {
                 orders.push(candidate[..group_by_cols.len()].to_vec());
             }
         }

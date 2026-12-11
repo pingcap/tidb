@@ -41,9 +41,9 @@ fn multi_column_check_blocks_the_drop() {
         .run("alter table t drop column b")
         .expect_err("the multi-column CHECK blocks the drop");
     assert!(
-        error
-            .to_string()
-            .contains("Check constraint 'pair' uses column 'b', hence column cannot be dropped or renamed."),
+        error.to_string().contains(
+            "Check constraint 'pair' uses column 'b', hence column cannot be dropped or renamed."
+        ),
         "{error}"
     );
 }

@@ -52,11 +52,11 @@ use tidb_expr::scalar_function::ScalarFunction;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{extract_columns, extract_cor_columns};
 
-use tidb_planner_core_base::LogicalJoinType;
-use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
 use crate::schema_producer;
 use crate::selection::SELECTION_FACTOR;
 use crate::BaseLogicalPlan;
+use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
+use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_base::PossiblePropertiesInfo;
 use tidb_planner_property::stats_info::StatsInfo;
 
@@ -643,7 +643,8 @@ impl LogicalJoin {
             return;
         }
         if join.join_type == LogicalJoinType::FullOuter {
-            join.join_type = Self::simplify_full_outer_join(predicates, left_schema, right_schema, builder);
+            join.join_type =
+                Self::simplify_full_outer_join(predicates, left_schema, right_schema, builder);
             return;
         }
         if join.join_type == LogicalJoinType::Inner {
@@ -738,7 +739,9 @@ impl LogicalJoin {
             | LogicalJoinType::AntiSemi
             | LogicalJoinType::Semi
             | LogicalJoinType::Inner => {}
-            LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter | LogicalJoinType::FullOuter => {
+            LogicalJoinType::LeftOuter
+            | LogicalJoinType::RightOuter
+            | LogicalJoinType::FullOuter => {
                 let other = std::mem::take(&mut self.other_conditions);
                 self.other_conditions = simplify(other, false, None);
             }
@@ -953,10 +956,14 @@ impl LogicalJoin {
         }
         result.left_cond = remove_dup_exprs(result.left_cond);
         result.right_cond = remove_dup_exprs(result.right_cond);
-        result.left_cond =
-            tidb_planner_core_constraint::delete_true_exprs_by_schema(left_schema, result.left_cond);
-        result.right_cond =
-            tidb_planner_core_constraint::delete_true_exprs_by_schema(right_schema, result.right_cond);
+        result.left_cond = tidb_planner_core_constraint::delete_true_exprs_by_schema(
+            left_schema,
+            result.left_cond,
+        );
+        result.right_cond = tidb_planner_core_constraint::delete_true_exprs_by_schema(
+            right_schema,
+            result.right_cond,
+        );
         result
     }
 
@@ -970,7 +977,13 @@ impl LogicalJoin {
         right_schema: &Schema,
         builder: &dyn tidb_expr::expr_util::builder::FunctionBuilder,
     ) -> LogicalJoinType {
-        let ids = |schema: &Schema| schema.columns.iter().map(|column| column.unique_id).collect::<Vec<i64>>();
+        let ids = |schema: &Schema| {
+            schema
+                .columns
+                .iter()
+                .map(|column| column.unique_id)
+                .collect::<Vec<i64>>()
+        };
         let (left_ids, right_ids) = (ids(left_schema), ids(right_schema));
         let (mut left_null_rejected, mut right_null_rejected) = (false, false);
         for predicate in predicates {
@@ -1158,12 +1171,17 @@ impl LogicalJoin {
         self.left_properties = left.orders.clone();
         self.right_properties = right.orders.clone();
         let mut orders = Vec::new();
-        if !matches!(self.join_type, LogicalJoinType::RightOuter | LogicalJoinType::FullOuter) {
+        if !matches!(
+            self.join_type,
+            LogicalJoinType::RightOuter | LogicalJoinType::FullOuter
+        ) {
             orders.extend(left.orders.iter().cloned());
         }
         if !matches!(
             self.join_type,
-            LogicalJoinType::LeftOuter | LogicalJoinType::LeftOuterSemi | LogicalJoinType::FullOuter
+            LogicalJoinType::LeftOuter
+                | LogicalJoinType::LeftOuterSemi
+                | LogicalJoinType::FullOuter
         ) {
             orders.extend(right.orders.iter().cloned());
         }
@@ -1253,7 +1271,9 @@ impl LogicalJoin {
                 match self.join_type {
                     LogicalJoinType::LeftOuter => count = count.max(left.row_count()),
                     LogicalJoinType::RightOuter => count = count.max(right.row_count()),
-                    LogicalJoinType::FullOuter => count = count.max(left.row_count()).max(right.row_count()),
+                    LogicalJoinType::FullOuter => {
+                        count = count.max(left.row_count()).max(right.row_count())
+                    }
                     _ => {}
                 }
                 let ndvs = left
@@ -1492,8 +1512,16 @@ impl LogicalJoin {
 /// Go `expression.PropagateConstant(ctx, nil, conditions...)` under the
 /// rule context.
 #[must_use]
-pub fn propagate_constant(ctx: &super::plan_context::RuleContext<'_>, conditions: Vec<Expression>) -> Vec<Expression> {
-    let outcome = tidb_expr::constant_propagation::propagate_constant(ctx.builder, ctx.use_plan_cache, conditions, None);
+pub fn propagate_constant(
+    ctx: &super::plan_context::RuleContext<'_>,
+    conditions: Vec<Expression>,
+) -> Vec<Expression> {
+    let outcome = tidb_expr::constant_propagation::propagate_constant(
+        ctx.builder,
+        ctx.use_plan_cache,
+        conditions,
+        None,
+    );
     if let (Some(marker), Some(reason)) = (ctx.plan_cache_marker, outcome.skip_plan_cache_reason) {
         marker.set_skip_plan_cache(reason);
     }

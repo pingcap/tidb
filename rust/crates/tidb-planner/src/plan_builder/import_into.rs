@@ -1,9 +1,9 @@
 //! Go `pkg/planner/core/planbuilder.go`: `PlanBuilder.buildImportInto`.
 
 use super::{
-    PlanBuilder,
     insert_values::InsertTarget,
     visit_info::{VisitAuthError, VisitInfo},
+    PlanBuilder,
 };
 use crate::common_plans::{ImportInto, LoadDataOpt, Plan};
 use std::collections::BTreeMap;
@@ -60,7 +60,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // Go master `buildImportInto`: before the temporary-table refusal.
         if let Some(info) = &table.table_info {
             let info = info.read();
-            crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(self.ctx), &info, info.name.original(), "IMPORT")?;
+            crate::util::check_mview_updatable(
+                &crate::util::MViewSessionVars::of(self.ctx),
+                &info,
+                info.name.original(),
+                "IMPORT",
+            )?;
         }
         if table.is_temporary() {
             return Err(PlanError::internal(
@@ -204,10 +209,12 @@ pub(crate) fn check_import_source_path(path: &str) -> Result<(String, bool), Pla
     let mut u = tidb_go_url::parse(path).map_err(|err| {
         // Go reports `err.Error()`, which quotes the path; its credentials
         // are redacted here.
-        PlanError::from(tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.fast_gen_by_args(&[
-            "data source".into(),
-            err.redact_url(tidb_ast::redact_url).to_string().into(),
-        ]))
+        PlanError::from(
+            tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.fast_gen_by_args(&[
+                "data source".into(),
+                err.redact_url(tidb_ast::redact_url).to_string().into(),
+            ]),
+        )
     })?;
     let import_from_server = tidb_objstore::is_local(&u);
     if tidb_sem::is_enabled() && import_from_server {
@@ -258,10 +265,12 @@ pub(crate) fn check_starter_s3_path(u: &tidb_go_url::URL) -> Result<(), PlanErro
         }
     }
     if !has_external_id {
-        return Err(PlanError::from(tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.fast_gen_by_args(&[
-            "data source".into(),
-            "external ID is required for Starter deployments".into(),
-        ])));
+        return Err(PlanError::from(
+            tidb_exeerrors::ERR_LOAD_DATA_INVALID_URI.fast_gen_by_args(&[
+                "data source".into(),
+                "external ID is required for Starter deployments".into(),
+            ]),
+        ));
     }
     Ok(())
 }
@@ -281,11 +290,15 @@ pub(crate) fn check_next_gen_s3_path_with_sem(u: &tidb_go_url::URL) -> Result<()
     let is_starter = tidb_config_deploymode::is_starter();
     let (mut has_access_key, mut has_secret_access_key, mut has_role_arn) = (false, false, false);
     for (key, vs) in &values.0 {
-        let normalized = tidb_objstore::normalize_query_parameter_key(&String::from_utf8_lossy(key));
+        let normalized =
+            tidb_objstore::normalize_query_parameter_key(&String::from_utf8_lossy(key));
         let has_value = !values.get(key).is_empty();
         match normalized.as_str() {
             S3_EXTERNAL_ID if !is_starter => {
-                if vs.iter().any(|v| v.as_slice() != expected_external_id.as_bytes()) {
+                if vs
+                    .iter()
+                    .any(|v| v.as_slice() != expected_external_id.as_bytes())
+                {
                     return Err(not_supported("IMPORT INTO with explicit external ID"));
                 }
             }
@@ -315,7 +328,9 @@ mod tests {
 
     fn sem_error(u: &str) -> Option<String> {
         let u = tidb_go_url::parse(u).unwrap();
-        check_next_gen_s3_path_with_sem(&u).err().map(|e| e.to_string())
+        check_next_gen_s3_path_with_sem(&u)
+            .err()
+            .map(|e| e.to_string())
     }
 
     /// Go `TestProcessNextGenS3Path`.
@@ -340,7 +355,10 @@ mod tests {
             "oSS://bucket?External-id=abc&access-key=ak&secret-access-key=sk",
         ] {
             let err = sem_error(u).unwrap();
-            assert!(err.contains("IMPORT INTO with explicit external ID"), "{u}: {err}");
+            assert!(
+                err.contains("IMPORT INTO with explicit external ID"),
+                "{u}: {err}"
+            );
             assert!(err.contains("is not supported when security enhanced mode is enabled"));
         }
         for u in [
@@ -364,7 +382,10 @@ mod tests {
             "TOS://bucket?role-arn=arn&access-key=ak&secret-access-key=sk",
         ] {
             let err = sem_error(u).unwrap();
-            assert!(err.contains("IMPORT INTO from TOS with role ARN"), "{u}: {err}");
+            assert!(
+                err.contains("IMPORT INTO from TOS with role ARN"),
+                "{u}: {err}"
+            );
         }
         for u in [
             "s3://bucket",
@@ -403,7 +424,10 @@ mod tests {
             "oss://bucket?role-arn=arn",
         ] {
             let err = starter(u).unwrap_err().to_string();
-            assert!(err.contains("external ID is required for Starter deployments"), "{u}: {err}");
+            assert!(
+                err.contains("external ID is required for Starter deployments"),
+                "{u}: {err}"
+            );
         }
     }
 }

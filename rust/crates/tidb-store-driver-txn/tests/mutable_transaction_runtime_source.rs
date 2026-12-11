@@ -17,10 +17,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use tidb_store_driver_txn::driver::read::{TransactionReadDriver, TransactionReadError, TransactionSnapshot};
-use tidb_kv::{AssertionOp, BatchGetError, BatchGetOptions, BatchGetter, FlagsOp, Getter, GetOptions, Key, KeyFlags, KvIterator, StagingHandle, ValueEntry};
-use tidb_store_driver_txn::driver::mem_buffer::MemBufferDriver;
+use tidb_kv::{
+    AssertionOp, BatchGetError, BatchGetOptions, BatchGetter, FlagsOp, GetOptions, Getter, Key,
+    KeyFlags, KvIterator, StagingHandle, ValueEntry,
+};
 use tidb_store_driver_txn::driver::mem_buffer::MemBufferBackend;
+use tidb_store_driver_txn::driver::mem_buffer::MemBufferDriver;
+use tidb_store_driver_txn::driver::read::{
+    TransactionReadDriver, TransactionReadError, TransactionSnapshot,
+};
 use tidb_util::prefix_helper::del_key_with_prefix;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -528,10 +533,7 @@ fn buffer_snapshot_views_are_stable_and_pipelined_views_are_empty() {
         .set_with_flags(k("a"), b"two".to_vec(), &[])
         .unwrap();
     assert_eq!(
-        getter
-            .get(&k("a"), GetOptions::default())
-            .unwrap()
-            .value,
+        getter.get(&k("a"), GetOptions::default()).unwrap().value,
         b"one"
     );
     assert_eq!(drain(&mut iterator), vec![(k("a"), b"one".to_vec())]);
@@ -541,10 +543,7 @@ fn buffer_snapshot_views_are_stable_and_pipelined_views_are_empty() {
         .set_with_flags(k("a"), b"live".to_vec(), &[])
         .unwrap();
     assert_eq!(
-        pipelined
-            .get(&k("a"), GetOptions::default())
-            .unwrap()
-            .value,
+        pipelined.get(&k("a"), GetOptions::default()).unwrap().value,
         b"live"
     );
     assert_eq!(

@@ -34,7 +34,10 @@ struct ForeignKeyView {
 
 fn foreign_keys(table: &tidb_table::tables::TableCommon) -> Vec<ForeignKeyView> {
     let names = |names: Vec<tidb_ast::CiString>| -> Vec<String> {
-        names.iter().map(|name| name.original().to_owned()).collect()
+        names
+            .iter()
+            .map(|name| name.original().to_owned())
+            .collect()
     };
     table
         .meta()
@@ -100,7 +103,8 @@ fn create_table_like_copies_structure_without_rows_fks_or_autoinc_and_reports_go
         assert_eq!(table.pk_handle_offset(), Some(0), "{name} PKIsHandle");
         assert!(
             table.columns()[0]
-                .read().field_type
+                .read()
+                .field_type
                 .has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL),
             "{name} first column NOT NULL"
         );
@@ -137,7 +141,10 @@ fn create_table_like_copies_structure_without_rows_fks_or_autoinc_and_reports_go
     // Go `serial_test.go:215-220`: wrong object kinds.
     tk.must_exec("create view v as select 1 from dual");
     let error = tk.must_get_err_code("create table viewTable like v", 1347);
-    assert_eq!(error.message, "'test.v' is not BASE TABLE", "Go mysql.ErrWrongObject");
+    assert_eq!(
+        error.message, "'test.v' is not BASE TABLE",
+        "Go mysql.ErrWrongObject"
+    );
 
     tk.must_exec("create sequence seq");
     let error = tk.must_get_err_code("create table sequenceTable like seq", 1347);
@@ -180,7 +187,10 @@ fn create_table_like_at_temporary_mode_refusals_match_go() {
         "create global temporary table auto_random_temporary_global like auto_random_table on commit delete rows",
         8006,
     );
-    assert_eq!(error.message, "`auto_random` is unsupported on temporary tables.");
+    assert_eq!(
+        error.message,
+        "`auto_random` is unsupported on temporary tables."
+    );
 
     // Go `serial_test.go:277` and `:389`: a partitioned source answers
     // errno.ErrPartitionNoTemporary (1562) for both temporary scopes.
@@ -377,7 +387,11 @@ fn create_table_like_a_virtual_schema_table_copies_its_columns() {
     // The source as information_schema spells it: Go master c4994b2578d
     // matches its names under the column's collation.
     for (target, source, spelled) in [
-        ("v_is", "information_schema.tables", "INFORMATION_SCHEMA.TABLES"),
+        (
+            "v_is",
+            "information_schema.tables",
+            "INFORMATION_SCHEMA.TABLES",
+        ),
         (
             "v_ps",
             "performance_schema.events_statements_summary_by_digest",

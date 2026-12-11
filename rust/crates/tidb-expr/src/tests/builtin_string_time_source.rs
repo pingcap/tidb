@@ -622,7 +622,11 @@ fn test_from_base64() {
             None => assert_eq!(e(&expr), "NULL", "{expr}"),
             Some(value) => {
                 let got = v(&expr);
-                assert_eq!(got, Datum::new_bytes_datum(value.as_bytes().to_vec()), "{expr}");
+                assert_eq!(
+                    got,
+                    Datum::new_bytes_datum(value.as_bytes().to_vec()),
+                    "{expr}"
+                );
             }
         }
     }
@@ -654,7 +658,11 @@ fn test_from_base64_sig() {
         .expect("packet handling should return a value or NULL");
         match expected {
             Some(expected) => {
-                assert_eq!(result, Datum::new_bytes_datum(expected), "packet={max_packet}");
+                assert_eq!(
+                    result,
+                    Datum::new_bytes_datum(expected),
+                    "packet={max_packet}"
+                );
                 assert!(ctx.drain().is_empty(), "packet={max_packet}");
             }
             None => {
@@ -1609,7 +1617,11 @@ fn test_is_null_func() {
 struct LockSession;
 
 impl tidb_expropt::AdvisoryLockContext for LockSession {
-    fn get_advisory_lock(&self, name: &str, _: i64) -> Result<(), tidb_expropt::GetAdvisoryLockError> {
+    fn get_advisory_lock(
+        &self,
+        name: &str,
+        _: i64,
+    ) -> Result<(), tidb_expropt::GetAdvisoryLockError> {
         if name == "mylock" {
             Ok(())
         } else {
@@ -1640,8 +1652,9 @@ impl Columns for LockSession {
         key: tidb_exprctx::OptionalEvalPropKey,
     ) -> Option<std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>> {
         (key == tidb_exprctx::OptionalEvalPropKey::AdvisoryLock).then(|| {
-            std::sync::Arc::new(tidb_expropt::AdvisoryLockPropProvider::new(std::sync::Arc::new(LockSession)))
-                as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
+            std::sync::Arc::new(tidb_expropt::AdvisoryLockPropProvider::new(
+                std::sync::Arc::new(LockSession),
+            )) as std::sync::Arc<dyn tidb_exprctx::DynOptionalEvalPropProvider>
         })
     }
 }
@@ -2060,7 +2073,9 @@ fn test_date_format_zero_year_x_token() {
 fn test_now_utc_timestamp_fixed_clock() {
     let ctx = UtcClockCtx::new(1234);
     // NOW(): truncation semantics, fractional seconds absent at default fsp.
-    let now = crate::tests::eval_builtin_func("NOW", &[], &ctx).unwrap().unwrap();
+    let now = crate::tests::eval_builtin_func("NOW", &[], &ctx)
+        .unwrap()
+        .unwrap();
     assert_eq!(got_text(&now), "1970-01-01 00:20:34");
     assert!(
         !got_text(&now).contains('.'),
@@ -2203,8 +2218,14 @@ fn test_add_time_sig_value_tables() {
     };
     let zeroes = |h: u32| Datum::Duration(duration_new(i64::from(h), 0, 0, 0));
     for (left, right) in [
-        (Datum::new_string_datum("0"), Datum::new_string_datum("-32073")),
-        (Datum::new_string_datum("-32073"), Datum::new_string_datum("0")),
+        (
+            Datum::new_string_datum("0"),
+            Datum::new_string_datum("-32073"),
+        ),
+        (
+            Datum::new_string_datum("-32073"),
+            Datum::new_string_datum("0"),
+        ),
         (zeroes(0), Datum::new_string_datum("-32073")),
         (Datum::new_string_datum("-32073"), zeroes(0)),
         (
@@ -2223,11 +2244,19 @@ fn test_add_time_sig_value_tables() {
     // Free-text inputs belong to the SAME warning table (master pins
     // ErrTruncatedWrongVal there too): one 1292 apiece over a SQL NULL.
     assert_eq!(
-        null_at(Datum::new_string_datum("1"), Datum::new_string_datum("xxcvadfgasd")).len(),
+        null_at(
+            Datum::new_string_datum("1"),
+            Datum::new_string_datum("xxcvadfgasd")
+        )
+        .len(),
         1
     );
     assert_eq!(
-        null_at(Datum::new_string_datum("xxcvadfgasd"), Datum::new_string_datum("1")).len(),
+        null_at(
+            Datum::new_string_datum("xxcvadfgasd"),
+            Datum::new_string_datum("1")
+        )
+        .len(),
         1
     );
 }
@@ -2505,9 +2534,7 @@ fn test_add_sub_time_issue_56861_typed_tables() {
 #[test]
 fn test_from_unixtime_utc_fixed() {
     let utc = UtcClockCtx::new(0);
-    let call = |args: Vec<Datum>| {
-        crate::tests::from_unixtime(&args, &utc).map(|d| got_text(&d))
-    };
+    let call = |args: Vec<Datum>| crate::tests::from_unixtime(&args, &utc).map(|d| got_text(&d));
     assert_eq!(
         call(vec![Datum::Int(1_451_606_400)]),
         Ok("2016-01-01 00:00:00".into())
@@ -2538,14 +2565,15 @@ fn test_from_unixtime_utc_fixed() {
     // mirror that contract on this tier.
     let fmt = "%Y %D %M %h:%i:%s %x";
     let two_arg = |arg: Datum| {
-        got_text(
-            &crate::tests::from_unixtime(&[arg, Datum::new_string_datum(fmt)], &utc).unwrap(),
-        )
+        got_text(&crate::tests::from_unixtime(&[arg, Datum::new_string_datum(fmt)], &utc).unwrap())
     };
     let oracle = |text: &str| {
         got_text(
-            &time_fn::calendar::date_format(&Datum::new_string_datum(text), &Datum::new_string_datum(fmt))
-                .unwrap(),
+            &time_fn::calendar::date_format(
+                &Datum::new_string_datum(text),
+                &Datum::new_string_datum(fmt),
+            )
+            .unwrap(),
         )
     };
     assert_eq!(
@@ -2570,9 +2598,13 @@ fn test_from_unixtime_utc_fixed() {
 #[test]
 fn test_from_unixtime_real_uses_go_shortest_decimal_before_rounding() {
     let utc = UtcClockCtx::new(0);
-    let result = crate::tests::eval_builtin_func("FROM_UNIXTIME", &[Datum::Real(1_451_606_400.0363455)], &utc)
-        .unwrap()
-        .unwrap();
+    let result = crate::tests::eval_builtin_func(
+        "FROM_UNIXTIME",
+        &[Datum::Real(1_451_606_400.0363455)],
+        &utc,
+    )
+    .unwrap()
+    .unwrap();
     assert_eq!(got_text(&result), "2016-01-01 00:00:00.036346");
 }
 
@@ -2589,7 +2621,11 @@ fn test_current_date_current_time_utc_time_clocks() {
     let half = UtcClockCtx::with_nanos(1_234, 500_000_000);
 
     assert_eq!(
-        got_text(&crate::tests::eval_builtin_func("CURDATE", &[], &ctx).unwrap().unwrap()),
+        got_text(
+            &crate::tests::eval_builtin_func("CURDATE", &[], &ctx)
+                .unwrap()
+                .unwrap()
+        ),
         "1970-01-01"
     );
 

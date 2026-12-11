@@ -30,7 +30,8 @@ use tidb_gocontext::{CancelFunc, Context};
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 use tidb_mvservice::{
-    MVService, MVServiceSessionContext, MVServiceSessionPool, MvsError, ServerInfo, SystemSessionPool,
+    MVService, MVServiceSessionContext, MVServiceSessionPool, MvsError, ServerInfo,
+    SystemSessionPool,
 };
 
 use super::Domain;
@@ -69,8 +70,14 @@ impl Drop for MvServiceGuard {
 struct DomainMvSessionPool(Weak<Domain>);
 
 impl MVServiceSessionPool for DomainMvSessionPool {
-    fn with_session(&self, f: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>) -> Result<(), MvsError> {
-        let domain = self.0.upgrade().ok_or_else(|| MvsError::Other("mv service: the domain is closed".to_owned()))?;
+    fn with_session(
+        &self,
+        f: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>,
+    ) -> Result<(), MvsError> {
+        let domain = self
+            .0
+            .upgrade()
+            .ok_or_else(|| MvsError::Other("mv service: the domain is closed".to_owned()))?;
         let pool = domain.advanced_sys_session_pool();
         let mut outcome = Ok(());
         let pooled = pool.with_session(|session| {
@@ -102,27 +109,43 @@ impl Domain {
             let (ctx, cancel) = Context::with_cancel(&Context::background());
             let local = Arc::downgrade(self);
             let all = Arc::downgrade(self);
-            let (stats_handle_getter, sys_proc_tracker, is_auto_analyze_stopped) = mv_service_stats_seams(self);
+            let (stats_handle_getter, sys_proc_tracker, is_auto_analyze_stopped) =
+                mv_service_stats_seams(self);
             let (ddl_notify_tx, ddl_notify_rx) = bounded(1);
             let on_ddl_handled_tx = ddl_notify_tx.clone();
             let mut ddl_handler = None;
             let service = tidb_mvservice::register_mv_service(
                 ctx,
                 |id, handler| ddl_handler = Some((id, handler)),
-                Arc::new(SystemSessionPool(Arc::new(DomainMvSessionPool(Arc::downgrade(self))))),
+                Arc::new(SystemSessionPool(Arc::new(DomainMvSessionPool(
+                    Arc::downgrade(self),
+                )))),
                 tidb_mvservice::ServerViews {
                     local_server: Box::new(move || {
-                        let domain = local.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
-                        let syncer = domain.server_info().ok_or_else(|| "the server info is not ready".to_owned())?;
+                        let domain = local
+                            .upgrade()
+                            .ok_or_else(|| "the domain is closed".to_owned())?;
+                        let syncer = domain
+                            .server_info()
+                            .ok_or_else(|| "the server info is not ready".to_owned())?;
                         Ok(server_info_of(&syncer.get_local_server_info()))
                     }),
                     all_servers: Box::new(move || {
-                        let domain = all.upgrade().ok_or_else(|| "the domain is closed".to_owned())?;
-                        let syncer = domain.server_info().ok_or_else(|| "the server info is not ready".to_owned())?;
+                        let domain = all
+                            .upgrade()
+                            .ok_or_else(|| "the domain is closed".to_owned())?;
+                        let syncer = domain
+                            .server_info()
+                            .ok_or_else(|| "the server info is not ready".to_owned())?;
                         Ok(syncer
                             .get_all_server_info()?
                             .values()
-                            .map(|info| (server_info_of(info), tidb_util_disttask::generate_exec_id(info)))
+                            .map(|info| {
+                                (
+                                    server_info_of(info),
+                                    tidb_util_disttask::generate_exec_id(info),
+                                )
+                            })
                             .collect())
                     }),
                 },
@@ -136,7 +159,13 @@ impl Domain {
             );
             register_mv_service_sysvar_hooks(&self.global_vars, &service);
             let ddl_handler = ddl_handler.expect("RegisterMVService registers its DDL handler");
-            MvServiceState { service, ddl_handler, ddl_notify_tx, ddl_notify_rx, cancel }
+            MvServiceState {
+                service,
+                ddl_handler,
+                ddl_notify_tx,
+                ddl_notify_rx,
+                cancel,
+            }
         })
     }
 
@@ -146,7 +175,9 @@ impl Domain {
     }
 
     /// The DDL handler Go's `RegisterMVService` registered, for the notifier.
-    pub(crate) fn mv_service_ddl_handler(self: &Arc<Self>) -> (tidb_ddl_notifier::HandlerId, tidb_ddl_notifier::Handler) {
+    pub(crate) fn mv_service_ddl_handler(
+        self: &Arc<Self>,
+    ) -> (tidb_ddl_notifier::HandlerId, tidb_ddl_notifier::Handler) {
         let (id, handler) = &self.mv_service_state().ddl_handler;
         (*id, Arc::clone(handler))
     }
@@ -199,7 +230,10 @@ impl Domain {
                 ),
             }
         }
-        Ok(MvServiceGuard { cancel: state.cancel.clone(), loops })
+        Ok(MvServiceGuard {
+            cancel: state.cancel.clone(),
+            loops,
+        })
     }
 }
 
@@ -229,7 +263,10 @@ fn spawn_mv_service_loop(
                     .unwrap_or_default();
                 bg_logger().error(
                     "panic in MVService domain loop",
-                    &[Field::new("loop", Value::Str(name.to_owned())), Field::new("panic", Value::Str(text))],
+                    &[
+                        Field::new("loop", Value::Str(name.to_owned())),
+                        Field::new("panic", Value::Str(text)),
+                    ],
                 );
                 tidb_metrics::materialized_view::MV_SERVICE_PANIC_GAUGE.inc();
             }
@@ -239,7 +276,10 @@ fn spawn_mv_service_loop(
 
 /// Go `domain_sysvars.go`'s MV service setters, as the variables'
 /// `SetGlobal` hooks call them.
-fn register_mv_service_sysvar_hooks(globals: &tidb_domain::global_sysvars::GlobalSysvars, service: &Arc<MVService>) {
+fn register_mv_service_sysvar_hooks(
+    globals: &tidb_domain::global_sysvars::GlobalSysvars,
+    service: &Arc<MVService>,
+) {
     use tidb_vardef::tidb_vars as v;
     let weak = Arc::downgrade(service);
     let hook = |apply: fn(&MVService, &str) -> Result<(), String>| {
@@ -261,7 +301,9 @@ fn register_mv_service_sysvar_hooks(globals: &tidb_domain::global_sysvars::Globa
     globals.register_set_global_hook(
         v::TIDB_MVIEW_TASK_REFRESH_RATIO,
         hook(|service, value| {
-            service.set_refresh_task_concurrency_ratio(value.parse::<f64>().map_err(|err| err.to_string())?);
+            service.set_refresh_task_concurrency_ratio(
+                value.parse::<f64>().map_err(|err| err.to_string())?,
+            );
             Ok(())
         }),
     );
@@ -288,14 +330,18 @@ fn register_mv_service_sysvar_hooks(globals: &tidb_domain::global_sysvars::Globa
     globals.register_set_global_hook(
         v::TIDB_MVIEW_REFRESH_HIST_TIME,
         hook(|service, value| {
-            let _ = service.set_mview_refresh_hist_retention(value.parse::<i64>().map_err(|err| err.to_string())? * HOUR);
+            let _ = service.set_mview_refresh_hist_retention(
+                value.parse::<i64>().map_err(|err| err.to_string())? * HOUR,
+            );
             Ok(())
         }),
     );
     globals.register_set_global_hook(
         v::TIDB_MLOG_PURGE_HIST_TIME,
         hook(|service, value| {
-            let _ = service.set_mlog_purge_hist_retention(value.parse::<i64>().map_err(|err| err.to_string())? * HOUR);
+            let _ = service.set_mlog_purge_hist_retention(
+                value.parse::<i64>().map_err(|err| err.to_string())? * HOUR,
+            );
             Ok(())
         }),
     );
@@ -307,7 +353,9 @@ struct DomainMvStatsHandle(Weak<Domain>);
 
 impl tidb_stats_handle_util::AutoAnalyzeProcIdGenerator for DomainMvStatsHandle {
     fn auto_analyze_proc_id(&self) -> u64 {
-        self.0.upgrade().map_or(0, |domain| domain.next_conn_id().next_id())
+        self.0
+            .upgrade()
+            .map_or(0, |domain| domain.next_conn_id().next_id())
     }
 
     fn release_auto_analyze_proc_id(&self, id: u64) {
@@ -319,7 +367,10 @@ impl tidb_stats_handle_util::AutoAnalyzeProcIdGenerator for DomainMvStatsHandle 
 
 impl tidb_mvservice::MVServiceStatsHandle for DomainMvStatsHandle {
     /// Go `GetNonPseudoPhysicalTableStats`.
-    fn get_non_pseudo_physical_table_stats(&self, physical_table_id: i64) -> Option<tidb_mvservice::MLogStats> {
+    fn get_non_pseudo_physical_table_stats(
+        &self,
+        physical_table_id: i64,
+    ) -> Option<tidb_mvservice::MLogStats> {
         let domain = self.0.upgrade()?;
         let statistics = domain.stats.load();
         let table = statistics
@@ -343,8 +394,13 @@ impl tidb_mvservice::MVServiceStatsHandle for DomainMvStatsHandle {
 /// `&do.sysProcesses` and `do.stopAutoAnalyze.Load` (the domain gone).
 fn mv_service_stats_seams(
     domain: &Arc<Domain>,
-) -> (tidb_mvservice::StatsHandleGetter, tidb_mvservice::SysProcTracker, Arc<dyn Fn() -> bool + Send + Sync>) {
-    let handle: Arc<dyn tidb_mvservice::MVServiceStatsHandle> = Arc::new(DomainMvStatsHandle(Arc::downgrade(domain)));
+) -> (
+    tidb_mvservice::StatsHandleGetter,
+    tidb_mvservice::SysProcTracker,
+    Arc<dyn Fn() -> bool + Send + Sync>,
+) {
+    let handle: Arc<dyn tidb_mvservice::MVServiceStatsHandle> =
+        Arc::new(DomainMvStatsHandle(Arc::downgrade(domain)));
     let (track, untrack) = crate::sys_session::system_process_trackers(domain.processes());
     let weak = Arc::downgrade(domain);
     (

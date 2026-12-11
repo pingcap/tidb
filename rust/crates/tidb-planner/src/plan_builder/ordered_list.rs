@@ -23,9 +23,9 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_exprctx::Columns;
 
-use tidb_infoschema::table_source::TableSource;
 use super::marker::MarkerKind;
 use super::PlanBuilder;
+use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
 
 /// Go `buildOrderedList`'s `expression.BuildCastFunction` of an assignment to
@@ -126,7 +126,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     table
                         .columns
                         .iter()
-                        .find(|candidate| candidate.read().name.original().eq_ignore_ascii_case(column))
+                        .find(|candidate| {
+                            candidate
+                                .read()
+                                .name
+                                .original()
+                                .eq_ignore_ascii_case(column)
+                        })
                         .map(|candidate| candidate.read().field_type.clone())
                 });
                 match target_type {

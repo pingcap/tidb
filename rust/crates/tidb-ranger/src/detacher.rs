@@ -241,9 +241,7 @@ pub fn detach_conds_for_column(
 
 use tidb_datatype::Datum;
 
-use super::points::{
-    range_point_cmp, ExpressionEvaluator, Point, Builder,
-};
+use super::points::{range_point_cmp, Builder, ExpressionEvaluator, Point};
 
 /// The session switches Go's `rangerctx.RangerContext` carries into the
 /// detacher: `RegardNULLAsPoint`, `OptPrefixIndexSingleScan` and the
@@ -467,10 +465,7 @@ fn exclude_to_include_for_int_point(mut p: Point) -> Option<Point> {
 
 /// Go `allSinglePoints`: `None` when any interval is longer than a point;
 /// otherwise the satisfiable single points.
-fn all_single_points(
-    points: Vec<Point>,
-    collation: tidb_charset::Collation,
-) -> Option<Vec<Point>> {
+fn all_single_points(points: Vec<Point>, collation: tidb_charset::Collation) -> Option<Vec<Point>> {
     let mut result = Vec::with_capacity(points.len());
     let mut iter = points.into_iter();
     while let (Some(left_raw), Some(right_raw)) = (iter.next(), iter.next()) {
@@ -1431,7 +1426,11 @@ impl RangeDetacher<'_> {
     /// Go `intersectAppendedRanges` (master #72802, #73064): restores the
     /// constraints on the leading columns that were left as residual filters
     /// while building ranges on the suffix columns.
-    fn intersect_appended_ranges(&self, res: &mut DetachRangeResult, best: Option<&CnfItemRangeResult>) {
+    fn intersect_appended_ranges(
+        &self,
+        res: &mut DetachRangeResult,
+        best: Option<&CnfItemRangeResult>,
+    ) {
         if !self.fix_54337 {
             return;
         }
@@ -1793,9 +1792,7 @@ impl RangeDetacher<'_> {
                     self.lengths[0],
                     self.convert_to_sort_key,
                 );
-                let first_new_tp = converted_first_tp
-                    .as_ref()
-                    .unwrap_or(&self.new_tp_slice[0]);
+                let first_new_tp = converted_first_tp.as_ref().unwrap_or(&self.new_tp_slice[0]);
                 let (ranges, fallback) = super::ranger::points_2_ranges(
                     points,
                     first_new_tp,
@@ -2166,11 +2163,15 @@ mod tests {
 
     fn func(name: &str, args: Vec<Expression>) -> Expression {
         tidb_expr::new_function_base(
-            &tidb_exprctx::PlanCacheParams(&[tidb_datatype::Datum::Int(0), tidb_datatype::Datum::Int(0)]),
+            &tidb_exprctx::PlanCacheParams(&[
+                tidb_datatype::Datum::Int(0),
+                tidb_datatype::Datum::Int(0),
+            ]),
             name,
             FieldType::new(FieldTypeCode::LongLong),
             args,
-        ).unwrap()
+        )
+        .unwrap()
     }
 
     #[test]
@@ -2297,10 +2298,8 @@ mod tests {
         let lt = func("lt", vec![Expression::Column(a.clone()), int_const(9)]);
         let removed = remove_conditions(&[gt.clone(), lt.clone()], &[gt.clone()]);
         assert_eq!(removed.len(), 1);
-        let duplicates = append_conditions_if_not_exist(
-            vec![lt.clone()],
-            &[gt.clone(), gt.clone(), lt.clone()],
-        );
+        let duplicates =
+            append_conditions_if_not_exist(vec![lt.clone()], &[gt.clone(), gt.clone(), lt.clone()]);
         assert_eq!(duplicates.len(), 3);
         assert!(duplicates[1].equal(&gt) && duplicates[2].equal(&gt));
         assert!(remove_conditions(&[], &[gt.clone()]).is_empty());

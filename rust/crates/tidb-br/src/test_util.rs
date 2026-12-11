@@ -50,7 +50,10 @@ pub struct MockPdClient {
 
 impl MockPdClient {
     pub fn with_stores(stores: Vec<metapb::Store>) -> Self {
-        Self { stores: Mutex::new(stores), ..Self::default() }
+        Self {
+            stores: Mutex::new(stores),
+            ..Self::default()
+        }
     }
 }
 
@@ -84,19 +87,42 @@ impl PdClient for MockPdClient {
     fn update_gc_safe_point(&self, _: &Context, _: u64) -> Result<u64> {
         Ok(*self.gc_safe_point.lock().unwrap())
     }
-    fn update_service_gc_safe_point(&self, _: &Context, id: &str, ttl: i64, sp: u64) -> Result<u64> {
-        self.service_calls.lock().unwrap().push((id.to_owned(), ttl, sp));
+    fn update_service_gc_safe_point(
+        &self,
+        _: &Context,
+        id: &str,
+        ttl: i64,
+        sp: u64,
+    ) -> Result<u64> {
+        self.service_calls
+            .lock()
+            .unwrap()
+            .push((id.to_owned(), ttl, sp));
         Ok(*self.gc_safe_point.lock().unwrap())
     }
     fn get_keyspace_gc_safe_point(&self, _: &Context, _: u32) -> Result<u64> {
         Ok(*self.gc_safe_point.lock().unwrap())
     }
-    fn set_gc_barrier(&self, _: &Context, _: u32, id: &str, ts: u64, ttl: Duration) -> Result<(String, u64, Duration)> {
-        self.service_calls.lock().unwrap().push((format!("barrier {id}"), ttl.as_secs() as i64, ts));
+    fn set_gc_barrier(
+        &self,
+        _: &Context,
+        _: u32,
+        id: &str,
+        ts: u64,
+        ttl: Duration,
+    ) -> Result<(String, u64, Duration)> {
+        self.service_calls.lock().unwrap().push((
+            format!("barrier {id}"),
+            ttl.as_secs() as i64,
+            ts,
+        ));
         Ok((id.to_owned(), ts, ttl))
     }
     fn delete_gc_barrier(&self, _: &Context, _: u32, id: &str) -> Result<()> {
-        self.service_calls.lock().unwrap().push((format!("delete {id}"), 0, 0));
+        self.service_calls
+            .lock()
+            .unwrap()
+            .push((format!("delete {id}"), 0, 0));
         Ok(())
     }
 }

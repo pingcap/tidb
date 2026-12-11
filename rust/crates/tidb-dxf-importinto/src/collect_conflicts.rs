@@ -21,7 +21,7 @@ use tidb_ingestor_simplesst::KVPair;
 use tidb_log::{Field, Value};
 
 use crate::conflict_resolution::{conflict_collector, create_encoders, kv_store};
-use crate::proto::{self, CollectConflictsStepMeta, Checksum, TaskMeta};
+use crate::proto::{self, Checksum, CollectConflictsStepMeta, TaskMeta};
 use crate::task_executor::{new_table_importer, step_err};
 use crate::{plain, Error};
 
@@ -78,8 +78,19 @@ impl CollectConflictsStepExecutor {
         let mut state = reset_for_new_subtask(subtask.base.id, &res, ti.key_space());
         let concurrency = res.cpu.capacity().max(1) as usize;
         for (kv_group, ci) in st_meta.infos.infos().clone() {
-            let mut result = self.collect_conflicts_of_kv_group(ctx, &ti, &obj_store, concurrency, &kv_group, &ci, &mut state);
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/dxf/importinto/afterCollectOneKVGroup", &mut result);
+            let mut result = self.collect_conflicts_of_kv_group(
+                ctx,
+                &ti,
+                &obj_store,
+                concurrency,
+                &kv_group,
+                &ci,
+                &mut state,
+            );
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/dxf/importinto/afterCollectOneKVGroup",
+                &mut result,
+            );
             result?;
         }
         on_finished(subtask, st_meta, &state);
@@ -98,7 +109,11 @@ impl CollectConflictsStepExecutor {
         ci: &ConflictInfo,
         state: &mut SubtaskState,
     ) -> Result<(), Error> {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/dxf/importinto/forceHandleConflictsBySingleThread").is_some() {
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/dxf/importinto/forceHandleConflictsBySingleThread",
+        )
+        .is_some()
+        {
             concurrency = 1;
         }
         let task = tidb_lightning_log::begin_logutil_task(
@@ -116,14 +131,22 @@ impl CollectConflictsStepExecutor {
             let store = kv_store()?;
             let progress = conflict_collector(&self.summary);
             let (ctx, cancel) = Context::with_cancel(ctx);
-            let (pair_rx, reader) = tidb_ingestor_globalsort::read_kv_files_async(&ctx, Arc::clone(obj_store), ci.files.clone());
-            let (handler_rxs, dispatch) = create_conflict_handler_channels(pair_rx, concurrency, target_idx.as_ref());
+            let (pair_rx, reader) = tidb_ingestor_globalsort::read_kv_files_async(
+                &ctx,
+                Arc::clone(obj_store),
+                ci.files.clone(),
+            );
+            let (handler_rxs, dispatch) =
+                create_conflict_handler_channels(pair_rx, concurrency, target_idx.as_ref());
             let mut first_err: Option<Error> = None;
             let mut local_sets = Vec::new();
             std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for (rx, encoder) in handler_rxs.into_iter().zip(encoders) {
-                    let filename_prefix = tidb_dxf_importinto_conflictpath::new_file_name_prefix(self.task_id, state.subtask_id);
+                    let filename_prefix = tidb_dxf_importinto_conflictpath::new_file_name_prefix(
+                        self.task_id,
+                        state.subtask_id,
+                    );
                     let local_set = BoundedKeySet::new(
                         Arc::clone(&state.size_of_row_keys_from_index),
                         state.size_limit_of_row_keys_from_index,
@@ -140,7 +163,8 @@ impl CollectConflictsStepExecutor {
                         local_set,
                         Arc::clone(&state.size_of_conflict_row_files),
                         Some(Arc::clone(&progress)),
-                        Some(self.get_meter_recorder() as Arc<dyn tidb_dxf_importinto_conflictedkv::TrafficRecorder>),
+                        Some(self.get_meter_recorder()
+                            as Arc<dyn tidb_dxf_importinto_conflictedkv::TrafficRecorder>),
                     );
                     let (ctx, cancel) = (&ctx, &cancel);
                     handles.push(scope.spawn(move || {
@@ -151,7 +175,11 @@ impl CollectConflictsStepExecutor {
                         if result.is_err() {
                             cancel.cancel();
                         }
-                        (result, collector.take_local_set(), collector.collect_result().clone())
+                        (
+                            result,
+                            collector.take_local_set(),
+                            collector.collect_result().clone(),
+                        )
                     }));
                 }
                 let dispatcher = dispatch.map(|(input, senders)| {
@@ -166,8 +194,13 @@ impl CollectConflictsStepExecutor {
                     })
                 });
                 for h in handles {
-                    let (result, local_set, collect_result) =
-                        h.join().unwrap_or_else(|_| (Err(plain("collector panicked")), None, CollectResult::new(&[])));
+                    let (result, local_set, collect_result) = h.join().unwrap_or_else(|_| {
+                        (
+                            Err(plain("collector panicked")),
+                            None,
+                            CollectResult::new(&[]),
+                        )
+                    });
                     if let Err(e) = result {
                         first_err.get_or_insert(e);
                     }
@@ -175,12 +208,17 @@ impl CollectConflictsStepExecutor {
                     state.result.merge(&collect_result);
                 }
                 if let Some(d) = dispatcher {
-                    if let Err(e) = d.join().unwrap_or_else(|_| Err(plain("dispatcher panicked"))) {
+                    if let Err(e) = d
+                        .join()
+                        .unwrap_or_else(|_| Err(plain("dispatcher panicked")))
+                    {
                         first_err.get_or_insert(e);
                     }
                 }
             });
-            let read = reader.join().unwrap_or_else(|_| Err("reader panicked".into()));
+            let read = reader
+                .join()
+                .unwrap_or_else(|_| Err("reader panicked".into()));
             if let Some(e) = first_err {
                 return Err(e);
             }
@@ -188,13 +226,23 @@ impl CollectConflictsStepExecutor {
             if let Some(e) = ctx.err() {
                 return Err(plain(e.to_string()));
             }
-            let mut shared = state.shared_row_key_set.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut shared = state
+                .shared_row_key_set
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for s in local_sets {
                 shared.merge(s);
             }
             Ok(())
         })();
-        task.end(tidb_log::Level::Error, result.as_ref().err().map(|e| e.as_ref() as &(dyn std::error::Error + 'static)), &[]);
+        task.end(
+            tidb_log::Level::Error,
+            result
+                .as_ref()
+                .err()
+                .map(|e| e.as_ref() as &(dyn std::error::Error + 'static)),
+            &[],
+        );
         result
     }
 }
@@ -207,7 +255,10 @@ fn reset_for_new_subtask(subtask_id: i64, res: &StepResource, keyspace: &[u8]) -
     let size_limit = res.mem.capacity() / 2;
     SubtaskState {
         subtask_id,
-        shared_row_key_set: Arc::new(RwLock::new(BoundedKeySet::new(Arc::clone(&size_of_row_keys_from_index), size_limit))),
+        shared_row_key_set: Arc::new(RwLock::new(BoundedKeySet::new(
+            Arc::clone(&size_of_row_keys_from_index),
+            size_limit,
+        ))),
         size_of_row_keys_from_index,
         size_limit_of_row_keys_from_index: size_limit,
         size_of_conflict_row_files: Arc::new(AtomicI64::new(0)),
@@ -218,15 +269,26 @@ fn reset_for_new_subtask(subtask_id: i64, res: &StepResource, keyspace: &[u8]) -
 /// Go `onFinished`: the result goes into the subtask meta.
 fn on_finished(subtask: &mut Subtask, mut meta: CollectConflictsStepMeta, state: &SubtaskState) {
     let r = &state.result;
-    let bound_exceeded =
-        state.shared_row_key_set.read().unwrap_or_else(std::sync::PoisonError::into_inner).bound_exceeded();
+    let bound_exceeded = state
+        .shared_row_key_set
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .bound_exceeded();
     tidb_logutil::bg_logger().info(
         "collected conflict row info",
         &[
             Field::new("count", Value::I64(r.row_count)),
             Field::new("checksum", Value::Str(r.checksum.to_string())),
-            Field::new("targetFiles", Value::Array(r.filenames.iter().cloned().map(Value::Str).collect())),
-            Field::new("fileSize", Value::Str(tidb_config_configtypes::bytes_size(r.total_file_size as f64))),
+            Field::new(
+                "targetFiles",
+                Value::Array(r.filenames.iter().cloned().map(Value::Str).collect()),
+            ),
+            Field::new(
+                "fileSize",
+                Value::Str(tidb_config_configtypes::bytes_size(
+                    r.total_file_size as f64,
+                )),
+            ),
             Field::new("rowKeySetLimitExceeded", Value::Bool(bound_exceeded)),
         ],
     );
@@ -240,11 +302,15 @@ fn on_finished(subtask: &mut Subtask, mut meta: CollectConflictsStepMeta, state:
 
 /// Go `getKVGroupIndexInfo`: the index of an index KV group, `None` for the
 /// data KV group.
-pub(crate) fn get_kv_group_index_info(ti: &TableImporter, kv_group: &str) -> Result<Option<tidb_model::IndexInfo>, Error> {
+pub(crate) fn get_kv_group_index_info(
+    ti: &TableImporter,
+    kv_group: &str,
+) -> Result<Option<tidb_model::IndexInfo>, Error> {
     if kv_group == tidb_ingestor_globalsort::DATA_KV_GROUP {
         return Ok(None);
     }
-    let index_id = tidb_ingestor_globalsort::kv_group_2_index_id(kv_group).map_err(crate::planner::global_sort_error)?;
+    let index_id = tidb_ingestor_globalsort::kv_group_2_index_id(kv_group)
+        .map_err(crate::planner::global_sort_error)?;
     let meta = ti.controller.table.meta();
     let meta = meta.read();
     match meta.indices.iter_deref().find(|i| i.read().id == index_id) {
@@ -275,9 +341,7 @@ pub(crate) fn create_conflict_handler_channels(
         return ((0..concurrency).map(|_| pair_rx.clone()).collect(), None);
     }
     let (senders, receivers): (Vec<_>, Vec<_>) = (0..concurrency)
-        .map(|_| {
-            crossbeam_channel::bounded(BUFFERED_HANDLE_LIMIT.load(Ordering::Relaxed))
-        })
+        .map(|_| crossbeam_channel::bounded(BUFFERED_HANDLE_LIMIT.load(Ordering::Relaxed)))
         .unzip();
     (receivers, Some((pair_rx, senders)))
 }
@@ -300,7 +364,10 @@ pub(crate) fn dispatch_mv_index_kv_pairs(
         let idx = crc32fast::hash(&handle.encoded()) as usize % handler_txs.len();
         if handler_txs[idx].send(pair).is_err() {
             // The handler is gone: it failed and canceled the context.
-            return Err(plain(ctx.err().map_or_else(|| "conflict handler exited".to_owned(), |e| e.to_string())));
+            return Err(plain(ctx.err().map_or_else(
+                || "conflict handler exited".to_owned(),
+                |e| e.to_string(),
+            )));
         }
     }
     Ok(())
@@ -310,7 +377,10 @@ impl StepExecutor for CollectConflictsStepExecutor {
     /// Go `Init`.
     fn init(&self, ctx: &Context) -> StepResult<()> {
         let ti = new_table_importer(ctx, self.task_id, &self.meta).map_err(step_err)?;
-        *self.table_importer.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(ti));
+        *self
+            .table_importer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(ti));
         Ok(())
     }
 
@@ -328,7 +398,12 @@ impl StepExecutor for CollectConflictsStepExecutor {
 
     /// Go `Cleanup`.
     fn cleanup(&self, _: &Context) -> StepResult<()> {
-        if let Some(ti) = self.table_importer.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+        if let Some(ti) = self
+            .table_importer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
             ti.controller.close();
             ti.close();
         }

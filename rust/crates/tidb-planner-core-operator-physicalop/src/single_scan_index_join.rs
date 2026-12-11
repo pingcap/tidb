@@ -13,7 +13,10 @@ pub fn has_single_scan_index_join(plan: &PhysicalPlan) -> bool {
     let inner_is_single_scan = match plan {
         PhysicalPlan::IndexJoin(_) | PhysicalPlan::IndexHashJoin(_) => plan
             .children()
-            .get(plan.inner_child_idx().expect("an index join has an inner child"))
+            .get(
+                plan.inner_child_idx()
+                    .expect("an index join has an inner child"),
+            )
             .is_some_and(is_single_scan_read),
         PhysicalPlan::CTE(cte) => {
             has_single_scan_index_join(&cte.seed_plan)

@@ -21,7 +21,9 @@ use tidb_driver_error::DriverError;
 use tidb_sqlescape::SqlArg;
 
 use crate::binding::Binding;
-use crate::binding_plan_evolution::{LlmBasedPlanPerfPredictor, PlanPerfPredictor, RuleBasedPlanPerfPredictor};
+use crate::binding_plan_evolution::{
+    LlmBasedPlanPerfPredictor, PlanPerfPredictor, RuleBasedPlanPerfPredictor,
+};
 use crate::binding_plan_generation::OptVarValue;
 use crate::binding_utils::InternalSqlRunner;
 
@@ -88,14 +90,20 @@ pub trait PlanExploreSession: InternalSqlRunner {
     /// # Errors
     ///
     /// The statement does not plan.
-    fn record_relevant_opt_vars_and_fixes(&mut self, stmt: &Stmt) -> Result<(Vec<String>, Vec<u64>), DriverError>;
+    fn record_relevant_opt_vars_and_fixes(
+        &mut self,
+        stmt: &Stmt,
+    ) -> Result<(Vec<String>, Vec<u64>), DriverError>;
     /// Go `GenBriefPlanWithSCtx`: the plan's digest, the hints that
     /// reproduce it, and its `EXPLAIN FORMAT='brief'` rows.
     ///
     /// # Errors
     ///
     /// The statement does not plan.
-    fn gen_brief_plan(&mut self, stmt: &Stmt) -> Result<(String, String, Vec<Vec<String>>), DriverError>;
+    fn gen_brief_plan(
+        &mut self,
+        stmt: &Stmt,
+    ) -> Result<(String, String, Vec<Vec<String>>), DriverError>;
     /// Go `CalculatePlanDigest`.
     ///
     /// # Errors
@@ -110,7 +118,11 @@ pub trait PlanExploreSession: InternalSqlRunner {
     /// The bind SQL does not plan.
     fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), DriverError>;
     /// Go `GetLatestInfoSchema().TableInfoByName(schema, table)`.
-    fn table_info_by_name(&mut self, schema: &str, table: &str) -> Option<tidb_model::GoShared<tidb_model::TableInfo>>;
+    fn table_info_by_name(
+        &mut self,
+        schema: &str,
+        table: &str,
+    ) -> Option<tidb_model::GoShared<tidb_model::TableInfo>>;
     /// Go `SessionVars.OptimizerUseInvisibleIndexes`.
     fn optimizer_use_invisible_indexes(&self) -> bool;
     /// Go `execRows(sctx, sql)` followed by the statement's
@@ -120,7 +132,8 @@ pub trait PlanExploreSession: InternalSqlRunner {
     /// # Errors
     ///
     /// The statement's error.
-    fn exec_and_get_exec_info(&mut self, sql: &str) -> Result<(f64, Option<f64>, f64), DriverError>;
+    fn exec_and_get_exec_info(&mut self, sql: &str)
+        -> Result<(f64, Option<f64>, f64), DriverError>;
 }
 
 /// Go `util.DestroyableSessionPool` as `callWithSCtx(sPool, false, f)`
@@ -153,7 +166,8 @@ pub fn explore_plans_for_sql(
     analyze: bool,
     redact_log: &str,
 ) -> Result<Vec<BindingPlanInfo>, DriverError> {
-    let historical_plans = get_binding_plan_info(pool, current_db, sql_or_digest, charset, collation)?;
+    let historical_plans =
+        get_binding_plan_info(pool, current_db, sql_or_digest, charset, collation)?;
     // Go 47dc1214658: `stmtSCtx.GetSessionVars().EnableRedactLog`.
     let mut generated_plans = crate::binding_plan_generation::generate(
         pool,
@@ -168,7 +182,11 @@ pub fn explore_plans_for_sql(
     }
     let mut plan_candidates = historical_plans;
     plan_candidates.extend(generated_plans);
-    match fill_recommendation(&mut plan_candidates, &RuleBasedPlanPerfPredictor, "rule-based") {
+    match fill_recommendation(
+        &mut plan_candidates,
+        &RuleBasedPlanPerfPredictor,
+        "rule-based",
+    ) {
         Err(error) => return Err(error),
         Ok(true) => return Ok(plan_candidates), // hit a rule
         Ok(false) => {}
@@ -178,7 +196,10 @@ pub fn explore_plans_for_sql(
 }
 
 /// Go `runToGetExecInfo`: runs the plans without execution info.
-fn run_to_get_exec_info(pool: &dyn PlanExploreSessionPool, plans: &mut [BindingPlanInfo]) -> Result<(), DriverError> {
+fn run_to_get_exec_info(
+    pool: &dyn PlanExploreSessionPool,
+    plans: &mut [BindingPlanInfo],
+) -> Result<(), DriverError> {
     for plan in plans {
         if plan.exec_times > 0 {
             continue; // execution info already present
@@ -222,7 +243,10 @@ fn get_binding_plan_info(
         ("where sql_digest = %?", sql_or_digest.to_owned())
     } else {
         let stmt = tidb_parser::parse(sql_or_digest).map_err(|error| {
-            DriverError::Mysql(tidb_terror::MysqlError::unknown(format!("failed to normalize the SQL: {}", error.message)))
+            DriverError::Mysql(tidb_terror::MysqlError::unknown(format!(
+                "failed to normalize the SQL: {}",
+                error.message
+            )))
         })?;
         let db = crate::binding::get_default_db(&stmt, current_db);
         let (normalized, _) = crate::binding::normalize_stmt_for_binding(&stmt, &db);
@@ -230,7 +254,11 @@ fn get_binding_plan_info(
     };
     let mut bindings = Vec::new();
     pool.call_with_sctx(&mut |sctx| {
-        bindings = crate::binding_utils::read_bindings_from_storage(sctx, where_cond, &[SqlArg::from(value.as_str())])?;
+        bindings = crate::binding_utils::read_bindings_from_storage(
+            sctx,
+            where_cond,
+            &[SqlArg::from(value.as_str())],
+        )?;
         Ok(())
     })?;
 
@@ -247,7 +275,12 @@ fn get_binding_plan_info(
         } else {
             binding.db.clone()
         };
-        match tidb_hint::parse_hints_set(&binding.bind_sql, &binding.charset, &binding.collation, &db_name) {
+        match tidb_hint::parse_hints_set(
+            &binding.bind_sql,
+            &binding.charset,
+            &binding.collation,
+            &db_name,
+        ) {
             Ok((hints, _, _)) => binding.hints = hints,
             Err(_) => continue, // Go logs and drops a binding whose hints do not parse
         }
@@ -279,8 +312,10 @@ fn get_binding_plan_info(
             auto_binding.avg_scan_rows = p_info.processed_keys as f64 / p_info.exec_count as f64;
             auto_binding.avg_returned_rows = p_info.result_rows as f64 / p_info.exec_count as f64;
             if auto_binding.avg_returned_rows > 0.0 {
-                auto_binding.latency_per_return_row = auto_binding.avg_latency / auto_binding.avg_returned_rows;
-                auto_binding.scan_rows_per_return_row = auto_binding.avg_scan_rows / auto_binding.avg_returned_rows;
+                auto_binding.latency_per_return_row =
+                    auto_binding.avg_latency / auto_binding.avg_returned_rows;
+                auto_binding.scan_rows_per_return_row =
+                    auto_binding.avg_scan_rows / auto_binding.avg_returned_rows;
             }
         }
         binding_plans.push(auto_binding);
@@ -290,7 +325,11 @@ fn get_binding_plan_info(
 
 /// Go `getBindingPlanDigest` (`utils.go`): the best effort at a binding's
 /// plan digest, empty when its SQL does not parse or plan.
-fn get_binding_plan_digest(sctx: &mut dyn PlanExploreSession, schema: &str, binding_sql: &str) -> String {
+fn get_binding_plan_digest(
+    sctx: &mut dyn PlanExploreSession,
+    schema: &str,
+    binding_sql: &str,
+) -> String {
     let (original_baseline, original_db) = (sctx.use_plan_baselines(), sctx.current_db());
     sctx.set_use_plan_baselines(false);
     sctx.set_current_db(schema);
@@ -346,7 +385,10 @@ struct PlanExecInfo {
 
 /// Go `getPlanExecInfo`: the plan's summed execution info from the
 /// statement stats.
-fn get_plan_exec_info(pool: &dyn PlanExploreSessionPool, plan_digest: &str) -> Result<Option<PlanExecInfo>, DriverError> {
+fn get_plan_exec_info(
+    pool: &dyn PlanExploreSessionPool,
+    plan_digest: &str,
+) -> Result<Option<PlanExecInfo>, DriverError> {
     if plan_digest.is_empty() {
         return Ok(None);
     }
@@ -366,7 +408,10 @@ fn get_plan_exec_info(pool: &dyn PlanExploreSessionPool, plan_digest: &str) -> R
         rows = crate::binding_utils::exec_rows(sctx, &stmt_query, &[])?;
         Ok(())
     })?;
-    let Some(row) = rows.first().filter(|row| !row.first().is_none_or(Datum::is_null)) else {
+    let Some(row) = rows
+        .first()
+        .filter(|row| !row.first().is_none_or(Datum::is_null))
+    else {
         return Ok(None);
     };
     let int = |index: usize| row.get(index).map_or(0, Datum::get_int64);

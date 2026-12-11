@@ -37,15 +37,24 @@ struct PooledSession<'a> {
 }
 
 impl PooledSession<'_> {
-    fn with_context<T>(&self, callback: impl FnOnce(&dyn DomainSysSession) -> Result<T, String>) -> Result<T, String> {
+    fn with_context<T>(
+        &self,
+        callback: impl FnOnce(&dyn DomainSysSession) -> Result<T, String>,
+    ) -> Result<T, String> {
         self.session
-            .with_session_context(|context| callback(context).map_err(tidb_syssession::SysSessionError::new))
+            .with_session_context(|context| {
+                callback(context).map_err(tidb_syssession::SysSessionError::new)
+            })
             .map_err(|error| error.to_string())
     }
 }
 
 impl Session for PooledSession<'_> {
-    fn exec_restricted_sql(&self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
+    fn exec_restricted_sql(
+        &self,
+        sql: &str,
+        args: &[SqlArg<'_>],
+    ) -> Result<Vec<Vec<Datum>>, String> {
         use tidb_sqlexec::RestrictedSqlExecutor;
         // Go passes no options, so the statement runs on its own pooled
         // session, not inside this session's transaction.
@@ -62,7 +71,11 @@ impl Session for PooledSession<'_> {
     }
 
     fn txn_start_ts(&self) -> Result<u64, String> {
-        self.with_context(|context| context.transaction_start_ts(true).map_err(|error| error.to_string()))
+        self.with_context(|context| {
+            context
+                .transaction_start_ts(true)
+                .map_err(|error| error.to_string())
+        })
     }
 
     fn commit_txn(&self) -> Result<(), String> {
@@ -78,9 +91,14 @@ impl Session for PooledSession<'_> {
 }
 
 impl SessionPool for SysSessionPool {
-    fn with_session(&self, f: &mut dyn FnMut(&dyn Session) -> Result<(), String>) -> Result<(), String> {
+    fn with_session(
+        &self,
+        f: &mut dyn FnMut(&dyn Session) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.0
-            .with_session(|session| f(&PooledSession { session }).map_err(tidb_syssession::SysSessionError::new))
+            .with_session(|session| {
+                f(&PooledSession { session }).map_err(tidb_syssession::SysSessionError::new)
+            })
             .map_err(|error| error.to_string())
     }
 }
@@ -106,7 +124,8 @@ impl WorkloadLearningWorker {
         // Go `time.NewTicker(vardef.WorkloadBasedLearningInterval.Load())`:
         // the interval is read once.
         let interval = Duration::from_nanos(
-            u64::try_from(tidb_vardef::WORKLOAD_BASED_LEARNING_INTERVAL.load(Ordering::Relaxed)).unwrap_or(0),
+            u64::try_from(tidb_vardef::WORKLOAD_BASED_LEARNING_INTERVAL.load(Ordering::Relaxed))
+                .unwrap_or(0),
         );
         let thread = tidb_worker_stack::sql_worker_thread("read-table-cost")
             .spawn(move || loop {
@@ -116,7 +135,10 @@ impl WorkloadLearningWorker {
                 let Some(factory) = weak.upgrade() else {
                     return;
                 };
-                let is_owner = factory.stats_owner.as_ref().is_some_and(|owner| owner.is_owner());
+                let is_owner = factory
+                    .stats_owner
+                    .as_ref()
+                    .is_some_and(|owner| owner.is_owner());
                 if tidb_vardef::ENABLE_WORKLOAD_BASED_LEARNING.load(Ordering::Relaxed) && is_owner {
                     handle.handle_table_read_cost(&factory.catalog.get_latest());
                     cache.update_table_read_cost_cache();

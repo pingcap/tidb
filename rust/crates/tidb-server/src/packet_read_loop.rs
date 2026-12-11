@@ -31,7 +31,9 @@ use crate::buffered_read_conn::{BufferedReadConn, ReadConnState};
 use crate::mysql_tls::ClientStream;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The decoder's input: the buffered connection the reader also prefetches
@@ -68,7 +70,10 @@ pub(crate) struct PacketIo {
 
 impl PacketIo {
     /// Go `packetio.New` over a `BufferedReadConn`, then `StartReadLoop`.
-    pub(crate) fn start(stream: ClientStream, compression: CompressionAlgorithm) -> io::Result<Self> {
+    pub(crate) fn start(
+        stream: ClientStream,
+        compression: CompressionAlgorithm,
+    ) -> io::Result<Self> {
         let conn = BufferedReadConn::new(stream)?;
         let state = Arc::clone(conn.state());
         let conn = Arc::new(Mutex::new(conn));
@@ -80,17 +85,27 @@ impl PacketIo {
         let (result_tx, results) = mpsc::sync_channel(1);
         let wake = Arc::new(Mutex::new(()));
         state.mark_started();
-        let thread = std::thread::Builder::new().name("packet-reader".to_owned()).spawn({
-            let decoder = Arc::clone(&decoder);
-            let read_timeout = Arc::clone(&read_timeout);
-            let state = Arc::clone(&state);
-            let wake = Arc::clone(&wake);
-            move || {
-                run_read_loop(&conn, &decoder, &read_timeout, &request_rx, &result_tx, &wake, &state);
-                // Go `defer conn.alive.Store(0)`.
-                state.mark_gone();
-            }
-        })?;
+        let thread = std::thread::Builder::new()
+            .name("packet-reader".to_owned())
+            .spawn({
+                let decoder = Arc::clone(&decoder);
+                let read_timeout = Arc::clone(&read_timeout);
+                let state = Arc::clone(&state);
+                let wake = Arc::clone(&wake);
+                move || {
+                    run_read_loop(
+                        &conn,
+                        &decoder,
+                        &read_timeout,
+                        &request_rx,
+                        &result_tx,
+                        &wake,
+                        &state,
+                    );
+                    // Go `defer conn.alive.Store(0)`.
+                    state.mark_gone();
+                }
+            })?;
         Ok(Self {
             decoder,
             read_timeout,
@@ -112,7 +127,12 @@ impl PacketIo {
     /// Go `PacketIO.ReadPacket` after `StartReadLoop`: the reader thread
     /// decodes the next payload.
     pub(crate) fn read_packet(&mut self) -> PacketReadResult {
-        let closed = || PacketError::Io(io::Error::new(io::ErrorKind::NotConnected, "use of closed network connection"));
+        let closed = || {
+            PacketError::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "use of closed network connection",
+            ))
+        };
         let Some(read_loop) = &self.read_loop else {
             return Err(closed());
         };
@@ -188,7 +208,11 @@ fn run_read_loop(
 }
 
 /// Go `waitForReadRequest`: reads ahead while no request is queued.
-fn wait_for_read_request(conn: &Mutex<BufferedReadConn>, requests: &mpsc::Receiver<()>, state: &ReadConnState) -> bool {
+fn wait_for_read_request(
+    conn: &Mutex<BufferedReadConn>,
+    requests: &mpsc::Receiver<()>,
+    state: &ReadConnState,
+) -> bool {
     let mut prefetch_stopped = false;
     loop {
         // Prioritize queued requests over idle prefetch and shutdown.
@@ -231,7 +255,9 @@ fn handle_read_request(
     let result = cleared.map_err(PacketError::Io).and_then(|()| {
         // Go `readOnePacket`'s `SetReadDeadline(now + readTimeout)`.
         if let Some(timeout) = *lock(read_timeout) {
-            state.set_read_deadline(Some(Instant::now() + timeout)).map_err(PacketError::Io)?;
+            state
+                .set_read_deadline(Some(Instant::now() + timeout))
+                .map_err(PacketError::Io)?;
         }
         lock(decoder).read_packet()
     });
@@ -258,7 +284,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
-        (PacketIo::start(ClientStream::plain(server), CompressionAlgorithm::None).unwrap(), client)
+        (
+            PacketIo::start(ClientStream::plain(server), CompressionAlgorithm::None).unwrap(),
+            client,
+        )
     }
 
     fn send(client: &mut TcpStream, payload: &[u8]) {
@@ -287,11 +316,16 @@ mod tests {
         send(&mut client, b"\x03select 42");
         client.shutdown(Shutdown::Write).unwrap();
         let state = std::sync::Arc::clone(io.state());
-        eventually("the reader never saw the client's end", || state.is_alive() == 0);
+        eventually("the reader never saw the client's end", || {
+            state.is_alive() == 0
+        });
         io.set_sequence(0);
         assert_eq!(io.read_packet().unwrap(), b"\x03select 42");
         io.set_sequence(0);
-        assert!(matches!(io.read_packet(), Err(PacketError::EndOfStream)), "the end follows the command");
+        assert!(
+            matches!(io.read_packet(), Err(PacketError::EndOfStream)),
+            "the end follows the command"
+        );
     }
 
     /// Go `TestPacketIOReadLoopTLSCommands`' liveness: a quiet client and
@@ -310,15 +344,25 @@ mod tests {
         io.set_sequence(0);
         let started = Instant::now();
         match io.read_packet() {
-            Err(PacketError::Io(error)) => assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}"),
+            Err(PacketError::Io(error)) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}")
+            }
             other => panic!("expected the read timeout, got {other:?}"),
         }
         assert!(started.elapsed() >= Duration::from_millis(20));
-        assert_eq!(io.state().is_alive(), 1, "idle wakeups must not mark the connection dead");
+        assert_eq!(
+            io.state().is_alive(),
+            1,
+            "idle wakeups must not mark the connection dead"
+        );
         io.set_read_timeout(None);
         send(&mut client, b"\x0e");
         io.set_sequence(0);
-        assert_eq!(io.read_packet().unwrap(), b"\x0e", "a timed-out read leaves the stream usable");
+        assert_eq!(
+            io.read_packet().unwrap(),
+            b"\x0e",
+            "a timed-out read leaves the stream usable"
+        );
     }
 
     /// Dropping the reader stops its thread even while it reads ahead.

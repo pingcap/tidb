@@ -167,7 +167,10 @@ mod tests {
                     let mut tp = FieldType::new(FieldTypeCode::NewDecimal);
                     tp.set_flen(10);
                     tp.set_decimal(1);
-                    (Datum::Decimal(tidb_datatype::Decimal::from_literal(value)), tp)
+                    (
+                        Datum::Decimal(tidb_datatype::Decimal::from_literal(value)),
+                        tp,
+                    )
                 }
                 _ => {
                     let mut tp = FieldType::new(FieldTypeCode::VarString);
@@ -177,9 +180,10 @@ mod tests {
                 }
             };
             source_type.add_flags(FieldTypeFlags::NOT_NULL);
-            let source = crate::expression::Expression::Constant(
-                crate::constant::Constant::new(datum, source_type),
-            );
+            let source = crate::expression::Expression::Constant(crate::constant::Constant::new(
+                datum,
+                source_type,
+            ));
             let (code, unsigned) = match target {
                 "bigint_u" => (FieldTypeCode::LongLong, true),
                 "bigint" => (FieldTypeCode::LongLong, false),
@@ -235,10 +239,14 @@ mod tests {
         let in_union =
             crate::wrap_cast::build_cast_function_4_union(&ctx, source(), target).unwrap();
         let val = |cast| {
-            crate::expr_to_pb::PbConverter::new(&crate::NoColumns, false, &tidb_datatype::SessionTimeZone::utc())
-                .expr_to_pb(cast)
-                .expect("the cast is sent")
-                .val
+            crate::expr_to_pb::PbConverter::new(
+                &crate::NoColumns,
+                false,
+                &tidb_datatype::SessionTimeZone::utc(),
+            )
+            .expr_to_pb(cast)
+            .expect("the cast is sent")
+            .val
         };
         assert_eq!(val(&ordinary), Some(vec![8, 0]));
         assert_eq!(val(&in_union), Some(vec![8, 1]));
@@ -255,8 +263,12 @@ mod tests {
         let target =
             FieldType::new(FieldTypeCode::LongLong).with_added_flags(FieldTypeFlags::UNSIGNED);
 
-        let ordinary = crate::wrap_cast::build_cast_to(&crate::builtin::UnfoldedBuildContext, source.clone(), target.clone())
-            .expect("ordinary cast builds");
+        let ordinary = crate::wrap_cast::build_cast_to(
+            &crate::builtin::UnfoldedBuildContext,
+            source.clone(),
+            target.clone(),
+        )
+        .expect("ordinary cast builds");
         let crate::expression::Expression::ScalarFunction(ordinary) = ordinary else {
             panic!("ordinary cast should be a scalar function");
         };
@@ -268,8 +280,12 @@ mod tests {
             Datum::UInt(u64::MAX)
         );
 
-        let in_union = crate::wrap_cast::build_cast_function_4_union(&crate::builtin::UnfoldedBuildContext, source, target)
-            .expect("UNION cast builds");
+        let in_union = crate::wrap_cast::build_cast_function_4_union(
+            &crate::builtin::UnfoldedBuildContext,
+            source,
+            target,
+        )
+        .expect("UNION cast builds");
         let crate::expression::Expression::ScalarFunction(in_union) = in_union else {
             panic!("UNION cast should be a scalar function");
         };
@@ -290,7 +306,8 @@ mod tests {
                 FieldType::new(FieldTypeCode::VarString),
             ));
         let string_cast = crate::wrap_cast::build_cast_function_4_union(
-            &crate::builtin::UnfoldedBuildContext, string_source,
+            &crate::builtin::UnfoldedBuildContext,
+            string_source,
             FieldType::new(FieldTypeCode::LongLong).with_added_flags(FieldTypeFlags::UNSIGNED),
         )
         .expect("string UNION cast builds");
@@ -319,16 +336,16 @@ mod tests {
         target.set_decimal(2);
         target.add_flags(FieldTypeFlags::UNSIGNED);
 
-        let negative =
-            crate::wrap_cast::build_cast_function_4_union(&crate::builtin::UnfoldedBuildContext, source("-1.25"), target.clone())
-                .expect("string UNION decimal cast builds");
+        let negative = crate::wrap_cast::build_cast_function_4_union(
+            &crate::builtin::UnfoldedBuildContext,
+            source("-1.25"),
+            target.clone(),
+        )
+        .expect("string UNION decimal cast builds");
         let crate::expression::Expression::ScalarFunction(negative_fn) = &negative else {
             panic!("UNION decimal cast should be a scalar function");
         };
-        assert_eq!(
-            negative_fn.func_name.original(),
-            "cast"
-        );
+        assert_eq!(negative_fn.func_name.original(), "cast");
         let warnings = WarningContext::default();
         assert_eq!(
             negative
@@ -338,9 +355,12 @@ mod tests {
         );
         assert!(warnings.0.borrow().is_empty());
 
-        let positive =
-            crate::wrap_cast::build_cast_function_4_union(&crate::builtin::UnfoldedBuildContext, source("1.256"), target)
-                .expect("positive string UNION decimal cast builds");
+        let positive = crate::wrap_cast::build_cast_function_4_union(
+            &crate::builtin::UnfoldedBuildContext,
+            source("1.256"),
+            target,
+        )
+        .expect("positive string UNION decimal cast builds");
         assert_eq!(
             positive
                 .eval(&WarningContext::default(), tidb_chunk::row::Row::empty())
@@ -360,8 +380,12 @@ mod tests {
         target.set_flen(10);
         target.set_decimal(2);
 
-        let wrapped = crate::wrap_cast::build_cast_function_4_union(&crate::builtin::UnfoldedBuildContext, source, target)
-            .expect("signed integer UNION decimal cast builds");
+        let wrapped = crate::wrap_cast::build_cast_function_4_union(
+            &crate::builtin::UnfoldedBuildContext,
+            source,
+            target,
+        )
+        .expect("signed integer UNION decimal cast builds");
         let crate::expression::Expression::ScalarFunction(function) = &wrapped else {
             panic!("UNION decimal cast should be a scalar function");
         };
@@ -404,9 +428,8 @@ mod tests {
             }
         }
 
-        let time =
-            crate::result_type::cast_target(&tidb_ast::CastType::Time { fsp: Some(3) })
-                .expect("TIME target");
+        let time = crate::result_type::cast_target(&tidb_ast::CastType::Time { fsp: Some(3) })
+            .expect("TIME target");
         assert_eq!(time.flen(), 14);
         assert!(time.has_flag(tidb_datatype::FieldTypeFlags::BINARY));
 
@@ -487,7 +510,6 @@ mod tests {
 #[test]
 fn cast_char_binary_charset_truncates_bytes_not_chars() {
     use tidb_ast::CastType;
-    
 
     fn eval_char(len: Option<u32>, charset: Option<&str>, value: &str) -> crate::Datum {
         crate::cast::eval_cast(

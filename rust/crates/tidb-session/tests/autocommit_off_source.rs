@@ -14,11 +14,23 @@ fn autocommit_off_requires_explicit_commit() {
     session.run("set autocommit = 0").unwrap();
 
     session.run("insert into u values (1)").unwrap();
-    assert_eq!(rows(&mut session, "select a from u"), "1", "visible in its own txn");
+    assert_eq!(
+        rows(&mut session, "select a from u"),
+        "1",
+        "visible in its own txn"
+    );
     session.run("commit").unwrap();
-    assert_eq!(rows(&mut session, "select a from u"), "1", "persists after COMMIT");
+    assert_eq!(
+        rows(&mut session, "select a from u"),
+        "1",
+        "persists after COMMIT"
+    );
 
     session.run("insert into u values (2)").unwrap();
     session.run("rollback").unwrap();
-    assert_eq!(rows(&mut session, "select a from u"), "1", "the uncommitted insert reverts");
+    assert_eq!(
+        rows(&mut session, "select a from u"),
+        "1",
+        "the uncommitted insert reverts"
+    );
 }

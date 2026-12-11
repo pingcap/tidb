@@ -24,14 +24,15 @@ use tidb_executor_internal_exec::{Executor, ExecutorMeta};
 use tidb_executor_internal_vecgroupchecker::VecGroupChecker;
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
-use tidb_expression_aggregation::{AggFuncDesc, WindowFuncDesc};
 use tidb_exprctx::Columns;
+use tidb_expression_aggregation::{AggFuncDesc, WindowFuncDesc};
 use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameType, WindowFrame};
 
 use crate::pipelined_window::{OrderedWindowExec, PipelinedWindowExec};
 use crate::range_compare::RangeComparison;
 use crate::window::{
-    AggWindowProcessor, RangeFrameWindowProcessor, RowFrameWindowProcessor, WindowExec, WindowProcessor,
+    AggWindowProcessor, RangeFrameWindowProcessor, RowFrameWindowProcessor, WindowExec,
+    WindowProcessor,
 };
 
 /// What Go's `Build` reads of a `PhysicalWindow`, its expressions resolved
@@ -55,7 +56,15 @@ pub fn build_ordered<C: Columns + Send + 'static>(
     v: WindowPlan,
     child_exec: Box<dyn Executor>,
 ) -> Result<OrderedWindowExec<C>, ExecError> {
-    match build_window(meta, ctx, v, child_exec, true, false, WindowTrackers::default())? {
+    match build_window(
+        meta,
+        ctx,
+        v,
+        child_exec,
+        true,
+        false,
+        WindowTrackers::default(),
+    )? {
         Built::Pipelined(pipelined_exec) => Ok(OrderedWindowExec(pipelined_exec)),
         Built::Window(_) => Err(ExecError::internal(
             "ordered window must be built with pipelined window executor",
@@ -85,10 +94,20 @@ pub fn build<C: Columns + Send + 'static>(
     enable_pipelined_window_exec: bool,
     trackers: WindowTrackers,
 ) -> Result<Box<dyn Executor>, ExecError> {
-    Ok(match build_window(meta, ctx, v, child_exec, force_pipelined, enable_pipelined_window_exec, trackers)? {
-        Built::Window(exec) => Box::new(exec),
-        Built::Pipelined(exec) => Box::new(exec),
-    })
+    Ok(
+        match build_window(
+            meta,
+            ctx,
+            v,
+            child_exec,
+            force_pipelined,
+            enable_pipelined_window_exec,
+            trackers,
+        )? {
+            Built::Window(exec) => Box::new(exec),
+            Built::Pipelined(exec) => Box::new(exec),
+        },
+    )
 }
 
 enum Built<C: Columns> {
@@ -120,7 +139,10 @@ fn build_window<C: Columns + Send + 'static>(
             &order_by_cols,
         )
         .ok_or_else(|| {
-            ExecError::internal(format!("window function {} has no aggfuncs implementation", desc.base.name))
+            ExecError::internal(format!(
+                "window function {} has no aggfuncs implementation",
+                desc.base.name
+            ))
         })?;
         let (partial_result, mem_delta) = agg.alloc_partial_result();
         initial_partial_result_mem_usage += mem_delta;
@@ -135,11 +157,19 @@ fn build_window<C: Columns + Send + 'static>(
         initial_partial_result_mem_usage,
         num_window_funcs,
     );
-    let cmp_result = if v.order_by.first().is_some_and(|(_, desc)| *desc) { 1 } else { -1 };
+    let cmp_result = if v.order_by.first().is_some_and(|(_, desc)| *desc) {
+        1
+    } else {
+        -1
+    };
 
     if force_pipelined || enable_pipelined_window_exec {
         let (start, end, is_range_frame) = match v.frame {
-            None => (unbounded(BoundType::Preceding), unbounded(BoundType::Following), false),
+            None => (
+                unbounded(BoundType::Preceding),
+                unbounded(BoundType::Following),
+                false,
+            ),
             Some(frame) => {
                 let mut start = frame_bound(frame.start, BoundType::Preceding);
                 let mut end = frame_bound(frame.end, BoundType::Following);
@@ -153,7 +183,8 @@ fn build_window<C: Columns + Send + 'static>(
         };
         let start_cmp = RangeComparison::for_bound(&start, false);
         let end_cmp = RangeComparison::for_bound(&end, true);
-        let reuse_peer_bounds = is_range_frame && same_peer_bounds(&start, &end, &start_cmp, &end_cmp, order_by_cols.len());
+        let reuse_peer_bounds = is_range_frame
+            && same_peer_bounds(&start, &end, &start_cmp, &end_cmp, order_by_cols.len());
         return Ok(Built::Pipelined(PipelinedWindowExec {
             child_result: Arc::new(child_exec.new_chunk()),
             meta,
@@ -180,7 +211,11 @@ fn build_window<C: Columns + Send + 'static>(
             staged_start_row: 0.into(),
             staged_end_row: 0.into(),
             row_start: 0,
-            order_by_cols: if is_range_frame { order_by_cols } else { Vec::new() },
+            order_by_cols: if is_range_frame {
+                order_by_cols
+            } else {
+                Vec::new()
+            },
             expected_cmp_result: if is_range_frame { cmp_result } else { 0 },
             rows: Default::default(),
             row_cnt: 0,
@@ -196,7 +231,11 @@ fn build_window<C: Columns + Send + 'static>(
     }
 
     let processor: Box<dyn WindowProcessor> = match v.frame {
-        None => Box::new(AggWindowProcessor { window_funcs, partial_results, mem_tracker: Arc::clone(&mem_tracker) }),
+        None => Box::new(AggWindowProcessor {
+            window_funcs,
+            partial_results,
+            mem_tracker: Arc::clone(&mem_tracker),
+        }),
         Some(frame) if frame.frame_type == FrameType::Rows => Box::new(RowFrameWindowProcessor {
             window_funcs,
             partial_results,
@@ -212,7 +251,8 @@ fn build_window<C: Columns + Send + 'static>(
             end.update_compare_cols(&ctx, &order_by_cols)?;
             let start_cmp = RangeComparison::for_bound(&start, false);
             let end_cmp = RangeComparison::for_bound(&end, true);
-            let reuse_peer_bounds = same_peer_bounds(&start, &end, &start_cmp, &end_cmp, order_by_cols.len());
+            let reuse_peer_bounds =
+                same_peer_bounds(&start, &end, &start_cmp, &end_cmp, order_by_cols.len());
             Box::new(RangeFrameWindowProcessor {
                 window_funcs,
                 partial_results,
@@ -247,17 +287,29 @@ fn build_window<C: Columns + Send + 'static>(
     }))
 }
 
-fn same_peer_bounds(start: &FrameBound, end: &FrameBound, start_cmp: &[RangeComparison], end_cmp: &[RangeComparison], key_count: usize) -> bool {
+fn same_peer_bounds(
+    start: &FrameBound,
+    end: &FrameBound,
+    start_cmp: &[RangeComparison],
+    end_cmp: &[RangeComparison],
+    key_count: usize,
+) -> bool {
     let current_row = |bound: &FrameBound, cmp: &[RangeComparison]| {
-        !bound.unbounded && bound.bound_type == BoundType::CurrentRow
-            && cmp.len() == key_count && cmp.iter().all(RangeComparison::compares_same_column)
+        !bound.unbounded
+            && bound.bound_type == BoundType::CurrentRow
+            && cmp.len() == key_count
+            && cmp.iter().all(RangeComparison::compares_same_column)
     };
     (start.unbounded || current_row(start, start_cmp)) && current_row(end, end_cmp)
 }
 
 /// Go `&logicalop.FrameBound{Type: tp, UnBounded: true}`.
 fn unbounded(bound_type: BoundType) -> FrameBound {
-    FrameBound { bound_type, unbounded: true, ..FrameBound::default() }
+    FrameBound {
+        bound_type,
+        unbounded: true,
+        ..FrameBound::default()
+    }
 }
 
 /// Go's `*FrameBound` of a built frame, which the planner always sets; an

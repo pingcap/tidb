@@ -148,12 +148,21 @@ mod tests {
         }
         let mut runtime = crate::ResponseRuntimeStats::default();
         runtime.collect_backoff(&bo);
-        assert_eq!(runtime.backoff_times, vec![("regionMiss".to_owned(), 2), ("tikvRPC".to_owned(), 1)]);
+        assert_eq!(
+            runtime.backoff_times,
+            vec![("regionMiss".to_owned(), 2), ("tikvRPC".to_owned(), 1)]
+        );
         let rpc_sleep_ms = bo.total_sleep_ms() - 6;
         assert_eq!(
             runtime.backoff_sleep_ns,
-            vec![("regionMiss".to_owned(), 6_000_000), ("tikvRPC".to_owned(), rpc_sleep_ms * 1_000_000)]
+            vec![
+                ("regionMiss".to_owned(), 6_000_000),
+                ("tikvRPC".to_owned(), rpc_sleep_ms * 1_000_000)
+            ]
         );
-        assert_eq!(runtime.backoff_time, Duration::from_millis(bo.total_sleep_ms()));
+        assert_eq!(
+            runtime.backoff_time,
+            Duration::from_millis(bo.total_sleep_ms())
+        );
     }
 }

@@ -57,11 +57,14 @@
 //! `Selectivity` down the `len(exprs) > 63` arm into `pseudoSelectivity`
 //! (`selectivity.go:69-73`); the rest exercise the node-product tail.
 
-use tidb_planner_cardinality::pseudo::{pseudo_row_count_by_scalar_ranges, pseudo_selectivity, PseudoBoundKind, PseudoFunctionKind, PseudoIndex, PseudoPredicate, ScalarRange};
-use tidb_planner_property::stats_info::PseudoColumn;
+use tidb_planner_cardinality::pseudo::{
+    pseudo_row_count_by_scalar_ranges, pseudo_selectivity, PseudoBoundKind, PseudoFunctionKind,
+    PseudoIndex, PseudoPredicate, ScalarRange,
+};
 use tidb_planner_cardinality::selectivity_greedy::{
     combine_selectivity, ConditionKind, SelectivityDefaults, StatsNode, StatsNodeType,
 };
+use tidb_planner_property::stats_info::PseudoColumn;
 
 /// TiDB's pseudo table row count for a table with no statistics.
 const PSEUDO_ROWS: f64 = 10000.0;
@@ -81,12 +84,7 @@ fn closed(low: f64, high: f64) -> ScalarRange {
 }
 
 fn greater_than(low: f64) -> ScalarRange {
-    ScalarRange::new(
-        low,
-        0.0,
-        PseudoBoundKind::Value,
-        PseudoBoundKind::MaxValue,
-    )
+    ScalarRange::new(low, 0.0, PseudoBoundKind::Value, PseudoBoundKind::MaxValue)
 }
 
 /// Selectivity of one column node, the way `Selectivity` builds it:
@@ -104,12 +102,7 @@ fn est_rows(covered: &[f64], leftover: &[ConditionKind]) -> String {
         .enumerate()
         .map(|(index, selectivity)| StatsNode {
             selectivity: *selectivity,
-            ..StatsNode::new(
-                StatsNodeType::Column,
-                index as i64 + 1,
-                1_i64 << index,
-                1,
-            )
+            ..StatsNode::new(StatsNodeType::Column, index as i64 + 1, 1_i64 << index, 1)
         })
         .collect();
     let mut conditions = vec![ConditionKind::Other; covered.len()];

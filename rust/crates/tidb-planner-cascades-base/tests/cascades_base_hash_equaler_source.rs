@@ -169,8 +169,7 @@ fn hash64a_paired_primitive_updates_and_reset_keep_two_digests_equal() {
 
     hasher1.reset();
     hasher2.reset();
-    const ALPHANUMERIC: &str =
-        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const ALPHANUMERIC: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     hasher1.hash_string(ALPHANUMERIC);
     hasher2.hash_string(ALPHANUMERIC);
     assert_eq!(hasher1.sum64(), hasher2.sum64());

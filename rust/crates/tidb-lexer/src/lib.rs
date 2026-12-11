@@ -35,9 +35,9 @@ mod reader;
 mod reserved;
 mod token;
 
+pub use keyword_catalog::{Keyword, KEYWORDS};
 /// Canonicalizes a recognized charset name from the generated TiDB charset table.
 use tidb_parser_util::append_unescaped_char;
-pub use keyword_catalog::{Keyword, KEYWORDS};
 
 /// Canonicalizes the legacy charset-introducer subset accepted by Go's
 /// `charset.GetDefaultCollationLegacy`. The scanner intentionally recognizes
@@ -1269,7 +1269,10 @@ fn unquote_backticks(raw: &str, client: Encoding) -> Cow<'_, str> {
             index += rune_len;
             continue;
         }
-        let character = inner[index..].chars().next().expect("index is a char boundary");
+        let character = inner[index..]
+            .chars()
+            .next()
+            .expect("index is a char boundary");
         out.push(character);
         index += character.len_utf8();
         if character == '`' && inner[index..].starts_with('`') {

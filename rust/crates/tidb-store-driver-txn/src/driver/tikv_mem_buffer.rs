@@ -42,13 +42,13 @@ use tikv_client::transaction::unionstore::{
     KvIterator as TikvKvIterator, MemDb, MemDbSnapshot, SnapshotError,
 };
 
-use tidb_kv::{BatchGetError, BatchGetOptions, GetOptions, Getter, ValueEntry};
 use crate::driver::mem_buffer::MemBufferBackend;
-use tidb_kv::StagingHandle;
 use crate::driver::read::TransactionReadError;
-use tidb_kv::KvIterator;
 use tidb_kv::key_flags::AssertionState;
+use tidb_kv::KvIterator;
+use tidb_kv::StagingHandle;
 use tidb_kv::{AssertionOp, FlagsOp, Key, KeyFlags};
+use tidb_kv::{BatchGetError, BatchGetOptions, GetOptions, Getter, ValueEntry};
 
 /// Error surface of the TiKV-client memory-buffer backend.
 ///
@@ -105,13 +105,21 @@ impl TikvMemBufferError {
     /// Converts native MemDB failures without discarding their SQL identity.
     pub fn from_native_write(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
         if let Some(error) = error.downcast_ref::<tikv_client::error::EntryTooLargeError>() {
-            return Self::Kv(tidb_kv::ERR_ENTRY_TOO_LARGE.gen_with_stack_by_args(&[error.limit.into(), error.size.into()]));
+            return Self::Kv(
+                tidb_kv::ERR_ENTRY_TOO_LARGE
+                    .gen_with_stack_by_args(&[error.limit.into(), error.size.into()]),
+            );
         }
         if let Some(error) = error.downcast_ref::<tikv_client::error::TransactionTooLargeError>() {
-            return Self::Kv(tidb_kv::ERR_TXN_TOO_LARGE.gen_with_stack_by_args(&[(error.size as i64).into()]));
+            return Self::Kv(
+                tidb_kv::ERR_TXN_TOO_LARGE.gen_with_stack_by_args(&[(error.size as i64).into()]),
+            );
         }
         if let Some(error) = error.downcast_ref::<tikv_client::error::KeyTooLargeError>() {
-            return Self::Kv(tidb_kv::ERR_KEY_TOO_LARGE.gen_with_stack_by_args(&[(error.key_size as i64).into()]));
+            return Self::Kv(
+                tidb_kv::ERR_KEY_TOO_LARGE
+                    .gen_with_stack_by_args(&[(error.key_size as i64).into()]),
+            );
         }
         match error.downcast_ref::<TikvStaticError>() {
             Some(TikvStaticError::CannotSetNilValue) => Self::CannotSetNilValue,

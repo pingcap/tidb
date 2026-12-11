@@ -393,7 +393,8 @@ impl CommitDetails {
         let sleep_ns = i64::try_from(sleep_ms.saturating_mul(1_000_000)).unwrap_or(i64::MAX);
         if sleep_ns > self.detail.commit_backoff_time_ns {
             self.detail.commit_backoff_time_ns = sleep_ns;
-            self.detail.prewrite_backoff_types = types.iter().map(|&name| name.to_owned()).collect();
+            self.detail.prewrite_backoff_types =
+                types.iter().map(|&name| name.to_owned()).collect();
         }
     }
 

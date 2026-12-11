@@ -56,8 +56,8 @@ use tidb_logutil::bg_logger;
 use crate::exec::{Exec, Mapping, MergeWorkerData};
 use crate::merge::{
     annotate, err, first_negative_count_value, get_dep_column, has_null, resolve_dep_ref,
-    resolve_field_type_by_col_id, validate_dep_ref_source, validate_signed_int_type, AggMerger, DepRef,
-    DepRefSource,
+    resolve_field_type_by_col_id, validate_dep_ref_source, validate_signed_int_type, AggMerger,
+    DepRef, DepRefSource,
 };
 
 /// Go's merger types, by how their values compare.
@@ -104,7 +104,10 @@ impl MinMaxKind {
             // Go `GoDurations()` compares the stored nanoseconds as int64.
             MinMaxKind::Int | MinMaxKind::Duration => a.get_int64(a_row).cmp(&b.get_int64(b_row)),
             MinMaxKind::Uint => a.get_uint64(a_row).cmp(&b.get_uint64(b_row)),
-            MinMaxKind::Float32 => float(f64::from(a.get_float32(a_row)), f64::from(b.get_float32(b_row))),
+            MinMaxKind::Float32 => float(
+                f64::from(a.get_float32(a_row)),
+                f64::from(b.get_float32(b_row)),
+            ),
             MinMaxKind::Float64 => float(a.get_float64(a_row), b.get_float64(b_row)),
             MinMaxKind::Decimal => a.get_my_decimal(a_row).compare(&b.get_my_decimal(b_row)),
             MinMaxKind::Time => a.get_time(a_row).compare(b.get_time(b_row)),
@@ -158,9 +161,15 @@ struct MinMaxMerger {
 }
 
 /// Go `validateMinMaxValueTypes`.
-fn validate_min_max_value_types(output_tp: &FieldType, added_tp: &FieldType, removed_tp: &FieldType) -> Result<(), ExecError> {
+fn validate_min_max_value_types(
+    output_tp: &FieldType,
+    added_tp: &FieldType,
+    removed_tp: &FieldType,
+) -> Result<(), ExecError> {
     if !output_tp.equal(added_tp) || !output_tp.equal(removed_tp) {
-        return Err(err(format!("value type mismatch: output={output_tp} added={added_tp} removed={removed_tp}")));
+        return Err(err(format!(
+            "value type mismatch: output={output_tp} added={added_tp} removed={removed_tp}"
+        )));
     }
     Ok(())
 }
@@ -182,12 +191,17 @@ fn is_min_max_arg_nullable(mapping: &Mapping) -> Result<bool, ExecError> {
         return Err(err("AggFunc is nil"));
     };
     if agg_func.base.args.len() != 1 {
-        return Err(err(format!("expects exactly 1 non-nil argument, got {}", agg_func.base.args.len())));
+        return Err(err(format!(
+            "expects exactly 1 non-nil argument, got {}",
+            agg_func.base.args.len()
+        )));
     }
     let Some(arg_tp) = expression_type(&agg_func.base.args[0]) else {
         return Err(err("argument type is unavailable"));
     };
-    Ok(!tidb_mysql::types::has_not_null_flag(arg_tp.flags() as usize))
+    Ok(!tidb_mysql::types::has_not_null_flag(
+        arg_tp.flags() as usize
+    ))
 }
 
 impl Exec<'_> {
@@ -199,16 +213,25 @@ impl Exec<'_> {
         col_id_to_computed_idx: &HashMap<i64, usize>,
         child_types: &[FieldType],
     ) -> Result<Box<dyn AggMerger>, ExecError> {
-        let name = mapping.agg_func.as_ref().map_or("", |agg| agg.base.name.as_str());
+        let name = mapping
+            .agg_func
+            .as_ref()
+            .map_or("", |agg| agg.base.name.as_str());
         if mapping.col_id.len() != 1 {
-            return Err(err(format!("{name} mapping expects exactly 1 output column, got {}", mapping.col_id.len())));
+            return Err(err(format!(
+                "{name} mapping expects exactly 1 output column, got {}",
+                mapping.col_id.len()
+            )));
         }
-        let expr_nullable =
-            is_min_max_arg_nullable(mapping).map_err(|e| annotate(e, format!("{name} mapping expression nullability")))?;
+        let expr_nullable = is_min_max_arg_nullable(mapping)
+            .map_err(|e| annotate(e, format!("{name} mapping expression nullability")))?;
         let deps = &mapping.dependency_col_id;
         if expr_nullable {
             if deps.len() != 4 && deps.len() != 5 {
-                return Err(err(format!("{name}(nullable expr) expects 4 or 5 dependencies, got {}", deps.len())));
+                return Err(err(format!(
+                    "{name}(nullable expr) expects 4 or 5 dependencies, got {}",
+                    deps.len()
+                )));
             }
         } else if deps.len() != 4 {
             return Err(err(format!(
@@ -221,21 +244,33 @@ impl Exec<'_> {
         let ret_tp = resolve_field_type_by_col_id(output_col_id, child_types)
             .map_err(|e| annotate(e, format!("{name} mapping output col {output_col_id}")))?;
         let added_col_id = deps[0];
-        let added_tp = resolve_field_type_by_col_id(added_col_id, child_types)
-            .map_err(|e| annotate(e, format!("{name} mapping added dependency col {added_col_id}")))?;
+        let added_tp = resolve_field_type_by_col_id(added_col_id, child_types).map_err(|e| {
+            annotate(
+                e,
+                format!("{name} mapping added dependency col {added_col_id}"),
+            )
+        })?;
         let removed_col_id = deps[2];
-        let removed_tp = resolve_field_type_by_col_id(removed_col_id, child_types)
-            .map_err(|e| annotate(e, format!("{name} mapping removed dependency col {removed_col_id}")))?;
+        let removed_tp =
+            resolve_field_type_by_col_id(removed_col_id, child_types).map_err(|e| {
+                annotate(
+                    e,
+                    format!("{name} mapping removed dependency col {removed_col_id}"),
+                )
+            })?;
         validate_min_max_value_types(ret_tp, added_tp, removed_tp)
             .map_err(|e| annotate(e, format!("{name} mapping value dependencies")))?;
         let input_ref = |col_id: i64, what: &str| -> Result<DepRef, ExecError> {
-            let annotate_with = |e| annotate(e, format!("{name} mapping {what} dependency col {col_id}"));
-            let dep = resolve_dep_ref(col_id, col_id_to_computed_idx, self.delta_agg_col_count).map_err(annotate_with)?;
+            let annotate_with =
+                |e| annotate(e, format!("{name} mapping {what} dependency col {col_id}"));
+            let dep = resolve_dep_ref(col_id, col_id_to_computed_idx, self.delta_agg_col_count)
+                .map_err(annotate_with)?;
             validate_dep_ref_source(dep, DepRefSource::FromInput).map_err(annotate_with)?;
             Ok(dep)
         };
         let signed_int = |col_id: i64, what: &str| -> Result<(), ExecError> {
-            let annotate_with = |e| annotate(e, format!("{name} mapping {what} dependency col {col_id}"));
+            let annotate_with =
+                |e| annotate(e, format!("{name} mapping {what} dependency col {col_id}"));
             let tp = resolve_field_type_by_col_id(col_id, child_types).map_err(annotate_with)?;
             validate_signed_int_type(tp).map_err(annotate_with)
         };
@@ -252,12 +287,16 @@ impl Exec<'_> {
             let annotate_with = |e| annotate(e, &what);
             let tp = resolve_field_type_by_col_id(col_id, child_types).map_err(annotate_with)?;
             validate_signed_int_type(tp).map_err(annotate_with)?;
-            let dep = resolve_dep_ref(col_id, col_id_to_computed_idx, self.delta_agg_col_count).map_err(annotate_with)?;
+            let dep = resolve_dep_ref(col_id, col_id_to_computed_idx, self.delta_agg_col_count)
+                .map_err(annotate_with)?;
             validate_dep_ref_source(dep, DepRefSource::FromComputed).map_err(annotate_with)?;
             Ok(dep)
         };
         let count_ref = if expr_nullable && deps.len() == 5 {
-            computed_ref(deps[4], format!("{name} mapping final-count dependency col {}", deps[4]))?
+            computed_ref(
+                deps[4],
+                format!("{name} mapping final-count dependency col {}", deps[4]),
+            )?
         } else {
             // Fall back to count(*) when there is no explicit COUNT(expr) dependency. For nullable
             // MIN/MAX this may trigger extra recomputes, but remains semantically correct.
@@ -270,9 +309,15 @@ impl Exec<'_> {
 
         // Match ordinary MIN/MAX aggregation: BIT values use byte literals in chunks,
         // even though their evaluation type is ETInt. Keep that layout for writes and recomputation.
-        let eval_type = if ret_tp.code() == FieldTypeCode::Bit { EvalType::String } else { ret_tp.eval_type() };
+        let eval_type = if ret_tp.code() == FieldTypeCode::Bit {
+            EvalType::String
+        } else {
+            ret_tp.eval_type()
+        };
         let kind = match eval_type {
-            EvalType::Int if tidb_mysql::types::has_unsigned_flag(ret_tp.flags() as usize) => MinMaxKind::Uint,
+            EvalType::Int if tidb_mysql::types::has_unsigned_flag(ret_tp.flags() as usize) => {
+                MinMaxKind::Uint
+            }
             EvalType::Int => MinMaxKind::Int,
             EvalType::Real if ret_tp.code() == FieldTypeCode::Float => MinMaxKind::Float32,
             EvalType::Real => MinMaxKind::Float64,
@@ -291,10 +336,18 @@ impl Exec<'_> {
                     MinMaxKind::String(tidb_datatype::get_collator(ret_tp.collation_name()))
                 }
                 other => {
-                    return Err(err(format!("{name} merge does not support string type {}", other.mysql_type())));
+                    return Err(err(format!(
+                        "{name} merge does not support string type {}",
+                        other.mysql_type()
+                    )));
                 }
             },
-            _ => return Err(err(format!("{name} merge does not support eval type {}", ret_tp.eval_type()))),
+            _ => {
+                return Err(err(format!(
+                    "{name} merge does not support eval type {}",
+                    ret_tp.eval_type()
+                )))
+            }
         };
         Ok(Box::new(MinMaxMerger {
             kind,
@@ -312,7 +365,12 @@ impl Exec<'_> {
 }
 
 /// Go `validateCountColumns`.
-fn validate_count_columns(count_col: &Column, added_cnt_col: &Column, removed_cnt_col: &Column, num_rows: usize) -> Result<(), ExecError> {
+fn validate_count_columns(
+    count_col: &Column,
+    added_cnt_col: &Column,
+    removed_cnt_col: &Column,
+    num_rows: usize,
+) -> Result<(), ExecError> {
     if has_null(count_col) {
         return Err(err("min/max final count contains null"));
     }
@@ -329,7 +387,9 @@ fn validate_count_columns(count_col: &Column, added_cnt_col: &Column, removed_cn
         return Err(err(format!("min/max added count becomes negative ({neg})")));
     }
     if let Some(neg) = first_negative_count_value(removed_cnt_col, num_rows) {
-        return Err(err(format!("min/max removed count becomes negative ({neg})")));
+        return Err(err(format!(
+            "min/max removed count becomes negative ({neg})"
+        )));
     }
     Ok(())
 }
@@ -347,7 +407,10 @@ impl AggMerger for MinMaxMerger {
         worker_data: &mut MergeWorkerData,
     ) -> Result<(), ExecError> {
         if output_cols.len() != 1 {
-            return Err(err(format!("min/max merger expects exactly 1 output column slot, got {}", output_cols.len())));
+            return Err(err(format!(
+                "min/max merger expects exactly 1 output column slot, got {}",
+                output_cols.len()
+            )));
         }
         let rows_len = worker_data.min_max_mapping_idx_to_rows.len();
         if self.mapping_idx >= rows_len {
@@ -356,11 +419,14 @@ impl AggMerger for MinMaxMerger {
                 self.mapping_idx
             )));
         }
-        let mut recompute_rows = std::mem::take(&mut worker_data.min_max_mapping_idx_to_rows[self.mapping_idx]);
+        let mut recompute_rows =
+            std::mem::take(&mut worker_data.min_max_mapping_idx_to_rows[self.mapping_idx]);
         // Go `resolveColumns`.
         let output_col_id = self.output_cols[0];
         if output_col_id < 0 || output_col_id >= input.num_cols() as i64 {
-            return Err(err(format!("min/max output col {output_col_id} out of input range")));
+            return Err(err(format!(
+                "min/max output col {output_col_id} out of input range"
+            )));
         }
         let old_col = input.column(output_col_id as usize);
         let added_col = get_dep_column(input, computed_by_order, self.added_ref)?;
@@ -381,7 +447,8 @@ impl AggMerger for MinMaxMerger {
         let compare_removed_old = kind.prepare_compare(&removed_col, &old_col);
         // An extremum that outranks another: greater for MAX, smaller for MIN.
         let outranks = |ordering: Ordering| {
-            (self.is_max && ordering == Ordering::Greater) || (!self.is_max && ordering == Ordering::Less)
+            (self.is_max && ordering == Ordering::Greater)
+                || (!self.is_max && ordering == Ordering::Less)
         };
         let mut result_col = Column::new_column(&self.ret_tp, num_rows);
         for row_idx in 0..num_rows {
@@ -402,7 +469,11 @@ impl AggMerger for MinMaxMerger {
             // sameExtremumValue means added and removed share the same extremum value.
             let mut same_extremum_value = false;
             if add_exists != remove_exists {
-                choose_add_remove = if add_exists { Ordering::Greater } else { Ordering::Less };
+                choose_add_remove = if add_exists {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
+                };
             } else if add_exists && remove_exists {
                 choose_add_remove = compare_deltas(row_idx, row_idx);
                 if choose_add_remove == Ordering::Equal {
@@ -420,7 +491,9 @@ impl AggMerger for MinMaxMerger {
                     // aggregates do not carry the replacement extremum value.
                     // In this case, recompute is required.
                     // If sameExtremumValue is false, it means both sides are absent, and old value should be kept
-                    if same_extremum_value && (!old_exists || outranks(compare_added_old(row_idx, row_idx))) {
+                    if same_extremum_value
+                        && (!old_exists || outranks(compare_added_old(row_idx, row_idx)))
+                    {
                         decision = MinMaxDecision::Recompute;
                     }
                 }
@@ -439,7 +512,10 @@ impl AggMerger for MinMaxMerger {
                                 Field::new("removed_cnt", Value::I64(removed_cnt)),
                             ],
                         );
-                        err(format!("invalid min/max {} fast-path state ({what}) at row {row_idx}", kind.name()))
+                        err(format!(
+                            "invalid min/max {} fast-path state ({what}) at row {row_idx}",
+                            kind.name()
+                        ))
                     };
                     if !old_exists {
                         return Err(state_error("remove-dominant without old value"));
@@ -472,7 +548,9 @@ impl AggMerger for MinMaxMerger {
             }
 
             match decision {
-                MinMaxDecision::UseOld if old_exists => result_col.append_cell_n_times(&old_col, row_idx, 1),
+                MinMaxDecision::UseOld if old_exists => {
+                    result_col.append_cell_n_times(&old_col, row_idx, 1)
+                }
                 MinMaxDecision::UseOld => result_col.append_null(),
                 MinMaxDecision::UseAdded => result_col.append_cell_n_times(&added_col, row_idx, 1),
                 MinMaxDecision::Recompute => {

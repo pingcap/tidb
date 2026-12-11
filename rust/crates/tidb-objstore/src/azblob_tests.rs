@@ -88,10 +88,22 @@ fn azblob_concurrent_upload() {
     // Go `TestAzblobConcurrentUpload`: the writer option's part size and
     // concurrency stage 4 MiB blocks, committed once.
     let data = vec![7; 20 * MIB];
-    let seen = write(Some(&WriterOption { concurrency: 4, part_size: 4 * MIB as i64 }), &data);
-    assert_eq!((seen.blocks, seen.blobs, seen.commits), (vec![4 * MIB; 5], Vec::new(), 1));
+    let seen = write(
+        Some(&WriterOption {
+            concurrency: 4,
+            part_size: 4 * MIB as i64,
+        }),
+        &data,
+    );
+    assert_eq!(
+        (seen.blocks, seen.blobs, seen.commits),
+        (vec![4 * MIB; 5], Vec::new(), 1)
+    );
     // Without a part size, a 6 MiB object fits Go's 64 MiB `azblobChunkSize`
     // and goes up in one put.
     let seen = write(None, &vec![7; 6 * MIB]);
-    assert_eq!((seen.blocks, seen.blobs, seen.commits), (Vec::new(), vec![6 * MIB], 0));
+    assert_eq!(
+        (seen.blocks, seen.blobs, seen.commits),
+        (Vec::new(), vec![6 * MIB], 0)
+    );
 }

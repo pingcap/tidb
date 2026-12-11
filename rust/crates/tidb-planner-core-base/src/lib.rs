@@ -173,7 +173,8 @@ impl ColumnIdAllocator {
     /// `current + 1` again, as `buildLogicalPlan` restarts the counter for
     /// each round of a statement's planning.
     pub fn store(&self, current: i64) {
-        self.next.store(current, std::sync::atomic::Ordering::Relaxed);
+        self.next
+            .store(current, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

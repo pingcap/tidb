@@ -27,36 +27,35 @@ pub(crate) mod executor_masking;
 pub(crate) mod executor_mview;
 pub use executor::ExecutorStore;
 
-use tidb_ddl_build::partition_reorg::KvTablePartitionReorg;
-use tidb_ddl_build::table_backfill::KvTableBackfill;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+use tidb_ddl_build::partition_reorg::KvTablePartitionReorg;
+use tidb_ddl_build::table_backfill::KvTableBackfill;
 use tidb_store_driver_txn::transaction::StoreClient;
 
+use crate::cluster_ddl::ExchangePartitionValidation;
+use crate::ddl_job_scheduler::{must_reload_schemas, SchemaLoader};
+use crate::real_tikv_ddl::{
+    load_history_persisted_ddl_job, run_persisted_ddl_job, ClusterDdlReport, DdlSchemaSync,
+    IndexBackfiller, PersistedDdlJobOutcome, SchemaVersionNotifier,
+};
+use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_ddl_serverstate::{EtcdSyncer, MemSyncer, Syncer};
+use tidb_ddl_systable::MinJobIdRefresher;
 use tidb_gocontext::Context as GoContext;
 use tidb_infoschema_issyncer::catalog_watch::{CatalogReloadPass, InfoCache};
-use crate::cluster_ddl::ExchangePartitionValidation;
-use tidb_ddl_build::plan_error::DdlPlanError;
-use crate::ddl_job_scheduler::{must_reload_schemas, SchemaLoader};
-use tidb_ddl_systable::MinJobIdRefresher;
-use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
 use tidb_infoschema_issyncer::real_tikv_catalog::reload;
-use crate::real_tikv_ddl::{
-    load_history_persisted_ddl_job, run_persisted_ddl_job,
-    ClusterDdlReport,
-    DdlSchemaSync, IndexBackfiller, PersistedDdlJobOutcome, SchemaVersionNotifier,
-};
+use tidb_store_driver_error::pessimistic_lock_error::LockSqlError;
 
-use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
 use tidb_infoschema_isvalidator::SchemaValidator;
 use tidb_kv::cluster_storage::ClusterSnapshot;
-use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
-use tidb_table::tables::RowDecodeContext;
 use tidb_pd_client::EtcdClient;
+use tidb_store_driver_txn::cluster_storage::{ClusterTableStorage, MutationBuffer};
+use tidb_store_driver_txn::transaction::RealOptimisticTransactionOpener;
+use tidb_table::tables::RowDecodeContext;
 
 use crate::real_tikv_ddl::cluster_ddl_error;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
@@ -368,7 +367,9 @@ pub trait ClusterDdl: Send + Sync {
         _shadow: tidb_model::TableInfo,
         _context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("materialized view complete out-of-place refresh is not supported"))
+        Err(SqlQueryError::unknown(
+            "materialized view complete out-of-place refresh is not supported",
+        ))
     }
 
     /// Go master `executor.DropMaterializedViewShadowTable`.
@@ -378,7 +379,9 @@ pub trait ClusterDdl: Send + Sync {
         _shadow_name: &str,
         _context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("materialized view complete out-of-place refresh is not supported"))
+        Err(SqlQueryError::unknown(
+            "materialized view complete out-of-place refresh is not supported",
+        ))
     }
 
     /// Go master `executor.RefreshMaterializedViewCompleteOutOfPlaceCutover`.
@@ -390,7 +393,9 @@ pub trait ClusterDdl: Send + Sync {
         _args: tidb_model::RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs,
         _context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        Err(SqlQueryError::unknown("materialized view complete out-of-place refresh is not supported"))
+        Err(SqlQueryError::unknown(
+            "materialized view complete out-of-place refresh is not supported",
+        ))
     }
 
     /// Go master `executor.CreateMaterializedView`.
@@ -677,10 +682,16 @@ fn detect_and_update_classic_compatibility_once(
         // cannot establish the cluster version. Once observed, it must never
         // be undone.
         let mut disabled = false;
-        store.run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-            disabled = tidb_meta::transaction::Mutator::new(txn).get_legacy_ecdsa_session_token_disabled()?;
-            Ok(())
-        })?;
+        store.run_in_new_txn(
+            &tidb_gocontext::Context::background(),
+            tidb_kv::INTERNAL_TXN_DDL,
+            true,
+            &mut |txn| {
+                disabled = tidb_meta::transaction::Mutator::new(txn)
+                    .get_legacy_ecdsa_session_token_disabled()?;
+                Ok(())
+            },
+        )?;
         if disabled {
             tidb_vardef::set_legacy_ecdsa_session_token_disabled(true);
         }
@@ -731,14 +742,22 @@ fn detect_and_update_classic_compatibility_once(
         tidb_model::index::set_global_index_v_1_supported(all_support_global_idx_v1);
     }
     if all_support_modern_ecdsa && !tidb_vardef::is_legacy_ecdsa_session_token_disabled() {
-        store.run_in_new_txn(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL, true, &mut |txn| {
-            tidb_meta::transaction::Mutator::new(txn).set_legacy_ecdsa_session_token_disabled()
-        })?;
+        store.run_in_new_txn(
+            &tidb_gocontext::Context::background(),
+            tidb_kv::INTERNAL_TXN_DDL,
+            true,
+            &mut |txn| {
+                tidb_meta::transaction::Mutator::new(txn).set_legacy_ecdsa_session_token_disabled()
+            },
+        )?;
         // Legacy timestamps are not authenticated, so this is a durable
         // one-way security transition rather than a token-lifetime grace
         // period.
         tidb_vardef::set_legacy_ecdsa_session_token_disabled(true);
-        tidb_ddl_logutil::ddl_logger().info("disabled legacy ECDSA session tokens after cluster upgrade", &[]);
+        tidb_ddl_logutil::ddl_logger().info(
+            "disabled legacy ECDSA session tokens after cluster upgrade",
+            &[],
+        );
     }
     Ok(())
 }
@@ -806,8 +825,8 @@ pub fn clean_up_temp_dir(se: &tidb_ddl_session::DdlSession, path: &std::path::Pa
             "filter_processing_job_ids",
             &[],
         )
-            .map(|rows| rows.iter().map(|row| row[0].get_int64()).collect())
-            .map_err(|error| error.to_string())
+        .map(|rows| rows.iter().map(|row| row[0].get_int64()).collect())
+        .map_err(|error| error.to_string())
     });
 }
 
@@ -852,7 +871,9 @@ fn detect_and_update_classic_compatibility(
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 _ => return,
             }
-            if let Err(error) = detect_and_update_classic_compatibility_once(&server_info, store.as_ref()) {
+            if let Err(error) =
+                detect_and_update_classic_compatibility_once(&server_info, store.as_ref())
+            {
                 tidb_ddl_logutil::sample_logger().warn(
                     "detect Classic cluster compatibility failed",
                     &[tidb_log::Field::new(
@@ -861,9 +882,15 @@ fn detect_and_update_classic_compatibility(
                     )],
                 );
             }
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterDetectAndUpdateClassicCompatibilityOnce", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/afterDetectAndUpdateClassicCompatibilityOnce",
+                &mut (),
+            );
             if classic_compatibility_settled() {
-                tidb_ddl_logutil::ddl_logger().info("cluster compatibility checks completed, stop detecting", &[]);
+                tidb_ddl_logutil::ddl_logger().info(
+                    "cluster compatibility checks completed, stop detecting",
+                    &[],
+                );
                 return;
             }
         })
@@ -883,12 +910,20 @@ static WAIT_TIME_WHEN_ERROR_OCCURRED: std::sync::atomic::AtomicI64 =
 /// Go `GetWaitTimeWhenErrorOccurred`.
 #[must_use]
 pub fn get_wait_time_when_error_occurred() -> Duration {
-    Duration::from_nanos(WAIT_TIME_WHEN_ERROR_OCCURRED.load(Ordering::Relaxed).max(0).unsigned_abs())
+    Duration::from_nanos(
+        WAIT_TIME_WHEN_ERROR_OCCURRED
+            .load(Ordering::Relaxed)
+            .max(0)
+            .unsigned_abs(),
+    )
 }
 
 /// Go `SetWaitTimeWhenErrorOccurred`.
 pub fn set_wait_time_when_error_occurred(dur: Duration) {
-    WAIT_TIME_WHEN_ERROR_OCCURRED.store(i64::try_from(dur.as_nanos()).unwrap_or(i64::MAX), Ordering::Relaxed);
+    WAIT_TIME_WHEN_ERROR_OCCURRED.store(
+        i64::try_from(dur.as_nanos()).unwrap_or(i64::MAX),
+        Ordering::Relaxed,
+    );
 }
 
 /// Go `generalWorkerCnt`.
@@ -955,10 +990,13 @@ fn load_ddl_jobs(
             let mut job = tidb_model::Job::default();
             job.decode(row[1].go_bytes())
                 .map_err(|error| encode(error.to_string()))?;
-            Ok((row[0].get_int64() == 1, tidb_model::JobW::new(
-                Some(tidb_model::GoShared::new(job)),
-                tidb_goruntime::go_runtime::GoSharedSlice::from_vec(row[1].go_bytes().to_vec()),
-            )))
+            Ok((
+                row[0].get_int64() == 1,
+                tidb_model::JobW::new(
+                    Some(tidb_model::GoShared::new(job)),
+                    tidb_goruntime::go_runtime::GoSharedSlice::from_vec(row[1].go_bytes().to_vec()),
+                ),
+            ))
         })
         .collect()
 }
@@ -986,7 +1024,9 @@ fn process_job_during_upgrade(
             return Ok(true);
         }
         // During binary upgrade, pause all running DDL jobs.
-        let sess = sess_pool.open_sql_session().map_err(|error| error.to_string())?;
+        let sess = sess_pool
+            .open_sql_session()
+            .map_err(|error| error.to_string())?;
         match pause_job_by_system(&sess, job.id) {
             Err(error) => {
                 let is_cannot_pause_ddl_job_err = matches!(
@@ -1018,7 +1058,9 @@ fn process_job_during_upgrade(
         if job.has_pause_reason(tidb_model::job::JOB_PAUSE_REASON_KV_DISK_FULL) {
             return Ok(false);
         }
-        let sess = sess_pool.open_sql_session().map_err(|error| error.to_string())?;
+        let sess = sess_pool
+            .open_sql_session()
+            .map_err(|error| error.to_string())?;
         if let Err(error) = resume_job_by_system(&sess, job.id) {
             tidb_ddl_logutil::ddl_upgrading_logger().warn(
                 "normal cluster state, resume the job failed",
@@ -1026,8 +1068,10 @@ fn process_job_during_upgrade(
             );
             return Err(error.to_string());
         }
-        tidb_ddl_logutil::ddl_upgrading_logger()
-            .warn("normal cluster state, resume the job successfully", &[job_field()]);
+        tidb_ddl_logutil::ddl_upgrading_logger().warn(
+            "normal cluster state, resume the job successfully",
+            &[job_field()],
+        );
         return Err(format!("system paused job:{} need to be resumed", job.id));
     }
     Ok(!job.is_paused())
@@ -1160,7 +1204,10 @@ where
             self.notify();
             let _ = worker.handle.join();
             // Go `jobScheduler.close`, once its worker pools are closed.
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterSchedulerClose", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/afterSchedulerClose",
+                &mut (),
+            );
         }
     }
 
@@ -1176,8 +1223,7 @@ where
                 } else {
                     tidb_owner::OpType::NONE
                 };
-                if let Err(error) =
-                    owner.set_owner_op_value(&tidb_owner::Context::background(), op)
+                if let Err(error) = owner.set_owner_op_value(&tidb_owner::Context::background(), op)
                 {
                     tidb_ddl_logutil::ddl_logger().warn(
                         "the owner sets global state to owner operator value failed",
@@ -1185,8 +1231,9 @@ where
                     );
                 }
             }
-            Err(error) => tidb_ddl_logutil::ddl_logger()
-                .warn("get global state failed", &[zap_error(error)]),
+            Err(error) => {
+                tidb_ddl_logutil::ddl_logger().warn("get global state failed", &[zap_error(error)])
+            }
         }
     }
 
@@ -1203,9 +1250,7 @@ where
         stop: Arc<AtomicBool>,
         stopped: Receiver<()>,
         row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds>,
-        del_range: Arc<
-            std::sync::OnceLock<crate::real_tikv_ddl::delete_range::DelRangeEmulator>,
-        >,
+        del_range: Arc<std::sync::OnceLock<crate::real_tikv_ddl::delete_range::DelRangeEmulator>>,
         ddl_job_done_ch_map: Arc<crate::real_tikv_ddl::DdlJobDoneChMap>,
         session_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool>,
         region_store: Arc<std::sync::OnceLock<Arc<dyn tidb_kv::region_map::RegionStore>>>,
@@ -1223,22 +1268,26 @@ where
         // (`markStorageClassTransitionReady`). Unlike the transition poller,
         // recalculation only submits DDL jobs, so it runs in both kernels.
         let (recalc_ctx, recalc_cancel) = GoContext::with_cancel(&server_state_context);
-        let recalculator = submitter.zip(schema_sync.info_cache()).map(|(submitter, info_cache)| {
-            let mut recalculator = crate::storage_class_interval_recalc::StorageClassIntervalRecalculator::new(
-                info_cache,
-                submitter,
-                Arc::clone(&ddl_job_done_ch_map),
-                Arc::clone(&opener),
-                timeout,
-                server_state_context.clone(),
-            );
-            let recalc_ctx = recalc_ctx.clone();
-            std::thread::Builder::new()
-                .name("ddl-storage-class-interval-recalc".to_owned())
-                .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
-                .spawn(move || recalculator.run(&recalc_ctx))
-                .expect("spawning the storage class interval recalculator")
-        });
+        let recalculator =
+            submitter
+                .zip(schema_sync.info_cache())
+                .map(|(submitter, info_cache)| {
+                    let mut recalculator =
+                        crate::storage_class_interval_recalc::StorageClassIntervalRecalculator::new(
+                            info_cache,
+                            submitter,
+                            Arc::clone(&ddl_job_done_ch_map),
+                            Arc::clone(&opener),
+                            timeout,
+                            server_state_context.clone(),
+                        );
+                    let recalc_ctx = recalc_ctx.clone();
+                    std::thread::Builder::new()
+                        .name("ddl-storage-class-interval-recalc".to_owned())
+                        .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
+                        .spawn(move || recalculator.run(&recalc_ctx))
+                        .expect("spawning the storage class interval recalculator")
+                });
         Self::refresh_server_state(server_state.as_ref(), &server_state_context, owner.as_ref());
         // Go `jobScheduler.runningJobs` and its worker pools: each job runs
         // on a worker of its own, beside jobs on other schema objects.
@@ -1252,8 +1301,10 @@ where
         let general_ddl_worker_pool = WorkerPool::new(GENERAL_WORKER_CNT);
         let mut job_workers: Vec<JoinHandle<()>> = Vec::new();
         // Go `schedule`: the scheduler's one session of `s.sessPool`.
-        let mut se: Option<(Arc<tidb_ddl_session::DynPool>, Arc<dyn tidb_ddl_session::SessionContext>)> =
-            None;
+        let mut se: Option<(
+            Arc<tidb_ddl_session::DynPool>,
+            Arc<dyn tidb_ddl_session::SessionContext>,
+        )> = None;
         while !stop.load(Ordering::Acquire) {
             // The wake generation is read BEFORE the jobs are loaded: a job
             // submitted while this pass runs bumps it, and the wait below then
@@ -1266,20 +1317,28 @@ where
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
             };
             job_workers.retain(|worker| !worker.is_finished());
-            tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/ownerResignAfterDispatchLoopCheck", |_| {
-                if tidb_ddl_ingest::backend_mgr::RESIGN_OWNER_FOR_TEST.load(Ordering::SeqCst) {
-                    if let Err(error) = owner.resign_owner(&tidb_owner::Context::background()) {
-                        tidb_ddl_logutil::ddl_logger().info("resign meet error", &[zap_error(error)]);
+            tidb_failpoint::inject(
+                "github.com/pingcap/tidb/pkg/ddl/ownerResignAfterDispatchLoopCheck",
+                |_| {
+                    if tidb_ddl_ingest::backend_mgr::RESIGN_OWNER_FOR_TEST.load(Ordering::SeqCst) {
+                        if let Err(error) = owner.resign_owner(&tidb_owner::Context::background()) {
+                            tidb_ddl_logutil::ddl_logger()
+                                .info("resign meet error", &[zap_error(error)]);
+                        }
+                        tidb_ddl_ingest::backend_mgr::RESIGN_OWNER_FOR_TEST
+                            .store(false, Ordering::SeqCst);
                     }
-                    tidb_ddl_ingest::backend_mgr::RESIGN_OWNER_FOR_TEST.store(false, Ordering::SeqCst);
-                }
-            });
+                },
+            );
             // Go `jobScheduler.schedule`, immediately before loadAndDeliverJobs.
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs",
+                &mut (),
+            );
             // Go `loadAndDeliverJobs`: nothing is loaded while both pools
             // are exhausted.
-            let exhausted = reorg_worker_pool.available() == 0
-                && general_ddl_worker_pool.available() == 0;
+            let exhausted =
+                reorg_worker_pool.available() == 0 && general_ddl_worker_pool.available() == 0;
             if se.is_none() {
                 if let Some(pool) = session_pool.sess_pool() {
                     match pool.get() {
@@ -1379,13 +1438,16 @@ where
                                         Ok(())
                                     }
                                 };
-                                let backfiller =
-                                    KvTableIndexBackfiller::new(&row_ids, &session_pool, &schema_ver)
-                                        .with_seq_allocator(seq_allocator)
-                                        .with_region_store(region_store)
-                                        .with_auto_ids(auto_ids)
-                                        .with_start_mode(start_mode)
-                                        .with_owner(Arc::clone(&owner), Arc::clone(&stop));
+                                let backfiller = KvTableIndexBackfiller::new(
+                                    &row_ids,
+                                    &session_pool,
+                                    &schema_ver,
+                                )
+                                .with_seq_allocator(seq_allocator)
+                                .with_region_store(region_store)
+                                .with_auto_ids(auto_ids)
+                                .with_start_mode(start_mode)
+                                .with_owner(Arc::clone(&owner), Arc::clone(&stop));
                                 // Go `getJobRunCtx`: the job context carries
                                 // the submitter's done signal, when this node
                                 // has one.
@@ -1409,7 +1471,10 @@ where
                                         }
                                         true
                                     }
-                                    Ok(PersistedDdlJobOutcome::Paused | PersistedDdlJobOutcome::Rescheduled) => false,
+                                    Ok(
+                                        PersistedDdlJobOutcome::Paused
+                                        | PersistedDdlJobOutcome::Rescheduled,
+                                    ) => false,
                                     Err(error) => {
                                         tidb_ddl_logutil::ddl_logger().info(
                                             "transit one job step and wait sync failed",
@@ -1702,7 +1767,10 @@ where
     }
 
     /// DDL rebases use the process AutoID service rather than stale IID metadata.
-    pub fn with_auto_ids(mut self, client: Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>) -> Self {
+    pub fn with_auto_ids(
+        mut self,
+        client: Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>,
+    ) -> Self {
         let _ = self.scheduler.auto_ids.set(Arc::clone(&client));
         self.auto_ids = Some(client);
         self
@@ -1781,12 +1849,16 @@ where
             detect_and_update_classic_compatibility(
                 notifier.is_some(),
                 &server_info,
-                Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&opener), timeout)),
+                Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(
+                    Arc::clone(&opener),
+                    timeout,
+                )),
             )
         } else {
             None
         };
-        let (server_state_context, server_state_cancel) = GoContext::with_cancel(&GoContext::background());
+        let (server_state_context, server_state_cancel) =
+            GoContext::with_cancel(&GoContext::background());
         let server_state: Arc<dyn Syncer> = match notifier.as_ref() {
             Some(etcd) => Arc::new(EtcdSyncer::new(
                 Arc::clone(etcd),
@@ -1883,15 +1955,30 @@ where
         owner.set_listener(Arc::clone(&scheduler) as Arc<dyn tidb_owner::Listener>);
         crate::real_tikv_ddl::add_index_reorg::dist::register_backfill_task(Arc::new(
             crate::real_tikv_ddl::add_index_reorg::dist::BackfillDdl {
-                opener:opener.clone(),timeout,etcd:notifier.clone(),
-                server_info:Arc::clone(&server_info) as Arc<dyn tidb_dxf_scheduler::ServerInfoSource>,
-                backfiller:Arc::new({let scheduler=Arc::downgrade(&scheduler);move || {
-                    let scheduler=scheduler.upgrade().expect("DDL owns backfill task factories");
-                    Arc::new(KvTableIndexBackfiller::new(&scheduler.row_ids,&scheduler.session_pool,&scheduler.schema_ver)
-                        .with_start_mode(scheduler.start_mode).with_region_store(scheduler.region_store.get().cloned())
-                        .with_auto_ids(scheduler.auto_ids.get().cloned())) as Arc<dyn IndexBackfiller>
-                }}),
-            }
+                opener: opener.clone(),
+                timeout,
+                etcd: notifier.clone(),
+                server_info: Arc::clone(&server_info)
+                    as Arc<dyn tidb_dxf_scheduler::ServerInfoSource>,
+                backfiller: Arc::new({
+                    let scheduler = Arc::downgrade(&scheduler);
+                    move || {
+                        let scheduler = scheduler
+                            .upgrade()
+                            .expect("DDL owns backfill task factories");
+                        Arc::new(
+                            KvTableIndexBackfiller::new(
+                                &scheduler.row_ids,
+                                &scheduler.session_pool,
+                                &scheduler.schema_ver,
+                            )
+                            .with_start_mode(scheduler.start_mode)
+                            .with_region_store(scheduler.region_store.get().cloned())
+                            .with_auto_ids(scheduler.auto_ids.get().cloned()),
+                        ) as Arc<dyn IndexBackfiller>
+                    }
+                }),
+            },
         ));
         start_owner(owner.as_ref(), campaign_owner, start_mode)?;
         let clean_up_temp_dir_loop = init_ingest_env(&scheduler.session_pool);
@@ -1958,8 +2045,7 @@ where
             return;
         };
         if let Err(error) = etcd.put(ADDING_DDL_JOB_NOTIFY_KEY, b"0") {
-            tidb_ddl_logutil::ddl_logger()
-                .info("notify new DDL job failed", &[zap_error(error)]);
+            tidb_ddl_logutil::ddl_logger().info("notify new DDL job failed", &[zap_error(error)]);
         }
     }
 
@@ -1975,9 +2061,10 @@ where
         job_context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
         spec: tidb_ddl_jobsubmit::JobSpec,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        let twice = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockParallelSameDDLJobTwice")
-            .is_some_and(|val| val.bool())
-            .then(|| spec.clone());
+        let twice =
+            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/mockParallelSameDDLJobTwice")
+                .is_some_and(|val| val.bool())
+                .then(|| spec.clone());
         let mut submitted = self
             .submitter
             .delivery_job(spec)
@@ -1985,7 +2072,10 @@ where
         // Go: "The same job will be put to the DDL queue twice"; the second
         // job's result is the statement's.
         if let Some(spec) = twice {
-            submitted = self.submitter.delivery_job(spec).map_err(cluster_ddl_error)?;
+            submitted = self
+                .submitter
+                .delivery_job(spec)
+                .map_err(cluster_ddl_error)?;
         }
         self.notify_new_job_submitted();
         let mut report =
@@ -2030,7 +2120,10 @@ where
         let mut checks = 0;
         let mut notify = self.scheduler.ddl_job_done_ch_map.load(ddl_job_id);
         loop {
-            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/storeCloseInLoop", &mut ());
+            tidb_failpoint::inject_call(
+                "github.com/pingcap/tidb/pkg/ddl/storeCloseInLoop",
+                &mut (),
+            );
             match notify.as_ref() {
                 // A closed signal is read once; later rounds wait on the
                 // ticker alone.
@@ -2105,11 +2198,17 @@ where
             }
             // Go `historyJob == nil`: a job the system paused because a
             // storage node's disk is full answers its error.
-            match crate::real_tikv_ddl::add_index_reorg::latest_job(self.scheduler.session_pool.as_ref(), ddl_job_id) {
+            match crate::real_tikv_ddl::add_index_reorg::latest_job(
+                self.scheduler.session_pool.as_ref(),
+                ddl_job_id,
+            ) {
                 Ok(Some(current)) if current.is_paused_by_system_for_kv_disk_full() => {
                     tidb_ddl_logutil::ddl_logger().info(
                         "DDL job is auto-paused because a storage node disk is full",
-                        &[tidb_log::Field::new("jobID", tidb_log::Value::I64(ddl_job_id))],
+                        &[tidb_log::Field::new(
+                            "jobID",
+                            tidb_log::Value::I64(ddl_job_id),
+                        )],
                     );
                     if let Some(error) = current.error.as_ref() {
                         return Err(persisted_job_error(&error.read()));
@@ -2127,7 +2226,10 @@ where
                 Ok(_) => {}
                 Err(error) => tidb_ddl_logutil::ddl_logger().warn(
                     "get current DDL job failed, check again",
-                    &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                    &[tidb_log::Field::new(
+                        "error",
+                        tidb_log::Value::Str(error.to_string()),
+                    )],
                 ),
             }
         }
@@ -2153,8 +2255,8 @@ fn local_ddl_owner(owner_id: String, authority_id: u64) -> tidb_owner::MockManag
 
 #[cfg(test)]
 mod schema_sync_tests {
-    use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
     use super::*;
+    use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
 
     /// A pooled session on the test's store (Go `testkit.CreateSession` /
     /// `w.sessPool`), for Go's own statements on the DDL tables.
@@ -2214,7 +2316,11 @@ mod schema_sync_tests {
         job_id: i64,
         state: tidb_model::JobState,
     ) {
-        let rows = sql(opener, timeout, &format!("select job_meta from mysql.tidb_ddl_job where job_id = {job_id}"));
+        let rows = sql(
+            opener,
+            timeout,
+            &format!("select job_meta from mysql.tidb_ddl_job where job_id = {job_id}"),
+        );
         let mut job = tidb_model::Job::default();
         job.decode(rows[0][0].go_bytes()).unwrap();
         job.state = state;
@@ -2240,8 +2346,9 @@ mod schema_sync_tests {
         check_owner: &(dyn Fn() -> Result<(), String> + Sync),
         wait_retry: &dyn Fn(Duration) -> Result<(), String>,
     ) -> Result<PersistedDdlJobOutcome, crate::real_tikv_ddl::ClusterDdlError> {
-        let job_w = crate::real_tikv_ddl::get_job_by_id(backfiller, job_id)
-            .map_err(|error| crate::real_tikv_ddl::ClusterDdlError::NotCommitted(error.to_string()))?;
+        let job_w = crate::real_tikv_ddl::get_job_by_id(backfiller, job_id).map_err(|error| {
+            crate::real_tikv_ddl::ClusterDdlError::NotCommitted(error.to_string())
+        })?;
         // These worker tests stop the scheduler context at a held barrier
         // or a paused job to inspect the durable checkpoint. Go delivery
         // itself retains the worker and retries until its context ends.
@@ -2250,34 +2357,67 @@ mod schema_sync_tests {
             stopped: Mutex<Option<String>>,
         }
         impl DdlSchemaSync for StopAtBarrier<'_> {
-            fn owner_id(&self) -> &str { self.inner.owner_id() }
-            fn wait_version_synced(&self, id: i64, version: i64, check_assumed_server: bool) -> Result<(), String> {
-                let result = self.inner.wait_version_synced(id, version, check_assumed_server);
-                if let Err(error) = &result { *self.stopped.lock().unwrap() = Some(error.clone()); }
+            fn owner_id(&self) -> &str {
+                self.inner.owner_id()
+            }
+            fn wait_version_synced(
+                &self,
+                id: i64,
+                version: i64,
+                check_assumed_server: bool,
+            ) -> Result<(), String> {
+                let result = self
+                    .inner
+                    .wait_version_synced(id, version, check_assumed_server);
+                if let Err(error) = &result {
+                    *self.stopped.lock().unwrap() = Some(error.clone());
+                }
                 result
             }
-            fn clean_job_versions(&self, id: i64) -> Result<(), String> { self.inner.clean_job_versions(id) }
-            fn info_cache(&self) -> Option<Arc<InfoCache>> { self.inner.info_cache() }
+            fn clean_job_versions(&self, id: i64) -> Result<(), String> {
+                self.inner.clean_job_versions(id)
+            }
+            fn info_cache(&self) -> Option<Arc<InfoCache>> {
+                self.inner.info_cache()
+            }
         }
-        let sync = StopAtBarrier { inner: sync, stopped: Mutex::new(None) };
-        let paused = || crate::real_tikv_ddl::get_job_by_id(backfiller, job_id)
-            .is_ok_and(|job| job.job.as_ref().unwrap().read().is_paused());
+        let sync = StopAtBarrier {
+            inner: sync,
+            stopped: Mutex::new(None),
+        };
+        let paused = || {
+            crate::real_tikv_ddl::get_job_by_id(backfiller, job_id)
+                .is_ok_and(|job| job.job.as_ref().unwrap().read().is_paused())
+        };
         let check = || {
             check_owner()?;
-            if let Some(error) = sync.stopped.lock().unwrap().clone() { return Err(error); }
-            if paused() { return Err("worker test stopped at pause".to_owned()); }
+            if let Some(error) = sync.stopped.lock().unwrap().clone() {
+                return Err(error);
+            }
+            if paused() {
+                return Err("worker test stopped at pause".to_owned());
+            }
             Ok(())
         };
         let wait = |delay| {
             let result = wait_retry(delay);
             // Go's retry select returns when schCtx ends. The same
             // cancellation must remain visible to the subsequent refresh.
-            if let Err(error) = &result { *sync.stopped.lock().unwrap() = Some(error.clone()); }
+            if let Err(error) = &result {
+                *sync.stopped.lock().unwrap() = Some(error.clone());
+            }
             result
         };
         let result = crate::real_tikv_ddl::run_persisted_ddl_job(
-            Arc::clone(&opener), job_w, timeout, job_done, notifier, backfiller,
-            &sync, &check, &wait,
+            Arc::clone(&opener),
+            job_w,
+            timeout,
+            job_done,
+            notifier,
+            backfiller,
+            &sync,
+            &check,
+            &wait,
         );
         if result.is_err() && paused() {
             Ok(PersistedDdlJobOutcome::Paused)
@@ -2285,7 +2425,6 @@ mod schema_sync_tests {
             result
         }
     }
-
 
     /// Go `ddl.Start`: an upgrade needs a DDL-enabled node, which it makes
     /// the owner; otherwise only a DDL-enabled node campaigns.
@@ -2321,27 +2460,42 @@ mod schema_sync_tests {
 
     /// Go `GetAllDDLJobs` in the store-level worker harness.
     fn load_active_persisted_ddl_jobs<S: StoreClient>(
-        opener: Arc<RealOptimisticTransactionOpener<S>>, _timeout: Duration, min_job_id: i64,
+        opener: Arc<RealOptimisticTransactionOpener<S>>,
+        _timeout: Duration,
+        min_job_id: i64,
     ) -> Result<Vec<tidb_model::Job>, crate::real_tikv_ddl::ClusterDdlError> {
         let backfiller = test_backfiller(&opener);
         let pool = backfiller.session_pool().unwrap();
         crate::ddl_history::with_pool_session(pool.as_ref(), |se| {
-            crate::ddl_job_scheduler::get_jobs_by_sql(se, &format!("job_id >= {min_job_id} order by job_id"))
-                .map_err(|error| error.to_string())
-        }).map_err(crate::real_tikv_ddl::ClusterDdlError::NotCommitted)
+            crate::ddl_job_scheduler::get_jobs_by_sql(
+                se,
+                &format!("job_id >= {min_job_id} order by job_id"),
+            )
+            .map_err(|error| error.to_string())
+        })
+        .map_err(crate::real_tikv_ddl::ClusterDdlError::NotCommitted)
     }
 
     /// The backfiller the node builds, using real system-session SQL.
-    fn test_backfiller<S: StoreClient>(opener: &Arc<RealOptimisticTransactionOpener<S>>) -> KvTableIndexBackfiller {
+    fn test_backfiller<S: StoreClient>(
+        opener: &Arc<RealOptimisticTransactionOpener<S>>,
+    ) -> KvTableIndexBackfiller {
         let row_ids: Arc<dyn tidb_table::table_from_meta::TableAutoIds> =
             Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default());
         let pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool> =
             tidb_session::ddl_session_pool::NodeDdlSessionPool::for_store(
-                (**opener).clone(), Duration::from_secs(20), Arc::clone(&row_ids), true,
+                (**opener).clone(),
+                Duration::from_secs(20),
+                Arc::clone(&row_ids),
+                true,
                 Duration::from_millis(500), // Go testkit's schema lease.
-            ).unwrap();
+            )
+            .unwrap();
         let schema_ver = Arc::new(crate::SchemaVersionManager::new(Arc::new(
-            tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(opener), Duration::from_secs(20)),
+            tidb_store_driver_txn::meta_txn::MetaStore::new(
+                Arc::clone(opener),
+                Duration::from_secs(20),
+            ),
         )));
         KvTableIndexBackfiller::new(&row_ids, &pool, &schema_ver)
     }
@@ -2377,11 +2531,8 @@ mod schema_sync_tests {
                 assert_eq!(actual.message, "original diagnostic");
             }
         }
-        let unknown = TerrorError::synthesize(
-            TerrorClass::Ddl,
-            tidb_terror::CODE_UNKNOWN,
-            "plain failure",
-        );
+        let unknown =
+            TerrorError::synthesize(TerrorClass::Ddl, tidb_terror::CODE_UNKNOWN, "plain failure");
         let actual = persisted_job_error(&unknown);
         assert_eq!((actual.code, actual.state), (1105, *b"HY000"));
         assert_eq!(actual.message, "plain failure");
@@ -2418,12 +2569,12 @@ mod schema_sync_tests {
 
     fn worker_without_mdl(recover: bool, remove_mdl_table: bool) {
         use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
+        use tidb_kv::transaction::BufferMutation;
         use tidb_meta::{key, value};
         use tidb_model::{
             ActionType, CreateSchemaArgs, DBInfo, GoField, GoShared, HistoryInfo, Job, JobState,
             JobVersion, SchemaDiff, SchemaState,
         };
-        use tidb_kv::transaction::BufferMutation;
 
         struct Barrier(Mutex<Vec<(i64, i64)>>, AtomicBool);
         impl DdlSchemaSync for Barrier {
@@ -2476,9 +2627,13 @@ mod schema_sync_tests {
         let mut mutations = Vec::new();
         insert_job_row(&opener, timeout, &mut job, false, "601", "0", false);
         if remove_mdl_table {
-            let (schema, table) = catalog.table_info_by_name("mysql", "tidb_mdl_info").unwrap();
+            let (schema, table) = catalog
+                .table_info_by_name("mysql", "tidb_mdl_info")
+                .unwrap();
             let table = table.read();
-            mutations.push(BufferMutation::delete(key::table_kv_key(schema.read().id, table.id)).unwrap());
+            mutations.push(
+                BufferMutation::delete(key::table_kv_key(schema.read().id, table.id)).unwrap(),
+            );
         }
         if recover {
             // Another job published a newer diff; the newest reserved version
@@ -2508,11 +2663,12 @@ mod schema_sync_tests {
                 .unwrap(),
             );
         }
-                    tx.commit_mutations(
-                mutations,
-                &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0
-            )
-            .unwrap();
+        tx.commit_mutations(
+            mutations,
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout)
+                .0,
+        )
+        .unwrap();
         let barrier = Barrier(Mutex::new(Vec::new()), AtomicBool::new(true));
         struct FailedNotifier(Mutex<Vec<i64>>);
         impl SchemaVersionNotifier for FailedNotifier {
@@ -2554,10 +2710,16 @@ mod schema_sync_tests {
         if !remove_mdl_table {
             let backfiller = test_backfiller(&opener);
             let pool = backfiller.session_pool().unwrap().sess_pool().unwrap();
-            assert!(matches!(tidb_ddl_systable::Manager::get_mdl_ver(
-                &tidb_ddl_systable::SystemTableManager::new(pool), job.id,
-            ), Err(tidb_ddl_systable::SystemTableManagerError::NotFound)),
-                "disabled mode must never register an MDL row");
+            assert!(
+                matches!(
+                    tidb_ddl_systable::Manager::get_mdl_ver(
+                        &tidb_ddl_systable::SystemTableManager::new(pool),
+                        job.id,
+                    ),
+                    Err(tidb_ddl_systable::SystemTableManagerError::NotFound)
+                ),
+                "disabled mode must never register an MDL row"
+            );
         }
         barrier.1.store(false, Ordering::Relaxed);
         run(job.id).unwrap();
@@ -2581,8 +2743,8 @@ mod schema_sync_tests {
                 &mut TransactionMetaSnapshot::new(&mut tx, timeout),
                 &key::schema_version_kv_key(),
             )
-                .unwrap()
-                .unwrap();
+            .unwrap()
+            .unwrap();
             String::from_utf8(raw).unwrap().parse::<i64>().unwrap()
         };
         job.id = 602;
@@ -2600,7 +2762,8 @@ mod schema_sync_tests {
         insert_job_row(&opener, timeout, &mut job, false, "601", "0", false);
         tx.commit_mutations(
             mutations,
-            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0,
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout)
+                .0,
         )
         .unwrap();
         let before_waits = barrier.0.lock().unwrap().len();
@@ -2658,8 +2821,8 @@ mod schema_sync_tests {
             return;
         }
         tidb_vardef::set_enable_mdl(true);
-        use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
         use crate::real_tikv_ddl::ClusterDdlError;
+        use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
         use tidb_model::{
             ActionType, CreateSchemaArgs, DBInfo, GoField, GoShared, HistoryInfo, Job, JobState,
             JobVersion, SchemaState,
@@ -2733,9 +2896,11 @@ mod schema_sync_tests {
                 &|_| panic!("this job must not wait after an action error"),
             )
         };
-        let before = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
-            .unwrap()
-            .schema_meta_version();
+        let before = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(
+            &opener, timeout,
+        )
+        .unwrap()
+        .schema_meta_version();
         let checks = std::sync::atomic::AtomicUsize::new(0);
         let lost_before_commit = || {
             if checks.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -2746,9 +2911,11 @@ mod schema_sync_tests {
         };
         assert!(run(500, None, &lost_before_commit).is_err());
         assert_eq!(
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
-                .unwrap()
-                .schema_meta_version(),
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(
+                &opener, timeout
+            )
+            .unwrap()
+            .schema_meta_version(),
             before
         );
         assert_eq!(
@@ -2869,9 +3036,11 @@ mod schema_sync_tests {
         );
         assert_eq!(barrier.waits.lock().unwrap().len(), wait_count);
         assert_eq!(
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
-                .unwrap()
-                .schema_meta_version(),
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(
+                &opener, timeout
+            )
+            .unwrap()
+            .schema_meta_version(),
             before + 5
         );
 
@@ -2930,8 +3099,10 @@ mod schema_sync_tests {
         assert!(load_history_persisted_ddl_job(opener.clone(), 504, timeout)
             .unwrap()
             .is_none());
-        let catalog =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
+        let catalog = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(
+            &opener, timeout,
+        )
+        .unwrap();
         assert_eq!(catalog.schema_meta_version(), before + 5);
         assert!(!catalog
             .stored_schemas()
@@ -3002,21 +3173,26 @@ mod schema_sync_tests {
             tidb_errno::errcode::ErrCancelledDDLJob as isize
         );
         assert!(
-            !tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
-                .unwrap()
-                .stored_schemas()
-                .iter()
-                .any(|db| db.read().id == 601)
+            !tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(
+                &opener, timeout
+            )
+            .unwrap()
+            .stored_schemas()
+            .iter()
+            .any(|db| db.read().id == 601)
         );
 
         // The stored GLOBAL value the worker's `loadGlobalVars` reads, written
         // by a statement on a pool session.
         let limit_pool: Arc<dyn tidb_ddl_build::session_pool::DdlSessionPool> =
             tidb_session::ddl_session_pool::NodeDdlSessionPool::for_store(
-                (*opener).clone(), Duration::from_secs(20),
-                Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()), true,
+                (*opener).clone(),
+                Duration::from_secs(20),
+                Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
+                true,
                 Duration::from_millis(500),
-            ).unwrap();
+            )
+            .unwrap();
         let set_limit = |limit: i64| {
             let limit = limit.to_string();
             // The helper pool's domain answers Go's 8027 when its schema
@@ -3207,27 +3383,31 @@ mod schema_sync_tests {
                 tidb_meta::value::serialize_table_info(&table).unwrap(),
             )
             .unwrap()],
-            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0,
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout)
+                .0,
         )
         .unwrap();
         {
             use tidb_ddl_build::session_pool::DdlSessionPool;
             test_backfiller(&opener)
                 .session_pool
-                .exec_restricted_sql("insert into `pause_database`.`pause_during_validation` values (0)")
+                .exec_restricted_sql(
+                    "insert into `pause_database`.`pause_during_validation` values (0)",
+                )
                 .unwrap();
         }
         table.constraints = vec![constraint.clone()].into();
         let tx = opener.begin().unwrap();
-                    tx.commit_mutations(
-                vec![tidb_kv::transaction::BufferMutation::set(
-                    tidb_meta::key::table_kv_key(505, 701),
-                    tidb_meta::value::serialize_table_info(&table).unwrap(),
-                )
-                .unwrap()],
-                &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0
+        tx.commit_mutations(
+            vec![tidb_kv::transaction::BufferMutation::set(
+                tidb_meta::key::table_kv_key(505, 701),
+                tidb_meta::value::serialize_table_info(&table).unwrap(),
             )
-            .unwrap();
+            .unwrap()],
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout)
+                .0,
+        )
+        .unwrap();
         let mut check_job = Job::default();
         check_job.id = 700;
         check_job.schema_id = 505;
@@ -3253,8 +3433,10 @@ mod schema_sync_tests {
                 }
             }
         };
-        let pause_during_step =
-            tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", pause_once);
+        let pause_during_step = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep",
+            pause_once,
+        );
         // Go validates before `updateVersionAndTableInfo`: the refused step
         // generates no schema version.
         let raw_schema_version = || {
@@ -3335,15 +3517,16 @@ mod schema_sync_tests {
         // must produce exactly the same worker outcome and SQL history error.
         set_limit(5);
         let tx = opener.begin().unwrap();
-                    tx.commit_mutations(
-                vec![tidb_kv::transaction::BufferMutation::set(
-                    tidb_meta::key::table_kv_key(505, 701),
-                    tidb_meta::value::serialize_table_info(&table).unwrap(),
-                )
-                .unwrap()],
-                &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0,
+        tx.commit_mutations(
+            vec![tidb_kv::transaction::BufferMutation::set(
+                tidb_meta::key::table_kv_key(505, 701),
+                tidb_meta::value::serialize_table_info(&table).unwrap(),
             )
-            .unwrap();
+            .unwrap()],
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout)
+                .0,
+        )
+        .unwrap();
         check_job.id = 704;
         seed(&mut check_job);
         barrier.fail.store(true, Ordering::Relaxed);
@@ -3393,21 +3576,24 @@ mod schema_sync_tests {
             .get();
         set_limit(0);
         let tx = opener.begin().unwrap();
-                    tx.commit_mutations(
-                vec![tidb_kv::transaction::BufferMutation::set(
-                    tidb_meta::key::table_kv_key(505, 701),
-                    tidb_meta::value::serialize_table_info(&table).unwrap(),
-                )
-                .unwrap()],
-                &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0,
+        tx.commit_mutations(
+            vec![tidb_kv::transaction::BufferMutation::set(
+                tidb_meta::key::table_kv_key(505, 701),
+                tidb_meta::value::serialize_table_info(&table).unwrap(),
             )
-            .unwrap();
+            .unwrap()],
+            &tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout)
+                .0,
+        )
+        .unwrap();
         check_job.id = 702;
         seed(&mut check_job);
         let before_panic_version =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout)
-                .unwrap()
-                .schema_meta_version();
+            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(
+                &opener, timeout,
+            )
+            .unwrap()
+            .schema_meta_version();
         let panicking = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep",
             |_: &mut dyn std::any::Any| panic!("DDL step panic"),
@@ -3456,8 +3642,10 @@ mod schema_sync_tests {
         assert_eq!(error.class(), tidb_terror::TerrorClass::Ddl);
         assert_eq!(error.code(), tidb_terror::CODE_UNKNOWN);
         drop(panicking);
-        let after =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
+        let after = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(
+            &opener, timeout,
+        )
+        .unwrap();
         // Nothing was published: a version the panicking steps generated (in
         // its own transaction, Go `setSchemaVersion`) carries no diff.
         {
@@ -3465,10 +3653,19 @@ mod schema_sync_tests {
             use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
             let mut tx = opener.begin().unwrap();
             let mut snapshot = TransactionMetaSnapshot::new(&mut tx, timeout);
-            let raw = snapshot.get(&tidb_meta::key::schema_version_kv_key()).unwrap().unwrap();
+            let raw = snapshot
+                .get(&tidb_meta::key::schema_version_kv_key())
+                .unwrap()
+                .unwrap();
             let raw = String::from_utf8(raw).unwrap().parse::<i64>().unwrap();
             for version in before_panic_version + 1..=raw {
-                assert!(snapshot.get(&tidb_meta::key::schema_diff_kv_key(version)).unwrap().is_none(), "{version}");
+                assert!(
+                    snapshot
+                        .get(&tidb_meta::key::schema_diff_kv_key(version))
+                        .unwrap()
+                        .is_none(),
+                    "{version}"
+                );
             }
         }
         let stored_table = after
@@ -3498,8 +3695,10 @@ mod schema_sync_tests {
                 panic!("DDL step panic");
             }
         };
-        let pause_then_panic =
-            tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep", pause_then_panic);
+        let pause_then_panic = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/onRunOneJobStep",
+            pause_then_panic,
+        );
         assert_eq!(
             run_persisted_ddl_job(
                 opener.clone(),
@@ -3561,8 +3760,10 @@ mod schema_sync_tests {
             history.error.as_ref().unwrap().read().code().value(),
             tidb_errno::errcode::ErrCancelledDDLJob as isize
         );
-        let after =
-            tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(&opener, timeout).unwrap();
+        let after = tidb_infoschema_issyncer::real_tikv_catalog::load_catalog_from_cluster(
+            &opener, timeout,
+        )
+        .unwrap();
         let stored_table = after
             .stored_schemas()
             .iter()
@@ -3593,8 +3794,8 @@ mod schema_sync_tests {
             return;
         }
         tidb_vardef::set_enable_mdl(true);
-        use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
         use crate::real_tikv_ddl::{load_history_persisted_ddl_job, JobDoneCh};
+        use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
         use tidb_model::{
             ActionType, CreateSchemaArgs, DBInfo, GoField, GoShared, HistoryInfo, Job, JobState,
             JobVersion,
@@ -3653,7 +3854,12 @@ mod schema_sync_tests {
                 tidb_unistore::mock::StorePdClient,
             >,
         >| {
-            sql(opener, timeout, "select count(*) from mysql.tidb_ddl_reorg where job_id = 700")[0][0].get_int64()
+            sql(
+                opener,
+                timeout,
+                "select count(*) from mysql.tidb_ddl_reorg where job_id = 700",
+            )[0][0]
+                .get_int64()
         };
         assert_eq!(reorg_rows(&opener), 1);
 
@@ -3750,8 +3956,10 @@ where
 {
     fn reload_catalog(&self) -> Result<(), String> {
         // Go `Syncer.Reload`'s `ErrorMockReloadFailed`, before its lock.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed")
-            .is_some_and(|val| val.bool())
+        if tidb_failpoint::eval(
+            "github.com/pingcap/tidb/pkg/infoschema/issyncer/ErrorMockReloadFailed",
+        )
+        .is_some_and(|val| val.bool())
         {
             return Err("mock reload failed".to_owned());
         }
@@ -3805,8 +4013,10 @@ where
         let Some(syncer) = self.schema_version_syncer.as_ref() else {
             return Ok(());
         };
-        let (context, _cancel) =
-            tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout);
+        let (context, _cancel) = tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            self.timeout,
+        );
         // Go `updateGlobalVersionAndWaitSynced`: `OwnerUpdateGlobalVersion`
         // before the wait. With etcd that write is the notifier's
         // (`notify_schema_version`); the in-memory syncer announces to this
@@ -3835,14 +4045,22 @@ where
         let Some(etcd) = self.notifier.as_ref() else {
             return Ok(());
         };
-        etcd.delete_prefix(format!("{}/{ddl_job_id}/", tidb_ddl_util::DDL_ALL_SCHEMA_VERSIONS_BY_JOB).as_bytes())
-            .map_err(|error| error.to_string())
+        etcd.delete_prefix(
+            format!(
+                "{}/{ddl_job_id}/",
+                tidb_ddl_util::DDL_ALL_SCHEMA_VERSIONS_BY_JOB
+            )
+            .as_bytes(),
+        )
+        .map_err(|error| error.to_string())
     }
 }
 
 /// A stoppable worker's handle, taken once by whoever stops it first.
 fn take_slot<T>(slot: &Mutex<Option<T>>) -> Option<T> {
-    slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+    slot.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
 }
 
 impl<S> ClusterDdl for RealClusterDdl<S>
@@ -3857,7 +4075,10 @@ where
     /// A second call finds every worker already taken.
     fn stop(&self) {
         self.server_state_cancel.cancel();
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterDDLCloseCancel", &mut ());
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/ddl/afterDDLCloseCancel",
+            &mut (),
+        );
         let _ = self.min_job_id_stop.send(());
         if let Some(worker) = take_slot(&self.min_job_id_worker) {
             let _ = worker.join();
@@ -4178,7 +4399,13 @@ where
         shadow: tidb_model::TableInfo,
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
-        executor::create_materialized_view_shadow_table(self, schema_id, schema_name, shadow, context)
+        executor::create_materialized_view_shadow_table(
+            self,
+            schema_id,
+            schema_name,
+            shadow,
+            context,
+        )
     }
 
     fn drop_materialized_view_shadow_table(
@@ -4199,7 +4426,12 @@ where
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, SqlQueryError> {
         executor::refresh_materialized_view_complete_out_of_place_cutover(
-            self, schema_id, schema_name, view_name, args, context,
+            self,
+            schema_id,
+            schema_name,
+            view_name,
+            args,
+            context,
         )
     }
 
@@ -4350,7 +4582,11 @@ fn synced_job_warnings(job: &tidb_model::Job) -> Vec<tidb_context::SqlWarn> {
                     tidb_context::WarnErr::Message(format!(
                         "database {} is already in the {} state",
                         database.name.original(),
-                        if database.read_only { "read-only" } else { "read-write" }
+                        if database.read_only {
+                            "read-only"
+                        } else {
+                            "read-write"
+                        }
                     )),
                 ));
             }
@@ -4645,12 +4881,18 @@ impl KvTableIndexBackfiller {
         self
     }
 
-    fn with_region_store(mut self, store: Option<Arc<dyn tidb_kv::region_map::RegionStore>>) -> Self {
+    fn with_region_store(
+        mut self,
+        store: Option<Arc<dyn tidb_kv::region_map::RegionStore>>,
+    ) -> Self {
         self.region_store = store;
         self
     }
 
-    fn with_auto_ids(mut self, auto_ids: Option<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>) -> Self {
+    fn with_auto_ids(
+        mut self,
+        auto_ids: Option<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>,
+    ) -> Self {
         self.auto_ids = auto_ids;
         self
     }
@@ -4666,7 +4908,10 @@ pub fn new_index_backfiller(
     region_store: Option<Arc<dyn tidb_kv::region_map::RegionStore>>,
     schema_ver: &Arc<crate::SchemaVersionManager>,
 ) -> Arc<dyn IndexBackfiller + Send> {
-    Arc::new(KvTableIndexBackfiller::new(row_ids, session_pool, schema_ver).with_region_store(region_store))
+    Arc::new(
+        KvTableIndexBackfiller::new(row_ids, session_pool, schema_ver)
+            .with_region_store(region_store),
+    )
 }
 
 impl IndexBackfiller for KvTableIndexBackfiller {
@@ -4775,7 +5020,9 @@ impl IndexBackfiller for KvTableIndexBackfiller {
             let ids = DdlTransactionAutoIds {
                 storage: storage.clone(),
             };
-            let mut table = cluster_table(&reorg.table, &AutoIdSource::In {
+            let mut table = cluster_table(
+                &reorg.table,
+                &AutoIdSource::In {
                     db_id: reorg.schema_id,
                     ids: &ids,
                 },
@@ -4816,18 +5063,25 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                 check.check_value_range,
             ) {
                 Ok(()) => Ok(AddIndexReorgAnswer::Checked(None)),
-                Err((true, error)) => Ok(AddIndexReorgAnswer::Checked(Some(LockSqlError::from(error)))),
+                Err((true, error)) => Ok(AddIndexReorgAnswer::Checked(Some(LockSqlError::from(
+                    error,
+                )))),
                 Err((false, error)) => Err(LockSqlError::from(error)),
             };
         }
         let mut table = reorg_table(reorg)?;
-        let ingest=matches!(&work,AddIndexReorgWork::Ingest{..});
+        let ingest = matches!(&work, AddIndexReorgWork::Ingest { .. });
         match work {
             AddIndexReorgWork::CheckColumn(_) | AddIndexReorgWork::PartitionCopy { .. } => {
                 unreachable!("answered above")
             }
             // Go `updateColumnWorker.BackfillData`.
-            AddIndexReorgWork::UpdateColumn { start, end, batch_size, .. } => {
+            AddIndexReorgWork::UpdateColumn {
+                start,
+                end,
+                batch_size,
+                ..
+            } => {
                 let spec = reorg.column.as_ref().ok_or_else(|| {
                     exchange_validation_internal("a column rewrite names no column".to_owned())
                 })?;
@@ -4876,13 +5130,27 @@ impl IndexBackfiller for KvTableIndexBackfiller {
                 start,
                 end,
                 batch_size,
-            } | AddIndexReorgWork::Ingest { physical_id,start,end,batch_size } => {
+            }
+            | AddIndexReorgWork::Ingest {
+                physical_id,
+                start,
+                end,
+                batch_size,
+            } => {
                 let decode = RowDecodeContext::for_write(context);
                 // Go `tableScanWorker.scanRecords`: the ingest scan reads the
                 // rows; the ingest workers encode them (`writeChunk`).
                 if ingest {
-                    return tidb_ddl_build::table_backfill::fetch_ingest_rows(&mut table,&mut storage.clone(),start,end,batch_size,&decode)
-                        .map(AddIndexReorgAnswer::Ingest).map_err(backfill_failure);
+                    return tidb_ddl_build::table_backfill::fetch_ingest_rows(
+                        &mut table,
+                        &mut storage.clone(),
+                        start,
+                        end,
+                        batch_size,
+                        &decode,
+                    )
+                    .map(AddIndexReorgAnswer::Ingest)
+                    .map_err(backfill_failure);
                 }
                 add_partial_index_conditions(&mut table, reorg, context)?;
                 let mut combined: Option<tidb_ddl_build::backfilling::ReorgBatch> = None;
@@ -4975,8 +5243,11 @@ impl IndexBackfiller for KvTableIndexBackfiller {
         _snapshot: Arc<dyn ClusterSnapshot>,
         _buffer: &MutationBuffer,
     ) -> Result<(), LockSqlError> {
-        crate::cluster_ddl::foreign_key::check_foreign_key_constrain(self.session_pool.as_ref(), plan)
-            .map_err(LockSqlError::from)
+        crate::cluster_ddl::foreign_key::check_foreign_key_constrain(
+            self.session_pool.as_ref(),
+            plan,
+        )
+        .map_err(LockSqlError::from)
     }
     fn stage_cache_table_check(
         &self,
@@ -5036,7 +5307,6 @@ fn backfill_failure(error: tidb_table::tables::KvTableError) -> LockSqlError {
     LockSqlError::from(error)
 }
 
-
 /// The table an ADD INDEX backfill writes through: the indexes being added
 /// as public ones and, outside a column rewrite, a MODIFY COLUMN's changing
 /// columns as ordinary ones.
@@ -5057,8 +5327,7 @@ fn reorg_table(
     if reorg.column.is_none() {
         for column in info.columns.iter_deref() {
             let mut column = column.write();
-            if column.change_state_info.is_some()
-                && column.state != tidb_model::SchemaState::PUBLIC
+            if column.change_state_info.is_some() && column.state != tidb_model::SchemaState::PUBLIC
             {
                 column.state = tidb_model::SchemaState::PUBLIC;
             }
@@ -5144,7 +5413,9 @@ mod reorg_context_tests {
     /// held Go's `reorgTableMutateContext` (Go `newReorgSessCtx`) over the
     /// job's SQL mode and time zone. Go's reorganization reads the current time
     /// in the job's zone, as a NULL bound for a `TIMESTAMP NOT NULL` column does.
-    fn reorg_statement_context(vars: &tidb_ddl_build::session_pool::ReorgSessionVars) -> tidb_sessionctx::StmtContext {
+    fn reorg_statement_context(
+        vars: &tidb_ddl_build::session_pool::ReorgSessionVars,
+    ) -> tidb_sessionctx::StmtContext {
         tidb_ddl_build::table_info_build::default_ddl_statement_context()
             .with_ddl_sql_mode(vars.sql_mode)
             .with_lazy_clock(None, vars.time_zone.clone())
@@ -5222,7 +5493,11 @@ mod reorg_context_tests {
                 };
                 let statement = reorg_statement_context(&vars);
                 let table = reorg_table_mutate_context(&vars);
-                assert_eq!(fingerprint(&table), fingerprint(&statement), "{mode} {zone:?}");
+                assert_eq!(
+                    fingerprint(&table),
+                    fingerprint(&statement),
+                    "{mode} {zone:?}"
+                );
                 assert_eq!(
                     fingerprint(&*MutateContext::for_reorg(&table)),
                     fingerprint(&*MutateContext::for_reorg(&statement)),
@@ -5253,7 +5528,9 @@ mod classic_compatibility_tests {
             _ctx: &tidb_gocontext::Context,
             _source_type: &str,
             _retryable: bool,
-            f: &mut dyn FnMut(&mut dyn tidb_meta::transaction::MetaTransaction) -> tidb_meta::Result<()>,
+            f: &mut dyn FnMut(
+                &mut dyn tidb_meta::transaction::MetaTransaction,
+            ) -> tidb_meta::Result<()>,
         ) -> Result<(), String> {
             let mut data = self.data.lock().unwrap();
             let mut txn = data.clone();
@@ -5269,7 +5546,9 @@ mod classic_compatibility_tests {
     impl MockStore {
         fn legacy_disabled(&self) -> bool {
             let mut txn = self.data.lock().unwrap().clone();
-            tidb_meta::transaction::Mutator::new(&mut txn).get_legacy_ecdsa_session_token_disabled().unwrap()
+            tidb_meta::transaction::Mutator::new(&mut txn)
+                .get_legacy_ecdsa_session_token_disabled()
+                .unwrap()
         }
     }
 
@@ -5279,7 +5558,8 @@ mod classic_compatibility_tests {
         tidb_vardef::set_legacy_ecdsa_session_token_disabled(tidb_config_kerneltype::is_next_gen());
     }
 
-    const MOCK_GET_ALL_SERVER_INFO: &str = "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo";
+    const MOCK_GET_ALL_SERVER_INFO: &str =
+        "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo";
 
     fn mock_get_all_server_info(versions: &[&str]) {
         let infos: serde_json::Map<String, serde_json::Value> = versions
@@ -5288,7 +5568,10 @@ mod classic_compatibility_tests {
             .map(|(i, version)| {
                 let mut info = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
                 info.static_info.version_info.version = (*version).to_owned();
-                (format!("node{i}"), serde_json::from_slice(&info.marshal().unwrap()).unwrap())
+                (
+                    format!("node{i}"),
+                    serde_json::from_slice(&info.marshal().unwrap()).unwrap(),
+                )
             })
             .collect();
         let json = serde_json::Value::Object(infos).to_string();
@@ -5296,7 +5579,10 @@ mod classic_compatibility_tests {
     }
 
     fn syncer() -> Arc<tidb_domain_serverinfo::serverinfo_syncer::Syncer> {
-        Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(Default::default(), None))
+        Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(
+            Default::default(),
+            None,
+        ))
     }
 
     /// Go `TestDetectAndUpdateClassicCompatibility`.
@@ -5312,7 +5598,9 @@ mod classic_compatibility_tests {
 
         // in ut
         reset();
-        assert!(detect_and_update_classic_compatibility(false, &server_info, store.clone()).is_none());
+        assert!(
+            detect_and_update_classic_compatibility(false, &server_info, store.clone()).is_none()
+        );
         assert_eq!(tidb_model::get_job_ver_in_use(), tidb_model::JobVersion::V2);
         assert!(tidb_model::index::get_global_index_v_1_supported());
 
@@ -5336,7 +5624,8 @@ mod classic_compatibility_tests {
 
         // v1 first, later all support v2 and global index v1
         reset();
-        let interval = DETECT_CLASSIC_COMPATIBILITY_INTERVAL.swap(1_000_000, std::sync::atomic::Ordering::SeqCst);
+        let interval = DETECT_CLASSIC_COMPATIBILITY_INTERVAL
+            .swap(1_000_000, std::sync::atomic::Ordering::SeqCst);
         // unknown version
         mock_get_all_server_info(&["unknown"]);
         let iterate_cnt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -5368,17 +5657,29 @@ mod classic_compatibility_tests {
                         4 => {
                             assert!(!v2 && !global);
                             // upgrade case
-                            mock_get_all_server_info(&["8.0.11-TiDB-v8.3.0", "8.0.11-TiDB-v8.3.0", "8.0.11-TiDB-v8.4.0"]);
+                            mock_get_all_server_info(&[
+                                "8.0.11-TiDB-v8.3.0",
+                                "8.0.11-TiDB-v8.3.0",
+                                "8.0.11-TiDB-v8.4.0",
+                            ]);
                         }
                         5 => {
                             assert!(!v2 && !global);
                             // all support job v2 but not global index v1
-                            mock_get_all_server_info(&["8.0.11-TiDB-v8.4.0", "8.0.11-TiDB-v8.4.0", "8.0.11-TiDB-v8.4.0"]);
+                            mock_get_all_server_info(&[
+                                "8.0.11-TiDB-v8.4.0",
+                                "8.0.11-TiDB-v8.4.0",
+                                "8.0.11-TiDB-v8.4.0",
+                            ]);
                         }
                         6 => {
                             assert!(v2 && !global);
                             // upgrade to version supporting global index v1
-                            mock_get_all_server_info(&["8.0.11-TiDB-v8.5.6", "8.0.11-TiDB-v8.5.6", "8.0.11-TiDB-v8.5.6"]);
+                            mock_get_all_server_info(&[
+                                "8.0.11-TiDB-v8.5.6",
+                                "8.0.11-TiDB-v8.5.6",
+                                "8.0.11-TiDB-v8.5.6",
+                            ]);
                         }
                         7 if tidb_config_kerneltype::is_classic() => {
                             assert!(v2 && global && !legacy_disabled);
@@ -5389,12 +5690,20 @@ mod classic_compatibility_tests {
                 }
             },
         );
-        let (_stop, worker) = detect_and_update_classic_compatibility(true, &server_info, store.clone())
-            .expect("the detector keeps polling");
+        let (_stop, worker) =
+            detect_and_update_classic_compatibility(true, &server_info, store.clone())
+                .expect("the detector keeps polling");
         worker.join().unwrap();
         DETECT_CLASSIC_COMPATIBILITY_INTERVAL.store(interval, std::sync::atomic::Ordering::SeqCst);
-        let expected = if tidb_config_kerneltype::is_classic() { 8 } else { 7 };
-        assert_eq!(iterate_cnt.load(std::sync::atomic::Ordering::SeqCst), expected);
+        let expected = if tidb_config_kerneltype::is_classic() {
+            8
+        } else {
+            7
+        };
+        assert_eq!(
+            iterate_cnt.load(std::sync::atomic::Ordering::SeqCst),
+            expected
+        );
 
         if tidb_config_kerneltype::is_classic() {
             // legacy ECDSA upgrade gate
@@ -5402,16 +5711,32 @@ mod classic_compatibility_tests {
                 ("empty registry", &[][..], false),
                 ("unknown version", &["unknown"][..], false),
                 ("invalid version", &["8.0.11-TiDB-invalid"][..], false),
-                ("mixed versions", &["8.0.11-TiDB-v8.5.8", "8.0.11-TiDB-v8.5.9"][..], false),
+                (
+                    "mixed versions",
+                    &["8.0.11-TiDB-v8.5.8", "8.0.11-TiDB-v8.5.9"][..],
+                    false,
+                ),
                 ("prerelease", &["8.0.11-TiDB-v8.5.9-alpha"][..], true),
-                ("minimum version", &["8.0.11-TiDB-v8.5.9", "8.0.11-TiDB-v8.5.9"][..], true),
-                ("newer versions", &["8.0.11-TiDB-v8.5.9", "8.0.11-TiDB-v9.0.0-alpha"][..], true),
+                (
+                    "minimum version",
+                    &["8.0.11-TiDB-v8.5.9", "8.0.11-TiDB-v8.5.9"][..],
+                    true,
+                ),
+                (
+                    "newer versions",
+                    &["8.0.11-TiDB-v8.5.9", "8.0.11-TiDB-v9.0.0-alpha"][..],
+                    true,
+                ),
             ] {
                 reset();
                 let store = MockStore::default();
                 mock_get_all_server_info(versions);
                 detect_and_update_classic_compatibility_once(&server_info, &store).unwrap();
-                assert_eq!(tidb_vardef::is_legacy_ecdsa_session_token_disabled(), disabled, "{name}");
+                assert_eq!(
+                    tidb_vardef::is_legacy_ecdsa_session_token_disabled(),
+                    disabled,
+                    "{name}"
+                );
                 assert_eq!(store.legacy_disabled(), disabled, "{name}");
             }
 
@@ -5419,11 +5744,16 @@ mod classic_compatibility_tests {
             reset();
             let store = MockStore::default();
             mock_get_all_server_info(&["8.0.11-TiDB-v8.5.9"]);
-            store.commit_error.store(true, std::sync::atomic::Ordering::SeqCst);
-            let error = detect_and_update_classic_compatibility_once(&server_info, &store).unwrap_err();
+            store
+                .commit_error
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let error =
+                detect_and_update_classic_compatibility_once(&server_info, &store).unwrap_err();
             assert!(error.contains("mock commit error"), "{error}");
             assert!(!tidb_vardef::is_legacy_ecdsa_session_token_disabled());
-            store.commit_error.store(false, std::sync::atomic::Ordering::SeqCst);
+            store
+                .commit_error
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             detect_and_update_classic_compatibility_once(&server_info, &store).unwrap();
             assert!(tidb_vardef::is_legacy_ecdsa_session_token_disabled());
             // A restarted node must observe the persisted switch, even with

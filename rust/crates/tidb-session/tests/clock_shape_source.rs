@@ -27,5 +27,8 @@ fn clock_shape_contracts() {
     );
 
     // NOW() is a full datetime.
-    assert_eq!(rows(&mut session, "select char_length(now()) = 19"), "Int(1)");
+    assert_eq!(
+        rows(&mut session, "select char_length(now()) = 19"),
+        "Int(1)"
+    );
 }
