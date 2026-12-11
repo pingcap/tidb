@@ -1,50 +1,17 @@
 //! Go `pkg/util/etcd/etcd_test.go` and `zzprobe/o15_etcd/TestNamespaceOperations`.
-//! The worker boundary records physical keys; callers observe logical keys.
+//! The server records physical keys; callers observe logical keys.
 
+use std::sync::mpsc;
+
+use super::mock_server::MockEtcd;
+use super::tests::test_io;
 use super::*;
-
-fn client_with_worker(
-    work: impl FnOnce(mpsc::Receiver<EtcdCommand>) + Send + 'static,
-) -> EtcdClient {
-    let (commands, receiver) = mpsc::channel();
-    let (shutdown, _) = watch::channel(false);
-    EtcdClient {
-        namespace: Vec::new(),
-        shared: Arc::new(EtcdClientShared {
-            endpoints: Vec::new(),
-            timeout: Duration::from_secs(2),
-            security: Arc::new(ClusterSecurity::plaintext()),
-            commands,
-            shutdown,
-            worker: Mutex::new(Some(std::thread::spawn(move || work(receiver)))),
-        }),
-    }
-}
 
 /// Go `TestSetEtcdCliByNamespace`: the unprefixed client sees prefix + key.
 #[test]
 fn test_set_etcd_cli_by_namespace() {
-    let raw = client_with_worker(|commands| {
-        let mut values = HashMap::new();
-        while let Ok(command) = commands.recv() {
-            match command {
-                EtcdCommand::Put {
-                    key, value, reply, ..
-                } => {
-                    values.insert(key, value);
-                    reply.send(Ok(())).unwrap();
-                }
-                EtcdCommand::Get { key, reply, .. } => {
-                    reply.send(Ok(values.get(&key).cloned())).unwrap();
-                }
-                EtcdCommand::Close { reply } => {
-                    let _ = reply.send(());
-                    return;
-                }
-                _ => panic!("unexpected operation"),
-            }
-        }
-    });
+    let server = MockEtcd::start();
+    let raw = EtcdClient::connect([server.endpoint()], Duration::from_secs(2), test_io()).unwrap();
     let mut scoped = raw.clone();
     scoped.set_etcd_cli_by_namespace("testNamespace/");
     scoped.put(b"testkey", b"test").unwrap();
@@ -66,163 +33,11 @@ fn test_set_etcd_cli_by_namespace() {
     assert_eq!(original_scoped.get(b"/b").unwrap(), None);
 }
 
-/// Go `TestNamespaceOperations` capture: the namespace wraps comparisons,
-/// writes, range/delete operations and returned keys without changing leases.
+/// Go `TestNamespaceOperations` over the in-process server.
 #[test]
 fn test_namespace_operations() {
-    let raw = client_with_worker(|commands| {
-        let physical = b"/keyspaces/tidb/42/a";
-        let entry = || EtcdKeyValue {
-            key: physical.to_vec(),
-            value: b"v2".to_vec(),
-            create_revision: 2,
-            mod_revision: 3,
-            lease: 7,
-        };
-        while let Ok(command) = commands.recv() {
-            match command {
-                EtcdCommand::Put { key, reply, .. } => {
-                    assert_eq!(key, physical);
-                    reply.send(Ok(())).unwrap();
-                }
-                EtcdCommand::PutWithLease {
-                    key, lease, reply, ..
-                } => {
-                    assert_eq!(key, physical);
-                    assert_eq!(lease, 7);
-                    reply.send(Ok(())).unwrap();
-                }
-                EtcdCommand::Get { key, reply, .. } => {
-                    assert_eq!(key, physical);
-                    reply.send(Ok(Some(b"v2".to_vec()))).unwrap();
-                }
-                EtcdCommand::GetPrefix { prefix, reply } => {
-                    assert_eq!(prefix, b"/keyspaces/tidb/42/");
-                    reply
-                        .send(Ok(vec![(physical.to_vec(), b"v2".to_vec())]))
-                        .unwrap();
-                }
-                EtcdCommand::GetPrefixMetadata { prefix, reply } => {
-                    assert_eq!(prefix, b"/keyspaces/tidb/42/");
-                    reply.send(Ok((vec![entry()], 3))).unwrap();
-                }
-                EtcdCommand::Scan { from, to, limit, reply } => {
-                    assert_eq!(from, b"/keyspaces/tidb/42/");
-                    assert_eq!(to, b"/keyspaces/tidb/420");
-                    assert_eq!(limit, 2);
-                    reply.send(Ok((vec![(physical.to_vec(), b"v2".to_vec())], true))).unwrap();
-                }
-                EtcdCommand::CreateWithLease {
-                    key, lease, reply, ..
-                } => {
-                    assert_eq!(key, physical);
-                    assert_eq!(lease, 7);
-                    reply.send(Ok(true)).unwrap();
-                }
-                EtcdCommand::CreateOrGetWithLease {
-                    key, lease, reply, ..
-                } => {
-                    assert_eq!(key, physical);
-                    assert_eq!(lease, 7);
-                    reply
-                        .send(Ok(EtcdCreateOrGet {
-                            created: false,
-                            existing: Some(entry()),
-                        }))
-                        .unwrap();
-                }
-                EtcdCommand::Create { key, reply, .. }
-                | EtcdCommand::CompareValueAndPut { key, reply, .. }
-                | EtcdCommand::CompareAndPut { key, reply, .. }
-                | EtcdCommand::DeleteIfModRevision { key, reply, .. } => {
-                    assert_eq!(key, physical);
-                    reply.send(Ok(true)).unwrap();
-                }
-                EtcdCommand::CompareAndPutWithLease {
-                    key, lease, reply, ..
-                } => {
-                    assert_eq!(key, physical);
-                    assert_eq!(lease, 7);
-                    reply.send(Ok(true)).unwrap();
-                }
-                EtcdCommand::DeleteKeysAndPutWithLease {
-                    key,
-                    delete_keys,
-                    lease,
-                    reply,
-                    ..
-                } => {
-                    assert_eq!(key, physical);
-                    assert_eq!(lease, 7);
-                    assert_eq!(delete_keys, [b"/keyspaces/tidb/42/old".to_vec()]);
-                    reply.send(Ok(())).unwrap();
-                }
-                EtcdCommand::Delete { key, reply, .. } => {
-                    assert_eq!(key, physical);
-                    reply.send(Ok(1)).unwrap();
-                }
-                EtcdCommand::DeletePrefix { prefix, reply } => {
-                    assert_eq!(prefix, b"/keyspaces/tidb/42/");
-                    reply.send(Ok(())).unwrap();
-                }
-                EtcdCommand::LeaseGrant {
-                    ttl_seconds, reply, ..
-                } => {
-                    assert_eq!(ttl_seconds, 30);
-                    reply.send(Ok((7, 30))).unwrap();
-                }
-                EtcdCommand::LeaseKeepAliveOnce { id, reply } => {
-                    assert_eq!(id, 7);
-                    reply.send(Ok(30)).unwrap();
-                }
-                EtcdCommand::LeaseRevoke { id, reply } => {
-                    assert_eq!(id, 7);
-                    reply.send(Ok(())).unwrap();
-                }
-                EtcdCommand::Close { reply } => {
-                    let _ = reply.send(());
-                    return;
-                }
-            }
-        }
-    });
-    let mut scoped = raw.clone();
-    scoped.set_etcd_cli_by_namespace("/keyspaces/tidb/42");
-    let key = b"/a";
-    scoped.put(key, b"v2").unwrap();
-    scoped.put_with_lease(key, b"v2", 7).unwrap();
-    assert_eq!(scoped.get(key).unwrap(), Some(b"v2".to_vec()));
-    assert_eq!(
-        scoped.get_prefix(b"/").unwrap(),
-        [(key.to_vec(), b"v2".to_vec())]
-    );
-    assert_eq!(
-        scoped.scan(b"/", b"0", 2).unwrap(),
-        (vec![(b"/a".to_vec(), b"v2".to_vec())], true)
-    );
-    let (entries, revision) = scoped.get_prefix_metadata_with_revision(b"/").unwrap();
-    assert_eq!(revision, 3);
-    assert_eq!(entries[0].key, key);
-    assert_eq!(entries[0].lease, 7);
-    assert_eq!(entries[0].create_revision, 2);
-    assert_eq!(entries[0].mod_revision, 3);
-    assert!(scoped.create(key, b"v2").unwrap());
-    assert!(scoped.create_with_lease(key, b"v2", 7).unwrap());
-    let existing = scoped.create_or_get_with_lease(key, b"v2", 7).unwrap();
-    assert!(!existing.created);
-    assert_eq!(existing.existing.unwrap(), entries[0]);
-    assert!(scoped.compare_value_and_put(key, b"v1", b"v2").unwrap());
-    assert!(scoped.compare_and_put(key, 2, b"v2").unwrap());
-    assert!(scoped.compare_and_put_with_lease(key, 2, b"v2", 7).unwrap());
-    assert!(scoped.delete_if_mod_revision(key, 3).unwrap());
-    scoped
-        .delete_keys_and_put_with_lease(vec![b"/old".to_vec()], key, b"v2", 7)
-        .unwrap();
-    assert_eq!(scoped.delete_count(key).unwrap(), 1);
-    scoped.delete_prefix(b"/").unwrap();
-    assert_eq!(scoped.lease_grant(30).unwrap(), (7, 30));
-    assert_eq!(scoped.lease_keep_alive_once(7).unwrap(), 30);
-    scoped.lease_revoke(7).unwrap();
+    let server = MockEtcd::start();
+    namespace_operations(server.endpoint(), "/keyspaces/tidb/42");
 }
 
 /// Go `TestNamespaceOperations`, using a real etcd endpoint supplied by the
@@ -231,8 +46,14 @@ fn test_namespace_operations() {
 #[ignore = "requires TIDB_ETCD_TEST_ENDPOINT (an isolated etcd server)"]
 fn test_namespace_operations_real_etcd() {
     let endpoint = std::env::var("TIDB_ETCD_TEST_ENDPOINT").unwrap();
-    let raw = EtcdClient::connect([endpoint], Duration::from_secs(5)).unwrap();
-    let prefix = format!("/o15-{}/", std::process::id());
+    namespace_operations(&endpoint, &format!("/o15-{}", std::process::id()));
+}
+
+/// Every namespaced operation and watch shape, with logical keys under
+/// `namespace` and physical keys checked through the unprefixed client.
+fn namespace_operations(endpoint: &str, namespace: &str) {
+    let raw = EtcdClient::connect([endpoint], Duration::from_secs(5), test_io()).unwrap();
+    let prefix = format!("{namespace}/");
     let mut a = raw.clone();
     a.set_etcd_cli_by_namespace(&prefix);
     let mut b = a.clone();
@@ -311,6 +132,12 @@ fn test_namespace_operations_real_etcd() {
         [(b"key".to_vec(), b"v5".to_vec())]
     );
     b.put(b"key", b"other").unwrap();
+    // `other/key` is in `a`'s namespace too: the range sees both keys.
+    assert_eq!(
+        a.scan(b"a", b"z", 1).unwrap(),
+        (vec![(b"key".to_vec(), b"v5".to_vec())], true)
+    );
+    assert_eq!(a.delete_count(b"missing").unwrap(), 0);
     a.delete_prefix(b"key").unwrap();
     assert_eq!(a.get(b"key").unwrap(), None);
     assert_eq!(b.get(b"key").unwrap(), Some(b"other".to_vec()));

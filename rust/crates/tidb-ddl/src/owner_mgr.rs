@@ -134,7 +134,7 @@ mod tests {
         let opened = std::cell::Cell::new(0);
         let open = || {
             opened.set(opened.get() + 1);
-            EtcdClient::connect(["127.0.0.1:1"], std::time::Duration::from_millis(10))
+            EtcdClient::connect(["127.0.0.1:1"], std::time::Duration::from_millis(10), tidb_kv::driver::tikv_store::process_io_runtime().unwrap())
                 .map(Some)
                 .map_err(|error| error.to_string())
         };

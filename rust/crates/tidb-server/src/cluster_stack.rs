@@ -150,7 +150,7 @@ pub fn cluster_session_stack(
         .etcd_addrs()
         .map_err(|error| RunConfiguredNodeError::Engine(SqlQueryError::unknown(error)))?;
     let unprefixed_etcd =
-        tidb_session::domain::real_tikv_node::connect_etcd_client(config, &etcd_addrs);
+        tidb_session::domain::real_tikv_node::connect_etcd_client(config, &etcd_addrs, tikv_store.io_runtime());
     // Go `Domain.Init`: KV, transactions and watches use the opened store's
     // namespace. Keep an unprefixed handle for cluster-wide metadata.
     let etcd = unprefixed_etcd.as_ref().map(|client| {
@@ -1432,6 +1432,7 @@ fn new_etcd_cli(
         config.pd_endpoints.iter().map(String::as_str),
         CONTROL_PLANE_TIMEOUT,
         Arc::new(config.cluster_security.clone()),
+        store.io_runtime().clone(),
     )
     .map_err(|error| error.to_string())?;
     client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(store));

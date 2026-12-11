@@ -487,6 +487,7 @@ impl StoreFactory {
                 self.config.pd_endpoints.clone(),
                 Duration::from_secs(5),
                 Arc::new(self.config.cluster_security.clone()),
+                store.io_runtime().clone(),
             )
             .map_err(|error| error.to_string())?;
             client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(&store));
@@ -584,7 +585,7 @@ mod live_tests {
             system: Mutex::new(None),
         };
         let observer =
-            tidb_pd_client::EtcdClient::connect([endpoint.as_str()], Duration::from_secs(5))
+            tidb_pd_client::EtcdClient::connect([endpoint.as_str()], Duration::from_secs(5), tidb_kv::driver::tikv_store::process_io_runtime().unwrap())
                 .unwrap();
         let registrations = || {
             observer

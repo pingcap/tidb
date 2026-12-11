@@ -97,7 +97,7 @@ mod tests {
             .unwrap();
         let _process = EtcdProcess { child, path };
         let client =
-            tidb_pd_client::EtcdClient::connect([address], std::time::Duration::from_secs(1))
+            tidb_pd_client::EtcdClient::connect([address], std::time::Duration::from_secs(1), tidb_kv::driver::tikv_store::process_io_runtime().unwrap())
                 .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while client.get(b"/ready").is_err() {

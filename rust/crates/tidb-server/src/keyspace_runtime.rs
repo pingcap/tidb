@@ -75,7 +75,7 @@ impl ProcessServerId {
         )
         .map_err(|error| engine(format!("open the SYSTEM keyspace for the server ID: {error}")))?;
         let etcd_addrs = store.etcd_addrs().map_err(engine)?;
-        let client = tidb_session::domain::real_tikv_node::connect_etcd_client(config, &etcd_addrs)
+        let client = tidb_session::domain::real_tikv_node::connect_etcd_client(config, &etcd_addrs, store.io_runtime())
             .ok_or_else(|| engine("connect to SYSTEM's etcd for the server ID failed".to_owned()))?;
         let mut client = client.as_ref().clone();
         client.set_etcd_cli_by_namespace(&tidb_keyspace::make_keyspace_etcd_namespace(&store));

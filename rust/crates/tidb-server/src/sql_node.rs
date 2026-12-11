@@ -1717,7 +1717,7 @@ mod tests {
             }
         }
         let client =
-            tidb_pd_client::EtcdClient::connect(["127.0.0.1:1"], Duration::from_millis(100))
+            tidb_pd_client::EtcdClient::connect(["127.0.0.1:1"], Duration::from_millis(100), tidb_kv::driver::tikv_store::process_io_runtime().unwrap())
                 .unwrap();
         let identity = tidb_domain::server_id::ServerIdAuthority::new(
             Some(Arc::new(tidb_ddl::etcd_ops::EtcdClientOps::new(

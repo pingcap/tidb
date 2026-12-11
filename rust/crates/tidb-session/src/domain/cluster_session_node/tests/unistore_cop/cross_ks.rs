@@ -505,7 +505,7 @@ fn test_manager_etcd() {
     );
     let connect = || {
         let mut client =
-            tidb_pd_client::EtcdClient::connect([endpoint.as_str()], Duration::from_secs(3))
+            tidb_pd_client::EtcdClient::connect([endpoint.as_str()], Duration::from_secs(3), tidb_kv::driver::tikv_store::process_io_runtime().unwrap())
                 .unwrap();
         client.set_etcd_cli_by_namespace(&namespace);
         Arc::new(client)

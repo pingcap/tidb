@@ -15,13 +15,42 @@
 //! channel the same way).
 
 use std::future::Future;
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
+use tokio::task::JoinHandle;
+
+/// Runs `body` as work of `tenant`: the keyspace a task or thread of the I/O
+/// runtime works for while it runs `body` (empty for the process itself).
+///
+/// This is the one place where work on the I/O runtime enters a tenant: every
+/// task started by [`IoRuntime::spawn_for_tenant`] enters it on each poll, and
+/// a job a client runs for a tenant on the blocking pool enters it once, so a
+/// per-tenant count and CPU clock read can be added here alone.
+#[inline]
+pub fn enter_tenant<R>(tenant: &str, body: impl FnOnce() -> R) -> R {
+    let _ = tenant;
+    body()
+}
+
+/// A task of one tenant: each poll enters it ([`enter_tenant`]).
+struct TenantTask<F> {
+    tenant: Arc<str>,
+    future: Pin<Box<F>>,
+}
+
+impl<F: Future> Future for TenantTask<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
+        let task = self.get_mut();
+        enter_tenant(&task.tenant, || task.future.as_mut().poll(context))
+    }
+}
 
 /// A handle on one I/O runtime, shared by every client of the process.
 ///
@@ -77,6 +106,18 @@ impl IoRuntime {
     /// The runtime itself, for APIs that take one.
     pub fn runtime(&self) -> &Arc<Runtime> {
         &self.runtime
+    }
+
+    /// Starts `future` as a task of `tenant` on the runtime's workers.
+    pub fn spawn_for_tenant<F>(&self, tenant: Arc<str>, future: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.handle().spawn(TenantTask {
+            tenant,
+            future: Box::pin(future),
+        })
     }
 
     /// Runs `future` to completion from synchronous code with [`wait`]: the
