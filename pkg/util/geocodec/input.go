@@ -38,12 +38,16 @@ type converter struct {
 	noEmpty bool
 	// isoOut writes Z and M as ISO type codes instead of EWKB flags.
 	isoOut bool
-	swapXY bool
-	// check sees each position after swapXY. Its first error is kept for the caller, so that
-	// a malformed value is ErrInvalid wherever the error is.
+	xyVisitor
+	out []byte
+}
+
+// xyVisitor swaps X and Y if swapXY, then gives each position to check. Its first error is
+// kept for the caller, so that a malformed value is ErrInvalid wherever the error is.
+type xyVisitor struct {
+	swapXY   bool
 	check    func(x, y float64) error
 	checkErr error
-	out      []byte
 }
 
 func (c *converter) toStored(in []byte) ([]byte, error) {
@@ -156,7 +160,7 @@ func (c *converter) geometry(depth int) error {
 			return err
 		}
 		if finite(c.out[start:]) {
-			c.positions(start, size)
+			c.visit(c.out[start:], size)
 		} else if c.noEmpty {
 			return ErrInvalid
 		}
@@ -211,23 +215,23 @@ func (c *converter) sequence(big bool, size int) (int, error) {
 	if err := c.floats(big, n*size/8); err != nil {
 		return 0, err
 	}
-	c.positions(start, size)
+	c.visit(c.out[start:], size)
 	return start, nil
 }
 
-// positions swaps and checks the positions written from start.
-func (c *converter) positions(start, size int) {
-	if !c.swapXY && c.check == nil {
+// visit swaps and checks the positions in p, size bytes each.
+func (v *xyVisitor) visit(p []byte, size int) {
+	if !v.swapXY && v.check == nil {
 		return
 	}
-	for p := c.out[start:]; len(p) > 0; p = p[size:] {
-		if c.swapXY {
+	for ; len(p) > 0; p = p[size:] {
+		if v.swapXY {
 			x := binary.LittleEndian.Uint64(p)
 			copy(p[:8], p[8:16])
 			binary.LittleEndian.PutUint64(p[8:], x)
 		}
-		if c.check != nil && c.checkErr == nil {
-			c.checkErr = c.check(math.Float64frombits(binary.LittleEndian.Uint64(p)), math.Float64frombits(binary.LittleEndian.Uint64(p[8:])))
+		if v.check != nil && v.checkErr == nil {
+			v.checkErr = v.check(math.Float64frombits(binary.LittleEndian.Uint64(p)), math.Float64frombits(binary.LittleEndian.Uint64(p[8:])))
 		}
 	}
 }
