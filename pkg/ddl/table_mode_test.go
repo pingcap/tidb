@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/stretchr/testify/require"
@@ -98,9 +99,143 @@ func TestTableModeBasic(t *testing.T) {
 	tk.MustExec("show index from t1_restore_import")
 	tk.MustExec("describe t1_restore_import")
 	tk.MustExec("create table t1_restore_import_2 like t1_restore_import")
+	likedTblInfo := getClonedTableInfoFromDomain(t, "test", "t1_restore_import_2", domain)
+	testutil.CheckTableMode(t, store, dbInfo, likedTblInfo, model.TableModeNormal)
+	tk.MustExec("insert into t1_restore_import_2 values(1, 1, 1)")
+	tk.MustQuery("select * from t1_restore_import_2").Check(testkit.Rows("1 1 1"))
+	tk.MustExec("drop table t1_restore_import_2")
+
 	tk.MustExec("create view t1_restore_import_view as select * from t1_restore_import")
-	tk.MustExec("create table foreign_key_child(id int, pid INT, INDEX idx_pid (pid),FOREIGN KEY (pid) REFERENCES t1_restore_import(c1) ON DELETE CASCADE)")
+	tk.MustExec("create view t1_restore_import_nested_view as select * from t1_restore_import_view")
+	tk.MustExec("show create view t1_restore_import_view")
+	tk.MustExec("show columns from t1_restore_import_view")
+	tk.MustExec("describe t1_restore_import_view")
+	tk.MustGetErrCode("select * from t1_restore_import_view", errno.ErrProtectedTableMode)
+	tk.MustGetErrCode("select * from t1_restore_import_nested_view", errno.ErrProtectedTableMode)
+	tk.MustGetErrCode("explain select * from t1_restore_import_view", errno.ErrProtectedTableMode)
+	tk.MustGetErrCode("desc select * from t1_restore_import_view", errno.ErrProtectedTableMode)
+	tk.MustGetErrCode("insert into t2 select * from t1_restore_import_view", errno.ErrProtectedTableMode)
+	tk.MustExec("prepare stmt_view from 'select * from t1_restore_import_view where c1 = ?'")
+	tk.MustExec("set @v = 1")
+	tk.MustGetErrCode("execute stmt_view using @v", errno.ErrProtectedTableMode)
+	tk.MustExec("deallocate prepare stmt_view")
+
+	tk.MustExec("create table foreign_key_child(id int primary key, pid INT, INDEX idx_pid (pid),FOREIGN KEY (pid) REFERENCES t1_restore_import(c1) ON DELETE CASCADE)")
+	tk.MustGetErrCode("insert into foreign_key_child values(1, 1)", errno.ErrProtectedTableMode)
+	tk.MustGetErrCode("update foreign_key_child set pid = 2 where id = 1", errno.ErrProtectedTableMode)
 	tk.MustExec("drop table foreign_key_child")
+
+	// Verify fast-plan PointGet and BatchPointGet on PK/UK tables in ModeImport/ModeRestore.
+	tk.MustExec("create table t_pk_src(id int primary key, u int unique, v int)")
+	pkTblInfo := getClonedTableInfoFromDomain(t, "test", "t_pk_src", domain)
+	pkTblInfo.Name = ast.NewCIStr("t_pk_protected")
+	pkTblInfo.Mode = model.TableModeImport
+	require.NoError(t, de.CreateTableWithInfo(tk.Session(), ast.NewCIStr("test"), pkTblInfo, nil, ddl.WithOnExist(ddl.OnExistIgnore)))
+	tk.MustExec("create table t_pk_like like t_pk_protected")
+	likedPKInfo := getClonedTableInfoFromDomain(t, "test", "t_pk_like", domain)
+	testutil.CheckTableMode(t, store, dbInfo, likedPKInfo, model.TableModeNormal)
+	tk.MustExec("insert into t_pk_like values(1, 10, 100)")
+	tk.MustQuery("select * from t_pk_like where id = 1").Check(testkit.Rows("1 10 100"))
+	tk.MustExec("drop table t_pk_like")
+	for _, stmt := range []string{
+		"select * from t_pk_protected where id = 1",
+		"select * from t_pk_protected where id in (1, 2)",
+		"select * from t_pk_protected where u = 10",
+		"explain select * from t_pk_protected where id = 1",
+		"update t_pk_protected set v = 200 where id = 1",
+		"update t_pk_protected set v = 200 where id in (1, 2)",
+		"delete from t_pk_protected where id = 1",
+		"delete from t_pk_protected where id in (1, 2)",
+	} {
+		tk.MustGetErrCode(stmt, errno.ErrProtectedTableMode)
+	}
+
+	// Verify out-of-place materialized view refresh, shadow creation, and cutover
+	// reject a materialized view that is not in TableModeNormal.
+	tk.MustExec("set tidb_mview_enable = on")
+	tk.MustExec("create table t_mv_base(a int not null, b int not null)")
+	tk.MustExec("insert into t_mv_base values(1, 10)")
+	tk.MustExec("create materialized view log on t_mv_base(a, b)")
+	tk.MustExec("create materialized view mv_mode_protected(a, s, cnt) as select a, sum(b), count(1) from t_mv_base group by a")
+	mvTblInfo := getClonedTableInfoFromDomain(t, "test", "mv_mode_protected", domain)
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, mvTblInfo, model.TableModeImport)
+	tk.MustGetErrCode("refresh materialized view mv_mode_protected complete out of place", errno.ErrProtectedTableMode)
+	shadowBlocked, err := ddl.BuildTableInfoWithLike(ast.Ident{Name: ast.NewCIStr("__mv_shadow_blocked")}, mvTblInfo, &ast.CreateTableStmt{})
+	require.NoError(t, err)
+	shadowBlocked.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: mvTblInfo.ID}
+	err = de.CreateMaterializedViewShadowTable(tk.Session(), dbInfo.ID, dbInfo.Name, shadowBlocked)
+	require.ErrorContains(t, err, "is in mode Import")
+
+	// Also submit the shadow-table job directly to exercise the DDL worker guard.
+	shadowWorkerName := ast.NewCIStr("__mv_shadow_worker_blocked")
+	shadowWorkerTbl, err := ddl.BuildTableInfoWithLike(ast.Ident{Name: shadowWorkerName}, mvTblInfo, &ast.CreateTableStmt{})
+	require.NoError(t, err)
+	shadowWorkerTbl.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: mvTblInfo.ID}
+	shadowWorkerJob := &model.Job{
+		Version:    model.GetJobVerInUse(),
+		SchemaID:   dbInfo.ID,
+		SchemaName: dbInfo.Name.L,
+		TableName:  shadowWorkerName.L,
+		Type:       model.ActionCreateMaterializedViewShadow,
+		BinlogInfo: &model.HistoryInfo{},
+	}
+	tk.Session().SetValue(sessionctx.QueryString, "REFRESH MATERIALIZED VIEW test.mv_mode_protected COMPLETE OUT OF PLACE")
+	err = de.(ddl.ExecutorForTest).DoDDLJobWrapper(
+		tk.Session(),
+		ddl.NewJobWrapperWithArgs(shadowWorkerJob, &model.CreateTableArgs{TableInfo: shadowWorkerTbl}, false),
+	)
+	require.ErrorContains(t, err, "is in mode Import")
+	require.False(t, domain.InfoSchema().TableExists(dbInfo.Name, shadowWorkerName))
+
+	// Also verify cutover is rejected if the MV transitions out of Normal after the shadow table exists.
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, mvTblInfo, model.TableModeNormal)
+	mvTblInfo = getClonedTableInfoFromDomain(t, "test", "mv_mode_protected", domain)
+	shadowForCutoverName := ast.NewCIStr("__mv_shadow_cutover_blocked")
+	shadowForCutover, err := ddl.BuildTableInfoWithLike(ast.Ident{Name: shadowForCutoverName}, mvTblInfo, &ast.CreateTableStmt{})
+	require.NoError(t, err)
+	shadowForCutover.MaterializedViewShadow = &model.MaterializedViewShadowInfo{SourceMViewID: mvTblInfo.ID}
+	require.NoError(t, de.CreateMaterializedViewShadowTable(tk.Session(), dbInfo.ID, dbInfo.Name, shadowForCutover))
+	shadowCreatedInfo := getClonedTableInfoFromDomain(t, "test", shadowForCutoverName.O, domain)
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, mvTblInfo, model.TableModeImport)
+	mvImportInfo := getClonedTableInfoFromDomain(t, "test", "mv_mode_protected", domain)
+	mvRev := mvImportInfo.Revision
+	err = de.RefreshMaterializedViewCompleteOutOfPlaceCutover(
+		tk.Session(), dbInfo.ID, dbInfo.Name, mvImportInfo.Name, mvImportInfo.ID, shadowCreatedInfo.ID,
+		1, nil, &mvRev, 0, true, nil, false,
+	)
+	require.ErrorContains(t, err, "is in mode Import")
+	// Also submit the cutover job directly to exercise the DDL worker guard.
+	cutoverWorkerJob := &model.Job{
+		Version:    model.GetJobVerInUse(),
+		SchemaID:   dbInfo.ID,
+		TableID:    mvImportInfo.ID,
+		SchemaName: dbInfo.Name.L,
+		TableName:  mvImportInfo.Name.L,
+		Type:       model.ActionMViewRefreshOutOfPlaceCutover,
+		BinlogInfo: &model.HistoryInfo{},
+	}
+	cutoverWorkerArgs := &model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
+		OldMViewID:                     mvImportInfo.ID,
+		ShadowTableID:                  shadowCreatedInfo.ID,
+		BuildReadTSO:                   1,
+		ExpectedOldMViewRevision:       &mvRev,
+		ExpectedLastSuccessReadTSONull: true,
+	}
+	tk.Session().SetValue(sessionctx.QueryString, "REFRESH MATERIALIZED VIEW test.mv_mode_protected COMPLETE OUT OF PLACE")
+	err = de.(ddl.ExecutorForTest).DoDDLJobWrapper(
+		tk.Session(),
+		ddl.NewJobWrapperWithArgs(cutoverWorkerJob, cutoverWorkerArgs, false),
+	)
+	require.ErrorContains(t, err, "is in mode Import")
+	mvAfterCutoverAttempt := getClonedTableInfoFromDomain(t, "test", "mv_mode_protected", domain)
+	require.Equal(t, mvImportInfo.ID, mvAfterCutoverAttempt.ID)
+	require.True(t, domain.InfoSchema().TableExists(dbInfo.Name, shadowForCutoverName))
+	testutil.CheckTableMode(t, store, dbInfo, mvImportInfo, model.TableModeImport)
+	require.NoError(t, de.DropMaterializedViewShadowTable(tk.Session(), dbInfo.Name, shadowForCutoverName))
+	testutil.SetTableMode(ctx, t, store, de, dbInfo, mvImportInfo, model.TableModeNormal)
+	tk.MustExec("drop materialized view mv_mode_protected")
+	tk.MustExec("drop materialized view log on t_mv_base")
+	tk.MustExec("drop table t_mv_base")
 	// special case allow admin checksum table for import into
 	tk.MustExec("admin checksum table t1_restore_import;")
 

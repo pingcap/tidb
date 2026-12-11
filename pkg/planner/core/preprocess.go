@@ -2258,6 +2258,13 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 		if err != nil {
 			return nil, err
 		}
+<<<<<<< HEAD
+=======
+		dbInfoLatest, _ := latestIS.SchemaByName(dbName)
+		if dbInfo == nil || dbInfoLatest == nil || dbInfo.ReadOnly != dbInfoLatest.ReadOnly {
+			return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbName.L)
+		}
+>>>>>>> 53dfbb9d6d9 (ddl, planner: reset TableMode on CREATE TABLE LIKE and enforce TableMode for views and child FK checks (#74035))
 		if !skipLock {
 			sctx.GetSessionVars().GetRelatedTableForMDL().Store(tbl.Meta().ID, domainSchemaVer)
 			lockedID = tbl.Meta().ID
