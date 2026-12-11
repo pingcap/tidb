@@ -60,6 +60,11 @@ fn defaults() -> tidb_model::DDLReorgProcessDefaults {
 /// Go `TestAdminAlterDDLJobUpdateSysTable`.
 #[test]
 fn test_admin_alter_ddl_job_update_sys_table() {
+    // Go `TestAdminAlterDDLJobUpdateSysTable` skips on the NextGen kernel ("resource params are calculated
+    // automatically on nextgen for add-index").
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut tk = stack.factory.open_session(session_context(2950)).unwrap();
     rows(&mut tk, "use test");
@@ -167,6 +172,11 @@ fn test_admin_alter_ddl_job_unsupported_cases() {
 /// Go `TestAdminAlterDDLJobCommitFailed`.
 #[test]
 fn test_admin_alter_ddl_job_commit_failed() {
+    // Go `TestAdminAlterDDLJobCommitFailed` skips on the NextGen kernel ("resource params are calculated
+    // automatically on nextgen for add-index").
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut tk = stack.factory.open_session(session_context(2952)).unwrap();
     rows(&mut tk, "use test");

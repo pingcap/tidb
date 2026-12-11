@@ -435,6 +435,11 @@ fn the_like_fallback_round_is_keyed_by_the_plan_cache() {
 /// gets the LIKE fallback, DML, `SET` and `DO` keep the native builtin.
 #[test]
 fn only_a_query_gets_the_like_fallback_round() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = articles_session();
     for sql in [
         "select id from articles where match(title) against('MySQL') union select id from \
@@ -527,6 +532,11 @@ fn only_a_query_gets_the_like_fallback_round() {
 /// match again when the substitution fails (multi-column).
 #[test]
 fn a_native_match_against_is_estimated_as_its_ilike() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = Session::new();
     session
         .run("create table articles (id int primary key, title varchar(200), body varchar(200), n int)")

@@ -2618,6 +2618,10 @@ mod schema_sync_tests {
 
     #[test]
     fn persisted_worker_without_mdl_skips_registration() {
+        // Go `IsMDLEnabled` answers true on the NextGen kernel whatever was set.
+        if tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         if crate::isolate_process_globals() {
             return;
         }
@@ -2626,6 +2630,10 @@ mod schema_sync_tests {
 
     #[test]
     fn persisted_worker_without_mdl_recovers_before_history() {
+        // Go `IsMDLEnabled` answers true on the NextGen kernel whatever was set.
+        if tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         if crate::isolate_process_globals() {
             return;
         }
@@ -2634,6 +2642,10 @@ mod schema_sync_tests {
 
     #[test]
     fn persisted_worker_without_mdl_needs_no_mdl_table() {
+        // Go `IsMDLEnabled` answers true on the NextGen kernel whatever was set.
+        if tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         if crate::isolate_process_globals() {
             return;
         }

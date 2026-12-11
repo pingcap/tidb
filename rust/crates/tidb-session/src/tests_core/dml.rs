@@ -1597,11 +1597,20 @@ fn import_into_refusal_preserves_select_targets_and_transaction() {
         assert!(row_text(session.run("SELECT * FROM t")).is_empty(), "{sql}");
         assert_eq!(row_text(session.run("SHOW CREATE TABLE t")), schema);
         // Go `importFromSelect` ingests through a local backend into TiKV;
-        // without one the import stops before reading the SELECT.
-        assert!(result
+        // without one the import stops before reading the SELECT. Go's
+        // NextGen kernel runs the SELECT on a DXF worker, and only for
+        // materialized view maintenance (`prepareQuery`).
+        let message = result
             .expect_err("private INSERT SELECT rewrite must be withdrawn")
-            .to_string()
-            .contains("IMPORT INTO needs a TiKV store, and this instance has none"));
+            .to_string();
+        assert!(
+            message.contains(if tidb_config_kerneltype::is_next_gen() {
+                "IMPORT INTO FROM SELECT outside materialized view maintenance"
+            } else {
+                "IMPORT INTO needs a TiKV store, and this instance has none"
+            }),
+            "{message}"
+        );
         assert_eq!(
             row_text(session.run("SELECT * FROM source ORDER BY id")),
             [["1", "alpha"], ["2", "beta"]]

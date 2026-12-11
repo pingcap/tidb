@@ -273,8 +273,12 @@ fn test_cancel_add_index_panic() {
     tk.must_exec("create table t(c1 int, c2 int)");
     // The txn backfill path, where Go's `addIndexTxnWorker` runs (not in
     // Go's test, whose defaults take the ingest path).
-    tk.must_exec("set @@global.tidb_enable_dist_task = 0");
-    tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = 0");
+    // NextGen refuses both settings; its mock store has no ingest
+    // environment, so the job falls back to the txn-merge backfill as in Go.
+    if !tidb_config_kerneltype::is_next_gen() {
+        tk.must_exec("set @@global.tidb_enable_dist_task = 0");
+        tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = 0");
+    }
     for i in 0..5 {
         tk.must_exec(&format!("insert into t values ({i}, {i})"));
     }
@@ -293,8 +297,10 @@ fn test_cancel_add_index_panic() {
     // Go: "[ddl:8214]Cancelled DDL job" prefixes `err.Error()`.
     assert_eq!(err.code, 8214, "{err}");
     assert!(err.to_string().starts_with("Cancelled DDL job"), "{err}");
-    tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = default");
-    tk.must_exec("set @@global.tidb_enable_dist_task = default");
+    if !tidb_config_kerneltype::is_next_gen() {
+        tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = default");
+        tk.must_exec("set @@global.tidb_enable_dist_task = default");
+    }
     tk.must_exec("drop table t");
 }
 
@@ -307,8 +313,12 @@ fn backfill_worker_panic_rolls_the_add_index_back() {
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table t(c1 int, c2 int)");
-    tk.must_exec("set @@global.tidb_enable_dist_task = 0");
-    tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = 0");
+    // NextGen refuses both settings; its mock store has no ingest
+    // environment, so the job takes the txn-merge backfill anyway.
+    if !tidb_config_kerneltype::is_next_gen() {
+        tk.must_exec("set @@global.tidb_enable_dist_task = 0");
+        tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = 0");
+    }
     for i in 0..5 {
         tk.must_exec(&format!("insert into t values ({i}, {i})"));
     }
@@ -321,8 +331,10 @@ fn backfill_worker_panic_rolls_the_add_index_back() {
         "select json_extract(convert(job_meta using utf8mb4), '$.err_count'), json_extract(convert(job_meta using utf8mb4), '$.state') from mysql.tidb_ddl_history order by job_id desc limit 1",
     )
     .check(["1 3"]);
-    tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = default");
-    tk.must_exec("set @@global.tidb_enable_dist_task = default");
+    if !tidb_config_kerneltype::is_next_gen() {
+        tk.must_exec("set @@global.tidb_ddl_enable_fast_reorg = default");
+        tk.must_exec("set @@global.tidb_enable_dist_task = default");
+    }
     tk.must_exec("admin check table t");
 }
 
@@ -379,6 +391,11 @@ fn test_partition_add_panic() {
 /// `LastReorgMetaFastReorgDisabled`.
 #[test]
 fn reorg_meta_record_fast_reorg_disabled_on_a_system_db() {
+    // Sets `tidb_ddl_enable_fast_reorg` / `tidb_enable_dist_task`, which Go's
+    // NextGen kernel refuses (add-index always runs on DXF with ingest there).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut tk = TestKit::new();
     tk.must_exec("set global tidb_ddl_enable_fast_reorg = 1");
     tk.must_exec("create table mysql.fp_sys_t (a int)");

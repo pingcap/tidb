@@ -923,6 +923,11 @@ fn session_activation_checks_existence_for_pessimistic_locks() {
     .into_iter()
     .enumerate()
     {
+        // Go's NextGen kernel refuses turning fair locking on (`sysvar.go`
+        // `ErrNotSupportedInNextGen`).
+        if tidb_config_kerneltype::is_next_gen() && fair == "ON" {
+            continue;
+        }
         rows(&mut session, &format!("SET tidb_txn_assertion_level = '{level}'"));
         rows(&mut session, &format!("SET tidb_pessimistic_txn_fair_locking = {fair}"));
         for statement in [
@@ -937,7 +942,8 @@ fn session_activation_checks_existence_for_pessimistic_locks() {
             session.node_conn().control_transaction("COMMIT").unwrap();
         }
     }
-    assert_eq!(rows(&mut session, "SELECT id FROM assert_existence WHERE v = 'updated'").len(), 6);
+    let rounds = if tidb_config_kerneltype::is_next_gen() { 3 } else { 6 };
+    assert_eq!(rows(&mut session, "SELECT id FROM assert_existence WHERE v = 'updated'").len(), rounds);
 }
 
 /// A `DATETIME(n)`/`TIMESTAMP(n) DEFAULT CURRENT_TIMESTAMP(n)` column must
@@ -3527,6 +3533,11 @@ fn last_txn_info_reports_the_cluster_commit_as_go_does() {
 /// at counter timestamps for every statement that produced no rows.
 #[test]
 fn last_txn_info_is_recorded_only_by_the_transaction_that_ended() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1014)).unwrap();
     let info = |session: &mut Session| {
@@ -4606,6 +4617,11 @@ fn table_locks_run_as_persisted_jobs_like_go() {
 /// transaction.
 #[test]
 fn trace_records_go_executor_and_transaction_regions() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(155)).unwrap();
     rows(

@@ -1000,6 +1000,11 @@ fn dynamic_partition_points_follow_each_bound_key() {
 
 #[test]
 fn dml_explain_and_execution_share_partition_and_lock_plans() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = Session::new();
     session
         .run(

@@ -654,6 +654,11 @@ fn a_string_extremum_projection_peaks_like_gos_ping_pong() {
 /// 28230).
 #[test]
 fn an_index_lookups_partial_aggregate_request_peaks_like_go() {
+    // Byte counts pinned from Go's classic kernel: NextGen keys carry the
+    // keyspace prefix, so every buffered key is four bytes longer.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     for (table, query, go_mem_max) in [
         ("int", "SELECT count(c) FROM t USE INDEX(b) WHERE b > 1", "6433"),
         ("int", "SELECT c, count(c) FROM t USE INDEX(b) WHERE b > 1 GROUP BY c", "8889"),
@@ -702,6 +707,11 @@ fn an_index_lookups_partial_aggregate_request_peaks_like_go() {
 /// table at id 129, Go master's first user table).
 #[test]
 fn a_global_index_lookup_peaks_like_go() {
+    // Byte counts pinned from Go's classic kernel: NextGen keys carry the
+    // keyspace prefix, so every buffered key is four bytes longer.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let dir = log_dir("global-index-lookup-mem-max");
     let (slow, _) = install_loggers(&dir);
     let mut session = Session::new();

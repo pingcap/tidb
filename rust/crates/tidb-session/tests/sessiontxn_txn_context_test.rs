@@ -101,6 +101,10 @@ fn test_txn_context_for_simple_cases() {
 /// Go `TestTxnContextInExplicitTxn`.
 #[test]
 fn test_txn_context_in_explicit_txn() {
+    // Go `TestTxnContextInExplicitTxn` skips on the NextGen kernel (`if kerneltype.IsNextGen() {`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (setup, _fp) = setup_txn_context_test();
     let mut tk = setup.new_tk();
     tk.must_exec("set global tidb_enable_metadata_lock=0");
@@ -176,6 +180,10 @@ fn test_txn_context_begin_in_unfinished_txn() {
 /// Go `TestTxnContextWithAutocommitFalse`.
 #[test]
 fn test_txn_context_with_autocommit_false() {
+    // Go `TestTxnContextWithAutocommitFalse` skips on the NextGen kernel (`if kerneltype.IsNextGen() {`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (setup, _fp) = setup_txn_context_test();
     let mut tk = setup.new_tk();
     tk.must_exec("use test");
@@ -600,6 +608,10 @@ fn test_txn_context_for_stale_read_in_prepare() {
 /// under next-gen, where MDL is always on).
 #[test]
 fn test_txn_context_prepared_stmt_with_for_update() {
+    // Go `TestTxnContextPreparedStmtWithForUpdate` skips on the NextGen kernel (`if kerneltype.IsNextGen() {`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (setup, _fp) = setup_txn_context_test();
     let mut tk = setup.new_tk();
     tk.must_exec("set global tidb_enable_metadata_lock=0");
@@ -710,7 +722,19 @@ fn test_still_write_conflict_after_retry() {
 /// off, the default), every `testfork` pick.
 #[test]
 fn test_optimistic_txn_retry_in_pessimistic_mode() {
+    use tidb_config::config_tree::config;
     use tidb_sessiontxn::failpoint::{BREAK_POINT_BEFORE_EXECUTOR_FIRST_RUN, BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR};
+    // Go `defer config.RestoreFunc()()`.
+    struct Restore<F: Fn()>(F);
+    impl<F: Fn()> Drop for Restore<F> {
+        fn drop(&mut self) {
+            (self.0)();
+        }
+    }
+    let _restore = Restore(config::restore_func());
+    config::update_global(|conf| {
+        conf.pessimistic_txn.pessimistic_auto_commit.0 = false;
+    });
     let (setup, _fp) = setup_txn_context_test();
 
     let queries = [

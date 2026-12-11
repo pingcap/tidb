@@ -87,6 +87,10 @@ fn test_multi_schema_change_drop_indexes_parallel() {
 /// steps start the job-cancelled checker (`beforePollDDLJob`).
 #[test]
 fn test_multi_schema_change_poll_job_count() {
+    // Go `TestMultiSchemaChangePollJobCount` skips on the NextGen kernel (`if kerneltype.IsNextGen() {`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
     let mut tk = TestKit::new();

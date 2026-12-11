@@ -86,6 +86,10 @@ fn last_txn_info(tk: &mut Session) -> String {
 /// `vars_typed::tests::test_variable`).
 #[test]
 fn test_variable() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut tk = tk(&stack, 2001);
     rows(&mut tk, "set global tidb_pipelined_dml_resource_policy = 'custom{concurrency=64,write_throttle_ratio=0.4}'");
@@ -114,6 +118,10 @@ fn tk_with(stack: &UnistoreClusterStack, connection: u64) -> Session {
 /// statement fails with the pipelined commit's error.
 #[test]
 fn test_pipelined_dml_positive() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _fail = tidb_failpoint::enable_for_test("tikvclient/pipelinedCommitFail", "return");
     let (stack, _users) = cop_backed_stack();
     let mut tk = tk(&stack, 2003);
@@ -143,6 +151,10 @@ fn test_pipelined_dml_positive() {
 /// `InRestrictedSQL` on the test's session directly).
 #[test]
 fn test_pipelined_dml_negative() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _flush = tidb_failpoint::enable_for_test("tikvclient/beforePipelinedFlush", "panic(\"pipelined memdb should not be enabled\")");
     let _commit = tidb_failpoint::enable_for_test("tikvclient/pipelinedCommitFail", "panic(\"pipelined memdb should not be enabled\")");
     let (stack, _users) = cop_backed_stack();
@@ -206,6 +218,10 @@ fn test_pipelined_dml_negative() {
 /// Go `TestPipelinedDMLInsert`, without the region split.
 #[test]
 fn test_pipelined_dml_insert() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _thresholds = flush_thresholds(10, 100, 10240);
     let (stack, _users) = cop_backed_stack();
     let mut tk = tk(&stack, 2005);
@@ -227,6 +243,10 @@ fn test_pipelined_dml_insert() {
 /// Go `TestPipelinedDMLInsertIgnore`.
 #[test]
 fn test_pipelined_dml_insert_ignore() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _thresholds = flush_thresholds(10, 100, 10240);
     let (stack, _users) = cop_backed_stack();
     let mut tk = tk(&stack, 2006);
@@ -244,6 +264,10 @@ fn test_pipelined_dml_insert_ignore() {
 /// Go `TestPipelinedDMLInsertOnDuplicateKeyUpdate`.
 #[test]
 fn test_pipelined_dml_insert_on_duplicate_key_update() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _thresholds = flush_thresholds(10, 100, 10240);
     let (stack, _users) = cop_backed_stack();
     let mut tk = tk(&stack, 2007);
@@ -256,6 +280,10 @@ fn test_pipelined_dml_insert_on_duplicate_key_update() {
 /// Go `TestPipelinedDMLInsertOnDuplicateKeyUpdateInTxn`.
 #[test]
 fn test_pipelined_dml_insert_on_duplicate_key_update_in_txn() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _thresholds = flush_thresholds(10, 100, 10240);
     let (stack, _users) = cop_backed_stack();
     let mut tk = tk(&stack, 2008);
@@ -293,6 +321,10 @@ fn test_pipelined_dml_insert_on_duplicate_key_update_in_txn() {
 /// Go `TestPipelinedDMLDelete`, without the region split.
 #[test]
 fn test_pipelined_dml_delete() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut tk = tk(&stack, 2009);
     prepare_data(&mut tk);
@@ -308,6 +340,10 @@ fn test_pipelined_dml_delete() {
 /// Go `TestPipelinedDMLUpdate`, without the region split.
 #[test]
 fn test_pipelined_dml_update() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _thresholds = flush_thresholds(10, 100, 10240);
     let (stack, _users) = cop_backed_stack();
     let mut tk = tk(&stack, 2010);
@@ -324,6 +360,10 @@ fn test_pipelined_dml_update() {
 /// Go `TestPipelinedDMLCommitFailed`.
 #[test]
 fn test_pipelined_dml_commit_failed() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _thresholds = flush_thresholds(10, 100, 10240);
     let _fail = tidb_failpoint::enable_for_test("tikvclient/pipelinedCommitFail", "return");
     let (stack, _users) = cop_backed_stack();
@@ -340,6 +380,10 @@ fn test_pipelined_dml_commit_failed() {
 /// Go `TestReplaceRowCheck`.
 #[test]
 fn test_replace_row_check() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut tk1 = tk(&stack, 2014);
     rows(&mut tk1, "drop table if exists t1, _t1");
@@ -365,6 +409,10 @@ fn test_replace_row_check() {
 /// Go `TestDuplicateKeyErrorMessage`.
 #[test]
 fn test_duplicate_key_error_message() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut tk = tk(&stack, 2015);
     rows(&mut tk, "drop table if exists t1");
@@ -379,6 +427,10 @@ fn test_duplicate_key_error_message() {
 /// Go `TestInsertIgnoreOnDuplicateKeyUpdate`.
 #[test]
 fn test_insert_ignore_on_duplicate_key_update() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut tk = tk(&stack, 2016);
     rows(&mut tk, "set session tidb_dml_type = bulk");
@@ -393,6 +445,10 @@ fn test_insert_ignore_on_duplicate_key_update() {
 /// Go `TestConflictError`.
 #[test]
 fn test_conflict_error() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _thresholds = flush_thresholds(10, 128, 128);
     let (stack, _users) = cop_backed_stack();
     let mut tk = tk(&stack, 2017);
@@ -411,6 +467,10 @@ fn test_conflict_error() {
 /// Go `TestRejectUnsupportedTables`.
 #[test]
 fn test_reject_unsupported_tables() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut tk = tk(&stack, 2018);
     rows(&mut tk, "set session tidb_dml_type = bulk");
@@ -461,6 +521,10 @@ fn test_reject_unsupported_tables() {
 /// is one flush holding both rows, which meets the conflict the same way.
 #[test]
 fn test_pipelined_dml_disable_retry() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _thresholds = flush_thresholds(1, 1, 1);
     let (stack, _users) = cop_backed_stack();
     let mut tk1 = tk(&stack, 2019);
@@ -496,6 +560,10 @@ fn pipelined_flushes() -> u64 {
 /// once per batch, not only at its commit.
 #[test]
 fn a_pipelined_insert_flushes_each_batch_like_go() {
+    // Go builds `pipelineddml_test.go` for classic only (`//go:build !nextgen`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _thresholds = flush_thresholds(1, 1, 1);
     let (stack, _users) = cop_backed_stack();
     let mut tk = tk(&stack, 2021);

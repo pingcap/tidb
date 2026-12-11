@@ -763,6 +763,11 @@ fn point_reads_of_a_virtual_column_read_its_dependencies() {
 /// `tests/integrationtest/t/explain_generate_column_substitute.test`).
 #[test]
 fn delete_over_a_virtual_column_index_projects_the_expanded_lookup() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = Session::new();
     session
         .run("create table t(a int, b real, c bigint as ((a+1)) virtual, e real as ((b+a)))")

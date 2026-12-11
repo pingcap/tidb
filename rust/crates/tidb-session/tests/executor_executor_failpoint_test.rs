@@ -171,6 +171,11 @@ fn test_tso_fail() {
 /// and each read retries once without the timeout.
 #[test]
 fn test_tikv_client_read_timeout() {
+    // Go's test sets `tidb_replica_read='closest-replicas'`, which the NextGen
+    // kernel refuses (Go `sysvar.go` `ErrNotSupportedInNextGen`): classic only.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table t (a int primary key, b int)");

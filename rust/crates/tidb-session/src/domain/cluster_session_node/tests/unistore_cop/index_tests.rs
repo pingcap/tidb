@@ -1458,6 +1458,15 @@ fn add_index_runs_as_a_persisted_job_like_go() {
         &mut session,
         "insert into t values (1,1,'x'),(2,2,'y'),(3,2,'z')",
     );
+    // Go `showCommentsFromJob`: an adding-index job on the NextGen kernel
+    // shows no reorganization labels ("determined automatically").
+    let on_kernel = |job: &str| -> String {
+        if tidb_config_kerneltype::is_next_gen() {
+            job[..=job.rfind('|').unwrap()].to_owned()
+        } else {
+            job.to_owned()
+        }
+    };
     // (type, schema_state, rows, state, comments) of the newest job.
     let mut last_job = |session: &mut _| {
         let row = displayed(rows(session, "admin show ddl jobs 1")).remove(0);
@@ -1488,7 +1497,7 @@ fn add_index_runs_as_a_persisted_job_like_go() {
         ),
     ] {
         rows(&mut session, sql);
-        assert_eq!(last_job(&mut session), job, "{sql}");
+        assert_eq!(last_job(&mut session), on_kernel(job), "{sql}");
     }
     let error = session
         .node_conn()
@@ -1500,7 +1509,7 @@ fn add_index_runs_as_a_persisted_job_like_go() {
     );
     assert_eq!(
         last_job(&mut session),
-        "add index|none|0|rollback done|txn-merge, max_node_count=3"
+        on_kernel("add index|none|0|rollback done|txn-merge, max_node_count=3")
     );
     rows(&mut session, "create table e (a int)");
     for (table, sql) in [
@@ -1521,7 +1530,7 @@ fn add_index_runs_as_a_persisted_job_like_go() {
         // (gorun-master).
         assert_eq!(
             last_job(&mut session),
-            "add index|none|0|cancelled|max_node_count=3",
+            on_kernel("add index|none|0|cancelled|max_node_count=3"),
             "{table}"
         );
     }
@@ -1573,7 +1582,7 @@ fn add_index_runs_as_a_persisted_job_like_go() {
     rows(&mut session, "alter table big add unique index ua(a)");
     assert_eq!(
         last_job(&mut session),
-        "add index|public|1000|synced|txn-merge, max_node_count=3"
+        on_kernel("add index|public|1000|synced|txn-merge, max_node_count=3")
     );
     rows(&mut session, "admin check table big");
     // A duplicate found batches in rolls the job back.
@@ -1593,7 +1602,7 @@ fn add_index_runs_as_a_persisted_job_like_go() {
     // Go counts the three batches committed before the failing one.
     assert_eq!(
         last_job(&mut session),
-        "add index|none|768|rollback done|txn-merge, max_node_count=3"
+        on_kernel("add index|none|768|rollback done|txn-merge, max_node_count=3")
     );
     rows(&mut session, "admin check table big1");
     // Go `cleanupDDLReorgHandles`: nothing is left behind. Go's

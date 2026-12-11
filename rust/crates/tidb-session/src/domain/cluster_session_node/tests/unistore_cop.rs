@@ -3906,6 +3906,11 @@ fn correlated_subquery_enumeration_draws_the_same_ids_as_go() {
 /// Expected rows: Go 1.27 on this branch (`TestZZ` probe `RW2`).
 #[test]
 fn rowid_range_estimates_use_the_default_selectivity_like_go() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1128)).unwrap();
     session.node_conn().execute_write("USE test").unwrap();
@@ -5534,6 +5539,11 @@ fn trace_tree(session: &mut Session, sql: &str) -> Vec<String> {
 /// over unistore.
 #[test]
 fn trace_records_the_spans_each_statement_opens() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(154)).unwrap();
     rows(

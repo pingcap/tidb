@@ -1013,6 +1013,10 @@ mod tests {
 
     #[test]
     fn disabled_mdl_reports_loaded_schema_without_replaying_job_versions() {
+        // Go `IsMDLEnabled` answers true on the NextGen kernel whatever was set.
+        if tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         if crate::isolate_process_globals() {
             return;
         }

@@ -570,17 +570,43 @@ fn test_import_query_step() {
 #[test]
 fn test_import_query_routing() {
     let (stack, _users) = cop_backed_stack();
-    // Go's testkit domain starts the DXF task manager.
-    tidb_dxf_storage::set_task_manager(Some(Arc::new(tidb_dxf_storage::TaskManager::new(stack.factory.dxf_session_pool()))));
+    // Go's testkit domain starts the DXF task manager and registers its node.
+    let tm = Arc::new(tidb_dxf_storage::TaskManager::new(stack.factory.dxf_session_pool()));
+    tidb_dxf_storage::set_task_manager(Some(Arc::clone(&tm)));
+    tm.init_meta(&tidb_gocontext::Context::background(), ":4000", "").unwrap();
     let mut tk = session(&stack, 1);
     exec_all(&mut tk, &["create table query_route_src(id int)", "create table query_route_dst(id int)"]);
     let _setup = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockImportFromSelectSetupErr", "return(true)");
     let sql = "import into query_route_dst from select id from query_route_src with disable_precheck";
-    assert!(!tidb_config_kerneltype::is_next_gen(), "the next-gen half needs a next-gen build");
+    struct RestoreUri(String);
+    impl Drop for RestoreUri {
+        fn drop(&mut self) {
+            *tidb_vardef::CLOUD_STORAGE_URI.write().unwrap() = std::mem::take(&mut self.0);
+        }
+    }
+    let _restore = RestoreUri(tidb_vardef::CLOUD_STORAGE_URI.read().unwrap().clone());
+    let set_uri = |uri: &str| *tidb_vardef::CLOUD_STORAGE_URI.write().unwrap() = uri.to_owned();
+    let refused = |tk: &mut crate::Session| format!("{:?}", tk.run(sql).unwrap_err());
+    if tidb_config_kerneltype::is_next_gen() {
+        set_uri("s3://query-sort");
+        let err = refused(&mut tk);
+        assert!(err.contains("IMPORT INTO FROM SELECT outside materialized view maintenance"), "{err}");
+    }
     tk.vars.in_mview_maintenance = true;
-    // Classic FROM SELECT runs locally.
-    let err = format!("{:?}", tk.run(sql).unwrap_err());
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Classic FROM SELECT runs locally.
+        let err = refused(&mut tk);
+        tk.vars.in_mview_maintenance = false;
+        assert!(err.contains("mock import from select setup error"), "{err}");
+        return;
+    }
+    set_uri("");
+    let err = refused(&mut tk);
+    assert!(err.contains("IMPORT INTO FROM SELECT without global sort storage"), "{err}");
     tk.vars.in_mview_maintenance = false;
-    assert!(err.contains("mock import from select setup error"), "{err}");
+    // Go continues with a sort store: the query is captured and the import
+    // reaches the prechecks ("target table is not empty"). The session test
+    // stacks set no `tidb_dxf_importinto` import store (only the server's TiKV
+    // boot does), so that half is registered, not run.
 }
 

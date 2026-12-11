@@ -268,8 +268,12 @@ fn enumerating_the_system_schema_lists_the_bootstrap_tables() {
         "user",
     ]
     .into_iter()
+    // Go's NextGen-only bootstrap table (`nextGenOnly`).
+    .chain(tidb_config_kerneltype::is_next_gen().then_some("tidb_storage_class_transition_history"))
     .map(|name| vec![name.to_owned()])
     .collect();
+    let mut stored = stored;
+    stored.sort();
     assert_eq!(row_text(session.run("SHOW TABLES")), stored);
     assert_eq!(
         row_text(session.run(

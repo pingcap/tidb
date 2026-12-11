@@ -424,6 +424,11 @@ fn admin_reload_reads_committed_rows_not_the_open_transaction() {
 /// `predicate_push_down` leaves the DELETE a `Selection_12` over its join.
 #[test]
 fn a_write_reads_under_the_optimizer_rule_blacklist_like_go() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = Session::new();
     session.run("CREATE TABLE do2 (a INT, b INT)").unwrap();
     session.run("CREATE TABLE dt (a INT, b INT, KEY (b))").unwrap();

@@ -1090,6 +1090,10 @@ fn neither_the_deferral_nor_the_declaration_reaches_a_statement_inside_a_transac
 
 #[test]
 fn snapshot_read_policy_follows_deferred_max_ts_batch_and_explicit_execution() {
+    // Sets `tidb_replica_read` off the leader, which Go's NextGen kernel refuses.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (mut session, node) = open_session();
     seed(&mut session);
     for explicit in [false, true] {
@@ -1136,6 +1140,10 @@ fn snapshot_read_policy_follows_deferred_max_ts_batch_and_explicit_execution() {
 /// statement is ignored with a warning.
 #[test]
 fn replica_read_serves_only_read_only_statements_off_check_ts() {
+    // Sets `tidb_replica_read` off the leader, which Go's NextGen kernel refuses.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (mut session, node) = open_session();
     seed(&mut session);
     let last_replica_read = |session: &mut Session, sql: &str| {
