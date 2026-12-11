@@ -75,6 +75,6 @@ func finishInput(stored []byte, srid uint32, checkErr error) ([]byte, error) {
 // SRID, Z and M as ISO type codes, X and Y swapped if swapXY. An empty geometry other than
 // GEOMETRYCOLLECTION EMPTY is ErrInvalid.
 func ToWKB(bare []byte, swapXY bool) ([]byte, error) {
-	c := converter{noEmpty: true, iso: true, xyVisitor: xyVisitor{swapXY: swapXY}}
+	c := converter{noEmpty: true, isoOut: true, xyVisitor: xyVisitor{swapXY: swapXY}}
 	return c.convert(make([]byte, 0, len(bare)-sridSize), bare[sridSize:])
 }
