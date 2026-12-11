@@ -498,6 +498,83 @@ func TestAdaptiveLimitSingleReadIndexJoin(t *testing.T) {
 	leftPlan := fmt.Sprint(tk.MustQuery("explain format = 'brief' " + leftJoin).Rows())
 	require.Contains(t, leftPlan, "Limit(Build)")
 	require.NotContains(t, fmt.Sprint(tk.MustQuery("explain analyze "+leftJoin).Rows()), "adaptive:{")
+
+	t.Run("nested index joins", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table adaptive_nested_a (id bigint primary key clustered, keep int not null)")
+		tk.MustExec("create table adaptive_nested_b (id bigint primary key clustered, keep int not null)")
+		var aValues, bValues []string
+		for id := 101; id <= 228; id++ {
+			// The first join keeps every second outer row and the second join every third.
+			aValues = append(aValues, fmt.Sprintf("(%d,%d)", id, id%2))
+			bValues = append(bValues, fmt.Sprintf("(%d,%d)", id, id%3))
+		}
+		tk.MustExec("insert into adaptive_nested_a values " + strings.Join(aValues, ","))
+		tk.MustExec("insert into adaptive_nested_b values " + strings.Join(bValues, ","))
+		adaptiveStats := regexp.MustCompile(`adaptive:\{outer:[0-9]+/[0-9]+, outstanding:[0-9]+, blocked:[^}]+\}`)
+		nested := `select /*+ leading(o, a, b) inl_join(a, b) */ o.id from adaptive_single_outer o use index(primary)
+			join adaptive_nested_a a on a.id = o.join_key join adaptive_nested_b b on b.id = o.join_key
+			where o.id between 1 and 128 and a.keep = 0 and b.keep = %s order by o.id limit %s`
+		for _, test := range []struct {
+			keep, limit string
+			rows        [][]any
+		}{
+			{"0", "3", testkit.Rows("2", "8", "14")},
+			{"0", "2 offset 20", testkit.Rows("122", "128")},
+			{"0", "100", nil},
+			// No row passes the second join, so both joins read their whole input.
+			{"7", "3", testkit.Rows()},
+		} {
+			sql := fmt.Sprintf(nested, test.keep, test.limit)
+			plan := fmt.Sprint(tk.MustQuery("explain format = 'brief' " + sql).Rows())
+			require.Contains(t, plan, "IndexJoin(Build)")
+			require.Regexp(t, `TableRangeScan.*table:o.*keep order:true`, plan)
+			tk.MustExec("set tidb_enable_adaptive_limit_scan = off")
+			expected := tk.MustQuery(sql).Rows()
+			if test.rows != nil {
+				tk.MustQuery(sql).Check(test.rows)
+			}
+			require.NotContains(t, fmt.Sprint(tk.MustQuery("explain analyze "+sql).Rows()), "adaptive:{")
+			tk.MustExec("set tidb_enable_adaptive_limit_scan = on")
+			tk.MustQuery(sql).Check(expected)
+			// Both the join under the Limit and the join feeding it are admitted.
+			analyze := fmt.Sprint(tk.MustQuery("explain analyze " + sql).Rows())
+			require.Len(t, adaptiveStats.FindAllString(analyze, -1), 2, analyze)
+		}
+
+		tk.MustExec("set tidb_enable_adaptive_limit_scan = on")
+		sql := fmt.Sprintf(nested, "0", "3")
+		tk.MustExec("prepare nested_read from '" + strings.ReplaceAll(sql, "'", "''") + "'")
+		for range 3 {
+			tk.MustQuery("execute nested_read").Check(testkit.Rows("2", "8", "14"))
+		}
+		// The joins below stop early: far fewer outer rows are admitted than the 128 available.
+		analyze := fmt.Sprint(tk.MustQuery("explain analyze " + sql).Rows())
+		for _, stats := range adaptiveStats.FindAllStringSubmatch(analyze, -1) {
+			var fetched, consumed int
+			_, err := fmt.Sscanf(stats[0], "adaptive:{outer:%d/%d", &fetched, &consumed)
+			require.NoError(t, err)
+			require.Less(t, fetched, 64, analyze)
+		}
+
+		// Every join of a deeper chain is admitted.
+		threeJoins := `select /*+ leading(o, a, b, c) inl_join(a, b, c) */ o.id from adaptive_single_outer o use index(primary)
+			join adaptive_nested_a a on a.id = o.join_key join adaptive_nested_b b on b.id = o.join_key
+			join adaptive_single_inner c on c.id = o.join_key
+			where o.id between 1 and 128 and a.keep = 0 and b.keep = 0 order by o.id limit 2`
+		tk.MustExec("set tidb_enable_adaptive_limit_scan = off")
+		expected := tk.MustQuery(threeJoins).Rows()
+		require.Len(t, expected, 2)
+		tk.MustExec("set tidb_enable_adaptive_limit_scan = on")
+		tk.MustQuery(threeJoins).Check(expected)
+		require.Len(t, adaptiveStats.FindAllString(fmt.Sprint(tk.MustQuery("explain analyze "+threeJoins).Rows()), -1), 3)
+
+		// A nested join that does not keep its outer order leaves the whole chain unchanged.
+		hashNested := strings.Replace(sql, "inl_join(a, b)", "inl_hash_join(a) inl_join(b)", 1)
+		tk.MustQuery(hashNested).Check(testkit.Rows("2", "8", "14"))
+		require.NotContains(t, fmt.Sprint(tk.MustQuery("explain analyze "+hashNested).Rows()), "adaptive:{")
+	})
 }
 
 func TestAdaptiveLimitDirectIndexLookUpExecution(t *testing.T) {

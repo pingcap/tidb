@@ -231,6 +231,7 @@ func usesStepOutcomeContract(job *model.Job) bool {
 		return false
 	}
 	return job.Type == model.ActionModifyEngineAttribute ||
+		job.Type == model.ActionRecalculateStorageClassInterval ||
 		job.Type == model.ActionMultiSchemaChange
 }
 

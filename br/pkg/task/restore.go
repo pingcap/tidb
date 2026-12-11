@@ -2916,10 +2916,11 @@ func rewriteKeyRanges(codec tikv.Codec, preAlloced [2]int64) [][2]kv.Key {
 type DDLJobFilterRule func(ddlJob *model.Job) bool
 
 var incrementalRestoreActionBlockList = map[model.ActionType]struct{}{
-	model.ActionSetTiFlashReplica:          {},
-	model.ActionUpdateTiFlashReplicaStatus: {},
-	model.ActionLockTable:                  {},
-	model.ActionUnlockTable:                {},
+	model.ActionSetTiFlashReplica:               {},
+	model.ActionUpdateTiFlashReplicaStatus:      {},
+	model.ActionRecalculateStorageClassInterval: {},
+	model.ActionLockTable:                       {},
+	model.ActionUnlockTable:                     {},
 }
 
 var logIncrementalRestoreCompactibleBlockList = map[model.ActionType]struct{}{

@@ -739,6 +739,10 @@ func TestGeometryGeneratedColumnCastAsJSON(t *testing.T) {
 	tk.MustExec("alter table t add index ((cast(cast(j as json) as char(10))))")
 	tk.MustExec("alter table t2 modify column v json as (cast(i + 1 as json)) virtual")
 	tk.MustExec("alter table t2 change column v v2 json as (cast(g is null as json)) virtual")
+
+	// No warnings from the check, as MySQL 9.7.2.
+	tk.MustExec("create table t5 (g geometry, j json as (cast(1/0 as json)) virtual)")
+	tk.MustQuery("show warnings").Check(testkit.Rows())
 }
 
 func TestUpdateMultipleTable(t *testing.T) {
