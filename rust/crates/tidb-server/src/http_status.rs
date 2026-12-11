@@ -713,13 +713,19 @@ fn debug_pprof_symbol_response(path: &str, request: &str) -> axum::response::Res
         if pc == 0 {
             continue;
         }
-        // Go `runtime.FuncForPC(pc).Name()`.
+        // Go `runtime.FuncForPC(pc).Name()`. `backtrace::resolve` takes its
+        // address for a return address and looks up the byte before it, so
+        // it is handed `pc + 1`: a function's entry would otherwise resolve
+        // to the function laid out before it.
         let mut name = None;
-        backtrace::resolve(pc as usize as *mut std::ffi::c_void, |symbol| {
-            if name.is_none() {
-                name = symbol.name().map(|name| name.to_string());
-            }
-        });
+        backtrace::resolve(
+            pc.wrapping_add(1) as usize as *mut std::ffi::c_void,
+            |symbol| {
+                if name.is_none() {
+                    name = symbol.name().map(|name| name.to_string());
+                }
+            },
+        );
         if let Some(name) = name {
             out.push_str(&format!("{pc:#x} {name}\n"));
         }
@@ -1286,8 +1292,9 @@ mod tests {
         let mut lines = body.lines();
         let first = lines.next().unwrap();
         assert!(first.starts_with(&format!("{pc:#x} ")), "{body}");
-        // Without debug info the name is the symbol table's nearest entry.
-        assert!(first.contains("tidb_server"), "{body}");
+        // The function itself: its debug-info name, or without debug info
+        // the symbol table's path.
+        assert!(first.contains("debug_pprof_symbol_response"), "{body}");
         assert_eq!(lines.next(), Some("num_symbols: 1"));
         let posted = read(debug_pprof_symbol_response(
             "/debug/pprof/symbol",
@@ -2402,6 +2409,9 @@ mod schema_route_tests {
     /// configured ones into the global config, which the answer shows.
     #[test]
     fn the_labels_route_merges_posted_labels_into_the_config() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         let mut config = (*tidb_config::config_tree::config::get_global_config()).clone();
         config.labels = std::collections::HashMap::from([("host".to_owned(), "h1".to_owned())]);
         tidb_config::config_tree::config::store_global_config(config);
@@ -2848,6 +2858,9 @@ mod schema_route_tests {
     /// Go's `serveError` does.
     #[test]
     fn debug_pprof_profile_serves_a_gzipped_cpu_profile() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         use prost::Message as _;
         use std::io::Read as _;
         tidb_cpuprofile::start_cpu_profiler().unwrap();
@@ -2914,6 +2927,9 @@ mod schema_route_tests {
     /// timestamped `tidb_debug` name.
     #[test]
     fn debug_zip_serves_the_profile_config_and_version() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         use std::io::Read as _;
         tidb_cpuprofile::start_cpu_profiler().unwrap();
         let (code, header, body) = routed("/debug/zip?seconds=1", &StatusRoutes::default());

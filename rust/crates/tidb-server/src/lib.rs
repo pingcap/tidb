@@ -584,6 +584,9 @@ mod setup_log_tests {
     /// over `log.file.filename`, `log.level` and `log.slow-query-file`.
     #[test]
     fn log_flags_override_the_config_file() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch("flags");
         let from_config = dir.join("from-config.log");
@@ -629,6 +632,9 @@ mod setup_log_tests {
     /// Without the flags, the config file names the log file and level.
     #[test]
     fn config_file_names_the_log_file_and_level() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         let _serial = SERIAL.lock().unwrap_or_else(|error| error.into_inner());
         let dir = scratch("config");
         let from_config = dir.join("from-config.log");

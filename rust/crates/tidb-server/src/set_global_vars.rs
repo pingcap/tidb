@@ -231,6 +231,9 @@ mod tests {
     /// default to `vardef.EnableResourceControl` (false until then).
     #[test]
     fn set_global_vars_runs_no_set_global_hook_before_the_domain() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         let config = NodeConfig::with_defaults(
             |config| {
                 config.store = tidb_config::store::StoreType("unistore".to_owned());
@@ -329,6 +332,9 @@ mod tests {
     /// mem-quota-query default, the socket value, and the hostname.
     #[test]
     fn set_global_vars_matches_gos_table() {
+        if crate::isolate_process_globals() {
+            return;
+        }
         let _restore_alarm_ratio =
             RestoreMemoryUsageAlarmRatio(tidb_vardef::memory_usage_alarm_ratio());
         // Registry defaults before any startup push (Go's first asserts).
