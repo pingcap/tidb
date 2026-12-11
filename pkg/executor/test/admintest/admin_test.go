@@ -2406,6 +2406,62 @@ func TestFastAdminCheckQuickPassSkipBucketed(t *testing.T) {
 	require.EqualError(t, err, "mock fast check table bucketed called")
 }
 
+func TestAdminCheckQuotedIndexName(t *testing.T) {
+	store, domain := testkit.CreateMockStoreAndDomain(t)
+
+	for _, indexName := range []string{"`idx", "i`dx", "i``dx`"} {
+		t.Run(indexName, func(t *testing.T) {
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("set tidb_enable_fast_table_check = 1")
+			quotedIndexName := "`" + strings.ReplaceAll(indexName, "`", "``") + "`"
+			tk.MustExec("drop table if exists t")
+			tk.MustExec("create table t (id int primary key, k int, key " + quotedIndexName + "(k))")
+			checks := []string{"admin check table t", "admin check index t " + quotedIndexName}
+			for _, sql := range checks {
+				tk.MustExec(sql)
+			}
+			tk.MustExec("insert into t values (1, 1), (2, 2)")
+			for _, sql := range checks {
+				tk.MustExec(sql)
+			}
+
+			tbl, err := domain.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+			require.NoError(t, err)
+			tblInfo := tbl.Meta()
+			indexOpr, err := tables.NewIndex(tblInfo.ID, tblInfo, tblInfo.FindIndexByName(indexName))
+			require.NoError(t, err)
+			sctx := mock.NewContext()
+			sctx.Store = store
+			ctx := sctx.GetTableCtx()
+
+			// Keep the counts equal so the checksum mismatch reaches the detailed row comparison.
+			txn, err := store.Begin()
+			require.NoError(t, err)
+			require.NoError(t, indexOpr.Delete(ctx, txn, types.MakeDatums(1), kv.IntHandle(1)))
+			_, err = indexOpr.Create(ctx, txn, types.MakeDatums(9), kv.IntHandle(1), nil)
+			require.NoError(t, err)
+			require.NoError(t, txn.Commit(context.Background()))
+			for _, sql := range checks {
+				err = tk.ExecToErr(sql)
+				require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), "%v", err)
+				require.ErrorContains(t, err, "index: "+indexName+", handle: 1")
+			}
+
+			// A missing index entry must also report the original index name.
+			txn, err = store.Begin()
+			require.NoError(t, err)
+			require.NoError(t, indexOpr.Delete(ctx, txn, types.MakeDatums(9), kv.IntHandle(1)))
+			require.NoError(t, txn.Commit(context.Background()))
+			for _, sql := range checks {
+				err = tk.ExecToErr(sql)
+				require.True(t, consistency.ErrAdminCheckInconsistent.Equal(err), "%v", err)
+				require.ErrorContains(t, err, "index: "+indexName+", handle: 1")
+			}
+		})
+	}
+}
+
 func TestAdminCheckTableWithEnumAndPointGet(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
