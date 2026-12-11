@@ -403,7 +403,6 @@ func applyFastCheckSysSessionVars(sysVars, userVars *variable.SessionVars) {
 	sysVars.MaxExecutionTime = userVars.MaxExecutionTime
 	sysVars.TiKVClientReadTimeout = userVars.TiKVClientReadTimeout
 	sysVars.DivPrecisionIncrement = userVars.DivPrecisionIncrement
-	sysVars.TimeZone = userVars.TimeZone
 	sysVars.SQLMode = userVars.SQLMode
 	if weekFmt, ok := userVars.GetSystemVar(vardef.DefaultWeekFormat); ok {
 		_ = sysVars.SetSystemVarWithoutValidation(vardef.DefaultWeekFormat, weekFmt)
@@ -493,7 +492,12 @@ func (w *checkIndexWorker) HandleTask(task checkIndexTask, _ func(workerpool.Non
 	}
 	vars := se.GetSessionVars()
 	backup := backupFastCheckSysSessionVars(vars)
-	applyFastCheckSysSessionVars(vars, w.sctx.GetSessionVars())
+	userVars := w.sctx.GetSessionVars()
+	applyFastCheckSysSessionVars(vars, userVars)
+	// Ordinary partial-index checks evaluate their predicates in the system session's time zone.
+	if idxInfo.MVIndex {
+		vars.TimeZone = userVars.TimeZone
+	}
 	previousTS, previousSchema := vars.SnapshotTS, vars.SnapshotInfoschema
 	vars.SnapshotTS, vars.SnapshotInfoschema = w.e.readTS, w.e.is
 	defer func() {

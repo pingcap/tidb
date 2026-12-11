@@ -2959,4 +2959,14 @@ func TestFastAdminCheckPropagateSessionVarsToSysSession(t *testing.T) {
 
 	tk.MustExec("admin check table t")
 	require.True(t, called.Load(), "failpoint callback not triggered")
+
+	tk.MustExec("set time_zone = 'SYSTEM'")
+	tk.MustExec("create table t_partial (id int primary key, ts timestamp, key idx(id) where ts = '2025-01-01 08:00:00')")
+	// These instants are 08:00 in UTC and +08:00 respectively. Write both in
+	// the system time zone so index membership agrees with the ordinary checker.
+	tk.MustExec("insert into t_partial values (1, from_unixtime(1735718400)), (2, from_unixtime(1735689600))")
+	for _, tz := range []string{"+00:00", "+08:00"} {
+		tk.MustExec("set time_zone = ?", tz)
+		tk.MustExec("admin check index t_partial idx")
+	}
 }
