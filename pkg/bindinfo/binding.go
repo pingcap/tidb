@@ -145,24 +145,31 @@ func MatchSQLBindingWithCache(sctx sessionctx.Context, stmtNode ast.StmtNode, in
 	if !useBinding || !mayHaveSQLBinding(stmtNode) {
 		return
 	}
+	cache := getMatchSQLBindingCache(sessionVars, stmtNode)
+	if !intest.InTest && cache != nil {
+		return cache.binding, cache.matched, cache.scope
+	}
 	// When the domain is initializing, the bind will be nil.
-	if sctx.Value(SessionBindInfoKeyType) == nil {
+	var sessVal any
+	if getter, ok := sctx.(interface{ GetSessionBindingHandle() any }); ok {
+		sessVal = getter.GetSessionBindingHandle()
+	} else {
+		sessVal = sctx.Value(SessionBindInfoKeyType)
+	}
+	if sessVal == nil {
 		return
 	}
-	cache := getMatchSQLBindingCache(sessionVars, stmtNode)
+	sessionHandle := sessVal.(SessionBindingHandle)
 	if intest.InTest {
 		// Prepared statements may cache binding info before AST rewrites.
 		if cache != nil && info == nil {
 			return cache.binding, cache.matched, cache.scope
 		}
-		binding, matched, scope = matchSQLBindingCore(sctx, sessionVars, stmtNode, info)
+		binding, matched, scope = matchSQLBindingCore(sctx, sessionVars, sessionHandle, stmtNode, info)
 		assertMatchSQLBinding(cache, matched, binding, scope)
 		return
 	}
-	if cache != nil {
-		return cache.binding, cache.matched, cache.scope
-	}
-	return matchSQLBindingCore(sctx, sessionVars, stmtNode, info)
+	return matchSQLBindingCore(sctx, sessionVars, sessionHandle, stmtNode, info)
 }
 
 func mayHaveSQLBinding(stmtNode ast.StmtNode) bool {
@@ -196,6 +203,11 @@ func getMatchSQLBindingCache(sessionVars *variable.SessionVars, stmtNode ast.Stm
 	return
 }
 
+var emptyBindingCacheItem = &BindingCacheItem{
+	binding: nil,
+	matched: false,
+}
+
 func setMatchSQLBindingCache(sessionVars *variable.SessionVars, stmtNode ast.StmtNode, matched bool, binding *Binding, scope string) {
 	if matched {
 		sessionVars.StmtCtx.MatchSQLBindingCacheKey = stmtNode
@@ -206,12 +218,18 @@ func setMatchSQLBindingCache(sessionVars *variable.SessionVars, stmtNode ast.Stm
 		return
 	}
 	sessionVars.StmtCtx.MatchSQLBindingCacheKey = stmtNode
-	sessionVars.StmtCtx.MatchSQLBindingCache = &BindingCacheItem{
-		binding: nil,
-		matched: false}
+	sessionVars.StmtCtx.MatchSQLBindingCache = emptyBindingCacheItem
 }
 
-func matchSQLBindingCore(sctx sessionctx.Context, sessionVars *variable.SessionVars, stmtNode ast.StmtNode, info *BindingMatchInfo) (binding *Binding, matched bool, scope string) {
+func matchSQLBindingCore(sctx sessionctx.Context, sessionVars *variable.SessionVars, sessionHandle SessionBindingHandle, stmtNode ast.StmtNode, info *BindingMatchInfo) (binding *Binding, matched bool, scope string) {
+	globalHandle := GetBindingHandle(sctx)
+	if sh, ok := sessionHandle.(interface{ HasBindings() bool }); ok && !sh.HasBindings() {
+		if globalHandle == nil || globalHandle.Size() == 0 {
+			sessionVars.DurationOptimizer.BindingMatch = 0
+			setMatchSQLBindingCache(sessionVars, stmtNode, false, nil, "")
+			return nil, false, ""
+		}
+	}
 	defer func(begin time.Time) {
 		sessionVars.DurationOptimizer.BindingMatch = time.Since(begin)
 	}(time.Now())
@@ -230,12 +248,10 @@ func matchSQLBindingCore(sctx sessionctx.Context, sessionVars *variable.SessionV
 		tableNames = info.TableNames
 	}
 
-	sessionHandle := sctx.Value(SessionBindInfoKeyType).(SessionBindingHandle)
 	if binding, matched := sessionHandle.MatchSessionBinding(sctx, noDBDigest, tableNames); matched {
 		setMatchSQLBindingCache(sessionVars, stmtNode, matched, binding, metrics.ScopeSession)
 		return binding, matched, metrics.ScopeSession
 	}
-	globalHandle := GetBindingHandle(sctx)
 	if globalHandle == nil {
 		return
 	}
