@@ -24,7 +24,7 @@ const byteOrderBig byte = 0
 // convertInput converts WKB, or EWKB if ewkb, to the stored format. The result must go through
 // ParseColumnValue: member types, dimensions and POINT EMPTY's NaNs are left to it.
 func convertInput(in []byte, ewkb bool) ([]byte, error) {
-	c := inputConverter{cursor: cursor{buf: in}, ewkb: ewkb, out: make([]byte, 1+sridSize, 1+sridSize+len(in))}
+	c := inputConverter{cursor: cursor{buf: in}, sridIn: ewkb, out: make([]byte, 1+sridSize, 1+sridSize+len(in))}
 	c.out[0] = Version1
 	if err := c.geometry(1); err != nil {
 		return nil, err
@@ -37,8 +37,9 @@ func convertInput(in []byte, ewkb bool) ([]byte, error) {
 
 type inputConverter struct {
 	cursor
-	ewkb bool
-	out  []byte
+	// sridIn takes an SRID in the root header, as EWKB has it.
+	sridIn bool
+	out    []byte
 }
 
 func (c *inputConverter) uint32(big bool) (uint32, error) {
@@ -108,7 +109,7 @@ func (c *inputConverter) geometry(depth int) error {
 	}
 	typ, d, hasSRID, ok := splitInputType(word)
 	// Only EWKB takes an SRID: WKB on 4326 is read in SRS axis order, EWKB longitude first.
-	if !ok || hasSRID && (depth > 1 || !c.ewkb) {
+	if !ok || hasSRID && (depth > 1 || !c.sridIn) {
 		return ErrInvalid
 	}
 	if hasSRID {
