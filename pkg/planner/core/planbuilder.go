@@ -2653,8 +2653,7 @@ func getModifiedIndexesInfoForAnalyze(
 			specialGlobalIdxsInfo = append(specialGlobalIdxsInfo, originIdx)
 			continue
 		}
-		// The samples have no geometry values, so an index that depends on a geometry column
-		// is analyzed from its own entries, as a multi-valued index is.
+		// The samples hold no geometry values, so these are analyzed from their own entries.
 		if originIdx.MVIndex || handleutil.IndexDependsOnGeometry(originIdx, tblInfo) {
 			independentIdxsInfo = append(independentIdxsInfo, originIdx)
 			continue
@@ -2679,12 +2678,8 @@ func getModifiedIndexesInfoForAnalyze(
 	return idxsInfo, independentIdxsInfo, specialGlobalIdxsInfo
 }
 
-// filterGeometryColumns filters out geometry columns and the virtual generated columns
-// computed from them, see handleutil.ColumnDependsOnGeometry. They are always skipped,
-// whatever tidb_analyze_skip_column_types holds, as vector columns are: histograms and TopN
-// over the bytes of geometry values are not useful for estimation. A stored generated column
-// computed from a geometry column is read from storage, so it is analyzed as any column is,
-// and so are the columns computed from it.
+// filterGeometryColumns ignores tidb_analyze_skip_column_types: statistics over geometry
+// bytes do not help estimation.
 func filterGeometryColumns(origin []*model.ColumnInfo, tblInfo *model.TableInfo) (result []*model.ColumnInfo) {
 	for _, colInfo := range origin {
 		if !handleutil.ColumnDependsOnGeometry(colInfo, tblInfo) {
@@ -2888,12 +2883,8 @@ func (b *PlanBuilder) buildAnalyzeFullSamplingTask(
 			if colsInfo, ok := colsInfoMap[physicalID]; ok {
 				execColsInfo = colsInfo
 			}
-			// Geometry columns are filtered out before the skip types, so that
-			// filterSkipColumnTypes, which skips a generated column with its skipped
-			// dependencies, keeps a stored generated column computed from a geometry column.
-			// They are not passed on as skipped columns: the executor builds the expression of
-			// every skipped virtual generated column, which fails when a column it is computed
-			// from is not read, and no analyzed virtual generated column is computed from them.
+			// First, so filterSkipColumnTypes keeps stored columns computed from geometry; and not
+			// in skipColsInfo, whose virtual columns the executor computes from the columns read.
 			execColsInfo = filterGeometryColumns(execColsInfo, tbl.TableInfo)
 			var skipColsInfo []*model.ColumnInfo
 			execColsInfo, skipColsInfo = b.filterSkipColumnTypes(execColsInfo, tbl, &mustAnalyzedCols)

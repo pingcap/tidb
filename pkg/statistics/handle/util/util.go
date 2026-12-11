@@ -367,10 +367,8 @@ func IsSpecialGlobalIndex(idx *model.IndexInfo, tblInfo *model.TableInfo) bool {
 	return false
 }
 
-// ColumnDependsOnGeometry reports whether a column is a geometry column, or a virtual
-// generated column computed from one, directly or through other virtual generated columns.
-// ANALYZE computes virtual generated columns from the sampled columns, and the samples have
-// no geometry values. A stored generated column is read from storage, so it ends the chain.
+// ColumnDependsOnGeometry reports whether col is a geometry column or a virtual generated
+// column computed from one; a stored generated column ends the chain.
 func ColumnDependsOnGeometry(col *model.ColumnInfo, tblInfo *model.TableInfo) bool {
 	if col.GetType() == mysql.TypeGeometry {
 		return true
@@ -381,8 +379,6 @@ func ColumnDependsOnGeometry(col *model.ColumnInfo, tblInfo *model.TableInfo) bo
 	return columnDependsOnGeometry(col, tblInfo, make(map[string]struct{}, len(tblInfo.Columns)))
 }
 
-// columnDependsOnGeometry is ColumnDependsOnGeometry. visited holds the columns already
-// checked, so that a column reached along several paths is checked once.
 func columnDependsOnGeometry(col *model.ColumnInfo, tblInfo *model.TableInfo, visited map[string]struct{}) bool {
 	if col.GetType() == mysql.TypeGeometry {
 		return true
@@ -402,9 +398,7 @@ func columnDependsOnGeometry(col *model.ColumnInfo, tblInfo *model.TableInfo, vi
 	return false
 }
 
-// IndexDependsOnGeometry reports whether an index has a column that depends on a
-// geometry column, see ColumnDependsOnGeometry. Such an index is analyzed from its own
-// entries, since the samples cannot give its values.
+// IndexDependsOnGeometry reports whether one of idx's columns depends on a geometry column.
 func IndexDependsOnGeometry(idx *model.IndexInfo, tblInfo *model.TableInfo) bool {
 	for _, col := range idx.Columns {
 		if ColumnDependsOnGeometry(tblInfo.Columns[col.Offset], tblInfo) {

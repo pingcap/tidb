@@ -2452,10 +2452,6 @@ func TestAnalyzeNDVRate(t *testing.T) {
 	tk.MustQuery(lastJob).CheckNotContain("ndvrate")
 }
 
-// TestAnalyzeSkipsGeometryColumns verifies that ANALYZE never collects statistics for a
-// geometry column, whatever tidb_analyze_skip_column_types holds and even when the
-// statement names the column, and that it still analyzes a table with only geometry
-// columns. The skipped columns raise no warning of their own.
 func TestAnalyzeSkipsGeometryColumns(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
@@ -2463,7 +2459,6 @@ func TestAnalyzeSkipsGeometryColumns(t *testing.T) {
 	tk.MustExec("set @@tidb_analyze_skip_column_types = ''")
 	h := dom.StatsHandle()
 	checkWarnings := func(stmt string) {
-		// The only warning is the usual note on the sample rate.
 		rows := tk.MustQuery("show warnings").Rows()
 		require.Len(t, rows, 1, stmt)
 		require.Equal(t, "Note", rows[0][0], stmt)
@@ -2494,8 +2489,7 @@ func TestAnalyzeSkipsGeometryColumns(t *testing.T) {
 		require.True(t, tblStats.GetCol(tblInfo.Columns[0].ID).IsAnalyzed(), stmt)
 		checkNoColumnStats(tblInfo, tblInfo.Columns[1], tblInfo.Columns[2])
 	}
-	// A query that needs the statistics of the geometry columns estimates as for columns
-	// that were never analyzed.
+	// Estimated as never analyzed.
 	tk.MustQuery("explain format = 'brief' select * from t where g is null and p is null").Check(testkit.Rows(
 		"Selection 2.40 root  isnull(test.t.g), isnull(test.t.p)",
 		"└─TableReader 3.00 root  data:TableFullScan",
@@ -2503,7 +2497,7 @@ func TestAnalyzeSkipsGeometryColumns(t *testing.T) {
 	))
 	tk.MustQuery("show warnings").Check(testkit.Rows())
 
-	// A table with only geometry columns is analyzed for its row count alone.
+	// Only geometry columns: the row count alone.
 	tk.MustExec("create table t2 (g point, h geometry)")
 	tk.MustExec("insert into t2 values (null, null), (null, null)")
 	tbl, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t2"))
@@ -2519,8 +2513,7 @@ func TestAnalyzeSkipsGeometryColumns(t *testing.T) {
 		checkNoColumnStats(tblInfo, tblInfo.Columns...)
 	}
 
-	// Virtual generated columns computed from a geometry column get no statistics either. An
-	// index on them is analyzed from its own entries, so it has statistics.
+	// Virtual columns computed from geometry get no statistics; indexes on them do.
 	checkIndexNDVs := func(stmt string, tableID int64, tblInfo *model.TableInfo, ndvs ...string) {
 		rows := make([]string, 0, len(ndvs))
 		for i, name := range []string{"k1", "k2", "k3"}[:len(ndvs)] {
@@ -2543,8 +2536,7 @@ func TestAnalyzeSkipsGeometryColumns(t *testing.T) {
 		checkNoColumnStats(tblInfo, tblInfo.Columns[1:]...)
 		checkIndexNDVs(stmt, tblInfo.ID, tblInfo, "1", "1", "3")
 	}
-	// They are skipped also when the statement names them but not the columns they are
-	// computed from.
+	// Also when named without the columns they are computed from.
 	for _, stmt := range []string{"analyze table t3 columns c2", "analyze table t3 columns c1, c2"} {
 		tk.MustExec(stmt)
 		checkNoColumnStats(tblInfo, tblInfo.Columns[1:]...)
@@ -2564,9 +2556,7 @@ func TestAnalyzeSkipsGeometryColumns(t *testing.T) {
 		checkIndexNDVs("t4 "+def.Name.O, def.ID, tblInfo, "1", "2")
 	}
 
-	// A geometry column added to an analyzed table has the record the DDL handler writes for
-	// a new column: a NULL count and no histogram. A query that needs its statistics loads
-	// that record, estimates as above, and does not try to load it again.
+	// Added after ANALYZE: the record the DDL handler writes is loaded once.
 	tk.MustExec("create table t5 (a int)")
 	tk.MustExec("insert into t5 values (1), (2), (3)")
 	tk.MustExec("analyze table t5")
@@ -2577,7 +2567,7 @@ func TestAnalyzeSkipsGeometryColumns(t *testing.T) {
 	require.NoError(t, err)
 	tblInfo = tbl.Meta()
 	tk.MustQuery(fmt.Sprintf("select hist_id, null_count, distinct_count, stats_ver from mysql.stats_histograms where table_id = %d and is_index = 0 order by hist_id", tblInfo.ID)).Check(testkit.Rows("1 0 3 2", "2 3 0 0"))
-	// As after a restart, the statistics cache knows what is stored but has loaded nothing.
+	// As after a restart.
 	require.NoError(t, h.InitStatsLite(context.Background(), dom.InfoSchema()))
 	_, loadNeeded, _ := h.GetPhysicalTableStats(tblInfo.ID, tblInfo).ColumnIsLoadNeeded(tblInfo.Columns[1].ID, false)
 	require.True(t, loadNeeded)
@@ -2592,8 +2582,7 @@ func TestAnalyzeSkipsGeometryColumns(t *testing.T) {
 		return !loadNeeded
 	}, 5*time.Second, 100*time.Millisecond)
 
-	// A stored generated column computed from a geometry column is read from storage, so it
-	// can be in the clustered primary key, whose columns the samples need for the row handles.
+	// A stored column computed from geometry can be in the clustered primary key.
 	for i, def := range []string{
 		"c int as (if(g is null, a, 0)) stored primary key",
 		"c varchar(10) as (if(g is null, 'a', 'b')) stored, primary key (a, c) clustered",
@@ -2609,10 +2598,7 @@ func TestAnalyzeSkipsGeometryColumns(t *testing.T) {
 		require.True(t, tblStats.GetCol(tblInfo.Columns[2].ID).IsAnalyzed(), def)
 	}
 
-	// A global index on a stored generated column computed from a geometry column (k1) is
-	// analyzed from the samples, at table and partition level, as a global index on an
-	// ordinary column is. A global index on an expression over a geometry column (k3) is
-	// analyzed for the whole table from its own entries, as a global index on any expression is.
+	// Global indexes: k1 from the samples, per partition too; k3 from its own entries.
 	tk.MustExec("create table t7 (a int, g point, c int as (if(g is null, a, 0)) stored, " +
 		"unique key k1 (c) global, key k2 (a), key k3 ((g is null)) global) partition by hash (a) partitions 2")
 	tk.MustExec("insert into t7 (a) values (1), (2), (3), (4)")
@@ -2623,9 +2609,7 @@ func TestAnalyzeSkipsGeometryColumns(t *testing.T) {
 		checkIndexNDVs("t7 "+def.Name.O, def.ID, tblInfo, "2", "2")
 	}
 
-	// Each generated column of t8 depends on the two before it. A search for a geometry
-	// column that did not remember the columns it has checked would take about 1.6^40
-	// steps here, since no column depends on one and every path has to be followed.
+	// Each column depends on the two before it: the search must not revisit columns.
 	chain := make([]string, 0, 40)
 	prev := []string{"a", "b"}
 	for i := 1; i <= 40; i++ {
@@ -2639,13 +2623,8 @@ func TestAnalyzeSkipsGeometryColumns(t *testing.T) {
 	tk.MustQuery(fmt.Sprintf("select is_index, hist_id from mysql.stats_histograms where table_id = %d order by is_index, hist_id", tblInfo.ID)).Check(
 		testkit.Rows("0 1", "0 2", "1 1"))
 
-	// ANALYZE computes virtual generated columns from the samples, but reads stored ones from
-	// storage. So a stored generated column computed from a geometry column (s) is analyzed,
-	// and so are a virtual generated column computed from it (v3) and the indexes on both (k1,
-	// k3), from the samples. A virtual generated column that reaches the geometry column
-	// through virtual generated columns only (v2) is skipped, and the index on it (k2) is
-	// analyzed from its own entries. The job names the sampled columns. A virtual generated
-	// column never gets a histogram of its own.
+	// Stored s is read from storage, so s, v3, k1 and k3 come from the samples; v2 reaches g
+	// through virtual columns only, so it is skipped and k2 is analyzed from its own entries.
 	tk.MustExec("create table t9 (a int, g point, s int as (if(g is null, a, 0)) stored, " +
 		"v1 int as (g is null) virtual, v2 int as (v1 + a) virtual, v3 int as (s + 1) virtual, " +
 		"key k1 (s), key k2 (v2), key k3 (v3))")
@@ -2665,10 +2644,8 @@ func TestAnalyzeSkipsGeometryColumns(t *testing.T) {
 	checkWarnings("analyze table t9")
 	checkT9("", "3")
 
-	// Auto-analyze applies the same rule: after the rows of t9 change, it analyzes t9 as
-	// ANALYZE did, and then finds no index of any table above left to analyze. t2 goes
-	// first, since auto-analyze expects a table to have column records, which the DDL
-	// handler of a server writes when the table is created and this test does not.
+	// Auto-analyze does the same. t2 goes first: it lacks the column records a server's DDL
+	// handler writes.
 	tk.MustExec("drop table t2")
 	tk.MustExec("delete from mysql.analyze_jobs")
 	tk.MustExec("insert into t9 (a) values (4), (5), (6)")
