@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -40,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/ddl/label"
 	"github.com/pingcap/tidb/pkg/ddl/placement"
 	ddlsess "github.com/pingcap/tidb/pkg/ddl/session"
 	"github.com/pingcap/tidb/pkg/ddl/util"
@@ -54,6 +56,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/store/mockstore/unistore"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/stretchr/testify/require"
 	kv2 "github.com/tikv/client-go/v2/kv"
@@ -66,6 +69,7 @@ import (
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/gc"
 	"github.com/tikv/pd/client/constants"
+	pdhttp "github.com/tikv/pd/client/http"
 	"github.com/tikv/pd/client/pkg/caller"
 )
 
@@ -2355,6 +2359,165 @@ func TestGCLabelRules(t *testing.T) {
 	dr := util.DelRangeTask{JobID: 1, ElementID: 1}
 	err := s.gcWorker.doGCLabelRules(dr)
 	require.NoError(t, err)
+}
+
+func TestGCLabelRulesAfterRecreatingTable(t *testing.T) {
+	s := createGCWorkerSuite(t)
+	if util.IsEmulatorGCEnable() {
+		util.EmulatorGCDisable()
+		t.Cleanup(util.EmulatorGCEnable)
+	}
+	ctx := gcContext()
+	se := createSession(s.store)
+	defer se.Close()
+	for _, sql := range []string{
+		"create table test.gc_labels (id int) partition by range (id) (partition p0 values less than (10))",
+		"alter table test.gc_labels attributes='key=original'",
+		"alter table test.gc_labels partition p0 attributes='key=partition'",
+	} {
+		_, err := se.Execute(ctx, sql)
+		require.NoError(t, err)
+	}
+
+	tableRuleID := label.NewRuleID(s.store.GetCodec(), "test", "gc_labels", "")
+	partitionRuleID := label.NewRuleID(s.store.GetCodec(), "test", "gc_labels", "p0")
+	ruleIDs := []string{tableRuleID, partitionRuleID}
+	original, err := infosync.GetLabelRules(ctx, ruleIDs)
+	require.NoError(t, err)
+	require.Len(t, original, 2)
+
+	for _, sql := range []string{
+		"drop table test.gc_labels",
+		"create table test.gc_labels (id int)",
+		"alter table test.gc_labels attributes='key=replacement'",
+	} {
+		_, err = se.Execute(ctx, sql)
+		require.NoError(t, err)
+	}
+
+	rules, err := infosync.GetLabelRules(ctx, ruleIDs)
+	require.NoError(t, err)
+	require.Len(t, rules, 2)
+	replacement := rules[tableRuleID]
+	require.NotEqual(t, original[tableRuleID].Data, replacement.Data)
+	require.Equal(t, original[partitionRuleID], rules[partitionRuleID])
+
+	ranges, err := util.LoadDeleteRanges(ctx, se, math.MaxUint64)
+	require.NoError(t, err)
+	require.Len(t, ranges, 2)
+	require.Equal(t, ranges[0].JobID, ranges[1].JobID)
+	for range 2 {
+		require.NoError(t, s.gcWorker.doGCLabelRules(ranges[0]))
+		rules, err = infosync.GetLabelRules(ctx, ruleIDs)
+		require.NoError(t, err)
+		require.NotContains(t, rules, partitionRuleID)
+		require.Equal(t, replacement, rules[tableRuleID])
+	}
+}
+
+type gcPlacementPDClient struct {
+	pdhttp.Client
+	rules         map[string]*pdhttp.Rule
+	batchErr      error
+	bundleUpdates int
+}
+
+func (c *gcPlacementPDClient) WithCallerID(string) pdhttp.Client { return c }
+
+func (c *gcPlacementPDClient) WithRespHandler(func(*http.Response, any) error) pdhttp.Client {
+	return c
+}
+
+func (*gcPlacementPDClient) GetPlacementRuleGroupByID(context.Context, string) (*pdhttp.RuleGroup, error) {
+	return &pdhttp.RuleGroup{ID: placement.TiFlashRuleGroupID, Index: placement.RuleIndexTiFlash}, nil
+}
+
+func (c *gcPlacementPDClient) SetPlacementRule(_ context.Context, rule *pdhttp.Rule) error {
+	c.rules[rule.ID] = rule
+	return nil
+}
+
+func (c *gcPlacementPDClient) SetPlacementRuleInBatch(_ context.Context, ops []*pdhttp.RuleOp) error {
+	if c.batchErr != nil {
+		return c.batchErr
+	}
+	for _, op := range ops {
+		if op.Action == pdhttp.RuleOpDel {
+			delete(c.rules, op.ID)
+		}
+	}
+	return nil
+}
+
+func (c *gcPlacementPDClient) SetPlacementRuleBundles(context.Context, []*pdhttp.GroupBundle, bool) error {
+	c.bundleUpdates++
+	return nil
+}
+
+func (*gcPlacementPDClient) GetRegionLabelRulesByIDs(context.Context, []string) ([]*pdhttp.LabelRule, error) {
+	return nil, nil
+}
+
+func TestGCPlacementRulesRetryTiFlashDeletion(t *testing.T) {
+	s := createGCWorkerSuite(t)
+	if util.IsEmulatorGCEnable() {
+		util.EmulatorGCDisable()
+		t.Cleanup(util.EmulatorGCEnable)
+	}
+	ctx := gcContext()
+	se := createSession(s.store)
+	defer se.Close()
+	for _, sql := range []string{
+		"create table test.gc_tiflash (id int)",
+		"drop table test.gc_tiflash",
+	} {
+		_, err := se.Execute(ctx, sql)
+		require.NoError(t, err)
+	}
+	const safePoint = math.MaxUint64
+	ranges, err := util.LoadDeleteRanges(ctx, se, safePoint)
+	require.NoError(t, err)
+	require.Len(t, ranges, 1)
+	task := ranges[0]
+	physicalID := tablecodec.DecodeTableID(task.StartKey)
+
+	pdClient := &gcPlacementPDClient{rules: make(map[string]*pdhttp.Rule)}
+	_, err = infosync.GlobalInfoSyncerInit(ctx, s.dom.DDL().GetID(), s.dom.ServerID, nil, nil, nil, pdClient, s.store.GetCodec(), true, nil)
+	require.NoError(t, err)
+	require.NoError(t, infosync.SetTiFlashPlacementRule(ctx, infosync.MakeNewRule(physicalID, 1, nil)))
+	require.Len(t, pdClient.rules, 1)
+
+	deleteErr := errors.New("mock TiFlash placement batch failure")
+	pdClient.batchErr = deleteErr
+	var cache sync.Map
+	require.ErrorIs(t, doGCPlacementRules(se, safePoint, task, &cache), deleteErr)
+	_, cached := cache.Load(physicalID)
+	require.False(t, cached)
+	require.Len(t, pdClient.rules, 1)
+	require.Zero(t, pdClient.bundleUpdates)
+
+	require.NoError(t, s.gcWorker.deleteRanges(ctx, safePoint, gcConcurrency{1, false}))
+	pending, err := util.LoadDeleteRanges(ctx, se, safePoint)
+	require.NoError(t, err)
+	require.Equal(t, ranges, pending)
+	require.Len(t, pdClient.rules, 1)
+	require.Zero(t, pdClient.bundleUpdates)
+
+	pdClient.batchErr = nil
+	require.NoError(t, doGCPlacementRules(se, safePoint, task, &cache))
+	_, cached = cache.Load(physicalID)
+	require.True(t, cached)
+	require.Empty(t, pdClient.rules)
+	require.Equal(t, 1, pdClient.bundleUpdates)
+	require.NoError(t, doGCPlacementRules(se, safePoint, task, &cache))
+	require.Equal(t, 1, pdClient.bundleUpdates)
+
+	require.NoError(t, s.gcWorker.deleteRanges(ctx, safePoint, gcConcurrency{1, false}))
+	pending, err = util.LoadDeleteRanges(ctx, se, safePoint)
+	require.NoError(t, err)
+	require.Empty(t, pending)
+	require.Empty(t, pdClient.rules)
+	require.Equal(t, 2, pdClient.bundleUpdates)
 }
 
 func TestGCWithPendingTxn(t *testing.T) {
