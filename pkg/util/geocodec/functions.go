@@ -69,6 +69,6 @@ func FromWKB(wkb []byte, srid uint32, swapXY bool, check func(x, y float64) erro
 // SRID, Z and M as ISO type codes, X and Y swapped if swapXY. An empty geometry other than
 // GEOMETRYCOLLECTION EMPTY is ErrInvalid.
 func ToWKB(bare []byte, swapXY bool) ([]byte, error) {
-	c := converter{noEmpty: true, iso: true, swapXY: swapXY}
+	c := converter{noEmpty: true, isoOut: true, swapXY: swapXY}
 	return c.convert(make([]byte, 0, len(bare)-sridSize), bare[sridSize:])
 }

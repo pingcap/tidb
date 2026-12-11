@@ -36,8 +36,8 @@ type converter struct {
 	sridIn bool
 	// noEmpty refuses every empty geometry except GEOMETRYCOLLECTION EMPTY, MySQL's only one.
 	noEmpty bool
-	// iso writes Z and M as ISO type codes instead of EWKB flags.
-	iso    bool
+	// isoOut writes Z and M as ISO type codes instead of EWKB flags.
+	isoOut bool
 	swapXY bool
 	// check sees each position after swapXY. Its first error is kept for the caller, so that
 	// a malformed value is ErrInvalid wherever the error is.
@@ -142,7 +142,7 @@ func (c *converter) geometry(depth int) error {
 		binary.LittleEndian.PutUint32(c.out[1:], srid)
 	}
 	outWord := uint32(typ) | d.flags()
-	if c.iso {
+	if c.isoOut {
 		// ISO adds 1000 for Z, 2000 for M and 3000 for both, as dims counts.
 		outWord = uint32(typ) + 1000*uint32(d)
 	}
