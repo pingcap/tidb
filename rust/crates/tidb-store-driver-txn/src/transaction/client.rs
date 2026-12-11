@@ -201,8 +201,11 @@ impl<S: PdClient> TikvTxn<S> {
             Some(pipelined) => options.pipelined(pipelined),
             None => options,
         };
+        // The options carry the start timestamp, so the begin awaits nothing
+        // and needs no runtime bridge.
         let mut transaction = store
-            .block_on(store.store().begin_with_options(options))
+            .store()
+            .begin_at_configured_timestamp(options)
             .map_err(Self::client_read_error)?;
         transaction.add_rpc_interceptor(calls.interceptor());
         // Go `newTiKVTxn` -> `txn.SetKVFilter(TiDBKVFilter{})`.

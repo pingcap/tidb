@@ -430,6 +430,24 @@ impl<PdC: PdClient> Client<PdC> {
         Ok(self.new_transaction(timestamp, options))
     }
 
+    /// [`Self::begin_with_options`] for options that carry their start
+    /// timestamp ([`TransactionOptions::start_timestamp`]): nothing is
+    /// awaited, so a synchronous caller needs no runtime to begin one.
+    /// Options without a start timestamp are refused, since taking one from
+    /// the oracle has to wait.
+    pub fn begin_at_configured_timestamp(
+        &self,
+        options: TransactionOptions,
+    ) -> Result<Transaction<PdC>> {
+        options.validate()?;
+        let timestamp = options.configured_start_timestamp().ok_or_else(|| {
+            crate::Error::StringError(
+                "begin_at_configured_timestamp needs options with a start timestamp".to_owned(),
+            )
+        })?;
+        Ok(self.new_transaction(timestamp, options))
+    }
+
     /// Create a new [`Snapshot`] at the given [`Timestamp`].
     pub fn snapshot(&self, timestamp: Timestamp, options: TransactionOptions) -> Snapshot<PdC> {
         Snapshot::new(self.new_transaction(timestamp, options.read_only()))
@@ -1019,6 +1037,43 @@ mod latch_config_tests {
             TransactionOptions::new_optimistic(),
         );
         drop(snapshot);
+    }
+
+    /// A begin whose options carry the start timestamp is synchronous and
+    /// opens the transaction `begin_with_options` opens; without one it is
+    /// refused rather than waiting on the oracle.
+    #[tokio::test]
+    async fn a_begin_at_a_configured_timestamp_matches_begin_with_options() {
+        let (_client, cluster, pd) =
+            crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
+        crate::mock::mocktikv::bootstrap_with_single_store(&cluster);
+        let client = Client::new_with_pd_client(Arc::new(pd), Config::default())
+            .await
+            .unwrap();
+        let mut writer = client.begin_optimistic().await.unwrap();
+        writer.put(b"k".to_vec(), b"v".to_vec()).await.unwrap();
+        writer.commit().await.unwrap();
+
+        let start = client.current_timestamp().await.unwrap();
+        let options = || {
+            TransactionOptions::new_optimistic()
+                .read_only()
+                .start_timestamp(start)
+        };
+        let sync_begun = client.begin_at_configured_timestamp(options()).unwrap();
+        let async_begun = client.begin_with_options(options()).await.unwrap();
+        assert_eq!(sync_begun.start_timestamp(), async_begun.start_timestamp());
+        assert_eq!(
+            sync_begun.get(b"k".to_vec()).await.unwrap(),
+            async_begun.get(b"k".to_vec()).await.unwrap()
+        );
+        assert_eq!(sync_begun.get(b"k".to_vec()).await.unwrap(), Some(b"v".to_vec()));
+        drop(sync_begun);
+        drop(async_begun);
+
+        assert!(client
+            .begin_at_configured_timestamp(TransactionOptions::new_optimistic())
+            .is_err());
     }
 
     /// client-go `KVStore.GetSnapshot`: the snapshot reads through the store's
