@@ -11,6 +11,7 @@ package_group(
 go_library(
     name = "ddl",
     srcs = [
+        "action_spec.go",
         "add_column.go",
         "affinity.go",
         "backfill_metrics.go",
@@ -52,6 +53,7 @@ go_library(
         "job_worker.go",
         "masking_policy.go",
         "materialized_view.go",
+        "merge_scan_window.go",
         "metabuild.go",
         "mock.go",
         "modify_column.go",
@@ -260,6 +262,7 @@ go_test(
     name = "ddl_test",
     timeout = "moderate",
     srcs = [
+        "action_spec_test.go",
         "affinity_internal_test.go",
         "affinity_test.go",
         "attributes_sql_test.go",
@@ -313,6 +316,7 @@ go_test(
         "main_test.go",
         "masking_policy_internal_test.go",
         "masking_policy_test.go",
+        "merge_scan_window_test.go",
         "metabuild_test.go",
         "modify_column_test.go",
         "multi_schema_change_test.go",

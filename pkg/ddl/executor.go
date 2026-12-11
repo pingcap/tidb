@@ -325,11 +325,6 @@ func (e *executor) CreateSchemaWithInfo(
 	dbInfo *model.DBInfo,
 	onExist OnExist,
 ) error {
-	if dbInfo.ReadOnly {
-		if err := checkSchemaReadOnlyCompatibility(e.ctx); err != nil {
-			return err
-		}
-	}
 	is := e.infoCache.GetLatest()
 	_, ok := is.SchemaByName(dbInfo.Name)
 	if ok {
@@ -341,6 +336,12 @@ func (e *executor) CreateSchemaWithInfo(
 			return nil
 		case OnExistError, OnExistReplace:
 			// FIXME: can we implement MariaDB's CREATE OR REPLACE SCHEMA?
+			return err
+		}
+	}
+
+	if dbInfo.ReadOnly {
+		if err := checkSchemaReadOnlyCompatibility(e.ctx); err != nil {
 			return err
 		}
 	}
@@ -1565,6 +1566,12 @@ func preSplitAndScatterTable(ctx sessionctx.Context, store kv.Storage, tbInfo *m
 }
 
 func (e *executor) FlashbackCluster(ctx sessionctx.Context, flashbackTS uint64) error {
+	if kerneltype.IsNextGen() {
+		return variable.ErrNotSupportedInNextGen.GenWithStackByArgs(
+			"FLASHBACK CLUSTER",
+		)
+	}
+
 	logutil.DDLLogger().Info("get flashback cluster job", zap.Stringer("flashbackTS", oracle.GetTimeFromTS(flashbackTS)))
 	nowTS, err := ctx.GetStore().GetOracle().GetTimestamp(e.ctx, &oracle.Option{})
 	if err != nil {
@@ -8908,4 +8915,8 @@ func checkAndWarnMissingRegionSplitPolicy(ctx sessionctx.Context, tblInfo *model
 		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackError(
 			"It is recommended to add a region split strategy to the new index '" + newIndexName.O + "' to avoid write hotspots"))
 	}
+}
+
+func checkTableModeIsNormal(tblInfo *model.TableInfo) error {
+	return dbutil.CheckTableModeIsNormal(tblInfo.Name, tblInfo.Mode)
 }

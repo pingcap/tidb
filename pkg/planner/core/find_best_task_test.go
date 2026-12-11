@@ -40,6 +40,7 @@ func TestFindBestTaskSuite(t *testing.T) {
 	t.Run("TestCostOverflow", testCostOverflow)
 	t.Run("TestEnforcedProperty", testEnforcedProperty)
 	t.Run("TestHintCannotFitProperty", testHintCannotFitProperty)
+	t.Run("SkipScanHintDoesNotEnforceOrder", testSkipScanHintDoesNotEnforceOrder)
 	t.Run("RangeCountComparison", testRangeCountComparison)
 	t.Run("RangeCountSkyline", testRangeCountSkyline)
 	t.Run("MissingStatsIndexVsFullScan", testMissingStatsIndexVsFullScan)
@@ -246,6 +247,49 @@ func testEnforcedProperty(t *testing.T) {
 	task, err = physicalop.FindBestTask(mockPlan, prop1)
 	require.NoError(t, err)
 	require.False(t, task.Invalid())
+}
+
+func testSkipScanHintDoesNotEnforceOrder(t *testing.T) {
+	ctx := coretestsdk.MockContext()
+	defer domain.GetDomain(ctx).StatsHandle().Close()
+	vars := ctx.GetSessionVars()
+	vars.SQLMode = mysql.ModeOnlyFullGroupBy
+	vars.SetEnableSkipScan(true)
+
+	a := &expression.Column{UniqueID: 1, RetType: types.NewFieldType(mysql.TypeLonglong)}
+	b := &expression.Column{UniqueID: 2, RetType: a.RetType}
+	schema := expression.NewSchema(a, b)
+	stats := &property.StatsInfo{RowCount: 1}
+	ds := (logicalop.DataSource{TableInfo: &model.TableInfo{}, TblCols: schema.Columns}).Init(ctx.GetPlanCtx(), 0)
+	ds.SetSchema(schema)
+	agg := (logicalop.LogicalAggregation{GroupByItems: []expression.Expression{a, b}, InputCount: 1}).Init(ctx.GetPlanCtx(), 0)
+	agg.SetSchema(schema)
+	agg.SetStats(stats)
+	agg.SetChildren(ds)
+	agg.PossibleProperties.Orders = [][]*expression.Column{{a, b}}
+
+	// The hinted scan can satisfy GROUP BY a, b but cannot deliver ORDER BY b, a.
+	skipProp := property.NewPhysicalProperty(property.RootTaskType, schema.Columns, false, math.MaxFloat64, false)
+	skipProp.SkipScanInfo = &property.SkipScanInfo{}
+	skipProp.NoCopPushDown = true
+	scan := (&physicalop.PhysicalIndexScan{SkipScan: true, SkipScanHinted: true}).Init(ctx.GetPlanCtx(), 0)
+	scan.SetSchema(schema)
+	scan.SetStats(stats)
+	scanTask := &physicalop.RootTask{}
+	scanTask.SetPlan(scan)
+	ds.StoreTask(skipProp, scanTask)
+	ds.StoreTask(skipProp.CloneEssentialFields(), base.InvalidTask)
+	unordered := &property.PhysicalProperty{ExpectedCnt: math.MaxFloat64, NoCopPushDown: true}
+	ds.StoreTask(unordered, base.InvalidTask)
+	task, err := physicalop.FindBestTask(agg, unordered)
+	require.NoError(t, err)
+	require.True(t, applySkipScanHint(task))
+
+	prop := property.NewPhysicalProperty(property.RootTaskType, []*expression.Column{b, a}, false, math.MaxFloat64, false)
+	prop.NoCopPushDown = true
+	task, err = physicalop.FindBestTask(agg, prop)
+	require.NoError(t, err)
+	require.True(t, task.Invalid(), "SKIP_SCAN should not add a Sort to satisfy the required order")
 }
 
 func testHintCannotFitProperty(t *testing.T) {

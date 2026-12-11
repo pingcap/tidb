@@ -95,6 +95,7 @@ func convertAddIdxJob2RollbackJob(
 		return ver, errors.Trace(err1)
 	}
 	job.State = model.JobStateRollingback
+	keepRollbackTransition(jobCtx, ver)
 	// TODO(tangenta): get duplicate column and match index.
 	err = completeErr(err, allIndexInfos[0])
 	return ver, errors.Trace(err)
@@ -392,6 +393,7 @@ func convertTruncateTablePartitionJob2RollbackJob(jobCtx *jobContext, job *model
 			return ver, errors.Trace(err)
 		}
 		job.State = model.JobStateRollingback
+		keepRollbackTransition(jobCtx, ver)
 		return ver, errors.Trace(otherwiseErr)
 	}
 	// No change yet, just cancel the job.
@@ -415,6 +417,7 @@ func convertAddTablePartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job,
 		return ver, errors.Trace(err)
 	}
 	job.State = model.JobStateRollingback
+	keepRollbackTransition(jobCtx, ver)
 	return ver, errors.Trace(otherwiseErr)
 }
 
@@ -536,6 +539,7 @@ func convertReorgPartitionJob2RollbackJob(jobCtx *jobContext, job *model.Job, ot
 		return ver, errors.Trace(err)
 	}
 	job.State = model.JobStateRollingback
+	keepRollbackTransition(jobCtx, ver)
 	return ver, errors.Trace(otherwiseErr)
 }
 
@@ -778,70 +782,7 @@ func deleteTruncatePartitionReplacementAffinityGroups(jobCtx *jobContext, job *m
 }
 
 func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
-	switch job.Type {
-	case model.ActionAddColumn:
-		ver, err = rollingbackAddColumn(jobCtx, job)
-	case model.ActionAddIndex:
-		ver, err = rollingbackAddIndex(jobCtx, job)
-	case model.ActionAddPrimaryKey:
-		ver, err = rollingbackAddIndex(jobCtx, job)
-	case model.ActionAddColumnarIndex:
-		ver, err = rollingbackAddColumanrIndex(w, jobCtx, job)
-	case model.ActionCreateMaterializedView:
-		ver, err = rollingbackCreateMaterializedView(jobCtx, job)
-	case model.ActionAddTablePartition:
-		ver, err = rollingbackAddTablePartition(jobCtx, job)
-	case model.ActionReorganizePartition, model.ActionRemovePartitioning,
-		model.ActionAlterTablePartitioning:
-		ver, err = onRollbackReorganizePartition(jobCtx, job)
-	case model.ActionDropColumn:
-		ver, err = rollingbackDropColumn(jobCtx, job)
-	case model.ActionDropIndex, model.ActionDropPrimaryKey:
-		ver, err = rollingbackDropIndex(w.sess.Session(), jobCtx, job)
-	case model.ActionDropTable, model.ActionDropView, model.ActionDropSequence,
-		model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog,
-		model.ActionDropMaterializedViewShadow:
-		err = rollingbackDropTableOrView(jobCtx, job)
-	case model.ActionDropTablePartition:
-		ver, err = rollingbackDropTablePartition(jobCtx, job)
-	case model.ActionExchangeTablePartition:
-		ver, err = rollingbackExchangeTablePartition(jobCtx, job)
-	case model.ActionDropSchema:
-		err = rollingbackDropSchema(jobCtx, job)
-	case model.ActionRenameIndex:
-		ver, err = rollingbackRenameIndex(jobCtx, job)
-	case model.ActionTruncateTable:
-		ver, err = rollingbackTruncateTable(jobCtx, job)
-	case model.ActionModifyColumn:
-		ver, err = rollingbackModifyColumn(jobCtx, job)
-	case model.ActionDropForeignKey:
-		ver, err = cancelOnlyNotHandledJob(job, model.StatePublic)
-	case model.ActionTruncateTablePartition:
-		ver, err = rollingbackTruncateTablePartition(jobCtx, job)
-	case model.ActionCreateMaterializedViewShadow:
-		ver, err = cancelOnlyNotHandledJob(job, model.StateNone)
-	case model.ActionRebaseAutoID, model.ActionShardRowID, model.ActionAddForeignKey,
-		model.ActionRenameTable, model.ActionRenameTables,
-		model.ActionModifyTableCharsetAndCollate,
-		model.ActionMViewRefreshOutOfPlaceCutover,
-		model.ActionModifySchemaCharsetAndCollate, model.ActionRepairTable,
-		model.ActionModifyTableAutoIDCache, model.ActionAlterIndexVisibility,
-		model.ActionModifySchemaDefaultPlacement, model.ActionRecoverSchema:
-		ver, err = cancelOnlyNotHandledJob(job, model.StateNone)
-	case model.ActionMultiSchemaChange:
-		err = rollingBackMultiSchemaChange(job)
-	case model.ActionAddCheckConstraint:
-		ver, err = rollingBackAddConstraint(jobCtx, job)
-	case model.ActionDropCheckConstraint:
-		ver, err = rollingBackDropConstraint(jobCtx, job)
-	case model.ActionAlterCheckConstraint:
-		ver, err = rollingBackAlterConstraint(jobCtx, job)
-	case model.ActionModifySchemaReadOnly:
-		ver, err = rollbackModifySchemaReadOnly(jobCtx, job)
-	default:
-		job.State = model.JobStateCancelled
-		err = dbterror.ErrCancelledDDLJob
-	}
+	ver, err = runCancelStep(w, jobCtx, job)
 
 	logger := jobCtx.logger
 	if err != nil {
@@ -866,7 +807,9 @@ func convertJob2RollbackJob(w *worker, jobCtx *jobContext, job *model.Job) (ver 
 				logger.Error("load DDL global variable failed", zap.Error(err1))
 			}
 			errorCount := vardef.GetDDLErrorCountLimit()
-			if job.ErrorCount > errorCount {
+			// Once the read-only flag was published, recovery must finish before
+			// the job can enter a terminal state, even after repeated failures.
+			if job.ErrorCount > errorCount && !needsSchemaReadOnlyRollback(job) {
 				logger.Warn("rollback DDL job error count exceed the limit, cancelled it now", zap.Int64("errorCountLimit", errorCount))
 				job.Error = toTError(errors.Errorf("rollback DDL job error count exceed the limit %d, cancelled it now", errorCount))
 				job.State = model.JobStateCancelled
@@ -946,6 +889,10 @@ func rollingBackAlterConstraint(jobCtx *jobContext, job *model.Job) (ver int64, 
 	return ver, errors.Trace(err)
 }
 
+func needsSchemaReadOnlyRollback(job *model.Job) bool {
+	return job.Type == model.ActionModifySchemaReadOnly && job.SchemaState == model.StatePendingReadOnly
+}
+
 func rollbackModifySchemaReadOnly(jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	// The execution path records progress before writing database metadata.
 	// A cancelled queued job must not undo a preceding job's successful change.
@@ -959,7 +906,6 @@ func rollbackModifySchemaReadOnly(jobCtx *jobContext, job *model.Job) (ver int64
 	}
 	args, err := model.GetModifySchemaArgs(job)
 	if err != nil {
-		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
 	dbInfo.ReadOnly = !args.ReadOnly

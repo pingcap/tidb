@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/br/pkg/checkpoint"
 	"github.com/pingcap/tidb/br/pkg/glue"
 	"github.com/pingcap/tidb/br/pkg/restore"
+	"github.com/pingcap/tidb/br/pkg/restore/internal/rawkv"
 	"github.com/pingcap/tidb/br/pkg/stream"
 	"github.com/pingcap/tidb/br/pkg/utils/iter"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -126,6 +127,10 @@ func TEST_NewLogClient(clusterID, startTS, restoreTS, upstreamClusterID uint64, 
 // not need the full domain / session / checkpoint wiring.
 func TEST_NewLogClientWithStorage(s storeapi.Storage) *LogClient {
 	return &LogClient{storage: s}
+}
+
+func (rc *LogClient) TEST_SetRawKVBatchClient(writer *rawkv.RawKVBatchClient) {
+	rc.rawKVClient = writer
 }
 
 func (rc *LogClient) SetUseCheckpoint() {

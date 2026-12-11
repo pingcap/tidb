@@ -21,11 +21,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/errors"
+	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
+	"github.com/pingcap/tidb/pkg/util/mock"
+	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/stretchr/testify/require"
 	tikv "github.com/tikv/client-go/v2/tikv"
 	pdhttp "github.com/tikv/pd/client/http"
@@ -296,4 +305,209 @@ func TestCheckGCAffinityTopology(t *testing.T) {
 	topo, err = checkGCAffinityTopology(ctx)
 	require.NoError(t, err)
 	require.Equal(t, gcAffinityTopologyAllSupported, topo)
+}
+
+type stubFlashbackMetaReader struct {
+	meta.Reader
+	dbs         []*model.DBInfo
+	iterErr     error
+	historyJobs map[int64]*model.Job
+	historyErrs map[int64]error
+	schemaDiffs map[int64]*model.SchemaDiff
+}
+
+func (r *stubFlashbackMetaReader) IterDatabases(fn func(*model.DBInfo) error) error {
+	if r.iterErr != nil {
+		return r.iterErr
+	}
+	for _, db := range r.dbs {
+		if err := fn(db); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *stubFlashbackMetaReader) GetHistoryDDLJob(id int64) (*model.Job, error) {
+	if err, ok := r.historyErrs[id]; ok {
+		return nil, err
+	}
+	return r.historyJobs[id], nil
+}
+
+func (r *stubFlashbackMetaReader) GetSchemaDiff(ver int64) (*model.SchemaDiff, error) {
+	if r.schemaDiffs == nil {
+		return nil, nil
+	}
+	return r.schemaDiffs[ver], nil
+}
+
+type stubFlashbackDeleteRangeContext struct {
+	*mock.Context
+	jobsNow    []int64
+	jobsBefore []int64
+}
+
+func (c *stubFlashbackDeleteRangeContext) GetRestrictedSQLExecutor() sqlexec.RestrictedSQLExecutor {
+	return c
+}
+
+func (c *stubFlashbackDeleteRangeContext) ExecRestrictedSQL(_ context.Context, opts []sqlexec.OptionFuncAlias, _ string, _ ...any) ([]chunk.Row, []*resolve.ResultField, error) {
+	ids := c.jobsNow
+	if sqlexec.GetExecOption(opts).SnapshotTS != 0 {
+		ids = c.jobsBefore
+	}
+	chk := chunk.NewChunkWithCapacity([]*types.FieldType{types.NewFieldType(mysql.TypeLonglong)}, len(ids))
+	for _, id := range ids {
+		chk.AppendInt64(0, id)
+	}
+	rows := make([]chunk.Row, len(ids))
+	for i := range ids {
+		rows[i] = chk.GetRow(i)
+	}
+	return rows, nil, nil
+}
+
+func TestCheckFlashbackAffinityGroupsErrorPropagationAndKeyspaceFilter(t *testing.T) {
+	ctx := context.Background()
+	codec := tikv.NewCodecV1(tikv.ModeTxn)
+	store := &mockStoreWithCodec{codec: codec}
+
+	sentinel := errors.New("injected snapshot meta failure")
+	err := checkFlashbackAffinityGroups(
+		ctx,
+		mock.NewContext(),
+		store,
+		&stubFlashbackMetaReader{iterErr: sentinel},
+		&stubFlashbackMetaReader{},
+		100,
+		"2026-12-07 00:00:00",
+		flashbackAffinityDiffs{},
+	)
+	require.ErrorIs(t, err, sentinel)
+	require.ErrorContains(t, err, "Get history affinity groups failed, can't do flashback")
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	err = checkFlashbackAffinityGroups(
+		canceledCtx,
+		mock.NewContext(),
+		store,
+		&stubFlashbackMetaReader{dbs: []*model.DBInfo{{ID: 1, Name: ast.NewCIStr("test")}}},
+		&stubFlashbackMetaReader{},
+		100,
+		"2026-12-07 00:00:00",
+		flashbackAffinityDiffs{},
+	)
+	require.ErrorIs(t, err, context.Canceled)
+
+	dropJob := &model.Job{
+		ID:      20,
+		Version: model.JobVersion2,
+		Type:    model.ActionDropTable,
+		TableID: 55,
+		State:   model.JobStateSynced,
+		BinlogInfo: &model.HistoryInfo{
+			TableInfo: &model.TableInfo{
+				ID:       55,
+				Affinity: &model.TableAffinityInfo{Level: ast.TableAffinityLevelTable},
+			},
+		},
+	}
+	dropJob.FillFinishedArgs(&model.DropTableArgs{})
+	historyErr := errors.New("injected history job read failure")
+	err = checkFlashbackAffinityGroups(
+		ctx,
+		&stubFlashbackDeleteRangeContext{Context: mock.NewContext(), jobsBefore: []int64{10}, jobsNow: []int64{10, 20}},
+		store,
+		&stubFlashbackMetaReader{},
+		&stubFlashbackMetaReader{
+			historyJobs: map[int64]*model.Job{20: dropJob},
+			historyErrs: map[int64]error{10: historyErr},
+		},
+		100,
+		"2026-12-07 00:00:00",
+		flashbackAffinityDiffs{},
+	)
+	require.ErrorIs(t, err, historyErr)
+	require.NotContains(t, err.Error(), "still waiting for cleanup")
+
+	// Post-flashback DROP DATABASE fails closed if its final schema version or
+	// schema diff is missing or inconsistent.
+	dropSchemaNoVer := &model.Job{
+		ID:       30,
+		Version:  model.JobVersion2,
+		Type:     model.ActionDropSchema,
+		SchemaID: 7,
+		State:    model.JobStateSynced,
+	}
+	dropSchemaNoVer.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: []int64{70}})
+	err = checkFlashbackAffinityGroups(
+		ctx,
+		&stubFlashbackDeleteRangeContext{Context: mock.NewContext(), jobsNow: []int64{30}},
+		store,
+		&stubFlashbackMetaReader{},
+		&stubFlashbackMetaReader{historyJobs: map[int64]*model.Job{30: dropSchemaNoVer}},
+		100,
+		"2026-12-07 00:00:00",
+		flashbackAffinityDiffs{},
+	)
+	require.ErrorContains(t, err, "has no final schema version")
+
+	dropSchemaBadDiff := &model.Job{
+		ID:         31,
+		Version:    model.JobVersion2,
+		Type:       model.ActionDropSchema,
+		SchemaID:   7,
+		State:      model.JobStateSynced,
+		BinlogInfo: &model.HistoryInfo{SchemaVersion: 42},
+	}
+	dropSchemaBadDiff.FillFinishedArgs(&model.DropSchemaArgs{AllDroppedTableIDs: []int64{70}})
+	for _, badDiff := range []*model.SchemaDiff{
+		nil,
+		{Version: 42, Type: model.ActionDropTable, SchemaID: 7},
+		{Version: 42, Type: model.ActionDropSchema, SchemaID: 8},
+	} {
+		err = checkFlashbackAffinityGroups(
+			ctx,
+			&stubFlashbackDeleteRangeContext{Context: mock.NewContext(), jobsNow: []int64{31}},
+			store,
+			&stubFlashbackMetaReader{},
+			&stubFlashbackMetaReader{
+				historyJobs: map[int64]*model.Job{31: dropSchemaBadDiff},
+				schemaDiffs: map[int64]*model.SchemaDiff{42: badDiff},
+			},
+			100,
+			"2026-12-07 00:00:00",
+			flashbackAffinityDiffs{},
+		)
+		require.ErrorContains(t, err, "missing or inconsistent")
+	}
+
+	ks1Codec, err := tikv.NewCodecV2(tikv.ModeTxn, &keyspacepb.KeyspaceMeta{
+		Keyspace: &keyspacepb.KeyspaceMeta_Id{Id: 1},
+	})
+	require.NoError(t, err)
+	droppedSet := map[int64]struct{}{10: {}}
+	wantTable := GetTableAffinityGroupID(ks1Codec, 10)
+	wantPart := GetPartitionAffinityGroupID(ks1Codec, 10, 9)
+	candidates := []string{
+		"_tidb_t_10",
+		"_tidb_pt_10_p9",
+		"_tidb_ks1_t_10",
+		"_tidb_ks1_pt_10_p9",
+		"_tidb_ks2_t_10",
+		"_tidb_ks2_pt_10_p9",
+	}
+	var gotStrict, gotWithParent []string
+	for _, gid := range candidates {
+		if matchDropSchemaAffinityGroupID(ks1Codec, gid, droppedSet, false) {
+			gotStrict = append(gotStrict, gid)
+		}
+		if matchDropSchemaAffinityGroupID(ks1Codec, gid, droppedSet, true) {
+			gotWithParent = append(gotWithParent, gid)
+		}
+	}
+	require.Equal(t, []string{wantTable}, gotStrict)
+	require.Equal(t, []string{wantTable, wantPart}, gotWithParent)
 }

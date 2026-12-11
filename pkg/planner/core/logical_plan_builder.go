@@ -4400,6 +4400,7 @@ func (b *PlanBuilder) pushTableHints(hints []*ast.TableOptimizerHint, currentLev
 	if err != nil {
 		return
 	}
+	sessionVars.StmtCtx.DisableSkipScan = sessionVars.StmtCtx.DisableSkipScan || planHints.DisableSkipScan
 	b.tableHintInfo = append(b.tableHintInfo, planHints)
 	b.subQueryHintFlags |= subQueryHintFlags
 }
@@ -4417,6 +4418,77 @@ func (b *PlanBuilder) popTableHints() {
 		b.ctx.GetSessionVars().StmtCtx.SetHintWarning(warning)
 	}
 	b.tableHintInfo = b.tableHintInfo[:len(b.tableHintInfo)-1]
+}
+
+// bindSkipScanHints binds the current query block's Skip Scan hints to ds,
+// using ds.DBName and tblName (the table alias, if present, or the table name).
+// It updates the following state:
+//
+//   - NO_SKIP_SCAN(t) sets ds.NoSkipScan to disable Skip Scan for the table.
+//     NO_SKIP_SCAN(t, idx, ...) appends the excluded indexes to ds.NoSkipScanIndexes.
+//   - SKIP_SCAN(t, idx) stores the lowercase index name in ds.SkipScanHint.
+//     When table-level Skip Scan is allowed and the named TiKV access path is
+//     available, it sets that path's ForceSkipScan flag to prefer it if eligible.
+//     An unavailable index clears ds.SkipScanHint unless partition pruning may
+//     rebuild the access paths with that index.
+//   - Matching hints are marked as Matched. Invalid or unavailable directives
+//     add warnings to the statement context.
+//
+// Statement-wide NO_SKIP_SCAN() sets StmtCtx.DisableSkipScan in pushTableHints.
+func (b *PlanBuilder) bindSkipScanHints(ds *logicalop.DataSource, tblName ast.CIStr) {
+	hints := b.TableHints()
+	if hints == nil {
+		return
+	}
+	warn := b.ctx.GetSessionVars().StmtCtx.SetHintWarning
+	for i := range hints.NoSkipScan {
+		hint := &hints.NoSkipScan[i]
+		if !hint.Match(ds.DBName, tblName) {
+			continue
+		}
+		hint.Matched = true
+		if len(hint.Partitions) > 0 {
+			warn(fmt.Sprintf("no_skip_scan(%s) is inapplicable with a partition-qualified hint", hint.IndexString()))
+			continue
+		}
+		if len(hint.IndexHint.IndexNames) == 0 {
+			ds.NoSkipScan = true
+		}
+		ds.NoSkipScanIndexes = append(ds.NoSkipScanIndexes, hint.IndexHint.IndexNames...)
+	}
+	var forced *h.HintedIndex
+	for i := range hints.SkipScan {
+		hint := &hints.SkipScan[i]
+		if !hint.Match(ds.DBName, tblName) {
+			continue
+		}
+		hint.Matched = true
+		if len(hint.IndexHint.IndexNames) != 1 {
+			warn(fmt.Sprintf("skip_scan(%s) is inapplicable, specify exactly one index", hint.IndexString()))
+			continue
+		}
+		if len(hint.Partitions) > 0 {
+			warn(fmt.Sprintf("skip_scan(%s) is inapplicable with a partition-qualified hint", hint.IndexString()))
+			continue
+		}
+		forced = hint
+	}
+	if forced == nil {
+		return
+	}
+	ds.SkipScanHint = forced.IndexHint.IndexNames[0].L
+	if ds.MarkSkipScanHintPath(ds.AllPossibleAccessPaths) {
+		return
+	}
+
+	// Static pruning can rebuild the paths with different index hints per partition.
+	// An index excluded by visibility or schema state cannot appear in those paths.
+	rebuildPartitionPaths := ds.TableInfo.GetPartitionInfo() != nil && b.optFlag&rule.FlagPartitionProcessor != 0
+	idx := ds.TableInfo.FindIndexByName(ds.SkipScanHint)
+	if !rebuildPartitionPaths || idx == nil || idx.State != model.StatePublic ||
+		(idx.Invisible && !b.ctx.GetSessionVars().OptimizerUseInvisibleIndexes) {
+		ds.WarnUnavailableSkipScanHint()
+	}
 }
 
 // TableHints returns the *TableHintInfo of PlanBuilder.
@@ -5179,6 +5251,9 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 	if b.isCreateView && tableInfo.TempTableType == model.TempTableLocal {
 		return nil, plannererrors.ErrViewSelectTemporaryTable.GenWithStackByArgs(tn.Name)
 	}
+	if len(b.buildingViewStack) > 0 && !b.isCreateView {
+		b.tableModeCheckTables = append(b.tableModeCheckTables, tableInfo)
+	}
 
 	var authErr error
 	if sessionVars.User != nil {
@@ -5438,6 +5513,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		IS:                     b.is,
 		IsForUpdateRead:        b.isForUpdateRead,
 	}.Init(b.ctx, b.getSelectOffset())
+	b.bindSkipScanHints(ds, tblName)
 	var handleCols util.HandleCols
 	schema := expression.NewSchema(make([]*expression.Column, 0, countCnt)...)
 	names := make([]*types.FieldName, 0, countCnt)
@@ -6842,10 +6918,14 @@ func (b *PlanBuilder) buildDelete(ctx context.Context, ds *ast.DeleteStmt) (base
 		updatableList := make(map[string]bool)
 		tableNameByKey := make(map[string]*ast.TableName)
 		collectTableName(ds.TableRefs.TableRefs, &updatableList, &tableNameByKey)
+		defaultDB := sessionVars.CurrentDB
+		if stmtDB, ok := ctx.Value(preparedMultiDeleteDBKey{}).(string); ok {
+			defaultDB = stmtDB
+		}
 		for _, tn := range ds.Tables.Tables {
 			tb, canUpdate, foundMatch := resolveMultiDeleteTarget(
 				tn,
-				b.ctx.GetSessionVars().CurrentDB,
+				defaultDB,
 				updatableList,
 				tableNameByKey,
 			)
