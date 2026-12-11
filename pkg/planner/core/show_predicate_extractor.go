@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/types"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/stringutil"
@@ -60,7 +61,14 @@ func (e *ShowBaseExtractor) Extract() bool {
 		switch pattern.Pattern.(type) {
 		case *driver.ValueExpr:
 			// It is used in `SHOW XXXX in t LIKE `abc``.
-			ptn := pattern.Pattern.(*driver.ValueExpr).GetString()
+			value := pattern.Pattern.(*driver.ValueExpr)
+			// Leave non-string patterns (e.g. NULL or a number) and the empty pattern to the
+			// LIKE selection, which evaluates them with the normal SQL semantics. An empty field
+			// here would otherwise read as "no filter".
+			if value.Kind() != types.KindString || value.GetString() == "" {
+				return false
+			}
+			ptn := value.GetString()
 			patValue, patTypes := stringutil.CompilePattern(ptn, pattern.Escape)
 			if stringutil.IsExactMatch(patTypes) {
 				e.field = strings.ToLower(string(patValue))
@@ -85,7 +93,7 @@ func (e *ShowBaseExtractor) Extract() bool {
 func (e *ShowBaseExtractor) ExplainInfo() string {
 	key := ""
 	switch e.ShowStmt.Tp {
-	case ast.ShowVariables, ast.ShowColumns:
+	case ast.ShowVariables, ast.ShowStatus, ast.ShowColumns:
 		key = fieldKey
 	case ast.ShowTables, ast.ShowMaterializedViews, ast.ShowMaterializedViewLogs, ast.ShowTableStatus:
 		key = tableKey
