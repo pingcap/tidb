@@ -1220,6 +1220,86 @@ fn two_keyspaces_run_ddl_with_colliding_ids_at_once() {
     assert!(!jobs[0].is_disjoint(&jobs[1]), "the keyspaces' job IDs do not collide: {jobs:?}");
 }
 
+/// The session's `@@tidb_last_ddl_info`: its query and `seq_num`.
+fn last_ddl_info(session: &mut Session) -> (String, u64) {
+    let row = row_text(session.run(
+        "select json_unquote(json_extract(@@tidb_last_ddl_info, '$.query')), json_extract(@@tidb_last_ddl_info, '$.seq_num')",
+    ));
+    (
+        row[0][0].clone(),
+        row[0][1].parse().expect("a sequence number"),
+    )
+}
+
+/// The `job.SeqNum` of the finished job of `query` in the session
+/// keyspace's `mysql.tidb_ddl_history`.
+fn history_seq_num(session: &mut Session, query: &str) -> u64 {
+    let rows = row_text(session.run(&format!(
+        "select json_extract(convert(job_meta using utf8mb4), '$.seq_num') from mysql.tidb_ddl_history \
+         where json_unquote(json_extract(convert(job_meta using utf8mb4), '$.query')) = '{query}'"
+    )));
+    assert_eq!(rows.len(), 1, "one history job of {query:?}: {rows:?}");
+    rows[0][0].parse().expect("a sequence number")
+}
+
+/// Phase 3d (design §6.4): a finished DDL job's sequence number belongs to
+/// its keyspace. Go's owner numbers the job when its job scheduler finishes
+/// it (`finishDDLJob`, `job.SeqNum = w.seqAllocator.Add(1)`), and the
+/// submitting session reports the history job's number
+/// (`recordLastDDLInfo`). Two keyspaces of one node run DDL in turn, the
+/// other keyspace's DDL between each of a keyspace's own: each session's
+/// `@@tidb_last_ddl_info.seq_num` is its own job's in its keyspace's
+/// history, and moves by exactly one per own DDL, however many jobs the
+/// other keyspace finished in between.
+#[test]
+fn each_keyspace_numbers_its_own_finished_ddl_jobs() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let a_store = MockStoreDomain::create_for_keyspace("ks_a").unwrap();
+    let b_store = MockStoreDomain::create_for_keyspace("ks_b").unwrap();
+    tidb_keyspace::set_multi_keyspace_mode(true);
+    let mut sessions = [
+        ("a", a_store.new_session().unwrap()),
+        ("b", b_store.new_session().unwrap()),
+    ];
+    for (_, session) in &mut sessions {
+        session.run("use test").unwrap();
+    }
+    let mut last: [Option<u64>; 2] = [None, None];
+    for round in 0..4 {
+        for (index, (tag, session)) in sessions.iter_mut().enumerate() {
+            // Each keyspace runs a different number of jobs per round, so a
+            // shared count would move each by the other's.
+            let own = if index == 0 { 1 } else { round + 1 };
+            for job in 0..own {
+                let query = format!("create table t_{tag}_{round}_{job} (a int)");
+                session
+                    .run(&query)
+                    .unwrap_or_else(|error| panic!("{query}: {error:?}"));
+                let (reported_query, seq_num) = last_ddl_info(session);
+                assert_eq!(reported_query, query, "{tag}");
+                assert_eq!(
+                    seq_num,
+                    history_seq_num(session, &query),
+                    "{tag}: @@tidb_last_ddl_info.seq_num is the history job's"
+                );
+                if let Some(previous) = last[index] {
+                    assert_eq!(
+                        seq_num,
+                        previous + 1,
+                        "{tag}: one more per own DDL ({query})"
+                    );
+                }
+                last[index] = Some(seq_num);
+            }
+        }
+    }
+    tidb_keyspace::set_multi_keyspace_mode(false);
+}
+
 /// Design §6.8 (phase 3e): two keyspaces of one node read only their own
 /// diagnostics from the process-wide owners. Both run the same statement:
 /// each sees only its own statement-summary rows (current, history,
