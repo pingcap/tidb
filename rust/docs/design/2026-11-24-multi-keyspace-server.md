@@ -729,7 +729,9 @@ pressure, most idle first; `preload` tenants are never frozen.
 
 This section lists what each tenant's state is, where it lives, who changes
 it, and whether it is isolated today. It was checked against the code at
-`3905611647` (paths relative to `rust/crates/`).
+`3905611647`; the Phase 3d rows (DDL, job contexts, job version, min-start-ts,
+DDL sequence numbers) were checked again at `97abe2c0ba` (paths relative to
+`rust/crates/`).
 
 **Admin model.** Tenants change only keyspace state: their data, accounts and
 keyspace-scoped variables. Process state (instance variables, the process
@@ -744,11 +746,11 @@ operator listener exists, Op means node config.
 
 | Item | Lives in | Changed by | Status | Evidence | Fix phase |
 | --- | --- | --- | --- | --- | --- |
-| Schema meta (meta keys, schema version, global IDs) | TS | SQL (DDL) | Isolated: the store is opened with the keyspace's API v2 codec. `GLOBAL_ID_MUTEX` is a process lock (contention only). | `tidb-server/src/cluster_stack.rs:114`; `tidb-txnkv/src/driver/tikv_store.rs:158`; `tidb-meta/src/transaction.rs:52` | — |
+| Schema meta (meta keys, schema version, global IDs) | TS | SQL (DDL) | Isolated: the store is opened with the keyspace's API v2 codec. `GLOBAL_ID_MUTEX` is a process lock (contention only). | `tidb-server/src/cluster_stack.rs:114`; `tidb-kv/src/driver/tikv_store.rs`; `tidb-meta/src/transaction.rs:52` | — |
 | Infoschema cache, schema lease, schema-version sync | RT | SQL (DDL) | Isolated: one loader per runtime; schema sync on the tenant's etcd; the validator keeps its keyspace's `tidb_max_delta_schema_count` of deltas. | `cluster_stack.rs:799,970` | — |
-| DDL job queue and history, DDL owner | TS + tenant etcd | SQL | Isolated: owner managers are keyed by keyspace. A job's reorganization reads its keyspace's vardef values on every thread it spawns. | `tidb-ddl/src/owner_mgr.rs:16`; `tidb-ddl/src/real_tikv_ddl.rs` (job scope) | — |
+| DDL job queue and history, DDL owner | TS + tenant etcd | SQL | Isolated: owner managers are keyed by keyspace. A job's reorganization reads its keyspace's vardef values on every thread it spawns. The live DDL gate counts only when this node is each tenant's DDL owner throughout (§10, 3d). | `tidb-ddl/src/owner_mgr.rs:16`; `tidb-ddl/src/real_tikv_ddl.rs` (job scope) | — |
 | `JOB_CTX_MAP` (reorg contexts by job ID) | P | — | Isolated: keyed by keyspace and job ID (`JobKey`). | `tidb-ddl/src/job_ctx.rs` | — |
-| `JOB_VER_IN_USE`, `GLOBAL_INDEX_V1_SUPPORTED` | P | Classic DDL's version check only | Not per tenant: only the classic kernel's DDL writes them; on next-generation (every multi-keyspace node) they are one constant process value (§6.4). | `tidb-model/src/job_enums.rs:210`; `tidb-model/src/index.rs:84`; `tidb-ddl/src/worker.rs:1664` | — |
+| `JOB_VER_IN_USE`, `GLOBAL_INDEX_V1_SUPPORTED` | P | Classic DDL's version check only | Not per tenant: only the classic kernel's DDL writes them; on next-generation (every multi-keyspace node) they are one constant process value (§6.4). | `tidb-model/src/job_enums.rs:210`; `tidb-model/src/index.rs:84`; `tidb-ddl/src/worker.rs:1780` (`detect_and_update_classic_compatibility`) | — |
 | MDL (`mysql.tidb_mdl_info`, schema pins) | TS + RT | — | Isolated: pins per domain. Next-generation kernels always lock, so `ENABLE_MDL` is an instance setting. | vardef appendix | — |
 | Accounts (`mysql.user`, `db`, `tables_priv`, roles, `global_priv`, password history) | TS | SQL | Isolated: privileges per domain, privilege watch on the tenant's etcd, username policy per runtime. Users without a prefix route to the configured keyspace. | `tidb-server/src/keyspace_registry.rs` (`route`) | Prefix-less users: Phase 2 (Q2) |
 | `mysql.global_variables` and the sysvar cache | TS + RT | SQL (keyspace variables); Op (process variables) | 54 of 55 global statics are kept per keyspace (the cloud storage URI is a process variable); a tenant's `SET GLOBAL` of a process variable is refused. | `tidb-server/src/keyspace_runtime.rs`; §6.3 appendices | — |
@@ -757,7 +759,7 @@ operator listener exists, Op means node config.
 | Statistics (`mysql.stats_*`, cache, owner, auto-analyze queue) | TS + RT | SQL (ANALYZE) | Isolated per domain; auto-analyze reads its keyspace's settings. | `cluster_stack.rs:810,944` | — |
 | Stats globals keyed by table ID (the async and sync load queues, `GLOBAL_AUTO_ANALYZE_PROCESS_LIST`) | RT + P | — | Isolated: the sizes `INFORMATION_SCHEMA.TABLES` shows are read per statement from the keyspace's own statistics tables; the sync-load flights and the async-load demand are the domain pool's (`StatisticsLoadWorkers`). Process IDs do not collide: they come from the one process allocator (§6.6). | `tidb-domain-core/src/domain/mod.rs` (`load_workers`); `tidb-stats-handle-syncload/src/sync_load.rs`; `tidb-stats-handle-util/src/auto_analyze_proc_id_generator.rs:101` | — |
 | GC worker, delete ranges, GC settings, safe points | TS + PD (per keyspace) | SQL (GC settings) | Isolated: one GC worker per runtime. | `keyspace_runtime.rs` | — |
-| min-start-ts report | Tenant etcd | — | Isolated: `ACTIVE_START_TS` and `GLOBAL_INNER_TXN_START_TS` keep one set per keyspace ID of the store a transaction reads, and each runtime's report reads its own set, its own process list and internal sessions. Statement results and cursors kept past their transaction cannot name their keyspace: they hold a shared set every report reads (conservative: another tenant's GC waits for them). The auto-analyze list only names process IDs, unique in the process (§6.6). | `cluster_stack.rs` (`start_min_start_ts_reporter`); `tidb-txnkv/src/inner_txn.rs` (`PerKeyspace`) | — |
+| min-start-ts report | Tenant etcd | — | Isolated: `ACTIVE_START_TS` and `GLOBAL_INNER_TXN_START_TS` keep one set per keyspace ID of the store a transaction reads, and each runtime's report reads its own set, its own process list and internal sessions. A statement result or cursor kept past its transaction holds its timestamp in its session keyspace's set too (commit `692ef8a742`). Before that it held a shared set that every keyspace's report reads, so one tenant's open cursor or unread result held back every tenant's GC for up to `tidb_gc_max_wait_time` (24 h by default). Only an authority that names no keyspace (an external session's) still holds the shared set. The auto-analyze list only names process IDs, unique in the process (§6.6). | `cluster_stack.rs` (`start_min_start_ts_reporter`); `tidb-kv/src/inner_txn.rs` (`PerKeyspace`, `of_or_shared`); `tidb-executor/src/stmt_ctx_build.rs` (`in_keyspace`); `tidb-server/src/cursor_state.rs` | — |
 | TSO, PD client, region cache, TiKV channels | RT | — | Isolated: one store per keyspace. The tokio pool is shared by design. | `tikv_store.rs:93,127,158` | — |
 | AutoID allocators (default caching) | RT | — | Isolated per domain. | `cluster_stack.rs:793` | — |
 | AutoID service (`AUTO_ID_CACHE=1`) | P | — | Shared: only the configured runtime serves it, bound to one keyspace. Refused in multi-keyspace mode. | `keyspace_registry.rs`; `tidb-autoid-service/src/lib.rs:354` | 3f |
@@ -773,7 +775,7 @@ operator listener exists, Op means node config.
 | Instance plan cache, stats, binding and schema caches | RT | Cfg (limits) | Isolated, but each runtime gets the full process quota, so memory grows with the number of tenants. | `tidb-session/src/domain/cluster_session_node/node_services.rs:37` | Phase 5 |
 | Statement summary v1 and v2 | P | — | v1 isolated: one process map keyed by keyspace, read for the session's keyspace; the evicted rollup (every keyspace's) reads as empty. Capacity is shared (noisy neighbour). v2 (persistent) is refused (1235): its records and files have no keyspace key. | `tidb-stmtsummary/src/statement_summary.rs` (`append_keyspace`); `tidb-executor/src/memtable_reader.rs` (`statement_summary_rows`) | v2: later |
 | Slow log, `slow_query`, top-N slow | P | — | Isolated: one slow log; `slow_query` reads the entries whose `Keyspace_name` is the session's. `ADMIN SHOW SLOW` keeps one memory per keyspace. | `tidb-executor/src/slow_query.rs` (`SlowLogChecker::keyspace`); `tidb-domain/src/topn_slow_query.rs` | — |
-| Deadlock history, transaction summary, lock waits | P | — | Isolated: deadlocks carry the detecting store's keyspace and are read for the session's (capacity shared); each keyspace's process list records into its own fork of the transaction-summary recorder; `DATA_LOCK_WAITS` keeps the store's keyspace's waits (TiKV answers with every keyspace's). | `tidb-deadlockhistory/src/lib.rs` (`push_in_keyspace`); `tidb-txninfo/src/lib.rs` (`fork`); `tidb-txnkv/src/driver/tikv_store.rs` (`own_lock_waits`) | — |
+| Deadlock history, transaction summary, lock waits | P | — | Isolated: deadlocks carry the detecting store's keyspace and are read for the session's (capacity shared); each keyspace's process list records into its own fork of the transaction-summary recorder; `DATA_LOCK_WAITS` keeps the store's keyspace's waits (TiKV answers with every keyspace's). | `tidb-deadlockhistory/src/lib.rs` (`push_in_keyspace`); `tidb-txninfo/src/lib.rs` (`fork`); `tidb-kv/src/driver/tikv_store.rs` (`own_lock_waits`) | — |
 | Top SQL | P | — | Shared: the reporter binds one keyspace. Not readable through SQL; reports go to the collector. | `tidb-topsql/src/lib.rs:45` | Later (§6.8) |
 | `SHOW STATUS` providers | P | — | Isolated: one process list whose providers are keyed by keyspace (each domain's and GC worker's); a session reads the process providers and its keyspace's. | `tidb-variable/src/statusvar.rs` (`get_keyspace_status_vars`) | — |
 | Processlist, `KILL`, connection IDs | RT + P | — | Isolated: processlist per domain; one process server ID, reserved in SYSTEM and in each tenant before it is published, and one process connection-ID allocator; `KILL` of another tenant's ID finds nothing. | `tidb-server/src/keyspace_runtime.rs` (`ProcessServerId`); `tidb-domain/src/server_id.rs` | — |
@@ -788,12 +790,10 @@ operator listener exists, Op means node config.
 | `require_secure_transport` | P | Op | A process static, while §6.7 checks it per tenant. | `tidb-tls/src/lib.rs:28` | Phase 2 (§6.7) |
 | Memory arbitrator, server memory limit, top-1 kill | P | Cfg | Shared by design (noisy neighbour). | `tidb-memory/src/process.rs:13,55` | Phase 5 |
 | `max_connections` | P | Cfg | Process cap only; no per-tenant cap, no `max-keyspaces`, no idle close. | `sql_node.rs:161` | Phase 4 |
-| `DDL_HISTORY_SEQUENCE` | P | — | Shared; harmless (a sequence of history writes). | `tidb-ddl/src/cluster_ddl.rs:90` | — |
+| DDL job sequence numbers (`job.SeqNum`, `@@tidb_last_ddl_info.seq_num`) | RT (owner's job scheduler) + TS (history job) | SQL (DDL) | Isolated, numbered once as in Go: the owner's job scheduler numbers a job when it finishes it, from a counter of that scheduler run of the keyspace's DDL (a new count every owner term), and writes the number on the history job; the submitting session reports the number of the history job it waited for, on whichever node the owner runs. The process statics `DDL_HISTORY_SEQUENCE` and the session's `DDL_JOB_SEQ` are gone (§6.4). | `tidb-ddl/src/worker.rs` (`seq_allocator`, `wait_persisted_job_done`); `tidb-ddl/src/cluster_ddl.rs` (`finish_persisted_ddl_job`); `tidb-executor/src/ddl_exec.rs` (`record_last_ddl_info`); serial test `each_keyspace_numbers_its_own_finished_ddl_jobs` | — |
 
 **Cross-tenant risks today**, all in development mode only:
 
-- GC: a statement result or cursor kept past its transaction holds back
-  every tenant's reported min-start-ts (conservative, §6.5).
 - Diagnostics (§6.8): what has no keyspace-correct source is refused or
   empty; Top SQL reports still name one keyspace (not SQL-readable).
 - Exhaustion: one tenant's prepared statements count against another tenant's
@@ -1402,8 +1402,9 @@ Table and job IDs are per keyspace, so these caches collide across tenants:
 
 - `TABLE_ROW_STATS_CACHE`. **Done:** the cache is gone; each statement reads
   its keyspace's statistics tables.
-- the stats async-load and sync-load queues (`tidb-stats-asyncload/src/lib.rs:26`,
-  `sync_load.rs:75`). **Done for sync load:** its single-flight map is the
+- the stats async-load and sync-load queues (formerly process statics in
+  `tidb-stats-asyncload` and `tidb-stats-handle-syncload`; now
+  `tidb-stats-handle-syncload/src/sync_load.rs:76`, `StatisticsLoadWorkers`). **Done for sync load:** its single-flight map is the
   domain pool's (`StatisticsLoadWorkers`), so one keyspace's request never
   joins another's load of the same ID. **Done for async load:** the demand map is
   the domain pool's too (`StatisticsLoadWorkers::queue_async_load`,
@@ -1415,7 +1416,7 @@ Table and job IDs are per keyspace, so these caches collide across tenants:
 - the auto-analyze process ID generator (`auto_analyze_proc_id_generator.rs:101`).
   **Done in Phase 2** (§6.6, step 6): IDs come from the one process
   allocator, so they are unique in the process.
-- `JOB_CTX_MAP` (`tidb-ddl/src/job_ctx.rs:129`). **Done:** keyed by
+- `JOB_CTX_MAP` (`tidb-ddl/src/job_ctx.rs:147`). **Done:** keyed by
   `JobKey` (the keyspace ID of the store the DDL runs on, and the job ID).
   Go's map is the DDL's own; its callers here reach no DDL handle, so each
   names its keyspace from what it has: the step's session pool
@@ -1424,28 +1425,71 @@ Table and job IDs are per keyspace, so these caches collide across tenants:
 - `JOB_VER_IN_USE` and `GLOBAL_INDEX_V1_SUPPORTED` (`tidb-model/src/job_enums.rs:210`,
   `tidb-model/src/index.rs:84`). **Not per tenant:** only the classic
   kernel's DDL detects them from its peers' server-info versions
-  (`worker.rs`, `detect_and_update_job_version`, Go's `ddl.Start` behind
-  `kerneltype.IsClassic()`). A multi-keyspace node is next-generation,
+  (`tidb-ddl/src/worker.rs:823`, `detect_and_update_classic_compatibility`,
+  started at `worker.rs:1780` behind `is_classic()`, as Go's `ddl.Start`
+  does behind `kerneltype.IsClassic()`). A multi-keyspace node is next-generation,
   where no DDL writes them, so every tenant reads the process's one value
   (a test opens two keyspaces and runs their DDL and finds it unchanged).
   Go's next-generation kernel fixes them at version 2 and V1 supported in
   its packages' `init`; this port's stay at the classic initial values
   (version 1, not supported) on next-generation, a Go-parity gap to close
   outside this phase.
+- The DDL sequence numbers, `job.SeqNum` and `@@tidb_last_ddl_info.seq_num`.
+  They came from two process statics, `DDL_HISTORY_SEQUENCE` (the history
+  job's, `tidb-ddl/src/cluster_ddl.rs`) and `DDL_JOB_SEQ` (the session's,
+  `tidb-session/src/lib.rs`), so a tenant's `seq_num` counted every tenant's
+  DDL on the node, and the session's count was not its job's number either.
+  **Done** (upstream `3ed5250764`; per keyspace checked here): a job is
+  numbered once, by its owner, as in Go. The owner's job scheduler numbers
+  a job when it finishes it (Go `finishDDLJob`, `job_worker.go:454`,
+  `job.SeqNum = w.seqAllocator.Add(1)`): the counter is the scheduler's
+  (`seq_allocator`, `tidb-ddl/src/worker.rs:1248`), one per scheduler run of
+  the keyspace's DDL, so a new count every owner term, and reaches
+  `finish_persisted_ddl_job` (`cluster_ddl.rs:3653`) through
+  `StepSession::seq_allocator`. The number is written on the history job.
+  The submitting session waits for that history job and reports its number:
+  `wait_persisted_job_done` (`worker.rs:2100`) carries it back in
+  `ClusterDdlReport::Applied::seq_num`, and `record_last_ddl_info`
+  (`tidb-executor/src/ddl_exec.rs:1223`) sets the session's
+  `last_ddl_info` from it (Go `recordLastDDLInfo`, `executor.go:7496`). The
+  counters were deliberately not moved onto each `Domain`: a submitting
+  session and the owner could then give one job two numbers, all the more
+  with a remote owner. Tests: serial `each_keyspace_numbers_its_own_finished_ddl_jobs`
+  (two keyspaces of one node run interleaved DDL; each session's number is
+  its job's in its own keyspace's history and moves by exactly one per own
+  DDL) and unit `the_last_ddl_info_reports_the_finished_jobs_sequence_number`
+  (the session reports the number the finished job carries, keeping no count
+  of its own). Still unlike Go: a job that rolls back leaves
+  `@@tidb_last_ddl_info` unchanged (Go's deferred `recordLastDDLInfo` also
+  records a rolled-back history job), and the reported query is the
+  statement's text rather than the history job's `Query`.
 
 Each moves into the runtime's `Domain`, or is re-keyed by `(keyspace_id, id)`.
 Moving it into the `Domain` is preferred, because it closes with the tenant.
 
 ### 6.5 Transactions and GC
 
-- `GLOBAL_INNER_TXN_START_TS` and `ACTIVE_START_TS` (`tidb-txnkv/src/inner_txn.rs:28,153`)
+- `GLOBAL_INNER_TXN_START_TS` and `ACTIVE_START_TS` (`tidb-kv/src/inner_txn.rs:35,223`)
   feed the min-start-ts report used for GC safe points. TSO can differ per
   keyspace group, so these become a map keyed by keyspace ID, and each
   runtime's reporter reads only its own entry. **Done:** a transaction, a
   snapshot read and an inner transaction (`NewTxnStorage::keyspace_id`) are
-  held under the keyspace ID of the store they read. A statement result or
-  cursor kept past its transaction does not know its store, so it holds a
-  shared entry that every report reads (as a single-keyspace node does).
+  held under the keyspace ID of the store they read.
+- **Retained results and cursors.** A statement result or cursor kept past
+  its transaction held its timestamp in the shared entry, which every
+  keyspace's report reads. That was not merely conservative: one tenant's
+  open cursor or unread result held back every tenant's reported
+  min-start-ts, and so their GC, until the holder closed or became older
+  than `tidb_gc_max_wait_time` (24 h by default), after which the report
+  ignores it. **Fixed (commit `692ef8a742`):** the session names its
+  store's keyspace on the result authority it builds
+  (`ResultMaterializationAuthority::in_keyspace`,
+  `tidb-executor/src/stmt_ctx_build.rs:2539`); the result holds its
+  timestamp in that keyspace's set (`stmt_ctx_build.rs:2564`) and hands the
+  keyspace to the cursor, which holds the timestamp its first read
+  activates there too (`tidb-server/src/cursor_state.rs:318`). Only an
+  authority that names no keyspace (an external session's
+  `ResultMaterializationAuthority::new`) still holds the shared entry.
 - **Live GC gate** (`rust/scripts/multi-tenant-gc-gate.py`, passed on the
   development playground). Its evidence is the GC safe point PD stores for
   each keyspace (keyspace-level GC: `/pd/<cluster>/keyspaces/gc_safe_point/
@@ -1843,7 +1887,7 @@ in parallel once Phase 1 lands.
 | **3a** | Keyspace identity reads + resource tags + username policy (§6.1) | Unit and integration tests; no empty-keyspace assertions firing |
 | **3b** | PD/infosync singletons into `RuntimeServices` (§6.2), including a keyspace-qualified placement group ID. **Done in development mode:** one `InfoSyncer` per runtime; resource groups, label rules (`keyspace/<id>/...`) and placement bundles (`keyspace-<id>-<group>`, keyspace-encoded ranges) per tenant. The serial tests `two_keyspaces_keep_their_own_label_rules`, `_placement` and `_resource_groups` pass with colliding table IDs. Live (`rust/scripts/multi-tenant-sql-client.py`, the `test_*_are_tenant_local` cases): PD holds each tenant's resource groups and label rules under its keyspace, its table bundles as `keyspace-<id>-TiDB_DDL_<table id>`, and each tenant's `ALTER RANGE global` bundle as `keyspace-<id>-TiDB_GLOBAL`. The PD cases run their DDL in both tenants and fail unless each tenant's DDL owner made its PD write (`require_owner_coverage`), unless every statement answered success (an 1105 is retried, never accepted), and unless PD's label-rule and bundle start/end bytes equal the tenant's keyspace-encoded table range (or whole keyspace for `TiDB_GLOBAL`); each tenant's previous global policy is restored. `--self-test` checks those guards offline. Live run on 2026-11-26 (both tenants' DDL owners on the 3b node): all 29 cases pass; e.g. `keyspace/1/schema/<db>/t` and `keyspace-1-TiDB_DDL_<id>` both range over `7800000174800000ff…fc`, keyspace 101's over `7800006574800000ff…fc`. The run found PD answering a missing resource group with `ErrGroupNotExists`, which the step's lookup now reads as no group. Earlier runs met an `invalid marker byte` 1105 right after PD split a tenant's regions at a new rule's bounds (the playground's TiKV answering a stale read with raw region bounds, from `decode_region_error`); not seen in this run, and not fixed: a statement that meets it now fails the case. Still refused: TiFlash replicas, affinity, PD's schedulers, FLASHBACK CLUSTER, METRICS_SCHEMA, `TIDB_HOT_REGIONS` (§6.2) | Resource-group, placement and label-rule SQL per tenant |
 | **3c** | `SET GLOBAL` / vardef split (§6.3), with the generated classification appendix | `SET GLOBAL` isolation tests for every global-scoped atomic |
-| **3d** | ID-keyed caches and DDL version state into the runtime (§6.4) and transaction/GC maps (§6.5). **Done in development mode:** the min-start-ts inputs are per keyspace (§6.5); the sync-load flights and the async-load demand are per domain; DDL job contexts are keyed by keyspace and job; the job version state is no tenant's (only the classic kernel writes it). Both gates passed: the live GC gate (`rust/scripts/multi-tenant-gc-gate.py`) and DDL concurrency with colliding job and table IDs (serial test `two_keyspaces_run_ddl_with_colliding_ids_at_once`, live case `test_concurrent_ddl_keeps_each_tenants_schema`, concurrent ADD COLUMN and asynchronous statistics loads: the playground's older node, owner of both tenants' DDL, runs neither this node's ADD INDEX reorganization nor its ANALYZE broadcast) | Stats and DDL concurrency in two tenants; GC safe point per tenant |
+| **3d** | ID-keyed caches and DDL version state into the runtime (§6.4) and transaction/GC maps (§6.5). **Done in development mode:** the min-start-ts inputs are per keyspace, retained results and cursors included (commit `692ef8a742`; before it, one tenant's open cursor stalled every tenant's GC for up to 24 h, §6.5); the sync-load flights and the async-load demand are per domain; DDL job contexts are keyed by keyspace and job; the job version state is no tenant's (only the classic kernel writes it); DDL sequence numbers are the owner's, per keyspace, carried to the session on the finished job (§6.4, serial test `each_keyspace_numbers_its_own_finished_ddl_jobs`). Both gates passed: the live GC gate (`rust/scripts/multi-tenant-gc-gate.py`) and DDL concurrency with colliding job and table IDs (serial test `two_keyspaces_run_ddl_with_colliding_ids_at_once` with ADD INDEX and ANALYZE; live case `test_concurrent_ddl_keeps_each_tenants_schema`, concurrent ADD COLUMN and asynchronous statistics loads). **Owner coverage:** the live case counts only if this node ran both tenants' jobs (commit `2c1cdc7a45`, `require_local_owners` in `rust/scripts/multi-tenant-sql-client.py`): before and after the ALTERs, each tenant's `ADMIN SHOW DDL` must name a non-empty owner that is this node, and the tenant's DDL owner election in PD's etcd (`/keyspaces/tidb/<keyspace id>/tidb/ddl/fg/owner`) must be won by that owner under the same key and create revision at both samples, i.e. one unbroken campaign of this node. A run where another node owned a tenant's DDL, or where the owner moved and came back, proves nothing and fails. Passed on a private playground in both tenant orders (the one error is the known ADD INDEX local-sort refusal; ADD INDEX and ANALYZE stay with the serial test, as an older playground peer runs neither this node's reorganization nor its ANALYZE broadcast) | Stats and DDL concurrency in two tenants, on each tenant's own DDL owner; GC safe point per tenant; `@@tidb_last_ddl_info` per tenant |
 | **3e** | Observability isolation (§6.8), including the `SHOW STATUS` providers. **Done in development mode**; the deferred items are listed in §6.8 | Processlist, KILL, statement summary and slow-query filtering tests |
 | **3f** | Status port multiplexing + AutoID service map + per-store globals, including the DXF task managers (§6.9, §6.10) | AUTO_ID_CACHE=1 tables in two tenants; IMPORT INTO per tenant |
 | **3g** | Session migration (§5.6): keyspace-bound session tokens, token logins through routing, tenant-scoped `SET SESSION_STATES`, parity check of the ported session-states code in multi-keyspace mode | §5.6 migration tests, including cross-tenant token replay rejection |
