@@ -1741,6 +1741,34 @@ func GenIndexValueForClusteredIndexVersion1(useNewCollate bool, loc *time.Locati
 func genIndexValueVersion0(loc *time.Location, tblInfo *model.TableInfo, idxInfo *model.IndexInfo,
 	idxValNeedRestoredData bool, distinct bool, untouched bool, indexedValues []types.Datum, h kv.Handle,
 	partitionID int64, buf []byte) ([]byte, error) {
+	encoder := NewIndexValueEncoderV0(tblInfo, idxInfo, idxValNeedRestoredData, partitionID)
+	return encoder.Encode(loc, distinct, untouched, indexedValues, h, buf)
+}
+
+// IndexValueEncoderV0 encodes values for one index in the version-zero format.
+// Its scratch space belongs to a single writer.
+type IndexValueEncoderV0 struct {
+	global            bool
+	partitionID       int64
+	restoredColumnIDs []int64
+	rowEncoder        rowcodec.Encoder
+}
+
+// NewIndexValueEncoderV0 prepares the column IDs needed to restore indexed values.
+func NewIndexValueEncoderV0(tbl *model.TableInfo, idx *model.IndexInfo, needRestoredData bool, partitionID int64) IndexValueEncoderV0 {
+	e := IndexValueEncoderV0{global: idx.Global, partitionID: partitionID}
+	if needRestoredData {
+		e.restoredColumnIDs = make([]int64, len(idx.Columns))
+		for i, c := range idx.Columns {
+			e.restoredColumnIDs[i] = tbl.Columns[c.Offset].ID
+		}
+		e.rowEncoder.Enable = true
+	}
+	return e
+}
+
+// Encode reuses buf for the encoded index value.
+func (e *IndexValueEncoderV0) Encode(loc *time.Location, distinct, untouched bool, indexedValues []types.Datum, h kv.Handle, buf []byte) ([]byte, error) {
 	var idxVal []byte
 	if buf == nil {
 		idxVal = make([]byte, 0)
@@ -1754,19 +1782,14 @@ func genIndexValueVersion0(loc *time.Location, tblInfo *model.TableInfo, idxInfo
 		idxVal = encodeCommonHandle(idxVal, h)
 		newEncode = true
 	}
-	if idxInfo.Global {
-		idxVal = encodePartitionID(idxVal, partitionID)
+	if e.global {
+		idxVal = encodePartitionID(idxVal, e.partitionID)
 		newEncode = true
 	}
-	if idxValNeedRestoredData {
-		colIds := make([]int64, len(idxInfo.Columns))
-		for i, col := range idxInfo.Columns {
-			colIds[i] = tblInfo.Columns[col.Offset].ID
-		}
-		rd := rowcodec.Encoder{Enable: true}
+	if e.restoredColumnIDs != nil {
 		// Encode row restored value.
 		var err error
-		idxVal, err = rd.Encode(loc, colIds, indexedValues, nil, idxVal)
+		idxVal, err = e.rowEncoder.Encode(loc, e.restoredColumnIDs, indexedValues, nil, idxVal)
 		if err != nil {
 			return nil, err
 		}

@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/kvproto/pkg/metapb"
 	tidb "github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/stretchr/testify/require"
 	pd "github.com/tikv/pd/client"
@@ -232,4 +233,34 @@ func TestGetRegionSplitSizeKeys(t *testing.T) {
 	_, _, err = GetRegionSplitSizeKeys(context.Background())
 	require.ErrorContains(t, err, "get region split size and keys failed")
 	// no positive case, more complex to mock it
+}
+
+func TestIndexEncoderReleaseOversizedIteratorScratch(t *testing.T) {
+	small := indexEncoder{
+		useIndexIterator: true,
+		entries: []kv.Entry{
+			{Key: make([]byte, 32), Value: make([]byte, 16)},
+			{Key: make([]byte, 32), Value: make([]byte, 16)},
+		},
+	}
+	small.releaseOversizedIteratorScratch()
+	require.NotNil(t, small.entries)
+	require.Equal(t, 2, cap(small.entries))
+
+	manyEntries := indexEncoder{
+		useIndexIterator: true,
+		entries:          make([]kv.Entry, maxRetainedIteratorEntries+1),
+	}
+	manyEntries.releaseOversizedIteratorScratch()
+	require.Nil(t, manyEntries.entries)
+
+	wideEntry := indexEncoder{
+		useIndexIterator: true,
+		entries: []kv.Entry{
+			{Key: make([]byte, maxRetainedIteratorBytes+1)},
+		},
+	}
+	wideEntry.entries = wideEntry.entries[:0]
+	wideEntry.releaseOversizedIteratorScratch()
+	require.Nil(t, wideEntry.entries)
 }
