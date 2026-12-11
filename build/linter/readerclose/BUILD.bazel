@@ -1,0 +1,28 @@
+# gazelle:exclude testdata
+
+load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "readerclose",
+    srcs = ["analyzer.go"],
+    importpath = "github.com/pingcap/tidb/build/linter/readerclose",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//build/linter/util",
+        "@org_golang_x_tools//go/analysis",
+        "@org_golang_x_tools//go/analysis/passes/buildssa",
+        "@org_golang_x_tools//go/ssa",
+    ],
+)
+
+go_test(
+    name = "readerclose_test",
+    timeout = "short",
+    srcs = ["analyzer_test.go"],
+    embed = [":readerclose"],
+    flaky = True,
+    deps = [
+        "//build/linter/util",
+        "@org_golang_x_tools//go/analysis/analysistest",
+    ],
+)
