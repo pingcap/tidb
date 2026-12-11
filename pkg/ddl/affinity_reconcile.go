@@ -281,6 +281,8 @@ func (r *affinityReconciler) reconcileOnce(ctx context.Context, sctx sessionctx.
 	codec := r.store.GetCodec()
 	// Classic TiDB using an API V2 keyspace writes unprefixed _tidb_t_* group IDs
 	// that are indistinguishable from other Classic keyspaces sharing PD.
+	// Mixing an un-keyspaced Classic TiDB with Classic API V2 keyspace tenants on
+	// the same PD is an unsupported topology.
 	if codec != nil && codec.GetKeyspaceMeta() != nil && !label.UseKeyspaceAwareRules(codec) {
 		logutil.DDLLogger().Info("skip affinity reconcile on Classic TiDB with API V2 keyspace")
 		return nil
@@ -351,8 +353,11 @@ func (r *affinityReconciler) reconcileOnce(ctx context.Context, sctx sessionctx.
 		}
 	}
 
-	if !r.checkIsOwner() || ctx.Err() != nil {
+	if !r.checkIsOwner() {
 		return errors.Trace(deleteErr)
+	}
+	if err := ctx.Err(); err != nil {
+		return stderrors.Join(deleteErr, err)
 	}
 
 	var repairErr error
@@ -542,19 +547,68 @@ func (r *affinityReconciler) repairMissingGroups(
 			return stderrors.Join(errs...)
 		}
 		end := min(i+affinityReconcileBatchSize, len(ids))
-		chunkIDs := ids[i:end]
-		batch := make(map[string][]pdhttp.AffinityGroupKeyRange, len(chunkIDs))
-		for _, id := range chunkIDs {
-			batch[id] = missing[id]
-		}
-		logutil.DDLLogger().Info("reconcile creating missing affinity groups in PD",
-			zap.Int("count", len(batch)))
-		if err := affinity.CreateGroupsIfNotExists(ctx, batch); err != nil {
-			logutil.DDLLogger().Warn("reconcile failed to create missing affinity groups in PD", zap.Error(err))
+		if err := r.repairMissingChunk(ctx, ids[i:end], missing); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return stderrors.Join(errs...)
+}
+
+func (r *affinityReconciler) repairMissingChunk(
+	ctx context.Context,
+	chunkIDs []string,
+	missing map[string][]pdhttp.AffinityGroupKeyRange,
+) error {
+	if !r.checkIsOwner() {
+		logutil.DDLLogger().Info("abort affinity reconcile repair because DDL ownership was lost")
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	batch := make(map[string][]pdhttp.AffinityGroupKeyRange, len(chunkIDs))
+	for _, id := range chunkIDs {
+		batch[id] = missing[id]
+	}
+	logutil.DDLLogger().Info("reconcile creating missing affinity groups in PD",
+		zap.Int("count", len(batch)))
+	err := affinity.CreateGroupsIfNotExists(ctx, batch)
+	if err == nil {
+		return nil
+	}
+	// A non-retryable 4xx error (such as an overlapping key range with an existing
+	// PD group) rejects the entire batch atomically. Bisect so one conflicting
+	// group cannot permanently starve the remaining healthy groups in the chunk.
+	if len(chunkIDs) > 1 && ctx.Err() == nil && r.checkIsOwner() && isNonRetryablePDCreateError(err) {
+		mid := len(chunkIDs) / 2
+		leftErr := r.repairMissingChunk(ctx, chunkIDs[:mid], missing)
+		if !r.checkIsOwner() || ctx.Err() != nil {
+			return leftErr
+		}
+		rightErr := r.repairMissingChunk(ctx, chunkIDs[mid:], missing)
+		return stderrors.Join(leftErr, rightErr)
+	}
+	logutil.DDLLogger().Warn("reconcile failed to create missing affinity groups in PD",
+		zap.Strings("groupIDs", chunkIDs), zap.Error(err))
+	return err
+}
+
+func isNonRetryablePDCreateError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var statusErr interface{ HTTPStatusCode() int }
+	if stderrors.As(err, &statusErr) {
+		code := statusErr.HTTPStatusCode()
+		return code >= 400 && code < 500
+	}
+	const statusPrefix = "request pd http api failed with status: '"
+	status, ok := strings.CutPrefix(errors.Cause(err).Error(), statusPrefix)
+	if !ok || len(status) < 3 {
+		return false
+	}
+	code, convErr := strconv.Atoi(status[:3])
+	return convErr == nil && code >= 400 && code < 500
 }
 
 func (r *affinityReconciler) deleteOrphanGroups(ctx context.Context, orphans []string) error {
@@ -637,6 +691,8 @@ func applyInFlightJobRow(
 	for _, id := range tableIDs {
 		prot.activeTableIDs[id] = struct{}{}
 	}
+	// Partitioning reorg actions pre-allocate a NewTableID not recorded in
+	// mysql.tidb_ddl_job.table_ids, so skip orphan deletion defensively while in-flight.
 	if len(tableIDs) == 0 ||
 		jobType == model.ActionAlterTablePartitioning ||
 		jobType == model.ActionRemovePartitioning {
