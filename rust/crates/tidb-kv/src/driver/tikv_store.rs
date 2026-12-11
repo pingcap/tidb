@@ -875,6 +875,8 @@ mod store_runtime_workers_tests {
 
 #[cfg(test)]
 mod io_runtime_tests {
+    use std::future::Future;
+
     use tikv_client::IoRuntime;
 
     /// A caller outside any runtime, one on a worker of another
@@ -901,5 +903,58 @@ mod io_runtime_tests {
         let current = tokio::runtime::Builder::new_current_thread().build().unwrap();
         assert_eq!(current.block_on(async { ask(&io) }), 7);
         assert_eq!(io, io.clone());
+    }
+
+    /// A caller outside any runtime polls with the I/O runtime's handle
+    /// current (its timers and spawns work), is woken by every reply over
+    /// many waits, and a wait nested in a poll does not take the outer
+    /// wait's wake-up.
+    #[test]
+    fn a_waiting_caller_uses_the_runtime_and_is_woken_by_each_reply() {
+        let io = IoRuntime::new(2, "io-test").unwrap();
+        for round in 0..2000u32 {
+            let answer = io.block_on(async move {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                tokio::spawn(async move {
+                    if round % 100 == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                    reply.send(round).unwrap()
+                });
+                answer.await.unwrap()
+            });
+            assert_eq!(answer, round);
+        }
+        // The outer future registers for its reply, which comes while a wait
+        // nested in the same poll is parked; the outer poll then returns
+        // pending, so only the outer reply's wake-up can end the outer wait.
+        let (done, finished) = std::sync::mpsc::channel();
+        let outer_io = io.clone();
+        std::thread::spawn(move || {
+            let (outer_reply, mut outer_answer) = tokio::sync::oneshot::channel::<u32>();
+            let mut outer_reply = Some(outer_reply);
+            let nested = outer_io.clone();
+            let got = tikv_client::io_runtime::wait(
+                outer_io.handle(),
+                std::future::poll_fn(move |cx| {
+                    let polled = std::pin::Pin::new(&mut outer_answer).poll(cx).map(Result::unwrap);
+                    if let Some(outer_reply) = outer_reply.take() {
+                        assert!(polled.is_pending());
+                        let (inner_reply, inner_answer) = tokio::sync::oneshot::channel::<u32>();
+                        nested.handle().spawn(async move {
+                            outer_reply.send(1).unwrap();
+                            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            inner_reply.send(2).unwrap();
+                        });
+                        assert_eq!(tikv_client::io_runtime::wait(nested.handle(), inner_answer).unwrap(), 2);
+                        return std::task::Poll::Pending;
+                    }
+                    polled
+                }),
+            );
+            done.send(got).unwrap();
+        });
+        let got = finished.recv_timeout(std::time::Duration::from_secs(10));
+        assert_eq!(got, Ok(1), "the outer wait missed its wake-up");
     }
 }

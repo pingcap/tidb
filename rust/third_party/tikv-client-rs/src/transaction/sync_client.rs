@@ -34,8 +34,10 @@ pub(crate) fn check_nested_runtime() -> Result<()> {
 
 /// Run a `Result`-returning future on the given Tokio runtime with nested-runtime detection.
 ///
-/// This is a thin wrapper around [`tokio::runtime::Runtime::block_on`] that first checks
-/// whether a Tokio runtime is already active in the current context. If a nested runtime
+/// This is a thin wrapper around [`crate::io_runtime::wait`] (the caller polls the future
+/// with the runtime's handle current and parks between polls, without entering the
+/// runtime per call) that first checks whether a Tokio runtime is already active in the
+/// current context. If a nested runtime
 /// is detected, it returns [`Error::NestedRuntimeError`] instead of attempting to block,
 /// which helps prevent potential deadlocks and provides clearer error messages when
 /// `block_on` is misused from within an existing async runtime.
@@ -46,14 +48,13 @@ pub(crate) fn check_nested_runtime() -> Result<()> {
 ///   runtime is detected and the future completes successfully.
 /// - `Err(Error::NestedRuntimeError)` if a Tokio runtime is already active on the current
 ///   thread when this function is called.
-/// - `Err(e)` for any other [`Error`] produced either by the future itself or by
-///   `runtime.block_on`.
+/// - `Err(e)` for any other [`Error`] produced by the future itself.
 pub(crate) fn safe_block_on<F, T>(runtime: &tokio::runtime::Runtime, future: F) -> Result<T>
 where
     F: std::future::Future<Output = Result<T>>,
 {
     check_nested_runtime()?;
-    runtime.block_on(future)
+    crate::io_runtime::wait(runtime.handle(), future)
 }
 
 /// Synchronous TiKV transactional client.

@@ -9,12 +9,17 @@
 //! streams, and the calls of synchronous callers. Its threads move bytes
 //! only; work that grows with a query runs elsewhere.
 //!
-//! [`IoRuntime::block_on`] is the one way a synchronous caller waits: it
-//! parks, and the reply wakes it (client-go's `sendBatchRequest` waits on its
-//! entry's channel the same way).
+//! [`IoRuntime::block_on`] (and [`wait`] under it) is the one way a
+//! synchronous caller waits: it parks, and the reply wakes it (client-go's
+//! `sendBatchRequest` in internal/client/client_batch.go waits on its entry's
+//! channel the same way).
 
 use std::future::Future;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::Thread;
 
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 
@@ -74,11 +79,11 @@ impl IoRuntime {
         &self.runtime
     }
 
-    /// Runs `future` to completion from synchronous code: the caller polls it
-    /// with the runtime entered, parks while it waits, and is woken by the
-    /// task that completes it (a reply on the I/O runtime). A caller that is
-    /// itself a worker of a multi-thread runtime hands its worker back while
-    /// it waits; one on a current-thread runtime waits on a scoped thread.
+    /// Runs `future` to completion from synchronous code with [`wait`]: the
+    /// caller polls it, parks while it waits, and is woken by the task that
+    /// completes it (a reply on the I/O runtime). A caller that is itself a
+    /// worker of a multi-thread runtime hands its worker back while it waits;
+    /// one on a current-thread runtime waits on a scoped thread.
     pub fn block_on<F>(&self, future: F) -> F::Output
     where
         F: Future + Send,
@@ -86,7 +91,7 @@ impl IoRuntime {
     {
         match Handle::try_current() {
             Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
-                tokio::task::block_in_place(|| self.runtime.block_on(future))
+                tokio::task::block_in_place(|| wait(self.handle(), future))
             }
             Ok(_) => std::thread::scope(|scope| {
                 scope
@@ -94,7 +99,66 @@ impl IoRuntime {
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
             }),
-            Err(_) => self.runtime.block_on(future),
+            Err(_) => wait(self.handle(), future),
+        }
+    }
+}
+
+/// Polls `future` on the calling thread until it is ready, parking between
+/// polls; the waker unparks the thread. The runtime's handle is current while
+/// it polls, so the future's timers, I/O and spawned tasks use the runtime,
+/// but the thread does not enter the runtime the way `Runtime::block_on`
+/// does: that takes the runtime's seed-generator lock once per call, which
+/// every connection thread contends on once per KV request.
+///
+/// The caller must not be a runtime worker ([`IoRuntime::block_on`] checks).
+pub fn wait<F: Future>(handle: &Handle, future: F) -> F::Output {
+    let _current = handle.enter();
+    // One waker per thread, reused; a wait nested in a poll gets its own, so
+    // neither consumes the other's wake-up.
+    let notify = PARKED_THREAD
+        .with(|slot| slot.take())
+        .unwrap_or_else(|| Arc::new(ParkedThread::current()));
+    let waker = Waker::from(Arc::clone(&notify));
+    let mut context = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    let output = loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+            break output;
+        }
+        // A wake-up before the park leaves the flag set; an unpark that is
+        // not ours, or one some code in the poll took, only re-checks it.
+        while !notify.woken.swap(false, Ordering::Acquire) {
+            std::thread::park();
+        }
+    };
+    PARKED_THREAD.with(|slot| slot.set(Some(notify)));
+    output
+}
+
+thread_local! {
+    static PARKED_THREAD: std::cell::Cell<Option<Arc<ParkedThread>>> = const { std::cell::Cell::new(None) };
+}
+
+struct ParkedThread {
+    thread: Thread,
+    woken: AtomicBool,
+}
+
+impl ParkedThread {
+    fn current() -> Self {
+        Self { thread: std::thread::current(), woken: AtomicBool::new(false) }
+    }
+}
+
+impl Wake for ParkedThread {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        if !self.woken.swap(true, Ordering::Release) {
+            self.thread.unpark();
         }
     }
 }
