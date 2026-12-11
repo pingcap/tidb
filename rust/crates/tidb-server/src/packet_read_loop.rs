@@ -163,7 +163,8 @@ impl ConnAliveProbe {
     /// (Go `waitForReadRequest`'s prefetch, once, without waiting). As Go's
     /// `IsAlive` only `TryLock`s, a probe that meets a packet read in
     /// progress -- a statement reading its client, as `LOAD DATA LOCAL`
-    /// does -- reads nothing and answers what was seen last.
+    /// does -- reads nothing and answers what was seen last. So does one
+    /// that meets the stream held by a writer blocked on the client.
     pub(crate) fn is_alive(&self) -> i32 {
         if let Some(conn) = self.conn.upgrade() {
             match conn.try_lock() {
@@ -270,6 +271,60 @@ mod tests {
             assert_eq!(probe.is_alive(), 1, "a busy reader is no end of stream");
         }
         eventually("the probe never saw the client's end", || probe.is_alive() == 0);
+    }
+
+    /// A KILL checkpoint's probe while the connection's writer is blocked
+    /// on a client that stopped reading (a large result to a stalled
+    /// client): the writer holds the shared stream until the client reads,
+    /// so the probe must not wait for it. It answers "alive, not checked",
+    /// as for a busy decoder, and the checkpoint returns at once.
+    #[test]
+    fn a_probe_beside_a_blocked_writer_answers_without_waiting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let stream = ClientStream::plain(server);
+        let io = PacketIo::start(stream.clone(), CompressionAlgorithm::None).unwrap();
+        let probe = io.alive_probe();
+        assert_eq!(probe.is_alive(), 1);
+
+        // The connection's writer fills the client's window and blocks.
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let writer = {
+            let written = written.clone();
+            let mut stream = stream.clone();
+            std::thread::spawn(move || {
+                let chunk = vec![0_u8; 64 << 10];
+                while stream.write_all(&chunk).is_ok() {
+                    written.fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
+                }
+            })
+        };
+        let mut seen = usize::MAX;
+        loop {
+            std::thread::sleep(Duration::from_millis(100));
+            let now = written.load(std::sync::atomic::Ordering::SeqCst);
+            if now == seen {
+                break;
+            }
+            seen = now;
+        }
+
+        let (answered, answer) = std::sync::mpsc::channel();
+        let checkpoint = std::thread::spawn(move || {
+            let started = Instant::now();
+            let alive = probe.is_alive();
+            answered.send((alive, started.elapsed())).unwrap();
+        });
+        let answer = answer.recv_timeout(Duration::from_secs(2));
+        // Unblock the writer (and, without the fix, the probe) either way.
+        drop(client);
+        writer.join().unwrap();
+        checkpoint.join().unwrap();
+        let (alive, took) = answer.expect("the probe waited for the blocked writer");
+        assert_eq!(alive, 1, "a busy stream is alive, not checked");
+        assert!(took < Duration::from_millis(500), "the probe took {took:?}");
+        drop(io);
     }
 
     /// Dropping the connection's reader closes it: a probe still held reads

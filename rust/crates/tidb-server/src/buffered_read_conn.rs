@@ -259,7 +259,9 @@ impl BufferedReadConn {
     /// pass that does not wait: what the socket already holds (decrypted,
     /// for TLS) moves into the buffer behind the bytes the decoder has not
     /// taken, so the client's end behind pending input is observed and that
-    /// input stays for the decoder. As in Go, a full buffer stops it.
+    /// input stays for the decoder. As in Go, a full buffer stops it. It
+    /// runs on the probe's thread and never waits: a stream another handle
+    /// holds (a writer blocked on the client) is left unread.
     pub(crate) fn read_ahead(&mut self) {
         while self.terminal.is_none() && !self.state.is_done() {
             if self.end == self.size() {
@@ -270,7 +272,10 @@ impl BufferedReadConn {
                 self.end -= self.start;
                 self.start = 0;
             }
-            match self.stream.read_nonblocking(&mut self.buf[self.end..]) {
+            let Some(result) = self.stream.try_read_nonblocking(&mut self.buf[self.end..]) else {
+                return;
+            };
+            match result {
                 Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
                     return;
                 }

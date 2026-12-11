@@ -736,7 +736,28 @@ impl ClientStream {
     /// of the stream. The stream is held only while it processes what the
     /// socket already holds, so writes never queue behind a waiting reader.
     pub(crate) fn read_nonblocking(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        match &mut *self.inner.lock().expect("client stream lock") {
+        self.inner.lock().expect("client stream lock").read_nonblocking(buffer)
+    }
+
+    /// [`Self::read_nonblocking`] for the liveness probe, which must never
+    /// wait: `None` when another handle holds the stream -- a writer blocked
+    /// on a client that stopped reading holds it until the client reads or
+    /// the write times out. Go's `IsAlive` reads the socket beside a writer
+    /// (`net.Conn` reads and writes do not share a lock); here the stream
+    /// is shared for TLS, so a busy stream is "alive, not checked", as a
+    /// busy decoder already is.
+    pub(crate) fn try_read_nonblocking(&self, buffer: &mut [u8]) -> Option<io::Result<usize>> {
+        match self.inner.try_lock() {
+            Ok(mut inner) => Some(inner.read_nonblocking(buffer)),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner().read_nonblocking(buffer)),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+}
+
+impl ClientStreamInner {
+    fn read_nonblocking(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
             ClientStreamInner::Plain(socket) => socket.recv_nonblocking(buffer),
             ClientStreamInner::Tls(stream, _) => {
                 let stream = stream.as_mut();
