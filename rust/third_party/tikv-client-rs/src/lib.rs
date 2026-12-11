@@ -315,7 +315,7 @@ pub use crate::resource_control::{
     disable_resource_control, enable_resource_control, resource_control_enabled, set_resource_control_interceptor,
     unset_resource_control_interceptor, RequestInfo as ResourceControlRequestInfo,
     RequestWaitResult, ResourceGroupController, ResourceGroupControllerHandle,
-    ResponseInfo as ResourceControlResponseInfo, ResponseWaitResult,
+    ResponseInfo as ResourceControlResponseInfo, ResponseWaitResult, StoreResourceControl,
 };
 #[doc(inline)]
 pub use crate::store::CommandType;

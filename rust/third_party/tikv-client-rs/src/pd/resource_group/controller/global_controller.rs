@@ -1412,6 +1412,15 @@ impl ResourceGroupsController {
         }
         Some(gc.get_meta())
     }
+
+    /// The consumption this controller has charged to the group so far
+    /// (Go's tests read `groupCostController.mu.consumption`), `None` when
+    /// it has never loaded the group. Used by tests.
+    pub fn get_resource_group_consumption(&self, resource_group_name: &str) -> Option<Consumption> {
+        let gc = self.load_group_controller(resource_group_name)?;
+        let consumption = lock(&gc.mu).consumption.clone();
+        Some(consumption)
+    }
 }
 
 /// Local runtime signals derived from token bucket responses.

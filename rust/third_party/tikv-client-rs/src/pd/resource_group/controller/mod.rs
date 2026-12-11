@@ -7,11 +7,15 @@
 //!
 //! The controller is installed for TiKV requests as client-rust's resource
 //! control interceptor, as client-go installs it with
-//! `tikv.SetResourceControlInterceptor`:
+//! `tikv.SetResourceControlInterceptor`: process-wide, or on the store whose
+//! keyspace it charges (`KvStore::set_resource_control`), which a process
+//! serving several keyspaces needs:
 //!
 //! ```ignore
 //! let controller = new_resource_group_controller(id, pd_client, None, keyspace_id, vec![]).await?;
 //! controller.start();
+//! store.set_resource_control(Some(controller.clone()));
+//! // or, for every store without its own:
 //! tikv_client::set_resource_control_interceptor(controller.clone());
 //! ```
 //!

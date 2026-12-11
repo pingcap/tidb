@@ -46,6 +46,8 @@ pub struct MockPdClient {
     safe_points: Arc<Mutex<SafePointState>>,
     resource_groups: Arc<Mutex<HashMap<String, resource_manager::ResourceGroup>>>,
     delay: Option<Arc<AtomicBool>>,
+    /// The store's resource-control interceptor, as a PD RPC client has.
+    resource_control: crate::resource_control::StoreResourceControl,
 }
 
 impl MockPdClient {
@@ -69,6 +71,7 @@ impl MockPdClient {
                 default_resource_group(),
             )]))),
             delay: None,
+            resource_control: Default::default(),
         }
     }
 
@@ -289,6 +292,10 @@ impl MockPdClient {
 #[async_trait]
 impl PdClient for MockPdClient {
     type KvClient = RpcClient;
+
+    fn resource_control_slot(&self) -> Option<&crate::resource_control::StoreResourceControl> {
+        Some(&self.resource_control)
+    }
 
     /// client-go's mock store answers every address with its one RPC client.
     async fn kv_client(&self, _address: &str) -> Result<RpcClient> {

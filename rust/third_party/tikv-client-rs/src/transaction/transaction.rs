@@ -8622,6 +8622,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let Some(controller) = self
             .resource_control
             .clone()
+            .or_else(|| self.rpc.resource_control())
             .or_else(crate::resource_control::global_controller)
         else {
             return Ok(None);

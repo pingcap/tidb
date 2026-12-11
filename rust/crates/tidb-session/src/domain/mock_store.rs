@@ -155,6 +155,15 @@ impl MockStoreDomain {
         Self::boot(testkit_config()?, users, 0)
     }
 
+    /// Go `dom.ResourceGroupsController()`: the controller this store's
+    /// requests are charged to.
+    #[must_use]
+    pub fn resource_groups_controller(
+        &self,
+    ) -> Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController> {
+        Arc::clone(self.stack._resource_groups.controller())
+    }
+
     /// The session factory of this domain's node: Go's server, which opens
     /// each connection's session on the store.
     #[must_use]

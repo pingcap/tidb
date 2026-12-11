@@ -30,8 +30,9 @@ const RESOURCE_GROUP_MAX_WAIT_DURATION: Duration = Duration::from_secs(30);
 /// Go `Domain.initResourceGroupsController`: the node's resource-group
 /// controller over the store's PD client (`rmclient.NewResourceGroupController`
 /// with the server ID as its client ID and the opened store's codec keyspace
-/// ID), started and installed as client-rust's resource-control
-/// interceptor (`tikv.SetResourceControlInterceptor`).
+/// ID), started and installed as the store's resource-control interceptor
+/// (`tikv.SetResourceControlInterceptor`); see
+/// [`start_resource_groups_controller_over`].
 pub fn init_resource_groups_controller(
     store: &tidb_kv::driver::tikv_store::TikvStore,
     server_id: u64,
@@ -71,20 +72,34 @@ pub fn start_resource_groups_controller_over<PdC: tikv_client::PdClient>(
         let _runtime = store.runtime().enter();
         controller.start();
     }
-    tikv_client::set_resource_control_interceptor(controller.clone());
-    // Go `SetupTopProfiling(..., dom)` binds the domain as the RU-version
-    // provider; its `GetRUVersion` asks this controller.
-    tidb_topsql_stmtstats::bind_ru_version_provider(Some(Arc::new(DomainRuVersion(
-        Arc::clone(&controller),
-    ))));
+    // Go `tikv.SetResourceControlInterceptor(control)` sets client-go's
+    // process-wide `client.ResourceControlInterceptor`, which every store's
+    // `interceptedClient.SendRequest` reads: Go TiDB serves one keyspace per
+    // process. Here each keyspace's store carries its own controller, so
+    // every transaction, snapshot and plan made from it is charged to its
+    // keyspace's controller, whichever keyspace opened last.
+    store.store().set_resource_control(Some(controller.clone()));
+    if !tidb_keyspace::is_multi_keyspace_mode() {
+        // A single-keyspace node keeps Go's process-wide interceptor too,
+        // for a store opened elsewhere in the process.
+        tikv_client::set_resource_control_interceptor(controller.clone());
+        // Go `SetupTopProfiling(..., dom)` binds the domain as the
+        // process's RU-version provider; its `GetRUVersion` asks this
+        // controller. A multi-keyspace node has no one domain to bind:
+        // statements read their own domain's ([`bind_resource_groups_controller`]).
+        tidb_topsql_stmtstats::bind_ru_version_provider(Some(Arc::new(DomainRuVersion(
+            Arc::clone(&controller),
+        ))));
+    }
     Ok(controller)
 }
 
-/// Go `dom.ResourceGroupsController()` as `GetDistSQLCtx` reads it: binds
-/// `controller` to `domain`, whose statements read it. Each keyspace's
-/// domain has its own, so a keyspace's statements never take another
-/// keyspace's answer for a group of the same name, whichever started last,
-/// and closing one keyspace's runtime leaves the others' bound.
+/// Go `dom.ResourceGroupsController()` as `GetDistSQLCtx` reads it, and Go
+/// `Domain.GetRUVersion`: binds `controller` to `domain`, whose statements
+/// read it. Each keyspace's domain has its own, so a keyspace's statements
+/// never take another keyspace's answer for a group of the same name, or
+/// another keyspace's RU version, whichever started last, and closing one
+/// keyspace's runtime leaves the others' bound.
 pub fn bind_resource_groups_controller(
     domain: &tidb_domain_core::domain::Domain,
     controller: &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
@@ -95,6 +110,7 @@ pub fn bind_resource_groups_controller(
             .get_resource_group_runtime_state(name)
             .map(|state| state.has_limited_burst)
     }));
+    domain.install_ru_version_provider(Arc::new(DomainRuVersion(Arc::clone(controller))));
 }
 
 /// Go `Domain.GetRUVersion`: the resource-groups controller's RU version.
@@ -107,14 +123,18 @@ impl tidb_topsql_stmtstats::RuVersionProvider for DomainRuVersion {
 }
 
 /// Go `Domain.Close`'s controller teardown: the interceptor is removed and
-/// the controller's loop stopped.
+/// the controller's loop stopped. Only this store's interceptor goes: the
+/// other keyspaces of a multi-keyspace node keep theirs.
 pub fn stop_resource_groups_controller<PdC: tikv_client::PdClient>(
     store: &tidb_kv::driver::tikv_store::TikvStore<PdC>,
     controller: &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
 ) {
-    tikv_client::unset_resource_control_interceptor();
-    // Go `topsql.Close`: `BindRUVersionProvider(nil)`.
-    tidb_topsql_stmtstats::bind_ru_version_provider(None);
+    store.store().set_resource_control(None);
+    if !tidb_keyspace::is_multi_keyspace_mode() {
+        tikv_client::unset_resource_control_interceptor();
+        // Go `topsql.Close`: `BindRUVersionProvider(nil)`.
+        tidb_topsql_stmtstats::bind_ru_version_provider(None);
+    }
     // Go cancels the controller's context and logs nothing.
     let _ = store.block_on(controller.stop());
 }

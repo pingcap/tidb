@@ -14673,6 +14673,7 @@ dependencies = [
  "tidb-model",
  "tidb-mysql",
  "tidb-parser",
+ "tidb-pd-client",
  "tidb-plancodec",
  "tidb-planner-core-operator-physicalop",
  "tidb-planner-init",

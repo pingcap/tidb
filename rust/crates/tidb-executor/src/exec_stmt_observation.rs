@@ -202,6 +202,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
     fn session_phase_durations(&self) -> &tidb_variable::phase_durations::SessionPhaseDurations;
     /// Go `StmtCtx.ResourceGroupName`.
     fn observed_resource_group(&self) -> String;
+    /// Go `domain.GetDomain(sctx).GetRUVersion()`: the RU version of the
+    /// statement's own domain's resource-group controller (its keyspace's).
+    fn observed_ru_version(&self) -> tidb_pd_client::rm_client::RuVersion;
     /// The start timestamp of the transaction the statement ended, if it
     /// ended one.
     fn statement_ended_txn_start_ts(&self) -> Option<u64>;
@@ -536,7 +539,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             result_rows,
             warnings: self.slow_log_warnings(),
             resource_group_name: self.observed_resource_group(),
-            ru_details: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total)),
+            ru_details: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total, self.observed_ru_version())),
             mem_max,
             mem_arbitration: self.statement_mem_arbitration(),
             disk_max,
@@ -861,7 +864,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             keyspace_name: self.observed_keyspace_name(),
             keyspace_id: self.observed_keyspace_id(),
             resource_group_name: self.observed_resource_group(),
-            ru_detail: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total)),
+            ru_detail: Some(ru_details_for_statement_log(&observation.ru_details, &observation.label, statement_ru_total, self.observed_ru_version())),
             // Go `SQLCPUUsages.GetCPUUsages()`, whose TiKV time this node
             // keeps as the coprocessor responses' plus the point readers'.
             cpu_usages: tidb_ppcpuusage::CpuUsages {
@@ -1269,8 +1272,9 @@ fn ru_details_for_statement_log(
     ru_details: &Arc<tikv_client::RuDetails>,
     label: &str,
     statement_ru_total: f64,
+    ru_version: tidb_pd_client::rm_client::RuVersion,
 ) -> Arc<tikv_client::RuDetails> {
-    if tidb_topsql_stmtstats::bound_ru_version() != tidb_pd_client::rm_client::RuVersion::V2 {
+    if ru_version != tidb_pd_client::rm_client::RuVersion::V2 {
         return Arc::clone(ru_details);
     }
     let write = matches!(label, "Insert" | "Replace" | "Update" | "Delete" | "Commit");
@@ -1304,6 +1308,7 @@ pub fn observe_stmt_begin_for_top_profiling(
     plan: &TopProfilingPlan,
     ru_details: &Arc<tikv_client::RuDetails>,
     user: &str,
+    ru_version: tidb_pd_client::rm_client::RuVersion,
 ) {
     use tidb_topsql_stmtstats::StatementObserver as _;
     let top_profiling = tidb_topsql_state::top_profiling_enabled();
@@ -1315,7 +1320,7 @@ pub fn observe_stmt_begin_for_top_profiling(
     let sql_digest = (!normalized.is_empty()).then_some(digest);
     let plan_digest =
         (!plan.plan_digest.is_empty()).then(|| tidb_parser::Digest::new(plan_digest_bytes.clone()));
-    let info = top_profiling_begin_info(ru_details, user);
+    let info = top_profiling_begin_info(ru_details, user, ru_version);
     stats.on_execution_begin(digest.as_bytes(), &plan_digest_bytes, Some(&info));
     if !top_profiling {
         // Always attach the SQL and plan info uses to catch the running SQL
@@ -1346,11 +1351,13 @@ pub fn observe_stmt_begin_for_top_profiling(
 }
 
 /// Go `observeStmtBeginForTopProfiling`'s `ExecBeginInfo`: with Top RU on,
-/// the statement's `RUDetails`, user and RU version.
+/// the statement's `RUDetails`, user and RU version (`ru_version`, its
+/// domain's `GetRUVersion`).
 #[must_use]
 pub fn top_profiling_begin_info(
     ru_details: &Arc<tikv_client::RuDetails>,
     user: &str,
+    ru_version: tidb_pd_client::rm_client::RuVersion,
 ) -> tidb_topsql_stmtstats::ExecBeginInfo {
     let top_ru = tidb_topsql_state::top_ru_enabled();
     let mut info = tidb_topsql_stmtstats::ExecBeginInfo {
@@ -1361,9 +1368,7 @@ pub fn top_profiling_begin_info(
         info.ru_details = Some(Arc::clone(ru_details));
         info.user = user.to_owned();
         // Go `stmtstats.NormalizeRUVersion(do.GetRUVersion())`.
-        info.ru_version = tidb_topsql_stmtstats::normalize_ru_version(
-            tidb_topsql_stmtstats::bound_ru_version(),
-        );
+        info.ru_version = tidb_topsql_stmtstats::normalize_ru_version(ru_version);
     }
     info
 }

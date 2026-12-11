@@ -41,6 +41,11 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
             .resource_group_runtime_state()
     }
 
+    /// The session's own domain's RU version (its keyspace's).
+    fn ru_version_provider(&self) -> Option<tidb_sessionctx::RuVersionProvider> {
+        self.domain_services()?.domain.upgrade()?.ru_version_provider()
+    }
+
     fn chunk_allocator(&self) -> Option<tidb_chunk::alloc::ChunkAllocator> {
         Some(self.chunk_alloc.clone())
     }

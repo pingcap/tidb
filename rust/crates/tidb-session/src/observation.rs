@@ -241,6 +241,7 @@ impl Session {
         let statement_started = observation.started;
         let ru_details = Arc::clone(&observation.ru_details);
         let user = self.top_ru_user();
+        let ru_version = self.domain_ru_version();
         // Go `ExecStmt.Exec`'s `SetProcessInfo` after `buildExecutor`: the
         // process row's `State` is the status the build left.
         let process = self
@@ -308,8 +309,19 @@ impl Session {
                 &plan,
                 &ru_details,
                 &user,
+                ru_version,
             );
         }))
+    }
+
+    /// Go `domain.GetDomain(sctx).GetRUVersion()`: the RU version of the
+    /// session's own domain's controller (its keyspace's), or the
+    /// process-bound one where the domain has none.
+    pub(crate) fn domain_ru_version(&self) -> tidb_pd_client::rm_client::RuVersion {
+        self.domain_services()
+            .and_then(|services| services.domain.upgrade())
+            .and_then(|domain| domain.ru_version_provider())
+            .map_or_else(tidb_topsql_stmtstats::bound_ru_version, |provider| provider.get_ru_version())
     }
 
     pub(crate) fn current_statement_observation_identity(
@@ -748,6 +760,7 @@ impl Session {
             return;
         }
         let user = self.top_ru_user();
+        let ru_version = self.domain_ru_version();
         if let Some(observation) = &mut self.statement_observation {
             if observation.label.is_empty()
                 && stmt.label() != "Execute"
@@ -778,6 +791,7 @@ impl Session {
                     },
                     &observation.ru_details,
                     &user,
+                    ru_version,
                 );
                 phases.execution_started = true;
             }
@@ -1379,6 +1393,10 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
 
     fn observed_resource_group(&self) -> String {
         self.active_resource_group.clone()
+    }
+
+    fn observed_ru_version(&self) -> tidb_pd_client::rm_client::RuVersion {
+        self.domain_ru_version()
     }
 
     fn wait_lock_lease_time(&self) -> std::time::Duration {

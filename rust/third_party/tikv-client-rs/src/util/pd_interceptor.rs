@@ -59,6 +59,10 @@ where
 {
     type KvClient = C::KvClient;
 
+    fn resource_control_slot(&self) -> Option<&crate::resource_control::StoreResourceControl> {
+        self.inner.resource_control_slot()
+    }
+
     async fn map_region_to_store(self: Arc<Self>, region: RegionWithLeader) -> Result<RegionStore> {
         self.inner.clone().map_region_to_store(region).await
     }

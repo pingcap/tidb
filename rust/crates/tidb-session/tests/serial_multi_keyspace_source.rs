@@ -1749,6 +1749,138 @@ fn two_keyspaces_keep_their_own_resource_groups() {
     assert_eq!(row_text(sessions[1].run(groups)), [["rg1", "200"]]);
 }
 
+/// A keyspace's resource manager that records the groups its PD resource
+/// controller looks up.
+struct LookupRecordingClient {
+    inner: std::sync::Arc<dyn tidb_domain_infosync::resource_manager_client::ResourceManagerClient>,
+    lookups: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl tidb_domain_infosync::resource_manager_client::ResourceManagerClient for LookupRecordingClient {
+    fn add_resource_group(&self, group: tidb_proto::resource_manager::ResourceGroup) -> Result<String, String> {
+        self.inner.add_resource_group(group)
+    }
+    fn modify_resource_group(&self, group: tidb_proto::resource_manager::ResourceGroup) -> Result<String, String> {
+        self.inner.modify_resource_group(group)
+    }
+    fn delete_resource_group(&self, name: &str) -> Result<String, String> {
+        self.inner.delete_resource_group(name)
+    }
+    fn get_resource_group(&self, name: &str) -> Result<tidb_proto::resource_manager::ResourceGroup, String> {
+        self.lookups.lock().unwrap().push(name.to_owned());
+        self.inner.get_resource_group(name)
+    }
+    fn list_resource_groups(&self) -> Result<Vec<tidb_proto::resource_manager::ResourceGroup>, String> {
+        self.inner.list_resource_groups()
+    }
+}
+
+/// The KV RPCs `controller` has charged to `group` so far.
+fn charged_rpcs(controller: &tikv_client::pd_resource_group::controller::ResourceGroupsController, group: &str) -> f64 {
+    controller
+        .get_resource_group_consumption(group)
+        .map_or(0.0, |consumption| consumption.kv_read_rpc_count + consumption.kv_write_rpc_count)
+}
+
+/// Runs a statement that writes and reads TiKV in `session`, under `group`.
+fn run_under_group(session: &mut Session, group: &str, table: &str) {
+    for sql in [
+        "use test".to_owned(),
+        format!("set resource group {group}"),
+        format!("create table if not exists {table} (id int primary key, v int)"),
+        format!("insert into {table} values (1, 1) on duplicate key update v = v + 1"),
+        format!("select v from {table} where id = 1"),
+        format!("select count(*) from {table}"),
+    ] {
+        session.run(&sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+}
+
+/// client-go's resource-control interceptor is one process-wide value (Go
+/// TiDB serves one keyspace per process); on a multi-keyspace node each
+/// keyspace's store carries its own controller instead (design §6.2). So a
+/// keyspace's TiKV requests are charged to its own keyspace's controller,
+/// whichever keyspace opened last: a group of the same name in another
+/// keyspace is never charged, a group only one keyspace has is never looked
+/// up in the other (before, its statements failed with "resource group does
+/// not exist" there), and closing one keyspace leaves the others charged.
+#[test]
+fn each_keyspace_charges_its_own_resource_group_controller() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), true);
+    let switch_was_on = tikv_client::resource_control_enabled();
+    tikv_client::enable_resource_control();
+    struct RestoreSwitch(bool);
+    impl Drop for RestoreSwitch {
+        fn drop(&mut self) {
+            if !self.0 {
+                tikv_client::disable_resource_control();
+            }
+        }
+    }
+    let _switch = RestoreSwitch(switch_was_on);
+
+    // Keyspace B opens last: before, its controller was the process's.
+    let a = MockStoreDomain::create_for_keyspace("ks_a").unwrap();
+    let b = MockStoreDomain::create_for_keyspace("ks_b").unwrap();
+    let mut lookups = Vec::new();
+    for store in [&a, &b] {
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let inner = store.info_syncer().resource_manager_client();
+        store.info_syncer().init_resource_manager_client(Some(std::sync::Arc::new(LookupRecordingClient {
+            inner,
+            lookups: recorded.clone(),
+        })));
+        lookups.push(recorded);
+    }
+    let looked_up = |keyspace: usize, group: &str| lookups[keyspace].lock().unwrap().iter().any(|name| name == group);
+    let (a_rc, b_rc) = (a.resource_groups_controller(), b.resource_groups_controller());
+    assert!(!std::sync::Arc::ptr_eq(&a_rc, &b_rc));
+
+    let mut a_session = a.new_session().unwrap();
+    let mut b_session = b.new_session().unwrap();
+    // `shared` exists in both keyspaces; `only_a` only in A.
+    for sql in ["create resource group shared ru_per_sec = 1000000", "create resource group only_a ru_per_sec = 1000000"] {
+        a_session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    b_session.run("create resource group shared ru_per_sec = 1000000").unwrap();
+
+    // A's statements are charged to A's controller only.
+    let b_shared = charged_rpcs(&b_rc, "shared");
+    run_under_group(&mut a_session, "shared", "t");
+    assert!(charged_rpcs(&a_rc, "shared") > 0.0, "keyspace A's own controller charged nothing");
+    assert_eq!(charged_rpcs(&b_rc, "shared"), b_shared, "keyspace A's requests were charged to keyspace B");
+
+    // And B's to B's only.
+    let a_shared = charged_rpcs(&a_rc, "shared");
+    run_under_group(&mut b_session, "shared", "t");
+    assert!(charged_rpcs(&b_rc, "shared") > b_shared, "keyspace B's own controller charged nothing");
+    assert_eq!(charged_rpcs(&a_rc, "shared"), a_shared, "keyspace B's requests were charged to keyspace A");
+
+    // A group only A has works in A, and B's controller never looks it up.
+    run_under_group(&mut a_session, "only_a", "t");
+    assert!(charged_rpcs(&a_rc, "only_a") > 0.0);
+    assert!(looked_up(0, "only_a"));
+    assert!(!looked_up(1, "only_a"), "keyspace B looked up keyspace A's group");
+    assert!(b_rc.get_resource_group_consumption("only_a").is_none());
+
+    // Each domain answers its own controller's RU version.
+    assert!(a.factory().ru_version_provider().is_some());
+    assert!(b.factory().ru_version_provider().is_some());
+
+    // Closing A leaves B charged.
+    drop(a_session);
+    assert_eq!(std::sync::Arc::strong_count(&a), 1, "keyspace A's domain is still held");
+    drop(a);
+    let b_shared = charged_rpcs(&b_rc, "shared");
+    run_under_group(&mut b_session, "shared", "t");
+    assert!(charged_rpcs(&b_rc, "shared") > b_shared, "closing keyspace A stopped charging keyspace B");
+    assert!(b.factory().ru_version_provider().is_some());
+}
+
 /// The statements that read or change PD's cluster-wide schedulers and
 /// affinity groups by keyspace-less key ranges and bare table IDs are
 /// refused (1235) on a multi-keyspace node (design §6.2): DISTRIBUTE TABLE

@@ -1961,6 +1961,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_pushdown_blacklists(self.pushdown_blacklists().snapshot())
                     .with_stats_handle(self.stats_handle())
                     .with_resource_group_runtime_state(self.resource_group_runtime_state())
+                    .with_ru_version_provider(self.ru_version_provider())
                     .with_process_plan_info_sink(Arc::clone(&self.process_plan_info_ref()))
                     .with_statement_phase_observer(self.statement_phase_observer())
                     .with_phase_durations(self.phase_durations_ref().clone())
@@ -2142,6 +2143,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 .with_string_type_flags(string_type_flags)
                 .with_stats_handle(self.stats_handle())
                 .with_resource_group_runtime_state(self.resource_group_runtime_state())
+                .with_ru_version_provider(self.ru_version_provider())
                 // Go's optimizer checks the rule blacklist and
                 // `AllowDeriveTopN`, and `SetFromSessionVars` sets the scan
                 // concurrency, store batch size, rate-limit action and TiFlash
@@ -2619,6 +2621,12 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// state lookup: the session's own domain's (its keyspace's). `None`
     /// for a session whose domain has no controller.
     fn resource_group_runtime_state(&self) -> Option<tidb_sessionctx::ResourceGroupRuntimeState> {
+        None
+    }
+    /// Go `domain.GetDomain(ctx).GetRUVersion()`'s provider: the session's
+    /// own domain's (its keyspace's). `None` for a session whose domain has
+    /// no controller, whose statements read the process-bound version.
+    fn ru_version_provider(&self) -> Option<tidb_sessionctx::RuVersionProvider> {
         None
     }
     /// Go `clientConn.chunkAlloc` as `SetAlloc` installs it: the session's

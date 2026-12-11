@@ -345,7 +345,7 @@ pub(crate) fn register_ru_runtime_stats(statement_context: &crate::StmtContext, 
     }
     // Go `do.GetRUVersion()`: RU v2 statements show no RU v1 details.
     if let Some(ru_details) = ru_details {
-        if tidb_topsql_stmtstats::bound_ru_version() != tidb_pd_client::rm_client::RuVersion::V2 {
+        if statement_context.ru_version() != tidb_pd_client::rm_client::RuVersion::V2 {
             source.register_stats(
                 plan_id,
                 Box::new(tidb_execdetails::runtime_stats::RuRuntimeStats { ru_details: Some(ru_details.cloned()) }),
