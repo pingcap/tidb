@@ -25,19 +25,19 @@ const byteOrderBig byte = 0
 // convertInput converts WKB, or EWKB if ewkb, to the stored format. The result must go through
 // ParseColumnValue: member types, dimensions and POINT EMPTY's NaNs are left to it.
 func convertInput(in []byte, ewkb bool) ([]byte, error) {
-	c := converter{ewkb: ewkb}
+	c := converter{sridIn: ewkb}
 	return c.toStored(in)
 }
 
 // converter converts WKB or EWKB to the stored format, or a bare value to a client's WKB.
 type converter struct {
 	cursor
-	// ewkb takes an SRID in the root header.
-	ewkb bool
+	// sridIn takes an SRID in the root header, as EWKB has it.
+	sridIn bool
 	// noEmpty refuses every empty geometry except GEOMETRYCOLLECTION EMPTY, MySQL's only one.
 	noEmpty bool
-	// iso writes Z and M as ISO type codes instead of EWKB flags.
-	iso bool
+	// isoOut writes Z and M as ISO type codes instead of EWKB flags.
+	isoOut bool
 	xyVisitor
 	out []byte
 }
@@ -135,7 +135,7 @@ func (c *converter) geometry(depth int) error {
 	}
 	typ, d, hasSRID, ok := splitInputType(word)
 	// Only EWKB takes an SRID: WKB on 4326 is read in SRS axis order, EWKB longitude first.
-	if !ok || hasSRID && (depth > 1 || !c.ewkb) {
+	if !ok || hasSRID && (depth > 1 || !c.sridIn) {
 		return ErrInvalid
 	}
 	if hasSRID {
@@ -146,7 +146,7 @@ func (c *converter) geometry(depth int) error {
 		binary.LittleEndian.PutUint32(c.out[1:], srid)
 	}
 	outWord := uint32(typ) | d.flags()
-	if c.iso {
+	if c.isoOut {
 		// ISO adds 1000 for Z, 2000 for M and 3000 for both, as dims counts.
 		outWord = uint32(typ) + 1000*uint32(d)
 	}
