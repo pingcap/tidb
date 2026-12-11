@@ -54,6 +54,10 @@ where
     F: std::future::Future<Output = Result<T>>,
 {
     check_nested_runtime()?;
+    if runtime.handle().runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
+        // Only the owner's `block_on` drives a current-thread runtime.
+        return runtime.block_on(future);
+    }
     crate::io_runtime::wait(runtime.handle(), future)
 }
 

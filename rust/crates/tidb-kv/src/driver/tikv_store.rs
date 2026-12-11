@@ -925,6 +925,54 @@ mod io_runtime_tests {
         assert_eq!(io, io.clone());
     }
 
+    /// `TikvStore::new` takes the runtime a store was built on, which tests
+    /// build current-thread, and the pipelined helpers hold the handle of
+    /// the runtime their client was built in. Only `Runtime::block_on`
+    /// drives a current-thread runtime's timers: a caller that waits on one
+    /// from an ordinary thread, or from a worker of another runtime, still
+    /// sees a timer fire.
+    #[test]
+    fn a_wait_on_a_current_thread_runtime_drives_its_timers() {
+        let current = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let io = IoRuntime::from_runtime(std::sync::Arc::new(current));
+        let timer = || async {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            7
+        };
+        let within = |what: &str, call: Box<dyn FnOnce() -> i32 + Send>| {
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || done.send(call()).unwrap());
+            assert_eq!(
+                finished.recv_timeout(std::time::Duration::from_secs(2)),
+                Ok(7),
+                "{what}: a 10 ms timer did not fire"
+            );
+        };
+        let from_thread = io.clone();
+        within("IoRuntime::block_on", Box::new(move || from_thread.block_on(timer())));
+        let handle = io.handle().clone();
+        within("io_runtime::wait", Box::new(move || tikv_client::io_runtime::wait(&handle, timer())));
+        let handle = io.handle().clone();
+        within(
+            "io_runtime::block_on",
+            Box::new(move || tikv_client::io_runtime::block_on(&handle, timer())),
+        );
+        let other = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .build()
+            .unwrap();
+        let from_worker = io.clone();
+        within(
+            "IoRuntime::block_on on another runtime's worker",
+            Box::new(move || {
+                other.block_on(async move { tokio::spawn(async move { from_worker.block_on(timer()) }).await.unwrap() })
+            }),
+        );
+    }
+
     /// A caller outside any runtime polls with the I/O runtime's handle
     /// current (its timers and spawns work), is woken by every reply over
     /// many waits, and a wait nested in a poll does not take the outer

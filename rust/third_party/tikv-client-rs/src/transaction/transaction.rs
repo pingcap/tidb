@@ -8003,11 +8003,14 @@ impl<PdC: PdClient> Committer<PdC> {
         );
         match io {
             // client-go's `keepAlive` goroutine: a task on the I/O runtime.
-            Some(io) => {
+            // A current-thread runtime runs its tasks only while its owner
+            // drives it, so the heartbeat gets its own thread there.
+            Some(io) if io.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread => {
                 io.spawn(heartbeat);
             }
-            // A transaction built without a client.
-            None => {
+            // A transaction built without a client, or on a current-thread
+            // runtime.
+            _ => {
                 std::thread::spawn(move || {
                     match tokio::runtime::Builder::new_current_thread()
                         .enable_all()

@@ -130,6 +130,20 @@ impl IoRuntime {
         F: Future + Send,
         F::Output: Send,
     {
+        if self.handle().runtime_flavor() == RuntimeFlavor::CurrentThread {
+            // Only `Runtime::block_on` drives a current-thread runtime's I/O
+            // and timers, so the caller drives it while it waits (on a
+            // scoped thread if the caller is itself in a runtime).
+            return match Handle::try_current() {
+                Ok(_) => std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| self.runtime.block_on(future))
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                }),
+                Err(_) => self.runtime.block_on(future),
+            };
+        }
         block_on(self.handle(), future)
     }
 }
@@ -164,6 +178,19 @@ where
 ///
 /// The caller must not be a runtime worker ([`IoRuntime::block_on`] checks).
 pub fn wait<F: Future>(handle: &Handle, future: F) -> F::Output {
+    if handle.runtime_flavor() == RuntimeFlavor::CurrentThread {
+        // A handle cannot drive a current-thread runtime: only its owner's
+        // `Runtime::block_on` runs its I/O and timer drivers, and a caller
+        // parked here would wait for a timer nobody fires. Run the future on
+        // a current-thread runtime of its own, as these callers did before
+        // the I/O runtime (a client built inside a current-thread runtime,
+        // as tests build them).
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime for a wait")
+            .block_on(future);
+    }
     let _current = handle.enter();
     // One waker per thread, reused; a wait nested in a poll gets its own, so
     // neither consumes the other's wake-up.
