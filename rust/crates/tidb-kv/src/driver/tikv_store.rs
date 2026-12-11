@@ -201,15 +201,26 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
 pub const STORE_RUNTIME_WORKERS_ENV: &str = "TIDB_IO_RUNTIME_WORKERS";
 
 /// The workers of [`process_io_runtime`]: [`STORE_RUNTIME_WORKERS_ENV`] when it is
-/// a positive number, read once as Go reads `GOMAXPROCS`, else one for each
-/// `GOMAXPROCS` ([`crate::rpc::go_max_procs`]).
+/// a positive number, read once as Go reads `GOMAXPROCS`, else
+/// [`default_io_runtime_workers`] of `GOMAXPROCS` ([`crate::rpc::go_max_procs`]).
 #[must_use]
 pub fn store_runtime_workers() -> usize {
     static WORKERS: OnceLock<usize> = OnceLock::new();
     *WORKERS.get_or_init(|| {
         parse_store_runtime_workers(std::env::var(STORE_RUNTIME_WORKERS_ENV).ok().as_deref())
-            .unwrap_or_else(crate::rpc::go_max_procs)
+            .unwrap_or_else(|| default_io_runtime_workers(crate::rpc::go_max_procs()))
     })
+}
+
+/// One I/O worker for each 8 CPUs, at least one. The I/O runtime's threads
+/// move bytes only. On a node of 8 hardware threads (4 for the SQL node), one
+/// worker gave the most TPS and TPS per core on `point_select` and
+/// `read_only` at 16 and 64 clients, against 2, 4 and 8 workers (the thread
+/// architecture design's step 2a gate, 2026-12-11). The rule for larger
+/// machines is a proposal until it is measured there.
+#[must_use]
+pub fn default_io_runtime_workers(cpus: usize) -> usize {
+    cpus.div_ceil(8).max(1)
 }
 
 fn parse_store_runtime_workers(value: Option<&str>) -> Option<usize> {
@@ -858,7 +869,7 @@ mod keyspace_lock_tests {
 
 #[cfg(test)]
 mod store_runtime_workers_tests {
-    use super::parse_store_runtime_workers;
+    use super::{default_io_runtime_workers, parse_store_runtime_workers};
 
     /// A positive count sizes the transport runtime; anything else leaves
     /// it at one worker for each `GOMAXPROCS`.
@@ -870,6 +881,15 @@ mod store_runtime_workers_tests {
         assert_eq!(parse_store_runtime_workers(Some("-1")), None);
         assert_eq!(parse_store_runtime_workers(Some("many")), None);
         assert_eq!(parse_store_runtime_workers(None), None);
+    }
+
+    #[test]
+    fn the_default_is_one_io_worker_for_each_eight_cpus() {
+        assert_eq!(default_io_runtime_workers(0), 1);
+        assert_eq!(default_io_runtime_workers(1), 1);
+        assert_eq!(default_io_runtime_workers(8), 1);
+        assert_eq!(default_io_runtime_workers(12), 2);
+        assert_eq!(default_io_runtime_workers(64), 8);
     }
 }
 
