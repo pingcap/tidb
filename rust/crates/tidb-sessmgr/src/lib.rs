@@ -1050,6 +1050,11 @@ impl ProcessRegistry {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     cell.resolve_brief_binary_plan();
                     if cell.plan.is_none() {
+                        // The marker hides the previous plan: answer before
+                        // rendering it.
+                        if cell.explain_marker {
+                            return ProcessPlan::Explain;
+                        }
                         cell.resolve_previous_brief_binary_plan();
                     }
                     let current = cell.plan.clone().map(|plan| PublishedPlan {
@@ -1071,9 +1076,6 @@ impl ProcessRegistry {
                             in_execute: cell.previous_in_execute,
                         })
                     };
-                    if current.is_none() && cell.explain_marker {
-                        return ProcessPlan::Explain;
-                    }
                     match current.or_else(previous) {
                         Some(published) => ProcessPlan::Plan(published),
                         None if cell.previous_explain => ProcessPlan::Explain,

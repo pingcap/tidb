@@ -2386,6 +2386,11 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cell.plan.is_none() {
             cell.explain_marker = true;
+            // The marker hides the previous plan from every reader, and the
+            // next statement replaces it, so its pending render (which holds
+            // that statement's context and catalog snapshot) is dropped now
+            // rather than kept by an idle connection.
+            cell.previous_brief_plan_source = None;
         }
     }
 
