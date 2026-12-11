@@ -166,6 +166,9 @@ func (e *ChecksumTableExec) handleChecksumRequest(ctx context.Context, req *kv.R
 	if err = e.Ctx().GetSessionVars().SQLKiller.HandleSignal(); err != nil {
 		return nil, err
 	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
 	ctx = distsql.WithSQLKvExecCounterInterceptor(ctx, e.Ctx().GetSessionVars().StmtCtx.KvExecCounter)
 	res, err := distsql.Checksum(ctx, e.Ctx().GetClient(), req, e.Ctx().GetSessionVars().KVVars)
 	if err != nil {
@@ -405,9 +408,8 @@ const (
 	// affinityRegionSizeBufferMB mirrors PD's split-gate buffer (MiB).
 	affinityRegionSizeBufferMB = 10
 	// affinityChecksumScanRateMiBPerSec is a conservative lower bound on the
-	// effective scan rate of one checksum coprocessor request. The reported
-	// livelock case scanned at tens of MB/s, so this leaves an order of
-	// magnitude of headroom for slow disks and load.
+	// effective scan rate of one checksum coprocessor request, leaving
+	// several-fold headroom for slow disks and cluster load.
 	affinityChecksumScanRateMiBPerSec = 4
 )
 

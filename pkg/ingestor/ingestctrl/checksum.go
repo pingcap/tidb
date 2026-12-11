@@ -325,7 +325,8 @@ func NewTiKVChecksumManagerForImportInto(store kv.Storage, taskID int64, distSQL
 
 // SetTiKVClientReadTimeout sets an optional per-request coprocessor read
 // deadline (ms) for checksumming tables whose affinity regions may exceed
-// the global copr-req-timeout; 0 keeps the default.
+// the global copr-req-timeout; 0 keeps the default. Must be called before
+// Checksum.
 func (e *TiKVChecksumManager) SetTiKVClientReadTimeout(ms uint64) {
 	e.tikvClientReadTimeoutMs = ms
 }
