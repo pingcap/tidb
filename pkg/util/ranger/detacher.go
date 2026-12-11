@@ -477,6 +477,14 @@ func (d *rangeDetacher) detachCNFCondAndBuildRangeForIndex(conditions []expressi
 	res.RemainedConds = filterConds
 	res.ColumnValues = columnValues
 	if eqOrInCount == len(d.cols) || len(newConditions) == 0 {
+		if considerDNF && eqOrInCount > 0 && len(newConditions) > 0 {
+			// All the index columns are pinned by eq/in conditions. The remaining conditions can still remove points.
+			if perPointRes, ok, err := d.buildPerPointRanges(res, pointRanges, eqOrInCount, newConditions); err != nil {
+				return nil, err
+			} else if ok {
+				return perPointRes, nil
+			}
+		}
 		res.RemainedConds = append(res.RemainedConds, newConditions...)
 		return res, nil
 	}
@@ -505,6 +513,13 @@ func (d *rangeDetacher) detachCNFCondAndBuildRangeForIndex(conditions []expressi
 				newConditions = append(newConditions, conditions[:bestCNFItemRes.offset]...)
 				newConditions = append(newConditions, conditions[bestCNFItemRes.offset+1:]...)
 				if eqOrInCount == len(d.cols) || len(newConditions) == 0 {
+					if len(newConditions) > 0 {
+						if perPointRes, ok, err := d.buildPerPointRanges(res, pointRanges, eqOrInCount, newConditions); err != nil {
+							return nil, err
+						} else if ok {
+							return perPointRes, nil
+						}
+					}
 					res.RemainedConds = append(res.RemainedConds, newConditions...)
 					return res, nil
 				}
@@ -526,6 +541,11 @@ func (d *rangeDetacher) detachCNFCondAndBuildRangeForIndex(conditions []expressi
 			}
 		}
 		if eqOrInCount > 0 {
+			if perPointRes, ok, err := d.buildPerPointRanges(res, pointRanges, eqOrInCount, newConditions); err != nil {
+				return nil, err
+			} else if ok {
+				return perPointRes, nil
+			}
 			newCols := d.cols[eqOrInCount:]
 			newLengths := d.lengths[eqOrInCount:]
 			tailRes, err := detachCondAndBuildRange(d.sctx, newConditions, newCols, newLengths, d.rangeMaxSize, d.convertToSortKey, d.mergeConsecutive)

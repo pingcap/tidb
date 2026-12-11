@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "checker.go",
         "detacher.go",
+        "keyset_point.go",
         "points.go",
         "ranger.go",
         "row_count_bound.go",
