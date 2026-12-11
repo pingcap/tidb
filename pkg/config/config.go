@@ -38,6 +38,7 @@ import (
 	zaplog "github.com/pingcap/log"
 	"github.com/pingcap/tidb/pkg/config/configtypes"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
+	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
@@ -255,11 +256,16 @@ type Config struct {
 	IndexLimit                 int                     `toml:"index-limit" json:"index-limit"`
 	TableColumnCountLimit      uint32                  `toml:"table-column-count-limit" json:"table-column-count-limit"`
 	GracefulWaitBeforeShutdown int                     `toml:"graceful-wait-before-shutdown" json:"graceful-wait-before-shutdown"`
+	// GracefulCloseConnectionsTimeout is the number of seconds the server waits during shutdown for running
+	// statements and open transactions to finish before it kills the remaining connections.
+	GracefulCloseConnectionsTimeout int `toml:"graceful-close-connections-timeout" json:"graceful-close-connections-timeout"`
 	// AlterPrimaryKey is used to control alter primary key feature.
 	AlterPrimaryKey bool `toml:"alter-primary-key" json:"alter-primary-key"`
 	// TreatOldVersionUTF8AsUTF8MB4 is use to treat old version table/column UTF8 charset as UTF8MB4. This is for compatibility.
 	// Currently not support dynamic modify, because this need to reload all old version schema.
 	TreatOldVersionUTF8AsUTF8MB4 bool `toml:"treat-old-version-utf8-as-utf8mb4" json:"treat-old-version-utf8-as-utf8mb4"`
+	// DisableGC is a startup-only override of tidb_gc_enable that prevents GC safepoint advancement.
+	DisableGC bool `toml:"disable-gc" json:"disable-gc"`
 	// EnableStorageClass permits storage-class DDL and exposes transition status queries.
 	// It defaults to false. Existing data and transition policies are unaffected when disabled.
 	EnableStorageClass bool `toml:"enable-storage-class" json:"enable-storage-class"`
@@ -334,6 +340,9 @@ type Config struct {
 	InitializeSQLFile string `toml:"initialize-sql-file" json:"initialize-sql-file"`
 	// KeyspaceActivateMode indicates whether TiDB should exit after activating the keyspace.
 	KeyspaceActivateMode bool `toml:"keyspace-activate" json:"keyspace-activate"`
+	// MaintenanceMode rejects new user DDL jobs and IMPORT INTO submissions in NextGen.
+	// Internal SQL and local temporary-table DDL remain allowed.
+	MaintenanceMode bool `toml:"maintenance-mode" json:"maintenance-mode"`
 	// Standby is the config for standby mode.
 	Standby Standby `toml:"standby" json:"standby"`
 	// StarterParams contains Starter-only extension parameters.
@@ -411,19 +420,35 @@ type RUV2Config struct {
 	// calculation outcomes; result reports total, SQL-type and per-engine RU consumption.
 	ReportMode string `toml:"report-mode" json:"report-mode"`
 
-	// Statement weights convert RU v2 raw work units to RU. They must be finite
-	// and non-negative; zero disables the corresponding charge. Their defaults
-	// are uncalibrated internal placeholders, not billing values.
+	// RUFormula contains the startup-only statement RU formulas.
+	RUFormula RUFormula `toml:"ru_formula" json:"-"`
+
+	// StmtWeights retains the legacy statement RU configuration. Statement RU
+	// calculation uses a formula calculator instead; these weights remain validated for compatibility.
 	ruv2.StmtWeights `toml:"stmt-weights" json:"stmt-weights"`
 
 	// DDLWeights convert DDL RU v2 byte units to RU.
 	DDLWeights ruv2.DDLWeights `toml:"ddl-weights" json:"ddl-weights"`
 }
 
+// RUFormula holds the startup-only statement RU formulas.
+type RUFormula struct {
+	TotalRU   string `toml:"total_ru" json:"-"`
+	TiDBRU    string `toml:"tidb_ru" json:"-"`
+	TiKVRU    string `toml:"tikv_ru" json:"-"`
+	TiFlashRU string `toml:"tiflash_ru" json:"-"`
+}
+
+// DefaultRUFormula returns formulas that charge zero RU.
+func DefaultRUFormula() RUFormula {
+	return RUFormula{TotalRU: "0", TiDBRU: "0", TiKVRU: "0", TiFlashRU: "0"}
+}
+
 // DefaultRUV2Config returns the default legacy, statement, and DDL RU v2 configuration.
 func DefaultRUV2Config() RUV2Config {
 	return RUV2Config{
 		ReportMode: RUReportModeResult,
+		RUFormula:  DefaultRUFormula(),
 
 		StmtWeights: ruv2.DefaultWeights(),
 		DDLWeights:  ruv2.DefaultDDLWeights(),
@@ -634,8 +659,11 @@ type Log struct {
 	SlowThreshold       uint64     `toml:"slow-threshold" json:"slow-threshold"`
 	RecordPlanInSlowLog uint32     `toml:"record-plan-in-slow-log" json:"record-plan-in-slow-log"`
 
-	// Make tidb panic if write log operation hang in `Timeout` seconds
+	// Timeout is the maximum seconds allowed for a log write/sync operation.
 	Timeout int `toml:"timeout" json:"timeout"`
+	// TimeoutAction controls the action when log write/sync timeout occurs.
+	// Valid values: panic, discard.
+	TimeoutAction string `toml:"timeout-action" json:"timeout-action"`
 }
 
 // Instance is the section of instance scope system variables.
@@ -880,7 +908,8 @@ type Performance struct {
 	// Deprecated: this config has been deprecated. It has no effect.
 	AnalyzePartitionConcurrencyQuota  uint `toml:"analyze-partition-concurrency-quota" json:"analyze-partition-concurrency-quota"`
 	PlanReplayerDumpWorkerConcurrency uint `toml:"plan-replayer-dump-worker-concurrency" json:"plan-replayer-dump-worker-concurrency"`
-	EnableStatsCacheMemQuota          bool `toml:"enable-stats-cache-mem-quota" json:"enable-stats-cache-mem-quota"`
+	// Deprecated: this config has no effect. The stats cache always uses its memory quota.
+	EnableStatsCacheMemQuota bool `toml:"enable-stats-cache-mem-quota" json:"enable-stats-cache-mem-quota"`
 	// The following items are deprecated. We need to keep them here temporarily
 	// to support the upgrade process. They can be removed in future.
 
@@ -1135,6 +1164,7 @@ var defaultConf = Config{
 	Store:                        StoreTypeUniStore,
 	Path:                         "/tmp/tidb",
 	RunDDL:                       true,
+	DisableGC:                    false,
 	SplitTable:                   true,
 	Lease:                        DefSchemaLease.String(),
 	TokenLimit:                   1000,
@@ -1182,6 +1212,7 @@ var defaultConf = Config{
 		QueryLogMaxLen:      logutil.DefaultQueryLogMaxLen,
 		RecordPlanInSlowLog: logutil.DefaultRecordPlanInSlowLog,
 		EnableSlowLog:       *NewAtomicBool(logutil.DefaultTiDBEnableSlowLog),
+		TimeoutAction:       zaplog.LogTimeoutActionPanic,
 	},
 	Instance: Instance{
 		TiDBGeneralLog:              false,
@@ -1323,6 +1354,7 @@ var defaultConf = Config{
 	TiDBEnableExitCheck:                  false,
 	InMemSlowQueryTopNNum:                30,
 	InMemSlowQueryRecentNum:              500,
+	GracefulCloseConnectionsTimeout:      15,
 	CSE: CSE{
 		ColumnarStoreType:      "tiflash",
 		ColumnarCollectTimeout: 5 * time.Second,
@@ -1596,6 +1628,9 @@ func (c *Config) Load(confFile string) error {
 	if !kerneltype.IsNextGen() && metaData.IsDefined("deploy-mode") {
 		return fmt.Errorf("deploy-mode can only be configured for nextgen TiDB")
 	}
+	if !kerneltype.IsNextGen() && metaData.IsDefined("maintenance-mode") {
+		return fmt.Errorf("maintenance-mode can only be configured for nextgen TiDB")
+	}
 	dxfResourceLimitDefined := metaData.IsDefined("dxf-resource-limit")
 	if !dxfResourceLimitDefined && c.DXFResourceLimit == 0 {
 		c.DXFResourceLimit = DefDXFResourceLimit
@@ -1715,6 +1750,10 @@ func (c *Config) Valid() error {
 	default:
 		return fmt.Errorf("invalid ru-v2.report-mode %q, expected result or full", c.RUV2.ReportMode)
 	}
+	formula := c.RUV2.RUFormula
+	if _, err := ruv2.CompileFormula(formula.TiDBRU, formula.TiKVRU, formula.TiFlashRU, formula.TotalRU); err != nil {
+		return fmt.Errorf("invalid ru-v2.ru_formula: %w", err)
+	}
 	if err := naming.CheckKeyspaceName(c.KeyspaceName); err != nil {
 		return errors.Annotate(err, "invalid keyspace name")
 	}
@@ -1734,8 +1773,14 @@ func (c *Config) Valid() error {
 		// if two options conflict, we will use the value of EnableTimestamp
 		c.Log.DisableTimestamp = nbUnset
 	}
-	if c.Security.SkipGrantTable && !hasRootPrivilege() {
-		return fmt.Errorf("TiDB run with skip-grant-table need root privilege")
+	if c.Security.SkipGrantTable {
+		if diagnosticmode.Enabled() {
+			if c.Socket == "" || (c.Host != "" && c.Port != 0) {
+				return fmt.Errorf("diagnostic mode with skip-grant-table requires a Unix socket and no MySQL TCP listener")
+			}
+		} else if !hasRootPrivilege() {
+			return fmt.Errorf("TiDB run with skip-grant-table need root privilege")
+		}
 	}
 	if len(c.ErrorMessageExtensions) > 0 && c.DeployMode != deploymode.Starter {
 		return fmt.Errorf("error-msg-extension can only be configured when deploy-mode is starter")
@@ -1751,6 +1796,9 @@ func (c *Config) Valid() error {
 	}
 	if !kerneltype.IsNextGen() && c.DeployMode != deploymode.Premium {
 		return fmt.Errorf("deploy-mode can only be configured for nextgen TiDB")
+	}
+	if c.MaintenanceMode && !kerneltype.IsNextGen() {
+		return fmt.Errorf("maintenance-mode can only be configured for nextgen TiDB")
 	}
 	if c.Standby.StandByMode && c.KeyspaceActivateMode {
 		return fmt.Errorf("can't set standby and keyspace-activate mode at the same time")
@@ -1794,8 +1842,19 @@ func (c *Config) Valid() error {
 	if c.IndexLimit < DefIndexLimit || c.IndexLimit > DefMaxOfIndexLimit {
 		return fmt.Errorf("index-limit should be [%d, %d]", DefIndexLimit, DefMaxOfIndexLimit)
 	}
+	if c.GracefulCloseConnectionsTimeout < 0 {
+		return fmt.Errorf("graceful-close-connections-timeout should not be negative")
+	}
 	if c.Log.File.MaxSize > MaxLogFileSize {
 		return fmt.Errorf("invalid max log file size=%v which is larger than max=%v", c.Log.File.MaxSize, MaxLogFileSize)
+	}
+	switch strings.ToLower(c.Log.TimeoutAction) {
+	case "", zaplog.LogTimeoutActionPanic:
+		c.Log.TimeoutAction = zaplog.LogTimeoutActionPanic
+	case zaplog.LogTimeoutActionDiscard:
+		c.Log.TimeoutAction = zaplog.LogTimeoutActionDiscard
+	default:
+		return fmt.Errorf("log.timeout-action should be one of [%s, %s]", zaplog.LogTimeoutActionPanic, zaplog.LogTimeoutActionDiscard)
 	}
 	if c.TableColumnCountLimit < DefTableColumnCountLimit || c.TableColumnCountLimit > DefMaxOfTableColumnCountLimit {
 		return fmt.Errorf("table-column-limit should be [%d, %d]", DefIndexLimit, DefMaxOfTableColumnCountLimit)
@@ -1921,6 +1980,7 @@ func (l *Log) ToLogConfig() *logutil.LogConfig {
 	return logutil.NewLogConfig(l.Level, l.Format, l.SlowQueryFile, l.GeneralLogFile, l.File, l.getDisableTimestamp(),
 		func(config *zaplog.Config) { config.DisableErrorVerbose = l.getDisableErrorStack() },
 		func(config *zaplog.Config) { config.Timeout = l.Timeout },
+		func(config *zaplog.Config) { config.TimeoutAction = l.TimeoutAction },
 	)
 }
 

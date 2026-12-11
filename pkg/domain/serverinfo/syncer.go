@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/ddl/util"
 	tidbkv "github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/metrics"
@@ -99,7 +100,10 @@ func NewSyncer(
 	reporter MinStartTSReporter,
 	options ...SyncerOption,
 ) *Syncer {
-	return newSyncer(uuid, serverIDGetter, etcdCli, reporter, "", options...)
+	s := newSyncer(uuid, serverIDGetter, etcdCli, reporter, "", options...)
+	info := s.GetLocalServerInfo()
+	metrics.ServerInfo.WithLabelValues(mysql.TiDBReleaseVersion, info.GitHash).Set(float64(info.StartTimestamp))
+	return s
 }
 
 // NewCrossKSSyncer creates a new Syncer instance for cross keyspace scenarios.
@@ -144,7 +148,7 @@ func (s *Syncer) NewSessionAndStoreServerInfo(ctx context.Context) error {
 	}
 	s.cleanupStaleServerAndOwnerInfo(ctx)
 	logPrefix := fmt.Sprintf("[Info-syncer] %s", s.serverInfoPath)
-	session, err := tidbutil.NewSession(ctx, logPrefix, s.etcdCli, tidbutil.NewSessionDefaultRetryCnt, util.SessionTTL)
+	session, err := tidbutil.NewSessionWithMetricLabel(ctx, logPrefix, "server-info-syncer", s.etcdCli, tidbutil.NewSessionDefaultRetryCnt, util.SessionTTL)
 	if err != nil {
 		return err
 	}
@@ -183,6 +187,9 @@ func (s *Syncer) cleanupFailedRegistration(session *concurrency.Session) {
 
 // StoreServerInfo stores self server static information to etcd.
 func (s *Syncer) StoreServerInfo(ctx context.Context) error {
+	if diagnosticmode.Enabled() {
+		return nil
+	}
 	if s.etcdCli == nil {
 		return nil
 	}
@@ -221,6 +228,9 @@ func (s *Syncer) GetServerInfoByID(ctx context.Context, id string) (*ServerInfo,
 
 // UpdateServerLabel updates the labels of the local server information in etcd.
 func (s *Syncer) UpdateServerLabel(ctx context.Context, labels map[string]string) error {
+	if diagnosticmode.Enabled() {
+		return nil
+	}
 	// when etcdCli is nil, the server infos are generated from the latest config, no need to update.
 	if s.etcdCli == nil {
 		return nil
@@ -303,9 +313,14 @@ func (s *Syncer) Restart(ctx context.Context) error {
 // cleanupStaleServerAndOwnerInfo removes stale server info and corresponding
 // DDL owner election key left behind by a previous instance of this server
 // that shared the same IP+Port but exited without proper cleanup (e.g. OOM,
-// kill -9). This is best-effort: any error is logged and startup continues.
+// kill -9). Assumed participants do not represent process incarnations, so
+// matching their addresses does not establish that another member is stale.
+// This is best-effort: any error is logged and startup continues.
 func (s *Syncer) cleanupStaleServerAndOwnerInfo(ctx context.Context) {
 	info := s.info.Load()
+	if info.IsAssumed() {
+		return
+	}
 	allInfo, err := getInfo(ctx, s.etcdCli, ServerInformationPath, KeyOpDefaultRetryCnt, KeyOpDefaultTimeout, clientv3.WithPrefix())
 	if err != nil {
 		logutil.BgLogger().Warn("failed to get all server info for stale cleanup", zap.Error(err))
@@ -313,7 +328,7 @@ func (s *Syncer) cleanupStaleServerAndOwnerInfo(ctx context.Context) {
 	}
 
 	for id, si := range allInfo {
-		if id == info.ID {
+		if id == info.ID || si.IsAssumed() {
 			continue
 		}
 		if si.IP != info.IP || si.Port != info.Port {
@@ -350,6 +365,9 @@ func (s *Syncer) RemoveServerInfo() {
 		}
 		cancel()
 	}
+	if diagnosticmode.Enabled() {
+		return
+	}
 	err := etcd.DeleteKeyFromEtcd(s.serverInfoPath, s.etcdCli, KeyOpDefaultRetryCnt, KeyOpDefaultTimeout)
 	if err != nil {
 		logutil.BgLogger().Error("remove server info failed", zap.Error(err))
@@ -377,7 +395,7 @@ func (s *Syncer) RevokeSession() {
 }
 
 // ServerInfoSyncLoop syncs the server information periodically.
-func (s *Syncer) ServerInfoSyncLoop(store tidbkv.Storage, exitCh chan struct{}) {
+func (s *Syncer) ServerInfoSyncLoop(ctx context.Context, store tidbkv.Storage, exitCh chan struct{}) {
 	defer func() {
 		logutil.BgLogger().Info("server info sync loop exited.")
 	}()
@@ -396,7 +414,7 @@ func (s *Syncer) ServerInfoSyncLoop(store tidbkv.Storage, exitCh chan struct{}) 
 				return
 			}
 			logutil.BgLogger().Info("server info syncer need to restart")
-			if err := s.Restart(context.Background()); err != nil {
+			if err := s.Restart(ctx); err != nil {
 				logutil.BgLogger().Error("server info syncer restart failed", zap.Error(err))
 			} else {
 				logutil.BgLogger().Info("server info syncer restarted")
@@ -434,6 +452,9 @@ func (s *Syncer) NewTopologySessionAndStoreServerInfo(ctx context.Context) error
 
 // StoreTopologyInfo stores the topology of tidb to etcd.
 func (s *Syncer) StoreTopologyInfo(ctx context.Context) error {
+	if diagnosticmode.Enabled() {
+		return nil
+	}
 	if s.etcdCli == nil {
 		return nil
 	}
@@ -456,6 +477,9 @@ func (s *Syncer) StoreTopologyInfo(ctx context.Context) error {
 
 // refreshTopology refreshes etcd topology with ttl stored in "/topology/tidb/ip:port/ttl".
 func (s *Syncer) updateTopologyAliveness(ctx context.Context) error {
+	if diagnosticmode.Enabled() {
+		return nil
+	}
 	if s.etcdCli == nil {
 		return nil
 	}
@@ -492,6 +516,9 @@ func (s *Syncer) GetAllTiDBTopology(ctx context.Context) ([]*TopologyInfo, error
 
 // RemoveTopologyInfo remove self server topology information from etcd.
 func (s *Syncer) RemoveTopologyInfo() {
+	if diagnosticmode.Enabled() {
+		return
+	}
 	if s.etcdCli == nil {
 		return
 	}
@@ -589,16 +616,19 @@ func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string, di
 	cfg := config.GetGlobalConfig()
 	info := &ServerInfo{
 		StaticInfo: StaticInfo{
-			ID:              id,
-			IP:              cfg.AdvertiseAddress,
-			Port:            cfg.Port,
-			StatusPort:      cfg.Status.StatusPort,
-			Lease:           cfg.Lease,
-			StartTimestamp:  time.Now().Unix(),
-			Keyspace:        config.GetGlobalKeyspaceName(),
-			AssumedKeyspace: assumedKS,
-			ServerIDGetter:  serverIDGetter,
-			DisableRPC:      disableRPC,
+			ID:                   id,
+			IP:                   cfg.AdvertiseAddress,
+			Port:                 cfg.Port,
+			StatusPort:           cfg.Status.StatusPort,
+			Lease:                cfg.Lease,
+			StartTimestamp:       time.Now().Unix(),
+			Keyspace:             config.GetGlobalKeyspaceName(),
+			AssumedKeyspace:      assumedKS,
+			ServerIDGetter:       serverIDGetter,
+			DisableRPC:           disableRPC,
+			SchemaReadOnly:       true,
+			GCAffinityGroups:     true,
+			StorageClassInterval: true,
 		},
 		DynamicInfo: DynamicInfo{
 			Labels: maps.Clone(cfg.Labels),
@@ -606,8 +636,6 @@ func getServerInfo(id string, serverIDGetter func() uint64, assumedKS string, di
 	}
 	info.Version = mysql.ServerVersion
 	info.GitHash = versioninfo.TiDBGitHash
-
-	metrics.ServerInfo.WithLabelValues(mysql.TiDBReleaseVersion, info.GitHash).Set(float64(info.StartTimestamp))
 
 	failpoint.Inject("mockServerInfo", func(val failpoint.Value) {
 		if val.(bool) {

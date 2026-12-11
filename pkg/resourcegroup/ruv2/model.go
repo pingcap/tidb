@@ -24,7 +24,7 @@ import (
 type StmtUnits struct {
 	// WriteStatement is one for a write DML, including one affecting no rows.
 	WriteStatement float64
-	// OperatorNum counts final plan occurrences, including pushed operators.
+	// OperatorNum counts chargeable plan occurrences, including pushed operators.
 	OperatorNum float64
 	// WriteKeys and WriteBytes describe committed TiKV payload. Explicit
 	// transactions contribute these only on COMMIT, not on each DML.
@@ -49,8 +49,10 @@ type StmtUnits struct {
 	// contributions retain their producer's size definition: distinct keys,
 	// build rows, or aggregation map entries, summed without normalization.
 	HashStateRows float64
-	// JoinOutputRows counts rows produced by supported Join occurrences after
-	// their join conditions and join-type semantics are applied.
+	// JoinOutputRows counts candidate pairs processed by root and MPP joins before
+	// other conditions, excluding null-extension rows and pairs skipped by short
+	// circuit. Root joins use executor runtime stats; MPP joins use TiFlash's
+	// joined_rows counter. Missing evidence contributes zero.
 	JoinOutputRows float64
 }
 

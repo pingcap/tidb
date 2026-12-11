@@ -74,6 +74,10 @@ type AccessPath struct {
 	EqOrInCondCount int
 	IndexFilters    []expression.Expression
 	TableFilters    []expression.Expression
+	// NotNullPredicate is an explicit query filter also guaranteed by this index's WHERE col IS NOT NULL.
+	// TODO: Remove this field once partial index planning tracks
+	// which query predicates each access path guarantees.
+	NotNullPredicate expression.Expression
 	// PartialIndexPaths store all index access paths.
 	// If there are extra filters, store them in TableFilters.
 	PartialIndexPaths []*AccessPath
@@ -120,6 +124,11 @@ type AccessPath struct {
 	IndexMergeIsIntersection bool
 	// IndexMergeAccessMVIndex indicates whether this IndexMerge path accesses a MVIndex.
 	IndexMergeAccessMVIndex bool
+	// IndexMergeMVCoveredConds are the JSON predicates (MEMBER OF, JSON_CONTAINS, JSON_OVERLAPS) on a MVIndex
+	// array column that a single-MVIndex IndexMerge path turned into exact index ranges. Every row this path
+	// returns satisfies them, so a parent Selection that holds them (because they can't be pushed down to
+	// TiKV) doesn't need to evaluate them again.
+	IndexMergeMVCoveredConds []expression.Expression
 
 	StoreType kv.StoreType
 
@@ -138,6 +147,8 @@ type AccessPath struct {
 	Forced           bool
 	ForceKeepOrder   bool
 	ForceNoKeepOrder bool
+	// ForceSkipScan marks the path named by a bound SKIP_SCAN hint.
+	ForceSkipScan bool
 	// ForcePartialOrder means whether to force using "current path + partial order optimize".
 	// Only when "Index is Force", "Partial Order is enable" and "Index can match partial order property"
 	// this flag will be set to true.
@@ -189,6 +200,8 @@ func (path *AccessPath) Clone() *AccessPath {
 		IndexFilters:                 CloneExprs(path.IndexFilters),
 		TableFilters:                 CloneExprs(path.TableFilters),
 		IndexMergeIsIntersection:     path.IndexMergeIsIntersection,
+		IndexMergeAccessMVIndex:      path.IndexMergeAccessMVIndex,
+		IndexMergeMVCoveredConds:     CloneExprs(path.IndexMergeMVCoveredConds),
 		PartialIndexPaths:            nil,
 		StoreType:                    path.StoreType,
 		IsDNFCond:                    path.IsDNFCond,
@@ -198,6 +211,7 @@ func (path *AccessPath) Clone() *AccessPath {
 		Forced:                       path.Forced,
 		ForceKeepOrder:               path.ForceKeepOrder,
 		ForceNoKeepOrder:             path.ForceNoKeepOrder,
+		ForceSkipScan:                path.ForceSkipScan,
 		ForcePartialOrder:            path.ForcePartialOrder,
 		IsSingleScan:                 path.IsSingleScan,
 		IsUkShardIndexPath:           path.IsUkShardIndexPath,
@@ -205,6 +219,9 @@ func (path *AccessPath) Clone() *AccessPath {
 		GroupedRanges:                make([][]*ranger.Range, 0, len(path.GroupedRanges)),
 		GroupByColIdxs:               slices.Clone(path.GroupByColIdxs),
 		NoncacheableReason:           path.NoncacheableReason,
+	}
+	if path.NotNullPredicate != nil {
+		ret.NotNullPredicate = path.NotNullPredicate.Clone()
 	}
 	if path.IndexMergeORSourceFilter != nil {
 		ret.IndexMergeORSourceFilter = path.IndexMergeORSourceFilter.Clone()
@@ -251,6 +268,8 @@ func (path *AccessPath) SplitCorColAccessCondFromFilters(ctx planctx.PlanContext
 	access = make([]expression.Expression, len(path.IdxCols)-eqOrInCount)
 	used := make([]bool, len(path.TableFilters))
 	usedCnt := 0
+	reserved := make([]bool, len(path.TableFilters))
+	reserveSuffix := false
 	for i := eqOrInCount; i < len(path.IdxCols); i++ {
 		matched := false
 		for j, filter := range path.TableFilters {
@@ -275,6 +294,10 @@ func (path *AccessPath) SplitCorColAccessCondFromFilters(ctx planctx.PlanContext
 			ctx.GetExprCtx().SetSkipPlanCache("Correlated subquery is not cached currently")
 			matched = true
 			access[i-eqOrInCount] = filter
+			// A runtime TIMESTAMP bound may be calendar-invalid. Range fallback can
+			// discard this column and the remaining suffix, so keep their predicates.
+			reserveSuffix = reserveSuffix || path.IdxCols[i].RetType.GetType() == mysql.TypeTimestamp
+			reserved[j] = reserveSuffix
 			if path.IdxColLens[i] == types.UnspecifiedLength {
 				used[j] = true
 				usedCnt++
@@ -299,7 +322,7 @@ func (path *AccessPath) SplitCorColAccessCondFromFilters(ctx planctx.PlanContext
 					access = access[:i-eqOrInCount+1]
 					remained = make([]expression.Expression, 0, len(path.TableFilters)-usedCnt)
 					for k, ok := range used {
-						if !ok {
+						if !ok || reserved[k] {
 							remained = append(remained, path.TableFilters[k]) // nozero
 						}
 					}
@@ -312,7 +335,7 @@ func (path *AccessPath) SplitCorColAccessCondFromFilters(ctx planctx.PlanContext
 	}
 	remained = make([]expression.Expression, 0, len(used)-usedCnt)
 	for i, ok := range used {
-		if !ok {
+		if !ok || reserved[i] {
 			remained = append(remained, path.TableFilters[i]) // nozero
 		}
 	}
@@ -325,8 +348,9 @@ func (path *AccessPath) SplitCorColAccessCondFromFilters(ctx planctx.PlanContext
 // The ranger cannot build a range for `index_col = correlated_col` at plan time, so such a
 // column is neither point-ranged in path.Ranges nor marked in ConstCols by
 // DetachCondAndBuildRangeForIndex. The range is instead rebuilt per execution of the inner
-// subtree in ResolveCorrelatedColumns/rebuildIndexRanges, and because the condition is an
-// equality that rebuilt range is always a single point on this column. Hence the index columns
+// subtree in ResolveCorrelatedColumns/rebuildIndexRanges. The equality restricts surviving
+// rows to a single value on this column, even when range fallback requires a residual
+// filter. Hence the index columns
 // after it stay sorted, exactly as they would be for a literal equality, and an ORDER BY on
 // them can be satisfied by the scan order instead of a sort.
 //
@@ -591,8 +615,8 @@ func (path *AccessPath) IsUndetermined() bool {
 // on mvi, it will return many index rows which breaks handle-unique attribute here.
 // So we cannot use mv index path for index join.
 // If path is partial index path:
-// We need to first determine whether we already meet the partial index condition.
-// Currently we don't support that, so we conservatively return true here.
+// The partial-index predicate has already been checked against pushed-down conditions before IndexJoin path
+// enumeration. A remaining partial-index path can be used as the IndexJoin inner path.
 func (path *AccessPath) IsIndexJoinUnapplicable() bool {
-	return path.IsUndetermined()
+	return !path.IsTablePath() && path.Index != nil && path.Index.MVIndex
 }

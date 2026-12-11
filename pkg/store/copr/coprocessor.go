@@ -157,7 +157,7 @@ func (c *CopClient) BuildCopIterator(ctx context.Context, req *kv.Request, vars 
 	if req.MaxExecutionTime > 0 {
 		// If the request has a MaxExecutionTime, we need to set the deadline of the context.
 		var cancel context.CancelFunc
-		boCtx, cancel = context.WithTimeout(boCtx, time.Duration(req.MaxExecutionTime)*time.Millisecond)
+		boCtx, cancel = context.WithTimeoutCause(boCtx, time.Duration(req.MaxExecutionTime)*time.Millisecond, exeerrors.ErrMaxExecTimeExceeded)
 		defer func() {
 			cancel()
 		}()
@@ -223,7 +223,7 @@ func (c *CopClient) BuildCopIterator(ctx context.Context, req *kv.Request, vars 
 		rpcCancel:        tikv.NewRPCanceller(),
 		buildTaskElapsed: *buildOpt.elapsed,
 		runawayChecker:   req.RunawayChecker,
-		ema:              newRUEMA(req.Paging.PagingSizeBytes),
+		ema:              newRUEMA(),
 		maxKeysRead:      req.MaxKeysRead,
 		keysRead:         pickKeysReadCounter(req),
 	}
@@ -270,7 +270,13 @@ func (c *CopClient) BuildCopIterator(ctx context.Context, req *kv.Request, vars 
 		if it.smallTaskConcurrency > 20 {
 			it.smallTaskConcurrency = 20
 		}
-		it.sendRate = util.NewRateLimit(2 * (it.concurrency + it.smallTaskConcurrency))
+		sendRateCap := 2 * (it.concurrency + it.smallTaskConcurrency)
+		// Internal TTL scans paginate in key order with a small LIMIT; disable the 2x
+		// prefetch so satisfied pages do not leave unconsumed next-region tasks on TiKV.
+		if it.req.RequestSource.RequestSourceInternal && it.req.RequestSource.RequestSourceType == kv.InternalTxnTTL {
+			sendRateCap = it.concurrency + it.smallTaskConcurrency
+		}
+		it.sendRate = util.NewRateLimit(sendRateCap)
 		it.respChan = nil
 	} else {
 		it.respChan = make(chan *copResponse)
@@ -570,6 +576,11 @@ func buildCopTasks(bo *Backoffer, ranges *KeyRanges, opt *buildCopTaskOpt) ([]*c
 		locs, err = cache.SplitKeyRangesByBuckets(bo, ranges)
 	}
 	if err != nil {
+		// Region lookup may format cancellation errors as text, losing the error chain.
+		// Check the context cause to recover the statement timeout.
+		if context.Cause(ctx) == exeerrors.ErrMaxExecTimeExceeded {
+			return nil, exeerrors.ErrMaxExecTimeExceeded.GenWithStackByArgs()
+		}
 		return nil, errors.Trace(err)
 	}
 	if opt.skipBuckets {
@@ -1037,7 +1048,14 @@ type copIterator struct {
 	// One EMA per copIterator (logical scan), shared across workers.
 	ema         *ruEMA
 	maxKeysRead uint64          // global limit from kv.Request (0 = unlimited)
-	keysRead    *atomic2.Uint64 // cumulative storage engine keys read across all completed tasks; may be shared across copIterators in the same statement
+	keysRead    *atomic2.Uint64 // cumulative keys read by responses delivered to the statement; may be shared across copIterators in the same statement
+}
+
+// processedKeysOf returns the keys a coprocessor response read, for
+// tidb_max_keys_read. It reads the raw response, so it does not depend on
+// execution-info collection.
+func processedKeysOf(details *kvrpcpb.ExecDetailsV2) uint64 {
+	return details.GetScanDetailV2().GetProcessedVersions()
 }
 
 // pickKeysReadCounter returns the counter used by a copIterator for cumulative
@@ -1105,6 +1123,9 @@ type copResponse struct {
 	err      error
 	respSize int64
 	respTime time.Duration
+	// keysRead is the keys this response read, charged to tidb_max_keys_read
+	// when Next() delivers it. For a cache hit it comes from the cache entry.
+	keysRead uint64
 }
 
 // requestLockHints keeps the lock hints carried by the RPC that produced a response.
@@ -1531,18 +1552,15 @@ func (it *copIterator) Next(ctx context.Context) (kv.ResultSubset, error) {
 	// single-task path and the concurrent worker path funnel responses through
 	// here, so doing it here covers both uniformly. Sequential tasks pick up the
 	// updated remaining budget at handleTaskOnce dispatch via keysRead.Load().
-	if it.maxKeysRead > 0 {
-		if resp.detail != nil && resp.detail.ScanDetail != nil {
-			if pk := resp.detail.ScanDetail.ProcessedKeys; pk > 0 {
-				it.keysRead.Add(uint64(pk))
-			}
-		}
-		if it.keysRead.Load() > it.maxKeysRead {
+	// Keys are charged on delivery, so responses fetched ahead but never
+	// consumed (e.g. by a LIMIT) do not count.
+	if total := it.keysRead.Add(resp.keysRead); it.maxKeysRead > 0 {
+		if total > it.maxKeysRead {
 			if atomic.CompareAndSwapUint32(&it.closed, 0, 1) {
 				close(it.finishCh)
 			}
 			// Return resp (non-nil) so the caller can still merge CopRuntimeStats
-			// into StmtCtx.ExecDetails, which flows into tidb_keys_examined.
+			// into StmtCtx.ExecDetails.
 			return resp, exeerrors.ErrMaxKeysReadExceeded
 		}
 	}
@@ -1689,7 +1707,7 @@ func chooseBackoffer(ctx context.Context, backoffermap map[uint64]*Backoffer, ta
 	var cancel context.CancelFunc
 	boCtx := ctx
 	if worker.req.MaxExecutionTime > 0 {
-		boCtx, cancel = context.WithTimeout(boCtx, time.Duration(worker.req.MaxExecutionTime)*time.Millisecond)
+		boCtx, cancel = context.WithTimeoutCause(boCtx, time.Duration(worker.req.MaxExecutionTime)*time.Millisecond, exeerrors.ErrMaxExecTimeExceeded)
 	}
 	newbo := backoff.NewBackofferWithVars(boCtx, boMaxSleep, worker.vars)
 	backoffermap[task.region.GetID()] = newbo
@@ -1773,14 +1791,16 @@ func (worker *copIteratorWorker) handleTaskOnce(bo *Backoffer, task *copTask) (*
 	}
 
 	// All concurrent tasks get the full remaining budget; the cumulative check
-	// in Next() enforces the global limit.
+	// in Next() enforces the global limit. A budget used up exactly is not
+	// exceeded, since the rest of the range may hold no keys; such a task is
+	// sent with a budget of 1, as 0 means unlimited.
 	var taskMaxKeysRead uint64
 	if worker.maxKeysRead > 0 {
 		scanned := worker.keysRead.Load()
-		if scanned >= worker.maxKeysRead {
+		if scanned > worker.maxKeysRead {
 			return nil, exeerrors.ErrMaxKeysReadExceeded
 		}
-		taskMaxKeysRead = worker.maxKeysRead - scanned
+		taskMaxKeysRead = max(worker.maxKeysRead-scanned, 1)
 	}
 
 	copReq := coprocessor.Request{
@@ -1996,7 +2016,7 @@ func (worker *copIteratorWorker) logTimeCopTask(costTime time.Duration, task *co
 		logStr += fmt.Sprintf(" backoff_ms:%d backoff_types:%s", bo.GetTotalSleep(), backoffTypes)
 	}
 	if regionErr := getRegionError(bo.GetCtx(), resp); regionErr != nil {
-		logStr += fmt.Sprintf(" region_err:%s", regionErr.String())
+		logStr += fmt.Sprintf(" region_err:%s", redact.RegionError(regionErr))
 	}
 	// resp might be nil, but it is safe to call resp.GetXXX here.
 	detailV2 := resp.GetExecDetailsV2()
@@ -2248,7 +2268,7 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, lockHints *req
 			return &copTaskResult{resp: resp}, nil
 		}
 		errStr := fmt.Sprintf("region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s, error:%s",
-			task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr, regionErr.String())
+			task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr, redact.RegionError(regionErr))
 		if err := bo.Backoff(tikv.BoRegionMiss(), errors.New(errStr)); err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -2388,6 +2408,7 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, lockHints *req
 		}
 		return nil, errors.Trace(err)
 	}
+	resp.keysRead = processedKeysOf(resp.pbResp.ExecDetailsV2)
 	// When the request is using paging API, the `Range` is not nil.
 	if resp.pbResp.Range != nil {
 		resp.startKey = resp.pbResp.Range.Start
@@ -2546,7 +2567,7 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, lockHints
 		if regionErr := getRegionError(bo.GetCtx(), batchResp); regionErr != nil {
 			worker.handleBatchBucketVersionNotMatch(bo, task, regionErr)
 			errStr := fmt.Sprintf("region_id:%v, region_ver:%v, store_type:%s, peer_addr:%s, error:%s",
-				task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr, regionErr.String())
+				task.region.GetID(), task.region.GetVer(), task.storeType.Name(), task.storeAddr, redact.RegionError(regionErr))
 			if err := bo.Backoff(tikv.BoRegionMiss(), errors.New(errStr)); err != nil {
 				return batchRespList, nil, errors.Trace(err)
 			}
@@ -2596,8 +2617,8 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, lockHints
 				// TODO: add bucket version in log
 				//zap.Uint64("latestBucketsVer", batchResp.GetLatestBucketsVersion()),
 				zap.Int("rangeNums", task.ranges.Len()),
-				zap.ByteString("firstRangeStartKey", firstRangeStartKey),
-				zap.ByteString("lastRangeEndKey", lastRangeEndKey),
+				keyField("firstRangeStartKey", firstRangeStartKey),
+				keyField("lastRangeEndKey", lastRangeEndKey),
 				zap.String("storeAddr", task.storeAddr),
 				zap.Error(err))
 			if strings.Contains(err.Error(), "write conflict") {
@@ -2608,6 +2629,7 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, lockHints
 		if err := worker.handleCollectExecutionInfo(bo, dummyRPCCtx, resp); err != nil {
 			return batchRespList, nil, err
 		}
+		resp.keysRead = processedKeysOf(batchResp.ExecDetailsV2)
 		worker.checkRespOOM(resp)
 		batchRespList = append(batchRespList, resp)
 	}
@@ -2631,8 +2653,8 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, lockHints
 				zap.Uint64("regionConfVer", task.region.GetConfVer()),
 				zap.Uint64("bucketsVer", task.bucketsVer),
 				zap.Int("rangeNums", task.ranges.Len()),
-				zap.ByteString("firstRangeStartKey", firstRangeStartKey),
-				zap.ByteString("lastRangeEndKey", lastRangeEndKey),
+				keyField("firstRangeStartKey", firstRangeStartKey),
+				keyField("lastRangeEndKey", lastRangeEndKey),
 				zap.String("storeAddr", task.storeAddr))
 		}
 		fallbackNum++
@@ -2685,7 +2707,7 @@ func (worker *copIteratorWorker) handleLockErr(bo *Backoffer, lockHints *request
 		}))
 	} else {
 		logutil.Logger(bo.GetCtx()).Debug("coprocessor encounters lock",
-			zap.Stringer("lock", lockErr))
+			zap.Stringer("lock", redact.LockInfo(lockErr)))
 	}
 	var locks []*txnlock.Lock
 	if sharedLocks := lockErr.GetSharedLockInfos(); len(sharedLocks) > 0 {
@@ -2765,6 +2787,8 @@ func (worker *copIteratorWorker) handleCopCache(task *copTask, resp *copResponse
 		// Cache hit and is valid: use cached data as response data and we don't update the cache.
 		data := slices.Clone(cacheValue.Data)
 		resp.pbResp.Data = data
+		// Charge the keys the cached response read.
+		resp.keysRead = cacheValue.KeysRead
 		if worker.req.Paging.Enable || worker.req.Paging.PagingSizeBytes > 0 {
 			var start, end []byte
 			if cacheValue.PageStart != nil {
@@ -2805,6 +2829,7 @@ func (worker *copIteratorWorker) handleCopCache(task *copTask, resp *copResponse
 					TimeStamp:         worker.req.StartTs,
 					RegionID:          task.region.GetID(),
 					RegionDataVersion: resp.pbResp.CacheLastVersion,
+					KeysRead:          processedKeysOf(resp.pbResp.ExecDetailsV2),
 				}
 				// When paging protocol is used, the response key range is part of the cache data.
 				if r := resp.pbResp.GetRange(); r != nil {

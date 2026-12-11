@@ -492,6 +492,7 @@ func calculateStatementRUPlan(
 		runtimeStatsColl,
 		calculator,
 		len(tree),
+		true,
 		rootOwnedUnits,
 		operatorRUs,
 	)
@@ -541,6 +542,7 @@ func calculateStatementRUPlanChildFirst(
 	runtimeStatsColl *execdetails.RuntimeStatsColl,
 	calculator *statementRUCalculator,
 	remainingDepth int,
+	countOperators bool,
 	rootOwnedUnits ruv2.StmtUnits,
 	operatorRUs []plannercore.ExplainRUOperatorResult,
 ) statementRUOperatorResult {
@@ -551,21 +553,24 @@ func calculateStatementRUPlanChildFirst(
 	if operator == nil || operator.Origin == nil {
 		return statementRUOperatorResult{state: statementRUOperatorInvalid}
 	}
-	var beforeSubtree ruv2.StmtUnits
-	var beforeSubtreeTiFlashRU float64
+	var beforeSubtree StatementUnits
 	if operatorRUs != nil {
-		beforeSubtree = calculator.units
-		beforeSubtreeTiFlashRU = calculator.tiFlashRU(currentStatementRUWeights())
+		beforeSubtree = calculator.engineUnits()
 	}
 	children := make([]statementRUOperatorResult, len(operator.ChildrenIdx))
 	childState := statementRUOperatorComplete
 	for childOrdinal, childIndex := range operator.ChildrenIdx {
+		countChild := countOperators
+		if countChild && tree[childIndex].Label == plannercore.ProbeSide {
+			countChild = !statementRUUnusedProbe(tree, operator, runtimeStatsColl)
+		}
 		children[childOrdinal] = calculateStatementRUPlanChildFirst(
 			tree,
 			childIndex,
 			runtimeStatsColl,
 			calculator,
 			remainingDepth-1,
+			countChild,
 			rootOwnedUnits,
 			operatorRUs,
 		)
@@ -607,12 +612,12 @@ func calculateStatementRUPlanChildFirst(
 	beforeCPU, beforeHashState := calculator.units.CPUWork, calculator.units.HashStateRows
 	beforeJoinOutput, beforeNet, beforeCrossAZ := calculator.units.JoinOutputRows, calculator.units.NetBytes, calculator.units.CrossAZNetBytes
 	var beforeOperator ruv2.StmtUnits
-	var beforeOperatorTiFlashRU float64
+	var beforeOperatorEngineUnits StatementUnits
 	if calculator.report != nil || operatorRUs != nil {
 		beforeOperator = calculator.units
 	}
 	if operatorRUs != nil {
-		beforeOperatorTiFlashRU = calculator.tiFlashRU(currentStatementRUWeights())
+		beforeOperatorEngineUnits = calculator.engineUnits()
 	}
 
 	switch origin := operator.Origin.(type) {
@@ -646,8 +651,8 @@ func calculateStatementRUPlanChildFirst(
 			}
 		}
 	case *physicalop.PhysicalTableReader:
-		// An MPP Reader adds no CPUWork. It owns all descendant scan bytes once;
-		// those bytes belong to TiFlash, while this Reader's OperatorNum is TiDB's.
+		// Count the pushed operators. The Reader owns their request-level scan bytes.
+		countOperators = false
 		if operator.IsRoot && origin.StoreType == kv.TiFlash && origin.ReadReqType == physicalop.MPP && len(children) == 1 {
 			if state := collectStatementRUMPPScanBytes(tree, operator.ChildrenIdx[0], runtimeStatsColl, calculator); state != statementRUOperatorComplete {
 				return statementRUOperatorResult{state: state}
@@ -676,6 +681,7 @@ func calculateStatementRUPlanChildFirst(
 		); state != statementRUOperatorComplete {
 			return statementRUOperatorResult{state: state}
 		}
+		countOperators = false
 	case *physicalop.PhysicalIndexLookUpReader:
 		// An IndexLookUpReader owns distinct index/build and table/probe requests.
 		// Each request-root contribution is collected exactly once at this boundary.
@@ -700,13 +706,15 @@ func calculateStatementRUPlanChildFirst(
 		); state != statementRUOperatorComplete {
 			return statementRUOperatorResult{state: state}
 		}
+		// The build and probe plans own their respective operator charges.
+		countOperators = false
 	case *physicalop.PhysicalIndexMergeReader:
 		// Before statement-level charges, IndexMerge subtree RU is:
 		// sum(child subtree RU) plus the weighted sum of partial and table
 		// scan bytes.
-		// Each request estimates scanBytes = ProcessedKeysSize / ProcessedKeys *
-		// TotalKeys when those counters are usable; missing/unavailable evidence
-		// contributes zero. Child RU covers pushed operators such as Selection.
+		// Each request uses TotalKeysSize, falling back to ProcessedKeysSize /
+		// ProcessedKeys * TotalKeys when total bytes are unavailable. Missing
+		// evidence contributes zero. Child RU covers pushed operators such as Selection.
 		// TiDB handle union/intersection has no separate charge in this model.
 		// Network and frontend RU are added once at the statement root.
 		if !operator.IsRoot || origin.TablePlan == nil {
@@ -947,7 +955,7 @@ func calculateStatementRUPlanChildFirst(
 		*physicalop.PhysicalIndexJoin, *physicalop.PhysicalIndexHashJoin,
 		*physicalop.PhysicalIndexMergeJoin:
 		state := collectStatementRUJoinUnits(
-			operator, children, outputRows, runtimeStatsColl, calculator,
+			operator, children, runtimeStatsColl, calculator,
 		)
 		if state != statementRUOperatorComplete {
 			return statementRUOperatorResult{state: state}
@@ -1000,7 +1008,6 @@ func calculateStatementRUPlanChildFirst(
 		return statementRUOperatorResult{state: statementRUOperatorUnsupported}
 	}
 
-	calculator.units.OperatorNum++
 	engine := statementRUTiDB
 	if statementRUOperatorRunsAtMPP(operator) {
 		engine = statementRUTiFlash
@@ -1010,7 +1017,10 @@ func calculateStatementRUPlanChildFirst(
 	compute := &calculator.compute[engine]
 	compute.cpuWork += calculator.units.CPUWork - beforeCPU
 	compute.hashStateRows += calculator.units.HashStateRows - beforeHashState
-	compute.operatorNum++
+	if countOperators {
+		calculator.units.OperatorNum++
+		compute.operatorNum++
+	}
 	compute.joinOutputRows += calculator.units.JoinOutputRows - beforeJoinOutput
 	compute.netBytes += calculator.units.NetBytes - beforeNet
 	compute.crossAZNetBytes += calculator.units.CrossAZNetBytes - beforeCrossAZ
@@ -1030,19 +1040,28 @@ func calculateStatementRUPlanChildFirst(
 		if len(operatorRUs) != len(tree) {
 			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
-		cumUnits := calculator.units.Sub(beforeSubtree)
-		if operatorIndex == 0 {
-			selfUnits = selfUnits.Add(rootOwnedUnits)
-			cumUnits = cumUnits.Add(rootOwnedUnits)
+		formula := StatementRUFormulaCalculator
+		if formula == nil {
+			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
-		weights := currentStatementRUWeights()
-		selfResult, _ := ruv2.Calculate(selfUnits, weights)
-		cumResult, _ := ruv2.Calculate(cumUnits, weights)
-		tiFlashRU := calculator.tiFlashRU(weights)
-		selfResult.TotalRU += (tiFlashRU - beforeOperatorTiFlashRU) * (statementRUTiFlashMultiplier - 1)
-		cumResult.TotalRU += (tiFlashRU - beforeSubtreeTiFlashRU) * (statementRUTiFlashMultiplier - 1)
-		operatorRUs[operatorIndex].SelfRU = selfResult.TotalRU
-		operatorRUs[operatorIndex].CumRU = cumResult.TotalRU
+		engineUnits := calculator.engineUnits()
+		selfEngineUnits := engineUnits.Sub(beforeOperatorEngineUnits)
+		cumEngineUnits := engineUnits.Sub(beforeSubtree)
+		if operatorIndex == 0 {
+			rootEngineUnits := (statementRUCalculator{units: rootOwnedUnits}).engineUnits()
+			selfEngineUnits = selfEngineUnits.Add(rootEngineUnits)
+			cumEngineUnits = cumEngineUnits.Add(rootEngineUnits)
+		}
+		_, _, _, selfRU, err := formula.Calculate(selfEngineUnits)
+		if err != nil || selfRU < 0 || math.IsNaN(selfRU) || math.IsInf(selfRU, 0) {
+			return statementRUOperatorResult{state: statementRUOperatorInvalid}
+		}
+		_, _, _, cumRU, err := formula.Calculate(cumEngineUnits)
+		if err != nil || cumRU < 0 || math.IsNaN(cumRU) || math.IsInf(cumRU, 0) {
+			return statementRUOperatorResult{state: statementRUOperatorInvalid}
+		}
+		operatorRUs[operatorIndex].SelfRU = selfRU
+		operatorRUs[operatorIndex].CumRU = cumRU
 	}
 
 	return statementRUOperatorResult{
@@ -1054,19 +1073,20 @@ func calculateStatementRUPlanChildFirst(
 // collectStatementRUJoinUnits charges one supported root Join or MPP HashJoin using
 // these formulas:
 //
-//	CPUWork = (left child rows + right child rows) * expression count
-//	JoinOutputRows = output rows
+//	CPUWork = (left child rows + right child rows) * input expression count + joined rows * other condition count
+//	JoinOutputRows = candidate pairs processed before other conditions
 //	HashStateRows = constructed HashJoin lookup-state rows
 //
 // statementRUJoinContractForPlan defines the expression count for each Join
-// subtype. MPP uses both children's merged rows, including ExchangeReceiver rows,
-// and the Join's own reported output for JoinOutputRows. Its hash state comes from
-// TiFlash hash-table stats, not the build child's output or the join result size.
+// subtype. Root joins use worker counters; MPP joins use TiFlash's joined_rows,
+// summed across received summaries. Both exclude null-extension rows and pairs
+// skipped by semi-join short circuit. Missing evidence contributes zero without
+// discarding other reported work. MPP input rows include ExchangeReceiver rows;
+// hash state comes from TiFlash hash-table stats, independently of joined_rows.
 // TiKV Cop and FullOuter joins remain unsupported.
 func collectStatementRUJoinUnits(
 	operator *plannercore.FlatOperator,
 	children []statementRUOperatorResult,
-	outputRows int64,
 	runtimeStatsColl *execdetails.RuntimeStatsColl,
 	calculator *statementRUCalculator,
 ) statementRUOperatorState {
@@ -1083,9 +1103,23 @@ func collectStatementRUJoinUnits(
 	if !ok {
 		return statementRUOperatorUnsupported
 	}
+	var joinedRows float64
+	if runtimeStatsColl != nil {
+		if operator.IsRoot {
+			rows, _ := runtimeStatsColl.GetRootJoinedRows(operator.Origin.ID())
+			joinedRows = float64(rows)
+		} else {
+			units, _ := runtimeStatsColl.GetTiFlashExecutionUnits(operator.Origin.ID())
+			if units.Invalid {
+				return statementRUOperatorInvalid
+			}
+			joinedRows = float64(units.JoinedRows)
+		}
+	}
 	inputRows := float64(children[0].outputRows) + float64(children[1].outputRows)
-	if !addStatementRUCPUWork(&delta, inputRows*float64(contract.expressionCount)) ||
-		!addStatementRUJoinOutputRows(&delta, float64(outputRows)) {
+	cpuWork := inputRows*float64(contract.inputExpressionCount) + joinedRows*float64(contract.otherConditionCount)
+	if !addStatementRUCPUWork(&delta, cpuWork) ||
+		!addStatementRUJoinOutputRows(&delta, joinedRows) {
 		return statementRUOperatorInvalid
 	}
 	if contract.hashState {
@@ -1100,18 +1134,19 @@ func collectStatementRUJoinUnits(
 }
 
 type statementRUJoinContract struct {
-	expressionCount int
-	hashState       bool
+	inputExpressionCount int
+	otherConditionCount  int
+	hashState            bool
 }
 
 // statementRUJoinContractForPlan is the single support matrix for root Join and MPP HashJoin
-// accounting. Its expression count formulas are:
+// accounting. Its input expression count formulas exclude OtherConditions:
 //
-//	HashJoin       = EqualConditions + NAEqualConditions + LeftConditions + RightConditions + OtherConditions
-//	MergeJoin      = CompareFuncs + LeftConditions + RightConditions + OtherConditions
-//	IndexJoin      = OuterJoinKeys + LeftConditions + RightConditions + OtherConditions + CompareFilters.OpType
-//	IndexHashJoin  = OuterHashKeys + LeftConditions + RightConditions + OtherConditions + CompareFilters.OpType
-//	IndexMergeJoin = CompareFuncs + OuterCompareFuncs + LeftConditions + RightConditions + OtherConditions + CompareFilters.OpType
+//	HashJoin       = EqualConditions + NAEqualConditions + LeftConditions + RightConditions
+//	MergeJoin      = CompareFuncs + LeftConditions + RightConditions
+//	IndexJoin      = OuterJoinKeys + LeftConditions + RightConditions + CompareFilters.OpType
+//	IndexHashJoin  = OuterHashKeys + LeftConditions + RightConditions + CompareFilters.OpType
+//	IndexMergeJoin = CompareFuncs + OuterCompareFuncs + LeftConditions + RightConditions + CompareFilters.OpType
 func statementRUJoinContractForPlan(plan base.Plan) (statementRUJoinContract, bool) {
 	contract := statementRUJoinContract{}
 	compareFilterCount := func(filters *physicalop.ColWithCmpFuncManager) int {
@@ -1123,26 +1158,31 @@ func statementRUJoinContractForPlan(plan base.Plan) (statementRUJoinContract, bo
 	var joinType base.JoinType
 	switch join := plan.(type) {
 	case *physicalop.PhysicalHashJoin:
+		contract.otherConditionCount = len(join.OtherConditions)
 		joinType = join.JoinType
 		contract.hashState = true
-		contract.expressionCount = len(join.EqualConditions) + len(join.NAEqualConditions) +
-			len(join.LeftConditions) + len(join.RightConditions) + len(join.OtherConditions)
+		contract.inputExpressionCount = len(join.EqualConditions) + len(join.NAEqualConditions) +
+			len(join.LeftConditions) + len(join.RightConditions)
 	case *physicalop.PhysicalMergeJoin:
+		contract.otherConditionCount = len(join.OtherConditions)
 		joinType = join.JoinType
-		contract.expressionCount = len(join.CompareFuncs) + len(join.LeftConditions) +
-			len(join.RightConditions) + len(join.OtherConditions)
+		contract.inputExpressionCount = len(join.CompareFuncs) + len(join.LeftConditions) +
+			len(join.RightConditions)
 	case *physicalop.PhysicalIndexJoin:
+		contract.otherConditionCount = len(join.OtherConditions)
 		joinType = join.JoinType
-		contract.expressionCount = len(join.OuterJoinKeys) + len(join.LeftConditions) +
-			len(join.RightConditions) + len(join.OtherConditions) + compareFilterCount(join.CompareFilters)
+		contract.inputExpressionCount = len(join.OuterJoinKeys) + len(join.LeftConditions) +
+			len(join.RightConditions) + compareFilterCount(join.CompareFilters)
 	case *physicalop.PhysicalIndexHashJoin:
+		contract.otherConditionCount = len(join.OtherConditions)
 		joinType = join.JoinType
-		contract.expressionCount = len(join.OuterHashKeys) + len(join.LeftConditions) +
-			len(join.RightConditions) + len(join.OtherConditions) + compareFilterCount(join.CompareFilters)
+		contract.inputExpressionCount = len(join.OuterHashKeys) + len(join.LeftConditions) +
+			len(join.RightConditions) + compareFilterCount(join.CompareFilters)
 	case *physicalop.PhysicalIndexMergeJoin:
+		contract.otherConditionCount = len(join.OtherConditions)
 		joinType = join.JoinType
-		contract.expressionCount = len(join.CompareFuncs) + len(join.OuterCompareFuncs) +
-			len(join.LeftConditions) + len(join.RightConditions) + len(join.OtherConditions) +
+		contract.inputExpressionCount = len(join.CompareFuncs) + len(join.OuterCompareFuncs) +
+			len(join.LeftConditions) + len(join.RightConditions) +
 			compareFilterCount(join.CompareFilters)
 	default:
 		return statementRUJoinContract{}, false
@@ -1288,6 +1328,58 @@ func statementRUOperatorRunsAtSupportedSite(operator *plannercore.FlatOperator) 
 	return operator.IsRoot || statementRUOperatorRunsAtMPP(operator) || (operator.StoreType == kv.TiKV && operator.ReqType == physicalop.Cop)
 }
 
+// Only the parent can tell that a probe subtree was never started. Missing
+// execution stats and a probe that actually ran but returned no rows both keep its charge.
+func statementRUUnusedProbe(tree plannercore.FlatPlanTree, parent *plannercore.FlatOperator, stats *execdetails.RuntimeStatsColl) bool {
+	if stats == nil {
+		return false
+	}
+	switch plan := parent.Origin.(type) {
+	case *physicalop.PhysicalIndexJoin, *physicalop.PhysicalIndexHashJoin, *physicalop.PhysicalIndexMergeJoin:
+		// These joins create inner tasks from batches of outer rows. Labels
+		// identify the outer child in both physical and build-first display order.
+		for _, i := range parent.ChildrenIdx {
+			if outer := tree[i]; outer.Label == plannercore.BuildSide && outer.IsRoot {
+				rows := stats.GetRootRowsSnapshot(outer.Origin.ID())
+				return rows.Observed() && rows.Rows == 0
+			}
+		}
+	case *physicalop.PhysicalIndexMergeReader:
+		tasks, found := statementRUTableTaskCount(stats, plan.ID())
+		return found && tasks == 0
+	case *physicalop.PhysicalIndexLookUpReader:
+		if tasks, found := statementRUTableTaskCount(stats, plan.ID()); found {
+			return tasks == 0
+		}
+		if plan.IndexPlan == nil || plan.TablePlan == nil {
+			return false
+		}
+		build := stats.GetCopRowsSnapshot(plan.IndexPlan.ID())
+		if !build.Complete() || build.Rows != 0 {
+			return false
+		}
+		// A recorded probe response is direct evidence of execution, including an empty scan.
+		_, probeObserved := stats.GetCopScanDetail(plan.TablePlan.ID())
+		return !probeObserved && stats.GetCopRowsSnapshot(plan.TablePlan.ID()).ExpectedSummaries == 0
+	}
+	return false
+}
+
+func statementRUTableTaskCount(stats *execdetails.RuntimeStatsColl, readerID int) (int64, bool) {
+	if root, ok := stats.GetRootStatsIfExists(readerID); ok {
+		_, groups := root.MergeStats()
+		for _, group := range groups {
+			switch tasks := group.(type) {
+			case *IndexLookUpRunTimeStats:
+				return tasks.TableTaskNum, true
+			case *IndexMergeRuntimeStat:
+				return tasks.TableTaskNum, true
+			}
+		}
+	}
+	return 0, false
+}
+
 func collectStatementRUReaderScanBytes(
 	tree plannercore.FlatPlanTree,
 	operator *plannercore.FlatOperator,
@@ -1295,11 +1387,9 @@ func collectStatementRUReaderScanBytes(
 	calculator *statementRUCalculator,
 	requestRoots []base.Plan,
 ) statementRUOperatorState {
-	// GetCopScanDetail currently exposes totals merged across responses. Applying
-	// the processed-byte ratio after that merge can estimate above or below the
-	// sum of response-local physical sizes even when every field is present. A
-	// later producer change will consume response-level total-key-size evidence;
-	// until then the whole forest remains calibration-Incomplete.
+	// Backend total bytes are additive across responses. When unavailable, the
+	// legacy ratio is still applied to merged counters and remains an estimate.
+	// Response coverage is not proven, so calibration remains Incomplete.
 	if len(operator.ChildrenIdx) != len(requestRoots) {
 		return statementRUOperatorUnsupported
 	}
@@ -1324,6 +1414,7 @@ func collectStatementRUReaderScanBytes(
 			detail.TotalKeys,
 			detail.ProcessedKeys,
 			detail.ProcessedKeysSize,
+			detail.TotalKeysSize,
 		)
 		switch scanEvidence.state {
 		case statementRUScanEvidenceUnavailable:
@@ -1368,7 +1459,7 @@ func collectStatementRUPointLookupEvidence(
 	if !aggregate.PayloadComplete() {
 		if aggregate.PayloadBytes != 0 ||
 			aggregate.ScanDetail.TotalKeys != 0 || aggregate.ScanDetail.ProcessedKeys != 0 ||
-			aggregate.ScanDetail.ProcessedKeysSize != 0 {
+			aggregate.ScanDetail.ProcessedKeysSize != 0 || aggregate.ScanDetail.TotalKeysSize != 0 {
 			return statementRUOperatorInvalid
 		}
 		return statementRUOperatorComplete
@@ -1381,6 +1472,7 @@ func collectStatementRUPointLookupEvidence(
 		aggregate.ScanDetail.TotalKeys,
 		aggregate.ScanDetail.ProcessedKeys,
 		aggregate.ScanDetail.ProcessedKeysSize,
+		aggregate.ScanDetail.TotalKeysSize,
 	)
 	switch scanEvidence.state {
 	case statementRUScanEvidenceValid:
@@ -1419,7 +1511,7 @@ func mergeStatementRUPointResponseStats(
 	stats clientutil.PointResponseStats,
 ) bool {
 	if !stats.IsValid() || stats.ScanDetail.TotalKeys < 0 ||
-		stats.ScanDetail.ProcessedKeys < 0 || stats.ScanDetail.ProcessedKeysSize < 0 {
+		stats.ScanDetail.ProcessedKeys < 0 || stats.ScanDetail.ProcessedKeysSize < 0 || stats.ScanDetail.TotalKeysSize < 0 {
 		return false
 	}
 	aggregate.Merge(stats)
