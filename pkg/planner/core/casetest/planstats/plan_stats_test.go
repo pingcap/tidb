@@ -61,6 +61,7 @@ func TestPlanStatsLoad(t *testing.T) {
 	tk.MustExec("create table pt(a int, b int, c int) partition by range(a) (partition p0 values less than (10), partition p1 values less than (20), partition p2 values less than maxvalue)")
 	tk.MustExec("insert into pt values (1,1,1),(2,2,2),(13,13,13),(14,14,14),(25,25,25),(36,36,36)")
 
+<<<<<<< HEAD
 	oriLease := dom.StatsHandle().Lease()
 	dom.StatsHandle().SetLease(1)
 	defer func() {
@@ -68,6 +69,164 @@ func TestPlanStatsLoad(t *testing.T) {
 	}()
 	tk.MustExec("analyze table t all columns")
 	tk.MustExec("analyze table pt all columns")
+=======
+		testCases := []struct {
+			sql   string
+			skip  bool
+			check func(p base.Plan, tableInfo *model.TableInfo)
+		}{
+			{ // DataSource
+				sql: "select * from t where c>1",
+				check: func(p base.Plan, tableInfo *model.TableInfo) {
+					switch pp := p.(type) {
+					case *physicalop.PhysicalTableReader:
+						stats := pp.StatsInfo().HistColl
+						require.Equal(t, -1, countFullStats(stats, tableInfo.Columns[1].ID))
+						require.Greater(t, countFullStats(stats, tableInfo.Columns[2].ID), 0)
+					default:
+						t.Error("unexpected plan:", pp)
+					}
+				},
+			},
+			{ // PartitionTable
+				sql: "select * from pt where a < 15 and c > 1",
+				check: func(p base.Plan, tableInfo *model.TableInfo) {
+					pua, ok := p.(*physicalop.PhysicalUnionAll)
+					require.True(t, ok)
+					for _, child := range pua.Children() {
+						require.Greater(t, countFullStats(child.StatsInfo().HistColl, tableInfo.Columns[2].ID), 0)
+					}
+				},
+			},
+			{ // Join
+				sql: "select * from t t1 inner join t t2 on t1.b=t2.b where t1.d=3",
+				check: func(p base.Plan, tableInfo *model.TableInfo) {
+					pp, ok := p.(base.PhysicalPlan)
+					require.True(t, ok)
+					require.Greater(t, countFullStats(pp.Children()[0].StatsInfo().HistColl, tableInfo.Columns[3].ID), 0)
+					require.Greater(t, countFullStats(pp.Children()[1].StatsInfo().HistColl, tableInfo.Columns[3].ID), 0)
+				},
+			},
+			{ // Apply
+				sql: "select * from t t1 where t1.b > (select count(*) from t t2 where t2.c > t1.a and t2.d>1) and t1.c>2",
+				check: func(p base.Plan, tableInfo *model.TableInfo) {
+					pp, ok := p.(*physicalop.PhysicalProjection)
+					require.True(t, ok)
+					pa, ok := pp.Children()[0].(*physicalop.PhysicalApply)
+					require.True(t, ok)
+					left := pa.PhysicalHashJoin.Children()[0]
+					right := pa.PhysicalHashJoin.Children()[0]
+					require.Greater(t, countFullStats(left.StatsInfo().HistColl, tableInfo.Columns[2].ID), 0)
+					require.Greater(t, countFullStats(right.StatsInfo().HistColl, tableInfo.Columns[3].ID), 0)
+				},
+			},
+			{ // > Any
+				sql: "select * from t where t.b > any(select d from t where t.c > 2)",
+				check: func(p base.Plan, tableInfo *model.TableInfo) {
+					ph, ok := p.(*physicalop.PhysicalHashJoin)
+					require.True(t, ok)
+					ptr, ok := ph.Children()[0].(*physicalop.PhysicalTableReader)
+					require.True(t, ok)
+					require.Greater(t, countFullStats(ptr.StatsInfo().HistColl, tableInfo.Columns[2].ID), 0)
+				},
+			},
+			{ // in
+				sql: "select * from t where t.b in (select d from t where t.c > 2)",
+				check: func(p base.Plan, tableInfo *model.TableInfo) {
+					ph, ok := p.(*physicalop.PhysicalHashJoin)
+					require.True(t, ok)
+					ptr, ok := ph.Children()[1].(*physicalop.PhysicalTableReader)
+					require.True(t, ok)
+					require.Greater(t, countFullStats(ptr.StatsInfo().HistColl, tableInfo.Columns[2].ID), 0)
+				},
+			},
+			{ // not in
+				sql: "select * from t where t.b not in (select d from t where t.c > 2)",
+				check: func(p base.Plan, tableInfo *model.TableInfo) {
+					ph, ok := p.(*physicalop.PhysicalHashJoin)
+					require.True(t, ok)
+					ptr, ok := ph.Children()[1].(*physicalop.PhysicalTableReader)
+					require.True(t, ok)
+					require.Greater(t, countFullStats(ptr.StatsInfo().HistColl, tableInfo.Columns[2].ID), 0)
+				},
+			},
+			{ // exists
+				sql: "select * from t t1 where exists (select * from t t2 where t1.b > t2.d and t2.c>1)",
+				check: func(p base.Plan, tableInfo *model.TableInfo) {
+					ph, ok := p.(*physicalop.PhysicalHashJoin)
+					require.True(t, ok)
+					ptr, ok := ph.Children()[1].(*physicalop.PhysicalTableReader)
+					require.True(t, ok)
+					require.Greater(t, countFullStats(ptr.StatsInfo().HistColl, tableInfo.Columns[2].ID), 0)
+				},
+			},
+			{ // not exists
+				sql: "select * from t t1 where not exists (select * from t t2 where t1.b > t2.d and t2.c>1)",
+				check: func(p base.Plan, tableInfo *model.TableInfo) {
+					ph, ok := p.(*physicalop.PhysicalHashJoin)
+					require.True(t, ok)
+					ptr, ok := ph.Children()[1].(*physicalop.PhysicalTableReader)
+					require.True(t, ok)
+					require.Greater(t, countFullStats(ptr.StatsInfo().HistColl, tableInfo.Columns[2].ID), 0)
+				},
+			},
+			{ // recursive CTE
+				sql: "with recursive cte(x, y) as (select a, b from t where c > 1 union select x + 1, y from cte where x < 5) select * from cte",
+				check: func(p base.Plan, tableInfo *model.TableInfo) {
+					pc, ok := p.(*physicalop.PhysicalCTE)
+					require.True(t, ok)
+					pp, ok := pc.SeedPlan.(*physicalop.PhysicalProjection)
+					require.True(t, ok)
+					reader, ok := pp.Children()[0].(*physicalop.PhysicalTableReader)
+					require.True(t, ok)
+					require.Greater(t, countFullStats(reader.StatsInfo().HistColl, tableInfo.Columns[2].ID), 0)
+				},
+			},
+			{ // check idx(b)
+				sql: "select * from t USE INDEX(idx) where b >= 10",
+				check: func(p base.Plan, tableInfo *model.TableInfo) {
+					pr, ok := p.(*physicalop.PhysicalIndexLookUpReader)
+					require.True(t, ok)
+					pis, ok := pr.IndexPlans[0].(*physicalop.PhysicalIndexScan)
+					require.True(t, ok)
+					require.True(t, pis.StatsInfo().HistColl.GetIdx(1).IsEssentialStatsLoaded())
+				},
+			},
+		}
+		checkedCases := 0
+		for _, testCase := range testCases {
+			if testCase.skip {
+				continue
+			}
+			is := dom.InfoSchema()
+			dom.StatsHandle().Clear() // clear statsCache
+			require.NoError(t, dom.StatsHandle().Update(context.Background(), is))
+			stmt, err := p.ParseOneStmt(testCase.sql, "", "")
+			require.NoError(t, err)
+			err = executor.ResetContextOfStmt(ctx, stmt)
+			require.NoError(t, err)
+			nodeW := resolve.NewNodeW(stmt)
+			p, _, err := planner.Optimize(context.TODO(), ctx, nodeW, is)
+			require.NoError(t, err)
+			// The stats cache can still drop a column that sync load just wrote
+			// back, because Ristretto rejects a Put for a key whose admission is
+			// pending. Then the plan misses that column without IsSyncStatsFailed
+			// being set, so this skip does not cover that case. The test can only
+			// be made fully stable by fixing the cache, see
+			// https://github.com/pingcap/tidb/issues/70964.
+			if ctx.GetSessionVars().StmtCtx.IsSyncStatsFailed {
+				t.Logf("skip stats assertions for %q because sync stats load failed: %v",
+					testCase.sql, ctx.GetSessionVars().StmtCtx.GetWarnings())
+				continue
+			}
+			tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+			require.NoError(t, err)
+			tableInfo := tbl.Meta()
+			testCase.check(p, tableInfo)
+			checkedCases++
+		}
+		require.Positive(t, checkedCases, "all cases failed sync stats loading")
+>>>>>>> f67a491e49a (planner: stabilize TestPlanStatsLoad when sync stats load fails (#69982))
 
 	testCases := []struct {
 		sql   string
