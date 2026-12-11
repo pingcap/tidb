@@ -1009,8 +1009,9 @@ ORDER BY t1.a, t2.a, t3.a, var`
 		tk.MustExec("set @p = 0")
 		tk.MustQuery("execute s using @p").Check(testkit.Rows("1", "2", "3"))
 		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
+	})
 
-// issue-70695-order-by-derived-table-joined-back-to-its-base-table
+	// issue-70695-order-by-derived-table-joined-back-to-its-base-table
 	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
 		resetTestDB(t, tk)
 		tk.MustExec(`CREATE TABLE ti (
