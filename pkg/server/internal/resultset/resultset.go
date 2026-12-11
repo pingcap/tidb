@@ -129,6 +129,30 @@ func (trs *tidbResultSet) Next(ctx context.Context, req *chunk.Chunk) error {
 	return trs.recordSet.Next(ctx, req)
 }
 
+// CompleteIfSingleRowDone completes a single-row PointGet result set without
+// requiring a second Next call.
+func (trs *tidbResultSet) CompleteIfSingleRowDone() bool {
+	trs.finishLock.Lock()
+	defer trs.finishLock.Unlock()
+	if sr, ok := trs.recordSet.(interface{ CompleteIfSingleRowDone() bool }); ok {
+		return sr.CompleteIfSingleRowDone()
+	}
+	return false
+}
+
+// TryNextDirectBinaryRow delegates direct row-to-wire binary serialization to
+// eligible single-row PointGet record sets, bypassing Chunk allocation.
+func (trs *tidbResultSet) TryNextDirectBinaryRow(ctx context.Context, dst []byte) ([]byte, bool, bool, error) {
+	trs.finishLock.Lock()
+	defer trs.finishLock.Unlock()
+	if dr, ok := trs.recordSet.(interface {
+		TryNextDirectBinaryRow(context.Context, []byte) ([]byte, bool, bool, error)
+	}); ok {
+		return dr.TryNextDirectBinaryRow(ctx, dst)
+	}
+	return dst, false, true, nil
+}
+
 func (trs *tidbResultSet) Finish() error {
 	if trs.finishLock.TryLock() {
 		defer trs.finishLock.Unlock()

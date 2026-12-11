@@ -119,6 +119,7 @@ go_library(
         "//pkg/util/ranger",
         "//pkg/util/ranger/context",
         "//pkg/util/redact",
+        "//pkg/util/rowcodec",
         "//pkg/util/set",
         "//pkg/util/size",
         "//pkg/util/slice",

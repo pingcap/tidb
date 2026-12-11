@@ -147,6 +147,13 @@ func (d *ResultEncoder) EncodeData(src []byte) []byte {
 	return d.encodeWith(src, d.encoding)
 }
 
+// IsBinaryRowNoop reports whether EncodeData is guaranteed to be a no-op for
+// every column charset in binary protocol row serialization (which holds when
+// @@character_set_results is utf8 or utf8mb4).
+func (d *ResultEncoder) IsBinaryRowNoop() bool {
+	return d != nil && !d.isNull && !d.isBinary && d.encoding == charset.EncodingBinImpl
+}
+
 // encodeWith encodes bytes with the given encoding.
 func (d *ResultEncoder) encodeWith(src []byte, enc charset.Encoding) []byte {
 	data, err := enc.Transform(d.buffer, src, charset.OpEncodeReplace)

@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/opentracing/opentracing-go"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
@@ -236,6 +237,132 @@ func (a *recordSet) Next(ctx context.Context, req *chunk.Chunk) (err error) {
 		}
 	}
 	return nil
+}
+
+// CompleteIfSingleRowDone finishes a PointGet recordSet after its single row
+// has been fetched, avoiding a redundant second Next call from the server layer.
+func (a *recordSet) CompleteIfSingleRowDone() bool {
+	pg, ok := a.executor.(*PointGetExecutor)
+	if !ok || !pg.done {
+		return false
+	}
+	if a.stmt != nil {
+		sessVars := a.stmt.Ctx.GetSessionVars()
+		if sessVars.SQLKiller.GetKillSignal() != 0 {
+			return false
+		}
+		a.stmt.recordStatementRURootEOF()
+		rows := a.returnedRows
+		if total, ok := pg.FoundRows(); ok {
+			rows = total
+		}
+		sessVars.StmtCtx.SetFoundRows(rows)
+		if !sessVars.StmtCtx.PreserveFoundRows {
+			sessVars.LastFoundRows = rows
+		}
+	}
+	return true
+}
+
+// TryNextDirectBinaryRow executes an eligible PointGet directly into a MySQL
+// binary protocol row packet appended to dst without allocating a Chunk.
+func (a *recordSet) TryNextDirectBinaryRow(ctx context.Context, dst []byte) (out []byte, found bool, fallback bool, err error) {
+	pg, ok := a.executor.(*PointGetExecutor)
+	if !ok || pg.directBinaryMeta == nil || !pg.directBinaryMeta.Eligible ||
+		len(pg.virtualColumnIndex) > 0 || len(pg.MaskingExprs) > 0 ||
+		trace.IsEnabled() || tracing.IsEnabled(tracing.General) || opentracing.SpanFromContext(ctx) != nil {
+		return dst, false, true, nil
+	}
+
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		err = util2.GetRecoverError(r)
+		var sqlText string
+		if a.stmt != nil {
+			a.stmt.abortStatementRU()
+			sqlText = a.stmt.GetTextToLog(false)
+		}
+		logutil.Logger(ctx).Warn("execute sql panic", zap.String("sql", sqlText), zap.Stack("stack"))
+	}()
+	if a.stmt != nil {
+		if err = a.stmt.Ctx.GetSessionVars().SQLKiller.HandleSignal(); err != nil {
+			a.stmt.abortStatementRU()
+			a.lastErrs = append(a.lastErrs, err)
+			return dst, false, false, err
+		}
+	}
+
+	if len(a.traceID) > 0 {
+		ctx = tikvtrace.ContextWithTraceID(ctx, a.traceID)
+	}
+	ctx = inheritStmtRUV2Context(ctx, a.stmt)
+
+	if err = pg.HandleSQLKillerSignal(); err != nil {
+		if a.stmt != nil {
+			err = NormalizeStmtCancellationError(a.stmt.Ctx.GetSessionVars(), err)
+			a.lastErrs = append(a.lastErrs, err)
+			err = a.stmt.Ctx.GetSessionVars().StmtCtx.RedactExecError(err)
+		} else {
+			a.lastErrs = append(a.lastErrs, err)
+		}
+		return dst, false, false, err
+	}
+
+	start := time.Now()
+	pg.RegisterSQLAndPlanInExecForTopProfiling()
+	out, found, fallback, err = pg.TryNextDirectBinaryRow(ctx, dst)
+	dur := time.Since(start)
+	if a.stmt != nil {
+		a.stmt.phaseNextDurations[0] += dur
+	}
+	if fallback {
+		if pg.pendingFallbackVal != nil && pg.RuntimeStats() != nil {
+			pg.RuntimeStats().Record(dur, 0)
+		}
+		return dst, false, true, nil
+	}
+	numRows := 0
+	if found {
+		numRows = 1
+		a.returnedRows++
+	}
+	if pg.RuntimeStats() != nil {
+		pg.RuntimeStats().Record(dur, numRows)
+	}
+	if err == nil {
+		err = pg.HandleSQLKillerSignal()
+	}
+	if err != nil {
+		if a.stmt != nil {
+			err = NormalizeStmtCancellationError(a.stmt.Ctx.GetSessionVars(), err)
+			if errors.Cause(err) == context.DeadlineExceeded {
+				if maxExecErr := checkMaxExecutionTimeExceeded(a.stmt.Ctx); maxExecErr != nil {
+					err = maxExecErr
+				}
+			}
+			a.lastErrs = append(a.lastErrs, err)
+			err = a.stmt.Ctx.GetSessionVars().StmtCtx.RedactExecError(err)
+		} else {
+			a.lastErrs = append(a.lastErrs, err)
+		}
+		return dst, false, false, err
+	}
+	if a.stmt != nil {
+		a.stmt.recordStatementRURootEOF()
+		rows := a.returnedRows
+		if total, ok := pg.FoundRows(); ok {
+			rows = total
+		}
+		sessVars := a.stmt.Ctx.GetSessionVars()
+		sessVars.StmtCtx.SetFoundRows(rows)
+		if !sessVars.StmtCtx.PreserveFoundRows {
+			sessVars.LastFoundRows = rows
+		}
+	}
+	return out, found, false, nil
 }
 
 func inheritStmtRUV2Context(ctx context.Context, stmt *ExecStmt) context.Context {

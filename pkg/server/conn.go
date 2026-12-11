@@ -2552,17 +2552,68 @@ func (cc *clientConn) writeColumnInfo(columns []*column.Info) error {
 // serverStatus, a flag bit represents server information
 // The first return value indicates whether error occurs at the first call of ResultSet.Next.
 func (cc *clientConn) writeChunks(ctx context.Context, rs resultset.ResultSet, binary bool, serverStatus uint16) (bool, error) {
-	data := cc.alloc.AllocWithLen(4, 1024)
-	req := rs.NewChunk(cc.ctx.GetSessionVars().GetChunkAllocator())
-	gotColumnInfo := false
-	var columns []*column.Info
-	firstNext := true
-	validNextCount := 0
+	data := cc.alloc.AllocWithLen(4, 2048)
 	var start time.Time
 	stmtDetail := stmtExecDetailsFromContext(ctx)
 	defer func() {
 		finishWriteSQLRespDuration(stmtDetail, &start)
 	}()
+
+	skipDirectSingleRow := false
+	failpoint.Inject("fetchNextErr", func() {
+		skipDirectSingleRow = true
+	})
+	if binary && !skipDirectSingleRow && cc.rsEncoder.IsBinaryRowNoop() {
+		if dr, ok := rs.(interface {
+			TryNextDirectBinaryRow(context.Context, []byte) ([]byte, bool, bool, error)
+		}); ok {
+			rowPkt, found, fallback, err := dr.TryNextDirectBinaryRow(ctx, data)
+			if !fallback {
+				if err != nil {
+					return true, err
+				}
+				columns := rs.Columns()
+				start = beginWriteSQLRespDuration(stmtDetail)
+				if err = cc.writeColumnInfo(columns); err != nil {
+					return false, err
+				}
+				if cc.capability&mysql.ClientDeprecateEOF == 0 {
+					if err = cc.writeEOF(ctx, serverStatus); err != nil {
+						return false, err
+					}
+				}
+				if found {
+					var reg *trace.Region
+					if trace.IsEnabled() {
+						reg = trace.StartRegion(ctx, "WriteClientConn")
+					}
+					if err = cc.writePacket(rowPkt); err != nil {
+						if reg != nil {
+							reg.End()
+						}
+						return false, err
+					}
+					if reg != nil {
+						reg.End()
+					}
+				}
+				finishWriteSQLRespDuration(stmtDetail, &start)
+				if err := rs.Finish(); err != nil {
+					return false, err
+				}
+				start = beginWriteSQLRespDuration(stmtDetail)
+				err = cc.writeEOF(ctx, serverStatus)
+				finishWriteSQLRespDuration(stmtDetail, &start)
+				return false, err
+			}
+		}
+	}
+
+	req := rs.NewChunk(cc.ctx.GetSessionVars().GetChunkAllocator())
+	gotColumnInfo := false
+	var columns []*column.Info
+	firstNext := true
+	validNextCount := 0
 	for {
 		failpoint.Inject("fetchNextErr", func(value failpoint.Value) {
 			//nolint:forcetypeassert
@@ -2627,6 +2678,11 @@ func (cc *clientConn) writeChunks(ctx context.Context, rs resultset.ResultSet, b
 		}
 		reg.End()
 		finishWriteSQLRespDuration(stmtDetail, &start)
+		if !skipDirectSingleRow {
+			if sr, ok := rs.(interface{ CompleteIfSingleRowDone() bool }); ok && sr.CompleteIfSingleRowDone() {
+				break
+			}
+		}
 	}
 	if err := rs.Finish(); err != nil {
 		return false, err
