@@ -1019,16 +1019,24 @@ func TestAdminCheckTableWithMultiValuedIndex(t *testing.T) {
 		if !push {
 			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher", `return("")`)
 		}
-		var sawTableScan atomic.Bool
+		var sawTableScan, sawIndexScan atomic.Bool
 		checkCtx := context.WithValue(context.Background(), "CheckSelectRequestHook", func(req *kv.Request) {
 			var dag tipb.DAGRequest
-			if assert.NoError(t, dag.Unmarshal(req.Data)) && len(dag.Executors) > 0 && dag.Executors[0].TblScan != nil {
+			if !assert.NoError(t, dag.Unmarshal(req.Data)) || !assert.NotEmpty(t, dag.Executors) {
+				return
+			}
+			assert.Same(t, tk.Session().GetSessionVars().StmtCtx.MemTracker, req.MemTracker)
+			if dag.Executors[0].IdxScan != nil {
+				sawIndexScan.Store(true)
+			}
+			if dag.Executors[0].TblScan != nil {
 				sawTableScan.Store(true)
 				assert.Equal(t, push, dag.Executors[len(dag.Executors)-1].Selection != nil)
 			}
 		})
 		tk.MustExecWithContext(checkCtx, "admin check index t_partial_ts by_flag")
 		require.True(t, sawTableScan.Load())
+		require.True(t, sawIndexScan.Load())
 	}
 }
 

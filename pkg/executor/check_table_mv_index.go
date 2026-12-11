@@ -569,6 +569,7 @@ func (w *checkIndexWorker) scanMVTableSide(
 			SetHandleRanges(se.GetDistSQLCtx(), phyID, tblMeta.IsCommonHandle, ranges).
 			SetDAGRequest(dagReq).
 			SetStartTS(startTS).
+			SetMemTracker(w.sctx.GetSessionVars().StmtCtx.MemTracker).
 			SetKeepOrder(false).
 			SetConcurrency(se.GetSessionVars().DistSQLScanConcurrency()).
 			SetFromSessionVars(se.GetDistSQLCtx()).
@@ -688,6 +689,7 @@ func (w *checkIndexWorker) scanMVIndexSide(
 		SetIndexRanges(se.GetDistSQLCtx(), target.indexPhyID, idxInfo.ID, ranger.FullRange()).
 		SetDAGRequest(dagReq).
 		SetStartTS(startTS).
+		SetMemTracker(w.sctx.GetSessionVars().StmtCtx.MemTracker).
 		SetKeepOrder(false).
 		SetConcurrency(se.GetSessionVars().DistSQLScanConcurrency()).
 		SetFromSessionVars(se.GetDistSQLCtx()).
