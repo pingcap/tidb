@@ -462,9 +462,15 @@ func TestSocketAndIp(t *testing.T) {
 			rows := dbt.MustQuery("select user()")
 			cli.CheckRows(t, rows, "root@localhost")
 			rows = dbt.MustQuery("show grants")
+<<<<<<< HEAD
 			cli.CheckRows(t, rows, "GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION")
 			dbt.MustQuery("CREATE USER user1@'%'")
 			dbt.MustQuery("GRANT SELECT ON test.* TO user1@'%'")
+=======
+			cli.CheckRows(t, rows, "GRANT ALL PRIVILEGES ON *.* TO `root`@`%` WITH GRANT OPTION")
+			dbt.MustExec("CREATE USER user1@'%'")
+			dbt.MustExec("GRANT SELECT ON test.* TO user1@'%'")
+>>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
 		})
 	// Test with Network interface connection with all hosts
 	cli.RunTests(t, func(config *mysql.Config) {
@@ -505,9 +511,15 @@ func TestSocketAndIp(t *testing.T) {
 			// NOTICE: this is not compatible with MySQL! (MySQL would report user1@localhost also for 127.0.0.1)
 			cli.CheckRows(t, rows, "root@127.0.0.1")
 			rows = dbt.MustQuery("show grants")
+<<<<<<< HEAD
 			cli.CheckRows(t, rows, "GRANT ALL PRIVILEGES ON *.* TO 'root'@'%' WITH GRANT OPTION")
 			dbt.MustQuery("CREATE USER user1@127.0.0.1")
 			dbt.MustQuery("GRANT SELECT,INSERT ON test.* TO user1@'127.0.0.1'")
+=======
+			cli.CheckRows(t, rows, "GRANT ALL PRIVILEGES ON *.* TO `root`@`%` WITH GRANT OPTION")
+			dbt.MustExec("CREATE USER user1@127.0.0.1")
+			dbt.MustExec("GRANT SELECT,INSERT ON test.* TO user1@'127.0.0.1'")
+>>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
 		})
 	// Test with Network interface connection with all hosts
 	cli.RunTests(t, func(config *mysql.Config) {
@@ -2835,6 +2847,9 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 		ctx := context.Background()
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 		_, err = conn.ExecContext(ctx, "set @@autocommit=1")
 		require.NoError(t, err)
 		_, err = conn.ExecContext(ctx, "insert into t5 values (1)")
@@ -2857,7 +2872,7 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 		rows, err := tx.Query("select sleep(1.5)")
 		require.NoError(t, err)
 		ts.CheckRows(t, rows, "0")
-		_, err = tx.Exec("commit")
+		err = tx.Commit()
 		require.NoError(t, err)
 		rows = dbt.MustQuery("select * from t6;")
 		ts.CheckRows(t, rows, "1")
@@ -2870,6 +2885,9 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 		ctx := context.Background()
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 		_, err = conn.ExecContext(ctx, "begin")
 		require.NoError(t, err)
 		_, err = conn.ExecContext(ctx, "insert into t7 values (1)")
@@ -2904,7 +2922,7 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 		rows, err = tx.Query("select sleep(0.5)")
 		require.NoError(t, err)
 		ts.CheckRows(t, rows, "0")
-		_, err = tx.Exec("commit")
+		err = tx.Commit()
 		require.NoError(t, err)
 		rows = dbt.MustQuery("select * from t8;")
 		ts.CheckRows(t, rows, "1\n2\n3")
@@ -2951,6 +2969,9 @@ func TestTiDBIdleTransactionTimeout(t *testing.T) {
 			defer wg.Done()
 			conn2, err := db2.Conn(ctx)
 			require.NoError(t, err)
+			defer func() {
+				require.NoError(t, conn2.Close())
+			}()
 			_, err = conn2.ExecContext(ctx, "set @@tidb_idle_transaction_timeout = 1")
 			require.NoError(t, err)
 			_, err = conn2.ExecContext(ctx, "begin")
@@ -3388,6 +3409,9 @@ func TestWarningForParseError(t *testing.T) {
 	ts.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
 		conn, err := dbt.GetDB().Conn(context.Background())
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 
 		assertWarningCount := func() {
 			rows, err := conn.QueryContext(context.Background(), "show warnings")
@@ -3876,6 +3900,9 @@ func TestAuditPluginInfoForStarting(t *testing.T) {
 	ts.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
 		conn, err := dbt.GetDB().Conn(context.Background())
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 
 		_, err = conn.ExecContext(context.Background(), "use test")
 		require.NoError(t, err)
@@ -4120,6 +4147,9 @@ func TestIssue62673(t *testing.T) {
 
 		conn, err := dbt.GetDB().Conn(ctx)
 		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
 
 		testserverclient.MustExec(ctx, t, conn, "create table t (a int)")
 
@@ -4135,3 +4165,211 @@ func TestIssue62673(t *testing.T) {
 		}
 	})
 }
+<<<<<<< HEAD
+=======
+
+// TestLoadDataLocalRetryDesync reproduces a protocol desync bug where TiDB's
+// optimistic transaction retry re-executes LOAD DATA LOCAL INFILE from
+// StmtHistory, sending a second 0xfb LOCAL_INFILE_REQUEST to a client that
+// is waiting for OK/ERR. This corrupts the MySQL protocol framing.
+//
+// Root cause: LOAD DATA LOCAL is incorrectly added to StmtHistory (in
+// finishStmt) because it is not excluded from the CouldRetry path. File
+// data is a one-shot network resource and cannot be replayed.
+func TestLoadDataLocalRetryDesync(t *testing.T) {
+	ts := servertestkit.CreateTidbTestSuite(t)
+	ts.RunTests(t, func(c *mysql.Config) {
+		c.AllowAllFiles = true
+	}, func(dbt *testkit.DBTestKit) {
+		ctx := context.Background()
+
+		filePath := filepath.Join(t.TempDir(), "retry_desync.csv")
+		mysql.RegisterLocalFile(filePath)
+		err := os.WriteFile(filePath, []byte("1\n2\n3\n"), os.ModePerm)
+		require.NoError(t, err)
+
+		conn, err := dbt.GetDB().Conn(ctx)
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
+
+		testserverclient.MustExec(ctx, t, conn, "create table t_retry_desync (a int)")
+
+		// Must use optimistic txn mode — pessimistic skips the retry path.
+		testserverclient.MustExec(ctx, t, conn, "SET tidb_txn_mode = 'optimistic'")
+
+		// Inject kv.ErrTxnRetryable during txn commit to trigger optimistic
+		// transaction retry. Fire once so the retry's commit can succeed.
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/session/mockCommitError8942",
+			`1*return(true)->return(false)`)
+
+		// Execute LOAD DATA LOCAL INFILE.
+		// Before fix: session.retry() re-executes the statement from StmtHistory,
+		// calling LoadDataExec.Open() again which sends a second 0xfb
+		// LOCAL_INFILE_REQUEST → client gets ErrMalformPkt → protocol desync.
+		// After fix: CouldRetry is set to false for LOAD DATA LOCAL, so the
+		// commit error is returned to the client without retry attempt.
+		_, loadErr := conn.ExecContext(ctx, fmt.Sprintf(
+			"LOAD DATA LOCAL INFILE '%s' INTO TABLE t_retry_desync", filePath))
+		// The commit error should propagate to the client.
+		require.Error(t, loadErr, "LOAD DATA should return commit error instead of retrying")
+		t.Logf("LOAD DATA result: %v", loadErr)
+
+		// The connection must remain usable — no protocol desync.
+		var val int
+		err = conn.QueryRowContext(ctx, "SELECT 1").Scan(&val)
+		require.NoError(t, err, "connection should be usable after LOAD DATA commit error")
+		require.Equal(t, 1, val)
+	})
+}
+
+// TestLoadDataLocalRetryDesyncExplicitTxn is the explicit-transaction variant
+// of TestLoadDataLocalRetryDesync. It verifies that in a multi-statement
+// optimistic transaction (BEGIN; INSERT; LOAD DATA LOCAL; COMMIT), the
+// CouldRetry=false set by LOAD DATA LOCAL correctly prevents retry and that
+// neither the INSERT nor the LOAD DATA rows are committed.
+func TestLoadDataLocalRetryDesyncExplicitTxn(t *testing.T) {
+	ts := servertestkit.CreateTidbTestSuite(t)
+	ts.RunTests(t, func(c *mysql.Config) {
+		c.AllowAllFiles = true
+	}, func(dbt *testkit.DBTestKit) {
+		ctx := context.Background()
+
+		filePath := filepath.Join(t.TempDir(), "retry_desync_txn.csv")
+		mysql.RegisterLocalFile(filePath)
+		err := os.WriteFile(filePath, []byte("10\n20\n30\n"), os.ModePerm)
+		require.NoError(t, err)
+
+		conn, err := dbt.GetDB().Conn(ctx)
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
+
+		testserverclient.MustExec(ctx, t, conn, "create table t_retry_txn (a int)")
+		testserverclient.MustExec(ctx, t, conn, "SET tidb_txn_mode = 'optimistic'")
+		// Enable retry for explicit transactions.
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/sessiontxn/isolation/injectOptimisticTxnRetryable", "return(true)")
+		// Inject one retryable commit error.
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/session/mockCommitError8942",
+			`1*return(true)->return(false)`)
+
+		// Explicit transaction: INSERT then LOAD DATA LOCAL.
+		testserverclient.MustExec(ctx, t, conn, "BEGIN")
+		testserverclient.MustExec(ctx, t, conn, "INSERT INTO t_retry_txn VALUES (1)")
+		_, loadErr := conn.ExecContext(ctx, fmt.Sprintf(
+			"LOAD DATA LOCAL INFILE '%s' INTO TABLE t_retry_txn", filePath))
+		require.NoError(t, loadErr, "LOAD DATA should succeed within the transaction")
+
+		// COMMIT should fail because CouldRetry=false prevents retry.
+		_, commitErr := conn.ExecContext(ctx, "COMMIT")
+		require.Error(t, commitErr, "COMMIT should return error since retry is disabled for LOAD DATA LOCAL")
+		require.Contains(t, commitErr.Error(), "8022", "should be kv.ErrTxnRetryable (error code 8022)")
+		t.Logf("COMMIT result: %v", commitErr)
+
+		// Neither INSERT nor LOAD DATA rows should be committed.
+		var count int
+		err = conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM t_retry_txn").Scan(&count)
+		require.NoError(t, err)
+		require.Equal(t, 0, count, "no rows should be committed after failed transaction")
+
+		// Connection must remain usable.
+		var val int
+		err = conn.QueryRowContext(ctx, "SELECT 1").Scan(&val)
+		require.NoError(t, err, "connection should be usable after failed explicit txn")
+		require.Equal(t, 1, val)
+	})
+}
+
+// TestLoadDataLocalPessimisticRetryDesync verifies that a retryable
+// single-statement deadlock does not re-execute LOAD DATA LOCAL INFILE.
+// The client file stream is a one-shot resource, so reopening LoadDataExec
+// would send a second LOCAL_INFILE_REQUEST and desynchronize the connection.
+func TestLoadDataLocalPessimisticRetryDesync(t *testing.T) {
+	ts := servertestkit.CreateTidbTestSuite(t)
+	ts.RunTests(t, func(c *mysql.Config) {
+		c.AllowAllFiles = true
+	}, func(dbt *testkit.DBTestKit) {
+		ctx := context.Background()
+
+		filePath := filepath.Join(t.TempDir(), "pessimistic_retry_desync.csv")
+		mysql.RegisterLocalFile(filePath)
+		err := os.WriteFile(filePath, []byte("1,one\n"), os.ModePerm)
+		require.NoError(t, err)
+
+		conn, err := dbt.GetDB().Conn(ctx)
+		require.NoError(t, err)
+		defer func() {
+			require.NoError(t, conn.Close())
+		}()
+
+		testserverclient.MustExec(ctx, t, conn, "CREATE TABLE t_pessimistic_retry (id INT PRIMARY KEY, v VARCHAR(16))")
+		testserverclient.MustExec(ctx, t, conn, "SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+		testserverclient.MustExec(ctx, t, conn, "BEGIN PESSIMISTIC")
+
+		// Return a retryable single-statement deadlock for the first LockKeys
+		// request after the local file has been consumed.
+		testfailpoint.Enable(t,
+			"github.com/pingcap/tidb/pkg/store/mockstore/unistore/tikv/pessimisticLockReturnDeadlock",
+			`1*return(true)->return(false)`)
+
+		loadCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		_, loadErr := conn.ExecContext(loadCtx, fmt.Sprintf(
+			"LOAD DATA LOCAL INFILE '%s' REPLACE INTO TABLE t_pessimistic_retry FIELDS TERMINATED BY ','",
+			filePath))
+		require.Error(t, loadErr)
+		var mysqlErr *mysql.MySQLError
+		require.ErrorAs(t, loadErr, &mysqlErr, "the original deadlock should be returned")
+		require.Equal(t, uint16(tmysql.ErrLockDeadlock), mysqlErr.Number)
+
+		// No row is committed and the connection protocol remains synchronized.
+		var count int
+		err = conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM t_pessimistic_retry").Scan(&count)
+		require.NoError(t, err, "connection should be usable after the deadlock")
+		require.Equal(t, 0, count)
+	})
+}
+
+func TestMaskingPolicyRoleCacheInvalidation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	admin.MustExec("create user masking_user")
+	admin.MustExec("create role masking_role")
+	admin.MustExec("grant masking_role to masking_user")
+	admin.MustExec("set default role masking_role to masking_user")
+	admin.MustExec("create table test.masking_role_cache(c varchar(20))")
+	admin.MustExec("insert into test.masking_role_cache values ('secret')")
+	admin.MustExec("grant select on test.masking_role_cache to masking_user")
+	admin.MustExec("create masking policy p_role on test.masking_role_cache(c) as case when current_role() != 'NONE' then c else mask_full(c) end")
+
+	user := testkit.NewTestKit(t, store)
+	require.NoError(t, user.Session().Auth(&auth.UserIdentity{Username: "masking_user", Hostname: "%"}, nil, nil, nil))
+	for _, tc := range []struct {
+		sql    string
+		result string
+	}{
+		{"set role masking_role", "secret"},
+		{"set role none", "XXXXXX"},
+		{"set role default", "secret"},
+		{"set role all except masking_role", "XXXXXX"},
+		{"set role all", "secret"},
+	} {
+		user.MustQuery("select c from test.masking_role_cache")
+		cached, _ := user.Session().GetSessionVars().GetMaskingPolicyExprCache()
+		require.NotNil(t, cached)
+		user.MustExec(tc.sql)
+		cached, _ = user.Session().GetSessionVars().GetMaskingPolicyExprCache()
+		require.Nil(t, cached, tc.sql)
+		user.MustQuery("select c from test.masking_role_cache").Check(testkit.Rows(tc.result))
+	}
+
+	cached, version := user.Session().GetSessionVars().GetMaskingPolicyExprCache()
+	user.MustExecToErr("set role ungranted_masking_role")
+	after, afterVersion := user.Session().GetSessionVars().GetMaskingPolicyExprCache()
+	require.Same(t, cached, after)
+	require.Equal(t, version, afterVersion)
+	user.MustQuery("select c from test.masking_role_cache").Check(testkit.Rows("secret"))
+}
+>>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))

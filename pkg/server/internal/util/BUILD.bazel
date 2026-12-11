@@ -4,8 +4,6 @@ go_library(
     name = "util",
     srcs = [
         "buffered_read_conn.go",
-        "conn_alive_other.go",
-        "conn_alive_unix.go",
         "util.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/server/internal/util",
@@ -13,24 +11,8 @@ go_library(
     deps = [
         "//pkg/config",
         "//pkg/parser/charset",
-    ] + select({
-        "@io_bazel_rules_go//go/platform:android": [
-            "@org_golang_x_sys//unix",
-        ],
-        "@io_bazel_rules_go//go/platform:darwin": [
-            "@org_golang_x_sys//unix",
-        ],
-        "@io_bazel_rules_go//go/platform:freebsd": [
-            "@org_golang_x_sys//unix",
-        ],
-        "@io_bazel_rules_go//go/platform:ios": [
-            "@org_golang_x_sys//unix",
-        ],
-        "@io_bazel_rules_go//go/platform:linux": [
-            "@org_golang_x_sys//unix",
-        ],
-        "//conditions:default": [],
-    }),
+        "//pkg/util",
+    ],
 )
 
 go_test(
@@ -42,6 +24,14 @@ go_test(
     ],
     embed = [":util"],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 8,
     deps = ["@com_github_stretchr_testify//require"],
+=======
+    shard_count = 12,
+    deps = [
+        "//pkg/server/internal/testutil",
+        "@com_github_stretchr_testify//require",
+    ],
+>>>>>>> f611a281c40 (server: detect TLS client disconnects with a single packet reader (#73927))
 )
