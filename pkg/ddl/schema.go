@@ -617,6 +617,12 @@ func (w *worker) onRecoverSchema(jobCtx *jobContext, job *model.Job) (ver int64,
 	recoverSchemaInfo := args.RecoverInfo
 
 	schemaInfo := recoverSchemaInfo.DBInfo
+	if err = checkSchemaNotExists(jobCtx.infoCache, schemaInfo.ID, schemaInfo); err != nil {
+		if infoschema.ErrDatabaseExists.Equal(err) {
+			job.State = model.JobStateCancelled
+		}
+		return ver, errors.Trace(err)
+	}
 	// check GC and safe point
 	gcEnable, err := checkGCEnable(w)
 	if err != nil {
