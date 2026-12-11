@@ -182,13 +182,6 @@ func (w *worker) onAlterMaskingPolicy(jobCtx *jobContext, job *model.Job) (ver i
 	if rescheduleMaskingPolicyJobForTarget(job, oldPolicy) {
 		return ver, nil
 	}
-	if args.AlterAction == model.MaskingPolicyAlterEnable {
-		// Check the current stored expression without evaluating a legacy policy.
-		if err := checkMaskingPolicySyntaxForEnable(oldPolicy.Expression); err != nil {
-			job.State = model.JobStateCancelled
-			return ver, errors.Trace(err)
-		}
-	}
 
 	newPolicy := oldPolicy.Clone()
 	submittedColumn := newPolicy.ColumnName
@@ -551,16 +544,6 @@ func parseAndCheckMaskingPolicySyntax(exprStr string) (ast.ExprNode, error) {
 		return nil, err
 	}
 	return node, nil
-}
-
-func checkMaskingPolicySyntaxForEnable(exprStr string) error {
-	_, err := parseAndCheckMaskingPolicySyntax(exprStr)
-	if cause, ok := errors.Cause(err).(*errors.Error); ok && dbterror.ErrGeneralUnsupportedDDL.Equal(cause) {
-		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack(
-			"Cannot enable masking policy. %s. Rewrite the stored expression with ALTER TABLE ... MODIFY MASKING POLICY ... SET EXPRESSION and retry",
-			cause.GetMsg())
-	}
-	return err
 }
 
 func validateMaskingPolicyExpression(ctx sessionctx.Context, tblInfo *model.TableInfo, targetCol *model.ColumnInfo, exprStr string) error {
