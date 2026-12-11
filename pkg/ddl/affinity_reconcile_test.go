@@ -464,9 +464,11 @@ func TestAffinityReconcileKeyspaceIsolation(t *testing.T) {
 		// so reconciler must skip rather than delete across shared-PD keyspaces.
 		classicKSOrphan := "_tidb_t_880099"
 		cli.seedGroup(classicKSOrphan)
-		restoreKS := ddl.ConfigureAffinityReconcilerForTest(dom.DDL(), ddl.AffinityReconcilerConfigForTest{Codec: ks42})
-		require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
-		restoreKS()
+		func() {
+			restoreKS := ddl.ConfigureAffinityReconcilerForTest(dom.DDL(), ddl.AffinityReconcilerConfigForTest{Codec: ks42})
+			defer restoreKS()
+			require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+		}()
 		require.True(t, cli.hasGroup(classicKSOrphan), "Classic + API V2 keyspace guard must skip reconciliation")
 	}
 }
@@ -932,11 +934,61 @@ func TestAffinityReconcileFailClosedAlterFallbackAndOwnerLoss(t *testing.T) {
 	require.False(t, cli.hasGroup(conflictingOrphanID), "conflicting orphan must be deleted before repair")
 	require.True(t, cli.hasGroup(liveGroupID), "live group must be created once conflicting orphan is removed")
 
+	// 3b. A single persistent 4xx overlap (e.g. against a third-party PD group)
+	// must bisect the chunk so unrelated healthy missing tables still converge,
+	// whereas a transient 5xx error must not bisect into per-group RPCs.
+	tk.MustExec("create table t_overlap_bad(a int) affinity='table'")
+	tk.MustExec("create table t_overlap_good1(a int) affinity='table'")
+	tk.MustExec("create table t_overlap_good2(a int) affinity='table'")
+	tOverlapBad, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_overlap_bad"))
+	require.NoError(t, err)
+	tOverlapGood1, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_overlap_good1"))
+	require.NoError(t, err)
+	tOverlapGood2, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_overlap_good2"))
+	require.NoError(t, err)
+	badOverlapID := ddl.GetTableAffinityGroupID(codec, tOverlapBad.Meta().ID)
+	goodOverlapID1 := ddl.GetTableAffinityGroupID(codec, tOverlapGood1.Meta().ID)
+	goodOverlapID2 := ddl.GetTableAffinityGroupID(codec, tOverlapGood2.Meta().ID)
+	cli.deleteGroupDirect(badOverlapID, goodOverlapID1, goodOverlapID2)
+	badStart := tablecodec.EncodeTablePrefix(tOverlapBad.Meta().ID)
+	badEnd := tablecodec.EncodeTablePrefix(tOverlapBad.Meta().ID + 1)
+	if codec != nil {
+		badStart, badEnd = codec.EncodeRegionRange(badStart, badEnd)
+	}
+	cli.seedGroupWithRanges("custom_app_overlap", []pdhttp.AffinityGroupKeyRange{{StartKey: badStart, EndKey: badEnd}})
+	require.Error(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.True(t, cli.hasGroup("custom_app_overlap"), "third-party group must never be deleted")
+	require.False(t, cli.hasGroup(badOverlapID))
+	require.True(t, cli.hasGroup(goodOverlapID1), "healthy table in same batch must still be repaired via bisection")
+	require.True(t, cli.hasGroup(goodOverlapID2), "healthy table in same batch must still be repaired via bisection")
+	// Remove third-party blocker and verify transient 503 does not bisect a multi-group batch.
+	cli.deleteGroupDirect("custom_app_overlap", goodOverlapID1, goodOverlapID2)
+	cli.mu.Lock()
+	cli.createErr = fmt.Errorf("request pd http api failed with status: '503 Service Unavailable', body: 'temporary outage'")
+	cli.mu.Unlock()
+	cli.resetCalls()
+	require.Error(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	cli.mu.Lock()
+	cli.createErr = nil
+	cli.mu.Unlock()
+	_, createCalls503, _ := cli.snapshotCalls()
+	require.NotEmpty(t, createCalls503)
+	for _, call := range createCalls503 {
+		require.Len(t, call, 3, "transient 5xx must not bisect multi-group create batch")
+	}
+	require.NoError(t, ddl.ReconcileAffinityOnceForTest(context.Background(), dom.DDL(), tk.Session()))
+	require.True(t, cli.hasGroup(badOverlapID))
+	require.True(t, cli.hasGroup(goodOverlapID1))
+	require.True(t, cli.hasGroup(goodOverlapID2))
+
 	// 4. Delete failure does not starve missing-group repair, and repair failure does not starve orphan deletion.
 	tk.MustExec("create table t_repair_err(a int) affinity='table'")
 	tRepairErr, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t_repair_err"))
 	require.NoError(t, err)
 	repairGroupID := ddl.GetTableAffinityGroupID(codec, tRepairErr.Meta().ID)
+	orphanDuringRepairErr := ddl.GetTableAffinityGroupID(codec, 930003)
+	cli.seedGroup(orphanDuringRepairErr)
+	require.True(t, cli.hasGroup(orphanDuringRepairErr))
 	cli.deleteGroupDirect(repairGroupID)
 	cli.mu.Lock()
 	cli.createErr = fmt.Errorf("request pd http api failed with status: '%d Bad Request', body: 'injected repair failure'", http.StatusBadRequest)
@@ -946,7 +998,7 @@ func TestAffinityReconcileFailClosedAlterFallbackAndOwnerLoss(t *testing.T) {
 	cli.mu.Lock()
 	cli.createErr = nil
 	cli.mu.Unlock()
-	require.False(t, cli.hasGroup(orphanID), "orphan deletion must still complete even when repair fails")
+	require.False(t, cli.hasGroup(orphanDuringRepairErr), "orphan deletion must still complete even when repair fails")
 	require.False(t, cli.hasGroup(repairGroupID))
 
 	// Delete failure must not prevent repairing missing groups.
@@ -1011,6 +1063,35 @@ func TestAffinityReconcileFailClosedAlterFallbackAndOwnerLoss(t *testing.T) {
 	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeAffinityReconcileRepair")
 	_, createCalls, _ = cli.snapshotCalls()
 	require.Empty(t, createCalls)
+	require.False(t, cli.hasGroup(repairGroupID))
+
+	// 7. Round context cancellation/timeout between delete and repair returns ctx.Err()
+	// instead of nil so runOneTick logs the incomplete round.
+	isOwner.Store(true)
+	ctxCancelOrphan := ddl.GetTableAffinityGroupID(codec, 982002)
+	cli.seedGroup(ctxCancelOrphan)
+	roundCtx, cancelRound := context.WithCancel(context.Background())
+	cli.mu.Lock()
+	cli.onBeforeDelete = func([]string) {
+		cancelRound()
+	}
+	cli.mu.Unlock()
+	t.Cleanup(func() {
+		cli.mu.Lock()
+		cli.onBeforeDelete = nil
+		cli.mu.Unlock()
+		cancelRound()
+	})
+	cli.resetCalls()
+	err = ddl.ReconcileAffinityOnceForTest(roundCtx, dom.DDL(), tk.Session())
+	cli.mu.Lock()
+	cli.onBeforeDelete = nil
+	cli.mu.Unlock()
+	require.ErrorIs(t, err, context.Canceled)
+	_, createCalls, deleteBatches = cli.snapshotCalls()
+	require.Len(t, deleteBatches, 1)
+	require.Empty(t, createCalls, "cancelled round must skip repair")
+	require.False(t, cli.hasGroup(ctxCancelOrphan))
 	require.False(t, cli.hasGroup(repairGroupID))
 }
 

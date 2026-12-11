@@ -529,6 +529,7 @@ func TestAffinityReconcileTickRecoversPanicAndClosedPool(t *testing.T) {
 		require.FailNow(t, "affinityReconciler.run did not exit on context cancellation")
 	}
 	require.Equal(t, int32(1), created.Load(), "session pool must not leak across timer ticks")
+	require.Equal(t, resPool.Capacity(), resPool.Available(), "run loop must return borrowed session before exit")
 }
 
 type stubAttributeInfoSchema struct {
