@@ -412,8 +412,10 @@ impl ResourceGroupsController {
         v
     }
 
-    /// Extracts this keyspace's RU version from the controller config.
-    pub(crate) fn update_ru_version_from_config(&self, config: &Config) {
+    /// Extracts this keyspace's RU version from the controller config (Go
+    /// `updateRUVersionFromConfig`, which the config watch applies; public so
+    /// a caller can apply a config the way the watch does).
+    pub fn update_ru_version_from_config(&self, config: &Config) {
         match &config.base_config.ru_version_policy {
             Some(policy) => {
                 if let Some(&v) = policy.overrides.get(&self.keyspace_id) {

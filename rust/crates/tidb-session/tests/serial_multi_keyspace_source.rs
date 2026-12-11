@@ -1867,10 +1867,6 @@ fn each_keyspace_charges_its_own_resource_group_controller() {
     assert!(!looked_up(1, "only_a"), "keyspace B looked up keyspace A's group");
     assert!(b_rc.get_resource_group_consumption("only_a").is_none());
 
-    // Each domain answers its own controller's RU version.
-    assert!(a.factory().ru_version_provider().is_some());
-    assert!(b.factory().ru_version_provider().is_some());
-
     // Closing A leaves B charged.
     drop(a_session);
     assert_eq!(std::sync::Arc::strong_count(&a), 1, "keyspace A's domain is still held");
@@ -1878,7 +1874,68 @@ fn each_keyspace_charges_its_own_resource_group_controller() {
     let b_shared = charged_rpcs(&b_rc, "shared");
     run_under_group(&mut b_session, "shared", "t");
     assert!(charged_rpcs(&b_rc, "shared") > b_shared, "closing keyspace A stopped charging keyspace B");
-    assert!(b.factory().ru_version_provider().is_some());
+}
+
+/// Whether `explain analyze` of a point read in `session` reports the
+/// statement's RU (Go registers `ruRuntimeStats` unless the domain's
+/// `GetRUVersion` is v2).
+fn explain_analyze_reports_ru(session: &mut Session) -> bool {
+    for sql in ["use test", "create table if not exists ru_t (id int primary key)", "insert ignore into ru_t values (1)"] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    row_text(session.run("explain analyze select * from ru_t where id = 1"))
+        .iter()
+        .flatten()
+        .any(|cell| cell.contains("RU:"))
+}
+
+/// Go `Domain.GetRUVersion`: PD's controller config may give each keyspace
+/// its own RU version (`ru-version-policy` overrides by keyspace ID), and a
+/// statement reports by its own keyspace's (design §6.2). Here one config
+/// fans out to both controllers: A keeps v1 and B takes v2, so A's EXPLAIN
+/// ANALYZE shows the statement RU and B's does not, whichever keyspace
+/// opened last, and still after A closes.
+#[test]
+fn each_keyspace_statement_reads_its_own_ru_version() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    use tikv_client::pd_resource_group::controller as rmclient;
+    let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), true);
+    let switch_was_on = tikv_client::resource_control_enabled();
+    tikv_client::enable_resource_control();
+    struct RestoreSwitch(bool);
+    impl Drop for RestoreSwitch {
+        fn drop(&mut self) {
+            if !self.0 {
+                tikv_client::disable_resource_control();
+            }
+        }
+    }
+    let _switch = RestoreSwitch(switch_was_on);
+
+    let a = MockStoreDomain::create_for_keyspace("ks_a").unwrap();
+    let b = MockStoreDomain::create_for_keyspace("ks_b").unwrap();
+    let mut config = rmclient::default_config();
+    config.base_config.ru_version_policy = Some(rmclient::RUVersionPolicy {
+        default: rmclient::RU_VERSION_V1,
+        overrides: [(keyspace_codec(&b).keyspace_id(), rmclient::RU_VERSION_V2)].into_iter().collect(),
+    });
+    for store in [&a, &b] {
+        store.resource_groups_controller().update_ru_version_from_config(&config);
+    }
+    assert_eq!(a.resource_groups_controller().get_ru_version(), rmclient::RU_VERSION_V1);
+    assert_eq!(b.resource_groups_controller().get_ru_version(), rmclient::RU_VERSION_V2);
+
+    let mut a_session = a.new_session().unwrap();
+    let mut b_session = b.new_session().unwrap();
+    assert!(explain_analyze_reports_ru(&mut a_session), "keyspace A (RU v1) reports no statement RU");
+    assert!(!explain_analyze_reports_ru(&mut b_session), "keyspace B (RU v2) reports the statement RU");
+
+    drop(a_session);
+    drop(a);
+    assert!(!explain_analyze_reports_ru(&mut b_session), "closing keyspace A changed keyspace B's RU version");
 }
 
 /// The statements that read or change PD's cluster-wide schedulers and

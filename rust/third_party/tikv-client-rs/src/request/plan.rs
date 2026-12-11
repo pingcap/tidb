@@ -258,6 +258,11 @@ pub struct Dispatch<Req: KvRequest> {
     /// Optional client-go-compatible resource-group controller applied before
     /// the user interceptor and settled after a successful response.
     pub resource_control: Option<ResourceGroupControllerHandle>,
+    /// The slot of the store the plan was built over (client-go's
+    /// `interceptedClient` interceptor, per store here). Without an explicit
+    /// [`Self::resource_control`], each attempt reads it afresh, as Go reads
+    /// `ResourceControlInterceptor` and `ResourceControlSwitch` per RPC.
+    pub(crate) store_resource_control: Option<crate::resource_control::StoreResourceControl>,
     pub response_codec: Option<super::keyspace::ApiV2Codec>,
     pub v1_response_codec: Option<super::keyspace::ApiV1Codec>,
     pub(crate) last_dispatched_target: Option<String>,
@@ -545,6 +550,11 @@ impl<Req: KvRequest> Dispatch<Req> {
         let resource_control = self
             .resource_control
             .clone()
+            .or_else(|| {
+                self.store_resource_control
+                    .as_ref()
+                    .and_then(crate::resource_control::StoreResourceControl::controller)
+            })
             .or_else(crate::resource_control::global_controller);
         let selected_resource_control = resource_control.as_ref().and_then(|controller| {
             crate::resource_control::select(
@@ -5194,6 +5204,91 @@ mod test {
                 "kv.request.result".to_owned(),
             ]
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_built_plan_reads_the_store_controller_at_each_dispatch() {
+        // client-go reads `ResourceControlSwitch` and the interceptor per
+        // RPC; a plan built over a store with its own slot does the same at
+        // each dispatch, so the switch flipped and the controller replaced
+        // after the plan was built both apply to it.
+        struct Named {
+            name: &'static str,
+            asked: Arc<StdMutex<Vec<&'static str>>>,
+        }
+        #[async_trait::async_trait]
+        impl crate::resource_control::ResourceGroupController for Named {
+            async fn on_request_wait(
+                &self,
+                _: &str,
+                _: crate::resource_control::RequestInfo,
+            ) -> Result<crate::resource_control::RequestWaitResult> {
+                self.asked.lock().unwrap().push(self.name);
+                Ok(crate::resource_control::RequestWaitResult::default())
+            }
+
+            fn on_response_wait(
+                &self,
+                _: &str,
+                _: crate::resource_control::RequestInfo,
+                _: crate::resource_control::ResponseInfo,
+            ) -> Result<crate::resource_control::ResponseWaitResult> {
+                Ok(crate::resource_control::ResponseWaitResult::default())
+            }
+        }
+        let asked = Arc::new(StdMutex::new(Vec::new()));
+        let controller = |name| -> crate::ResourceGroupControllerHandle {
+            Arc::new(Named { name, asked: Arc::clone(&asked) })
+        };
+        let (_client, _cluster, pd) =
+            crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
+        let pd = Arc::new(pd);
+        let slot = pd.resource_control_slot().unwrap().clone();
+        crate::disable_resource_control();
+        crate::unset_resource_control_interceptor();
+        slot.set(Some(controller("a")));
+        let client = MockKvClient::with_dispatch_hook(|_| Ok(Box::new(kvrpcpb::GetResponse::default())));
+        let plan = PlanBuilder::new(pd, Keyspace::Disable, kvrpcpb::GetRequest::default())
+            .resource_group("rg1")
+            .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
+            .await
+            .unwrap()
+            .plan();
+
+        // Built while the switch was off: nothing is charged.
+        plan.execute().await.unwrap();
+        assert!(asked.lock().unwrap().is_empty());
+        // (a) The switch turned on afterwards applies to the same plan.
+        crate::enable_resource_control();
+        plan.execute().await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["a"]);
+        // (b) So does a controller that replaced the store's.
+        slot.set(Some(controller("b")));
+        plan.execute().await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["a", "b"]);
+        // A removed one is no longer charged, and an explicit per-request
+        // controller still takes precedence over the store's.
+        slot.set(None);
+        plan.execute().await.unwrap();
+        assert_eq!(*asked.lock().unwrap(), ["a", "b"]);
+        slot.set(Some(controller("b")));
+        let client = MockKvClient::with_dispatch_hook(|_| Ok(Box::new(kvrpcpb::GetResponse::default())));
+        let (_client, _cluster, other_pd) =
+            crate::mock::mocktikv::new_tikv_and_pd_client("", None).unwrap();
+        other_pd.resource_control_slot().unwrap().set(Some(controller("other store")));
+        PlanBuilder::new(Arc::new(other_pd), Keyspace::Disable, kvrpcpb::GetRequest::default())
+            .resource_group("rg1")
+            .resource_control(controller("explicit"))
+            .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
+            .await
+            .unwrap()
+            .plan()
+            .execute()
+            .await
+            .unwrap();
+        crate::disable_resource_control();
+        assert_eq!(*asked.lock().unwrap(), ["a", "b", "explicit"]);
     }
 
     #[tokio::test]

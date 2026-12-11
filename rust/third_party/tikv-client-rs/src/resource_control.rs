@@ -427,8 +427,11 @@ pub fn unset_resource_control_interceptor() {
 /// keyspace, each reporting its keyspace's RU to PD and applying its
 /// keyspace's limits, so the controller has to come from the store the
 /// request is sent through. Every plan built over the store's PD client
-/// carries it ([`crate::request::PlanBuilder::new`]); the global slot stays
-/// the fallback for stores without one. The process switch
+/// carries this slot ([`crate::request::PlanBuilder::new`]) and reads it at
+/// each dispatch attempt, as client-go reads its interceptor per RPC, so a
+/// controller installed, replaced or removed later, or a switch flipped
+/// later, applies to plans already built. The global slot stays the
+/// fallback for stores without a controller. The process switch
 /// ([`enable_resource_control`]) governs both.
 #[derive(Clone, Default)]
 pub struct StoreResourceControl(Arc<RwLock<Option<ResourceGroupControllerHandle>>>);
