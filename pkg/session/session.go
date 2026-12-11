@@ -198,9 +198,14 @@ func (h *StmtHistory) Count() int {
 }
 
 type session struct {
-	// processInfo is used by ShowProcess(), and should be modified atomically.
-	processInfo atomic.Pointer[sessmgr.ProcessInfo]
-	txn         LazyTxn
+	// processInfoBuf holds the latest ProcessInfo updated in-place under processInfoMu;
+	// publishedPI caches a heap snapshot lazily materialized for ShowProcess() callers.
+	processInfoMu  sync.Mutex
+	processInfoBuf sessmgr.ProcessInfo
+	publishedPI    *sessmgr.ProcessInfo
+	hasProcessInfo bool
+	maxExecTime    atomic.Uint64
+	txn            LazyTxn
 
 	mu struct {
 		sync.RWMutex
@@ -1812,17 +1817,71 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		sqlCPUUsages = nil
 	}
 
-	pi := sessmgr.ProcessInfo{
+	// Build the new ProcessInfo directly into s.processInfoBuf under s.processInfoMu
+	// so the hot execution path incurs zero heap allocations, while ShowProcess()
+	// lazily materializes an immutable snapshot only when inspected.
+	briefBinaryPlan := plannercore.GetBriefBinaryPlan(p)
+	redactPlanValues := p != nil && s.sessionVars.StmtCtx.ReadsMaskedColumn
+	var planExplainRows [][]string
+	if redactPlanValues {
+		planExplainRows = plannercore.GetExplainRowsForPlan(p)
+	}
+	_, digest := s.sessionVars.StmtCtx.SQLDigest()
+	digestStr := digest.String()
+	status := s.Status()
+	oomInfo := s.getOomAlarmVariablesInfo()
+	var user, host string
+	if s.sessionVars.User != nil {
+		user = s.sessionVars.User.Username
+		host = s.sessionVars.User.Hostname
+	}
+	// DO NOT reset the currentPlan to nil until this query finishes execution, otherwise reentrant calls
+	// of SetProcessInfo would override Plan and BriefBinaryPlan to nil.
+	if command == mysql.ComSleep {
+		s.currentPlan = nil
+	}
+
+	s.processInfoMu.Lock()
+	var (
+		prevPlan                any
+		prevRuntimeStatsColl    *execdetails.RuntimeStatsColl
+		prevBriefBinaryPlan     string
+		prevPlanExplainRows     [][]string
+		prevRedactPlanValues    bool
+		prevTime                time.Time
+		prevInfo                string
+		prevCommand             byte
+		prevCurTxnStartTS       uint64
+		prevExpensiveTxnLogTime time.Time
+	)
+	hadPrev := s.hasProcessInfo
+	if hadPrev {
+		oldPi := &s.processInfoBuf
+		prevPlan = oldPi.Plan
+		prevRuntimeStatsColl = oldPi.RuntimeStatsColl
+		prevBriefBinaryPlan = oldPi.BriefBinaryPlan
+		prevPlanExplainRows = oldPi.PlanExplainRows
+		prevRedactPlanValues = oldPi.RedactPlanValues
+		prevTime = oldPi.Time
+		prevInfo = oldPi.Info
+		prevCommand = oldPi.Command
+		prevCurTxnStartTS = oldPi.CurTxnStartTS
+		prevExpensiveTxnLogTime = oldPi.ExpensiveTxnLogTime
+	}
+
+	pi := &s.processInfoBuf
+	*pi = sessmgr.ProcessInfo{
 		ID:                    s.sessionVars.ConnectionID,
 		Port:                  s.sessionVars.Port,
 		DB:                    s.sessionVars.CurrentDB,
 		Command:               command,
 		Plan:                  p,
-		BriefBinaryPlan:       plannercore.GetBriefBinaryPlan(p),
-		RedactPlanValues:      p != nil && s.sessionVars.StmtCtx.ReadsMaskedColumn,
+		BriefBinaryPlan:       briefBinaryPlan,
+		PlanExplainRows:       planExplainRows,
+		RedactPlanValues:      redactPlanValues,
 		RuntimeStatsColl:      s.sessionVars.StmtCtx.RuntimeStatsColl,
 		Time:                  t,
-		State:                 s.Status(),
+		State:                 status,
 		Info:                  sql,
 		CurTxnStartTS:         curTxnStartTS,
 		CurTxnCreateTime:      curTxnCreateTime,
@@ -1833,7 +1892,7 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		DiskTracker:           s.sessionVars.DiskTracker,
 		RunawayChecker:        s.sessionVars.StmtCtx.RunawayChecker,
 		StatsInfo:             physicalop.GetStatsInfo,
-		OOMAlarmVariablesInfo: s.getOomAlarmVariablesInfo(),
+		OOMAlarmVariablesInfo: oomInfo,
 		TableIDs:              s.sessionVars.StmtCtx.TableIDs,
 		IndexNames:            s.sessionVars.StmtCtx.IndexNames,
 		MaxExecutionTime:      maxExecutionTime,
@@ -1841,61 +1900,50 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		ResourceGroupName:     s.sessionVars.StmtCtx.ResourceGroupName,
 		SessionAlias:          s.sessionVars.SessionAlias,
 		CursorTracker:         s.cursorTracker,
+		Digest:                digestStr,
+		User:                  user,
+		Host:                  host,
 	}
-	if pi.RedactPlanValues {
-		pi.PlanExplainRows = plannercore.GetExplainRowsForPlan(p)
-	}
-	oldPi := s.ShowProcess()
-	if p == nil {
+	if p == nil && hadPrev && prevPlan != nil && (len(prevBriefBinaryPlan) > 0 || len(prevPlanExplainRows) > 0) {
 		// Store the last valid plan when the current plan is nil.
 		// This is for `explain for connection` statement has the ability to query the last valid plan.
-		if oldPi != nil && oldPi.Plan != nil && (len(oldPi.BriefBinaryPlan) > 0 || len(oldPi.PlanExplainRows) > 0) {
-			pi.Plan = oldPi.Plan
-			pi.RuntimeStatsColl = oldPi.RuntimeStatsColl
-			pi.BriefBinaryPlan = oldPi.BriefBinaryPlan
-			pi.PlanExplainRows = oldPi.PlanExplainRows
-			pi.RedactPlanValues = oldPi.RedactPlanValues
-		}
+		pi.Plan = prevPlan
+		pi.RuntimeStatsColl = prevRuntimeStatsColl
+		pi.BriefBinaryPlan = prevBriefBinaryPlan
+		pi.PlanExplainRows = prevPlanExplainRows
+		pi.RedactPlanValues = prevRedactPlanValues
 	}
 	// Preserve the statement start time across process-info updates and retries.
-	if oldPi != nil && (oldPi.Info == pi.Info && oldPi.Command == pi.Command ||
+	if hadPrev && (prevInfo == pi.Info && prevCommand == pi.Command ||
 		s.sessionVars.RetryInfo.Retrying) {
-		pi.Time = oldPi.Time
+		pi.Time = prevTime
 	}
-	if oldPi != nil && oldPi.CurTxnStartTS != 0 && oldPi.CurTxnStartTS == pi.CurTxnStartTS {
-		// Keep the last expensive txn log time, avoid print too many expensive txn logs.
-		pi.ExpensiveTxnLogTime = oldPi.ExpensiveTxnLogTime
+	if hadPrev && prevCurTxnStartTS != 0 && prevCurTxnStartTS == curTxnStartTS {
+		pi.ExpensiveTxnLogTime = prevExpensiveTxnLogTime
 	}
-	_, digest := s.sessionVars.StmtCtx.SQLDigest()
-	pi.Digest = digest.String()
-	// DO NOT reset the currentPlan to nil until this query finishes execution, otherwise reentrant calls
-	// of SetProcessInfo would override Plan and BriefBinaryPlan to nil.
-	if command == mysql.ComSleep {
-		s.currentPlan = nil
-	}
-	if s.sessionVars.User != nil {
-		pi.User = s.sessionVars.User.Username
-		pi.Host = s.sessionVars.User.Hostname
-	}
-	s.processInfo.Store(&pi)
+	s.hasProcessInfo = true
+	s.publishedPI = nil
+	s.maxExecTime.Store(pi.MaxExecutionTime)
+	s.processInfoMu.Unlock()
 }
 
 // UpdateProcessInfo updates the session's process info for the running statement.
 func (s *session) UpdateProcessInfo() {
-	pi := s.ShowProcess()
-	if pi == nil || pi.CurTxnStartTS != 0 {
+	s.processInfoMu.Lock()
+	if !s.hasProcessInfo || s.processInfoBuf.CurTxnStartTS != 0 {
+		s.processInfoMu.Unlock()
 		return
 	}
-	// do not modify this two fields in place, see issue: issues/50607
-	shallowCP := pi.Clone()
-	// Update the current transaction start timestamp.
-	shallowCP.CurTxnStartTS = s.sessionVars.TxnCtx.StartTS
-	if shallowCP.CurTxnStartTS == 0 {
+	// Update the current transaction start timestamp in place and invalidate any published snapshot.
+	curTxnStartTS := s.sessionVars.TxnCtx.StartTS
+	if curTxnStartTS == 0 {
 		// For stale read and autocommit path, the `TxnCtx.StartTS` is 0.
-		shallowCP.CurTxnStartTS = s.sessionVars.TxnCtx.StaleReadTs
+		curTxnStartTS = s.sessionVars.TxnCtx.StaleReadTs
 	}
-	shallowCP.CurTxnCreateTime = s.sessionVars.TxnCtx.CreateTime
-	s.processInfo.Store(shallowCP)
+	s.processInfoBuf.CurTxnStartTS = curTxnStartTS
+	s.processInfoBuf.CurTxnCreateTime = s.sessionVars.TxnCtx.CreateTime
+	s.publishedPI = nil
+	s.processInfoMu.Unlock()
 }
 
 func (s *session) getOomAlarmVariablesInfo() sessmgr.OOMAlarmVariablesInfo {
@@ -5538,8 +5586,35 @@ func (s *session) GetStore() kv.Storage {
 	return s.store
 }
 
+// MaxExecutionDeadline returns the statement max-execution deadline without
+// allocating a ShowProcess() snapshot.
+func (s *session) MaxExecutionDeadline() (time.Time, bool) {
+	if s.maxExecTime.Load() == 0 {
+		return time.Time{}, false
+	}
+	s.processInfoMu.Lock()
+	if !s.hasProcessInfo || s.processInfoBuf.Time.IsZero() || s.processInfoBuf.MaxExecutionTime == 0 {
+		s.processInfoMu.Unlock()
+		return time.Time{}, false
+	}
+	d := s.processInfoBuf.Time.Add(time.Duration(s.processInfoBuf.MaxExecutionTime) * time.Millisecond)
+	s.processInfoMu.Unlock()
+	return d, true
+}
+
 func (s *session) ShowProcess() *sessmgr.ProcessInfo {
-	return s.processInfo.Load()
+	s.processInfoMu.Lock()
+	if !s.hasProcessInfo {
+		s.processInfoMu.Unlock()
+		return nil
+	}
+	if s.publishedPI == nil {
+		cp := s.processInfoBuf
+		s.publishedPI = &cp
+	}
+	pi := s.publishedPI
+	s.processInfoMu.Unlock()
+	return pi
 }
 
 // GetStartTSFromSession returns the startTS in the session `se`
