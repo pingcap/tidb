@@ -160,6 +160,27 @@ func TestVersion(t *testing.T) {
 	require.Equal(t, f.PbCode(), f.Clone().PbCode())
 }
 
+func TestVersionWithUpdate(t *testing.T) {
+	ctx := createContext(t)
+	fc := funcs[ast.VersionWithUpdate]
+	f, err := fc.getFunction(ctx, nil)
+	require.NoError(t, err)
+	v, err := evalBuiltinFunc(f, ctx, chunk.Row{})
+	require.NoError(t, err)
+	require.Equal(t, versionWithUpdate(mysql.ServerVersion), v.GetString())
+	require.Equal(t, f.PbCode(), f.Clone().PbCode())
+
+	for _, c := range []struct{ in, out string }{
+		{"8.0.11-TiDB-v9.0.0", "8.0.11.0-TiDB-v9.0.0"},
+		{"8.0.11-TiDB-CLOUD.202603.0", "8.0.11.0-TiDB-CLOUD.202603.0"},
+		{"8.4.2", "8.4.2.0"},
+		{"8.4.2.1-custom", "8.4.2.1-custom"},
+		{"custom", "custom"},
+	} {
+		require.Equal(t, c.out, versionWithUpdate(c.in), c.in)
+	}
+}
+
 func TestBenchMark(t *testing.T) {
 	ctx := createContext(t)
 	cases := []struct {
