@@ -451,6 +451,56 @@ func TestMaskingPolicyFastPathRepresentations(t *testing.T) {
 		}
 		tk.MustQuery(sql).Check(rows)
 	}
+
+	t.Run("nullable_bit", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_repr_nullable_bit(id int primary key, c bit(9), wide bit(64))")
+		tk.MustExec("insert into t_repr_nullable_bit values (1, 1, x'8000000000000000'), (2, 0, 0), (3, null, null)")
+		tk.MustExec("create masking policy p_repr_nullable_bit on t_repr_nullable_bit(c) as case when c <> 0 then c end enable")
+		tk.MustExec("create masking policy p_repr_wide_bit on t_repr_nullable_bit(wide) as case when wide <> 0 then wide end enable")
+
+		checkRows := func(t *testing.T, suffix, planType string, want map[int64][2][]byte) {
+			t.Helper()
+			sql := "select id, c, wide from t_repr_nullable_bit" + suffix
+			rs, err := tk.Exec(sql)
+			require.NoError(t, err, sql)
+			defer func() { require.NoError(t, rs.Close()) }()
+			plan, ok := tk.Session().GetSessionVars().StmtCtx.GetPlan().(base.Plan)
+			require.True(t, ok, sql)
+			require.Equal(t, planType, plan.TP(), sql)
+			for i, width := range []int{9, 64} {
+				field := rs.Fields()[i+1].Column
+				require.Equal(t, mysql.TypeBit, field.GetType(), sql)
+				require.Equal(t, width, field.GetFlen(), sql)
+			}
+			rows, err := session.GetRows4Test(context.Background(), tk.Session(), rs)
+			require.NoError(t, err, sql)
+			require.Len(t, rows, len(want), sql)
+			got := make(map[int64][2][]byte, len(rows))
+			for _, row := range rows {
+				var bits [2][]byte
+				for i := range bits {
+					if !row.IsNull(i + 1) {
+						bits[i] = row.GetBytes(i + 1)
+					}
+				}
+				got[row.GetInt64(0)] = bits
+			}
+			require.Equal(t, want, got, sql)
+		}
+
+		first := [2][]byte{{0, 1}, {0x80, 0, 0, 0, 0, 0, 0, 0}}
+		all := map[int64][2][]byte{1: first, 2: {}, 3: {}}
+		checkRows(t, "", "Projection", all)
+		t.Run("PointGet", func(t *testing.T) {
+			checkRows(t, " where id = 1", "Point_Get", map[int64][2][]byte{1: first})
+			checkRows(t, " where id = 2", "Point_Get", map[int64][2][]byte{2: {}})
+		})
+		t.Run("BatchPointGet", func(t *testing.T) {
+			checkRows(t, " where id in (1, 2, 3)", "Batch_Point_Get", all)
+		})
+	})
 }
 
 func TestMaskingPolicyMultiSchemaRename(t *testing.T) {

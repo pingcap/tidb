@@ -745,6 +745,18 @@ DELETE FROM mysql.tidb
   WHERE VARIABLE_NAME = 'tikv_gc_safe_point'
     AND COMMENT = 'mock for masking snapshot compatibility test';
 
+# IT-MASK-P1-011 TestColumnMaskPolicyBitPointReads
+DROP TABLE IF EXISTS privilege__column_masking_policy.t_bit_point_reads;
+CREATE TABLE privilege__column_masking_policy.t_bit_point_reads(id INT PRIMARY KEY, c BIT(15));
+INSERT INTO privilege__column_masking_policy.t_bit_point_reads VALUES (1, x'4142'), (2, 0), (3, NULL);
+CREATE MASKING POLICY p_bit_point_reads ON privilege__column_masking_policy.t_bit_point_reads(c)
+  AS CASE WHEN c <> 0 THEN c END ENABLE;
+SELECT id, c FROM privilege__column_masking_policy.t_bit_point_reads ORDER BY id;
+SELECT id, c FROM privilege__column_masking_policy.t_bit_point_reads WHERE id = 1;
+--sorted_result
+SELECT id, c FROM privilege__column_masking_policy.t_bit_point_reads WHERE id IN (1, 2, 3);
+DROP TABLE privilege__column_masking_policy.t_bit_point_reads;
+
 # Cleanup
 ALTER TABLE privilege__column_masking_policy.t_lifecycle DROP MASKING POLICY p_lifecycle;
 ALTER TABLE privilege__column_masking_policy.t_role DROP MASKING POLICY p_role;

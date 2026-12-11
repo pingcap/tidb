@@ -513,6 +513,15 @@ func applyMaskingExprs(sctx sessionctx.Context, schema *expression.Schema, maski
 				if err != nil {
 					return err
 				}
+				if fieldType := fieldTypes[colIdx]; fieldType.GetType() == mysql.TypeBit {
+					byteSize := (fieldType.GetFlen() + 7) >> 3
+					switch result.Kind() {
+					case types.KindInt64:
+						result.SetMysqlBit(types.NewBinaryLiteralFromUint(uint64(result.GetInt64()), byteSize))
+					case types.KindUint64:
+						result.SetMysqlBit(types.NewBinaryLiteralFromUint(result.GetUint64(), byteSize))
+					}
+				}
 				maskedChunk.AppendDatum(colIdx, &result)
 			} else {
 				datum := row.GetDatum(colIdx, schema.Columns[colIdx].RetType)
