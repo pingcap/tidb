@@ -23,6 +23,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -376,4 +377,77 @@ func TestWithTiDBSnapshot(t *testing.T) {
 	tk.MustQuery("select * from xx where id = 8").Check(testkit.Rows())
 
 	tk.MustQuery("select * from xx").Check(testkit.Rows("1", "7"))
+}
+
+func TestPointGetPartitionedReuseAndTableDualPlanCacheOff(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table t_pg_part (id int primary key, v int) partition by range (id) (
+		partition p0 values less than (10),
+		partition p1 values less than (20)
+	)`)
+	tk.MustExec("insert into t_pg_part values (5, 50), (15, 150)")
+	tk.MustExec("prepare s from 'select id, v from t_pg_part where id = ?'")
+
+	tk.MustExec("set @a = 5")
+	tk.MustQuery("execute s using @a").Check(testkit.Rows("5 50"))
+	tk.MustExec("set @a = 15")
+	tk.MustQuery("execute s using @a").Check(testkit.Rows("15 150"))
+
+	// Out-of-range partition pruning with prepared plan cache disabled must cleanly return 0 rows.
+	tk.MustExec("set @@tidb_enable_prepared_plan_cache = OFF")
+	tk.MustExec("set @a = 999")
+	tk.MustQuery("execute s using @a").Check(testkit.Rows())
+	tk.MustExec("set @a = 5")
+	tk.MustQuery("execute s using @a").Check(testkit.Rows("5 50"))
+}
+
+func BenchmarkPartitionedKeyPointGetExecute(b *testing.B) {
+	store := testkit.CreateMockStore(b)
+	tk := testkit.NewTestKit(b, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table usertable (
+		YCSB_KEY varchar(64) not null primary key clustered,
+		FIELD0 varchar(100), FIELD1 varchar(100), FIELD2 varchar(100), FIELD3 varchar(100), FIELD4 varchar(100),
+		FIELD5 varchar(100), FIELD6 varchar(100), FIELD7 varchar(100), FIELD8 varchar(100), FIELD9 varchar(100)
+	) character set ascii collate ascii_bin partition by key(YCSB_KEY) partitions 64`)
+	val := strings.Repeat("a", 100)
+	const numKeys = 64
+	keys := make([]string, numKeys)
+	for i := range numKeys {
+		keys[i] = fmt.Sprintf("user%020d", i)
+		tk.MustExec("insert into usertable values (?,?,?,?,?,?,?,?,?,?,?)",
+			keys[i], val, val, val, val, val, val, val, val, val, val)
+	}
+	stmtID, _, _, err := tk.Session().PrepareStmt("select * from usertable where YCSB_KEY = ?")
+	require.NoError(b, err)
+	args := make([][]expression.Expression, numKeys)
+	for i := range numKeys {
+		args[i] = expression.Args2Expressions4Test(keys[i])
+	}
+	ctx := context.Background()
+	// Warm up plan cache and executor cache.
+	rs, err := tk.Session().ExecutePreparedStmt(ctx, stmtID, args[0])
+	require.NoError(b, err)
+	chk := rs.NewChunk(nil)
+	require.NoError(b, rs.Next(ctx, chk))
+	require.Equal(b, 1, chk.NumRows())
+	require.NoError(b, rs.Close())
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		rs, err := tk.Session().ExecutePreparedStmt(ctx, stmtID, args[i%numKeys])
+		if err != nil {
+			b.Fatal(err)
+		}
+		chk.Reset()
+		if err := rs.Next(ctx, chk); err != nil {
+			b.Fatal(err)
+		}
+		if err := rs.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

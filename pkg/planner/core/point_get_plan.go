@@ -786,6 +786,7 @@ func newPointGetPlan(ctx base.PlanContext, dbName string, schema *expression.Sch
 		DBName:       dbName,
 		TblInfo:      tbl,
 		LockWaitTime: ctx.GetSessionVars().LockWaitTimeout,
+		CachedMeta:   &physicalop.PointGetCachedMeta{},
 	}
 	p.SetSchema(schema)
 	p.SetOutputNames(names)

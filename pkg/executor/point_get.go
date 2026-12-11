@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"time"
+	"unsafe"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -222,7 +223,24 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 	e.partitionDefIdx = p.PartitionIdx
 	e.columns = p.Columns
 	e.MaskingExprs = p.MaskingExprs
-	e.buildVirtualColumnInfo()
+	var vmeta *physicalop.PointGetVirtualColMeta
+	if p.CachedMeta != nil {
+		vmeta = p.CachedMeta.VirtualColMeta.Load()
+	}
+	if vmeta != nil && vmeta.SchemaPtr == unsafe.Pointer(e.Schema()) && vmeta.ColsLen == len(e.columns) {
+		e.virtualColumnIndex = vmeta.Index
+		e.virtualColumnRetFieldTypes = vmeta.RetFieldTypes
+	} else {
+		e.buildVirtualColumnInfo()
+		if p.CachedMeta != nil {
+			p.CachedMeta.VirtualColMeta.Store(&physicalop.PointGetVirtualColMeta{
+				SchemaPtr:     unsafe.Pointer(e.Schema()),
+				ColsLen:       len(e.columns),
+				Index:         e.virtualColumnIndex,
+				RetFieldTypes: e.virtualColumnRetFieldTypes,
+			})
+		}
+	}
 
 	sessVars := e.Ctx().GetSessionVars()
 	if sessVars.IsReplicaReadClosestAdaptive() {
