@@ -142,7 +142,8 @@ func generateRepairIngestIndexSQLs(
 		// WHERE CONDITION
 		if len(info.IndexInfo.ConditionExprString) > 0 {
 			addSQL.WriteString(" WHERE ")
-			addSQL.WriteString(info.IndexInfo.ConditionExprString)
+			// addSQL is a format string for sqlescape.FormatSQL, so escape %.
+			addSQL.WriteString(strings.ReplaceAll(info.IndexInfo.ConditionExprString, "%", "%%"))
 		}
 		// USING BTREE/HASH/RTREE
 		indexTypeStr := info.IndexInfo.Tp.String()
