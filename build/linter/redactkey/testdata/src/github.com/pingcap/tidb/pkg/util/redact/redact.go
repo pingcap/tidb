@@ -20,8 +20,11 @@ type redactedStringer struct{ s fmt.Stringer }
 
 func (r redactedStringer) String() string { return "?" }
 
+// Key is a test stub for redact.Key.
 func Key(key []byte) string { return "?" }
 
+// String is a test stub for redact.String.
 func String(mode, input string) string { return "?" }
 
+// Stringer is a test stub for redact.Stringer.
 func Stringer(mode string, input fmt.Stringer) fmt.Stringer { return redactedStringer{input} }

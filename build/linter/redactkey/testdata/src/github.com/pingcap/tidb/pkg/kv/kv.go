@@ -14,6 +14,7 @@
 
 package kv
 
+// Key is a test stub for kv.Key.
 type Key []byte
 
 func (k Key) String() string { return string(k) }

@@ -76,12 +76,13 @@ func run(pass *analysis.Pass) (any, error) {
 }
 
 func zapFieldFuncName(info *types.Info, fun ast.Expr) string {
+	fun = ast.Unparen(fun)
 	// Unwrap generic instantiation (e.g., zap.Stringers[kv.Key]).
 	switch x := fun.(type) {
 	case *ast.IndexExpr:
-		fun = x.X
+		fun = ast.Unparen(x.X)
 	case *ast.IndexListExpr:
-		fun = x.X
+		fun = ast.Unparen(x.X)
 	}
 	sel, ok := fun.(*ast.SelectorExpr)
 	if !ok || sel.Sel == nil {
@@ -98,12 +99,13 @@ func zapFieldFuncName(info *types.Info, fun ast.Expr) string {
 	return obj.Name()
 }
 
-// isKVKeyType matches kv.Key, *kv.Key, []kv.Key, []*kv.Key.
+// isKVKeyType matches kv.Key, *kv.Key, []kv.Key, []*kv.Key (resolving type aliases).
 func isKVKeyType(t types.Type) bool {
 	if t == nil {
 		return false
 	}
 	for {
+		t = types.Unalias(t)
 		switch tt := t.(type) {
 		case *types.Pointer:
 			t = tt.Elem()
@@ -124,15 +126,17 @@ func isKVKeyType(t types.Type) bool {
 // to zap.String, such as k.String(), string(k), hex.EncodeToString(k), or
 // fmt.Sprintf(..., k). Calls wrapped in redact.Key / redact.String return false.
 func isUnredactedKVKeyStringExpr(info *types.Info, expr ast.Expr) bool {
+	expr = ast.Unparen(expr)
 	call, ok := expr.(*ast.CallExpr)
 	if !ok {
 		return false
 	}
+	callFun := ast.Unparen(call.Fun)
 	// string(k)
-	if ident, ok := call.Fun.(*ast.Ident); ok && ident.Name == "string" && len(call.Args) == 1 {
+	if ident, ok := callFun.(*ast.Ident); ok && ident.Name == "string" && len(call.Args) == 1 {
 		return isKVKeyType(info.TypeOf(call.Args[0]))
 	}
-	sel, ok := call.Fun.(*ast.SelectorExpr)
+	sel, ok := callFun.(*ast.SelectorExpr)
 	if !ok || sel.Sel == nil {
 		return false
 	}
