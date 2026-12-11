@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
+	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/dbterror/exeerrors"
 	"github.com/pingcap/tidb/pkg/util/mock"
@@ -572,6 +573,143 @@ func TestMaterializedViewPartitionDependencyConstraints(t *testing.T) {
 		}
 		require.NoError(t, checkTableMaterializedViewConstraints(maintenanceVars, shadowTable, "DROP TABLE"))
 		require.NoError(t, CheckIndexOperationMaterializedViewConstraints(maintenanceVars, shadowTable, "DROP INDEX", false))
+	})
+}
+
+func TestBuildTableInfoWithLikeIsolation(t *testing.T) {
+	t.Run("constraints filtered and cloned without mutating source", func(t *testing.T) {
+		src := &model.TableInfo{
+			Name: ast.NewCIStr("base"),
+			Constraints: []*model.ConstraintInfo{
+				{
+					ID:             2,
+					Name:           ast.NewCIStr("base_chk_2"),
+					Table:          ast.NewCIStr("base"),
+					ConstraintCols: []ast.CIStr{ast.NewCIStr("b")},
+					Enforced:       true,
+					ExprString:     "b > 0",
+					State:          model.StatePublic,
+				},
+				{
+					ID:             3,
+					Name:           ast.NewCIStr("base_chk_1"),
+					Table:          ast.NewCIStr("base"),
+					ConstraintCols: []ast.CIStr{ast.NewCIStr("a")},
+					Enforced:       false,
+					ExprString:     "a > 0",
+					State:          model.StatePublic,
+				},
+				{
+					ID:             4,
+					Name:           ast.NewCIStr("pending_chk"),
+					Table:          ast.NewCIStr("base"),
+					ConstraintCols: []ast.CIStr{ast.NewCIStr("c")},
+					Enforced:       true,
+					ExprString:     "c > 0",
+					State:          model.StateWriteOnly,
+				},
+			},
+			Lock: &model.TableLockInfo{
+				Tp:       ast.TableLockWrite,
+				Sessions: []model.SessionInfo{{ServerID: "s1", SessionID: 42}},
+				State:    model.TableLockStatePublic,
+			},
+			ExchangePartitionInfo: &model.ExchangePartitionInfo{
+				ExchangePartitionTableID: 100,
+				ExchangePartitionDefID:   200,
+			},
+		}
+
+		likeInfo, err := BuildTableInfoWithLike(
+			ast.Ident{Schema: ast.NewCIStr("other"), Name: ast.NewCIStr("base")},
+			src,
+			&ast.CreateTableStmt{},
+		)
+		require.NoError(t, err)
+
+		// Source constraints and runtime state must remain untouched.
+		require.Len(t, src.Constraints, 3)
+		require.Equal(t, "base_chk_2", src.Constraints[0].Name.O)
+		require.Equal(t, "base", src.Constraints[0].Table.O)
+		require.Equal(t, "base_chk_1", src.Constraints[1].Name.O)
+		require.Equal(t, "pending_chk", src.Constraints[2].Name.O)
+		require.NotNil(t, src.Lock)
+		require.NotNil(t, src.ExchangePartitionInfo)
+
+		// Target keeps only public constraints (including public NOT ENFORCED)
+		// with cloned structs, and clears source runtime instance state.
+		require.Len(t, likeInfo.Constraints, 2)
+		require.Equal(t, "base_chk_1", likeInfo.Constraints[0].Name.O)
+		require.Equal(t, "b > 0", likeInfo.Constraints[0].ExprString)
+		require.True(t, likeInfo.Constraints[0].Enforced)
+		require.Equal(t, "base_chk_2", likeInfo.Constraints[1].Name.O)
+		require.Equal(t, "a > 0", likeInfo.Constraints[1].ExprString)
+		require.False(t, likeInfo.Constraints[1].Enforced)
+		require.NotSame(t, src.Constraints[0], likeInfo.Constraints[0])
+		require.NotSame(t, src.Constraints[1], likeInfo.Constraints[1])
+		likeInfo.Constraints[0].ConstraintCols[0] = ast.NewCIStr("mutated")
+		require.Equal(t, "b", src.Constraints[0].ConstraintCols[0].O)
+		require.Nil(t, likeInfo.Lock)
+		require.Nil(t, likeInfo.ExchangePartitionInfo)
+	})
+
+	t.Run("list partition validation does not mutate source InValues", func(t *testing.T) {
+		col := &model.ColumnInfo{
+			ID:     1,
+			Name:   ast.NewCIStr("a"),
+			Offset: 0,
+			State:  model.StatePublic,
+		}
+		col.FieldType = *types.NewFieldType(mysql.TypeLong)
+		src := &model.TableInfo{
+			Name:    ast.NewCIStr("list_src"),
+			Columns: []*model.ColumnInfo{col},
+			Partition: &model.PartitionInfo{
+				Type:    ast.PartitionTypeList,
+				Expr:    "`a`",
+				Enable:  true,
+				Columns: nil,
+				Definitions: []model.PartitionDefinition{
+					{
+						ID:       1,
+						Name:     ast.NewCIStr("p0"),
+						InValues: [][]string{{"1 + 1"}, {"3"}},
+					},
+				},
+			},
+		}
+
+		likeInfo, err := BuildTableInfoWithLike(
+			ast.Ident{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("list_dst")},
+			src,
+			&ast.CreateTableStmt{},
+		)
+		require.NoError(t, err)
+		require.NoError(t, checkPartitionDefinitionConstraints(mock.NewContext().GetExprCtx(), likeInfo))
+		require.Equal(t, [][]string{{"2"}, {"3"}}, likeInfo.Partition.Definitions[0].InValues)
+		require.Equal(t, [][]string{{"1 + 1"}, {"3"}}, src.Partition.Definitions[0].InValues)
+	})
+
+	t.Run("range partition preserves nil InValues", func(t *testing.T) {
+		src := &model.TableInfo{
+			Name: ast.NewCIStr("range_src"),
+			Partition: &model.PartitionInfo{
+				Type:   ast.PartitionTypeRange,
+				Enable: true,
+				Definitions: []model.PartitionDefinition{
+					{ID: 1, Name: ast.NewCIStr("p0"), LessThan: []string{"10"}},
+				},
+			},
+		}
+		likeInfo, err := BuildTableInfoWithLike(
+			ast.Ident{Schema: ast.NewCIStr("test"), Name: ast.NewCIStr("range_dst")},
+			src,
+			&ast.CreateTableStmt{},
+		)
+		require.NoError(t, err)
+		require.Nil(t, likeInfo.Partition.Definitions[0].InValues)
+		likeInfo.Partition.Definitions[0].LessThan[0] = "20"
+		require.Equal(t, []string{"10"}, src.Partition.Definitions[0].LessThan)
 	})
 }
 
