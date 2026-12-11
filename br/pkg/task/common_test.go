@@ -12,6 +12,7 @@ import (
 	kvconfig "github.com/pingcap/tidb/br/pkg/config"
 	"github.com/pingcap/tidb/br/pkg/glue"
 	"github.com/pingcap/tidb/br/pkg/metautil"
+	restoresplit "github.com/pingcap/tidb/br/pkg/restore/split"
 	"github.com/pingcap/tidb/br/pkg/storage"
 	"github.com/pingcap/tidb/br/pkg/utils"
 	"github.com/pingcap/tidb/pkg/config"
@@ -19,6 +20,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	pmodel "github.com/pingcap/tidb/pkg/parser/model"
 	filter "github.com/pingcap/tidb/pkg/util/table-filter"
+	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 )
@@ -294,10 +296,40 @@ func TestUrlNoQuery(t *testing.T) {
 			expectedValue: "s3://some/what",
 		},
 		{
+			inputName:     "upstream-storage",
+			expectedName:  "upstream-storage",
+			inputValue:    "s3://upstream-bucket/prefix?access-key=test-access-key&secret-access-key=test-secret-key&session-token=test-session-token",
+			expectedValue: "s3://upstream-bucket/prefix",
+		},
+		{
+			inputName:     "downstream-storage",
+			expectedName:  "downstream-storage",
+			inputValue:    "s3://downstream-bucket/prefix?access-key=test-access-key&secret-access-key=test-secret-key&session-token=test-session-token",
+			expectedValue: "s3://downstream-bucket/prefix",
+		},
+		{
+			inputName:     "upstream-storage",
+			expectedName:  "upstream-storage",
+			inputValue:    "s3://invalid%bucket/prefix?secret-access-key=test-secret-key",
+			expectedValue: "<invalid URI>",
+		},
+		{
+			inputName:     "downstream-storage",
+			expectedName:  "downstream-storage",
+			inputValue:    "s3://invalid%bucket/prefix?secret-access-key=test-secret-key",
+			expectedValue: "<invalid URI>",
+		},
+		{
 			inputName:     FlagStreamFullBackupStorage,
 			expectedName:  "full-backup-storage",
 			inputValue:    "s3://bucket/prefix/?access-key=1&secret-key=2",
 			expectedValue: "s3://bucket/prefix/",
+		},
+		{
+			inputName:     FlagPiTRAddIndexSQLStorage,
+			expectedName:  "pitr-add-index-sql-storage",
+			inputValue:    "s3://bucket/pitr/add-index?access-key=1&secret-key=2",
+			expectedValue: "s3://bucket/pitr/add-index",
 		},
 		{
 			inputName:     flagFullBackupCipherKey,
@@ -407,6 +439,16 @@ func TestFilterRestoreFilesKeepsMaterializedObjects(t *testing.T) {
 			require.Equal(t, int64(12), baseTable.Info.MaterializedViewBase.MLogID)
 		})
 	}
+}
+
+func TestParseStreamRestoreFlagsPiTRAddIndexSQLStorage(t *testing.T) {
+	command := &cobra.Command{}
+	DefineStreamRestoreFlags(command)
+	require.NoError(t, command.Flags().Set(FlagPiTRAddIndexSQLStorage, "local:///tmp/pitr-add-index"))
+
+	cfg := RestoreConfig{}
+	require.NoError(t, cfg.ParseStreamRestoreFlags(command.Flags()))
+	require.Equal(t, "local:///tmp/pitr-add-index", cfg.PiTRAddIndexSQLStorage)
 }
 
 func TestTiDBConfigUnchanged(t *testing.T) {
@@ -622,14 +664,16 @@ func expectedDefaultRestoreConfig() RestoreConfig {
 			MergeSmallRegionKeyCount:  kvconfig.ConfigTerm[uint64]{Value: 0xea600},
 			WithSysTable:              true,
 			ResetSysUsers:             []string{"cloud_admin", "root"}},
-		NoSchema:            false,
-		LoadStats:           true,
-		PDConcurrency:       0x1,
-		StatsConcurrency:    0xc,
-		BatchFlushInterval:  16000000000,
-		DdlBatchSize:        0x80,
-		WithPlacementPolicy: "STRICT",
-		UseCheckpoint:       true,
+		NoSchema:              false,
+		LoadStats:             true,
+		PDConcurrency:         0x1,
+		StatsConcurrency:      0xc,
+		BatchFlushInterval:    16000000000,
+		DdlBatchSize:          0x80,
+		RegionScanConcurrency: 256,
+		SplitRegionIndexStep:  restoresplit.DefaultRegionIndexStep,
+		WithPlacementPolicy:   "STRICT",
+		UseCheckpoint:         true,
 	}
 }
 
