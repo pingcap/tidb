@@ -20,6 +20,16 @@
 
 use crate::Session;
 
+/// Whether a coprocessor request reads the table: its ranges carry the
+/// keyspace prefix under API V2 (the NextGen kernel), so the logical key is
+/// compared.
+fn reads_table(request: &tikv_client::proto::coprocessor::Request, prefix: &[u8]) -> bool {
+    let api_version = request.context.as_ref().map_or(Default::default(), |context| context.api_version());
+    request.ranges.iter().any(|range| {
+        tikv_client::request::decode_api_key(&range.start, api_version).is_ok_and(|(_, key)| key.starts_with(prefix))
+    })
+}
+
 fn kill_during_cop(signal: tidb_sqlkiller::KillSignal) -> Result<(), tidb_terror::MysqlError> {
     let mut session = Session::new();
     session.run("create table cop_rpc_timeout (v int)").unwrap();
@@ -39,7 +49,7 @@ fn kill_during_cop(signal: tidb_sqlkiller::KillSignal) -> Result<(), tidb_terror
         let ours = request
             .as_any()
             .downcast_ref::<tikv_client::proto::coprocessor::Request>()
-            .is_some_and(|request| request.ranges.iter().any(|range| range.start.starts_with(&prefix)));
+            .is_some_and(|request| reads_table(request, &prefix));
         if ours && !hook_sent.swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             killer.send_kill_signal(signal);
@@ -110,7 +120,7 @@ fn a_cop_rpc_that_outlives_the_deadline_answers_the_timeout() {
         let ours = request
             .as_any()
             .downcast_ref::<tikv_client::proto::coprocessor::Request>()
-            .is_some_and(|request| request.ranges.iter().any(|range| range.start.starts_with(&prefix)));
+            .is_some_and(|request| reads_table(request, &prefix));
         if ours {
             hook_slept.store(true, std::sync::atomic::Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_millis(300));

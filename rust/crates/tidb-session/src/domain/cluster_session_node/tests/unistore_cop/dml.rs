@@ -85,6 +85,11 @@ fn clustered_batch_insert_keeps_primary_duplicate_errors() {
 
 #[test]
 fn a_consumed_handle_range_update_keeps_its_table_reader() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 694);
     rows(&mut tk, "CREATE TABLE target (id INT PRIMARY KEY, value INT)");

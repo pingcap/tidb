@@ -53,6 +53,10 @@ fn assert_last_n_ddl_use_ingest(tk: &mut TestKit, n: usize) {
 /// Go `TestAddIndexIngestGeneratedColumns`, all three original table shapes.
 #[test]
 fn test_add_index_ingest_generated_columns() {
+    // Go `TestAddIndexIngestGeneratedColumns` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let guard = inject_mock_backend_ctx();
@@ -108,6 +112,10 @@ fn test_add_index_ingest_generated_columns() {
 /// Go `TestAddIndexIngestTimezone`.
 #[test]
 fn test_add_index_ingest_timezone() {
+    // Go `TestAddIndexIngestTimezone` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let guard = inject_mock_backend_ctx();
@@ -132,6 +140,10 @@ fn test_add_index_ingest_timezone() {
 /// Go `TestAddIndexIngestMultiSchemaChange`.
 #[test]
 fn test_add_index_ingest_multi_schema_change() {
+    // Go `TestAddIndexIngestMultiSchemaChange` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let guard = inject_mock_backend_ctx();
@@ -162,6 +174,10 @@ fn test_add_index_ingest_multi_schema_change() {
 /// Go `TestAddIndexIngestPanic`, both original operator failure sites.
 #[test]
 fn test_add_index_ingest_panic() {
+    // Go `TestAddIndexIngestPanic` skips on the NextGen kernel (`if kerneltype.IsNextGen() {`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let backend = inject_mock_backend_ctx();
@@ -193,6 +209,10 @@ fn test_add_index_ingest_panic() {
 /// Go `TestIngestPartitionRowCount`.
 #[test]
 fn test_ingest_partition_row_count() {
+    // Go `TestIngestPartitionRowCount` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let backend = inject_mock_backend_ctx();
@@ -257,6 +277,10 @@ fn lit_disk_root_count() -> usize {
 /// has an injection site, so that half is a plain ingest ADD INDEX.
 #[test]
 fn test_ingest_error() {
+    // Go `TestIngestError` skips on the NextGen kernel (`if kerneltype.IsNextGen() {`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     tk.must_exec("set global tidb_enable_dist_task = 0");
@@ -285,6 +309,10 @@ fn test_ingest_error() {
 /// Go `TestAddIndexIngestCancel`: cancelled while its backfill runs.
 #[test]
 fn test_add_index_ingest_cancel() {
+    // Go `TestAddIndexIngestCancel` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -328,6 +356,10 @@ fn test_add_index_ingest_cancel() {
 /// Go `TestAddIndexGetChunkCancel`: cancelled before the scan reads a chunk.
 #[test]
 fn test_add_index_get_chunk_cancel() {
+    // Go `TestAddIndexGetChunkCancel` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -398,6 +430,10 @@ fn test_add_index_cancel_on_none_state() {
 /// valid one, with `loadTableRanges` not retrying.
 #[test]
 fn test_add_index_validate_ranges_failed() {
+    // Go `TestAddIndexValidateRangesFailed` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -422,6 +458,10 @@ const MODIFY_COLUMN_CASES: [(&str, &str, &str); 3] =
 /// Go `TestModifyColumnWithMultipleIndex`.
 #[test]
 fn test_modify_column_with_multiple_index() {
+    // Go `TestModifyColumnWithMultipleIndex` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -452,6 +492,10 @@ fn test_modify_column_with_multiple_index() {
 /// Go `TestModifyColumnWithIndexWithDefaultValue`.
 #[test]
 fn test_modify_column_with_index_with_default_value() {
+    // Go `TestModifyColumnWithIndexWithDefaultValue` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -481,6 +525,10 @@ fn test_modify_column_with_index_with_default_value() {
 /// INDEX backfill and the merged indexes stay consistent.
 #[test]
 fn test_multi_schema_add_index_merge() {
+    // Go `TestMultiSchemaAddIndexMerge` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     struct ResetHook;
     impl Drop for ResetHook {
         fn drop(&mut self) {
@@ -521,6 +569,10 @@ fn test_multi_schema_add_index_merge() {
 /// `AdvertiseAddress:Port:TempDir`.
 #[test]
 fn test_checkpoint_instance_addr_validation() {
+    // Go `TestCheckpointInstanceAddrValidation` skips on the NextGen kernel (`if kerneltype.IsNextGen() {`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -559,6 +611,10 @@ fn test_checkpoint_instance_addr_validation() {
 /// INDEX is in its none state refuses the collation change on an indexed column.
 #[test]
 fn test_index_change_with_modify_column() {
+    // Go `TestIndexChangeWithModifyColumn` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -604,6 +660,10 @@ fn test_index_change_with_modify_column() {
 /// a global unique index is added stay consistent with the table.
 #[test]
 fn test_add_global_index_in_ingest_with_update() {
+    // Go `TestAddGlobalIndexInIngestWithUpdate` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -636,6 +696,10 @@ fn test_add_global_index_in_ingest_with_update() {
 /// the checkpointed partition, writing each row once.
 #[test]
 fn test_add_index_ingest_partition_checkpoint() {
+    // Go `TestAddIndexIngestPartitionCheckpoint` skips on the NextGen kernel (`if kerneltype.IsNextGen() {`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -678,6 +742,10 @@ fn test_add_index_ingest_partition_checkpoint() {
 /// after the backfill must not rerun the whole backfill.
 #[test]
 fn test_add_index_ingest_job_write_conflict() {
+    // Go `TestAddIndexIngestJobWriteConflict` skips on the NextGen kernel (`if kerneltype.IsNextGen() {`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -720,6 +788,11 @@ fn test_add_index_ingest_job_write_conflict() {
 /// `mysql.tidb_ddl_reorg` names a real partition.
 #[test]
 fn test_checkpoint_physical_id_validation() {
+    // Go `TestCheckpointPhysicalIDValidation` skips on the NextGen kernel ("add-index always runs on DXF
+    // with ingest mode in nextgen").
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -774,6 +847,10 @@ fn test_checkpoint_physical_id_validation() {
 /// ingested land in normal and global indexes alike.
 #[test]
 fn test_add_global_index_in_ingest() {
+    // Go `TestAddGlobalIndexInIngest` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -815,6 +892,10 @@ fn test_add_global_index_in_ingest() {
 /// unique index backfills fails it with Go's 1062 text.
 #[test]
 fn test_add_index_duplicate_message() {
+    // Go `TestAddIndexDuplicateMessage` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -846,6 +927,10 @@ fn test_add_index_duplicate_message() {
 /// Go `TestAddIndexIngestClientError`.
 #[test]
 fn test_add_index_ingest_client_error() {
+    // Go `TestAddIndexIngestClientError` skips on the NextGen kernel (`skipMockIngestOnNextGen(t)`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -858,6 +943,10 @@ fn test_add_index_ingest_client_error() {
 /// empty or not, is what `mysql.tidb_ddl_reorg` records.
 #[test]
 fn test_add_index_with_empty_partitions() {
+    // Go `TestAddIndexWithEmptyPartitions` skips on the NextGen kernel (`if kerneltype.IsNextGen() {`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
@@ -921,6 +1010,10 @@ fn test_add_index_with_empty_partitions() {
 /// transaction of a pooled internal session, listed by the session manager.
 #[test]
 fn test_add_index_set_internal_sessions() {
+    // Go `TestAddIndexSetInternalSessions` skips on the NextGen kernel (`if kerneltype.IsNextGen() {`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     use tidb_executor::show::exec::ShowExec as _;
     let _serial = serial();
     let mut tk = TestKit::new();
@@ -959,6 +1052,11 @@ fn test_add_index_set_internal_sessions() {
 /// `TestAddIndexInvalidDistTaskVariableSetting` checks on TiKV.
 #[test]
 fn test_dist_task_without_fast_reorg_is_refused() {
+    // Sets `tidb_ddl_enable_fast_reorg` / `tidb_enable_dist_task`, which Go's
+    // NextGen kernel refuses (add-index always runs on DXF with ingest there).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let _serial = serial();
     let mut tk = TestKit::new();
     tk.must_exec("set global tidb_ddl_enable_fast_reorg = off;");

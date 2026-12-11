@@ -330,6 +330,11 @@ fn fast_point_get_replaces_selection_and_projection_like_go() {
 
 #[test]
 fn fast_point_writes_remove_only_the_consumed_selection_like_go() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut tk = session(&stack, 794);
     exec_all(&mut tk, &["CREATE TABLE fast_write (id INT PRIMARY KEY, c CHAR(8) NOT NULL)", "INSERT INTO fast_write VALUES (1, 'one')"]);

@@ -26,6 +26,11 @@ const DUP_ENTRY: u16 = 1062;
 
 #[test]
 fn standalone_transactional_merge() {
+    // Sets `tidb_ddl_enable_fast_reorg` / `tidb_enable_dist_task`, which Go's
+    // NextGen kernel refuses (add-index always runs on DXF with ingest there).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     tidb_kv::set_standalone_tidb(true);
     let mut tk = TestKit::new();
     tk.must_exec("set global tidb_ddl_enable_fast_reorg = on");

@@ -560,8 +560,11 @@ impl SnapshotRuntimeStats {
     }
 }
 
+/// The read-SLI interceptor: stateless, so one handle serves every chain.
 pub(crate) fn snapshot_read_sli_interceptor() -> Arc<dyn RpcInterceptor> {
-    Arc::new(SnapshotReadSliInterceptor)
+    static INTERCEPTOR: std::sync::LazyLock<Arc<dyn RpcInterceptor>> =
+        std::sync::LazyLock::new(|| Arc::new(SnapshotReadSliInterceptor));
+    Arc::clone(&INTERCEPTOR)
 }
 
 struct SnapshotReadSliInterceptor;

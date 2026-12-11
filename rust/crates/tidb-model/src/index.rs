@@ -81,7 +81,10 @@ pub const GLOBAL_INDEX_VERSION_V1: u8 = 1;
 /// Go `GlobalIndexVersionV2`.
 pub const GLOBAL_INDEX_VERSION_V2: u8 = 2;
 
-static GLOBAL_INDEX_V1_SUPPORTED: AtomicBool = AtomicBool::new(false);
+/// Go `globalIndexV1Supported`. Go's `init` sets it on the NextGen kernel,
+/// which has no older TiDB to stay compatible with; classic TiDB detects it
+/// when DDL starts.
+static GLOBAL_INDEX_V1_SUPPORTED: AtomicBool = AtomicBool::new(tidb_config_kerneltype::is_next_gen());
 
 /// Go `SetGlobalIndexV1Supported`.
 pub fn set_global_index_v_1_supported(supported: bool) {

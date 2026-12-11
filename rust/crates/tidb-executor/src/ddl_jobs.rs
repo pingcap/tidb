@@ -140,7 +140,10 @@ pub fn ddl_job_rows(job: &Job, in_show_stmt: bool, catalog: &SessionExtendedInfo
         job.real_start_ts,
         job.state,
     )];
-    let mut last_values = Vec::new();
+    // Go master 2ecc7c3422 appends the job's own comments before its
+    // sub-jobs' rows, so every row carries its own (the July branch wrote
+    // them one row down).
+    let mut last_values = vec![last_column(show_comments_from_job(job))];
     if job.type_ == ActionType::ACTION_MULTI_SCHEMA_CHANGE {
         let (use_dxf, use_cloud) = job.reorg_meta.as_ref().map_or((false, false), |meta| {
             let meta = meta.read();
@@ -164,7 +167,6 @@ pub fn ddl_job_rows(job: &Job, in_show_stmt: bool, catalog: &SessionExtendedInfo
             }
         }
     }
-    last_values.push(last_column(show_comments_from_job(job)));
     for (row, last) in rows.iter_mut().zip(last_values) {
         row.push(last);
     }

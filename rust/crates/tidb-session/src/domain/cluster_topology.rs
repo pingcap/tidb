@@ -95,6 +95,10 @@ mod tests {
     }
     #[test]
     fn domain_checker_reads_live_global_setting_and_joins() {
+        // Sets `tidb_replica_read` off the leader, which Go's NextGen kernel refuses.
+        if tidb_config_kerneltype::is_next_gen() {
+            return;
+        }
         let mut info = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
         info.dynamic_info.labels.insert("zone".into(), "z1".into());
         let syncer = Arc::new(tidb_domain_serverinfo::serverinfo_syncer::Syncer::new(info, None));

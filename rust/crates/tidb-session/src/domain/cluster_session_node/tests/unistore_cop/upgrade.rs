@@ -69,6 +69,11 @@ fn show_create_table(session: &mut Session, table: &str) -> String {
 
 #[test]
 fn upgrade_from_version_zero_runs_every_upgrade_function_like_go() {
+    // Go skips upgrades below version 250 on NextGen: "the schema version of
+    // the first next-gen kernel release is 250" (bootstraptest2).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut se = stack.factory.open_session(session_context(91)).expect("session opens");
     rows(&mut se, "USE mysql");
@@ -300,6 +305,11 @@ fn internal_domains_act_for_their_store_keyspace() {
 
 #[test]
 fn upgrade_to_ver242_writes_the_cluster_id_like_go() {
+    // Go skips upgrades below version 250 on NextGen: "the schema version of
+    // the first next-gen kernel release is 250" (bootstraptest2).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut se = stack.factory.open_session(session_context(97)).expect("session opens");
     let cluster_id = stack.opener.cluster_id().to_string();

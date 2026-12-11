@@ -25,6 +25,10 @@ use std::time::{Duration, Instant};
 /// row count (the progress updater, every `updateProgressIntervalInMs`).
 #[test]
 fn test_add_index_row_count_update() {
+    // Go `TestAddIndexRowCountUpdate` skips on the NextGen kernel (`if kerneltype.IsNextGen() {`).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table t (c1 int primary key, c2 int)");

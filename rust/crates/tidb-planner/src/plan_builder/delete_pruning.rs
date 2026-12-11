@@ -121,6 +121,51 @@ fn has_non_public_column(table: &tidb_infoschema::table_source::SourceTable) -> 
         .is_some_and(|stored| stored.deletable_columns().len() != table.columns.len())
 }
 
+/// Go `buildDataSource` reads a DELETE's `DeletableCols()` -- every column
+/// -- and `pruneAndBuildColPositionInfoForDelete` then leaves only the
+/// handle's and the indexes' columns, unless the table declines pruning (a
+/// foreign key in the statement, a partitioned table, an MV log, a partial
+/// index). Whether a column a running DDL has not published survives that
+/// read, which this read (the public columns only) cannot show; Go
+/// `isPointGetConvertableSchema` refuses a point read over such a column.
+pub(crate) fn delete_read_keeps_non_public_column(
+    table: &tidb_infoschema::table_source::SourceTable,
+    has_fk: bool,
+) -> bool {
+    let Some(info) = table.table_info.as_ref() else {
+        return false;
+    };
+    let info = info.read();
+    let non_public: Vec<usize> = info
+        .columns
+        .iter_deref()
+        .enumerate()
+        .filter(|(_, column)| column.read().state != tidb_model::SchemaState::PUBLIC)
+        .map(|(offset, _)| offset)
+        .collect();
+    if non_public.is_empty() {
+        return false;
+    }
+    if has_fk
+        || table.is_partitioned()
+        || table.has_mlog()
+        || info.indices.iter_deref().any(|index| !index.read().condition_expr_string.is_empty())
+    {
+        return true;
+    }
+    let handle = info
+        .pk_is_handle
+        .then(|| info.get_pk_col_info())
+        .flatten()
+        .map(|column| column.read().offset as usize);
+    non_public.into_iter().any(|offset| {
+        Some(offset) == handle
+            || info.indices.iter_deref().any(|index| {
+                index.read().columns.iter_deref().any(|column| column.read().offset as usize == offset)
+            })
+    })
+}
+
 /// One table a multi-table DELETE removes rows from, as the statement named
 /// it: the schema and name of the base table, and the name (alias, else
 /// table name) its columns carry in the read, in lower case.

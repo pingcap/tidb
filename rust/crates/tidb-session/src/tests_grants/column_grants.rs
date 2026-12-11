@@ -84,9 +84,14 @@ fn column_grants_merge_into_one_line_in_row_order() {
     session
         .run("GRANT SELECT (c) ON test.t TO 'u2'@'%'")
         .unwrap();
+    // Go master's NextGen kernel reads the rows in key order: `SELECT(a, b, c)`.
     assert_eq!(
         row_text(session.run("SHOW GRANTS FOR 'u2'@'%'"))[1],
-        vec!["GRANT SELECT(b, a, c) ON `test`.`t` TO `u2`@`%`".to_owned()]
+        vec![if tidb_config_kerneltype::is_next_gen() {
+            "GRANT SELECT(a, b, c) ON `test`.`t` TO `u2`@`%`".to_owned()
+        } else {
+            "GRANT SELECT(b, a, c) ON `test`.`t` TO `u2`@`%`".to_owned()
+        }]
     );
 
     // Revoking ONE column drops just that column's row; the rest keep

@@ -2648,6 +2648,11 @@ fn full_scan_of_a_bit_hash_table_skips_the_unreachable_partition() {
 /// this branch (`TestZZ` probes `US9`, `US16`, `US17`).
 #[test]
 fn plan_ids_and_dirty_partition_shapes_match_go() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1120)).unwrap();
     session.node_conn().execute_write("USE test").unwrap();

@@ -510,6 +510,10 @@ fn cluster_metadata_composes_retrievers_and_retains_warnings_on_failure() {
 
 #[test]
 fn closest_adaptive_balances_zones_and_updates_existing_sessions() {
+    // Sets `tidb_replica_read` off the leader, which Go's NextGen kernel refuses.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     use tidb_domain::cluster_topology::ClusterTopology;
     use tidb_kv::ReplicaReadType;
     let fake = Arc::new(FakeEtcd::default());

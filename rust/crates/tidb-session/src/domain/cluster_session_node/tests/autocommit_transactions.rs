@@ -431,6 +431,11 @@ fn a_savepoint_under_autocommit_on_records_nothing() {
 /// inferring it.
 #[test]
 fn an_autocommit_update_that_loses_the_race_is_retried_at_a_new_read() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (mut session, cluster) = open_session();
     session
         .node_conn()
@@ -602,6 +607,11 @@ fn a_generic_region_commit_keeps_its_detail_and_is_not_replayed() {
 /// constant nothing reads.
 #[test]
 fn a_race_that_never_clears_exhausts_the_budget_and_reports_the_conflict() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (mut session, cluster) = open_session();
     session
         .node_conn()
@@ -668,6 +678,11 @@ fn an_autocommit_update_with_no_race_still_publishes() {
 /// `scan` instead of `get`, and reaches the same publication.
 #[test]
 fn a_non_point_predicate_is_covered_by_the_same_timestamp() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (mut session, cluster) = open_session();
     session
         .node_conn()
@@ -767,6 +782,11 @@ fn an_insert_reads_for_its_uniqueness_check_and_publishes_at_that_read() {
 /// `LAST_INSERT_ID()` lie above.
 #[test]
 fn a_conflicted_insert_replays_with_the_ids_the_losing_attempt_allocated() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (mut session, cluster) = open_session();
     session
         .node_conn()

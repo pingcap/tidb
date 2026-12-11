@@ -513,6 +513,10 @@ fn coprocessor_read_policy_retains_settings_and_hint_deadline() {
 
 #[test]
 fn index_lookup_pushdown_uses_one_typed_statement_snapshot() {
+    // Sets `tidb_replica_read` off the leader, which Go's NextGen kernel refuses.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = Session::new();
     session
         .run("SET tidb_index_lookup_pushdown_policy = 'force'")

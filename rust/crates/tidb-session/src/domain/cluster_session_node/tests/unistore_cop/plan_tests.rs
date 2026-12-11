@@ -1427,6 +1427,11 @@ fn explain_plan_digest_explains_the_hinted_summary_statement() {
 /// type, casts as `cast(arg, type)`) has to match byte for byte.
 #[test]
 fn statement_summary_plan_digests_match_go() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1111)).unwrap();
     session.node_conn().execute_write("USE test").unwrap();

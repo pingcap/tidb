@@ -372,8 +372,13 @@ fn pkg_meta_model_job_runtime_representation() {
 
 #[test]
 fn pkg_meta_model_process_hooks() {
-    assert!(!tidb_model::index::get_global_index_v_1_supported());
-    assert_eq!(tidb_model::get_job_ver_in_use(), tidb_model::JobVersion::V1);
+    // Go's `init`s: NextGen starts at job version 2 with global index V1.
+    let next_gen = tidb_config_kerneltype::is_next_gen();
+    assert_eq!(tidb_model::index::get_global_index_v_1_supported(), next_gen);
+    assert_eq!(
+        tidb_model::get_job_ver_in_use(),
+        if next_gen { tidb_model::JobVersion::V2 } else { tidb_model::JobVersion::V1 }
+    );
     assert_eq!(
         tidb_model::table::TTLInfo::default()
             .get_job_interval()

@@ -193,37 +193,7 @@ impl<S: PdClient> TikvSnapshot<S> {
             )
         };
         self.calls.set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
-        let snapshot = self.union.inner().get_snapshot();
-        if let Some(context) = context {
-            if let Some(caller) = &context.caller_context {
-                snapshot.set_caller_context(caller.clone());
-            }
-            if let Some(ru_details) = &context.ru_details {
-                snapshot.set_ru_details(Arc::clone(ru_details));
-            }
-            if let Some(exec_details) = &context.exec_details {
-                snapshot.set_exec_details(Arc::clone(exec_details));
-            }
-            if let Some(tagger) = &context.resource_group_tagger {
-                let tagger = Arc::clone(tagger);
-                snapshot.set_resource_group_tagger(Some(Arc::new(
-                    move |request: &mut dyn tikv_client::tikv::Request| {
-                        tagger().build(Some(&mut tidb_kv::ClientRequest(request)));
-                    },
-                )));
-            }
-            if let Some(source_type) = &context.request_source_type {
-                snapshot.set_request_source_type(source_type.clone());
-            }
-            if let Some(name) = &context.resource_group_name {
-                snapshot.set_resource_group_name(name.clone());
-            }
-        }
-        snapshot.set_enable_async_batch_get(
-            tidb_config::config_tree::config::get_global_config()
-                .performance
-                .enable_async_batch_get,
-        );
+        apply_statement_values(self.union.inner().get_snapshot(), context.as_ref());
     }
 
     /// Go `tikvSnapshot.Get`: one key at this snapshot's timestamp.
@@ -290,5 +260,474 @@ impl<S: PdClient> TikvSnapshot<S> {
             .into_iter()
             .map(|pair| (Vec::from(pair.0), pair.1))
             .collect())
+    }
+}
+
+/// The statement values a read installs on the client snapshot before it is
+/// sent (Go `SetOption` of the statement's `RUDetails`, `ExecDetails`,
+/// tagger and ctx on the `KVSnapshot`), and the process's async BatchGet
+/// setting.
+fn apply_statement_values<S: PdClient>(
+    snapshot: &tikv_client::KvSnapshot<S>,
+    context: Option<&tidb_kv::StatementKvContext>,
+) {
+    if let Some(context) = context {
+        if let Some(caller) = &context.caller_context {
+            snapshot.set_caller_context(caller.clone());
+        }
+        if let Some(ru_details) = &context.ru_details {
+            snapshot.set_ru_details(Arc::clone(ru_details));
+        }
+        if let Some(exec_details) = &context.exec_details {
+            snapshot.set_exec_details(Arc::clone(exec_details));
+        }
+        if let Some(tagger) = &context.resource_group_tagger {
+            let tagger = Arc::clone(tagger);
+            snapshot.set_resource_group_tagger(Some(Arc::new(
+                move |request: &mut dyn tikv_client::tikv::Request| {
+                    tagger().build(Some(&mut tidb_kv::ClientRequest(request)));
+                },
+            )));
+        }
+        if let Some(source_type) = &context.request_source_type {
+            snapshot.set_request_source_type(source_type.clone());
+        }
+        if let Some(name) = &context.resource_group_name {
+            snapshot.set_resource_group_name(name.clone());
+        }
+    }
+    snapshot.set_enable_async_batch_get(
+        tidb_config::config_tree::config::get_global_config()
+            .performance
+            .enable_async_batch_get,
+    );
+}
+
+/// Go `GetSnapshotWithTS` for a reader outside any transaction (the
+/// autocommit point get at `u64::MAX`): the store's snapshot at one
+/// timestamp, with the statement's settings, read without opening and
+/// rolling back a transaction around it.
+///
+/// It is configured exactly as a read-only transaction's snapshot at that
+/// timestamp would be ([`TikvTxn::new_opened`], then
+/// [`TikvTxn::set_snapshot_read_options`] and the resource group), and its
+/// reads are [`TikvSnapshot::get`]'s: the same call binding, statement
+/// values, span, client read and error mapping. Region recovery, lock
+/// resolution, the txn safe point check and the call deadline stay the
+/// client snapshot's.
+pub(crate) struct StoreSnapshot<S: PdClient> {
+    snapshot: tikv_client::SyncKvSnapshot<S>,
+    /// Go's `ctx` for the snapshot's RPCs.
+    calls: CallSlot,
+    /// The statistics its RPCs collect into: the point reader's own when it
+    /// supplied them, else the snapshot's own.
+    stats: Arc<tikv_client::SnapshotRuntimeStats>,
+    /// The statement's RPC interceptor (Go `kv.RPCInterceptor`).
+    rpc_interceptor: Option<tidb_kv::RpcInterceptorOption>,
+    /// The session's statement values, read when a read is made.
+    kv_context: Option<tidb_kv::StatementKvContextCell>,
+    read_ts: u64,
+}
+
+impl<S: PdClient> StoreSnapshot<S> {
+    /// The store's snapshot at `read_ts` with `options`; `resource_group_name`
+    /// is the opener's group, set after the options as
+    /// `TxnResourceGroup::set_resource_group_name` sets it on a transaction
+    /// (which drops the statement's RPC interceptor, as it does there).
+    pub(crate) fn open(
+        store: &tidb_kv::driver::tikv_store::TikvStore<S>,
+        read_ts: u64,
+        options: &tidb_kv::SnapshotReadOptions,
+        resource_group_name: Option<&str>,
+    ) -> Self {
+        // `new_opened(.., read_only: true, ..)` begins an optimistic read-only
+        // transaction; this is its snapshot.
+        let snapshot = store.store().read_only_kv_snapshot(
+            <tikv_client::Timestamp as tikv_client::TimestampExt>::from_version(read_ts),
+        );
+        let calls = CallSlot::default();
+        // `begin_on`: the transaction's interceptor chain is the call slot's.
+        snapshot.add_rpc_interceptor(calls.interceptor());
+        // `from_kv_txn` collects into the snapshot's own statistics;
+        // `set_snapshot_read_options` installs the point reader's instead.
+        let stats = options.runtime_stats.as_ref().map_or_else(
+            || Arc::new(tikv_client::SnapshotRuntimeStats::default()),
+            |stats| Arc::clone(&stats.0),
+        );
+        snapshot.set_snapshot_runtime_stats(Some(Arc::clone(&stats)));
+        TikvTxn::<S>::apply_snapshot_read_options(&snapshot, options);
+        let mut rpc_interceptor = Some(options.rpc_interceptor.clone());
+        if let Some(name) = resource_group_name {
+            snapshot.set_resource_group_name(name);
+            rpc_interceptor = None;
+        }
+        Self {
+            snapshot: tikv_client::SyncKvSnapshot::new(
+                Arc::new(snapshot),
+                Arc::clone(store.runtime()),
+            ),
+            calls,
+            stats,
+            rpc_interceptor,
+            kv_context: options.kv_context.clone(),
+            read_ts,
+        }
+    }
+
+    /// Go `tikvSnapshot.Get`: one key at the snapshot's timestamp, as
+    /// [`TikvSnapshot::get`] reads it.
+    pub(crate) fn get(
+        &self,
+        key: &[u8],
+        call: &tidb_gocontext::Context,
+    ) -> Result<SnapshotGetResult, tidb_kv::Error> {
+        let interceptor = self.rpc_interceptor.clone().unwrap_or_default();
+        self.calls
+            .set(&tidb_kv::rpc::with_rpc_interceptor(call, interceptor));
+        let context = self.kv_context.as_ref().map(|cell| cell.get());
+        apply_statement_values(self.snapshot.inner(), context.as_ref());
+        let before = self.stats.rpc_count(tikv_client::SnapshotRpcCommand::Get);
+        let span = tidb_tracing::current_span();
+        let value = self
+            .snapshot
+            .block_on(move |snapshot| {
+                tidb_kv::rpc::trace::with_span_ctx(span, snapshot.get(key.to_vec()))
+            })
+            .map_err(TikvTxn::<S>::client_read_error)?;
+        Ok(SnapshotGetResult {
+            start_ts: self.read_ts,
+            value,
+            rpc_count: self
+                .stats
+                .rpc_count(tikv_client::SnapshotRpcCommand::Get)
+                .saturating_sub(before),
+        })
+    }
+}
+
+#[cfg(test)]
+mod store_snapshot_tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use tidb_kv::driver::tikv_store::TikvStore;
+    use tikv_client::mock::mocktikv::{self, MockPdClient};
+    use tikv_client::proto::kvrpcpb;
+
+    /// A store over an in-process mock TiKV holding `k` = `v1`, and the
+    /// mock's engine.
+    fn store() -> (TikvStore<MockPdClient>, tikv_client::testutils::MockCluster) {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("current-thread runtime builds"),
+        );
+        let (_client, cluster, pd) =
+            tikv_client::testutils::new_mock_tikv("", None).expect("in-memory mock TiKV opens");
+        tikv_client::testutils::bootstrap_with_single_store(&cluster);
+        let store = runtime
+            .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
+                Arc::new(pd),
+                Arc::new(tikv_client::tikv::MockSafePointKv::new()),
+                tikv_client::Config::default(),
+            ))
+            .expect("a store over the mock PD");
+        runtime
+            .block_on(async {
+                let mut writer = store.begin_optimistic().await?;
+                writer.put(b"k".to_vec(), b"v1".to_vec()).await?;
+                writer.commit().await.map(|_| ())
+            })
+            .expect("seed k");
+        (TikvStore::new(runtime, store), cluster)
+    }
+
+    fn call() -> tidb_gocontext::Context {
+        tidb_gocontext::Context::with_timeout(
+            &tidb_gocontext::Context::background(),
+            std::time::Duration::from_secs(5),
+        )
+        .0
+    }
+
+    /// The statement settings of a point get: its interceptor records each
+    /// Get it sees; its statement values name a resource group and request
+    /// source.
+    fn options(seen: &Arc<Mutex<Vec<kvrpcpb::GetRequest>>>) -> tidb_kv::SnapshotReadOptions {
+        let seen = Arc::clone(seen);
+        options_with(tikv_client::new_rpc_interceptor(
+            "record-gets",
+            move |_, request, next| {
+                if let Some(get) = request.as_any().downcast_ref::<kvrpcpb::GetRequest>() {
+                    seen.lock().unwrap().push(get.clone());
+                }
+                next()
+            },
+        ))
+    }
+
+    /// [`options`] whose interceptor records every request it sees, lock
+    /// resolution's included: its label, and for a Get the number of locks
+    /// it tells TiKV are resolved (`Context.resolved_locks`).
+    fn request_options(requests: &Arc<Mutex<Vec<String>>>) -> tidb_kv::SnapshotReadOptions {
+        let requests = Arc::clone(requests);
+        options_with(tikv_client::new_rpc_interceptor(
+            "record-requests",
+            move |_, request, next| {
+                let resolved = request
+                    .as_any()
+                    .downcast_ref::<kvrpcpb::GetRequest>()
+                    .map(|get| get.context.clone().unwrap_or_default().resolved_locks.len());
+                requests.lock().unwrap().push(match resolved {
+                    Some(resolved) => format!("{} resolved={resolved}", request.label()),
+                    None => request.label().to_owned(),
+                });
+                next()
+            },
+        ))
+    }
+
+    fn options_with(
+        interceptor: tikv_client::RpcInterceptorHandle,
+    ) -> tidb_kv::SnapshotReadOptions {
+        let kv_context = tidb_kv::StatementKvContextCell::default();
+        kv_context.publish(tidb_kv::StatementKvContext {
+            request_source_type: Some("leader".to_owned()),
+            resource_group_name: Some("rg_stmt".to_owned()),
+            ru_details: Some(Arc::new(tikv_client::RuDetails::default())),
+            ..Default::default()
+        });
+        tidb_kv::SnapshotReadOptions {
+            rpc_interceptor: tidb_kv::RpcInterceptorOption::new(interceptor),
+            read_timeout_ms: 7,
+            kv_context: Some(kv_context),
+            runtime_stats: Some(tidb_kv::SnapshotRuntimeStatsHandle(Arc::default())),
+            ..Default::default()
+        }
+    }
+
+    /// The read the max-TS point get made before: a read-only transaction
+    /// at `read_ts` (`max_ts_snapshot`), one snapshot Get, the rollback.
+    fn read_through_a_transaction(
+        store: &TikvStore<MockPdClient>,
+        read_ts: u64,
+        key: &[u8],
+        options: &tidb_kv::SnapshotReadOptions,
+        resource_group_name: Option<&str>,
+    ) -> Result<SnapshotGetResult, tidb_kv::Error> {
+        let mut txn = TikvTxn::new_opened(store, read_ts, true, 0)?;
+        txn.set_snapshot_read_options(options);
+        if let Some(name) = resource_group_name {
+            tidb_kv::new_txn::TxnResourceGroup::set_resource_group_name(&mut txn, name);
+        }
+        let result = txn.snapshot_get(key, &call());
+        txn.rollback()?;
+        result
+    }
+
+    /// The wire request with what differs between two sends of one Get
+    /// (none of it the reader's setting) cleared.
+    fn comparable(mut request: kvrpcpb::GetRequest) -> kvrpcpb::GetRequest {
+        if let Some(context) = request.context.as_mut() {
+            context.max_execution_duration_ms = 0;
+        }
+        request
+    }
+
+    /// Go `GetSnapshotWithTS` for the autocommit point get: the store
+    /// snapshot sends the Get the read-only transaction sent -- the same
+    /// context, timestamp and key through the same interceptors -- and
+    /// answers the same value, RPC count and statistics.
+    #[test]
+    fn a_store_snapshot_reads_as_a_read_only_transaction_does() {
+        let (store, _cluster) = store();
+        let current = store.current_timestamp().unwrap();
+        for read_ts in [u64::MAX, current] {
+            for key in [&b"k"[..], b"missing"] {
+                let via_txn = Arc::new(Mutex::new(Vec::new()));
+                let txn_options = options(&via_txn);
+                let old =
+                    read_through_a_transaction(&store, read_ts, key, &txn_options, None).unwrap();
+                let direct = Arc::new(Mutex::new(Vec::new()));
+                let direct_options = options(&direct);
+                let new = StoreSnapshot::open(&store, read_ts, &direct_options, None)
+                    .get(key, &call())
+                    .unwrap();
+                assert_eq!(new, old);
+                assert_eq!(new.rpc_count, 1);
+                let via_txn = via_txn
+                    .lock()
+                    .unwrap()
+                    .drain(..)
+                    .map(comparable)
+                    .collect::<Vec<_>>();
+                let direct = direct
+                    .lock()
+                    .unwrap()
+                    .drain(..)
+                    .map(comparable)
+                    .collect::<Vec<_>>();
+                assert_eq!(direct.len(), 1);
+                assert_eq!(direct, via_txn);
+                let context = direct[0].context.clone().unwrap_or_default();
+                assert_eq!(
+                    context
+                        .resource_control_context
+                        .unwrap_or_default()
+                        .resource_group_name,
+                    "rg_stmt"
+                );
+                assert_eq!(direct[0].version, read_ts);
+                let stats = |options: &tidb_kv::SnapshotReadOptions| {
+                    options
+                        .runtime_stats
+                        .as_ref()
+                        .unwrap()
+                        .0
+                        .rpc_count(tikv_client::SnapshotRpcCommand::Get)
+                };
+                assert_eq!(stats(&direct_options), 1);
+                assert_eq!(stats(&txn_options), 1);
+            }
+        }
+    }
+
+    /// The opener's resource group replaces the statement's interceptor, on
+    /// the store snapshot as on the transaction it replaces.
+    #[test]
+    fn the_openers_resource_group_drops_the_statement_interceptor_as_before() {
+        let (store, _cluster) = store();
+        let via_txn = Arc::new(Mutex::new(Vec::new()));
+        let old = read_through_a_transaction(
+            &store,
+            u64::MAX,
+            b"k",
+            &options(&via_txn),
+            Some("rg_opener"),
+        )
+        .unwrap();
+        let direct = Arc::new(Mutex::new(Vec::new()));
+        let new = StoreSnapshot::open(&store, u64::MAX, &options(&direct), Some("rg_opener"))
+            .get(b"k", &call())
+            .unwrap();
+        assert_eq!(new, old);
+        assert_eq!(new.value.as_deref(), Some(&b"v1"[..]));
+        assert!(via_txn.lock().unwrap().is_empty());
+        assert!(direct.lock().unwrap().is_empty());
+    }
+
+    /// A max-TS read of `k` that meets a secondary lock of an abandoned
+    /// transaction (primary `p`, TTL 0): it checks the primary's status,
+    /// which rolls the transaction back, and retries the Get with that lock
+    /// marked resolved (Go `ResolveLocksForRead`), reading the committed
+    /// value. Each path runs on its own store, so
+    /// neither inherits the other's resolution; both answer the same value
+    /// and RPC count after the same lock-resolution requests.
+    #[test]
+    fn a_store_snapshot_resolves_a_secondary_lock_as_the_transaction_read_does() {
+        let read = |through_a_transaction: bool| {
+            let (store, cluster) = store();
+            let abandoned = store.current_timestamp().unwrap();
+            assert!(mocktikv::must_prewrite(
+                &cluster.engine(),
+                &mocktikv::put_mutations(&[(b"p", b"vp"), (b"k", b"v2")]),
+                "p",
+                abandoned,
+                0,
+            ));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let options = request_options(&requests);
+            let result = if through_a_transaction {
+                read_through_a_transaction(&store, u64::MAX, b"k", &options, None)
+            } else {
+                StoreSnapshot::open(&store, u64::MAX, &options, None).get(b"k", &call())
+            }
+            .unwrap();
+            let requests = requests.lock().unwrap().clone();
+            (result, requests)
+        };
+        let (new, new_requests) = read(false);
+        let (old, old_requests) = read(true);
+        assert_eq!(new.value.as_deref(), Some(&b"v1"[..]));
+        // The first Get met the lock; the read checked the primary, which
+        // rolled the transaction back, and read again past the lock.
+        assert_eq!(
+            new_requests,
+            [
+                "kv_get resolved=0",
+                "kv_check_txn_status",
+                "kv_get resolved=1"
+            ]
+        );
+        assert_eq!(new, old);
+        assert_eq!(new_requests, old_requests);
+    }
+
+    /// UniStore at max TS: a key locked as its own primary answers its
+    /// preceding committed value without reporting the lock, so neither
+    /// read resolves anything. (The secondary-lock test above covers lock
+    /// resolution.)
+    #[test]
+    fn unistore_reads_past_a_keys_own_primary_lock_at_max_ts() {
+        let read = |through_a_transaction: bool| {
+            let (store, cluster) = store();
+            let abandoned = store.current_timestamp().unwrap();
+            assert!(mocktikv::must_prewrite(
+                &cluster.engine(),
+                &mocktikv::put_mutations(&[(b"k", b"v2")]),
+                "k",
+                abandoned,
+                0,
+            ));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let options = request_options(&requests);
+            let result = if through_a_transaction {
+                read_through_a_transaction(&store, u64::MAX, b"k", &options, None)
+            } else {
+                StoreSnapshot::open(&store, u64::MAX, &options, None).get(b"k", &call())
+            }
+            .unwrap();
+            let requests = requests.lock().unwrap().clone();
+            (result, requests)
+        };
+        let (new, new_requests) = read(false);
+        let (old, old_requests) = read(true);
+        assert_eq!(new.value.as_deref(), Some(&b"v1"[..]));
+        assert_eq!(new_requests, ["kv_get resolved=0"]);
+        assert_eq!(new, old);
+        assert_eq!(new_requests, old_requests);
+    }
+
+    /// A cancelled call fails the read before it is sent, with the error the
+    /// transaction's read fails with.
+    #[test]
+    fn a_cancelled_call_fails_the_store_snapshot_read_as_the_transaction_read() {
+        let (store, _cluster) = store();
+        let (cancelled, cancel) =
+            tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
+        cancel.cancel();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let error = StoreSnapshot::open(&store, u64::MAX, &options(&seen), None)
+            .get(b"k", &cancelled)
+            .unwrap_err()
+            .to_string();
+        let old_error = read_through_a_transaction_with_call(&store, &options(&seen), &cancelled)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(error, old_error);
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    fn read_through_a_transaction_with_call(
+        store: &TikvStore<MockPdClient>,
+        options: &tidb_kv::SnapshotReadOptions,
+        call: &tidb_gocontext::Context,
+    ) -> Result<SnapshotGetResult, tidb_kv::Error> {
+        let mut txn = TikvTxn::new_opened(store, u64::MAX, true, 0)?;
+        txn.set_snapshot_read_options(options);
+        let result = txn.snapshot_get(b"k", call);
+        txn.rollback()?;
+        result
     }
 }

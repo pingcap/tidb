@@ -237,9 +237,30 @@ impl<PdC: PdClient> Clone for SyncKvSnapshot<PdC> {
 }
 
 impl<PdC: PdClient> SyncKvSnapshot<PdC> {
+    /// `snapshot` with blocking reads on `runtime`: a snapshot read without a
+    /// transaction ([`crate::transaction::Client::read_only_kv_snapshot`]).
+    pub fn new(
+        snapshot: Arc<crate::KvSnapshot<PdC>>,
+        runtime: Arc<tokio::runtime::Runtime>,
+    ) -> Self {
+        Self { snapshot, runtime }
+    }
+
     /// The snapshot, for its settings.
     pub fn inner(&self) -> &Arc<crate::KvSnapshot<PdC>> {
         &self.snapshot
+    }
+
+    /// Runs one async operation on the snapshot, blocking on the runtime, as
+    /// [`SyncUnionStore::block_on`] runs a transaction's reads.
+    pub fn block_on<'a, F, T>(
+        &'a self,
+        operation: impl FnOnce(&'a crate::KvSnapshot<PdC>) -> F,
+    ) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>> + 'a,
+    {
+        safe_block_on(&self.runtime, operation(&self.snapshot))
     }
 
     /// client-go `KVSnapshot.Get`.

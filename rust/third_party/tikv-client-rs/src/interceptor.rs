@@ -209,9 +209,13 @@ pub fn get_rpc_interceptor_from_ctx(
 /// Link order is execution order on entry: `first` executes before `second`,
 /// and returns after it. Names are unique; linking a duplicate replaces its
 /// earlier entry. Linking another chain flattens it.
+///
+/// The list is shared between clones and copied when one of them links, so
+/// handing a chain to every request (a snapshot's to each of its reads) is a
+/// reference-count increment.
 #[derive(Clone, Default)]
 pub struct RpcInterceptorChain {
-    interceptors: Vec<RpcInterceptorHandle>,
+    interceptors: Arc<Vec<RpcInterceptorHandle>>,
 }
 
 impl RpcInterceptorChain {
@@ -243,14 +247,14 @@ impl RpcInterceptorChain {
             }
             return self;
         }
-        if let Some(index) = self
-            .interceptors
+        let interceptors = Arc::make_mut(&mut self.interceptors);
+        if let Some(index) = interceptors
             .iter()
             .position(|existing| existing.name() == interceptor.name())
         {
-            self.interceptors.remove(index);
+            interceptors.remove(index);
         }
-        self.interceptors.push(interceptor);
+        interceptors.push(interceptor);
         self
     }
 
@@ -278,6 +282,15 @@ impl RpcInterceptorChain {
                 interceptor.wrap(target, request, downstream)
             }
         }
+    }
+
+    /// The linked interceptors' names, in execution order.
+    #[cfg(test)]
+    pub(crate) fn names(&self) -> Vec<String> {
+        self.interceptors
+            .iter()
+            .map(|interceptor| interceptor.name().to_owned())
+            .collect()
     }
 
     pub(crate) fn dispatch<'a>(
@@ -659,4 +672,25 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), vec!["first", "second"]);
     }
 
+
+    /// Clones share the list until one links: the linking chain changes, the
+    /// others keep what they had.
+    #[test]
+    fn a_cloned_chain_is_unchanged_by_linking_the_clone() {
+        let noop = |name: &'static str| new_rpc_interceptor(name, |_, _, next| next());
+        let mut original = chain_rpc_interceptors(noop("a"), [noop("b")]);
+        let shared = original.clone();
+        let mut linked = original.clone();
+        linked.link(noop("c"));
+        linked.link(noop("a"));
+        assert_eq!(original.names(), ["a", "b"]);
+        assert_eq!(shared.names(), ["a", "b"]);
+        assert_eq!(linked.names(), ["b", "c", "a"]);
+        original.link(noop("b"));
+        assert_eq!(original.names(), ["a", "b"]);
+        assert_eq!(shared.names(), ["a", "b"]);
+        // `original` replaced its `b`; `shared` still holds the one it had.
+        assert!(!original.contains_all(&shared) && !shared.contains_all(&original));
+        assert!(shared.contains_all(&shared.clone()));
+    }
 }

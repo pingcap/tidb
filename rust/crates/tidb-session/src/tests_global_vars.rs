@@ -331,6 +331,11 @@ fn removed_system_variables_ignore_set_and_explain_reads() {
 /// switch accepts both boolean values through the shared global accessor.
 #[test]
 fn distribute_reorg_global_switch_round_trips() {
+    // Sets `tidb_ddl_enable_fast_reorg` / `tidb_enable_dist_task`, which Go's
+    // NextGen kernel refuses (add-index always runs on DXF with ingest there).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (mut session, _, _) = two_sessions_sharing_globals();
     session
         .run("SET GLOBAL tidb_enable_dist_task = OFF")
@@ -356,6 +361,11 @@ fn distribute_reorg_global_switch_round_trips() {
 /// an unsigned decimal string.
 #[test]
 fn optimizer_and_ddl_global_switches_round_trip_like_go() {
+    // Sets `tidb_ddl_enable_fast_reorg` / `tidb_enable_dist_task`, which Go's
+    // NextGen kernel refuses (add-index always runs on DXF with ingest there).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let (mut session, _, _) = two_sessions_sharing_globals();
 
     assert_eq!(
@@ -651,6 +661,10 @@ fn remaining_optimizer_defaults_match_go() {
 /// The X-kernel success branch remains an upstream obligation.
 #[test]
 fn trace_event_global_sysvar_is_refused_on_the_classic_kernel() {
+    // The classic kernel's refusal; the NextGen kernel accepts the assignment.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     if let Some(recorder) = tidb_traceevent::get_flight_recorder() {
         recorder.close();
     }
@@ -2650,9 +2664,10 @@ fn set_default_resolves_the_new_install_initial_value() {
     session
         .run("SET tidb_txn_assertion_level = DEFAULT")
         .unwrap();
+    // Go `GetDefaultTxnAssertionLevel`: STRICT on the NextGen kernel.
     assert_eq!(
         scalar_text(&mut session, "SELECT @@tidb_txn_assertion_level").as_deref(),
-        Some("FAST")
+        Some(if tidb_config_kerneltype::is_next_gen() { "STRICT" } else { "FAST" })
     );
 
     session
@@ -2661,9 +2676,11 @@ fn set_default_resolves_the_new_install_initial_value() {
     session
         .run("SET tidb_pessimistic_txn_fair_locking = DEFAULT")
         .unwrap();
+    // NextGen installs fair locking off (captured from Go master's NextGen
+    // kernel, which refuses turning it on).
     assert_eq!(
         scalar_text(&mut session, "SELECT @@tidb_pessimistic_txn_fair_locking").as_deref(),
-        Some("1")
+        Some(if tidb_config_kerneltype::is_next_gen() { "0" } else { "1" })
     );
 
     // A variable with no override still answers its plain registry default,
@@ -2985,7 +3002,12 @@ fn bootstrap_seeds_global_variables_and_set_global_writes_them() {
              @@tidb_txn_assertion_level, @@tidb_enable_mutation_checker, \
              @@tidb_pessimistic_txn_fair_locking"
         )),
-        [["2", "2", "FAST", "1", "1"]]
+        // Go master's NextGen kernel answers `2 2 STRICT 1 0`.
+        if tidb_config_kerneltype::is_next_gen() {
+            [["2", "2", "STRICT", "1", "0"]]
+        } else {
+            [["2", "2", "FAST", "1", "1"]]
+        }
     );
     let stored = |session: &mut Session, names: &str| {
         row_text(session.run(&format!(

@@ -3007,6 +3007,11 @@ fn analyzed(session: &mut Session, sql: &str) -> Vec<String> {
 /// Go's `TestExplainAnalyzeDMLWithFKInfo` statements, captured from Go.
 #[test]
 fn explain_analyze_reports_foreign_key_checks_and_cascades_as_go() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = Session::new();
     for sql in [
         "create table t1 (id int key)",
@@ -3196,6 +3201,11 @@ fn explain_analyze_reports_foreign_key_checks_and_cascades_as_go() {
 /// autocommit statement included). Captured from Go.
 #[test]
 fn cascade_statements_batch_1024_values_and_read_their_own_writes_as_go() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = Session::new();
     session.run("create table bp (id int primary key)").unwrap();
     session

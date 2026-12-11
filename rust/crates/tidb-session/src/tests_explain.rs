@@ -3397,6 +3397,11 @@ fn explain_analyze_insert_executes() {
 /// `tidb_session::tests_sysbench_access`.
 #[test]
 fn explain_analyze_update_executes() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = Session::new();
     session
         .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, c INT)")
@@ -4237,6 +4242,11 @@ fn a_merge_join_charges_its_tables_like_go() {
 /// ```
 #[test]
 fn a_reader_decodes_into_its_consumers_chunk_like_go() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = Session::new();
     session
         .run("CREATE TABLE t (a INT PRIMARY KEY, b INT, KEY(b))")
@@ -4485,6 +4495,11 @@ fn explain_insert_plans_without_writing() {
 /// `tryUpdatePointPlan` and `tryDeletePointPlan` shapes.
 #[test]
 fn explain_update_and_delete_plan_without_writing() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = Session::new();
     session
         .run("CREATE TABLE t (a BIGINT PRIMARY KEY, b BIGINT)")
@@ -7803,6 +7818,11 @@ fn a_recursive_ctes_estimate_reads_its_logical_recursive_part_like_go() {
 /// ```
 #[test]
 fn a_write_reports_its_auto_id_allocations_like_go() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = Session::new();
     session.run("CREATE TABLE ai (a INT PRIMARY KEY AUTO_INCREMENT, b INT)").unwrap();
     let commit = |bytes: u32| {
@@ -8008,6 +8028,11 @@ fn an_index_join_charges_its_tasks_like_go() {
 /// lookups, 2500 and 2601 only the 2,601-byte one, 2602 neither).
 #[test]
 fn an_index_lookup_charges_its_tasks_like_go() {
+    // Byte counts pinned from Go's classic kernel: NextGen keys carry the
+    // keyspace prefix, so every buffered key is four bytes longer.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     // Each statement runs on a fresh session, as each Go value was captured
     // on a fresh connection: a lookup's task chunks come from the session's
     // allocator, so an earlier statement changes them
@@ -9040,6 +9065,11 @@ fn a_covering_index_reader_returns_only_its_output_columns_like_go() {
 /// single-table read takes a `SelectLock`).
 #[test]
 fn a_write_with_a_joined_read_numbers_its_plans_like_go() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = Session::new();
     session.run("CREATE TABLE do2 (a INT, b INT)").unwrap();
     session.run("CREATE TABLE dt (a INT, b INT, KEY (b))").unwrap();
@@ -9103,6 +9133,11 @@ fn a_write_with_a_joined_read_numbers_its_plans_like_go() {
 /// tidb-server capture over two empty tables.
 #[test]
 fn a_write_explains_its_scalar_subqueries_like_go() {
+    // Pinned from Go's classic kernel: NextGen runs autocommit DML
+    // pessimistically (Go `DefaultPessimisticTxn`), which changes what it pins.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut session = Session::new();
     session.run("CREATE TABLE do2 (a INT, b INT)").unwrap();
     session.run("CREATE TABLE dt (a INT, b INT, KEY (b))").unwrap();

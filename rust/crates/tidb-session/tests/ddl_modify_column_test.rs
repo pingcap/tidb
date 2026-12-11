@@ -263,6 +263,135 @@ fn test_modify_column_with_indexes_write_conflict() {
     drop(load_diffs.lock().unwrap().take());
 }
 
+/// Go `isPointGetConvertableSchema`: a DML source reads the columns a running
+/// MODIFY COLUMN has not published (`WritableCols` / `DeletableCols`), so a
+/// point predicate stays a scan under its `SelectLock`, which locks only after
+/// the statement has read its rows; a SELECT reads the public columns and
+/// still gets a locking `Point_Get`. Expected plans: Go master (77d801c00b), a
+/// testkit probe in the same callback, identical on the NextGen kernel.
+#[test]
+fn test_dml_point_reads_keep_their_select_lock_during_modify_column_reorg() {
+    use std::sync::{Arc, Mutex};
+    let _lossy = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/disableLossyDDLOptimization", "return(true)");
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t (id int primary key, val0 varchar(16) not null, b int, unique key ub(b), key(val0))");
+    tk.must_exec("insert into t values (1, '1', 1), (2, '2', 2)");
+    let tk2 = Mutex::new(Some(tk.new_tk()));
+    let plans = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&plans);
+    let _reorg = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterReorgWorkForModifyColumn", move |_| {
+        let Some(mut tk2) = tk2.lock().unwrap().take() else {
+            return;
+        };
+        tk2.must_exec("use test");
+        tk2.must_exec("begin pessimistic");
+        for sql in [
+            "explain format='brief' delete from t where id = 1",
+            "explain format='brief' update t set b = 5 where id = 1",
+            "explain format='brief' delete from t where b = 1",
+            "explain format='brief' delete from t where id in (1, 2)",
+            "explain format='brief' select * from t where id = 1 for update",
+        ] {
+            let result = tk2.must_query(sql);
+            seen.lock().unwrap().push(result.rows().iter().map(|row| row.join(" ")).collect::<Vec<_>>());
+        }
+        tk2.must_exec("rollback");
+    });
+    tk.must_exec("alter table t modify column val0 varchar(8) not null");
+    let plans = plans.lock().unwrap();
+    assert_eq!(
+        *plans,
+        [
+            vec![
+                "Delete N/A root  N/A",
+                "└─SelectLock 1.00 root  for update 0",
+                "  └─TableReader 1.00 root  data:TableRangeScan",
+                "    └─TableRangeScan 1.00 cop[tikv] table:t range:[1,1], keep order:false, stats:pseudo",
+            ],
+            vec![
+                "Update N/A root  N/A",
+                "└─SelectLock 1.00 root  for update 0",
+                "  └─TableReader 1.00 root  data:TableRangeScan",
+                "    └─TableRangeScan 1.00 cop[tikv] table:t range:[1,1], keep order:false, stats:pseudo",
+            ],
+            vec![
+                "Delete N/A root  N/A",
+                "└─SelectLock 1.00 root  for update 0",
+                "  └─IndexLookUp 1.00 root  ",
+                "    ├─IndexRangeScan(Build) 1.00 cop[tikv] table:t, index:ub(b) range:[1,1], keep order:false, stats:pseudo",
+                "    └─TableRowIDScan(Probe) 1.00 cop[tikv] table:t keep order:false, stats:pseudo",
+            ],
+            vec![
+                "Delete N/A root  N/A",
+                "└─SelectLock 2.00 root  for update 0",
+                "  └─TableReader 2.00 root  data:TableRangeScan",
+                "    └─TableRangeScan 2.00 cop[tikv] table:t range:[1,1], [2,2], keep order:false, stats:pseudo",
+            ],
+            vec!["Point_Get 1.00 root table:t handle:1, lock"],
+        ]
+    );
+}
+
+/// The same Go rule across DROP COLUMN's states: an UPDATE reads
+/// `WritableCols()`, so the write-only column keeps its point read a scan under
+/// `SelectLock`; a DELETE prunes every column but the handle's and the
+/// indexes', so the dropped column leaves its read and the point get stays.
+/// Expected plans: Go master (77d801c00b), a testkit probe at
+/// `beforeRunOneJobStep` (the schema the previous step published).
+#[test]
+fn test_dml_point_reads_follow_the_columns_they_read_during_drop_column() {
+    use std::sync::{Arc, Mutex};
+    let mut tk = TestKit::new();
+    tk.must_exec("use test");
+    tk.must_exec("create table t (id int primary key, b int, c int)");
+    tk.must_exec("insert into t values (1, 1, 1), (2, 2, 2)");
+    let tk2 = Mutex::new(tk.new_tk());
+    let plans = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&plans);
+    let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |job| {
+        let job = job.downcast_mut::<tidb_model::Job>().unwrap();
+        if job.type_ != tidb_model::ActionType::ACTION_DROP_COLUMN {
+            return;
+        }
+        let state = job.schema_state;
+        let mut seen = seen.lock().unwrap();
+        if seen.iter().any(|(seen_state, _)| *seen_state == state) {
+            return;
+        }
+        let mut tk2 = tk2.lock().unwrap();
+        tk2.must_exec("use test");
+        tk2.must_exec("begin pessimistic");
+        let rows = ["delete from t where id = 1", "update t set b = 5 where id = 1"]
+            .into_iter()
+            .map(|sql| {
+                let result = tk2.must_query(&format!("explain format='brief' {sql}"));
+                result.rows().iter().map(|row| row.join(" ")).collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        tk2.must_exec("rollback");
+        seen.push((state, rows));
+    });
+    tk.must_exec("alter table t drop column c");
+    let point = |root: &str| vec![format!("{root} N/A root  N/A"), "└─Point_Get 1.00 root table:t handle:1, lock".to_owned()];
+    let scan = vec![
+        "Update N/A root  N/A".to_owned(),
+        "└─SelectLock 1.00 root  for update 0".to_owned(),
+        "  └─TableReader 1.00 root  data:TableRangeScan".to_owned(),
+        "    └─TableRangeScan 1.00 cop[tikv] table:t range:[1,1], keep order:false, stats:pseudo".to_owned(),
+    ];
+    let plans = plans.lock().unwrap();
+    assert_eq!(
+        *plans,
+        [
+            (tidb_model::SchemaState::PUBLIC, vec![point("Delete"), point("Update")]),
+            (tidb_model::SchemaState::WRITE_ONLY, vec![point("Delete"), scan]),
+            (tidb_model::SchemaState::DELETE_ONLY, vec![point("Delete"), point("Update")]),
+            (tidb_model::SchemaState::DELETE_REORGANIZATION, vec![point("Delete"), point("Update")]),
+        ]
+    );
+}
+
 /// Go `TestModifyColumnTypeWhenInterception`: a reorg timeout in one region
 /// (`MockReorgTimeoutInOneRegion`) re-runs the job, and every row's warning
 /// is still counted once.

@@ -78,7 +78,7 @@ impl IgnoredLockHintSqlClient {
         // simulate TiKV ignoring the resolved-lock hint carried by the
         // retries.
         if request_count <= 3 {
-            return Some(Ok(ignored_lock_hint_response(cmd)));
+            return Some(Ok(ignored_lock_hint_response(cmd, &keyspace_prefix(req, context))));
         }
         None
     }
@@ -98,11 +98,19 @@ fn request_cmd(req: &dyn Request) -> Option<(CmdType, Option<&kvrpcpb::Context>)
     None
 }
 
-/// Go `requestTableID` (after `rowcodec.RemoveKeyspacePrefix`: the hijacked
-/// client sees API V2 wire keys).
-fn request_table_id(req: &dyn Request) -> i64 {
+/// The keyspace prefix of the request's wire keys: empty under API V1.
+fn keyspace_prefix(req: &dyn Request, context: Option<&kvrpcpb::Context>) -> Vec<u8> {
+    let api_version = context.map_or(Default::default(), kvrpcpb::Context::api_version);
+    tikv_client::request::decode_api_key(request_key(req), api_version)
+        .ok()
+        .and_then(|(prefix, _)| prefix)
+        .map_or_else(Vec::new, |prefix| prefix.to_vec())
+}
+
+/// The first key a read request names.
+fn request_key(req: &dyn Request) -> &[u8] {
     let any = req.as_any();
-    let key: &[u8] = if let Some(req) = any.downcast_ref::<kvrpcpb::GetRequest>() {
+    if let Some(req) = any.downcast_ref::<kvrpcpb::GetRequest>() {
         &req.key
     } else if let Some(req) = any.downcast_ref::<kvrpcpb::BatchGetRequest>() {
         req.keys.first().map_or(&[][..], Vec::as_slice)
@@ -110,9 +118,14 @@ fn request_table_id(req: &dyn Request) -> i64 {
         req.ranges.first().map_or(&[][..], |range| &range.start[..])
     } else {
         &[]
-    };
+    }
+}
+
+/// Go `requestTableID` (after `rowcodec.RemoveKeyspacePrefix`: the hijacked
+/// client sees API V2 wire keys).
+fn request_table_id(req: &dyn Request) -> i64 {
     let key = tidb_rowcodec::remove_keyspace_prefix(
-        key,
+        request_key(req),
         tidb_config_kerneltype::is_classic(),
         true,
         false,
@@ -120,11 +133,14 @@ fn request_table_id(req: &dyn Request) -> i64 {
     tidb_tablecodec::table_key::decode_table_id(key)
 }
 
-/// Go `ignoredLockHintResponse`.
-fn ignored_lock_hint_response(cmd: CmdType) -> Box<dyn Any> {
+/// Go `ignoredLockHintResponse`. Go's hijacker wraps client-go's
+/// `CodecClient`, so its lock key is a logical one; this hijacker answers
+/// below the keyspace codec, so the key carries the wire prefix.
+fn ignored_lock_hint_response(cmd: CmdType, keyspace_prefix: &[u8]) -> Box<dyn Any> {
+    let key = [keyspace_prefix, b"ignored-lock-hint-key"].concat();
     let lock = kvrpcpb::LockInfo {
-        key: b"ignored-lock-hint-key".to_vec(),
-        primary_lock: b"ignored-lock-hint-key".to_vec(),
+        key: key.clone(),
+        primary_lock: key,
         lock_version: IGNORED_LOCK_HINT_TXN_ID,
         lock_ttl: 1,
         txn_size: 1,

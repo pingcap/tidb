@@ -646,6 +646,11 @@ fn test_modify_column_check_quoted_identifiers() {
 /// tasks on and fast reorg off, alone or in a multi-schema change.
 #[test]
 fn test_modify_column_reorg_scheduling_metadata_without_fast_reorg() {
+    // Sets `tidb_ddl_enable_fast_reorg` / `tidb_enable_dist_task`, which Go's
+    // NextGen kernel refuses (add-index always runs on DXF with ingest there).
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("set global tidb_enable_dist_task = on");
