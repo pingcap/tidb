@@ -6210,6 +6210,36 @@ func (b *executorBuilder) buildSQLBindExec(v *plannercore.SQLBindPlan) exec.Exec
 	return e
 }
 
+// NewRowDecoderMeta builds the immutable column and handle metadata for a ChunkDecoder.
+func NewRowDecoderMeta(schema *expression.Schema, tbl *model.TableInfo) *rowcodec.ChunkDecoderMeta {
+	var pkCols []int64
+	reqCols := make([]rowcodec.ColInfo, len(schema.Columns))
+	for i := range schema.Columns {
+		col := schema.Columns[i]
+		isPK := (tbl.PKIsHandle && mysql.HasPriKeyFlag(col.RetType.GetFlag())) || col.ID == model.ExtraHandleID
+		if isPK {
+			pkCols = append(pkCols, col.ID)
+		}
+		reqCols[i] = rowcodec.ColInfo{
+			ID:            col.ID,
+			VirtualGenCol: col.VirtualExpr != nil,
+			Ft:            col.RetType,
+		}
+	}
+	if len(pkCols) == 0 {
+		pkCols = tables.TryGetCommonPkColumnIds(tbl)
+		if len(pkCols) == 0 {
+			pkCols = []int64{-1}
+		}
+	}
+	return &rowcodec.ChunkDecoderMeta{
+		Columns:      reqCols,
+		HandleColIDs: pkCols,
+		SchemaPtr:    unsafe.Pointer(schema),
+		TblInfoPtr:   unsafe.Pointer(tbl),
+	}
+}
+
 // NewRowDecoder creates a chunk decoder for new row format row value decode.
 func NewRowDecoder(ctx sessionctx.Context, schema *expression.Schema, tbl *model.TableInfo) *rowcodec.ChunkDecoder {
 	getColInfoByID := func(tbl *model.TableInfo, colID int64) *model.ColumnInfo {
