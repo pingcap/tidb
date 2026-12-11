@@ -1082,6 +1082,14 @@ func TestApplyKVFilesWithBatchMethod1(t *testing.T) {
 			Type:            backuppb.FileType_Put,
 			RegionId:        1,
 		},
+		{
+			Path:            "log6",
+			NumberOfEntries: 5,
+			Length:          100,
+			Cf:              stream.WriteCF,
+			Type:            backuppb.FileType_Delete,
+			RegionId:        1,
+		},
 	}
 	var applyWg sync.WaitGroup
 	applyFunc := func(
@@ -1108,13 +1116,13 @@ func TestApplyKVFilesWithBatchMethod1(t *testing.T) {
 	)
 
 	require.Equal(t, runCount, 3)
-	require.Equal(t, totalKVCount, int64(25))
+	require.Equal(t, totalKVCount, int64(30))
 	require.Equal(t,
 		logs,
 		[][]string{
 			{"log1", "log2"},
 			{"log3", "log4"},
-			{"log5"},
+			{"log5", "log6"},
 		},
 	)
 }

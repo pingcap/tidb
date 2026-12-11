@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"path"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -555,12 +556,15 @@ func getSSTMetaFromFile(
 		}
 	}
 
-	// Get the column family of the file by the file name.
-	var cfName string
-	if strings.Contains(file.GetName(), restoreutils.DefaultCFName) {
-		cfName = restoreutils.DefaultCFName
-	} else if strings.Contains(file.GetName(), restoreutils.WriteCFName) {
-		cfName = restoreutils.WriteCFName
+	cfName := file.GetCf()
+	if cfName == "" {
+		// Older backups only identify the column family in the SST filename.
+		name := path.Base(file.GetName())
+		if strings.Contains(name, restoreutils.DefaultCFName) {
+			cfName = restoreutils.DefaultCFName
+		} else if strings.Contains(name, restoreutils.WriteCFName) {
+			cfName = restoreutils.WriteCFName
+		}
 	}
 	// Find the overlapped part between the file and the region.
 	// Here we rewrites the keys to compare with the keys of the region.
@@ -791,12 +795,6 @@ func (importer *SnapFileImporter) batchDownloadSST(
 			}
 			cfReq.Ssts[req.Name] = &sstMeta
 		}
-		// fallback to single download if there is only one sst
-		for _, req := range downloadReqMap {
-			if len(req.Ssts) <= 1 {
-				req.Ssts = nil
-			}
-		}
 		if len(downloadReqMap) > 0 {
 			downloadReqs = append(downloadReqs, downloadReqMap)
 		}
@@ -824,10 +822,6 @@ func (importer *SnapFileImporter) batchDownloadSST(
 					resp, err = importer.downloadWithOptionalPeerRetry(ectx, logger, func(ctx context.Context) (*import_sstpb.DownloadResponse, error) {
 						dctx, cancel := context.WithTimeout(ctx, gRPCTimeOut)
 						defer cancel()
-						if len(req.Ssts) == 0 {
-							// fallback to single download
-							return importer.importClient.DownloadSST(dctx, storeID, req)
-						}
 						logger.Info("Sending batch download SST request.",
 							zap.Uint64("store_id", storeID),
 							logutil.BriefSSTMetas("ssts", maps.Values(req.Ssts)),

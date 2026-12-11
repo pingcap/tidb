@@ -452,7 +452,8 @@ func (s *checkpointSelection) scan(tree *spans.ValuedFull, resolveThreshold uint
 		if v.Value < s.threshold {
 			s.targets = append(s.targets, *v)
 		}
-		if v.Value < resolveThreshold {
+		// Poll a new range for its first checkpoint before scanning it for locks.
+		if v.Value != 0 && v.Value < resolveThreshold {
 			resolveTargets = append(resolveTargets, *v)
 		}
 		return true
@@ -979,7 +980,8 @@ func (c *CheckpointAdvancer) resolveLockTargetsForCheckpoint(
 		}
 		targets = selection.scan(vsf, upperBound)
 	})
-	if !selection.valid || selection.minimum.Value != checkpointToResolve.TS {
+	// A lagging range may still need its locks resolved to catch up to the persisted checkpoint.
+	if !selection.valid || selection.minimum.Value > checkpointToResolve.TS {
 		return nil
 	}
 	return targets

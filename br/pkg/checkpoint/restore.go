@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/pingcap/errors"
+	backuppb "github.com/pingcap/kvproto/pkg/brpb"
 	"github.com/pingcap/tidb/br/pkg/glue"
 	"github.com/pingcap/tidb/br/pkg/pdutil"
 	"github.com/pingcap/tidb/pkg/domain"
@@ -113,6 +114,26 @@ func AppendRangesForRestore(
 			group,
 		},
 	})
+}
+
+// AppendFilesForRestore records all inputs of a merged SST group in one checkpoint message.
+func AppendFilesForRestore(
+	ctx context.Context,
+	r *CheckpointRunner[RestoreKeyType, RestoreValueType],
+	tableID int64,
+	files []*backuppb.File,
+) error {
+	if len(files) == 0 {
+		return nil
+	}
+	group := make([]RestoreValueType, 0, len(files))
+	for _, file := range files {
+		if file.GetName() == "" {
+			return errors.New("missing SST filename in restore checkpoint")
+		}
+		group = append(group, RestoreValueType{Name: file.GetName()})
+	}
+	return r.Append(ctx, &CheckpointMessage[RestoreKeyType, RestoreValueType]{GroupKey: tableID, Group: group})
 }
 
 // load the whole checkpoint range data and retrieve the metadata of restored ranges

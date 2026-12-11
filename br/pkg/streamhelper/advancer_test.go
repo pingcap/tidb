@@ -607,6 +607,15 @@ func TestBlocked(t *testing.T) {
 }
 
 func TestResolveLock(t *testing.T) {
+	t.Run("minimum equals persisted checkpoint", func(t *testing.T) {
+		testResolveLock(t, 0)
+	})
+	t.Run("minimum below persisted checkpoint", func(t *testing.T) {
+		testResolveLock(t, time.Second)
+	})
+}
+
+func testResolveLock(t *testing.T, persistedCheckpointLead time.Duration) {
 	c := createFakeCluster(t, 4, false)
 	defer func() {
 		if t.Failed() {
@@ -615,10 +624,12 @@ func TestResolveLock(t *testing.T) {
 	}()
 
 	c.splitAndScatter("01", "02", "022", "023", "033", "04", "043")
-	ctx := context.Background()
-	minCheckpoint := oracle.GoTimeToTS(time.Now().Add(-10 * time.Second))
-	c.SetCurrentTS(oracle.GoTimeToTS(oracle.GetTimeFromTS(minCheckpoint).Add(10 * time.Second)))
+	ctx := t.Context()
+	checkpointTime := time.Now().Add(-10 * time.Second)
+	minCheckpoint := oracle.GoTimeToTS(checkpointTime)
+	c.SetCurrentTS(oracle.GoTimeToTS(checkpointTime.Add(10 * time.Second)))
 	env := newTestEnv(c, t)
+	env.checkpoint = oracle.GoTimeToTS(checkpointTime.Add(persistedCheckpointLead))
 
 	lockRegion := c.FindRegionByKey([]byte("01"))
 	allLocks := []*txnlock.Lock{
@@ -661,7 +672,6 @@ func TestResolveLock(t *testing.T) {
 		s.Merge(spans.Valued{Key: kv.KeyRange{StartKey: lockRegion.Range.EndKey}, Value: outsideUpperBoundTS})
 	})
 
-	adv.TESTSetLastCheckpointToCurrentMin()
 	require.Equal(t, 1, adv.TESTResolveLockTargetCount())
 	time.Sleep(adv.Config().GetResolveLockInterval() + 10*time.Millisecond)
 	adv.TESTTryResolveLocksForCheckpoint()
@@ -1204,14 +1214,20 @@ func TestUnregisterAfterPause(t *testing.T) {
 		return adv.HasTask()
 	}, 5*time.Second, 100*time.Millisecond)
 
-	// task is should be paused when global checkpoint is laggeod
-	// even the global checkpoint is equal to task start ts(not advanced all the time)
+	// A checkpoint stuck at the task's start TS eventually triggers a pause.
 	c.advanceClusterTimeBy(1 * time.Minute)
 	require.NoError(t, adv.OnTick(ctx))
-	env.PauseTask(ctx, "whole")
 	c.advanceClusterTimeBy(1 * time.Minute)
-	require.Error(t, adv.OnTick(ctx), "checkpoint is lagged")
+	require.ErrorContains(t, adv.OnTick(ctx), "lagged too large")
+	require.Eventually(t, func() bool {
+		return adv.OnTick(ctx) == nil
+	}, 5*time.Second, 100*time.Millisecond)
+
 	env.unregisterTask()
+	// Observe removal before registering another task with the same name.
+	require.Eventually(t, func() bool {
+		return !adv.HasTask()
+	}, 5*time.Second, 100*time.Millisecond)
 	env.putTask()
 
 	// wait for the task to be added
@@ -1219,7 +1235,7 @@ func TestUnregisterAfterPause(t *testing.T) {
 		return adv.HasTask()
 	}, 5*time.Second, 100*time.Millisecond)
 
-	require.Error(t, adv.OnTick(ctx), "checkpoint is lagged")
+	require.ErrorContains(t, adv.OnTick(ctx), "lagged too large")
 
 	env.unregisterTask()
 	// wait for the task to be deleted
@@ -1239,7 +1255,7 @@ func TestUnregisterAfterPause(t *testing.T) {
 		return adv.HasTask()
 	}, 5*time.Second, 100*time.Millisecond)
 
-	require.Error(t, adv.OnTick(ctx), "checkpoint is lagged")
+	require.ErrorContains(t, adv.OnTick(ctx), "lagged too large")
 }
 
 // If the start ts is *NOT* lagged, even both the cluster and pd are lagged, the task should run normally.

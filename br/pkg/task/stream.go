@@ -1332,6 +1332,17 @@ func shouldOpenPiTRAddIndexSQLStorage(cfg *RestoreConfig) bool {
 	return len(cfg.PiTRAddIndexSQLStorage) > 0 && cfg.RestorePhase != 1
 }
 
+type streamRestoreTiKVConfigState struct {
+	gcRatioRestorable              bool
+	rocksDBJobsRestorable          bool
+	rocksDBJobsCheckpointPersisted bool
+}
+
+func (s *streamRestoreTiKVConfigState) markRestoreFinished() {
+	s.gcRatioRestorable = true
+	s.rocksDBJobsRestorable = true
+}
+
 func restoreStream(
 	c context.Context,
 	mgr *conn.Mgr,
@@ -1422,10 +1433,10 @@ func restoreStream(
 	if err != nil {
 		return errors.Trace(err)
 	}
-	gcDisabledRestorable := false
+	var tikvConfigState streamRestoreTiKVConfigState
 	defer func() {
 		// don't restore the gc-ratio-threshold if checkpoint mode is used and restored is not finished
-		if cfg.UseCheckpoint && !gcDisabledRestorable {
+		if cfg.UseCheckpoint && !tikvConfigState.gcRatioRestorable {
 			log.Info("skip restore the gc-ratio-threshold for next retry")
 			return
 		}
@@ -1445,8 +1456,6 @@ func restoreStream(
 
 	var restoreRocksDBMaxBackgroundJobsFunc RestoreFunc
 	var oldRocksDBMaxBackgroundJobs string
-	rocksDBMaxBackgroundJobsRestorable := false
-	rocksDBMaxBackgroundJobsCheckpointPersisted := !cfg.UseCheckpoint
 	if cfg.RetainLatestMVCCVersion {
 		restoreRocksDBMaxBackgroundJobsFunc, oldRocksDBMaxBackgroundJobs, err = KeepRocksDBMaxBackgroundJobsLow(g, mgr.GetStorage())
 		if err != nil {
@@ -1454,7 +1463,7 @@ func restoreStream(
 		}
 
 		defer func() {
-			if cfg.UseCheckpoint && rocksDBMaxBackgroundJobsCheckpointPersisted && !rocksDBMaxBackgroundJobsRestorable {
+			if cfg.UseCheckpoint && tikvConfigState.rocksDBJobsCheckpointPersisted && !tikvConfigState.rocksDBJobsRestorable {
 				log.Info("skip restore the rocksdb.max-background-jobs for next retry")
 				return
 			}
@@ -1481,7 +1490,7 @@ func restoreStream(
 		if err != nil {
 			return errors.Trace(err)
 		}
-		rocksDBMaxBackgroundJobsCheckpointPersisted = true
+		tikvConfigState.rocksDBJobsCheckpointPersisted = true
 		oldRatio = oldRatioFromCheckpoint
 		oldRocksDBMaxBackgroundJobs = oldRocksDBMaxBackgroundJobsFromCheckpoint
 		if snapshotRestoreDataSize > 0 {
@@ -1547,7 +1556,7 @@ func restoreStream(
 		if err := finishRestore(); err != nil {
 			return err
 		}
-		gcDisabledRestorable = true
+		tikvConfigState.markRestoreFinished()
 		return nil
 	}
 
@@ -1781,8 +1790,7 @@ func restoreStream(
 		}
 	})
 
-	gcDisabledRestorable = true
-	rocksDBMaxBackgroundJobsRestorable = true
+	tikvConfigState.markRestoreFinished()
 
 	return nil
 }

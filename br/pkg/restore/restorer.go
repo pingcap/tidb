@@ -281,14 +281,9 @@ func (s *BatchRestorer) GoRestore(onProgress func(int64), batchFileSets ...Batch
 					return errors.Trace(err)
 				}
 				if s.checkpointRunner != nil {
-					// The checkpoint shows this ranges of files has been restored into
-					// the table corresponding to the table-id.
 					for _, set := range batchSet {
-						for _, f := range set.SSTFiles {
-							if err := checkpoint.AppendRangesForRestore(s.ectx, s.checkpointRunner,
-								checkpoint.NewCheckpointFileItem(set.TableID, f.GetName())); err != nil {
-								return errors.Trace(err)
-							}
+						if err := checkpoint.AppendFilesForRestore(s.ectx, s.checkpointRunner, set.TableID, set.SSTFiles); err != nil {
+							return errors.Trace(err)
 						}
 					}
 				}

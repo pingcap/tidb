@@ -100,7 +100,7 @@ func TestGetKeyRangeByMode(t *testing.T) {
 
 func TestGetSSTMetaFromFile(t *testing.T) {
 	file := &backuppb.File{
-		Name:     "file_write.sst",
+		Name:     "default-run/file_write.sst",
 		StartKey: []byte("t1a"),
 		EndKey:   []byte("t1ccc"),
 	}
@@ -114,8 +114,15 @@ func TestGetSSTMetaFromFile(t *testing.T) {
 	}
 	sstMeta, err := snapclient.GetSSTMetaFromFile(file, region, rule, snapclient.RewriteModeLegacy)
 	require.Nil(t, err)
+	require.Equal(t, "write", sstMeta.GetCfName())
 	require.Equal(t, "t2abc", string(sstMeta.GetRange().GetStart()))
 	require.Equal(t, "t2\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff", string(sstMeta.GetRange().GetEnd()))
+
+	file.Name = "file_write.sst"
+	file.Cf = "default"
+	sstMeta, err = snapclient.GetSSTMetaFromFile(file, region, rule, snapclient.RewriteModeLegacy)
+	require.NoError(t, err)
+	require.Equal(t, "default", sstMeta.GetCfName())
 }
 
 type fakeImporterClient struct {
@@ -287,10 +294,11 @@ func TestSnapImporterPDScanRequestFlowControl(t *testing.T) {
 type blockingBatchDownloadImporterClient struct {
 	fakeImporterClient
 
-	active    atomic.Int32
-	maxActive atomic.Int32
-	startedCh chan struct{}
-	unblock   chan struct{}
+	batchRequests sync.Map // input SST filename -> *import_sstpb.DownloadRequest
+	active        atomic.Int32
+	maxActive     atomic.Int32
+	startedCh     chan struct{}
+	unblock       chan struct{}
 }
 
 func newBlockingBatchDownloadImporterClient() *blockingBatchDownloadImporterClient {
@@ -324,6 +332,9 @@ func (client *blockingBatchDownloadImporterClient) BatchDownloadSST(
 	storeID uint64,
 	req *import_sstpb.DownloadRequest,
 ) (*import_sstpb.DownloadResponse, error) {
+	for name := range req.Ssts {
+		client.batchRequests.Store(name, req)
+	}
 	if err := client.waitUntilUnblocked(ctx); err != nil {
 		return nil, err
 	}
@@ -658,7 +669,7 @@ func TestBatchDownloadLatestMVCCSkipsDefaultOnlyFileGroups(t *testing.T) {
 }
 
 func TestBatchDownloadSSTParallelizesFileGroupsPerPeer(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	splitClient := split.NewFakeSplitClient()
 	splitClient.AppendPdRegion(&pd.Region{
 		Meta: &metapb.Region{
@@ -691,16 +702,22 @@ func TestBatchDownloadSSTParallelizesFileGroupsPerPeer(t *testing.T) {
 		require.NoError(t, importer.Close())
 	}()
 
+	fileSets := makeCompactedFileSets(3, 2)
+	fileSets[1].SSTFiles = fileSets[1].SSTFiles[:1]
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- importer.Import(ctx, makeCompactedFileSets(3, 2)...)
-	}()
-	unblocked := false
-	defer func() {
-		if !unblocked {
-			close(importClient.unblock)
-		}
+		errCh <- importer.Import(ctx, fileSets...)
 	}()
 	waitForConcurrentDownloads(t, importClient, errCh)
-	unblocked = true
+	require.Equal(t, int32(2), importClient.maxActive.Load())
+	for _, set := range fileSets {
+		name := set.SSTFiles[0].GetName()
+		recorded, ok := importClient.batchRequests.Load(name)
+		require.True(t, ok, "missing batch download for %s", name)
+		ssts := recorded.(*import_sstpb.DownloadRequest).GetSsts()
+		require.Len(t, ssts, len(set.SSTFiles))
+		for _, file := range set.SSTFiles {
+			require.NotNil(t, ssts[file.GetName()])
+		}
+	}
 }

@@ -566,6 +566,24 @@ func TestResolveSelectionRequiresCurrentMinimum(t *testing.T) {
 	require.Empty(t, c.resolveLockTargetsForCheckpoint(cp, 12, nil))
 }
 
+func TestResolveLockSkipsZeroCheckpointRanges(t *testing.T) {
+	c := NewCheckpointAdvancer(nil)
+	c.checkpoints = spans.NewFullWith(spans.Full(), 0)
+	cp := newCheckpointWithTS(10)
+	selection := checkpointSelection{threshold: 12}
+	require.Empty(t, c.resolveLockTargetsForCheckpoint(cp, 11, &selection))
+	require.True(t, selection.valid)
+	require.Zero(t, selection.minimum.Value)
+	require.Equal(t, []spans.Valued{selection.minimum}, selection.targets)
+
+	lagging := spans.Valued{Key: spans.Span{StartKey: []byte("b")}, Value: 9}
+	c.checkpoints.Merge(lagging)
+	require.Equal(t, []spans.Valued{lagging}, c.resolveLockTargetsForCheckpoint(cp, 11, &selection))
+	unreported := spans.Valued{Key: spans.Span{EndKey: []byte("b")}}
+	require.Equal(t, unreported, selection.minimum)
+	require.Equal(t, []spans.Valued{unreported, lagging}, selection.targets)
+}
+
 func TestPollingStopsAfterCancellation(t *testing.T) {
 	core, logs := observer.New(zap.WarnLevel)
 	restore := log.ReplaceGlobals(zap.New(core), nil)

@@ -610,10 +610,15 @@ func TestCheckpointCompactedRestoreRunner(t *testing.T) {
 		"1": {Name: "1"},
 	}
 
+	// A failed group must not leave a partial file checkpoint.
+	err = checkpoint.AppendFilesForRestore(ctx, checkpointRunner, 1, []*backuppb.File{{Name: "partial.sst"}, {}})
+	require.Error(t, err)
+
+	files := make([]*backuppb.File, 0, len(data))
 	for _, d := range data {
-		err = checkpoint.AppendRangesForRestore(ctx, checkpointRunner, checkpoint.NewCheckpointFileItem(1, d.Name))
-		require.NoError(t, err)
+		files = append(files, &backuppb.File{Name: d.Name})
 	}
+	require.NoError(t, checkpoint.AppendFilesForRestore(ctx, checkpointRunner, 1, files))
 
 	checkpointRunner.FlushChecksum(ctx, 1, 1, 1, 1)
 	checkpointRunner.FlushChecksum(ctx, 2, 2, 2, 2)

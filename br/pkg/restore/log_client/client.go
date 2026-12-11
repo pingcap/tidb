@@ -781,9 +781,6 @@ func ApplyKVFilesWithBatchMethod(
 		}
 
 		if f.GetType() == backuppb.FileType_Delete {
-			if fs.defaultFiles == nil {
-				fs.deleteFiles = make([]*LogDataFileInfo, 0)
-			}
 			fs.deleteFiles = append(fs.deleteFiles, f)
 		} else {
 			if f.GetCf() == stream.DefaultCF {
