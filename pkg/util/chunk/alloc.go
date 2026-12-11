@@ -124,7 +124,12 @@ func (a *allocator) Reset() {
 	a.allocated = a.allocated[:0]
 
 	//column objects and put them to the column allocator for reuse.
-	for id, pool := range a.columnAlloc.pool {
+	for _, entry := range a.columnAlloc.allPools {
+		pool := entry.list
+		if len(pool.allocColumns) == 0 {
+			continue
+		}
+		id := entry.id
 		for i, col := range pool.allocColumns {
 			if (len(pool.freeColumns) < a.columnAlloc.freeColumnsPerType) && checkColumnType(id, col) {
 				col.reset()
@@ -159,9 +164,28 @@ func checkColumnType(id int, col *Column) bool {
 
 var _ ColumnAllocator = &poolColumnAllocator{}
 
+const fastColumnPoolMaxSize = 64
+
+type columnPoolEntry struct {
+	id   int
+	list *columnList
+}
+
 type poolColumnAllocator struct {
 	pool               map[int]*columnList
+	fastPool           [fastColumnPoolMaxSize + 1]*columnList
+	allPools           []columnPoolEntry
 	freeColumnsPerType int
+}
+
+func fastColumnPoolIdx(typeSize int) int {
+	if typeSize == VarElemLen {
+		return 0
+	}
+	if typeSize > 0 && typeSize <= fastColumnPoolMaxSize {
+		return typeSize
+	}
+	return -1
 }
 
 // poolColumnAllocator implements the ColumnAllocator interface.
@@ -176,7 +200,12 @@ func (alloc *poolColumnAllocator) NewColumn(ft *types.FieldType, count int) *Col
 
 // poolColumnAllocator implements the ColumnAllocator interface.
 func (alloc *poolColumnAllocator) NewSizeColumn(typeSize int, count int) *Column {
-	l := alloc.pool[typeSize]
+	var l *columnList
+	if idx := fastColumnPoolIdx(typeSize); idx >= 0 {
+		l = alloc.fastPool[idx]
+	} else {
+		l = alloc.pool[typeSize]
+	}
 	if l != nil && !l.empty() {
 		col := l.pop()
 
@@ -212,12 +241,22 @@ func (alloc *poolColumnAllocator) put(col *Column) {
 		return
 	}
 
-	l := alloc.pool[typeSize]
+	idx := fastColumnPoolIdx(typeSize)
+	var l *columnList
+	if idx >= 0 {
+		l = alloc.fastPool[idx]
+	} else {
+		l = alloc.pool[typeSize]
+	}
 	if l == nil {
 		l = &columnList{freeColumns: nil, allocColumns: nil}
 		l.freeColumns = make([]*Column, 0, alloc.freeColumnsPerType)
 		l.allocColumns = make([]*Column, 0, alloc.freeColumnsPerType)
 		alloc.pool[typeSize] = l
+		if idx >= 0 {
+			alloc.fastPool[idx] = l
+		}
+		alloc.allPools = append(alloc.allPools, columnPoolEntry{id: typeSize, list: l})
 	}
 	if len(l.allocColumns) < alloc.freeColumnsPerType {
 		l.push(col)
