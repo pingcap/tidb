@@ -74,6 +74,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/deadlockhistory"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/geosrs"
 	"github.com/pingcap/tidb/pkg/util/hint"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/keydecoder"
@@ -259,6 +260,8 @@ func (e *memtableRetriever) retrieve(ctx context.Context, sctx sessionctx.Contex
 			err = e.setDataFromTiDBCheckConstraints(ctx, sctx)
 		case infoschema.TableKeywords:
 			err = e.setDataFromKeywords()
+		case infoschema.TableSTSpatialReferenceSystems:
+			e.setDataFromSpatialReferenceSystems()
 		case infoschema.TableTiDBIndexUsage:
 			err = e.setDataFromIndexUsage(ctx, sctx)
 		case infoschema.ClusterTableTiDBIndexUsage:
@@ -1316,6 +1319,10 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 		if colType == mysql.TypeVarString {
 			colType = mysql.TypeVarchar
 		}
+		var srsID any
+		if col.HasSRID {
+			srsID = uint64(col.SRID)
+		}
 		record := types.MakeDatums(
 			infoschema.CatalogVal, // TABLE_CATALOG
 			schema.O,              // TABLE_SCHEMA
@@ -1324,7 +1331,7 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 			ordinalPos[i],         // ORDINAL_POSITION
 			columnDefault,         // COLUMN_DEFAULT
 			columnDesc.Null,       // IS_NULLABLE
-			types.TypeToStr(colType, ft.GetCharset()), // DATA_TYPE
+			types.TypeToStrWithSubtype(colType, ft.GetCharset(), ft.GetGeometryType()), // DATA_TYPE
 			charMaxLen,           // CHARACTER_MAXIMUM_LENGTH
 			charOctLen,           // CHARACTER_OCTET_LENGTH
 			numericPrecision,     // NUMERIC_PRECISION
@@ -1338,7 +1345,7 @@ func (e *hugeMemTableRetriever) dataForColumnsInTable(
 			strings.ToLower(privileges.PrivToString(priv, mysql.AllColumnPrivs, mysql.Priv2Str)), // PRIVILEGES
 			columnDesc.Comment,      // COLUMN_COMMENT
 			col.GeneratedExprString, // GENERATION_EXPRESSION
-			nil,                     // SRS_ID
+			srsID,                   // SRS_ID
 		)
 		e.rows = append(e.rows, record)
 	}
@@ -4140,6 +4147,33 @@ func (e *memtableRetriever) setDataFromKeywords() error {
 	}
 	e.rows = rows
 	return nil
+}
+
+func (e *memtableRetriever) setDataFromSpatialReferenceSystems() {
+	srss := geosrs.Catalog()
+	rows := make([][]types.Datum, 0, len(srss))
+	for _, srs := range srss {
+		// A zero Datum is NULL.
+		var organization, organizationCoordSysID, description types.Datum
+		if srs.Organization != "" {
+			organization = types.NewStringDatum(srs.Organization)
+			organizationCoordSysID = types.NewUintDatum(uint64(srs.OrganizationCoordSysID))
+		}
+		if srs.Description != "" {
+			description = types.NewStringDatum(srs.Description)
+		}
+		row := []types.Datum{
+			types.NewStringDatum(srs.Name),       // SRS_NAME
+			types.NewUintDatum(uint64(srs.ID)),   // SRS_ID
+			organization,                         // ORGANIZATION
+			organizationCoordSysID,               // ORGANIZATION_COORDSYS_ID
+			types.NewStringDatum(srs.Definition), // DEFINITION
+			description,                          // DESCRIPTION
+		}
+		rows = append(rows, row)
+		e.recordMemoryConsume(row)
+	}
+	e.rows = rows
 }
 
 func (e *memtableRetriever) setDataFromIndexUsage(ctx context.Context, sctx sessionctx.Context) error {

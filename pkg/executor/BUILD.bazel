@@ -274,6 +274,7 @@ go_library(
         "//pkg/util/execdetails",
         "//pkg/util/format",
         "//pkg/util/gcutil",
+        "//pkg/util/geosrs",
         "//pkg/util/globalconn",
         "//pkg/util/hack",
         "//pkg/util/hint",
