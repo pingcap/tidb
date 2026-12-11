@@ -16,6 +16,7 @@ package objectio
 
 import "io"
 
+// Reader is a test stub for objectio.Reader.
 type Reader interface {
 	io.ReadSeekCloser
 	GetFileSize() (int64, error)

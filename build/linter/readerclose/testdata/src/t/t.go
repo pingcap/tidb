@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore/objectio"
 )
 
+// Storage is a test stub for storeapi.Storage.
 type Storage interface {
 	Open(ctx context.Context, path string) (objectio.Reader, error)
 }
@@ -112,6 +113,20 @@ func goodDeferClosureClose(ctx context.Context, s Storage) (int64, error) {
 	return pr.NumRows(), nil
 }
 
+func mustParquetReader(r io.ReadSeeker) *parquetReader {
+	return &parquetReader{r: r}
+}
+
+func goodWrapperClosedOnly(ctx context.Context, s Storage) (int64, error) {
+	r, err := s.Open(ctx, "a.parquet")
+	if err != nil {
+		return 0, err
+	}
+	pr := mustParquetReader(&readerWrapper{ReadSeekCloser: r})
+	defer pr.Close()
+	return pr.NumRows(), nil
+}
+
 func goodWrapperClosed(ctx context.Context, s Storage) (int64, error) {
 	r, err := s.Open(ctx, "a.parquet")
 	if err != nil {
@@ -138,7 +153,7 @@ func goodReturnWrapped(ctx context.Context, s Storage) (*readerWrapper, error) {
 	return &readerWrapper{ReadSeekCloser: r}, nil
 }
 
-func goodStoreOnReceiver(h *holder, ctx context.Context, s Storage) error {
+func goodStoreOnReceiver(ctx context.Context, h *holder, s Storage) error {
 	r, err := s.Open(ctx, "a.csv")
 	if err != nil {
 		return err

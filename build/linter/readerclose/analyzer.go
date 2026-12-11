@@ -215,7 +215,17 @@ func isHandled(start ssa.Value, depth int, allowReturn bool) bool {
 			case *ssa.ChangeType:
 				enqueue(ins)
 			case *ssa.TypeAssert:
-				enqueue(ins)
+				if ins.CommaOk {
+					if arefs := ins.Referrers(); arefs != nil {
+						for _, ar := range *arefs {
+							if ext, ok := ar.(*ssa.Extract); ok && ext.Index == 0 {
+								enqueue(ext)
+							}
+						}
+					}
+				} else {
+					enqueue(ins)
+				}
 			case *ssa.Phi:
 				enqueue(ins)
 			case *ssa.UnOp:
