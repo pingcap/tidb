@@ -6,12 +6,15 @@ to the test password for both accounts. TIDB_TEST_HOST / TIDB_TEST_PORT select
 the listener. TIDB_TEST_TENANT_A / TIDB_TEST_TENANT_B select the keyspaces.
 TIDB_TEST_PD selects the PD whose keyspace-qualified objects the PD cases read.
 The PD cases run DDL in both tenants and need each tenant's DDL owner to make
-the PD writes; they compare PD's rule ranges byte for byte. `--self-test` runs
-the offline checks of those guards over recorded responses.
+the PD writes; they compare PD's rule ranges byte for byte. The concurrent DDL
+case needs both tenants' DDL owners on the node under test, and reads their
+owner election keys from PD's etcd (TIDB_TEST_PD). `--self-test` runs the
+offline checks of those guards over recorded responses.
 Each case creates and removes its own databases. Use dedicated development
 tenants with similar DDL histories for the physical table-ID collision case.
 """
 
+import base64
 import json
 import os
 import sys
@@ -393,11 +396,16 @@ class TenantSQLTests(unittest.TestCase):
         """Phase 3d's gate, live: both tenants alter their same-named table
         at once and plan with asynchronous statistics loads (job-ID and
         table-ID keyed state on a node), and each keeps only its own
-        schema, rows and job history. ADD INDEX and ANALYZE are left to the
-        serial test `two_keyspaces_run_ddl_with_colliding_ids_at_once`: a
-        tenant's DDL owner and peers may be other nodes of the fleet (an
-        older playground build runs neither this node's reorganization nor
-        its ANALYZE broadcast)."""
+        schema, rows and job history. Both jobs must run on this node:
+        each tenant's DDL owner is this node, by one unbroken election from
+        before the ALTERs to after them (`require_local_owners`), checked
+        after the schema and history so a failed run still shows them.
+        ADD INDEX and ANALYZE are left to the serial test
+        `two_keyspaces_run_ddl_with_colliding_ids_at_once` (an older
+        playground peer runs neither this node's reorganization nor its
+        ANALYZE broadcast)."""
+        before = [self.ddl_owner_sample(tenant, cursor) for tenant, cursor in zip(self.tenants, self.clients)]
+
         def alter(index):
             cursor = self.connect(self.tenants[index]).cursor()
             cursor.execute("USE " + self.schema)
@@ -423,6 +431,8 @@ class TenantSQLTests(unittest.TestCase):
             self.assertEqual(len(queries), 2, queries)
             self.assertTrue(all("_t%d_" % index in query and "_t%d_" % other not in query for query in queries),
                             queries)
+        after = [self.ddl_owner_sample(tenant, cursor) for tenant, cursor in zip(self.tenants, self.clients)]
+        require_local_owners(self.tenants, before, after)
 
     def test_process_wide_sources_are_refused_or_empty(self):
         for cursor in self.clients:
@@ -436,9 +446,12 @@ class TenantSQLTests(unittest.TestCase):
                 self.assertEqual(self.scalar(cursor, f"SELECT COUNT(*) FROM information_schema.{table}"), 0)
 
 
-    def pd_get(self, path):
+    def pd_get(self, path, body=None):
+        """PD's JSON answer at `path`, a POST of `body` with one."""
         url = os.getenv("TIDB_TEST_PD", "http://127.0.0.1:2379") + path
-        with urllib.request.urlopen(url, timeout=10) as response:
+        request = urllib.request.Request(url) if body is None else urllib.request.Request(
+            url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=10) as response:
             return json.load(response)
 
     def keyspace_id(self, tenant):
@@ -448,6 +461,25 @@ class TenantSQLTests(unittest.TestCase):
         """The address of the tenant's DDL owner (ADMIN SHOW DDL)."""
         cursor.execute("ADMIN SHOW DDL")
         return cursor.fetchone()[2]
+
+    def ddl_owner_sample(self, tenant, cursor):
+        """The tenant's DDL owner ID, its address and this node's DDL ID
+        (ADMIN SHOW DDL's OWNER_ID, OWNER_ADDRESS and SELF_ID), then the
+        winner of its DDL owner election in PD's etcd (`ddl_election`)."""
+        cursor.execute("ADMIN SHOW DDL")
+        row = cursor.fetchone()
+        return row[1], row[2], row[4], self.ddl_election(tenant)
+
+    def ddl_election(self, tenant):
+        """The winner of the tenant's DDL owner election as TiDB's owner
+        manager reads it (Go `getOwnerInfo`: the first key by create
+        revision under the owner prefix), through PD's etcd JSON gateway:
+        `winning_election`'s key, create revision and owner ID."""
+        prefix = ddl_owner_election_prefix(self.keyspace_id(tenant))
+        encode = lambda key: base64.b64encode(key).decode()
+        return winning_election(self.pd_get("/v3/kv/range", {
+            "key": encode(prefix), "range_end": encode(prefix_range_end(prefix)),
+            "sort_order": "ASCEND", "sort_target": "CREATE", "limit": 1}))
 
     def run_pd_ddl(self, index, sql, owners):
         """Runs DDL that writes PD in tenant `index` until it succeeds, and
@@ -583,6 +615,74 @@ def require_owner_coverage(tenants, owners):
         raise AssertionError("no DDL ran on the DDL owner of %s (exercised: %r)" % (missing, owners))
 
 
+DDL_OWNER_KEY = "/tidb/ddl/fg/owner"
+
+
+def ddl_owner_election_prefix(keyspace_id):
+    """A keyspace's DDL owner election prefix in PD's etcd: the owner
+    manager's etcd client is namespaced by `/keyspaces/tidb/<keyspace id>`
+    (Go `keyspace.MakeKeyspaceEtcdNamespace`), and each candidate campaigns
+    `/tidb/ddl/fg/owner/<lease hex>` there."""
+    return ("/keyspaces/tidb/%d%s" % (keyspace_id, DDL_OWNER_KEY)).encode()
+
+
+def prefix_range_end(prefix):
+    """Go `clientv3.GetPrefixRangeEnd`."""
+    end = bytearray(prefix)
+    for index in reversed(range(len(end))):
+        if end[index] < 0xFF:
+            end[index] += 1
+            return bytes(end[:index + 1])
+    return b"\x00"
+
+
+def winning_election(response):
+    """The election's winner in etcd's `/v3/kv/range` answer sorted by
+    create revision, ascending: its key, create revision and the owner ID
+    its value carries (Go `splitOwnerValues`: `<owner ID>_<op>`), None
+    without a candidate."""
+    kvs = response.get("kvs") or []
+    if not kvs:
+        return None
+    value = base64.b64decode(kvs[0].get("value", "")).decode()
+    return (base64.b64decode(kvs[0]["key"]).decode(), int(kvs[0].get("create_revision", 0)),
+            value.split("_")[0])
+
+
+def require_local_owners(tenants, before, after):
+    """Both tenants' DDL jobs between the two samples ran on the node under
+    test. `before`, `after`: per tenant, ADMIN SHOW DDL's owner ID, owner
+    address and the node's own DDL ID, and `winning_election`'s answer.
+
+    Each sample must name an owner ID, address and self ID (ADMIN SHOW DDL's
+    fallback row on a node without an owner manager, job history store or
+    server-info syncer names empty ones, or itself), the owner must be this
+    node and the election's winner must be that owner. Each tenant's sample
+    must not change: the same winning key at the same create revision at
+    both ends means one campaign of this node held the election throughout,
+    so its owner ran every job in between. An election lost and won back
+    re-creates the key at a later revision, even under the same lease."""
+    if not len(tenants) == len(before) == len(after):
+        raise AssertionError("samples of %d and %d tenants for %r" % (len(before), len(after), tenants))
+    problems = []
+    for tenant, first, last in zip(tenants, before, after):
+        for when, (owner_id, address, self_id, election) in (("before", first), ("after", last)):
+            if not (owner_id and address and self_id):
+                problems.append("%s %s: no DDL owner identity (owner %r at %r, this node %r)"
+                                % (tenant, when, owner_id, address, self_id))
+            elif owner_id != self_id:
+                problems.append("%s %s: owner %s at %s, this node %s" % (tenant, when, owner_id, address, self_id))
+            if not election or not all(election):
+                problems.append("%s %s: no DDL owner election winner (%r)" % (tenant, when, election))
+            elif election[2] != owner_id:
+                problems.append("%s %s: election key %s (create revision %d) is %s's, owner %s"
+                                % (tenant, when, election[0], election[1], election[2], owner_id))
+        if first != last:
+            problems.append("%s: the DDL owner changed between the samples: %r, then %r" % (tenant, first, last))
+    if problems:
+        raise AssertionError("a tenant's DDL jobs are not shown to have run on this node: " + "; ".join(problems))
+
+
 def encode_bytes(key):
     """Go `codec.EncodeBytes`: memcomparable groups of eight bytes."""
     out = bytearray()
@@ -672,6 +772,99 @@ class SelfTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             require_owner_coverage(self.tenants, {"keyspace2": "127.0.0.1:4000"})
         require_owner_coverage(self.tenants, {"keyspace1": "127.0.0.1:4001", "keyspace2": "127.0.0.1:4000"})
+
+    # ADMIN SHOW DDL on port 4000 of the playground (2026-11-27), with
+    # made-up election keys in the shape `winning_election` answers:
+    # keyspace1's DDL owner is the node on port 4002.
+    here_id = "6f72a98e-8367-4c90-8d0b-f0c7c25b0929"
+    remote_id = "42414255-8ead-410e-81aa-adb27f8a32b0"
+    local_id = "45358760-1005-4fb9-9766-9b756fb80b91"
+    here = (here_id, "127.0.0.1:4000", here_id, ("/keyspaces/tidb/2/tidb/ddl/fg/owner/3c6b9a1f0d2e4a01", 812, here_id))
+    remote = (remote_id, "127.0.0.1:4002", local_id, ("/keyspaces/tidb/1/tidb/ddl/fg/owner/3c6b9a1f0d2e4b07", 640, remote_id))
+    local = (local_id, "127.0.0.1:4000", local_id, ("/keyspaces/tidb/1/tidb/ddl/fg/owner/3c6b9a1f0d2e4a02", 701, local_id))
+
+    def rejected(self, before, after, reason=""):
+        """`require_local_owners` rejects the samples, for `reason`."""
+        with self.assertRaises(AssertionError) as raised:
+            require_local_owners(self.tenants, before, after)
+        self.assertIn(reason, str(raised.exception))
+
+    def test_a_remote_ddl_owner_is_rejected(self):
+        here, remote, local = self.here, self.remote, self.local
+        for before, after in (([remote, here], [remote, here]), ([local, here], [remote, here]),
+                              ([local, here], [local, remote])):
+            self.rejected(before, after)
+        require_local_owners(self.tenants, [local, here], [local, here])
+
+    def test_a_missing_ddl_owner_identity_is_rejected(self):
+        """ADMIN SHOW DDL's fallback row without an owner manager, history
+        store or syncer names no owner, address or node; with a syncer it
+        names this node, which no election backs."""
+        here, local = self.here, self.local
+        empty = ("", "", "", None)
+        key, revision, owner = local[3]
+        for sample in (empty, ("", "", "", here[3]), (owner, "", owner, local[3]),
+                       (owner, local[1], "", local[3]), ("", local[1], "", local[3])):
+            self.rejected([sample, here], [sample, here], "no DDL owner identity")
+            self.rejected([local, here], [local, sample], "no DDL owner identity")
+        for election in (None, ("", revision, owner), (key, 0, owner), (key, revision, "")):
+            sample = local[:3] + (election,)
+            self.rejected([sample, here], [sample, here], "no DDL owner election winner")
+            self.rejected([local, here], [local, sample], "no DDL owner election winner")
+        # The fallback row with a syncer names this node at both samples;
+        # the election names another.
+        fallback = local[:3] + (self.remote[3],)
+        self.rejected([fallback, here], [fallback, here], "is %s's, owner %s" % (self.remote_id, owner))
+
+    def test_a_ddl_owner_change_between_samples_is_rejected(self):
+        """Owner and self ID both change between the samples (a new owner
+        manager, a new owner), each sample local."""
+        here, local = self.here, self.local
+        new_id = "0b1c2d3e-0000-4000-8000-000000000001"
+        other = (new_id, "127.0.0.1:4000", new_id, ("/keyspaces/tidb/1/tidb/ddl/fg/owner/3c6b9a1f0d2e4c11", 905, new_id))
+        self.rejected([local, here], [other, here], "keyspace1: the DDL owner changed")
+        self.rejected([local, here], [local, other], "keyspace2: the DDL owner changed")
+        # The same IDs and election, another address.
+        self.rejected([local, here], [(local[0], "127.0.0.1:4001") + local[2:], here], "the DDL owner changed")
+
+    def test_a_self_id_change_is_rejected(self):
+        here, local = self.here, self.local
+        # Only SELF_ID changes, with the owner and its election unchanged.
+        self.rejected([local, here], [(local[0], local[1], here[0], local[3]), here], "the DDL owner changed")
+        # SELF_ID changes with the owner and the value of an election key
+        # that reads the same: each sample alone is local.
+        new_id = "0b1c2d3e-0000-4000-8000-000000000002"
+        swapped = (new_id, local[1], new_id, local[3][:2] + (new_id,))
+        require_local_owners(self.tenants, [swapped, here], [swapped, here])
+        self.rejected([local, here], [swapped, here], "the DDL owner changed")
+
+    def test_a_changed_election_revision_is_rejected(self):
+        """The same owner and node at both samples over a lost and re-won
+        election: the key comes back at a later create revision (the same
+        lease), or under another lease."""
+        here, local = self.here, self.local
+        key, revision, owner = local[3]
+        for election in ((key, revision + 57, owner), (key[:-1] + "9", revision, owner),
+                         (key[:-1] + "9", revision + 57, owner)):
+            self.rejected([local, here], [local[:3] + (election,), here], "the DDL owner changed")
+            self.rejected([local[:3] + (election,), here], [local, here], "the DDL owner changed")
+
+    def test_the_election_winner_is_read_like_the_owner_manager(self):
+        self.assertEqual(ddl_owner_election_prefix(1), b"/keyspaces/tidb/1/tidb/ddl/fg/owner")
+        self.assertEqual(prefix_range_end(b"/keyspaces/tidb/1/tidb/ddl/fg/owner"),
+                         b"/keyspaces/tidb/1/tidb/ddl/fg/ownes")
+        self.assertEqual(prefix_range_end(b"a\xff"), b"b")
+        self.assertEqual(prefix_range_end(b"\xff"), b"\x00")
+        encode = lambda text: base64.b64encode(text.encode()).decode()
+        key = "/keyspaces/tidb/1/tidb/ddl/fg/owner/3c6b9a1f0d2e4a02"
+        # etcd's JSON gateway: bytes in base64, int64 as strings.
+        answer = {"header": {"revision": "930"}, "count": "2",
+                  "kvs": [{"key": encode(key), "create_revision": "701", "mod_revision": "702",
+                           "version": "2", "value": encode(self.local_id + "_\x01"), "lease": "4353012"}]}
+        self.assertEqual(winning_election(answer), (key, 701, self.local_id))
+        answer["kvs"][0]["value"] = encode(self.local_id)
+        self.assertEqual(winning_election(answer), (key, 701, self.local_id))
+        self.assertIsNone(winning_election({"header": {"revision": "930"}}))
 
     def test_an_accepted_1105_is_rejected(self):
         class SplitError(Exception):
