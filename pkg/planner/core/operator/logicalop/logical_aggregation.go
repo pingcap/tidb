@@ -235,6 +235,8 @@ func (la *LogicalAggregation) DeriveStats(childStats []*property.StatsInfo, self
 		return la.StatsInfo(), false, nil
 	}
 	ndv, _ := cardinality.EstimateColsNDVWithMatchedLen(la.SCtx(), gbyCols, childSchema[0], childProfile)
+	// TODO: Generalize this check using functional dependencies from the child plan.
+	// If the grouping columns determine a non-null unique key of the input, each group contains one row.
 	if selfSchema.Len() == 1 && la.deduplicatesFilteredKey() {
 		ndv = childProfile.RowCount
 	}
