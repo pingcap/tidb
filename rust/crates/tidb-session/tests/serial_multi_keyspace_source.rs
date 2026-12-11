@@ -1016,7 +1016,16 @@ fn a_resumed_flashback_without_a_pd_schedule_record_is_cancelled_on_a_multi_keys
     );
     let time = chrono::TimeZone::timestamp_millis_opt(&chrono::Local, (ts >> 18) as i64).unwrap();
     let sql = format!("flashback cluster to timestamp '{}'", time.format("%Y-%m-%d %H:%M:%S%.6f"));
-    let refused = refusal(&mut session, &sql);
+    // A nextgen node refuses FLASHBACK CLUSTER before the job (Go master
+    // 872f496b83): the job is queued as a node from before that refusal did.
+    let context = tidb_sessionctx::StmtContext::default().with_ddl_query(sql);
+    let job =
+        tidb_ddl::cluster_ddl::flashback_cluster::flashback_cluster_job((ts >> 18) << 18, &context);
+    let refused = session
+        .ddl_for_test()
+        .do_ddl_job_wrapper(&context, job)
+        .err()
+        .map(|error| (error.code, error.message));
     tidb_keyspace::set_multi_keyspace_mode(false);
     tidb_domain_infosync::info_syncer::init_schedule_manager(None);
     let (code, message) = refused.expect("the resumed job was cancelled");

@@ -462,6 +462,10 @@ fn last_history_warning(session: &mut Session) -> Option<String> {
 /// closed them.
 #[test]
 fn flashback_restores_the_pd_schedule_it_closed() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut session = mock_store_session();
     let session = &mut session;
     exec(session, "use test");
@@ -494,6 +498,10 @@ fn flashback_restores_the_pd_schedule_it_closed() {
 /// the flashback timestamp, checked after the close) restores them too.
 #[test]
 fn flashback_refused_after_closing_the_pd_schedule_restores_it() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut session = mock_store_session();
     let session = &mut session;
     exec(session, "use test");
@@ -525,6 +533,10 @@ fn flashback_refused_after_closing_the_pd_schedule_restores_it() {
 /// rather than handing them off to the operator.
 #[test]
 fn flashback_cancelled_after_a_retryable_error_past_the_close_restores_it() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut session = mock_store_session();
     let session = &mut session;
     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -575,6 +587,10 @@ fn flashback_cancelled_after_a_retryable_error_past_the_close_restores_it() {
 /// close them writes nothing to PD: an operator's later setting stays.
 #[test]
 fn flashback_cancelled_before_closing_the_pd_schedule_writes_no_restore() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut session = mock_store_session();
     let session = &mut session;
     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -603,6 +619,10 @@ fn flashback_cancelled_before_closing_the_pd_schedule_writes_no_restore() {
 /// and hands off, naming itself and the saved value.
 #[test]
 fn flashback_between_the_intent_and_the_recorded_close_hands_off_to_the_operator() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut session = mock_store_session();
     let session = &mut session;
     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -634,6 +654,10 @@ fn flashback_between_the_intent_and_the_recorded_close_hands_off_to_the_operator
 /// them; in `DELETE_ONLY` nothing proves the close, so it hands off.
 #[test]
 fn flashback_without_a_pd_schedule_record_restores_only_past_delete_only() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut session = mock_store_session();
     let session = &mut session;
     std::thread::sleep(std::time::Duration::from_millis(10));
@@ -716,6 +740,10 @@ fn resume_without_a_record(
 /// coming after the step that resumed it, that setting stays.
 #[test]
 fn flashback_resumed_without_a_pd_schedule_record_hands_off_without_writing() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
     let mut session = mock_store_session();
     let session = &mut session;
     for (operator, later, left) in [(Some(0), None, 0), (Some(12), None, 12), (None, Some(13), 13)] {
