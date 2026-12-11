@@ -500,11 +500,13 @@ func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.Physica
 	} else {
 		innerJoinKeys, outerJoinKeys, _, _ = p.GetJoinKeys()
 	}
+	unwrappedCastKey := false
 	if 1-outerIdx < len(p.Children()) {
 		if proj, ok := p.Children()[1-outerIdx].(*logicalop.LogicalProjection); ok {
 			for i := range innerJoinKeys {
 				if srcCol, ok := unwrapLosslessIntToDecimalCast(proj, innerJoinKeys[i], outerJoinKeys[i]); ok {
 					innerJoinKeys[i] = srcCol
+					unwrappedCastKey = true
 				}
 			}
 		}
@@ -546,8 +548,13 @@ func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.Physica
 	}
 	indexJoins := constructIndexJoinStatic(p, prop, outerIdx, indexJoinPropTS, outerStats)
 	indexJoins = append(indexJoins, constructIndexJoinStatic(p, prop, outerIdx, indexJoinPropIS, outerStats)...)
-	indexJoins = append(indexJoins, constructIndexHashJoinStatic(p, prop, outerIdx, indexJoinPropTS, outerStats)...)
-	indexJoins = append(indexJoins, constructIndexHashJoinStatic(p, prop, outerIdx, indexJoinPropIS, outerStats)...)
+	if !unwrappedCastKey {
+		// IndexHashJoin hashes outer decimal and inner integer keys without type
+		// conversion, so skip mixed-type unwrapped cast keys here and preserve
+		// ordinary IndexJoin (which converts the outer key in constructDatumLookupKey).
+		indexJoins = append(indexJoins, constructIndexHashJoinStatic(p, prop, outerIdx, indexJoinPropTS, outerStats)...)
+		indexJoins = append(indexJoins, constructIndexHashJoinStatic(p, prop, outerIdx, indexJoinPropIS, outerStats)...)
+	}
 	return indexJoins
 }
 

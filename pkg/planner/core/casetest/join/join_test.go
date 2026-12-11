@@ -531,4 +531,17 @@ func TestIssue74347IndexJoinDecimalUnionOnIntPK(t *testing.T) {
 	planLeft := tk.MustQuery("explain format='plan_tree' " + queryLeft)
 	planLeft.CheckContain("IndexJoin")
 	tk.MustQuery(queryLeft).Check(testkit.Rows("-1 20", "1 10", "1 10", "18446744073709551615 <nil>"))
+
+	// Verify INL_HASH_JOIN does not lose matching rows on mixed-type unwrapped keys.
+	queryInlHash := `select /*+ inl_hash_join(t_big) */ t_big.id, t_big.v
+		from t_big
+		join (
+			select id from t_s
+			union all
+			select id from t_u
+		) u on t_big.id = u.id
+		order by t_big.id, t_big.v`
+	planInlHash := tk.MustQuery("explain format='plan_tree' " + queryInlHash)
+	planInlHash.CheckNotContain("IndexHashJoin")
+	tk.MustQuery(queryInlHash).Check(testkit.Rows("-1 20", "1 10", "1 10"))
 }
