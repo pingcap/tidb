@@ -2216,6 +2216,16 @@ error = '''
 Invalid argument for logarithm
 '''
 
+["expression:3037"]
+error = '''
+Invalid GIS data provided to function %s.
+'''
+
+["expression:3055"]
+error = '''
+Geometry byte string must be little endian.
+'''
+
 ["expression:3064"]
 error = '''
 Incorrect type for argument %s in function %s.
@@ -2224,6 +2234,16 @@ Incorrect type for argument %s in function %s.
 ["expression:3146"]
 error = '''
 Invalid data type for JSON data in argument %d to function %s; a JSON string or JSON type is required.
+'''
+
+["expression:3616"]
+error = '''
+Longitude %f is out of range in function %.192s. It must be within (%f, %f].
+'''
+
+["expression:3617"]
+error = '''
+Latitude %f is out of range in function %.192s. It must be within [%f, %f].
 '''
 
 ["expression:3752"]

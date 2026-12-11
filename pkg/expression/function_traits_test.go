@@ -26,6 +26,15 @@ func TestUnfoldableFuncs(t *testing.T) {
 	require.True(t, ok)
 }
 
+func TestGeometryFunctionsIllegal4GeneratedColumns(t *testing.T) {
+	require.NotEmpty(t, geometryFuncs)
+	for name := range geometryFuncs {
+		require.Contains(t, IllegalFunctions4GeneratedColumns, name)
+		_, ok := funcs[name]
+		require.False(t, ok, "%s is registered without the gate", name)
+	}
+}
+
 // CREATE TABLE (..., ... AS (func(...))) is using IllegalFunctions4GeneratedColumns
 // as list of functions that are illegal. This is basically a blocklist.
 //

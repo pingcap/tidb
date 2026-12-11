@@ -40,6 +40,9 @@ func IsGeometry(ctx EvalContext, e Expression) bool {
 
 // WrapGeometryArgs wraps the GEOMETRY arguments in geometry_to_bare and reports whether any were.
 func WrapGeometryArgs(ctx BuildContext, funcName string, args []Expression) bool {
+	if _, ok := geometryFuncs[funcName]; ok {
+		return false
+	}
 	// IS NULL reads no byte.
 	if funcName == ast.IsNull {
 		return false

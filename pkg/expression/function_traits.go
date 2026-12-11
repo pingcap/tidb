@@ -156,6 +156,10 @@ var IllegalFunctions4GeneratedColumns = map[string]struct{}{
 	ast.UUIDShort:            {},
 	ast.Values:               {},
 	ast.Version:              {},
+
+	// Geometry functions, until generated columns support them.
+	ast.StAsEWKB:       {},
+	ast.StGeomFromEWKB: {},
 }
 
 // IsDeferredFunctions checks whether the function is in DeferredFunctions.

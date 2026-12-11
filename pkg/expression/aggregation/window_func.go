@@ -58,6 +58,9 @@ func NewWindowFuncDesc(ctx expression.BuildContext, name string, args []expressi
 	}
 
 	base, err := newBaseFuncDesc(ctx, name, args)
+	if err != nil {
+		return nil, err
+	}
 
 	// Some window functions' return column type must be nullable or not nullable
 	switch name {
@@ -74,10 +77,6 @@ func NewWindowFuncDesc(ctx expression.BuildContext, name string, args []expressi
 		base.RetTp.DelFlag(mysql.NotNullFlag)
 	default:
 		base.RetTp.DelFlag(mysql.NotNullFlag)
-	}
-
-	if err != nil {
-		return nil, err
 	}
 	return &WindowFuncDesc{base}, nil
 }

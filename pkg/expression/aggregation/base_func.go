@@ -138,6 +138,9 @@ func (a *baseFuncDesc) StringWithCtx(ctx expression.ParamValues, redact string) 
 
 // TypeInfer infers the arguments and return types of an function.
 func (a *baseFuncDesc) TypeInfer(ctx expression.BuildContext) error {
+	if err := expression.CheckGeometryOrdering(ctx.GetEvalCtx(), a.Name, a.Args); err != nil {
+		return err
+	}
 	switch a.Name {
 	case ast.AggFuncCount:
 		a.typeInfer4Count()

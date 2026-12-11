@@ -2,7 +2,11 @@ load("@io_bazel_rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "geocodec",
-    srcs = ["geocodec.go"],
+    srcs = [
+        "functions.go",
+        "geocodec.go",
+        "input.go",
+    ],
     importpath = "github.com/pingcap/tidb/pkg/util/geocodec",
     visibility = ["//visibility:public"],
 )
@@ -11,7 +15,9 @@ go_test(
     name = "geocodec_test",
     timeout = "short",
     srcs = [
+        "functions_test.go",
         "geocodec_test.go",
+        "input_test.go",
         "main_test.go",
         "wkb_test.go",
     ],

@@ -443,7 +443,7 @@ func newFunctionImpl(ctx BuildContext, fold int, funcName string, retType *types
 			funcName = ast.Now
 		}
 	}
-	fc, ok := funcs[funcName]
+	fc, ok := lookupFunctionClass(funcName)
 	if !ok {
 		if extFunc, exist := extensionFuncs.Load(funcName); exist {
 			fc = extFunc.(functionClass)
@@ -481,6 +481,9 @@ func newFunctionImpl(ctx BuildContext, fold int, funcName string, retType *types
 		typeInferForNull(ctx.GetEvalCtx(), funcArgs)
 	}
 
+	if err := checkGeometryOrderingCall(ctx.GetEvalCtx(), fc, funcName, funcArgs); err != nil {
+		return nil, err
+	}
 	var geometryArgs []Expression
 	if slices.ContainsFunc(funcArgs, func(e Expression) bool { return IsGeometry(ctx.GetEvalCtx(), e) }) {
 		geometryArgs = slices.Clone(funcArgs)

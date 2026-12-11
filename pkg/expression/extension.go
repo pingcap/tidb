@@ -42,7 +42,7 @@ func registerExtensionFunc(def *extension.FunctionDef) error {
 	}
 
 	lowerName := strings.ToLower(def.Name)
-	if _, ok := funcs[lowerName]; ok {
+	if _, ok := lookupFunctionClass(lowerName); ok {
 		return errors.Errorf("extension function name '%s' conflict with builtin", def.Name)
 	}
 
