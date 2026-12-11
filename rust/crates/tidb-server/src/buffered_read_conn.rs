@@ -386,6 +386,19 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
     }
 
+    fn wake_bytes(conn: &BufferedReadConn) -> usize {
+        let mut drain = [0_u8; 64];
+        let mut total = 0;
+        loop {
+            match (&conn.wake).read(&mut drain) {
+                Ok(0) => return total,
+                Ok(read) => total += read,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return total,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
     /// A past deadline set while a read waits wakes it with a timeout (Go
     /// `SetReadDeadline(time.Now())`), and setting the same deadline again
     /// does not.
@@ -393,6 +406,26 @@ mod tests {
     fn a_deadline_set_while_a_read_waits_wakes_it() {
         let (mut conn, _client) = connection();
         let state = Arc::clone(conn.state());
+
+        // While a read waits, the first setting of a deadline writes one
+        // wake byte and setting the same deadline again writes none. The
+        // test holds the waiting state itself so the wake socket is not
+        // drained under it.
+        let deadline = Some(Instant::now());
+        assert_eq!(state.begin_wait(), None);
+        state.set_read_deadline(deadline).unwrap();
+        assert_eq!(wake_bytes(&conn), 1, "the changed deadline wakes the read");
+        state.set_read_deadline(deadline).unwrap();
+        assert_eq!(
+            wake_bytes(&conn),
+            0,
+            "the same deadline again woke the read"
+        );
+        state.end_wait();
+        state.set_read_deadline(None).unwrap();
+        assert_eq!(wake_bytes(&conn), 0);
+
+        // A real waiting read is woken and times out.
         let (done, finished) = mpsc::channel();
         let reader = std::thread::spawn(move || {
             let kind = conn.peek(1).unwrap_err().kind();
@@ -407,7 +440,9 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
-        state.set_read_deadline(Some(Instant::now())).unwrap();
+        let deadline = Some(Instant::now());
+        state.set_read_deadline(deadline).unwrap();
+        state.set_read_deadline(deadline).unwrap();
         let kind = finished
             .recv_timeout(Duration::from_secs(5))
             .expect("the deadline change did not wake the waiting read");
@@ -417,6 +452,7 @@ mod tests {
             !reader_waiting(&state),
             "the finished read still counts as waiting"
         );
-        drop(conn);
+        // The woken read drained its wakeup; the repeated setting left none.
+        assert_eq!(wake_bytes(&conn), 0);
     }
 }
