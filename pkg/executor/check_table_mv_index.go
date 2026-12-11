@@ -306,6 +306,8 @@ func (w *checkIndexWorker) checkMVIndexTarget(
 		clear(tableBuckets)
 		clear(indexBuckets)
 
+		// TODO: Build a TiKV selection equivalent to mvIndexHandleHash(...) % mod = offset
+		// for both scans so only entries in the selected bucket are returned.
 		curOffset := offset
 		curMod := mod
 
