@@ -288,6 +288,14 @@ func initDeployMode(cfg *config.Config) error {
 	return deploymode.Set(cfg.DeployMode)
 }
 
+func compileStatementRUFormula(cfg config.RUFormula) (executor.FormulaCalculator, error) {
+	calculator, err := executor.CompileFormula(cfg.TiDBRU, cfg.TiKVRU, cfg.TiFlashRU, cfg.TotalRU)
+	if err != nil {
+		return nil, fmt.Errorf("invalid ru-v2.ru_formula: %w", err)
+	}
+	return calculator, nil
+}
+
 func main() {
 	fset := initFlagSet()
 	if args := fset.Args(); len(args) != 0 {
@@ -341,6 +349,9 @@ func main() {
 		terror.MustNil(config.GetGlobalConfig().Valid())
 	}
 
+	ruCalculator, err := compileStatementRUFormula(config.GetGlobalConfig().RUV2.RUFormula)
+	terror.MustNil(err)
+	executor.StatementRUFormulaCalculator = ruCalculator
 	signal.SetupUSR1Handler()
 	err = registerStores()
 	terror.MustNil(err)
