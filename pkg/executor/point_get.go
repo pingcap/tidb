@@ -514,12 +514,12 @@ func applyMaskingExprs(sctx sessionctx.Context, schema *expression.Schema, maski
 					return err
 				}
 				if fieldType := fieldTypes[colIdx]; fieldType.GetType() == mysql.TypeBit {
-					byteSize := (fieldType.GetFlen() + 7) >> 3
+					// BIT expressions can return integers, but the chunk stores BIT values as bytes.
 					switch result.Kind() {
 					case types.KindInt64:
-						result.SetMysqlBit(types.NewBinaryLiteralFromUint(uint64(result.GetInt64()), byteSize))
+						result.SetMysqlBit(types.EncodeBitValue(uint64(result.GetInt64()), fieldType.GetFlen()))
 					case types.KindUint64:
-						result.SetMysqlBit(types.NewBinaryLiteralFromUint(result.GetUint64(), byteSize))
+						result.SetMysqlBit(types.EncodeBitValue(result.GetUint64(), fieldType.GetFlen()))
 					}
 				}
 				maskedChunk.AppendDatum(colIdx, &result)
