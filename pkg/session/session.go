@@ -4914,6 +4914,13 @@ func (s *session) DecodeSessionStates(ctx context.Context,
 		}
 	}
 
+	// SetSystemVar restores SnapshotTS without loading the corresponding schema.
+	if _, ok := sessionStates.SystemVars[variable.TiDBSnapshot]; ok {
+		if err := executor.LoadSnapshotInfoSchemaIfNeeded(s, s.sessionVars.SnapshotTS); err != nil {
+			return err
+		}
+	}
+
 	// Decoding session vars / prepared statements may override stmt ctx, such as warnings,
 	// so we decode stmt ctx at last.
 	return s.sessionVars.DecodeSessionStates(ctx, sessionStates)
