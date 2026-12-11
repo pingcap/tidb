@@ -2250,6 +2250,12 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 	if err := CheckStorageClassConflictInAlterTableSpecs(validSpecs); err != nil {
 		return err
 	}
+	if len(validSpecs) > 1 {
+		validSpecs = skipRecreatingIdenticalIndexes(sctx, tb.Meta(), validSpecs)
+		if len(validSpecs) == 0 {
+			return nil
+		}
+	}
 	if isMultiSchemaChanges(validSpecs) && (sctx.GetSessionVars().EnableRowLevelChecksum || vardef.EnableRowLevelChecksum.Load()) {
 		return dbterror.ErrRunMultiSchemaChanges.GenWithStack("Unsupported multi schema change when row level checksum is enabled")
 	}
@@ -2266,7 +2272,15 @@ func (e *executor) alterTable(ctx context.Context, sctx sessionctx.Context, stmt
 		// after MultiSchemaInfo is set, DoDDLJob will collect all jobs into
 		// MultiSchemaInfo and skip running them. Then we will run them in
 		// d.multiSchemaChange all at once.
-		sctx.GetSessionVars().StmtCtx.MultiSchemaInfo = model.NewMultiSchemaInfo()
+		info := model.NewMultiSchemaInfo()
+		info.Dependency, err = buildMultiSchemaDependency(tb.Meta(), validSpecs)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if info.Dependency != nil {
+			validSpecs = moveAddIndexSpecsToEnd(validSpecs)
+		}
+		sctx.GetSessionVars().StmtCtx.MultiSchemaInfo = info
 	}
 	for _, spec := range validSpecs {
 		var handledCharsetOrCollate bool
@@ -2626,6 +2640,10 @@ func (e *executor) multiSchemaChange(ctx sessionctx.Context, ti ast.Ident, info 
 		return errors.Trace(err)
 	}
 	mergeAddIndex(info)
+	if info.Dependency != nil {
+		moveRenameColumnSubJobsToEnd(info)
+		info.Dependency = nil
+	}
 	return e.DoDDLJob(ctx, job)
 }
 
@@ -2775,8 +2793,17 @@ func (e *executor) AddColumn(ctx sessionctx.Context, ti ast.Ident, spec *ast.Alt
 	if col == nil {
 		return nil
 	}
-	err = CheckAfterPositionExists(tbInfo, spec.Position)
-	if err != nil {
+	pos := spec.Position
+	dep := getMultiSchemaDependency(ctx)
+	if dep != nil {
+		if err = CheckAfterPositionExists(dep.TableInfo, pos); err != nil {
+			return errors.Trace(err)
+		}
+		if err = addColumnToDependency(dep, col.ColumnInfo, pos); err != nil {
+			return errors.Trace(err)
+		}
+		pos = resolvePositionOldName(dep, pos)
+	} else if err = CheckAfterPositionExists(tbInfo, pos); err != nil {
 		return errors.Trace(err)
 	}
 
@@ -2809,7 +2836,7 @@ func (e *executor) AddColumn(ctx sessionctx.Context, ti ast.Ident, spec *ast.Alt
 
 	args := &model.TableColumnArgs{
 		Col:                col.ColumnInfo,
-		Pos:                spec.Position,
+		Pos:                pos,
 		IgnoreExistenceErr: spec.IfNotExists,
 	}
 	err = e.doDDLJob2(ctx, job, args)
@@ -6056,8 +6083,19 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 		return errors.Trace(dbterror.ErrOptOnCacheTable.GenWithStackByArgs("Create Index"))
 	}
 
+	// With dependencies, the index is validated against the columns produced by
+	// the statement, and its parts are rewritten to the names the owner sees.
+	validationTbl := t
+	dep := getMultiSchemaDependency(ctx)
+	if dep != nil {
+		validationTbl, err = tables.TableFromMeta(autoid.Allocators{}, dep.TableInfo)
+		if err != nil {
+			return errors.Trace(err)
+		}
+	}
+
 	metaBuildCtx := NewMetaBuildContextWithSctx(ctx)
-	indexName, hiddenCols, err := checkIndexNameAndColumns(metaBuildCtx, t, indexName, indexPartSpecifications, model.ColumnarIndexTypeNA, ifNotExists)
+	indexName, hiddenCols, err := checkIndexNameAndColumns(metaBuildCtx, validationTbl, indexName, indexPartSpecifications, model.ColumnarIndexTypeNA, ifNotExists)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -6073,8 +6111,9 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 	}
 
 	tblInfo := t.Meta()
-	finalColumns := make([]*model.ColumnInfo, len(tblInfo.Columns), len(tblInfo.Columns)+len(hiddenCols))
-	copy(finalColumns, tblInfo.Columns)
+	validationTblInfo := validationTbl.Meta()
+	finalColumns := make([]*model.ColumnInfo, len(validationTblInfo.Columns), len(validationTblInfo.Columns)+len(hiddenCols))
+	copy(finalColumns, validationTblInfo.Columns)
 	finalColumns = append(finalColumns, hiddenCols...)
 	// Check before the job is put to the queue.
 	// This check is redundant, but useful. If DDL check fail before the job is put
@@ -6087,8 +6126,11 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 		return errors.Trace(err)
 	}
 
-	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), tblInfo, indexName.O, indexColumns, unique, indexOption != nil && indexOption.Global); err != nil {
+	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), validationTblInfo, indexName.O, indexColumns, unique, indexOption != nil && indexOption.Global); err != nil {
 		return err
+	}
+	if dep != nil {
+		indexPartSpecifications = resolveIndexPartOldNames(dep, indexPartSpecifications)
 	}
 
 	// May be truncate comment here, when index comment too long and sql_mode is't strict.
