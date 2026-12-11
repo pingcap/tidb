@@ -237,16 +237,15 @@ func (p *PhysicalTableScan) GetPlanCostVer2(taskType property.TaskType, option *
 	if p.isChildOfIndexLookUp {
 		// This is a RowID table scan (child of IndexLookUp)
 		p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().TableRowIDScanCostFactor)
+	} else if p.StoreType == kv.TiFlash {
+		// This is a TiFlash scan, over the whole table or a range of the PK (the same as master)
+		p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().TableTiFlashScanCostFactor)
 	} else if !hasFullRangeScan {
 		// This is a table range scan (predicate exists on the PK)
 		p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().TableRangeScanCostFactor)
 	} else {
 		// This is a table full scan
-		if p.StoreType == kv.TiFlash {
-			p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().TableTiFlashScanCostFactor)
-		} else {
-			p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().TableFullScanCostFactor)
-		}
+		p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().TableFullScanCostFactor)
 	}
 	return p.PlanCostVer2, nil
 }
