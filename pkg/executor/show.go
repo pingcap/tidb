@@ -1252,10 +1252,11 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		}
 		fmt.Fprintf(buf, "  %s %s", stringutil.Escape(col.Name.O, sqlMode), col.GetTypeDesc())
 		if field_types.HasCharset(&col.FieldType) {
-			if col.GetCharset() != tblCharset {
+			explicitCollate := col.GetFlag()&mysql.ExplicitCollateFlag != 0
+			if col.GetCharset() != tblCharset || explicitCollate {
 				fmt.Fprintf(buf, " CHARACTER SET %s", col.GetCharset())
 			}
-			if col.GetCollate() != tblCollate {
+			if col.GetCollate() != tblCollate || explicitCollate {
 				fmt.Fprintf(buf, " COLLATE %s", col.GetCollate())
 			} else {
 				defcol, err := charset.GetDefaultCollation(col.GetCharset())
