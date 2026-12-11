@@ -121,6 +121,9 @@ type jobContext struct {
 	pendingStorageClassTransitions     []pendingStorageClassTransition
 	sharedMultiSchemaVersion           int64
 	stepOutcome                        *stepOutcome
+	// rollbackResourceGroupAlter restores the PD resource-group state when an
+	// ALTER RESOURCE GROUP step does not commit its metadata transaction.
+	rollbackResourceGroupAlter func()
 
 	metaMut *meta.Mutator
 	// decoded JobArgs, we store it here to avoid decoding it multiple times and
@@ -565,6 +568,22 @@ func (w *worker) handleJobDone(jobCtx *jobContext, job *model.Job, updateRawArgs
 	if err := w.checkBeforeCommit(); err != nil {
 		return err
 	}
+	if job.Type == model.ActionAlterResourceGroup && job.IsCancelled() {
+		// Keep the cancelled job durable until PD agrees with the persisted
+		// metadata, even if compensation failed or the owner changed.
+		failpoint.InjectCall("beforeReconcileCancelledResourceGroupAlter", job)
+		if err := reconcileCancelledResourceGroupAlter(jobCtx, job); err != nil {
+			w.sess.Rollback()
+			// This completion path bypasses the normal job-step retry delay.
+			// Release the transaction before waiting, and stop promptly on owner loss.
+			select {
+			case <-time.After(GetWaitTimeWhenErrorOccurred()):
+			case <-w.workCtx.Done():
+			}
+			return err
+		}
+	}
+
 	err := w.finishDDLJob(jobCtx, job, updateRawArgs)
 	if err != nil {
 		w.sess.Rollback()
@@ -671,6 +690,8 @@ func (w *worker) transitOneJobStep(
 	defer r.End()
 
 	job := jobW.Job
+	jobCtx.rollbackResourceGroupAlter = nil
+	defer jobCtx.compensateResourceGroupAlter()
 	txn, err := w.prepareTxn(job)
 	if err != nil {
 		return 0, err
@@ -766,6 +787,9 @@ func (w *worker) commitActiveJobStep(
 	}
 	err = w.updateDDLJob(jobCtx, job, updateRawArgs)
 	failpoint.InjectCall("afterUpdateJobToTable", job, &err)
+	if err != nil {
+		jobCtx.compensateResourceGroupAlter()
+	}
 	handledErr, err := w.handleUpdateJobError(jobCtx, jobW, rawArgsBeforeUpdate, err, updateRawArgs)
 	if err != nil {
 		w.sess.Rollback()
@@ -773,8 +797,17 @@ func (w *worker) commitActiveJobStep(
 	}
 	// reset the SQL digest to make topsql work right.
 	w.sess.GetSessionVars().StmtCtx.ResetSQLDigest(job.Query)
+	rollbackResourceGroupAlter := jobCtx.rollbackResourceGroupAlter
+	jobCtx.rollbackResourceGroupAlter = nil
 	err = w.sess.Commit(w.workCtx)
 	if err != nil {
+		// A retryable commit error guarantees that this transaction was not
+		// committed, so it is safe to restore the external PD state. For an
+		// undetermined commit result, compensating could instead undo metadata
+		// that was committed successfully.
+		if kv.IsTxnRetryableError(err) && rollbackResourceGroupAlter != nil {
+			rollbackResourceGroupAlter()
+		}
 		return 0, err
 	}
 	// Do not hold the global schema version lock during the retry sleep.
