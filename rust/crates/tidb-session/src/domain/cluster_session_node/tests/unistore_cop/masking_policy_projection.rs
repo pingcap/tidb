@@ -248,3 +248,18 @@ fn masking_policy_view_ignores_temporary_shadow() {
     assert_eq!(text(&mut tk, "select c from masked_view"), ["XXXXXX"]);
     assert_eq!(text(&mut tk, "select c from view_source"), ["public"]);
 }
+
+/// Go `infoSchema.loadMaskingPoliciesIfNeeded` runs on a pool session: a
+/// statement whose plan loads a cold policy cache keeps its own warnings.
+#[test]
+fn a_cold_masking_policy_load_keeps_the_statement_warnings() {
+    let _skip = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/infoschema/issyncer/skipLoadMaskingPolicies",
+        "return(true)",
+    );
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table cd(id int)");
+    run(&mut tk, "insert into cd values (1)");
+    assert_eq!(text(&mut tk, "select cast('abcdef' as char(3)) from cd"), ["abc"]);
+    assert_eq!(text(&mut tk, "show warnings"), ["Warning 1406 Data Too Long, field len 3, data len 6"]);
+}

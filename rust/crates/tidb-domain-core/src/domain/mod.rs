@@ -1079,6 +1079,7 @@ impl Domain {
                 schema
             }
         }));
+        catalog.install_publish_hook(Box::new(masking_policy::preload_masking_policies));
         global_vars.register_set_global_hook(tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE, Arc::new({
             let transactions = transactions.clone();
             let data = catalog.data.clone();

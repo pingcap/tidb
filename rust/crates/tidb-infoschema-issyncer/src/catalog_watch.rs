@@ -100,6 +100,13 @@ use tidb_infoschema::SessionExtendedInfoSchema;
 /// built, a schema whose `DBInfo` the previous image already built taken
 /// from it. The domain installs it, as only the domain holds the auto-id
 /// allocators the tables are built over.
+/// Runs on each schema version this cache publishes, with no cache lock held:
+/// Go `Loader.preloadMaskingPolicies` warms the schema there. Go warms it
+/// before publication, inside its loader; this cache's builds hold the
+/// `loading` lock, which the warm-up's snapshot read needs, so it runs right
+/// after publication instead.
+pub type PublishHook = Box<dyn Fn(&SessionExtendedInfoSchema) + Send + Sync>;
+
 pub type SchemaBuilder = Box<
     dyn Fn(&SessionExtendedInfoSchema, Option<&SessionExtendedInfoSchema>) -> SessionExtendedInfoSchema
         + Send
@@ -139,6 +146,8 @@ pub struct InfoCache {
     /// Go Loader: serialize cache misses across worker, snapshot and reload paths.
     loading: Mutex<()>,
     row_ids: RwLock<Option<Arc<dyn tidb_table::table_from_meta::TableAutoIds>>>,
+    /// The installed [`PublishHook`].
+    publish_hook: RwLock<Option<PublishHook>>,
 }
 
 impl std::fmt::Debug for InfoCache {
@@ -173,6 +182,7 @@ impl InfoCache {
             builder: RwLock::new(None),
             loading: Mutex::new(()),
             row_ids: RwLock::new(None),
+            publish_hook: RwLock::new(None),
         }
     }
 
@@ -297,6 +307,25 @@ impl InfoCache {
             }
             None => loaded,
         })
+    }
+
+    /// Installs the [`PublishHook`].
+    pub fn install_publish_hook(&self, hook: PublishHook) {
+        *self
+            .publish_hook
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(hook);
+    }
+
+    fn after_publish(&self, schema: &SessionExtendedInfoSchema) {
+        if let Some(hook) = self
+            .publish_hook
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            hook(schema);
+        }
     }
 
     /// Installs what builds each version's tables and rebuilds the versions
@@ -619,7 +648,10 @@ impl InfoCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         versions.upsert(Arc::clone(&schema), schema_ts);
-        self.published.store(schema);
+        self.published.store(Arc::clone(&schema));
+        drop(versions);
+        drop(_loading);
+        self.after_publish(&schema);
     }
 
     /// The historical cache's `upsert`, then publication: admits `catalog` and publishes it unless a newer
@@ -664,7 +696,10 @@ impl InfoCache {
         } else {
             versions.insert(Arc::clone(&built), built.schema_commit_ts());
         }
-        self.published.store(built);
+        self.published.store(Arc::clone(&built));
+        drop(versions);
+        drop(_loading);
+        self.after_publish(&built);
         true
     }
 }

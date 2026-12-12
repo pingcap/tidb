@@ -844,11 +844,17 @@ mod native_cast_tests {
                 collation_info_of_mut(&mut original)
                     .unwrap()
                     .set_coercibility(Coercibility::EXPLICIT);
-                let flags = original.static_type().unwrap().flags();
-                let replacement = Expression::Constant(Constant::new(
-                    value.clone(),
-                    FieldType::new(FieldTypeCode::LongLong),
-                ));
+                let mut flags = original.static_type().unwrap().flags();
+                // A literal's type is NOT NULL unless it is NULL; Go master
+                // (ff28966df44) drops the cast's NOT NULL for a nullable
+                // substitute.
+                let mut replacement_type = FieldType::new(FieldTypeCode::LongLong);
+                if value.is_null() {
+                    flags &= !FieldTypeFlags::NOT_NULL;
+                } else {
+                    replacement_type.add_flags(FieldTypeFlags::NOT_NULL);
+                }
+                let replacement = Expression::Constant(Constant::new(value.clone(), replacement_type));
                 let outcome = column_substitute_impl(
                     &original,
                     &Schema::new(vec![column]),
