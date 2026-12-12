@@ -553,6 +553,50 @@ func TestLoadDataReplace(t *testing.T) {
 	checkCases(tests, loadSQL, t, tk, ctx, selectSQL, deleteSQL)
 }
 
+// TestLoadDataCheckConstraint covers LOAD DATA REPLACE/IGNORE with a row that violates a CHECK constraint.
+func TestLoadDataCheckConstraint(t *testing.T) {
+	require.NotNil(t, loadDataStore)
+	tk := testkit.NewTestKit(t, loadDataStore)
+	tk.MustExec("USE test; DROP TABLE IF EXISTS load_data_check;")
+	tk.MustExec("SET GLOBAL tidb_enable_check_constraint = ON")
+	defer tk.MustExec("SET GLOBAL tidb_enable_check_constraint = OFF")
+	tk.MustExec("CREATE TABLE load_data_check (id INT PRIMARY KEY, v INT, CONSTRAINT c_v CHECK (v > 0))")
+	ctx := tk.Session().(sessionctx.Context)
+	setReader := func(data string) {
+		var reader io.ReadCloser = mydump.NewStringReader(data)
+		ctx.SetValue(executor.LoadDataReaderBuilderKey, executor.LoadDataReaderBuilder{
+			Build: func(_ string) (io.ReadCloser, error) { return reader, nil },
+			Wg:    &sync.WaitGroup{},
+		})
+	}
+
+	// REPLACE: the violating row must fail and must not delete the stored row.
+	tk.MustExec("INSERT INTO load_data_check VALUES (1, 10), (2, 20)")
+	setReader("1\t-1\n")
+	err := tk.ExecToErr("LOAD DATA LOCAL INFILE '/tmp/nonexistence.csv' REPLACE INTO TABLE load_data_check")
+	require.ErrorContains(t, err, "3819")
+	tk.MustQuery("SELECT * FROM load_data_check ORDER BY id").Check(testkit.Rows("1 10", "2 20"))
+
+	// REPLACE: a non-conflicting row that violates the constraint also fails.
+	setReader("3\t-1\n")
+	err = tk.ExecToErr("LOAD DATA LOCAL INFILE '/tmp/nonexistence.csv' REPLACE INTO TABLE load_data_check")
+	require.ErrorContains(t, err, "3819")
+	tk.MustQuery("SELECT * FROM load_data_check ORDER BY id").Check(testkit.Rows("1 10", "2 20"))
+
+	// REPLACE: valid rows still replace.
+	setReader("1\t11\n3\t30\n")
+	tk.MustExec("LOAD DATA LOCAL INFILE '/tmp/nonexistence.csv' REPLACE INTO TABLE load_data_check")
+	require.Equal(t, "Records: 2  Deleted: 1  Skipped: 0  Warnings: 0", tk.Session().LastMessage())
+	tk.MustQuery("SELECT * FROM load_data_check ORDER BY id").Check(testkit.Rows("1 11", "2 20", "3 30"))
+
+	// IGNORE: violating rows are skipped with a warning.
+	setReader("1\t-5\n4\t-1\n5\t50\n")
+	tk.MustExec("LOAD DATA LOCAL INFILE '/tmp/nonexistence.csv' IGNORE INTO TABLE load_data_check")
+	require.Equal(t, "Records: 3  Deleted: 0  Skipped: 2  Warnings: 2", tk.Session().LastMessage())
+	tk.MustQuery("SHOW WARNINGS").CheckContain("c_v")
+	tk.MustQuery("SELECT * FROM load_data_check ORDER BY id").Check(testkit.Rows("1 11", "2 20", "3 30", "5 50"))
+}
+
 // TestLoadDataOverflowBigintUnsigned related to issue 6360
 func TestLoadDataOverflowBigintUnsigned(t *testing.T) {
 	store := testkit.CreateMockStore(t)

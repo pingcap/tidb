@@ -302,7 +302,40 @@ func TestMLogLoadDataReplacePKAndUKConflict(t *testing.T) {
 	))
 }
 
-func TestMLogLoadDataReplaceConflictAddFailureNoLeak(t *testing.T) {
+// The original version of this test relied on a row that passed the conflict
+// removal in LOAD DATA REPLACE and then failed the CHECK constraint on insert.
+// That path is gone (the CHECK is now evaluated before anything is removed, and
+// no other add failure is swallowed), so this covers the same no-leak property
+// on the successful path: the replaced row must not make the following plain
+// insert show up as an update in the mlog.
+func TestMLogLoadDataReplaceConflictNoLeak(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set tidb_mview_enable = on")
+	tk.MustExec("set @@global.tidb_enable_check_constraint = 1")
+
+	tk.MustExec("create table t (a int primary key, b int unique, c int, constraint chk_c check (c > 0))")
+	tk.MustExec("insert into t values (1,10,1), (2,20,1)")
+	tk.MustExec("create materialized view log on t (a, b, c)")
+
+	setLoadDataReader(tk, "1,20,5\n3,30,1\n")
+	tk.MustExec("load data local infile '/tmp/nonexistence.csv' replace into table t fields terminated by ',' (a, b, c)")
+
+	tk.MustQuery("select a, b, c from t order by a").Check(testkit.Rows("1 20 5", "3 30 1"))
+	tk.MustQuery(
+		"select a, b, c, `_MLOG$_DML_TYPE`, `_MLOG$_OLD_NEW` from `$mlog$t`",
+	).Sort().Check(testkit.Rows(
+		"1 10 1 U -1",
+		"1 20 5 U 1",
+		"2 20 1 U -1",
+		"3 30 1 I 1",
+	))
+}
+
+// A row that violates the CHECK constraint must be rejected before the
+// conflicting rows are removed, so nothing is deleted or logged.
+func TestMLogLoadDataReplaceCheckFailureKeepsRows(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -314,21 +347,11 @@ func TestMLogLoadDataReplaceConflictAddFailureNoLeak(t *testing.T) {
 	tk.MustExec("create materialized view log on t (a, b, c)")
 
 	setLoadDataReader(tk, "1,20,-1\n3,30,1\n")
+	err := tk.ExecToErr("load data local infile '/tmp/nonexistence.csv' replace into table t fields terminated by ',' (a, b, c)")
+	require.ErrorContains(t, err, "3819")
 
-	// First row removes old rows due to REPLACE conflicts but add fails with check constraint.
-	// The second row is a plain insert and must still be marked as I (not leaked U).
-	tk.MustExec("load data local infile '/tmp/nonexistence.csv' replace into table t fields terminated by ',' (a, b, c)")
-
-	tk.MustQuery("select a, b, c from t order by a").Check(
-		testkit.Rows("3 30 1"),
-	)
-	tk.MustQuery(
-		"select a, b, c, `_MLOG$_DML_TYPE`, `_MLOG$_OLD_NEW` from `$mlog$t`",
-	).Sort().Check(testkit.Rows(
-		"1 10 1 U -1",
-		"2 20 1 U -1",
-		"3 30 1 I 1",
-	))
+	tk.MustQuery("select a, b, c from t order by a").Check(testkit.Rows("1 10 1", "2 20 1"))
+	tk.MustQuery("select count(*) from `$mlog$t`").Check(testkit.Rows("0"))
 }
 
 func TestMLogMultiTableUpdate(t *testing.T) {
