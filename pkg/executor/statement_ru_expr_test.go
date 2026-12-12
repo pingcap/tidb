@@ -54,9 +54,31 @@ func TestStatementRUExprWork(t *testing.T) {
 	for i := range 1000 {
 		inArgs = append(inArgs, &expression.Constant{Value: types.NewIntDatum(int64(i)), RetType: intType})
 	}
-	assertBase(fn(ast.In, intType, inArgs...), 1)
+	in := fn(ast.In, intType, inArgs...).(*expression.ScalarFunction)
+	require.True(t, in.HasLiteralInList())
+	require.True(t, in.Clone().(*expression.ScalarFunction).HasLiteralInList())
+	assertBase(in, 1)
 
 	md5 := fn(ast.MD5, textCol.RetType, textCol)
+	literal := &expression.Constant{Value: types.NewStringDatum("abc"), RetType: textCol.RetType}
+	constHash := fn(ast.MD5, textCol.RetType, literal)
+	for _, tc := range []struct {
+		rhs         expression.Expression
+		literalList bool
+		hashes      float64
+	}{
+		{literal, true, 1},
+		{md5, false, 2},
+		{constHash, false, 2},
+		{&expression.Constant{RetType: textCol.RetType, DeferredExpr: constHash}, false, 2},
+	} {
+		in := fn(ast.In, intType, md5, literal, tc.rhs).(*expression.ScalarFunction)
+		require.Equal(t, tc.literalList, in.HasLiteralInList())
+		work := statementRUExprWork{evaluateDeferred: true}
+		require.True(t, work.addExpr(in, true))
+		require.Equal(t, tc.hashes, work.ExprHash)
+		require.Equal(t, 1+tc.hashes, work.base)
+	}
 	for _, tc := range []struct {
 		name string
 		want ruv2.ExprUnits
@@ -131,5 +153,23 @@ func TestStatementRUJSONCast(t *testing.T) {
 			require.Equal(t, float64(1), work.base)
 			require.Equal(t, tc.want, work.ExprJSON)
 		})
+	}
+}
+
+func BenchmarkStatementRUConstantInList(b *testing.B) {
+	ctx := mock.NewContext().GetExprCtx()
+	tp := types.NewFieldType(mysql.TypeLonglong)
+	args := []expression.Expression{&expression.Column{RetType: tp}}
+	for i := range 10000 {
+		args = append(args, &expression.Constant{Value: types.NewIntDatum(int64(i)), RetType: tp})
+	}
+	in, err := expression.NewFunctionBase(ctx, ast.In, tp, args...)
+	require.NoError(b, err)
+	b.ReportAllocs()
+	for b.Loop() {
+		var work statementRUExprWork
+		if !work.addExpr(in, true) || work.base != 1 {
+			b.Fatal(work)
+		}
 	}
 }
