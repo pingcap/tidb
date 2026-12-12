@@ -126,6 +126,75 @@ func TestUnionStringCastLength(t *testing.T) {
 		tk.MustQuery(sql).Sort().Check(testkit.Rows("<nil>", strings.Repeat("z", 1592), strings.Repeat("界", 600)))
 	}
 	tk.MustQuery("select char_length(v) from (select cast('q' as char(255)) v where false union all select repeat('z',1592) union all select cast(10 as double)*cast(10 as double) where false)u").Check(testkit.Rows("1592"))
+
+	tk.MustExec("create table widths_r1 (id int primary key, s varchar(255), w varchar(2048), d double) charset=utf8mb4 collate=utf8mb4_bin")
+	tk.MustExec("insert into widths_r1 values (1, 'q', repeat('z', 1592), 10), (2, 'r', repeat('界', 600), 20), (3, null, null, null)")
+	for _, sql := range []string{
+		"select s as v from widths_r1 union all select w as v from widths_r1 union all select d * d as v from widths_r1",
+		"select d * d as v from widths_r1 union all select s as v from widths_r1 union all select w as v from widths_r1",
+		"select w as v from widths_r1 union all select s as v from widths_r1 union all select d * d as v from widths_r1",
+	} {
+		rs, err := tk.Exec(sql)
+		require.NoError(t, err)
+		require.Equal(t, 2048, rs.Fields()[0].Column.FieldType.GetFlen())
+		require.NoError(t, rs.Close())
+		tk.MustQuery("select char_length(v), octet_length(v) from (" + sql + ") u").Sort().Check(testkit.Rows(
+			"1 1",
+			"1 1",
+			"1592 1592",
+			"3 3",
+			"3 3",
+			"600 1800",
+			"<nil> <nil>",
+			"<nil> <nil>",
+			"<nil> <nil>",
+		))
+	}
+	tk.MustExec("create view widths_v_r1 as select s as v from widths_r1 union all select w as v from widths_r1 union all select d * d as v from widths_r1")
+	tk.MustQuery("show fields from widths_v_r1").Check(testkit.Rows("v varchar(2048) YES  <nil> "))
+	tk.MustQuery("select column_name, column_type, character_maximum_length, character_octet_length from information_schema.columns where table_schema = 'test' and table_name = 'widths_v_r1'").Check(testkit.Rows("v varchar(2048) 2048 8192"))
+	tk.MustExec("create view widths_v_double as select s as v from widths_r1 union all select d * d as v from widths_r1")
+	tk.MustQuery("show fields from widths_v_double").Check(testkit.Rows("v varchar(370) YES  <nil> "))
+
+	// VECTOR(N) stores dimensions in Flen, not rendered string length.
+	// Preserve unspecified UNION width so vectors are never truncated.
+	tk.MustExec("create table t_vec (v vector(200), d double, s varchar(10))")
+	tk.MustExec("insert into t_vec values (vec_from_text(concat('[', repeat('1,', 199), '1]')), 2, 'a')")
+	expectedVec := "[" + strings.Repeat("1,", 199) + "1]"
+	for _, tc := range []struct {
+		sql      string
+		otherVal string
+	}{
+		{"select v as x from t_vec union all select d * d from t_vec", "4"},
+		{"select d * d as x from t_vec union all select v from t_vec", "4"},
+		{"select v as x from t_vec union all select s from t_vec", "a"},
+		{"select s as x from t_vec union all select v from t_vec", "a"},
+	} {
+		tk.MustQuery("select char_length(x) from (" + tc.sql + ") u order by 1").Check(testkit.Rows("1", "401"))
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+		tk.MustQuery("select x from (" + tc.sql + ") u order by char_length(x)").Check(testkit.Rows(tc.otherVal, expectedVec))
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+	}
+
+	// Recording an unknown width must not skip type promotion (e.g. JSON -> longtext) for later branches.
+	tk.MustExec("create table t_json (j json, d double)")
+	tk.MustExec("create view j_first as select json_arrayagg(d) as x from t_json union all select hex(d * d) from t_json")
+	tk.MustExec("create view h_first as select hex(d * d) as x from t_json union all select json_arrayagg(d) from t_json")
+	tk.MustQuery("show fields from j_first").Check(testkit.Rows("x longtext YES  <nil> "))
+	tk.MustQuery("show fields from h_first").Check(testkit.Rows("x longtext YES  <nil> "))
+	tk.MustExec("create view j_col_first as select j as x from t_json union all select hex(d * d) from t_json")
+	tk.MustExec("create view h_col_first as select hex(d * d) as x from t_json union all select j from t_json")
+	tk.MustQuery("show fields from j_col_first").Check(testkit.Rows("x longtext YES  <nil> "))
+	tk.MustQuery("show fields from h_col_first").Check(testkit.Rows("x longtext YES  <nil> "))
+
+	// Non-string branches whose column Flen is narrower than their rendered string
+	// (e.g. DOUBLE column vs FLOAT expr, BIGINT(1), DECIMAL(5,2)) must not be truncated.
+	tk.MustExec("create table t_num_width (s varchar(5), d double, f float, i bigint(1), dec_col decimal(5, 2))")
+	tk.MustExec("insert into t_num_width values ('a', 1e-100, 1, -9223372036854775808, -123.45)")
+	tk.MustQuery("select char_length(x) from (select s as x from t_num_width union all select d from t_num_width union all select f * f from t_num_width) u order by 1").Check(testkit.Rows("1", "1", "102"))
+	tk.MustQuery("show warnings").Check(testkit.Rows())
+	tk.MustQuery("select x from (select s as x from t_num_width union all select i from t_num_width union all select dec_col from t_num_width union all select f * f from t_num_width) u order by char_length(x), x").Check(testkit.Rows("1", "a", "-123.45", "-9223372036854775808"))
+	tk.MustQuery("show warnings").Check(testkit.Rows())
 }
 
 func TestNoneAccessPathsFoundByIsolationRead(t *testing.T) {
