@@ -1650,6 +1650,15 @@ func TestMultiSchemaChangeAddColumnAndIndexOnIt(t *testing.T) {
 		tk.MustExec("delete from os where order_id = 3")
 		tk.MustExec("alter table os drop column vg")
 
+		// An expression index that also contains a new column.
+		tk.MustExec("alter table os add column e int default 8, add index ie1 (e, (x + 1)), add index ie2 ((x + 2), e, (x + 3))")
+		tk.MustQuery("select order_id, e from os use index(ie1) where e = 8 and x + 1 = 3").Check(testkit.Rows("2 8"))
+		tk.MustQuery("select order_id, e from os use index(ie2) where x + 2 = 3 and e = 8").Check(testkit.Rows("1 8"))
+		tk.MustGetErrCode("alter table os add column d int default 1, add unique key ((x * 0), d)", errno.ErrDupEntry)
+		tk.MustGetErrCode("select d from os", errno.ErrBadField)
+		tk.MustExec("admin check table os")
+		tk.MustExec("alter table os drop index ie1, drop index ie2")
+
 		// A unique index on a column whose default is duplicated must roll back both changes.
 		tk.MustGetErrCode("alter table os add column d int default 1, add unique key (d)", errno.ErrDupEntry)
 		tk.MustGetErrCode("select d from os", errno.ErrBadField)
@@ -1716,7 +1725,7 @@ func TestMultiSchemaChangeAddColumnAndIndexOnItWithDML(t *testing.T) {
 		t.Run("fastReorg="+strconv.FormatBool(fastReorg), func(t *testing.T) {
 			testMultiSchemaChangeAddColumnAndIndexOnItWithDML(t, fastReorg,
 				"create table t (id int primary key, x int)",
-				"alter table t add column c varchar(20) default 'dft' after id, add index idx_c (c), add unique index idx_xc (x, c, id)")
+				"alter table t add column c varchar(20) default 'dft' after id, add index idx_c (c), add unique index idx_xc (x, c, id), add index idx_ec ((x + 1), c)")
 		})
 		t.Run("primaryKey/fastReorg="+strconv.FormatBool(fastReorg), func(t *testing.T) {
 			testMultiSchemaChangeAddColumnAndIndexOnItWithDML(t, fastReorg,

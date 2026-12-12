@@ -1044,16 +1044,9 @@ func checkPrimaryKeyNotNull(jobCtx *jobContext, w *worker, job *model.Job,
 // moveAndUpdateHiddenColumnsToPublic updates the hidden columns to public, and
 // moves the hidden columns to proper offsets, so that Table.Columns' states meet the assumption of
 // [public, public, ..., public, non-public, non-public, ..., non-public].
+// Another column of the index can be non-public if it is added by the same ALTER TABLE
+// statement. Its ADD COLUMN sub-job makes it public.
 func moveAndUpdateHiddenColumnsToPublic(tblInfo *model.TableInfo, idxInfo *model.IndexInfo) {
-	hiddenColOffset := make(map[int]struct{}, 0)
-	for _, col := range idxInfo.Columns {
-		if tblInfo.Columns[col.Offset].Hidden {
-			hiddenColOffset[col.Offset] = struct{}{}
-		}
-	}
-	if len(hiddenColOffset) == 0 {
-		return
-	}
 	// Find the first non-public column.
 	firstNonPublicPos := len(tblInfo.Columns) - 1
 	for i, c := range tblInfo.Columns {
@@ -1063,10 +1056,13 @@ func moveAndUpdateHiddenColumnsToPublic(tblInfo *model.TableInfo, idxInfo *model
 		}
 	}
 	for _, col := range idxInfo.Columns {
-		tblInfo.Columns[col.Offset].State = model.StatePublic
-		if _, needMove := hiddenColOffset[col.Offset]; needMove {
-			tblInfo.MoveColumnInfo(col.Offset, firstNonPublicPos)
+		// MoveColumnInfo changes the offsets, so check the column but not its original offset.
+		colInfo := tblInfo.Columns[col.Offset]
+		if !colInfo.Hidden {
+			continue
 		}
+		colInfo.State = model.StatePublic
+		tblInfo.MoveColumnInfo(col.Offset, firstNonPublicPos)
 	}
 }
 
