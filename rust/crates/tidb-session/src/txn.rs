@@ -630,7 +630,7 @@ impl Session {
     /// Go `LazyTxn.Commit`'s `updateState(txninfo.TxnCommitting)`.
     pub(crate) fn publish_transaction_committing(&self) {
         if let Some(process) = &self.process {
-            process.registry().transaction_state(process.id(), "Committing");
+            process.transaction_state("Committing");
         }
     }
 
@@ -940,7 +940,7 @@ impl Session {
             self.set_last_txn_info_started(ts);
         }
         if let Some(process) = &self.process {
-            process.registry().transaction_finished(process.id());
+            process.transaction_finished();
         }
         self.current_tso().clear();
     }
@@ -1036,7 +1036,7 @@ impl Session {
             self.set_last_txn_info_started(ts);
             self.current_tso().clear();
             if let Some(process) = &self.process {
-                process.registry().transaction_finished(process.id());
+                process.transaction_finished();
             }
         }
     }
@@ -1052,9 +1052,7 @@ impl Session {
         if let Some(ctx) = self.take_txn_ctx() {
             self.clear_table_delta();
             if let Some(process) = &self.process {
-                process
-                    .registry()
-                    .transaction_state(process.id(), "RollingBack");
+                process.transaction_state("RollingBack");
             }
             // Go `setLastTxnInfoBeforeTxnEnd`: an activated transaction that
             // ends without a commit leaves the start-only record. The store
@@ -1067,7 +1065,7 @@ impl Session {
             // tables' rows among them (Go keeps those in the membuffer
             // until `commitTxnWithTemporaryData`).
             if let Some(process) = &self.process {
-                process.registry().transaction_finished(process.id());
+                process.transaction_finished();
             }
         }
     }

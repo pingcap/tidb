@@ -72,13 +72,24 @@ loop and `BufferedReadConn` goroutine modes; goroutine-aware TiKV waits
    `READ_VIEW_DEPTH`, tracing spans and regions, cpuprofile labels,
    `query_metrics::COMMAND_FAILED`, `driver::HELD_OPTIMIZE_REGION`,
    `relevant_opt::RECORDING`) become goroutine-local; caches stay.
-6. TiKV batch connections per worker, so a request, its h2 stream and its
-   response stay on the goroutine's worker (the spike profile's largest
-   remaining cost is cross-thread wakes between the store runtime and the
-   workers: kevent turns 52 s, driver unparks 13 s, condvar 28 s of 203 s).
+6. Contended locks. Goroutine-aware locks (async-lock) cost more than
+   pthread's under contention (event-listener's notify takes a mutex):
+   `ProcessRegistry`'s global map lock, taken several times per statement,
+   showed as 6.6% of point-select CPU. Remove such per-statement global
+   locks (Go keeps the process info per session); a faster raw lock
+   (`tidb-wt/rawlocks/`, spin + waiter queue) cut point
+   select to 156 us but hung `oltp_read_only` (a lost wakeup not found by
+   its stress tests) and is shelved until reproduced in a test.
 7. Blocking watchdog for debug and test builds.
 
 ## Findings
+
+- Per-worker TiKV transports (client-rust connection_thread with a
+  per-worker reactor hook) made point select worse: 43.7k TPS, 166 us, and
+  TiKV CPU 100 -> 159 us/query (private streams barely batch). Not landed.
+- stacker on goroutine stacks grew a fresh segment per parser/rewriter call
+  (fixed: proc::maybe_grow; insert 703 -> 451 us/query).
+
 
 Spike (connections on goroutines, 16 workers, point select 16 threads):
 157 us/query and 46.9k TPS before the client bridge; 156 us/query and

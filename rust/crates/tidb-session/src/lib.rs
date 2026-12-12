@@ -1725,8 +1725,7 @@ impl Session {
         let Some(process) = self.process.as_ref() else {
             return;
         };
-        process.registry().transaction_buffer_metrics(
-            process.id(),
+        process.transaction_buffer_metrics(
             u64::try_from(keys).unwrap_or(u64::MAX),
             i64::try_from(bytes).unwrap_or(i64::MAX),
         );
@@ -1753,10 +1752,7 @@ impl Session {
         let Some(process) = self.process.as_ref() else {
             return;
         };
-        process.registry().transaction_state(
-            process.id(),
-            if waiting { "LockWaiting" } else { "Running" },
-        );
+        process.transaction_state(if waiting { "LockWaiting" } else { "Running" });
     }
 
     /// Binds the node's server-info syncer, which is what
@@ -3504,28 +3500,23 @@ impl Session {
             )
         });
         if let Some(guard) = &self.process {
-            let registry = guard.registry();
             let digest = normalized
                 .as_ref()
                 .map(|(_, digest)| digest.to_string())
                 .or_else(|| observation.map(|(_, digest)| digest.to_string()));
-            if self.routed_statement_observation_depth == 0 {
-                registry.statement_started_with_digest(
-                    guard.id(),
-                    &text,
-                    digest.as_deref(),
-                    &self.server_status_2_str(),
-                );
-            }
             // Go reads these off typed `SessionVars` fields; the snapshot is
             // their parsed form, refreshed only when the variable table
             // changes, so a statement start does not re-parse five values.
             let snapshot = self.statement_var_snapshot();
-            registry.statement_metadata(
-                guard.id(),
+            // The connection's own entry: the registry's map stays unlocked.
+            guard.publish_statement_start_with_metadata(
+                self.routed_statement_observation_depth == 0,
+                &text,
+                digest.as_deref(),
+                &self.server_status_2_str(),
                 u64::try_from(self.current_tso().value()).unwrap_or_default(),
-                self.active_resource_group.clone(),
-                snapshot.ddl_session_alias.clone(),
+                &self.active_resource_group,
+                &snapshot.ddl_session_alias,
                 snapshot.redact_sql,
                 tidb_sessmgr::processinfo::OOMAlarmVariablesInfo {
                     session_analyze_version: snapshot.analyze_version,

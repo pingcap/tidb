@@ -850,8 +850,7 @@ impl Session {
                     .statement_observation
                     .as_ref()
                     .map(|o| o.digest.to_string());
-                guard.registry().statement_started_with_digest(
-                    guard.id(),
+                guard.record_statement_started_with_digest(
                     &self.statement_text(sql),
                     digest.as_deref(),
                     &self.server_status_2_str(),
