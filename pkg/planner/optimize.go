@@ -1045,9 +1045,9 @@ func hypoIndexChecker(ctx context.Context, is infoschema.InfoSchema) func(db, tb
 }
 
 // queryPlanCost returns the plan cost of this node, which is mainly for the Index Advisor.
-func queryPlanCost(sctx sessionctx.Context, stmt ast.StmtNode) (float64, error) {
+func queryPlanCost(ctx context.Context, sctx sessionctx.Context, stmt ast.StmtNode) (float64, error) {
 	nodeW := resolve.NewNodeW(stmt)
-	plan, _, err := Optimize(context.Background(), sctx, nodeW, sctx.GetLatestInfoSchema().(infoschema.InfoSchema))
+	plan, _, err := Optimize(ctx, sctx, nodeW, sctx.GetLatestInfoSchema().(infoschema.InfoSchema))
 	if err != nil {
 		return 0, err
 	}
