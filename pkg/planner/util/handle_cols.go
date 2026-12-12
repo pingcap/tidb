@@ -274,10 +274,10 @@ func (cb *CommonHandleCols) StringWithCtx(ctx expression.ParamValues, _ string) 
 
 // Compare implements the kv.HandleCols interface.
 func (cb *CommonHandleCols) Compare(a, b []types.Datum, ctors []collate.Collator, tpCtx types.Context) (int, error) {
-	for i, col := range cb.columns {
+	for _, col := range cb.columns {
 		aDatum := &a[col.Index]
 		bDatum := &b[col.Index]
-		cmp, err := aDatum.Compare(tpCtx, bDatum, ctors[i])
+		cmp, err := aDatum.Compare(tpCtx, bDatum, ctors[col.Index])
 		if err != nil {
 			return 0, err
 		}
