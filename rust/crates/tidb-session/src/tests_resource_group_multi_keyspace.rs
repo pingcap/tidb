@@ -14,11 +14,26 @@ fn journal_records(
 ) -> std::collections::BTreeMap<tidb_ddl_pdjournal::ObjectKey, tidb_ddl_pdjournal::Record> {
     let mut found = Default::default();
     store
-        .run_in_new_txn(&tidb_gocontext::Context::background(), "test", false, &mut |txn| {
-            found = tidb_ddl_pdjournal::journal::scan_records(&mut tidb_ddl_pdjournal::TxnRead(txn)).unwrap();
-            assert!(tidb_ddl_pdjournal::journal::read_cutover(&mut tidb_ddl_pdjournal::TxnRead(txn)).unwrap().is_some(), "bootstrap's cutover");
-            Ok(())
-        })
+        .run_in_new_txn(
+            &tidb_gocontext::Context::background(),
+            "test",
+            false,
+            &mut |txn| {
+                found = tidb_ddl_pdjournal::journal::scan_records(
+                    &mut tidb_ddl_pdjournal::TxnRead(txn),
+                )
+                .unwrap();
+                assert!(
+                    tidb_ddl_pdjournal::journal::read_cutover(&mut tidb_ddl_pdjournal::TxnRead(
+                        txn
+                    ))
+                    .unwrap()
+                    .is_some(),
+                    "bootstrap's cutover"
+                );
+                Ok(())
+            },
+        )
         .unwrap();
     found
 }
@@ -30,7 +45,9 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
     let syncer = domain.info_syncer();
     let store = std::sync::Arc::clone(domain.domain().meta_store.get().expect("a meta store"));
     let pd = tidb_ddl_pdjournal::pd::InfoSyncerPd(std::sync::Arc::clone(&syncer));
-    let group = |bundle: tidb_placement::Bundle| tidb_ddl_pdjournal::pd::bundle_entry(&syncer.pd_bundle(&bundle).unwrap()).0;
+    let group = |bundle: tidb_placement::Bundle| {
+        tidb_ddl_pdjournal::pd::bundle_entry(&syncer.pd_bundle(&bundle).unwrap()).0
+    };
     let range = |name: &str| {
         let mut bundle = tidb_placement::Bundle::default();
         bundle.rebuild_for_range(name, "");
@@ -41,7 +58,10 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
     // `journal_records`) and no PD object: since Go 32438d055a8 it leaves
     // PD's default resource group alone.
     let bootstrapped = journal_records(store.as_ref());
-    assert!(!bootstrapped.contains_key(&tidb_ddl_pdjournal::ObjectKey::resource_group("default")), "{bootstrapped:?}");
+    assert!(
+        !bootstrapped.contains_key(&tidb_ddl_pdjournal::ObjectKey::resource_group("default")),
+        "{bootstrapped:?}"
+    );
 
     run(&mut session, "use test");
     for sql in [
@@ -54,11 +74,12 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
     ] {
         run(&mut session, sql);
     }
-    let table_id: i64 = crate::tests_support::row_text(session.run(
-        "select tidb_table_id from information_schema.tables where table_name = 't_journal'",
-    ))[0][0]
-        .parse()
-        .unwrap();
+    let table_id: i64 =
+        crate::tests_support::row_text(session.run(
+            "select tidb_table_id from information_schema.tables where table_name = 't_journal'",
+        ))[0][0]
+            .parse()
+            .unwrap();
     let rule_id = tidb_ddl_label::new_rule_id(syncer.label_codec(), "test", "t_journal", "");
     let written = [
         tidb_ddl_pdjournal::ObjectKey::resource_group("rg_journal"),
@@ -69,9 +90,12 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
     let journaled = journal_records(store.as_ref());
     let held = tidb_ddl_pdjournal::pd::PdObjects::read(&pd, &written).unwrap();
     for key in &written {
-        let record = journaled.get(key).unwrap_or_else(|| panic!("{key} has no record: a writer bypassed the journal"));
+        let record = journaled
+            .get(key)
+            .unwrap_or_else(|| panic!("{key} has no record: a writer bypassed the journal"));
         assert!(
-            tidb_ddl_pdjournal::normalize::in_sync(key, record.value.as_ref(), held.get(key), None).unwrap(),
+            tidb_ddl_pdjournal::normalize::in_sync(key, record.value.as_ref(), held.get(key), None)
+                .unwrap(),
             "{key}: record {:?}, PD {:?}",
             record.value,
             held.get(key)
@@ -82,36 +106,79 @@ fn every_pd_entry_point_journals_what_it_writes_and_the_reconciler_repairs_pd() 
     for key in &written {
         tidb_ddl_pdjournal::pd::PdObjects::write(&pd, key, None).unwrap();
     }
-    let options = tidb_ddl_pdjournal::reconcile::Options::new("test-owner", tidb_ddl_pdjournal::pd::scope(&syncer), None);
-    let report = tidb_ddl_pdjournal::reconcile::reconcile_once(store.as_ref(), &pd, &options, &|| true).unwrap();
+    let options = tidb_ddl_pdjournal::reconcile::Options::new(
+        "test-owner",
+        tidb_ddl_pdjournal::pd::scope(&syncer),
+        None,
+    );
+    let report =
+        tidb_ddl_pdjournal::reconcile::reconcile_once(store.as_ref(), &pd, &options, &|| true)
+            .unwrap();
     assert!(report.failed.is_empty(), "{report:?}");
     for key in &written {
         assert!(report.repaired.contains(key), "{key}: {report:?}");
     }
-    assert_eq!(tidb_ddl_pdjournal::pd::PdObjects::read(&pd, &written).unwrap().len(), written.len());
+    assert_eq!(
+        tidb_ddl_pdjournal::pd::PdObjects::read(&pd, &written)
+            .unwrap()
+            .len(),
+        written.len()
+    );
 
     // Drops and the range's reset leave tombstones PD agrees with.
-    for sql in ["drop resource group rg_journal", "alter range global placement policy default"] {
+    for sql in [
+        "drop resource group rg_journal",
+        "alter range global placement policy default",
+    ] {
         run(&mut session, sql);
     }
     let journaled = journal_records(store.as_ref());
     for key in [&written[0], &written[3]] {
         assert_eq!(journaled[key].value, None, "{key}");
-        assert!(!tidb_ddl_pdjournal::pd::PdObjects::read(&pd, std::slice::from_ref(key)).unwrap().contains_key(key), "{key}");
+        assert!(
+            !tidb_ddl_pdjournal::pd::PdObjects::read(&pd, std::slice::from_ref(key))
+                .unwrap()
+                .contains_key(key),
+            "{key}"
+        );
     }
 
     // Without the keyspace's cutover, a label rule's first mutation fails
     // before PD and its job is cancelled; ALTER RANGE refuses too.
     let (cutover, _) = tidb_ddl_pdjournal::journal::bootstrap_cutover_mutation(0);
     store
-        .run_in_new_txn(&tidb_gocontext::Context::background(), "test", false, &mut |txn| txn.delete(&cutover))
+        .run_in_new_txn(
+            &tidb_gocontext::Context::background(),
+            "test",
+            false,
+            &mut |txn| txn.delete(&cutover),
+        )
         .unwrap();
     run(&mut session, "create table t_unseeded (c int)");
-    for sql in ["alter table t_unseeded attributes = 'merge_option=deny'", "alter range meta placement policy p_journal"] {
-        let refused = format!("{:?}", session.run(sql).err().unwrap_or_else(|| panic!("{sql} must be refused")));
+    for sql in [
+        "alter table t_unseeded attributes = 'merge_option=deny'",
+        "alter range meta placement policy p_journal",
+    ] {
+        let refused = format!(
+            "{:?}",
+            session
+                .run(sql)
+                .err()
+                .unwrap_or_else(|| panic!("{sql} must be refused"))
+        );
         assert!(refused.contains("PD journal cutover"), "{sql}: {refused}");
     }
-    let unseeded = tidb_ddl_pdjournal::ObjectKey::label_rule(&tidb_ddl_label::new_rule_id(syncer.label_codec(), "test", "t_unseeded", ""));
+    let unseeded = tidb_ddl_pdjournal::ObjectKey::label_rule(&tidb_ddl_label::new_rule_id(
+        syncer.label_codec(),
+        "test",
+        "t_unseeded",
+        "",
+    ));
     let meta = range(tidb_placement::KEY_RANGE_META);
-    assert!(tidb_ddl_pdjournal::pd::PdObjects::read(&pd, &[unseeded, meta]).unwrap().is_empty(), "PD is untouched");
+    assert!(
+        tidb_ddl_pdjournal::pd::PdObjects::read(&pd, &[unseeded, meta])
+            .unwrap()
+            .is_empty(),
+        "PD is untouched"
+    );
 }

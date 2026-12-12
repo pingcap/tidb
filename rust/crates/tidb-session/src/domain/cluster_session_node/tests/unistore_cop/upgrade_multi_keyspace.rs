@@ -26,13 +26,24 @@ fn internal_domains_act_for_their_store_keyspace() {
     .expect("the variable loader's pool opens");
     let domain = pool.store_domain().expect("the variable loader's domain");
     assert_eq!(
-        domain.keyspace_context().map(|keyspace| keyspace.name().to_owned()).as_deref(),
+        domain
+            .keyspace_context()
+            .map(|keyspace| keyspace.name().to_owned())
+            .as_deref(),
         Some(tidb_keyspace::SYSTEM)
     );
-    let context = crate::domain::cluster_session_node::open_pool_session(&domain, 0).expect("a pool session opens");
+    let context = crate::domain::cluster_session_node::open_pool_session(&domain, 0)
+        .expect("a pool session opens");
     crate::domain::cluster_session_node::sessions::cluster_stats_session(&*context)
         .with_session(|session| {
-            assert_eq!(session.session.keyspace.as_deref().map(|keyspace| keyspace.name()), Some(tidb_keyspace::SYSTEM));
+            assert_eq!(
+                session
+                    .session
+                    .keyspace
+                    .as_deref()
+                    .map(|keyspace| keyspace.name()),
+                Some(tidb_keyspace::SYSTEM)
+            );
             Ok(())
         })
         .unwrap();

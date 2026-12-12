@@ -26,21 +26,32 @@ fn an_unset_reorg_batch_size_reads_the_job_keyspace_on_the_scan_workers() {
     }
     let _serial = serial();
     let _backend = inject_mock_backend_ctx();
-    let _clear = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", |arg| {
-        let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
-        if job.query.to_utf8_lossy_go().contains("add index") {
-            if let Some(meta) = &job.reorg_meta {
-                meta.read().set_batch_size(0);
-                meta.read().set_concurrency(0);
+    let _clear = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",
+        |arg| {
+            let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
+            if job.query.to_utf8_lossy_go().contains("add index") {
+                if let Some(meta) = &job.reorg_meta {
+                    meta.read().set_batch_size(0);
+                    meta.read().set_concurrency(0);
+                }
             }
-        }
-    });
+        },
+    );
     let chunks = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&chunks);
-    let _count = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeGetChunk", move |_| {
-        counted.fetch_add(1, Ordering::SeqCst);
-    });
-    assert_eq!(tidb_vardef::snapshot::process().ddl_reorg_batch_size().load(Ordering::SeqCst), 256);
+    let _count = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/ddl/beforeGetChunk",
+        move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        },
+    );
+    assert_eq!(
+        tidb_vardef::snapshot::process()
+            .ddl_reorg_batch_size()
+            .load(Ordering::SeqCst),
+        256
+    );
     let users = ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n")
         .unwrap()
         .with_global_vars(tidb_domain::global_sysvars::GlobalSysvars::new().with_keyspace_vardef());
@@ -57,21 +68,46 @@ fn an_unset_reorg_batch_size_reads_the_job_keyspace_on_the_scan_workers() {
         // The scan workers see the job's batch size unset.
         let unset = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&unset);
-        let _unset = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/scanRecordExec", move |arg| {
-            let meta = arg.downcast_mut::<tidb_model::GoShared<tidb_model::DDLReorgMeta>>().unwrap();
-            if meta.read().get_batch_size(tidb_model::DDLReorgProcessDefaults::of_values(-1, -1)) == -1 {
-                seen.fetch_add(1, Ordering::SeqCst);
-            }
-        });
+        let _unset = tidb_failpoint::enable_call_for_test(
+            "github.com/pingcap/tidb/pkg/ddl/scanRecordExec",
+            move |arg| {
+                let meta = arg
+                    .downcast_mut::<tidb_model::GoShared<tidb_model::DDLReorgMeta>>()
+                    .unwrap();
+                if meta
+                    .read()
+                    .get_batch_size(tidb_model::DDLReorgProcessDefaults::of_values(-1, -1))
+                    == -1
+                {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                }
+            },
+        );
         tk.must_exec("alter table t add index idx(b)");
         assert_last_n_ddl_use_ingest(&mut tk, 1);
-        assert!(unset.load(Ordering::SeqCst) > 0, "the scan saw the job's batch size unset");
+        assert!(
+            unset.load(Ordering::SeqCst) > 0,
+            "the scan saw the job's batch size unset"
+        );
         chunks.load(Ordering::SeqCst)
     };
-    TestKit::from_session(tenant.new_session().unwrap()).must_exec("set global tidb_ddl_reorg_batch_size = 32");
-    assert_eq!(tidb_vardef::snapshot::process().ddl_reorg_batch_size().load(Ordering::SeqCst), 256, "the process value is untouched");
+    TestKit::from_session(tenant.new_session().unwrap())
+        .must_exec("set global tidb_ddl_reorg_batch_size = 32");
+    assert_eq!(
+        tidb_vardef::snapshot::process()
+            .ddl_reorg_batch_size()
+            .load(Ordering::SeqCst),
+        256,
+        "the process value is untouched"
+    );
     let tenant_chunks = add_index(&tenant);
     let configured_chunks = add_index(&configured);
-    assert!(tenant_chunks >= 4, "the tenant's batch size of 32: {tenant_chunks} chunks");
-    assert!(configured_chunks <= 2, "the process batch size of 256: {configured_chunks} chunks");
+    assert!(
+        tenant_chunks >= 4,
+        "the tenant's batch size of 32: {tenant_chunks} chunks"
+    );
+    assert!(
+        configured_chunks <= 2,
+        "the process batch size of 256: {configured_chunks} chunks"
+    );
 }
