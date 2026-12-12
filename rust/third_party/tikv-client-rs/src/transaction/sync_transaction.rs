@@ -60,6 +60,7 @@ impl<PdC: PdClient> SyncTransaction<PdC> {
     /// the escape hatch for the option-carrying variants (mutation
     /// assertions, prewrite constraint checks) that a store driver needs
     /// without having to build a second runtime beside this one.
+    #[inline(always)]
     pub fn block_on<'a, F, T>(
         &'a mut self,
         operation: impl FnOnce(&'a mut Transaction<PdC>) -> F,
@@ -297,6 +298,7 @@ impl<PdC: PdClient> SyncUnionStore<PdC> {
 
     /// Runs one read of the store to completion on this wrapper's runtime,
     /// for a caller that wraps the future (a trace span, a ctx).
+    #[inline(always)]
     pub fn block_on<'a, F, T>(&'a self, operation: impl FnOnce(&'a crate::UnionStore<PdC>) -> F) -> Result<T>
     where
         F: std::future::Future<Output = Result<T>> + 'a,

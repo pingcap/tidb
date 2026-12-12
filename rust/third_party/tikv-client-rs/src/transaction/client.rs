@@ -430,6 +430,17 @@ impl<PdC: PdClient> Client<PdC> {
         Ok(self.new_transaction(timestamp, options))
     }
 
+    /// Synchronous transaction constructor when the caller already holds `timestamp`
+    /// (matching client-go `KVStore.BeginWithOption(tikv.WithStartTS(ts))`).
+    pub fn begin_with_start_ts(
+        &self,
+        timestamp: Timestamp,
+        options: TransactionOptions,
+    ) -> Result<Transaction<PdC>> {
+        options.validate()?;
+        Ok(self.new_transaction(timestamp, options))
+    }
+
     /// Create a new [`Snapshot`] at the given [`Timestamp`].
     pub fn snapshot(&self, timestamp: Timestamp, options: TransactionOptions) -> Snapshot<PdC> {
         Snapshot::new(self.new_transaction(timestamp, options.read_only()))
@@ -802,21 +813,18 @@ impl<PdC: PdClient> Client<PdC> {
     ) -> Transaction<PdC> {
         let options =
             options.with_config_commit_defaults(self.enable_async_commit, self.enable_one_pc);
-        let mut transaction = Transaction::new_with_latches_and_keyspace_name(
+        Transaction::new_with_store_state(
             timestamp,
             self.pd.clone(),
             options,
             self.keyspace,
             self.keyspace_name.clone(),
             self.latches.clone(),
-        );
-        transaction.set_lock_resolver_context(self.lock_resolver_context.clone());
-        transaction.set_read_timestamp_validator(self.read_timestamp_validator.clone());
-        if let Some(visibility) = self.store_visibility() {
-            transaction.set_snapshot_visibility_validator(visibility);
-        }
-        transaction.set_enable_async_batch_get(self.enable_async_batch_get);
-        transaction
+            self.lock_resolver_context.clone(),
+            Some(self.read_timestamp_validator.clone()),
+            self.store_visibility(),
+            self.enable_async_batch_get,
+        )
     }
 
     /// client-go `KVStore.GetSnapshot(ts)`: a [`KvSnapshot`] at `timestamp`

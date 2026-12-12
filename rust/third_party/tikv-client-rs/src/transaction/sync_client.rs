@@ -48,12 +48,17 @@ pub(crate) fn check_nested_runtime() -> Result<()> {
 ///   thread when this function is called.
 /// - `Err(e)` for any other [`Error`] produced either by the future itself or by
 ///   `runtime.block_on`.
+#[inline(always)]
 pub(crate) fn safe_block_on<F, T>(runtime: &tokio::runtime::Runtime, future: F) -> Result<T>
 where
     F: std::future::Future<Output = Result<T>>,
 {
     check_nested_runtime()?;
-    runtime.block_on(future)
+    if std::mem::size_of::<F>() > 256 {
+        runtime.block_on(Box::pin(future))
+    } else {
+        runtime.block_on(future)
+    }
 }
 
 /// Synchronous TiKV transactional client.
