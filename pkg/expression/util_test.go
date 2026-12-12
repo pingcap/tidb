@@ -1108,3 +1108,23 @@ func TestLockFunctionsKeepEveryEvaluation(t *testing.T) {
 	plus := func() Expression { return build(ast.Plus, NewOne(), &Column{UniqueID: 1, RetType: tp}) }
 	require.Len(t, RemoveDupExprs([]Expression{plus(), plus()}), 1)
 }
+
+func TestIsImmutableFuncChecksDeferredExpr(t *testing.T) {
+	ctx := mock.NewContext()
+	build := func(funcName string, tp *types.FieldType, args ...Expression) Expression {
+		f, err := NewFunctionBase(ctx, funcName, tp, args...)
+		require.NoError(t, err)
+		return f
+	}
+	deferred := func(fn Expression) *Constant {
+		return &Constant{RetType: fn.GetType(ctx.GetEvalCtx()).Clone(), DeferredExpr: fn}
+	}
+	randomBytes := build(ast.RandomBytes, types.NewFieldType(mysql.TypeVarString), NewOne())
+	require.False(t, IsImmutableFunc(randomBytes))
+	require.False(t, IsImmutableFunc(deferred(randomBytes)))
+
+	plus := build(ast.Plus, types.NewFieldType(mysql.TypeLonglong), NewOne(), NewOne())
+	require.True(t, IsImmutableFunc(plus))
+	require.True(t, IsImmutableFunc(deferred(plus)))
+	require.True(t, IsImmutableFunc(NewOne()))
+}
