@@ -18,7 +18,8 @@
 use tidb_jemalloc as _;
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
+use tidb_goruntime::sync::Barrier;
 use std::time::{Duration, Instant};
 
 fn run_case(label: &str, thread_count: usize) {

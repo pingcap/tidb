@@ -74,9 +74,7 @@ pub fn execution_runtime() -> Result<&'static Runtime, String> {
 /// neither a new iterator nor an RPC needs to query the OS again.
 #[must_use]
 pub fn go_max_procs() -> usize {
-    static PARALLELISM: OnceLock<usize> = OnceLock::new();
-    *PARALLELISM
-        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+    tidb_goruntime::proc::gomaxprocs()
 }
 
 /// The runtime for query-scaled work: one worker per available core, the

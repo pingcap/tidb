@@ -454,7 +454,7 @@ mod tests {
     };
     use super::*;
     use tidb_topsql_state::{disable_top_sql, enable_top_ru, enable_top_sql};
-    use std::sync::Barrier;
+    use tidb_goruntime::sync::Barrier;
 
     const SECOND_NS: u64 = 1_000_000_000;
     const MILLISECOND_NS: u64 = 1_000_000;

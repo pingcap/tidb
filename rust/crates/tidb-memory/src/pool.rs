@@ -891,7 +891,7 @@ mod tests {
 
     #[test]
     fn explicit_reserve_serializes_the_child_budget_mutation() {
-        use std::sync::Barrier;
+        use tidb_goruntime::sync::Barrier;
 
         let entered_parent_action = Arc::new(Barrier::new(2));
         let release_parent_action = Arc::new(Barrier::new(2));

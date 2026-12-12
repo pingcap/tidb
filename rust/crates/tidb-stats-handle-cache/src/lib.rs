@@ -693,7 +693,7 @@ mod tests {
 
     #[test]
     fn first_read_racing_replacement_keeps_the_replacement() {
-        use std::sync::Barrier;
+        use tidb_goruntime::sync::Barrier;
 
         for _ in 0..32 {
             let cache =

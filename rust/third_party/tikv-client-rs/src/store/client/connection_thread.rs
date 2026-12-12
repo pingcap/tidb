@@ -29,6 +29,33 @@ tokio::task_local! {
     static READ_REACTOR: Handle;
 }
 
+/// An embedder's per-thread reactor: an embedder that multiplexes
+/// synchronous callers (stackful coroutines) over threads, each with its own
+/// current-thread runtime, returns that thread's handle for a caller on such
+/// a thread. The private transport then lives on that thread, shared by its
+/// callers, so a request, its stream and its response never cross threads.
+static LOCAL_REACTOR: std::sync::OnceLock<fn() -> Option<Handle>> = std::sync::OnceLock::new();
+
+thread_local! {
+    /// The private transport of the thread [`LOCAL_REACTOR`] names.
+    static THREAD_CONNECTION: Connection = Connection::default();
+}
+
+/// Installs the process's per-thread reactor hook; the first installation
+/// wins.
+pub fn set_local_reactor(reactor: fn() -> Option<Handle>) {
+    let _ = LOCAL_REACTOR.set(reactor);
+}
+
+/// The transport state of the current scope ([`serve`]) or thread.
+fn with_connection<R>(f: impl FnOnce(&Connection) -> R) -> R {
+    let mut f = Some(f);
+    if let Ok(result) = CONNECTION.try_with(|connection| (f.take().expect("unused"))(connection)) {
+        return result;
+    }
+    THREAD_CONNECTION.with(|connection| (f.take().expect("unused"))(connection))
+}
+
 /// Own one socket's transport for its entire synchronous service loop. A pool
 /// worker may service another socket after this scope has released its state.
 pub fn serve<T>(connection: impl FnOnce() -> T) -> T {
@@ -72,7 +99,10 @@ pub fn is_active() -> bool {
 }
 
 fn read_reactor() -> Option<Handle> {
-    READ_REACTOR.try_with(Clone::clone).ok()
+    READ_REACTOR
+        .try_with(Clone::clone)
+        .ok()
+        .or_else(|| LOCAL_REACTOR.get().and_then(|reactor| reactor()))
 }
 
 // Enter the owner only while polling. An enter guard across a suspension
@@ -111,7 +141,7 @@ pub(super) fn dispatch_connection_read<'a>(
     let connector = shared.read_connector.as_deref()?;
     let identity = shared.connection.load_full()?;
     let timeout = timeout.unwrap_or(shared.timeout);
-    let cached = CONNECTION.with(|state| {
+    let cached = with_connection(|state| {
         let pool = state.pool.borrow();
         let (owner, client) = pool.as_ref()?;
         (Arc::ptr_eq(&identity, owner) && !client.is_idle()).then(|| Arc::clone(client))
@@ -146,7 +176,7 @@ async fn transport(
     identity: &Arc<ConnectionInfo>,
     timeout: Duration,
 ) -> Result<(Arc<KvRpcClient>, Duration)> {
-    let cached = CONNECTION.with(|state| {
+    let cached = with_connection(|state| {
         let pool = state.pool.borrow();
         let (owner, client) = pool.as_ref()?;
         (Arc::ptr_eq(identity, owner) && !client.is_idle()).then(|| Arc::clone(client))
@@ -183,7 +213,7 @@ async fn transport(
     local_batch_config.batch_policy = crate::config::BATCH_POLICY_BASIC.to_owned();
     local_batch_config.max_batch_wait_time = Duration::ZERO;
     let client = Arc::new(client.with_batch_worker(&local_batch_config));
-    CONNECTION.with(|state| {
+    with_connection(|state| {
         state
             .pool
             .replace(Some((Arc::clone(identity), Arc::clone(&client))))
@@ -195,6 +225,22 @@ async fn transport(
 mod tests {
     use super::*;
     use std::thread;
+
+    /// Outside a `serve` scope, the embedder's per-thread reactor is the
+    /// read reactor, and the transport state is the thread's own.
+    #[test]
+    fn the_local_reactor_hook_names_the_threads_reactor() {
+        thread_local! {
+            static LOCAL: std::cell::RefCell<Option<Handle>> = const { std::cell::RefCell::new(None) };
+        }
+        set_local_reactor(|| LOCAL.with(|local| local.borrow().clone()));
+        assert!(read_reactor().is_none());
+        let runtime = Builder::new_current_thread().enable_all().build().unwrap();
+        LOCAL.with(|local| *local.borrow_mut() = Some(runtime.handle().clone()));
+        assert!(read_reactor().is_some());
+        with_connection(|state| assert!(state.pool.borrow().is_none()));
+        thread::spawn(|| assert!(read_reactor().is_none())).join().unwrap();
+    }
 
     #[test]
     fn point_transport_tasks_run_on_the_connection_thread_and_metadata_tasks_on_the_store() {

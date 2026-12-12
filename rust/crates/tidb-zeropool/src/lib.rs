@@ -160,7 +160,8 @@ impl<T> Pool<T> {
 mod tests {
     use super::Pool;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Barrier;
     use std::thread;
 
     const ITERATIONS: usize = 1_000_000;

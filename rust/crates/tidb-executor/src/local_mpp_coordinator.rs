@@ -1943,7 +1943,7 @@ mod tests {
         let task_ids: Vec<i64> = (1..=TASKS).collect();
         let reports = reports_of(&task_ids);
         let c = statement_ru_coordinator(Arc::clone(&reports), &coll);
-        let start = Arc::new(std::sync::Barrier::new(TASKS as usize + 1));
+        let start = Arc::new(tidb_goruntime::sync::Barrier::new(TASKS as usize + 1));
         let mut workers = Vec::new();
         for task in 1..=TASKS {
             let (reports, start) = (Arc::clone(&reports), Arc::clone(&start));

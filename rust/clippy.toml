@@ -6,4 +6,5 @@ disallowed-types = [
     { path = "std::sync::Mutex", reason = "use tidb_goruntime::sync::Mutex (goroutine-aware)" },
     { path = "std::sync::RwLock", reason = "use tidb_goruntime::sync::RwLock (goroutine-aware)" },
     { path = "std::sync::Condvar", reason = "use tidb_goruntime::sync::Condvar (goroutine-aware)" },
+    { path = "std::sync::Barrier", reason = "use tidb_goruntime::sync::Barrier (goroutine-aware)" },
 ]

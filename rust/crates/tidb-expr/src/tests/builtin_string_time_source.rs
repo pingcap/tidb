@@ -27,7 +27,8 @@ use crate::scalar_function::ScalarFunction;
 use crate::time_fn;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
+use tidb_goruntime::sync::Barrier;
 use tidb_ast::{CiString, QueryStmt, SelectField, Stmt};
 use tidb_datatype::{FieldType, FieldTypeCode, MySqlDuration, SessionTimeZone, Time, TimeType};
 

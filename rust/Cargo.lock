@@ -10333,6 +10333,7 @@ dependencies = [
  "async-lock",
  "bytes",
  "corosensei",
+ "crossbeam-channel",
  "event-listener",
  "itoa",
  "serde",

@@ -675,7 +675,8 @@ impl NormalizedPlanMap {
 mod tests {
     use super::*;
     use tidb_topsql_stmtstats::KvStatementStatsItem;
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Barrier;
 
     /// `topsqlstate.GlobalState.MaxCollect` is process-global, and Go's test
     /// binary runs these cases sequentially; Rust's runs them in parallel, so

@@ -2084,7 +2084,7 @@ fn a_view_over_the_coprocessor_is_created_and_reads_back() {
 fn concurrent_creates_both_succeed_like_gos_ddl_queue() {
     let (stack, _users) = cop_backed_stack();
     let factory = &stack.factory;
-    let barrier = std::sync::Barrier::new(2);
+    let barrier = tidb_goruntime::sync::Barrier::new(2);
     std::thread::scope(|scope| {
         for worker in 0u64..2 {
             let barrier = &barrier;
@@ -5692,7 +5692,7 @@ fn a_storage_sessions_tables_carry_the_nodes_coprocessor_client() {
 fn concurrent_create_tables_go_through_one_submit_loop() {
     let (stack, _users) = cop_backed_stack();
     let factory = &stack.factory;
-    let barrier = std::sync::Barrier::new(8);
+    let barrier = tidb_goruntime::sync::Barrier::new(8);
     std::thread::scope(|scope| {
         for worker in 0u64..8 {
             let barrier = &barrier;

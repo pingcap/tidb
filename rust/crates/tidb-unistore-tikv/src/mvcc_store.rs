@@ -2807,7 +2807,7 @@ mod tests {
         let store = std::sync::Arc::new(MvccStore::new());
         for round in 0..200u64 {
             let key = format!("latch-{round}").into_bytes();
-            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let barrier = std::sync::Arc::new(tidb_goruntime::sync::Barrier::new(2));
             let racers: Vec<_> = [10, 20]
                 .into_iter()
                 .map(|offset| {

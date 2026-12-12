@@ -11,6 +11,7 @@ description = "The Go runtime and standard-library semantics the TiDB Rust rewri
 async-lock = "3.5"
 bytes.workspace = true
 corosensei = "0.3.4"
+crossbeam-channel = "0.5"
 event-listener = "5.4"
 itoa = "1"
 serde.workspace = true

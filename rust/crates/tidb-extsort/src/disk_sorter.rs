@@ -1832,7 +1832,7 @@ fn build_compactions(files: &[FileMetadata], max_compaction_size: usize) -> Vec<
 #[cfg(test)]
 mod tests {
     use std::panic::AssertUnwindSafe;
-    use std::sync::Barrier;
+    use tidb_goruntime::sync::Barrier;
 
     use super::*;
 

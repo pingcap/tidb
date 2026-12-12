@@ -1135,7 +1135,7 @@ mod tests {
     #[test]
     fn reuse_hook_blocks_concurrent_alloc_until_hook_returns() {
         let (hook_entered_tx, hook_entered_rx) = mpsc::channel();
-        let release_hook = Arc::new(std::sync::Barrier::new(2));
+        let release_hook = Arc::new(tidb_goruntime::sync::Barrier::new(2));
         let hook_release = Arc::clone(&release_hook);
         let (allocated_tx, allocated_rx) = mpsc::channel();
         let allocator = Arc::new(new_reuse_hook_allocator(

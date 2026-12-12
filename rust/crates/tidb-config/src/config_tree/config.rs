@@ -1933,7 +1933,7 @@ mod update_concurrency_tests {
     #[test]
     fn runtime_settings_updates_preserve_unrelated_concurrent_changes() {
         let restore = restore_func();
-        let barrier = std::sync::Barrier::new(8);
+        let barrier = tidb_goruntime::sync::Barrier::new(8);
         std::thread::scope(|scope| {
             for index in 0..8 {
                 let barrier = &barrier;

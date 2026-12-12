@@ -197,6 +197,9 @@ impl TerminalRead {
 /// connection. Only the connection's reader owns it.
 pub(crate) struct BufferedReadConn {
     stream: ClientStream,
+    /// TLS was established (before the reader starts): decrypted bytes may
+    /// wait in the session with no socket readiness to report them.
+    tls: bool,
     /// The socket `poll` waits on (a handle on the stream's socket).
     socket: ClientSocket,
     wake: UnixStream,
@@ -216,6 +219,7 @@ impl BufferedReadConn {
         wake.set_nonblocking(true)?;
         poke.set_nonblocking(true)?;
         Ok(Self {
+            tls: stream.is_tls(),
             stream,
             socket,
             wake,
@@ -272,9 +276,16 @@ impl BufferedReadConn {
     fn fill(&mut self) -> io::Result<()> {
         let result = loop {
             self.state.read_stopped()?;
-            match self.stream.read_nonblocking(&mut self.buf[self.end..]) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                result => break result,
+            // Go `netFD.Read` on a goroutine: the deadline first, then reads
+            // only as the netpoller reports the socket readable (a stale
+            // readiness costs one read that clears it). A TLS session may
+            // hold decrypted bytes the socket cannot report, so it reads first.
+            let speculative = !self.state.goroutine || self.tls;
+            if speculative {
+                match self.stream.read_nonblocking(&mut self.buf[self.end..]) {
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    result => break result,
+                }
             }
             if self.state.goroutine {
                 // Go's netpoller: the goroutine waits on its worker's
@@ -488,6 +499,28 @@ mod tests {
         assert_eq!(expired, (io::ErrorKind::TimedOut, true));
         assert_eq!(extended, b"x");
         assert_eq!(closed, io::ErrorKind::NotConnected);
+    }
+
+    /// Go `netFD.Read` checks the deadline before it reads: on a goroutine an
+    /// expired deadline times the read out even with bytes waiting, and the
+    /// bytes stay for the next read.
+    #[test]
+    fn a_goroutine_read_checks_the_deadline_before_reading() {
+        let (timed_out, then) = tidb_goruntime::proc::spawn(1 << 20, || {
+            let (mut conn, mut client) = connection();
+            std::io::Write::write_all(&mut client, b"x").unwrap();
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
+            let state = conn.state().clone();
+            state.set_read_deadline(Some(Instant::now())).unwrap();
+            let timed_out = conn.peek(1).map(|_| ()).unwrap_err().kind();
+            state.set_read_deadline(None).unwrap();
+            (timed_out, conn.peek(1).unwrap().to_vec())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(timed_out, io::ErrorKind::TimedOut);
+        assert_eq!(then, b"x");
     }
 
     fn eventually_polling_on_goroutine(state: &super::ReadConnState) {

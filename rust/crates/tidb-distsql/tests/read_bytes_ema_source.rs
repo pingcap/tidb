@@ -15,7 +15,8 @@
 //! Direct concurrent read-byte EMA obligations from TiDB's Go tests.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
+use tidb_goruntime::sync::Barrier;
 use std::thread;
 use std::time::Duration;
 

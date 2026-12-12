@@ -357,6 +357,59 @@ impl fmt::Debug for Condvar {
     }
 }
 
+/// `std::sync::Barrier`'s API over Go-style locks: a goroutine waiting at the
+/// barrier suspends, so the others (on its worker too) can arrive.
+pub struct Barrier {
+    state: Mutex<(usize, usize)>,
+    arrived: Condvar,
+    parties: usize,
+}
+
+/// Whether this [`Barrier::wait`] call was the one that released the others.
+#[derive(Debug)]
+pub struct BarrierWaitResult(bool);
+
+impl BarrierWaitResult {
+    /// Exactly one waiter per generation is the leader.
+    #[must_use]
+    pub fn is_leader(&self) -> bool {
+        self.0
+    }
+}
+
+impl Barrier {
+    /// A barrier that releases every `parties` waiters.
+    #[must_use]
+    pub const fn new(parties: usize) -> Self {
+        Self { state: Mutex::new((0, 0)), arrived: Condvar::new(), parties }
+    }
+
+    /// Waits until `parties` callers have arrived.
+    pub fn wait(&self) -> BarrierWaitResult {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = state.1;
+        state.0 += 1;
+        if state.0 < self.parties {
+            let _released = self
+                .arrived
+                .wait_while(state, |state| state.1 == generation)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            BarrierWaitResult(false)
+        } else {
+            state.0 = 0;
+            state.1 = state.1.wrapping_add(1);
+            self.arrived.notify_all();
+            BarrierWaitResult(true)
+        }
+    }
+}
+
+impl fmt::Debug for Barrier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Barrier").finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -427,6 +480,27 @@ mod tests {
         threads.into_iter().for_each(|thread| thread.join().unwrap());
         goroutines.into_iter().for_each(|goroutine| goroutine.join().unwrap());
         assert_eq!(lock.lock().unwrap().0, 12 * ROUNDS);
+    }
+
+    /// Goroutines on one worker meet at a barrier: the first suspends, the
+    /// others arrive, one leads.
+    #[test]
+    fn goroutines_on_one_worker_meet_at_a_barrier() {
+        let leaders = proc::spawn(STACK, || {
+            let barrier = Arc::new(Barrier::new(3));
+            let others: Vec<_> = (0..2)
+                .map(|_| {
+                    let barrier = Arc::clone(&barrier);
+                    proc::spawn_local(STACK, move || barrier.wait().is_leader()).unwrap()
+                })
+                .collect();
+            let mine = barrier.wait().is_leader();
+            others.into_iter().map(|other| usize::from(other.join().unwrap())).sum::<usize>() + usize::from(mine)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(leaders, 1);
     }
 
     #[test]

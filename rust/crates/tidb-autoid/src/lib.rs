@@ -1553,7 +1553,7 @@ impl CachedAutoIdAllocator {
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::sync::Barrier;
+    use tidb_goruntime::sync::Barrier;
 
     fn allocator(unsigned: bool) -> (Arc<LocalAutoIdStore>, CachedAutoIdAllocator) {
         let store = Arc::new(LocalAutoIdStore::new());

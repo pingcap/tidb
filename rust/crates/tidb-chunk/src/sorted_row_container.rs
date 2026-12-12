@@ -493,7 +493,7 @@ impl ActionOnExceed for SortAndSpillDiskAction {
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::sync::mpsc;
-    use std::sync::Barrier;
+    use tidb_goruntime::sync::Barrier;
     use std::time::{Duration, Instant};
 
     use tidb_datatype::FieldTypeCode;

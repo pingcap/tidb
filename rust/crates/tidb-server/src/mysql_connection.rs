@@ -863,13 +863,15 @@ thread_local! {
 /// to this server. Connection count, authentication and idle sockets do not
 /// consume these permits.
 pub(crate) struct CommandLimiter {
-    available: crossbeam_channel::Receiver<()>,
-    returned: crossbeam_channel::Sender<()>,
+    available: tidb_goruntime::chan::Receiver<()>,
+    returned: tidb_goruntime::chan::Sender<()>,
 }
 
 impl CommandLimiter {
     pub(crate) fn new(limit: usize) -> Self {
-        let (returned, available) = crossbeam_channel::bounded(limit);
+        // A goroutine waiting for a token suspends (Go's channel): the
+        // command holding one may run on the same worker.
+        let (returned, available) = tidb_goruntime::chan::bounded(limit);
         for _ in 0..limit {
             returned.send(()).expect("new token channel is connected");
         }

@@ -25,7 +25,7 @@ fn bench_round(m: &Arc<MemArbitrator>, n: usize, priority_mode: bool) -> (i64, i
     });
     let cancel_pool = Arc::new(AtomicI64::new(0));
     let killed_pool = Arc::new(AtomicI64::new(0));
-    let start = Arc::new(std::sync::Barrier::new(n));
+    let start = Arc::new(tidb_goruntime::sync::Barrier::new(n));
     let mut handles = Vec::with_capacity(n);
     for i in 0..n {
         let m = Arc::clone(m);

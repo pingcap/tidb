@@ -371,7 +371,8 @@ impl Allocator for GlobalAllocator {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicI64, AtomicU32, Ordering::SeqCst};
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Barrier;
     use tidb_goruntime::sync::Mutex;
 
     // Go `TestToConnID`.

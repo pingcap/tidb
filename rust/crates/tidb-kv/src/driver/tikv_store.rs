@@ -189,6 +189,7 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 applies: tidb_goruntime::proc::is_goroutine,
                 run: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
             });
+            tikv_client::connection_thread::set_local_reactor(tidb_goruntime::proc::worker_reactor);
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(crate::rpc::go_max_procs())
                 .thread_name("tikv-store")

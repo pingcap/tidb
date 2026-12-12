@@ -467,7 +467,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Barrier;
+    use tidb_goruntime::sync::Barrier;
     use std::thread;
 
     /// Go's bare `<-waiter.ch`: a blocking receive that bypasses
