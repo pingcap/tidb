@@ -2106,6 +2106,7 @@ func (a *ExecStmt) LogSlowQuery(txnTS uint64, succ bool, hasMoreResults bool, st
 	cfg := config.GetGlobalConfig()
 	var slowItems *variable.SlowQueryLogItems
 	var matchRules bool
+	sessVars.StmtCtx.ExecSuccess = succ
 	if !stmtCtx.WriteSlowLog {
 		// If the level is Debug, or trace is enabled, print slow logs anyway.
 		force := log.GetLevel() <= zapcore.DebugLevel || trace.IsEnabled()
@@ -2113,7 +2114,6 @@ func (a *ExecStmt) LogSlowQuery(txnTS uint64, succ bool, hasMoreResults bool, st
 			return
 		}
 
-		sessVars.StmtCtx.ExecSuccess = succ
 		globalRules := vardef.GlobalSlowLogRules.Load()
 		slowItems = PrepareSlowLogItemsForRules(a.GoCtx, globalRules, sessVars)
 		// EffectiveFields is not empty (unique fields for this session including global rules),
@@ -2128,6 +2128,11 @@ func (a *ExecStmt) LogSlowQuery(txnTS uint64, succ bool, hasMoreResults bool, st
 		if !matchRules && !force {
 			return
 		}
+	} else {
+		// The hint skips rule matching, but SetSlowLogItems only fills the
+		// fields that are not rule fields, so prepare those here as well.
+		slowItems = PrepareSlowLogItemsForRules(a.GoCtx, vardef.GlobalSlowLogRules.Load(), sessVars)
+		defer putSlowLogItems(slowItems)
 	}
 	if shouldSkipSlowLogForInternalMVMaintenance(sessVars) {
 		return
