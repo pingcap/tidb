@@ -78,6 +78,7 @@ mod index_ranges;
 mod index_tests;
 mod indexes;
 mod infoschema_v2;
+mod infoschema_v2_multi_keyspace;
 mod job_worker_tests;
 mod joins;
 mod lockstats;
@@ -115,6 +116,7 @@ mod tiflash_partition;
 mod transaction_tests;
 mod starter_bootstrap_file;
 mod upgrade;
+mod upgrade_multi_keyspace;
 
 /// Go `rowcodec.RemoveKeyspacePrefix`: the native RPC hook observes physical keys.
 fn logical_rpc_key(key: &[u8]) -> &[u8] {
