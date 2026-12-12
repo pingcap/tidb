@@ -1143,6 +1143,49 @@ type MultiSchemaInfo struct {
 	PositionColumns []ast.CIStr `json:"-"`
 
 	InvolvingSchemaInfo []InvolvingSchemaInfo `json:"-"`
+
+	// Dependency is set only while building a statement in which some clauses
+	// refer to columns added or renamed by other clauses of the same statement.
+	Dependency *MultiSchemaDependency `json:"-"`
+	// IndexReplacements maps the lower-case name of an index that is dropped or
+	// renamed away to the temporary name of the added index taking its name.
+	// It is only used while building the statement.
+	IndexReplacements map[string]ast.CIStr `json:"-"`
+}
+
+// MultiSchemaDependency is the statement-local state used to build a
+// multi-schema change whose clauses depend on each other.
+type MultiSchemaDependency struct {
+	// TableInfo is the table seen by the clauses: renames and drops of existing
+	// columns are applied first, then the added columns in clause order.
+	TableInfo *TableInfo
+	// AddedColumns holds the lower-case names of the columns added by the statement.
+	AddedColumns map[string]struct{}
+	// RenamedColumns maps the lower-case new name of a renamed column to its old name.
+	RenamedColumns map[string]ast.CIStr
+}
+
+// ResolveOldName returns the name a column has before the statement takes
+// effect, which is the name the DDL owner sees until the job finishes.
+func (d *MultiSchemaDependency) ResolveOldName(name ast.CIStr) ast.CIStr {
+	if oldName, ok := d.RenamedColumns[name.L]; ok {
+		return oldName
+	}
+	return name
+}
+
+// IsDependentColumn reports whether a column reference, after ResolveOldName,
+// points to a column added or renamed by the statement.
+func (d *MultiSchemaDependency) IsDependentColumn(name ast.CIStr) bool {
+	if _, ok := d.AddedColumns[name.L]; ok {
+		return true
+	}
+	for _, oldName := range d.RenamedColumns {
+		if oldName.L == name.L {
+			return true
+		}
+	}
+	return false
 }
 
 // AddForeignKeyInfo contains foreign key information.

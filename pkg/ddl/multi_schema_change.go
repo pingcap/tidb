@@ -16,6 +16,8 @@ package ddl
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -492,7 +494,7 @@ func fillMultiSchemaInfo(info *model.MultiSchemaInfo, job *JobWrapper) error {
 		for colName := range col.Dependences {
 			info.RelativeColumns = append(info.RelativeColumns, ast.CIStr{L: colName, O: colName})
 		}
-		if pos != nil && pos.Tp == ast.ColumnPositionAfter {
+		if pos != nil && pos.Tp == ast.ColumnPositionAfter && !isDependentColumn(info, pos.RelativeColumn.Name) {
 			info.PositionColumns = append(info.PositionColumns, pos.RelativeColumn.Name)
 		}
 	case model.ActionDropColumn:
@@ -508,6 +510,9 @@ func fillMultiSchemaInfo(info *model.MultiSchemaInfo, job *JobWrapper) error {
 		indexArg := args.IndexArgs[0]
 		info.AddIndexes = append(info.AddIndexes, indexArg.IndexName)
 		for _, indexPartSpecification := range indexArg.IndexPartSpecifications {
+			if job.Type == model.ActionAddIndex && isDependentColumn(info, indexPartSpecification.Column.Name) {
+				continue
+			}
 			info.RelativeColumns = append(info.RelativeColumns, indexPartSpecification.Column.Name)
 		}
 		for _, c := range indexArg.HiddenCols {
@@ -552,6 +557,13 @@ func fillMultiSchemaInfo(info *model.MultiSchemaInfo, job *JobWrapper) error {
 		return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs(job.Type.String())
 	}
 	return nil
+}
+
+// isDependentColumn reports whether a column reference of an added column or
+// index is a dependency on another clause of the statement. Such references are
+// validated against MultiSchemaDependency.TableInfo while building the clause.
+func isDependentColumn(info *model.MultiSchemaInfo, name ast.CIStr) bool {
+	return info.Dependency != nil && info.Dependency.IsDependentColumn(name)
 }
 
 func checkOperateSameColAndIdx(info *model.MultiSchemaInfo) error {
@@ -607,6 +619,405 @@ func checkOperateSameColAndIdx(info *model.MultiSchemaInfo) error {
 		return err
 	}
 	return checkIndexes(info.AlterIndexes, true)
+}
+
+func getMultiSchemaDependency(ctx sessionctx.Context) *model.MultiSchemaDependency {
+	if info := ctx.GetSessionVars().StmtCtx.MultiSchemaInfo; info != nil {
+		return info.Dependency
+	}
+	return nil
+}
+
+func isAddSecondaryIndexSpec(spec *ast.AlterTableSpec) bool {
+	if spec.Tp != ast.AlterTableAddConstraint {
+		return false
+	}
+	switch spec.Constraint.Tp {
+	case ast.ConstraintKey, ast.ConstraintIndex, ast.ConstraintUniq, ast.ConstraintUniqIndex, ast.ConstraintUniqKey:
+		return true
+	}
+	return false
+}
+
+// buildMultiSchemaDependency returns nil if no index definition or AFTER
+// position refers to a column added or renamed by the same statement, so such
+// statements are built exactly as before. A name already in the table is not a
+// new name, which keeps every statement accepted before on the old path.
+//
+// Otherwise the returned state follows MySQL: renames and drops of existing
+// columns take effect first, AFTER sees the columns added by earlier clauses,
+// and index definitions see the final columns.
+func buildMultiSchemaDependency(tblInfo *model.TableInfo, specs []*ast.AlterTableSpec) (*model.MultiSchemaDependency, error) {
+	newNames := make(map[string]struct{})
+	addNewName := func(name ast.CIStr) {
+		if model.FindColumnInfo(tblInfo.Columns, name.L) == nil {
+			newNames[name.L] = struct{}{}
+		}
+	}
+	for _, spec := range specs {
+		switch spec.Tp {
+		case ast.AlterTableAddColumns:
+			for _, col := range spec.NewColumns {
+				addNewName(col.Name.Name)
+			}
+		case ast.AlterTableRenameColumn:
+			addNewName(spec.NewColumnName.Name)
+		}
+	}
+	refersNewName := func(name *ast.ColumnName) bool {
+		if name == nil {
+			return false
+		}
+		_, ok := newNames[name.Name.L]
+		return ok
+	}
+	dependent := false
+	for _, spec := range specs {
+		if spec.Tp == ast.AlterTableAddColumns && spec.Position != nil &&
+			spec.Position.Tp == ast.ColumnPositionAfter && refersNewName(spec.Position.RelativeColumn) {
+			dependent = true
+		}
+		if isAddSecondaryIndexSpec(spec) {
+			for _, key := range spec.Constraint.Keys {
+				if refersNewName(key.Column) {
+					dependent = true
+				}
+			}
+		}
+	}
+	if !dependent {
+		return nil, nil
+	}
+	for _, spec := range specs {
+		if err := checkSpecSupportedWithDependency(spec); err != nil {
+			return nil, err
+		}
+	}
+
+	dep := &model.MultiSchemaDependency{
+		TableInfo:      tblInfo.Clone(),
+		AddedColumns:   make(map[string]struct{}),
+		RenamedColumns: make(map[string]ast.CIStr),
+	}
+	for _, spec := range specs {
+		switch spec.Tp {
+		case ast.AlterTableRenameColumn:
+			newName := spec.NewColumnName.Name
+			col := model.FindColumnInfo(dep.TableInfo.Columns, spec.OldColumnName.Name.L)
+			// Invalid renames are reported by RenameColumn.
+			if col == nil || col.Name.L == newName.L {
+				continue
+			}
+			dep.RenamedColumns[newName.L] = col.Name
+			renameColumnTo(col, dep.TableInfo.Indices, newName)
+		case ast.AlterTableDropColumn:
+			col := model.FindColumnInfo(dep.TableInfo.Columns, spec.OldColumnName.Name.L)
+			if col == nil {
+				continue
+			}
+			dep.TableInfo.MoveColumnInfo(col.Offset, len(dep.TableInfo.Columns)-1)
+			dep.TableInfo.Columns = dep.TableInfo.Columns[:len(dep.TableInfo.Columns)-1]
+		case ast.AlterTableAddColumns:
+			for _, col := range spec.NewColumns {
+				if _, ok := newNames[col.Name.Name.L]; ok {
+					dep.AddedColumns[col.Name.Name.L] = struct{}{}
+				}
+			}
+		}
+	}
+	return dep, nil
+}
+
+// checkSpecSupportedWithDependency limits dependent statements to the clauses
+// whose execution by the DDL owner has been verified.
+func checkSpecSupportedWithDependency(spec *ast.AlterTableSpec) error {
+	const suffix = " mixed with references to added or renamed columns"
+	switch spec.Tp {
+	case ast.AlterTableRenameColumn, ast.AlterTableDropColumn, ast.AlterTableDropIndex:
+		return nil
+	case ast.AlterTableAddColumns:
+		for _, col := range spec.NewColumns {
+			for _, opt := range col.Options {
+				if opt.Tp == ast.ColumnOptionGenerated || opt.Tp == ast.ColumnOptionCheck {
+					return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("generated or check column" + suffix)
+				}
+			}
+		}
+		return nil
+	case ast.AlterTableAddConstraint:
+		if !isAddSecondaryIndexSpec(spec) {
+			break
+		}
+		for _, key := range spec.Constraint.Keys {
+			if key.Expr != nil {
+				return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("expression index" + suffix)
+			}
+		}
+		if opt := spec.Constraint.Option; opt != nil && (opt.Condition != nil || opt.Global || opt.Tp == ast.IndexTypeHypo) {
+			return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("partial, global or hypothetical index" + suffix)
+		}
+		return nil
+	}
+	return dbterror.ErrRunMultiSchemaChanges.FastGenByArgs("clauses other than ADD/DROP/RENAME COLUMN and ADD/DROP INDEX" + suffix)
+}
+
+// moveAddIndexSpecsToEnd builds index clauses after the column clauses, since
+// index definitions refer to the final columns.
+func moveAddIndexSpecsToEnd(specs []*ast.AlterTableSpec) []*ast.AlterTableSpec {
+	res := make([]*ast.AlterTableSpec, 0, len(specs))
+	var indexSpecs []*ast.AlterTableSpec
+	for _, spec := range specs {
+		if isAddSecondaryIndexSpec(spec) {
+			indexSpecs = append(indexSpecs, spec)
+		} else {
+			res = append(res, spec)
+		}
+	}
+	return append(res, indexSpecs...)
+}
+
+// addColumnToDependency adds a column built by ADD COLUMN to the statement-local table.
+func addColumnToDependency(dep *model.MultiSchemaDependency, col *model.ColumnInfo, pos *ast.ColumnPosition) error {
+	tblInfo := dep.TableInfo
+	colInfo := col.Clone()
+	colInfo.ID = AllocateColumnID(tblInfo)
+	colInfo.State = model.StatePublic
+	colInfo.Offset = len(tblInfo.Columns)
+	tblInfo.Columns = append(tblInfo.Columns, colInfo)
+	offset, err := LocateOffsetToMove(colInfo.Offset, pos, tblInfo)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	tblInfo.MoveColumnInfo(colInfo.Offset, offset)
+	return nil
+}
+
+// resolvePositionOldName returns the position with the column name the DDL
+// owner sees when the added column is made public.
+func resolvePositionOldName(dep *model.MultiSchemaDependency, pos *ast.ColumnPosition) *ast.ColumnPosition {
+	if pos == nil || pos.Tp != ast.ColumnPositionAfter {
+		return pos
+	}
+	oldName := dep.ResolveOldName(pos.RelativeColumn.Name)
+	if oldName.L == pos.RelativeColumn.Name.L {
+		return pos
+	}
+	return &ast.ColumnPosition{Tp: pos.Tp, RelativeColumn: &ast.ColumnName{Name: oldName}}
+}
+
+// resolveIndexPartOldNames returns the index parts with the column names the
+// DDL owner sees while building the index.
+func resolveIndexPartOldNames(dep *model.MultiSchemaDependency, parts []*ast.IndexPartSpecification) []*ast.IndexPartSpecification {
+	res := make([]*ast.IndexPartSpecification, 0, len(parts))
+	for _, part := range parts {
+		oldName := dep.ResolveOldName(part.Column.Name)
+		if oldName.L == part.Column.Name.L {
+			res = append(res, part)
+			continue
+		}
+		newPart := *part
+		newPart.Column = &ast.ColumnName{Name: oldName}
+		res = append(res, &newPart)
+	}
+	return res
+}
+
+// moveRenameColumnSubJobsToEnd makes renames the last sub-jobs, so every other
+// sub-job sees only old column names during its whole life. The rename then
+// updates the column names in all indexes, including the ones being added.
+// With dependencies, RENAME COLUMN is the only source of ActionModifyColumn.
+func moveRenameColumnSubJobsToEnd(info *model.MultiSchemaInfo) {
+	res := make([]*model.SubJob, 0, len(info.SubJobs))
+	var renames []*model.SubJob
+	for _, sub := range info.SubJobs {
+		if sub.Type == model.ActionModifyColumn {
+			renames = append(renames, sub)
+		} else {
+			res = append(res, sub)
+		}
+	}
+	info.SubJobs = append(res, renames...)
+}
+
+// buildIndexReplacements finds the added indexes that take the name of an index
+// dropped or renamed away by the same statement. Such an index is built under a
+// temporary name and takes the name when it becomes public, which needs DDL
+// owners that know IndexArg.PublicName, so it is enabled only when all TiDB
+// instances support it.
+func buildIndexReplacements(tblInfo *model.TableInfo, specs []*ast.AlterTableSpec) map[string]ast.CIStr {
+	if !model.GetIndexReplaceSupported() || model.GetJobVerInUse() != model.JobVersion2 {
+		return nil
+	}
+	freed := make(map[string]int)
+	adds := make(map[string][]*ast.AlterTableSpec)
+	for _, spec := range specs {
+		switch spec.Tp {
+		case ast.AlterTableModifyColumn, ast.AlterTableChangeColumn:
+			// Modify column also renames indexes to temporary and removing names.
+			return nil
+		case ast.AlterTableDropIndex:
+			freed[strings.ToLower(spec.Name)]++
+		case ast.AlterTableRenameIndex:
+			if spec.FromKey.L != spec.ToKey.L {
+				freed[spec.FromKey.L]++
+			}
+		case ast.AlterTableAddConstraint:
+			if spec.Constraint.Tp == ast.ConstraintForeignKey {
+				// Foreign keys rely on the order of added indexes, see mergeAddIndex.
+				return nil
+			}
+			if isAddSecondaryIndexSpec(spec) && spec.Constraint.Name != "" && !spec.Constraint.IfNotExists {
+				name := strings.ToLower(spec.Constraint.Name)
+				adds[name] = append(adds[name], spec)
+			}
+		}
+	}
+	var res map[string]ast.CIStr
+	for name, addSpecs := range adds {
+		if freed[name] != 1 || len(addSpecs) != 1 || !isPlainIndexConstraint(addSpecs[0].Constraint) {
+			continue
+		}
+		oldIdx := tblInfo.FindIndexByName(name)
+		if oldIdx == nil || !isPlainIndex(tblInfo, oldIdx) {
+			continue
+		}
+		if res == nil {
+			res = make(map[string]ast.CIStr)
+		}
+		res[name] = ast.NewCIStr(model.GenUniqueChangingIndexName(tblInfo, oldIdx))
+	}
+	return res
+}
+
+func isPlainIndexConstraint(constr *ast.Constraint) bool {
+	for _, key := range constr.Keys {
+		if key.Expr != nil {
+			return false
+		}
+	}
+	opt := constr.Option
+	return opt == nil || (opt.Condition == nil && !opt.Global && opt.Tp != ast.IndexTypeHypo)
+}
+
+func isPlainIndex(tblInfo *model.TableInfo, idx *model.IndexInfo) bool {
+	if idx.State != model.StatePublic || idx.Primary || idx.Global || idx.MVIndex ||
+		idx.VectorInfo != nil || idx.InvertedInfo != nil || idx.FullTextInfo != nil ||
+		idx.ConditionExprString != "" || idx.IsChanging() || idx.IsRemoving() {
+		return false
+	}
+	for _, col := range idx.Columns {
+		if col.UseChangingType || tblInfo.Columns[col.Offset].Hidden {
+			return false
+		}
+	}
+	return true
+}
+
+func getIndexReplacement(ctx sessionctx.Context, name ast.CIStr) (ast.CIStr, bool) {
+	if info := ctx.GetSessionVars().StmtCtx.MultiSchemaInfo; info != nil {
+		tempName, ok := info.IndexReplacements[name.L]
+		return tempName, ok
+	}
+	return ast.CIStr{}, false
+}
+
+// moveIndexReplacingSubJobsToEnd makes the added indexes taking a replaced
+// name the last sub-jobs, so the replaced index gives up the name before in
+// the step making all sub-jobs public.
+func moveIndexReplacingSubJobsToEnd(info *model.MultiSchemaInfo) {
+	res := make([]*model.SubJob, 0, len(info.SubJobs))
+	var replacing []*model.SubJob
+	for _, sub := range info.SubJobs {
+		if sub.Type == model.ActionAddIndex && slices.ContainsFunc(sub.JobArgs.(*model.ModifyIndexArgs).IndexArgs,
+			func(arg *model.IndexArg) bool { return arg.PublicName.L != "" }) {
+			replacing = append(replacing, sub)
+		} else {
+			res = append(res, sub)
+		}
+	}
+	info.SubJobs = append(res, replacing...)
+}
+
+// skipRecreatingIdenticalIndexes removes "DROP INDEX x, ADD INDEX x(...)" pairs
+// that would re-create x with exactly the same definition, since the result
+// is the same index. ADD INDEX IF NOT EXISTS is excluded because such a
+// statement is accepted before and only drops the index.
+func skipRecreatingIdenticalIndexes(sctx sessionctx.Context, tblInfo *model.TableInfo, specs []*ast.AlterTableSpec) []*ast.AlterTableSpec {
+	drops := make(map[string][]*ast.AlterTableSpec)
+	adds := make(map[string][]*ast.AlterTableSpec)
+	for _, spec := range specs {
+		if spec.Tp == ast.AlterTableDropIndex {
+			name := strings.ToLower(spec.Name)
+			drops[name] = append(drops[name], spec)
+		} else if isAddSecondaryIndexSpec(spec) && spec.Constraint.Name != "" && !spec.Constraint.IfNotExists {
+			name := strings.ToLower(spec.Constraint.Name)
+			adds[name] = append(adds[name], spec)
+		}
+	}
+	skipped := make(map[*ast.AlterTableSpec]struct{})
+	for name, dropSpecs := range drops {
+		if len(dropSpecs) != 1 || len(adds[name]) != 1 {
+			continue
+		}
+		idx := tblInfo.FindIndexByName(name)
+		if idx == nil || !isIdenticalIndex(sctx, tblInfo, idx, adds[name][0].Constraint) {
+			continue
+		}
+		skipped[dropSpecs[0]] = struct{}{}
+		skipped[adds[name][0]] = struct{}{}
+		sctx.GetSessionVars().StmtCtx.AppendNote(errors.NewNoStackErrorf(
+			"index '%s' is dropped and added with the same definition, skip both", idx.Name.O))
+	}
+	if len(skipped) == 0 {
+		return specs
+	}
+	res := make([]*ast.AlterTableSpec, 0, len(specs)-len(skipped))
+	for _, spec := range specs {
+		if _, ok := skipped[spec]; !ok {
+			res = append(res, spec)
+		}
+	}
+	return res
+}
+
+// isIdenticalIndex only considers plain secondary indexes, anything else is
+// treated as different.
+func isIdenticalIndex(sctx sessionctx.Context, tblInfo *model.TableInfo, idx *model.IndexInfo, constr *ast.Constraint) bool {
+	if idx.State != model.StatePublic || idx.Primary || idx.Global || idx.MVIndex ||
+		idx.VectorInfo != nil || idx.InvertedInfo != nil || idx.FullTextInfo != nil ||
+		idx.ConditionExprString != "" || len(idx.AffectColumn) > 0 || idx.RegionSplitPolicy != nil {
+		return false
+	}
+	for _, col := range idx.Columns {
+		if col.UseChangingType || tblInfo.Columns[col.Offset].Hidden {
+			return false
+		}
+	}
+	for _, key := range constr.Keys {
+		if key.Expr != nil {
+			return false
+		}
+	}
+	if opt := constr.Option; opt != nil && (opt.Condition != nil || opt.Global || opt.SplitOpt != nil ||
+		opt.AutoPreSplit || opt.Tp == ast.IndexTypeHypo || opt.SecondaryEngineAttr != "" || opt.AddColumnarReplicaOnDemand != 0) {
+		return false
+	}
+	unique := constr.Tp != ast.ConstraintKey && constr.Tp != ast.ConstraintIndex
+	newIdx, err := BuildIndexInfo(NewMetaBuildContextWithSctx(sctx), tblInfo, idx.Name, false, unique,
+		model.ColumnarIndexTypeNA, constr.Keys, nil, constr.Option, model.StatePublic)
+	if err != nil {
+		return false
+	}
+	if newIdx.Unique != idx.Unique || newIdx.Invisible != idx.Invisible || newIdx.Comment != idx.Comment ||
+		newIdx.Tp != idx.Tp || newIdx.MVIndex || len(newIdx.Columns) != len(idx.Columns) {
+		return false
+	}
+	for i, col := range idx.Columns {
+		if newIdx.Columns[i].Name.L != col.Name.L || newIdx.Columns[i].Length != col.Length {
+			return false
+		}
+	}
+	return true
 }
 
 func mergeAddIndex(info *model.MultiSchemaInfo) {

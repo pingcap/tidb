@@ -1599,6 +1599,17 @@ type IndexArg struct {
 
 	// ConditionString is used to store the partial index condition string for the index.
 	ConditionString string `json:"condition_string,omitempty"`
+
+	// PublicName is set when an added index replaces an index with this name in
+	// the same multi-schema change. The index is built under IndexName, a
+	// temporary name, and is renamed to PublicName when it becomes public.
+	// Only used for job args v2, see GetIndexReplaceSupported.
+	PublicName ast.CIStr `json:"public_name,omitempty"`
+	// ReplacedByNewIndex marks a dropped index that is replaced by an added index
+	// with the same name in the same multi-schema change. The dropped index is
+	// located by IndexID and gets a removing name once it is no longer public.
+	// Only used for job args v2, see GetIndexReplaceSupported.
+	ReplacedByNewIndex bool `json:"replaced_by_new_index,omitempty"`
 }
 
 // GetColumnarIndexType gets the real columnar index type in a backward compatibility way.

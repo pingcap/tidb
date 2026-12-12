@@ -98,6 +98,9 @@ var (
 	globalIdxV1FirstVer                = *semver.New("8.5.6")
 	modernECDSASessionTokenVer         = *semver.New("8.5.9")
 	detectClassicCompatibilityInterval = 10 * time.Second
+	// TODO: set to the first release that contains index replacement in
+	// multi-schema change. Until then the feature stays disabled.
+	indexReplaceFirstVer = *semver.New("99.0.0")
 )
 
 // StartMode is an enum type for the start mode of the DDL.
@@ -982,6 +985,7 @@ func (d *ddl) detectAndUpdateClassicCompatibility() {
 			model.SetJobVerInUse(model.JobVersion2)
 		}
 		model.SetGlobalIndexV1Supported(true)
+		model.SetIndexReplaceSupported(true)
 		return
 	}
 
@@ -1043,6 +1047,7 @@ func (d *ddl) detectAndUpdateClassicCompatibilityOnce() error {
 	allSupportV2 := true
 	allSupportGlobalIdxV1 := true
 	allSupportModernECDSA := len(infos) > 0
+	allSupportIndexReplace := len(infos) > 0
 	for _, info := range infos {
 		// we don't store TiDB version directly, but concatenated with a MySQL version,
 		// separated by mysql.VersionSeparator.
@@ -1052,6 +1057,7 @@ func (d *ddl) detectAndUpdateClassicCompatibilityOnce() error {
 			allSupportV2 = false
 			allSupportGlobalIdxV1 = false
 			allSupportModernECDSA = false
+			allSupportIndexReplace = false
 			// see https://github.com/pingcap/tidb/issues/31823
 			logutil.SampleLogger().Warn("unknown server version, might be changed directly in config",
 				zap.String("version", tidbVer))
@@ -1064,6 +1070,7 @@ func (d *ddl) detectAndUpdateClassicCompatibilityOnce() error {
 			allSupportV2 = false
 			allSupportGlobalIdxV1 = false
 			allSupportModernECDSA = false
+			allSupportIndexReplace = false
 			logutil.SampleLogger().Warn("parse server version failed", zap.String("version", info.Version),
 				zap.String("err", err2.Error()))
 			break
@@ -1079,7 +1086,10 @@ func (d *ddl) detectAndUpdateClassicCompatibilityOnce() error {
 		if ver.LessThan(globalIdxV1FirstVer) {
 			allSupportGlobalIdxV1 = false
 		}
-		if !allSupportV2 && !allSupportGlobalIdxV1 {
+		if ver.LessThan(indexReplaceFirstVer) {
+			allSupportIndexReplace = false
+		}
+		if !allSupportModernECDSA && !allSupportV2 && !allSupportGlobalIdxV1 && !allSupportIndexReplace {
 			break
 		}
 	}
@@ -1110,6 +1120,12 @@ func (d *ddl) detectAndUpdateClassicCompatibilityOnce() error {
 		// security transition rather than a token-lifetime grace period.
 		vardef.SetLegacyECDSASessionTokenDisabled(true)
 		logutil.DDLLogger().Info("disabled legacy ECDSA session tokens after cluster upgrade")
+	}
+	if model.GetIndexReplaceSupported() != allSupportIndexReplace {
+		logutil.DDLLogger().Info("change index replace support",
+			zap.Bool("old", model.GetIndexReplaceSupported()),
+			zap.Bool("new", allSupportIndexReplace))
+		model.SetIndexReplaceSupported(allSupportIndexReplace)
 	}
 	return nil
 }

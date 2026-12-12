@@ -95,6 +95,24 @@ func GetGlobalIndexV1Supported() bool {
 	return globalIndexV1Supported.Load()
 }
 
+// indexReplaceSupported tracks whether all TiDB nodes in the cluster can run a
+// multi-schema change that replaces an index with a new one of the same name,
+// see IndexArg.PublicName and IndexArg.ReplacedByNewIndex. It is set by the DDL
+// version detection loop, so old DDL owners never see such jobs.
+var indexReplaceSupported atomic.Bool
+
+// SetIndexReplaceSupported sets whether all nodes support replacing an index
+// in a multi-schema change.
+func SetIndexReplaceSupported(supported bool) {
+	indexReplaceSupported.Store(supported)
+}
+
+// GetIndexReplaceSupported returns whether all nodes support replacing an
+// index in a multi-schema change.
+func GetIndexReplaceSupported() bool {
+	return indexReplaceSupported.Load()
+}
+
 // GenUniqueChangingIndexName generates a unique index name for the changing index.
 func GenUniqueChangingIndexName(tblInfo *TableInfo, idxInfo *IndexInfo) string {
 	// Check whether the new index name is used.
