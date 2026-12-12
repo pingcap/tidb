@@ -1469,9 +1469,20 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 	}
 	tblInfo.Columns = newColumns
 	tblInfo.Indices = newIndices
+	// Only copy public constraints and clone them so renaming does not mutate
+	// the source table's cached InfoSchema metadata.
+	var newConstraints []*model.ConstraintInfo
+	for _, cons := range referTblInfo.Constraints {
+		if cons != nil && cons.State == model.StatePublic {
+			newConstraints = append(newConstraints, cons.Clone())
+		}
+	}
+	tblInfo.Constraints = newConstraints
 	tblInfo.Name = ident.Name
 	tblInfo.AutoIncID = 0
 	tblInfo.ForeignKeys = nil
+	tblInfo.Lock = nil
+	tblInfo.ExchangePartitionInfo = nil
 	tblInfo.MaterializedViewBase = nil
 	tblInfo.MaterializedView = nil
 	tblInfo.MaterializedViewShadow = nil
@@ -1490,8 +1501,7 @@ func BuildTableInfoWithLike(ident ast.Ident, referTblInfo *model.TableInfo, s *a
 	}
 	if referTblInfo.Partition != nil {
 		pi := *referTblInfo.Partition
-		pi.Definitions = make([]model.PartitionDefinition, len(referTblInfo.Partition.Definitions))
-		copy(pi.Definitions, referTblInfo.Partition.Definitions)
+		pi.Definitions = clonePartitionDefinitions(referTblInfo.Partition.Definitions)
 		tblInfo.Partition = &pi
 	}
 
