@@ -8,8 +8,10 @@ repository.workspace = true
 description = "The Go runtime and standard-library semantics the TiDB Rust rewrite reproduces."
 
 [dependencies]
+async-lock = "3.5"
 bytes.workspace = true
 corosensei = "0.3.4"
+event-listener = "5.4"
 itoa = "1"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }

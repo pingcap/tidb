@@ -31,6 +31,7 @@ pub mod wait_group;
 pub mod goroutine;
 #[allow(unsafe_code)]
 pub mod proc;
+pub mod sync;
 pub mod recovered;
 pub mod go_runtime;
 pub mod go_strconv;

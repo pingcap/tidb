@@ -168,6 +168,38 @@ fn park_on<F: Future>(mut future: Pin<&mut F>) -> F::Output {
     })
 }
 
+/// Waits for `future` as [`block_on`] does, giving up at `deadline`: `None`
+/// when it passed first.
+pub fn block_on_until<F: Future>(future: F, deadline: std::time::Instant) -> Option<F::Output> {
+    let mut future = std::pin::pin!(future);
+    if is_goroutine() {
+        let sleep = tokio::time::Instant::from_std(deadline);
+        return block_on_in(&worker_handle(), async {
+            tokio::select! {
+                biased;
+                output = future => Some(output),
+                () = tokio::time::sleep_until(sleep) => None,
+            }
+        });
+    }
+    thread_local! {
+        static WAKER: Waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
+    }
+    WAKER.with(|waker| {
+        let mut cx = Context::from_waker(waker);
+        loop {
+            if let Poll::Ready(output) = future.as_mut().poll(&mut cx) {
+                return Some(output);
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            std::thread::park_timeout(deadline - now);
+        }
+    })
+}
+
 /// Go `runtime.Gosched`: lets the worker run other goroutines.
 pub fn yield_now() {
     if !is_goroutine() {

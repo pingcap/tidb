@@ -10273,8 +10273,10 @@ dependencies = [
 name = "tidb-goruntime"
 version = "0.0.0"
 dependencies = [
+ "async-lock",
  "bytes",
  "corosensei",
+ "event-listener",
  "itoa",
  "serde",
  "serde_json",
