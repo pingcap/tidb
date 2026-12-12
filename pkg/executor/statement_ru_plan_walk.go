@@ -709,14 +709,12 @@ func calculateStatementRUPlanChildFirst(
 		// The build and probe plans own their respective operator charges.
 		countOperators = false
 	case *physicalop.PhysicalIndexMergeReader:
-		// Before statement-level charges, IndexMerge subtree RU is:
-		// sum(child subtree RU) plus the weighted sum of partial and table
-		// scan bytes.
+		// The reader collects scan bytes from each partial and table request root.
 		// Each request uses TotalKeysSize, falling back to ProcessedKeysSize /
 		// ProcessedKeys * TotalKeys when total bytes are unavailable. Missing
-		// evidence contributes zero. Child RU covers pushed operators such as Selection.
-		// TiDB handle union/intersection has no separate charge in this model.
-		// Network and frontend RU are added once at the statement root.
+		// evidence contributes zero. Pushed operators such as Selection contribute
+		// their own work units. TiDB handle union/intersection contributes no separate
+		// units. Network and frontend work is attributed once at the statement root.
 		if !operator.IsRoot || origin.TablePlan == nil {
 			return statementRUOperatorResult{state: statementRUOperatorUnsupported}
 		}

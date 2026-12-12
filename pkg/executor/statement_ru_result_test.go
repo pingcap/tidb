@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
-	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/metrics"
@@ -196,11 +195,10 @@ func TestStatementRUResultFinalizationAndPublication(t *testing.T) {
 		NetBytes:             20,
 		FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
 	}, snapshot.Units)
-	expectedResult, valid := ruv2.Calculate(snapshot.Units, ruv2.DefaultWeights())
-	require.True(t, valid)
-	require.InDelta(t, expectedResult.TotalRU, totalAtCalibration, 1e-9)
-	require.InDelta(t, expectedResult.TotalRU, testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
-	require.InDelta(t, expectedResult.TotalRU,
+	expectedRU := float64(31 + len(statementRUSimpleSelectSQLForTest))
+	require.InDelta(t, expectedRU, totalAtCalibration, 1e-9)
+	require.InDelta(t, expectedRU, testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
+	require.InDelta(t, expectedRU,
 		testutil.ToFloat64(metrics.RUV2BySQLType.WithLabelValues("select"))-readBefore, 1e-9)
 	require.InDelta(t, snapshot.Units.ScanBytes+snapshot.Units.NetBytes+1,
 		testutil.ToFloat64(metrics.RUV2ByEngine.WithLabelValues(metrics.LblEngineTiKV))-tikvBefore, 1e-9)
@@ -208,8 +206,8 @@ func TestStatementRUResultFinalizationAndPublication(t *testing.T) {
 
 	fixture.stmt.finishStatementRUForTest(nil)
 	require.Equal(t, int64(1), calibrationCount.Load())
-	require.InDelta(t, expectedResult.TotalRU, testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
-	require.InDelta(t, expectedResult.TotalRU,
+	require.InDelta(t, expectedRU, testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
+	require.InDelta(t, expectedRU,
 		testutil.ToFloat64(metrics.RUV2BySQLType.WithLabelValues("select"))-readBefore, 1e-9)
 	require.InDelta(t, snapshot.Units.ScanBytes+snapshot.Units.NetBytes+1,
 		testutil.ToFloat64(metrics.RUV2ByEngine.WithLabelValues(metrics.LblEngineTiKV))-tikvBefore, 1e-9)
@@ -357,35 +355,11 @@ func TestStatementRUPublisherIsolation(t *testing.T) {
 	})
 }
 
-func TestStatementRUUsesConfig(t *testing.T) {
-	t.Cleanup(config.RestoreFunc())
-	config.UpdateGlobal(func(cfg *config.Config) {
-		cfg.RUV2.StmtWeights.CPUWork = 2
-		cfg.RUV2.StmtWeights.ScanByte = 3
-	})
-
-	calculator := statementRUCalculator{units: ruv2.StmtUnits{CPUWork: 5, ScanBytes: 7}}
-	calculator.recordOperatorUnits(statementRUTiDB, calculator.units)
-	finalized, ok := calculator.finalize()
-	require.True(t, ok)
-	require.Equal(t, float64(31), finalized.result.TotalRU) // 2*5 + 3*7
-	require.Equal(t, statementRUEngineResult{TiDB: 10, TiKV: 21}, finalized.engineRU)
-
-	config.UpdateGlobal(func(cfg *config.Config) {
-		cfg.RUV2.StmtWeights.CPUWork = 0
-	})
-	finalized, ok = calculator.finalize()
-	require.True(t, ok)
-	require.Equal(t, float64(21), finalized.result.TotalRU) // 0*5 + 3*7
-	require.Equal(t, statementRUEngineResult{TiKV: 21}, finalized.engineRU)
-
-	config.UpdateGlobal(func(cfg *config.Config) {
-		cfg.RUV2.StmtWeights = ruv2.StmtWeights{
-			CPUWork: 2, ScanByte: 3, NetByte: 5, FrontendCompileByte: 7,
-			HashStateRow: 11, JoinOutputRow: 13, WriteStatement: 17,
-			OperatorNum: 19, WriteKey: 23, WriteByte: 29,
-		}
-	})
+func TestStatementRUFormulaResultsAndMetrics(t *testing.T) {
+	setStatementRUFormulaForTest(t,
+		"2 * cpuwork + 7 * frontendcompilebyte + 11 * hashstaterow + 13 * joinoutputrow + 17 * writestatement + 19 * operatornum",
+		"2 * cpuwork + 3 * scanbyte + 5 * netbyte + 11 * hashstaterow + 19 * operatornum + 23 * writekey + 29 * writebyte",
+		"0", statementRUTestTotalFormula)
 	for _, full := range []bool{false, true} {
 		calculator := newStatementRUCalculator(statementRUCalculationSetup{frontendCompileBytes: 11, fullReport: full})
 		calculator.units.WriteStatement = 1
@@ -456,9 +430,6 @@ func TestStatementRUResultValueContracts(t *testing.T) {
 
 	t.Run("write units and reporting snapshot", func(t *testing.T) {
 		units := ruv2.StmtUnits{WriteStatement: 1, OperatorNum: 3, WriteKeys: 2, WriteBytes: 100}
-		result, valid := ruv2.Calculate(units, ruv2.DefaultWeights())
-		require.True(t, valid)
-		require.Equal(t, float64(106), result.TotalRU)
 		doubledUnits := units.Add(units)
 		require.Equal(t, units, doubledUnits.Sub(units))
 		for _, field := range []string{"WriteStatement", "OperatorNum", "WriteKeys", "WriteBytes"} {
@@ -492,6 +463,7 @@ func TestStatementRUResultValueContracts(t *testing.T) {
 		calculator.recordOperatorUnits(statementRUTiDB, units)
 		finalized, ok := calculator.finalize()
 		require.True(t, ok)
+		require.Equal(t, float64(106), finalized.result.TotalRU)
 		finalized.sqlType = "commit"
 		publishStatementRUMetricsSafely(finalized)
 		require.InDelta(t, finalized.result.TotalRU,
@@ -520,16 +492,6 @@ func TestStatementRUResultValueContracts(t *testing.T) {
 		require.Equal(t, ruv2.StmtUnits{FrontendCompileBytes: 6}, snapshot.Units)
 		require.InDelta(t, float64(6), testutil.ToFloat64(metrics.RUV2BySQLType.WithLabelValues("commit"))-writeBefore, 1e-9)
 		require.Equal(t, readBefore, testutil.ToFloat64(metrics.RUV2BySQLType.WithLabelValues("select")))
-	})
-
-	t.Run("placeholder formula stays pinned", func(t *testing.T) {
-		units := ruv2.StmtUnits{
-			CPUWork: 5, ScanBytes: 10, NetBytes: 20, FrontendCompileBytes: 15,
-			HashStateRows: 7, JoinOutputRows: 8,
-		}
-		result, valid := ruv2.Calculate(units, ruv2.DefaultWeights())
-		require.True(t, valid)
-		require.Equal(t, ruv2.StmtResult{TotalRU: 65}, result)
 	})
 
 	t.Run("operator unit arithmetic preserves Join and Agg units", func(t *testing.T) {

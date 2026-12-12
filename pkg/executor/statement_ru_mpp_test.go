@@ -78,19 +78,18 @@ func TestStatementRUMPPUnits(t *testing.T) {
 		}
 	}
 	require.Equal(t, finalized.units, reportUnits)
-	weights := ruv2.DefaultWeights()
-	// Compare raw-unit results without the TiFlash RU multiplier.
-	unscaledResult, valid := ruv2.Calculate(finalized.units, weights)
-	require.True(t, valid)
-	weights.CrossAZNetByte = 2
-	result, valid := ruv2.Calculate(finalized.units, weights)
-	require.True(t, valid)
-	require.InDelta(t, unscaledResult.TotalRU+120, result.TotalRU, 1e-9)
+	t.Run("configured TiFlash formula can charge extra for cross-AZ bytes", func(t *testing.T) {
+		setStatementRUFormulaForTest(t, statementRUTestUnitFormula, statementRUTestUnitFormula,
+			statementRUTestUnitFormula+" + 2 * crossaznetbyte", statementRUTestTotalFormula)
+		charged, ok := calculateStatementRU(flat, stats, nil, statementRUWriteSnapshot{}, statementRUCalculationSetup{}, true)
+		require.True(t, ok)
+		require.InDelta(t, finalized.engineRU.TiFlash+120, charged.engineRU.TiFlash, 1e-9)
+	})
 
 	// Missing stats still produce a best-effort value.
 	partial, ok := calculateStatementRU(flat, nil, nil, statementRUWriteSnapshot{}, statementRUCalculationSetup{}, true)
 	require.True(t, ok)
-	require.Equal(t, float64(30), partial.result.TotalRU) // 3 TiFlash operators * 10
+	require.Equal(t, float64(3), partial.result.TotalRU) // Three TiFlash operators, one RU each.
 	require.Equal(t, statementRUCalibrationIncomplete, partial.calibrationState)
 	_, ok = calculateStatementRU(flat, stats, nil, statementRUWriteSnapshot{}, statementRUCalculationSetup{}, false)
 	require.False(t, ok)
@@ -139,11 +138,10 @@ func TestStatementRUMPPHashState(t *testing.T) {
 }
 
 func TestStatementRUMPPPublication(t *testing.T) {
+	setStatementRUFormulaForTest(t, statementRUTestUnitFormula, statementRUTestUnitFormula+" + netbyte",
+		statementRUTestUnitFormula+" + netbyte", statementRUTestTotalFormula)
 	defer config.RestoreFunc()()
-	config.UpdateGlobal(func(c *config.Config) {
-		c.RUV2.ReportMode = config.RUReportModeFull
-		c.RUV2.StmtWeights.NetByte = 2
-	})
+	config.UpdateGlobal(func(c *config.Config) { c.RUV2.ReportMode = config.RUReportModeFull })
 	fixture := newStatementRUSimpleSelectFixture(t)
 	ctx := fixture.stmt.Ctx.(*mock.Context)
 	sc := ctx.GetSessionVars().StmtCtx
@@ -198,7 +196,7 @@ func TestStatementRUMPPPublication(t *testing.T) {
 	require.Equal(t, float64(20), finalized.units.JoinOutputRows)
 	require.Equal(t, float64(8), finalized.units.HashStateRows)
 	require.Equal(t, float64(40), finalized.engineRU.TiKV)
-	require.Equal(t, float64(4130), finalized.engineRU.TiFlash) // (19+300+60+20+8+6)*10
+	require.Equal(t, float64(413), finalized.engineRU.TiFlash) // 19+300+60+20+8+6
 	requireStatementRUReportConservation(t, finalized)
 	require.InDelta(t, finalized.result.TotalRU, operators.TotalRU, 1e-9)
 	require.InDelta(t, finalized.result.TotalRU, operators.Main[0].CumRU, 1e-9)

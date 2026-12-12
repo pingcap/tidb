@@ -21,41 +21,33 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/pingcap/tidb/pkg/config"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/resourcegroup/ruv2"
 	"github.com/stretchr/testify/require"
 )
 
-// Tests stand in for the startup initialization of the formula calculator.
+const (
+	statementRUTestUnitFormula  = "cpuwork + scanbyte + netbyte + frontendcompilebyte + hashstaterow + joinoutputrow + writestatement + operatornum + writekey + writebyte"
+	statementRUTestTotalFormula = "tidbRU + tikvRU + tiflashRU"
+)
+
+// Unit tests bypass server startup. Use the production evaluator with a
+// nonzero test formula so missing work units affect the expected RU.
 func init() {
-	StatementRUFormulaCalculator = statementRUWeightsCalculatorForTest{}
+	calculator, err := CompileFormula(statementRUTestUnitFormula, statementRUTestUnitFormula, statementRUTestUnitFormula, statementRUTestTotalFormula)
+	if err != nil {
+		panic(err)
+	}
+	StatementRUFormulaCalculator = calculator
 }
 
-const statementRUTiFlashMultiplier = 10
-
-type statementRUWeightsCalculatorForTest struct{}
-
-func currentStatementRUWeights() ruv2.StmtWeights {
-	return config.GetGlobalConfig().RUV2.StmtWeights
-}
-
-func (statementRUWeightsCalculatorForTest) Calculate(units StatementUnits) (float64, float64, float64, float64, error) {
-	weights := currentStatementRUWeights()
-	tidb, ok := ruv2.Calculate(units.TiDB, weights)
-	if !ok {
-		return 0, 0, 0, 0, fmt.Errorf("invalid TiDB units")
-	}
-	tikv, ok := ruv2.Calculate(units.TiKV, weights)
-	if !ok {
-		return 0, 0, 0, 0, fmt.Errorf("invalid TiKV units")
-	}
-	tiflash, ok := ruv2.Calculate(units.TiFlash, weights)
-	if !ok {
-		return 0, 0, 0, 0, fmt.Errorf("invalid TiFlash units")
-	}
-	tiflashRU := tiflash.TotalRU * statementRUTiFlashMultiplier
-	return tidb.TotalRU, tikv.TotalRU, tiflashRU, tidb.TotalRU + tikv.TotalRU + tiflashRU, nil
+func setStatementRUFormulaForTest(t *testing.T, tidb, tikv, tiflash, total string) {
+	t.Helper()
+	calculator, err := CompileFormula(tidb, tikv, tiflash, total)
+	require.NoError(t, err)
+	previous := StatementRUFormulaCalculator
+	StatementRUFormulaCalculator = calculator
+	t.Cleanup(func() { StatementRUFormulaCalculator = previous })
 }
 
 func statementRUFormulaForTest(tidb, tikv, tiflash, total string) [4]string {

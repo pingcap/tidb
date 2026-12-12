@@ -42,24 +42,27 @@ func requireStatementRUReportConservation(t *testing.T, finalized statementRUFin
 	t.Helper()
 	require.NotNil(t, finalized.report)
 	var total ruv2.StmtUnits
-	var engineRU [statementRUEngineCount]float64
+	var byEngine [statementRUEngineCount]ruv2.StmtUnits
 	for engine, operators := range finalized.report.matrix() {
 		for _, units := range operators {
 			total = total.Add(units)
-			result, ok := ruv2.Calculate(units, currentStatementRUWeights())
-			require.True(t, ok)
-			engineRU[engine] += result.TotalRU
+			byEngine[engine] = byEngine[engine].Add(units)
 		}
 	}
-	engineRU[statementRUTiFlash] *= statementRUTiFlashMultiplier
 	require.Equal(t, finalized.units, total)
-	require.InDelta(t, finalized.engineRU.TiDB, engineRU[statementRUTiDB], 1e-9)
-	require.InDelta(t, finalized.engineRU.TiKV, engineRU[statementRUTiKV], 1e-9)
-	require.InDelta(t, finalized.engineRU.TiFlash, engineRU[statementRUTiFlash], 1e-9)
-	require.InDelta(t, finalized.result.TotalRU, finalized.engineRU.TiDB+finalized.engineRU.TiKV+finalized.engineRU.TiFlash, 1e-9)
+	tidbRU, tikvRU, tiflashRU, totalRU, err := StatementRUFormulaCalculator.Calculate(StatementUnits{
+		TiDB: byEngine[statementRUTiDB], TiKV: byEngine[statementRUTiKV], TiFlash: byEngine[statementRUTiFlash],
+	})
+	require.NoError(t, err)
+	require.InDelta(t, finalized.engineRU.TiDB, tidbRU, 1e-9)
+	require.InDelta(t, finalized.engineRU.TiKV, tikvRU, 1e-9)
+	require.InDelta(t, finalized.engineRU.TiFlash, tiflashRU, 1e-9)
+	require.InDelta(t, finalized.result.TotalRU, totalRU, 1e-9)
 }
 
 func TestStatementRUReportingModes(t *testing.T) {
+	setStatementRUFormulaForTest(t, statementRUTestUnitFormula, statementRUTestUnitFormula, statementRUTestUnitFormula,
+		"2 * tidbRU + tikvRU + tiflashRU")
 	defer config.RestoreFunc()()
 	for _, mode := range []string{config.RUReportModeResult, config.RUReportModeFull} {
 		t.Run(mode, func(t *testing.T) {
@@ -84,6 +87,7 @@ func TestStatementRUReportingModes(t *testing.T) {
 				statementRUWriteSnapshot{}, fixture.owner.calculationSetup, true)
 			require.True(t, ok)
 			require.Equal(t, statementRUEngineResult{TiDB: float64(len(statementRUSimpleSelectSQLForTest)), TiKV: 31}, finalized.engineRU)
+			require.Equal(t, float64(2*len(statementRUSimpleSelectSQLForTest)+31), finalized.result.TotalRU)
 			if mode == config.RUReportModeFull {
 				requireStatementRUReportConservation(t, finalized)
 				require.Equal(t, float64(1), finalized.report.matrix()[statementRUTiKV][statementRURangeScan].OperatorNum)
@@ -184,12 +188,15 @@ func TestStatementRUFullReportFreeze(t *testing.T) {
 			calculator.report.add(statementRUTiDB, op, ruv2.StmtUnits{})
 		}
 		calculator.units.WriteStatement, calculator.units.WriteKeys = 1, 7
-		var frozen statementRUFinalizedSnapshot
+		var frozenReport *statementRUFullReport
 		allocs := testing.AllocsPerRun(100, func() {
-			frozen, _ = calculator.finalize()
+			frozenReport = calculator.report.freeze(calculator.units)
 		})
 		// One allocation for the report and one for all three overflow entries.
 		require.LessOrEqual(t, allocs, 2.0)
+		frozen, ok := calculator.finalize()
+		require.True(t, ok)
+		require.Equal(t, frozenReport, frozen.report)
 		require.Len(t, frozen.report.overflow, 3)
 		require.Empty(t, calculator.report.overflow)
 		requireStatementRUReportConservation(t, frozen)

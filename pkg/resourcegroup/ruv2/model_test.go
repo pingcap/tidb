@@ -20,24 +20,6 @@ import (
 	"testing"
 )
 
-func TestDefaultWeights(t *testing.T) {
-	if !DefaultWeights().valid() {
-		t.Fatal("default statement weights should be valid")
-	}
-	if (StmtWeights{CPUWork: -1}).valid() {
-		t.Fatal("negative statement weights should be invalid")
-	}
-
-	want := StmtWeights{
-		CPUWork: 1, ScanByte: 1, NetByte: 1, FrontendCompileByte: 1,
-		HashStateRow: 1, JoinOutputRow: 1, WriteStatement: 1,
-		OperatorNum: 1, WriteKey: 1, WriteByte: 1,
-	}
-	if got := DefaultWeights(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("DefaultWeights() = %+v, want %+v", got, want)
-	}
-}
-
 func TestDefaultDDLWeights(t *testing.T) {
 	want := DDLWeights{
 		TxnKVBytes:    1,
@@ -63,55 +45,6 @@ func TestDefaultDDLWeights(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if err := tt.weights.Validate(); err == nil || err.Error() != tt.wantErr {
 				t.Fatalf("DDLWeights.Validate() error = %v, want %q", err, tt.wantErr)
-			}
-		})
-	}
-}
-
-func TestCalculate(t *testing.T) {
-	units := StmtUnits{
-		CPUWork: 1, ScanBytes: 2, NetBytes: 3, FrontendCompileBytes: 4,
-		HashStateRows: 5, JoinOutputRows: 6, WriteStatement: 7,
-		OperatorNum: 8, WriteKeys: 9, WriteBytes: 10,
-	}
-	weights := StmtWeights{
-		CPUWork: 2, ScanByte: 3, NetByte: 4, FrontendCompileByte: 5,
-		HashStateRow: 6, JoinOutputRow: 7, WriteStatement: 8,
-		OperatorNum: 9, WriteKey: 10, WriteByte: 11,
-	}
-
-	got, ok := Calculate(units, weights)
-	if !ok {
-		t.Fatal("Calculate() rejected valid units and weights")
-	}
-	if want := (StmtResult{TotalRU: 440}); got != want {
-		t.Fatalf("Calculate() = %+v, want %+v", got, want)
-	}
-}
-
-func TestCalculateRejectsInvalidInput(t *testing.T) {
-	tests := []struct {
-		name    string
-		units   StmtUnits
-		weights StmtWeights
-	}{
-		{name: "negative unit", units: StmtUnits{CPUWork: -1}, weights: DefaultWeights()},
-		{name: "NaN unit", units: StmtUnits{ScanBytes: math.NaN()}, weights: DefaultWeights()},
-		{name: "infinite unit", units: StmtUnits{WriteBytes: math.Inf(1)}, weights: DefaultWeights()},
-		{name: "negative weight", weights: StmtWeights{CPUWork: -1}},
-		{name: "NaN weight", weights: StmtWeights{ScanByte: math.NaN()}},
-		{name: "infinite weight", weights: StmtWeights{WriteByte: math.Inf(1)}},
-		{name: "infinite result", units: StmtUnits{CPUWork: math.MaxFloat64}, weights: StmtWeights{CPUWork: 2}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, ok := Calculate(tt.units, tt.weights)
-			if ok {
-				t.Fatalf("Calculate() = %+v, true, want zero result and false", got)
-			}
-			if got != (StmtResult{}) {
-				t.Fatalf("Calculate() result = %+v, want zero result", got)
 			}
 		})
 	}
@@ -167,26 +100,12 @@ func TestStmtUnitsArithmetic(t *testing.T) {
 
 func TestCrossAZNetwork(t *testing.T) {
 	units := StmtUnits{NetBytes: 150, CrossAZNetBytes: 50}
-	weights := DefaultWeights()
-	result, ok := Calculate(units, weights)
-	if !ok || result.TotalRU != 150 {
-		t.Fatalf("default: %+v, %v", result, ok)
-	}
-	weights.CrossAZNetByte = 2
-	result, ok = Calculate(units, weights)
-	if !ok || result.TotalRU != 250 {
-		t.Fatalf("cross-AZ: %+v, %v", result, ok)
-	}
 	if !units.Add(units).Sub(units).Valid() || units.Add(units).Sub(units) != units {
 		t.Fatal("network unit arithmetic")
 	}
 	units.CrossAZNetBytes = 151
 	if units.Valid() {
 		t.Fatal("cross-AZ is a subset of total network bytes")
-	}
-	weights.CrossAZNetByte = -1
-	if _, ok := Calculate(StmtUnits{}, weights); ok {
-		t.Fatal("negative cross-AZ weight")
 	}
 }
 

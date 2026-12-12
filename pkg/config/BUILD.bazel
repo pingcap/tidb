@@ -54,7 +54,6 @@ go_test(
         "//pkg/config/deploymode",
         "//pkg/config/diagnosticmode",
         "//pkg/config/kerneltype",
-        "//pkg/resourcegroup/ruv2",
         "//pkg/testkit/testsetup",
         "//pkg/util/intest",
         "//pkg/util/logutil",

@@ -23,12 +23,11 @@ import (
 	"github.com/pingcap/tidb/pkg/util/execdetails"
 )
 
-// MPP accounting uses the per-operator formulas in calculateStatementRUPlanChildFirst.
-// These formulas produce work units, not CPU time: RU is their weighted sum using
-// currentStatementRUWeights, just as for root and TiKV operators.
+// MPP accounting uses calculateStatementRUPlanChildFirst to collect raw work
+// units for the configured TiFlash RU formula.
 //
-// Each plan ID's received task/stream summaries are summed before applying a
-// formula. Input rows come from direct children; output rows come from the
+// Each plan ID's received task/stream summaries are summed before computing
+// operator work. Input rows come from direct children; output rows come from the
 // operator's own summary. This also applies to nonlinear Sort/TopN work: we do
 // not sum per-task sort costs or multiply merged rows by task concurrency.
 // Missing evidence contributes zero without proving that no work occurred;
@@ -91,8 +90,8 @@ func collectStatementRUMPPScanBytes(tree plannercore.FlatPlanTree, index int, st
 // Exchange and remote-read profiles each expose send and receive bytes. Charge
 // only their send side, including the root sender to TiDB, to avoid double counting.
 // NetBytes = InnerZoneSendBytes + InterZoneSendBytes; broadcast replication is
-// already reflected in these reported bytes. CrossAZNetBytes retains the inter-zone
-// subset for observation, but currentStatementRUWeights supplies no cross-AZ premium.
+// already reflected in these reported bytes. CrossAZNetBytes exposes the inter-zone
+// subset to the configured formula.
 func collectStatementRUMPPNetwork(planID int, stats *execdetails.RuntimeStatsColl, calculator *statementRUCalculator) bool {
 	if stats == nil {
 		return true
