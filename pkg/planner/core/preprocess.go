@@ -646,6 +646,9 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 			p.preprocessWith.cteStack = append(p.preprocessWith.cteStack, node.With.CTEs)
 		}
 		if p.err == nil {
+			p.checkSelectLockInfo(node)
+		}
+		if p.err == nil {
 			p.checkSelectNoopFuncs(node)
 		}
 		// ast.Walk visits FROM before LockInfo, so one per-SELECT context can collect FROM
@@ -1819,12 +1822,35 @@ func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
 	p.err = checkIndexSpecs(stmt.Option, stmt.Keys)
 }
 
+// checkSelectLockInfo rejects lock clauses that are parsed but cannot be executed with their
+// documented semantics yet. Without this check, SKIP LOCKED degrades to a plain read that
+// acquires no lock at all, silently breaking the FOR UPDATE guarantee.
+func (p *preprocessor) checkSelectLockInfo(stmt *ast.SelectStmt) {
+	if stmt.LockInfo == nil {
+		return
+	}
+	switch stmt.LockInfo.LockType {
+	case ast.SelectLockForUpdateSkipLocked:
+		p.err = dbterror.ErrNotSupportedYet.GenWithStackByArgs("SKIP LOCKED")
+	case ast.SelectLockForShareSkipLocked:
+		// Without shared lock promotion, FOR SHARE SKIP LOCKED degrades to the same noop as
+		// FOR SHARE, handled by checkSelectNoopFuncs. With promotion, FOR SHARE executes as
+		// FOR UPDATE and would need real skip-locked support.
+		if p.sctx.GetSessionVars().SharedLockPromotion {
+			p.err = dbterror.ErrNotSupportedYet.GenWithStackByArgs("SKIP LOCKED")
+		}
+	}
+}
+
 func (p *preprocessor) checkSelectNoopFuncs(stmt *ast.SelectStmt) {
 	noopFuncsMode := p.sctx.GetSessionVars().NoopFuncsMode
 	if noopFuncsMode == variable.OnInt {
 		// Set `ForShareLockEnabledByNoop` properly before returning.
 		// When `tidb_enable_shared_lock_promotion` is enabled, the `for share` statements would be
 		// executed as `for update` statements despite setting of noop functions.
+		// FOR SHARE SKIP LOCKED does not set it: that lock type never acquires locks by itself
+		// (it is not a supported select lock type), and the flag is statement-wide, so setting
+		// it would also drop the locks of a FOR UPDATE in another query block.
 		if stmt.LockInfo != nil && (stmt.LockInfo.LockType == ast.SelectLockForShare ||
 			stmt.LockInfo.LockType == ast.SelectLockForShareNoWait) &&
 			!p.sctx.GetSessionVars().SharedLockPromotion {
@@ -1835,7 +1861,8 @@ func (p *preprocessor) checkSelectNoopFuncs(stmt *ast.SelectStmt) {
 	// When `tidb_enable_shared_lock_promotion` is enabled, the `for share` statements would be
 	// executed as `for update` statements.
 	if stmt.LockInfo != nil && (stmt.LockInfo.LockType == ast.SelectLockForShare ||
-		stmt.LockInfo.LockType == ast.SelectLockForShareNoWait) &&
+		stmt.LockInfo.LockType == ast.SelectLockForShareNoWait ||
+		stmt.LockInfo.LockType == ast.SelectLockForShareSkipLocked) &&
 		!p.sctx.GetSessionVars().SharedLockPromotion {
 		err := expression.ErrFunctionsNoopImpl.GenWithStackByArgs("LOCK IN SHARE MODE")
 		if noopFuncsMode == variable.OffInt {
@@ -1844,7 +1871,10 @@ func (p *preprocessor) checkSelectNoopFuncs(stmt *ast.SelectStmt) {
 		}
 		// NoopFuncsMode is Warn, append an error
 		p.sctx.GetSessionVars().StmtCtx.AppendWarning(err)
-		p.sctx.GetSessionVars().StmtCtx.ForShareLockEnabledByNoop = true
+		// See the comment above for why FOR SHARE SKIP LOCKED does not set the flag.
+		if stmt.LockInfo.LockType != ast.SelectLockForShareSkipLocked {
+			p.sctx.GetSessionVars().StmtCtx.ForShareLockEnabledByNoop = true
+		}
 	}
 }
 
