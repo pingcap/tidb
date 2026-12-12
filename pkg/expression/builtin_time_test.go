@@ -2620,6 +2620,53 @@ func TestTimestamp(t *testing.T) {
 	require.Equal(t, types.KindNull, d.Kind())
 }
 
+func TestDateArithFreezesWarningArgs(t *testing.T) {
+	for _, funcName := range []string{ast.DateAdd, ast.DateSub} {
+		for _, vectorized := range []bool{false, true} {
+			for _, dates := range [][2]string{{"invalid-one", "invalid-two"}, {"2026-00-01", "2027-00-01"}} {
+				t.Run(fmt.Sprintf("%s/vectorized=%t/%s", funcName, vectorized, dates[0]), func(t *testing.T) {
+					ctx := createContext(t)
+					sc := ctx.GetSessionVars().StmtCtx
+					sc.SetTypeFlags(sc.TypeFlags().WithIgnoreZeroInDate(true))
+					strType := types.NewFieldType(mysql.TypeVarString)
+					args := []Expression{&Column{Index: 0, RetType: strType}}
+					args = append(args, datumsToConstants(types.MakeDatums(1, "DAY"))...)
+					f, err := funcs[funcName].getFunction(ctx, args)
+					require.NoError(t, err)
+					input := chunk.NewChunkWithCapacity([]*types.FieldType{strType}, 1)
+					result := chunk.NewColumn(f.getRetTp(), 1)
+					eval := func(date string) {
+						input.Reset()
+						input.AppendString(0, date)
+						if vectorized {
+							require.True(t, f.vectorized())
+							require.True(t, f.isChildrenVectorized())
+							require.NoError(t, f.vecEvalString(ctx, input, result))
+							require.True(t, result.IsNull(0))
+						} else {
+							value, err := evalBuiltinFunc(f, ctx, input.GetRow(0))
+							require.NoError(t, err)
+							require.True(t, value.IsNull())
+						}
+					}
+					eval(dates[0])
+					warnings := sc.GetWarnings()
+					require.Len(t, warnings, 1)
+					before := warnings[0].Err.Error()
+					require.Contains(t, before, dates[0])
+
+					// Reusing both the input chunk and the vectorized scratch columns
+					// must not change the value captured by the previous warning.
+					eval(dates[1])
+					require.Len(t, sc.GetWarnings(), 2)
+					require.Equal(t, before, warnings[0].Err.Error())
+					require.Contains(t, sc.GetWarnings()[1].Err.Error(), dates[1])
+				})
+			}
+		}
+	}
+}
+
 func TestMakeDate(t *testing.T) {
 	ctx := createContext(t)
 	cases := []struct {
