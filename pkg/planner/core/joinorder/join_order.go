@@ -372,10 +372,12 @@ func (j *joinOrderDP) optimize() (base.LogicalPlan, error) {
 	}
 
 	plan, ok, err := j.optimizeWithDetector(detector, nodes)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
+	if err != nil || !ok {
+		if err != nil {
+			logutil.BgLogger().Warn("DP join reorder failed, falling back to original join order",
+				zap.Int("rootID", j.group.root.ID()),
+				zap.Error(err))
+		}
 		j.ctx.GetSessionVars().StmtCtx.SetHintWarning("no valid join order found, the original join order will be used")
 		return j.group.root, nil
 	}
