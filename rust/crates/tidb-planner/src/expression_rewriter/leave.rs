@@ -126,7 +126,7 @@ fn new_function(
 /// Go `er.newFunction` for a name `funcs` lists: [`expression_new_function`],
 /// counted when it stays a scalar function.
 fn class_function(
-    class: &dyn tidb_expr::builtin::FunctionClass,
+    class: &'static dyn tidb_expr::builtin::FunctionClass,
     name: &str,
     args: Vec<Expression>,
     resolver: &impl ColumnResolver,
@@ -141,7 +141,7 @@ fn class_function(
 /// Go `expression.NewFunction(er.sctx, ...)` as the rewriter calls it
 /// directly: `class` builds the node and `newFunctionImpl` folds it.
 fn expression_new_function(
-    class: &dyn tidb_expr::builtin::FunctionClass,
+    class: &'static dyn tidb_expr::builtin::FunctionClass,
     name: &str,
     args: Vec<Expression>,
     resolver: &impl ColumnResolver,
@@ -157,7 +157,7 @@ fn expression_new_function(
     if let (Some(sources), Some(source)) = (resolver.masking_sources(), source) {
         // Folding may return an argument, which keeps its own source.
         if !source.iter().any(|arg| arg.equal(&call)) {
-            set_masking_source(sources, &mut call, source, name);
+            set_masking_source(sources, &mut call, source, class, name);
         }
     }
     Ok(call)
@@ -169,6 +169,7 @@ fn set_masking_source(
     sources: &tidb_expr::substitute_source::SubstituteSources,
     call: &mut Expression,
     source: Vec<Expression>,
+    class: &'static dyn tidb_expr::builtin::FunctionClass,
     name: &str,
 ) {
     let Expression::ScalarFunction(function) = call else {
@@ -179,11 +180,10 @@ fn set_masking_source(
         function,
         source,
         std::sync::Arc::new(move |builder: &dyn tidb_expr::expr_util::FunctionBuilder, args| {
-            builder.new_function(&name, None, args).map_err(|error| {
-                error
-                    .error
-                    .unwrap_or_else(|| EvalError::IncorrectArguments(error.reason))
-            })
+            let resolver = tidb_expr::column_resolver::ContextResolver(builder.fold_context());
+            let mut call = class_scalar_function(class, &name, args, &resolver).map(Expression::ScalarFunction)?;
+            resolver.fold_constant(&mut call, resolver.fold_mode());
+            Ok(call)
         }),
     );
 }
@@ -402,6 +402,114 @@ fn between_to_expression(
         return new_function(unary_op_name(UnaryOp::Not), vec![function], resolver);
     }
     Ok(function)
+}
+
+/// Go `buildExplicitCast`: `CAST(arg AS tp)` as written in the statement.
+fn build_explicit_cast(
+    resolver: &impl ColumnResolver,
+    arg: Expression,
+    target_tp: FieldType,
+    explicit_charset: bool,
+) -> Result<Expression, EvalError> {
+    let (coer, repe) = if target_tp.eval_type() == tidb_datatype::EvalType::String {
+        let repe = if target_tp.charset_name() == "ascii" {
+            tidb_expr::expr_collation::Repertoire::ASCII
+        } else {
+            tidb_expr::expr_collation::Repertoire::UNICODE
+        };
+        (tidb_expr::expr_collation::Coercibility::IMPLICIT, repe)
+    } else {
+        (
+            tidb_expr::expr_collation::Coercibility::NUMERIC,
+            tidb_expr::expr_collation::Repertoire::ASCII,
+        )
+    };
+    let mut cast_function = tidb_expr::builtin_cast::build_cast_function_with_check(
+        &tidb_expr::builtin::ResolverBuildContext(resolver),
+        arg,
+        target_tp,
+        false,
+        explicit_charset,
+    )?;
+    tidb_expr::collation_derive::set_coercibility(&mut cast_function, coer);
+    tidb_expr::collation_derive::set_repertoire(&mut cast_function, repe);
+    Ok(cast_function)
+}
+
+/// Go `SetCollationExpr`'s build and `applyExplicitCollation`: `arg COLLATE
+/// collation`. A column (or JSON) argument is wrapped in a cast so its own
+/// type stays untouched; the cast keeps the type of the argument, and with
+/// it its length.
+fn apply_explicit_collation(
+    resolver: &impl ColumnResolver,
+    mut arg: Expression,
+    collation: tidb_charset::Collation,
+) -> Result<Expression, EvalError> {
+    let name = collation.name().to_owned();
+    let is_json = arg
+        .static_type()
+        .is_some_and(|ft| ft.code() == FieldTypeCode::Json);
+    // go's FieldType for every NON-string result (numerics,
+    // temporals) carries Charset 'binary', so `LOCATE(...) COLLATE
+    // utf8mb4_general_ci` is 1253 against 'binary' even though the
+    // signature's placeholder type left the charset at its default.
+    // A JSON value's charset is always utf8mb4.
+    let arg_charset = arg
+        .static_type()
+        .map(|ft| {
+            if is_json {
+                "utf8mb4".to_owned()
+            } else if ft.is_string()
+                || matches!(ft.code(), FieldTypeCode::Enum | FieldTypeCode::Set | FieldTypeCode::Null)
+            {
+                // An ENUM/SET column keeps its declared charset too,
+                // and a NULL its own: a literal's is 'binary', a
+                // NULL parameter's the default
+                // (`InferParamTypeFromUnderlyingValue`).
+                ft.charset_name().to_owned()
+            } else {
+                "binary".to_owned()
+            }
+        })
+        .unwrap_or_default();
+    if !tidb_expr::collation_derive::collation_matches_charset(collation, &arg_charset) {
+        return Err(EvalError::CollationCharsetMismatch {
+            collation: name,
+            charset: arg_charset,
+        });
+    }
+    // Go: a COLUMN (or JSON) argument is wrapped in a CAST so the
+    // column's own FieldType stays untouched -- which is what makes
+    // `GROUP BY a COLLATE utf8mb4_bin` group by the cast rather than
+    // by `a` under its declared collation. Constants and scalar
+    // functions take the collation in place.
+    if matches!(arg, Expression::Column(_)) || is_json {
+        if arg
+            .static_type()
+            .is_some_and(|ft| matches!(ft.code(), FieldTypeCode::Enum | FieldTypeCode::Set))
+        {
+            return Err(EvalError::NotImplemented(
+                "use collate clause for enum or set".into(),
+            ));
+        }
+        let mut expr_type = if is_json {
+            let mut long_blob = FieldType::new(FieldTypeCode::LongBlob);
+            long_blob.set_charset_name("utf8mb4");
+            long_blob
+        } else {
+            arg.static_type()
+                .cloned()
+                .unwrap_or_else(|| FieldType::new(FieldTypeCode::VarString))
+        };
+        expr_type.set_collation_name(collation.name());
+        arg = tidb_expr::builtin_cast::build_cast_function(
+            &tidb_expr::builtin::ResolverBuildContext(resolver),
+            arg,
+            expr_type,
+        )?;
+    }
+    tidb_expr::collation_derive::set_explicit_collation(&mut arg, collation);
+    Ok(arg)
 }
 
 /// Go `notToExpression`: `op` over `args` through `newFunction` -- which
@@ -1292,75 +1400,45 @@ fn rewrite_leaf_literal(
         // belong to the value's charset is error 1253, which is what makes
         // `SELECT 'a' COLLATE latin1_bin` fail (a bare literal is utf8mb4).
         Expr::Collate { expr, collation } => {
-            let mut arg = rewrite_expr_resolved(expr, resolver)?;
+            let arg = rewrite_expr_resolved(expr, resolver)?;
             let name = collation.to_ascii_lowercase();
             let Some(collation) = tidb_charset::Collation::from_name(&name) else {
                 return Err(EvalError::UnknownCollation(name));
             };
-            let is_json = arg
-                .static_type()
-                .is_some_and(|ft| ft.code() == FieldTypeCode::Json);
-            // go's FieldType for every NON-string result (numerics,
-            // temporals) carries Charset 'binary', so `LOCATE(...) COLLATE
-            // utf8mb4_general_ci` is 1253 against 'binary' even though the
-            // signature's placeholder type left the charset at its default.
-            // A JSON value's charset is always utf8mb4.
-            let arg_charset = arg
-                .static_type()
-                .map(|ft| {
-                    if is_json {
-                        "utf8mb4".to_owned()
-                    } else if ft.is_string()
-                        || matches!(ft.code(), FieldTypeCode::Enum | FieldTypeCode::Set | FieldTypeCode::Null)
-                    {
-                        // An ENUM/SET column keeps its declared charset too,
-                        // and a NULL its own: a literal's is 'binary', a
-                        // NULL parameter's the default
-                        // (`InferParamTypeFromUnderlyingValue`).
-                        ft.charset_name().to_owned()
-                    } else {
-                        "binary".to_owned()
-                    }
-                })
-                .unwrap_or_default();
-            if !tidb_expr::collation_derive::collation_matches_charset(collation, &arg_charset) {
-                return Err(EvalError::CollationCharsetMismatch {
-                    collation: name,
-                    charset: arg_charset,
-                });
-            }
-            // Go: a COLUMN (or JSON) argument is wrapped in a CAST so the
-            // column's own FieldType stays untouched -- which is what makes
-            // `GROUP BY a COLLATE utf8mb4_bin` group by the cast rather than
-            // by `a` under its declared collation. Constants and scalar
-            // functions take the collation in place.
-            if matches!(arg, Expression::Column(_)) || is_json {
-                if arg
-                    .static_type()
-                    .is_some_and(|ft| matches!(ft.code(), FieldTypeCode::Enum | FieldTypeCode::Set))
-                {
-                    return Err(EvalError::NotImplemented(
-                        "use collate clause for enum or set".into(),
-                    ));
-                }
-                let mut expr_type = if is_json {
-                    let mut long_blob = FieldType::new(FieldTypeCode::LongBlob);
-                    long_blob.set_charset_name("utf8mb4");
-                    long_blob
-                } else {
-                    arg.static_type()
-                        .cloned()
-                        .unwrap_or_else(|| FieldType::new(FieldTypeCode::VarString))
+            let wraps_cast = matches!(arg, Expression::Column(_))
+                || arg.static_type().is_some_and(|ft| ft.code() == FieldTypeCode::Json);
+            let source = resolver
+                .masking_sources()
+                .map(|_| tidb_expr::substitute_source::clone_constants(std::slice::from_ref(&arg)));
+            let mut built = apply_explicit_collation(resolver, arg, collation)?;
+            // Go: "A masking policy may replace the argument: the collation is
+            // then applied again to what the expression becomes."
+            if let (Some(sources), Expression::ScalarFunction(function)) = (resolver.masking_sources(), &mut built) {
+                let reapply = move |builder: &dyn tidb_expr::expr_util::FunctionBuilder, arg: Expression| {
+                    apply_explicit_collation(
+                        &tidb_expr::column_resolver::ContextResolver(builder.fold_context()),
+                        arg,
+                        collation,
+                    )
                 };
-                expr_type.set_collation_name(collation.name());
-                arg = tidb_expr::builtin_cast::build_cast_function(
-                    &tidb_expr::builtin::ResolverBuildContext(resolver),
-                    arg,
-                    expr_type,
-                )?;
+                if wraps_cast {
+                    // "The cast is built for the length of the original argument."
+                    if let Some(source) = source {
+                        sources.set(
+                            function,
+                            source,
+                            std::sync::Arc::new(move |builder, args: Vec<Expression>| {
+                                reapply(builder, args.into_iter().next().expect("one argument"))
+                            }),
+                        );
+                    }
+                } else {
+                    // "Building the function again derives its collation from
+                    // its arguments."
+                    sources.wrap(function, std::sync::Arc::new(reapply));
+                }
             }
-            tidb_expr::collation_derive::set_explicit_collation(&mut arg, collation);
-            Ok(arg)
+            Ok(built)
         }
         // A charset introducer (`_binary'a'`, `_latin1'x'`): Go's parser gives
         // the literal that charset and its legacy default collation, and marks
@@ -2017,29 +2095,13 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                 &cast.cast_type,
                 tidb_ast::CastType::Char { charset: Some(charset), .. } if charset != "BINARY"
             );
-            let (coer, repe) = if target_tp.eval_type() == tidb_datatype::EvalType::String {
-                let repe = if target_tp.charset_name() == "ascii" {
-                    tidb_expr::expr_collation::Repertoire::ASCII
-                } else {
-                    tidb_expr::expr_collation::Repertoire::UNICODE
-                };
-                (tidb_expr::expr_collation::Coercibility::IMPLICIT, repe)
-            } else {
-                (
-                    tidb_expr::expr_collation::Coercibility::NUMERIC,
-                    tidb_expr::expr_collation::Repertoire::ASCII,
-                )
-            };
-            let mut cast_function = tidb_expr::builtin_cast::build_cast_function_with_check(
-                &tidb_expr::builtin::ResolverBuildContext(resolver),
-                arg,
-                target_tp,
-                false,
-                explicit_charset,
-            )?;
-            tidb_expr::collation_derive::set_coercibility(&mut cast_function, coer);
-            tidb_expr::collation_derive::set_repertoire(&mut cast_function, repe);
-            Ok(cast_function)
+            // Go: "Building the cast completes its type, for example with the
+            // length of its argument. ... the type must stay as written": a
+            // masked argument is cast again to the written type.
+            with_masking_rebuild(vec![arg], resolver, move |args, resolver| {
+                let arg = args.into_iter().next().expect("a cast has one argument");
+                build_explicit_cast(&resolver, arg, target_tp.clone(), explicit_charset)
+            })
         }
         // `CONVERT(expr USING charset)` -- Go `convertFunctionClass`. The
         // target charset is a build-time keyword, so it becomes a constant

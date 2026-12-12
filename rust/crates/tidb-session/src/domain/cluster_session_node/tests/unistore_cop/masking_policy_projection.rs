@@ -369,3 +369,108 @@ fn masking_policy_type_changing_result_expressions() {
         ["1 1 2"]
     );
 }
+
+/// What a statement answers: its rows, field types and error.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    rows: Vec<Vec<String>>,
+    fields: Vec<String>,
+    err: String,
+}
+
+fn outcome(session: &mut Session, sql: &str) -> Outcome {
+    use crate::domain::resultset_source::ResultSetSource;
+    let mut result = match session.node_conn().execute(sql) {
+        Ok(result) => result,
+        Err(error) => {
+            return Outcome { rows: Vec::new(), fields: Vec::new(), err: format!("{}|{}", error.code, error.message) }
+        }
+    };
+    let source = result.source();
+    let mut rows = Vec::new();
+    loop {
+        match source.next_batch(64) {
+            Ok(batch) if batch.is_empty() => break,
+            Ok(batch) => rows.extend(batch),
+            Err(error) => {
+                return Outcome { rows: Vec::new(), fields: Vec::new(), err: format!("{}|{}", error.code, error.message) }
+            }
+        }
+    }
+    let fields = source
+        .fields()
+        .map(|fields| {
+            fields
+                .iter()
+                .map(|field| {
+                    let tp = &field.field_type;
+                    format!("{:?} {:?} {:?}", tp.code, tp.flen, tp.collation)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Outcome { rows: displayed(rows), fields, err: String::new() }
+}
+
+/// Go `TestMaskingPolicyExplicitCollationAndLength`: every expression over a
+/// masked column answers what it answers over the policy's value itself --
+/// rows, result types and errors -- whatever the column's own collation and
+/// length.
+#[test]
+fn masking_policy_explicit_collation_and_length() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table collate_masked(id int primary key, c varchar(1) collate utf8mb4_bin, k char(1))");
+    run(&mut tk, "insert into collate_masked values (1, null, null), (2, null, null), (3, 'z', 'z')");
+    run(&mut tk, "create table collate_plain(id int primary key)");
+    run(&mut tk, "insert into collate_plain values (1), (2), (3)");
+    let policies = [("c", "_utf8mb4'Alphabet' collate utf8mb4_general_ci"), ("k", "'Alphabet'")];
+    for (col, policy) in policies {
+        run(&mut tk, &format!("create masking policy p_{col} on collate_masked({col}) as {policy}"));
+    }
+    let exprs = [
+        "X", "collation(X)", "coercibility(X)", "length(X)", "charset(X)",
+        "X collate utf8mb4_bin", "collation(X collate utf8mb4_bin)", "coercibility(X collate utf8mb4_bin)",
+        "length(X collate utf8mb4_bin)", "charset(X collate utf8mb4_bin)",
+        "X collate utf8mb4_bin = 'Alphabet'", "X collate utf8mb4_bin = 'ALPHABET'", "X collate utf8mb4_general_ci = 'ALPHABET'",
+        "X = 'ALPHABET'", "X = 'Alphabet  '", "X like 'alpha%'",
+        "concat(X, '') collate utf8mb4_bin = 'ALPHABET'", "concat(X, '') collate utf8mb4_general_ci = 'ALPHABET'",
+        "upper(concat(X, '') collate utf8mb4_bin) = 'ALPHABET'", "lower(concat(X, '') collate utf8mb4_bin) = 'ALPHABET'",
+        "collation(concat(X, '') collate utf8mb4_bin)", "coercibility(concat(X, '') collate utf8mb4_bin)",
+        "length(concat(X, '') collate utf8mb4_bin)", "collation(upper(X collate utf8mb4_bin))",
+        "ifnull(X, 'n') collate utf8mb4_bin = 'ALPHABET'", "lower(X collate utf8mb4_bin) = 'ALPHABET'",
+        "concat(X collate utf8mb4_bin, '!') = 'ALPHABET!'", "strcmp(X collate utf8mb4_bin, 'ALPHABET')",
+        "X collate utf8mb4_bin in ('ALPHABET', 'x')", "X collate utf8mb4_general_ci in ('ALPHABET', 'x')",
+        "X collate utf8mb4_bin between 'ALPHABET' and 'ALPHABET'", "X collate utf8mb4_bin like 'ALPHA%'",
+        "X collate utf8mb4_bin <=> 'ALPHABET'", "(X collate utf8mb4_bin, 1) = ('ALPHABET', 1)",
+        "if(X collate utf8mb4_bin = 'ALPHABET', 'y', 'n')", "case X collate utf8mb4_bin when 'ALPHABET' then 'y' else 'n' end",
+        "X = 'ALPHABET' collate utf8mb4_bin", "X = _utf8mb4'ALPHABET' collate utf8mb4_general_ci",
+        "X in ('x', 'ALPHABET' collate utf8mb4_bin)", "X collate utf8mb4_bin = 'a' collate utf8mb4_general_ci",
+        "X collate utf8mb4_unicode_ci = concat(X, '') collate utf8mb4_bin",
+        "binary X = 'ALPHABET'", "cast(X as binary) = 'ALPHABET'", "cast(X as char)", "length(cast(X as char))",
+        "cast(X as char(3))", "cast(X as char) collate utf8mb4_general_ci = 'ALPHABET'",
+        "convert(X using utf8mb4) = 'ALPHABET'", "collation(convert(X using utf8mb4))",
+        "concat(X, '')", "substr(X, 2, 3)", "left(X, 3)", "right(X, 3)", "lpad(X, 10, '*')", "rpad(X, 10, '*')",
+        "length(concat(X, '!'))", "repeat(X, 2)", "reverse(X)", "insert(X, 2, 1, '--')",
+    ];
+    let shapes = [
+        "select {E} from {T} order by id",
+        "select x from (select {E} as x, id from {T}) s order by id",
+        "with w as (select {E} as x, id from {T}) select x from w order by id",
+    ];
+    let mut wrong = Vec::new();
+    for (col, policy) in policies {
+        for expr in exprs {
+            let masked = expr.replace('X', col);
+            let plain = expr.replace('X', &format!("({policy})"));
+            for shape in shapes {
+                let masked_sql = shape.replace("{T}", "collate_masked").replace("{E}", &masked);
+                let plain_sql = shape.replace("{T}", "collate_plain").replace("{E}", &plain);
+                let (got, want) = (outcome(&mut tk, &masked_sql), outcome(&mut tk, &plain_sql));
+                if got != want {
+                    wrong.push(format!("{masked_sql}\n  masked {got:?}\n  plain  {want:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
+}

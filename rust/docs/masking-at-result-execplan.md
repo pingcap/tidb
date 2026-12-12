@@ -59,13 +59,19 @@ M5. RESTRICT ON (INSERT ... SELECT, UPDATE/DELETE sources, assignments, ON
 ## Progress
 
 - [x] M1 (final projection over every operator shape; the policy expression is built per use, Go's session cache not kept)
-- [ ] M2
+- [ ] M2: preserveMaskingDependencies, skipNotNullFolding (with a6576b26f03 and refineArgs' keepNotNull), SubstituteSources with IN/BETWEEN rebuilds and ROLLUP's transformSubstituteSource are done. Explicit CAST and COLLATE sources (`buildExplicitCast`, `applyExplicitCollation`, `Wrap`) are done. Left: `deferCollation` (a collation invalid for the column's charset but valid for the policy's value, with `SubstituteSources.Defer` and Build's `PendingError`), the IFNULL-to-CAST shortcut guard, and the session-wide masking expression cache.
 - [ ] M3
 - [x] M4
 - [ ] M5
 
 ## Decisions
 
+- The policy cache is preloaded by an `InfoCache` publish hook, right after
+  a schema is published, not inside the build (the build's `loading` lock
+  deadlocks the preload's snapshot read).
+- Go marks the build context with `SkipNotNullFolding`; the Rust builds share
+  no one context, so the mark is a scoped thread-local (like the fold's
+  suspension).
 - Rust logical plans are an owned enum tree, not shared pointers. Go's tracer
   mutates child plans in place by identity (appending raw inputs to child
   schemas); the port walks the owned tree with `&mut` and keys its caches by
