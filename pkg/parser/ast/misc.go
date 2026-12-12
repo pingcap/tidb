@@ -1686,9 +1686,10 @@ type SignalItem struct {
 type SignalStmt struct {
 	stmtNode
 
-	// SQLState is the SQLSTATE value of the condition. It is empty if ConditionName is set.
+	// SQLState is the SQLSTATE value of the condition. It is empty if the condition is given by ConditionName.
 	SQLState string
-	// ConditionName is the name of a condition declared by DECLARE ... CONDITION.
+	// ConditionName is the name of a condition declared by DECLARE ... CONDITION. The
+	// name can be empty, so check SQLState to know how the condition is given.
 	ConditionName string
 	// Items are the condition information items in the SET clause.
 	Items []*SignalItem
@@ -1697,7 +1698,7 @@ type SignalStmt struct {
 // Restore implements Node interface.
 func (n *SignalStmt) Restore(ctx *format.RestoreCtx) error {
 	ctx.WriteKeyWord("SIGNAL ")
-	if n.ConditionName != "" {
+	if n.SQLState == "" {
 		ctx.WriteName(n.ConditionName)
 	} else {
 		ctx.WriteKeyWord("SQLSTATE ")

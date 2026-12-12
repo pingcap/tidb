@@ -15,6 +15,8 @@ SIGNAL SQLSTATE '40001';
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'max errno', MYSQL_ERRNO = 65535;
 -- error 13
 SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 12.7;
+-- error 12
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = '12.7';
 -- error 1644
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 123;
 -- error 1644
@@ -59,6 +61,8 @@ SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 65536;
 -- error 1231
 SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 'abc';
 -- error 1231
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = '0.9';
+-- error 1231
 SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = NULL;
 -- error 1231
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = NULL;
@@ -83,10 +87,19 @@ show warnings;
 SIGNAL SQLSTATE '01000' SET MESSAGE_TEXT = @msg;
 show warnings;
 SET sql_mode = DEFAULT;
+# The length of a binary string is counted in bytes.
+SET @msg = REPEAT('é', 65);
+-- error 1644
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @msg;
+SET @msg = CAST(@msg AS BINARY);
+-- error 1648
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @msg;
 
 # Conditions can only be declared in stored programs.
 -- error 1319
 SIGNAL my_condition;
+-- error 1319
+SIGNAL ``;
 
 # SIGNAL is not supported in prepared statements.
 -- error 1295

@@ -48,6 +48,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/format"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner/core"
@@ -3604,7 +3605,7 @@ const signalMessageTextMaxChars = 128
 // condition in the '01' (warning) class is added as a warning, and any other
 // class is returned as an error.
 func (e *SimpleExec) executeSignal(stmt *ast.SignalStmt) error {
-	if stmt.ConditionName != "" {
+	if stmt.SQLState == "" {
 		// Conditions can only be declared in stored programs.
 		return exeerrors.ErrSpCondMismatch.GenWithStackByArgs(stmt.ConditionName)
 	}
@@ -3635,7 +3636,12 @@ func (e *SimpleExec) executeSignal(stmt *ast.SignalStmt) error {
 	vars := e.Ctx().GetSessionVars()
 	// Like MySQL, MESSAGE_TEXT is checked before MYSQL_ERRNO.
 	if messageText != nil {
-		value, err := plannerutil.EvalAstExprWithPlanCtx(e.Ctx().GetPlanCtx(), messageText)
+		expr, err := plannerutil.RewriteAstExprWithPlanCtx(e.Ctx().GetPlanCtx(), messageText, nil, nil, false)
+		if err != nil {
+			return err
+		}
+		evalCtx := e.Ctx().GetExprCtx().GetEvalCtx()
+		value, err := expr.Eval(evalCtx, chunk.Row{})
 		if err != nil {
 			return err
 		}
@@ -3646,7 +3652,13 @@ func (e *SimpleExec) executeSignal(stmt *ast.SignalStmt) error {
 		if err != nil {
 			return err
 		}
-		if utf8.RuneCountInString(msg) > signalMessageTextMaxChars {
+		// Like MySQL, the length is counted in the charset of the value, so a binary
+		// string is limited to 128 bytes, but it is truncated as a utf8mb4 string.
+		msgChars := utf8.RuneCountInString(msg)
+		if expr.GetType(evalCtx).GetCharset() == charset.CharsetBin {
+			msgChars = len(msg)
+		}
+		if msgChars > signalMessageTextMaxChars {
 			if vars.SQLMode.HasStrictMode() {
 				return exeerrors.ErrCondItemTooLong.GenWithStackByArgs(ast.SignalItemMessageText)
 			}
@@ -3670,10 +3682,16 @@ func (e *SimpleExec) executeSignal(stmt *ast.SignalStmt) error {
 		if value.IsNull() {
 			return variable.ErrWrongValueForVar.GenWithStackByArgs(ast.SignalItemMySQLErrno, "NULL")
 		}
-		// Like MySQL, a value such as '12abc' is truncated with a warning.
+		// Like MySQL, a string such as '12abc' is truncated with a warning.
 		tc := vars.StmtCtx.TypeCtx()
 		tc = tc.WithFlags(tc.Flags().WithIgnoreTruncateErr(false).WithTruncateAsWarning(true))
-		number, err := value.ToInt64(tc)
+		var number int64
+		if value.Kind() == types.KindString {
+			// Like MySQL, only the integer prefix of a string is used, so '12.7' is 12.
+			number, err = types.StrToInt(tc, value.GetString(), true)
+		} else {
+			number, err = value.ToInt64(tc)
+		}
 		if err != nil || number < 1 || number > math.MaxUint16 {
 			str, _ := value.ToString()
 			return variable.ErrWrongValueForVar.GenWithStackByArgs(ast.SignalItemMySQLErrno, str)

@@ -9221,6 +9221,7 @@ func TestSignal(t *testing.T) {
 		{"signal sqlstate '45000' set class_origin = 'a', table_name = 't'", true, "SIGNAL SQLSTATE '45000' SET CLASS_ORIGIN = _UTF8MB4'a', TABLE_NAME = _UTF8MB4't'"},
 		{"signal my_condition", true, "SIGNAL `my_condition`"},
 		{"signal my_condition set message_text = 'a'", true, "SIGNAL `my_condition` SET MESSAGE_TEXT = _UTF8MB4'a'"},
+		{"signal ``", true, "SIGNAL ``"},
 		// MySQL only accepts literals and variables as values.
 		{"signal sqlstate '45000' set message_text = concat('a', 'b')", false, ""},
 		{"signal sqlstate '45000' set mysql_errno = -1", false, ""},

@@ -960,7 +960,7 @@ func TestSignal(t *testing.T) {
 	checkSignalError("signal sqlstate '02000'", mysql.ErrSignalNotFound, "02000", "Unhandled user-defined not found condition")
 	checkSignalError("signal sqlstate '45000' set mysql_errno = 1020, message_text = 'Snapshot conflict'", 1020, "45000", "Snapshot conflict")
 	checkSignalError("signal sqlstate '45000' set message_text = 'a', mysql_errno = 65535", 65535, "45000", "a")
-	checkSignalError("signal sqlstate '45000' set mysql_errno = '12.7'", 13, "45000", "Unhandled user-defined exception condition")
+	checkSignalError("signal sqlstate '45000' set mysql_errno = 12.7", 13, "45000", "Unhandled user-defined exception condition")
 	tk.MustExec("set @msg = 'from variable', @errno = 1234")
 	checkSignalError("signal sqlstate '45000' set message_text = @msg, mysql_errno = @errno", 1234, "45000", "from variable")
 	tk.MustExec("set @@session.time_zone = '+08:00'")
@@ -969,6 +969,14 @@ func TestSignal(t *testing.T) {
 	// A truncated MYSQL_ERRNO value is a warning.
 	checkSignalError("signal sqlstate '45000' set mysql_errno = '12abc'", 12, "45000", "Unhandled user-defined exception condition")
 	tk.MustQuery("show warnings").CheckAt([]int{0, 1}, testkit.Rows("Warning 1292", "Error 12"))
+	// Only the integer prefix of a string is used, so it is not rounded.
+	checkSignalError("signal sqlstate '45000' set mysql_errno = '12.7'", 12, "45000", "Unhandled user-defined exception condition")
+	tk.MustQuery("show warnings").CheckAt([]int{0, 1}, testkit.Rows("Warning 1292", "Error 12"))
+	checkSignalError("signal sqlstate '45000' set mysql_errno = '1e3'", 1, "45000", "Unhandled user-defined exception condition")
+	checkSignalError("signal sqlstate '45000' set mysql_errno = '65535.9'", 65535, "45000", "Unhandled user-defined exception condition")
+	tk.MustExec("set @errno = '12.7'")
+	checkSignalError("signal sqlstate '45000' set mysql_errno = @errno", 12, "45000", "Unhandled user-defined exception condition")
+	tk.MustGetErrMsg("signal sqlstate '45000' set mysql_errno = '0.9'", "[variable:1231]Variable 'MYSQL_ERRNO' can't be set to the value of '0.9'")
 
 	// The '01' class is a warning.
 	tk.MustExec("signal sqlstate '01000'")
@@ -1004,8 +1012,26 @@ func TestSignal(t *testing.T) {
 		"Warning 1642 "+strings.Repeat("é", 128)))
 	tk.MustExec("set sql_mode = default")
 
+	// The length of a binary string is counted in bytes.
+	hexMsg := func(chars int) string { return "0x" + strings.Repeat("C3A9", chars) }
+	checkSignalError("signal sqlstate '45000' set message_text = "+hexMsg(64), mysql.ErrSignalException, "45000", strings.Repeat("é", 64))
+	checkSignalError("signal sqlstate '45000' set message_text = _utf8mb4 "+hexMsg(128), mysql.ErrSignalException, "45000", strings.Repeat("é", 128))
+	tk.MustExec("set @msg = cast(repeat('é', 65) as binary)")
+	for _, value := range []string{hexMsg(65), hexMsg(128), "_binary '" + strings.Repeat("é", 65) + "'", "@msg"} {
+		tk.MustGetErrMsg("signal sqlstate '45000' set message_text = "+value, "[executor:1648]Data too long for condition item 'MESSAGE_TEXT'")
+	}
+	tk.MustExec("set sql_mode = ''")
+	// MySQL reports the truncation, but keeps up to 128 utf8mb4 characters.
+	checkSignalError("signal sqlstate '45000' set message_text = "+hexMsg(129), mysql.ErrSignalException, "45000", strings.Repeat("é", 128))
+	checkSignalError("signal sqlstate '45000' set message_text = @msg", mysql.ErrSignalException, "45000", strings.Repeat("é", 65))
+	tk.MustQuery("show warnings").Check(testkit.Rows(
+		"Warning 1647 Data truncated for condition item 'MESSAGE_TEXT'",
+		"Error 1644 "+strings.Repeat("é", 65)))
+	tk.MustExec("set sql_mode = default")
+
 	// Unsupported forms return an error.
 	tk.MustGetErrMsg("signal my_condition", "[executor:1319]Undefined CONDITION: my_condition")
+	tk.MustGetErrMsg("signal ``", "[executor:1319]Undefined CONDITION: ")
 	tk.MustGetErrMsg("signal sqlstate '45000' set class_origin = 'a'", "[planner:1235]This version of TiDB doesn't yet support 'SIGNAL with condition information item CLASS_ORIGIN'")
 	tk.MustGetErrCode("prepare stmt from 'signal sqlstate ''45000'''", mysql.ErrUnsupportedPs)
 

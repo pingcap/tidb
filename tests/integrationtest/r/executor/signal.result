@@ -18,6 +18,8 @@ SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'max errno', MYSQL_ERRNO = 65535;
 Error 65535 (45000): max errno
 SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 12.7;
 Error 13 (45000): Unhandled user-defined exception condition
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = '12.7';
+Error 12 (45000): Unhandled user-defined exception condition
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 123;
 Error 1644 (45000): 123
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 0x414243;
@@ -59,6 +61,8 @@ SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 65536;
 Error 1231 (42000): Variable 'MYSQL_ERRNO' can't be set to the value of '65536'
 SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 'abc';
 Error 1231 (42000): Variable 'MYSQL_ERRNO' can't be set to the value of 'abc'
+SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = '0.9';
+Error 1231 (42000): Variable 'MYSQL_ERRNO' can't be set to the value of '0.9'
 SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = NULL;
 Error 1231 (42000): Variable 'MYSQL_ERRNO' can't be set to the value of 'NULL'
 SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = NULL;
@@ -88,8 +92,16 @@ Level	Code	Message
 Warning	1647	Data truncated for condition item 'MESSAGE_TEXT'
 Warning	1642	xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 SET sql_mode = DEFAULT;
+SET @msg = REPEAT('é', 65);
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @msg;
+Error 1644 (45000): ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé
+SET @msg = CAST(@msg AS BINARY);
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = @msg;
+Error 1648 (HY000): Data too long for condition item 'MESSAGE_TEXT'
 SIGNAL my_condition;
 Error 1319 (42000): Undefined CONDITION: my_condition
+SIGNAL ``;
+Error 1319 (42000): Undefined CONDITION: 
 PREPARE stmt FROM 'SIGNAL SQLSTATE ''45000''';
 Error 1295 (HY000): This command is not supported in the prepared statement protocol yet
 drop table if exists t;
