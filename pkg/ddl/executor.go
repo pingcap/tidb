@@ -1099,7 +1099,7 @@ func checkGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, indexInfo *mo
 			// partitioning an index differently from the table partitioning.
 			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("Global Index on non-partitioned table")
 		}
-		validateGlobalIndexWithGeneratedColumns(ec, tblInfo, indexInfo.Name.O, indexInfo.Columns)
+		validateGlobalIndexWithGeneratedColumns(ec, tblInfo.Columns, indexInfo.Name.O, indexInfo.Columns)
 	}
 	return nil
 }
@@ -5667,7 +5667,10 @@ func GetName4AnonymousIndex(t table.Table, colName ast.CIStr, idxName ast.CIStr)
 	return indexName
 }
 
-func checkCreateGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, indexName string, indexColumns []*model.IndexColumn, isUnique bool, isGlobal bool) error {
+// checkCreateGlobalIndex checks whether the index must be or can be global. columns
+// are the columns that indexColumns refer to. Besides the columns of tblInfo, they
+// can contain the columns added by the same ALTER TABLE statement.
+func checkCreateGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, columns []*model.ColumnInfo, indexName string, indexColumns []*model.IndexColumn, isUnique bool, isGlobal bool) error {
 	pi := tblInfo.GetPartitionInfo()
 	if isGlobal && pi == nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("Global Index on non-partitioned table")
@@ -5683,7 +5686,7 @@ func checkCreateGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, indexNa
 		}
 	}
 	if isGlobal {
-		validateGlobalIndexWithGeneratedColumns(ec, tblInfo, indexName, indexColumns)
+		validateGlobalIndexWithGeneratedColumns(ec, columns, indexName, indexColumns)
 	}
 	return nil
 }
@@ -5762,7 +5765,7 @@ func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexN
 		}
 	}
 
-	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), tblInfo, "PRIMARY", indexColumns, true, indexOption != nil && indexOption.Global); err != nil {
+	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), tblInfo, columns, "PRIMARY", indexColumns, true, indexOption != nil && indexOption.Global); err != nil {
 		return err
 	}
 
@@ -6115,7 +6118,7 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 		return errors.Trace(err)
 	}
 
-	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), tblInfo, indexName.O, indexColumns, unique, indexOption != nil && indexOption.Global); err != nil {
+	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), tblInfo, finalColumns, indexName.O, indexColumns, unique, indexOption != nil && indexOption.Global); err != nil {
 		return err
 	}
 
@@ -6681,10 +6684,10 @@ func validateCommentLength(ec errctx.Context, sqlMode mysql.SQLMode, name string
 	return *comment, nil
 }
 
-func validateGlobalIndexWithGeneratedColumns(ec errctx.Context, tblInfo *model.TableInfo, indexName string, indexColumns []*model.IndexColumn) {
+func validateGlobalIndexWithGeneratedColumns(ec errctx.Context, columns []*model.ColumnInfo, indexName string, indexColumns []*model.IndexColumn) {
 	// Auto analyze is not effective when a global index contains prefix columns or virtual generated columns.
 	for _, col := range indexColumns {
-		colInfo := tblInfo.Columns[col.Offset]
+		colInfo := columns[col.Offset]
 		isPrefixCol := col.Length != types.UnspecifiedLength
 		if colInfo.IsVirtualGenerated() || isPrefixCol {
 			ec.AppendWarning(dbterror.ErrWarnGlobalIndexNeedManuallyAnalyze.FastGenByArgs(indexName))
