@@ -16013,7 +16013,7 @@ yynewstate:
 	case 107:
 		{
 			colDef := &ast.ColumnDef{
-				Name:    &ast.ColumnName{Name: ast.NewCIStr("masking")},
+				Name:    &ast.ColumnName{Name: ast.NewCIStr(yyS[yypt-3].ident)},
 				Tp:      yyS[yypt-2].item.(*types.FieldType),
 				Options: yyS[yypt-1].item.(ast.ColumnOptionList).Options,
 			}
@@ -16036,7 +16036,7 @@ yynewstate:
 			options = append(options, yyS[yypt-1].item.(ast.ColumnOptionList).Options...)
 			tp.AddFlag(mysql.UnsignedFlag)
 			colDef := &ast.ColumnDef{
-				Name:    &ast.ColumnName{Name: ast.NewCIStr("masking")},
+				Name:    &ast.ColumnName{Name: ast.NewCIStr(yyS[yypt-3].ident)},
 				Tp:      tp,
 				Options: options,
 			}
@@ -16107,7 +16107,7 @@ yynewstate:
 	case 115:
 		{
 			colDef := &ast.ColumnDef{
-				Name:    &ast.ColumnName{Name: ast.NewCIStr("masking")},
+				Name:    &ast.ColumnName{Name: ast.NewCIStr(yyS[yypt-3].ident)},
 				Tp:      yyS[yypt-2].item.(*types.FieldType),
 				Options: yyS[yypt-1].item.(ast.ColumnOptionList).Options,
 			}
@@ -16130,7 +16130,7 @@ yynewstate:
 			options = append(options, yyS[yypt-1].item.(ast.ColumnOptionList).Options...)
 			tp.AddFlag(mysql.UnsignedFlag)
 			colDef := &ast.ColumnDef{
-				Name:    &ast.ColumnName{Name: ast.NewCIStr("masking")},
+				Name:    &ast.ColumnName{Name: ast.NewCIStr(yyS[yypt-3].ident)},
 				Tp:      tp,
 				Options: options,
 			}
