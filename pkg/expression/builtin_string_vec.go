@@ -91,17 +91,18 @@ func (b *builtinRepeatSig) vecEvalString(ctx EvalContext, input *chunk.Chunk, re
 
 	result.ReserveString(n)
 	nums := buf2.Int64s()
+	unsigned := mysql.HasUnsignedFlag(b.args[1].GetType(ctx).GetFlag())
 	for i := range n {
 		if buf.IsNull(i) || buf2.IsNull(i) {
 			result.AppendNull()
 			continue
 		}
 		num := nums[i]
-		if num < 1 {
+		if num == 0 || (num < 0 && !unsigned) {
 			result.AppendString("")
 			continue
 		}
-		if num > math.MaxInt32 {
+		if uint64(num) > math.MaxInt32 {
 			// to avoid overflow when calculating uint64(byteLength)*uint64(num) later
 			num = math.MaxInt32
 		}
@@ -295,12 +296,16 @@ func (b *builtinSpaceSig) vecEvalString(ctx EvalContext, input *chunk.Chunk, res
 
 	result.ReserveString(n)
 	nums := buf.Int64s()
+	unsigned := mysql.HasUnsignedFlag(b.args[0].GetType(ctx).GetFlag())
 	for i := range n {
 		if buf.IsNull(i) {
 			result.AppendNull()
 			continue
 		}
-		num := max(nums[i], 0)
+		num := nums[i]
+		if num < 0 && !unsigned {
+			num = 0
+		}
 		if uint64(num) > b.maxAllowedPacket {
 			if err := handleAllowedPacketOverflowed(ctx, "space", b.maxAllowedPacket); err != nil {
 				return err
