@@ -160,7 +160,7 @@ pub fn init_stats(
     );
 }
 
-fn read<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+fn read<T>(lock: &tidb_goruntime::sync::RwLock<T>) -> tidb_goruntime::sync::RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -268,7 +268,7 @@ use tidb_charset::Collation;
             let mut existence = tidb_stats::ColAndIdxExistenceMap::new(1, 1);
             existence.insert_column(1, true);
             existence.insert_index(7, true);
-            table.existence_map = Some(std::sync::Arc::new(std::sync::RwLock::new(existence)));
+            table.existence_map = Some(std::sync::Arc::new(tidb_goruntime::sync::RwLock::new(existence)));
             table
         };
 

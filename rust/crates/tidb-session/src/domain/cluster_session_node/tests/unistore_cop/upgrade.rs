@@ -385,7 +385,7 @@ fn the_upgrade_runs_under_the_bootstrap_request_source() {
     let mut se_v250 = stack.factory.open_session(session_context(95)).expect("session opens");
     store(&stack).finish_bootstrap(250).unwrap();
     revert_version_and_variables(&mut se_v250, 250);
-    let sources: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sources: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sources);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         use tikv_client::proto::kvrpcpb;

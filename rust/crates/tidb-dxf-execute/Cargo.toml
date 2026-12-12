@@ -11,6 +11,7 @@ description = "Go pkg/dxf/framework/taskexecutor/execute: the step executor inte
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 chrono.workspace = true
 serde.workspace = true
 serde_json.workspace = true

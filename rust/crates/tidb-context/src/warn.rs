@@ -15,7 +15,7 @@
 //! Transcreation of Go `pkg/util/context/warn.go`.
 
 use std::fmt;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tidb_terror::TerrorError;
@@ -605,7 +605,7 @@ mod tests {
         ]);
         assert_eq!(handler.warning_count(), u16::MAX as usize + 1);
         assert_eq!(handler.num_error_warnings(), (0, u16::MAX as usize + 1));
-        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let captured = calls.clone();
         let appender = new_func_warn_appender_for_test(move |level: &str, err: WarnErr| {
             captured

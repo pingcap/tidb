@@ -750,9 +750,9 @@ impl TableImporter {
                 return Err(e.into());
             }
         };
-        let checksum = std::sync::Mutex::new(tidb_lightning_verification::KvGroupChecksum::with_keyspace(&self.keyspace));
+        let checksum = tidb_goruntime::sync::Mutex::new(tidb_lightning_verification::KvGroupChecksum::with_keyspace(&self.keyspace));
         let (worker_ctx, cancel) = Context::with_cancel(ctx);
-        let failure: std::sync::Mutex<Option<super::chunk_process::ChunkError>> = std::sync::Mutex::new(None);
+        let failure: tidb_goruntime::sync::Mutex<Option<super::chunk_process::ChunkError>> = tidb_goruntime::sync::Mutex::new(None);
         let source = super::engine_process::ChunkSource::Query(chunk_ch);
         std::thread::scope(|scope| {
             for _ in 0..self.controller.plan.thread_cnt.max(1) {

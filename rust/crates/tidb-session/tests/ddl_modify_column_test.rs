@@ -17,7 +17,8 @@
 //! the mock store through the session, as Go's testkit runs it.
 
 use crate::support::testkit::*;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use tidb_infoschema::TableEntry;
 
 /// The column's ID and whether it still carries a changing field type.
@@ -186,7 +187,8 @@ fn test_modify_column_index_reorg_allows_null() {
 /// the table consistent.
 #[test]
 fn test_modify_column_with_indexes_write_conflict() {
-    use std::sync::{Arc, Mutex, Once};
+    use std::sync::{Arc, Once};
+    use tidb_goruntime::sync::Mutex;
     let _lossy = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/disableLossyDDLOptimization", "return(true)");
 
     let mut tk = TestKit::new();
@@ -271,7 +273,8 @@ fn test_modify_column_with_indexes_write_conflict() {
 /// testkit probe in the same callback, identical on the NextGen kernel.
 #[test]
 fn test_dml_point_reads_keep_their_select_lock_during_modify_column_reorg() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     let _lossy = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/disableLossyDDLOptimization", "return(true)");
     let mut tk = TestKit::new();
     tk.must_exec("use test");
@@ -341,7 +344,8 @@ fn test_dml_point_reads_keep_their_select_lock_during_modify_column_reorg() {
 /// `beforeRunOneJobStep` (the schema the previous step published).
 #[test]
 fn test_dml_point_reads_follow_the_columns_they_read_during_drop_column() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     let mut tk = TestKit::new();
     tk.must_exec("use test");
     tk.must_exec("create table t (id int primary key, b int, c int)");

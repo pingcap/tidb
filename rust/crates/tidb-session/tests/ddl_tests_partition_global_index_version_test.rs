@@ -17,7 +17,8 @@
 
 use crate::support::testkit::{enable_failpoint, TestKit};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `TestGlobalIndexTruncatePartitionMVIndexKeepTakeoverEntry` (#71286):
 /// while a partition is truncated, a concurrent write may take over an

@@ -16,7 +16,7 @@
 //! (`task_executor_testkit_test.go`), over the embedded unistore node.
 
 use super::*;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 use tidb_dxf::*;
 use tidb_dxf_storage::TaskManager;
@@ -92,7 +92,7 @@ impl Drop for ReducedCheckInterval {
 /// (Go's `MockDisableDistTask`).
 #[test]
 fn test_task_executor_basic() {
-    let (stack, _users) = cop_backed_stack();
+    let (stack, _users) = dxf_cop_backed_stack();
     let ctx = Context::background();
     let ctrl = Controller::new();
     let mgr = Arc::new(TaskManager::new(stack.factory.dxf_session_pool()));

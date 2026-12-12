@@ -11,6 +11,7 @@ description = "Go master pkg/mvservice: the materialized view refresh, MV log pu
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 chrono = { workspace = true }
 crossbeam-channel = "0.5"
 tidb-cpu = { path = "../tidb-cpu" }

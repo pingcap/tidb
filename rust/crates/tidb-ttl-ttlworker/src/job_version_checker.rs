@@ -243,7 +243,8 @@ pub fn tidb_server_version_infos_consistent(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
 
     fn version(version: &str, git_hash: &str) -> VersionInfo {
         VersionInfo { version: version.to_owned(), git_hash: git_hash.to_owned() }

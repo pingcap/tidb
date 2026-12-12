@@ -19,7 +19,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;

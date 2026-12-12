@@ -15,7 +15,8 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, TryLockError, Weak};
+use std::sync::{Arc, TryLockError, Weak};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::Local;

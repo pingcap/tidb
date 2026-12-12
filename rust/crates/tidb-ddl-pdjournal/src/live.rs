@@ -30,7 +30,8 @@
 //! second writer's commit, nor overwrite it.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, PoisonError};
+use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
 
 use crate::ObjectKey;
 

@@ -15,7 +15,7 @@
 //! Test helpers: the Go master captures and a mock PD client (Go's tests
 //! embed `pd.Client` in a mock the same way).
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value as Json;

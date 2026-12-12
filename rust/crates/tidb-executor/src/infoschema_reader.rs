@@ -2956,7 +2956,7 @@ pub fn datetime_datum(unix_seconds: i64) -> tidb_datatype::Datum {
 #[cfg(test)]
 mod tiflash_system_table_tests {
     use super::*;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     use tidb_domain::cluster_topology::ClusterServer;
     use tidb_planner::memtable_predicate_extractor::TiFlashSystemTableExtractor;
 

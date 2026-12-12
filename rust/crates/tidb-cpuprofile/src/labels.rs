@@ -22,7 +22,8 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 /// Go `pprof.LabelSet`: label keys and their values.
@@ -33,7 +34,7 @@ pub type LabelSet = Arc<BTreeMap<String, String>>;
 /// samples.
 const TIMELINE_RETENTION: Duration = Duration::from_secs(10);
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     static CURRENT: RefCell<Option<LabelSet>> = const { RefCell::new(None) };
 }
 

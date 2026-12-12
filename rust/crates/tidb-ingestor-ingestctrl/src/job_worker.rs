@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn test_worker_pool_with_errors() {
         use crate::region_job::JobTracker;
-        use std::sync::Mutex;
+        use tidb_goruntime::sync::Mutex;
         for case in 0..4 {
             let path = if case == 3 {
                 "github.com/pingcap/tidb/pkg/ingestor/ingestctrl/injectPanicForRegionJob"

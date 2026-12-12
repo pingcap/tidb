@@ -8,7 +8,8 @@ use std::collections::{HashMap, VecDeque};
 
 type LaneTask = Box<dyn FnOnce() + Send + 'static>;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use crate::sync::{Condvar, Mutex};
 
 struct LaneActivity {
     state: Mutex<LaneActivityState>,
@@ -264,10 +265,7 @@ fn shared() -> &'static Arc<Shared> {
         // TiKV, a lookup batch) is a goroutine in Go and gets its own thread
         // here ([`spawn_lane`]), so a blocked lane never holds a core's
         // worker and the pool never starves behind one.
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .max(2);
+        let workers = crate::proc::gomaxprocs().max(2);
         for _ in 0..workers {
             let worker_shared = Arc::clone(&shared);
             std::thread::Builder::new()

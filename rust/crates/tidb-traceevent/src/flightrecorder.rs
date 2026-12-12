@@ -17,7 +17,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 use crossbeam_channel::Sender;
 use serde::{Deserialize, Serialize};
@@ -96,13 +97,13 @@ impl Trace {
         state.rand32 = new_rand;
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, TraceState> {
+    fn read(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, TraceState> {
         self.state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, TraceState> {
+    fn write(&self) -> tidb_goruntime::sync::RwLockWriteGuard<'_, TraceState> {
         self.state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

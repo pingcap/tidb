@@ -473,7 +473,8 @@ mod tests {
     use azure_core::http::{
         headers::Headers, AsyncRawResponse, Body, HttpClient, StatusCode, Transport,
     };
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     #[derive(Debug)]
     struct Sts {
         calls: Mutex<Vec<String>>,

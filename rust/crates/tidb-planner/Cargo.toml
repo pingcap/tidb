@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
-stacker = { workspace = true }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-lock = { path = "../tidb-lock" }
 tidb-privilege = { path = "../tidb-privilege" }
@@ -92,6 +91,7 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-hint = { path = "../tidb-hint" }
 tidb-infoschema = { path = "../tidb-infoschema" }
+tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }
 tracing = "0.1"

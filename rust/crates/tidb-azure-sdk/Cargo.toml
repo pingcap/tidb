@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 url = "2"
 roxmltree = "0.20"
 uuid = { version = "1", features = ["v4"] }

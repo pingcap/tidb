@@ -27,7 +27,8 @@ use super::mlog_purge::MlogPurgeExec as _;
 use super::mview_compare::MviewCompareExec as _;
 use super::mv_refresh_observability::MvRefreshObservabilityExec as _;
 use super::mview_show::MviewShowExec as _;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tidb_ast::{CancelMaterializedViewJobStmt, CancelMaterializedViewJobType};

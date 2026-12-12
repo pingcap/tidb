@@ -151,9 +151,9 @@ fn test_alter_materialized_view_log_add_column_basic() {
         "create table t_mlog_add_column_atomic (id int, b int, c int)",
         "create materialized view log on t_mlog_add_column_atomic (id)",
     ]);
-    let cancel_tk = Arc::new(std::sync::Mutex::new(stack.factory.open_session(session_context(3003)).unwrap()));
+    let cancel_tk = Arc::new(tidb_goruntime::sync::Mutex::new(stack.factory.open_session(session_context(3003)).unwrap()));
     let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let cancel_done = Arc::new(std::sync::Mutex::new(None::<String>));
+    let cancel_done = Arc::new(tidb_goruntime::sync::Mutex::new(None::<String>));
     {
         let _after_sync = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", {
             let (cancel_tk, triggered, cancel_done) = (Arc::clone(&cancel_tk), Arc::clone(&triggered), Arc::clone(&cancel_done));

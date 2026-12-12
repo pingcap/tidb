@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-log = { path = "../tidb-log" }
 tidb-metrics = { path = "../tidb-metrics" }

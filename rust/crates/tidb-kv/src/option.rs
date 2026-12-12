@@ -402,7 +402,7 @@ impl StatementKvContext {
 /// values as Go derives that statement's ctx, and a call reads the values in
 /// force when it is made, as a Go call reads the ctx it is passed.
 #[derive(Clone, Default)]
-pub struct StatementKvContextCell(std::sync::Arc<std::sync::Mutex<StatementKvContext>>);
+pub struct StatementKvContextCell(std::sync::Arc<tidb_goruntime::sync::Mutex<StatementKvContext>>);
 
 impl StatementKvContextCell {
     /// Installs the values of the statement that now runs.

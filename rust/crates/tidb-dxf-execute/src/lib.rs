@@ -22,7 +22,8 @@
 use tidb_jemalloc as _;
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};
@@ -211,7 +212,7 @@ impl<'de> Deserialize<'de> for SubtaskSummary {
 }
 
 impl SubtaskSummary {
-    fn progresses(&self) -> std::sync::MutexGuard<'_, Vec<Progress>> {
+    fn progresses(&self) -> tidb_goruntime::sync::MutexGuard<'_, Vec<Progress>> {
         self.progresses.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

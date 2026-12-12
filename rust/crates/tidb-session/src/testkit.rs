@@ -22,7 +22,8 @@
 #![allow(dead_code)]
 
 use crate::domain::cluster_session_node::DomainTestSessions as _;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use tidb_datatype::Datum;
 use tidb_terror::MysqlError;

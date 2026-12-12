@@ -17,7 +17,8 @@
 
 use crate::support::testkit::*;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Go `TestAddIndexRowCountUpdate`: while the txn backfill's last task is

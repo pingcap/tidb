@@ -613,7 +613,8 @@ fn encode_bytes(key: &[u8]) -> Vec<u8> {
 pub(crate) mod hot_scatter_tests {
     use super::*;
     use std::io::{BufRead, Read, Write};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
 
     /// A PD HTTP server answering each request with `reply(method, path)`,
     /// recording `(method, path, body)`.

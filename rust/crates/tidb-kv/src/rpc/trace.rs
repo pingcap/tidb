@@ -27,7 +27,8 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_tracing::{Span, TRACE_EVENT_KEY};
 use tikv_client::trace::{ClientSpanEvent, ClientSpanHandler};

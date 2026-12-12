@@ -18,7 +18,7 @@
 //! sessionless context and hands the warnings over through this per-thread
 //! buffer, which the statement drains (`StmtContext::drain_fold_warnings`).
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     /// Warnings the constant-fold evaluation raised, stashed for the caller
     /// that owns the statement's warning buffer. The fold evaluates
     /// column-free expressions against a sessionless context whose
@@ -66,4 +66,13 @@ pub fn truncate_fold_warnings(len: usize) {
 pub fn take_fold_warnings() -> Vec<crate::SqlWarn> {
     let taken = FOLD_WARNINGS.with(std::cell::RefCell::take);
     taken
+}
+
+/// Replaces this thread's stash with `saved`, which [`take_fold_warnings`]
+/// set aside: a statement nested in another one (restricted SQL run while
+/// the outer statement plans) has a statement context of its own in Go, so
+/// it must neither drain the outer statement's fold warnings nor leave its
+/// own for the outer statement to report.
+pub fn restore_fold_warnings(saved: Vec<crate::SqlWarn>) {
+    FOLD_WARNINGS.with(|warnings| *warnings.borrow_mut() = saved);
 }

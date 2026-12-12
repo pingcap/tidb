@@ -15,7 +15,8 @@
 //! Go `pkg/util/stmtsummary/evicted.go`.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};

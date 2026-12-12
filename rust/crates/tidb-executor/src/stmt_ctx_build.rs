@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 use crate::sessionctx::StatementKind;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::Datum;
 
@@ -651,7 +651,13 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_chunk_sizes(snapshot.init_chunk_size, snapshot.max_chunk_size);
             }
         }
-        let memory = self.session_memory_ref().statement_with_arbitration(
+        let (stmt_tracker, disk_tracker) = self
+            .session_vars()
+            .get_or_init_cached_stmt_ctx(tidb_sessionctx::CachedStmtCtx::new)
+            .init_statement_trackers(tidb_memory::LABEL_FOR_SQL_TEXT, -1);
+        let memory = self.session_memory_ref().statement_with_arbitration_trackers(
+            stmt_tracker,
+            disk_tracker,
             snapshot.arbitrator_wait_averse,
             snapshot.arbitrator_reserved,
             &self.current_sql_digest_key_ref(),
@@ -952,6 +958,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             mview_execution: tidb_variable::mview_execution::MViewExecutionSessionVars::capture(|name| {
                 self.session_vars().get_system(name).ok()
             }),
+            initing: tidb_context::ValueStoreContext::value(self, tidb_sessionctx::INITING).is_some(),
         }
     }
 
@@ -2641,7 +2648,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     }
     /// Where the session keeps the running statement's chunk pool, which
     /// its writer and `handleNoDelayExecutor` draw from.
-    fn statement_chunk_pool_slot(&self) -> Option<std::sync::Arc<std::sync::Mutex<Option<StatementChunkPool>>>> {
+    fn statement_chunk_pool_slot(&self) -> Option<std::sync::Arc<tidb_goruntime::sync::Mutex<Option<StatementChunkPool>>>> {
         None
     }
     /// Go `StmtCtx.useChunkAlloc`, which the hook `SetAlloc` wraps the
@@ -2653,13 +2660,13 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// an executor took it from the allocator (Go `ExplainExec`).
     fn result_write_chunk_slot(
         &self,
-    ) -> Option<std::sync::Arc<std::sync::Mutex<Option<tidb_chunk::chunk::Chunk>>>> {
+    ) -> Option<std::sync::Arc<tidb_goruntime::sync::Mutex<Option<tidb_chunk::chunk::Chunk>>>> {
         None
     }
     /// Go `SessionVars.ResourceGroupName`.
     fn active_resource_group(&self) -> &str;
     /// Go `domain.GetDomain(ctx).InfoSchema()`: the domain's latest image.
-    fn domain_info_schema(&self) -> std::sync::Arc<std::sync::Mutex<crate::SessionExtendedInfoSchema>>;
+    fn domain_info_schema(&self) -> std::sync::Arc<tidb_goruntime::sync::Mutex<crate::SessionExtendedInfoSchema>>;
     /// Go `tikv.Storage`'s region cache and PD client.
     fn region_store(&self) -> std::sync::Arc<dyn tidb_kv::region_map::RegionStore>;
     /// The server's published pushdown and optimizer-rule blacklists.
@@ -2718,19 +2725,19 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// `vars.StmtCtx`), which `ResetContextOfStmt` replaces.
     fn stmt_ctx_shared(&self) -> &Arc<tidb_sessionctx::StmtCtxShared>;
     /// Go `ExecStmt.Ti`'s session cell.
-    fn telemetry_info_ref(&self) -> &Arc<std::sync::Mutex<tidb_sessionctx::telemetry_info::TelemetryInfo>>;
+    fn telemetry_info_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::telemetry_info::TelemetryInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `prepared_params`, read.
     fn prepared_params_ref(&self) -> &Option<Arc<[Datum]>>;
     /// Go `SessionVars` / `StmtCtx` state `prepared_params`, mutably.
     fn prepared_params_mut(&mut self) -> &mut Option<Arc<[Datum]>>;
     /// Go `SessionVars` / `StmtCtx` state `process_plan_info`, read.
-    fn process_plan_info_ref(&self) -> &Arc<std::sync::Mutex<crate::ProcessPlanInfo>>;
+    fn process_plan_info_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<crate::ProcessPlanInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `process_plan_info`, mutably.
-    fn process_plan_info_mut(&mut self) -> &mut Arc<std::sync::Mutex<crate::ProcessPlanInfo>>;
+    fn process_plan_info_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<crate::ProcessPlanInfo>>;
     /// Go `SessionVars` / `StmtCtx` state `published_last_insert_id`, read.
-    fn published_last_insert_id_ref(&self) -> &Arc<std::sync::Mutex<Option<u64>>>;
+    fn published_last_insert_id_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<Option<u64>>>;
     /// Go `SessionVars` / `StmtCtx` state `published_last_insert_id`, mutably.
-    fn published_last_insert_id_mut(&mut self) -> &mut Arc<std::sync::Mutex<Option<u64>>>;
+    fn published_last_insert_id_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<Option<u64>>>;
     /// Go `PlanCtxExtended.readonlyUserVars`, read.
     fn readonly_user_vars_ref(&self) -> &Arc<std::collections::HashSet<String>>;
     /// Go `SessionVars` / `StmtCtx` state `rand`, read.
@@ -2741,21 +2748,21 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `SessionVars` / `StmtCtx` state `rand`, mutably.
     fn rand_mut(&mut self) -> &mut Arc<MysqlRng>;
     /// Go `SessionVars` / `StmtCtx` state `retry_auto_ids`, read.
-    fn retry_auto_ids_ref(&self) -> &Arc<std::sync::Mutex<crate::RetryAutoIds>>;
+    fn retry_auto_ids_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<crate::RetryAutoIds>>;
     /// Go `SessionVars` / `StmtCtx` state `retry_auto_ids`, mutably.
-    fn retry_auto_ids_mut(&mut self) -> &mut Arc<std::sync::Mutex<crate::RetryAutoIds>>;
+    fn retry_auto_ids_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<crate::RetryAutoIds>>;
     /// Go `SessionVars` / `StmtCtx` state `row_id_shards`, read.
-    fn row_id_shards_ref(&self) -> &Arc<std::sync::Mutex<crate::RowIdShardGenerator>>;
+    fn row_id_shards_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<crate::RowIdShardGenerator>>;
     /// Go `SessionVars` / `StmtCtx` state `row_id_shards`, mutably.
-    fn row_id_shards_mut(&mut self) -> &mut Arc<std::sync::Mutex<crate::RowIdShardGenerator>>;
+    fn row_id_shards_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<crate::RowIdShardGenerator>>;
     /// Go `SessionVars` / `StmtCtx` state `selected_lock_keys`, read.
     fn selected_lock_keys_ref(&self) -> &Option<tidb_sessionctx::select_lock::SelectedLockKeys>;
     /// Go `SessionVars` / `StmtCtx` state `selected_lock_keys`, mutably.
     fn selected_lock_keys_mut(&mut self) -> &mut Option<tidb_sessionctx::select_lock::SelectedLockKeys>;
     /// Go `SessionVars` / `StmtCtx` state `sequence_last_values`, read.
-    fn sequence_last_values_ref(&self) -> &Arc<std::sync::Mutex<HashMap<i64, i64>>>;
+    fn sequence_last_values_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<HashMap<i64, i64>>>;
     /// Go `SessionVars` / `StmtCtx` state `sequence_last_values`, mutably.
-    fn sequence_last_values_mut(&mut self) -> &mut Arc<std::sync::Mutex<HashMap<i64, i64>>>;
+    fn sequence_last_values_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<HashMap<i64, i64>>>;
     /// Go `SessionVars` / `StmtCtx` state `server_id_getter`, read.
     fn server_id_getter_ref(&self) -> &Arc<dyn Fn() -> u64 + Send + Sync>;
     /// Go `SessionVars` / `StmtCtx` state `server_id_getter`, mutably.
@@ -2771,7 +2778,7 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     /// Go `SessionVars` / `StmtCtx` state `sql_cpu_usages`, read.
     fn sql_cpu_usages_ref(&self) -> &Arc<tidb_ppcpuusage::SqlCpuUsages>;
     /// Go `StmtCtx.PlanCacheTracker`'s unqualified reason, the statement's.
-    fn plan_cache_unqualified_ref(&self) -> &Arc<std::sync::Mutex<String>>;
+    fn plan_cache_unqualified_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<String>>;
     /// Go `newExecutorStats`' Top SQL registration for the running
     /// statement (`RegisterSQLAndPlanInExecForTopProfiling`), `None` with no
     /// statement observed.

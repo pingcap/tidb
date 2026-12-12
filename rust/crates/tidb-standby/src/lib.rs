@@ -28,7 +28,8 @@ mod idle_watcher;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use tidb_log::{Field, Value};
@@ -135,7 +136,7 @@ static SHARED: Mutex<Shared> = Mutex::new(Shared {
 });
 static ACTIVATED: Condvar = Condvar::new();
 
-fn shared() -> std::sync::MutexGuard<'static, Shared> {
+fn shared() -> tidb_goruntime::sync::MutexGuard<'static, Shared> {
     SHARED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 

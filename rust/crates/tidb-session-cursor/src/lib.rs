@@ -28,7 +28,8 @@ use tidb_jemalloc as _;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `cursor.State`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -116,7 +117,7 @@ impl CursorTracker {
         self.lock().is_empty()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<i64, State>> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, BTreeMap<i64, State>> {
         self.inner
             .cursors
             .lock()

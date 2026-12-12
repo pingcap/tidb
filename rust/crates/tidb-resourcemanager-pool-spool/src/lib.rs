@@ -21,7 +21,8 @@ use tidb_jemalloc as _;
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use prometheus::{Gauge, GaugeVec, Opts};

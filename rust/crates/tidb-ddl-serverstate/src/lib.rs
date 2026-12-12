@@ -21,7 +21,8 @@
 use tidb_jemalloc as _;
 
 use std::sync::mpsc::{self, Receiver, RecvError, RecvTimeoutError, SyncSender, TryRecvError};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock};
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use prometheus::{exponential_buckets, HistogramOpts, HistogramVec};
@@ -738,14 +739,14 @@ mod tests {
             .clone()
     }
 
-    fn memory_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    fn memory_test_guard() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
         static GUARD: Mutex<()> = Mutex::new(());
         GUARD
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn metric_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    fn metric_test_guard() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
         static GUARD: Mutex<()> = Mutex::new(());
         GUARD
             .lock()

@@ -18,10 +18,9 @@
 //! Datum/tablecodec encoding, sampled TopN construction, protobuf snapshots,
 //! and the statistics handle are not silently replaced by test fixtures.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
-};
+use std::{collections::HashMap, sync::Arc};
+
+use tidb_goruntime::sync::RwLock;
 
 use chrono::Utc;
 use tidb_datatype::Datum;

@@ -506,6 +506,20 @@ fn rewrite_invalid_duration_null_eq(
         _ => false,
     };
     if invalid {
+        if crate::constant_fold::skip_not_null_folding() {
+            // Go a6576b26f03: "Preserve the dependency until masking rebuilds
+            // the comparison. ISNULL(arg) <=> NULL stays false even when arg
+            // itself is NULL."
+            let arg = if matches!(left, Expression::Constant(_)) { right.clone() } else { left.clone() };
+            *left = crate::new_function::new_function(
+                ctx,
+                "isnull",
+                FieldType::new(FieldTypeCode::Tiny),
+                vec![arg],
+            )?;
+            *right = Expression::Constant(Constant::new_null());
+            return Ok(invalid);
+        }
         *left = Expression::Constant(Constant::new_zero());
         *right = Expression::Constant(Constant::new_one());
     }
@@ -591,9 +605,13 @@ fn refine_unsigned_arguments(
     if value > 0 {
         return;
     }
-    let not_null = column.flags() & FieldTypeFlags::NOT_NULL != 0;
+    // Go: `keepNotNull := !skipNotNullFolding(ctx)`; "Masking may change
+    // signedness, so keep the column dependency until the policy is
+    // substituted, even for NULL-safe comparisons."
+    let keep_not_null = !crate::constant_fold::skip_not_null_folding();
+    let not_null = keep_not_null && column.flags() & FieldTypeFlags::NOT_NULL != 0;
     let replace = if constant_type.is_unsigned() && !column.is_unsigned() {
-        ((operator == "eq" && not_null) || operator == "nulleq")
+        ((operator == "eq" && not_null) || (operator == "nulleq" && keep_not_null))
             && value as u64 > tidb_datatype::integer_signed_upper_bound(column.code()) as u64
     } else if column.is_unsigned() && not_null && !constant_type.is_unsigned() {
         !(value == 0 && matches!(operator, "le" | "gt" | "nulleq" | "eq" | "ne"))
@@ -648,7 +666,12 @@ fn refine_int_operand_constant(
         }
         // Mutable values cannot be replaced by a plan-time truth value, and
         // nullable operands must retain NULL propagation (Go refineArgs).
-        if target.flags() & FieldTypeFlags::NOT_NULL == 0
+        // Go master: "A comparison that is always true or false for a NOT
+        // NULL argument is NULL once that argument is replaced by a nullable
+        // expression" (`keepNotNull := !skipNotNullFolding(ctx)`).
+        let keep_not_null = !crate::constant_fold::skip_not_null_folding();
+        if !keep_not_null
+            || target.flags() & FieldTypeFlags::NOT_NULL == 0
             || constant.param_marker.is_some()
             || constant.deferred_expr.is_some()
         {

@@ -242,7 +242,7 @@ pub struct MaterializedResultSetSource {
     rows: std::vec::IntoIter<Vec<Datum>>,
     /// The chunk an executor took from the allocator for this result's
     /// writer (Go `ExplainExec`'s record set), with its cells' types.
-    write_chunk: std::sync::Mutex<Option<Chunk>>,
+    write_chunk: tidb_goruntime::sync::Mutex<Option<Chunk>>,
     field_types: Vec<FieldType>,
     max_chunk_size: usize,
 }
@@ -254,7 +254,7 @@ impl MaterializedResultSetSource {
         Self {
             fields,
             rows: rows.into_iter(),
-            write_chunk: std::sync::Mutex::new(None),
+            write_chunk: tidb_goruntime::sync::Mutex::new(None),
             field_types: Vec::new(),
             max_chunk_size: 0,
         }
@@ -266,7 +266,7 @@ impl MaterializedResultSetSource {
     pub fn with_write_chunk(mut self, chunk: Option<Chunk>, field_types: Vec<FieldType>) -> Self {
         // `Alloc` leaves `requiredRows` at the executor's `MaxChunkSize`.
         self.max_chunk_size = chunk.as_ref().map_or(0, Chunk::required_rows);
-        self.write_chunk = std::sync::Mutex::new(chunk);
+        self.write_chunk = tidb_goruntime::sync::Mutex::new(chunk);
         self.field_types = field_types;
         self
     }

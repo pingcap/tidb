@@ -18,7 +18,8 @@
 
 use crate::testkit::TestKit;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `TestModifyColumnReorgCheckpoint`.
 #[test]
@@ -27,6 +28,12 @@ fn test_modify_column_reorg_checkpoint() {
     tk.must_exec("use test");
     let mut tk2 = tk.new_tk();
     tk2.must_exec("use test");
+    // Go: NextGen sizes the concurrency itself, so the test pins it.
+    let _concurrency = tidb_config_kerneltype::is_next_gen().then(|| {
+        tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeInitReorgMeta", |meta| {
+            meta.downcast_mut::<tidb_model::DDLReorgMeta>().expect("the reorg meta").set_concurrency(1);
+        })
+    });
     tk.must_exec("set @@tidb_ddl_reorg_worker_cnt = 1;");
     tk.must_exec("create table t (a int primary key, b varchar(16));");
     let row_cnt = 10;

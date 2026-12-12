@@ -66,7 +66,7 @@
 use tidb_jemalloc as _;
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 
 use tidb_vardef::defaults::DEF_TIDB_MAX_DELTA_SCHEMA_COUNT;
@@ -319,11 +319,11 @@ impl SchemaValidator {
         self.write().mdl_enabled = enabled;
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, ValidatorState> {
+    fn read(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, ValidatorState> {
         self.state.read().expect("schema validator state")
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, ValidatorState> {
+    fn write(&self) -> tidb_goruntime::sync::RwLockWriteGuard<'_, ValidatorState> {
         self.state.write().expect("schema validator state")
     }
 }
@@ -486,7 +486,7 @@ mod tests {
     /// Go's validator tests run one at a time over the process-wide
     /// `vardef.MaxDeltaSchemaCount`; the guard holds the lock and puts the
     /// default back.
-    struct Serialised(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+    struct Serialised(#[allow(dead_code)] tidb_goruntime::sync::MutexGuard<'static, ()>);
 
     impl Drop for Serialised {
         fn drop(&mut self) {
@@ -495,7 +495,7 @@ mod tests {
     }
 
     fn serialised() -> Serialised {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        static LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
         Serialised(LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
     }
 

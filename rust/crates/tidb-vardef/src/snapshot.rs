@@ -122,8 +122,8 @@ vardef_snapshot! {
     ttl_scan_batch_size: AtomicI64 = TTL_SCAN_BATCH_SIZE (AtomicI64::new(defaults::DEF_TIDB_TTL_SCAN_BATCH_SIZE));
     ttl_delete_batch_size: AtomicI64 = TTL_DELETE_BATCH_SIZE (AtomicI64::new(defaults::DEF_TIDB_TTL_DELETE_BATCH_SIZE));
     ttl_delete_rate_limit: AtomicI64 = TTL_DELETE_RATE_LIMIT (AtomicI64::new(defaults::DEF_TIDB_TTL_DELETE_RATE_LIMIT));
-    ttl_job_schedule_window_start_time: std::sync::RwLock<DayTime> = TTL_JOB_SCHEDULE_WINDOW_START_TIME (std::sync::RwLock::new(DayTime::new(0, 0, 0)));
-    ttl_job_schedule_window_end_time: std::sync::RwLock<DayTime> = TTL_JOB_SCHEDULE_WINDOW_END_TIME (std::sync::RwLock::new(DayTime::new(23, 59, 0)));
+    ttl_job_schedule_window_start_time: tidb_goruntime::sync::RwLock<DayTime> = TTL_JOB_SCHEDULE_WINDOW_START_TIME (tidb_goruntime::sync::RwLock::new(DayTime::new(0, 0, 0)));
+    ttl_job_schedule_window_end_time: tidb_goruntime::sync::RwLock<DayTime> = TTL_JOB_SCHEDULE_WINDOW_END_TIME (tidb_goruntime::sync::RwLock::new(DayTime::new(23, 59, 0)));
     ttl_scan_worker_count: AtomicI32 = TTL_SCAN_WORKER_COUNT (AtomicI32::new(defaults::DEF_TIDB_TTL_SCAN_WORKER_COUNT as i32));
     ttl_delete_worker_count: AtomicI32 = TTL_DELETE_WORKER_COUNT (AtomicI32::new(defaults::DEF_TIDB_TTL_DELETE_WORKER_COUNT as i32));
     ttl_running_tasks: AtomicI32 = TTL_RUNNING_TASKS (AtomicI32::new(defaults::DEF_TIDB_TTL_RUNNING_TASKS as i32));
@@ -154,7 +154,7 @@ vardef_snapshot! {
     password_reuse_interval: AtomicI64 = PASSWORD_REUSE_INTERVAL (AtomicI64::new(defaults::DEF_PASSWORD_REUSE_TIME));
     stats_load_sync_wait: AtomicI64 = STATS_LOAD_SYNC_WAIT (AtomicI64::new(defaults::DEF_TIDB_STATS_LOAD_SYNC_WAIT));
     paging_size_bytes: AtomicI64 = PAGING_SIZE_BYTES (AtomicI64::new(defaults::DEF_PAGING_SIZE_BYTES));
-    analyze_column_options: std::sync::RwLock<String> = ANALYZE_COLUMN_OPTIONS (std::sync::RwLock::new(String::new()));
+    analyze_column_options: tidb_goruntime::sync::RwLock<String> = ANALYZE_COLUMN_OPTIONS (tidb_goruntime::sync::RwLock::new(String::new()));
     advancer_check_point_lag_limit: AtomicI64 = ADVANCER_CHECK_POINT_LAG_LIMIT (AtomicI64::new(defaults::DEF_TIDB_ADVANCER_CHECK_POINT_LAG_LIMIT));
     enable_local_txn: AtomicBool = ENABLE_LOCAL_TXN (AtomicBool::new(defaults::DEF_TIDB_ENABLE_LOCAL_TXN));
     ddl_reorg_max_write_speed: std::sync::atomic::AtomicI64 = DDL_REORG_MAX_WRITE_SPEED (std::sync::atomic::AtomicI64::new(defaults::DEF_TIDB_DDL_REORG_MAX_WRITE_SPEED));
@@ -173,7 +173,9 @@ pub fn process() -> Arc<VardefSnapshot> {
     Arc::clone(&PROCESS)
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
+    // A session's statement waits (TiKV, locks) inside its scope, and other
+    // tenants' goroutines run on its worker thread meanwhile.
     static CURRENT: RefCell<Option<Arc<VardefSnapshot>>> = const { RefCell::new(None) };
 }
 

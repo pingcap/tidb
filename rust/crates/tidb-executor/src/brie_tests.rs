@@ -82,7 +82,7 @@ fn test_fetch_show_brie() {
 
 /// Go's `modifyStore` failpoint set to `tikv`, held exclusively: the
 /// failpoint is process-wide and its guard disables it on drop.
-fn tikv_store() -> (tidb_failpoint::Guard, std::sync::MutexGuard<'static, ()>) {
+fn tikv_store() -> (tidb_failpoint::Guard, tidb_goruntime::sync::MutexGuard<'static, ()>) {
     static STORE_TYPE: Mutex<()> = Mutex::new(());
     let lock = STORE_TYPE.lock().unwrap_or_else(|e| e.into_inner());
     // Tuple fields drop in order: the failpoint is disabled before unlocking.
@@ -241,7 +241,7 @@ fn test_cancel_waiting_task() {
 }
 
 /// Serializes the tests that use the process-wide BRIE queue and node.
-fn global_queue() -> std::sync::MutexGuard<'static, ()> {
+fn global_queue() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
     static QUEUE: Mutex<()> = Mutex::new(());
     QUEUE.lock().unwrap_or_else(|e| e.into_inner())
 }

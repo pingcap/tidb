@@ -180,6 +180,18 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         insert: &InsertStmt,
         target: &InsertTarget,
     ) -> Result<InsertValues, PlanError> {
+        // Go `buildValuesListOfInsert`'s `enterMaskedValueContext`.
+        self.mask_scalar_subquery_value += 1;
+        let built = self.build_values_list_of_insert_values(insert, target);
+        self.mask_scalar_subquery_value -= 1;
+        built
+    }
+
+    fn build_values_list_of_insert_values(
+        &mut self,
+        insert: &InsertStmt,
+        target: &InsertTarget,
+    ) -> Result<InsertValues, PlanError> {
         let names_a_column = insert.set_syntax || insert.columns_specified;
         let table = self
             .source

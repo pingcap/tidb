@@ -15,7 +15,8 @@
 //! Go `manager.go`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 

@@ -15,7 +15,8 @@
 //! Go `register.go`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::RwLock;
 
 use tidb_dxf::{Task, TaskType};
 use tidb_gocontext::Context;

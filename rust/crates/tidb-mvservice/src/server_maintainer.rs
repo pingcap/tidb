@@ -15,7 +15,8 @@
 //! Go master `pkg/mvservice/server_maintainer.go`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_gocontext::Context;
 use tidb_log::{Field, Value};

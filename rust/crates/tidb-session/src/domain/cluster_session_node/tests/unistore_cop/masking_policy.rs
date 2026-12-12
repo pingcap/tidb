@@ -353,7 +353,7 @@ fn test_masking_policy_modify_column_guard() {
 /// masked; query-time masking is not ported yet.)
 #[test]
 fn test_masking_policy_created_before_queued_modify_column_runs() {
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     for (n, sql) in [
         "alter table t_queued_modify modify column c varchar(64)",
         "alter table t_queued_modify modify column c varchar(8)",

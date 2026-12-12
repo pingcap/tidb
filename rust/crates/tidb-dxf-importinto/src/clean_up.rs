@@ -4,7 +4,8 @@
 //! table back to normal mode, and deletes the global sort files.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_dxf::Task;
 use tidb_dxf_scheduler::{BatchCleaner, Cleaner};

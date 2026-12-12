@@ -17,7 +17,7 @@
 //! missing segment is dropped when read back.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_gocontext::Context;

@@ -114,6 +114,32 @@ pub fn column_substitute_all(
     (outcome.has_fail, outcome.expr)
 }
 
+/// Go `ColumnSubstituteAllFromSource` (`util.go`): [`column_substitute_all`]
+/// for new expressions whose types may differ from the columns they replace.
+/// The error is the one of building a function again from the new
+/// expressions.
+///
+/// # Errors
+///
+/// A function could not be built from the new expressions.
+pub fn column_substitute_all_from_source(
+    expr: &Expression,
+    schema: &Schema,
+    new_exprs: &[Expression],
+    opts: &SubstituteOptions<'_>,
+) -> Result<(bool, Expression), crate::EvalError> {
+    let build_err = std::cell::RefCell::new(None);
+    let outcome = column_substitute_impl_with(expr, schema, new_exprs, true, opts, Some(&build_err));
+    match build_err.into_inner() {
+        Some(err) => Err(err),
+        None => Ok((outcome.has_fail, outcome.expr)),
+    }
+}
+
+/// Go `columnSubstituteImpl`'s `buildErr`: set, the walk builds a function
+/// with a source again from it and keeps the first build error here.
+type BuildErr<'e> = Option<&'e std::cell::RefCell<Option<crate::EvalError>>>;
+
 /// Go `ColumnSubstituteImpl` (`util.go:566`): the full substitution walk.
 ///
 /// `fail1return` is Go's parameter of the same name: when set, the walk
@@ -138,6 +164,63 @@ pub fn column_substitute_impl(
     fail1return: bool,
     opts: &SubstituteOptions<'_>,
 ) -> SubstituteOutcome {
+    column_substitute_impl_with(expr, schema, new_exprs, fail1return, opts, None)
+}
+
+/// Go `columnSubstituteImpl`: [`column_substitute_impl`] that uses the
+/// sources of functions when `build_err` is set.
+fn column_substitute_impl_with(
+    expr: &Expression,
+    schema: &Schema,
+    new_exprs: &[Expression],
+    fail1return: bool,
+    opts: &SubstituteOptions<'_>,
+    build_err: BuildErr<'_>,
+) -> SubstituteOutcome {
+    if let (Some(build_err), Expression::ScalarFunction(function)) = (build_err, expr) {
+        if let Some(source) = function.substitute_source().filter(|source| source.matches(function)) {
+            let mut args = crate::substitute_source::clone_constants(&source.args);
+            let mut substituted = false;
+            for arg in &mut args {
+                let inner = column_substitute_impl_with(arg, schema, new_exprs, fail1return, opts, Some(build_err));
+                if inner.has_fail {
+                    return SubstituteOutcome {
+                        substituted: inner.substituted,
+                        has_fail: true,
+                        expr: expr.clone(),
+                    };
+                }
+                if inner.substituted {
+                    *arg = inner.expr;
+                    substituted = true;
+                }
+            }
+            if !substituted {
+                return unchanged(expr);
+            }
+            return match (source.build)(opts.builder, args) {
+                Ok(built) => {
+                    source.mark_rebuilt();
+                    SubstituteOutcome {
+                        substituted: true,
+                        has_fail: false,
+                        expr: built,
+                    }
+                }
+                Err(err) => {
+                    let mut slot = build_err.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some(err);
+                    }
+                    SubstituteOutcome {
+                        substituted: true,
+                        has_fail: true,
+                        expr: expr.clone(),
+                    }
+                }
+            };
+        }
+    }
     match expr {
         Expression::Column(column) => {
             let id = schema.column_index(column);
@@ -167,7 +250,7 @@ pub fn column_substitute_impl(
 
             // (1) CAST / GROUPING: first argument only.
             if is_cast_name(&name) || name == "grouping" {
-                return substitute_cast_or_grouping(expr, schema, new_exprs, fail1return, opts);
+                return substitute_cast_or_grouping(expr, schema, new_exprs, fail1return, opts, build_err);
             }
 
             // (2) The PAD SPACE guard on LENGTH() during constant propagation.
@@ -192,7 +275,7 @@ pub fn column_substitute_impl(
                 }
             }
 
-            substitute_function_args(expr, schema, new_exprs, fail1return, opts)
+            substitute_function_args(expr, schema, new_exprs, fail1return, opts, build_err)
         }
         _ => unchanged(expr),
     }
@@ -213,6 +296,7 @@ fn substitute_cast_or_grouping(
     new_exprs: &[Expression],
     fail1return: bool,
     opts: &SubstituteOptions<'_>,
+    build_err: BuildErr<'_>,
 ) -> SubstituteOutcome {
     let Expression::ScalarFunction(function) = expr else {
         return unchanged(expr);
@@ -220,7 +304,7 @@ fn substitute_cast_or_grouping(
     let Some(arg0) = function.get_args().first() else {
         return unchanged(expr);
     };
-    let inner = column_substitute_impl(arg0, schema, new_exprs, fail1return, opts);
+    let inner = column_substitute_impl_with(arg0, schema, new_exprs, fail1return, opts, build_err);
     if fail1return && inner.has_fail {
         return SubstituteOutcome {
             substituted: inner.substituted,
@@ -234,11 +318,24 @@ fn substitute_cast_or_grouping(
 
     // Go captures the ORIGINAL flag and restores it onto the rebuilt node,
     // because cast construction recomputes flags from the new argument.
-    let original_flags = function
+    let mut original_flags = function
         .ret_type
         .as_ref()
         .map(tidb_datatype::FieldType::flags);
     let is_cast = is_cast_name(function.func_name.lowercase());
+    // Go (ff28966df44): "A substituted argument can become nullable (for
+    // example after result masking). Do not restore the old non-null
+    // guarantee."
+    if is_cast
+        && !inner
+            .expr
+            .static_type()
+            .is_some_and(|tp| tp.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL))
+    {
+        if let Some(flags) = &mut original_flags {
+            *flags &= !tidb_datatype::FieldTypeFlags::NOT_NULL;
+        }
+    }
 
     let rebuilt = if is_cast {
         // Go deep-copies the new argument's RetType first: cast construction
@@ -295,6 +392,7 @@ fn substitute_function_args(
     new_exprs: &[Expression],
     fail1return: bool,
     opts: &SubstituteOptions<'_>,
+    build_err: BuildErr<'_>,
 ) -> SubstituteOutcome {
     let Expression::ScalarFunction(function) = expr else {
         return unchanged(expr);
@@ -318,7 +416,7 @@ fn substitute_function_args(
     let mut substituted = false;
     let mut has_fail = false;
     for (idx, arg) in function.get_args().iter().enumerate() {
-        let inner = column_substitute_impl(arg, schema, new_exprs, fail1return, opts);
+        let inner = column_substitute_impl_with(arg, schema, new_exprs, fail1return, opts, build_err);
         if fail1return && inner.has_fail {
             return SubstituteOutcome {
                 substituted: inner.substituted,
@@ -813,11 +911,17 @@ mod native_cast_tests {
                 collation_info_of_mut(&mut original)
                     .unwrap()
                     .set_coercibility(Coercibility::EXPLICIT);
-                let flags = original.static_type().unwrap().flags();
-                let replacement = Expression::Constant(Constant::new(
-                    value.clone(),
-                    FieldType::new(FieldTypeCode::LongLong),
-                ));
+                let mut flags = original.static_type().unwrap().flags();
+                // A literal's type is NOT NULL unless it is NULL; Go master
+                // (ff28966df44) drops the cast's NOT NULL for a nullable
+                // substitute.
+                let mut replacement_type = FieldType::new(FieldTypeCode::LongLong);
+                if value.is_null() {
+                    flags &= !FieldTypeFlags::NOT_NULL;
+                } else {
+                    replacement_type.add_flags(FieldTypeFlags::NOT_NULL);
+                }
+                let replacement = Expression::Constant(Constant::new(value.clone(), replacement_type));
                 let outcome = column_substitute_impl(
                     &original,
                     &Schema::new(vec![column]),

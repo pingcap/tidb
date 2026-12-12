@@ -1562,7 +1562,8 @@ mod tests {
     /// resolves indexed child tables, leaving unrelated metadata unloaded.
     #[test]
     fn v2_referred_fk_lookup_does_not_load_unrelated_tables() {
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
+        use tidb_goruntime::sync::Mutex;
         use tidb_infoschema::cluster_catalog::ClusterCatalogError;
         use tidb_infoschema::infoschema_v2::{CachedTable, Data, TableLoader};
         use tidb_model::{GoShared, SchemaState, TableInfo};

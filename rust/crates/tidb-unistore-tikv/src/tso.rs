@@ -25,7 +25,7 @@
 //! (262,144 timestamps inside one frozen millisecond would bleed into the
 //! physical half). Go has no guard, so neither does this.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `physicalShiftBits`: the TSO layout's logical width.
 pub const PHYSICAL_SHIFT_BITS: u32 = 18;

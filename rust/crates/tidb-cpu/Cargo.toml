@@ -20,6 +20,7 @@ failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints", "tidb-cgroup/fa
 intest = ["tidb-mathutil/intest"]
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-cgroup = { path = "../tidb-cgroup" }
 tidb-mathutil = { path = "../tidb-mathutil" }
 crossbeam-channel = "0.5"

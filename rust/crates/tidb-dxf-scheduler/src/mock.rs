@@ -19,7 +19,7 @@
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
 use tidb_dxf::{ManagedNode, Step, Subtask, SubtaskBase, SubtaskState, Task, TaskBase, TaskState};

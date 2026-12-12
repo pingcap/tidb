@@ -1,7 +1,8 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `Domain.crossKSSessMgr`, acquisition and the SYSTEM-only GC loop.
 use super::Domain;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use tidb_domain_crossks::{Manager, SessionManager};
 use tidb_domain_sqlsvrapi::KsRuntimeHandle;
 use tidb_dxf_storage::SessionContext;

@@ -31,6 +31,13 @@ use crate::coprocessor_request::CoprocessorRequestEnvelope;
 /// resolver.
 pub type CopBackoffer = Arc<tokio::sync::Mutex<tikv_client::tikv::Backoffer>>;
 
+/// Asynchronous future returned by [`NativeCopStore::send_prepared_async`] so
+/// Tokio-hosted coprocessor workers await TiKV RPCs directly without calling
+/// `block_in_place` / `exit_runtime`.
+pub type NativeCopSendFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<NativeCopSend, tikv_client::Error>> + Send + 'a>,
+>;
+
 /// What the store's sender answered for one task.
 #[derive(Debug)]
 pub enum NativeCopSend {
@@ -88,6 +95,24 @@ pub trait NativeCopStore: Send + Sync + 'static {
         let mut request = request.to_proto();
         request.context = Some(context.clone());
         self.send(backoffer, request, region, timeout, kv_context, stats)
+    }
+
+    /// Asynchronous counterpart of [`Self::send_prepared`] for callers already
+    /// running inside a Tokio worker. Returning `None` falls back to
+    /// [`Self::send_prepared`].
+    #[allow(clippy::too_many_arguments)]
+    fn send_prepared_async<'a>(
+        &'a self,
+        _backoffer: &CopBackoffer,
+        _request: &CoprocessorRequestEnvelope,
+        _context: &tidb_proto::KvrpcContext,
+        _region: (u64, u64, u64),
+        _timeout: Duration,
+        _kv_context: &tidb_kv::StatementKvContext,
+        _stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
+        _predicted_read_bytes: u64,
+    ) -> Option<NativeCopSendFuture<'a>> {
+        None
     }
 
     /// Go `ResolveLocksWithOpts` for a read, from `handleLockErr`, under the
@@ -327,6 +352,68 @@ impl<PdC: tikv_client::PdClient> NativeCopStore for TikvStore<PdC> {
         let mut request = request.to_proto_for_keyspace(self.store().keyspace())?;
         request.context = Some(context.clone());
         send_coprocessor_request(self, backoffer, request, region, timeout, kv_context, stats, predicted_read_bytes)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_prepared_async<'a>(
+        &'a self,
+        backoffer: &CopBackoffer,
+        request: &CoprocessorRequestEnvelope,
+        context: &tidb_proto::KvrpcContext,
+        region: (u64, u64, u64),
+        timeout: Duration,
+        kv_context: &tidb_kv::StatementKvContext,
+        stats: Option<Arc<tikv_client::RegionRequestRuntimeStats>>,
+        predicted_read_bytes: u64,
+    ) -> Option<NativeCopSendFuture<'a>> {
+        let keyspace = self.store().keyspace();
+        let mut request = match request.to_proto_for_keyspace(keyspace) {
+            Ok(req) => req,
+            Err(err) => return Some(Box::pin(std::future::ready(Err(err)))),
+        };
+        request.context = Some(context.clone());
+        let region_ver = tikv_client::RegionVerId {
+            id: region.0,
+            conf_ver: region.1,
+            ver: region.2,
+        };
+        let backoffer = Arc::clone(backoffer);
+        // Extract the trace context synchronously before boxing and await
+        // `send_req_ctx_with_stats` directly inside the single `Box::pin`,
+        // avoiding a second `Box::pin` + multi-KB Future memcpy and avoiding
+        // cloning `StatementKvContext` on every coprocessor RPC.
+        let trace_context = kv_context.trace_context();
+        match trace_context {
+            Some(trace_ctx) => Some(Box::pin(tikv_client::trace::with_trace_context(
+                trace_ctx,
+                async move {
+                    let result = self
+                        .store()
+                        .send_req_ctx_with_stats(backoffer, request, &region_ver, timeout, stats, predicted_read_bytes)
+                        .await;
+                    match result {
+                        Ok((response, address)) => Ok(NativeCopSend::Response(response, address)),
+                        Err(tikv_client::Error::RegionError(error)) => {
+                            Ok(NativeCopSend::RegionError(format!("{error:?}")))
+                        }
+                        Err(error) => Err(error),
+                    }
+                },
+            ))),
+            None => Some(Box::pin(async move {
+                let result = self
+                    .store()
+                    .send_req_ctx_with_stats(backoffer, request, &region_ver, timeout, stats, predicted_read_bytes)
+                    .await;
+                match result {
+                    Ok((response, address)) => Ok(NativeCopSend::Response(response, address)),
+                    Err(tikv_client::Error::RegionError(error)) => {
+                        Ok(NativeCopSend::RegionError(format!("{error:?}")))
+                    }
+                    Err(error) => Err(error),
+                }
+            })),
+        }
     }
 
     fn resolve_lock(

@@ -21,7 +21,8 @@ use tidb_jemalloc as _;
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use tidb_log::Field;
@@ -894,7 +895,7 @@ impl Region {
 // Go threads the span through every call as `ctx`; this tier keeps the span
 // of the code a thread is running instead. A thread with no span (every
 // statement but a traced one) pays one thread-local read per region.
-thread_local! {
+tidb_goruntime::goroutine_local! {
     static THREAD_SPAN: RefCell<Option<Span>> = const { RefCell::new(None) };
 }
 
@@ -1012,7 +1013,7 @@ pub fn start_thread_region_ex(region_type: &str) -> ThreadRegion {
 // with `tracing.StartRegionEx` and ends them with a deferred `End` in the
 // same function, but here the function's work is split across layers):
 // the open ones, innermost last, each with the span the thread had before.
-thread_local! {
+tidb_goruntime::goroutine_local! {
     static OPEN_THREAD_REGIONS: RefCell<Vec<OpenThreadRegion>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1112,7 +1113,7 @@ mod tests {
     // tests that install a tracer or edit the mask take this lock.
     static GLOBAL_STATE: Mutex<()> = Mutex::new(());
 
-    fn lock_global_state() -> std::sync::MutexGuard<'static, ()> {
+    fn lock_global_state() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
         GLOBAL_STATE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

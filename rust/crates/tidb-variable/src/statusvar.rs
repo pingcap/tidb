@@ -18,7 +18,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::RwLock;
 
 use crate::sysvar::{SCOPE_GLOBAL, SCOPE_SESSION};
 

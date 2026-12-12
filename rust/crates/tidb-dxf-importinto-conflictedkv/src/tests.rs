@@ -12,7 +12,8 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, RwLock};
 
 use tidb_datatype::Datum;
 use tidb_executor_importer::kv_encode::TableKVEncoder;

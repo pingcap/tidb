@@ -11,6 +11,7 @@ description = "Go pkg/ttl/metrics: the TTL worker's phase tracer and metric hand
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 prometheus = { version = "0.14", default-features = false }
 tidb-metrics = { path = "../tidb-metrics" }
 

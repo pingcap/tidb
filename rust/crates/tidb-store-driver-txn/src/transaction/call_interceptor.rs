@@ -26,7 +26,8 @@
 
 use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use futures::future::BoxFuture;

@@ -16,7 +16,8 @@
 //! (the session-backed ones run against a node in `tidb-session`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::Datum;
 use tidb_gocontext::Context;

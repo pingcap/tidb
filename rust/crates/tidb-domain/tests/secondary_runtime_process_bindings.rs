@@ -23,7 +23,8 @@
 use tidb_jemalloc as _;
 
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_domain::global_sysvars::GlobalSysvars;
 

@@ -15,7 +15,8 @@
 //! Go `br/pkg/backup/store.go`: the backup push-down to one store, over a
 //! streaming `Backup` RPC per batch of sub-ranges.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use crossbeam_channel::{select, Sender};

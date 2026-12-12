@@ -1,7 +1,7 @@
 //! Go `pkg/ddl` delivery tests over the embedded store and real SQL sessions.
 
 use super::*;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use tidb_model::{Job, JobState, JobW, SchemaState};
 
 /// Go `TestCreateTables` (`pkg/ddl/table_test.go`): a three-table job

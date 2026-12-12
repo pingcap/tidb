@@ -24,7 +24,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use tidb_ddl_pdjournal::journal::{self, Attempt, Prepared};

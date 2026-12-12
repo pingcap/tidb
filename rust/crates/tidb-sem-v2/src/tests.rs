@@ -25,7 +25,7 @@
 //! comment.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use super::*;
 

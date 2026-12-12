@@ -17,7 +17,8 @@
 
 use crate::support::testkit::*;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `TestAnalyzeOwnerResignNoReRun`: a write conflict on the job row after
 /// the ADD INDEX's analyze finished does not run the analyze again.

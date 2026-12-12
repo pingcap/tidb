@@ -16,7 +16,8 @@
 //! over the domain's system-session pool.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use tidb_datatype::Datum;

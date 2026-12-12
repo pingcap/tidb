@@ -550,7 +550,7 @@ fn ddl_notifier_table_store_delivers_in_order_and_cleans_up() {
     list.close(reader.as_mut());
     pool.put(reader);
 
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let handler: Handler = {
         let seen = Arc::clone(&seen);
         Arc::new(move |_, event| {
@@ -2084,7 +2084,7 @@ fn a_view_over_the_coprocessor_is_created_and_reads_back() {
 fn concurrent_creates_both_succeed_like_gos_ddl_queue() {
     let (stack, _users) = cop_backed_stack();
     let factory = &stack.factory;
-    let barrier = std::sync::Barrier::new(2);
+    let barrier = tidb_goruntime::sync::Barrier::new(2);
     std::thread::scope(|scope| {
         for worker in 0u64..2 {
             let barrier = &barrier;
@@ -5692,7 +5692,7 @@ fn a_storage_sessions_tables_carry_the_nodes_coprocessor_client() {
 fn concurrent_create_tables_go_through_one_submit_loop() {
     let (stack, _users) = cop_backed_stack();
     let factory = &stack.factory;
-    let barrier = std::sync::Barrier::new(8);
+    let barrier = tidb_goruntime::sync::Barrier::new(8);
     std::thread::scope(|scope| {
         for worker in 0u64..8 {
             let barrier = &barrier;
@@ -6697,7 +6697,7 @@ fn ttl_job_manager_runs_scheduled_and_triggered_jobs_like_go() {
 
     // Go `ttl/session.ExecuteSQL`: the job's statements run under
     // `kv.InternalTxnTTL`.
-    let sources: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sources: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sources);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         use tikv_client::proto::kvrpcpb;
@@ -6826,7 +6826,7 @@ fn trigger_ttl_job_reading_scan_index(stack: &UnistoreClusterStack, session: &mu
     // TriggerNewTTLJob does not keep the job's tasks alive until it returns.
     // Hold the finish transaction before commit so this session can still
     // read the persisted scan index before the task rows are removed.
-    let finish_gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)> = Arc::default();
+    let finish_gate: Arc<(tidb_goruntime::sync::Mutex<bool>, tidb_goruntime::sync::Condvar)> = Arc::default();
     let held = Arc::clone(&finish_gate);
     let _finish = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ttl/ttlworker/ttl-finish", move |_| {
         let (allowed, changed) = &*held;
@@ -6835,7 +6835,7 @@ fn trigger_ttl_job_reading_scan_index(stack: &UnistoreClusterStack, session: &mu
             allowed = changed.wait(allowed).unwrap();
         }
     });
-    struct AllowFinish(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    struct AllowFinish(Arc<(tidb_goruntime::sync::Mutex<bool>, tidb_goruntime::sync::Condvar)>);
     impl Drop for AllowFinish {
         fn drop(&mut self) {
             *self.0 .0.lock().unwrap() = true;
@@ -7394,7 +7394,7 @@ fn test_drop_schema_deletes_only_existing_label_rules() {
     // Only the label rules that exist should be deleted from PD, since
     // deleting a rule for every table and partition is slow when there are
     // many of them.
-    let deleted = Arc::new(std::sync::Mutex::new(None::<Vec<String>>));
+    let deleted = Arc::new(tidb_goruntime::sync::Mutex::new(None::<Vec<String>>));
     let observed = Arc::clone(&deleted);
     let _fp = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/dropSchemaDeleteLabelRules",
@@ -7440,7 +7440,7 @@ fn test_drop_schema_with_many_partitions() {
     tidb_ddl_util::emulator_gc_disable();
     let origin_limit = tidb_kv::txn_entry_size_limit();
     tidb_kv::set_txn_entry_size_limit(600 * 1024);
-    let step_error = Arc::new(std::sync::Mutex::new(None::<String>));
+    let step_error = Arc::new(tidb_goruntime::sync::Mutex::new(None::<String>));
     let observed = Arc::clone(&step_error);
     let _fp = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep",

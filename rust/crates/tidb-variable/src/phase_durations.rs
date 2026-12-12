@@ -25,7 +25,8 @@
 //! statement that is never optimized -- a plan-cache hit, a `SET` -- shows
 //! what the previous optimized statement left, exactly as Go's slow log does.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Go `RewritePhaseInfo`.
@@ -87,7 +88,7 @@ struct State {
 pub struct SessionPhaseDurations(Arc<Mutex<State>>);
 
 impl SessionPhaseDurations {
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+    fn state(&self) -> tidb_goruntime::sync::MutexGuard<'_, State> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

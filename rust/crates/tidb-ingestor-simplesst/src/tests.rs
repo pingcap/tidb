@@ -4,7 +4,8 @@
 //! over a local store, then read the files back with `NewMergeKVIter`,
 //! `NewMergePropIter`, `GetReadRangeFromProps` and `GetAllFileNames`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use base64::Engine;
 use serde_json::{json, Value};

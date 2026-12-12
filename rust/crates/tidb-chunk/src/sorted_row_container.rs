@@ -24,7 +24,8 @@ use std::cmp::Ordering;
 use std::ops::Deref;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::AtomicI64;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use tidb_datatype::FieldType;
 use tidb_disk::Tracker as DiskTracker;
@@ -492,7 +493,7 @@ impl ActionOnExceed for SortAndSpillDiskAction {
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::sync::mpsc;
-    use std::sync::Barrier;
+    use tidb_goruntime::sync::Barrier;
     use std::time::{Duration, Instant};
 
     use tidb_datatype::FieldTypeCode;

@@ -18,7 +18,8 @@
 //! [`GLOBAL_STATE`] first.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use super::*;
 use tidb_tracing::Phase;

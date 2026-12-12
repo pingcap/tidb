@@ -839,11 +839,11 @@ struct DynamicSysVars {
 static DYNAMIC_SYS_VARS: std::sync::LazyLock<RwLock<DynamicSysVars>> =
     std::sync::LazyLock::new(RwLock::default);
 
-fn dynamic_sys_vars() -> std::sync::RwLockReadGuard<'static, DynamicSysVars> {
+fn dynamic_sys_vars() -> tidb_goruntime::sync::RwLockReadGuard<'static, DynamicSysVars> {
     DYNAMIC_SYS_VARS.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn dynamic_sys_vars_mut() -> std::sync::RwLockWriteGuard<'static, DynamicSysVars> {
+fn dynamic_sys_vars_mut() -> tidb_goruntime::sync::RwLockWriteGuard<'static, DynamicSysVars> {
     DYNAMIC_SYS_VARS.write().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
@@ -912,7 +912,8 @@ pub fn sys_vars() -> Vec<&'static SysVarDef> {
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::sync::OnceLock;
+use tidb_goruntime::sync::RwLock;
 
 use chrono::{Offset, TimeZone};
 use tidb_mysql::errors::{FormatArg, SqlError};

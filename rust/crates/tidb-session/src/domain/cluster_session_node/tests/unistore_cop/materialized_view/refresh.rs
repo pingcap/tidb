@@ -1788,7 +1788,7 @@ fn test_materialized_view_refresh_complete_out_of_place_cutover_failure() {
         ]);
         assert_eq!(answer(&mut tk, "select a, s, cnt from mv order by a"), rows(&["1 15 2", "2 7 1"]));
         let id = latest_table(&stack, "mv").id;
-        let tk_concurrent = std::sync::Arc::new(std::sync::Mutex::new(super::create::new_mview_test_kit(&stack, 3721)));
+        let tk_concurrent = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(super::create::new_mview_test_kit(&stack, 3721)));
         let _fp = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewOutOfPlaceAfterBuildDataLoad", {
             let tk_concurrent = tk_concurrent.clone();
             move |_| {
@@ -2301,8 +2301,8 @@ fn require_tiflash_session_vars_applied_with_failpoint(
     expected_vars: TiFlashVars,
     expected_spill: TiFlashSpillVars,
 ) {
-    let got_vars = Arc::new(std::sync::Mutex::new(None::<TiFlashVars>));
-    let got_spill = Arc::new(std::sync::Mutex::new(None::<TiFlashSpillVars>));
+    let got_vars = Arc::new(tidb_goruntime::sync::Mutex::new(None::<TiFlashVars>));
+    let got_spill = Arc::new(tidb_goruntime::sync::Mutex::new(None::<TiFlashSpillVars>));
     let _vars = tidb_failpoint::enable_call_for_test(vars_failpoint, {
         let got = got_vars.clone();
         move |arg: &mut dyn std::any::Any| *got.lock().unwrap() = arg.downcast_ref::<TiFlashVars>().copied()
@@ -2318,7 +2318,7 @@ fn require_tiflash_session_vars_applied_with_failpoint(
 
 /// Go `requireImportSessionVarsAppliedWithFailpoint`.
 fn require_import_session_vars_applied_with_failpoint(failpoint: &str, run: impl FnOnce(), expected: (i64, &str)) {
-    let got = Arc::new(std::sync::Mutex::new(None::<(i64, String)>));
+    let got = Arc::new(tidb_goruntime::sync::Mutex::new(None::<(i64, String)>));
     let _import = tidb_failpoint::enable_call_for_test(failpoint, {
         let got = got.clone();
         move |arg: &mut dyn std::any::Any| *got.lock().unwrap() = arg.downcast_ref::<(i64, String)>().cloned()
@@ -2328,8 +2328,8 @@ fn require_import_session_vars_applied_with_failpoint(failpoint: &str, run: impl
 }
 
 /// Captures a two-value InjectCall's last arguments.
-fn capture_call<T: Clone + Send + 'static>(failpoint: &str) -> (Arc<std::sync::Mutex<Option<T>>>, tidb_failpoint::Guard) {
-    let got = Arc::new(std::sync::Mutex::new(None::<T>));
+fn capture_call<T: Clone + Send + 'static>(failpoint: &str) -> (Arc<tidb_goruntime::sync::Mutex<Option<T>>>, tidb_failpoint::Guard) {
+    let got = Arc::new(tidb_goruntime::sync::Mutex::new(None::<T>));
     let guard = tidb_failpoint::enable_call_for_test(failpoint, {
         let got = got.clone();
         move |arg: &mut dyn std::any::Any| *got.lock().unwrap() = arg.downcast_ref::<T>().cloned()
@@ -2586,8 +2586,8 @@ fn test_materialized_view_refresh_complete_uses_definition_session_semantics() {
     let info = latest_table(&stack, "mv").materialized_view.as_ref().unwrap().read().clone();
     let expected_sql_mode = tidb_ddl::cluster_ddl::materialized_view::format_sql_mode(info.definition_sql_mode);
     let expected_time_zone = tidb_ddl::cluster_ddl::materialized_view::definition_time_zone_value(&info.definition_time_zone);
-    let worker = Arc::new(std::sync::Mutex::new(super::create::new_mview_test_kit(&stack, 3801)));
-    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let worker = Arc::new(tidb_goruntime::sync::Mutex::new(super::create::new_mview_test_kit(&stack, 3801)));
+    let seen = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::<String>::new()));
     let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInitSession", {
         let (worker, seen) = (worker.clone(), seen.clone());
         move |session: &mut dyn std::any::Any| {

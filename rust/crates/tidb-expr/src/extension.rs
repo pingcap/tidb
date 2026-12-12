@@ -17,7 +17,8 @@
 //! [`FunctionDef`] registers, and the signature it builds.
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, RwLock};
+use std::sync::LazyLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_chunk::row::Row;
 use tidb_datatype::{Datum, EvalType};

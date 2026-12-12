@@ -35,7 +35,8 @@
 use std::fs;
 use std::io::{self, BufReader, IoSlice, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -357,14 +358,14 @@ impl rustls::server::ResolvesServerCert for PemResolver {
 /// One process configuration, shared by SQL reload and each new connection.
 pub(crate) struct MysqlTlsManager {
     config: crate::NodeConfig,
-    current: std::sync::RwLock<Option<MysqlServerTls>>,
+    current: tidb_goruntime::sync::RwLock<Option<MysqlServerTls>>,
 }
 
 impl MysqlTlsManager {
     pub(crate) fn new(config: &crate::NodeConfig) -> Result<Arc<Self>, MysqlTlsError> {
         Ok(Arc::new(Self {
             config: config.clone(),
-            current: std::sync::RwLock::new(resolve_server_tls(config)?),
+            current: tidb_goruntime::sync::RwLock::new(resolve_server_tls(config)?),
         }))
     }
 
@@ -736,28 +737,7 @@ impl ClientStream {
     /// of the stream. The stream is held only while it processes what the
     /// socket already holds, so writes never queue behind a waiting reader.
     pub(crate) fn read_nonblocking(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.inner.lock().expect("client stream lock").read_nonblocking(buffer)
-    }
-
-    /// [`Self::read_nonblocking`] for the liveness probe, which must never
-    /// wait: `None` when another handle holds the stream -- a writer blocked
-    /// on a client that stopped reading holds it until the client reads or
-    /// the write times out. Go's `IsAlive` reads the socket beside a writer
-    /// (`net.Conn` reads and writes do not share a lock); here the stream
-    /// is shared for TLS, so a busy stream is "alive, not checked", as a
-    /// busy decoder already is.
-    pub(crate) fn try_read_nonblocking(&self, buffer: &mut [u8]) -> Option<io::Result<usize>> {
-        match self.inner.try_lock() {
-            Ok(mut inner) => Some(inner.read_nonblocking(buffer)),
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner().read_nonblocking(buffer)),
-            Err(std::sync::TryLockError::WouldBlock) => None,
-        }
-    }
-}
-
-impl ClientStreamInner {
-    fn read_nonblocking(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        match self {
+        match &mut *self.inner.lock().expect("client stream lock") {
             ClientStreamInner::Plain(socket) => socket.recv_nonblocking(buffer),
             ClientStreamInner::Tls(stream, _) => {
                 let stream = stream.as_mut();

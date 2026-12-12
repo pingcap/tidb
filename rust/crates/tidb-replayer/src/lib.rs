@@ -22,7 +22,8 @@ pub mod zip;
 
 use std::io;
 use std::path::Path;
-use std::sync::{Once, RwLock};
+use std::sync::Once;
+use tidb_goruntime::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE;

@@ -106,6 +106,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         };
         let node = tidb_resolve::NodeW::new(query.clone());
         let logical = self.build_query_node(&node, false)?;
+        // Go `buildSelectPlanOfInsert`: RESTRICT ON (INSERT_INTO_SELECT).
+        self.check_masking_policy_restrict_on_select_plan(
+            &logical,
+            tidb_ast::MaskingPolicyRestrictOps::OP_INSERT_INTO_SELECT,
+        )?;
         self.check_insert_select(
             target,
             actual_col_len.unwrap_or_else(|| logical.schema().map_or(0, Schema::len)),

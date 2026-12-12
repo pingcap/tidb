@@ -17,7 +17,7 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_config::config_tree::config::{get_global_config, store_global_config};
 use tidb_config::config_tree::ErrorMessageExtension;

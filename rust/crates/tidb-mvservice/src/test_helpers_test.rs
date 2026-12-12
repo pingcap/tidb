@@ -16,7 +16,8 @@
 //! helpers. The package clock is process-wide, so every test that reads it
 //! holds [`serial`] (Go's tests run one package at a time per process).
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;

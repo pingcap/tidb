@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 use crate::{GetOptions, Getter, Key};
 

@@ -15,6 +15,7 @@ test = false
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-dxf = { path = "../tidb-dxf" }
 tidb-dxf-execute = { path = "../tidb-dxf-execute" }
 tidb-dxf-scheduler = { path = "../tidb-dxf-scheduler" }

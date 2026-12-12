@@ -12,7 +12,8 @@
 //! [`IoRuntime::block_on`] (and [`wait`] under it) is the one way a
 //! synchronous caller waits: it parks, and the reply wakes it (client-go's
 //! `sendBatchRequest` in internal/client/client_batch.go waits on its entry's
-//! channel the same way).
+//! channel the same way). A caller on a goroutine suspends instead of parking
+//! its worker thread ([`crate::BlockingBridge`]).
 
 use std::future::Future;
 use std::pin::{pin, Pin};
@@ -161,6 +162,11 @@ where
     F: Future + Send,
     F::Output: Send,
 {
+    // On a goroutine `wait` suspends; handing a worker back is for threads.
+    let future = match bridged(io, future) {
+        Ok(output) => return output,
+        Err(future) => future,
+    };
     match Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| wait(io, future))
@@ -173,6 +179,18 @@ where
         }),
         Err(_) => wait(io, future),
     }
+}
+
+/// Waits through the embedder's bridge ([`crate::BlockingBridge`]) when the
+/// caller is one of its user-space threads (a goroutine): parking the OS
+/// thread would stop every other goroutine on it, and one of them may hold
+/// what `future` waits for. A current-thread runtime is left to the caller,
+/// which has to drive it.
+fn bridged<F: Future>(handle: &Handle, future: F) -> Result<F::Output, F> {
+    if handle.runtime_flavor() == RuntimeFlavor::CurrentThread {
+        return Err(future);
+    }
+    crate::transaction::block_on_bridge(handle, future)
 }
 
 /// Polls `future` on the calling thread until it is ready, parking between
@@ -197,6 +215,10 @@ pub fn wait<F: Future>(handle: &Handle, future: F) -> F::Output {
             .expect("a current-thread runtime for a wait")
             .block_on(future);
     }
+    let future = match bridged(handle, future) {
+        Ok(output) => return output,
+        Err(future) => future,
+    };
     let _current = handle.enter();
     // One waker per thread, reused; a wait nested in a poll gets its own, so
     // neither consumes the other's wake-up.

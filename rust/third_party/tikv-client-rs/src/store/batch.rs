@@ -9,7 +9,7 @@ use arc_swap::ArcSwapOption;
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{OnceLock, Arc, Mutex};
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -311,12 +311,20 @@ impl BatchCollectionPolicy {
 
 /// Cancellation token for a command which has not yet been selected into a
 /// concrete `BatchCommandsRequest`.
-#[derive(Clone, Debug)]
-pub(crate) struct BatchCommandCancellation(Arc<AtomicBool>);
+#[derive(Clone)]
+pub(crate) struct BatchCommandCancellation(Arc<BatchRequestTelemetry>);
+
+impl std::fmt::Debug for BatchCommandCancellation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("BatchCommandCancellation")
+            .field(&self.0.is_cancelled())
+            .finish()
+    }
+}
 
 impl BatchCommandCancellation {
     pub(crate) fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.0.cancel();
     }
 }
 
@@ -481,7 +489,22 @@ struct BatchRequestSendState {
     first_response_after_start_ns: AtomicU64,
 }
 
+impl BatchRequestSendState {
+    fn mark_sent(&self, now: Instant) {
+        let elapsed = u64::try_from(now.duration_since(self.send_started_at).as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let _ = self.sent_after_start_ns.compare_exchange(
+            0,
+            elapsed,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
 struct BatchRequestPublishedState {
+    send_state: Arc<BatchRequestSendState>,
     request_id: u64,
     forwarded_host: String,
     progress: Arc<BatchStreamProgress>,
@@ -494,9 +517,9 @@ pub(crate) struct BatchRequestTelemetry {
     stage_metrics: Arc<BatchRequestStageMetrics>,
     arrived_at: Instant,
     selected_after_arrival_ns: AtomicU64,
-    send_state: Mutex<Option<Arc<BatchRequestSendState>>>,
-    published_state: Mutex<Option<BatchRequestPublishedState>>,
+    published: OnceLock<BatchRequestPublishedState>,
     received_after_arrival_ns: AtomicU64,
+    cancelled: AtomicBool,
     terminal: AtomicBool,
     /// Client span scope of the submitting task, client-go's `entry.ctx`.
     client_spans: Option<crate::trace::ClientSpanContext>,
@@ -520,12 +543,20 @@ impl BatchRequestTelemetry {
             stage_metrics,
             arrived_at,
             selected_after_arrival_ns: AtomicU64::new(0),
-            send_state: Mutex::new(None),
-            published_state: Mutex::new(None),
+            published: OnceLock::new(),
             received_after_arrival_ns: AtomicU64::new(0),
+            cancelled: AtomicBool::new(false),
             terminal: AtomicBool::new(false),
             client_spans: None,
         }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
     }
 
     pub(crate) fn client_spans(&self) -> Option<&crate::trace::ClientSpanContext> {
@@ -550,13 +581,13 @@ impl BatchRequestTelemetry {
 
     fn mark_send_started(
         &self,
-        state: Arc<BatchRequestSendState>,
+        send_state: Arc<BatchRequestSendState>,
         request_id: u64,
         forwarded_host: String,
         progress: Arc<BatchStreamProgress>,
     ) {
-        *self.send_state.lock().unwrap() = Some(state);
-        *self.published_state.lock().unwrap() = Some(BatchRequestPublishedState {
+        let _ = self.published.set(BatchRequestPublishedState {
+            send_state,
             request_id,
             forwarded_host,
             progress,
@@ -579,16 +610,8 @@ impl BatchRequestTelemetry {
     }
 
     pub(crate) fn mark_sent(&self, now: Instant) {
-        if let Some(state) = self.send_state.lock().unwrap().as_ref() {
-            let elapsed = u64::try_from(now.duration_since(state.send_started_at).as_nanos())
-                .unwrap_or(u64::MAX)
-                .max(1);
-            let _ = state.sent_after_start_ns.compare_exchange(
-                0,
-                elapsed,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
+        if let Some(published) = self.published.get() {
+            published.send_state.mark_sent(now);
         }
     }
 
@@ -596,7 +619,8 @@ impl BatchRequestTelemetry {
         self.received_after_arrival_ns
             .compare_exchange(0, self.elapsed_ns(now), Ordering::AcqRel, Ordering::Acquire)
             .ok();
-        if let Some(state) = self.send_state.lock().unwrap().as_ref() {
+        if let Some(published) = self.published.get() {
+            let state = &published.send_state;
             let elapsed = u64::try_from(now.duration_since(state.send_started_at).as_nanos())
                 .unwrap_or(u64::MAX)
                 .max(1);
@@ -645,11 +669,10 @@ impl BatchRequestTelemetry {
 
         let received_ns = self.received_after_arrival_ns.load(Ordering::Acquire);
         let (batch_size, mut sent_ns, first_response_ns) = self
-            .send_state
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|state| {
+            .published
+            .get()
+            .map(|published| {
+                let state = &published.send_state;
                 let start_ns = u64::try_from(
                     state
                         .send_started_at
@@ -658,23 +681,15 @@ impl BatchRequestTelemetry {
                 )
                 .unwrap_or(u64::MAX)
                 .max(1);
+                let sent = state.sent_after_start_ns.load(Ordering::Acquire);
+                let first = state.first_response_after_start_ns.load(Ordering::Acquire);
                 (
                     state.batch_size,
-                    (state.sent_after_start_ns.load(Ordering::Acquire) != 0)
-                        .then(|| {
-                            state
-                                .sent_after_start_ns
-                                .load(Ordering::Acquire)
-                                .saturating_add(start_ns)
-                        })
+                    (sent != 0)
+                        .then(|| sent.saturating_add(start_ns))
                         .unwrap_or(0),
-                    (state.first_response_after_start_ns.load(Ordering::Acquire) != 0)
-                        .then(|| {
-                            state
-                                .first_response_after_start_ns
-                                .load(Ordering::Acquire)
-                                .saturating_add(start_ns)
-                        })
+                    (first != 0)
+                        .then(|| first.saturating_add(start_ns))
                         .unwrap_or(0),
                 )
             })
@@ -774,12 +789,10 @@ impl BatchRequestTelemetry {
             return;
         }
         let received_ns = self.received_after_arrival_ns.load(Ordering::Acquire);
-        let (batch_size, mut sent_ns, first_response_ns) = self
-            .send_state
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|state| {
+        let published = self.published.get();
+        let (batch_size, mut sent_ns, first_response_ns) = published
+            .map(|published| {
+                let state = &published.send_state;
                 let start_ns = u64::try_from(
                     state
                         .send_started_at
@@ -813,8 +826,7 @@ impl BatchRequestTelemetry {
                 sent_ns = boundary_ns.saturating_sub(1).max(1);
             }
         }
-        let published = self.published_state.lock().unwrap();
-        let received_by_tikv = published.as_ref().is_some_and(|published| {
+        let received_by_tikv = published.is_some_and(|published| {
             published.request_id != 0
                 && published.request_id <= published.progress.max_response_id()
         });
@@ -869,7 +881,6 @@ impl BatchRequestTelemetry {
             );
         }
         if let Some(published) = published
-            .as_ref()
             .filter(|published| !published.forwarded_host.is_empty())
         {
             let _ = write!(out, ", fwd:{}", published.forwarded_host);
@@ -878,6 +889,10 @@ impl BatchRequestTelemetry {
     }
 
     pub(crate) fn complete(&self, error: Option<&Error>) {
+        self.complete_at(error, Instant::now());
+    }
+
+    pub(crate) fn complete_at(&self, error: Option<&Error>, now: Instant) {
         if self
             .terminal
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -886,7 +901,7 @@ impl BatchRequestTelemetry {
             return;
         }
         let outcome = BatchRequestOutcome::from_error(error);
-        self.for_each_observation(outcome, Instant::now(), |observation| {
+        self.for_each_observation(outcome, now, |observation| {
             self.stage_metrics.observe(&observation);
         });
     }
@@ -915,7 +930,6 @@ pub(crate) struct BatchCommandEntry {
     request: Option<BatchCommandRequest>,
     priority: u64,
     forwarded_host: String,
-    cancellation: Arc<AtomicBool>,
     response_sender: oneshot::Sender<Result<BatchResponsePayload>>,
     arrived_at: Instant,
     telemetry: Arc<BatchRequestTelemetry>,
@@ -1086,7 +1100,7 @@ impl PriorityItem for Box<BatchCommandEntry> {
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancellation.load(Ordering::Acquire)
+        self.telemetry.is_cancelled()
     }
 }
 
@@ -1124,39 +1138,29 @@ impl BatchCommandGroup {
         target: &str,
         connection_index: usize,
     ) -> Result<()> {
-        let metrics = Arc::new(BatchStreamMetrics::new(
-            target,
+        let stream_labels = Arc::new(BatchStreamMetricLabels::new(
+            target.to_owned(),
             connection_index,
             !self.forwarded_host.is_empty(),
         ));
-        self.publish_with_progress(
-            pending,
-            outbound,
-            target,
-            connection_index,
-            Arc::new(BatchStreamProgress::default()),
-            &metrics,
-        )
-        .await
+        self.publish_with_labels(pending, outbound, target, &stream_labels)
+            .await
     }
 
-    /// Publishes the group on the stream whose observers and counters are
-    /// `metrics`.
-    async fn publish_with_progress(
+    /// Publishes the group on the stream identified by `stream_labels`.
+    async fn publish_with_labels(
         mut self,
         pending: &BatchPendingResponses,
         outbound: &mpsc::Sender<tikvpb::BatchCommandsRequest>,
         target: &str,
-        connection_index: usize,
-        progress: Arc<BatchStreamProgress>,
-        metrics: &Arc<BatchStreamMetrics>,
+        stream_labels: &Arc<BatchStreamMetricLabels>,
     ) -> Result<()> {
         assert_eq!(
             self.request.request_ids.len(),
             self.entries.len(),
             "BatchCommands group IDs and entries must stay aligned"
         );
-        let ids = self.request.request_ids.clone();
+        let connection_index = stream_labels.connection_index;
         let send_started_at = Instant::now();
         let batch_size = self.entries.len();
         let send_state = Arc::new(BatchRequestSendState {
@@ -1165,48 +1169,60 @@ impl BatchCommandGroup {
             sent_after_start_ns: AtomicU64::new(0),
             first_response_after_start_ns: AtomicU64::new(0),
         });
-        for (id, entry) in ids.iter().zip(self.entries) {
-            entry.telemetry.mark_send_started(
-                send_state.clone(),
-                *id,
-                self.forwarded_host.clone(),
-                progress.clone(),
-            );
-            pending.register_sender_with_telemetry(
-                *id,
-                self.forwarded_host.clone(),
-                entry.response_sender,
-                entry.telemetry,
-                Some(BatchStreamMetricLabels {
-                    connection_index,
-                    progress: progress.clone(),
-                    metrics: Arc::clone(metrics),
+        let forwarded_host = &self.forwarded_host;
+        if !pending.register_batch_for_connection(
+            connection_index,
+            forwarded_host,
+            stream_labels,
+            self.request
+                .request_ids
+                .iter()
+                .copied()
+                .zip(self.entries)
+                .map(|(id, entry)| {
+                    entry.telemetry.mark_send_started(
+                        Arc::clone(&send_state),
+                        id,
+                        forwarded_host.clone(),
+                        Arc::clone(&stream_labels.progress),
+                    );
+                    (id, entry.response_sender, entry.telemetry)
                 }),
-            );
+        ) {
+            return Err(Error::StringError("batch client closed".to_owned()));
         }
-        metrics.increment(BatchStreamRequestCounter::Tracked, ids.len());
+        stream_labels
+            .metrics
+            .increment(BatchStreamRequestCounter::Tracked, batch_size);
         self.request.client_send_time_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| {
                 u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
             });
-        let forwarded_host = self.forwarded_host.clone();
-        outbound.send(self.request).await.map_err(|_| {
+        let send_result = match outbound.try_send(self.request) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(request)) => {
+                outbound.send(request).await.map_err(|err| err.0)
+            }
+            Err(mpsc::error::TrySendError::Closed(request)) => Err(request),
+        };
+        if let Err(failed_request) = send_result {
+            let failed_ids = failed_request.request_ids;
             let error =
                 Error::StringError("BatchCommands stream request channel closed".to_owned());
             log::info!(
                 target = target,
-                forwardedHost = forwarded_host.as_str(),
-                requestIDs:serde = ids,
+                forwardedHost = self.forwarded_host.as_str(),
+                requestIDs:serde = failed_ids,
                 error:% = error;
                 "sending batch commands meets error"
             );
-            pending.fail_ids(&ids, || {
+            pending.fail_ids_for_connection(connection_index, &failed_ids, || {
                 Error::StringError("BatchCommands stream request channel closed".to_owned())
             });
-            error
-        })?;
-        pending.mark_sent(&ids, Instant::now());
+            return Err(error);
+        }
+        send_state.mark_sent(Instant::now());
         Ok(())
     }
 
@@ -1477,23 +1493,19 @@ fn receive_batch_response_logged(
         transport_layer_load: response.transport_layer_load,
         ..Default::default()
     };
-    for id in response.request_ids {
-        let Some(response) = responses.next() else {
-            return Err(BatchReceiveError {
-                error: Error::InternalError {
-                    message: format!(
-                        "BatchCommands response has {request_id_count} request IDs but only {response_count} responses"
-                    ),
-                },
-                summary,
-            });
-        };
+    let pair_count = request_id_count.min(response_count);
+    let response_received_at = Instant::now();
+    let deliver_one = |id: u64,
+                       entry: Option<super::command::BatchPendingResponse>,
+                       resp: tikvpb::batch_commands_response::Response,
+                       summary: &mut BatchReceiveSummary,
+                       log_context: &mut BatchRecvLog<'_>| {
         summary.highest_request_id = Some(summary.highest_request_id.map_or(id, |max| max.max(id)));
-        let cmd_type = BatchCommandResponse::go_cmd_type(response.cmd.as_ref());
-        let response_received_at = Instant::now();
-        let disposition = pending.complete_result_observed(
-            id,
-            BatchCommandResponse::from_proto(response),
+        let cmd_type = BatchCommandResponse::go_cmd_type(resp.cmd.as_ref());
+        let disposition = BatchPendingResponses::deliver_entry(
+            entry,
+            BatchCommandResponse::from_proto(resp),
+            response_received_at,
             |telemetry| {
                 if let Some(context) = telemetry.client_spans() {
                     context.log(format!(
@@ -1545,6 +1557,36 @@ fn receive_batch_response_logged(
                 summary.outdated += 1
             }
         }
+    };
+
+    if pair_count == 1 {
+        let id = response.request_ids[0];
+        let entry = pending.take_for_connection(log_context.connection_index, id);
+        let resp = responses.next().expect("pair_count == 1 implies a response");
+        deliver_one(id, entry, resp, &mut summary, log_context);
+    } else if pair_count > 1 {
+        let taken = pending.take_batch_for_connection(
+            log_context.connection_index,
+            &response.request_ids[..pair_count],
+        );
+        for ((&id, entry), resp) in response.request_ids[..pair_count]
+            .iter()
+            .zip(taken)
+            .zip(responses)
+        {
+            deliver_one(id, entry, resp, &mut summary, log_context);
+        }
+    }
+
+    if request_id_count > response_count {
+        return Err(BatchReceiveError {
+            error: Error::InternalError {
+                message: format!(
+                    "BatchCommands response has {request_id_count} request IDs but only {response_count} responses"
+                ),
+            },
+            summary,
+        });
     }
     Ok(summary)
 }
@@ -1744,11 +1786,9 @@ where
 pub(crate) struct BatchCommandsStream {
     forwarded_host: String,
     target: String,
-    connection_index: usize,
-    progress: Arc<BatchStreamProgress>,
-    /// client-go `batchCommandsClientMetrics`: the stream's request counters,
-    /// shared by every request it publishes.
-    metrics: Arc<BatchStreamMetrics>,
+    /// Shared stream identity (`connection_index`, `progress`, and request
+    /// counters) cloned as one `Arc` per published entry.
+    stream_labels: Arc<BatchStreamMetricLabels>,
     pending: Arc<BatchPendingResponses>,
     state: Arc<AsyncMutex<BatchStreamState>>,
     outbound_ready: Arc<AtomicBool>,
@@ -1827,17 +1867,19 @@ impl BatchCommandsStream {
             event_listener,
             responses,
         ));
-        let metrics = Arc::new(BatchStreamMetrics::new(
-            &target,
+        let stream_labels = Arc::new(BatchStreamMetricLabels {
             connection_index,
-            !forwarded_host.is_empty(),
-        ));
+            progress,
+            metrics: Arc::new(BatchStreamMetrics::new(
+                &target,
+                connection_index,
+                !forwarded_host.is_empty(),
+            )),
+        });
         Ok(Self {
             forwarded_host,
             target,
-            connection_index,
-            progress,
-            metrics,
+            stream_labels,
             pending,
             state,
             outbound_ready,
@@ -1959,7 +2001,7 @@ impl BatchCommandsStream {
                 continue;
             }
 
-            pending.fail_for_host(&forwarded_host, || duplicate_batch_failure(&failure));
+            pending.fail_for_host_on_connection(connection_index, &forwarded_host, || duplicate_batch_failure(&failure));
             let mut backoffer = RetryBackoffer::new(cancellation.child(), i32::MAX as u64);
             loop {
                 if cancellation.is_cancelled() {
@@ -2018,19 +2060,25 @@ impl BatchCommandsStream {
             "BatchCommands group must use its matching forwarding stream"
         );
         loop {
-            let state = self.state.lock().await;
+            let state = match self.state.try_lock() {
+                Ok(guard) => guard,
+                Err(_) => self.state.lock().await,
+            };
+            if self.cancellation.is_cancelled() {
+                drop(state);
+                group.fail(|| Error::StringError("batch client closed".to_owned()));
+                return Err(Error::StringError("batch client closed".to_owned()));
+            }
             if let Some(outbound) = state.outbound.as_ref() {
                 // Holding the state lock across `send` prevents a receive
                 // failure from retiring the old generation between request-ID
                 // publication and the outbound handoff.
                 return group
-                    .publish_with_progress(
+                    .publish_with_labels(
                         &self.pending,
                         outbound,
                         &self.target,
-                        self.connection_index,
-                        self.progress.clone(),
-                        &self.metrics,
+                        &self.stream_labels,
                     )
                     .await;
             }
@@ -2043,6 +2091,7 @@ impl BatchCommandsStream {
             tokio::select! {
                 _ = self.ready.notified() => {}
                 _ = self.cancellation.cancelled() => {
+                    group.fail(|| Error::StringError("batch client closed".to_owned()));
                     return Err(Error::StringError("batch client closed".to_owned()));
                 }
             }
@@ -2236,14 +2285,7 @@ impl BatchCommandsDispatcher {
                         if let Some(extra) = collector.last_extra_fetched {
                             metrics.observe_more_requests(extra);
                         }
-                        let entries = collected.entries.take(collected.len());
-                        {
-                            let mut builder = dispatcher.builder.lock().unwrap();
-                            for entry in entries {
-                                builder.entries.push(entry);
-                            }
-                        }
-                        let _ = dispatcher.flush().await;
+                        let _ = dispatcher.flush_collected(&mut collected.entries).await;
                         let now = Instant::now();
                         metrics.observe_send_loop_send(
                             now.saturating_duration_since(send_loop_started),
@@ -2298,7 +2340,7 @@ impl BatchCommandsDispatcher {
             .collect();
         Self {
             client,
-            pending: Arc::new(BatchPendingResponses::new()),
+            pending: Arc::new(BatchPendingResponses::with_connections(conn_count)),
             builder: Mutex::new(BatchCommandsBuilder::new()),
             streams: AsyncMutex::new(HashMap::new()),
             direct_streams,
@@ -2351,8 +2393,32 @@ impl BatchCommandsDispatcher {
         if self.cancellation.is_cancelled() {
             return Err(Error::StringError("batch client closed".to_owned()));
         }
-
         let has_high_priority_task = self.builder.lock().unwrap().has_high_priority_task();
+        self.flush_with_high_priority(has_high_priority_task).await
+    }
+
+    async fn flush_collected(
+        &self,
+        collected: &mut PriorityQueue<Box<BatchCommandEntry>>,
+    ) -> Result<usize> {
+        if self.cancellation.is_cancelled() {
+            return Err(Error::StringError("batch client closed".to_owned()));
+        }
+        let has_high_priority_task = {
+            let mut builder = self.builder.lock().unwrap();
+            if builder.entries.is_empty() {
+                std::mem::swap(&mut builder.entries, collected);
+            } else {
+                for entry in collected.take(collected.len()) {
+                    builder.entries.push(entry);
+                }
+            }
+            builder.has_high_priority_task()
+        };
+        self.flush_with_high_priority(has_high_priority_task).await
+    }
+
+    async fn flush_with_high_priority(&self, has_high_priority_task: bool) -> Result<usize> {
         let Some((connection_index, normal_limit, _send_guard)) = self
             .select_connection_for_send(has_high_priority_task)
             .await
@@ -2682,7 +2748,6 @@ impl BatchCommandsBuilder {
         forwarded_host: impl Into<String>,
         stage_metrics: Arc<BatchRequestStageMetrics>,
     ) -> (Box<BatchCommandEntry>, BatchCommandSubmission) {
-        let cancellation = Arc::new(AtomicBool::new(false));
         let (response_sender, response) = oneshot::channel();
         let arrived_at = Instant::now();
         let mut telemetry = BatchRequestTelemetry::with_stage_metrics(stage_metrics, arrived_at);
@@ -2692,15 +2757,14 @@ impl BatchCommandsBuilder {
             request: Some(request),
             priority,
             forwarded_host: forwarded_host.into(),
-            cancellation: cancellation.clone(),
             response_sender,
             arrived_at,
-            telemetry: telemetry.clone(),
+            telemetry: Arc::clone(&telemetry),
         });
         let submission = BatchCommandSubmission {
-            cancellation: BatchCommandCancellation(cancellation),
+            cancellation: BatchCommandCancellation(Arc::clone(&telemetry)),
             response,
-            telemetry: telemetry.clone(),
+            telemetry,
         };
         (entry, submission)
     }
@@ -2720,18 +2784,25 @@ impl BatchCommandsBuilder {
         HashMap<String, BatchCommandGroup>,
     ) {
         let mut normal_count = 0;
+        let estimated = self.entries.len().min(limit.max(1));
         let mut direct = BatchCommandGroup {
             forwarded_host: String::new(),
-            request: tikvpb::BatchCommandsRequest::default(),
-            entries: Vec::new(),
+            request: tikvpb::BatchCommandsRequest {
+                requests: Vec::with_capacity(estimated),
+                request_ids: Vec::with_capacity(estimated),
+                client_send_time_ns: 0,
+            },
+            entries: Vec::with_capacity(estimated),
         };
         let mut forwarded = HashMap::new();
+        let selected_at = (!self.entries.is_empty()).then(Instant::now);
 
         while (normal_count < limit && !self.entries.is_empty()) || self.has_high_priority_task() {
             // `batchCommandsBuilder` asks its priority queue to take one item
             // when the configured limit is zero. That path is reachable only
             // for high-priority work because of the loop condition above.
             let take = limit.max(1);
+            let now = selected_at.unwrap_or_else(Instant::now);
             for mut entry in self.entries.take(take) {
                 if entry.is_cancelled() {
                     entry.fail(|| {
@@ -2746,15 +2817,14 @@ impl BatchCommandsBuilder {
                 }
 
                 let id = self.id_allocator.next();
-                entry.telemetry.mark_selected(Instant::now());
-                let host = entry.forwarded_host.clone();
-                let group = if host.is_empty() {
+                entry.telemetry.mark_selected(now);
+                let group = if entry.forwarded_host.is_empty() {
                     &mut direct
                 } else {
                     forwarded
-                        .entry(host.clone())
+                        .entry(entry.forwarded_host.clone())
                         .or_insert_with(|| BatchCommandGroup {
-                            forwarded_host: host,
+                            forwarded_host: entry.forwarded_host.clone(),
                             request: tikvpb::BatchCommandsRequest::default(),
                             entries: Vec::new(),
                         })
@@ -4599,9 +4669,11 @@ mod tests {
         let stream = BatchCommandsStream {
             forwarded_host: String::new(),
             target: "fast-fail".to_owned(),
-            connection_index: 0,
-            progress: Arc::new(BatchStreamProgress::default()),
-            metrics: Arc::new(BatchStreamMetrics::new("fast-fail", 0, false)),
+            stream_labels: Arc::new(BatchStreamMetricLabels::new(
+                "fast-fail".to_owned(),
+                0,
+                false,
+            )),
             pending,
             state: Arc::new(AsyncMutex::new(BatchStreamState { outbound: None })),
             outbound_ready: Arc::new(AtomicBool::new(false)),
@@ -4861,4 +4933,27 @@ mod tests {
             .expect("test server task completes")
             .expect("test server stops cleanly");
     }
+    #[tokio::test]
+    async fn register_batch_after_fail_all_rejects_and_fails_entries() {
+        let pending = BatchPendingResponses::with_connections(2);
+        let (tx, rx) = oneshot::channel();
+        let telemetry = Arc::new(BatchRequestTelemetry::new(0, Instant::now()));
+        let labels = Arc::new(BatchStreamMetricLabels::new("127.0.0.1:20160".to_owned(), 0, false));
+
+        assert_eq!(
+            pending.fail_all(|| Error::StringError("batch client closed".to_owned())),
+            0
+        );
+        let registered = pending.register_batch_for_connection(
+            0,
+            "",
+            &labels,
+            std::iter::once((1, tx, telemetry)),
+        );
+        assert!(!registered);
+        assert_eq!(pending.len(), 0);
+        let err = rx.await.expect("sender must deliver error").unwrap_err();
+        assert!(err.to_string().contains("batch client closed"), "got {err}");
+    }
+
 }

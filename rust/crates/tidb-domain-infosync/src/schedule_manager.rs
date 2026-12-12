@@ -16,7 +16,8 @@
 //! which FLASHBACK CLUSTER closes and restores.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::PoisonError;
+use tidb_goruntime::sync::Mutex;
 
 use tikv_client::pd_http;
 

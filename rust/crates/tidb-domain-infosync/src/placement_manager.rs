@@ -29,7 +29,8 @@
 //! wrote for a keyspace cover keyspace-less ranges and are not read back.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::PoisonError;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_placement::pd::PeerRoleType;
 use tidb_placement::Bundle;

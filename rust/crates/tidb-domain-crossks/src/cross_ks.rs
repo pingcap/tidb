@@ -1,6 +1,7 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Once};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tidb_domain_sqlsvrapi::{KsRuntimeHandle, Runtime};

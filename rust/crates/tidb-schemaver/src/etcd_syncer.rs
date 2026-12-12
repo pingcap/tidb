@@ -50,7 +50,8 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_ddl_logutil::ddl_logger;
@@ -364,7 +365,7 @@ impl NodeVersions {
         self.lock().once_match_fn.is_some()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, NodeVersionsInner> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, NodeVersionsInner> {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1248,7 +1249,8 @@ mod tests {
         AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
     };
     use std::sync::mpsc;
-    use std::sync::{Arc, Condvar, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::{Condvar, Mutex};
     use std::time::Duration;
 
     use tidb_domain_serverinfo::serverinfo::{DynamicInfo, ServerInfo, StaticInfo};

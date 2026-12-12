@@ -3,7 +3,8 @@
 //! buffer keeps every KV pair `AddRecord` sets, in order, for
 //! `TakeKvPairs`.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_kv::storage::{MemTableStorage, StorageError, StorageIterator, TableStorage};

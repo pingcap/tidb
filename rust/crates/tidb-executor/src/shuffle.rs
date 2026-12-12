@@ -25,7 +25,8 @@
 //! remains pending. Unit tests are focused regression evidence.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::goroutine::GoHandle;
 
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender};

@@ -473,6 +473,7 @@ fn current_tso_follows_the_cluster_transaction_lifecycle() {
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (1, 10)")
         .expect("seed");
+    super::point_get_max_ts::warm_masking_policy_cache(&mut session);
 
     let autocommit = rows(
         &mut session,

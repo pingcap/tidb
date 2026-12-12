@@ -11,6 +11,7 @@ description = "TiDB pkg/executor/mviewdeltamergeagg (Rust)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-chunk = { path = "../tidb-chunk" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-driver-error = { path = "../tidb-driver-error" }

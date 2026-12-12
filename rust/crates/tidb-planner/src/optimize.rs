@@ -1321,11 +1321,11 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext {
     /// When the catalog is unavailable.
     fn plan_cache_catalog(
         &self,
-    ) -> Result<std::sync::MutexGuard<'_, tidb_infoschema::SessionExtendedInfoSchema>, DriverError>;
+    ) -> Result<tidb_goruntime::sync::MutexGuard<'_, tidb_infoschema::SessionExtendedInfoSchema>, DriverError>;
     /// The domain's infoschema.
     fn plan_cache_domain_info_schema(
         &self,
-    ) -> std::sync::Arc<std::sync::Mutex<tidb_infoschema::SessionExtendedInfoSchema>>;
+    ) -> std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_infoschema::SessionExtendedInfoSchema>>;
     /// A statement context for a non-DML statement.
     fn non_prepared_statement_context(&self) -> StmtContext;
     /// The context a prepared EXECUTE's plan-cache miss plans `statement`

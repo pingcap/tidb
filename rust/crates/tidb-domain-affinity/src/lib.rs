@@ -25,7 +25,8 @@
 use tidb_jemalloc as _;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 /// Go `maxRetryTimes`: the retries for affinity group operations.

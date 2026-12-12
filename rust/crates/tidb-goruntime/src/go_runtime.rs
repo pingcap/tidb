@@ -20,7 +20,8 @@
 //! in a model-specific crate. Persisted receiver codecs remain with the owning
 //! metadata type and use the explicitly documented decoder plumbing below.
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use crate::sync::RwLock;
 
 // Go 1.25's 64-bit allocator size classes. TiDB's supported server targets
 // are 64-bit; `growslice` rounding is defined by these byte classes and, for

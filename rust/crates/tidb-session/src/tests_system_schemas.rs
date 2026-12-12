@@ -2322,7 +2322,7 @@ fn trace_reports_go_spans() {
 fn table_sizes_are_estimated_over_the_statements_pinned_schema() {
     struct RecordingProvider {
         rows: std::collections::HashMap<i64, u64>,
-        requested: std::sync::Mutex<Vec<Vec<i64>>>,
+        requested: tidb_goruntime::sync::Mutex<Vec<Vec<i64>>>,
     }
 
     impl TableStorageStatsProvider for RecordingProvider {
@@ -2354,7 +2354,7 @@ fn table_sizes_are_estimated_over_the_statements_pinned_schema() {
     .unwrap();
     let provider = std::sync::Arc::new(RecordingProvider {
         rows: [(table_id, 100)].into_iter().collect(),
-        requested: std::sync::Mutex::new(Vec::new()),
+        requested: tidb_goruntime::sync::Mutex::new(Vec::new()),
     });
     session.set_table_storage_stats_provider(provider.clone());
     let mut peer = Session::with_catalog(session.shared_catalog());

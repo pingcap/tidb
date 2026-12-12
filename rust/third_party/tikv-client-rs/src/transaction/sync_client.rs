@@ -32,6 +32,43 @@ pub(crate) fn check_nested_runtime() -> Result<()> {
     Ok(())
 }
 
+/// A caller-side blocking bridge for the synchronous clients. When `applies`
+/// says so for the calling context, `run` drives the future to completion
+/// there (given the client's runtime) instead of `Runtime::block_on`: an
+/// embedder whose synchronous code runs on user-space threads (stackful
+/// coroutines) waits without blocking the OS thread.
+#[derive(Clone, Copy)]
+pub struct BlockingBridge {
+    /// Whether the calling context waits through `run`.
+    pub applies: fn() -> bool,
+    /// Drives the future to completion.
+    pub run: fn(&tokio::runtime::Handle, std::pin::Pin<&mut dyn std::future::Future<Output = ()>>),
+}
+
+static BLOCKING_BRIDGE: std::sync::OnceLock<BlockingBridge> = std::sync::OnceLock::new();
+
+/// Installs the process's [`BlockingBridge`]; the first installation wins.
+pub fn set_blocking_bridge(bridge: BlockingBridge) {
+    let _ = BLOCKING_BRIDGE.set(bridge);
+}
+
+/// Drives `future` through the installed [`BlockingBridge`] where it applies
+/// to the calling context; gives the future back where it does not.
+pub(crate) fn block_on_bridge<F: std::future::Future>(
+    handle: &tokio::runtime::Handle,
+    future: F,
+) -> std::result::Result<F::Output, F> {
+    let Some(bridge) = BLOCKING_BRIDGE.get().filter(|bridge| (bridge.applies)()) else {
+        return Err(future);
+    };
+    let output = std::cell::Cell::new(None);
+    {
+        let mut future = std::pin::pin!(async { output.set(Some(future.await)) });
+        (bridge.run)(handle, future.as_mut());
+    }
+    Ok(output.into_inner().expect("blocking bridge completed the future"))
+}
+
 /// Run a `Result`-returning future on the given Tokio runtime with nested-runtime detection.
 ///
 /// This is a thin wrapper around [`crate::io_runtime::wait`] (the caller polls the future
@@ -49,16 +86,25 @@ pub(crate) fn check_nested_runtime() -> Result<()> {
 /// - `Err(Error::NestedRuntimeError)` if a Tokio runtime is already active on the current
 ///   thread when this function is called.
 /// - `Err(e)` for any other [`Error`] produced by the future itself.
+#[inline(always)]
 pub(crate) fn safe_block_on<F, T>(runtime: &tokio::runtime::Runtime, future: F) -> Result<T>
 where
     F: std::future::Future<Output = Result<T>>,
 {
+    let future = match block_on_bridge(runtime.handle(), future) {
+        Ok(output) => return output,
+        Err(future) => future,
+    };
     check_nested_runtime()?;
     if runtime.handle().runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
         // Only the owner's `block_on` drives a current-thread runtime.
         return runtime.block_on(future);
     }
-    crate::io_runtime::wait(runtime.handle(), future)
+    if std::mem::size_of::<F>() > 256 {
+        crate::io_runtime::wait(runtime.handle(), Box::pin(future))
+    } else {
+        crate::io_runtime::wait(runtime.handle(), future)
+    }
 }
 
 /// Synchronous TiKV transactional client.
@@ -290,5 +336,25 @@ mod tests {
                 other => panic!("Expected NestedRuntimeError, got: {:?}", other),
             }
         });
+    }
+
+    /// An installed bridge drives the synchronous client's futures where
+    /// it applies, even inside a runtime context that `block_on` refuses.
+    #[test]
+    fn an_applicable_blocking_bridge_drives_the_future() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        super::set_blocking_bridge(super::BlockingBridge {
+            applies: || true,
+            run: |_, future| {
+                RUNS.fetch_add(1, Ordering::SeqCst);
+                futures::executor::block_on(future);
+            },
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let outer = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let value = outer.block_on(async { super::safe_block_on(&runtime, async { Ok(5) }) });
+        assert_eq!(value.unwrap(), 5);
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
     }
 }

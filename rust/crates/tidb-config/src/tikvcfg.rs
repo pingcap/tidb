@@ -24,7 +24,8 @@
 //! singleton belong to the client/runtime layers, not the config shapes).
 
 use serde::{Deserialize, Serialize};
-use std::sync::{OnceLock, RwLock};
+use std::sync::OnceLock;
+use tidb_goruntime::sync::RwLock;
 use tidb_hack::go_to_lower;
 
 /// Default stores-refresh interval in seconds (Go `DefStoresRefreshInterval`).

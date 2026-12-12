@@ -20,7 +20,7 @@
 //! `PessimisticLockCacheGetter`: after the MemBuffer, before the snapshot.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 /// See the module documentation. A value of `None` is a key its lock found
 /// absent.
@@ -39,7 +39,7 @@ struct CacheState {
 }
 
 impl PessimisticLockCache {
-    fn state(&self) -> std::sync::MutexGuard<'_, CacheState> {
+    fn state(&self) -> tidb_goruntime::sync::MutexGuard<'_, CacheState> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

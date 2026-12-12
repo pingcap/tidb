@@ -15,7 +15,8 @@
 //! Node-owned global bindings. Storage reload, owner GC and usage writes
 //! share one live cache and independent internal sessions.
 
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc};
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 

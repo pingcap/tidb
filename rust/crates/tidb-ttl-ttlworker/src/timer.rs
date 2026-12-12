@@ -15,7 +15,8 @@
 //! Go `pkg/ttl/ttlworker/timer.go`.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -86,7 +87,7 @@ pub trait TtlJobAdapter: Send + Sync {
 ///
 /// `vardef` holds the keyspace's schedule window (design §6.3).
 pub fn within_ttl_job_schedule_window(vardef: &tidb_vardef::VardefSnapshot, now: &GoTime) -> bool {
-    let read = |time: &std::sync::RwLock<tidb_vardef::DayTime>| {
+    let read = |time: &tidb_goruntime::sync::RwLock<tidb_vardef::DayTime>| {
         *time.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     };
     // Go compares the UTC hour and minute only; any day carries them.

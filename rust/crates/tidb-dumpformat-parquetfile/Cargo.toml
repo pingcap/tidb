@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Go pkg/dumpformat/parquetfile: the Parquet reader IMPORT INTO parses data files with (Rust rewrite)."
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 bytes = "1"
 chrono.workspace = true
 parquet = { version = "58", default-features = false, features = ["snap", "flate2", "flate2-rust_backened", "zstd", "lz4", "brotli"] }

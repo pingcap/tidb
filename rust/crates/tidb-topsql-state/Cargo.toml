@@ -11,6 +11,7 @@ description = "TiDB util/topsql/state: Go pkg/util/topsql/state (Rust rewrite)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tracing = "0.1"
 
 [dev-dependencies]

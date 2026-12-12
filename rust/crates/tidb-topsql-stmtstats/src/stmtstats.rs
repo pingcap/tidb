@@ -17,7 +17,8 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use super::aggregator::global_aggregator;
 use super::rustats::{normalize_ru_version, ExecutionContext, RuIncrementMap, RuKey};
@@ -1377,7 +1378,7 @@ mod tests {
             );
             ru.merge(&RuDetails::new_with(10.0, 0.0, Duration::ZERO));
 
-            let start = Arc::new(std::sync::Barrier::new(2));
+            let start = Arc::new(tidb_goruntime::sync::Barrier::new(2));
             let (tick_tx, tick_rx) = mpsc::channel();
 
             let tick_handle = {

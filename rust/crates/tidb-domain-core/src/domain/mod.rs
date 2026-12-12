@@ -33,7 +33,8 @@ pub mod dist_task;
 pub mod stats_maintenance;
 
 use std::collections::HashSet;
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool as _;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -691,7 +692,7 @@ pub struct Domain {
     schema_builder_domain: Arc<std::sync::OnceLock<Weak<Domain>>>,
     /// The `SHOW STATUS` providers this domain registered as it started its
     /// DDL and binding handle, unregistered when it closes.
-    statistics: std::sync::Mutex<Vec<Arc<dyn tidb_variable::statusvar::Statistics>>>,
+    statistics: tidb_goruntime::sync::Mutex<Vec<Arc<dyn tidb_variable::statusvar::Statistics>>>,
     /// The write/read capability every connection's statements open their
     /// snapshots and publish their commits through.
     pub transactions: Arc<dyn ClusterTransactions>,
@@ -831,10 +832,10 @@ pub struct Domain {
     /// Go `Domain.resourceGroupsController`'s runtime state lookup, which
     /// this domain's statements read (`GetDistSQLCtx`).
     resource_group_runtime_state:
-        std::sync::RwLock<Option<tidb_sessionctx::ResourceGroupRuntimeState>>,
+        tidb_goruntime::sync::RwLock<Option<tidb_sessionctx::ResourceGroupRuntimeState>>,
     /// Go `Domain.GetRUVersion`: this domain's controller's RU version,
     /// which its statements read.
-    ru_version_provider: std::sync::RwLock<Option<tidb_sessionctx::RuVersionProvider>>,
+    ru_version_provider: tidb_goruntime::sync::RwLock<Option<tidb_sessionctx::RuVersionProvider>>,
     /// Go `ttlJobManager`.
     ttl_job_manager: std::sync::OnceLock<Arc<tidb_ttl_ttlworker::JobManager>>,
     /// Go master `mvService`, built on first use.
@@ -1134,6 +1135,7 @@ impl Domain {
                 schema
             }
         }));
+        catalog.install_publish_hook(Box::new(masking_policy::preload_masking_policies));
         global_vars.register_set_global_hook(tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE, Arc::new({
             let transactions = transactions.clone();
             let data = catalog.data.clone();
@@ -1168,7 +1170,7 @@ impl Domain {
             sys_session_opener,
             transactions,
             bindings: BindingHandleSlot::default(),
-            statistics: std::sync::Mutex::default(),
+            statistics: tidb_goruntime::sync::Mutex::default(),
             global_config_syncer: None,
             binding_session_factory: Weak::new(),
             schema_builder_domain,
@@ -1229,8 +1231,8 @@ impl Domain {
             plan_replayer: std::sync::OnceLock::new(),
             extract_task_handle: std::sync::OnceLock::new(),
             runaway: std::sync::OnceLock::new(),
-            resource_group_runtime_state: std::sync::RwLock::new(None),
-            ru_version_provider: std::sync::RwLock::new(None),
+            resource_group_runtime_state: tidb_goruntime::sync::RwLock::new(None),
+            ru_version_provider: tidb_goruntime::sync::RwLock::new(None),
             ttl_job_manager: std::sync::OnceLock::new(),
             mv_service: std::sync::OnceLock::new(),
             signing_cert_loop: std::sync::OnceLock::new(),

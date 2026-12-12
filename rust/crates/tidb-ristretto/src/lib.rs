@@ -38,10 +38,8 @@ use policy::Policy;
 use ring::Ring;
 use std::collections::{hash_map::RandomState, HashMap};
 use std::fmt;
-use std::sync::{
-    atomic::{AtomicU8, Ordering},
-    Arc, Mutex, RwLock, RwLockReadGuard,
-};
+use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
+use tidb_goruntime::sync::{Mutex, RwLock, RwLockReadGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 use store::Store;

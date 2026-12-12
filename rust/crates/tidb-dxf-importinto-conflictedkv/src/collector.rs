@@ -3,7 +3,8 @@
 //! conflicted rows.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_datatype::Datum;
 use tidb_dxf_execute::Collector as ProgressCollector;

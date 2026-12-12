@@ -26,7 +26,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use prost::Message;
@@ -492,11 +493,11 @@ struct MppTaskStates {
 }
 
 impl CoordinatorReports {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Reports> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, Reports> {
         self.mu.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_tasks(&self) -> std::sync::MutexGuard<'_, MppTaskStates> {
+    fn lock_tasks(&self) -> tidb_goruntime::sync::MutexGuard<'_, MppTaskStates> {
         self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -1942,7 +1943,7 @@ mod tests {
         let task_ids: Vec<i64> = (1..=TASKS).collect();
         let reports = reports_of(&task_ids);
         let c = statement_ru_coordinator(Arc::clone(&reports), &coll);
-        let start = Arc::new(std::sync::Barrier::new(TASKS as usize + 1));
+        let start = Arc::new(tidb_goruntime::sync::Barrier::new(TASKS as usize + 1));
         let mut workers = Vec::new();
         for task in 1..=TASKS {
             let (reports, start) = (Arc::clone(&reports), Arc::clone(&start));

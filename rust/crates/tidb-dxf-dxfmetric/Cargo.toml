@@ -11,6 +11,7 @@ description = "Go pkg/dxf/framework/dxfmetric: the distributed execution framewo
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 chrono.workspace = true
 prometheus = { version = "0.14", default-features = false }
 tidb-dxf = { path = "../tidb-dxf" }

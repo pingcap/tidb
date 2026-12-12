@@ -392,6 +392,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
     let int_type = FieldType::new(FieldTypeCode::LongLong);
     let handle = Column::new(1, int_type.clone());
     let point = PhysicalPlan::PointGet(PointGetPlan {
+        masking_exprs: None,
         lock: false,
         base: BasePhysicalPlan::with_id(11, "PointGet", 0),
         table_id: 1,
@@ -410,6 +411,7 @@ fn cached_plan_rebuilds_point_batch_index_merge_and_dml_owned_trees() {
 
     let index_column = Column::new(2, int_type);
     let batch = PhysicalPlan::BatchPointGet(BatchPointGetPlan {
+        masking_exprs: None,
         base: BasePhysicalPlan::with_id(12, "BatchPointGet", 0),
         table_id: 1,
         index_id: Some(2),
@@ -504,6 +506,7 @@ fn cached_point_plan_rebuilds_composite_equalities_as_one_closed_point() {
         ]
     };
     let common_handle = PhysicalPlan::PointGet(PointGetPlan {
+        masking_exprs: None,
         lock: false,
         base: BasePhysicalPlan::with_id(31, "PointGet", 0),
         table_id: 1,
@@ -520,6 +523,7 @@ fn cached_point_plan_rebuilds_composite_equalities_as_one_closed_point() {
         select_lock: None,
     });
     let unique_index = PhysicalPlan::PointGet(PointGetPlan {
+        masking_exprs: None,
         lock: false,
         base: BasePhysicalPlan::with_id(32, "PointGet", 0),
         table_id: 1,
@@ -597,6 +601,7 @@ fn cached_point_plan_rebuilds_a_collated_string_key_as_its_sort_key() {
         high_exclude: false,
     };
     let point = PhysicalPlan::PointGet(PointGetPlan {
+        masking_exprs: None,
         lock: false,
         base: BasePhysicalPlan::with_id(34, "PointGet", 0),
         table_id: 1,
@@ -674,6 +679,7 @@ fn cached_batch_point_plan_rebuilds_dnf_equalities_as_unioned_points() {
         high_exclude: false,
     };
     let batch = PhysicalPlan::BatchPointGet(BatchPointGetPlan {
+        masking_exprs: None,
         base: BasePhysicalPlan::with_id(33, "BatchPointGet", 0),
         table_id: 1,
         index_id: Some(5),
@@ -2362,7 +2368,7 @@ fn a_cte_scan_explains_as_cte_full_scan_like_go_master() {
     // `physical_cte.go:178`). Before this correction the Rust tree named the
     // scan row with the logical type, printing `CTE_N` for both rows.
     use std::sync::Arc;
-    use std::sync::RwLock;
+    use tidb_goruntime::sync::RwLock;
     use tidb_planner_core_operator_logicalop::cte::CteClass;
     use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalCTE};
 
@@ -2570,12 +2576,14 @@ fn snapshot_read_policy_point_sizes_follow_go_fast_and_optimizer_plans() {
                 };
                 let plan = if batch {
                     PhysicalPlan::BatchPointGet(BatchPointGetPlan {
+                        masking_exprs: None,
                         access_cols: access,
                         index_id: index,
                         ..Default::default()
                     })
                 } else {
                     PhysicalPlan::PointGet(PointGetPlan {
+                        masking_exprs: None,
                         access_cols: access,
                         index_id: index,
                         ..Default::default()
@@ -2601,6 +2609,7 @@ fn union_scan(id: i32, child: PhysicalPlan) -> PhysicalPlan {
 
 fn point_get(id: i32) -> PhysicalPlan {
     PhysicalPlan::PointGet(PointGetPlan {
+        masking_exprs: None,
         base: BasePhysicalPlan::with_id(id, "Point_Get", 0),
         ..PointGetPlan::default()
     })
@@ -2648,6 +2657,7 @@ fn shallow_clone_keeps_the_lock_a_locking_point_read_takes() {
     use tidb_planner_core_operator_logicalop::SelectLockType;
     let lock = Some((SelectLockType::ForUpdateNoWait, 0));
     let point = PhysicalPlan::PointGet(PointGetPlan {
+        masking_exprs: None,
         base: BasePhysicalPlan::with_id(31, "Point_Get", 0),
         lock: true,
         select_lock: lock,
@@ -2658,6 +2668,7 @@ fn shallow_clone_keeps_the_lock_a_locking_point_read_takes() {
     };
     assert!(copy.lock && copy.select_lock == lock);
     let batch = PhysicalPlan::BatchPointGet(BatchPointGetPlan {
+        masking_exprs: None,
         base: BasePhysicalPlan::with_id(32, "Batch_Point_Get", 0),
         lock: true,
         select_lock: lock,
@@ -2716,7 +2727,8 @@ fn a_select_lock_over_a_point_get_becomes_the_point_gets_lock() {
 /// ExhaustPhysicalPlans4LogicalCTE retain the logical class pointer.
 #[test]
 fn test_physical_cte_class_sharing() {
-    use std::sync::{Arc, RwLock};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::RwLock;
     use tidb_planner_core_operator_logicalop::{cte::CteClass, BaseLogicalPlan, LogicalCTE};
     use tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_cte;
 

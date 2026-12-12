@@ -84,8 +84,19 @@ pub fn build_copr_cache_key(
         return Err(CoprCacheError::RequestTypeTooBig);
     }
     let data_len = u32::try_from(request.data.len()).map_err(|_| CoprCacheError::DataTooBig)?;
+    let has_paging = request.paging_size > 0 || request.paging_size_bytes > 0;
+    let mut total_len = 1 + 4 + request.data.len() + usize::from(has_paging);
+    for range in request.ranges.iter() {
+        if range.start_key.len() > usize::from(u16::MAX) {
+            return Err(CoprCacheError::StartKeyTooBig);
+        }
+        if range.end_key.len() > usize::from(u16::MAX) {
+            return Err(CoprCacheError::EndKeyTooBig);
+        }
+        total_len += 2 + range.start_key.len() + 2 + range.end_key.len();
+    }
 
-    let mut key = Vec::new();
+    let mut key = Vec::with_capacity(total_len);
     // Go only rejects values above MaxUint8. Its uint8 conversion therefore
     // deliberately preserves the low byte for a negative request type.
     key.push(request.tp as u8);
@@ -93,17 +104,15 @@ pub fn build_copr_cache_key(
     key.extend_from_slice(&request.data);
 
     for range in request.ranges.iter() {
-        let start_len =
-            u16::try_from(range.start_key.len()).map_err(|_| CoprCacheError::StartKeyTooBig)?;
-        let end_len =
-            u16::try_from(range.end_key.len()).map_err(|_| CoprCacheError::EndKeyTooBig)?;
+        let start_len = range.start_key.len() as u16;
+        let end_len = range.end_key.len() as u16;
         key.extend_from_slice(&start_len.to_le_bytes());
         key.extend_from_slice(&range.start_key);
         key.extend_from_slice(&end_len.to_le_bytes());
         key.extend_from_slice(&range.end_key);
     }
 
-    if request.paging_size > 0 || request.paging_size_bytes > 0 {
+    if has_paging {
         key.push(1);
     }
     Ok(key)

@@ -226,6 +226,7 @@ fn observation_time() -> Duration {
 /// Go `copr.CopClient` over the node's client-rust store.
 pub struct NativeCopTransport<S: ?Sized> {
     store: Arc<S>,
+    cluster_id: std::sync::OnceLock<u64>,
     config: CopRuntimeConfig,
     event_callback: Option<tidb_trxevents::EventCallback>,
 }
@@ -237,6 +238,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopTransport<S> {
     pub fn new(store: Arc<S>, config: CopRuntimeConfig) -> Self {
         Self {
             store,
+            cluster_id: std::sync::OnceLock::new(),
             config,
             event_callback: None,
         }
@@ -300,8 +302,9 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             None => CoprCache::from_optional_config(self.config.cache.as_ref())
                 .map_err(|error| error.to_string())?,
         };
-        let runtime = CopReadTaskRuntime::prepare_for_transport(
-            &coordinator_metadata,
+        let keep_order = metadata.keep_order;
+        let runtime = CopReadTaskRuntime::prepare_for_transport_owned(
+            coordinator_metadata,
             &topology,
             cache,
             self.config.read_engine_generation,
@@ -310,9 +313,7 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         .map_err(|error| error.to_string())?;
         build_cop_tasks.end();
         let build_task_elapsed = build_started.elapsed();
-        let keep_order = metadata.keep_order;
-        let mut metadata = runtime.request_metadata().clone();
-        metadata.keep_order = keep_order;
+        let shared_metadata = runtime.request_metadata_arc();
         let mut logical_order = Vec::new();
         let mut active_attempts = BTreeMap::new();
         for (attempt_id, task) in runtime.initial_tasks() {
@@ -325,8 +326,8 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         // that instead (`handleTaskOnce`).
         let timeout = self.config.default_timeout;
         let bound_at = request.bound_at().map_err(|e| format!("{e:?}"))?;
-        let query_deadline = (metadata.max_execution_time_ms > 0)
-            .then(|| bound_at + Duration::from_millis(metadata.max_execution_time_ms));
+        let query_deadline = (shared_metadata.max_execution_time_ms > 0)
+            .then(|| bound_at + Duration::from_millis(shared_metadata.max_execution_time_ms));
         // Go copr's `ctx`: the request scope, bounded by the query deadline
         // when the statement has one.
         let call = match query_deadline {
@@ -335,9 +336,9 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
         };
         // Go's copr workers inherit `distsql.Select`'s ctx and its span.
         let trace_parent = tidb_tracing::current_span();
-        let source = NativeCopResponse {
+        let shared = Arc::new(NativeCopShared {
             store: Arc::clone(&self.store),
-            cluster_id: self.store.cluster_id(),
+            cluster_id: *self.cluster_id.get_or_init(|| self.store.cluster_id()),
             trace: self.config.trace.clone(),
             trace_parent,
             event_callback: self.event_callback.clone(),
@@ -347,7 +348,13 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             kv_context,
             variables: request.variables(),
             timeout,
-            metadata: Arc::new(metadata),
+            metadata: shared_metadata,
+            keep_order,
+            snapshot_locks: Arc::default(),
+            build_task_elapsed,
+        });
+        let source = NativeCopResponse {
+            shared,
             runtime,
             response_charge: 0,
             logical_order,
@@ -356,8 +363,6 @@ impl<S: NativeCopStore + ?Sized> QueryTransport for NativeCopTransport<S> {
             closed: false,
             backoffers: BTreeMap::new(),
             exceeds_bound: BTreeMap::new(),
-            snapshot_locks: Arc::default(),
-            build_task_elapsed,
             kv_client_stats: None,
         };
         // Go's `copIteratorWorker`s run on the query worker runtime.
@@ -387,14 +392,26 @@ fn request_ranges(metadata: &tidb_kv::KvRequestMetadata) -> Result<&[tidb_kv::Ke
 /// Go `requestLockHints`: the lock hints carried by the RPC that produced a
 /// response. The main response and its batched children share the
 /// ignored-hint backoff state.
+struct PreparedDispatch {
+    logical_task_id: u64,
+    attempt_id: u64,
+    prepared: Arc<super::PreparedCopReadTask>,
+    context: tidb_proto::KvrpcContext,
+    region: (u64, u64, u64),
+    rpc_timeout: Duration,
+    predicted_read_bytes: u64,
+    backoffer: CopBackoffer,
+    req_stats: Arc<tikv_client::RegionRequestRuntimeStats>,
+    send_started: std::time::Instant,
+}
+
 struct RequestLockHints {
     resolved: Vec<u64>,
     committed: Vec<u64>,
     backed_off_for_ignored_lock_hint: bool,
 }
 
-/// One coprocessor read's response owner (Go `copIterator`).
-pub struct NativeCopResponse<S: ?Sized> {
+struct NativeCopShared<S: ?Sized> {
     store: Arc<S>,
     cluster_id: u64,
     trace: Option<tidb_kv::TraceInfo>,
@@ -412,6 +429,17 @@ pub struct NativeCopResponse<S: ?Sized> {
     variables: Option<Arc<tikv_client::Variables>>,
     timeout: Duration,
     metadata: Arc<tidb_kv::KvRequestMetadata>,
+    keep_order: bool,
+    /// Go `ClientHelper`'s resolved and committed locks for this snapshot,
+    /// shared by its tasks.
+    snapshot_locks: Arc<tidb_goruntime::sync::Mutex<SnapshotLockSet>>,
+    /// Go `copIterator.buildTaskElapsed`.
+    build_task_elapsed: Duration,
+}
+
+/// One coprocessor read's response owner (Go `copIterator`).
+pub struct NativeCopResponse<S: ?Sized> {
+    shared: Arc<NativeCopShared<S>>,
     runtime: CopReadTaskRuntime,
     /// What `checkRespOOM` charged for the responses this source returned
     /// and its consumer has not yet released.
@@ -426,11 +454,6 @@ pub struct NativeCopResponse<S: ?Sized> {
     /// task present here was rebuilt without bucket splitting that many
     /// times.
     exceeds_bound: BTreeMap<u64, u32>,
-    /// Go `ClientHelper`'s resolved and committed locks for this snapshot,
-    /// shared by its tasks.
-    snapshot_locks: Arc<std::sync::Mutex<SnapshotLockSet>>,
-    /// Go `copIterator.buildTaskElapsed`.
-    build_task_elapsed: Duration,
     /// Go `worker.kvclient.Stats`: made for a send when absent and taken
     /// only when a response is collected, so a task's region-error and lock
     /// retries add their RPCs to the stats of the response that answers it.
@@ -447,7 +470,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     /// `it.store.CheckVisibility(it.req.StartTs)` proves GC has not passed the
     /// read's timestamp; checking after the read is what makes it sound.
     fn check_visibility(&mut self) -> Result<(), QueryResponseError> {
-        match self.store.check_visibility(self.metadata.start_ts) {
+        match self.shared.store.check_visibility(self.shared.metadata.start_ts) {
             Ok(()) => Ok(()),
             Err(error) => {
                 self.closed = true;
@@ -458,22 +481,23 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     }
 
     fn check_active(&self) -> Result<(), NativeCopError> {
-        if self.closed || self.cancellation.is_cancelled() {
+        if self.closed || self.shared.cancellation.is_cancelled() {
             return Err("query cancelled by caller".to_owned().into());
         }
-        if tidb_kv::rpc::time_until_deadline(&self.call).is_zero() {
+        if tidb_kv::rpc::time_until_deadline(&self.shared.call).is_zero() {
             return Err("query deadline exceeded".to_owned().into());
         }
         Ok(())
     }
 
     fn backoffer(&mut self, logical_task_id: u64) -> CopBackoffer {
-        let interceptor = self.rpc_interceptor.handle().cloned();
-        let trace_parent = self.trace_parent.clone();
-        let statement_ctx = self.kv_context.trace_context();
-        let variables = self.variables.clone();
-        let max_execution_time_ms = self.metadata.max_execution_time_ms;
+        let shared = &self.shared;
+        let max_execution_time_ms = shared.metadata.max_execution_time_ms;
         Arc::clone(self.backoffers.entry(logical_task_id).or_insert_with(|| {
+            let interceptor = shared.rpc_interceptor.handle().cloned();
+            let trace_parent = shared.trace_parent.clone();
+            let statement_ctx = shared.kv_context.trace_context();
+            let variables = shared.variables.clone();
             // Go `distsql.WithSQLKvExecCounterInterceptor` on the request's
             // ctx: TopSQL's counter sees every RPC the task's sends issue,
             // the sender's retries and lock resolution included.
@@ -508,14 +532,20 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         }))
     }
 
-    /// Go `copIteratorWorker.handleTaskOnce` for the task's active attempt.
-    fn dispatch(&mut self, logical_task_id: u64, attempt_id: u64) -> Result<(), NativeCopError> {
+    /// Prepares one coprocessor RPC attempt before network I/O so both
+    /// synchronous (`Response::next`) and asynchronous (`CopTaskSource::next_async`)
+    /// callers execute the exact same Go `handleTaskOnce` logic.
+    fn prepare_dispatch(
+        &mut self,
+        logical_task_id: u64,
+        attempt_id: u64,
+    ) -> Result<PreparedDispatch, NativeCopError> {
         // The worker runs the task with `distsql.Select`'s ctx, whichever
         // thread it is on: the store calls below report their client spans
         // under that span (or the backoffer's ctx) and bring back execution
         // details.
         let _ctx = self
-            .trace_parent
+            .shared.trace_parent
             .clone()
             .map(|span| tidb_tracing::with_thread_span(Some(span)));
         self.check_active()?;
@@ -529,7 +559,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         let timeout = if task.tikv_client_read_timeout_ms > 0 {
             Duration::from_millis(task.tikv_client_read_timeout_ms)
         } else {
-            self.timeout
+            self.shared.timeout
         };
         let epoch = task
             .region_epoch
@@ -543,21 +573,21 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             .ok_or_else(|| "active task has no read-byte prediction".to_owned())?;
         let mut context = build_tikv_unary_context(
             &prepared,
-            &self.metadata,
-            self.trace.as_ref(),
-            self.cluster_id,
+            &self.shared.metadata,
+            self.shared.trace.as_ref(),
+            self.shared.cluster_id,
         );
         if let Some(millis) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/sleepCoprRequest") {
             std::thread::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64));
         }
         // Go `handleTaskOnce`: `RunawayChecker.BeforeCopRequest(req)`.
-        if let Some(checker) = &self.metadata.runaway_checker {
+        if let Some(checker) = &self.shared.metadata.runaway_checker {
             checker
                 .before_cop_request(&mut context)
                 .map_err(NativeCopError::Terror)?;
         }
         // Go `ClientHelper.SendReqCtx` stamps both lock sets on every send.
-        self.snapshot_locks
+        self.shared.snapshot_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .stamp(&mut context);
@@ -575,31 +605,60 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             self.kv_client_stats
                 .get_or_insert_with(|| Arc::new(tikv_client::RegionRequestRuntimeStats::new())),
         );
+        let rpc_timeout = timeout.min(tidb_kv::rpc::time_until_deadline(&self.shared.call));
         let send_started = std::time::Instant::now();
-        let sent = self.store.send_prepared(
-            &backoffer,
-            prepared.request(),
-            &context,
+        Ok(PreparedDispatch {
+            logical_task_id,
+            attempt_id,
+            prepared,
+            context,
             region,
-            timeout.min(tidb_kv::rpc::time_until_deadline(&self.call)),
-            &self.kv_context,
-            Some(Arc::clone(&req_stats)),
+            rpc_timeout,
             predicted_read_bytes,
-        );
+            backoffer,
+            req_stats,
+            send_started,
+        })
+    }
+
+    fn finish_dispatch(
+        &mut self,
+        state: PreparedDispatch,
+        sent: Result<NativeCopSend, tikv_client::Error>,
+    ) -> Result<(), NativeCopError> {
+        let _ctx = self
+            .shared.trace_parent
+            .clone()
+            .map(|span| tidb_tracing::with_thread_span(Some(span)));
+        let PreparedDispatch {
+            logical_task_id,
+            attempt_id,
+            prepared: _,
+            context,
+            region,
+            rpc_timeout: _,
+            predicted_read_bytes: _,
+            backoffer,
+            req_stats,
+            send_started,
+        } = state;
         // Go `context.Cause(bo.GetCtx()) == exeerrors.ErrMaxExecTimeExceeded`:
         // a send that ended because the backoffer's `MaxExecutionTime` scope
         // passed its deadline answers the statement timeout.
         if sent.is_err()
-            && backoffer
-                .try_lock()
-                .is_ok_and(|backoffer| matches!(backoffer.cancellation().err(), Some(tikv_client::Error::ContextDeadlineExceeded)))
+            && backoffer.try_lock().is_ok_and(|backoffer| {
+                matches!(
+                    backoffer.cancellation().err(),
+                    Some(tikv_client::Error::ContextDeadlineExceeded)
+                )
+            })
         {
             return Err(NativeCopError::Terror(
                 tidb_exeerrors::ERR_MAX_EXEC_TIME_EXCEEDED.gen_with_stack_by_args(&[]),
             ));
         }
         // Go `err = worker.req.RunawayChecker.CheckThresholds(nil, 0, err)`.
-        let sent = match (sent, &self.metadata.runaway_checker) {
+        let sent = match (sent, &self.shared.metadata.runaway_checker) {
             (Err(error), Some(checker)) => match checker.check_thresholds(None, 0, Some(&error.to_string())) {
                 Some(runaway) => return Err(NativeCopError::Terror(runaway)),
                 None => return Err(error.into()),
@@ -658,14 +717,151 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         )?;
         // Go `handleCopResponse`'s last step: the statement's RU details and
         // this response's processed keys against the thresholds.
-        if let Some(checker) = &self.metadata.runaway_checker {
+        if let Some(checker) = &self.shared.metadata.runaway_checker {
             if let Some(runaway) =
-                checker.check_thresholds(self.kv_context.ru_details.as_deref(), processed_keys, None)
+                checker.check_thresholds(self.shared.kv_context.ru_details.as_deref(), processed_keys, None)
             {
                 return Err(NativeCopError::Terror(runaway));
             }
         }
         self.schedule_batched_remains(logical_task_id, &backoffer, &mut lock_hints, &context, remains)
+    }
+
+    /// Go `copIteratorWorker.handleTaskOnce` for the task's active attempt.
+    fn dispatch(&mut self, logical_task_id: u64, attempt_id: u64) -> Result<(), NativeCopError> {
+        let state = self.prepare_dispatch(logical_task_id, attempt_id)?;
+        let sent = {
+            let _ctx = self
+                .shared.trace_parent
+                .clone()
+                .map(|span| tidb_tracing::with_thread_span(Some(span)));
+            self.shared.store.send_prepared(
+                &state.backoffer,
+                state.prepared.request(),
+                &state.context,
+                state.region,
+                state.rpc_timeout,
+                &self.shared.kv_context,
+                Some(Arc::clone(&state.req_stats)),
+                state.predicted_read_bytes,
+            )
+        };
+        self.finish_dispatch(state, sent)
+    }
+
+    fn try_next_ready_inner(
+        &mut self,
+    ) -> Option<Result<Option<QueryResultSubset>, QueryResponseError>> {
+        loop {
+            if self.closed {
+                return Some(Ok(None));
+            }
+            let Some(&logical_task_id) = self.logical_order.get(self.logical_index) else {
+                self.closed = true;
+                return Some(Ok(None));
+            };
+            let event = self.runtime.next_response(logical_task_id).map(|(event, charge)| {
+                self.response_charge += charge;
+                event
+            });
+            match event {
+                Some(ResponseChannelEvent::Result(data)) => {
+                    if let Err(err) = self.check_visibility() {
+                        return Some(Err(err));
+                    }
+                    return Some(Ok(Some(QueryResultSubset {
+                        data,
+                        runtime: None,
+                    })));
+                }
+                Some(ResponseChannelEvent::ResultWithRuntime {
+                    result,
+                    runtime_stats,
+                }) => {
+                    if let Err(err) = self.check_visibility() {
+                        return Some(Err(err));
+                    }
+                    return Some(Ok(Some(QueryResultSubset {
+                        data: result,
+                        runtime: Some(runtime_stats),
+                    })));
+                }
+                Some(ResponseChannelEvent::Closed) => {
+                    self.active_attempts.remove(&logical_task_id);
+                    self.backoffers.remove(&logical_task_id);
+                    self.logical_index += 1;
+                    continue;
+                }
+                Some(ResponseChannelEvent::Error(message)) => return Some(self.fail(message)),
+                Some(ResponseChannelEvent::Warning(_)) => {
+                    return Some(self.fail("unexpected warning event".to_owned()));
+                }
+                None => return None,
+            }
+        }
+    }
+
+    async fn dispatch_async(
+        &mut self,
+        logical_task_id: u64,
+        attempt_id: u64,
+    ) -> Result<(), NativeCopError> {
+        let state = Box::new(self.prepare_dispatch(logical_task_id, attempt_id)?);
+        let sent = {
+            let store = Arc::clone(&self.shared.store);
+            let async_future = store.send_prepared_async(
+                &state.backoffer,
+                state.prepared.request(),
+                &state.context,
+                state.region,
+                state.rpc_timeout,
+                &self.shared.kv_context,
+                Some(Arc::clone(&state.req_stats)),
+                state.predicted_read_bytes,
+            );
+            match async_future {
+                Some(future) => {
+                    tidb_kv::rpc::trace::with_span_ctx(self.shared.trace_parent.clone(), future)
+                        .await
+                }
+                None => {
+                    let _ctx = self
+                        .shared.trace_parent
+                        .clone()
+                        .map(|span| tidb_tracing::with_thread_span(Some(span)));
+                    store.send_prepared(
+                        &state.backoffer,
+                        state.prepared.request(),
+                        &state.context,
+                        state.region,
+                        state.rpc_timeout,
+                        &self.shared.kv_context,
+                        Some(Arc::clone(&state.req_stats)),
+                        state.predicted_read_bytes,
+                    )
+                }
+            }
+        };
+        self.finish_dispatch(*state, sent)
+    }
+
+    async fn next_async_inner(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError> {
+        loop {
+            if let Some(ready) = self.try_next_ready_inner() {
+                return ready;
+            }
+            let logical_task_id = self.logical_order[self.logical_index];
+            let Some(&attempt_id) = self.active_attempts.get(&logical_task_id) else {
+                return self.fail("open logical task has no active attempt".to_owned());
+            };
+            if let Err(error) = self.dispatch_async(logical_task_id, attempt_id).await {
+                self.closed = true;
+                if self.shared.cancellation.is_cancelled() {
+                    return Err(QueryResponseError::Cancelled);
+                }
+                return Err(error.into());
+            }
+        }
     }
 
     /// Go `handleCopResponse` for the task's own response.
@@ -747,7 +943,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             observation_time(),
         )?;
         if let Some(update) = accepted.buckets_update {
-            self.store.update_buckets_if_needed(
+            self.shared.store.update_buckets_if_needed(
                 (update.region_id, update.conf_ver, update.version),
                 update.request_version,
                 update.latest_version,
@@ -775,10 +971,10 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         error: String,
     ) -> Result<(), NativeCopError> {
         let failed = self.runtime.consume_region_error(attempt_id)?;
-        self.store.backoff_region_miss(backoffer, error)?;
+        self.shared.store.backoff_region_miss(backoffer, error)?;
         self.check_active()?;
         let ranges = self.runtime.retry_ranges_from(&failed)?;
-        let topology = locate(self.store.as_ref(), ranges.iter(), &self.kv_context)?;
+        let topology = locate(self.shared.store.as_ref(), ranges.iter(), &self.shared.kv_context)?;
         let replacement = self.runtime.rebuild_region_attempts(failed, &topology)?;
         if replacement.logical_task_ids.len() != replacement.active_attempt_ids.len()
             || replacement.logical_task_ids.first() != Some(&logical_task_id)
@@ -833,9 +1029,9 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             Some(&retry) => retry + 1,
             None => 1,
         };
-        self.store.invalidate_region(region);
+        self.shared.store.invalidate_region(region);
         let failed = self.runtime.consume_region_error(attempt_id)?;
-        self.store.backoff_region_miss(
+        self.shared.store.backoff_region_miss(
             backoffer,
             format!(
                 "Request range exceeds bound: region_id:{}, region_ver:{}, error:{message}",
@@ -845,7 +1041,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         self.check_active()?;
         let ranges = self.runtime.retry_ranges_from(&failed)?;
         // Go `buildCopTasks` with `skipBuckets`: split by region only.
-        let topology: Vec<_> = locate(self.store.as_ref(), ranges.iter(), &self.kv_context)?
+        let topology: Vec<_> = locate(self.shared.store.as_ref(), ranges.iter(), &self.shared.kv_context)?
             .into_iter()
             .map(|mut region| {
                 region.bucket_keys.clear();
@@ -920,7 +1116,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         context: &tidb_proto::KvrpcContext,
         lock: &tidb_proto::KvrpcLockInfo,
     ) -> Result<(), NativeCopError> {
-        if let Some(callback) = &self.event_callback {
+        if let Some(callback) = &self.shared.event_callback {
             callback(tidb_trxevents::wrap_cop_meet_lock(Some(Arc::new(
                 tidb_trxevents::CopMeetLock {
                     lock_info: Some(Arc::new(lock.clone())),
@@ -944,13 +1140,13 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 &lock_hints.committed,
             )
         };
-        let recovered = self.store.resolve_lock(
+        let recovered = self.shared.store.resolve_lock(
             backoffer,
             context,
             locks.clone(),
             lock_hints_in_request.clone(),
-            self.metadata.start_ts,
-            &self.kv_context,
+            self.shared.metadata.start_ts,
+            &self.shared.kv_context,
         )?;
         // A successful resolver call has backed off if any lock matched its
         // hints. Unhinted locks must leave that backoff available for later
@@ -961,13 +1157,13 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         }) {
             lock_hints.backed_off_for_ignored_lock_hint = true;
         }
-        self.snapshot_locks
+        self.shared.snapshot_locks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .absorb(&recovered);
         if !recovered.ttl.is_zero() {
             let max_sleep_ms = u64::try_from(recovered.ttl.as_millis()).unwrap_or(u64::MAX);
-            self.store
+            self.shared.store
                 .backoff_lock_fast(backoffer, max_sleep_ms, format!("{lock:?}"))?;
         }
         self.check_active()?;
@@ -992,8 +1188,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         for remain in remains {
             match remain.cause {
                 BatchedRemainCause::RegionError(error) => {
-                    self.store.backoff_region_miss(backoffer, error)?;
-                    let topology = locate(self.store.as_ref(), remain.task.ranges.iter(), &self.kv_context)?;
+                    self.shared.store.backoff_region_miss(backoffer, error)?;
+                    let topology = locate(self.shared.store.as_ref(), remain.task.ranges.iter(), &self.shared.kv_context)?;
                     tasks.extend(self.runtime.child_retry_tasks(&remain.task, &topology)?);
                 }
                 BatchedRemainCause::Locked(lock) => {
@@ -1076,7 +1272,7 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
             };
             if let Err(error) = self.dispatch(logical_task_id, attempt_id) {
                 self.closed = true;
-                if self.cancellation.is_cancelled() {
+                if self.shared.cancellation.is_cancelled() {
                     return Err(QueryResponseError::Cancelled);
                 }
                 return Err(error.into());
@@ -1088,7 +1284,7 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
         self.closed = true;
         // Go: the runaway checker counts every task's processed keys of one
         // read; the next read starts from zero.
-        if let Some(checker) = &self.metadata.runaway_checker {
+        if let Some(checker) = &self.shared.metadata.runaway_checker {
             checker.reset_total_processed_keys();
         }
         Ok(())
@@ -1099,7 +1295,7 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
     /// small tasks get (`smallTaskConcurrency`).
     fn cop_info(&self) -> Option<tidb_kv::CopInfo> {
         let tasks = self.logical_order.len();
-        let use_row_hints = opt_row_hint(self.metadata.request_source.internal);
+        let use_row_hints = opt_row_hint(self.shared.metadata.request_source.internal);
         let small = if use_row_hints {
             self.runtime.small_task_count()
         } else {
@@ -1109,7 +1305,7 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
             small,
             tidb_kv::rpc::go_max_procs(),
         );
-        let mut concurrency = usize::try_from(self.metadata.concurrency)
+        let mut concurrency = usize::try_from(self.shared.metadata.concurrency)
             .unwrap_or(1)
             .min(tasks);
         if tasks - small.min(tasks) < concurrency {
@@ -1123,13 +1319,13 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
             concurrency = 1;
             extra = 0;
         }
-        if self.metadata.keep_order {
+        if self.shared.keep_order {
             extra = extra.min(20);
         }
         Some(tidb_kv::CopInfo {
             concurrency,
             extra_concurrency: extra,
-            build_task_elapsed: self.build_task_elapsed,
+            build_task_elapsed: self.shared.build_task_elapsed,
             ..tidb_kv::CopInfo::default()
         })
     }
@@ -1143,7 +1339,7 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
 impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
     /// Go `copIterator`'s `RunawayChecker.CheckAction() == CoolDown`.
     fn cooled_down(&self) -> bool {
-        self.metadata
+        self.shared.metadata
             .runaway_checker
             .as_ref()
             .is_some_and(|checker| checker.check_action() == tidb_proto::resource_manager::RunawayAction::CoolDown)
@@ -1155,8 +1351,22 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCo
         tidb_kv::Response::next(self)
     }
 
+    fn try_next_ready(
+        &mut self,
+    ) -> Option<Result<Option<QueryResultSubset>, QueryResponseError>> {
+        self.try_next_ready_inner()
+    }
+
+    fn next_async(&mut self) -> super::cop_iterator::CopNextFuture<'_> {
+        Box::pin(self.next_async_inner())
+    }
+
+    fn needs_waker(&self) -> bool {
+        false
+    }
+
     fn mem_tracker(&self) -> Option<Arc<tidb_memory::Tracker>> {
-        self.metadata.mem_tracker.clone()
+        self.shared.metadata.mem_tracker.clone()
     }
 
     fn take_response_charge(&mut self) -> i64 {
@@ -1172,11 +1382,11 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCo
     }
 
     fn call(&self) -> tidb_gocontext::Context {
-        self.call.clone()
+        self.shared.call.clone()
     }
 
     fn cancel_scope(&self) -> Arc<CancelHandle> {
-        Arc::clone(&self.cancellation)
+        Arc::clone(&self.shared.cancellation)
     }
 
     fn use_task_worker(&mut self) {}
@@ -1186,18 +1396,18 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopTaskSource for NativeCo
 
 impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for NativeCopResponse<S> {
     fn keep_order(&self) -> bool {
-        self.metadata.keep_order
+        self.shared.keep_order
     }
 
     fn request_source(&self) -> &tidb_kv::RequestSource {
-        &self.metadata.request_source
+        &self.shared.metadata.request_source
     }
 
     fn concurrency(&self) -> usize {
         if self.cooled_down() {
             return 1;
         }
-        usize::try_from(self.metadata.concurrency)
+        usize::try_from(self.shared.metadata.concurrency)
             .unwrap_or(1)
             .max(1)
     }
@@ -1207,7 +1417,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
     }
 
     fn use_row_hints(&self) -> bool {
-        opt_row_hint(self.metadata.request_source.internal)
+        opt_row_hint(self.shared.metadata.request_source.internal)
     }
 
     fn start_worker(&mut self) {}
@@ -1224,18 +1434,7 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
             .take_tasks()
             .into_iter()
             .map(|(logical_task_id, runtime)| Self {
-                store: Arc::clone(&self.store),
-                cluster_id: self.cluster_id,
-                trace: self.trace.clone(),
-                trace_parent: self.trace_parent.clone(),
-                event_callback: self.event_callback.clone(),
-                cancellation: Arc::clone(&self.cancellation),
-                call: self.call.clone(),
-                rpc_interceptor: self.rpc_interceptor.clone(),
-                kv_context: self.kv_context.clone(),
-                variables: self.variables.clone(),
-                timeout: self.timeout,
-                metadata: Arc::clone(&self.metadata),
+                shared: Arc::clone(&self.shared),
                 runtime,
                 response_charge: 0,
                 logical_order: vec![logical_task_id],
@@ -1254,11 +1453,20 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
                     .map(|retry| (logical_task_id, retry))
                     .into_iter()
                     .collect(),
-                snapshot_locks: Arc::clone(&self.snapshot_locks),
-                build_task_elapsed: self.build_task_elapsed,
                 kv_client_stats: None,
             })
             .collect()
+    }
+}
+
+impl<S: ?Sized> Drop for NativeCopResponse<S> {
+    fn drop(&mut self) {
+        let charge = std::mem::take(&mut self.response_charge);
+        if charge != 0 {
+            if let Some(tracker) = &self.shared.metadata.mem_tracker {
+                let _ = tracker.consume(-charge);
+            }
+        }
     }
 }
 
@@ -1366,7 +1574,7 @@ fn opt_row_hint(request_source_internal: bool) -> bool {
 mod lock_hint_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     use tidb_proto::{CoprocessorRequest, CoprocessorResponse, KvrpcLockInfo, StoreBatchTaskResponse};
     use tidb_kv::lock::LockRecoveryResult;
     use tidb_kv::{KeyRange, KvRequestMetadata, PartitionedKeyRanges, RequestType, StoreType};
@@ -1546,7 +1754,8 @@ mod lock_hint_tests {
         locks.absorb(&classified);
         let cancellation = Arc::new(CancelHandle::default());
         let call = cancellation.context();
-        NativeCopResponse {
+        let keep_order = runtime.request_metadata().keep_order;
+        let shared = Arc::new(NativeCopShared {
             store,
             cluster_id: 0,
             trace: None,
@@ -1558,7 +1767,13 @@ mod lock_hint_tests {
             kv_context: tidb_kv::StatementKvContext::default(),
             variables: None,
             timeout: Duration::from_secs(60),
-            metadata: Arc::new(runtime.request_metadata().clone()),
+            metadata: runtime.request_metadata_arc(),
+            keep_order,
+            snapshot_locks: Arc::new(tidb_goruntime::sync::Mutex::new(locks)),
+            build_task_elapsed: Duration::ZERO,
+        });
+        NativeCopResponse {
+            shared,
             runtime,
             response_charge: 0,
             logical_order,
@@ -1567,8 +1782,6 @@ mod lock_hint_tests {
             closed: false,
             backoffers: BTreeMap::new(),
             exceeds_bound: BTreeMap::new(),
-            snapshot_locks: Arc::new(std::sync::Mutex::new(locks)),
-            build_task_elapsed: Duration::ZERO,
             kv_client_stats: None,
         }
     }
@@ -1664,7 +1877,7 @@ mod lock_hint_tests {
 #[cfg(test)]
 mod pre_charge_hint_tests {
     use super::*;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     use tidb_proto::{
         CoprocessorExecDetailsV2, CoprocessorKeyRange, CoprocessorRequest, CoprocessorResponse,
         CoprocessorScanDetailV2, KvrpcLockInfo,
@@ -1813,7 +2026,7 @@ mod pre_charge_hint_tests {
         }
         let cancellation = Arc::new(CancelHandle::default());
         let call = cancellation.context();
-        let mut worker = NativeCopResponse {
+        let shared = Arc::new(NativeCopShared {
             store: Arc::clone(&store),
             cluster_id: 0,
             trace: None,
@@ -1825,7 +2038,13 @@ mod pre_charge_hint_tests {
             kv_context: tidb_kv::StatementKvContext::default(),
             variables: None,
             timeout: Duration::from_secs(60),
-            metadata: Arc::new(runtime.request_metadata().clone()),
+            metadata: runtime.request_metadata_arc(),
+            keep_order: true,
+            snapshot_locks: Arc::default(),
+            build_task_elapsed: Duration::ZERO,
+        });
+        let mut worker = NativeCopResponse {
+            shared,
             runtime,
             response_charge: 0,
             logical_order,
@@ -1834,8 +2053,6 @@ mod pre_charge_hint_tests {
             closed: false,
             backoffers: BTreeMap::new(),
             exceeds_bound: BTreeMap::new(),
-            snapshot_locks: Arc::default(),
-            build_task_elapsed: Duration::ZERO,
             kv_client_stats: None,
         };
         let logical_task_id = worker.logical_order[0];

@@ -23,7 +23,8 @@ mod mock;
 pub use mock::{MockGlobalState, MockGlobalStateSelector, MockManager, MOCK_GLOBAL_STATE_ENTRY};
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Once};
+use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -1031,7 +1032,7 @@ fn sleep_context(context: &Context, duration: Duration) -> Result<(), ()> {
     Ok(())
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+fn lock<T>(mutex: &Mutex<T>) -> tidb_goruntime::sync::MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

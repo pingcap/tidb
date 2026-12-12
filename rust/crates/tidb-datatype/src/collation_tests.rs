@@ -29,11 +29,11 @@ use crate::{
 
 /// Serializes this crate's tests that flip the process-wide new-collation
 /// switch and the charset defaults it moves.
-static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static REGISTRY_TEST_LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
 struct NewCollationModeGuard {
     original: bool,
-    _registry_guard: std::sync::MutexGuard<'static, ()>,
+    _registry_guard: tidb_goruntime::sync::MutexGuard<'static, ()>,
 }
 
 impl NewCollationModeGuard {

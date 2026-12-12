@@ -64,7 +64,8 @@ use tidb_jemalloc as _;
 pub mod etcd_syncer;
 pub mod mem_syncer;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
@@ -284,7 +285,7 @@ pub(crate) fn mdl_enabled() -> bool {
 /// Serializes tests that flip the process-global EnableMDL flag or
 /// `CHECK_VERS_FIRST_WAIT_TIME_NS`, which Go tests also share per process.
 #[doc(hidden)]
-pub(crate) fn globals_test_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn globals_test_lock() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
         .lock()

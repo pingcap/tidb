@@ -584,7 +584,7 @@ struct ReorgCtx {
 pub(crate) struct ReorgSlot(Mutex<Option<ReorgCtx>>);
 
 impl ReorgSlot {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<ReorgCtx>> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, Option<ReorgCtx>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

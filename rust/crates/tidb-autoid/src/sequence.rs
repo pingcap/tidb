@@ -18,7 +18,7 @@
 //! batch size (`CalcSequenceBatchSize`). The table's own cache window over
 //! it is `tidb_table::sequence` (Go `sequenceCommon`).
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_model::table::SequenceInfo;
 

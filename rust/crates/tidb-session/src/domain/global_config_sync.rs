@@ -143,7 +143,7 @@ mod tests {
     fn global_config_keeper_close_waits_for_the_in_flight_store() {
         struct BlockingStore {
             started: mpsc::Sender<()>,
-            finish: std::sync::Mutex<mpsc::Receiver<()>>,
+            finish: tidb_goruntime::sync::Mutex<mpsc::Receiver<()>>,
         }
         impl GlobalConfigStore for BlockingStore {
             fn store_global_config(&self, _: &str, _: Vec<GlobalConfigItem>) -> Result<(), String> {
@@ -156,7 +156,7 @@ mod tests {
         let (finish_tx, finish_rx) = mpsc::channel();
         let keeper = GlobalConfigKeeper::with_store(Some(Arc::new(BlockingStore {
             started: started_tx,
-            finish: std::sync::Mutex::new(finish_rx),
+            finish: tidb_goruntime::sync::Mutex::new(finish_rx),
         })))
         .unwrap();
         let syncer = keeper.syncer();

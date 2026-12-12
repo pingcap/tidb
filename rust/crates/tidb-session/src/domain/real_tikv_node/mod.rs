@@ -376,7 +376,7 @@ mod tests {
     use tidb_domain_core::node_config::NodeOptions;
     use crate::domain::secure_transport::TransportKind;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     
     
 

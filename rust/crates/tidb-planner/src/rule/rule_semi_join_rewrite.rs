@@ -220,7 +220,7 @@ impl LogicalOptRule for SemiJoinRewriter {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
 
     use tidb_ast::CiString;
     use tidb_datatype::{FieldType, FieldTypeCode};

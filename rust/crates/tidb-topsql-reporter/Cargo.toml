@@ -11,6 +11,7 @@ description = "TiDB util/topsql/reporter: Go pkg/util/topsql/reporter (Rust rewr
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 crossbeam-channel = "0.5"
 futures.workspace = true
 prost.workspace = true

@@ -11,6 +11,7 @@ description = "TiDB pkg/domain/affinity: the table affinity manager (Rust)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-go-url = { path = "../tidb-go-url" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }

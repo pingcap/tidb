@@ -17,7 +17,7 @@
 //! `encodeChunkKeyRows` and the recompute overrides.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::column::Column;

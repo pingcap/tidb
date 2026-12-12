@@ -567,10 +567,10 @@ struct Sent {
 }
 
 fn record_requests() -> (
-    Arc<std::sync::Mutex<Sent>>,
+    Arc<tidb_goruntime::sync::Mutex<Sent>>,
     tikv_client::RpcInterceptorHandle,
 ) {
-    let sent = Arc::new(std::sync::Mutex::new(Sent::default()));
+    let sent = Arc::new(tidb_goruntime::sync::Mutex::new(Sent::default()));
     let recorder = Arc::clone(&sent);
     let interceptor =
         tikv_client::new_rpc_interceptor("record-requests", move |_, request, next| {
@@ -1186,7 +1186,7 @@ fn store_facade_requests_carry_the_transactions_request_source() {
     let store = Store::new();
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
     let prewrite_source = |statement_type: Option<&str>, key: &[u8]| {
-        let sources = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sources = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let observed = sources.clone();
         let mut writer = store.facade();
         writer.add_rpc_interceptor(tikv_client::new_rpc_interceptor("request-source", move |_, request, next| {
@@ -1235,7 +1235,7 @@ fn store_facade_requests_carry_the_published_resource_group() {
     use tikv_client::proto::kvrpcpb::PrewriteRequest;
     let store = Store::new();
     let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), Duration::from_secs(2)).0;
-    let groups = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let groups = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let observed = groups.clone();
     let mut writer = store.facade();
     writer.add_rpc_interceptor(tikv_client::new_rpc_interceptor("resource-group", move |_, request, next| {

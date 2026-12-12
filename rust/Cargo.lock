@@ -1155,6 +1155,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "corosensei"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6886a0c0f263965933c438626e7179139a62b978a33aa18281cbf0cd5a975f34"
+dependencies = [
+ "autocfg",
+ "cfg-if",
+ "libc",
+ "scopeguard",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "cpp_demangle"
 version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5029,6 +5042,7 @@ dependencies = [
  "tidb-execdetails",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -5077,6 +5091,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-infoschema-issyncer",
  "tidb-intest",
  "tidb-jemalloc",
@@ -5149,6 +5164,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tokio",
  "url",
@@ -5409,6 +5425,7 @@ dependencies = [
  "tidb-domain-serverinfo",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -5429,6 +5446,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -5465,6 +5483,7 @@ dependencies = [
  "encoding_rs",
  "simdutf8",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-mysql",
  "tidb-terror",
@@ -5477,6 +5496,7 @@ dependencies = [
  "crc32fast",
  "tidb-dev-unify",
  "tidb-encrypt",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-layered-io",
 ]
@@ -5570,6 +5590,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-mysql",
  "tidb-table-rule-selector",
@@ -5582,6 +5603,7 @@ dependencies = [
  "flate2",
  "snap",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-zeropool",
 ]
@@ -5601,6 +5623,7 @@ dependencies = [
  "tidb-config-kerneltype",
  "tidb-dev-unify",
  "tidb-go-strconv",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
@@ -5649,6 +5672,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-mysql",
  "tidb-terror",
@@ -5695,6 +5719,7 @@ dependencies = [
  "tidb-fastrand",
  "tidb-go-strconv",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
@@ -5773,6 +5798,7 @@ dependencies = [
  "tidb-cpu",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-mathutil",
@@ -5789,6 +5815,7 @@ dependencies = [
  "pprof",
  "prost 0.14.4",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -6388,6 +6415,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-infoschema-issyncer",
  "tidb-intest",
  "tidb-jemalloc",
@@ -6466,6 +6494,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -6528,6 +6557,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -6553,6 +6583,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -6759,6 +6790,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "core-foundation 0.9.4",
  "core-foundation-sys",
+ "corosensei",
  "cpp_demangle",
  "cpubits",
  "cpufeatures 0.2.17",
@@ -7181,6 +7213,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -7333,6 +7366,7 @@ dependencies = [
  "tidb-errno",
  "tidb-go-strconv",
  "tidb-go-url",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tracing",
 ]
@@ -7390,6 +7424,7 @@ dependencies = [
  "tidb-fastrand",
  "tidb-globalconn",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
  "tidb-infoschema-isvalidator",
@@ -7497,6 +7532,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-infoschema-issyncer",
  "tidb-intest",
  "tidb-jemalloc",
@@ -7527,6 +7563,7 @@ name = "tidb-domain-globalconfigsync"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-proto",
  "tracing",
@@ -7556,6 +7593,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-go-net",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -7605,6 +7643,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-failpoint",
  "tidb-go-net",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -7665,6 +7704,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -7733,6 +7773,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -7763,6 +7804,7 @@ dependencies = [
  "prometheus 0.14.0",
  "tidb-dev-unify",
  "tidb-dxf",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-metrics",
 ]
@@ -7781,6 +7823,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -7861,6 +7904,7 @@ dependencies = [
  "tidb-dxf-metering",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-objstore-recording",
 ]
@@ -7887,6 +7931,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -7970,6 +8015,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-infoschema-issyncer",
  "tidb-ingestor-engineapi",
  "tidb-ingestor-errdef",
@@ -8058,6 +8104,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-infoschema-issyncer",
  "tidb-ingestor-globalsort",
  "tidb-ingestor-simplesst",
@@ -8141,6 +8188,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-infoschema-issyncer",
  "tidb-intest",
  "tidb-jemalloc",
@@ -8245,6 +8293,7 @@ dependencies = [
  "tidb-dxf-dxfmetric",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-metering-sdk",
  "tidb-objstore-recording",
@@ -8269,6 +8318,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-gomock",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -8305,6 +8355,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -8400,6 +8451,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-ingestor-errdef",
  "tidb-ingestor-globalsort-orphandata",
  "tidb-intest",
@@ -8456,6 +8508,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-keyspace",
@@ -8574,6 +8627,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-gomock",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -8608,6 +8662,7 @@ dependencies = [
  "tidb-checksum",
  "tidb-dev-unify",
  "tidb-encrypt",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-layered-io",
 ]
@@ -8628,6 +8683,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-config",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-mysql",
@@ -8638,6 +8694,7 @@ name = "tidb-errno"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-mysql",
 ]
@@ -8692,7 +8749,6 @@ dependencies = [
  "signal-hook",
  "smallvec",
  "snap",
- "stacker",
  "tempfile",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -9071,6 +9127,7 @@ dependencies = [
  "tidb-go-rand",
  "tidb-go-url",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
@@ -9140,6 +9197,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kvcache",
@@ -9172,6 +9230,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -9436,6 +9495,7 @@ dependencies = [
  "tidb-expr",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -9619,6 +9679,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -9674,7 +9735,6 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.1",
  "simdutf8",
- "stacker",
  "tempfile",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -9828,6 +9888,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-exprctx",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-infoschema-context",
  "tidb-intest",
  "tidb-jemalloc",
@@ -9869,6 +9930,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-expropt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema-context",
  "tidb-intest",
@@ -9907,6 +9969,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-exprctx",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -9938,6 +10001,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-log",
 ]
@@ -9948,6 +10012,7 @@ version = "0.0.0"
 dependencies = [
  "tidb-config",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -9968,6 +10033,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-go-strconv",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -9990,6 +10056,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-go-regexp",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -10141,6 +10208,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-go-time-layout",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
  "tidb-intest",
@@ -10199,6 +10267,7 @@ name = "tidb-generic"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -10207,6 +10276,7 @@ name = "tidb-globalconn"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tracing",
 ]
@@ -10302,6 +10372,7 @@ version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -10310,6 +10381,7 @@ name = "tidb-gomock"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -10317,14 +10389,20 @@ dependencies = [
 name = "tidb-goruntime"
 version = "0.0.0"
 dependencies = [
+ "async-lock",
  "bytes",
+ "corosensei",
+ "crossbeam-channel",
+ "event-listener",
  "itoa",
  "serde",
  "serde_json",
  "simdutf8",
+ "stacker",
  "tidb-dev-unify",
  "tidb-hack",
  "tidb-jemalloc",
+ "tokio",
 ]
 
 [[package]]
@@ -10351,6 +10429,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-errno",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -10492,6 +10571,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
  "tidb-infoschema-isvalidator",
@@ -10545,6 +10625,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -10575,6 +10656,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema",
  "tidb-intest",
@@ -10695,6 +10777,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-log",
  "tidb-metrics",
@@ -10731,6 +10814,7 @@ dependencies = [
  "tidb-extsort",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-ingestor-engineapi",
  "tidb-ingestor-errdef",
  "tidb-ingestor-globalsort",
@@ -11006,6 +11090,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -11096,6 +11181,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-go-rand",
+ "tidb-goruntime",
  "tidb-infoschema-issyncer",
  "tidb-intest",
  "tidb-jemalloc",
@@ -11183,6 +11269,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-extsort",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-lightning-log",
@@ -11222,6 +11309,7 @@ dependencies = [
  "serde",
  "tidb-dev-unify",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -11246,6 +11334,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.3.4",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tracing",
 ]
@@ -11281,6 +11370,7 @@ dependencies = [
  "tidb-dumpformat-parquetfile",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -11366,6 +11456,7 @@ dependencies = [
  "serde_json",
  "tidb-config-configtypes",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -11429,6 +11520,7 @@ dependencies = [
  "getrandom 0.3.4",
  "tempfile",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -11442,6 +11534,7 @@ version = "0.0.0"
 dependencies = [
  "num-traits",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-mathutil",
@@ -11465,6 +11558,7 @@ dependencies = [
  "tidb-exeerrors",
  "tidb-failpoint",
  "tidb-fastrand",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -11531,6 +11625,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-go-strconv",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -11799,6 +11894,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-infoschema-issyncer",
  "tidb-intest",
  "tidb-jemalloc",
@@ -11903,6 +11999,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-go-url",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-objstore-recording",
  "tidb-objstore-s3like",
@@ -11956,6 +12053,7 @@ dependencies = [
  "sha1 0.10.7",
  "sha2 0.10.9",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tokio",
  "url",
@@ -11973,6 +12071,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -12009,7 +12108,6 @@ dependencies = [
  "getrandom 0.3.4",
  "sha1 0.10.7",
  "sha2 0.11.1",
- "stacker",
  "subtle",
  "tidb-ast",
  "tidb-charset",
@@ -12118,6 +12216,7 @@ dependencies = [
  "rustls",
  "tidb-ddl-util",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -12142,6 +12241,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -12220,7 +12320,6 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "stacker",
  "tidb-allocator-stats",
  "tidb-ast",
  "tidb-autoid",
@@ -12261,6 +12360,7 @@ dependencies = [
  "tidb-fixcontrol",
  "tidb-go-regexp",
  "tidb-go-url",
+ "tidb-gocontext",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-hint",
@@ -12369,6 +12469,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -12664,6 +12765,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-hint",
  "tidb-intest",
@@ -12950,6 +13052,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-keyspace",
@@ -13077,6 +13180,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-failpoint",
  "tidb-funcdep",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-intset",
  "tidb-jemalloc",
@@ -13150,6 +13254,7 @@ dependencies = [
  "tidb-expr",
  "tidb-exprctx",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-hint",
  "tidb-intest",
  "tidb-jemalloc",
@@ -13226,6 +13331,7 @@ name = "tidb-ppcpuusage"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -13234,6 +13340,7 @@ name = "tidb-prefetch"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -13292,6 +13399,7 @@ dependencies = [
  "tidb-extension",
  "tidb-failpoint",
  "tidb-fastrand",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
@@ -13356,6 +13464,7 @@ dependencies = [
  "rustls-pemfile 2.2.0",
  "tidb-dev-unify",
  "tidb-go-net",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -13524,6 +13633,7 @@ dependencies = [
  "tidb-ast",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-mysql",
@@ -13540,6 +13650,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-filter",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -13561,6 +13672,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-objstore",
 ]
@@ -13598,6 +13710,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-exeerrors",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -13670,6 +13783,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -13704,6 +13818,7 @@ name = "tidb-resourcemanager-pool"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -13717,6 +13832,7 @@ dependencies = [
  "tidb-cpu",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-mathutil",
@@ -13742,6 +13858,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -13777,6 +13894,7 @@ version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -13799,6 +13917,7 @@ name = "tidb-resourcemanager-util"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
 ]
@@ -13813,6 +13932,7 @@ dependencies = [
  "parking_lot",
  "rand 0.10.2",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-zeropool",
  "xxhash-rust",
@@ -13921,6 +14041,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-go-strconv",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
@@ -13958,6 +14079,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -13986,6 +14108,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -14017,6 +14140,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
@@ -14346,6 +14470,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-go-net",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -14618,6 +14743,7 @@ name = "tidb-session-cursor"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -14658,6 +14784,7 @@ dependencies = [
  "tidb-failpoint",
  "tidb-fastrand",
  "tidb-fixcontrol",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema-context",
  "tidb-infoschema-issyncer",
@@ -14731,6 +14858,7 @@ dependencies = [
  "tidb-expropt",
  "tidb-exprstatic",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-infoschema-context",
  "tidb-intest",
  "tidb-jemalloc",
@@ -14779,6 +14907,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-errno",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -14817,6 +14946,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-infoschema-issyncer",
  "tidb-intest",
  "tidb-jemalloc",
@@ -14863,6 +14993,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -14999,6 +15130,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -15021,6 +15153,7 @@ dependencies = [
  "tidb-exeerrors",
  "tidb-failpoint",
  "tidb-fastrand",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-mysql",
@@ -15050,6 +15183,7 @@ dependencies = [
  "tidb-config-configtypes",
  "tidb-config-deploymode",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-keyspace",
@@ -15135,6 +15269,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -15164,6 +15299,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
@@ -15285,6 +15421,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -15391,6 +15528,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -15437,6 +15575,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -15484,6 +15623,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -15548,6 +15688,7 @@ version = "0.0.0"
 dependencies = [
  "prometheus 0.14.0",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-zeropool",
 ]
@@ -15677,6 +15818,7 @@ dependencies = [
  "crossbeam-channel",
  "tidb-config",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -15800,6 +15942,7 @@ version = "0.0.0"
 dependencies = [
  "prometheus 0.14.0",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -15832,6 +15975,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
@@ -15904,6 +16048,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
  "tidb-intest",
@@ -15996,6 +16141,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
  "tidb-intest",
@@ -16041,6 +16187,7 @@ version = "0.0.0"
 dependencies = [
  "crossbeam-channel",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -16053,6 +16200,7 @@ dependencies = [
  "tidb-cgroup",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -16205,6 +16353,7 @@ dependencies = [
  "tidb-ast",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -16230,6 +16379,7 @@ dependencies = [
  "tidb-execdetails",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
@@ -16704,6 +16854,7 @@ name = "tidb-table-rule-selector"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -16765,6 +16916,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-failpoint",
  "tidb-fastrand",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -16814,6 +16966,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
  "tidb-intest",
@@ -16868,6 +17021,7 @@ dependencies = [
  "tidb-driver-error",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-infoschema",
  "tidb-intest",
@@ -16985,6 +17139,7 @@ dependencies = [
  "tidb-dbterror",
  "tidb-dev-unify",
  "tidb-errno",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -17015,6 +17170,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -17054,6 +17210,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -17094,6 +17251,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -17139,6 +17297,7 @@ dependencies = [
  "tidb-errno",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -17166,6 +17325,7 @@ dependencies = [
  "tidb-cpuprofile",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -17190,6 +17350,7 @@ dependencies = [
  "prost 0.14.4",
  "tidb-cpuprofile",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -17210,6 +17371,7 @@ dependencies = [
  "tidb-config",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
@@ -17243,6 +17405,7 @@ name = "tidb-topsql-state"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tracing",
 ]
@@ -17255,6 +17418,7 @@ dependencies = [
  "fastrand",
  "indexmap",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -17296,6 +17460,7 @@ dependencies = [
  "serde",
  "tidb-config-kerneltype",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -17344,6 +17509,7 @@ dependencies = [
  "tidb-exprstatic",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-infoschema-issyncer",
  "tidb-intest",
  "tidb-jemalloc",
@@ -17404,6 +17570,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -17434,6 +17601,7 @@ version = "0.0.0"
 dependencies = [
  "prometheus 0.14.0",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-metrics",
 ]
@@ -17460,6 +17628,7 @@ dependencies = [
  "tidb-extworkload",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -17507,6 +17676,7 @@ dependencies = [
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
@@ -17539,6 +17709,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -17652,6 +17823,7 @@ version = "0.0.0"
 dependencies = [
  "arc-swap",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -17660,6 +17832,7 @@ name = "tidb-unistore-lockwaiter"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -17698,6 +17871,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
@@ -17883,6 +18057,7 @@ dependencies = [
  "tidb-executor-join-joinversion",
  "tidb-failpoint",
  "tidb-go-time-layout",
+ "tidb-goruntime",
  "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
@@ -17968,6 +18143,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -17987,6 +18163,7 @@ dependencies = [
  "crossbeam-channel",
  "tempfile",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -18016,6 +18193,7 @@ dependencies = [
  "tidb-disk",
  "tidb-encrypt",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-infoschema",
  "tidb-intest",
  "tidb-jemalloc",
@@ -18071,6 +18249,7 @@ dependencies = [
  "tidb-executor",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-goruntime",
  "tidb-infoschema",
  "tidb-infoschema-issyncer",
  "tidb-intest",
@@ -18117,6 +18296,7 @@ name = "tidb-zeropool"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -19023,6 +19203,15 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
+dependencies = [
+ "windows-targets 0.52.6",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets 0.52.6",
 ]

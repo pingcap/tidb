@@ -67,7 +67,8 @@
 //! a real etcd does with a revoked lease is etcd's own behavior.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use crate::serverinfo::{
     ServerInfo, TopologyInfo, SERVER_INFORMATION_PATH, TOPOLOGY_INFORMATION_PATH,
@@ -81,7 +82,7 @@ use tidb_ddl_util::DDL_OWNER_KEY;
 
 /// Go `infosync.globalInfoSyncer`'s server-info half: the syncer of the
 /// process's node domain, installed as Go's `GlobalInfoSyncerInit` does.
-static GLOBAL_SYNCER: std::sync::RwLock<Option<Arc<Syncer>>> = std::sync::RwLock::new(None);
+static GLOBAL_SYNCER: tidb_goruntime::sync::RwLock<Option<Arc<Syncer>>> = tidb_goruntime::sync::RwLock::new(None);
 
 /// Installs (or, with `None`, clears) the process's global server-info
 /// syncer (Go `GlobalInfoSyncerInit` / `setGlobalInfoSyncer`).

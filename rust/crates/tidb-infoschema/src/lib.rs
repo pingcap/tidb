@@ -357,10 +357,10 @@ pub struct InfoSchema {
     /// each entry holds, so a key names one list for as long as it is here.
     /// Shared by every version of this image: a memory table never changes,
     /// and a planner image rebuilt per schema version re-derived all of them.
-    memory_columns: Arc<std::sync::Mutex<crate::planner_view::MemoryColumns>>,
+    memory_columns: Arc<tidb_goruntime::sync::Mutex<crate::planner_view::MemoryColumns>>,
     /// The planner's memory-table map, reused by every version whose memory
     /// databases are the same (see [`crate::planner_view::PlannerSchemaImage`]).
-    memory_planner_part: Arc<std::sync::Mutex<crate::planner_view::MemorySchemaPart>>,
+    memory_planner_part: Arc<tidb_goruntime::sync::Mutex<crate::planner_view::MemorySchemaPart>>,
 }
 
 /// Go `infoschema.SessionExtendedInfoSchema`: the shared [`InfoSchema`] with

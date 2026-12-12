@@ -21,7 +21,8 @@
 //! dev-dependency on it would build this crate twice.
 
 use std::error::Error as StdError;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_dxf::{Step, StepResource, Subtask, SubtaskBase, SubtaskState, Task, TaskBase};
 use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};

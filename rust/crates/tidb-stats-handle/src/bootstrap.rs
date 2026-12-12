@@ -19,7 +19,8 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_sqlexec::SqlExecError;

@@ -14,7 +14,8 @@
 
 //! Prepared error-message-extension snapshots owned by `pkg/config`.
 
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::RwLock;
 
 use super::helpers::ErrorMessageExtension;
 

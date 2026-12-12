@@ -14,7 +14,7 @@
 
 //! Ristretto ring.go: reusable, lossy read stripes. A stripe is detached
 //! before publishing, so the consumer runs outside the stripe lock.
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_zeropool::ThreadShards;
 

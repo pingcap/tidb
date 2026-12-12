@@ -14,7 +14,8 @@
 
 //! Go `pkg/util/topsql/reporter/datasink.go`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
 
 use tidb_proto::tipb::{PlanMeta, SqlMeta, TopRuRecord, TopSqlRecord};
@@ -119,7 +120,7 @@ impl DefaultDataSinkRegisterer {
         Self { ctx, inner: Mutex::default() }
     }
 
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Registered> {
+    pub(crate) fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, Registered> {
         self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }

@@ -21,7 +21,7 @@
 //! `GlobalOperationAfterSetResettingStatus`, `FindAndDeleteMatchingTask`)
 //! are not ported.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tidb_ast::CiString;

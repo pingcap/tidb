@@ -253,7 +253,7 @@ pub fn not_need_get_latest_ts_from_pd(plan: &PhysicalPlan, in_lock_or_write_stmt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 
     /// What the provider asked of the transaction, in order.

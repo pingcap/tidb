@@ -512,8 +512,29 @@ impl CopReadTaskRuntime {
         &self.metadata
     }
 
+    pub(super) fn request_metadata_arc(&self) -> Arc<KvRequestMetadata> {
+        Arc::clone(&self.metadata)
+    }
+
     pub(super) fn prepare_for_transport(
         metadata: &KvRequestMetadata,
+        topology: &[RegionTaskTopology],
+        cache: Option<CoprCache>,
+        generation: ReadEngineGeneration,
+        seed_read_bytes: u64,
+    ) -> Result<Self, CopReadTaskError> {
+        Self::prepare_inner(
+            metadata.clone(),
+            topology,
+            cache,
+            generation,
+            seed_read_bytes,
+            true,
+        )
+    }
+
+    pub(super) fn prepare_for_transport_owned(
+        metadata: KvRequestMetadata,
         topology: &[RegionTaskTopology],
         cache: Option<CoprCache>,
         generation: ReadEngineGeneration,
@@ -532,7 +553,7 @@ impl CopReadTaskRuntime {
         let mut metadata = metadata.clone();
         build_cop_iterator_request(&mut metadata);
         Self::prepare_inner(
-            &metadata,
+            metadata,
             topology,
             cache,
             generation,
@@ -542,32 +563,38 @@ impl CopReadTaskRuntime {
     }
 
     fn prepare_inner(
-        metadata: &KvRequestMetadata,
+        mut metadata: KvRequestMetadata,
         topology: &[RegionTaskTopology],
         cache: Option<CoprCache>,
         generation: ReadEngineGeneration,
         seed_read_bytes: u64,
         deferred: bool,
     ) -> Result<Self, CopReadTaskError> {
-        validate_request(metadata)?;
+        validate_request(&metadata)?;
         validate_topology(topology)?;
-        let mut metadata = metadata.clone();
         let envelopes =
             build_region_tasks(&metadata, topology).ok_or(CopReadTaskError::InvalidTopology)?;
 
         // Go copr.Send adjusts once after region tasks have been built. The
         // adjusted metadata is retained across paging and region retries.
-        let read_type = match metadata.closest_replica_read_adjuster.clone() {
-            Some(adjuster) if adjuster.adjust(&mut metadata, envelopes.len()) => "hit",
-            Some(_) => "miss",
-            None => "null",
+        let read_idx = match metadata.closest_replica_read_adjuster.clone() {
+            Some(adjuster) if adjuster.adjust(&mut metadata, envelopes.len()) => 0usize,
+            Some(_) => 1usize,
+            None => 2usize,
         };
-        tidb_metrics::distsql::COPR_CLOSEST_READ
-            .with_label_values(&[read_type])
-            .inc();
+        static CLOSEST_READ_COUNTERS: std::sync::OnceLock<[tidb_metrics::Counter; 3]> =
+            std::sync::OnceLock::new();
+        let counters = CLOSEST_READ_COUNTERS.get_or_init(|| {
+            [
+                tidb_metrics::distsql::COPR_CLOSEST_READ.with_label_values(&["hit"]),
+                tidb_metrics::distsql::COPR_CLOSEST_READ.with_label_values(&["miss"]),
+                tidb_metrics::distsql::COPR_CLOSEST_READ.with_label_values(&["null"]),
+            ]
+        });
+        counters[read_idx].inc();
         // Go `pickKeysReadCounter`: a request without the statement's shared
         // counter still enforces its cap, over a counter of its own.
-        if metadata.max_keys_read_counter.is_none() {
+        if metadata.max_keys_read > 0 && metadata.max_keys_read_counter.is_none() {
             metadata.max_keys_read_counter = Some(Arc::new(std::sync::atomic::AtomicU64::new(0)));
         }
         let ema = Arc::new(ReadBytesEma::new(seed_read_bytes));
@@ -656,6 +683,36 @@ impl CopReadTaskRuntime {
     /// retain their iterator-wide ownership like Go's copIterator.
     pub(super) fn take_tasks(&mut self) -> Vec<(u64, Self)> {
         let tasks = std::mem::take(&mut self.tasks);
+        if self.in_flight.is_empty()
+            && self.deferred.is_empty()
+            && self.prepared.is_empty()
+            && self.completed_attempts.is_empty()
+        {
+            return tasks
+                .into_iter()
+                .filter(|task| !task.paging.complete || task.paging.queued_responses != 0)
+                .map(|task| {
+                    let id = task.task.task_id;
+                    (
+                        id,
+                        Self {
+                            metadata: Arc::clone(&self.metadata),
+                            tasks: vec![task],
+                            in_flight: BTreeMap::new(),
+                            deferred: BTreeMap::new(),
+                            prepared: Vec::new(),
+                            completed_attempts: BTreeSet::new(),
+                            next_attempt_id: self.next_attempt_id,
+                            next_logical_task_id: self.next_logical_task_id,
+                            next_paging_task_index: Arc::clone(&self.next_paging_task_index),
+                            cache: self.cache.clone(),
+                            ema: Arc::clone(&self.ema),
+                            store_batch: Arc::clone(&self.store_batch),
+                        },
+                    )
+                })
+                .collect();
+        }
         let mut flights: Vec<BTreeMap<u64, InFlightCopReadTask>> =
             (0..tasks.len()).map(|_| BTreeMap::new()).collect();
         for (id, mut flight) in std::mem::take(&mut self.in_flight) {
@@ -873,7 +930,7 @@ impl CopReadTaskRuntime {
         };
         let paging = self.tasks[logical_task_index]
             .paging
-            .accept_response_with_runtime(&response, runtime, now)?;
+            .accept_response_with_runtime_owned(response, runtime, now)?;
 
         self.in_flight.remove(&attempt_id);
         self.completed_attempts.insert(attempt_id);

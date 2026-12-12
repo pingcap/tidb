@@ -18,7 +18,8 @@
 //! threads with.
 
 use std::collections::HashMap;
-use std::sync::{mpsc, LazyLock, Mutex, PoisonError};
+use std::sync::{mpsc, LazyLock, PoisonError};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tidb_cpuprofile::labels::LabelSet;
@@ -369,7 +370,7 @@ mod tests {
 pub struct SchemaVersionManager {
     /// Go `schemaVersionMu`: `Some(lock start)` while a job holds it.
     schema_version_mu: Mutex<Option<Instant>>,
-    unlocked: std::sync::Condvar,
+    unlocked: tidb_goruntime::sync::Condvar,
     /// Go `lockOwner`: the job ID holding the lock.
     lock_owner: std::sync::atomic::AtomicI64,
     store: std::sync::Arc<dyn tidb_meta::MetaStore>,
@@ -380,7 +381,7 @@ impl SchemaVersionManager {
     pub fn new(store: std::sync::Arc<dyn tidb_meta::MetaStore>) -> Self {
         Self {
             schema_version_mu: Mutex::new(None),
-            unlocked: std::sync::Condvar::new(),
+            unlocked: tidb_goruntime::sync::Condvar::new(),
             lock_owner: std::sync::atomic::AtomicI64::new(0),
             store,
         }

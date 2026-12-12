@@ -57,6 +57,8 @@ pub struct BatchPointGetExec {
     index: usize,
     initialized: bool,
     produced: tidb_executor_internal_exec::RowCount,
+    /// Go `MaskingExprs`.
+    masking: Option<crate::point_get::PointMasking>,
 }
 
 impl BatchPointGetExec {
@@ -113,6 +115,7 @@ impl BatchPointGetExec {
             index: 0,
             initialized: false,
             produced: tidb_executor_internal_exec::RowCount::default(),
+            masking: None,
         }
     }
 
@@ -130,7 +133,14 @@ impl BatchPointGetExec {
         self
     }
 
-    /// Go `lock`.
+    /// Go `e.MaskingExprs = plan.MaskingExprs`.
+    #[must_use]
+    pub(crate) fn with_masking(mut self, masking: Option<crate::point_get::PointMasking>) -> Self {
+        self.masking = masking;
+        self
+    }
+
+    /// Go `lock` with its `waitTime`.
     #[must_use]
     pub(crate) fn with_lock(mut self, lock: Option<PointLock>) -> Self {
         self.lock = lock;
@@ -391,6 +401,11 @@ impl Executor for BatchPointGetExec {
             }
             // Go advances only after successfully decoding the current value.
             self.index += 1;
+        }
+        if let Some(masking) = &self.masking {
+            if req.num_rows() > 0 {
+                crate::point_get::apply_masking_exprs(masking, self.meta.schema(), req)?;
+            }
         }
         Ok(())
     }

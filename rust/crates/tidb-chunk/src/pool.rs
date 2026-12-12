@@ -26,7 +26,8 @@ use parking_lot::Mutex;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{OnceLock, PoisonError, RwLock};
+use std::sync::{OnceLock, PoisonError};
+use tidb_goruntime::sync::RwLock;
 use tidb_datatype::FieldType;
 use tidb_zeropool::ThreadShards;
 

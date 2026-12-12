@@ -23,7 +23,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::RwLock;
 
 use tidb_cpuprofile::labels::{set_goroutine_labels, LabelSet};
 use tidb_parser::Digest;
@@ -241,7 +242,7 @@ fn link_plan_text_with_digest(plan_digest: &[u8], normalized_binary_plan: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     use tidb_topsql_collector::SqlCpuTimeRecord;
     use tidb_topsql_stmtstats::StatementStatsMap;
 

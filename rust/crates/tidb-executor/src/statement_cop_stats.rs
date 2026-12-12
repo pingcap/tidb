@@ -54,6 +54,20 @@ impl StatementCopStats {
         self.exec_details.exec_details()
     }
 
+    /// Borrows `ExecDetails` under the lock without cloning its maps.
+    pub fn with_exec_details<R>(&self, f: impl FnOnce(Option<&ExecDetails>) -> R) -> R {
+        self.exec_details.with_exec_details(f)
+    }
+
+    /// Borrows `ExecDetails` and computes `CopTasksSummary` under a single lock
+    /// without cloning `ExecDetails` or its backoff maps.
+    pub fn with_exec_details_and_cop_summary<R>(
+        &self,
+        f: impl FnOnce(Option<&ExecDetails>, Option<CopTasksSummary>) -> R,
+    ) -> R {
+        self.exec_details.with_exec_details_and_cop_summary(f)
+    }
+
     /// Go `StmtCtx.MergeExecDetails(nil, commitDetail)`, which `doCommit`
     /// runs after the commit.
     pub fn merge_commit_details(&self, commit_details: &tidb_execdetails::exec_details::CommitDetails) {
@@ -96,21 +110,15 @@ impl CopResponseSink for StatementCopStats {
                 );
             }
         }
-        let backoff_sleep = sample
-            .backoff_sleep_ns
-            .iter()
-            .map(|(kind, nanos)| (kind.clone(), Duration::from_nanos(*nanos)))
-            .collect::<HashMap<_, _>>();
-        let details = CopExecDetails {
-            scan_detail: sample.scan_detail,
-            time_detail: sample.time_detail,
-            callee_address: sample.callee_address.clone(),
-            backoff_time: sample.backoff_time,
-            backoff_times: sample.backoff_times.iter().map(|(kind, times)| (kind.clone(), *times as i64)).collect(),
-            backoff_sleep,
-        };
-        self.exec_details
-            .merge_cop_exec_details(Some(&details), fetch_duration);
+        self.exec_details.merge_cop_exec_details_borrowed(
+            sample.scan_detail.as_ref(),
+            &sample.time_detail,
+            &sample.callee_address,
+            sample.backoff_time,
+            &sample.backoff_times,
+            &sample.backoff_sleep_ns,
+            fetch_duration,
+        );
         self.exec_details
             .merge_read_pool_task_details(sample.read_pool_task_details.as_ref());
     }
@@ -130,7 +138,7 @@ pub struct RuntimeStatsCollSink {
     inner: Option<std::sync::Arc<dyn CopResponseSink>>,
     /// Go `selectResult.stats`, by select result: registered on its root
     /// plan when the select result closes.
-    streams: std::sync::Mutex<
+    streams: tidb_goruntime::sync::Mutex<
         HashMap<u64, tidb_distsql::select_result_stats::SelectResultRuntimeStats>,
     >,
     /// Go `r.ctx.InRestrictedSQL`, which keeps internal reads out of the
@@ -154,7 +162,7 @@ impl RuntimeStatsCollSink {
         Self {
             coll,
             inner,
-            streams: std::sync::Mutex::default(),
+            streams: tidb_goruntime::sync::Mutex::default(),
             in_restricted_sql: false,
         }
     }
@@ -236,22 +244,16 @@ impl CopResponseSink for RuntimeStatsCollSink {
                     i64::try_from(metadata.dist_sql_concurrency).unwrap_or(i64::MAX),
                 )
             });
-            stats.merge_cop_runtime_stats(
-                &tidb_distsql::select_result_stats::CopResponseSample {
-                    processed_keys: sample
-                        .scan_detail
-                        .as_ref()
-                        .map_or(0, |scan| scan.processed_keys),
-                    backoff_sleep: sample
-                        .backoff_sleep_ns
-                        .iter()
-                        .map(|(kind, nanos)| (kind.clone(), Duration::from_nanos(*nanos)))
-                        .collect(),
-                    process_time: sample.time_detail.process_time,
-                    wait_time: sample.time_detail.wait_time,
-                    req_stats: sample.req_stats.as_ref().map(|stats| (*stats.0).clone()),
-                    copr_cache_hit: sample.copr_cache_hit,
-                },
+            stats.merge_cop_runtime_stats_borrowed(
+                sample
+                    .scan_detail
+                    .as_ref()
+                    .map_or(0, |scan| scan.processed_keys),
+                &sample.backoff_sleep_ns,
+                sample.time_detail.process_time,
+                sample.time_detail.wait_time,
+                sample.req_stats.as_ref().map(|stats| stats.0.as_ref()),
+                sample.copr_cache_hit,
                 sample.resp_time,
             );
             // Ignore internal sql.
@@ -261,6 +263,35 @@ impl CopResponseSink for RuntimeStatsCollSink {
         }
         let store_type = metadata.store_type.runtime_store_type();
         let plan_ids = &metadata.cop_plan_ids;
+        let valid = |summary: &ExecutorExecutionSummary| {
+            summary.time_processed_ns.is_some()
+                && summary.num_produced_rows.is_some()
+                && summary.num_iterations.is_some()
+        };
+        // If has_executor is true, the summary is returned from TiFlash.
+        let has_executor = execution_summaries
+            .iter()
+            .find(|summary| valid(summary))
+            .is_some_and(|summary| summary.executor_id.is_some());
+        if metadata.store_type == tidb_kv::StoreType::TiKv && !has_executor {
+            if !self.coll.record_tikv_cop_response(
+                plan_ids,
+                store_type,
+                sample.scan_detail.as_ref(),
+                &sample.time_detail,
+                sample.read_pool_task_details.as_ref(),
+                execution_summaries,
+            ) {
+                tidb_log::warn(
+                    "invalid cop task execution summaries",
+                    &[
+                        tidb_log::Field::new("expected", tidb_log::Value::I64(plan_ids.len() as i64)),
+                        tidb_log::Field::new("received", tidb_log::Value::I64(execution_summaries.len() as i64)),
+                    ],
+                );
+            }
+            return;
+        }
         let record_root = |summary| {
             if let Some(&root_plan_id) = plan_ids.last().filter(|plan_id| **plan_id > 0) {
                 self.coll.record_cop_stats(
@@ -273,28 +304,10 @@ impl CopResponseSink for RuntimeStatsCollSink {
                 );
             }
         };
-        let valid = |summary: &ExecutorExecutionSummary| {
-            summary.time_processed_ns.is_some()
-                && summary.num_produced_rows.is_some()
-                && summary.num_iterations.is_some()
-        };
-        // If has_executor is true, the summary is returned from TiFlash.
-        let has_executor = execution_summaries
-            .iter()
-            .find(|summary| valid(summary))
-            .is_some_and(|summary| summary.executor_id.is_some());
-        let cop_plan_ids: Vec<i64> = plan_ids.iter().map(|&plan_id| plan_id as i64).collect();
         if metadata.store_type == tidb_kv::StoreType::TiKv {
-            // Every consumed TiKV response is expected to carry one execution
-            // summary for each cop plan id. Record that expectation before
-            // validating the returned summaries, so missing ones stay
-            // explicit.
+            let cop_plan_ids: Vec<i64> = plan_ids.iter().map(|&plan_id| plan_id as i64).collect();
             self.coll.record_expected_cop_response_summaries(&cop_plan_ids);
-        }
-        if metadata.store_type == tidb_kv::StoreType::TiKv {
             if execution_summaries.is_empty() {
-                // The response contributes no operator rows, but its
-                // request-root scan and time evidence remain.
                 record_root(None);
                 return;
             }

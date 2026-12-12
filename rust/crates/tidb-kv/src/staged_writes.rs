@@ -48,7 +48,7 @@ pub type StagedKey = smallvec::SmallVec<[u8; 32]>;
 /// through the whole executor.
 #[derive(Debug, Default)]
 pub struct StagedWrites(
-    std::sync::Mutex<std::collections::HashMap<i64, std::collections::HashSet<StagedKey>>>,
+    tidb_goruntime::sync::Mutex<std::collections::HashMap<i64, std::collections::HashSet<StagedKey>>>,
 );
 
 /// The transaction's [`StagedWrites`] attached to one table's store for one

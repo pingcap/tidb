@@ -53,7 +53,7 @@ fn rows_and_decoded(session: &mut Session, sql: &str) -> (Vec<Vec<String>>, BTre
     .into_iter()
     .map(|row| row[0].parse::<i64>().unwrap())
     .collect();
-    let requested: std::sync::Arc<std::sync::Mutex<BTreeSet<i64>>> = std::sync::Arc::default();
+    let requested: std::sync::Arc<tidb_goruntime::sync::Mutex<BTreeSet<i64>>> = std::sync::Arc::default();
     let recorded = std::sync::Arc::clone(&requested);
     session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
         use prost::Message;

@@ -1,7 +1,7 @@
 //! Go `br/pkg/utils/storewatch/watching_test.go`.
 
 use std::cell::Cell;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_gocontext::Context;
 use tidb_proto::metapb::{self, StoreState};

@@ -86,7 +86,8 @@ fn emit_process_shutdown_events(result: &Result<(), ReadProcessShutdownError>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
 
     struct FactoryEvent(Arc<Mutex<Vec<&'static str>>>);
 

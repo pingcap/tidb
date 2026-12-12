@@ -966,9 +966,9 @@ impl SlowLogRateLimiter {
     }
 }
 
-static GLOBAL_SLOW_LOG_RATE_LIMITER: std::sync::LazyLock<std::sync::Mutex<SlowLogRateLimiter>> =
+static GLOBAL_SLOW_LOG_RATE_LIMITER: std::sync::LazyLock<tidb_goruntime::sync::Mutex<SlowLogRateLimiter>> =
     std::sync::LazyLock::new(|| {
-        std::sync::Mutex::new(SlowLogRateLimiter {
+        tidb_goruntime::sync::Mutex::new(SlowLogRateLimiter {
             limit: 0,
             burst: 1.0,
             tokens: 1.0,

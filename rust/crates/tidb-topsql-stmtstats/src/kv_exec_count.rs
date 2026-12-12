@@ -19,7 +19,8 @@
 //! and per-RPC enable checks without introducing another transport wrapper.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use super::stmtstats::{new_sql_plan_digest, SqlPlanDigest, StatementStats};
 use tidb_topsql_state::top_sql_enabled;

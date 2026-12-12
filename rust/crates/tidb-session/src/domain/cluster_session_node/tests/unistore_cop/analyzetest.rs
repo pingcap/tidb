@@ -909,7 +909,7 @@ fn test_analyze_builds_request() {
     rows(&mut session, "set @@tidb_analyze_store_batch_size = 4");
 
     let request_count = Arc::new(AtomicI64::new(0));
-    let last_request = Arc::new(std::sync::Mutex::new(None::<tidb_kv::KvRequestMetadata>));
+    let last_request = Arc::new(tidb_goruntime::sync::Mutex::new(None::<tidb_kv::KvRequestMetadata>));
     let (count, last) = (Arc::clone(&request_count), Arc::clone(&last_request));
     let _built = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/executor/analyzeColumnsRequestBuilt",

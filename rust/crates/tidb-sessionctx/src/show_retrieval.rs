@@ -15,7 +15,8 @@
 //! The rows a `SHOW` statement is handed before its executor runs.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::Mutex;
 use tidb_datatype::Datum;
 
 /// The rows Go's `ShowExec.fetchAll` produced for each `PhysicalShow` of one

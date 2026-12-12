@@ -1061,7 +1061,8 @@ fn test_partial_index_is_no_primary_key() {
 /// under foreign_key_checks without dropping either table.
 #[test]
 fn test_drop_tables_with_foreign_keys_drop_children_first() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     let mut tk = Session::new();
     tk.run("set @@foreign_key_checks=1").unwrap();
     tk.run("create table p (id int primary key)").unwrap();

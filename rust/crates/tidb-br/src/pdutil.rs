@@ -27,7 +27,8 @@
 //! ([`LabelRuleClient`]).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::Value as Json;

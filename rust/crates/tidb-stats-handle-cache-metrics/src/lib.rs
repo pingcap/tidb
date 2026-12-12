@@ -18,7 +18,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
+use tidb_goruntime::sync::Mutex;
 
 use prometheus::core::{Atomic, AtomicU64, GenericCounter, GenericCounterVec};
 use prometheus::{exponential_buckets, Gauge, GaugeVec, Histogram, HistogramOpts, Opts};

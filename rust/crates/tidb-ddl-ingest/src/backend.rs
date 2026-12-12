@@ -8,10 +8,8 @@ use crate::{
     mem_root::MemRootImpl,
 };
 use std::collections::HashMap;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 use tidb_gocontext::Context;
 use tidb_ingestor_ingestctrl::{

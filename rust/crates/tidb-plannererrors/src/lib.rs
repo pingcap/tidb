@@ -274,6 +274,11 @@ pub static ERR_TABLEACCESS_DENIED: LazyLock<TerrorError> =
 pub static ERR_SPECIFIC_ACCESS_DENIED: LazyLock<TerrorError> =
     LazyLock::new(|| tidb_dbterror::ErrClass(TerrorClass::Optimizer).new_std(1227));
 
+/// Go `plannererrors.ErrAccessDeniedToMaskedColumn`
+/// (`ClassOptimizer.NewStd(errno.ErrAccessDeniedToMaskedColumn)`).
+pub static ERR_ACCESS_DENIED_TO_MASKED_COLUMN: LazyLock<TerrorError> =
+    LazyLock::new(|| tidb_dbterror::ErrClass(TerrorClass::Optimizer).new_std(8278));
+
 /// Go `plannererrors.ErrViewNoExplain` (`ClassOptimizer.NewStd(errno.ErrViewNoExplain)`).
 pub static ERR_VIEW_NO_EXPLAIN: LazyLock<TerrorError> =
     LazyLock::new(|| tidb_dbterror::ErrClass(TerrorClass::Optimizer).new_std(1345));

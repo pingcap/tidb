@@ -14,7 +14,8 @@
 
 //! Request-owned expression context, matching Go flagsAndTzToSessionContext.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_exprctx::Columns;
 use tidb_exprctx::ErrorLevel;

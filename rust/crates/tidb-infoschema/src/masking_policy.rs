@@ -4,7 +4,8 @@
 //! snapshot-aware lazy masking policies.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 use tidb_ast::CiString;
 use tidb_gocontext::{Context, CtxError};
@@ -96,7 +97,7 @@ impl std::fmt::Debug for MaskingPolicyCache {
 }
 
 impl MaskingPolicyCache {
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, State> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

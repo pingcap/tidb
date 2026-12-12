@@ -15,7 +15,8 @@
 //! Go `pkg/extension/registry.go`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_exprctx::EvalError;
 

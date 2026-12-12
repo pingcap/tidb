@@ -126,7 +126,7 @@ fn new_function(
 /// Go `er.newFunction` for a name `funcs` lists: [`expression_new_function`],
 /// counted when it stays a scalar function.
 fn class_function(
-    class: &dyn tidb_expr::builtin::FunctionClass,
+    class: &'static dyn tidb_expr::builtin::FunctionClass,
     name: &str,
     args: Vec<Expression>,
     resolver: &impl ColumnResolver,
@@ -141,15 +141,51 @@ fn class_function(
 /// Go `expression.NewFunction(er.sctx, ...)` as the rewriter calls it
 /// directly: `class` builds the node and `newFunctionImpl` folds it.
 fn expression_new_function(
-    class: &dyn tidb_expr::builtin::FunctionClass,
+    class: &'static dyn tidb_expr::builtin::FunctionClass,
     name: &str,
     args: Vec<Expression>,
     resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
+    // Go `newFunctionWithInit`'s `maskingSource(args)`: the arguments before
+    // the function's refinement and implicit casts adapt them.
+    let source = resolver
+        .masking_sources()
+        .map(|_| tidb_expr::substitute_source::clone_constants(&args));
     let mut call =
         class_scalar_function(class, name, args, resolver).map(Expression::ScalarFunction)?;
     resolver.fold_constant(&mut call, resolver.fold_mode());
+    if let (Some(sources), Some(source)) = (resolver.masking_sources(), source) {
+        // Folding may return an argument, which keeps its own source.
+        if !source.iter().any(|arg| arg.equal(&call)) {
+            set_masking_source(sources, &mut call, source, class, name);
+        }
+    }
     Ok(call)
+}
+
+/// Go `setMaskingSource` for a function `newFunction` builds: built again,
+/// it is `NewFunction(ctx, name, ...)` over the substituted arguments.
+fn set_masking_source(
+    sources: &tidb_expr::substitute_source::SubstituteSources,
+    call: &mut Expression,
+    source: Vec<Expression>,
+    class: &'static dyn tidb_expr::builtin::FunctionClass,
+    name: &str,
+) {
+    let Expression::ScalarFunction(function) = call else {
+        return;
+    };
+    let name = name.to_owned();
+    sources.set(
+        function,
+        source,
+        std::sync::Arc::new(move |builder: &dyn tidb_expr::expr_util::FunctionBuilder, args| {
+            let resolver = tidb_expr::column_resolver::ContextResolver(builder.fold_context());
+            let mut call = class_scalar_function(class, &name, args, &resolver).map(Expression::ScalarFunction)?;
+            resolver.fold_constant(&mut call, resolver.fold_mode());
+            Ok(call)
+        }),
+    );
 }
 
 /// Go `newFunctionWithInit`'s
@@ -176,6 +212,304 @@ fn class_scalar_function(
         FieldType::new(FieldTypeCode::Unspecified),
         f,
     ))
+}
+
+/// Go `maskingSource` / `setMaskingSource(expr, source, maskingRebuilder(...))`
+/// around a rewrite of its own: `build` makes the expression from `args`, and
+/// built again for other arguments it runs as for an ordinary expression over
+/// them, in the context it is given.
+fn with_masking_rebuild<R: ColumnResolver>(
+    args: Vec<Expression>,
+    resolver: &R,
+    build: impl Fn(Vec<Expression>, &dyn ColumnResolver) -> Result<Expression, EvalError> + Send + Sync + 'static,
+) -> Result<Expression, EvalError> {
+    let source = resolver
+        .masking_sources()
+        .map(|_| tidb_expr::substitute_source::clone_constants(&args));
+    let build = std::sync::Arc::new(build);
+    let mut built = build(args, resolver)?;
+    if let (Some(sources), Some(source), Expression::ScalarFunction(function)) =
+        (resolver.masking_sources(), source, &mut built)
+    {
+        let rebuild = std::sync::Arc::clone(&build);
+        sources.set(
+            function,
+            source,
+            std::sync::Arc::new(move |builder: &dyn tidb_expr::expr_util::FunctionBuilder, args| {
+                rebuild(args, &tidb_expr::column_resolver::ContextResolver(builder.fold_context()))
+            }),
+        );
+    }
+    Ok(built)
+}
+/// Go `expressionRewriter.inToExpression` over the rewritten arguments: the
+/// tested value, then the list.
+fn in_to_expression(
+    mut args: Vec<Expression>,
+    not: bool,
+    resolver: &impl ColumnResolver,
+) -> Result<Expression, EvalError> {
+    // Go `inToExpression`: every candidate has the tested value's width.
+    let l = tidb_expr::expr_util::get_row_len(&args[0]);
+    if args[1..].iter().any(|candidate| tidb_expr::expr_util::get_row_len(candidate) != l) {
+        return Err(EvalError::OperandColumns(l));
+    }
+    let ctx = resolver.comparison_context().unwrap_or(&tidb_exprctx::NoColumns);
+    tidb_expr::builtin_compare::refine_integer_in_arguments(&mut args, ctx)?;
+    let left = &args[0];
+    let left_type = left.static_type();
+    if left_type.is_some_and(|field| field.code() == FieldTypeCode::Null) {
+        return Ok(Expression::Constant(Constant::new_null()));
+    }
+    fn operand(expression: &Expression) -> tidb_expr::builtin_compare::CmpOperand<'_> {
+        tidb_expr::builtin_compare::CmpOperand {
+            field_type: expression.static_type().expect("typed IN argument"),
+            is_constant: matches!(expression, Expression::Constant(_)),
+            is_column: matches!(expression, Expression::Column(_)),
+        }
+    }
+    let all_same_type = left_type.is_some_and(|field| {
+        args[1..].iter().all(|argument| {
+            argument.static_type().is_some_and(|other| {
+                other.code() == FieldTypeCode::Null
+                    || tidb_expr::builtin_compare::get_accurate_cmp_type(
+                        operand(left),
+                        operand(argument),
+                    ) == field.eval_type()
+            })
+        })
+    });
+    if !(all_same_type && l == 1 && args.len() > 2) {
+        // Go `deriveCollationForIn` + `castCollationForIn`: one
+        // collation over the whole IN, and each string member not
+        // already in it cast to it (EXPLICIT) before the equalities
+        // are built, so `a IN ('b' COLLATE utf8mb4_general_ci, 'A', 3)`
+        // compares `a` with 'A' under general_ci.
+        // Neither handles a tuple: `(a, b) IN ((x, y), ...)` compares
+        // each element under its own pair's collation.
+        if l == 1 && tidb_datatype::new_collation_enabled() {
+            let derived = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
+                "IN",
+                EvalType::Int,
+                &args,
+            )?;
+            for index in 1..args.len() {
+                let compares_as_string = tidb_expr::builtin_compare::get_accurate_cmp_type(
+                    operand(&args[0]),
+                    operand(&args[index]),
+                ) == EvalType::String;
+                if let Some(mut cast) = tidb_expr::simple_expr::build_cast_collation_function(
+                    &tidb_expr::builtin::ResolverBuildContext(resolver),
+                    &args[index],
+                    &derived,
+                    compares_as_string,
+                )? {
+                    tidb_expr::collation_derive::set_coercibility(
+                        &mut cast,
+                        tidb_expr::expr_collation::Coercibility::EXPLICIT,
+                    );
+                    args[index] = cast;
+                }
+            }
+        }
+        let left = &args[0];
+        let mut equalities = Vec::with_capacity(args.len() - 1);
+        for right in &args[1..] {
+            equalities.push(construct_binary_op_function(left, right, BinaryOp::Eq, resolver)?);
+        }
+        let call = compose_condition_with_binary_op(equalities, "or", resolver);
+        return if not {
+            new_function(unary_op_name(UnaryOp::Not), vec![call], resolver)
+        } else {
+            Ok(call)
+        };
+    }
+    not_to_expression(not, "in", args, resolver)
+}
+
+/// Go `expressionRewriter.betweenToExpression` over the rewritten operands:
+/// `value BETWEEN low AND high` is `value >= low AND value <= high`, and the
+/// negated form is `NOT` over it.
+fn between_to_expression(
+    value: Expression,
+    low: Expression,
+    high: Expression,
+    not: bool,
+    resolver: &impl ColumnResolver,
+) -> Result<Expression, EvalError> {
+    // Go `betweenToExpression`.
+    ensure_single_column(&[&value, &low, &high])?;
+    let [value, low, high] = wrap_between_arguments(
+        &tidb_expr::builtin::ResolverBuildContext(resolver),
+        [&value, &low, &high],
+        resolve_type4_between([&value, &low, &high]),
+    )?;
+    // Go `betweenToExpression`: one collation over all three
+    // operands, each cast to it, so `a BETWEEN binary_col AND
+    // ci_col` compares both bounds as binary instead of picking a
+    // collation per comparison.
+    let derived = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
+        "BETWEEN",
+        EvalType::Int,
+        &[value.clone(), low.clone(), high.clone()],
+    )?;
+    let accurate = |left: &Expression, right: &Expression| match (
+        left.static_type(),
+        right.static_type(),
+    ) {
+        (Some(left_type), Some(right_type)) => {
+            tidb_expr::builtin_compare::get_accurate_cmp_type(
+                tidb_expr::builtin_compare::CmpOperand {
+                    field_type: left_type,
+                    is_constant: matches!(left, Expression::Constant(_)),
+                    is_column: matches!(left, Expression::Column(_)),
+                },
+                tidb_expr::builtin_compare::CmpOperand {
+                    field_type: right_type,
+                    is_constant: matches!(right, Expression::Constant(_)),
+                    is_column: matches!(right, Expression::Column(_)),
+                },
+            )
+        }
+        _ => EvalType::Int,
+    };
+    let enum_or_set_real_type_is_str =
+        accurate(&value, &low) != EvalType::Int && accurate(&value, &high) != EvalType::Int;
+    let cast = |operand: Expression| -> Result<Expression, EvalError> {
+        Ok(tidb_expr::simple_expr::build_cast_collation_function(
+            &tidb_expr::builtin::ResolverBuildContext(resolver),
+            &operand,
+            &derived,
+            enum_or_set_real_type_is_str,
+        )?
+        .unwrap_or(operand))
+    };
+    let (value, low, high) = (cast(value)?, cast(low)?, cast(high)?);
+    // Go builds each bound with `expression.NewFunction`, which
+    // settles its collation and folds it on the spot; the joining AND
+    // then folds over two constants, so `'a' BETWEEN 'g' AND 'f'` is a
+    // constant false and the scan becomes a TableDual. Only the
+    // joining function is the rewriter's own `newFunction`.
+    let compare = |op: BinaryOp, left: Expression, right: Expression| {
+        let name = binary_op_name(op);
+        let class = tidb_expr::builtin::funcs(name).expect("builtin.go registers the operator");
+        expression_new_function(class, name, vec![left, right], resolver)
+    };
+    let lower = compare(BinaryOp::Ge, value.clone(), low)?;
+    let upper = compare(BinaryOp::Le, value, high)?;
+    let function = new_function("and", vec![lower, upper], resolver)?;
+    if not {
+        return new_function(unary_op_name(UnaryOp::Not), vec![function], resolver);
+    }
+    Ok(function)
+}
+
+/// Go `buildExplicitCast`: `CAST(arg AS tp)` as written in the statement.
+fn build_explicit_cast(
+    resolver: &impl ColumnResolver,
+    arg: Expression,
+    target_tp: FieldType,
+    explicit_charset: bool,
+) -> Result<Expression, EvalError> {
+    let (coer, repe) = if target_tp.eval_type() == tidb_datatype::EvalType::String {
+        let repe = if target_tp.charset_name() == "ascii" {
+            tidb_expr::expr_collation::Repertoire::ASCII
+        } else {
+            tidb_expr::expr_collation::Repertoire::UNICODE
+        };
+        (tidb_expr::expr_collation::Coercibility::IMPLICIT, repe)
+    } else {
+        (
+            tidb_expr::expr_collation::Coercibility::NUMERIC,
+            tidb_expr::expr_collation::Repertoire::ASCII,
+        )
+    };
+    let mut cast_function = tidb_expr::builtin_cast::build_cast_function_with_check(
+        &tidb_expr::builtin::ResolverBuildContext(resolver),
+        arg,
+        target_tp,
+        false,
+        explicit_charset,
+    )?;
+    tidb_expr::collation_derive::set_coercibility(&mut cast_function, coer);
+    tidb_expr::collation_derive::set_repertoire(&mut cast_function, repe);
+    Ok(cast_function)
+}
+
+/// Go `SetCollationExpr`'s build and `applyExplicitCollation`: `arg COLLATE
+/// collation`. A column (or JSON) argument is wrapped in a cast so its own
+/// type stays untouched; the cast keeps the type of the argument, and with
+/// it its length.
+fn apply_explicit_collation(
+    resolver: &impl ColumnResolver,
+    mut arg: Expression,
+    collation: tidb_charset::Collation,
+) -> Result<Expression, EvalError> {
+    let name = collation.name().to_owned();
+    let is_json = arg
+        .static_type()
+        .is_some_and(|ft| ft.code() == FieldTypeCode::Json);
+    // go's FieldType for every NON-string result (numerics,
+    // temporals) carries Charset 'binary', so `LOCATE(...) COLLATE
+    // utf8mb4_general_ci` is 1253 against 'binary' even though the
+    // signature's placeholder type left the charset at its default.
+    // A JSON value's charset is always utf8mb4.
+    let arg_charset = arg
+        .static_type()
+        .map(|ft| {
+            if is_json {
+                "utf8mb4".to_owned()
+            } else if ft.is_string()
+                || matches!(ft.code(), FieldTypeCode::Enum | FieldTypeCode::Set | FieldTypeCode::Null)
+            {
+                // An ENUM/SET column keeps its declared charset too,
+                // and a NULL its own: a literal's is 'binary', a
+                // NULL parameter's the default
+                // (`InferParamTypeFromUnderlyingValue`).
+                ft.charset_name().to_owned()
+            } else {
+                "binary".to_owned()
+            }
+        })
+        .unwrap_or_default();
+    if !tidb_expr::collation_derive::collation_matches_charset(collation, &arg_charset) {
+        return Err(EvalError::CollationCharsetMismatch {
+            collation: name,
+            charset: arg_charset,
+        });
+    }
+    // Go: a COLUMN (or JSON) argument is wrapped in a CAST so the
+    // column's own FieldType stays untouched -- which is what makes
+    // `GROUP BY a COLLATE utf8mb4_bin` group by the cast rather than
+    // by `a` under its declared collation. Constants and scalar
+    // functions take the collation in place.
+    if matches!(arg, Expression::Column(_)) || is_json {
+        if arg
+            .static_type()
+            .is_some_and(|ft| matches!(ft.code(), FieldTypeCode::Enum | FieldTypeCode::Set))
+        {
+            return Err(EvalError::NotImplemented(
+                "use collate clause for enum or set".into(),
+            ));
+        }
+        let mut expr_type = if is_json {
+            let mut long_blob = FieldType::new(FieldTypeCode::LongBlob);
+            long_blob.set_charset_name("utf8mb4");
+            long_blob
+        } else {
+            arg.static_type()
+                .cloned()
+                .unwrap_or_else(|| FieldType::new(FieldTypeCode::VarString))
+        };
+        expr_type.set_collation_name(collation.name());
+        arg = tidb_expr::builtin_cast::build_cast_function(
+            &tidb_expr::builtin::ResolverBuildContext(resolver),
+            arg,
+            expr_type,
+        )?;
+    }
+    tidb_expr::collation_derive::set_explicit_collation(&mut arg, collation);
+    Ok(arg)
 }
 
 /// Go `notToExpression`: `op` over `args` through `newFunction` -- which
@@ -559,7 +893,7 @@ pub fn rewrite_expr_resolved(
     // deepest single step below ([`rewrite_leaf`]'s split keeps one level
     // under ~30 KB in a debug build); the check itself is a few instructions
     // on the non-growing path.
-    stacker::maybe_grow(128 * 1024, 4 * 1024 * 1024, || {
+    tidb_goruntime::proc::maybe_grow(128 * 1024, 4 * 1024 * 1024, || {
         rewrite_expr_resolved_inner(expr, resolver)
     })
 }
@@ -1066,75 +1400,45 @@ fn rewrite_leaf_literal(
         // belong to the value's charset is error 1253, which is what makes
         // `SELECT 'a' COLLATE latin1_bin` fail (a bare literal is utf8mb4).
         Expr::Collate { expr, collation } => {
-            let mut arg = rewrite_expr_resolved(expr, resolver)?;
+            let arg = rewrite_expr_resolved(expr, resolver)?;
             let name = collation.to_ascii_lowercase();
             let Some(collation) = tidb_charset::Collation::from_name(&name) else {
                 return Err(EvalError::UnknownCollation(name));
             };
-            let is_json = arg
-                .static_type()
-                .is_some_and(|ft| ft.code() == FieldTypeCode::Json);
-            // go's FieldType for every NON-string result (numerics,
-            // temporals) carries Charset 'binary', so `LOCATE(...) COLLATE
-            // utf8mb4_general_ci` is 1253 against 'binary' even though the
-            // signature's placeholder type left the charset at its default.
-            // A JSON value's charset is always utf8mb4.
-            let arg_charset = arg
-                .static_type()
-                .map(|ft| {
-                    if is_json {
-                        "utf8mb4".to_owned()
-                    } else if ft.is_string()
-                        || matches!(ft.code(), FieldTypeCode::Enum | FieldTypeCode::Set | FieldTypeCode::Null)
-                    {
-                        // An ENUM/SET column keeps its declared charset too,
-                        // and a NULL its own: a literal's is 'binary', a
-                        // NULL parameter's the default
-                        // (`InferParamTypeFromUnderlyingValue`).
-                        ft.charset_name().to_owned()
-                    } else {
-                        "binary".to_owned()
-                    }
-                })
-                .unwrap_or_default();
-            if !tidb_expr::collation_derive::collation_matches_charset(collation, &arg_charset) {
-                return Err(EvalError::CollationCharsetMismatch {
-                    collation: name,
-                    charset: arg_charset,
-                });
-            }
-            // Go: a COLUMN (or JSON) argument is wrapped in a CAST so the
-            // column's own FieldType stays untouched -- which is what makes
-            // `GROUP BY a COLLATE utf8mb4_bin` group by the cast rather than
-            // by `a` under its declared collation. Constants and scalar
-            // functions take the collation in place.
-            if matches!(arg, Expression::Column(_)) || is_json {
-                if arg
-                    .static_type()
-                    .is_some_and(|ft| matches!(ft.code(), FieldTypeCode::Enum | FieldTypeCode::Set))
-                {
-                    return Err(EvalError::NotImplemented(
-                        "use collate clause for enum or set".into(),
-                    ));
-                }
-                let mut expr_type = if is_json {
-                    let mut long_blob = FieldType::new(FieldTypeCode::LongBlob);
-                    long_blob.set_charset_name("utf8mb4");
-                    long_blob
-                } else {
-                    arg.static_type()
-                        .cloned()
-                        .unwrap_or_else(|| FieldType::new(FieldTypeCode::VarString))
+            let wraps_cast = matches!(arg, Expression::Column(_))
+                || arg.static_type().is_some_and(|ft| ft.code() == FieldTypeCode::Json);
+            let source = resolver
+                .masking_sources()
+                .map(|_| tidb_expr::substitute_source::clone_constants(std::slice::from_ref(&arg)));
+            let mut built = apply_explicit_collation(resolver, arg, collation)?;
+            // Go: "A masking policy may replace the argument: the collation is
+            // then applied again to what the expression becomes."
+            if let (Some(sources), Expression::ScalarFunction(function)) = (resolver.masking_sources(), &mut built) {
+                let reapply = move |builder: &dyn tidb_expr::expr_util::FunctionBuilder, arg: Expression| {
+                    apply_explicit_collation(
+                        &tidb_expr::column_resolver::ContextResolver(builder.fold_context()),
+                        arg,
+                        collation,
+                    )
                 };
-                expr_type.set_collation_name(collation.name());
-                arg = tidb_expr::builtin_cast::build_cast_function(
-                    &tidb_expr::builtin::ResolverBuildContext(resolver),
-                    arg,
-                    expr_type,
-                )?;
+                if wraps_cast {
+                    // "The cast is built for the length of the original argument."
+                    if let Some(source) = source {
+                        sources.set(
+                            function,
+                            source,
+                            std::sync::Arc::new(move |builder, args: Vec<Expression>| {
+                                reapply(builder, args.into_iter().next().expect("one argument"))
+                            }),
+                        );
+                    }
+                } else {
+                    // "Building the function again derives its collation from
+                    // its arguments."
+                    sources.wrap(function, std::sync::Arc::new(reapply));
+                }
             }
-            tidb_expr::collation_derive::set_explicit_collation(&mut arg, collation);
-            Ok(arg)
+            Ok(built)
         }
         // A charset introducer (`_binary'a'`, `_latin1'x'`): Go's parser gives
         // the literal that charset and its legacy default collation, and marks
@@ -1197,82 +1501,8 @@ fn rewrite_leaf_compound(
             for item in list {
                 args.push(rewrite_expr_resolved(item, resolver)?);
             }
-            // Go `inToExpression`: every candidate has the tested value's width.
-            let l = tidb_expr::expr_util::get_row_len(&args[0]);
-            if args[1..].iter().any(|candidate| tidb_expr::expr_util::get_row_len(candidate) != l) {
-                return Err(EvalError::OperandColumns(l));
-            }
-            let ctx = resolver.comparison_context().unwrap_or(&tidb_exprctx::NoColumns);
-            tidb_expr::builtin_compare::refine_integer_in_arguments(&mut args, ctx)?;
-            let left = &args[0];
-            let left_type = left.static_type();
-            if left_type.is_some_and(|field| field.code() == FieldTypeCode::Null) {
-                return Ok(Expression::Constant(Constant::new_null()));
-            }
-            fn operand(expression: &Expression) -> tidb_expr::builtin_compare::CmpOperand<'_> {
-                tidb_expr::builtin_compare::CmpOperand {
-                    field_type: expression.static_type().expect("typed IN argument"),
-                    is_constant: matches!(expression, Expression::Constant(_)),
-                    is_column: matches!(expression, Expression::Column(_)),
-                }
-            }
-            let all_same_type = left_type.is_some_and(|field| {
-                args[1..].iter().all(|argument| {
-                    argument.static_type().is_some_and(|other| {
-                        other.code() == FieldTypeCode::Null
-                            || tidb_expr::builtin_compare::get_accurate_cmp_type(
-                                operand(left),
-                                operand(argument),
-                            ) == field.eval_type()
-                    })
-                })
-            });
-            if !(all_same_type && l == 1 && list.len() > 1) {
-                // Go `deriveCollationForIn` + `castCollationForIn`: one
-                // collation over the whole IN, and each string member not
-                // already in it cast to it (EXPLICIT) before the equalities
-                // are built, so `a IN ('b' COLLATE utf8mb4_general_ci, 'A', 3)`
-                // compares `a` with 'A' under general_ci.
-                // Neither handles a tuple: `(a, b) IN ((x, y), ...)` compares
-                // each element under its own pair's collation.
-                if l == 1 && tidb_datatype::new_collation_enabled() {
-                    let derived = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
-                        "IN",
-                        EvalType::Int,
-                        &args,
-                    )?;
-                    for index in 1..args.len() {
-                        let compares_as_string = tidb_expr::builtin_compare::get_accurate_cmp_type(
-                            operand(&args[0]),
-                            operand(&args[index]),
-                        ) == EvalType::String;
-                        if let Some(mut cast) = tidb_expr::simple_expr::build_cast_collation_function(
-                            &tidb_expr::builtin::ResolverBuildContext(resolver),
-                            &args[index],
-                            &derived,
-                            compares_as_string,
-                        )? {
-                            tidb_expr::collation_derive::set_coercibility(
-                                &mut cast,
-                                tidb_expr::expr_collation::Coercibility::EXPLICIT,
-                            );
-                            args[index] = cast;
-                        }
-                    }
-                }
-                let left = &args[0];
-                let mut equalities = Vec::with_capacity(list.len());
-                for right in &args[1..] {
-                    equalities.push(construct_binary_op_function(left, right, BinaryOp::Eq, resolver)?);
-                }
-                let call = compose_condition_with_binary_op(equalities, "or", resolver);
-                return if *not {
-                    new_function(unary_op_name(UnaryOp::Not), vec![call], resolver)
-                } else {
-                    Ok(call)
-                };
-            }
-            not_to_expression(*not, "in", args, resolver)
+            let not = *not;
+            with_masking_rebuild(args, resolver, move |args, resolver| in_to_expression(args, not, &resolver))
         }
         // Go `expressionRewriter.betweenToExpression`: `x BETWEEN l AND h`
         // is `x >= l AND x <= h`, and the negated form is `NOT` over it.
@@ -1285,71 +1515,12 @@ fn rewrite_leaf_compound(
             let value = rewrite_expr_resolved(expr, resolver)?;
             let low = rewrite_expr_resolved(low, resolver)?;
             let high = rewrite_expr_resolved(high, resolver)?;
-            // Go `betweenToExpression`.
-            ensure_single_column(&[&value, &low, &high])?;
-            let [value, low, high] = wrap_between_arguments(
-                &tidb_expr::builtin::ResolverBuildContext(resolver),
-                [&value, &low, &high],
-                resolve_type4_between([&value, &low, &high]),
-            )?;
-            // Go `betweenToExpression`: one collation over all three
-            // operands, each cast to it, so `a BETWEEN binary_col AND
-            // ci_col` compares both bounds as binary instead of picking a
-            // collation per comparison.
-            let derived = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
-                "BETWEEN",
-                EvalType::Int,
-                &[value.clone(), low.clone(), high.clone()],
-            )?;
-            let accurate = |left: &Expression, right: &Expression| match (
-                left.static_type(),
-                right.static_type(),
-            ) {
-                (Some(left_type), Some(right_type)) => {
-                    tidb_expr::builtin_compare::get_accurate_cmp_type(
-                        tidb_expr::builtin_compare::CmpOperand {
-                            field_type: left_type,
-                            is_constant: matches!(left, Expression::Constant(_)),
-                            is_column: matches!(left, Expression::Column(_)),
-                        },
-                        tidb_expr::builtin_compare::CmpOperand {
-                            field_type: right_type,
-                            is_constant: matches!(right, Expression::Constant(_)),
-                            is_column: matches!(right, Expression::Column(_)),
-                        },
-                    )
-                }
-                _ => EvalType::Int,
-            };
-            let enum_or_set_real_type_is_str =
-                accurate(&value, &low) != EvalType::Int && accurate(&value, &high) != EvalType::Int;
-            let cast = |operand: Expression| -> Result<Expression, EvalError> {
-                Ok(tidb_expr::simple_expr::build_cast_collation_function(
-                    &tidb_expr::builtin::ResolverBuildContext(resolver),
-                    &operand,
-                    &derived,
-                    enum_or_set_real_type_is_str,
-                )?
-                .unwrap_or(operand))
-            };
-            let (value, low, high) = (cast(value)?, cast(low)?, cast(high)?);
-            // Go builds each bound with `expression.NewFunction`, which
-            // settles its collation and folds it on the spot; the joining AND
-            // then folds over two constants, so `'a' BETWEEN 'g' AND 'f'` is a
-            // constant false and the scan becomes a TableDual. Only the
-            // joining function is the rewriter's own `newFunction`.
-            let compare = |op: BinaryOp, left: Expression, right: Expression| {
-                let name = binary_op_name(op);
-                let class = tidb_expr::builtin::funcs(name).expect("builtin.go registers the operator");
-                expression_new_function(class, name, vec![left, right], resolver)
-            };
-            let lower = compare(BinaryOp::Ge, value.clone(), low)?;
-            let upper = compare(BinaryOp::Le, value, high)?;
-            let function = new_function("and", vec![lower, upper], resolver)?;
-            if *not {
-                return new_function(unary_op_name(UnaryOp::Not), vec![function], resolver);
-            }
-            Ok(function)
+            let not = *not;
+            with_masking_rebuild(vec![value, low, high], resolver, move |args, resolver| {
+                let [value, low, high]: [Expression; 3] =
+                    args.try_into().map_err(|_| EvalError::IncorrectArguments("between".to_owned()))?;
+                between_to_expression(value, low, high, not, &resolver)
+            })
         }
         // Go `patternLikeOrIlikeToExpression`: `like(expr, pattern, escape)`,
         // whose third argument is the escape byte as an integer.
@@ -1924,29 +2095,13 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                 &cast.cast_type,
                 tidb_ast::CastType::Char { charset: Some(charset), .. } if charset != "BINARY"
             );
-            let (coer, repe) = if target_tp.eval_type() == tidb_datatype::EvalType::String {
-                let repe = if target_tp.charset_name() == "ascii" {
-                    tidb_expr::expr_collation::Repertoire::ASCII
-                } else {
-                    tidb_expr::expr_collation::Repertoire::UNICODE
-                };
-                (tidb_expr::expr_collation::Coercibility::IMPLICIT, repe)
-            } else {
-                (
-                    tidb_expr::expr_collation::Coercibility::NUMERIC,
-                    tidb_expr::expr_collation::Repertoire::ASCII,
-                )
-            };
-            let mut cast_function = tidb_expr::builtin_cast::build_cast_function_with_check(
-                &tidb_expr::builtin::ResolverBuildContext(resolver),
-                arg,
-                target_tp,
-                false,
-                explicit_charset,
-            )?;
-            tidb_expr::collation_derive::set_coercibility(&mut cast_function, coer);
-            tidb_expr::collation_derive::set_repertoire(&mut cast_function, repe);
-            Ok(cast_function)
+            // Go: "Building the cast completes its type, for example with the
+            // length of its argument. ... the type must stay as written": a
+            // masked argument is cast again to the written type.
+            with_masking_rebuild(vec![arg], resolver, move |args, resolver| {
+                let arg = args.into_iter().next().expect("a cast has one argument");
+                build_explicit_cast(&resolver, arg, target_tp.clone(), explicit_charset)
+            })
         }
         // `CONVERT(expr USING charset)` -- Go `convertFunctionClass`. The
         // target charset is a build-time keyword, so it becomes a constant

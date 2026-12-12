@@ -2680,16 +2680,16 @@ fn window_is_wired_into_the_enum_dispatches() {
 
 // ***** LogicalCTE / LogicalCTETable *****
 
-fn cte_class(build: impl FnOnce(&mut CteClass)) -> std::sync::Arc<std::sync::RwLock<CteClass>> {
+fn cte_class(build: impl FnOnce(&mut CteClass)) -> std::sync::Arc<tidb_goruntime::sync::RwLock<CteClass>> {
     let mut class = CteClass {
         is_outer_most_cte: true,
         ..CteClass::default()
     };
     build(&mut class);
-    std::sync::Arc::new(std::sync::RwLock::new(class))
+    std::sync::Arc::new(tidb_goruntime::sync::RwLock::new(class))
 }
 
-fn cte(class: std::sync::Arc<std::sync::RwLock<CteClass>>) -> LogicalCTE {
+fn cte(class: std::sync::Arc<tidb_goruntime::sync::RwLock<CteClass>>) -> LogicalCTE {
     LogicalCTE::new(BaseLogicalPlan::with_id(1, LogicalCTE::TYPE, 0), class)
 }
 
@@ -2786,7 +2786,7 @@ fn cte_attaches_a_topn_above_itself() {
 /// the shared pointer so every `LogicalCTETable` sees it.
 #[test]
 fn cte_derive_stats_maps_seed_ndvs_positionally_and_publishes_the_seed_stat() {
-    let seed_stat = std::sync::Arc::new(std::sync::RwLock::new(StatsInfo::new(0.0, [])));
+    let seed_stat = std::sync::Arc::new(tidb_goruntime::sync::RwLock::new(StatsInfo::new(0.0, [])));
     let mut c = cte(cte_class(|_| {}));
     c.seed_stat = Some(std::sync::Arc::clone(&seed_stat));
 

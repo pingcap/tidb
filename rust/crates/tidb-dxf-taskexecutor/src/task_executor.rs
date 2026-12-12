@@ -17,7 +17,8 @@
 use std::error::Error as StdError;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use tidb_dxf::{

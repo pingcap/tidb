@@ -28,7 +28,8 @@
 #![allow(missing_docs)]
 
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_protocol::PacketReader;
 use tidb_protocol::PacketWriter;

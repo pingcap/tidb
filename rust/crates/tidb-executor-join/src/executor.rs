@@ -16,7 +16,8 @@
 //! spill restore. SQL builder selection remains separate integration work.
 
 use tidb_datatype::RuntimeCollator;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_chunk::{chunk::Chunk, column::get_fixed_len};
 use tidb_codec::JoinKeyColumns;
@@ -101,7 +102,7 @@ pub struct HashJoinV2Executor<C> {
     /// Go `HashJoinV2Exec.hashStateStats`.
     hash_state_stats: Option<Arc<tidb_execdetails::runtime_stats::HashStateRuntimeStats>>,
     /// Go `ProbeWorkers[i].JoinProbe`'s `joinRowCounter`s.
-    joined_rows: Option<Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>>,
+    joined_rows: Option<Arc<Vec<tidb_goruntime::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>>,
     /// Go `HashJoinV2Exec.memTracker`, created by the first Open and kept
     /// on the statement tracker (later Opens reuse it, as Go's `Reset`).
     operator_tracker: Option<Arc<tidb_memory::Tracker>>,
@@ -304,7 +305,7 @@ impl<C> HashJoinV2Executor<C> {
             // Go `OpenSelf`: `w.JoinProbe.resetJoinedRows(e.RuntimeStats() != nil)`.
             let joined_rows = Arc::new(
                 (0..plan.concurrency)
-                    .map(|_| std::sync::Mutex::new(tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats::default()))
+                    .map(|_| tidb_goruntime::sync::Mutex::new(tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats::default()))
                     .collect::<Vec<_>>(),
             );
             ctx.joined_rows = Some(Arc::clone(&joined_rows));

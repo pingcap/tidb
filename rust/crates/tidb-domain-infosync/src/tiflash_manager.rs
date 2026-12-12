@@ -19,7 +19,8 @@
 //! (`DeleteTiFlashPlacementRules`) and the replica poller's group config
 //! (`SetTiFlashGroupConfig`).
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_log::{Field, Value};
 use tikv_client::pd_http;
@@ -84,7 +85,7 @@ pub trait TiFlashReplicaManager: Send + Sync {
 /// Go `tiflashProgressCache` with the four methods both of Go's managers
 /// implement the same way over it.
 #[derive(Default)]
-pub struct TiFlashProgressCache(std::sync::RwLock<std::collections::HashMap<i64, f64>>);
+pub struct TiFlashProgressCache(tidb_goruntime::sync::RwLock<std::collections::HashMap<i64, f64>>);
 
 impl TiFlashProgressCache {
     /// Go `UpdateTiFlashProgressCache`.
@@ -350,7 +351,7 @@ impl MockTiFlash {
         tiflash
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, MockTiFlashState> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, MockTiFlashState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

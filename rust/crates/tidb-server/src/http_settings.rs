@@ -14,7 +14,8 @@
 
 //! Go SettingsHandler, using the existing process and durable SQL owners.
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use tidb_config::config_tree::config::{get_global_config, update_global};
 use tidb_domain::global_sysvars::GlobalSysvars;
 

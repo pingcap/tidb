@@ -15,6 +15,7 @@ test = false
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-ttl-metrics = { path = "../tidb-ttl-metrics" }
 tidb-exprstatic = { path = "../tidb-exprstatic" }

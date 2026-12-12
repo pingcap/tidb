@@ -1191,7 +1191,7 @@ mod tests {
 
     /// Go `SessionVars.SetUserVarVal` over a test's variable map.
     #[derive(Clone, Default)]
-    struct VarMap(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Datum>>>);
+    struct VarMap(std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeMap<String, Datum>>>);
 
     impl tidb_expropt::SessionVars for VarMap {
         fn set_user_var_val(&self, name: &str, value: Datum) {

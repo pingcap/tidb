@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-executor-importer = { path = "../tidb-executor-importer" }
 tidb-dxf-metering = { path = "../tidb-dxf-metering" }
 crossbeam-channel = "0.5"

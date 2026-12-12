@@ -1327,7 +1327,7 @@ mod tests {
         // own tables meanwhile).
         let (_, delete_idx) = factory.catalog_snapshot().table_info_by_name("tidb", "delete_idx").unwrap();
         let table_prefix = tidb_tablecodec::table_key::gen_table_prefix(delete_idx.read().id);
-        let sources: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let sources: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
         let recorded = Arc::clone(&sources);
         stack.rpc.set_send_hook(Some(Arc::new(move |request| {
             use tikv_client::proto::coprocessor;
@@ -1345,7 +1345,7 @@ mod tests {
         let sources = std::mem::take(&mut *sources.lock().unwrap());
         assert!(!sources.is_empty() && sources.iter().all(|source| source == "internal_admin"), "{sources:?}");
         // Go `kv.WithInternalSourceType(ctx, kv.InternalTxnTools)`.
-        let prewrites: Arc<std::sync::Mutex<Vec<(String, Vec<Vec<u8>>)>>> = Arc::default();
+        let prewrites: Arc<tidb_goruntime::sync::Mutex<Vec<(String, Vec<Vec<u8>>)>>> = Arc::default();
         let recorded = Arc::clone(&prewrites);
         stack.rpc.set_send_hook(Some(Arc::new(move |request| {
             use tikv_client::proto::kvrpcpb;

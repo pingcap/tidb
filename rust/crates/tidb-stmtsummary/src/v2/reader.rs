@@ -30,7 +30,8 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use crossbeam_channel::{Receiver, Sender, bounded, never, select_biased};
@@ -1637,7 +1638,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::reader::{DIGEST_STR, EXEC_COUNT_STR, IA_EXEC_COUNT_STR};
     use chrono::NaiveDate;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     use std::time::Duration;
     use tidb_ast::CiString;
     use tidb_model::ColumnInfo;

@@ -23,7 +23,7 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 /// Records TiDB/TiKV CPU usages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

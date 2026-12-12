@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Go pkg/domain/crossks runtime ownership and eviction."
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-model = { path = "../tidb-model" }

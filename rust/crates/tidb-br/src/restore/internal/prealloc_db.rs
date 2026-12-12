@@ -16,7 +16,8 @@
 //! DDL through, with the preallocated table IDs registered.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_ast::CiString;
 use tidb_gocontext::Context;

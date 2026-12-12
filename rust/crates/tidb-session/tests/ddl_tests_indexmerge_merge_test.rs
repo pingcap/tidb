@@ -17,7 +17,8 @@
 //! returns (a panic would unwind the DDL worker, not the test).
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_infoschema::TableEntry;
 use tidb_model::{ActionType, BackfillState, IndexInfo, Job, JobState, SchemaState};

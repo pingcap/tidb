@@ -285,7 +285,8 @@ mod tests {
     #![allow(non_snake_case)]
 
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     use tidb_encrypt as encrypt;
     use tidb_layered_io::ReadAtError;
 

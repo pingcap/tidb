@@ -19,7 +19,8 @@
 //! point read to the store. Go counts the snapshot cache's hits; the store's
 //! RPC client sees the same thing as reads that never leave the session.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use crate::domain::cluster_session_node::DomainSessions as _;
 

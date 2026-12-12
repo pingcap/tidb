@@ -21,7 +21,8 @@
 //! `infosync` calls over it are in [`crate::info_syncer`].
 
 use std::collections::HashMap;
-use std::sync::{PoisonError, RwLock};
+use std::sync::PoisonError;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_proto::resource_manager as rmpb;
 

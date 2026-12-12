@@ -40,7 +40,7 @@ fn test_ddl_last_info() {
 
     // owner change, sequence will be reset
     let (closed_tx, closed_rx) = std::sync::mpsc::channel();
-    let closed_tx = std::sync::Mutex::new(Some(closed_tx));
+    let closed_tx = tidb_goruntime::sync::Mutex::new(Some(closed_tx));
     let _closed = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterSchedulerClose", move |_| {
         if let Some(tx) = closed_tx.lock().unwrap().take() {
             let _ = tx.send(());

@@ -37,7 +37,11 @@ impl UpgradeSession for BootstrapSession<'_> {
         let mut result = None;
         cluster_stats_session(&*self.context)
             .with_session(|session| {
+                // Go `runInBootstrapSession` / `upgradeStarterBootstrapWithFile`:
+                // the bootstrap session carries `sessionctx.Initing`.
+                tidb_context::ValueStoreContext::set_value(&mut *session.session, tidb_sessionctx::INITING, Box::new(true));
                 result = Some(session.execute_internal(sql));
+                tidb_context::ValueStoreContext::clear_value(&mut *session.session, tidb_sessionctx::INITING);
                 Ok(())
             })
             .map_err(|error| SqlQueryError::unknown(error.to_string()))?;

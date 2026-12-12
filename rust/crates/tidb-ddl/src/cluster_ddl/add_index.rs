@@ -512,7 +512,7 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
     context: &DdlStatementContext,
     columnar: &Option<Box<ColumnarIndexSpec>>,
     pre_split_regions: Option<&tidb_ast::IndexPreSplitRegions>,
-    store_count: usize,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
     job_context: &dyn DdlSessionContext,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let (schema_id, stored) = locate_table(&catalog, schema, table)?;
@@ -618,7 +618,7 @@ pub(crate) fn create_index_with_info<S: MetaSnapshot>(
     }
     warn_missing_region_split_policy(&stored, &name, &context.0);
 
-    let reorg_meta = new_ddl_reorg_meta(&context.0, schema, store_count)?;
+    let reorg_meta = new_ddl_reorg_meta(&context.0, schema, &stored, reorg_store)?;
     // Go `createIndex`: a partial index needs a fast reorganization.
     if !added.condition_expr_string.is_empty() && !reorg_meta.is_fast_reorg {
         return Err(unsupported_partial_index());
@@ -781,14 +781,14 @@ pub(super) fn unsupported_partial_index() -> DdlPlanError {
     )
 }
 
-/// Go `NewDDLReorgMeta` + `initJobReorgMetaFromVariables` for ADD INDEX on
-/// the classic kernel.
+/// Go `NewDDLReorgMeta` + `initJobReorgMetaFromVariables` for ADD INDEX.
 pub(super) fn new_ddl_reorg_meta(
     context: &dyn DdlSessionContext,
     schema: &str,
-    store_count: usize,
+    table: &tidb_model::TableInfo,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
 ) -> Result<tidb_model::DDLReorgMeta, DdlPlanError> {
-    init_job_reorg_meta_from_variables(context, schema, store_count, true, true, true)
+    init_job_reorg_meta_from_variables(context, schema, table, reorg_store, true, true, true)
 }
 
 /// Go `LastReorgMetaFastReorgDisabled`: whether a job on a system DB had
@@ -804,7 +804,8 @@ pub static LAST_REORG_META_FAST_REORG_DISABLED: std::sync::atomic::AtomicBool = 
 pub(super) fn init_job_reorg_meta_from_variables(
     context: &dyn DdlSessionContext,
     schema: &str,
-    store_count: usize,
+    table: &tidb_model::TableInfo,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
     set_reorg_param: bool,
     set_dist_task_param: bool,
     validate_dist_task_at_submit: bool,
@@ -815,8 +816,35 @@ pub(super) fn init_job_reorg_meta_from_variables(
         tidb_model::TimeZoneLocation::new(vars.time_zone_name.clone(), vars.time_zone_offset),
         vars.resource_group_name.clone(),
     );
+    // Go: "we don't use DXF service for bootstrap/upgrade related DDL, so no
+    // need to calculate resources".
+    let should_cal_resource = tidb_config_kerneltype::is_next_gen() && !vars.initing;
+    let ctx = tidb_gocontext::Context::background();
+    let (mut table_size_in_bytes, mut cpu_num) = (0, 0);
+    if (set_reorg_param || set_dist_task_param) && should_cal_resource {
+        table_size_in_bytes = (reorg_store.table_size)(table);
+        cpu_num = tidb_dxf_scheduler::get_exec_cpu_node(&ctx)
+            .map_err(|error| DdlPlanError::plain_refusal(error.to_string()))?;
+    }
+    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/MockTableSize", |value| {
+        if let Some(size) = value.as_int().filter(|size| *size > 0) {
+            table_size_in_bytes = size;
+        }
+    });
+    let (mut auto_conc, mut auto_max_node) = (0, 0);
+    if should_cal_resource {
+        let factors = tidb_dxf_handle::get_schedule_tune_factors(&ctx, reorg_store.keyspace)
+            .map_err(|error| DdlPlanError::plain_refusal(error.to_string()))?;
+        let calc = tidb_dxf_scheduler::ResourceCalc::new_for_add_index(table_size_in_bytes, cpu_num, &factors);
+        auto_conc = calc.calc_required_slots();
+        auto_max_node = calc.calc_max_node_count_for_add_index();
+    }
     if set_reorg_param {
-        meta.set_concurrency(vars.worker_count);
+        if should_cal_resource && set_dist_task_param {
+            meta.set_concurrency(auto_conc as i64);
+        } else {
+            meta.set_concurrency(vars.worker_count);
+        }
         meta.set_batch_size(vars.batch_size);
         meta.set_max_write_speed(vars.max_write_speed);
     }
@@ -824,9 +852,11 @@ pub(super) fn init_job_reorg_meta_from_variables(
         meta.is_dist_reorg = vars.enable_dist_task;
         meta.is_fast_reorg = vars.enable_fast_reorg;
         meta.target_scope = vars.target_scope.clone().into();
-        meta.max_node_count = if vars.max_dist_task_nodes == -1 {
+        meta.max_node_count = if should_cal_resource {
+            auto_max_node as i64
+        } else if vars.max_dist_task_nodes == -1 {
             // Go `scheduler.CalcMaxNodeCountByStoresNum`.
-            (store_count / 3).max(3) as i64
+            (reorg_store.store_count / 3).max(3) as i64
         } else {
             vars.max_dist_task_nodes
         };

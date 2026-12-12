@@ -5,7 +5,7 @@
 //! as `DDLExec.Next` reaches them), with `DoDDLJobWrapper` either running the
 //! job's steps to completion in-process or handing the built job back.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_ddl::cluster_ddl::add_index::AddIndexSubmission;
 use tidb_ddl::cluster_ddl::{DdlContext, DdlWrite};

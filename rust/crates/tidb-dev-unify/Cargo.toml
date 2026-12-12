@@ -86,6 +86,7 @@ const-oid-0_9_6 = { version = "=0.9.6", default-features = false, package = "con
 const-random = { version = "=0.1.18", default-features = false }
 core-foundation-0_10_1 = { version = "=0.10.1", features = ["link"], package = "core-foundation" }
 core-foundation-0_9_4 = { version = "=0.9.4", features = ["link"], package = "core-foundation" }
+corosensei = { version = "=0.3.4", features = ["default-stack", "libc", "unwind", "windows-sys"] }
 cpp_demangle = { version = "=0.4.5", features = ["alloc", "std"] }
 cpubits = { version = "=0.1.1", default-features = false }
 cpufeatures-0_2_17 = { version = "=0.2.17", default-features = false, package = "cpufeatures" }
@@ -116,7 +117,7 @@ equator = { version = "=0.4.2", default-features = false }
 erased-serde = { version = "=0.4.10", default-features = false, features = ["alloc", "std"] }
 errno = { version = "=0.3.14", features = ["std"] }
 etcd-client = { version = "=0.19.0", default-features = false, features = ["tls"] }
-event-listener = { version = "=5.4.2", default-features = false, features = ["parking", "std"] }
+event-listener = { version = "=5.4.2", features = ["parking", "std"] }
 event-listener-strategy = { version = "=0.5.4", default-features = false, features = ["std"] }
 fail = { version = "=0.4.0", default-features = false, features = ["failpoints"] }
 fancy-regex = { version = "=0.19.0", features = ["perf", "std", "unicode", "variable-lookbehinds"] }

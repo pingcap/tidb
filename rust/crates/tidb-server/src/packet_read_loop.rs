@@ -12,29 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `pkg/server/internal/packetio` (f611a281c40), the read half after the
-//! handshake, without Go's reader goroutine (`reader.go` `StartReadLoop`).
-//!
-//! Go hands every packet read to one reader goroutine, which between
-//! requests -- while a statement runs -- reads ahead into the buffer, so the
-//! client's end of stream (or a TLS `close_notify`) is seen and the
-//! statement's liveness probe reports the connection gone. A goroutine costs
-//! Go nothing; here it would be an OS thread for each connection and two
-//! kernel wake-ups for each command (the request and its result).
-//!
-//! So the connection's own thread decodes the packets it asks for, as Go's
-//! `PacketIO.readPacket` does before `StartReadLoop`, and the read-ahead runs
-//! when a statement asks whether the client is still there
-//! ([`ConnAliveProbe::is_alive`], Go `BufferedReadConn.IsAlive`): one pass
-//! of `waitForReadRequest`'s prefetch that does not wait. It moves what the
-//! socket already holds into the buffer -- decrypting TLS records, so a
-//! `close_notify` is seen where a raw-socket peek sees only pending bytes --
-//! and observes the end behind it. Between statements nothing reads ahead,
-//! and nothing asks.
+//! Go `pkg/server/internal/packetio/reader.go` (f611a281c40): after the
+//! handshake one reader thread owns the connection's read side. It decodes
+//! a packet when the handler asks for one, and between requests -- while a
+//! statement runs -- it keeps reading ahead into the buffer, so the client's
+//! end of stream (or a TLS `close_notify`) is seen at once and the
+//! statement's liveness probe reports the connection gone.
 
 use std::io::{self, Read};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+use tidb_goruntime::proc::block_on;
+use tokio::sync::mpsc::{self, error::TryRecvError};
 
 use tidb_protocol::{CompressionAlgorithm, PacketError, PacketIoReader};
 
@@ -45,8 +36,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The decoder's input: the buffered connection the liveness probe also
-/// reads ahead into.
+/// The decoder's input: the buffered connection the reader also prefetches
+/// into.
 pub(crate) struct SharedReadConn(Arc<Mutex<BufferedReadConn>>);
 
 impl Read for SharedReadConn {
@@ -57,123 +48,225 @@ impl Read for SharedReadConn {
 
 type PacketReadResult = Result<Vec<u8>, PacketError>;
 
-/// Go `PacketIO`'s read half: the connection's thread decodes each packet
-/// it reads, under the read timeout of the command it waits for.
+/// The reader goroutine's stack: decoding only (reserved, committed as
+/// touched).
+const READER_STACK_BYTES: usize = 2 << 20;
+
+/// The reader: a goroutine beside a goroutine handler (Go's shape), else a
+/// thread.
+enum Reader {
+    Goroutine(tidb_goruntime::proc::JoinHandle<()>),
+    Thread(std::thread::JoinHandle<()>),
+}
+
+impl Reader {
+    fn join(self) {
+        match self {
+            Self::Goroutine(reader) => drop(reader.join()),
+            Self::Thread(reader) => drop(reader.join()),
+        }
+    }
+}
+
+/// Go `packetReadLoop`.
+struct PacketReadLoop {
+    requests: mpsc::Sender<()>,
+    results: mpsc::Receiver<PacketReadResult>,
+    /// Go `wakeMu`: orders a requester's wakeup before decoding starts.
+    wake: Arc<Mutex<()>>,
+    thread: Option<Reader>,
+}
+
+/// Go `PacketIO`'s read half once its read loop runs: the handler's packet
+/// reads go through the reader thread, and its sequence and limit settings
+/// go to the decoder, which the thread holds only while it decodes a
+/// requested packet.
 pub(crate) struct PacketIo {
-    decoder: PacketIoReader<SharedReadConn>,
-    conn: Arc<Mutex<BufferedReadConn>>,
-    read_timeout: Option<Duration>,
+    decoder: Arc<Mutex<PacketIoReader<SharedReadConn>>>,
+    read_timeout: Arc<Mutex<Option<Duration>>>,
     state: Arc<ReadConnState>,
+    read_loop: Option<PacketReadLoop>,
 }
 
 impl PacketIo {
-    /// Go `packetio.New` over a `BufferedReadConn`, at the point Go calls
-    /// `StartReadLoop`: the handshake is done.
+    /// Go `packetio.New` over a `BufferedReadConn`, then `StartReadLoop`.
     pub(crate) fn start(stream: ClientStream, compression: CompressionAlgorithm) -> io::Result<Self> {
         let conn = BufferedReadConn::new(stream)?;
         let state = Arc::clone(conn.state());
         let conn = Arc::new(Mutex::new(conn));
         let decoder = PacketIoReader::new(SharedReadConn(Arc::clone(&conn)), compression)
             .map_err(|error| io::Error::other(error.to_string()))?;
-        // Go `runReadLoop`: handshake deadlines must not apply while the
-        // handler executes SQL.
-        let _ = state.set_read_deadline(None);
+        let decoder = Arc::new(Mutex::new(decoder));
+        let read_timeout = Arc::new(Mutex::new(None));
+        let (requests, mut request_rx) = mpsc::channel(1);
+        let (result_tx, results) = mpsc::channel(1);
+        let wake = Arc::new(Mutex::new(()));
         state.mark_started();
+        let reader = {
+            let decoder = Arc::clone(&decoder);
+            let read_timeout = Arc::clone(&read_timeout);
+            let state = Arc::clone(&state);
+            let wake = Arc::clone(&wake);
+            move || {
+                run_read_loop(&conn, &decoder, &read_timeout, &mut request_rx, &result_tx, &wake, &state);
+                // Go `defer conn.alive.Store(0)`.
+                state.mark_gone();
+            }
+        };
+        let thread = if tidb_goruntime::proc::is_goroutine() {
+            Reader::Goroutine(tidb_goruntime::proc::spawn_local(READER_STACK_BYTES, reader)?)
+        } else {
+            Reader::Thread(std::thread::Builder::new().name("packet-reader".to_owned()).spawn(reader)?)
+        };
         Ok(Self {
             decoder,
-            conn,
-            read_timeout: None,
+            read_timeout,
             state,
+            read_loop: Some(PacketReadLoop {
+                requests,
+                results,
+                wake,
+                thread: Some(thread),
+            }),
         })
     }
 
-    /// The probe SQLKiller checkpoints ask on any thread (Go `IsAlive`).
-    pub(crate) fn alive_probe(&self) -> ConnAliveProbe {
-        ConnAliveProbe {
-            conn: Arc::downgrade(&self.conn),
-            state: Arc::clone(&self.state),
-        }
+    /// The connection state the liveness probe reads (Go `IsAlive`).
+    pub(crate) fn state(&self) -> &Arc<ReadConnState> {
+        &self.state
     }
 
-    /// Go `PacketIO.readPacket` under `handleReadRequest`'s deadlines: every
-    /// packet read waits at most the read timeout, and none stays armed
-    /// while the command it carries runs.
+    /// Go `PacketIO.ReadPacket` after `StartReadLoop`: the reader thread
+    /// decodes the next payload.
     pub(crate) fn read_packet(&mut self) -> PacketReadResult {
-        let result = match self.read_timeout {
-            // Go `readOnePacket`'s `SetReadDeadline(now + readTimeout)`.
-            Some(timeout) => self
-                .state
-                .set_read_deadline(Some(Instant::now() + timeout))
-                .map_err(PacketError::Io),
-            None => Ok(()),
+        let closed = || PacketError::Io(io::Error::new(io::ErrorKind::NotConnected, "use of closed network connection"));
+        let Some(read_loop) = &mut self.read_loop else {
+            return Err(closed());
+        };
+        {
+            let _wake = lock(&read_loop.wake);
+            if read_loop.requests.try_send(()).is_err() {
+                return Err(closed());
+            }
+            // Wakes an idle read-ahead, even when a compressed envelope
+            // already holds the next packet.
+            let _ = self.state.set_read_deadline(Some(Instant::now()));
         }
-        .and_then(|()| self.decoder.read_packet());
-        // Never leave wait_timeout armed during query execution.
-        let cleared = self.state.set_read_deadline(None);
-        match (result, cleared) {
-            (Ok(_), Err(error)) => Err(PacketError::Io(error)),
-            (result, _) => result,
-        }
+        block_on(read_loop.results.recv()).unwrap_or_else(|| Err(closed()))
     }
 
     /// Go `SetReadTimeout`: every packet read waits at most `timeout`.
-    pub(crate) fn set_read_timeout(&mut self, timeout: Option<Duration>) {
-        self.read_timeout = timeout;
+    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) {
+        *lock(&self.read_timeout) = timeout;
     }
 
     pub(crate) fn sequence(&self) -> u8 {
-        self.decoder.sequence()
+        lock(&self.decoder).sequence()
     }
 
     pub(crate) fn set_sequence(&mut self, sequence: u8) {
-        self.decoder.set_sequence(sequence);
+        lock(&self.decoder).set_sequence(sequence);
     }
 
     pub(crate) fn compressed_sequence(&self) -> Option<u8> {
-        self.decoder.compressed_sequence()
+        lock(&self.decoder).compressed_sequence()
     }
 
     pub(crate) fn set_compressed_sequence(&mut self, sequence: u8) {
-        self.decoder.set_compressed_sequence(sequence);
+        lock(&self.decoder).set_compressed_sequence(sequence);
     }
 
     pub(crate) fn set_max_allowed_packet(&mut self, max_allowed_packet: usize) {
-        self.decoder.set_max_allowed_packet(max_allowed_packet);
+        lock(&self.decoder).set_max_allowed_packet(max_allowed_packet);
     }
 }
 
 impl Drop for PacketIo {
-    /// Go `BufferedReadConn.Close`'s state half: a probe asked afterwards
-    /// reads the connection gone.
+    /// Go `BufferedReadConn.Close`'s wait for the read loop.
     fn drop(&mut self) {
-        self.state.close();
+        if let Some(mut read_loop) = self.read_loop.take() {
+            self.state.close();
+            drop(read_loop.requests);
+            if let Some(thread) = read_loop.thread.take() {
+                thread.join();
+            }
+        }
     }
 }
 
-/// Go `BufferedReadConn.IsAlive`, asked from SQLKiller checkpoints on any
-/// thread while a statement runs. It holds the connection weakly: a probe a
-/// statement still holds never keeps the socket open.
-pub(crate) struct ConnAliveProbe {
-    conn: Weak<Mutex<BufferedReadConn>>,
-    state: Arc<ReadConnState>,
+/// Go `PacketIO.runReadLoop`.
+fn run_read_loop(
+    conn: &Mutex<BufferedReadConn>,
+    decoder: &Mutex<PacketIoReader<SharedReadConn>>,
+    read_timeout: &Mutex<Option<Duration>>,
+    requests: &mut mpsc::Receiver<()>,
+    results: &mpsc::Sender<PacketReadResult>,
+    wake: &Mutex<()>,
+    state: &ReadConnState,
+) {
+    // Handshake deadlines must not apply while the handler executes SQL.
+    let _ = state.set_read_deadline(None);
+    while wait_for_read_request(conn, requests, state) {
+        let result = handle_read_request(decoder, read_timeout, wake, state);
+        if block_on(results.send(result)).is_err() {
+            return;
+        }
+    }
 }
 
-impl ConnAliveProbe {
-    /// 1 alive, 0 gone. First reads ahead what the client already sent
-    /// (Go `waitForReadRequest`'s prefetch, once, without waiting). As Go's
-    /// `IsAlive` only `TryLock`s, a probe that meets a packet read in
-    /// progress -- a statement reading its client, as `LOAD DATA LOCAL`
-    /// does -- reads nothing and answers what was seen last. So does one
-    /// that meets the stream held by a writer blocked on the client.
-    pub(crate) fn is_alive(&self) -> i32 {
-        if let Some(conn) = self.conn.upgrade() {
-            match conn.try_lock() {
-                Ok(mut conn) => conn.read_ahead(),
-                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().read_ahead(),
-                Err(TryLockError::WouldBlock) => {}
+/// Go `waitForReadRequest`: reads ahead while no request is queued.
+fn wait_for_read_request(conn: &Mutex<BufferedReadConn>, requests: &mut mpsc::Receiver<()>, state: &ReadConnState) -> bool {
+    let mut prefetch_stopped = false;
+    loop {
+        // Prioritize queued requests over idle prefetch and shutdown.
+        match requests.try_recv() {
+            Ok(()) => return true,
+            Err(TryRecvError::Disconnected) => return false,
+            Err(TryRecvError::Empty) => {}
+        }
+        if state.is_done() {
+            return false;
+        }
+        if !prefetch_stopped {
+            let mut conn = lock(conn);
+            if conn.buffered() < conn.size() {
+                // One byte past what is buffered needs more input or an
+                // error: the client's end is seen behind pending input, which
+                // stays for the decoder. A request wakes this wait.
+                let wanted = conn.buffered() + 1;
+                prefetch_stopped = conn.peek(wanted).is_err();
+                continue;
             }
         }
-        self.state.is_alive()
+        return block_on(requests.recv()).is_some();
+    }
+}
+
+/// Go `handleReadRequest` + `decodeRead`.
+fn handle_read_request(
+    decoder: &Mutex<PacketIoReader<SharedReadConn>>,
+    read_timeout: &Mutex<Option<Duration>>,
+    wake: &Mutex<()>,
+    state: &ReadConnState,
+) -> PacketReadResult {
+    // The requester may have woken an idle read-ahead with an expired
+    // deadline: wait until that wakeup is installed, then remove it.
+    let cleared = {
+        let _wake = lock(wake);
+        state.set_read_deadline(None)
+    };
+    let result = cleared.map_err(PacketError::Io).and_then(|()| {
+        // Go `readOnePacket`'s `SetReadDeadline(now + readTimeout)`.
+        if let Some(timeout) = *lock(read_timeout) {
+            state.set_read_deadline(Some(Instant::now() + timeout)).map_err(PacketError::Io)?;
+        }
+        lock(decoder).read_packet()
+    });
+    // Never leave wait_timeout armed during query execution.
+    let cleared = state.set_read_deadline(None);
+    match (result, cleared) {
+        (Ok(_), Err(error)) => Err(PacketError::Io(error)),
+        (result, _) => result,
     }
 }
 
@@ -207,22 +300,36 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !done() {
             assert!(Instant::now() < deadline, "{what}");
-            std::thread::sleep(Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(Duration::from_millis(1));
         }
     }
 
     /// Go `TestPacketIOReadLoopTLSCloseAfterReadDeadline`'s plaintext
-    /// half: the probe reads ahead past a pending command, so a client's end
-    /// behind it reads gone, and the command is still decoded before the end
-    /// of stream.
+    /// half: the reader reads ahead while no packet is requested, so a
+    /// client's end behind a pending command reads gone at once, and the
+    /// command is still decoded before the end of stream.
     #[test]
     fn a_client_end_behind_a_pending_command_reads_gone_and_keeps_the_command() {
+        client_end_behind_a_pending_command();
+    }
+
+    #[test]
+    fn a_goroutine_reader_sees_a_client_end_behind_a_pending_command() {
+        on_goroutine(client_end_behind_a_pending_command);
+    }
+
+    /// The body runs on a goroutine: the handler, and so its reader, are
+    /// goroutines on one worker.
+    fn on_goroutine(body: fn()) {
+        tidb_goruntime::proc::spawn(32 << 20, body).unwrap().join().unwrap();
+    }
+
+    fn client_end_behind_a_pending_command() {
         let (mut io, mut client) = connection();
-        let probe = io.alive_probe();
-        assert_eq!(probe.is_alive(), 1, "a quiet client is alive");
         send(&mut client, b"\x03select 42");
         client.shutdown(Shutdown::Write).unwrap();
-        eventually("the probe never saw the client's end", || probe.is_alive() == 0);
+        let state = std::sync::Arc::clone(io.state());
+        eventually("the reader never saw the client's end", || state.is_alive() == 0);
         io.set_sequence(0);
         assert_eq!(io.read_packet().unwrap(), b"\x03select 42");
         io.set_sequence(0);
@@ -230,16 +337,23 @@ mod tests {
     }
 
     /// Go `TestPacketIOReadLoopTLSCommands`' liveness: a quiet client and
-    /// the probes between its commands leave the connection alive, and a
-    /// read that outlives the read timeout times out without ending it.
+    /// the wakeups of every request leave the connection alive, and a read
+    /// that outlives the read timeout times out without ending it.
     #[test]
     fn requests_and_read_timeouts_leave_a_quiet_client_alive() {
+        quiet_client_stays_alive();
+    }
+
+    #[test]
+    fn a_goroutine_reader_keeps_a_quiet_client_alive() {
+        on_goroutine(quiet_client_stays_alive);
+    }
+
+    fn quiet_client_stays_alive() {
         let (mut io, mut client) = connection();
-        let probe = io.alive_probe();
         for round in 0..16_u8 {
             let payload = [0x03, b'0' + round % 10];
             send(&mut client, &payload);
-            assert_eq!(probe.is_alive(), 1);
             io.set_sequence(0);
             assert_eq!(io.read_packet().unwrap(), payload);
         }
@@ -251,55 +365,40 @@ mod tests {
             other => panic!("expected the read timeout, got {other:?}"),
         }
         assert!(started.elapsed() >= Duration::from_millis(20));
-        assert_eq!(probe.is_alive(), 1, "a read timeout must not mark the connection dead");
+        assert_eq!(io.state().is_alive(), 1, "idle wakeups must not mark the connection dead");
         io.set_read_timeout(None);
         send(&mut client, b"\x0e");
         io.set_sequence(0);
         assert_eq!(io.read_packet().unwrap(), b"\x0e", "a timed-out read leaves the stream usable");
     }
 
-    /// Go `IsAlive`'s `TryLock`: a probe that meets a packet read in
-    /// progress neither waits for it nor reads, and answers what was seen
-    /// last; the next probe sees the end.
-    #[test]
-    fn a_probe_during_a_packet_read_answers_without_waiting() {
-        let (io, client) = connection();
-        let probe = io.alive_probe();
-        drop(client);
-        {
-            let _reading = io.conn.lock().unwrap();
-            assert_eq!(probe.is_alive(), 1, "a busy reader is no end of stream");
-        }
-        eventually("the probe never saw the client's end", || probe.is_alive() == 0);
-    }
-
-    /// A KILL checkpoint's probe while the connection's writer is blocked
-    /// on a client that stopped reading (a large result to a stalled
-    /// client): the writer holds the shared stream until the client reads,
-    /// so the probe must not wait for it. It answers "alive, not checked",
-    /// as for a busy decoder, and the checkpoint returns at once.
+    /// A KILL checkpoint's probe while the connection's writer is blocked on
+    /// a client that stopped reading (a large result to a stalled client):
+    /// the writer holds the shared stream until the client reads, and the
+    /// probe, which reads only what the reader has seen, answers at once.
     #[test]
     fn a_probe_beside_a_blocked_writer_answers_without_waiting() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
-        let stream = ClientStream::plain(server);
-        let io = PacketIo::start(stream.clone(), CompressionAlgorithm::None).unwrap();
-        let probe = io.alive_probe();
-        assert_eq!(probe.is_alive(), 1);
-
-        // The connection's writer fills the client's window and blocks.
         let written = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let writer = {
-            let written = written.clone();
-            let mut stream = stream.clone();
-            std::thread::spawn(move || {
+        let (started, state) = std::sync::mpsc::channel();
+        // The connection: a goroutine whose writer fills the client's window
+        // and waits, beside its reader on the same worker.
+        let connection = {
+            let written = std::sync::Arc::clone(&written);
+            tidb_goruntime::proc::spawn(4 << 20, move || {
+                let mut stream = ClientStream::plain(server);
+                let io = PacketIo::start(stream.clone(), CompressionAlgorithm::None).unwrap();
+                started.send(std::sync::Arc::clone(io.state())).unwrap();
                 let chunk = vec![0_u8; 64 << 10];
                 while stream.write_all(&chunk).is_ok() {
                     written.fetch_add(chunk.len(), std::sync::atomic::Ordering::SeqCst);
                 }
             })
+            .unwrap()
         };
+        let state = state.recv().unwrap();
         let mut seen = usize::MAX;
         loop {
             std::thread::sleep(Duration::from_millis(100));
@@ -309,34 +408,30 @@ mod tests {
             }
             seen = now;
         }
-
-        let (answered, answer) = std::sync::mpsc::channel();
-        let checkpoint = std::thread::spawn(move || {
-            let started = Instant::now();
-            let alive = probe.is_alive();
-            answered.send((alive, started.elapsed())).unwrap();
-        });
-        let answer = answer.recv_timeout(Duration::from_secs(2));
-        // Unblock the writer (and, without the fix, the probe) either way.
+        let asked = Instant::now();
+        assert_eq!(state.is_alive(), 1, "a blocked writer is no end of stream");
+        assert!(asked.elapsed() < Duration::from_millis(500), "the probe waited");
         drop(client);
-        writer.join().unwrap();
-        checkpoint.join().unwrap();
-        let (alive, took) = answer.expect("the probe waited for the blocked writer");
-        assert_eq!(alive, 1, "a busy stream is alive, not checked");
-        assert!(took < Duration::from_millis(500), "the probe took {took:?}");
-        drop(io);
+        connection.join().unwrap();
+        assert_eq!(state.is_alive(), 0);
     }
 
-    /// Dropping the connection's reader closes it: a probe still held reads
-    /// it gone, and does not keep it open.
+    /// Dropping the reader stops its thread even while it reads ahead.
     #[test]
-    fn dropping_the_reader_reads_gone() {
+    fn dropping_the_reader_ends_its_read_ahead() {
+        drop_ends_read_ahead();
+    }
+
+    #[test]
+    fn dropping_a_goroutine_reader_ends_its_read_ahead() {
+        on_goroutine(drop_ends_read_ahead);
+    }
+
+    fn drop_ends_read_ahead() {
         let (io, _client) = connection();
-        let probe = io.alive_probe();
-        assert_eq!(probe.is_alive(), 1);
-        let conn = std::sync::Arc::downgrade(&io.conn);
+        let state = std::sync::Arc::clone(io.state());
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
         drop(io);
-        assert!(conn.upgrade().is_none(), "the probe kept the connection");
-        assert_eq!(probe.is_alive(), 0);
+        assert_eq!(state.is_alive(), 0);
     }
 }

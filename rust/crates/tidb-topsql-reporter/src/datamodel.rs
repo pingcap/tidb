@@ -31,7 +31,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_topsql_reporter_metrics::{IGNORE_EXCEED_PLAN_COUNTER, IGNORE_EXCEED_SQL_COUNTER};
 use tidb_topsql_state::{self, DEF_TIDB_TOP_SQL_REPORT_INTERVAL_SECONDS};
@@ -675,7 +675,8 @@ impl NormalizedPlanMap {
 mod tests {
     use super::*;
     use tidb_topsql_stmtstats::KvStatementStatsItem;
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Barrier;
 
     /// `topsqlstate.GlobalState.MaxCollect` is process-global, and Go's test
     /// binary runs these cases sequentially; Rust's runs them in parallel, so

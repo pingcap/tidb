@@ -11,6 +11,7 @@ description = "Generated-test-double parity for Go pkg/ddl/mock."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-ddl-systable = { path = "../tidb-ddl-systable" }
 tidb-ddl = { path = "../tidb-ddl" }
 tidb-model = { path = "../tidb-model" }

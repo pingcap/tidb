@@ -22,7 +22,8 @@
 use tidb_jemalloc as _;
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_sqlexec::SqlExecutor;
 use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
@@ -713,7 +714,7 @@ struct MockSession {
 }
 
 impl MockSession {
-    fn lock(&self) -> std::sync::MutexGuard<'_, MockSessionState> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, MockSessionState> {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
     }
 

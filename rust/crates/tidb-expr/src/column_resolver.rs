@@ -103,6 +103,13 @@ pub trait ColumnResolver {
         None
     }
 
+    /// Go `expressionRewriter.preserveMaskingDependencies` with the builder's
+    /// `maskingSources`: set, each function the rewrite builds records the
+    /// arguments it was built from (`maskingSource` / `setMaskingSource`).
+    fn masking_sources(&self) -> Option<&crate::substitute_source::SubstituteSources> {
+        None
+    }
+
     /// Go `planCtx.rollExpand` as the rewriter's `ast.Grouping` arm reads it
     /// for the rewritten GROUPING arguments `args`. Outside a ROLLUP block it
     /// is nil, which is `ErrInvalidGroupFuncUse`.
@@ -347,6 +354,18 @@ pub trait ColumnResolver {
 impl<T: ColumnResolver + ?Sized> ColumnResolver for &T {
     fn match_against_plan_ctx(&self) -> Option<&dyn MatchAgainstPlanCtx> {
         (**self).match_against_plan_ctx()
+    }
+    fn masking_sources(&self) -> Option<&crate::substitute_source::SubstituteSources> {
+        (**self).masking_sources()
+    }
+    fn comparison_context(&self) -> Option<&dyn tidb_exprctx::context::Columns> {
+        (**self).comparison_context()
+    }
+    fn default_collation_for_utf8mb4(&self) -> String {
+        (**self).default_collation_for_utf8mb4()
+    }
+    fn unknown_column_error(&self, path: &[String]) -> EvalError {
+        (**self).unknown_column_error(path)
     }
     fn user_vars(&self) -> Option<&tidb_variable::user_vars::UserVars> {
         (**self).user_vars()

@@ -15,6 +15,7 @@ test = false
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tokio = { workspace = true }
 tikv-client = { workspace = true }

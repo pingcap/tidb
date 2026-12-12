@@ -3,7 +3,8 @@
 //! generations in place of Pebble; management preserves Go's lifecycle.
 use crate::{Error, Result, engine::Engine, local::BackendConfig};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `engineManager.externalEngine`'s values; an engine is locked while it
 /// is imported.

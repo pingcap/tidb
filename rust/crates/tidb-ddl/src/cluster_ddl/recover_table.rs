@@ -61,7 +61,7 @@ pub struct DdlStepWorker {
     /// releases them (Go `deliveryJob`'s `ReleaseAllAdvisoryLocks`).
     /// Shared by the worker's clones, as Go's one `*worker` is.
     pub advisory_locks: Arc<
-        std::sync::Mutex<
+        tidb_goruntime::sync::Mutex<
             std::collections::HashMap<String, Box<dyn tidb_sessionctx::advisory_lock_state::AdvisoryLockLease>>,
         >,
     >,
@@ -235,12 +235,12 @@ fn delete_recover_gc_barrier(store: Option<&dyn tidb_kv::region_map::RegionStore
 struct RecoverGcBarrierRenewer {
     stop: Option<std::sync::mpsc::Sender<()>>,
     worker: Option<std::thread::JoinHandle<()>>,
-    renew_err: Arc<std::sync::Mutex<Option<String>>>,
+    renew_err: Arc<tidb_goruntime::sync::Mutex<Option<String>>>,
 }
 
 impl RecoverGcBarrierRenewer {
     fn start(store: Option<Arc<dyn tidb_kv::region_map::RegionStore>>, job_id: i64, snapshot_ts: u64) -> Self {
-        let renew_err = Arc::new(std::sync::Mutex::new(None));
+        let renew_err = Arc::new(tidb_goruntime::sync::Mutex::new(None));
         let Some(store) = store.filter(|store| store.gc_states_keyspace_id().is_some()) else {
             return Self { stop: None, worker: None, renew_err };
         };
@@ -1667,7 +1667,8 @@ fn history_ddl_jobs<S: MetaSnapshot>(snapshot: &mut S) -> Result<Vec<Job>, DdlPl
 
 #[cfg(test)]
 mod recover_gc_barrier_tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     use std::time::Duration;
 
     use tidb_kv::region_map::RegionStore;

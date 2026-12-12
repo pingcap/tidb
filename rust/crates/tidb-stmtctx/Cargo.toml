@@ -12,6 +12,7 @@ description = "TiDB statement context: Go pkg/sessionctx/stmtctx (Rust rewrite).
 test = false
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 chrono.workspace = true
 tidb-ast = { path = "../tidb-ast" }
 

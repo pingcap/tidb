@@ -51,7 +51,7 @@ pub(super) fn build_multi_schema_job(
     table: &str,
     specs: Vec<tidb_ddl_jobsubmit::JobSpec>,
     job_context: &dyn DdlSessionContext,
-    store_count: usize,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
 ) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
     let (schema_id, stored) = locate_table(catalog, schema, table)?;
     let stored = stored.read();
@@ -152,7 +152,8 @@ pub(super) fn build_multi_schema_job(
         add_index::init_job_reorg_meta_from_variables(
             job_context,
             schema,
-            store_count,
+            &stored,
+            reorg_store,
             set_reorg_param,
             set_dist_task_param,
             validate_dist_task_at_submit,

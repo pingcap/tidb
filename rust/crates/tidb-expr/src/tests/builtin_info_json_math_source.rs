@@ -142,7 +142,7 @@ struct InfoColumns {
     connection_id: Option<u64>,
     tidb_info: Option<String>,
     last_insert_id: Option<u64>,
-    published_last_insert_id: std::sync::Arc<std::sync::Mutex<Option<u64>>>,
+    published_last_insert_id: std::sync::Arc<tidb_goruntime::sync::Mutex<Option<u64>>>,
     row_count: Option<i64>,
 }
 

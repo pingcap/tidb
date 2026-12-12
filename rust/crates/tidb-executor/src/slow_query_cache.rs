@@ -23,7 +23,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, PoisonError};
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use crossbeam_channel::{bounded, select, Receiver, Sender, TryRecvError};
@@ -187,7 +188,7 @@ pub(crate) fn global_unredacted_queries(keys: Vec<SlowQueryKey>) -> Option<Vec<S
 }
 
 impl SlowQueryCache {
-    fn lock(&self) -> std::sync::MutexGuard<'_, SlowQueryCacheState> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, SlowQueryCacheState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

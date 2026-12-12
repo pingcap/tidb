@@ -49,10 +49,10 @@ pub struct TableSnapshot {
 /// the non-inspection mode. The session shares it with the internal sessions
 /// its restricted SQL runs on.
 #[derive(Debug, Default)]
-pub struct InspectionTableCache(std::sync::Mutex<Option<std::collections::HashMap<String, TableSnapshot>>>);
+pub struct InspectionTableCache(tidb_goruntime::sync::Mutex<Option<std::collections::HashMap<String, TableSnapshot>>>);
 
 impl InspectionTableCache {
-    fn tables(&self) -> std::sync::MutexGuard<'_, Option<std::collections::HashMap<String, TableSnapshot>>> {
+    fn tables(&self) -> tidb_goruntime::sync::MutexGuard<'_, Option<std::collections::HashMap<String, TableSnapshot>>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

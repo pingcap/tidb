@@ -171,7 +171,7 @@ impl Eq for CommitTsUpperBoundCheck {}
 /// they are the same session's set.
 #[derive(Clone, Debug, Default)]
 pub struct TemporaryTableIds(
-    pub std::sync::Arc<std::sync::RwLock<std::collections::HashSet<i64>>>,
+    pub std::sync::Arc<tidb_goruntime::sync::RwLock<std::collections::HashSet<i64>>>,
 );
 
 impl PartialEq for TemporaryTableIds {
@@ -191,11 +191,14 @@ impl SessionTransactionOptions {
         // Go `NewTiKVTxn`'s `txn.SetKVFilter(TiDBKVFilter{})`, which
         // `session.doCommit` replaces with `temporaryTableKVFilter` for a
         // transaction that may hold temporary rows.
+        static DEFAULT_TIDB_KV_FILTER: std::sync::LazyLock<
+            std::sync::Arc<dyn tikv_client::KvFilter>,
+        > = std::sync::LazyLock::new(|| std::sync::Arc::new(TiDBKVFilter));
         match self.temporary_tables {
             Some(tables) => transaction.set_kv_filter(std::sync::Arc::new(
                 TemporaryTableKVFilter { tables },
             )),
-            None => transaction.set_kv_filter(std::sync::Arc::new(TiDBKVFilter)),
+            None => transaction.set_kv_filter(std::sync::Arc::clone(&DEFAULT_TIDB_KV_FILTER)),
         }
         transaction.set_commit_protocol(self.commit_protocol);
         transaction.set_assertion_level(self.assertion_level);
@@ -227,17 +230,33 @@ impl SessionTransactionOptions {
         }
     }
 
+    /// Builds reusable lifecycle hooks over a session's commit wait group so
+    /// the session can clone the `Arc` handles per transaction instead of
+    /// allocating two closures per statement.
+    #[must_use]
+    pub fn lifecycle_hooks_for_wait_group(
+        group: &std::sync::Arc<tidb_goruntime::wait_group::WaitGroup>,
+    ) -> BackgroundGoroutineLifecycleHooks {
+        let (pre, post) = (std::sync::Arc::clone(group), std::sync::Arc::clone(group));
+        BackgroundGoroutineLifecycleHooks(tikv_client::transaction::LifecycleHooks {
+            pre: Some(std::sync::Arc::new(move || pre.add(1))),
+            post: Some(std::sync::Arc::new(move || post.done())),
+        })
+    }
+
+    /// Attaches pre-built lifecycle hooks without allocating per-transaction closures.
+    #[must_use]
+    pub fn with_lifecycle_hooks(mut self, hooks: BackgroundGoroutineLifecycleHooks) -> Self {
+        self.background_goroutine_lifecycle_hooks = Some(hooks);
+        self
+    }
+
     /// Go `txn.SetOption(kv.BackgroundGoroutineLifecycleHooks, ...)` over the
     /// session's commit wait group (`GetCommitWaitGroup`).
     #[must_use]
     pub fn with_commit_wait_group(mut self, group: &std::sync::Arc<tidb_goruntime::wait_group::WaitGroup>) -> Self {
-        let (pre, post) = (std::sync::Arc::clone(group), std::sync::Arc::clone(group));
-        self.background_goroutine_lifecycle_hooks = Some(BackgroundGoroutineLifecycleHooks(
-            tikv_client::transaction::LifecycleHooks {
-                pre: Some(std::sync::Arc::new(move || pre.add(1))),
-                post: Some(std::sync::Arc::new(move || post.done())),
-            },
-        ));
+        self.background_goroutine_lifecycle_hooks =
+            Some(Self::lifecycle_hooks_for_wait_group(group));
         self
     }
 

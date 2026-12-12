@@ -11,6 +11,7 @@ description = "TiDB util/watcher: Go pkg/util/watcher (Rust rewrite)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 crossbeam-channel = "0.5"
 tempfile.workspace = true
 

@@ -14,7 +14,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// A backend failure while acquiring or inspecting an advisory lock.

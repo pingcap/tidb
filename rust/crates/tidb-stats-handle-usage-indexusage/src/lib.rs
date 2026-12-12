@@ -19,7 +19,8 @@
 use tidb_jemalloc as _;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::{Mutex, RwLock};
 
 use chrono::{DateTime, TimeZone, Utc};
 use tidb_model::TableInfo;

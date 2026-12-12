@@ -17,7 +17,8 @@
 //! receiver task, which passes them to TiDB.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use prost::Message;
 use tidb_datatype::Datum;

@@ -17,7 +17,8 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_kv::kv_storage::{SnapshotScanRegion, Storage, Transaction};
 use tidb_kv::transaction::BufferMutation;

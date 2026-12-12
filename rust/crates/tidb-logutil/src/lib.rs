@@ -50,7 +50,8 @@ pub use tenant::{current_tenant, enter_tenant, TenantGuard};
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset};
@@ -1823,8 +1824,8 @@ pub fn log_recovered_panic(func_info: &str, payload: &(dyn std::any::Any + Send)
 /// point the global logger at a file and read it back, so a test that logs
 /// through the global logger must not run alongside them.
 #[doc(hidden)]
-pub fn global_logger_test_guard() -> std::sync::MutexGuard<'static, ()> {
-    static GLOBAL_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub fn global_logger_test_guard() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
+    static GLOBAL_TEST_GUARD: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
     GLOBAL_TEST_GUARD
         .lock()
         .unwrap_or_else(|error| error.into_inner())

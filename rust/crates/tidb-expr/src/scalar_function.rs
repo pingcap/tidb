@@ -316,6 +316,8 @@ pub(super) struct ScalarFunctionExtra {
         crate::builtin_ext::BuiltinFuncCache<crate::like::CompiledLikePattern>,
     pub(super) ilike_pattern_cache:
         crate::builtin_ext::BuiltinFuncCache<crate::like::CompiledIlikePattern>,
+    /// Go `ScalarFunction.source`, set by `SubstituteSources.Set`.
+    pub(super) substitute_source: Option<crate::substitute_source::SubstituteSourceRef>,
 }
 
 impl ScalarFunctionExtra {
@@ -330,6 +332,7 @@ impl ScalarFunctionExtra {
             || self.in_string_hash_set.is_some()
             || !self.in_string_non_const_args.is_empty()
             || self.in_string_has_null
+            || self.substitute_source.is_some()
     }
 
     fn invalidate_cached_arguments(&mut self) {
@@ -1126,6 +1129,27 @@ impl ScalarFunction {
     /// `SetExprColumnInOperand` and `ColumnSubstituteImpl`'s grouping arm both
     /// call it in Go. Canonical bytes are derived on demand, so there is no
     /// second cache to clear here.
+    /// Go `ScalarFunction.source`: the reference `SubstituteSources.Set`
+    /// recorded, copied to clones.
+    #[must_use]
+    pub fn substitute_source_ref(&self) -> Option<crate::substitute_source::SubstituteSourceRef> {
+        self.extra.get().and_then(|extra| extra.substitute_source.clone())
+    }
+
+    /// Go `sf.source.get()`: the recorded source, `None` when there is none
+    /// or its owner was released.
+    #[must_use]
+    pub fn substitute_source(&self) -> Option<crate::substitute_source::SubstituteSource> {
+        self.substitute_source_ref().and_then(|source| source.get())
+    }
+
+    pub(crate) fn set_substitute_source(
+        &mut self,
+        source: Option<crate::substitute_source::SubstituteSourceRef>,
+    ) {
+        self.extra.get_mut_or_init().substitute_source = source;
+    }
+
     pub fn clean_hash_code(&mut self) {
         self.hashcode.clear();
     }

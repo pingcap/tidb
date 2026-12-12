@@ -15,7 +15,8 @@
 //! Go `pkg/util/expensivequery`'s handle over this package's sessions.
 
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tidb_expensivequery::Handle;

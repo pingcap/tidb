@@ -19,10 +19,8 @@
 //! data, validation, loading, global publication, and conversion behavior
 //! live here and in the sibling modules.
 
-use std::sync::{
-    atomic::{AtomicBool as StdAtomicBool, Ordering},
-    Arc, OnceLock, RwLock,
-};
+use std::sync::{atomic::{AtomicBool as StdAtomicBool, Ordering}, Arc, OnceLock};
+use tidb_goruntime::sync::RwLock;
 
 use base64::engine::general_purpose::URL_SAFE;
 use base64::Engine;
@@ -1041,7 +1039,7 @@ impl Config {
 mod tests {
     use super::*;
 
-    pub(super) static GLOBAL_CONFIG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static GLOBAL_CONFIG_TEST_LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
     #[test]
     fn skip_grant_table_validation_has_both_effective_uid_outcomes() {
@@ -1770,7 +1768,7 @@ metric-label = "keyspace_meta_label_a"
 
     #[test]
     fn adjust_starter_config_matches_tls_environment_contract() {
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        static ENV_LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
         let _guard = ENV_LOCK.lock().unwrap();
         let names = [
             ENV_CLUSTER_CA,
@@ -1935,7 +1933,7 @@ mod update_concurrency_tests {
     #[test]
     fn runtime_settings_updates_preserve_unrelated_concurrent_changes() {
         let restore = restore_func();
-        let barrier = std::sync::Barrier::new(8);
+        let barrier = tidb_goruntime::sync::Barrier::new(8);
         std::thread::scope(|scope| {
             for index in 0..8 {
                 let barrier = &barrier;

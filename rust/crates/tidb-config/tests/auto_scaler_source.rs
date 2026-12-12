@@ -14,7 +14,7 @@
 
 //! Source test for Go `pkg/config/config_test.go::TestAutoScalerConfig`.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_config::config_tree::config::{get_global_config, update_global, Config};
 use tidb_config::config_tree::new_config;

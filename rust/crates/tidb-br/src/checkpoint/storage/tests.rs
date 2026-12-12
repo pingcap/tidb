@@ -16,7 +16,8 @@
 //! each table as `(key, segment) -> data` rows.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::Datum;
 use tidb_model::{DBInfo, PolicyInfo, TableInfo};

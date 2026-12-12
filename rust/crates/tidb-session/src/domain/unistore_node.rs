@@ -169,7 +169,7 @@ mod transaction_buffer_tests {
     fn bound_session_commit_checks_tables_from_appended_mutations() {
         use tidb_kv::transaction::{SchemaLeaseChecker, SchemaLeaseError};
         #[derive(Default)]
-        struct CheckedTables(std::sync::Mutex<Vec<Vec<i64>>>);
+        struct CheckedTables(tidb_goruntime::sync::Mutex<Vec<Vec<i64>>>);
         impl SchemaLeaseChecker for CheckedTables {
             fn check_by_schema_ver(&self, _: u64, tables: &[i64]) -> Result<(), SchemaLeaseError> {
                 self.0.lock().unwrap().push(tables.to_vec());
@@ -255,6 +255,9 @@ mod transaction_buffer_tests {
 /// catalog, and coprocessor client the live `-store unistore` process
 /// serves.
 pub struct UnistoreClusterStack {
+    /// Go `InitDistTaskLoop`'s loop where the stack's owner started one;
+    /// declared first so it stops before the domain closes.
+    pub dist_task_loop: Option<tidb_domain_core::domain::dist_task::DistTaskLoop>,
     /// Go `PollTiFlashRoutine`, which the DDL runs on every store. Declared
     /// first so it stops before the domain closes the DDL and sessions a
     /// pass may be using (Go's `Domain.Close` cancels the routine's context
@@ -1025,6 +1028,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             .spawn();
 
     Ok(UnistoreClusterStack {
+        dist_task_loop: None,
         factory,
         schema_version,
         stats,

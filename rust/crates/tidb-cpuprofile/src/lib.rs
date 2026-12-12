@@ -31,7 +31,8 @@ pub use pprof_api::{profile_http_handler, Collector};
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
@@ -134,7 +135,7 @@ impl ParallelCpuProfiler {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, ProfilerState> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, ProfilerState> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

@@ -1260,6 +1260,7 @@ mod tests {
         base.base
             .set_schema(Some(Schema::new(vec![column.clone()])));
         PhysicalPlan::PointGet(PointGetPlan {
+            masking_exprs: None,
             base,
             lock: false,
             table_id: i64::from(id),
@@ -1492,7 +1493,7 @@ mod tests {
             cte_as_name: String::new(),
             cte_name: String::new(),
 
-            cte: std::sync::Arc::new(std::sync::RwLock::new(
+            cte: std::sync::Arc::new(tidb_goruntime::sync::RwLock::new(
                 tidb_planner_core_operator_logicalop::cte::CteClass {
                     id_for_storage: 1,
                     is_distinct: false,
