@@ -1278,14 +1278,13 @@ func TestIssue73346(t *testing.T) {
 	analyze("p")
 	analyze("i")
 	parents := make([]string, 100)
-	children := make([]string, 50)
+	allChildren := make([]string, len(parents))
 	for i := range parents {
 		id := 100 + i*7
 		parents[i] = fmt.Sprint(id)
-		if i < len(children) {
-			children[i] = fmt.Sprint(id*10 + 1)
-		}
+		allChildren[i] = fmt.Sprint(id*10 + 1)
 	}
+	children := allChildren[:50]
 	query := func(p, e []string) string {
 		return "select i.id from p join i on p.id=i.p_id where p.state in ('paid','pending') and i.excluded=0 and p.id in (" +
 			strings.Join(p, ",") + ") and i.e_id in (" + strings.Join(e, ",") + ")"
@@ -1304,6 +1303,19 @@ func TestIssue73346(t *testing.T) {
 	require.Contains(t, sparsePlan, "in(test.i.e_id")
 	tk.MustQuery(large).Sort().Check(testkit.Rows(children...))
 	require.Contains(t, plan(query(parents[:2], children[:2])), "Batch_Point_Get root table:i")
+
+	// Swap the list widths so the single-table scans have 50 prefixes for the same 5,000 keys.
+	where := " where p_id in (" + strings.Join(parents[:50], ",") + ") and e_id in (" + strings.Join(allChildren, ",") + ")"
+	for _, tc := range []struct{ columns, reader string }{
+		{"e_id", "IndexReader"},
+		{"e_id, excluded", "IndexLookUp"},
+	} {
+		query := "select " + tc.columns + " from i"
+		singlePlan := plan(query + where)
+		require.Contains(t, singlePlan, tc.reader)
+		require.Contains(t, singlePlan, "index:uk(p_id, e_id) range:[100,100]")
+		tk.MustQuery(query + where).Sort().Check(tk.MustQuery(query + " use index(primary)" + where).Sort().Rows())
+	}
 
 	// Disabling the threshold keeps full-key BatchPointGet on i. With threshold 32,
 	// a single IN on p.id (100 values) cannot shorten further and still uses BatchPointGet on p.
