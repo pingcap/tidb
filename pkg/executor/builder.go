@@ -5142,6 +5142,10 @@ func buildNoRangeIndexLookUpReader(b *executorBuilder, v *physicalop.PhysicalInd
 		indexLookUpPushDown:        v.IndexLookUpPushDown,
 	}
 
+	if v.IndexLookUpPushDown {
+		e.virtualColumnIndex, e.virtualColumnRetFieldTypes = buildVirtualColumnInfo(e.Schema(), e.columns)
+	}
+
 	if v.ExtraHandleCol != nil {
 		e.handleIdx = append(e.handleIdx, v.ExtraHandleCol.Index)
 		e.handleCols = []*expression.Column{v.ExtraHandleCol}

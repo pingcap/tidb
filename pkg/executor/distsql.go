@@ -591,6 +591,12 @@ type IndexLookUpExecutor struct {
 
 	// Whether to push down the index lookup to TiKV
 	indexLookUpPushDown bool
+
+	// Virtual column info for the completed rows produced by index lookup push down.
+	// Those rows bypass the table reader, so their virtual generated columns must be
+	// evaluated here instead of in TableReaderExecutor.Next.
+	virtualColumnIndex         []int
+	virtualColumnRetFieldTypes []*types.FieldType
 }
 
 type kvRangesWithPhysicalTblID struct {
@@ -2027,11 +2033,33 @@ func (w *indexWorker) releasePendingHandles() {
 	w.pendingHandlesMemUsage = 0
 }
 
-func (*indexWorker) buildCompletedTask(taskID int, rows []chunk.Row) *lookupTableTask {
+func (w *indexWorker) buildCompletedTask(taskID int, rows []chunk.Row) *lookupTableTask {
 	task := &lookupTableTask{
 		id:     taskID,
 		rows:   rows,
 		doneCh: make(chan error, 1),
+	}
+	e := w.idxLookup
+	if len(e.virtualColumnIndex) > 0 && len(rows) > 0 {
+		// The completed rows are looked up inside TiKV and bypass the table reader, so
+		// their virtual generated columns are still the NULL placeholders sent by TiKV.
+		// Evaluate them on the TiDB side, just as TableReaderExecutor.Next does.
+		chk := chunk.Renew(rows[0].Chunk(), len(rows))
+		chk.AppendRows(rows)
+		if err := table.FillVirtualColumnValue(e.virtualColumnRetFieldTypes, e.virtualColumnIndex,
+			e.Schema().Columns, e.columns, e.ectx, chk); err != nil {
+			task.doneCh <- err
+			return task
+		}
+		task.rows = make([]chunk.Row, 0, chk.NumRows())
+		iter := chunk.NewIterator4Chunk(chk)
+		for row := iter.Begin(); row != iter.End(); row = iter.Next() {
+			task.rows = append(task.rows, row)
+		}
+		// Charge the evaluated chunk like tableWorker.executeTask does; getResultTask releases it.
+		task.memTracker = w.memTracker
+		task.memUsage = chk.MemoryUsage() + int64(cap(task.rows))*int64(unsafe.Sizeof(chunk.Row{}))
+		task.memTracker.Consume(task.memUsage)
 	}
 	task.doneCh <- nil
 	return task

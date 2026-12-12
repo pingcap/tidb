@@ -1,0 +1,15 @@
+drop table if exists t_v;
+set @@tidb_scatter_region='table';
+create table t_v(id int primary key, b int, payload int, v int as (b+1) virtual, vn int as (case when b = 20 then null else b*2 end) virtual, key ib(b));
+insert into t_v(id, b, payload) values (1,10,100),(2,20,200),(3,30,300),(4,40,400);
+
+# Virtual generated columns are not stored in TiKV. With index lookup push down the
+# completed rows are returned directly from TiKV and bypass the table reader, so their
+# virtual columns must still be evaluated on the TiDB side. vn is NULL for b = 20, which
+# also checks that a legitimately NULL result is preserved rather than filled in.
+explain select /*+ index_lookup_pushdown(t_v, ib) */ id, payload, v, vn from t_v where b > 0 order by id;
+select /*+ index_lookup_pushdown(t_v, ib) */ id, payload, v, vn from t_v where b > 0 order by id;
+
+# Control: the normal table reader path must produce exactly the same values.
+select /*+ NO_INDEX_LOOKUP_PUSHDOWN(t_v) */ id, payload, v, vn from t_v where b > 0 order by id;
+drop table t_v;
