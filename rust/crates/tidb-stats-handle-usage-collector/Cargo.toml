@@ -13,7 +13,7 @@ test = false
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
-crossbeam-channel = "0.5"
+tokio = { workspace = true, features = ["sync", "macros"] }
 
 [lints]
 workspace = true

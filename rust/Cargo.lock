@@ -16124,10 +16124,10 @@ dependencies = [
 name = "tidb-stats-handle-usage-collector"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-jemalloc",
+ "tokio",
 ]
 
 [[package]]
