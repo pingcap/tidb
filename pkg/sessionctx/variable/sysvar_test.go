@@ -53,6 +53,19 @@ func TestSQLSelectLimit(t *testing.T) {
 	require.Equal(t, uint64(9999), vars.SelectLimit)
 }
 
+func TestTiDBOptEnableSkipScan(t *testing.T) {
+	sv := GetSysVar(vardef.TiDBOptEnableSkipScan)
+	vars := NewSessionVars(nil)
+
+	require.Equal(t, vardef.ScopeGlobal|vardef.ScopeSession, sv.Scope)
+	require.Equal(t, vardef.Off, sv.Value)
+	require.True(t, sv.IsHintUpdatableVerified)
+	require.NoError(t, sv.SetSessionFromHook(vars, vardef.On))
+	require.True(t, vars.GetEnableSkipScan())
+	require.NoError(t, sv.SetSessionFromHook(vars, vardef.Off))
+	require.False(t, vars.GetEnableSkipScan())
+}
+
 func TestPagingSizeBytesGlobal(t *testing.T) {
 	original := vardef.PagingSizeBytes.Load()
 	t.Cleanup(func() { vardef.PagingSizeBytes.Store(original) })
@@ -183,6 +196,9 @@ func TestDMLMaxExecutionTime(t *testing.T) {
 }
 
 func TestTiDBMaxKeysRead(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("tidb_max_keys_read is not supported in NextGen, see TestTiDBMaxKeysReadInNextGen")
+	}
 	sv := GetSysVar(vardef.TiDBMaxKeysRead)
 	require.NotNil(t, sv)
 	vars := NewSessionVars(nil)
@@ -2210,47 +2226,29 @@ func TestTiDBAutoAnalyzeConcurrencyValidation(t *testing.T) {
 	require.Equal(t, "3", sysVar.Value)
 
 	tests := []struct {
-		name                string
-		autoAnalyze         bool
-		autoAnalyzePriority bool
-		input               string
-		expectError         bool
+		name        string
+		autoAnalyze bool
+		input       string
+		expectError bool
 	}{
 		{
-			name:                "Auto analyze disabled",
-			autoAnalyze:         false,
-			autoAnalyzePriority: true,
-			input:               "10",
-			expectError:         true,
-		},
-		{
-			name:                "Auto analyze priority queue disabled",
-			autoAnalyze:         true,
-			autoAnalyzePriority: false,
-			input:               "10",
-			expectError:         true,
-		},
-		{
-			name:                "Both disabled",
-			autoAnalyze:         false,
-			autoAnalyzePriority: false,
-			input:               "10",
-			expectError:         true,
+			name:        "Auto analyze disabled",
+			autoAnalyze: false,
+			input:       "10",
+			expectError: true,
 		},
 		// Last so it ends as its defaults
 		{
-			name:                "Both enabled, valid input",
-			autoAnalyze:         true,
-			autoAnalyzePriority: true,
-			input:               "10",
-			expectError:         false,
+			name:        "Auto analyze enabled, valid input",
+			autoAnalyze: true,
+			input:       "10",
+			expectError: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			vardef.RunAutoAnalyze.Store(tt.autoAnalyze)
-			vardef.EnableAutoAnalyzePriorityQueue.Store(tt.autoAnalyzePriority)
 
 			_, err := sysVar.Validate(vars, tt.input, vardef.ScopeGlobal)
 			if tt.expectError {

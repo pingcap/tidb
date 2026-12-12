@@ -17,6 +17,7 @@ package casetest
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/parser"
@@ -154,4 +155,126 @@ func TestNDVGroupCols(t *testing.T) {
 			testKit.MustQuery("explain format = 'brief' " + tt).Check(testkit.Rows(output[i].Plan...))
 		}
 	})
+}
+
+func TestFilteredCompositeKeyGroupNDV(t *testing.T) {
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	tk.MustExec("use test")
+	tk.MustExec("create table cells(row_id int not null, col_id int not null, primary key(row_id,col_id) clustered, key by_col(col_id,row_id))")
+	tk.MustExec(`insert into cells with recursive
+		r(n) as (select 1 union all select n+1 from r where n < 1000),
+		c(n) as (select 1 union all select n+1 from c where n < 32)
+		select r.n, c.n from r cross join c`)
+	tk.MustExec("analyze table cells all columns")
+	tk.MustExec("create table headers(id int primary key)")
+	tk.MustExec("insert into headers select row_id from cells where col_id=1")
+	tk.MustExec("analyze table headers all columns")
+	tk.MustExec("set tidb_opt_insubq_to_join_and_agg=on")
+
+	tk.MustExec("create table triples(a int not null, b int not null, c int not null, n int, primary key(a,b,c), unique key(n,b), key(b,c))")
+	tk.MustExec("insert into triples values (1,1,1,null),(1,1,2,null),(2,1,1,1),(2,1,2,2),(1,2,1,null),(1,2,2,null),(2,2,1,1),(2,2,2,2)")
+	tk.MustExec("analyze table triples all columns")
+	tk.MustExec("create table codes(id int, code varchar(8) collate utf8mb4_bin, primary key(id,code))")
+	tk.MustExec("insert into codes values (1,'1'),(1,'01'),(2,'1'),(1,'a'),(1,'A'),(2,'a')")
+	tk.MustExec("analyze table codes all columns")
+	for _, query := range []string{
+		"id from codes where code=1",
+		"id from codes where code='a' collate utf8mb4_general_ci",
+		"a from triples where b=1", // c is still free.
+		"n from triples where b=1", // NULL can occur twice.
+		"a from triples where b=1 and c in (1,2)",
+		"a from triples where (b=1 and c=1) or b=2",
+		"row_id % 2 from cells where col_id=1",
+	} {
+		input := tk.MustQuery("explain format='brief' select " + query).Rows()
+		grouped := tk.MustQuery("explain format='brief' select distinct " + query).Rows()
+		require.NotEqual(t, input[0][1], grouped[0][1], query)
+	}
+
+	// 'ß' and 'ss' compare equal under this collation, but their one-character
+	// prefixes differ. The prefix index permits both values for the same id.
+	tk.MustExec("create table prefixes(id int not null, s varchar(10) collate utf8mb4_unicode_ci not null, unique key u(id,s(1)))")
+	tk.MustExec("insert into prefixes select col_id,s from cells cross join (select 'ß' s union all select 'ss') v where row_id=1")
+	tk.MustExec("analyze table prefixes all columns")
+	groupPrefix := tk.MustQuery("explain analyze format='brief' select distinct s from prefixes ignore index(u) where id=1").Rows()
+	require.Equal(t, []any{"1.00", "1"}, groupPrefix[0][1:3])
+
+	tk.MustExec("truncate table prefixes")
+	tk.MustExec("insert into prefixes values (1,'ß'),(1,'ss'),(2,'X'),(2,'Y'),(3,'U'),(3,'V')")
+	tk.MustExec("analyze table prefixes all columns")
+	fixedPrefix := tk.MustQuery("explain analyze format='brief' select distinct id from prefixes ignore index(u) where s='ss'").Rows()
+	require.Equal(t, []any{"1.00", "1"}, fixedPrefix[0][1:3])
+
+	// Numeric equality can match distinct byte strings for the same ID.
+	tk.MustExec("create table binary_codes(id int, code binary(2), primary key(id,code))")
+	tk.MustExec("insert into binary_codes values (1,'01'),(1,'1 '),(2,'02'),(2,'2 '),(3,'03'),(3,'3 ')")
+	tk.MustExec("analyze table binary_codes all columns")
+	numericInput := tk.MustQuery("explain analyze format='brief' select id from binary_codes where code=1").Rows()
+	numericGroup := tk.MustQuery("explain analyze format='brief' select distinct id from binary_codes where code=1").Rows()
+	require.Equal(t, "2", numericInput[0][2])
+	require.Equal(t, "1", numericGroup[0][2])
+	require.NotEqual(t, numericInput[0][1], numericGroup[0][1])
+
+	tk.MustExec(`create table measurements (
+		account_no bigint not null, batch_key binary(16) not null, item_key binary(16) not null,
+		attr_key binary(16) not null, payload json,
+		primary key(account_no,batch_key,item_key,attr_key) clustered,
+		index by_present_attr(account_no,batch_key,attr_key,item_key) where payload is not null)`)
+	tk.MustExec(`insert into measurements select 1, X'00000000000000000000000000000001',
+		unhex(lpad(hex(row_id),32,'0')), unhex(lpad(hex(col_id),32,'0')), json_object('v',1) from cells`)
+	tk.MustExec("analyze table measurements all columns")
+	const filtered = ` from measurements where account_no=1 and batch_key=X'00000000000000000000000000000001'
+		and attr_key=X'00000000000000000000000000000001' and payload is not null`
+
+	tk.MustExec("create table items(id binary(16) primary key)")
+	tk.MustExec("insert into items select item_key" + filtered)
+	tk.MustExec("analyze table items all columns")
+
+	// Partial-index scan and filter estimates can differ from the actual count.
+	// Deduplicating item_key must preserve the filtered input estimate.
+	input := tk.MustQuery("explain format='brief' select item_key" + filtered).Rows()
+	binaryEstimate := input[0][1].(string)
+	for _, tc := range []struct {
+		sql       string
+		estimate  string
+		operators []string
+	}{
+		{"select distinct item_key" + filtered, binaryEstimate, []string{"Agg"}},
+		{"select id from items where id in (select item_key" + filtered + ")", binaryEstimate, []string{"Agg", "Join"}},
+		{"select distinct row_id from cells where col_id=1", "1000.00", []string{"Agg", "IndexRangeScan"}},
+		{"select id from headers where id in (select row_id from cells where col_id=1)", "1000.00", []string{"Agg", "Join"}},
+	} {
+		t.Run(tc.sql, func(t *testing.T) {
+			rows := tk.MustQuery("explain analyze format='brief' " + tc.sql).Rows()
+			for _, op := range tc.operators {
+				found := false
+				for _, row := range rows {
+					if strings.Contains(row[0].(string), op) {
+						found = true
+						require.Equal(t, []any{tc.estimate, "1000"}, row[1:3], row[0])
+					}
+				}
+				require.True(t, found, "missing %s in %v", op, rows)
+			}
+		})
+	}
+	// With fewer distinct IDs on the probe side, the join estimate depends on
+	// the NDV of FIRST_ROW(row_id) from the subquery aggregation.
+	tk.MustExec("delete from headers where id > 10")
+	tk.MustExec("analyze table headers all columns")
+	probe := tk.MustQuery(`explain analyze format='brief' select id from headers
+		where id in (select row_id from cells where col_id=1)`).Rows()
+	require.Equal(t, []any{"10.00", "10"}, probe[0][1:3])
+
+	// A two-column DISTINCT feeding a two-column join needs a joint NDV.
+	// Applying the single-column correction here would inflate the join estimate.
+	tk.MustExec("create table grid(a int, b int, c int, primary key(a,b,c))")
+	tk.MustExec("insert into grid select row_id,col_id,1 from cells where row_id<=32")
+	tk.MustExec("create table pairs(x int, y int, primary key(x,y))")
+	tk.MustExec("insert into pairs values (1,1),(2,2),(3,3),(4,4)")
+	tk.MustExec("analyze table grid all columns")
+	tk.MustExec("analyze table pairs all columns")
+	pairs := tk.MustQuery(`explain analyze format='brief' select g.a,g.b
+		from (select distinct a,b from grid where c=1) g join pairs p on g.a=p.x and g.b=p.y`).Rows()
+	require.Equal(t, []any{"4.00", "4"}, pairs[0][1:3])
 }

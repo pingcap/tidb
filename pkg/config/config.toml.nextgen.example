@@ -32,6 +32,16 @@ keyspace-name = "SYSTEM"
 # Schema lease duration, very dangerous to change only if you know what you do.
 lease = "45s"
 
+# Prevent this TiDB's GC worker from advancing transaction and GC safepoints.
+# Startup-only; restart TiDB after changing this option.
+# When true, overrides tidb_gc_enable; SQL can still read and change that variable.
+# For a cluster-wide freeze, configure and restart every TiDB instance that can
+# advance safepoints, including instances added later, and wait for all previously
+# issued GC requests to finish.
+# This does not roll back existing safepoints or stop physical GC and range
+# cleanup allowed by them.
+disable-gc = false
+
 # When create table, split a separated region for it. It is recommended to
 # turn off this option if there will be a large number of tables created.
 split-table = true
@@ -472,9 +482,8 @@ allow-enable-foreign-key-check-in-shared-lock = false
 # engines means allow the tidb server read data from which types of engines. options: "tikv", "tiflash", "tidb".
 engines = ["tikv", "tiflash", "tidb"]
 
-# RU v2 statement weights convert raw work units to RU. Values must be finite and
-# non-negative; zero disables the corresponding charge. These defaults are
-# uncalibrated placeholders, not billing values.
+# Legacy statement weights are retained and validated for compatibility; they
+# are not used to calculate statement RU.
 [ru-v2.stmt-weights]
 cpu-work = 1.0
 scan-byte = 1.0
@@ -486,6 +495,14 @@ write-statement = 1.0
 operator-num = 1.0
 write-key = 1.0
 write-byte = 1.0
+
+# Statement RU formulas are loaded at startup and default to zero. In Cloud,
+# the control plane can supply the formulas used for RU calculation.
+[ru-v2.ru_formula]
+total_ru = "0"
+tidb_ru = "0"
+tikv_ru = "0"
+tiflash_ru = "0"
 
 # DDL RU v2 weights. Values must be finite and non-negative; zero disables the
 # corresponding charge. These defaults are uncalibrated placeholders, not billing values.

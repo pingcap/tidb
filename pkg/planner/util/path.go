@@ -74,6 +74,10 @@ type AccessPath struct {
 	EqOrInCondCount int
 	IndexFilters    []expression.Expression
 	TableFilters    []expression.Expression
+	// NotNullPredicate is an explicit query filter also guaranteed by this index's WHERE col IS NOT NULL.
+	// TODO: Remove this field once partial index planning tracks
+	// which query predicates each access path guarantees.
+	NotNullPredicate expression.Expression
 	// PartialIndexPaths store all index access paths.
 	// If there are extra filters, store them in TableFilters.
 	PartialIndexPaths []*AccessPath
@@ -143,6 +147,8 @@ type AccessPath struct {
 	Forced           bool
 	ForceKeepOrder   bool
 	ForceNoKeepOrder bool
+	// ForceSkipScan marks the path named by a bound SKIP_SCAN hint.
+	ForceSkipScan bool
 	// ForcePartialOrder means whether to force using "current path + partial order optimize".
 	// Only when "Index is Force", "Partial Order is enable" and "Index can match partial order property"
 	// this flag will be set to true.
@@ -208,6 +214,7 @@ func (path *AccessPath) Clone() *AccessPath {
 		Forced:                       path.Forced,
 		ForceKeepOrder:               path.ForceKeepOrder,
 		ForceNoKeepOrder:             path.ForceNoKeepOrder,
+		ForceSkipScan:                path.ForceSkipScan,
 		ForcePartialOrder:            path.ForcePartialOrder,
 		IsSingleScan:                 path.IsSingleScan,
 		IsUkShardIndexPath:           path.IsUkShardIndexPath,
@@ -216,6 +223,9 @@ func (path *AccessPath) Clone() *AccessPath {
 		GroupByColIdxs:               slices.Clone(path.GroupByColIdxs),
 		NullsHighColIdxs:             slices.Clone(path.NullsHighColIdxs),
 		NoncacheableReason:           path.NoncacheableReason,
+	}
+	if path.NotNullPredicate != nil {
+		ret.NotNullPredicate = path.NotNullPredicate.Clone()
 	}
 	if path.IndexMergeORSourceFilter != nil {
 		ret.IndexMergeORSourceFilter = path.IndexMergeORSourceFilter.Clone()
@@ -609,8 +619,8 @@ func (path *AccessPath) IsUndetermined() bool {
 // on mvi, it will return many index rows which breaks handle-unique attribute here.
 // So we cannot use mv index path for index join.
 // If path is partial index path:
-// We need to first determine whether we already meet the partial index condition.
-// Currently we don't support that, so we conservatively return true here.
+// The partial-index predicate has already been checked against pushed-down conditions before IndexJoin path
+// enumeration. A remaining partial-index path can be used as the IndexJoin inner path.
 func (path *AccessPath) IsIndexJoinUnapplicable() bool {
-	return path.IsUndetermined()
+	return !path.IsTablePath() && path.Index != nil && path.Index.MVIndex
 }
