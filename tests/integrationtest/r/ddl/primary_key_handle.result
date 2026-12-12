@@ -14,7 +14,7 @@ Error 1091 (42000): Can't DROP 'PRIMARY'; check that column/key exists
 drop table if exists t;
 create table t (a int, b varchar(10), primary key(a) clustered);
 alter table t drop primary key;
-Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index. Changing a clustered primary key requires rebuilding the table: create a new table with the new primary key, copy the rows with INSERT INTO ... SELECT while writes to the table are stopped, then swap the tables with RENAME TABLE
+Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index
 alter table t add primary key(a) clustered;
 Error 8200 (HY000): Adding clustered primary key is not supported. Please consider adding NONCLUSTERED primary key instead
 alter table t add primary key(a) nonclustered;
@@ -45,7 +45,7 @@ alter table t drop primary key;
 drop table if exists t;
 create table t (a int, b varchar(10), primary key(b) clustered);
 alter table t drop primary key;
-Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index. Changing a clustered primary key requires rebuilding the table: create a new table with the new primary key, copy the rows with INSERT INTO ... SELECT while writes to the table are stopped, then swap the tables with RENAME TABLE
+Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index
 alter table t add primary key(a) clustered;
 Error 8200 (HY000): Adding clustered primary key is not supported. Please consider adding NONCLUSTERED primary key instead
 alter table t add primary key(a) nonclustered;
@@ -77,7 +77,7 @@ Error 8200 (HY000): Unsupported drop primary key when the table is using cluster
 alter table t drop index `primary`, add primary key (a, b, c);
 Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index. Changing a clustered primary key requires rebuilding the table: create a new table with the new primary key, copy the rows with INSERT INTO ... SELECT while writes to the table are stopped, then swap the tables with RENAME TABLE
 alter table t drop primary key, add d bigint unsigned not null primary key auto_increment;
-Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index. Changing a clustered primary key requires rebuilding the table: create a new table with the new primary key, copy the rows with INSERT INTO ... SELECT while writes to the table are stopped, then swap the tables with RENAME TABLE
+Error 8200 (HY000): Unsupported drop primary key when the table is using clustered index
 drop table t;
 create table t (a bigint unsigned not null, b bigint unsigned not null, primary key (a) clustered, key k_b(b));
 alter table t drop primary key, add primary key (a, b);

@@ -6617,12 +6617,14 @@ func CheckIsDropPrimaryKey(indexName ast.CIStr, indexInfo *model.IndexInfo, t ta
 	return isPK, nil
 }
 
-// errMsgDropClusteredPrimaryKey explains why a clustered primary key cannot be
-// dropped or replaced. The clustered key encodes every row key and is embedded
-// in every secondary index entry, so changing it needs a full table rebuild
-// that TiDB cannot perform online. The message keeps its original prefix so
-// existing clients that match on it keep working, and names the manual rebuild.
-const errMsgDropClusteredPrimaryKey = "Unsupported drop primary key when the table is using clustered index. " +
+const errMsgDropClusteredPrimaryKey = "Unsupported drop primary key when the table is using clustered index"
+
+// errMsgReplaceClusteredPrimaryKey explains why a clustered primary key cannot be
+// replaced. The clustered key encodes every row key and is embedded in every
+// secondary index entry, so changing it needs a full table rebuild that TiDB cannot
+// perform online. The message starts with the error of DROP PRIMARY KEY and names the
+// manual rebuild.
+const errMsgReplaceClusteredPrimaryKey = errMsgDropClusteredPrimaryKey + ". " +
 	"Changing a clustered primary key requires rebuilding the table: create a new table with the new primary key, " +
 	"copy the rows with INSERT INTO ... SELECT while writes to the table are stopped, then swap the tables with RENAME TABLE"
 
@@ -6678,7 +6680,7 @@ func checkReplacePrimaryKeyInOneStatement(tblInfo *model.TableInfo, specs []*ast
 		return false, infoschema.ErrMultiplePriKey
 	}
 	if tblInfo.HasClusteredIndex() {
-		return false, dbterror.ErrUnsupportedModifyPrimaryKey.GenWithStack(errMsgDropClusteredPrimaryKey)
+		return false, dbterror.ErrUnsupportedModifyPrimaryKey.GenWithStack(errMsgReplaceClusteredPrimaryKey)
 	}
 	if tblInfo.GetPartitionInfo() != nil || pkIdx.State != model.StatePublic {
 		return false, dbterror.ErrUnsupportedModifyPrimaryKey.GenWithStack("Unsupported drop primary key and add primary key " +
