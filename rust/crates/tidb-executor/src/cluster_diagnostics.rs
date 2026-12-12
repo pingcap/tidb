@@ -21,6 +21,7 @@
 //! TiDB and TiProxy serve the diagnostics service on their status address;
 //! every other component serves it on its client address.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -292,7 +293,7 @@ impl ClusterDiagnosticsClient {
     {
         std::thread::scope(|scope| {
             scope
-                .spawn(|| self.runtime.block_on(future))
+                .spawn(|| self.runtime.go_block_on(future))
                 .join()
                 .expect("diagnostics client worker panicked")
         })
@@ -560,7 +561,7 @@ mod tests {
             .build()
             .unwrap();
         let listener = runtime
-            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .go_block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .unwrap();
         let address = listener.local_addr().unwrap().to_string();
         let server = tidb_sysutil::DiagnosticsServer::new(log.to_string_lossy().into_owned());

@@ -1,5 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go capture: `zzprobe/o15_store.TestStoreKeyspaceIdentity`.
+use tidb_goruntime::proc::GoBlockOn as _;
 use super::tikv_store::*;
 use std::sync::Arc;
 use tidb_keyspace::KeyspaceCodec;
@@ -28,7 +29,7 @@ fn test_store_keyspace_identity() {
             tikv_client::Config::default().with_keyspace(name)
         };
         let inner = runtime
-            .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
+            .go_block_on(tikv_client::tikv::KvStore::new_with_pd_client(
                 pd,
                 Arc::new(tikv_client::tikv::MockSafePointKv::new()),
                 config,
@@ -44,7 +45,7 @@ fn test_store_keyspace_identity() {
         );
         // Go storage identity belongs to the opened store, including its clones.
         assert_eq!(store.clone().get_keyspace(), name);
-        runtime.block_on(store.store().clone().close()).unwrap();
+        runtime.go_block_on(store.store().clone().close()).unwrap();
     }
 }
 
@@ -77,13 +78,13 @@ fn test_keyspace_gc_namespace() {
             ..Default::default()
         });
         let store = runtime
-            .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
+            .go_block_on(tikv_client::tikv::KvStore::new_with_pd_client(
                 pd,
                 Arc::new(tikv_client::tikv::MockSafePointKv::new()),
                 tikv_client::Config::default().with_keyspace("tenant"),
             ))
             .unwrap();
         assert_eq!(store.is_keyspace_using_keyspace_level_gc(), expected);
-        runtime.block_on(store.close()).unwrap();
+        runtime.go_block_on(store.close()).unwrap();
     }
 }

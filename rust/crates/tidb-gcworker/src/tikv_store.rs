@@ -18,6 +18,7 @@
 //! [`KvStore`] and its PD client, whichever PD client the store was built on
 //! (a real cluster's, or the embedded store's).
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -100,7 +101,7 @@ fn gc_error(error: impl std::fmt::Display) -> GcError {
 impl<PdC: PdClient> GcStore for TikvStoreClient<PdC> {
     fn current_version(&self) -> GcResult<u64> {
         self.runtime
-            .block_on(self.store.current_timestamp())
+            .go_block_on(self.store.current_timestamp())
             .map(|timestamp| timestamp.version())
             .map_err(gc_error)
     }
@@ -113,13 +114,13 @@ impl<PdC: PdClient> GcStore for TikvStoreClient<PdC> {
 impl<PdC: PdClient> GcPdClient for TikvStoreClient<PdC> {
     fn get_all_stores(&self) -> GcResult<Vec<metapb::Store>> {
         self.runtime
-            .block_on(self.store.pd_client().get_all_stores())
+            .go_block_on(self.store.pd_client().get_all_stores())
             .map_err(gc_error)
     }
 
     fn update_gc_safe_point(&self, safe_point: u64) -> GcResult<u64> {
         self.runtime
-            .block_on(self.store.pd_client().update_safepoint_value(safe_point))
+            .go_block_on(self.store.pd_client().update_safepoint_value(safe_point))
             .map_err(gc_error)
     }
 
@@ -130,7 +131,7 @@ impl<PdC: PdClient> GcPdClient for TikvStoreClient<PdC> {
         safe_point: u64,
     ) -> GcResult<u64> {
         self.runtime
-            .block_on(
+            .go_block_on(
                 self.store
                     .pd_client()
                     .update_service_gc_safe_point(service_id, ttl, safe_point),
@@ -141,7 +142,7 @@ impl<PdC: PdClient> GcPdClient for TikvStoreClient<PdC> {
     fn advance_txn_safe_point(&self, target: u64) -> GcResult<AdvanceTxnSafePointResult> {
         let response: pdpb::AdvanceTxnSafePointResponse = self
             .runtime
-            .block_on(
+            .go_block_on(
                 self.store
                     .pd_client()
                     .advance_transaction_safe_point(target),
@@ -158,7 +159,7 @@ impl<PdC: PdClient> GcPdClient for TikvStoreClient<PdC> {
     fn advance_gc_safe_point(&self, target: u64) -> GcResult<AdvanceGcSafePointResult> {
         let response: pdpb::AdvanceGcSafePointResponse = self
             .runtime
-            .block_on(self.store.pd_client().advance_gc_safe_point(target))
+            .go_block_on(self.store.pd_client().advance_gc_safe_point(target))
             .map_err(gc_error)?;
         Ok(AdvanceGcSafePointResult {
             old_gc_safe_point: response.old_gc_safe_point,
@@ -169,7 +170,7 @@ impl<PdC: PdClient> GcPdClient for TikvStoreClient<PdC> {
 
     fn get_all_keyspaces(&self, start_id: u32, limit: u32) -> GcResult<Vec<KeyspaceMeta>> {
         self.runtime
-            .block_on(self.store.pd_client().get_all_keyspaces(start_id, limit))
+            .go_block_on(self.store.pd_client().get_all_keyspaces(start_id, limit))
             .map_err(gc_error)
     }
 }
@@ -241,7 +242,7 @@ impl<PdC: PdClient> ResolveLocksRunner for TikvResolveLocksRunner<'_, PdC> {
             _ => (start.to_vec(), end.to_vec()),
         };
         self.runtime
-            .block_on(self.runner.run_on_range(start, end))
+            .go_block_on(self.runner.run_on_range(start, end))
             .map_err(gc_error)
     }
 
@@ -288,7 +289,7 @@ impl<PdC: PdClient> GcKvClient for TikvStoreClient<PdC> {
         };
         let response = self
             .runtime
-            .block_on(self.store.send_request(address, &mut request, timeout))
+            .go_block_on(self.store.send_request(address, &mut request, timeout))
             .map_err(gc_error)?;
         Ok(response
             .downcast::<kvrpcpb::UnsafeDestroyRangeResponse>()
@@ -299,7 +300,7 @@ impl<PdC: PdClient> GcKvClient for TikvStoreClient<PdC> {
     /// Go `tikv.NewDeleteRangeTask(...).Execute`.
     fn delete_range_task(&self, start: &[u8], end: &[u8], concurrency: usize) -> GcResult<()> {
         self.runtime
-            .block_on(
+            .go_block_on(
                 self.store
                     .delete_range_with_concurrency((start.to_vec(), end.to_vec()), concurrency),
             )
@@ -346,7 +347,7 @@ impl<PdC: PdClient> GcKvClient for TikvStoreClient<PdC> {
         )));
         let sent = self
             .runtime
-            .block_on(self.store.send_req(backoffer, request, region, GC_TIMEOUT));
+            .go_block_on(self.store.send_req(backoffer, request, region, GC_TIMEOUT));
         match sent {
             Ok(response) => match response.error {
                 Some(error) => Err(GcError::new(format!("{error:?}"))),

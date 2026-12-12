@@ -20,6 +20,7 @@
 //! and the delete-range tables live in a fake session; the store's oracle
 //! is client-go's `MockOracle`, which tests move forward.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -343,14 +344,14 @@ fn create_gc_worker_suite_full(
     let mut config = tikv_client::Config::default();
     config.keyspace = current_keyspace.as_ref().map(|meta| meta.name.clone());
     let store_pd = runtime
-        .block_on(tidb_unistore::mock::store_pd_client(
+        .go_block_on(tidb_unistore::mock::store_pd_client(
             &rpc,
             Arc::clone(&pd),
             config.clone(),
         ))
         .unwrap();
     let kv_store = runtime
-        .block_on(KvStore::new_with_pd_client(
+        .go_block_on(KvStore::new_with_pd_client(
             Arc::new(store_pd),
             Arc::new(MockSafePointKv::new()),
             config,
@@ -452,7 +453,7 @@ impl Suite {
     }
 
     fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
-        self.tikv.runtime().block_on(future)
+        self.tikv.runtime().go_block_on(future)
     }
 
     /// Go `mustPut`.
@@ -1542,7 +1543,7 @@ fn test_resolve_lock_range_meet_region_enlarge_caused_by_region_merge() {
     let (_rpc, cluster, pd) = new_tikv_and_pd_client("", None).unwrap();
     let (_, _, init_region_id, _) = mock_bootstrap_with_multi_stores(&cluster, 3);
     let store = runtime
-        .block_on(tikv_client::transaction::Client::new_with_pd_client(
+        .go_block_on(tikv_client::transaction::Client::new_with_pd_client(
             Arc::new(pd),
             tikv_client::Config::default(),
         ))
@@ -1622,7 +1623,7 @@ fn test_resolve_lock_range_meet_region_enlarge_caused_by_region_merge() {
             .extend(locks.iter().map(|lock| lock.key.clone()));
         Ok(Some(location))
     }));
-    let (_, result) = runtime.block_on(resolve_locks_for_range(
+    let (_, result) = runtime.go_block_on(resolve_locks_for_range(
         tikv_client::async_util::Cancellation::default(),
         resolver.as_ref(),
         1,
@@ -2143,7 +2144,7 @@ fn test_do_gc_for_one_region() {
     let region = s
         .tikv
         .runtime()
-        .block_on(tikv_client::PdClient::region_for_key(
+        .go_block_on(tikv_client::PdClient::region_for_key(
             s.tikv.store().pd_client().as_ref(),
             &tikv_client::Key::from(Vec::new()),
         ))
@@ -2405,8 +2406,8 @@ fn test_named_gc_requests() {
     })));
     let mut config = tikv_client::Config::default();
     config.keyspace = Some("tenant".into());
-    let store_pd = runtime.block_on(tidb_unistore::mock::store_pd_client(&rpc, pd, config.clone())).unwrap();
-    let store = runtime.block_on(KvStore::new_with_pd_client(
+    let store_pd = runtime.go_block_on(tidb_unistore::mock::store_pd_client(&rpc, pd, config.clone())).unwrap();
+    let store = runtime.go_block_on(KvStore::new_with_pd_client(
         Arc::new(store_pd), Arc::new(MockSafePointKv::new()), config,
     )).unwrap();
     let client = TikvStoreClient::new(runtime, store, Some(meta));

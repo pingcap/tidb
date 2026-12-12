@@ -13,6 +13,7 @@
 // limitations under the License.
 
 //! Go's shared status HTTP/gRPC listener, with one joined shutdown owner.
+use tidb_goruntime::proc::GoBlockOn as _;
 use crate::sql_node::ConnectionTracker;
 #[cfg(test)]
 use std::io::{Read, Write};
@@ -269,7 +270,7 @@ pub fn start_status_listener_with_routes(
     let worker = std::thread::Builder::new()
         .name("tidb-status".into())
         .spawn(move || {
-            runtime.block_on(async move {
+            runtime.go_block_on(async move {
                 let max_send = config.grpc_max_send_msg_size.max(0) as usize;
                 let mut grpc = tonic::service::Routes::new(
                     tidb_proto::diagnosticspb::diagnostics_server::DiagnosticsServer::new(
@@ -1277,7 +1278,7 @@ mod tests {
             let body = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap()
-                .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+                .go_block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
                 .unwrap();
             String::from_utf8(body.to_vec()).unwrap()
         };
@@ -1311,7 +1312,7 @@ mod tests {
                 let body = tokio::runtime::Builder::new_current_thread()
                     .build()
                     .unwrap()
-                    .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+                    .go_block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
                     .unwrap();
                 (code, String::from_utf8(body.to_vec()).unwrap())
             })
@@ -1347,7 +1348,7 @@ mod tests {
         let body = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+            .go_block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
             .unwrap();
         assert_eq!(body.to_vec(), std::env::args().collect::<Vec<_>>().join("\0").into_bytes());
     }
@@ -2834,7 +2835,7 @@ mod schema_route_tests {
         let body = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
-            .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+            .go_block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
             .unwrap()
             .to_vec();
         (code, format!("{content_type}|{disposition}"), body)
@@ -3015,7 +3016,7 @@ mod schema_route_tests {
             let body = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .unwrap()
-                .block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
+                .go_block_on(axum::body::to_bytes(response.into_body(), usize::MAX))
                 .unwrap();
             (code, String::from_utf8(body.to_vec()).unwrap())
         };

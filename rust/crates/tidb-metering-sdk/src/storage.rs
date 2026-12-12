@@ -1,6 +1,7 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `metering_sdk/storage` and its native object-storage providers.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use crate::config::MeteringConfig;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -219,7 +220,7 @@ fn run<T>(
     if let Some(error) = ctx.err() {
         return Err(error.to_string());
     }
-    RUNTIME.block_on(async {
+    RUNTIME.go_block_on(async {
         tokio::pin!(future);
         loop {
             tokio::select! {
@@ -316,7 +317,7 @@ fn make_cloud_operator(config: &MeteringConfig) -> Result<opendal::Operator, Str
                 builder = builder.endpoint(&config.endpoint);
             }
             let credentials = config.aws.clone().unwrap_or_default();
-            let (provider, region) = RUNTIME.block_on(tidb_aws_sdk::ProfileCredentials::meter(
+            let (provider, region) = RUNTIME.go_block_on(tidb_aws_sdk::ProfileCredentials::meter(
                 &config.region,
                 &config.endpoint,
                 &credentials.access_key,

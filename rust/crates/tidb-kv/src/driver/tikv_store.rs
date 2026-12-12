@@ -21,6 +21,7 @@
 //! `KVStore.GetPDHTTPClient`), which every PD HTTP API user reaches through
 //! it.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -222,16 +223,16 @@ impl TikvStore {
         let _keyspace = lock_keyspace(config.keyspace.as_deref().unwrap_or(""));
         let runtime = store_runtime()?;
         let tls_config = config.security.to_tls_config().map_err(|error| error.to_string())?;
-        let pd = runtime.block_on(async {
+        let pd = runtime.go_block_on(async {
             match config.keyspace.as_ref() {
                 Some(name) => PdRpcClient::connect_with_keyspace(&pd_endpoints, config.clone(), tikv_client::request::KeyMode::Txn, name.clone()).await,
                 None => PdRpcClient::connect(&pd_endpoints, config.clone(), true).await,
             }
         }).map_err(|error| error.to_string())?;
-        let uuid = format!("tikv-{}/{}", runtime.block_on(pd.cluster_id()), config.keyspace.as_deref().unwrap_or(""));
+        let uuid = format!("tikv-{}/{}", runtime.go_block_on(pd.cluster_id()), config.keyspace.as_deref().unwrap_or(""));
         let cached = STORE_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&uuid).cloned();
         if let Some(cached) = cached {
-            runtime.block_on(pd.close());
+            runtime.go_block_on(pd.close());
             return Ok(cached);
         }
         // Go `newSafePointKV`: the safe point KV dials the keyspace's meta
@@ -242,7 +243,7 @@ impl TikvStore {
             pd.keyspace_meta(),
         )
         .map_err(|error| error.to_string())?;
-        let store = runtime.block_on(KvStore::new_with_connected_pd(Arc::new(pd), group_addrs, config))
+        let store = runtime.go_block_on(KvStore::new_with_connected_pd(Arc::new(pd), group_addrs, config))
             .map_err(|error| error.to_string())?;
         let mut opts = Vec::new();
         if let Some(tls_config) = tls_config {
@@ -721,15 +722,15 @@ where
     }
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(|| runtime.block_on(operation))
+            tokio::task::block_in_place(|| runtime.go_block_on(operation))
         }
         Ok(_) => std::thread::scope(|scope| {
             scope
-                .spawn(|| runtime.block_on(operation))
+                .spawn(|| runtime.go_block_on(operation))
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         }),
-        Err(_) => runtime.block_on(operation),
+        Err(_) => runtime.go_block_on(operation),
     }
 }
 

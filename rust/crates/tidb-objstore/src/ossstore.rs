@@ -19,6 +19,7 @@
 //! with Go's static, default-chain or assumed-role credentials and their
 //! refresher.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -125,7 +126,7 @@ impl OssClient {
     /// Go `client.PresignObject`.
     pub(crate) fn presign(&self, bucket: &str, key: &str, expire: Duration) -> Result<String> {
         let mut target = self.object_url(&self.endpoint, bucket, key)?;
-        RUNTIME.block_on(async {
+        RUNTIME.go_block_on(async {
             let cred = self.credential().await?;
             tidb_oss_sdk::signer::sign(
                 "GET",
@@ -168,7 +169,7 @@ impl OssClient {
 
     /// Go `OSSStore.Close`: stop the credential refresher.
     pub(crate) fn close(&self) {
-        RUNTIME.block_on(self.credentials.close());
+        RUNTIME.go_block_on(self.credentials.close());
     }
 }
 
@@ -192,7 +193,7 @@ fn trim_oss_region_id(region: &str) -> &str {
 /// Runs `future` on the storage runtime, stopping when `ctx` is done.
 fn run_ctx<T>(ctx: &Context, future: impl std::future::Future<Output = Result<T>>) -> Result<T> {
     check_ctx(ctx)?;
-    RUNTIME.block_on(async {
+    RUNTIME.go_block_on(async {
         tokio::pin!(future);
         loop {
             tokio::select! {
@@ -310,7 +311,7 @@ pub(crate) fn new_oss_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<
         &s3.external_id,
     ));
     let ecs_region = RUNTIME
-        .block_on(credentials.ecs_region())
+        .go_block_on(credentials.ecs_region())
         .map_err(|()| Error::other("failed to get initial OSS credentials"))?;
     let region = if s3.region.is_empty() { DEFAULT_REGION } else { &s3.region };
     let endpoint = if s3.endpoint.is_empty() { format!("https://oss-{region}.aliyuncs.com") } else { s3.endpoint.clone() };
@@ -399,7 +400,7 @@ pub(crate) fn new_oss_storage(ctx: &Context, s3: &S3, opts: &Options) -> Result<
     }
     if !static_keys {
         RUNTIME
-            .block_on(credentials.start_refresh())
+            .go_block_on(credentials.start_refresh())
             .map_err(|()| Error::other("failed to start OSS credential refresher"))?;
     }
     Ok(storage)

@@ -163,6 +163,11 @@ pub fn wait_with_call<F: Future>(
 }
 
 fn blocking<T>(work: impl FnOnce() -> T) -> T {
+    // A goroutine's worker is a current-thread runtime whatever runtime the
+    // goroutine has entered: no worker to hand back.
+    if tidb_goruntime::proc::is_goroutine() {
+        return work();
+    }
     if Handle::try_current()
         .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
     {

@@ -17,6 +17,7 @@
 use crate::cluster_auto_id::{
     AutoIdServiceAllocRequest, AutoIdServiceRebaseRequest, AutoIdServiceRpc, AutoIdServiceRpcError,
 };
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::{mpsc, Arc};
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
@@ -233,7 +234,7 @@ impl AutoIdClient {
             .map_err(|e| Error::Other(e.to_string()))?;
         let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
         let worker = std::thread::Builder::new().name("tidb-autoid".into()).spawn(move || {
-            runtime.block_on(async move {
+            runtime.go_block_on(async move {
                 let discovery = Arc::new(Discovery { leader, security, cached: tokio::sync::Mutex::new(DiscoveryState::default()) });
                 let mut requests = tokio::task::JoinSet::new();
                 loop {

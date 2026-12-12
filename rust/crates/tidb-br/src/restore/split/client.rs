@@ -19,6 +19,7 @@
 //! SQL caller here and are not ported: keys are memcomparable-encoded as a
 //! classic cluster's PD stores them.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::Mutex;
@@ -282,7 +283,7 @@ impl PdSplitClient {
         f: impl std::future::Future<Output = tikv_client::Result<T>>,
     ) -> Result<T> {
         self.runtime
-            .block_on(f)
+            .go_block_on(f)
             .map_err(crate::pdclient::from_client_error)
     }
 
@@ -670,7 +671,7 @@ impl PdSplitClient {
             .http2_keep_alive_interval(Duration::from_secs(60))
             .keep_alive_timeout(Duration::from_secs(120));
         self.runtime
-            .block_on(async move {
+            .go_block_on(async move {
                 let channel = endpoint
                     .connect()
                     .await

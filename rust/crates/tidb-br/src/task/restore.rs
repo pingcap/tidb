@@ -18,6 +18,7 @@
 //! name routing (`--rename`), the repo layout, EBS and raw / txn restore
 //! have no SQL caller and are not ported.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -819,7 +820,7 @@ fn get_max_replica(ctx: &Context, mgr: &Mgr) -> Result<u64> {
         ctx,
         || {
             resp = rt
-                .block_on(
+                .go_block_on(
                     mgr.pd_controller
                         .get_pd_http_client()
                         .get_replicate_config(),
@@ -846,7 +847,7 @@ fn get_stores(ctx: &Context, mgr: &Mgr) -> Result<tikv_client::pd_http::StoresIn
         ctx,
         || {
             stores = Some(
-                rt.block_on(mgr.pd_controller.get_pd_http_client().get_stores())
+                rt.go_block_on(mgr.pd_controller.get_pd_http_client().get_stores())
                     .map_err(crate::pdclient::from_client_error)?,
             );
             Ok(())

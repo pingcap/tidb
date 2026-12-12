@@ -16,6 +16,7 @@
 //! Go `streamhelper/advancer_env.go`: what the advancer needs of the
 //! cluster, and the real cluster's environment TiDB builds (`TiDBEnv`).
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -155,7 +156,7 @@ impl LogBackupClient for GrpcLogBackupClient {
         }
         let mut cli = logbackup::log_backup_client::LogBackupClient::new(self.conn.clone());
         self.runtime
-            .block_on(cli.get_last_flush_ts_of_region(req))
+            .go_block_on(cli.get_last_flush_ts_of_region(req))
             .map(tonic::Response::into_inner)
             .map_err(errors::grpc)
     }
@@ -168,7 +169,7 @@ impl LogBackupClient for GrpcLogBackupClient {
         let mut cli = logbackup::log_backup_client::LogBackupClient::new(self.conn.clone());
         let stream = self
             .runtime
-            .block_on(cli.subscribe_flush_event(req))
+            .go_block_on(cli.subscribe_flush_event(req))
             .map(tonic::Response::into_inner)
             .map_err(errors::grpc)?;
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -443,7 +444,7 @@ impl<PdC: tikv_client::PdClient> LockResolverEnv for TikvLockResolver<PdC> {
             1,
             handler,
         );
-        self.runtime.block_on(runner.run_on_range(start, end)).map_err(crate::pdclient::from_client_error)
+        self.runtime.go_block_on(runner.run_on_range(start, end)).map_err(crate::pdclient::from_client_error)
     }
 }
 

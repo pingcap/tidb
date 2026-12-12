@@ -1,5 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go capture `zzprobe/o15_store.TestResourceGroupsControllerKeyspace`.
+use tidb_goruntime::proc::GoBlockOn as _;
 use super::*;
 use async_trait::async_trait;
 use tidb_unistore::embedded_resource_groups::EmbeddedResourceGroupProvider;
@@ -99,7 +100,7 @@ fn test_resource_groups_controller_keyspace() {
             tikv_client::Config::default().with_keyspace(name)
         };
         let inner = runtime
-            .block_on(tikv_client::tikv::KvStore::new_with_pd_client(
+            .go_block_on(tikv_client::tikv::KvStore::new_with_pd_client(
                 pd,
                 Arc::new(tikv_client::tikv::MockSafePointKv::new()),
                 config,
@@ -111,7 +112,7 @@ fn test_resource_groups_controller_keyspace() {
                 .unwrap();
         let version = controller.get_ru_version();
         stop_resource_groups_controller(&store, &controller);
-        runtime.block_on(store.store().clone().close()).unwrap();
+        runtime.go_block_on(store.store().clone().close()).unwrap();
         assert_eq!(version, expected_version, "keyspace {name}");
     }
 }

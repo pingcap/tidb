@@ -34,6 +34,7 @@
 //!   thread and runtime: the foreground connections carry a per-request
 //!   `grpc-timeout`, which would end a stream after one timeout.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
@@ -1185,7 +1186,7 @@ impl KvWorker {
                     security,
                     |runtime, mut client| {
                         runtime
-                            .block_on(client.put(key.clone(), value.clone(), None))
+                            .go_block_on(client.put(key.clone(), value.clone(), None))
                             .map(|_| ())
                     },
                 );
@@ -1207,7 +1208,7 @@ impl KvWorker {
                     |runtime, mut client| {
                         let options = PutOptions::new().with_lease(lease);
                         runtime
-                            .block_on(client.put(key.clone(), value.clone(), Some(options)))
+                            .go_block_on(client.put(key.clone(), value.clone(), Some(options)))
                             .map(|_| ())
                     },
                 );
@@ -1226,7 +1227,7 @@ impl KvWorker {
                     security,
                     |runtime, mut client| {
                         runtime
-                            .block_on(client.lease_grant(ttl_seconds, None))
+                            .go_block_on(client.lease_grant(ttl_seconds, None))
                             .map(|response| (response.id(), response.ttl()))
                     },
                 );
@@ -1239,7 +1240,7 @@ impl KvWorker {
                     clients,
                     timeout,
                     security,
-                    |runtime, mut client| runtime.block_on(client.lease_revoke(id)).map(|_| ()),
+                    |runtime, mut client| runtime.go_block_on(client.lease_revoke(id)).map(|_| ()),
                 );
                 let _ = reply.send(result);
             }
@@ -1262,7 +1263,7 @@ impl KvWorker {
                         // is behaviorally equivalent (a freshly refreshed
                         // lease TTL is returned) at the cost of one extra
                         // round trip on this uncommon, non-hot-path call.
-                        runtime.block_on(async {
+                        runtime.go_block_on(async {
                             let (mut keeper, mut stream) = client.lease_keep_alive(id).await?;
                             keeper.keep_alive().await?;
                             match stream.message().await? {
@@ -1293,7 +1294,7 @@ impl KvWorker {
                     |runtime, mut client| {
                         let options = GetOptions::new().with_prefix();
                         runtime
-                            .block_on(client.get(prefix.clone(), Some(options)))
+                            .go_block_on(client.get(prefix.clone(), Some(options)))
                             .map(|mut response| {
                                 response
                                     .take_kvs()
@@ -1315,7 +1316,7 @@ impl KvWorker {
                     |runtime, mut client| {
                         let options = GetOptions::new().with_range(to.clone()).with_limit(limit);
                         runtime
-                            .block_on(client.get(from.clone(), Some(options)))
+                            .go_block_on(client.get(from.clone(), Some(options)))
                             .map(|mut response| {
                                 let more = response.more();
                                 let kvs = response
@@ -1341,7 +1342,7 @@ impl KvWorker {
                             .with_prefix()
                             .with_sort(SortTarget::Create, SortOrder::Ascend);
                         runtime
-                            .block_on(client.get(prefix.clone(), Some(options)))
+                            .go_block_on(client.get(prefix.clone(), Some(options)))
                             .map(|response| {
                                 let revision =
                                     response.header().map_or(0, |header| header.revision());
@@ -1384,7 +1385,7 @@ impl KvWorker {
                             .when([Compare::create_revision(key.clone(), CompareOp::Equal, 0)])
                             .and_then([put]);
                         runtime
-                            .block_on(client.txn(txn))
+                            .go_block_on(client.txn(txn))
                             .map(|response| response.succeeded())
                     },
                 );
@@ -1413,7 +1414,7 @@ impl KvWorker {
                             .when([Compare::create_revision(key.clone(), CompareOp::Equal, 0)])
                             .and_then([put])
                             .or_else([TxnOp::get(key.clone(), None)]);
-                        runtime.block_on(client.txn(txn)).map(|response| {
+                        runtime.go_block_on(client.txn(txn)).map(|response| {
                             if response.succeeded() {
                                 return EtcdCreateOrGet {
                                     created: true,
@@ -1453,7 +1454,7 @@ impl KvWorker {
                             .when([Compare::create_revision(key.clone(), CompareOp::Equal, 0)])
                             .and_then([TxnOp::put(key.clone(), value.clone(), None)]);
                         runtime
-                            .block_on(client.txn(txn))
+                            .go_block_on(client.txn(txn))
                             .map(|response| response.succeeded())
                     },
                 );
@@ -1480,7 +1481,7 @@ impl KvWorker {
                             )])
                             .and_then([TxnOp::put(key.clone(), value.clone(), None)]);
                         runtime
-                            .block_on(client.txn(txn))
+                            .go_block_on(client.txn(txn))
                             .map(|response| response.succeeded())
                     },
                 );
@@ -1513,7 +1514,7 @@ impl KvWorker {
                             )])
                             .and_then([put]);
                         runtime
-                            .block_on(client.txn(txn))
+                            .go_block_on(client.txn(txn))
                             .map(|response| response.succeeded())
                     },
                 );
@@ -1540,7 +1541,7 @@ impl KvWorker {
                             )])
                             .and_then([TxnOp::put(key.clone(), value.clone(), None)]);
                         runtime
-                            .block_on(client.txn(txn))
+                            .go_block_on(client.txn(txn))
                             .map(|response| response.succeeded())
                     },
                 );
@@ -1566,7 +1567,7 @@ impl KvWorker {
                             )])
                             .and_then([TxnOp::delete(key.clone(), None)]);
                         runtime
-                            .block_on(client.txn(txn))
+                            .go_block_on(client.txn(txn))
                             .map(|response| response.succeeded())
                     },
                 );
@@ -1597,7 +1598,7 @@ impl KvWorker {
                             Some(PutOptions::new().with_lease(lease)),
                         ));
                         runtime
-                            .block_on(client.txn(Txn::new().and_then(operations)))
+                            .go_block_on(client.txn(Txn::new().and_then(operations)))
                             .map(|_| ())
                     },
                 );
@@ -1616,7 +1617,7 @@ impl KvWorker {
                     security,
                     |runtime, mut client| {
                         runtime
-                            .block_on(client.delete(key.clone(), None))
+                            .go_block_on(client.delete(key.clone(), None))
                             .map(|response| response.deleted())
                     },
                 );
@@ -1632,7 +1633,7 @@ impl KvWorker {
                     |runtime, mut client| {
                         let options = DeleteOptions::new().with_prefix();
                         runtime
-                            .block_on(client.delete(prefix.clone(), Some(options)))
+                            .go_block_on(client.delete(prefix.clone(), Some(options)))
                             .map(|_| ())
                     },
                 );
@@ -1652,7 +1653,7 @@ impl KvWorker {
                     |runtime, mut client| {
                         let options = GetOptions::new().with_limit(1);
                         runtime
-                            .block_on(client.get(key.clone(), Some(options)))
+                            .go_block_on(client.get(key.clone(), Some(options)))
                             .map(|mut response| {
                                 response
                                     .take_kvs()
@@ -1817,7 +1818,7 @@ fn connect_etcd_client(
             .with_timeout(timeout),
     )?;
     runtime
-        .block_on(RawEtcdClient::connect(
+        .go_block_on(RawEtcdClient::connect(
             [strip_scheme(endpoint)],
             Some(options),
         ))
@@ -1922,7 +1923,7 @@ impl EtcdLeaseSession {
                 else {
                     return;
                 };
-                runtime.block_on(keep_lease_alive(
+                runtime.go_block_on(keep_lease_alive(
                     &endpoints,
                     timeout,
                     &security,
@@ -2169,7 +2170,7 @@ impl EtcdWatcher {
                 else {
                     return;
                 };
-                runtime.block_on(watch_forever(
+                runtime.go_block_on(watch_forever(
                     &endpoints,
                     timeout,
                     &security,

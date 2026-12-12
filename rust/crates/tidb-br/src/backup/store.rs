@@ -15,6 +15,7 @@
 //! Go `br/pkg/backup/store.go`: the backup push-down to one store, over a
 //! streaming `Backup` RPC per batch of sub-ranges.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
@@ -234,7 +235,7 @@ fn do_send_backup(
     limiter.acquire(size);
     let mut cli = client.clone();
     let request = req.clone();
-    let res = runtime.block_on(async move { cli.backup(request).await });
+    let res = runtime.go_block_on(async move { cli.backup(request).await });
     limiter.release(size);
     let mut stream =
         match tidb_failpoint::eval("github.com/pingcap/tidb/br/pkg/backup/reset-retryable-error")
@@ -265,7 +266,7 @@ fn do_send_backup(
         if ctx.err().is_some() {
             return Err(ctx_error(ctx));
         }
-        let next = runtime.block_on(async {
+        let next = runtime.go_block_on(async {
             tokio::time::timeout(Duration::from_millis(200), stream.message()).await
         });
         match next {

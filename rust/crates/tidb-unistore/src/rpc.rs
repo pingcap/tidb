@@ -797,6 +797,11 @@ fn undetermined_error() -> Error {
 /// tasks move to another thread while it blocks. A current-thread runtime
 /// has no other thread to hand them to, and runs it inline.
 fn serve_blocking<T>(serve: impl FnOnce() -> T) -> T {
+    // A goroutine's worker is a current-thread runtime whatever runtime the
+    // goroutine has entered: it serves inline, as Go's goroutine does.
+    if tidb_goruntime::proc::is_goroutine() {
+        return serve();
+    }
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(serve)

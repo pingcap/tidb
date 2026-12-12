@@ -23,6 +23,7 @@
 //!   manager client, which is not ported. The store's keyspace is the one
 //!   its client-rust PD client is configured with (`Config::keyspace`).
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::Arc;
 
 use tidb_kv::driver::tikv_store::{store_runtime, TikvStore};
@@ -97,7 +98,7 @@ pub fn new_test_tikv_store(
 ) -> Result<TikvStore<StorePdClient>, String> {
     let runtime = store_runtime()?;
     let store = runtime
-        .block_on(async {
+        .go_block_on(async {
             let store_pd = store_pd_client(rpc, pd, config.clone()).await?;
             tikv_client::tikv::KvStore::new_with_pd_client(
                 Arc::new(store_pd),

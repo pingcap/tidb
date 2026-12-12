@@ -16,6 +16,7 @@
 //! JSON API's object rewrite, which Go's `ObjectHandle.CopierFrom(...).Run`
 //! sends to copy an object from any bucket.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
@@ -165,7 +166,7 @@ fn on_gce(http: &reqwest12::Client) -> bool {
             .send()
             .await
     };
-    crate::cloud::RUNTIME.block_on(probe).is_ok_and(|response| {
+    crate::cloud::RUNTIME.go_block_on(probe).is_ok_and(|response| {
         response.headers().get("Metadata-Flavor").is_some_and(|value| value == "Google")
     })
 }

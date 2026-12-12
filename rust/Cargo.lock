@@ -11707,6 +11707,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-oss-sdk",
  "tidb-stringutil",

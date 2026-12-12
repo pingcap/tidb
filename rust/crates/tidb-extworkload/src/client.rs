@@ -17,6 +17,7 @@
 //! `externalworkloadpb.RequestHeader` so the controller can route to the
 //! right pool.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::time::Duration;
 
 use tikv_client::proto::externalworkloadpb as pb;
@@ -227,7 +228,7 @@ impl GrpcClient {
             interceptor(labels);
         }
         let stub = self.stub.clone();
-        let outcome = self.runtime.block_on(async move { tokio::time::timeout(ctx.timeout, invoke(stub)).await });
+        let outcome = self.runtime.go_block_on(async move { tokio::time::timeout(ctx.timeout, invoke(stub)).await });
         let response = match outcome {
             Ok(Ok(response)) => Ok(response.into_inner()),
             Ok(Err(status)) => Err(status.to_string()),
@@ -412,7 +413,7 @@ mod tests {
     /// Go `startStubServer`: the stub on a local port, and a client of it.
     fn start_stub_server(stub: &Arc<StubServer>, interceptor: Option<fn(&CallLabels)>) -> (Box<dyn Client>, tokio::runtime::Runtime) {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-        let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let listener = runtime.go_block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
         let addr = listener.local_addr().unwrap();
         let service = ExternalWorkloadControllerServer::new(Stub(Arc::clone(stub)));
         runtime.spawn(

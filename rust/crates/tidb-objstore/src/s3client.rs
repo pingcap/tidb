@@ -16,6 +16,7 @@
 //! `CopyObject` request, which `opendal` cannot make for a source in another
 //! bucket (its copy source is always its own bucket).
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::Arc;
 
 use tidb_proto::backup::S3;
@@ -90,7 +91,7 @@ pub(crate) fn credentials(s3: &S3, region: &str, opts: &Options, http: &reqwest1
     } else if static_keys || ks3 {
         Arc::new(reqsign::AwsDefaultLoader::new(http.clone(), cfg.clone()))
     } else {
-        Arc::new(crate::cloud::RUNTIME.block_on(tidb_aws_sdk::ProfileCredentials::default_chain(region)))
+        Arc::new(crate::cloud::RUNTIME.go_block_on(tidb_aws_sdk::ProfileCredentials::default_chain(region)))
     };
     if s3.role_arn.is_empty() {
         return Ok(Some(base));
@@ -232,7 +233,7 @@ impl S3Client {
         };
         let check = self.send_check(method, url);
         crate::error::check_ctx(ctx)?;
-        let (status, body) = crate::cloud::RUNTIME.block_on(async {
+        let (status, body) = crate::cloud::RUNTIME.go_block_on(async {
             tokio::pin!(check);
             loop {
                 tokio::select! {
