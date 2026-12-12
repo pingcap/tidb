@@ -1106,6 +1106,21 @@ func TestParallelAlterTable(t *testing.T) {
 		return
 	}
 
+	t.Run("change default before converting indexed collation", func(t *testing.T) {
+		err1, err2 := checkParallelDDL(t,
+			"create table t(h varchar(40) default 'old', key(h)) charset utf8 collate utf8_bin",
+			"alter table t alter column h set default 'new'",
+			"alter table t convert to character set utf8mb4 collate utf8mb4_0900_ai_ci",
+		)
+		require.NoError(t, err1)
+		require.ErrorContains(t, err2, "retry the ALTER TABLE")
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("alter table t convert to character set utf8mb4 collate utf8mb4_0900_ai_ci")
+		tk.MustExec("insert into t values ()")
+		tk.MustQuery("select h from t where h='NEW'").Check(testkit.Rows("new"))
+	})
+
 	t.Run("modify column then add index", func(t *testing.T) {
 		err1, err2 := checkParallelDDL(t,
 			"create table t(id int, c1 char(16))",

@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/resourcegroup"
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/errctx"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/infoschema"
@@ -4331,12 +4332,37 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 			return errors.Trace(err)
 		}
 	}
-	doNothing, err := checkAlterTableCharset(tb.Meta(), schema, toCharset, toCollate, needsOverwriteCols)
+	rebuildIndexes := false
+	if needsOverwriteCols && ctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil && collate.NewCollationEnabled() {
+		for _, col := range tb.Meta().Columns {
+			if parser_types.HasCharset(&col.FieldType) && !collate.CompatibleCollate(col.GetCollate(), toCollate) &&
+				isColumnWithIndex(col.Name.L, tb.Meta().Indices) {
+				rebuildIndexes = true
+				break
+			}
+		}
+	}
+	doNothing, err := checkAlterTableCharset(tb.Meta(), schema, toCharset, toCollate, needsOverwriteCols, rebuildIndexes)
 	if err != nil {
 		return err
 	}
 	if doNothing {
 		return nil
+	}
+	if needsOverwriteCols {
+		// In a multi-schema change checkMultiSchemaInfo checks the foreign keys of this table after
+		// all specs are collected, because another spec can drop them.
+		deferOwnFKs := ctx.GetSessionVars().StmtCtx.MultiSchemaInfo != nil
+		if err := checkConvertCharsetWithForeignKeys(is, schema.Name.L, tb.Meta(), toCharset, toCollate, ctx.GetSessionVars().ForeignKeyChecks, deferOwnFKs); err != nil {
+			return err
+		}
+	}
+	if rebuildIndexes {
+		if err := e.collectCollationColumnJobs(ctx, ident, schema, tb, toCharset, toCollate); err != nil {
+			return err
+		}
+		// The column jobs handle the data. This sub-job only sets the table default.
+		needsOverwriteCols = false
 	}
 
 	job := &model.Job{
@@ -4358,6 +4384,83 @@ func (e *executor) AlterTableCharsetAndCollate(ctx sessionctx.Context, ident ast
 	}
 	err = e.doDDLJob2(ctx, job, args)
 	return errors.Trace(err)
+}
+
+// checkConvertCharsetWithForeignKeys checks that CONVERT TO does not leave a foreign key whose
+// referencing and referenced columns have different charsets or collations.
+func checkConvertCharsetWithForeignKeys(is infoschema.InfoSchema, dbName string, tblInfo *model.TableInfo, toCharset, toCollate string, fkCheck, deferOwnFKs bool) error {
+	if !fkCheck {
+		return nil
+	}
+	newCols := make(map[string]*model.ColumnInfo)
+	for _, col := range tblInfo.Columns {
+		if !parser_types.HasCharset(&col.FieldType) || col.GetCharset() == toCharset && col.GetCollate() == toCollate {
+			continue
+		}
+		newCol := col.Clone()
+		newCol.SetCharset(toCharset)
+		newCol.SetCollate(toCollate)
+		if err := checkModifyColumnWithForeignKeyConstraint(is, dbName, tblInfo, col, newCol, fkCheck); err != nil {
+			return errors.Trace(err)
+		}
+		newCols[col.Name.L] = newCol
+	}
+	if deferOwnFKs {
+		return nil
+	}
+	// All string columns are converted together, so a self-referencing foreign key stays valid.
+	return checkFKCollationsAfterAlter(is, dbName, tblInfo, newCols, nil, nil, fkCheck)
+}
+
+// collectCollationColumnJobs uses the same online rebuild and rollback as explicit
+// MODIFY COLUMN. The default and all column changes are published together.
+func (e *executor) collectCollationColumnJobs(ctx sessionctx.Context, ident ast.Ident, schema *model.DBInfo, tb table.Table, cs, co string) error {
+	sv := ctx.GetSessionVars()
+	if sv.EnableRowLevelChecksum || vardef.EnableRowLevelChecksum.Load() {
+		return dbterror.ErrRunMultiSchemaChanges.GenWithStack("Unsupported multi schema change when row level checksum is enabled")
+	}
+	// Older owners can execute MODIFY sub-jobs but cannot validate the source revision.
+	servers, err := infosync.GetAllServerInfo(e.ctx)
+	if err != nil {
+		return err
+	}
+	if len(servers) == 0 {
+		return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("cannot determine whether all TiDB nodes support indexed collation conversion")
+	}
+	for _, server := range servers {
+		if server == nil || !server.IndexedCollationConversion {
+			return dbterror.ErrGeneralUnsupportedDDL.GenWithStack("finish upgrading all TiDB nodes before converting an indexed collation")
+		}
+	}
+	info := model.NewMultiSchemaInfo()
+	info.CollationSourceID = tb.Meta().ID
+	info.CollationSourceRevision = tb.Meta().Revision
+	info.CollationFKCheck = sv.ForeignKeyChecks
+	is := e.infoCache.GetLatest()
+	for _, col := range tb.Cols() {
+		if !parser_types.HasCharset(&col.FieldType) || col.GetCharset() == cs && col.GetCollate() == co {
+			continue
+		}
+		newCol := *col
+		newCol.ColumnInfo = col.ColumnInfo.Clone()
+		newCol.SetCharset(cs)
+		newCol.SetCollate(co)
+		spec := &ast.AlterTableSpec{
+			Tp:         ast.AlterTableModifyColumn,
+			Position:   &ast.ColumnPosition{},
+			NewColumns: []*ast.ColumnDef{{Name: &ast.ColumnName{Name: col.Name}, Tp: &newCol.FieldType}},
+		}
+		job, err := buildModifyColumnJob(e.ctx, ctx, is, ident, schema, tb, col, &newCol, spec)
+		if err != nil {
+			return err
+		}
+		if err := appendToSubJobs(info, job); err != nil {
+			return err
+		}
+	}
+	// The outer ALTER executor submits the collected jobs after all specs validate.
+	sv.StmtCtx.MultiSchemaInfo = info
+	return nil
 }
 
 func shouldModifyTiFlashReplica(tbReplicaInfo *model.TiFlashReplicaInfo, replicaInfo *ast.TiFlashReplicaSpec) bool {
@@ -4802,7 +4905,7 @@ func (e *executor) UpdateTableReplicaInfo(ctx sessionctx.Context, physicalID int
 // This function returns 2 variable:
 // doNothing: if doNothing is true, means no need to change any more, because the target charset is same with the charset of table.
 // err: if err is not nil, means it is not possible to change table charset to target charset.
-func checkAlterTableCharset(tblInfo *model.TableInfo, dbInfo *model.DBInfo, toCharset, toCollate string, needsOverwriteCols bool) (doNothing bool, err error) {
+func checkAlterTableCharset(tblInfo *model.TableInfo, dbInfo *model.DBInfo, toCharset, toCollate string, needsOverwriteCols, rebuildIndexes bool) (doNothing bool, err error) {
 	origCharset := tblInfo.Charset
 	origCollate := tblInfo.Collate
 	// Old version schema charset maybe modified when load schema if TreatOldVersionUTF8AsUTF8MB4 was enable.
@@ -4857,7 +4960,7 @@ func checkAlterTableCharset(tblInfo *model.TableInfo, dbInfo *model.DBInfo, toCh
 		if len(col.GetCharset()) == 0 {
 			continue
 		}
-		if err = checkModifyCharsetAndCollation(toCharset, toCollate, col.GetCharset(), col.GetCollate(), isColumnWithIndex(col.Name.L, tblInfo.Indices)); err != nil {
+		if err = checkModifyCharsetAndCollation(toCharset, toCollate, col.GetCharset(), col.GetCollate(), !rebuildIndexes && isColumnWithIndex(col.Name.L, tblInfo.Indices)); err != nil {
 			if strings.Contains(err.Error(), "Unsupported modifying collation") {
 				colErrMsg := "Unsupported converting collation of column '%s' from '%s' to '%s' when index is defined on it."
 				err = dbterror.ErrUnsupportedModifyCollation.GenWithStack(colErrMsg, col.Name.L, col.GetCollate(), toCollate)

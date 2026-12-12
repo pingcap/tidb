@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/errno"
@@ -2095,4 +2096,496 @@ func TestForeignKeyWithTableMode(t *testing.T) {
 	tk.MustQuery("select * from child_update_set_null").Check(testkit.Rows("444 <nil>", "555 5"))
 	tk.MustExec("insert into parent_4 values (5, 'parent_55') on duplicate key update id =55")
 	tk.MustQuery("select * from child_update_set_null").Check(testkit.Rows("444 <nil>", "555 <nil>"))
+}
+
+func TestModifyForeignKeyColumnCollation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+
+	collations := func() []string {
+		rows := tk.MustQuery("select collation_name from information_schema.columns where table_schema='test' and column_name='k' and table_name in ('parent', 'child') order by table_name desc").Rows()
+		require.Len(t, rows, 2)
+		return []string{rows[0][0].(string), rows[1][0].(string)}
+	}
+	reset := func() {
+		tk.MustExec("set @@foreign_key_checks=1")
+		tk.MustExec("drop table if exists child, parent")
+		tk.MustExec("create table parent (id int primary key, k varchar(20), v varchar(20), unique key(k), key(v)) charset utf8 collate utf8_bin")
+		tk.MustExec("create table child (id int primary key, k varchar(20), label varchar(20), key(label), constraint fk foreign key (k) references parent(k)) charset utf8 collate utf8_bin")
+		tk.MustExec("insert into parent values (1, 'a', 'A')")
+		tk.MustExec("insert into child values (1, 'a', 'L')")
+	}
+
+	// Changing the charset or collation of either side of a foreign key would leave
+	// the referencing and referenced columns incompatible, like in MySQL.
+	for _, alter := range []string{
+		// CONVERT TO that rebuilds the indexes.
+		"alter table parent convert to character set utf8mb4 collate utf8mb4_0900_ai_ci",
+		"alter table child convert to character set utf8mb4 collate utf8mb4_0900_ai_ci",
+		// CONVERT TO that only changes the metadata.
+		"alter table parent convert to character set utf8mb4 collate utf8mb4_bin",
+		"alter table child convert to character set utf8mb4 collate utf8mb4_bin",
+		"alter table child convert to character set utf8mb4 collate utf8mb4_bin, add column c int",
+		// MODIFY COLUMN.
+		"alter table parent modify k varchar(20) collate utf8_general_ci",
+		"alter table child modify k varchar(20) collate utf8_general_ci",
+		"alter table parent modify k varchar(20) character set utf8mb4 collate utf8mb4_bin",
+		"alter table child change k k varchar(30) character set utf8mb4 collate utf8mb4_bin",
+	} {
+		reset()
+		tk.MustGetErrCode(alter, errno.ErrFKIncompatibleColumns)
+		require.Equal(t, []string{"utf8_bin", "utf8_bin"}, collations(), alter)
+	}
+
+	// Collation changes of columns outside the foreign key, and changes that keep
+	// the charset and collation of a foreign key column, are not affected.
+	reset()
+	tk.MustExec("alter table parent modify v varchar(20) collate utf8_general_ci")
+	tk.MustExec("alter table child modify label varchar(20) collate utf8_general_ci")
+	tk.MustExec("alter table child modify k varchar(30)")
+	require.Equal(t, []string{"utf8_bin", "utf8_bin"}, collations())
+
+	// With foreign_key_checks disabled, both sides can be converted one at a time.
+	// Converting the second side makes the columns compatible again, so it is also
+	// allowed with foreign_key_checks enabled.
+	reset()
+	tk.MustExec("set @@foreign_key_checks=0")
+	tk.MustExec("alter table parent convert to character set utf8mb4 collate utf8mb4_0900_ai_ci")
+	require.Equal(t, []string{"utf8mb4_0900_ai_ci", "utf8_bin"}, collations())
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("alter table child convert to character set utf8mb4 collate utf8mb4_0900_ai_ci")
+	require.Equal(t, []string{"utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci"}, collations())
+	tk.MustExec("insert into child values (2, 'A', 'L')")
+	tk.MustGetErrCode("insert into child values (3, 'b', 'L')", errno.ErrNoReferencedRow2)
+	tk.MustExec("admin check table parent")
+	tk.MustExec("admin check table child")
+}
+
+func TestModifySelfReferencingForeignKeyColumnCollation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+
+	collations := func() []string {
+		rows := tk.MustQuery("select collation_name from information_schema.columns where table_schema='test' and table_name='t' and column_name in ('p', 'c') order by column_name desc").Rows()
+		require.Len(t, rows, 2)
+		return []string{rows[0][0].(string), rows[1][0].(string)}
+	}
+	reset := func() {
+		tk.MustExec("set @@foreign_key_checks=1")
+		tk.MustExec("drop table if exists t")
+		tk.MustExec("create table t (id int primary key, p varchar(20), c varchar(20), unique key(p), constraint fk foreign key (c) references t(p)) charset utf8 collate utf8_bin")
+		tk.MustExec("insert into t values (1, 'a', null), (2, 'b', 'a')")
+	}
+
+	// The referencing and referenced columns are in the same table, so they are compared
+	// after the statement. CONVERT TO changes both, and so do several MODIFY specs.
+	for _, tc := range []struct {
+		alter     string
+		collation string
+	}{
+		// CONVERT TO that rebuilds the indexes.
+		{"alter table t convert to character set utf8mb4 collate utf8mb4_unicode_ci", "utf8mb4_unicode_ci"},
+		// CONVERT TO that only changes the metadata.
+		{"alter table t convert to character set utf8mb4 collate utf8mb4_bin", "utf8mb4_bin"},
+		{"alter table t convert to character set utf8mb4 collate utf8mb4_bin, add column x int", "utf8mb4_bin"},
+		// Both columns in one statement.
+		{"alter table t modify c varchar(20) character set utf8mb4 collate utf8mb4_unicode_ci, modify p varchar(20) character set utf8mb4 collate utf8mb4_unicode_ci", "utf8mb4_unicode_ci"},
+		{"alter table t modify p varchar(20) collate utf8_general_ci, modify c varchar(20) collate utf8_general_ci", "utf8_general_ci"},
+	} {
+		reset()
+		tk.MustExec(tc.alter)
+		require.Equal(t, []string{tc.collation, tc.collation}, collations(), tc.alter)
+		tk.MustQuery("select count(*) from information_schema.referential_constraints where constraint_schema='test' and table_name='t' and constraint_name='fk'").Check(testkit.Rows("1"))
+		tk.MustGetErrCode("insert into t (id, p, c) values (3, 'c', 'z')", errno.ErrNoReferencedRow2)
+		tk.MustExec("insert into t (id, p, c) values (3, 'c', 'b')")
+		tk.MustGetErrCode("delete from t where id = 1", errno.ErrRowIsReferenced2)
+		tk.MustExec("admin check table t")
+	}
+	reset()
+	tk.MustExec("alter table t convert to character set utf8mb4 collate utf8mb4_unicode_ci")
+	tk.MustExec("insert into t values (3, 'c', 'A')")
+
+	// Changing only one of the two columns, or both to different collations, leaves them
+	// incompatible, like in MySQL.
+	for _, alter := range []string{
+		"alter table t modify c varchar(20) character set utf8mb4 collate utf8mb4_0900_ai_ci",
+		"alter table t modify p varchar(20) character set utf8mb4 collate utf8mb4_0900_ai_ci",
+		"alter table t modify c varchar(20) collate utf8_general_ci",
+		"alter table t change c c varchar(30) character set utf8mb4 collate utf8mb4_bin",
+		"alter table t modify c varchar(20) collate utf8_general_ci, add column x int",
+		"alter table t modify c varchar(20) character set utf8mb4 collate utf8mb4_bin, modify p varchar(20) character set utf8mb4 collate utf8mb4_general_ci",
+	} {
+		reset()
+		err := tk.ExecToErr(alter)
+		require.ErrorContains(t, err, "Referencing column 'c' and referenced column 'p' in foreign key constraint 'fk' are incompatible", alter)
+		require.Equal(t, []string{"utf8_bin", "utf8_bin"}, collations(), alter)
+	}
+
+	// With foreign_key_checks disabled one column can be changed alone. Changing the other
+	// column to match is then allowed with foreign_key_checks enabled.
+	reset()
+	tk.MustExec("set @@foreign_key_checks=0")
+	tk.MustExec("alter table t modify c varchar(20) character set utf8mb4 collate utf8mb4_bin")
+	require.Equal(t, []string{"utf8_bin", "utf8mb4_bin"}, collations())
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("alter table t modify p varchar(20) character set utf8mb4 collate utf8mb4_bin")
+	require.Equal(t, []string{"utf8mb4_bin", "utf8mb4_bin"}, collations())
+	tk.MustExec("admin check table t")
+}
+
+func TestDropForeignKeyAndModifyColumnCollation(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("use test")
+
+	const cs = "charset utf8mb4 collate utf8mb4_bin"
+	setups := map[string][]string{
+		"self": {
+			"create table t (id int primary key, p varchar(20), c varchar(20), unique key(p), constraint fk foreign key (c) references t(p)) " + cs,
+			"insert into t values (1, 'a', null), (2, 'b', 'a')",
+		},
+		// c references both p and q.
+		"self2": {
+			"create table t (id int primary key, p varchar(20), q varchar(20), c varchar(20), unique key(p), unique key(q), constraint fk foreign key (c) references t(p), constraint fk2 foreign key (c) references t(q)) " + cs,
+			"insert into t values (1, 'a', 'a', null), (2, 'b', 'b', 'a')",
+		},
+		// p is referenced by both c and c2.
+		"selfp": {
+			"create table t (id int primary key, p varchar(20), c varchar(20), c2 varchar(20), unique key(p), constraint fk foreign key (c) references t(p), constraint fk2 foreign key (c2) references t(p)) " + cs,
+			"insert into t values (1, 'a', null, null), (2, 'b', 'a', 'a')",
+		},
+		"cross": {
+			"create table parent (k varchar(20) primary key) " + cs,
+			"create table child (id int primary key, k varchar(20), constraint fk foreign key (k) references parent(k)) " + cs,
+			"insert into parent values ('a')",
+			"insert into child values (1, 'a')",
+		},
+		"crossutf8": {
+			"create table parent (k varchar(20) primary key) charset utf8 collate utf8_bin",
+			"create table child (id int primary key, k varchar(20), constraint fk foreign key (k) references parent(k)) charset utf8 collate utf8_bin",
+			"insert into parent values ('a')",
+			"insert into child values (1, 'a')",
+		},
+		// child.k references both parent.k and parent2.k.
+		"cross2": {
+			"create table parent (k varchar(20) primary key) " + cs,
+			"create table parent2 (k varchar(20) primary key) " + cs,
+			"create table child (id int primary key, k varchar(20), constraint fk foreign key (k) references parent(k), constraint fk2 foreign key (k) references parent2(k)) " + cs,
+			"insert into parent values ('a')",
+			"insert into parent2 values ('a')",
+			"insert into child values (1, 'a')",
+		},
+		// parent.k references gp.k and is referenced by child.k. It is not the primary key,
+		// because TiDB cannot change the collation of a primary key column.
+		"crossp": {
+			"create table gp (k varchar(20) primary key) " + cs,
+			"create table parent (id int primary key, k varchar(20), unique key(k), constraint fkp foreign key (k) references gp(k)) " + cs,
+			"create table child (id int primary key, k varchar(20), constraint fk foreign key (k) references parent(k)) " + cs,
+			"insert into gp values ('a')",
+			"insert into parent values (1, 'a')",
+			"insert into child values (1, 'a')",
+		},
+	}
+	reset := func(setup string) {
+		tk.MustExec("set @@foreign_key_checks=0")
+		tk.MustExec("drop table if exists t, child, parent, parent2, gp")
+		tk.MustExec("set @@foreign_key_checks=1")
+		for _, sql := range setups[setup] {
+			tk.MustExec(sql)
+		}
+	}
+	collations := func() []string {
+		var res []string
+		for _, row := range tk.MustQuery("select table_name, column_name, collation_name from information_schema.columns where table_schema='test' and collation_name is not null order by table_name, ordinal_position").Rows() {
+			res = append(res, fmt.Sprintf("%v.%v=%v", row[0], row[1], row[2]))
+		}
+		return res
+	}
+	foreignKeys := func() []string {
+		var res []string
+		for _, row := range tk.MustQuery("select table_name, constraint_name from information_schema.referential_constraints where constraint_schema='test' order by table_name, constraint_name").Rows() {
+			res = append(res, fmt.Sprintf("%v.%v", row[0], row[1]))
+		}
+		return res
+	}
+	const modifyC = "varchar(20) collate utf8mb4_unicode_ci"
+
+	// The foreign key that the same ALTER TABLE drops is not checked, in either clause order.
+	for _, tc := range []struct {
+		setup string
+		alter string
+		cols  []string
+		fks   []string
+	}{
+		{"self", "alter table t drop foreign key fk, modify c " + modifyC, []string{"t.p=utf8mb4_bin", "t.c=utf8mb4_unicode_ci"}, nil},
+		{"self", "alter table t modify c " + modifyC + ", drop foreign key fk", []string{"t.p=utf8mb4_bin", "t.c=utf8mb4_unicode_ci"}, nil},
+		{"self", "alter table t drop foreign key fk, modify p " + modifyC, []string{"t.p=utf8mb4_unicode_ci", "t.c=utf8mb4_bin"}, nil},
+		{"self2", "alter table t drop foreign key fk, drop foreign key fk2, modify c " + modifyC, []string{"t.p=utf8mb4_bin", "t.q=utf8mb4_bin", "t.c=utf8mb4_unicode_ci"}, nil},
+		{"cross", "alter table child drop foreign key fk, modify k " + modifyC, []string{"child.k=utf8mb4_unicode_ci", "parent.k=utf8mb4_bin"}, nil},
+		{"cross", "alter table child modify k " + modifyC + ", drop foreign key fk", []string{"child.k=utf8mb4_unicode_ci", "parent.k=utf8mb4_bin"}, nil},
+		{"cross", "alter table child modify k " + modifyC + ", drop foreign key fk, add column x int", []string{"child.k=utf8mb4_unicode_ci", "parent.k=utf8mb4_bin"}, nil},
+		// CONVERT TO that only changes the metadata.
+		{"crossutf8", "alter table child drop foreign key fk, convert to character set utf8mb4 collate utf8mb4_bin", []string{"child.k=utf8mb4_bin", "parent.k=utf8_bin"}, nil},
+		// fk2 does not use the changed column.
+		{"selfp", "alter table t drop foreign key fk, modify c " + modifyC, []string{"t.p=utf8mb4_bin", "t.c=utf8mb4_unicode_ci", "t.c2=utf8mb4_bin"}, []string{"t.fk2"}},
+		// A foreign key added by the same statement is checked against the new definitions.
+		{"self", "alter table t drop foreign key fk, modify c " + modifyC + ", modify p " + modifyC + ", add constraint fk3 foreign key (c) references t(p)", []string{"t.p=utf8mb4_unicode_ci", "t.c=utf8mb4_unicode_ci"}, []string{"t.fk3"}},
+	} {
+		reset(tc.setup)
+		tk.MustExec(tc.alter)
+		require.Equal(t, tc.cols, collations(), tc.alter)
+		require.Equal(t, tc.fks, foreignKeys(), tc.alter)
+	}
+	// The dropped foreign key is no longer enforced.
+	reset("cross")
+	tk.MustExec("alter table child drop foreign key fk, modify k " + modifyC)
+	tk.MustExec("insert into child values (2, 'z')")
+	tk.MustExec("admin check table child")
+
+	// A foreign key that survives the statement is still checked, on either side.
+	for _, tc := range []struct {
+		setup string
+		alter string
+		err   string
+	}{
+		{"self2", "alter table t drop foreign key fk, modify c " + modifyC, "Referencing column 'c' and referenced column 'q' in foreign key constraint 'fk2' are incompatible"},
+		{"self2", "alter table t modify c " + modifyC + ", drop foreign key fk2", "Referencing column 'c' and referenced column 'p' in foreign key constraint 'fk' are incompatible"},
+		{"selfp", "alter table t drop foreign key fk, modify p " + modifyC, "Referencing column 'c2' and referenced column 'p' in foreign key constraint 'fk2' are incompatible"},
+		{"cross2", "alter table child drop foreign key fk, modify k " + modifyC, "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk2' are incompatible"},
+		{"cross2", "alter table child modify k " + modifyC + ", drop foreign key fk", "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk2' are incompatible"},
+		// The child's foreign key references the modified parent column.
+		{"crossp", "alter table parent drop foreign key fkp, modify k " + modifyC, "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk' are incompatible"},
+		// A foreign key added by the same statement must match the new definitions.
+		{"cross", "alter table child drop foreign key fk, modify k " + modifyC + ", add constraint fk3 foreign key (k) references parent(k)", "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk3' are incompatible"},
+		{"cross", "alter table child add constraint fk3 foreign key (k) references parent(k), drop foreign key fk, modify k " + modifyC, "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk3' are incompatible"},
+		{"self", "alter table t drop foreign key fk, modify c " + modifyC + ", add constraint fk3 foreign key (c) references t(p)", "Referencing column 'c' and referenced column 'p' in foreign key constraint 'fk3' are incompatible"},
+	} {
+		reset(tc.setup)
+		cols, fks := collations(), foreignKeys()
+		err := tk.ExecToErr(tc.alter)
+		require.ErrorContains(t, err, tc.err, tc.alter)
+		require.Equal(t, cols, collations(), tc.alter)
+		require.Equal(t, fks, foreignKeys(), tc.alter)
+	}
+	// Like ADD FOREIGN KEY, an added foreign key is checked even with foreign_key_checks off.
+	reset("cross")
+	tk.MustExec("set @@foreign_key_checks=0")
+	tk.MustGetErrCode("alter table child drop foreign key fk, modify k "+modifyC+", add constraint fk3 foreign key (k) references parent(k)", errno.ErrFKIncompatibleColumns)
+	require.Equal(t, []string{"child.k=utf8mb4_bin", "parent.k=utf8mb4_bin"}, collations())
+	require.Equal(t, []string{"child.fk"}, foreignKeys())
+	tk.MustExec("set @@foreign_key_checks=1")
+	// Once the child's foreign key is dropped, the parent column can change.
+	reset("crossp")
+	tk.MustExec("alter table child drop foreign key fk, modify k " + modifyC)
+	tk.MustExec("alter table parent drop foreign key fkp, modify k " + modifyC)
+	require.Equal(t, []string{"child.k=utf8mb4_unicode_ci", "gp.k=utf8mb4_bin", "parent.k=utf8mb4_unicode_ci"}, collations())
+	require.Empty(t, foreignKeys())
+}
+
+func TestDropForeignKeyIsAtomicWithCollationChange(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tkCancel := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+
+	reset := func() {
+		tk.MustExec("drop table if exists child, parent, parent2")
+		tk.MustExec("create table parent (k varchar(20) primary key) charset utf8mb4 collate utf8mb4_bin")
+		tk.MustExec("create table parent2 (k varchar(20) primary key) charset utf8mb4 collate utf8mb4_bin")
+		tk.MustExec("create table child (id int primary key, k varchar(20), unique key uk(k), constraint fk foreign key (k) references parent(k), constraint fk2 foreign key (k) references parent2(k)) charset utf8mb4 collate utf8mb4_bin")
+		tk.MustExec("insert into parent values ('a'), ('A')")
+		tk.MustExec("insert into parent2 values ('a'), ('A')")
+		tk.MustExec("insert into child values (1, 'a'), (2, 'A')")
+	}
+	checkUnchanged := func(alter string) {
+		tk.MustQuery("select constraint_name from information_schema.referential_constraints where constraint_schema='test' and table_name='child' order by constraint_name").Check(testkit.Rows("fk", "fk2"))
+		tk.MustQuery("select collation_name from information_schema.columns where table_schema='test' and table_name='child' and column_name='k'").Check(testkit.Rows("utf8mb4_bin"))
+		for _, parent := range []string{"parent", "parent2"} {
+			require.ErrorContains(t, tk.ExecToErr("delete from "+parent+" where k = 'a'"), "foreign key constraint fails", alter)
+		}
+		require.ErrorContains(t, tk.ExecToErr("insert into child values (3, 'z')"), "foreign key constraint fails", alter)
+		tk.MustExec("admin check table child")
+	}
+
+	for _, alter := range []string{
+		"alter table child drop foreign key fk, drop foreign key fk2, modify k varchar(20) collate utf8mb4_unicode_ci",
+		"alter table child drop foreign key fk, modify k varchar(20) collate utf8mb4_unicode_ci, drop foreign key fk2",
+		"alter table child modify k varchar(20) collate utf8mb4_unicode_ci, drop foreign key fk, drop foreign key fk2",
+	} {
+		// Rebuilding the unique index finds a duplicate.
+		reset()
+		tk.MustGetErrCode(alter, errno.ErrDupEntry)
+		checkUnchanged(alter)
+
+		// The job is cancelled while the index is being rebuilt.
+		reset()
+		tk.MustExec("delete from child where id = 2")
+		cancelled := false
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if cancelled || job.Type != model.ActionMultiSchemaChange {
+				return
+			}
+			for _, sub := range job.MultiSchemaInfo.SubJobs {
+				if sub.Type == model.ActionModifyColumn && sub.SchemaState == model.StateWriteReorganization {
+					cancelled = true
+					jobID := fmt.Sprint(job.ID)
+					tkCancel.MustQuery("admin cancel ddl jobs " + jobID).Check(testkit.Rows(jobID + " successful"))
+				}
+			}
+		})
+		tk.MustGetErrCode(alter, errno.ErrCancelledDDLJob)
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+		require.True(t, cancelled, alter)
+		checkUnchanged(alter)
+
+		// Without the duplicate the same statement drops both foreign keys.
+		tk.MustExec(alter)
+		tk.MustQuery("select constraint_name from information_schema.referential_constraints where constraint_schema='test' and table_name='child'").Check(testkit.Rows())
+		tk.MustExec("delete from parent")
+		tk.MustExec("insert into child values (3, 'z')")
+		tk.MustExec("admin check table child")
+	}
+}
+
+func TestConvertSelfReferencingForeignKeyKeepsMatches(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("use test")
+
+	reset := func(collation string) {
+		tk.MustExec("set @@foreign_key_checks=1")
+		tk.MustExec("drop table if exists s")
+		tk.MustExec("create table s (id int primary key, p varchar(20), c varchar(20), unique key(p), constraint fk foreign key (c) references s(p)) charset utf8mb4 collate " + collation)
+		tk.MustExec("insert into s values (1, 'a', null)")
+	}
+	orphans := "select s.id from s left join s r on s.c = r.p where s.c is not null and r.id is null"
+
+	// Values that are equal before the change can differ after it, so a row could lose its parent.
+	for _, tc := range []struct {
+		from, to, child string
+	}{
+		{"utf8mb4_general_ci", "utf8mb4_bin", "A"},
+		{"utf8mb4_general_ci", "utf8mb4_unicode_ci", "A"},
+		// utf8mb4_bin ignores trailing spaces and utf8mb4_0900_ai_ci does not.
+		{"utf8mb4_bin", "utf8mb4_0900_ai_ci", "a "},
+	} {
+		for _, alter := range []string{
+			"alter table s convert to character set utf8mb4 collate " + tc.to,
+			"alter table s modify p varchar(20) collate " + tc.to + ", modify c varchar(20) collate " + tc.to,
+			// ADD FOREIGN KEY checks the rows before the columns change.
+			"alter table s drop foreign key fk, modify p varchar(20) collate " + tc.to + ", modify c varchar(20) collate " + tc.to + ", add constraint fk2 foreign key (c) references s(p)",
+		} {
+			reset(tc.from)
+			tk.MustExec("insert into s values (2, 'b', ?)", tc.child)
+			tk.MustContainErrMsg(alter, "Unsupported modifying collation of column 'c' to '"+tc.to+"' when self-referencing foreign key")
+			tk.MustQuery("select distinct collation_name from information_schema.columns where table_schema='test' and table_name='s' and collation_name is not null").Check(testkit.Rows(tc.from))
+			tk.MustQuery("select constraint_name from information_schema.referential_constraints where constraint_schema='test' and table_name='s'").Check(testkit.Rows("fk"))
+			tk.MustQuery(orphans).Check(testkit.Rows())
+		}
+	}
+
+	// A change that keeps equal values equal is allowed.
+	for _, tc := range []struct{ from, to string }{
+		{"utf8mb4_bin", "utf8mb4_general_ci"},
+		{"utf8mb4_bin", "utf8mb4_unicode_ci"},
+		{"utf8mb4_0900_bin", "utf8mb4_0900_ai_ci"},
+	} {
+		reset(tc.from)
+		child := "a "
+		if tc.from == "utf8mb4_0900_bin" {
+			child = "a"
+		}
+		tk.MustExec("insert into s values (2, 'b', ?)", child)
+		tk.MustExec("alter table s convert to character set utf8mb4 collate " + tc.to)
+		tk.MustQuery(orphans).Check(testkit.Rows())
+		tk.MustExec("admin check table s")
+	}
+
+	// The way to convert the table is to add the foreign key again, which checks the rows.
+	reset("utf8mb4_general_ci")
+	tk.MustExec("insert into s values (2, 'b', 'A')")
+	tk.MustExec("alter table s drop foreign key fk")
+	tk.MustExec("alter table s convert to character set utf8mb4 collate utf8mb4_bin")
+	tk.MustGetErrCode("alter table s add constraint fk foreign key (c) references s(p)", errno.ErrNoReferencedRow2)
+
+	// Like in MySQL, foreign_key_checks = 0 skips the check.
+	reset("utf8mb4_general_ci")
+	tk.MustExec("set @@foreign_key_checks=0")
+	tk.MustExec("alter table s convert to character set utf8mb4 collate utf8mb4_bin")
+}
+
+func TestConvertParentWithQueuedAddForeignKey(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("use test")
+
+	const addFK = "alter table child add constraint fk foreign key (k) references parent(k)"
+	const convert = "alter table parent convert to character set utf8mb4 collate utf8mb4_0900_ai_ci"
+	// run plans both statements before either job starts. The jobs run in the given order.
+	run := func(fkChecks int, first, second string) (err1, err2 error) {
+		tk.MustExec("drop table if exists child, parent")
+		tk.MustExec("create table parent (id int primary key, k varchar(20), unique key(k)) charset utf8 collate utf8_bin")
+		tk.MustExec("create table child (id int primary key, k varchar(20), key(k)) charset utf8 collate utf8_bin")
+
+		submitted := make(chan struct{}, 2)
+		start := make(chan struct{})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs", func() { <-start })
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", func(chan *ddl.JobWrapper) {
+			submitted <- struct{}{}
+		})
+		var wg sync.WaitGroup
+		exec := func(sql string, err *error) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tk1 := testkit.NewTestKit(t, store)
+				tk1.MustExec("use test")
+				tk1.MustExec(fmt.Sprintf("set @@foreign_key_checks=%d", fkChecks))
+				*err = tk1.ExecToErr(sql)
+			}()
+		}
+		exec(first, &err1)
+		<-submitted
+		exec(second, &err2)
+		require.Eventually(t, func() bool {
+			jobs, err := ddl.GetAllDDLJobs(context.Background(), tk.Session())
+			require.NoError(t, err)
+			return len(jobs) == 2
+		}, 10*time.Second, 50*time.Millisecond)
+		close(start)
+		wg.Wait()
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs")
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh")
+		return err1, err2
+	}
+	parentCollation := "select collation_name from information_schema.columns where table_schema='test' and table_name='parent' and column_name='k'"
+
+	// The conversion was planned without the foreign key, so it is checked again when it runs.
+	addErr, convertErr := run(1, addFK, convert)
+	require.NoError(t, addErr)
+	require.ErrorContains(t, convertErr, "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk' are incompatible")
+	tk.MustQuery(parentCollation).Check(testkit.Rows("utf8_bin"))
+	tk.MustExec("admin check table parent")
+
+	// ADD FOREIGN KEY already checks the current columns when it runs.
+	convertErr, addErr = run(1, convert, addFK)
+	require.NoError(t, convertErr)
+	require.ErrorContains(t, addErr, "are incompatible")
+
+	// foreign_key_checks = 0 allows the mismatch, like a foreign key that existed before.
+	addErr, convertErr = run(0, addFK, convert)
+	require.NoError(t, addErr)
+	require.NoError(t, convertErr)
+	tk.MustQuery(parentCollation).Check(testkit.Rows("utf8mb4_0900_ai_ci"))
 }
