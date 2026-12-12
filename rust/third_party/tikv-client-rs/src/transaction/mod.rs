@@ -26,7 +26,7 @@ pub use snapshot_stats::SnapshotRuntimeStats;
 pub use snapshot_stats::SnapshotScanDetail;
 pub use snapshot_stats::SnapshotTimeDetail;
 pub use snapshot_stats::{PointReadScanDetail, PointResponseStats};
-pub use sync_client::SyncTransactionClient;
+pub use sync_client::{set_blocking_bridge, BlockingBridge, SyncTransactionClient};
 pub use sync_snapshot::SyncSnapshot;
 pub use sync_snapshot::SyncSnapshotIterator;
 pub use sync_transaction::{SyncKvSnapshot, SyncTransaction, SyncUnionStore};

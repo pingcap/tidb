@@ -54,6 +54,10 @@ pub(crate) struct ReadConnState {
     deadline: Mutex<Deadline>,
     /// Wakes a reader blocked in `poll`.
     wake: UnixStream,
+    /// The reader is a goroutine: it waits on its worker's reactor and is
+    /// woken through `interrupt`, not the wake socket.
+    goroutine: bool,
+    interrupt: tokio::sync::Notify,
 }
 
 /// Go `deadline`, and the deadline a reader blocked in `poll` waits for.
@@ -147,6 +151,10 @@ impl ReadConnState {
     }
 
     fn poke(&self) {
+        if self.goroutine {
+            self.interrupt.notify_one();
+            return;
+        }
         // Non-blocking: a full wake buffer already has a wakeup pending.
         let _ = (&self.wake).write(&[1]);
     }
@@ -187,6 +195,9 @@ impl TerminalRead {
 /// Go `BufferedReadConn`'s read side: a `bufio.Reader` over the
 /// connection. Only the connection's reader owns it.
 pub(crate) struct BufferedReadConn {
+    /// The goroutine reader's netpoller entry for `socket`; dropped first,
+    /// before the descriptor closes.
+    fd: Option<tidb_goruntime::proc::Fd>,
     stream: ClientStream,
     /// The socket `poll` waits on (a handle on the stream's socket).
     socket: ClientSocket,
@@ -202,10 +213,13 @@ impl BufferedReadConn {
     /// Go `NewBufferedReadConn`.
     pub(crate) fn new(stream: ClientStream) -> io::Result<Self> {
         let socket = stream.socket_handle()?;
+        let goroutine = tidb_goruntime::proc::is_goroutine();
+        let fd = goroutine.then(|| tidb_goruntime::proc::Fd::new(std::os::fd::AsRawFd::as_raw_fd(&std::os::fd::AsFd::as_fd(&socket))));
         let (wake, poke) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         poke.set_nonblocking(true)?;
         Ok(Self {
+            fd,
             stream,
             socket,
             wake,
@@ -218,6 +232,8 @@ impl BufferedReadConn {
                 done: AtomicBool::new(false),
                 deadline: Mutex::new(Deadline::default()),
                 wake: poke,
+                goroutine,
+                interrupt: tokio::sync::Notify::new(),
             }),
         })
     }
@@ -263,6 +279,25 @@ impl BufferedReadConn {
             match self.stream.read_nonblocking(&mut self.buf[self.end..]) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 result => break result,
+            }
+            if let Some(fd) = &self.fd {
+                // Go's netpoller: the goroutine waits on its worker's
+                // reactor. A poke or the old deadline's timer ends the wait;
+                // the loop then rereads the deadline.
+                let deadline = match self.state.begin_poll() {
+                    Ok(deadline) => deadline,
+                    Err(error) => break Err(error),
+                };
+                let (stream, buf) = (&self.stream, &mut self.buf[self.end..]);
+                let waited = fd.wait_io(tidb_goruntime::proc::Interest::Read, deadline, Some(&self.state.interrupt), || {
+                    stream.read_nonblocking(buf)
+                });
+                self.state.end_poll();
+                match waited {
+                    Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::TimedOut) => {}
+                    result => break result,
+                }
+                continue;
             }
             if let Err(error) = self.wait_readable() {
                 break Err(error);
@@ -418,6 +453,55 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         std::io::Write::write_all(&mut client, b"x").unwrap();
         assert_eq!(reader.join().unwrap().unwrap(), b"x");
+    }
+
+    /// On a goroutine the reader waits on its worker's reactor: an expired
+    /// deadline, a later one and close behave as on a thread, and a
+    /// deadline change with no waiting reader pokes nothing.
+    #[test]
+    fn a_goroutine_reader_honours_deadlines_and_close() {
+        let (expired, extended, closed) = tidb_goruntime::proc::spawn(1 << 20, || {
+            // An expired deadline ends the wait at once.
+            let (mut conn, _client) = connection();
+            let state = conn.state().clone();
+            state.set_read_deadline(Some(Instant::now() + Duration::from_secs(60))).unwrap();
+            let reader = tidb_goruntime::proc::spawn_local(1 << 20, move || conn.peek(1).map(|_| ()).unwrap_err().kind()).unwrap();
+            eventually_polling_on_goroutine(&state);
+            let woken = Instant::now();
+            state.set_read_deadline(Some(Instant::now())).unwrap();
+            let expired = (reader.join().unwrap(), woken.elapsed() < Duration::from_secs(30));
+            // A later deadline keeps it waiting until data comes.
+            let (mut conn, mut client) = connection();
+            let state = conn.state().clone();
+            state.set_read_deadline(Some(Instant::now() + Duration::from_millis(50))).unwrap();
+            let reader = tidb_goruntime::proc::spawn_local(1 << 20, move || conn.peek(1).map(<[u8]>::to_vec)).unwrap();
+            eventually_polling_on_goroutine(&state);
+            state.set_read_deadline(Some(Instant::now() + Duration::from_secs(60))).unwrap();
+            tidb_goruntime::proc::sleep(Duration::from_millis(150));
+            std::io::Write::write_all(&mut client, b"x").unwrap();
+            let extended = reader.join().unwrap().unwrap();
+            // Close ends it.
+            let (mut conn, _client) = connection();
+            let state = conn.state().clone();
+            let reader = tidb_goruntime::proc::spawn_local(1 << 20, move || conn.peek(1).map(|_| ()).unwrap_err().kind()).unwrap();
+            eventually_polling_on_goroutine(&state);
+            state.close();
+            (expired, extended, reader.join().unwrap())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(expired, (io::ErrorKind::TimedOut, true));
+        assert_eq!(extended, b"x");
+        assert_eq!(closed, io::ErrorKind::NotConnected);
+    }
+
+    fn eventually_polling_on_goroutine(state: &super::ReadConnState) {
+        let start = Instant::now();
+        while state.lock_deadline().polling.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "reader never waited");
+            tidb_goruntime::proc::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Go `Close` ends a blocked read.

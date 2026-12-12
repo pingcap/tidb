@@ -20,10 +20,11 @@
 //! statement's liveness probe reports the connection gone.
 
 use std::io::{self, Read};
-use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use tidb_goruntime::proc::block_on;
+use tokio::sync::mpsc::{self, error::TryRecvError};
 
 use tidb_protocol::{CompressionAlgorithm, PacketError, PacketIoReader};
 
@@ -46,13 +47,33 @@ impl Read for SharedReadConn {
 
 type PacketReadResult = Result<Vec<u8>, PacketError>;
 
+/// The reader goroutine's stack: decoding only (reserved, committed as
+/// touched).
+const READER_STACK_BYTES: usize = 2 << 20;
+
+/// The reader: a goroutine beside a goroutine handler (Go's shape), else a
+/// thread.
+enum Reader {
+    Goroutine(tidb_goruntime::proc::JoinHandle<()>),
+    Thread(std::thread::JoinHandle<()>),
+}
+
+impl Reader {
+    fn join(self) {
+        match self {
+            Self::Goroutine(reader) => drop(reader.join()),
+            Self::Thread(reader) => drop(reader.join()),
+        }
+    }
+}
+
 /// Go `packetReadLoop`.
 struct PacketReadLoop {
-    requests: mpsc::SyncSender<()>,
+    requests: mpsc::Sender<()>,
     results: mpsc::Receiver<PacketReadResult>,
     /// Go `wakeMu`: orders a requester's wakeup before decoding starts.
     wake: Arc<Mutex<()>>,
-    thread: Option<JoinHandle<()>>,
+    thread: Option<Reader>,
 }
 
 /// Go `PacketIO`'s read half once its read loop runs: the handler's packet
@@ -76,21 +97,26 @@ impl PacketIo {
             .map_err(|error| io::Error::other(error.to_string()))?;
         let decoder = Arc::new(Mutex::new(decoder));
         let read_timeout = Arc::new(Mutex::new(None));
-        let (requests, request_rx) = mpsc::sync_channel(1);
-        let (result_tx, results) = mpsc::sync_channel(1);
+        let (requests, mut request_rx) = mpsc::channel(1);
+        let (result_tx, results) = mpsc::channel(1);
         let wake = Arc::new(Mutex::new(()));
         state.mark_started();
-        let thread = std::thread::Builder::new().name("packet-reader".to_owned()).spawn({
+        let reader = {
             let decoder = Arc::clone(&decoder);
             let read_timeout = Arc::clone(&read_timeout);
             let state = Arc::clone(&state);
             let wake = Arc::clone(&wake);
             move || {
-                run_read_loop(&conn, &decoder, &read_timeout, &request_rx, &result_tx, &wake, &state);
+                run_read_loop(&conn, &decoder, &read_timeout, &mut request_rx, &result_tx, &wake, &state);
                 // Go `defer conn.alive.Store(0)`.
                 state.mark_gone();
             }
-        })?;
+        };
+        let thread = if tidb_goruntime::proc::is_goroutine() {
+            Reader::Goroutine(tidb_goruntime::proc::spawn_local(READER_STACK_BYTES, reader)?)
+        } else {
+            Reader::Thread(std::thread::Builder::new().name("packet-reader".to_owned()).spawn(reader)?)
+        };
         Ok(Self {
             decoder,
             read_timeout,
@@ -113,19 +139,19 @@ impl PacketIo {
     /// decodes the next payload.
     pub(crate) fn read_packet(&mut self) -> PacketReadResult {
         let closed = || PacketError::Io(io::Error::new(io::ErrorKind::NotConnected, "use of closed network connection"));
-        let Some(read_loop) = &self.read_loop else {
+        let Some(read_loop) = &mut self.read_loop else {
             return Err(closed());
         };
         {
             let _wake = lock(&read_loop.wake);
-            if read_loop.requests.send(()).is_err() {
+            if read_loop.requests.try_send(()).is_err() {
                 return Err(closed());
             }
             // Wakes an idle read-ahead, even when a compressed envelope
             // already holds the next packet.
             let _ = self.state.set_read_deadline(Some(Instant::now()));
         }
-        read_loop.results.recv().unwrap_or_else(|_| Err(closed()))
+        block_on(read_loop.results.recv()).unwrap_or_else(|| Err(closed()))
     }
 
     /// Go `SetReadTimeout`: every packet read waits at most `timeout`.
@@ -161,7 +187,7 @@ impl Drop for PacketIo {
             self.state.close();
             drop(read_loop.requests);
             if let Some(thread) = read_loop.thread.take() {
-                let _ = thread.join();
+                thread.join();
             }
         }
     }
@@ -172,8 +198,8 @@ fn run_read_loop(
     conn: &Mutex<BufferedReadConn>,
     decoder: &Mutex<PacketIoReader<SharedReadConn>>,
     read_timeout: &Mutex<Option<Duration>>,
-    requests: &mpsc::Receiver<()>,
-    results: &mpsc::SyncSender<PacketReadResult>,
+    requests: &mut mpsc::Receiver<()>,
+    results: &mpsc::Sender<PacketReadResult>,
     wake: &Mutex<()>,
     state: &ReadConnState,
 ) {
@@ -181,14 +207,14 @@ fn run_read_loop(
     let _ = state.set_read_deadline(None);
     while wait_for_read_request(conn, requests, state) {
         let result = handle_read_request(decoder, read_timeout, wake, state);
-        if results.send(result).is_err() {
+        if block_on(results.send(result)).is_err() {
             return;
         }
     }
 }
 
 /// Go `waitForReadRequest`: reads ahead while no request is queued.
-fn wait_for_read_request(conn: &Mutex<BufferedReadConn>, requests: &mpsc::Receiver<()>, state: &ReadConnState) -> bool {
+fn wait_for_read_request(conn: &Mutex<BufferedReadConn>, requests: &mut mpsc::Receiver<()>, state: &ReadConnState) -> bool {
     let mut prefetch_stopped = false;
     loop {
         // Prioritize queued requests over idle prefetch and shutdown.
@@ -211,7 +237,7 @@ fn wait_for_read_request(conn: &Mutex<BufferedReadConn>, requests: &mpsc::Receiv
                 continue;
             }
         }
-        return requests.recv().is_ok();
+        return block_on(requests.recv()).is_some();
     }
 }
 
@@ -273,7 +299,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !done() {
             assert!(Instant::now() < deadline, "{what}");
-            std::thread::sleep(Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(Duration::from_millis(1));
         }
     }
 
@@ -283,6 +309,21 @@ mod tests {
     /// command is still decoded before the end of stream.
     #[test]
     fn a_client_end_behind_a_pending_command_reads_gone_and_keeps_the_command() {
+        client_end_behind_a_pending_command();
+    }
+
+    #[test]
+    fn a_goroutine_reader_sees_a_client_end_behind_a_pending_command() {
+        on_goroutine(client_end_behind_a_pending_command);
+    }
+
+    /// The body runs on a goroutine: the handler, and so its reader, are
+    /// goroutines on one worker.
+    fn on_goroutine(body: fn()) {
+        tidb_goruntime::proc::spawn(32 << 20, body).unwrap().join().unwrap();
+    }
+
+    fn client_end_behind_a_pending_command() {
         let (mut io, mut client) = connection();
         send(&mut client, b"\x03select 42");
         client.shutdown(Shutdown::Write).unwrap();
@@ -299,6 +340,15 @@ mod tests {
     /// that outlives the read timeout times out without ending it.
     #[test]
     fn requests_and_read_timeouts_leave_a_quiet_client_alive() {
+        quiet_client_stays_alive();
+    }
+
+    #[test]
+    fn a_goroutine_reader_keeps_a_quiet_client_alive() {
+        on_goroutine(quiet_client_stays_alive);
+    }
+
+    fn quiet_client_stays_alive() {
         let (mut io, mut client) = connection();
         for round in 0..16_u8 {
             let payload = [0x03, b'0' + round % 10];
@@ -324,9 +374,18 @@ mod tests {
     /// Dropping the reader stops its thread even while it reads ahead.
     #[test]
     fn dropping_the_reader_ends_its_read_ahead() {
+        drop_ends_read_ahead();
+    }
+
+    #[test]
+    fn dropping_a_goroutine_reader_ends_its_read_ahead() {
+        on_goroutine(drop_ends_read_ahead);
+    }
+
+    fn drop_ends_read_ahead() {
         let (io, _client) = connection();
         let state = std::sync::Arc::clone(io.state());
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
         drop(io);
         assert_eq!(state.is_alive(), 0);
     }

@@ -52,31 +52,44 @@ is `cargo build --release -p tidb-server` copied to `bench/bin/tidb-server-rust`
 
 ## Milestones (remaining)
 
-1. Measure the read-deadline fix (`buffered_read_conn.rs`: the wake socket is
-   written only when it shortens a blocked `poll`) with bench.sh.
-2. Runtime core in `tidb-goruntime`: `goroutine::spawn` (coroutine inside a
-   tokio task on the runtime the server owns), in-place `block_on(future)`
-   (polls the future with the task's waker; no spawn, no oneshot), and
-   goroutine-aware park/unpark, mutex, condvar-style notify, channels,
-   wait group and sleep. Each works on plain threads exactly as today.
-   Prototype first: a micro-benchmark of ping-pong between two goroutines vs
-   two OS threads, and a goroutine awaiting a tokio TCP echo.
-3. Convert the waits on the statement path (cop result channels, executor
-   worker channels, `WaitGroup`, `GoHandle::join`) to the goroutine-aware
-   primitives while everything still runs on OS threads; suites stay green.
-4. Thread-local audit: the 38 `thread_local!` sites. Per-connection state
-   (for example `connection_thread::in_serve`) moves to goroutine-local
-   storage swapped on resume; per-thread caches stay, holding no reference
-   across a blocking point.
-5. Connection on goroutines: the connection job and its read loop run as
-   goroutines; the client socket waits on tokio readiness; read deadlines are
-   tokio timers. `block_on_runtime` polls in place when on a goroutine.
-   Measure and profile.
-6. Blocking watchdog (debug and test builds): a worker that runs one task
-   longer than a threshold logs the goroutine's stack site, so an unconverted
-   blocking call is found, not deadlocked on.
+Landed: the read-deadline fix (201 -> 177 us/query); the runtime core
+(`tidb-goruntime/src/proc.rs`: pinned goroutines, per-worker netpoller,
+`block_on`, `block_on_in`, `Fd`, `sleep`, `spawn`, `spawn_local`); the read
+loop and `BufferedReadConn` goroutine modes; goroutine-aware TiKV waits
+(`block_on_runtime`, `wait_with_call`, client-rust's `BlockingBridge`).
+
+1. Goroutine-aware locks (Go's `sync`): `tidb_goruntime::sync::{Mutex,
+   RwLock, Condvar}` with std's API (no poisoning, as Go), built on tokio's
+   semaphore-based locks through `block_on`; then every workspace crate
+   switches from `std::sync`'s, enforced by clippy `disallowed-types`. Why:
+   a std lock held across a wait (the catalog reload lock,
+   `tidb-ddl/src/worker.rs` `reload_catalog`) deadlocks two goroutines on one
+   worker; with `GOMAXPROCS=4` sysbench prepare hung there.
+2. Goroutine-aware channels, `thread::sleep`, `JoinHandle::join` on the
+   statement path (same deadlock when the producer is a goroutine on the
+   caller's worker; a stall otherwise).
+3. Thread-local audit: the scoped flags (`constant_fold`, privilege
+   `READ_VIEW_DEPTH`, tracing spans and regions, cpuprofile labels,
+   `query_metrics::COMMAND_FAILED`, `driver::HELD_OPTIMIZE_REGION`,
+   `relevant_opt::RECORDING`) become goroutine-local; caches stay.
+4. Client socket writes and handshake reads through `Fd` (today a slow
+   client blocks the worker on a full send buffer or a handshake read).
+5. Connections on goroutines by default (`sql_node.rs`: Go's
+   `go s.onConn(conn)`; the warm pool goes), measured with bench.sh.
+6. TiKV batch connections per worker, so a request, its h2 stream and its
+   response stay on the goroutine's worker (the spike profile's largest
+   remaining cost is cross-thread wakes between the store runtime and the
+   workers: kevent turns 52 s, driver unparks 13 s, condvar 28 s of 203 s).
+7. Blocking watchdog for debug and test builds.
 
 ## Findings
+
+Spike (connections on goroutines, 16 workers, point select 16 threads):
+157 us/query and 46.9k TPS before the client bridge; 156 us/query and
+50.2k TPS with it (Go 102 us, 50.5k TPS). With one connection per worker
+every worker still parks per query: the gain needs the remaining
+cross-thread hops gone (milestone 6).
+
 
 Rust profile buckets (point select, 16 threads, 223 s of samples in 28.8 s):
 tokio park 41 s, mutex unlock slow path and condvar broadcast 25 s, tokio
@@ -87,6 +100,17 @@ deadline change, several per command), `ClientStream::write` 23 s. Go spends
 ~29 us in all syscalls.
 
 ## Decision Log
+
+- 2026-12-12: goroutines are pinned to their worker (Go migrates them): a
+  suspended stack holds `!Send` state (lock guards, thread-local addresses
+  the compiler keeps across calls; the prototype segfaulted on exactly
+  that). Pinning trades deadlock risk for UB risk, and the deadlocks go away
+  with goroutine-aware locks (milestone 1).
+- 2026-12-12: goroutine code runs outside any tokio runtime context; the
+  worker's current-thread runtime is entered only while a goroutine polls a
+  descriptor or timer. client-rust's `SyncTransactionClient` refuses to run
+  inside a runtime context, and every `Handle::try_current()` branch keeps
+  its OS-thread meaning.
 
 - 2026-12-12: stackful coroutines on tokio (not async end to end): executors
   keep Go's synchronous shape (95 `Executor::next` impls), and Go's goroutine

@@ -364,6 +364,7 @@ pub use crate::transaction::UnionStore;
 pub use crate::transaction::SyncTransaction;
 #[doc(inline)]
 pub use crate::transaction::SyncTransactionClient;
+pub use crate::transaction::{set_blocking_bridge, BlockingBridge};
 #[doc(inline)]
 pub use crate::transaction::Transaction;
 #[doc(inline)]

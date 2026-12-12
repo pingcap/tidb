@@ -1155,6 +1155,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "773648b94d0e5d620f64f280777445740e61fe701025087ec8b57f45c791888b"
 
 [[package]]
+name = "corosensei"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6886a0c0f263965933c438626e7179139a62b978a33aa18281cbf0cd5a975f34"
+dependencies = [
+ "autocfg",
+ "cfg-if",
+ "libc",
+ "scopeguard",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "cpp_demangle"
 version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6710,6 +6723,7 @@ dependencies = [
  "core-foundation 0.10.1",
  "core-foundation 0.9.4",
  "core-foundation-sys",
+ "corosensei",
  "cpp_demangle",
  "cpubits",
  "cpufeatures 0.2.17",
@@ -10260,6 +10274,7 @@ name = "tidb-goruntime"
 version = "0.0.0"
 dependencies = [
  "bytes",
+ "corosensei",
  "itoa",
  "serde",
  "serde_json",
@@ -10267,6 +10282,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-hack",
  "tidb-jemalloc",
+ "tokio",
 ]
 
 [[package]]
@@ -18962,6 +18978,15 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
+dependencies = [
+ "windows-targets 0.52.6",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets 0.52.6",
 ]

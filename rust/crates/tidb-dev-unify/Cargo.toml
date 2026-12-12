@@ -86,6 +86,7 @@ const-oid-0_9_6 = { version = "=0.9.6", default-features = false, package = "con
 const-random = { version = "=0.1.18", default-features = false }
 core-foundation-0_10_1 = { version = "=0.10.1", features = ["link"], package = "core-foundation" }
 core-foundation-0_9_4 = { version = "=0.9.4", features = ["link"], package = "core-foundation" }
+corosensei = { version = "=0.3.4", features = ["default-stack", "libc", "unwind", "windows-sys"] }
 cpp_demangle = { version = "=0.4.5", features = ["alloc", "std"] }
 cpubits = { version = "=0.1.1", default-features = false }
 cpufeatures-0_2_17 = { version = "=0.2.17", default-features = false, package = "cpufeatures" }

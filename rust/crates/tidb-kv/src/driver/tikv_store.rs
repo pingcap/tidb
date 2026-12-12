@@ -183,6 +183,12 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
     static RUNTIME: OnceLock<Result<Arc<tokio::runtime::Runtime>, String>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {
+            // The client's synchronous reads wait like `block_on_runtime`:
+            // in place on a goroutine.
+            tikv_client::set_blocking_bridge(tikv_client::BlockingBridge {
+                applies: tidb_goruntime::proc::is_goroutine,
+                run: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
+            });
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(crate::rpc::go_max_procs())
                 .thread_name("tikv-store")
@@ -707,6 +713,11 @@ where
     F: std::future::Future + Send,
     F::Output: Send,
 {
+    // A goroutine polls the operation in place and suspends while it waits;
+    // the store runtime stays the home of whatever the operation spawns.
+    if tidb_goruntime::proc::is_goroutine() {
+        return tidb_goruntime::proc::block_on_in(runtime.handle(), operation);
+    }
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| runtime.block_on(operation))
@@ -718,6 +729,37 @@ where
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         }),
         Err(_) => runtime.block_on(operation),
+    }
+}
+
+#[cfg(test)]
+mod goroutine_wait_tests {
+    use super::block_on_runtime;
+
+    /// On a goroutine the operation is polled in place with the store
+    /// runtime entered: what it spawns lands there, and the goroutine (not
+    /// its worker thread) waits.
+    #[test]
+    fn a_goroutine_waits_on_the_store_runtime_in_place() {
+        let runtime = std::sync::Arc::new(
+            tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap(),
+        );
+        let on_goroutine = std::sync::Arc::clone(&runtime);
+        let value = tidb_goruntime::proc::spawn(1 << 20, move || {
+            block_on_runtime(&on_goroutine, async {
+                tokio::spawn(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    41
+                })
+                .await
+                .unwrap()
+                    + 1
+            })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(value, 42);
     }
 }
 

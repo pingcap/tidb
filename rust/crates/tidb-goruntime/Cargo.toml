@@ -9,14 +9,23 @@ description = "The Go runtime and standard-library semantics the TiDB Rust rewri
 
 [dependencies]
 bytes.workspace = true
+corosensei = "0.3.4"
 itoa = "1"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
 tidb-hack = { path = "../tidb-hack" }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 
-[lints]
-workspace = true
+[lints.rust]
+missing_docs = "warn"
+unconditional_recursion = "deny"
+# `proc` switches goroutine stacks (`#[allow(unsafe_code)]` on that module
+# only); every other module stays safe, as the workspace's `forbid` asks.
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }

@@ -32,6 +32,26 @@ pub(crate) fn check_nested_runtime() -> Result<()> {
     Ok(())
 }
 
+/// A caller-side blocking bridge for the synchronous clients. When `applies`
+/// says so for the calling context, `run` drives the future to completion
+/// there (given the client's runtime) instead of `Runtime::block_on`: an
+/// embedder whose synchronous code runs on user-space threads (stackful
+/// coroutines) waits without blocking the OS thread.
+#[derive(Clone, Copy)]
+pub struct BlockingBridge {
+    /// Whether the calling context waits through `run`.
+    pub applies: fn() -> bool,
+    /// Drives the future to completion.
+    pub run: fn(&tokio::runtime::Handle, std::pin::Pin<&mut dyn std::future::Future<Output = ()>>),
+}
+
+static BLOCKING_BRIDGE: std::sync::OnceLock<BlockingBridge> = std::sync::OnceLock::new();
+
+/// Installs the process's [`BlockingBridge`]; the first installation wins.
+pub fn set_blocking_bridge(bridge: BlockingBridge) {
+    let _ = BLOCKING_BRIDGE.set(bridge);
+}
+
 /// Run a `Result`-returning future on the given Tokio runtime with nested-runtime detection.
 ///
 /// This is a thin wrapper around [`tokio::runtime::Runtime::block_on`] that first checks
@@ -53,6 +73,14 @@ pub(crate) fn safe_block_on<F, T>(runtime: &tokio::runtime::Runtime, future: F) 
 where
     F: std::future::Future<Output = Result<T>>,
 {
+    if let Some(bridge) = BLOCKING_BRIDGE.get().filter(|bridge| (bridge.applies)()) {
+        let output = std::cell::Cell::new(None);
+        {
+            let mut future = std::pin::pin!(async { output.set(Some(future.await)) });
+            (bridge.run)(runtime.handle(), future.as_mut());
+        }
+        return output.into_inner().expect("blocking bridge completed the future");
+    }
     check_nested_runtime()?;
     if std::mem::size_of::<F>() > 256 {
         runtime.block_on(Box::pin(future))
@@ -290,5 +318,25 @@ mod tests {
                 other => panic!("Expected NestedRuntimeError, got: {:?}", other),
             }
         });
+    }
+
+    /// An installed bridge drives the synchronous client's futures where
+    /// it applies, even inside a runtime context that `block_on` refuses.
+    #[test]
+    fn an_applicable_blocking_bridge_drives_the_future() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        super::set_blocking_bridge(super::BlockingBridge {
+            applies: || true,
+            run: |_, future| {
+                RUNS.fetch_add(1, Ordering::SeqCst);
+                futures::executor::block_on(future);
+            },
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let outer = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let value = outer.block_on(async { super::safe_block_on(&runtime, async { Ok(5) }) });
+        assert_eq!(value.unwrap(), 5);
+        assert_eq!(RUNS.load(Ordering::SeqCst), 1);
     }
 }
