@@ -456,3 +456,64 @@ child	CREATE TABLE `child` (
   `ref` int DEFAULT NULL,
   KEY `fk1` (`ref`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+drop table if exists os;
+create table os (order_id bigint unsigned primary key, x int);
+insert into os values (1, 1), (2, 2);
+alter table os add column fulfillment_status varchar(50) default null, add index fulfillment_status (fulfillment_status);
+alter table os add column c int default 7, add unique key (x, c), add index xc (c, x);
+alter table os add column a1 int default 3 first, add column b1 int default 4, add index (a1, b1);
+show create table os;
+Table	Create Table
+os	CREATE TABLE `os` (
+  `a1` int DEFAULT '3',
+  `order_id` bigint unsigned NOT NULL,
+  `x` int DEFAULT NULL,
+  `fulfillment_status` varchar(50) DEFAULT NULL,
+  `c` int DEFAULT '7',
+  `b1` int DEFAULT '4',
+  PRIMARY KEY (`order_id`) /*T![clustered_index] CLUSTERED */,
+  KEY `fulfillment_status` (`fulfillment_status`),
+  UNIQUE KEY `x` (`x`,`c`),
+  KEY `xc` (`c`,`x`),
+  KEY `a1` (`a1`,`b1`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select * from os use index(fulfillment_status) where fulfillment_status is null order by order_id;
+a1	order_id	x	fulfillment_status	c	b1
+3	1	1	NULL	7	4
+3	2	2	NULL	7	4
+select order_id from os use index(xc) where c = 7 order by order_id;
+order_id
+1
+2
+select order_id from os use index(a1) where a1 = 3 and b1 = 4 order by order_id;
+order_id
+1
+2
+admin check table os;
+alter table os add column d int default 1, add unique key (d);
+Error 1062 (23000): Duplicate entry '1' for key 'os.d'
+alter table os add index (e), add column e int;
+Error 1072 (42000): column does not exist: e
+drop table os;
+drop table if exists otl;
+create table otl (order_id bigint unsigned not null, tax_rate_id bigint unsigned not null, x int, key (order_id));
+insert into otl values (1, 1, 1), (1, 2, 2);
+alter table otl add column order_item_id bigint unsigned, add primary key (order_id, tax_rate_id, order_item_id);
+Error 1171 (42000): All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead
+alter table otl add column order_item_id bigint(20) unsigned not null default 0 after tax_rate_id, add primary key (order_id, tax_rate_id, order_item_id);
+show create table otl;
+Table	Create Table
+otl	CREATE TABLE `otl` (
+  `order_id` bigint unsigned NOT NULL,
+  `tax_rate_id` bigint unsigned NOT NULL,
+  `order_item_id` bigint unsigned NOT NULL DEFAULT '0',
+  `x` int DEFAULT NULL,
+  KEY `order_id` (`order_id`),
+  PRIMARY KEY (`order_id`,`tax_rate_id`,`order_item_id`) /*T![clustered_index] NONCLUSTERED */
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select * from otl use index(primary) order by tax_rate_id;
+order_id	tax_rate_id	order_item_id	x
+1	1	0	1
+1	2	0	2
+admin check table otl;
+drop table otl;

@@ -1099,7 +1099,7 @@ func checkGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, indexInfo *mo
 			// partitioning an index differently from the table partitioning.
 			return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("Global Index on non-partitioned table")
 		}
-		validateGlobalIndexWithGeneratedColumns(ec, tblInfo, indexInfo.Name.O, indexInfo.Columns)
+		validateGlobalIndexWithGeneratedColumns(ec, tblInfo.Columns, indexInfo.Name.O, indexInfo.Columns)
 	}
 	return nil
 }
@@ -5667,7 +5667,10 @@ func GetName4AnonymousIndex(t table.Table, colName ast.CIStr, idxName ast.CIStr)
 	return indexName
 }
 
-func checkCreateGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, indexName string, indexColumns []*model.IndexColumn, isUnique bool, isGlobal bool) error {
+// checkCreateGlobalIndex checks whether the index must be or can be global. columns
+// are the columns that indexColumns refer to. Besides the columns of tblInfo, they
+// can contain the columns added by the same ALTER TABLE statement.
+func checkCreateGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, columns []*model.ColumnInfo, indexName string, indexColumns []*model.IndexColumn, isUnique bool, isGlobal bool) error {
 	pi := tblInfo.GetPartitionInfo()
 	if isGlobal && pi == nil {
 		return dbterror.ErrGeneralUnsupportedDDL.GenWithStackByArgs("Global Index on non-partitioned table")
@@ -5683,7 +5686,7 @@ func checkCreateGlobalIndex(ec errctx.Context, tblInfo *model.TableInfo, indexNa
 		}
 	}
 	if isGlobal {
-		validateGlobalIndexWithGeneratedColumns(ec, tblInfo, indexName, indexColumns)
+		validateGlobalIndexWithGeneratedColumns(ec, columns, indexName, indexColumns)
 	}
 	return nil
 }
@@ -5725,21 +5728,44 @@ func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexN
 	}
 
 	tblInfo := t.Meta()
+	var pendingCols []*model.ColumnInfo
 	// Check before the job is put to the queue.
 	// This check is redundant, but useful. If DDL check fail before the job is put
 	// to job queue, the fail path logic is particularly fast.
 	// After DDL job is put to the queue, and if the check fail, TiDB will run the DDL cancel logic.
 	// The recover step causes DDL wait a few seconds, makes the unit test painfully slow.
 	// For same reason, decide whether index is global here.
-	indexColumns, _, err := buildIndexColumns(NewMetaBuildContextWithSctx(ctx), tblInfo.Columns, indexPartSpecifications, model.ColumnarIndexTypeNA)
+	// Like MySQL, the primary key can use columns added by preceding ADD COLUMN
+	// clauses of the same ALTER TABLE statement.
+	columns := make([]*model.ColumnInfo, len(tblInfo.Columns))
+	copy(columns, tblInfo.Columns)
+	columns = appendMultiSchemaAddedColumns(ctx, columns)
+	indexColumns, _, err := buildIndexColumns(NewMetaBuildContextWithSctx(ctx), columns, indexPartSpecifications, model.ColumnarIndexTypeNA)
 	if err != nil {
 		return errors.Trace(err)
 	}
-	if _, err = CheckPKOnGeneratedColumn(tblInfo, indexPartSpecifications); err != nil {
+	if _, err = checkPKColumns(indexPartSpecifications, func(name string) *model.ColumnInfo {
+		if col := tblInfo.FindPublicColumnByName(name); col != nil {
+			return col
+		}
+		if col := model.FindColumnInfo(columns[len(tblInfo.Columns):], name); col != nil {
+			pendingCols = append(pendingCols, col)
+			return col
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
+	for _, col := range pendingCols {
+		// The existing rows get the original default value of a new column. Unlike
+		// an existing nullable column, it cannot be converted to NOT NULL by the
+		// ADD PRIMARY KEY job because it is not public yet.
+		if !mysql.HasNotNullFlag(col.GetFlag()) {
+			return dbterror.ErrPrimaryCantHaveNull
+		}
+	}
 
-	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), tblInfo, "PRIMARY", indexColumns, true, indexOption != nil && indexOption.Global); err != nil {
+	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), tblInfo, columns, "PRIMARY", indexColumns, true, indexOption != nil && indexOption.Global); err != nil {
 		return err
 	}
 
@@ -6075,6 +6101,11 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 	tblInfo := t.Meta()
 	finalColumns := make([]*model.ColumnInfo, len(tblInfo.Columns), len(tblInfo.Columns)+len(hiddenCols))
 	copy(finalColumns, tblInfo.Columns)
+	if !isHypo {
+		// Like MySQL, an index can be defined on columns added by preceding
+		// ADD COLUMN clauses of the same ALTER TABLE statement.
+		finalColumns = appendMultiSchemaAddedColumns(ctx, finalColumns)
+	}
 	finalColumns = append(finalColumns, hiddenCols...)
 	// Check before the job is put to the queue.
 	// This check is redundant, but useful. If DDL check fail before the job is put
@@ -6087,7 +6118,7 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 		return errors.Trace(err)
 	}
 
-	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), tblInfo, indexName.O, indexColumns, unique, indexOption != nil && indexOption.Global); err != nil {
+	if err = checkCreateGlobalIndex(ctx.GetSessionVars().StmtCtx.ErrCtx(), tblInfo, finalColumns, indexName.O, indexColumns, unique, indexOption != nil && indexOption.Global); err != nil {
 		return err
 	}
 
@@ -6175,6 +6206,30 @@ func (e *executor) createIndex(ctx sessionctx.Context, ti ast.Ident, keyType ast
 		return nil
 	}
 	return errors.Trace(err)
+}
+
+// appendMultiSchemaAddedColumns appends the columns added by the ADD COLUMN
+// sub-jobs that are already collected in the current multi-schema change to cols.
+// The appended columns are copies; their offsets are only meaningful for checks
+// done before the job is submitted.
+func appendMultiSchemaAddedColumns(sctx sessionctx.Context, cols []*model.ColumnInfo) []*model.ColumnInfo {
+	info := sctx.GetSessionVars().StmtCtx.MultiSchemaInfo
+	if info == nil {
+		return cols
+	}
+	for _, sub := range info.SubJobs {
+		if sub.Type != model.ActionAddColumn {
+			continue
+		}
+		args, ok := sub.JobArgs.(*model.TableColumnArgs)
+		if !ok || args.Col == nil || model.FindColumnInfo(cols, args.Col.Name.L) != nil {
+			continue
+		}
+		col := args.Col.Clone()
+		col.Offset = len(cols)
+		cols = append(cols, col)
+	}
+	return cols
 }
 
 func buildIndexPreSplitOpt(indexOpt *ast.IndexOption) (*model.IndexArgSplitOpt, bool, error) {
@@ -6629,10 +6684,10 @@ func validateCommentLength(ec errctx.Context, sqlMode mysql.SQLMode, name string
 	return *comment, nil
 }
 
-func validateGlobalIndexWithGeneratedColumns(ec errctx.Context, tblInfo *model.TableInfo, indexName string, indexColumns []*model.IndexColumn) {
+func validateGlobalIndexWithGeneratedColumns(ec errctx.Context, columns []*model.ColumnInfo, indexName string, indexColumns []*model.IndexColumn) {
 	// Auto analyze is not effective when a global index contains prefix columns or virtual generated columns.
 	for _, col := range indexColumns {
-		colInfo := tblInfo.Columns[col.Offset]
+		colInfo := columns[col.Offset]
 		isPrefixCol := col.Length != types.UnspecifiedLength
 		if colInfo.IsVirtualGenerated() || isPrefixCol {
 			ec.AppendWarning(dbterror.ErrWarnGlobalIndexNeedManuallyAnalyze.FastGenByArgs(indexName))

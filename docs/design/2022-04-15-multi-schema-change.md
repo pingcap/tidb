@@ -205,6 +205,8 @@ ERROR 1060 (42S21): Duplicate column name 'b'
 
 TiDB validates the schema changes against a snapshot schema structure retrieved before the execution, regardless of the previous changes in the same DDL statement. This may affect some common use cases. For example, `ALTER TABLE t ADD COLUMN a, ADD INDEX i1(a);` is not supported. However, it is not difficult to support such statements: removing the specific validation is enough. 
 
+Update: `ALTER TABLE t ADD COLUMN a, ADD INDEX i1(a);` is supported now. The ADD COLUMN sub-job reaches its last revertible state (Write-Reorg) before the ADD INDEX sub-job starts, so the index is backfilled with the column's original default value and DML maintains it in the meantime; both objects become public in the same schema version. The same applies to a nonclustered ADD PRIMARY KEY, which additionally requires the new columns to be declared NOT NULL. The index clause must follow the ADD COLUMN clause, and indexes on renamed, modified or dropped columns in the same statement are still rejected.
+
 ## Future Work
 
 In the future, this implementation can be utilized to develop other features or achieve some optimizations:

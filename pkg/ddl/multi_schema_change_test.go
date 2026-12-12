@@ -1603,3 +1603,250 @@ func assertMultiSchema(t *testing.T, job *model.Job, subJobLen int) {
 	assert.NotNil(t, job.MultiSchemaInfo, job)
 	assert.Len(t, job.MultiSchemaInfo.SubJobs, subJobLen, job)
 }
+
+func TestMultiSchemaChangeAddColumnAndIndexOnIt(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	for _, fastReorg := range addIndexReorgModes() {
+		setAddIndexReorgMode(tk, fastReorg)
+		tk.MustExec("drop table if exists os")
+		tk.MustExec("create table os (order_id bigint unsigned primary key, x int)")
+		tk.MustExec("insert into os values (1, 1), (2, 2)")
+
+		// WooCommerce: add a column and an index on it in the same statement.
+		tk.MustExec("alter table os add column fs varchar(50) default null, add index fs (fs)")
+		tk.MustQuery("select order_id, fs from os use index(fs) where fs is null order by order_id").
+			Check(testkit.Rows("1 <nil>", "2 <nil>"))
+		tk.MustExec("admin check table os")
+
+		// The original default value must be backfilled into the new index.
+		tk.MustExec("alter table os add column c int default 7, add index (c)")
+		tk.MustQuery("select order_id, c from os use index(c) where c = 7 order by order_id").
+			Check(testkit.Rows("1 7", "2 7"))
+		tk.MustExec("alter table os add column nn int not null, add index inn (nn)")
+		tk.MustQuery("select order_id, nn from os use index(inn) where nn = 0 order by order_id").
+			Check(testkit.Rows("1 0", "2 0"))
+
+		// Unique index, composite indexes mixing existing and new columns, the
+		// parenthesized ADD COLUMN form and a column moved to the first position.
+		tk.MustExec("alter table os add column u int default null, add unique key (u)")
+		tk.MustExec("alter table os add column a1 int default 3, add column b1 int default 4, " +
+			"add index ab (a1, b1), add index xa (x, a1)")
+		tk.MustExec("alter table os add column (p int default 9, index ip (p))")
+		tk.MustExec("alter table os add column f int default 5 first, add index idx_f (f), add column g int default 6 after x")
+		tk.MustQuery("select f, order_id, x, g, a1, b1 from os use index(idx_f) order by order_id").
+			Check(testkit.Rows("5 1 1 6 3 4", "5 2 2 6 3 4"))
+		tk.MustQuery("select order_id from os use index(xa) where x = 2 and a1 = 3").Check(testkit.Rows("2"))
+		tk.MustExec("admin check table os")
+
+		// A new virtual generated column.
+		tk.MustExec("alter table os add column vg int as (x * 10 + a1) virtual, add index ivg (vg)")
+		tk.MustExec("insert into os (order_id, x, nn) values (3, 3, 0)")
+		tk.MustQuery("select order_id, vg from os use index(ivg) where vg > 0 order by vg").
+			Check(testkit.Rows("1 13", "2 23", "3 33"))
+		tk.MustExec("admin check table os")
+		tk.MustExec("delete from os where order_id = 3")
+		tk.MustExec("alter table os drop column vg")
+
+		// An expression index that also contains a new column.
+		tk.MustExec("alter table os add column e int default 8, add index ie1 (e, (x + 1)), add index ie2 ((x + 2), e, (x + 3))")
+		tk.MustQuery("select order_id, e from os use index(ie1) where e = 8 and x + 1 = 3").Check(testkit.Rows("2 8"))
+		tk.MustQuery("select order_id, e from os use index(ie2) where x + 2 = 3 and e = 8").Check(testkit.Rows("1 8"))
+		tk.MustGetErrCode("alter table os add column d int default 1, add unique key ((x * 0), d)", errno.ErrDupEntry)
+		tk.MustGetErrCode("select d from os", errno.ErrBadField)
+		tk.MustExec("admin check table os")
+		tk.MustExec("alter table os drop index ie1, drop index ie2")
+
+		// A unique index on a column whose default is duplicated must roll back both changes.
+		tk.MustGetErrCode("alter table os add column d int default 1, add unique key (d)", errno.ErrDupEntry)
+		tk.MustGetErrCode("select d from os", errno.ErrBadField)
+		tk.MustExec("admin check table os")
+
+		// Indexes on columns changed by other clauses of the same statement are still rejected.
+		tk.MustGetErrCode("alter table os add index ix (x), drop column x", errno.ErrUnsupportedDDLOperation)
+		tk.MustGetErrCode("alter table os add index ix (x), modify column x bigint", errno.ErrUnsupportedDDLOperation)
+		tk.MustGetErrCode("alter table os change column x y int, add index (y)", errno.ErrKeyColumnDoesNotExits)
+		tk.MustExec("admin check table os")
+	}
+
+	// A nonclustered primary key on columns added in the same statement.
+	tk.MustExec("create table nopk (x int)")
+	tk.MustExec("insert into nopk values (1), (2)")
+	tk.MustGetErrCode("alter table nopk add column e int not null, add primary key (e)", errno.ErrDupEntry)
+	// A new column must be declared NOT NULL to be part of the primary key.
+	tk.MustGetErrCode("alter table nopk add column e int, add primary key (e)", errno.ErrPrimaryCantHaveNull)
+	tk.MustExec("alter table nopk add column e int not null default 3, add primary key (x, e)")
+	tk.MustQuery("select x, e from nopk use index(primary) where e = 3 order by x").Check(testkit.Rows("1 3", "2 3"))
+	tk.MustExec("admin check table nopk")
+	tk.MustQuery("show create table nopk").Check(testkit.Rows("nopk CREATE TABLE `nopk` (\n" +
+		"  `x` int(11) NOT NULL,\n" +
+		"  `e` int(11) NOT NULL DEFAULT '3',\n" +
+		"  PRIMARY KEY (`x`,`e`) /*T![clustered_index] NONCLUSTERED */\n" +
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
+	tk.MustGetErrCode("insert into nopk values (1, 3)", errno.ErrDupEntry)
+
+	// WooCommerce wp_wc_order_tax_lookup shape, on a table without a primary key.
+	tk.MustExec("create table otl (order_id bigint unsigned not null, tax_rate_id bigint unsigned not null, x int, key (order_id))")
+	tk.MustExec("insert into otl values (1, 1, 1), (1, 2, 2)")
+	tk.MustExec("alter table otl add column order_item_id bigint(20) unsigned not null default 0 after tax_rate_id, " +
+		"add primary key (order_id, tax_rate_id, order_item_id)")
+	tk.MustQuery("select order_id, tax_rate_id, order_item_id, x from otl use index(primary) order by tax_rate_id").
+		Check(testkit.Rows("1 1 0 1", "1 2 0 2"))
+	tk.MustExec("admin check table otl")
+	setAddIndexReorgMode(tk, true)
+}
+
+// addIndexReorgModes returns the fast reorg settings to test ADD INDEX with.
+// Add index always runs on DXF with ingest mode in nextgen.
+func addIndexReorgModes() []bool {
+	if kerneltype.IsNextGen() {
+		return []bool{true}
+	}
+	return []bool{false, true}
+}
+
+func setAddIndexReorgMode(tk *testkit.TestKit, fastReorg bool) {
+	if kerneltype.IsNextGen() {
+		return
+	}
+	if fastReorg {
+		tk.MustExec("set global tidb_ddl_enable_fast_reorg = default")
+		tk.MustExec("set global tidb_enable_dist_task = default")
+	} else {
+		tk.MustExec("set global tidb_enable_dist_task = off")
+		tk.MustExec("set global tidb_ddl_enable_fast_reorg = off")
+	}
+}
+
+func TestMultiSchemaChangeAddColumnAndIndexOnItWithDML(t *testing.T) {
+	for _, fastReorg := range addIndexReorgModes() {
+		t.Run("fastReorg="+strconv.FormatBool(fastReorg), func(t *testing.T) {
+			testMultiSchemaChangeAddColumnAndIndexOnItWithDML(t, fastReorg,
+				"create table t (id int primary key, x int)",
+				"alter table t add column c varchar(20) default 'dft' after id, add index idx_c (c), add unique index idx_xc (x, c, id), add index idx_ec ((x + 1), c)")
+		})
+		t.Run("primaryKey/fastReorg="+strconv.FormatBool(fastReorg), func(t *testing.T) {
+			testMultiSchemaChangeAddColumnAndIndexOnItWithDML(t, fastReorg,
+				"create table t (id int, x int, unique key (id))",
+				"alter table t add column c varchar(20) not null default 'dft' after id, add index idx_c (c), add primary key (id, c)")
+		})
+	}
+}
+
+func testMultiSchemaChangeAddColumnAndIndexOnItWithDML(t *testing.T, fastReorg bool, createSQL, alterSQL string) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	setAddIndexReorgMode(tk, fastReorg)
+	tk.MustExec(createSQL)
+	tk.MustExec("insert into t values (1, 1), (2, 2), (3, 3)")
+
+	tk2 := testkit.NewTestKit(t, store)
+	tk2.MustExec("use test")
+	var (
+		checkErr error
+		nextID   = 100
+		states   = make(map[string]struct{})
+	)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+		if checkErr != nil || job.Type != model.ActionMultiSchemaChange {
+			return
+		}
+		key := job.MultiSchemaInfo.SubJobs[0].SchemaState.String() + "/" + job.MultiSchemaInfo.SubJobs[1].SchemaState.String()
+		states[key] = struct{}{}
+		nextID++
+		for _, sql := range []string{
+			"insert into t (id, x) values (" + strconv.Itoa(nextID) + ", 1)",
+			"update t set x = x + 1 where id = 1",
+			"delete from t where id = 2",
+			"insert into t (id, x) values (2, 20)",
+			"update t set id = id + 1000 where id = 3",
+			"update t set id = 3 where id = 1003",
+		} {
+			if _, checkErr = tk2.Exec(sql); checkErr != nil {
+				checkErr = errors.New(key + ": " + sql + ": " + checkErr.Error())
+				return
+			}
+		}
+	})
+	tk.MustExec(alterSQL)
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+	require.NoError(t, checkErr)
+	// The index sub-job goes through all its states after the column became write-reorg.
+	for _, idxState := range []model.SchemaState{model.StateDeleteOnly, model.StateWriteOnly, model.StateWriteReorganization} {
+		require.Contains(t, states, model.StateWriteReorganization.String()+"/"+idxState.String())
+	}
+	tk.MustExec("admin check table t")
+	tk.MustQuery("select count(*) from t use index(idx_c) where c = 'dft'").Check(tk.MustQuery("select count(*) from t").Rows())
+	tk.MustExec("insert into t (id, x, c) values (10000, 1, 'new')")
+	tk.MustQuery("select id from t use index(idx_c) where c = 'new'").Check(testkit.Rows("10000"))
+	tk.MustGetErrCode("insert into t (id, x, c) values (10000, 2, 'new')", errno.ErrDupEntry)
+	tk.MustExec("admin check table t")
+}
+
+func TestMultiSchemaChangeAddColumnAndIndexOnItCancelled(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (id int primary key, x int) partition by hash(id) partitions 3")
+	tk.MustExec("insert into t values (1, 1), (2, 2), (3, 3)")
+
+	hook := newCancelJobHook(t, store, func(job *model.Job) bool {
+		if job.Type != model.ActionMultiSchemaChange {
+			return false
+		}
+		assertMultiSchema(t, job, 2)
+		return job.MultiSchemaInfo.SubJobs[1].SchemaState == model.StateWriteReorganization
+	})
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", hook.OnJobUpdated)
+	tk.MustGetErrCode("alter table t add column c int default 5, add index idx_c (c)", errno.ErrCancelledDDLJob)
+	testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced")
+	hook.MustCancelDone(t)
+	tk.MustQuery("select * from t order by id").Check(testkit.Rows("1 1", "2 2", "3 3"))
+	tk.MustQuery("select count(*) from information_schema.tidb_indexes where table_schema = 'test' and table_name = 't' and key_name = 'idx_c'").
+		Check(testkit.Rows("0"))
+	tk.MustExec("admin check table t")
+
+	tk.MustExec("alter table t add column c int default 5, add index idx_c (c), add unique index idx_uc (c, id)")
+	tk.MustQuery("select id, c from t use index(idx_c) where c = 5 order by id").Check(testkit.Rows("1 5", "2 5", "3 5"))
+	tk.MustExec("admin check table t")
+}
+
+func TestMultiSchemaChangeAddColumnAndGlobalIndexOnIt(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+
+	t.Run("index", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t (a int) partition by hash(a) partitions 3")
+		tk.MustExec("insert into t values (1), (2), (3)")
+		tk.MustExec("alter table t add column c int default 7, add index ic (c) global")
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+		tk.MustQuery("select a from t use index(ic) where c = 7 order by a").Check(testkit.Rows("1", "2", "3"))
+		// A unique index without the partition column must be global.
+		tk.MustGetErrCode("alter table t add column u int, add unique key iu (u)", errno.ErrGlobalIndexNotExplicitlySet)
+		tk.MustExec("alter table t add column u int, add unique key iu (u) global")
+		tk.MustGetErrCode("alter table t add column d int default 1, add unique key (d) global", errno.ErrDupEntry)
+
+		// The warning depends on the definition of the new column.
+		tk.MustExec("alter table t add column s varchar(20) default 'abc' first, add index ics (c, s(2)) global")
+		tk.MustQuery("show warnings").Check(testkit.Rows("Warning 8265 Auto analyze is not effective for index 'ics', need analyze manually"))
+		tk.MustExec("alter table t add column g int as (a + 1) virtual, add index ig (g) global")
+		tk.MustQuery("show warnings").Check(testkit.Rows("Warning 8265 Auto analyze is not effective for index 'ig', need analyze manually"))
+		tk.MustQuery("select a from t use index(ig) where g = 3").Check(testkit.Rows("2"))
+		tk.MustExec("admin check table t")
+	})
+
+	t.Run("primaryKey", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table tpk (a int) partition by hash(a) partitions 3")
+		tk.MustExec("insert into tpk values (1), (2), (3)")
+		tk.MustExec("alter table tpk add column c int not null default 7, add primary key (a, c) global")
+		tk.MustQuery("select a, c from tpk use index(primary) where c = 7 order by a").Check(testkit.Rows("1 7", "2 7", "3 7"))
+		tk.MustGetErrCode("insert into tpk values (1, 7)", errno.ErrDupEntry)
+		tk.MustExec("admin check table tpk")
+	})
+}
