@@ -226,7 +226,39 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		cacheEnabled = vars.EnableNonPreparedPlanCache
 	}
 	if stmt.StmtCacheable && cacheEnabled && !metadataLockFailed && vars.IsIsolation(ast.RepeatableRead) && !stmt.ForUpdateRead && IsReadOnly(stmtAst.Stmt, vars) {
-		stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt)
+		// In read-only autocommit without session table overrides, unchanged
+		// schema and table versions allow reuse of the previous snapshot map.
+		canReuse := !schemaChanged && IsAutoCommitTxn(vars) && vars.StmtCtx.IsReadOnly &&
+			len(stmt.tbls) > 0 && len(stmt.tbls) == len(stmt.RelateVersion)
+		snapshotIS := is
+		for canReuse {
+			extended, ok := snapshotIS.(*infoschema.SessionExtendedInfoSchema)
+			if !ok {
+				break
+			}
+			if extended.LocalTemporaryTables != nil || extended.MdlTables != nil {
+				canReuse = false
+				break
+			}
+			snapshotIS = extended.InfoSchema
+		}
+		canReuse = canReuse && snapshotIS != nil
+		if canReuse && stmt.cachedSnapshotVersion != nil && stmt.cachedSnapshotSchemaVersion == snapshotIS.SchemaMetaVersion() && infoschema.MaskingPoliciesLoaded(snapshotIS) {
+			if hasPolicies, err := snapshotIS.HasMaskingPolicies(ctx); err == nil && !hasPolicies {
+				stmt.snapshotVersion = stmt.cachedSnapshotVersion
+			}
+		}
+		if stmt.snapshotVersion == nil {
+			stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt)
+		}
+		if canReuse && stmt.snapshotVersion != nil {
+			stmt.cachedSnapshotVersion = stmt.snapshotVersion
+			stmt.cachedSnapshotSchemaVersion = snapshotIS.SchemaMetaVersion()
+		} else {
+			stmt.cachedSnapshotVersion = nil
+		}
+	} else {
+		stmt.cachedSnapshotVersion = nil
 	}
 
 	// step 5: handle expiration

@@ -837,6 +837,9 @@ type PlanCacheStmt struct {
 	// snapshotVersion contains table revisions before MDL overrides, or nil when
 	// the cache key must retain the global schema version.
 	snapshotVersion map[int64]uint64
+	// Cache snapshot revisions with the schema version that produced them.
+	cachedSnapshotVersion       map[int64]uint64
+	cachedSnapshotSchemaVersion int64
 
 	StmtCacheable     bool   // Whether this stmt is cacheable.
 	UncacheableReason string // Why this stmt is uncacheable.
