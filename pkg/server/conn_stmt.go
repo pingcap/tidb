@@ -131,6 +131,15 @@ func (cc *clientConn) HandleStmtPrepare(ctx context.Context, sql string) error {
 	return cc.flush(ctx)
 }
 
+// preparedQuerySQLType returns the stored SQL type, or an empty string if the metadata is unavailable.
+func preparedQuerySQLType(stmt any) string {
+	prepared, ok := stmt.(*plannercore.PlanCacheStmt)
+	if !ok || prepared.PreparedAst == nil {
+		return ""
+	}
+	return prepared.PreparedAst.StmtType
+}
+
 func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err error) {
 	defer trace.StartRegion(ctx, "HandleStmtExecute").End()
 	if len(data) < 9 {
@@ -145,6 +154,8 @@ func (cc *clientConn) handleStmtExecute(ctx context.Context, data []byte) (err e
 		return mysql.NewErr(mysql.ErrUnknownStmtHandler,
 			strconv.FormatUint(uint64(stmtID), 10), "stmt_execute")
 	}
+	prepared, _ := cc.ctx.GetSessionVars().GetPreparedStmtByID(stmtID)
+	cc.querySQLType = preparedQuerySQLType(prepared)
 
 	flag := data[pos]
 	pos++
