@@ -17,7 +17,8 @@
 //! sync), chained as concurrent stages. The physical stats and system
 //! table loads (`replaceTables`) are `br` CLI options and are refused.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, select, Receiver, Sender};

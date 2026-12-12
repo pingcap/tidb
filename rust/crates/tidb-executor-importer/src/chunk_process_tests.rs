@@ -177,8 +177,8 @@ fn delivery_panic_cancels_open_query_source() {
 /// the PD label rules, and accepts every ingest.
 #[derive(Default)]
 struct RecordingImportClient {
-    pairs: std::sync::Mutex<Vec<[String; 2]>>,
-    label_calls: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    pairs: tidb_goruntime::sync::Mutex<Vec<[String; 2]>>,
+    label_calls: Arc<tidb_goruntime::sync::Mutex<Vec<&'static str>>>,
 }
 
 impl tidb_ingestor_ingestctrl::region_job::ImportClient for RecordingImportClient {
@@ -256,7 +256,7 @@ impl tidb_ingestor_ingestctrl::localhelper::SplitClient for RecordingImportClien
 }
 
 /// PD's label-rule API, recording each call.
-struct LabelRules(Arc<std::sync::Mutex<Vec<&'static str>>>);
+struct LabelRules(Arc<tidb_goruntime::sync::Mutex<Vec<&'static str>>>);
 
 impl tidb_br::pdutil::LabelRuleClient for LabelRules {
     fn set_region_label_rule(&self, _: &tikv_client::pd_http::LabelRule) -> Result<(), String> {
@@ -350,7 +350,7 @@ fn mock_import_from_select_err_fails_before_the_data_engine_import() {
 /// a writer is made per index on its first pair.
 #[test]
 fn index_route_writer_takes_grouped_pairs() {
-    let made = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let made = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let sink = Arc::clone(&made);
     let mut w = super::chunk_process::IndexRouteWriter::new(Box::new(move |index_id| {
         sink.lock().unwrap().push(index_id);

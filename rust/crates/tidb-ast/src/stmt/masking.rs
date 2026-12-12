@@ -47,6 +47,21 @@ impl MaskingPolicyRestrictOps {
     const DELETE_SELECT: u64 = 1 << 2;
     const CTAS: u64 = 1 << 3;
 
+    /// Go `MaskingPolicyRestrictOpInsertIntoSelect`.
+    pub const OP_INSERT_INTO_SELECT: Self = Self(Self::INSERT_INTO_SELECT);
+    /// Go `MaskingPolicyRestrictOpUpdateSelect`.
+    pub const OP_UPDATE_SELECT: Self = Self(Self::UPDATE_SELECT);
+    /// Go `MaskingPolicyRestrictOpDeleteSelect`.
+    pub const OP_DELETE_SELECT: Self = Self(Self::DELETE_SELECT);
+    /// Go `MaskingPolicyRestrictOpCTAS`.
+    pub const OP_CTAS: Self = Self(Self::CTAS);
+
+    /// Go `RestrictOps&op != 0`.
+    #[must_use]
+    pub const fn intersects(self, op: Self) -> bool {
+        self.0 & op.0 != 0
+    }
+
     /// Constructs the exact Go `uint64` bit pattern, including unknown bits
     /// that a newer writer may persist.
     #[must_use]

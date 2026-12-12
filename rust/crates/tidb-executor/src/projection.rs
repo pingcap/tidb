@@ -1035,15 +1035,15 @@ mod tests {
         next: i64,
         total: i64,
         chunk_rows: usize,
-        required: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        required: std::sync::Arc<tidb_goruntime::sync::Mutex<Vec<usize>>>,
     }
 
     impl NumberSource {
         fn new(
             total: i64,
             chunk_rows: usize,
-        ) -> (Box<Self>, std::sync::Arc<std::sync::Mutex<Vec<usize>>>) {
-            let required = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        ) -> (Box<Self>, std::sync::Arc<tidb_goruntime::sync::Mutex<Vec<usize>>>) {
+            let required = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
             let mut first = Column::new(1, long());
             first.index = 0;
             let mut second = Column::new(2, long());
@@ -1178,8 +1178,8 @@ mod tests {
 
     #[derive(Default)]
     struct EvaluationGate {
-        state: std::sync::Mutex<(usize, bool)>,
-        changed: std::sync::Condvar,
+        state: tidb_goruntime::sync::Mutex<(usize, bool)>,
+        changed: tidb_goruntime::sync::Condvar,
         finished: std::sync::atomic::AtomicBool,
     }
 
@@ -1331,7 +1331,7 @@ mod tests {
     fn projection_lifetime_case(first_result: FirstResult, action: Retirement) {
         // These gates deliberately block CPU workers. Keep the cases serial
         // even on a two-core host so one case cannot starve another's sibling.
-        static CASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        static CASE: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
         let _case = CASE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

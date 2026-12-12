@@ -19,7 +19,7 @@
 //! statistics-handle owners rather than being duplicated here.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};

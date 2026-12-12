@@ -15,7 +15,8 @@
 //! Go `pkg/domain/infosync/info.go`'s `GetPrometheusAddr`: the address of the
 //! cluster's metric storage, which the `metrics_schema` tables query.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tidb_pd_client::ClusterSecurity;

@@ -11,6 +11,7 @@ description = "TiDB util/checksum: Go pkg/util/checksum (Rust rewrite)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-layered-io = { path = "../tidb-layered-io" }
 crc32fast.workspace = true
 

@@ -29,7 +29,8 @@
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::PoisonError;
+use crate::sync::Mutex;
 
 /// Idle threads beyond this many exit instead of waiting.
 const MAX_IDLE_THREADS: usize = 256;
@@ -236,7 +237,7 @@ mod tests {
 
     #[test]
     fn ended_goroutines_leave_their_threads_for_later_ones() {
-        let threads = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let threads = Arc::new(crate::sync::Mutex::new(std::collections::HashSet::new()));
         let started = Arc::new(AtomicUsize::new(0));
         for _ in 0..50 {
             let (threads, started) = (Arc::clone(&threads), Arc::clone(&started));

@@ -142,7 +142,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
-use std::sync::{Mutex, RwLock};
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -808,7 +808,7 @@ impl PlanReplayerDumpTaskStatus {
     fn read<'a>(
         &self,
         lock: &'a RwLock<HashSet<PlanReplayerTaskKey>>,
-    ) -> std::sync::RwLockReadGuard<'a, HashSet<PlanReplayerTaskKey>> {
+    ) -> tidb_goruntime::sync::RwLockReadGuard<'a, HashSet<PlanReplayerTaskKey>> {
         lock.read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -816,7 +816,7 @@ impl PlanReplayerDumpTaskStatus {
     fn write<'a>(
         &self,
         lock: &'a RwLock<HashSet<PlanReplayerTaskKey>>,
-    ) -> std::sync::RwLockWriteGuard<'a, HashSet<PlanReplayerTaskKey>> {
+    ) -> tidb_goruntime::sync::RwLockWriteGuard<'a, HashSet<PlanReplayerTaskKey>> {
         lock.write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -3698,8 +3698,8 @@ mod dump_assembly_tests {
     /// what it ran.
     #[derive(Default)]
     struct ScriptedSql {
-        ran: std::sync::Mutex<Vec<String>>,
-        in_plan_replayer: std::sync::Mutex<Vec<bool>>,
+        ran: tidb_goruntime::sync::Mutex<Vec<String>>,
+        in_plan_replayer: tidb_goruntime::sync::Mutex<Vec<bool>>,
     }
 
     impl PlanReplayerSessionContext for ScriptedSql {

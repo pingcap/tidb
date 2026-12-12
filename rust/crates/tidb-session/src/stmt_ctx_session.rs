@@ -56,7 +56,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
 
     fn statement_chunk_pool_slot(
         &self,
-    ) -> Option<std::sync::Arc<std::sync::Mutex<Option<tidb_executor::stmt_ctx_build::StatementChunkPool>>>> {
+    ) -> Option<std::sync::Arc<tidb_goruntime::sync::Mutex<Option<tidb_executor::stmt_ctx_build::StatementChunkPool>>>> {
         Some(std::sync::Arc::clone(&self.statement_chunk_pool))
     }
 
@@ -66,7 +66,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
 
     fn result_write_chunk_slot(
         &self,
-    ) -> Option<std::sync::Arc<std::sync::Mutex<Option<tidb_chunk::chunk::Chunk>>>> {
+    ) -> Option<std::sync::Arc<tidb_goruntime::sync::Mutex<Option<tidb_chunk::chunk::Chunk>>>> {
         self.connection_writes_results
             .then(|| std::sync::Arc::clone(&self.result_write_chunk))
     }
@@ -77,7 +77,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
 
-    fn domain_info_schema(&self) -> std::sync::Arc<std::sync::Mutex<SessionExtendedInfoSchema>> {
+    fn domain_info_schema(&self) -> std::sync::Arc<tidb_goruntime::sync::Mutex<SessionExtendedInfoSchema>> {
         std::sync::Arc::clone(self.catalog.inner())
     }
 
@@ -183,7 +183,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.planned_apply
     }
 
-    fn telemetry_info_ref(&self) -> &Arc<std::sync::Mutex<tidb_sessionctx::telemetry_info::TelemetryInfo>> {
+    fn telemetry_info_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::telemetry_info::TelemetryInfo>> {
         &self.telemetry_info
     }
 
@@ -199,7 +199,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.prepared_params
     }
 
-    fn process_plan_info_ref(&self) -> &Arc<std::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
+    fn process_plan_info_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
         &self.process_plan_info
     }
 
@@ -207,15 +207,15 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         self.statement_top_profiling_registration()
     }
 
-    fn process_plan_info_mut(&mut self) -> &mut Arc<std::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
+    fn process_plan_info_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
         &mut self.process_plan_info
     }
 
-    fn published_last_insert_id_ref(&self) -> &Arc<std::sync::Mutex<Option<u64>>> {
+    fn published_last_insert_id_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<Option<u64>>> {
         &self.published_last_insert_id
     }
 
-    fn published_last_insert_id_mut(&mut self) -> &mut Arc<std::sync::Mutex<Option<u64>>> {
+    fn published_last_insert_id_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<Option<u64>>> {
         &mut self.published_last_insert_id
     }
 
@@ -241,19 +241,19 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.vars.rng
     }
 
-    fn retry_auto_ids_ref(&self) -> &Arc<std::sync::Mutex<tidb_sessionctx::RetryAutoIds>> {
+    fn retry_auto_ids_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RetryAutoIds>> {
         &self.retry_auto_ids
     }
 
-    fn retry_auto_ids_mut(&mut self) -> &mut Arc<std::sync::Mutex<tidb_sessionctx::RetryAutoIds>> {
+    fn retry_auto_ids_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RetryAutoIds>> {
         &mut self.retry_auto_ids
     }
 
-    fn row_id_shards_ref(&self) -> &Arc<std::sync::Mutex<tidb_sessionctx::RowIdShardGenerator>> {
+    fn row_id_shards_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RowIdShardGenerator>> {
         &self.row_id_shards
     }
 
-    fn row_id_shards_mut(&mut self) -> &mut Arc<std::sync::Mutex<tidb_sessionctx::RowIdShardGenerator>> {
+    fn row_id_shards_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RowIdShardGenerator>> {
         &mut self.row_id_shards
     }
 
@@ -265,11 +265,11 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.selected_lock_keys
     }
 
-    fn sequence_last_values_ref(&self) -> &Arc<std::sync::Mutex<HashMap<i64, i64>>> {
+    fn sequence_last_values_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<HashMap<i64, i64>>> {
         &self.sequence_last_values
     }
 
-    fn sequence_last_values_mut(&mut self) -> &mut Arc<std::sync::Mutex<HashMap<i64, i64>>> {
+    fn sequence_last_values_mut(&mut self) -> &mut Arc<tidb_goruntime::sync::Mutex<HashMap<i64, i64>>> {
         &mut self.sequence_last_values
     }
 
@@ -305,7 +305,7 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         &mut self.sql_cpu_usages
     }
 
-    fn plan_cache_unqualified_ref(&self) -> &Arc<std::sync::Mutex<String>> {
+    fn plan_cache_unqualified_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<String>> {
         &self.statement_plan_cache_unqualified
     }
 

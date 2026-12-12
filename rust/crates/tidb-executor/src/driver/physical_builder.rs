@@ -22,7 +22,8 @@
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use crate::mem_table_retrieval::StmtMemTableRetrieval as _;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::access_path::{HandleOutputColumn, LookupProbePart};
@@ -615,6 +616,8 @@ impl Executor for SqlKillerCheckExec {
         {
             tidb_tracing::thread_event(|| event.clone());
         }
+        // A goroutine past its time slice yields between operators.
+        tidb_goruntime::proc::preempt_point();
         let start = self.runtime_stats.as_ref().map(|_| Instant::now());
         if let Some(register) = &self.top_profiling {
             register();
@@ -4899,6 +4902,7 @@ fn build_point_get(
             )
             .with_partition_names(allowed)
             .with_lock(point_lock(point.lock, point.select_lock, ctx))
+            .with_masking(point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())))
             .with_consistency_report((!ctx.weak_consistency()).then(|| crate::admin_check::ReportContext::of(ctx))),
         );
         return Ok(wrap_point_index_usage(
@@ -4926,7 +4930,8 @@ fn build_point_get(
             output_columns,
             RowDecodeContext::for_query(ctx),
         )
-        .with_lock(point_lock(point.lock, point.select_lock, ctx)),
+        .with_lock(point_lock(point.lock, point.select_lock, ctx))
+            .with_masking(point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone()))),
     );
     Ok(wrap_point_index_usage(
         child,
@@ -4993,6 +4998,7 @@ fn build_batch_point_get(
             )
             .with_partition_names(allowed)
             .with_lock(point_lock(batch.lock, batch.select_lock, ctx))
+            .with_masking(batch.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())))
             .with_consistency_report((!ctx.weak_consistency()).then(|| crate::admin_check::ReportContext::of(ctx))),
         );
         return Ok(wrap_point_index_usage(
@@ -5042,7 +5048,8 @@ fn build_batch_point_get(
             RowDecodeContext::for_query(ctx),
         )
         .with_partition_ids(partition_ids)
-        .with_lock(point_lock(batch.lock, batch.select_lock, ctx)),
+        .with_lock(point_lock(batch.lock, batch.select_lock, ctx))
+            .with_masking(batch.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone()))),
     );
     Ok(wrap_point_index_usage(
         child,
@@ -8969,7 +8976,7 @@ use super::*;
             cte_as_name: "r".to_owned(),
             cte_name: "r".to_owned(),
 
-            cte: std::sync::Arc::new(std::sync::RwLock::new(
+            cte: std::sync::Arc::new(tidb_goruntime::sync::RwLock::new(
                 tidb_planner_core_operator_logicalop::cte::CteClass {
                     id_for_storage: storage_id,
                     is_distinct: distinct,

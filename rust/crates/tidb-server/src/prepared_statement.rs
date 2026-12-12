@@ -977,7 +977,7 @@ fn encode_binary_result_row_owned_inner(
                 append_length_encoded_bytes(encoded, Some(value.to_string().as_bytes()));
             }
             BinaryResultCell::String(bytes) => {
-                let bytes = match &encodings[index] {
+                let bytes = match encodings.get(index).and_then(Option::as_ref) {
                     Some(encoder) => encoder
                         .encode_data_owned(bytes)
                         .expect("data encoding was initialized above"),
@@ -1086,14 +1086,75 @@ const fn cell_matches_result_type(cell: &BinaryResultCell, type_code: u8) -> boo
     }
 }
 
+fn validate_binary_columns(columns: &[ColumnInfo]) -> Result<(), PreparedStatementError> {
+    for (column, metadata) in columns.iter().enumerate() {
+        if !is_binary_integer_result_type(metadata.type_code)
+            && !is_binary_float_result_type(metadata.type_code)
+            && !is_binary_decimal_result_type(metadata.type_code)
+            && !is_binary_string_result_type(metadata.type_code)
+            && !is_binary_datetime_result_type(metadata.type_code)
+            && !is_binary_duration_result_type(metadata.type_code)
+        {
+            return Err(PreparedStatementError::UnsupportedBinaryResultColumn {
+                column,
+                type_code: metadata.type_code,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn build_binary_data_encodings(
+    columns: &[ColumnInfo],
+    has_string_columns: bool,
+    options: &ResultSetOptions,
+) -> Vec<Option<tidb_format_textrow::result_encoder::ResultEncoder>> {
+    if !has_string_columns {
+        return Vec::new();
+    }
+    let all_noop = columns.iter().all(|metadata| {
+        if !is_binary_string_result_type(metadata.type_code) {
+            return true;
+        }
+        let collation = if matches!(metadata.type_code, TYPE_JSON | TYPE_TIDB_VECTOR_FLOAT32) {
+            DEFAULT_COLLATION_ID
+        } else {
+            metadata.charset
+        };
+        options.result_encoder.can_skip_data_encoding(collation)
+    });
+    if all_noop {
+        return Vec::new();
+    }
+    columns
+        .iter()
+        .map(|metadata| {
+            if !is_binary_string_result_type(metadata.type_code) {
+                return None;
+            }
+            let collation =
+                if matches!(metadata.type_code, TYPE_JSON | TYPE_TIDB_VECTOR_FLOAT32) {
+                    DEFAULT_COLLATION_ID
+                } else {
+                    metadata.charset
+                };
+            let mut encoder = options.result_encoder;
+            if encoder.update_data_encoding(collation).is_ok() {
+                Some(encoder)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// Incremental binary result-set framing for the bounded column types.
 #[derive(Debug)]
 pub struct BinaryResultSetStream {
     columns: Vec<ColumnInfo>,
     options: ResultSetOptions,
     /// Per-column result encoders resolved once when the stream is created.
-    /// Prepared executions reuse the same column metadata shape, so looking up
-    /// a collation for every row would only repeat immutable work.
+    /// Empty when no column requires charset conversion (UTF-8/binary pass-through).
     data_encodings: Vec<Option<tidb_format_textrow::result_encoder::ResultEncoder>>,
     bulk_bigints: bool,
     state: BinaryResultSetState,
@@ -1118,40 +1179,11 @@ impl BinaryResultSetStream {
         columns: Vec<ColumnInfo>,
         options: ResultSetOptions,
     ) -> Result<Self, PreparedStatementError> {
-        for (column, metadata) in columns.iter().enumerate() {
-            if !is_binary_integer_result_type(metadata.type_code)
-                && !is_binary_float_result_type(metadata.type_code)
-                && !is_binary_decimal_result_type(metadata.type_code)
-                && !is_binary_string_result_type(metadata.type_code)
-                && !is_binary_datetime_result_type(metadata.type_code)
-                && !is_binary_duration_result_type(metadata.type_code)
-            {
-                return Err(PreparedStatementError::UnsupportedBinaryResultColumn {
-                    column,
-                    type_code: metadata.type_code,
-                });
-            }
-        }
-        let data_encodings = columns
+        validate_binary_columns(&columns)?;
+        let has_string_columns = columns
             .iter()
-            .map(|metadata| {
-                if !is_binary_string_result_type(metadata.type_code) {
-                    return None;
-                }
-                let collation =
-                    if matches!(metadata.type_code, TYPE_JSON | TYPE_TIDB_VECTOR_FLOAT32) {
-                        DEFAULT_COLLATION_ID
-                    } else {
-                        metadata.charset
-                    };
-                let mut encoder = options.result_encoder;
-                if encoder.update_data_encoding(collation).is_ok() {
-                    Some(encoder)
-                } else {
-                    None
-                }
-            })
-            .collect();
+            .any(|column| is_binary_string_result_type(column.type_code));
+        let data_encodings = build_binary_data_encodings(&columns, has_string_columns, &options);
         let bulk_bigints = columns.len() >= 16
             && columns.iter().all(|column| column.type_code == TYPE_LONGLONG);
         Ok(Self {
@@ -1432,7 +1464,7 @@ impl BinaryResultSetStream {
                 }
                 _ => {
                     let append = |bytes: &[u8], encoded: &mut Vec<u8>| {
-                        if let Some(encoder) = &self.data_encodings[index] {
+                        if let Some(encoder) = self.data_encodings.get(index).and_then(Option::as_ref) {
                             if let Ok(bytes) = encoder.encode_data_cow(bytes) {
                                 append_length_encoded_bytes(encoded, Some(&bytes));
                                 return;

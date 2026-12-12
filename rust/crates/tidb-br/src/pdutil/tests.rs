@@ -16,7 +16,7 @@
 //! / `RemoveAllPDSchedulers` and their undo against a Go master capture
 //! (Go's controller over an `httptest` PD answering the same JSON).
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tikv_client::pd_http::{HttpClient, HttpRequest, HttpResponse, RoundTripper, ServiceClient, ServiceDiscovery};
 

@@ -51,7 +51,7 @@ pub(super) fn build_add_foreign_key_jobs<S: MetaSnapshot>(
     definition: &tidb_ast::ForeignKeyConstraintDefinition,
     context: &DdlStatementContext,
     job_context: &dyn DdlSessionContext,
-    store_count: usize,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
 ) -> Result<Vec<tidb_ddl_jobsubmit::JobSpec>, DdlPlanError> {
     let (schema_id, stored) = locate_table(catalog, schema, table)?;
     let stored = stored.read();
@@ -86,7 +86,7 @@ pub(super) fn build_add_foreign_key_jobs<S: MetaSnapshot>(
             schema,
             false,
             &context.0,
-            store_count,
+            reorg_store,
         )? {
             Some(AddIndexSubmission::Job(spec, _)) => specs.push(*spec),
             _ => {

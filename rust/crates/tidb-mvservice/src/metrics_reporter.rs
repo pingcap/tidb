@@ -16,7 +16,7 @@
 //! metrics into Go's `tidb_mv_service_*` families. Go caches the labelled
 //! series per (type, result); the prometheus vectors here hold that cache.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_metrics::materialized_view as m;
 

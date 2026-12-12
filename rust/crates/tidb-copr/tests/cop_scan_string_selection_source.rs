@@ -31,7 +31,8 @@
 
 #![allow(missing_docs)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use prost::Message;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};

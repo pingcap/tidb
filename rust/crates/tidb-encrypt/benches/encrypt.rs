@@ -21,7 +21,8 @@ use tidb_jemalloc as _;
 
 use std::hint::black_box;
 use std::io::{self, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
 use tidb_checksum as checksum;
 use tidb_encrypt as encrypt;

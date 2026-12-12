@@ -494,7 +494,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
 
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
     use tidb_executor::StatementMemory;

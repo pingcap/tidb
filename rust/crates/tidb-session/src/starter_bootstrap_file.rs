@@ -238,7 +238,7 @@ pub fn upgrade_starter_bootstrap(store: &dyn StarterBootstrapStore) -> Result<()
     upgrade_starter_bootstrap_with_file(store, &bootstrap_file)
 }
 
-std::thread_local! {
+tidb_goruntime::goroutine_local! {
     /// The keyspace whose starter bootstrap this thread runs, on a
     /// multi-keyspace node (design §6.1): every keyspace runtime bootstraps
     /// its own store, so `<keyspace>` and `<keyspace>.root` are its store's

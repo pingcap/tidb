@@ -14,7 +14,8 @@
 
 //! Go `sasl.go`.
 
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, PoisonError};
+use tidb_goruntime::sync::Mutex;
 
 use crate::ldap_common::LdapAuthImpl;
 use crate::ldap_conn::LDAP_RESULT_SUCCESS;

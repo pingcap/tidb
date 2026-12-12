@@ -51,7 +51,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_expr(&mut self, min_prec: u8) -> PResult<Expr> {
         // Go's recursive parser runs on a growing goroutine stack. Keep the
         // same nesting limits on Rust's fixed-size caller stack.
-        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        tidb_goruntime::proc::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
             self.parse_expr_inner(min_prec)
         })
     }

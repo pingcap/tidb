@@ -2,7 +2,8 @@ use std::io;
 #[cfg(not(target_os = "macos"))]
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -14,18 +15,18 @@ pub static SERVER_MEMORY_LIMIT: AtomicU64 = AtomicU64::new(0);
 
 /// Go `memory.ServerMemoryLimitOriginText`: the normalized text the last
 /// `tidb_server_memory_limit` `SetGlobal` stored, which its `GetGlobal` reads.
-static SERVER_MEMORY_LIMIT_ORIGIN_TEXT: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+static SERVER_MEMORY_LIMIT_ORIGIN_TEXT: tidb_goruntime::sync::RwLock<String> = tidb_goruntime::sync::RwLock::new(String::new());
 /// Go `globalArbitrator.workMode.originText` (init `ArbitratorModeDisable`).
-static MEM_ARBITRATOR_WORK_MODE_TEXT: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+static MEM_ARBITRATOR_WORK_MODE_TEXT: tidb_goruntime::sync::RwLock<String> = tidb_goruntime::sync::RwLock::new(String::new());
 /// Go `globalArbitrator.softLimit.originText` (init `ArbitratorSoftLimitModDisableName`).
-static MEM_ARBITRATOR_SOFT_LIMIT_TEXT: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+static MEM_ARBITRATOR_SOFT_LIMIT_TEXT: tidb_goruntime::sync::RwLock<String> = tidb_goruntime::sync::RwLock::new(String::new());
 
-fn read_text(text: &std::sync::RwLock<String>, initial: &str) -> String {
+fn read_text(text: &tidb_goruntime::sync::RwLock<String>, initial: &str) -> String {
     let text = text.read().unwrap_or_else(std::sync::PoisonError::into_inner);
     if text.is_empty() { initial.to_owned() } else { text.clone() }
 }
 
-fn store_text(text: &std::sync::RwLock<String>, value: &str) {
+fn store_text(text: &tidb_goruntime::sync::RwLock<String>, value: &str) {
     *text.write().unwrap_or_else(std::sync::PoisonError::into_inner) = value.to_owned();
 }
 

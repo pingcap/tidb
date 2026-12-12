@@ -29,7 +29,8 @@
 use tidb_jemalloc as _;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{LazyLock, RwLock};
+use std::sync::LazyLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_model::{DBInfo, GoShared, TableInfo};
 use tidb_mysql::to_lowercase as go_simple_lowercase;
@@ -58,13 +59,13 @@ impl RepairInfo {
         }
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, RepairState> {
+    fn read(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, RepairState> {
         self.state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, RepairState> {
+    fn write(&self) -> tidb_goruntime::sync::RwLockWriteGuard<'_, RepairState> {
         self.state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

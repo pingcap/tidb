@@ -14,7 +14,8 @@
 
 #![allow(missing_docs)]
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_store_driver::real_tikv_read::ReadProcessShutdownError;
 use tidb_server::{

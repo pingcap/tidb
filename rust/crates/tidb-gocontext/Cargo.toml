@@ -11,6 +11,7 @@ description = "Go's standard context package: a cancellation tree with Done, Err
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 crossbeam-channel = "0.5"
 
 [dev-dependencies]

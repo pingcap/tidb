@@ -21,7 +21,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use tidb_gocontext::Context;

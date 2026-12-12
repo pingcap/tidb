@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_syssession::{Pool as SessionPool, SessionContext};

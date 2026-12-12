@@ -313,7 +313,8 @@ impl Client for GrpcClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     use tikv_client::proto::externalworkloadpb::external_workload_controller_server::{
         ExternalWorkloadController, ExternalWorkloadControllerServer,
     };

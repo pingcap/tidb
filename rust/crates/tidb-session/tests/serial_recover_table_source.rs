@@ -63,7 +63,8 @@ fn recover_with_a_commit_error(tk: &mut TestKit, recover_sql: impl FnOnce(&mut T
     // Go `main_test.go`'s `tikv.EnableFailpoints()`: client-go evaluates
     // its own failpoints (`mockCommitError`) only once enabled.
     tikv_client::tikv::enable_failpoints();
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     let steps = Arc::new(Mutex::new(Vec::new()));
     let counted = Arc::clone(&steps);
     let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
@@ -169,7 +170,7 @@ fn test_flashback_schema() {
 
     // even PD is down, the job can not be canceled for now.
     {
-        let steps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let steps = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let counted = std::sync::Arc::clone(&steps);
         let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
             let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
@@ -254,7 +255,8 @@ fn test_flashback_schema() {
 /// delete keeps them, so its retry still finds them. Not a Go test.
 #[test]
 fn a_failed_recover_step_keeps_the_delete_ranges() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     let _serial = serial();
     let mut tk = TestKit::new();
     tk.must_exec("create database if not exists test_recover");

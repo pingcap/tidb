@@ -194,7 +194,7 @@ impl SqlDigestTextRetriever {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
 
     use tidb_datatype::Datum;
     use tidb_sqlescape::SqlArg;

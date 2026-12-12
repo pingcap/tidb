@@ -16,7 +16,8 @@
 //! `telemetry.ReportInterval` and a sub-window rotation every
 //! `telemetry.SubWindowSize`, on one internal session.
 
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use tidb_datatype::Datum;

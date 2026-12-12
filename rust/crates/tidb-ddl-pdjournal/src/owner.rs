@@ -324,7 +324,7 @@ pub fn with_scheduler(
         info_syncer,
         catalog,
         owner: Arc::downgrade(owner),
-        stop: std::sync::Mutex::default(),
+        stop: tidb_goruntime::sync::Mutex::default(),
     };
     Arc::new(tidb_owner::ListenersWrapper::new(vec![Arc::new(duties), scheduler]))
 }
@@ -339,7 +339,7 @@ struct PdJournalDuties {
     /// Weak: the owner manager holds this listener.
     owner: std::sync::Weak<dyn tidb_owner::Manager>,
     /// The running reconciler's stop flag.
-    stop: std::sync::Mutex<Option<Arc<AtomicBool>>>,
+    stop: tidb_goruntime::sync::Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl tidb_owner::Listener for PdJournalDuties {

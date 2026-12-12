@@ -254,7 +254,7 @@ pub(crate) fn run_query_stmt(
 // the EXECUTE's one `planner.Optimize` (`GetPlanFromPlanCache`), so while the
 // session holds it the planning steps open no region of their own, and the
 // handover to execution ends it.
-thread_local! {
+tidb_goruntime::goroutine_local! {
     static HELD_OPTIMIZE_REGION: std::cell::RefCell<Option<tidb_tracing::ThreadRegion>> =
         const { std::cell::RefCell::new(None) };
 }

@@ -35,7 +35,7 @@
 //! whose `TopN` arm mirrors `logical_top_n.go:79` arm by arm).
 
 use std::sync::Arc;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_expression_aggregation::ByItems;
 use tidb_expr::column::Column;

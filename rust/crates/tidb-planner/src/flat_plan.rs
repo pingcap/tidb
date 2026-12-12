@@ -3660,7 +3660,7 @@ mod tests {
     fn a_scan_prints_the_used_statistics_it_was_planned_with() {
         let catalog = tidb_infoschema_perfschema::mock_catalog();
         let entry: tidb_stmtctx::used_stats::SharedUsedStatsInfo = std::sync::Arc::new(
-            std::sync::Mutex::new(tidb_stmtctx::used_stats::UsedStatsInfoForTable {
+            tidb_goruntime::sync::Mutex::new(tidb_stmtctx::used_stats::UsedStatsInfoForTable {
                 name: "t".to_owned(),
                 version: 1,
                 ..Default::default()

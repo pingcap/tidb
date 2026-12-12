@@ -53,7 +53,7 @@ struct LockSession {
 
 /// Go `AdvisoryLockContext` over the locks this session holds.
 #[derive(Clone, Default)]
-struct HeldLocks(std::sync::Arc<std::sync::Mutex<BTreeSet<String>>>);
+struct HeldLocks(std::sync::Arc<tidb_goruntime::sync::Mutex<BTreeSet<String>>>);
 
 impl tidb_expropt::AdvisoryLockContext for HeldLocks {
     fn get_advisory_lock(&self, name: &str, _: i64) -> Result<(), tidb_expropt::GetAdvisoryLockError> {

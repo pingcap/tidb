@@ -5,7 +5,7 @@ use crate::backfilling_dist_executor::{
     BackfillSubTaskMeta, BackfillTaskMeta, decode_backfill_sub_task_meta,
 };
 use crate::backfilling_dist_scheduler::{LitBackfillScheduler, calculate_region_batch};
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 use tidb_ddl_ingest::backend::{BackendCtx, UnregisterOpt};
 use tidb_ddl_ingest::backend_mgr::{BackendCtxBuilder, create_local_backend};
 use tidb_dxf::*;

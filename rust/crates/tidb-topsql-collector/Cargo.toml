@@ -11,6 +11,7 @@ description = "TiDB util/topsql/collector: Go pkg/util/topsql/collector (Rust re
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 prost.workspace = true
 hex = "0.4"
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }

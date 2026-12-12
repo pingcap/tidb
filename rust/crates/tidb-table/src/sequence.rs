@@ -53,7 +53,8 @@ use tidb_autoid::sequence::{
     seek_to_first_sequence_value, get_offset, LocalSequenceCounter,
     SequenceCounter, SequenceError,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `sequenceCommon`: one table instance's local cache window.
 #[derive(Debug)]

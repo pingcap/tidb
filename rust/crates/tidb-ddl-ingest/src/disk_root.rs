@@ -3,10 +3,8 @@
 use crate::{Error, Result, check_env_error};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{
-    Arc, RwLock,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use tidb_goruntime::sync::RwLock;
 use tidb_lightning_common::get_storage_size;
 
 const CAPACITY_THRESHOLD: f64 = 0.9;

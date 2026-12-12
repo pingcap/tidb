@@ -3189,7 +3189,7 @@ fn ts_validation_global_hook_updates_the_client_switch() {
 /// every variable's `SetGlobal`.
 #[test]
 fn low_resolution_tso_update_interval_reaches_the_store_oracle() {
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     #[derive(Debug, Default)]
     struct Policy(Mutex<Vec<std::time::Duration>>);
     impl vars::PdRegionPolicy for Policy {

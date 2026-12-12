@@ -34,7 +34,7 @@ struct Recorded {
     fixes: BTreeSet<u64>,
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     static RECORDING: RefCell<Option<Recorded>> = const { RefCell::new(None) };
 }
 

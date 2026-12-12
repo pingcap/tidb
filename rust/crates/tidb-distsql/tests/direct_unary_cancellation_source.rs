@@ -74,7 +74,7 @@ fn closing_one_bound_request_does_not_cancel_its_execution_or_sibling() {
 fn concurrent_execution_cancel_cannot_miss_a_registering_request() {
     for _ in 0..64 {
         let execution = Arc::new(tidb_kv::CancelHandle::default());
-        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let barrier = Arc::new(tidb_goruntime::sync::Barrier::new(2));
         let child_execution = Arc::clone(&execution);
         let child_barrier = Arc::clone(&barrier);
         let child = std::thread::spawn(move || {

@@ -360,6 +360,39 @@ impl CopPagingState {
         runtime: Option<tidb_kv::ResponseRuntimeStats>,
         now: Duration,
     ) -> Result<CopPagingOutcome, CopPagingError> {
+        let data = response.data.clone();
+        self.accept_response_with_runtime_parts(response, data, runtime, now)
+    }
+
+    /// Owned counterpart of [`Self::accept_response_with_runtime`] that moves
+    /// `response.data` directly into the response channel without cloning the
+    /// `Bytes` buffer.
+    pub fn accept_response_with_runtime_owned(
+        &mut self,
+        mut response: CoprocessorResponse,
+        runtime: Option<tidb_kv::ResponseRuntimeStats>,
+        now: Duration,
+    ) -> Result<CopPagingOutcome, CopPagingError> {
+        if self.complete {
+            return Ok(self.completed_outcome());
+        }
+        self.preflight_accept_response()?;
+        let start_key_len = match response.range.as_ref() {
+            Some(range) => range.start.len(),
+            None => self.ranges.get(0).map_or(0, |range| range.start_key.len()),
+        };
+        self.check_resp_oom(cop_response_mem_size(&response, start_key_len, runtime.is_some()));
+        let data = std::mem::take(&mut response.data);
+        self.finish_accept_response(&response, data, runtime, now)
+    }
+
+    fn accept_response_with_runtime_parts(
+        &mut self,
+        response: &CoprocessorResponse,
+        data: prost::bytes::Bytes,
+        runtime: Option<tidb_kv::ResponseRuntimeStats>,
+        now: Duration,
+    ) -> Result<CopPagingOutcome, CopPagingError> {
         if self.complete {
             return Ok(self.completed_outcome());
         }
@@ -371,11 +404,19 @@ impl CopPagingState {
             None => self.ranges.get(0).map_or(0, |range| range.start_key.len()),
         };
         self.check_resp_oom(cop_response_mem_size(response, start_key_len, runtime.is_some()));
+        self.finish_accept_response(response, data, runtime, now)
+    }
+
+    fn finish_accept_response(
+        &mut self,
+        response: &CoprocessorResponse,
+        data: prost::bytes::Bytes,
+        runtime: Option<tidb_kv::ResponseRuntimeStats>,
+        now: Duration,
+    ) -> Result<CopPagingOutcome, CopPagingError> {
         match runtime {
-            Some(runtime) => self
-                .responses
-                .push_result_with_runtime(response.data.clone(), runtime)?,
-            None => self.responses.push_result(response.data.clone())?,
+            Some(runtime) => self.responses.push_result_with_runtime(data, runtime)?,
+            None => self.responses.push_result(data)?,
         }
         self.queued_responses += 1;
         // Go's worker sends `result.resp`, then `result.batchRespList`.
@@ -434,12 +475,13 @@ impl CopPagingState {
         }
         // Go builds the child's `copResponse` from its data and execution
         // details only (no start key) before `checkRespOOM`.
-        let child = CoprocessorResponse {
-            data: data.clone(),
+        let mut child = CoprocessorResponse {
+            data,
             exec_details_v2,
             ..CoprocessorResponse::default()
         };
         self.check_resp_oom(cop_response_mem_size(&child, 0, runtime.is_some()));
+        let data = std::mem::take(&mut child.data);
         match runtime {
             Some(runtime) => self.responses.push_result_with_runtime(data, runtime)?,
             None => self.responses.push_result(data)?,
@@ -510,6 +552,17 @@ impl CopPagingState {
             remaining_ranges: KeyRanges::default(),
             next_paging_size: 0,
             observed_read_bytes: 0,
+        }
+    }
+}
+
+impl Drop for CopPagingState {
+    fn drop(&mut self) {
+        let unconsumed: i64 = self.charged.drain(..).sum();
+        if unconsumed != 0 {
+            if let Some(tracker) = &self.mem_tracker {
+                let _ = tracker.consume(-unconsumed);
+            }
         }
     }
 }

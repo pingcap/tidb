@@ -174,7 +174,7 @@ pub fn is_auto_analyze_worker(m: Option<&dyn Manager>) -> bool {
 
 /// Go `managerStoreKey`'s value: the manager bound to the node's store (a
 /// node process opens one store).
-static STORE_MANAGER: std::sync::RwLock<Option<std::sync::Arc<dyn Manager>>> = std::sync::RwLock::new(None);
+static STORE_MANAGER: tidb_goruntime::sync::RwLock<Option<std::sync::Arc<dyn Manager>>> = tidb_goruntime::sync::RwLock::new(None);
 
 /// Go `SetManagerForStore`: binds the manager to the store. Passing `None`
 /// removes it.

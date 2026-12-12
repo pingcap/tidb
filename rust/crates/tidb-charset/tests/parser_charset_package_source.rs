@@ -25,7 +25,7 @@ use tidb_charset::{
     TIFLASH_SUPPORTED_CHARSETS,
 };
 
-static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static REGISTRY_TEST_LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
 #[test]
 fn test_valid_charset() {

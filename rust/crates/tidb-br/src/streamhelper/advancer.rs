@@ -20,7 +20,8 @@
 //! the GC safe point at it, and resolves the locks that keep it from moving.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::{Mutex, MutexGuard, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use tidb_gocontext::Context;

@@ -59,10 +59,48 @@ pub fn convert_column_info(field: &ResultFieldMetadata) -> ColumnInfo {
     }
 }
 
+/// Owned counterpart of [`convert_column_info`] that moves string fields
+/// instead of cloning them.
+pub fn convert_column_info_owned(field: ResultFieldMetadata) -> ColumnInfo {
+    let code = field.field_type.code;
+    let type_code = if code == FieldTypeCode::Varchar {
+        TYPE_VAR_STRING
+    } else {
+        code.mysql_type()
+    };
+    let org_name = if field.empty_org_name {
+        String::new()
+    } else {
+        field.org_name
+    };
+    let column_length = column_length(&field.field_type);
+    let charset = charset_default_collation_id(field.field_type.collation);
+    let decimal = decimal_places(&field.field_type);
+
+    ColumnInfo {
+        schema: field.schema,
+        table: field.table,
+        org_table: field.org_table,
+        name: field.name,
+        org_name,
+        column_length,
+        charset,
+        flag: field.field_type.flags,
+        decimal,
+        type_code,
+        default_value: None,
+    }
+}
+
 /// Go `tidbResultSet.Columns()`: [`convert_column_info`] over the record
 /// set's fields.
 pub fn convert_column_infos(fields: &[ResultFieldMetadata]) -> Vec<ColumnInfo> {
     fields.iter().map(convert_column_info).collect()
+}
+
+/// Owned counterpart of [`convert_column_infos`].
+pub fn convert_column_infos_owned(fields: Vec<ResultFieldMetadata>) -> Vec<ColumnInfo> {
+    fields.into_iter().map(convert_column_info_owned).collect()
 }
 
 fn column_length(field: &ResultFieldTypeMetadata) -> u32 {

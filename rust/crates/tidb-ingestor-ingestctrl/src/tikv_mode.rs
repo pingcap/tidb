@@ -127,7 +127,7 @@ pub fn switch_mode_periodically(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
 
     #[derive(Default)]
     struct Stores {

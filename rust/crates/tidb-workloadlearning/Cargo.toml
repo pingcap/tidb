@@ -11,6 +11,7 @@ description = "TiDB workloadlearning: Go pkg/workloadlearning (Rust rewrite)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 chrono = { workspace = true }
 prost = { workspace = true }
 serde = { workspace = true }

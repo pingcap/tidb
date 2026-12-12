@@ -15,7 +15,7 @@ use crate::domain::configured_user_store::ConfiguredUserStore;
 use crate::domain::session_api::{ConnectionCancellation, ConnectionClose};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Condvar;
+use tidb_goruntime::sync::Condvar;
 use tidb_datatype::Datum;
 
 struct UndeterminedAnalyze;
@@ -486,7 +486,7 @@ fn load_stats_stores_the_dumped_fm_sketches_as_go() {
     ]);
     json["database_name"] = serde_json::json!("load_stats_fm");
     let sketched_columns = json["columns"].as_object().expect("the dump has columns").len();
-    let dump = Arc::new(std::sync::Mutex::new(serde_json::to_vec(&json).expect("the dump serializes")));
+    let dump = Arc::new(tidb_goruntime::sync::Mutex::new(serde_json::to_vec(&json).expect("the dump serializes")));
     let mut session = crate::Session::new_on_mock_store();
     session.set_client_local_file_reader(Arc::new({
         let dump = Arc::clone(&dump);

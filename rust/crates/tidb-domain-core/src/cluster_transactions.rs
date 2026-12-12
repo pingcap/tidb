@@ -62,7 +62,8 @@ pub use tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource;
 /// [`tidb_kv::driver::tikv_store::StoreTimestampFuture`]).
 pub type TimestampFuture = Box<dyn FnOnce() -> Result<u64, String> + Send>;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_store_driver_txn::transaction::StoreClient;
 

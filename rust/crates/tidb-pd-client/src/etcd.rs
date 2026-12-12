@@ -41,7 +41,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use etcd_client::{
@@ -262,7 +263,7 @@ impl EtcdConnections {
         })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, EtcdConnection>> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<String, EtcdConnection>> {
         self.clients
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1626,7 +1627,7 @@ struct DeliveryState {
 }
 
 impl WatchDelivery {
-    fn lock(&self) -> std::sync::MutexGuard<'_, DeliveryState> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, DeliveryState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1654,7 +1655,7 @@ impl WatchDelivery {
         Offered::Queued
     }
 
-    fn callback(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn Fn(&WatchResponse) + Send>>> {
+    fn callback(&self) -> tidb_goruntime::sync::MutexGuard<'_, Option<Box<dyn Fn(&WatchResponse) + Send>>> {
         self.on_response
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2713,11 +2714,11 @@ mod tests {
 
     /// A gate that lets a counted number of calls through: every call blocks
     /// until the test grants it a pass, or opens the gate for good.
-    struct Passes(Mutex<Option<usize>>, std::sync::Condvar);
+    struct Passes(Mutex<Option<usize>>, tidb_goruntime::sync::Condvar);
 
     impl Passes {
         fn new() -> Arc<Self> {
-            Arc::new(Self(Mutex::new(Some(0)), std::sync::Condvar::new()))
+            Arc::new(Self(Mutex::new(Some(0)), tidb_goruntime::sync::Condvar::new()))
         }
 
         fn pass(&self) {

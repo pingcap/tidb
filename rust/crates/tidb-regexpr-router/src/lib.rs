@@ -28,7 +28,7 @@ use tidb_table_filter::Table as FilterTable;
 use tidb_table_router::TableRule;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 const MIN_CACHED_RULES: usize = 8;
 const MAX_CACHED_MATCHES: usize = 1024;

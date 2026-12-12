@@ -74,7 +74,7 @@ pub struct ProbeWorkerV2 {
     probe_time: std::cell::Cell<std::time::Duration>,
     /// This worker's `joinRowCounter` slot (Go `JoinProbe.joinedRows`),
     /// when runtime stats are collected.
-    joined_rows: Option<(std::sync::Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>, usize)>,
+    joined_rows: Option<(std::sync::Arc<Vec<tidb_goruntime::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>, usize)>,
 }
 
 enum Stop {
@@ -165,7 +165,7 @@ impl ProbeWorkerV2 {
     #[must_use]
     pub fn with_joined_rows(
         mut self,
-        joined_rows: Option<(std::sync::Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>, usize)>,
+        joined_rows: Option<(std::sync::Arc<Vec<tidb_goruntime::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>, usize)>,
     ) -> Self {
         self.joined_rows = joined_rows;
         self

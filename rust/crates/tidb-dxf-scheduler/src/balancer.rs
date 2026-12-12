@@ -15,7 +15,7 @@
 //! Go `balancer.go`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_dxf::{SubtaskBase, Task, TaskBase, SUBTASK_STATE_RUNNING};

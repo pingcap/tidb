@@ -11,6 +11,7 @@ description = "TiDB statistics initialization workers."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-logutil = { path = "../tidb-logutil" }
 crossbeam-channel = "0.5"
 tidb-config = { path = "../tidb-config" }

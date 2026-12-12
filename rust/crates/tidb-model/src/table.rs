@@ -23,7 +23,7 @@
 
 use chrono::{DateTime, FixedOffset};
 use std::ops::{Deref, DerefMut};
-use std::sync::{RwLockReadGuard, RwLockWriteGuard};
+use tidb_goruntime::sync::{RwLockReadGuard, RwLockWriteGuard};
 use tidb_ast::{
     CiString, ColumnChoice, TableLockType, ViewAlgorithm, ViewCheckOption, ViewSecurity,
 };

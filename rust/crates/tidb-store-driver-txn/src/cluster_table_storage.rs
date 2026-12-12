@@ -56,7 +56,8 @@
 //! [`MutationBuffer`]: crate::cluster_storage::MutationBuffer
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
@@ -250,7 +251,7 @@ where
 {
     /// The statement's read transaction; a statement setting takes the lock
     /// (Go `SetOption` under `KVSnapshot.mu`). `None` once it has finished.
-    transaction: std::sync::Mutex<Option<TikvTxn<S>>>,
+    transaction: tidb_goruntime::sync::Mutex<Option<TikvTxn<S>>>,
     /// The transaction's reads, which the statement's readers share; `None`
     /// once the statement has finished, and every read after that is
     /// refused.
@@ -288,7 +289,7 @@ impl<S: StoreClient> PreparedStatementSnapshot<S> {
         let transaction = self.opener.begin_read_only_at(start_ts)?;
         Ok(StatementSnapshot {
             snapshot: Some(transaction.snapshot()),
-            transaction: std::sync::Mutex::new(Some(transaction)),
+            transaction: tidb_goruntime::sync::Mutex::new(Some(transaction)),
             start_ts,
             timeout: self.timeout,
             cancellation: tidb_gocontext::Context::background(),
@@ -316,7 +317,7 @@ impl StatementSnapshot {
         let transaction = opener.begin_read_only_at(start_ts)?;
         Ok(StatementSnapshot {
             snapshot: Some(transaction.snapshot()),
-            transaction: std::sync::Mutex::new(Some(transaction)),
+            transaction: tidb_goruntime::sync::Mutex::new(Some(transaction)),
             start_ts,
             timeout,
             cancellation: tidb_gocontext::Context::background(),
@@ -498,7 +499,7 @@ where
     get_rpc_count: std::sync::atomic::AtomicU64,
     /// The statement's settings and ctx values for the direct read (Go
     /// `SetOption` under `KVSnapshot.mu`).
-    settings: std::sync::Mutex<MaxTsSettings>,
+    settings: tidb_goruntime::sync::Mutex<MaxTsSettings>,
 }
 
 #[derive(Default)]
@@ -533,7 +534,7 @@ impl<S: StoreClient> MaxTsSnapshot<S> {
         options
     }
 
-    fn settings(&self) -> std::sync::MutexGuard<'_, MaxTsSettings> {
+    fn settings(&self) -> tidb_goruntime::sync::MutexGuard<'_, MaxTsSettings> {
         self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -1414,8 +1415,8 @@ pub struct PessimisticLockObservation {
     pub locked_with_conflict_count: usize,
 }
 
-thread_local! {
-    /// The lock activity of the statement CURRENTLY RUNNING on this worker,
+tidb_goruntime::goroutine_local! {
+    /// The lock activity of the statement CURRENTLY RUNNING on this goroutine,
     /// accumulated across every lock RPC the statement makes and drained at
     /// the statement boundary. The generic lock loop knows the numbers; the
     /// dashboard families live one crate up, so the server's statement seam
@@ -1431,7 +1432,7 @@ thread_local! {
         });
 }
 
-/// Reads (and clears) the accumulated lock observation for this worker.
+/// Reads (and clears) the accumulated lock observation for this goroutine.
 #[must_use]
 pub fn take_last_pessimistic_lock_observation() -> Option<PessimisticLockObservation> {
     LAST_LOCK_OBSERVATION.with(|slot| {
@@ -1580,7 +1581,7 @@ struct StatementReader<S: StoreClient> {
 }
 
 impl<S: StoreClient> SessionSnapshot<S> {
-    fn settings(&self) -> std::sync::MutexGuard<'_, StatementReadSettings> {
+    fn settings(&self) -> tidb_goruntime::sync::MutexGuard<'_, StatementReadSettings> {
         self.settings.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -2133,7 +2134,7 @@ mod tests {
     /// snapshot itself.
     fn a_finished_statement_snapshot_refuses_reads_and_finishes_once() {
         let mut snapshot: StatementSnapshot = StatementSnapshot {
-            transaction: std::sync::Mutex::new(None),
+            transaction: tidb_goruntime::sync::Mutex::new(None),
             snapshot: None,
             start_ts: 42,
             timeout: Duration::from_secs(1),

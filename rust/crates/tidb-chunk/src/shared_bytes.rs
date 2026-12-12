@@ -25,7 +25,8 @@ use std::fmt;
 use std::mem;
 use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, TryLockError};
+use std::sync::{Arc, OnceLock, TryLockError};
+use tidb_goruntime::sync::{Mutex, RwLock, RwLockReadGuard};
 use tidb_charset::Collation;
 use tidb_datatype::{
     BinaryJSON, BinaryJSONError, Datum, EncodedJSONLayout, SharedVectorBytes, StringDatum,

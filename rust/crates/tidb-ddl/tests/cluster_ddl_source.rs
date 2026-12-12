@@ -4324,6 +4324,11 @@ pub(crate) fn stored_table(
 /// stored table's indexes.
 #[test]
 fn an_anonymous_added_index_is_named_against_the_stored_table() {
+    // NextGen ADD INDEX planning sizes its resources from the DXF nodes (Go
+    // `initJobReorgMetaFromVariables`), which this domain-less harness lacks.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut store = bootstrapped();
     let table_id = table_with_two_columns(&mut store);
     let first = plan(
@@ -4346,6 +4351,11 @@ fn an_anonymous_added_index_is_named_against_the_stored_table() {
 /// no-op that spends no schema version.
 #[test]
 fn a_duplicate_index_name_is_refused_and_if_not_exists_is_a_no_op() {
+    // NextGen ADD INDEX planning sizes its resources from the DXF nodes (Go
+    // `initJobReorgMetaFromVariables`), which this domain-less harness lacks.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut store = bootstrapped();
     table_with_two_columns(&mut store);
     let write = plan(&mut store, "CREATE INDEX vi ON u6.minimal (v)", 470_000_000);
@@ -4575,6 +4585,11 @@ fn truncate_reallocates_the_table_id_and_restarts_the_allocators() {
 /// All prefix-index spellings retain their key-part lengths in published metadata.
 #[test]
 fn prefix_index_spellings_preserve_key_part_lengths() {
+    // NextGen ADD INDEX planning sizes its resources from the DXF nodes (Go
+    // `initJobReorgMetaFromVariables`), which this domain-less harness lacks.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut store = bootstrapped();
     for (name, sql, unique) in [
         (
@@ -4925,6 +4940,11 @@ fn inline_add_column_check_matches_gos_discard_and_off_warning() {
 
 #[test]
 fn grouped_add_columns_admits_check_against_original_schema_then_refuses_job() {
+    // NextGen ADD INDEX planning sizes its resources from the DXF nodes (Go
+    // `initJobReorgMetaFromVariables`), which this domain-less harness lacks.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut store = bootstrapped();
     let context = tidb_sessionctx::StmtContext::for_query().with_enable_check_constraint(true);
     let lower = |sql: &str, context: &tidb_sessionctx::StmtContext| {
@@ -5079,6 +5099,11 @@ fn add_column_first_and_after_move_offsets_and_repoint_indexes() {
 /// (`modify_column.go:700`).
 #[test]
 fn modify_column_moves_the_column_and_refuses_a_self_anchor() {
+    // NextGen ADD INDEX planning sizes its resources from the DXF nodes (Go
+    // `initJobReorgMetaFromVariables`), which this domain-less harness lacks.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut store = bootstrapped();
     let write = plan(
         &mut store,
@@ -5448,6 +5473,11 @@ fn check_job_admission_uses_alter_column_errors_and_constraint_name_scope() {
 
 #[test]
 fn grouped_drop_columns_remove_every_owned_index_range() {
+    // NextGen ADD INDEX planning sizes its resources from the DXF nodes (Go
+    // `initJobReorgMetaFromVariables`), which this domain-less harness lacks.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut store = bootstrapped();
     let write = plan(
         &mut store,
@@ -5476,6 +5506,11 @@ fn grouped_drop_columns_remove_every_owned_index_range() {
 
 #[test]
 fn cluster_column_batch_admits_original_names_before_execution() {
+    // NextGen ADD INDEX planning sizes its resources from the DXF nodes (Go
+    // `initJobReorgMetaFromVariables`), which this domain-less harness lacks.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     for (sql, code) in [
         (
             "ALTER TABLE u6.t RENAME COLUMN a TO renamed, RENAME COLUMN renamed TO last_name",
@@ -5511,6 +5546,11 @@ fn cluster_column_batch_admits_original_names_before_execution() {
 
 #[test]
 fn cluster_column_batch_positions_keep_index_identity() {
+    // NextGen ADD INDEX planning sizes its resources from the DXF nodes (Go
+    // `initJobReorgMetaFromVariables`), which this domain-less harness lacks.
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
     let mut store = bootstrapped();
     let create = plan(
         &mut store,

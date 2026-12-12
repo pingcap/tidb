@@ -17,7 +17,8 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
-use std::sync::{LazyLock, Once, RwLock};
+use std::sync::{LazyLock, Once};
+use tidb_goruntime::sync::RwLock;
 
 use chrono::{Local, Offset, TimeZone as _, Utc};
 use chrono_tz::Tz;
@@ -408,7 +409,7 @@ fn parse_duration_hms(s: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
 
     // $TZ and the system-tz global are process-wide; serialize the tests that
     // touch them (Go runs its package tests in one process too).

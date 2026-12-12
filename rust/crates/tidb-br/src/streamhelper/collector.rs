@@ -18,7 +18,8 @@
 //! `GetLastFlushTSOfRegion` calls.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::Mutex;
 
 use crossbeam_channel::{Receiver, Sender};
 use tidb_gocontext::{CancelFunc, Context};

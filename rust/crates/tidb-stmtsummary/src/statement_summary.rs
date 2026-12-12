@@ -18,7 +18,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
@@ -1716,7 +1717,9 @@ impl StmtSummaryByDigestMap {
         } else {
             0
         };
-        thread_local! {
+        // Goroutine-local: the borrow below spans the map's lock, whose wait
+        // runs another goroutine of this worker.
+        tidb_goruntime::goroutine_local! {
             static REUSABLE_DIGEST_KEY: std::cell::RefCell<StmtDigestKey> =
                 std::cell::RefCell::new(StmtDigestKey::new());
         }
@@ -2167,6 +2170,37 @@ mod fast_update_tests {
         assert_eq!(guard.cumulative.sum_result_rows, 3);
         assert_eq!(guard.cumulative.plan_cache_hits, 2);
         assert!(guard.cumulative.auth_users.contains("root"));
+    }
+
+    /// Two connections of one worker record a statement while another
+    /// thread holds the map: each waits as a goroutine, so both are inside
+    /// the fast path on one thread at once.
+    #[test]
+    fn connections_on_one_worker_wait_for_the_map_together() {
+        let map = std::sync::Arc::new(StmtSummaryByDigestMap::new());
+        map.clear();
+        map.set_enabled(true);
+        map.set_refresh_interval(1800);
+        map.set_history_size(24);
+        let held = map.inner.write().unwrap();
+        let recording = std::sync::Arc::clone(&map);
+        let worker = tidb_goruntime::proc::spawn(1 << 20, move || {
+            let connections: Vec<_> = (0..2)
+                .map(|_| {
+                    let map = std::sync::Arc::clone(&recording);
+                    tidb_goruntime::proc::spawn_local(4 << 20, move || {
+                        let info = crate::statement_summary::tests::generate_any_exec_info();
+                        map.add_statement_lazy(&fast_of(&info), crate::statement_summary::tests::generate_any_exec_info);
+                    })
+                    .unwrap()
+                })
+                .collect();
+            connections.into_iter().map(|connection| connection.join().is_ok()).collect::<Vec<_>>()
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        drop(held);
+        assert_eq!(worker.join().unwrap(), [true, true]);
     }
 
     fn fast_of(info: &StmtExecInfo) -> StmtExecFastUpdate<'_> {

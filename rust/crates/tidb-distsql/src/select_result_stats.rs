@@ -129,6 +129,45 @@ impl SelectResultRuntimeStats {
         }
     }
 
+    /// Allocation-free counterpart of [`Self::merge_cop_runtime_stats`] that
+    /// borrows backoff entries and `RegionRequestRuntimeStats` directly.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        reason = "Go int64(time.Duration) conversion"
+    )]
+    pub fn merge_cop_runtime_stats_borrowed(
+        &mut self,
+        processed_keys: i64,
+        backoff_sleep_ns: &[(String, u64)],
+        process_time: StdDuration,
+        wait_time: StdDuration,
+        req_stats: Option<&tikv_client::RegionRequestRuntimeStats>,
+        copr_cache_hit: bool,
+        resp_time: StdDuration,
+    ) {
+        self.cop_resp_time
+            .add(Duration(resp_time.as_nanos() as i64));
+        self.proc_keys.add(Int64(processed_keys));
+        if !backoff_sleep_ns.is_empty() {
+            for (kind, nanos) in backoff_sleep_ns {
+                *self.backoff_sleep.entry(kind.clone()).or_default() +=
+                    StdDuration::from_nanos(*nanos);
+            }
+        }
+        self.total_process_time += process_time;
+        self.total_wait_time += wait_time;
+        if let Some(req_stats) = req_stats {
+            match &self.req_stat {
+                None => self.req_stat = Some(req_stats.clone()),
+                Some(existing) => existing.merge(req_stats),
+            }
+        }
+        if copr_cache_hit {
+            self.copr_cache_hit_num += 1;
+        }
+    }
+
     /// Go `r.stats.copRespTime.Size()`: the responses recorded so far.
     #[must_use]
     pub fn cop_resp_count(&self) -> usize {

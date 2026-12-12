@@ -10,7 +10,7 @@ use crate::stats::{BatchStreamMetrics, BatchStreamRequestCounter, BatchStreamTai
 use crate::{Error, Result};
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 
@@ -336,11 +336,11 @@ pub(crate) enum BatchResponseDisposition {
 /// The native protobuf message passed from the receive loop to the waiting RPC.
 pub(crate) type BatchResponsePayload = Box<dyn Any + Send>;
 
-struct BatchPendingResponse {
+pub(crate) struct BatchPendingResponse {
     forwarded_host: String,
     sender: oneshot::Sender<Result<BatchResponsePayload>>,
     telemetry: Arc<BatchRequestTelemetry>,
-    stream_metrics: Option<BatchStreamMetricLabels>,
+    stream_metrics: Option<Arc<BatchStreamMetricLabels>>,
 }
 
 /// The stream identity that owns one published response slot. Keeping it with
@@ -415,16 +415,49 @@ impl BatchStreamProgress {
     }
 }
 
-/// Pending batch responses keyed by source `BatchCommands` request ID.
+struct PendingShard {
+    entries: Mutex<HashMap<u64, BatchPendingResponse>>,
+    /// client-go `batchCommandsClient.sent`: number of currently pending
+    /// entries on this pooled BatchCommands connection, kept exact under the
+    /// shard lock and read lock-free by `len_for_connection`.
+    count: AtomicUsize,
+}
+
+impl PendingShard {
+    fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            count: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Pending batch responses keyed by source `BatchCommands` request ID, sharded
+/// per pooled connection (`connection_index`) to mirror client-go's per-
+/// `batchCommandsClient` `batched` map and `sent` counter.
 #[allow(dead_code)]
 pub(crate) struct BatchPendingResponses {
-    entries: Mutex<HashMap<u64, BatchPendingResponse>>,
+    shards: Box<[PendingShard]>,
+    unassigned: Mutex<HashMap<u64, BatchPendingResponse>>,
+    has_unassigned: AtomicBool,
+    closed: AtomicBool,
 }
 
 impl BatchPendingResponses {
     pub(crate) fn new() -> Self {
+        Self::with_connections(4)
+    }
+
+    pub(crate) fn with_connections(connection_count: usize) -> Self {
+        let shards = (0..connection_count.max(1))
+            .map(|_| PendingShard::new())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Self {
-            entries: Mutex::new(HashMap::new()),
+            shards,
+            unassigned: Mutex::new(HashMap::new()),
+            has_unassigned: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         }
     }
 
@@ -432,14 +465,28 @@ impl BatchPendingResponses {
     /// explicit send/stream failure. This is client-go's batch-client `sent`
     /// counter expressed without its transient negative-value race.
     pub(crate) fn len(&self) -> usize {
-        self.entries.lock().unwrap().len()
+        let sharded: usize = self
+            .shards
+            .iter()
+            .map(|shard| shard.count.load(Ordering::Acquire))
+            .sum();
+        if !self.has_unassigned.load(Ordering::Acquire) {
+            return sharded;
+        }
+        sharded + self.unassigned.lock().unwrap().len()
     }
 
     /// Number of requests published through one pooled BatchCommands client.
     /// client-go applies `MaxConcurrencyRequestLimit` independently to every
     /// `batchCommandsClient`, not to the address-wide pending map.
     pub(crate) fn len_for_connection(&self, connection_index: usize) -> usize {
-        self.entries
+        if let Some(shard) = self.shards.get(connection_index) {
+            return shard.count.load(Ordering::Acquire);
+        }
+        if !self.has_unassigned.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.unassigned
             .lock()
             .unwrap()
             .values()
@@ -465,42 +512,55 @@ impl BatchPendingResponses {
         const HANG_THRESHOLD: std::time::Duration = std::time::Duration::from_secs(90);
 
         let mut by_connection = std::collections::BTreeMap::new();
-        for (id, entry) in self.entries.lock().unwrap().iter() {
-            let Some(connection_index) = entry
-                .stream_metrics
-                .as_ref()
-                .map(|metrics| metrics.connection_index)
-            else {
-                continue;
-            };
-            let stats: &mut PendingBatchRequestStats =
-                by_connection.entry(connection_index).or_default();
-            let wait = entry.telemetry.wait_duration(now);
-            if wait < SLOW_THRESHOLD {
-                continue;
-            }
-            stats.slow_count += 1;
-            let unconfirmed = entry
-                .stream_metrics
-                .as_ref()
-                .map_or(true, |metrics| metrics.progress.max_response_id() < *id);
-            if unconfirmed {
-                stats.slow_unconfirmed_count += 1;
-            }
-            if wait >= HANG_THRESHOLD {
-                stats.hanging_count += 1;
+        let mut visit = |entries: &HashMap<u64, BatchPendingResponse>| {
+            for (id, entry) in entries.iter() {
+                let Some(connection_index) = entry
+                    .stream_metrics
+                    .as_ref()
+                    .map(|metrics| metrics.connection_index)
+                else {
+                    continue;
+                };
+                let stats: &mut PendingBatchRequestStats =
+                    by_connection.entry(connection_index).or_default();
+                let wait = entry.telemetry.wait_duration(now);
+                if wait < SLOW_THRESHOLD {
+                    continue;
+                }
+                stats.slow_count += 1;
+                let unconfirmed = entry
+                    .stream_metrics
+                    .as_ref()
+                    .map_or(true, |metrics| metrics.progress.max_response_id() < *id);
                 if unconfirmed {
-                    stats.hanging_unconfirmed_count += 1;
+                    stats.slow_unconfirmed_count += 1;
+                }
+                if wait >= HANG_THRESHOLD {
+                    stats.hanging_count += 1;
+                    if unconfirmed {
+                        stats.hanging_unconfirmed_count += 1;
+                    }
+                }
+                if stats.oldest_wait.is_none_or(|oldest| wait > oldest) {
+                    stats.oldest_id = Some(*id);
+                    stats.oldest_wait = Some(wait);
+                    stats.oldest_received_by_tikv = !unconfirmed;
+                    // client-go `entry.canceled`: the caller stopped waiting.
+                    stats.oldest_canceled = entry.sender.is_closed();
+                    stats.oldest_progress = entry.telemetry.progress(now);
                 }
             }
-            if stats.oldest_wait.is_none_or(|oldest| wait > oldest) {
-                stats.oldest_id = Some(*id);
-                stats.oldest_wait = Some(wait);
-                stats.oldest_received_by_tikv = !unconfirmed;
-                // client-go `entry.canceled`: the caller stopped waiting.
-                stats.oldest_canceled = entry.sender.is_closed();
-                stats.oldest_progress = entry.telemetry.progress(now);
+        };
+        for shard in self.shards.iter() {
+            if shard.count.load(Ordering::Acquire) == 0 {
+                continue;
             }
+            let entries = shard.entries.lock().unwrap();
+            visit(&entries);
+        }
+        if self.has_unassigned.load(Ordering::Acquire) {
+            let entries = self.unassigned.lock().unwrap();
+            visit(&entries);
         }
         by_connection.retain(|_, stats| stats.slow_count != 0);
         by_connection
@@ -533,29 +593,272 @@ impl BatchPendingResponses {
         stream_metrics: Option<BatchStreamMetricLabels>,
     ) {
         assert_ne!(id, 0, "batch request ID zero is reserved");
-        let previous = self.entries.lock().unwrap().insert(
-            id,
-            BatchPendingResponse {
-                forwarded_host: forwarded_host.into(),
-                sender,
-                telemetry,
-                stream_metrics,
-            },
-        );
+        let entry = BatchPendingResponse {
+            forwarded_host: forwarded_host.into(),
+            sender,
+            telemetry,
+            stream_metrics: stream_metrics.map(Arc::new),
+        };
+        if let Some(shard) = entry
+            .stream_metrics
+            .as_ref()
+            .and_then(|metrics| self.shards.get(metrics.connection_index))
+        {
+            let mut entries = shard.entries.lock().unwrap();
+            let previous = entries.insert(id, entry);
+            assert!(
+                previous.is_none(),
+                "batch request ID must be unique while pending"
+            );
+            shard.count.store(entries.len(), Ordering::Release);
+            return;
+        }
+        let mut entries = self.unassigned.lock().unwrap();
+        let previous = entries.insert(id, entry);
         assert!(
             previous.is_none(),
             "batch request ID must be unique while pending"
         );
+        self.has_unassigned.store(true, Ordering::Release);
+    }
+
+    /// Registers an entire batch for one pooled connection under a single shard
+    /// lock. Returns `false` (and immediately fails every item with
+    /// `"batch client closed"`) if `fail_all` has already closed this table,
+    /// preventing a TOCTOU race between `BatchCommandsStream::publish` and
+    /// `close_now()` from orphaning pending entries.
+    pub(crate) fn register_batch_for_connection<I>(
+        &self,
+        connection_index: usize,
+        forwarded_host: &str,
+        stream_metrics: &Arc<BatchStreamMetricLabels>,
+        items: I,
+    ) -> bool
+    where
+        I: IntoIterator<
+            Item = (
+                u64,
+                oneshot::Sender<Result<BatchResponsePayload>>,
+                Arc<BatchRequestTelemetry>,
+            ),
+        >,
+    {
+        if let Some(shard) = self.shards.get(connection_index) {
+            let mut entries = shard.entries.lock().unwrap();
+            if self.closed.load(Ordering::Acquire) {
+                drop(entries);
+                for (_, sender, telemetry) in items {
+                    let error = Error::StringError("batch client closed".to_owned());
+                    telemetry.complete(Some(&error));
+                    let _ = sender.send(Err(error));
+                }
+                return false;
+            }
+            for (id, sender, telemetry) in items {
+                assert_ne!(id, 0, "batch request ID zero is reserved");
+                let previous = entries.insert(
+                    id,
+                    BatchPendingResponse {
+                        forwarded_host: forwarded_host.to_owned(),
+                        sender,
+                        telemetry,
+                        stream_metrics: Some(Arc::clone(stream_metrics)),
+                    },
+                );
+                assert!(
+                    previous.is_none(),
+                    "batch request ID must be unique while pending"
+                );
+            }
+            shard.count.store(entries.len(), Ordering::Release);
+            return true;
+        }
+        let mut entries = self.unassigned.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            drop(entries);
+            for (_, sender, telemetry) in items {
+                let error = Error::StringError("batch client closed".to_owned());
+                telemetry.complete(Some(&error));
+                let _ = sender.send(Err(error));
+            }
+            return false;
+        }
+        for (id, sender, telemetry) in items {
+            assert_ne!(id, 0, "batch request ID zero is reserved");
+            let previous = entries.insert(
+                id,
+                BatchPendingResponse {
+                    forwarded_host: forwarded_host.to_owned(),
+                    sender,
+                    telemetry,
+                    stream_metrics: Some(Arc::clone(stream_metrics)),
+                },
+            );
+            assert!(
+                previous.is_none(),
+                "batch request ID must be unique while pending"
+            );
+        }
+        if !entries.is_empty() {
+            self.has_unassigned.store(true, Ordering::Release);
+        }
+        true
     }
 
     /// Marks every group entry sent after the outbound stream accepts its
     /// protobuf envelope.
     pub(crate) fn mark_sent(&self, ids: &[u64], now: std::time::Instant) {
-        let entries = self.entries.lock().unwrap();
-        for id in ids {
-            if let Some(entry) = entries.get(id) {
-                entry.telemetry.mark_sent(now);
+        for shard in self.shards.iter() {
+            if shard.count.load(Ordering::Acquire) == 0 {
+                continue;
             }
+            let entries = shard.entries.lock().unwrap();
+            for id in ids {
+                if let Some(entry) = entries.get(id) {
+                    entry.telemetry.mark_sent(now);
+                }
+            }
+        }
+        if self.has_unassigned.load(Ordering::Acquire) {
+            let entries = self.unassigned.lock().unwrap();
+            for id in ids {
+                if let Some(entry) = entries.get(id) {
+                    entry.telemetry.mark_sent(now);
+                }
+            }
+        }
+    }
+
+    fn take_any(&self, id: u64) -> Option<BatchPendingResponse> {
+        {
+            let mut entries = self.unassigned.lock().unwrap();
+            if let Some(entry) = entries.remove(&id) {
+                if entries.is_empty() {
+                    self.has_unassigned.store(false, Ordering::Release);
+                }
+                return Some(entry);
+            }
+        }
+        for shard in self.shards.iter() {
+            let mut entries = shard.entries.lock().unwrap();
+            if let Some(entry) = entries.remove(&id) {
+                shard.count.store(entries.len(), Ordering::Release);
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn take_for_connection(
+        &self,
+        connection_index: usize,
+        id: u64,
+    ) -> Option<BatchPendingResponse> {
+        if let Some(shard) = self.shards.get(connection_index) {
+            let mut entries = shard.entries.lock().unwrap();
+            if let Some(entry) = entries.remove(&id) {
+                shard.count.store(entries.len(), Ordering::Release);
+                return Some(entry);
+            }
+        }
+        if self.has_unassigned.load(Ordering::Acquire) {
+            let mut entries = self.unassigned.lock().unwrap();
+            if let Some(entry) = entries.remove(&id) {
+                if entries.is_empty() {
+                    self.has_unassigned.store(false, Ordering::Release);
+                }
+                return Some(entry);
+            }
+        }
+        None
+    }
+
+    /// Removes all matching IDs for one connection under a single shard lock.
+    pub(crate) fn take_batch_for_connection(
+        &self,
+        connection_index: usize,
+        ids: &[u64],
+    ) -> Vec<Option<BatchPendingResponse>> {
+        let mut out = Vec::with_capacity(ids.len());
+        let mut missing_any = false;
+        if let Some(shard) = self.shards.get(connection_index) {
+            let mut entries = shard.entries.lock().unwrap();
+            for &id in ids {
+                let entry = entries.remove(&id);
+                if entry.is_none() {
+                    missing_any = true;
+                }
+                out.push(entry);
+            }
+            shard.count.store(entries.len(), Ordering::Release);
+        } else {
+            out.resize_with(ids.len(), || None);
+            missing_any = true;
+        }
+        if missing_any && self.has_unassigned.load(Ordering::Acquire) {
+            let mut entries = self.unassigned.lock().unwrap();
+            for (slot, &id) in out.iter_mut().zip(ids.iter()) {
+                if slot.is_none() {
+                    *slot = entries.remove(&id);
+                }
+            }
+            if entries.is_empty() {
+                self.has_unassigned.store(false, Ordering::Release);
+            }
+        }
+        out
+    }
+
+    pub(crate) fn deliver_entry(
+        entry: Option<BatchPendingResponse>,
+        response: Result<BatchCommandResponse>,
+        received_at: std::time::Instant,
+        observe: impl FnOnce(&BatchRequestTelemetry),
+        cancelled: impl FnOnce(&BatchRequestTelemetry, Option<BatchResponsePayload>),
+    ) -> BatchResponseDisposition {
+        match entry {
+            Some(entry) => {
+                entry.telemetry.mark_received(received_at);
+                observe(&entry.telemetry);
+                if let Some(metrics) = entry.stream_metrics.as_ref() {
+                    metrics.increment(BatchStreamRequestCounter::Completed);
+                    metrics.increment(BatchStreamRequestCounter::Retired);
+                }
+                match response {
+                    Ok(response) => match entry.sender.send(Ok(response.into_any())) {
+                        Ok(()) => {
+                            entry.telemetry.complete_at(None, received_at);
+                            BatchResponseDisposition::Delivered
+                        }
+                        Err(returned) => {
+                            if let Some(metrics) = entry.stream_metrics.as_ref() {
+                                metrics.observe_cancelled_entry_tail(&entry.telemetry);
+                            }
+                            cancelled(&entry.telemetry, returned.ok());
+                            entry.telemetry.complete_at(
+                                Some(&Error::StringError(
+                                    "batch request cancelled".to_owned(),
+                                )),
+                                received_at,
+                            );
+                            BatchResponseDisposition::Cancelled
+                        }
+                    },
+                    Err(error) => {
+                        entry.telemetry.complete_at(Some(&error), received_at);
+                        if entry.sender.send(Err(error)).is_ok() {
+                            BatchResponseDisposition::Delivered
+                        } else {
+                            if let Some(metrics) = entry.stream_metrics.as_ref() {
+                                metrics.observe_cancelled_entry_tail(&entry.telemetry);
+                            }
+                            cancelled(&entry.telemetry, None);
+                            BatchResponseDisposition::Cancelled
+                        }
+                    }
+                }
+            }
+            None => BatchResponseDisposition::Outdated,
         }
     }
 
@@ -590,126 +893,198 @@ impl BatchPendingResponses {
         observe: impl FnOnce(&BatchRequestTelemetry),
         cancelled: impl FnOnce(&BatchRequestTelemetry, Option<BatchResponsePayload>),
     ) -> BatchResponseDisposition {
-        match self.entries.lock().unwrap().remove(&id) {
-            Some(entry) => {
-                entry.telemetry.mark_received(std::time::Instant::now());
-                observe(&entry.telemetry);
-                if let Some(metrics) = entry.stream_metrics.as_ref() {
-                    metrics.increment(BatchStreamRequestCounter::Completed);
-                    metrics.increment(BatchStreamRequestCounter::Retired);
-                }
-                match response {
-                    Ok(response) => match entry.sender.send(Ok(response.into_any())) {
-                        Ok(()) => {
-                            entry.telemetry.complete(None);
-                            BatchResponseDisposition::Delivered
-                        }
-                        Err(returned) => {
-                            if let Some(metrics) = entry.stream_metrics.as_ref() {
-                                metrics.observe_cancelled_entry_tail(&entry.telemetry);
-                            }
-                            cancelled(&entry.telemetry, returned.ok());
-                            entry.telemetry.complete(Some(&Error::StringError(
-                                "batch request cancelled".to_owned(),
-                            )));
-                            BatchResponseDisposition::Cancelled
-                        }
-                    },
-                    Err(error) => {
-                        entry.telemetry.complete(Some(&error));
-                        if entry.sender.send(Err(error)).is_ok() {
-                            BatchResponseDisposition::Delivered
-                        } else {
-                            if let Some(metrics) = entry.stream_metrics.as_ref() {
-                                metrics.observe_cancelled_entry_tail(&entry.telemetry);
-                            }
-                            cancelled(&entry.telemetry, None);
-                            BatchResponseDisposition::Cancelled
-                        }
-                    }
-                }
+        let entry = self.take_any(id);
+        Self::deliver_entry(entry, response, std::time::Instant::now(), observe, cancelled)
+    }
+
+    fn retire_failed_entries<F>(retired: Vec<BatchPendingResponse>, mut error: F) -> usize
+    where
+        F: FnMut() -> Error,
+    {
+        let count = retired.len();
+        for entry in retired {
+            if let Some(metrics) = entry.stream_metrics.as_ref() {
+                metrics.increment(BatchStreamRequestCounter::Retired);
             }
-            None => BatchResponseDisposition::Outdated,
+            let error = error();
+            entry.telemetry.complete(Some(&error));
+            let _ = entry.sender.send(Err(error));
         }
+        count
+    }
+
+    pub(crate) fn fail_ids_for_connection<F>(
+        &self,
+        connection_index: usize,
+        ids: &[u64],
+        error: F,
+    ) -> usize
+    where
+        F: FnMut() -> Error,
+    {
+        let retired = if let Some(shard) = self.shards.get(connection_index) {
+            let mut entries = shard.entries.lock().unwrap();
+            let retired = ids
+                .iter()
+                .filter_map(|id| entries.remove(id))
+                .collect::<Vec<_>>();
+            shard.count.store(entries.len(), Ordering::Release);
+            retired
+        } else {
+            let mut entries = self.unassigned.lock().unwrap();
+            let retired = ids
+                .iter()
+                .filter_map(|id| entries.remove(id))
+                .collect::<Vec<_>>();
+            if entries.is_empty() {
+                self.has_unassigned.store(false, Ordering::Release);
+            }
+            retired
+        };
+        Self::retire_failed_entries(retired, error)
     }
 
     /// Retires only IDs from the failed send. This cannot become a generic
     /// fail-all: a send may be ambiguous and a later TiKV response is then
     /// correctly treated as outdated.
-    pub(crate) fn fail_ids<F>(&self, ids: &[u64], mut error: F) -> usize
+    pub(crate) fn fail_ids<F>(&self, ids: &[u64], error: F) -> usize
     where
         F: FnMut() -> Error,
     {
-        let retired = {
-            let mut entries = self.entries.lock().unwrap();
-            ids.iter()
-                .filter_map(|id| entries.remove(id))
-                .collect::<Vec<_>>()
-        };
-        let count = retired.len();
-        for entry in retired {
-            if let Some(metrics) = entry.stream_metrics.as_ref() {
-                metrics.increment(BatchStreamRequestCounter::Retired);
+        let mut retired = Vec::new();
+        for shard in self.shards.iter() {
+            let mut entries = shard.entries.lock().unwrap();
+            if !entries.is_empty() {
+                for id in ids {
+                    if let Some(entry) = entries.remove(id) {
+                        retired.push(entry);
+                    }
+                }
+                shard.count.store(entries.len(), Ordering::Release);
             }
-            let error = error();
-            entry.telemetry.complete(Some(&error));
-            let _ = entry.sender.send(Err(error));
         }
-        count
+        {
+            let mut entries = self.unassigned.lock().unwrap();
+            if !entries.is_empty() {
+                for id in ids {
+                    if let Some(entry) = entries.remove(id) {
+                        retired.push(entry);
+                    }
+                }
+                self.has_unassigned
+                    .store(!entries.is_empty(), Ordering::Release);
+            }
+        }
+        Self::retire_failed_entries(retired, error)
     }
 
-    /// Retires only the requests assigned to a failed direct or forwarding
-    /// stream. Other forwarding hosts can still return responses.
-    pub(crate) fn fail_for_host<F>(&self, forwarded_host: &str, mut error: F) -> usize
+    /// Retires only the requests assigned to a single pooled connection's
+    /// failed direct or forwarding stream, leaving sibling connections intact.
+    pub(crate) fn fail_for_host_on_connection<F>(
+        &self,
+        connection_index: usize,
+        forwarded_host: &str,
+        error: F,
+    ) -> usize
     where
         F: FnMut() -> Error,
     {
-        let retired = {
-            let mut entries = self.entries.lock().unwrap();
+        let mut retired = Vec::new();
+        if let Some(shard) = self.shards.get(connection_index) {
+            let mut entries = shard.entries.lock().unwrap();
             let ids = entries
                 .iter()
                 .filter_map(|(id, entry)| (entry.forwarded_host == forwarded_host).then_some(*id))
                 .collect::<Vec<_>>();
-            ids.into_iter()
-                .filter_map(|id| entries.remove(&id))
-                .collect::<Vec<_>>()
-        };
-        let count = retired.len();
-        for entry in retired {
-            if let Some(metrics) = entry.stream_metrics.as_ref() {
-                metrics.increment(BatchStreamRequestCounter::Retired);
+            for id in ids {
+                if let Some(entry) = entries.remove(&id) {
+                    retired.push(entry);
+                }
             }
-            let error = error();
-            entry.telemetry.complete(Some(&error));
-            let _ = entry.sender.send(Err(error));
+            shard.count.store(entries.len(), Ordering::Release);
+        } else {
+            let mut entries = self.unassigned.lock().unwrap();
+            let ids = entries
+                .iter()
+                .filter_map(|(id, entry)| {
+                    let same_conn = entry
+                        .stream_metrics
+                        .as_ref()
+                        .is_none_or(|m| m.connection_index == connection_index);
+                    (same_conn && entry.forwarded_host == forwarded_host).then_some(*id)
+                })
+                .collect::<Vec<_>>();
+            for id in ids {
+                if let Some(entry) = entries.remove(&id) {
+                    retired.push(entry);
+                }
+            }
+            self.has_unassigned
+                .store(!entries.is_empty(), Ordering::Release);
         }
-        count
+        Self::retire_failed_entries(retired, error)
+    }
+
+    /// Retires only the requests assigned to a failed direct or forwarding
+    /// stream. Other forwarding hosts can still return responses.
+    pub(crate) fn fail_for_host<F>(&self, forwarded_host: &str, error: F) -> usize
+    where
+        F: FnMut() -> Error,
+    {
+        let mut retired = Vec::new();
+        let mut drain_matching = |entries: &mut HashMap<u64, BatchPendingResponse>| {
+            let ids = entries
+                .iter()
+                .filter_map(|(id, entry)| (entry.forwarded_host == forwarded_host).then_some(*id))
+                .collect::<Vec<_>>();
+            for id in ids {
+                if let Some(entry) = entries.remove(&id) {
+                    retired.push(entry);
+                }
+            }
+        };
+        for shard in self.shards.iter() {
+            let mut entries = shard.entries.lock().unwrap();
+            if !entries.is_empty() {
+                drain_matching(&mut entries);
+                shard.count.store(entries.len(), Ordering::Release);
+            }
+        }
+        {
+            let mut entries = self.unassigned.lock().unwrap();
+            if !entries.is_empty() {
+                drain_matching(&mut entries);
+                self.has_unassigned
+                    .store(!entries.is_empty(), Ordering::Release);
+            }
+        }
+        Self::retire_failed_entries(retired, error)
     }
 
     /// Retires every published entry during explicit client shutdown. Stream
     /// failures stay host-scoped; only a source `Close` tears down the whole
     /// connection pool.
-    pub(crate) fn fail_all<F>(&self, mut error: F) -> usize
+    pub(crate) fn fail_all<F>(&self, error: F) -> usize
     where
         F: FnMut() -> Error,
     {
-        let retired = self
-            .entries
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, entry)| entry)
-            .collect::<Vec<_>>();
-        let count = retired.len();
-        for entry in retired {
-            if let Some(metrics) = entry.stream_metrics.as_ref() {
-                metrics.increment(BatchStreamRequestCounter::Retired);
+        self.closed.store(true, Ordering::Release);
+        let mut retired = Vec::new();
+        for shard in self.shards.iter() {
+            let mut entries = shard.entries.lock().unwrap();
+            if !entries.is_empty() {
+                retired.extend(entries.drain().map(|(_, entry)| entry));
+                shard.count.store(0, Ordering::Release);
             }
-            let error = error();
-            entry.telemetry.complete(Some(&error));
-            let _ = entry.sender.send(Err(error));
         }
-        count
+        {
+            let mut entries = self.unassigned.lock().unwrap();
+            if !entries.is_empty() {
+                retired.extend(entries.drain().map(|(_, entry)| entry));
+                self.has_unassigned.store(false, Ordering::Release);
+            }
+        }
+        Self::retire_failed_entries(retired, error)
     }
 }
 
@@ -1458,5 +1833,104 @@ mod tests {
             BatchCommandResponse::from_proto(response),
             Err(Error::StringError(message)) if message == "Unknown command response"
         ));
+    }
+
+    #[tokio::test]
+    async fn sharded_pending_responses_track_exact_per_connection_counts() {
+        let pending = BatchPendingResponses::with_connections(2);
+        let labels0 = Arc::new(BatchStreamMetricLabels::new("s1".to_owned(), 0, false));
+        let labels1 = Arc::new(BatchStreamMetricLabels::new("s1".to_owned(), 1, true));
+        let labels_overflow = Arc::new(BatchStreamMetricLabels::new("s1".to_owned(), 5, false));
+
+        let (tx1, _rx1) = oneshot::channel();
+        let (tx2, _rx2) = oneshot::channel();
+        let (tx3, _rx3) = oneshot::channel();
+        let (tx4, _rx4) = oneshot::channel();
+        let now = std::time::Instant::now();
+
+        pending.register_batch_for_connection(
+            0,
+            "",
+            &labels0,
+            [
+                (1, tx1, Arc::new(BatchRequestTelemetry::new(1, now))),
+                (2, tx2, Arc::new(BatchRequestTelemetry::new(1, now))),
+            ],
+        );
+        pending.register_batch_for_connection(
+            1,
+            "fwd-1",
+            &labels1,
+            [(3, tx3, Arc::new(BatchRequestTelemetry::new(1, now)))],
+        );
+        pending.register_batch_for_connection(
+            5,
+            "",
+            &labels_overflow,
+            [(4, tx4, Arc::new(BatchRequestTelemetry::new(1, now)))],
+        );
+
+        assert_eq!(pending.len_for_connection(0), 2);
+        assert_eq!(pending.len_for_connection(1), 1);
+        assert_eq!(pending.len_for_connection(5), 1);
+        assert_eq!(pending.len(), 4);
+
+        let batch = pending.take_batch_for_connection(0, &[1, 99]);
+        assert!(batch[0].is_some());
+        assert!(batch[1].is_none());
+        assert_eq!(pending.len_for_connection(0), 1);
+        assert_eq!(pending.len(), 3);
+
+        assert_eq!(
+            pending.fail_ids_for_connection(0, &[2], || Error::StringError("send failed".to_owned())),
+            1
+        );
+        assert_eq!(pending.len_for_connection(0), 0);
+        assert_eq!(pending.len(), 2);
+
+        assert_eq!(
+            pending.fail_for_host("fwd-1", || Error::StringError("fwd failed".to_owned())),
+            1
+        );
+        assert_eq!(pending.len_for_connection(1), 0);
+        assert_eq!(pending.len(), 1);
+
+        assert!(pending.take_for_connection(5, 4).is_some());
+        assert_eq!(pending.len_for_connection(5), 0);
+        assert_eq!(pending.len(), 0);
+    }
+
+    #[test]
+    fn fail_for_host_on_connection_isolates_sibling_connections() {
+        let pending = BatchPendingResponses::with_connections(4);
+        let labels0 = Arc::new(BatchStreamMetricLabels::new("127.0.0.1:20160".to_owned(), 0, false));
+        let labels1 = Arc::new(BatchStreamMetricLabels::new("127.0.0.1:20160".to_owned(), 1, false));
+        let now = std::time::Instant::now();
+        let (tx0, mut rx0) = oneshot::channel();
+        let (tx1, mut rx1) = oneshot::channel();
+        pending.register_batch_for_connection(
+            0,
+            "",
+            &labels0,
+            [(1, tx0, Arc::new(BatchRequestTelemetry::new(0, now)))],
+        );
+        pending.register_batch_for_connection(
+            1,
+            "",
+            &labels1,
+            [(2, tx1, Arc::new(BatchRequestTelemetry::new(0, now)))],
+        );
+        assert_eq!(
+            pending.fail_for_host_on_connection(0, "", || {
+                Error::StringError("conn 0 broken".to_owned())
+            }),
+            1
+        );
+        assert!(rx0.try_recv().expect("conn 0 retired").is_err());
+        assert!(
+            matches!(rx1.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "healthy sibling connection 1 must remain pending"
+        );
+        assert!(pending.take_for_connection(1, 2).is_some());
     }
 }

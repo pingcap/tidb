@@ -417,7 +417,7 @@ impl<'sql> Parser<'sql> {
     /// factor's own wrapping paren is seen) — or a plain table reference.
     fn parse_table_factor(&mut self) -> PResult<JoinNode> {
         // Nested join groups recurse without entering the expression parser.
-        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        tidb_goruntime::proc::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
             self.parse_table_factor_inner()
         })
     }

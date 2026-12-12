@@ -184,6 +184,7 @@ struct LastTimestamp {
 struct PdOracleState {
     source: Arc<dyn PdTimestampSource>,
     last_timestamps: RwLock<HashMap<String, LastTimestamp>>,
+    global_last_ts: AtomicU64,
     configured_update_interval: Mutex<Duration>,
     adaptive_update_interval: Mutex<Duration>,
     adaptive_state: Mutex<AdaptiveState>,
@@ -242,6 +243,7 @@ impl PdOracle {
             state: Arc::new(PdOracleState {
                 source,
                 last_timestamps: RwLock::new(HashMap::new()),
+                global_last_ts: AtomicU64::new(0),
                 configured_update_interval: Mutex::new(options.update_interval),
                 adaptive_update_interval: Mutex::new(options.update_interval),
                 adaptive_state: Mutex::new(AdaptiveState::default()),
@@ -275,6 +277,11 @@ impl PdOracle {
         } else {
             scope
         };
+        if scope == super::GLOBAL_TXN_SCOPE {
+            self.state
+                .global_last_ts
+                .fetch_max(timestamp, Ordering::Release);
+        }
         let current = LastTimestamp {
             timestamp,
             arrival: SystemTime::now(),
@@ -652,6 +659,12 @@ impl ReadTimestampValidator for PdOracle {
         }
 
         let scope = Self::scope(option);
+        if !is_stale_read && scope == super::GLOBAL_TXN_SCOPE {
+            let global_last = self.state.global_last_ts.load(Ordering::Acquire);
+            if global_last > 0 && read_timestamp <= global_last {
+                return Ok(());
+            }
+        }
         let mut retrying = false;
         loop {
             let last = self.last_timestamp(scope);
@@ -1312,6 +1325,7 @@ mod tests {
             state: Arc::new(PdOracleState {
                 source,
                 last_timestamps: RwLock::new(HashMap::new()),
+                global_last_ts: AtomicU64::new(0),
                 configured_update_interval: Mutex::new(Duration::ZERO),
                 adaptive_update_interval: Mutex::new(Duration::ZERO),
                 adaptive_state: Mutex::new(AdaptiveState {
@@ -2892,4 +2906,25 @@ mod tests {
         oracle.close();
         ENABLE_TS_VALIDATION.store(false, Ordering::Release);
     }
+    #[tokio::test]
+    #[serial]
+    async fn global_last_ts_validates_non_stale_global_reads_lock_free() {
+        ENABLE_TS_VALIDATION.store(true, Ordering::Release);
+        let source = Arc::new(GatePdSource::new());
+        let oracle = new_unseeded_pd_oracle_for_test(Arc::clone(&source));
+        // Only the atomic watermark is set: the map is empty, so the locked
+        // path would ask PD for a timestamp.
+        oracle.state.global_last_ts.store(500, Ordering::Release);
+        let opt = OracleOption {
+            txn_scope: super::super::GLOBAL_TXN_SCOPE.to_owned(),
+        };
+        oracle
+            .validate_read_timestamp(500, false, &opt)
+            .await
+            .unwrap();
+        assert_eq!(source.calls.load(Ordering::Acquire), 0);
+        oracle.close();
+        ENABLE_TS_VALIDATION.store(false, Ordering::Release);
+    }
+
 }

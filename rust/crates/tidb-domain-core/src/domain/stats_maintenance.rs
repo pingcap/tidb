@@ -15,7 +15,8 @@
 //! Go Domain.gcStatsWorker: one lifetime for statistics GC, health metrics and
 //! memory-driven cache eviction, after initial statistics publication.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 

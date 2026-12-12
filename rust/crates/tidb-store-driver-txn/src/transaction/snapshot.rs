@@ -17,7 +17,8 @@
 //! shares. A reader at another timestamp reads its own snapshot (Go
 //! `getSnapshotByTS` -> `GetSnapshotWithTS`), never moves a shared one.
 
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use tikv_client::PdClient;
 
@@ -407,7 +408,7 @@ impl<S: PdClient> StoreSnapshot<S> {
 
 #[cfg(test)]
 mod store_snapshot_tests {
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
 
     use super::*;
     use tidb_kv::driver::tikv_store::TikvStore;

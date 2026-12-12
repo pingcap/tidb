@@ -23,7 +23,8 @@ use std::fmt;
 use std::io;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Local;

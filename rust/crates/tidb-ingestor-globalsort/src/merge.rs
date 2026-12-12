@@ -3,7 +3,8 @@
 //! non-overlapping ones.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_dxf_execute::{Collector, SubtaskSummary};
 use operator::{compose, AsyncOperator, AsyncPipeline, Context as OperatorContext, Operator, OperatorError, SimpleDataSource, TunableOperator};

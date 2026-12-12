@@ -12,7 +12,8 @@
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_datatype::{Datum, FieldTypeCode};
 

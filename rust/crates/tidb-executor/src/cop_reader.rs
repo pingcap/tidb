@@ -76,7 +76,7 @@ use tidb_kv::storage::StorageError;
 /// instead of trusting a claimed number.
 pub mod scan_receipt {
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
 
     static WIRE_ROWS: AtomicU64 = AtomicU64::new(0);
     static SHAPE: Mutex<String> = Mutex::new(String::new());
@@ -769,7 +769,7 @@ mod tests {
     fn a_table_read_sends_the_statements_paging_byte_budget() {
         use tidb_proto::tipb::{DagRequest, ExecType, TableScan};
         #[derive(Debug, Default)]
-        struct Capture(std::sync::Mutex<Vec<u64>>);
+        struct Capture(tidb_goruntime::sync::Mutex<Vec<u64>>);
         struct Done;
         impl tidb_kv::Response for Done {
             fn next(&mut self) -> Result<Option<tidb_kv::QueryResultSubset>, tidb_kv::QueryResponseError> {

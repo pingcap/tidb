@@ -23,7 +23,7 @@
 use tidb_jemalloc as _;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 const SHARDS: usize = 16;
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
@@ -160,7 +160,8 @@ impl<T> Pool<T> {
 mod tests {
     use super::Pool;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Barrier};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Barrier;
     use std::thread;
 
     const ITERATIONS: usize = 1_000_000;

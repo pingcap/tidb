@@ -11,7 +11,8 @@
 //! lists and checks that an error names a duplicated key.
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use serde_json::{json, Value};
 use tidb_dxf_execute::{Collector, SubtaskSummary};

@@ -186,12 +186,12 @@ fn test_add_unique_duplicate_indexes() {
         "create table t(a int DEFAULT '-13202', b varchar(221) NOT NULL DEFAULT 'duplicatevalue', c int NOT NULL DEFAULT '0');",
     );
 
-    let tk1 = std::sync::Arc::new(std::sync::Mutex::new(store.new_tk()));
+    let tk1 = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(store.new_tk()));
     tk1.lock().unwrap().must_exec("use test");
     let _ = tk1.lock().unwrap().exec("INSERT INTO t VALUES (-18585,'duplicatevalue',0);");
 
     // Go's `assert` records a failure without stopping the goroutine.
-    let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let errors = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let _schema_synced = {
         let (tk1, errors) = (std::sync::Arc::clone(&tk1), std::sync::Arc::clone(&errors));
         tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", move |job| {
@@ -207,7 +207,7 @@ fn test_add_unique_duplicate_indexes() {
         })
     };
 
-    let tk3 = std::sync::Arc::new(std::sync::Mutex::new(store.new_tk()));
+    let tk3 = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(store.new_tk()));
     tk3.lock().unwrap().must_exec("use test");
     let rows = |tk: &mut crate::realtikvtest::Tk| -> Vec<String> {
         tk.must_query("select * from t;").into_iter().map(|row| row.join(" ")).collect()

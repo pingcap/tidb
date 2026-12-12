@@ -41,7 +41,7 @@ type StorageResult<T> = Result<T, StorageError>;
 /// Go `unfinishedNormalSubtaskStates`.
 const UNFINISHED_NORMAL_SUBTASK_STATES: [SubtaskState; 2] = [SUBTASK_STATE_PENDING, SUBTASK_STATE_RUNNING];
 
-fn set(duration: &std::sync::RwLock<Duration>, value: Duration) {
+fn set(duration: &tidb_goruntime::sync::RwLock<Duration>, value: Duration) {
     *duration.write().unwrap() = value;
 }
 
@@ -1456,7 +1456,7 @@ fn test_task_executor_run_drain() {
         set(&SUBTASK_CHECK_INTERVAL, Duration::from_secs(10));
         set(&MAX_SUBTASK_CHECK_INTERVAL, Duration::from_secs(10));
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
-        let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+        let entered_tx = tidb_goruntime::sync::Mutex::new(Some(entered_tx));
         let _backoff = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/beforeRunBackoff",
             move |_| {

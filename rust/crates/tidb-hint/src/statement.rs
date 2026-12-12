@@ -14,7 +14,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_ast::{CiString, Hint, HintKind, IndexType};
 use tidb_datatype::UNSPECIFIED_LENGTH;

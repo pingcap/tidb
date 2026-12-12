@@ -130,6 +130,52 @@ pub struct PointGetExecutor {
     /// Go `done`.
     done: bool,
     produced: tidb_executor_internal_exec::RowCount,
+    /// Go `MaskingExprs`.
+    masking: Option<PointMasking>,
+}
+
+/// Go `PointGetExecutor.MaskingExprs` / `BatchPointGetExec.MaskingExprs`,
+/// with the statement context they are evaluated in.
+pub(crate) struct PointMasking {
+    exprs: Vec<tidb_expr::expression::Expression>,
+    ctx: crate::StmtContext,
+}
+
+impl PointMasking {
+    pub(crate) fn new(exprs: Vec<tidb_expr::expression::Expression>, ctx: crate::StmtContext) -> Self {
+        Self { exprs, ctx }
+    }
+}
+
+/// Go `applyMaskingExprs`: evaluates the masking expressions for each row in
+/// the chunk and replaces the original column values with masked values.
+pub(crate) fn apply_masking_exprs(
+    masking: &PointMasking,
+    schema: &Schema,
+    req: &mut Chunk,
+) -> Result<(), ExecError> {
+    if masking.exprs.len() != schema.columns.len() {
+        return Err(ExecError::internal(format!(
+            "masking expr count mismatch: got {}, schema has {} columns",
+            masking.exprs.len(),
+            schema.columns.len()
+        )));
+    }
+    let field_types: Vec<tidb_datatype::FieldType> = schema
+        .columns
+        .iter()
+        .map(|col| col.ret_type.clone().unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Null)))
+        .collect();
+    let mut masked = Chunk::new_chunk_with_capacity(&field_types, req.num_rows());
+    for row_idx in 0..req.num_rows() {
+        let row = req.get_row(row_idx);
+        for (col_idx, expr) in masking.exprs.iter().enumerate() {
+            let result = expr.eval(&masking.ctx, row)?;
+            masked.append_datum(col_idx, &result);
+        }
+    }
+    req.swap_columns(&mut masked);
+    Ok(())
 }
 
 impl PointGetExecutor {
@@ -187,6 +233,7 @@ impl PointGetExecutor {
             projection,
             done: false,
             produced: tidb_executor_internal_exec::RowCount::default(),
+            masking: None,
         }
     }
 
@@ -203,6 +250,13 @@ impl PointGetExecutor {
     #[must_use]
     pub(crate) fn with_lock(mut self, lock: Option<PointLock>) -> Self {
         self.lock = lock;
+        self
+    }
+
+    /// Go `e.MaskingExprs = p.MaskingExprs`.
+    #[must_use]
+    pub(crate) fn with_masking(mut self, masking: Option<PointMasking>) -> Self {
+        self.masking = masking;
         self
     }
 
@@ -334,15 +388,9 @@ impl PointGetExecutor {
     }
 }
 
-impl Executor for PointGetExecutor {
-    fn open(&mut self) -> Result<(), ExecError> {
-        self.done = false;
-        self.produced.set(0);
-        Ok(())
-    }
-
-    /// Go `PointGetExecutor.Next`.
-    fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+impl PointGetExecutor {
+    /// The row Go `PointGetExecutor.Next` reads, before `applyMaskingExprs`.
+    fn next_row(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.reset();
         if std::mem::replace(&mut self.done, true) {
             return Ok(());
@@ -409,6 +457,25 @@ impl Executor for PointGetExecutor {
             .map_err(ExecError::from)?;
         append_point_row(&self.table, &self.output_columns, None, &self.decode_context, req, &handle, &row, &value)?;
         self.produced.set(self.produced.get() + 1);
+        Ok(())
+    }
+}
+
+impl Executor for PointGetExecutor {
+    fn open(&mut self) -> Result<(), ExecError> {
+        self.done = false;
+        self.produced.set(0);
+        Ok(())
+    }
+
+    /// Go `PointGetExecutor.Next`.
+    fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
+        self.next_row(req)?;
+        if let Some(masking) = &self.masking {
+            if req.num_rows() > 0 {
+                apply_masking_exprs(masking, self.meta.schema(), req)?;
+            }
+        }
         Ok(())
     }
 

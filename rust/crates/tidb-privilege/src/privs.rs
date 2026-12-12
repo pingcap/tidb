@@ -267,15 +267,15 @@ const BUILTIN_DYNAMIC_PRIVS: &[&str] = &[
 
 /// Go `dynamicPrivs` under `dynamicPrivLock`: the declared list plus what
 /// an extension registered (`RegisterDynamicPrivilege`).
-fn dynamic_privs() -> &'static std::sync::Mutex<Vec<String>> {
-    static DYNAMIC_PRIVS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+fn dynamic_privs() -> &'static tidb_goruntime::sync::Mutex<Vec<String>> {
+    static DYNAMIC_PRIVS: std::sync::OnceLock<tidb_goruntime::sync::Mutex<Vec<String>>> =
         std::sync::OnceLock::new();
     DYNAMIC_PRIVS.get_or_init(|| {
-        std::sync::Mutex::new(BUILTIN_DYNAMIC_PRIVS.iter().map(|name| (*name).to_owned()).collect())
+        tidb_goruntime::sync::Mutex::new(BUILTIN_DYNAMIC_PRIVS.iter().map(|name| (*name).to_owned()).collect())
     })
 }
 
-fn lock_dynamic_privs() -> std::sync::MutexGuard<'static, Vec<String>> {
+fn lock_dynamic_privs() -> tidb_goruntime::sync::MutexGuard<'static, Vec<String>> {
     dynamic_privs()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

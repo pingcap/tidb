@@ -274,7 +274,13 @@ pub(super) fn alter_materialized_view_log<S: StoreClient>(
                 report
             }
             super::executor_mview::AlterMaterializedViewLogStep::AddColumns { schema, mlog, base_columns, after } => {
-                let store_count = executor.store_count();
+                let table_size = |table: &tidb_model::TableInfo| executor.table_size_by_id(table);
+    let keyspace = executor.keyspace();
+    let reorg_store = crate::reorg_util::ReorgStore {
+        store_count: executor.store_count(),
+        keyspace: &keyspace,
+        table_size: &table_size,
+    };
                 executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
                     crate::cluster_ddl::add_materialized_view_log_columns(
                         snapshot,
@@ -285,7 +291,7 @@ pub(super) fn alter_materialized_view_log<S: StoreClient>(
                         context,
                         start_ts,
                         upgrading,
-                        store_count,
+                        reorg_store,
                     )
                 })?
             }
@@ -772,6 +778,17 @@ pub trait ExecutorStore {
     /// The number of TiKV stores (Go `store.(tikv.Storage).GetRegionCache().GetAllStores()`).
     fn store_count(&self) -> usize;
 
+    /// Go `store.GetKeyspace()`.
+    fn keyspace(&self) -> String {
+        String::new()
+    }
+
+    /// Go `getTableSizeByID(ctx, store, tbl)`: 0 for a store that is not a
+    /// `helper.Storage`.
+    fn table_size_by_id(&self, _table: &tidb_model::TableInfo) -> i64 {
+        0
+    }
+
     /// Go `infoschema.GetTiFlashStoreCount`.
     fn tiflash_store_count(&self) -> Result<u64, String>;
 
@@ -903,6 +920,14 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
 
     fn tiflash_store_count(&self) -> Result<u64, String> {
         self.opener.store().get_tiflash_store_count()
+    }
+
+    fn keyspace(&self) -> String {
+        self.opener.store().get_keyspace().to_owned()
+    }
+
+    fn table_size_by_id(&self, table: &tidb_model::TableInfo) -> i64 {
+        crate::reorg_util::get_table_size_by_id(self.opener.store(), table)
     }
 
     fn has_null_value(
@@ -1434,7 +1459,13 @@ pub fn create_index<E: ExecutorStore>(
     current_db: &str,
     context: &DdlContext,
 ) -> Result<ClusterDdlReport, SqlQueryError> {
-    let store_count = executor.store_count();
+    let table_size = |table: &tidb_model::TableInfo| executor.table_size_by_id(table);
+    let keyspace = executor.keyspace();
+    let reorg_store = crate::reorg_util::ReorgStore {
+        store_count: executor.store_count(),
+        keyspace: &keyspace,
+        table_size: &table_size,
+    };
     executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
         let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
         let built = crate::cluster_ddl::create_index_job(
@@ -1444,7 +1475,7 @@ pub fn create_index<E: ExecutorStore>(
             current_db,
             false,
             context,
-            store_count,
+            reorg_store,
         )?;
         crate::cluster_ddl::submit_built_job(snapshot, built, start_ts, upgrading)
     })
@@ -1623,7 +1654,13 @@ fn alter_table_allowing<E: ExecutorStore>(
             )
         };
     }
-    let store_count = executor.store_count();
+    let table_size = |table: &tidb_model::TableInfo| executor.table_size_by_id(table);
+    let keyspace = executor.keyspace();
+    let reorg_store = crate::reorg_util::ReorgStore {
+        store_count: executor.store_count(),
+        keyspace: &keyspace,
+        table_size: &table_size,
+    };
     let tiflash = || ExecutorStore::tiflash_store_count(executor);
     executor.with_meta(context.as_ref(), |snapshot, start_ts, upgrading| {
         let mut has_null = |schema: &str, table: &tidb_model::TableInfo, column_id: i64| {
@@ -1637,7 +1674,7 @@ fn alter_table_allowing<E: ExecutorStore>(
             start_ts,
             upgrading,
             allow_materialized_view_related,
-            store_count,
+            reorg_store,
             &tiflash,
             &mut has_null,
         )

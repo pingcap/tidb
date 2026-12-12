@@ -856,7 +856,7 @@ fn an_internal_transaction_takes_its_callers_request_source() {
         .expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE internal_request_source (a INT)");
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         if let Some(request) =
@@ -2564,7 +2564,7 @@ fn a_pessimistic_batch_point_write_folds_its_read_into_one_lock() {
     fn is_row_of(table_id: i64, key: &[u8]) -> bool {
         tidb_tablecodec::table_key::decode_record_key(logical_rpc_key(key)).is_ok_and(|(table, _)| table == table_id)
     }
-    let sent: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<&'static str>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     for (statement, after) in [
         (
@@ -2647,7 +2647,7 @@ fn pessimistic_lock_requests_carry_the_statement_sql_digest() {
     fn is_row_of(table_id: i64, key: &[u8]) -> bool {
         tidb_tablecodec::table_key::decode_record_key(logical_rpc_key(key)).is_ok_and(|(table, _)| table == table_id)
     }
-    let tags: Arc<std::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let tags: Arc<tidb_goruntime::sync::Mutex<Vec<Vec<u8>>>> = Arc::default();
     let recorded = Arc::clone(&tags);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         use tikv_client::proto::kvrpcpb;

@@ -120,7 +120,7 @@ pub(crate) fn reorganize_partitions_job<S: MetaSnapshot>(
     action: &tidb_ast::AlterPartitionAction,
     context: &DdlContext,
     job_context: &dyn DdlSessionContext,
-    store_count: usize,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let (database_id, stored) = locate_table(&catalog, schema, table)?;
     let stored = stored.read();
@@ -331,7 +331,8 @@ pub(crate) fn reorganize_partitions_job<S: MetaSnapshot>(
         super::add_index::init_job_reorg_meta_from_variables(
             job_context,
             &schema.go_to_lower(),
-            store_count,
+            &stored,
+            reorg_store,
             true,
             false,
             false,

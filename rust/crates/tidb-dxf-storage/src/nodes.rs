@@ -16,7 +16,7 @@
 //! Go `nodes.go`: the framework's managed nodes in
 //! `mysql.dist_framework_meta`, and the CPU each offers.
 
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_datatype::Datum;
 use tidb_dxf::{schstatus, ManagedNode, NodeResource, SUBTASK_STATE_PENDING, SUBTASK_STATE_RUNNING};

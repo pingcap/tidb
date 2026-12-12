@@ -40,6 +40,15 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     /// Go `ErrNotSupportedInNextGen` for a variable read-only in the next-gen
     /// kernel, and any rewrite or subquery-evaluation error of a value.
     pub fn build_set(&mut self, set: &SetStmt) -> Result<Plan, PlanError> {
+        // Go `buildSet`'s `enterMaskedValueContext`: a scalar subquery's value
+        // is stored, so it masks its own result.
+        self.mask_scalar_subquery_value += 1;
+        let built = self.build_set_values(set);
+        self.mask_scalar_subquery_value -= 1;
+        built
+    }
+
+    fn build_set_values(&mut self, set: &SetStmt) -> Result<Plan, PlanError> {
         let mut plan = Set::default();
         for vars in &set.variables {
             if vars.is_global || vars.is_instance {

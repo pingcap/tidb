@@ -25,9 +25,7 @@ use tokio::runtime::{Handle, Runtime};
 /// neither a new iterator nor an RPC needs to query the OS again.
 #[must_use]
 pub fn go_max_procs() -> usize {
-    static PARALLELISM: OnceLock<usize> = OnceLock::new();
-    *PARALLELISM
-        .get_or_init(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+    tidb_goruntime::proc::gomaxprocs()
 }
 
 /// The runtime for query-scaled work: one worker per available core, the
@@ -76,6 +74,23 @@ pub fn wait_with_call<F: Future>(
     thread_local! {
         static WAKE: Waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
     }
+    if tidb_goruntime::proc::is_goroutine() {
+        let mut future = std::pin::pin!(future);
+        let mut done = std::pin::pin!(ctx.done_async());
+        let wait = std::future::poll_fn(|cx| {
+            if done.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(ctx.err().unwrap_or(tidb_gocontext::CtxError::Canceled)));
+            }
+            future.as_mut().poll(cx).map(|result| match ctx.err() {
+                Some(error) => Err(error),
+                None => Ok(result),
+            })
+        });
+        return match crate::driver::tikv_store::process_io_runtime() {
+            Ok(io) => tidb_goruntime::proc::block_on_in(io.handle(), wait),
+            Err(_) => tidb_goruntime::proc::block_on(wait),
+        };
+    }
     blocking(|| {
         let mut future = std::pin::pin!(future);
         let mut done = std::pin::pin!(ctx.done_async());
@@ -119,6 +134,17 @@ mod tests {
     /// cancelled or past its deadline.
     #[test]
     fn wait_with_call_returns_the_result_or_ctx_err() {
+        results_or_ctx_err();
+    }
+
+    /// The same waits from a goroutine, which suspends instead of parking
+    /// its worker.
+    #[test]
+    fn wait_with_call_on_a_goroutine_returns_the_result_or_ctx_err() {
+        tidb_goruntime::proc::spawn(1 << 20, results_or_ctx_err).unwrap().join().unwrap();
+    }
+
+    fn results_or_ctx_err() {
         let background = tidb_gocontext::Context::background();
         assert_eq!(wait_with_call(async { 7 }, &background), Ok(7));
 

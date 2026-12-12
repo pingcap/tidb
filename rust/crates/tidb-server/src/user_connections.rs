@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
 
@@ -40,7 +40,7 @@ fn too_many_user_connections(target_user: &str) -> SqlQueryError {
 }
 
 impl UserResource {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<String, usize>> {
         self.connections.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

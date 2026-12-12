@@ -2792,7 +2792,7 @@ fn virtual_column_leading_an_index_is_estimated_through_the_next_candidate() {
     .map(|row| row[0].parse().unwrap())
     .collect();
     let (first, fallback) = (ids[0], ids[1]);
-    let seen = std::sync::Arc::new(std::sync::Mutex::new((false, false)));
+    let seen = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new((false, false)));
     {
         let recorded = std::sync::Arc::clone(&seen);
         let _guard = tidb_failpoint::enable_call_for_test(

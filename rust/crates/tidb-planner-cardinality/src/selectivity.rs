@@ -1253,8 +1253,8 @@ enum AvailableStats {
 
 /// [`AvailableStats`] read-locked.
 enum AvailableStatsGuard<'a> {
-    Column(std::sync::RwLockReadGuard<'a, tidb_stats::column::Column>),
-    Index(std::sync::RwLockReadGuard<'a, tidb_stats::index::Index>),
+    Column(tidb_goruntime::sync::RwLockReadGuard<'a, tidb_stats::column::Column>),
+    Index(tidb_goruntime::sync::RwLockReadGuard<'a, tidb_stats::index::Index>),
 }
 
 /// The parts of the available statistics a filter selectivity reads.

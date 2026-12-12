@@ -225,7 +225,7 @@ pub fn reset_top_ru_item_interval() {
 // runs them in parallel, so every test that touches it serializes on this
 // lock — including `topsql_stmtstats`, whose aggregator reads the same flags.
 #[doc(hidden)]
-pub static GLOBAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub static GLOBAL_TEST_LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {

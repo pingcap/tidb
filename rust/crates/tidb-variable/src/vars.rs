@@ -42,7 +42,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, RwLock};
 
 use tidb_fixcontrol::OptimizerFixControl;
 
@@ -277,7 +278,7 @@ impl Default for LastTxnInfoValue {
 /// Go `SessionVars.LastTxnInfo`: one string the session and its
 /// transaction's `kv.CommitHook` closure both reach.
 #[derive(Clone, Debug, Default)]
-pub struct LastTxnInfo(std::sync::Arc<std::sync::Mutex<LastTxnInfoValue>>);
+pub struct LastTxnInfo(std::sync::Arc<tidb_goruntime::sync::Mutex<LastTxnInfoValue>>);
 
 impl LastTxnInfo {
     /// The current value.

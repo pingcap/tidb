@@ -381,7 +381,7 @@ fn resolve_servers_with(
 #[cfg(test)]
 mod resolution_tests {
     use super::*;
-    use std::sync::{Condvar, Mutex};
+    use tidb_goruntime::sync::{Condvar, Mutex};
     use std::time::Duration;
 
     #[test]

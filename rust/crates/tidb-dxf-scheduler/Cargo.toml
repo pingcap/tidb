@@ -17,6 +17,7 @@ mock = ["dep:tidb-syssession", "dep:tidb-sqlexec", "dep:tidb-domain-sqlsvrapi"]
 failpoints = ["tidb-failpoint/failpoints"]
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-model = { path = "../tidb-model" }
 tidb-meta = { path = "../tidb-meta" }
 tidb-owner = { path = "../tidb-owner" }

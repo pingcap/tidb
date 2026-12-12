@@ -28,7 +28,8 @@
 use tidb_jemalloc as _;
 
 use std::any::Any;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// gomock's call counts.
 #[derive(Clone, Copy, Debug)]

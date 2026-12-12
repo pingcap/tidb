@@ -346,7 +346,8 @@ pub fn parse_auto_analysis_window(
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
 
     use tidb_datatype::StringDatum;
 use tidb_charset::Collation;

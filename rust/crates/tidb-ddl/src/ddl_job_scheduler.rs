@@ -17,7 +17,7 @@
 
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 
 const JOB_RECORD_CAPACITY: usize = 16;

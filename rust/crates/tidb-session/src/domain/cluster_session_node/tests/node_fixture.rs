@@ -271,7 +271,7 @@ pub(super) struct MockNode {
     /// The session factories its connections came from, alive as long as
     /// the node: Go's domain owns the internal-session pool its restricted
     /// SQL draws from for its whole life.
-    pub(super) factories: std::sync::Mutex<Vec<Arc<Domain>>>,
+    pub(super) factories: tidb_goruntime::sync::Mutex<Vec<Arc<Domain>>>,
     /// The node's auto-id registry, which every connection's table
     /// allocates through.
     pub(super) auto_ids: Arc<tidb_table::table_from_meta::LocalTableAutoIds>,
@@ -319,7 +319,7 @@ impl MockNode {
             accounts: Arc::new(MockAccountWriter::new()),
             sysvars: Arc::new(MockSysvarWriter::new()),
             catalog,
-            factories: std::sync::Mutex::default(),
+            factories: tidb_goruntime::sync::Mutex::default(),
             auto_ids: Arc::default(),
         }
     }

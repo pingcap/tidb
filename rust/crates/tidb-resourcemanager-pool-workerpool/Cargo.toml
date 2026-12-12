@@ -14,6 +14,7 @@ workspace = true
 failpoints = ["dep:tidb-failpoint", "tidb-failpoint/failpoints", "tidb-build-tags/failpoints"]
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint", optional = true }
 tidb-build-tags = { path = "../tidb-build-tags" }
 tidb-resourcemanager-poolmanager = { path = "../tidb-resourcemanager-poolmanager" }

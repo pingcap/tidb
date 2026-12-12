@@ -854,11 +854,11 @@ fn record_client_warnings<O: ConnectionPacketOutput + ?Sized, S: QuerySession>(
     }
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     /// Whether this command's response already counted its warnings. Go
     /// counts them in `clientConn.flush`, which ends every response; a
     /// response path that does not count them itself is counted once when
-    /// the command ends.
+    /// the command ends. Goroutine-local: the response's flush may suspend.
     static WARNINGS_RECORDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -866,13 +866,15 @@ thread_local! {
 /// to this server. Connection count, authentication and idle sockets do not
 /// consume these permits.
 pub(crate) struct CommandLimiter {
-    available: crossbeam_channel::Receiver<()>,
-    returned: crossbeam_channel::Sender<()>,
+    available: tidb_goruntime::chan::Receiver<()>,
+    returned: tidb_goruntime::chan::Sender<()>,
 }
 
 impl CommandLimiter {
     pub(crate) fn new(limit: usize) -> Self {
-        let (returned, available) = crossbeam_channel::bounded(limit);
+        // A goroutine waiting for a token suspends (Go's channel): the
+        // command holding one may run on the same worker.
+        let (returned, available) = tidb_goruntime::chan::bounded(limit);
         for _ in 0..limit {
             returned.send(()).expect("new token channel is connected");
         }
@@ -914,7 +916,7 @@ impl Drop for CommandToken<'_> {
 mod command_token_tests {
     use super::*;
 
-    static METRICS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static METRICS: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
     #[test]
     fn command_token_wait_is_observed_on_acquisition() {
@@ -2172,12 +2174,10 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     // has been flushed does Go activate the negotiated command codec. Keep
     // that one transition here, where both read and write directions are
     // still owned together.
-    // Go `onConn`: the handshake is complete, where Go starts the
-    // connection's reader (`pkt.StartReadLoop`) before the connection is
-    // published. Here this thread keeps reading: the buffered command stream
-    // sits below compression, after TLS can no longer consume raw bytes, and
-    // a running statement's liveness probe reads ahead in it to see the
-    // client's end.
+    // Go `onConn`: the handshake is complete, so the connection's reader
+    // starts (`pkt.StartReadLoop`) before the connection is published: it
+    // owns the buffered command stream (below compression, after TLS can no
+    // longer consume raw bytes) and observes the client's end throughout.
     let mut reader = PacketIo::start(reader.into_inner(), compression).map_err(MysqlConnectionError::Io)?;
     reader.set_max_allowed_packet(runtime.max_allowed_packet);
     let mut output = PacketIoWriter::new(output, compression)?;
@@ -2220,16 +2220,16 @@ fn serve_connection_inner<F: QuerySessionFactory>(
     })
 }
 
-/// Go `clientConn.isConnectionAlive` over `BufferedReadConn.IsAlive`, asked
-/// from SQLKiller checkpoints on any thread. Go's `isAlive` kills only on a
-/// known-gone peer (`IsAlive() != 0` is alive).
+/// Go `BufferedReadConn.IsAlive`: what the connection's reader has seen,
+/// read from SQLKiller checkpoints on any thread. Go's `isAlive` kills only
+/// on a known-gone peer (`IsAlive() != 0` is alive).
 struct ConnectionAliveProbe {
-    conn: crate::packet_read_loop::ConnAliveProbe,
+    state: Arc<crate::buffered_read_conn::ReadConnState>,
 }
 
 impl ConnectionAliveProbe {
     fn is_alive(&self) -> bool {
-        self.conn.is_alive() != 0
+        self.state.is_alive() != 0
     }
 }
 
@@ -2614,7 +2614,7 @@ fn run_connection_commands<S: QuerySession>(
     } = context;
     let protocol_41 = framing.protocol_41;
     let connection_alive = Arc::new(ConnectionAliveProbe {
-        conn: reader.alive_probe(),
+        state: Arc::clone(reader.state()),
     });
     let mut queries = 0_u64;
     let mut last_metrics_sql_type = "general";
@@ -2725,12 +2725,22 @@ fn run_connection_commands<S: QuerySession>(
         // connection sat idle since the previous command, labeled by the
         // session's IN-TRANS status read as "0"/"1".
         {
+            static IDLE_NOT_IN_TXN: std::sync::LazyLock<prometheus::Histogram> =
+                std::sync::LazyLock::new(|| {
+                    tidb_metrics::server::CONN_IDLE_DURATION.with_label_values(&["0"])
+                });
+            static IDLE_IN_TXN: std::sync::LazyLock<prometheus::Histogram> =
+                std::sync::LazyLock::new(|| {
+                    tidb_metrics::server::CONN_IDLE_DURATION.with_label_values(&["1"])
+                });
             let idle = last_active.elapsed().as_secs_f64();
             let in_txn =
                 engine.wire_status().bits() & tidb_variable::wire_status::SERVER_STATUS_IN_TRANS != 0;
-            tidb_metrics::server::CONN_IDLE_DURATION
-                .with_label_values(&[if in_txn { "1" } else { "0" }])
-                .observe(idle);
+            if in_txn {
+                IDLE_IN_TXN.observe(idle);
+            } else {
+                IDLE_NOT_IN_TXN.observe(idle);
+            }
         }
         let _command_token = command_limiter.acquire();
         let _ = crate::connection_writers::take_query_failure();
@@ -2760,94 +2770,128 @@ fn run_connection_commands<S: QuerySession>(
             let _query_cancellation = engine
                 .query_cancellation()
                 .map(|active| cancellation.install(active));
+            let mut dispatch_ctx = CommandDispatchState {
+                prepared,
+                engine,
+                reader,
+                output,
+                connection_id,
+                commands,
+                capabilities: &mut capabilities,
+                framing,
+                result_encoder,
+                protocol_41,
+                conn_info: &mut conn_info,
+                events,
+                reset_session,
+                change_user,
+                connection_alive: &connection_alive,
+                queries: &mut queries,
+                command_metrics: &mut command_metrics,
+                pending_extension: &mut pending_extension,
+            };
             match command {
-                Command::Quit => {
-                    log_connection_event(&*engine, connection_id, &conn_info.addr, "logout");
-                    return Ok(Some(ConnectionReport {
-                        connection_id,
-                        queries,
-                        commands: *commands,
-                        exit: ConnectionExit::Quit,
-                    }));
-                }
-                // Go `clientConn.writeStats`: a RAW payload, not an OK packet --
-                // `mysqladmin status` prints the line verbatim. Every counter but
-                // uptime is the literal zero Go sends; it does not track them
-                // either, so inventing numbers here would report a fiction the
-                // server cannot back.
-                Command::Statistics => {
-                    let uptime = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map_or(0, |since| since.as_secs() as i64)
-                        .saturating_sub(crate::real_tikv_node::server_start_unix_timestamp())
-                        .max(0);
-                    let line = format!(
-                        "Uptime: {uptime}  Threads: 0  Questions: 0  Slow queries: 0  \
-                     Opens: 0  Flush tables: 0  Open tables: 0  \
-                     Queries per second avg: 0.000"
-                    );
-                    crate::connection_writers::write_payload(output, 1, line.as_bytes())?;
-                }
-                Command::Refresh(data) => {
-                    // Go `handleRefresh` (`pkg/server/conn.go:2875-2882`) treats
-                    // refresh targets other than 0x01 as no-ops.  `0x01` first
-                    // runs `FLUSH PRIVILEGES` through the ordinary SQL path,
-                    // which writes one OK, and then writes the command's own OK
-                    // as well.  Keep both packets: clients expect the second
-                    // response and consume it before sending their next command.
-                    let Some(subcommand) = data.first().copied() else {
-                        write_error(
-                            output,
-                            1,
-                            ER_UNKNOWN_ERROR,
-                            *b"HY000",
-                            "malform packet error",
-                            protocol_41,
-                        )?;
-                        return Ok(None);
-                    };
-                    let mut next_sequence = 1;
-                    if subcommand == 0x01 {
-                        const FLUSH_PRIVILEGES: &str = "FLUSH PRIVILEGES";
-                        let executed = engine.parse_statement(FLUSH_PRIVILEGES).and_then(|stmt| {
-                            engine
-                                .execute_stmt(FLUSH_PRIVILEGES, &stmt)
-                                .map(|result| drop(result))
-                        });
-                        if let Err(error) = executed {
-                            write_query_error(output, &error, protocol_41)?;
-                            record_client_warnings(&*output, &*engine);
-                            return Ok(None);
-                        }
-                        write_affected_rows_ok_with_info(
-                            output,
-                            1,
-                            engine.affected_rows(),
-                            engine.last_insert_id(),
-                            engine.wire_status(),
-                            engine.warning_count(),
-                            protocol_41,
-                            &engine.statement_info(),
-                        )?;
-                        record_client_warnings(&*output, &*engine);
-                        queries += 1;
-                        next_sequence = 2;
-                    }
-                    write_ok(
-                        output,
-                        next_sequence,
-                        &*engine,
-                        protocol_41,
-                    )?;
-                    record_client_warnings(&*output, &*engine);
-                }
-                Command::Ping => write_ok(
-                    output,
-                    1,
-                    &*engine,
-                    protocol_41,
-                )?,
-                Command::Query(bytes) => {
+                Command::StmtExecute(bytes) => dispatch_ctx.handle_stmt_execute(bytes),
+                Command::Query(bytes) => dispatch_ctx.handle_com_query(bytes),
+                other => dispatch_ctx.handle_other_command(other),
+            }
+        })();
+        if let Some((sql, node, binary)) = pending_extension {
+            let error = dispatch_result.as_ref().err().map(ToString::to_string);
+            engine.on_extension_stmt_end(
+                true,
+                &sql,
+                node.as_ref(),
+                binary
+                    .as_ref()
+                    .map(|(prepared, values)| (prepared, values.as_slice())),
+                error.as_deref(),
+            );
+        }
+
+        if let Some(raw_labels) = raw_labels {
+            tidb_cpuprofile::labels::set_goroutine_labels(raw_labels);
+        }
+        last_metrics_sql_type = command_metrics.sql_type;
+        command_metrics.set_resource_groups(
+            engine.metrics_resource_group(),
+            engine.metrics_statement_resource_group(),
+        );
+        if dispatch_result.is_err() {
+            crate::query_metrics::record_error();
+        }
+        if !WARNINGS_RECORDED.with(std::cell::Cell::get) {
+            record_client_warnings(&*output, &*engine);
+        }
+        if let Some(error) = crate::connection_writers::take_query_failure() {
+            log_dispatch_failure(
+                engine,
+                connection_id,
+                &conn_info,
+                &payload,
+                prepared,
+                &error,
+            );
+        }
+        last_active = std::time::Instant::now();
+        // Go `clientConn.dispatch`'s deferred `OnConnActive`.
+        if let Some(controller) = crate::standby_node::server_standby_controller() {
+            controller.on_conn_active();
+        }
+        if let Some(report) = dispatch_result? {
+            return Ok(report);
+        }
+    }
+}
+
+type PendingExtensionEvent = Option<(
+    String,
+    Option<Stmt>,
+    Option<(PreparedGeneral, Vec<tidb_param::PreparedValue>)>,
+)>;
+
+struct CommandDispatchState<'a, 'b, S: QuerySession> {
+    prepared: &'a mut PreparedStatementRegistry,
+    engine: &'a mut S,
+    reader: &'a mut PacketIo,
+    output: &'a mut PacketIoWriter<ClientErrorRecordingOutput<ClientStream>>,
+    connection_id: u64,
+    commands: &'a mut ConnectionCommandCounts,
+    capabilities: &'a mut u32,
+    framing: WireFraming,
+    result_encoder: ResultEncoder,
+    protocol_41: bool,
+    conn_info: &'a mut ConnInfo,
+    events: &'a mut ConnectionExtensions,
+    reset_session: &'b dyn Fn(&mut S) -> Result<(), SqlQueryError>,
+    change_user: &'b ChangeUser<'b, S>,
+    connection_alive: &'a Arc<ConnectionAliveProbe>,
+    queries: &'a mut u64,
+    command_metrics: &'a mut crate::query_metrics::CommandMetrics,
+    pending_extension: &'a mut PendingExtensionEvent,
+}
+
+impl<S: QuerySession> CommandDispatchState<'_, '_, S> {
+    #[inline(never)]
+    fn handle_com_query(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> Result<Option<ConnectionReport>, MysqlConnectionError> {
+        let prepared = &mut *self.prepared;
+        let engine = &mut *self.engine;
+        let reader = &mut *self.reader;
+        let output = &mut *self.output;
+        let commands = &mut *self.commands;
+        let capabilities = *self.capabilities;
+        let protocol_41 = self.protocol_41;
+        let framing = self.framing;
+        let result_encoder = self.result_encoder;
+        let events = &mut *self.events;
+        let connection_alive = self.connection_alive;
+        let queries = &mut *self.queries;
+        let command_metrics = &mut *self.command_metrics;
+        let pending_extension = &mut *self.pending_extension;
+
                     let query_started = std::time::Instant::now();
                     commands.text_query_commands += 1;
                     // `decode_command` has already trimmed exactly one terminal
@@ -2871,7 +2915,7 @@ fn run_connection_commands<S: QuerySession>(
                     {
                         Ok(statements) => statements,
                         Err(error) => {
-                            pending_extension = None;
+                            *pending_extension = None;
                             engine.on_extension_stmt_end(
                                 false,
                                 sql,
@@ -2893,7 +2937,7 @@ fn run_connection_commands<S: QuerySession>(
                             &*engine,
                             protocol_41,
                         )?;
-                        queries += 1;
+                        *queries += 1;
                         return Ok(None);
                     }
                     // Go `conn.go:1918`'s deferred `ClearValue(PointPlanKey)`:
@@ -2913,7 +2957,7 @@ fn run_connection_commands<S: QuerySession>(
                         if let Err(error) = prefetched {
                             for statement in &statements {
                                 let node = engine.parse_statement(statement).ok();
-                                pending_extension = None;
+                                *pending_extension = None;
                                 engine.on_extension_stmt_end(
                                     false,
                                     statement,
@@ -2958,7 +3002,7 @@ fn run_connection_commands<S: QuerySession>(
                                 // half: fresh warning context + the error row
                                 // (see the session's own record_parse_failure).
                                 engine.record_parse_failure(&error);
-                                pending_extension = None;
+                                *pending_extension = None;
                                 engine.on_extension_stmt_end(
                                     false,
                                     sql,
@@ -2972,11 +3016,11 @@ fn run_connection_commands<S: QuerySession>(
                             }
                         };
                         if events.extensions.has_stmt_event_listeners() {
-                            pending_extension = Some((sql.to_owned(), Some(stmt.clone()), None));
+                            *pending_extension = Some((sql.to_owned(), Some(stmt.clone()), None));
                         }
                         if let Err(error) = prepared.session_states_handler(engine, &stmt) {
                             engine.record_parse_failure(&error);
-                            pending_extension = None;
+                            *pending_extension = None;
                             engine.on_extension_stmt_end(
                                 true,
                                 sql,
@@ -3050,7 +3094,7 @@ fn run_connection_commands<S: QuerySession>(
                                             &error,
                                             protocol_41,
                                         )?;
-                                            pending_extension = None;
+                                            *pending_extension = None;
                                             engine.on_extension_stmt_end(
                                                 true,
                                                 sql,
@@ -3082,7 +3126,7 @@ fn run_connection_commands<S: QuerySession>(
                                                 &error,
                                                 protocol_41,
                                             )?;
-                                                pending_extension = None;
+                                                *pending_extension = None;
                                                 engine.on_extension_stmt_end(
                                                     true,
                                                     sql,
@@ -3132,7 +3176,7 @@ fn run_connection_commands<S: QuerySession>(
                                                 &error,
                                                 protocol_41,
                                             )?;
-                                                pending_extension = None;
+                                                *pending_extension = None;
                                                 engine.on_extension_stmt_end(
                                                     true,
                                                     sql,
@@ -3158,7 +3202,7 @@ fn run_connection_commands<S: QuerySession>(
                                         protocol_41,
                                         &engine.statement_info(),
                                     )?;
-                                        pending_extension = None;
+                                        *pending_extension = None;
                                         engine.on_extension_stmt_end(
                                             true,
                                             sql,
@@ -3168,7 +3212,7 @@ fn run_connection_commands<S: QuerySession>(
                                         );
                                     record_client_warnings(&*output, &*engine);
                                     sequence = sequence.wrapping_add(1);
-                                    queries += 1;
+                                    *queries += 1;
                                     continue 'statements;
                                 }
                             }
@@ -3194,7 +3238,7 @@ fn run_connection_commands<S: QuerySession>(
                         sequence = next_sequence;
                         match write_result {
                             Ok(_) => {
-                                queries += 1;
+                                *queries += 1;
                                 drop(result);
                             }
                             Err(error) if !error.bytes_escaped => {
@@ -3228,7 +3272,7 @@ fn run_connection_commands<S: QuerySession>(
                                         error.message.clone(),
                                     protocol_41,
                                 )?;
-                                    pending_extension = None;
+                                    *pending_extension = None;
                                     engine.on_extension_stmt_end(
                                         true,
                                         sql,
@@ -3250,7 +3294,7 @@ fn run_connection_commands<S: QuerySession>(
                                     unreachable!("an unsafe attempt is never re-run");
                                 };
                                 end_stmt_retry(engine, &mut was_retrying);
-                                    pending_extension = None;
+                                    *pending_extension = None;
                                     engine.on_extension_stmt_end(
                                         true,
                                         sql,
@@ -3265,7 +3309,7 @@ fn run_connection_commands<S: QuerySession>(
                         break 'attempt;
                         }
                         end_stmt_retry(engine, &mut was_retrying);
-                        pending_extension = None;
+                        *pending_extension = None;
                         engine.on_extension_stmt_end(true, sql, Some(&stmt), None, None);
                         record_client_warnings(&*output, &*engine);
                     }
@@ -3298,94 +3342,29 @@ fn run_connection_commands<S: QuerySession>(
                                 .inc();
                         }
                     }
-                }
-                Command::StmtPrepare(bytes) => {
-                    commands.stmt_prepare_commands += 1;
-                    let input_charset = engine.input_charset();
-                    let sql = decode_client_sql(&bytes, input_charset.as_ref());
-                    let sql = sql.as_str();
-                    // Transaction control is claimed before any planner sees the
-                    // statement, because a prepared `BEGIN` is a `BEGIN`: its
-                    // meaning is the connection's transaction, not a plan. Left to
-                    // the general path it would be *executed* by the prepare-time
-                    // column probe and then executed again at EXECUTE, and neither
-                    // run would reach `control_transaction` -- so the connection's
-                    // transaction never opens and every statement of the
-                    // transaction reads as an autocommit statement -- a point get
-                    // among them at `MaxUint64`, seeing whatever is committed at
-                    // the instant it runs rather than the transaction's snapshot.
-                    // The predicate
-                    // is the same one the text arm routes on, so a statement takes
-                    // the same route whichever protocol carried it.
-                    let statement = match engine.prepare_general(sql) {
-                        Ok(statement) => statement,
-                        Err(error) => {
-                            write_query_error(output, &error, protocol_41)?;
-                            return Ok(None);
-                        }
-                    };
-                    let database = engine
-                        .migration_session()
-                        .map(|session| {
-                            prepared.next_id = Some(session.allocate_prepared_statement_id());
-                            session.current_database().to_owned()
-                        })
-                        .unwrap_or_default();
-                    let result_columns = crate::column_convert::convert_column_infos(statement.result_fields());
-                    let parameter_count = statement.parameter_count();
-                    let statement_id = match prepared.insert(statement) {
-                        Ok(statement_id) => statement_id,
-                        Err(message) => {
-                            write_error(
-                                output,
-                                1,
-                                ER_UNKNOWN_ERROR,
-                                *b"HY000",
-                                message,
-                                protocol_41,
-                            )?;
-                            return Ok(None);
-                        }
-                    };
-                    prepared
-                        .statements
-                        .get_mut(&statement_id)
-                        .expect("just inserted")
-                        .database = database;
-                    let parameter_columns = vec![prepared_parameter_column(); parameter_count];
-                    // Go `conn_stmt.go:111`/`:129` frames the prepare metadata
-                    // with `cc.writeEOF(ctx, cc.ctx.Status())` -- the live word,
-                    // like every other EOF.
-                    let packets = match encode_prepared_statement_prepare_response(
-                        statement_id,
-                        &parameter_columns,
-                        &result_columns,
-                        framing.result_set(engine.wire_status(), 0, result_encoder),
-                    ) {
-                        Ok(packets) => packets,
-                        Err(error) => {
-                            drop(prepared.remove(statement_id, engine));
-                            write_error(
-                                output,
-                                1,
-                                ER_UNKNOWN_ERROR,
-                                *b"HY000",
-                                error.to_string(),
-                                protocol_41,
-                            )?;
-                            return Ok(None);
-                        }
-                    };
-                    let mut sink = TcpResultSetSink::new(output, 1);
-                    for packet in packets {
-                        sink.write_payload(&packet)
-                            .map_err(|error| MysqlConnectionError::PartialResult(error.message))?;
-                    }
-                    sink.flush()
-                        .map_err(|error| MysqlConnectionError::PartialResult(error.message))?;
-                    commands.stmt_prepare_successes += 1;
-                }
-                Command::StmtExecute(bytes) => {
+                
+
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn handle_stmt_execute(
+        &mut self,
+        bytes: Vec<u8>,
+    ) -> Result<Option<ConnectionReport>, MysqlConnectionError> {
+        let prepared = &mut *self.prepared;
+        let engine = &mut *self.engine;
+        let output = &mut *self.output;
+        let commands = &mut *self.commands;
+        let protocol_41 = self.protocol_41;
+        let framing = self.framing;
+        let result_encoder = self.result_encoder;
+        let events = &mut *self.events;
+        let connection_alive = self.connection_alive;
+        let queries = &mut *self.queries;
+        let command_metrics = &mut *self.command_metrics;
+        let pending_extension = &mut *self.pending_extension;
+
                     let execute_started = std::time::Instant::now();
                     commands.stmt_execute_commands += 1;
                     let statement_id = match prepared_statement_id(&bytes) {
@@ -3402,7 +3381,7 @@ fn run_connection_commands<S: QuerySession>(
                             return Ok(None);
                         }
                     };
-                    let Some(statement) = prepared.get(statement_id) else {
+                    let Some(statement) = prepared.statements.get_mut(&statement_id) else {
                         write_unknown_statement(output, statement_id, "stmt_execute", protocol_41)?;
                         return Ok(None);
                     };
@@ -3410,9 +3389,8 @@ fn run_connection_commands<S: QuerySession>(
                     // `Arc` keeps the registry borrow short without cloning the
                     // parser-owned AST on every execute.
                     command_metrics.sql_type = statement.metrics_label;
-                    let statement_label = statement.metrics_label;
+                    let _statement_label = statement.metrics_label;
                     let prepared_statement = Arc::clone(&statement.statement);
-                    let previous_types = statement.parameter_types.clone();
                     // The marker count is per statement: a point read owns one, a
                     // write owns one per bound column plus its handle.
                     let parameter_count = prepared_statement.parameter_count();
@@ -3420,14 +3398,37 @@ fn run_connection_commands<S: QuerySession>(
                     // then calls `stmt.Reset()` unconditionally -- on the decode
                     // error path too (`pkg/server/conn_stmt.go:212-217`), so a
                     // rejected execute still consumes the long data.
-                    let long_data_error =
-                        prepared.long_data_error(statement_id, engine.connection_id());
-                    let bound_params = prepared.take_bound_params(statement_id, engine);
+                    let long_data_error = if statement.bound_params_mem_quota_exceeded {
+                        Some(SqlQueryError::from(
+                            tidb_sqlkiller::memory_exceed_for_query(engine.connection_id()),
+                        ))
+                    } else if statement.bound_params_too_large {
+                        Some(SqlQueryError::from(
+                            tidb_terror::MysqlError::from_terror(
+                                &tidb_server_err::servererr_errors::ERR_NET_PACKET_TOO_LARGE
+                                    .gen_with_stack_by_args(&[]),
+                            ),
+                        ))
+                    } else {
+                        None
+                    };
+                    let bound_params = if statement.bound_params.iter().any(Option::is_some) {
+                        let bounds = statement.bound_params.iter_mut().map(Option::take).collect();
+                        statement.clear_bound_params(engine);
+                        bounds
+                    } else {
+                        if statement.bound_params_mem_quota_exceeded
+                            || statement.bound_params_too_large
+                        {
+                            statement.clear_bound_params(engine);
+                        }
+                        Vec::new()
+                    };
                     // Go calls `stmt.Reset()` after parsing every execute packet,
                     // successful or not. The retained cursor therefore closes
                     // before a replacement execution starts, and a malformed
                     // replacement cannot leave the old cursor fetchable.
-                    drop(prepared.take_cursor(statement_id));
+                    drop(statement.cursor.take());
                     if let Some(error) = long_data_error {
                         write_query_error(output, &error, protocol_41)?;
                         return Ok(None);
@@ -3435,7 +3436,7 @@ fn run_connection_commands<S: QuerySession>(
                     let execute_packet = match split_prepared_statement_execute(
                         &bytes,
                         parameter_count,
-                        previous_types.as_deref(),
+                        statement.parameter_types.as_deref(),
                     ) {
                         Ok(packet) => packet,
                         Err(error) => {
@@ -3462,7 +3463,7 @@ fn run_connection_commands<S: QuerySession>(
                         return Ok(None);
                     }
                     if let PreparedParameterTypes::New(types) = execute_packet.parameter_types() {
-                        prepared.remember_parameter_types(statement_id, types);
+                        statement.parameter_types = Some(types.clone());
                     }
                     let input_charset = engine.input_charset();
                     let execute = match execute_packet
@@ -3484,7 +3485,7 @@ fn run_connection_commands<S: QuerySession>(
                     let values = execute.values;
                     let general = prepared_statement.as_ref();
                     if events.extensions.has_stmt_event_listeners() {
-                        pending_extension = Some((
+                        *pending_extension = Some((
                             general.sql().to_owned(),
                             general.template().cloned(),
                             Some((general.clone(), values.clone())),
@@ -3494,7 +3495,7 @@ fn run_connection_commands<S: QuerySession>(
                     if let Some(ast) = general.prepared_ast() {
                         if let Err(error) = prepared.session_states_handler(engine, ast.statement())
                         {
-                            pending_extension = None;
+                            *pending_extension = None;
                             engine.on_extension_stmt_end(
                                 false,
                                 general.sql(),
@@ -3593,7 +3594,7 @@ fn run_connection_commands<S: QuerySession>(
                                         Ok(cursor) => {
                                             drop(result);
                                             drop(prepared.open_cursor(statement_id, cursor));
-                                            queries += 1;
+                                            *queries += 1;
                                             commands.stmt_execute_successes += 1;
                                         }
                                         Err(PreparedCursorOpenError::Query(error)) => {
@@ -3631,7 +3632,7 @@ fn run_connection_commands<S: QuerySession>(
                             ) {
                                 Ok(cursor) => {
                                     drop(prepared.open_cursor(statement_id, cursor));
-                                    queries += 1;
+                                    *queries += 1;
                                     commands.stmt_execute_successes += 1;
                                 }
                                 Err(PreparedCursorOpenError::Query(error)) => {
@@ -3658,7 +3659,7 @@ fn run_connection_commands<S: QuerySession>(
                                 protocol_41,
                                 &info,
                             )?;
-                            queries += 1;
+                            *queries += 1;
                             commands.stmt_execute_successes += 1;
                         }
                     } else {
@@ -3687,7 +3688,7 @@ fn run_connection_commands<S: QuerySession>(
                             };
                             match write_result {
                                 Ok(_) => {
-                                    queries += 1;
+                                    *queries += 1;
                                     commands.stmt_execute_successes += 1;
                                 }
                                 Err(error) if !error.bytes_escaped => {
@@ -3725,7 +3726,7 @@ fn run_connection_commands<S: QuerySession>(
                             protocol_41,
                             &info,
                         )?;
-                        queries += 1;
+                        *queries += 1;
                         commands.stmt_execute_successes += 1;
                     }
                     }
@@ -3767,7 +3768,7 @@ fn run_connection_commands<S: QuerySession>(
                     }
                     end_stmt_retry(engine, &mut was_retrying);
                     record_client_warnings(&*output, &*engine);
-                    pending_extension = None;
+                    *pending_extension = None;
                     engine.on_extension_stmt_end(
                         true,
                         general.sql(),
@@ -3776,7 +3777,208 @@ fn run_connection_commands<S: QuerySession>(
                         extension_error.as_deref(),
                     );
                     engine.finish_execute_stmt(execute_started.elapsed());
+                
+
+        Ok(None)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn handle_other_command(
+        &mut self,
+        command: Command,
+    ) -> Result<Option<ConnectionReport>, MysqlConnectionError> {
+        let prepared = &mut *self.prepared;
+        let engine = &mut *self.engine;
+        let reader = &mut *self.reader;
+        let output = &mut *self.output;
+        let connection_id = self.connection_id;
+        let commands = &mut *self.commands;
+        let capabilities = &mut *self.capabilities;
+        let protocol_41 = self.protocol_41;
+        let framing = self.framing;
+        let result_encoder = self.result_encoder;
+        let conn_info = &mut *self.conn_info;
+        let events = &mut *self.events;
+        let reset_session = self.reset_session;
+        let change_user = self.change_user;
+        let queries = &mut *self.queries;
+        let pending_extension = &mut *self.pending_extension;
+        match command {
+                Command::Quit => {
+                    log_connection_event(&*engine, connection_id, &conn_info.addr, "logout");
+                    return Ok(Some(ConnectionReport {
+                        connection_id,
+                        queries: *queries,
+                        commands: *commands,
+                        exit: ConnectionExit::Quit,
+                    }));
                 }
+                // Go `clientConn.writeStats`: a RAW payload, not an OK packet --
+                // `mysqladmin status` prints the line verbatim. Every counter but
+                // uptime is the literal zero Go sends; it does not track them
+                // either, so inventing numbers here would report a fiction the
+                // server cannot back.
+                Command::Statistics => {
+                    let uptime = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |since| since.as_secs() as i64)
+                        .saturating_sub(crate::real_tikv_node::server_start_unix_timestamp())
+                        .max(0);
+                    let line = format!(
+                        "Uptime: {uptime}  Threads: 0  Questions: 0  Slow queries: 0  \
+                     Opens: 0  Flush tables: 0  Open tables: 0  \
+                     Queries per second avg: 0.000"
+                    );
+                    crate::connection_writers::write_payload(output, 1, line.as_bytes())?;
+                }
+                Command::Refresh(data) => {
+                    // Go `handleRefresh` (`pkg/server/conn.go:2875-2882`) treats
+                    // refresh targets other than 0x01 as no-ops.  `0x01` first
+                    // runs `FLUSH PRIVILEGES` through the ordinary SQL path,
+                    // which writes one OK, and then writes the command's own OK
+                    // as well.  Keep both packets: clients expect the second
+                    // response and consume it before sending their next command.
+                    let Some(subcommand) = data.first().copied() else {
+                        write_error(
+                            output,
+                            1,
+                            ER_UNKNOWN_ERROR,
+                            *b"HY000",
+                            "malform packet error",
+                            protocol_41,
+                        )?;
+                        return Ok(None);
+                    };
+                    let mut next_sequence = 1;
+                    if subcommand == 0x01 {
+                        const FLUSH_PRIVILEGES: &str = "FLUSH PRIVILEGES";
+                        let executed = engine.parse_statement(FLUSH_PRIVILEGES).and_then(|stmt| {
+                            engine
+                                .execute_stmt(FLUSH_PRIVILEGES, &stmt)
+                                .map(|result| drop(result))
+                        });
+                        if let Err(error) = executed {
+                            write_query_error(output, &error, protocol_41)?;
+                            record_client_warnings(&*output, &*engine);
+                            return Ok(None);
+                        }
+                        write_affected_rows_ok_with_info(
+                            output,
+                            1,
+                            engine.affected_rows(),
+                            engine.last_insert_id(),
+                            engine.wire_status(),
+                            engine.warning_count(),
+                            protocol_41,
+                            &engine.statement_info(),
+                        )?;
+                        record_client_warnings(&*output, &*engine);
+                        *queries += 1;
+                        next_sequence = 2;
+                    }
+                    write_ok(
+                        output,
+                        next_sequence,
+                        &*engine,
+                        protocol_41,
+                    )?;
+                    record_client_warnings(&*output, &*engine);
+                }
+                Command::Ping => write_ok(
+                    output,
+                    1,
+                    &*engine,
+                    protocol_41,
+                )?,
+
+                Command::StmtPrepare(bytes) => {
+                    commands.stmt_prepare_commands += 1;
+                    let input_charset = engine.input_charset();
+                    let sql = decode_client_sql(&bytes, input_charset.as_ref());
+                    let sql = sql.as_str();
+                    // Transaction control is claimed before any planner sees the
+                    // statement, because a prepared `BEGIN` is a `BEGIN`: its
+                    // meaning is the connection's transaction, not a plan. Left to
+                    // the general path it would be *executed* by the prepare-time
+                    // column probe and then executed again at EXECUTE, and neither
+                    // run would reach `control_transaction` -- so the connection's
+                    // transaction never opens and every statement of the
+                    // transaction reads as an autocommit statement -- a point get
+                    // among them at `MaxUint64`, seeing whatever is committed at
+                    // the instant it runs rather than the transaction's snapshot.
+                    // The predicate
+                    // is the same one the text arm routes on, so a statement takes
+                    // the same route whichever protocol carried it.
+                    let statement = match engine.prepare_general(sql) {
+                        Ok(statement) => statement,
+                        Err(error) => {
+                            write_query_error(output, &error, protocol_41)?;
+                            return Ok(None);
+                        }
+                    };
+                    let database = engine
+                        .migration_session()
+                        .map(|session| {
+                            prepared.next_id = Some(session.allocate_prepared_statement_id());
+                            session.current_database().to_owned()
+                        })
+                        .unwrap_or_default();
+                    let result_columns = crate::column_convert::convert_column_infos(statement.result_fields());
+                    let parameter_count = statement.parameter_count();
+                    let statement_id = match prepared.insert(statement) {
+                        Ok(statement_id) => statement_id,
+                        Err(message) => {
+                            write_error(
+                                output,
+                                1,
+                                ER_UNKNOWN_ERROR,
+                                *b"HY000",
+                                message,
+                                protocol_41,
+                            )?;
+                            return Ok(None);
+                        }
+                    };
+                    prepared
+                        .statements
+                        .get_mut(&statement_id)
+                        .expect("just inserted")
+                        .database = database;
+                    let parameter_columns = vec![prepared_parameter_column(); parameter_count];
+                    // Go `conn_stmt.go:111`/`:129` frames the prepare metadata
+                    // with `cc.writeEOF(ctx, cc.ctx.Status())` -- the live word,
+                    // like every other EOF.
+                    let packets = match encode_prepared_statement_prepare_response(
+                        statement_id,
+                        &parameter_columns,
+                        &result_columns,
+                        framing.result_set(engine.wire_status(), 0, result_encoder),
+                    ) {
+                        Ok(packets) => packets,
+                        Err(error) => {
+                            drop(prepared.remove(statement_id, engine));
+                            write_error(
+                                output,
+                                1,
+                                ER_UNKNOWN_ERROR,
+                                *b"HY000",
+                                error.to_string(),
+                                protocol_41,
+                            )?;
+                            return Ok(None);
+                        }
+                    };
+                    let mut sink = TcpResultSetSink::new(output, 1);
+                    for packet in packets {
+                        sink.write_payload(&packet)
+                            .map_err(|error| MysqlConnectionError::PartialResult(error.message))?;
+                    }
+                    sink.flush()
+                        .map_err(|error| MysqlConnectionError::PartialResult(error.message))?;
+                    commands.stmt_prepare_successes += 1;
+                }
+
                 Command::StmtSendLongData(bytes) => {
                     commands.stmt_send_long_data_commands += 1;
                     // Go's `handleStmtSendLongData` returns nil on success, and a
@@ -3966,7 +4168,7 @@ fn run_connection_commands<S: QuerySession>(
                     let node = Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Use(
                         name.clone(),
                     )));
-                    pending_extension = None;
+                    *pending_extension = None;
                     engine.on_extension_stmt_end(
                         false,
                         &sql,
@@ -3998,8 +4200,8 @@ fn run_connection_commands<S: QuerySession>(
                         )));
                     }
                     match u16::from_le_bytes([data[0], data[1]]) {
-                        0 => capabilities |= CLIENT_MULTI_STATEMENTS,
-                        1 => capabilities &= !CLIENT_MULTI_STATEMENTS,
+                        0 => *capabilities |= CLIENT_MULTI_STATEMENTS,
+                        1 => *capabilities &= !CLIENT_MULTI_STATEMENTS,
                         _ => {
                             return Err(MysqlConnectionError::Io(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
@@ -4060,56 +4262,13 @@ fn run_connection_commands<S: QuerySession>(
                     let error = unknown_command_error(code);
                     write_query_error(output, &error, protocol_41)?;
                 }
-            }
-            Ok(None)
-        })();
-        if let Some((sql, node, binary)) = pending_extension {
-            let error = dispatch_result.as_ref().err().map(ToString::to_string);
-            engine.on_extension_stmt_end(
-                true,
-                &sql,
-                node.as_ref(),
-                binary
-                    .as_ref()
-                    .map(|(prepared, values)| (prepared, values.as_slice())),
-                error.as_deref(),
-            );
-        }
 
-        if let Some(raw_labels) = raw_labels {
-            tidb_cpuprofile::labels::set_goroutine_labels(raw_labels);
+            Command::Query(_) | Command::StmtExecute(_) => unreachable!(),
         }
-        last_metrics_sql_type = command_metrics.sql_type;
-        command_metrics.set_resource_groups(
-            engine.metrics_resource_group(),
-            engine.metrics_statement_resource_group(),
-        );
-        if dispatch_result.is_err() {
-            crate::query_metrics::record_error();
-        }
-        if !WARNINGS_RECORDED.with(std::cell::Cell::get) {
-            record_client_warnings(&*output, &*engine);
-        }
-        if let Some(error) = crate::connection_writers::take_query_failure() {
-            log_dispatch_failure(
-                engine,
-                connection_id,
-                &conn_info,
-                &payload,
-                prepared,
-                &error,
-            );
-        }
-        last_active = std::time::Instant::now();
-        // Go `clientConn.dispatch`'s deferred `OnConnActive`.
-        if let Some(controller) = crate::standby_node::server_standby_controller() {
-            controller.on_conn_active();
-        }
-        if let Some(report) = dispatch_result? {
-            return Ok(report);
-        }
+        Ok(None)
     }
 }
+
 
 #[cfg(test)]
 mod client_error_recording_output_tests {
@@ -4737,7 +4896,7 @@ mod check_auth_plugin_tests {
         use tidb_privilege_ldap::LDAP_SIMPLE_AUTH_IMPL;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        let binds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let binds = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let seen = std::sync::Arc::clone(&binds);
         std::thread::spawn(move || {
             for tcp in listener.incoming() {
@@ -5270,10 +5429,10 @@ impl ConnectionExtensions {
             .map_err(|error| MysqlConnectionError::Handshake(format!("{error:?}")))?
             .map(|es| es.new_session_extensions())
             .unwrap_or_default();
-        let local = match socket {
-            ClientSocket::Tcp(s) => s.local_addr().ok(),
+        let local = match socket.kind() {
+            crate::client_socket::SocketKind::Tcp(s) => s.local_addr().ok(),
             #[cfg(unix)]
-            ClientSocket::Unix(_) => None,
+            crate::client_socket::SocketKind::Unix(_) => None,
         };
         let info = tidb_variable::connection_info::ConnectionInfo {
             connection_id,
@@ -5334,7 +5493,7 @@ mod extension_connection_info_tests {
     fn test_extension_conn_event() {
         let (socket, _client) = std::os::unix::net::UnixStream::pair().unwrap();
         let events = ConnectionExtensions::new(
-            &ClientSocket::Unix(socket),
+            &ClientSocket::from(socket),
             PeerAddress::Unix,
             42,
             Some(14000),

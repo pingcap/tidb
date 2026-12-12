@@ -113,7 +113,7 @@
 
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_ast::{
     Cte, QueryStmt, SelectStmt, SetOp, SetOprStmt, TableRef, Visitable, Visitor, WithClause,

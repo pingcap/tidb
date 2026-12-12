@@ -2,10 +2,8 @@
 //! Go `pkg/ingestor/ingestctrl/checksum.go`: service GC safepoint ownership.
 use crate::{Error, Result};
 use std::collections::BTreeMap;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tidb_gocontext::Context;
@@ -477,7 +475,7 @@ mod sql_tests {
         updates: Vec<String>,
         fail_update: bool,
         fail_checksum: bool,
-        barrier: Option<Arc<std::sync::Barrier>>,
+        barrier: Option<Arc<tidb_goruntime::sync::Barrier>>,
     }
     #[derive(Clone)]
     struct Db(Arc<Mutex<State>>);
@@ -590,7 +588,7 @@ mod sql_tests {
     #[test]
     fn test_do_checksum_parallel() {
         let db = Arc::new(Db::new("10m"));
-        db.0.lock().unwrap().barrier = Some(Arc::new(std::sync::Barrier::new(5)));
+        db.0.lock().unwrap().barrier = Some(Arc::new(tidb_goruntime::sync::Barrier::new(5)));
         let executor = TiDBChecksumExecutor::new(db.clone());
         std::thread::scope(|scope| {
             for _ in 0..5 {

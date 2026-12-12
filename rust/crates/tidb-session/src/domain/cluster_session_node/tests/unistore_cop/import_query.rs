@@ -222,7 +222,7 @@ fn test_import_query_plan_execution() {
         "set group_concat_max_len=7",
         "set @runtime_v = 42",
     ]);
-    let quota = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+    let quota = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::<i64>::new()));
     let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/executor/afterImportQueryOptimize", {
         let quota = quota.clone();
         move |session: &mut dyn std::any::Any| {

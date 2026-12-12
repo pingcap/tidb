@@ -8,6 +8,7 @@ repository.workspace = true
 description = "TiDB schema loader and syncer: Go pkg/infoschema/issyncer (Rust rewrite)."
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 arc-swap = "1.9.2"
 tidb-vardef = { path = "../tidb-vardef" }

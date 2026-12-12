@@ -2,7 +2,8 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 
 use tidb_gocontext::Context;

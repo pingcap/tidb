@@ -15,7 +15,8 @@
 //! Go `scheduler_util.go`: mock scheduler extensions of given steps.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_dxf::{Modification, Step, Task, TaskBase, STEP_DONE, STEP_INIT, STEP_ONE, STEP_TWO};
 use tidb_dxf_mock::MockSchedulerExtension;

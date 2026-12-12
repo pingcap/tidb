@@ -546,7 +546,7 @@ mod setup_log_tests {
     // `setupLog` reads and replaces process globals (the global config and
     // the loggers); the Go binary runs it once, so these tests run one at a
     // time.
-    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static SERIAL: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

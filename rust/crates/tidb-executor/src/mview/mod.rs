@@ -48,14 +48,14 @@ pub trait MvSession: crate::stmt_ctx_build::ResetContextOfStmt + Sized + Send + 
     /// The statement's context (Go `ctx`).
     fn exec_ctx(&self) -> tidb_gocontext::Context;
     /// The refresh observer (`WITH PROFILE` / `DRY RUN`) in force.
-    fn mv_refresh_observer(&self) -> Option<std::sync::Arc<std::sync::Mutex<mv_refresh_observability::MvRefreshObserveCollector>>>;
+    fn mv_refresh_observer(&self) -> Option<std::sync::Arc<tidb_goruntime::sync::Mutex<mv_refresh_observability::MvRefreshObserveCollector>>>;
     /// Installs or clears the refresh observer.
     fn set_mv_refresh_observer(
         &mut self,
-        observer: Option<std::sync::Arc<std::sync::Mutex<mv_refresh_observability::MvRefreshObserveCollector>>>,
+        observer: Option<std::sync::Arc<tidb_goruntime::sync::Mutex<mv_refresh_observability::MvRefreshObserveCollector>>>,
     );
     /// Go `ProcessInfo.Plan` of the statement.
-    fn process_plan_info(&self) -> std::sync::Arc<std::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>>;
+    fn process_plan_info(&self) -> std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>>;
     /// The refresh plan's read TSO and sources, once.
     fn take_refresh_plan_input(&mut self) -> Option<(u64, Vec<tidb_model::MViewRefreshSource>)>;
     /// Records the refresh plan's read TSO and sources.

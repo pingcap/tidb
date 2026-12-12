@@ -61,7 +61,8 @@
 //!   the query side.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 use base64::Engine as _;
 use tidb_datatype::{

@@ -21,7 +21,8 @@
 //! average-cost last-use threshold (not the session LRU's count policy).
 
 use crate::plan_cache_lru::{PlanCacheKey, PlanCacheValue};
-use std::{collections::HashMap, sync::Mutex, time::Instant};
+use std::{collections::HashMap, time::Instant};
+use tidb_goruntime::sync::Mutex;
 
 struct Entry<V> {
     value: V,

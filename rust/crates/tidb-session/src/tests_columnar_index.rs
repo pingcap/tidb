@@ -506,7 +506,8 @@ fn add_vector_index_rollback_like_go() {
     ));
     {
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
+        use tidb_goruntime::sync::Mutex;
         let _mock = enable("MockCheckColumnarIndexProcess", "return(0)");
         let domain = crate::domain::mock_store::domain_of(session).expect("a mock store session");
         let times = AtomicUsize::new(1);

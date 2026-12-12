@@ -15,7 +15,8 @@
 //! Complete transcreation of `pkg/meta/model/resource_group.go`.
 
 use std::fmt::Write as _;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::ser::SerializeMap;

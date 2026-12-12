@@ -18,7 +18,8 @@
 //! Lightning CLIs) is not ported.
 
 use std::borrow::Cow;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
+use tidb_goruntime::sync::Mutex;
 
 use regex::Regex;
 use tidb_go_semver::Version;
@@ -33,7 +34,7 @@ pub mod build {
     pub const RELEASE_VERSION_FOR_TEST: &str = "nightly-dirty";
 
     /// Go assigning `build.ReleaseVersion` (tests do).
-    static RELEASE_VERSION: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    static RELEASE_VERSION: tidb_goruntime::sync::Mutex<Option<String>> = tidb_goruntime::sync::Mutex::new(None);
 
     /// Go `build.ReleaseVersion = v`; `None` restores the build's value.
     pub fn set_release_version(v: Option<&str>) {

@@ -91,19 +91,19 @@ impl tidb_metaservice::etcd::PdClient for MetaServicePd<'_> {
 }
 
 /// Go `store/driver.mc`: one storage authority per cluster and keyspace.
-static STORE_CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String, TikvStore>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+static STORE_CACHE: std::sync::LazyLock<tidb_goruntime::sync::Mutex<std::collections::BTreeMap<String, TikvStore>>> =
+    std::sync::LazyLock::new(|| tidb_goruntime::sync::Mutex::new(std::collections::BTreeMap::new()));
 
 /// Go `storeCache.keyspaceLocks` (f40c81944cc): each keyspace name's
 /// lifecycle lock and its holders and waiters.
-static KEYSPACE_LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (Arc<KeyspaceLock>, usize)>>> =
+static KEYSPACE_LOCKS: std::sync::LazyLock<tidb_goruntime::sync::Mutex<std::collections::HashMap<String, (Arc<KeyspaceLock>, usize)>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Go `keyspaceLock`.
 #[derive(Default)]
 struct KeyspaceLock {
-    held: std::sync::Mutex<bool>,
-    released: std::sync::Condvar,
+    held: tidb_goruntime::sync::Mutex<bool>,
+    released: tidb_goruntime::sync::Condvar,
 }
 
 /// A held [`lock_keyspace`]; dropping it unlocks.
@@ -188,8 +188,35 @@ impl<PdC: PdClient> std::fmt::Debug for TikvStore<PdC> {
 pub fn process_io_runtime() -> Result<IoRuntime, String> {
     static RUNTIME: OnceLock<Result<IoRuntime, String>> = OnceLock::new();
     RUNTIME
-        .get_or_init(|| IoRuntime::new(store_runtime_workers(), "tidb-io").map_err(|error| error.to_string()))
+        .get_or_init(|| {
+            install_goroutine_waits();
+            IoRuntime::new(store_runtime_workers(), "tidb-io").map_err(|error| error.to_string())
+        })
         .clone()
+}
+
+/// The client's synchronous waits ([`IoRuntime::block_on`] among them) poll
+/// in place on a goroutine, which suspends instead of parking its worker.
+///
+/// A goroutine's point reads and writes also use the private transport of
+/// its worker thread, except on a node that serves several keyspaces: that
+/// transport keeps one connection per worker, and each keyspace's store is a
+/// client of its own, so two tenants on one worker would replace each
+/// other's connection at every request. There they use the store's shared
+/// connections, as every other request does.
+fn install_goroutine_waits() {
+    tikv_client::set_blocking_bridge(tikv_client::BlockingBridge {
+        applies: tidb_goruntime::proc::is_goroutine,
+        run: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
+    });
+    tikv_client::connection_thread::set_local_reactor(local_reactor);
+}
+
+fn local_reactor() -> Option<tokio::runtime::Handle> {
+    if tidb_keyspace::is_multi_keyspace_mode() {
+        return None;
+    }
+    tidb_goruntime::proc::worker_reactor()
 }
 
 /// The runtime of [`process_io_runtime`], for APIs that take a runtime.
@@ -809,6 +836,67 @@ mod lock_wait_tests {
         assert_eq!(own[0].key, b"t\x80\x00\x00\x00\x00\x00\x00\x64_r1", "decoded");
         assert_eq!(own_lock_waits(Some(&b), entries.clone()).iter().map(|entry| entry.txn).collect::<Vec<_>>(), [20]);
         assert_eq!(own_lock_waits(None, entries).len(), 3, "an API-v1 store keeps every entry");
+    }
+}
+
+#[cfg(test)]
+mod goroutine_wait_tests {
+    use std::time::Duration;
+
+    use tikv_client::IoRuntime;
+
+    fn io() -> IoRuntime {
+        super::install_goroutine_waits();
+        IoRuntime::new(2, "io-goroutine-test").unwrap()
+    }
+
+    /// On a goroutine the operation is polled in place with the store
+    /// runtime entered: what it spawns lands there, and the goroutine (not
+    /// its worker thread) waits.
+    #[test]
+    fn a_goroutine_waits_on_the_store_runtime_in_place() {
+        let io = io();
+        let on_goroutine = io.clone();
+        let value = tidb_goruntime::proc::spawn(1 << 20, move || {
+            on_goroutine.block_on(async {
+                tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    41
+                })
+                .await
+                .unwrap()
+                    + 1
+            })
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(value, 42);
+    }
+
+    /// Each synchronous wait of the client suspends the goroutine: what it
+    /// waits for comes from another goroutine of the same worker, which a
+    /// parked worker would never run.
+    #[test]
+    fn a_waiting_goroutine_leaves_its_worker_to_the_others() {
+        type Wait = fn(&IoRuntime, tokio::sync::oneshot::Receiver<i32>) -> i32;
+        let waits: [(&str, Wait); 3] = [
+            ("IoRuntime::block_on", |io, answer| io.block_on(answer).unwrap()),
+            ("io_runtime::block_on", |io, answer| tikv_client::io_runtime::block_on(io.handle(), answer).unwrap()),
+            ("io_runtime::wait", |io, answer| tikv_client::io_runtime::wait(io.handle(), answer).unwrap()),
+        ];
+        let io = io();
+        for (name, wait) in waits {
+            let on_goroutine = io.clone();
+            let (done, finished) = std::sync::mpsc::channel();
+            tidb_goruntime::proc::spawn(1 << 20, move || {
+                let (reply, answer) = tokio::sync::oneshot::channel();
+                let _other = tidb_goruntime::proc::spawn_local(1 << 20, move || reply.send(7).unwrap()).unwrap();
+                done.send(wait(&on_goroutine, answer)).unwrap();
+            })
+            .unwrap();
+            assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(7), "{name} parked the worker");
+        }
     }
 }
 

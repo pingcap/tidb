@@ -15,7 +15,8 @@
 //! zap's `zaptest/observer`: a logger whose entries stay in memory, for
 //! tests that assert what was logged.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_log::{Entry, Field, Level};
 

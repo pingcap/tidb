@@ -18,12 +18,13 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::OnceLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_mysql::to_lowercase as go_simple_lowercase;
 
 #[cfg(test)]
-pub static REGISTRY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub static REGISTRY_TEST_LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
 /// Trailing spaces are insignificant.
 pub const PAD_SPACE: &str = "PAD SPACE";

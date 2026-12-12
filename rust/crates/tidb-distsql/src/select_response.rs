@@ -1177,9 +1177,21 @@ impl SelectResponseIter {
                 binding.collector_enabled,
                 &sample.callee_address,
                 sample.request_rpc_stats_present,
-                sample.backoff_sleep_ns.clone(),
+                sample
+                    .backoff_sleep_ns
+                    .iter()
+                    .map(|(kind, nanos)| (kind.clone(), *nanos)),
                 &response.execution_summaries,
             );
+        }
+
+        if self.intermediate_output_types.is_empty() && self.channels.len() == 1 {
+            let channel = &mut self.channels[0];
+            channel.raw_encode_type = response.encode_type;
+            channel.chunks = response.chunks;
+            channel.next_chunk_index = 0;
+            channel.decoded = None;
+            return Ok(());
         }
 
         self.clear_channels();

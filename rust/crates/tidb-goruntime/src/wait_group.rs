@@ -14,7 +14,8 @@
 
 //! Go `sync.WaitGroup`.
 
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::PoisonError;
+use crate::sync::{Condvar, Mutex};
 
 /// Go `sync.WaitGroup`: `wait` returns once every `add` has its `done`.
 #[derive(Debug, Default)]

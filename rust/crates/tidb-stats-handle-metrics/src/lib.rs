@@ -19,7 +19,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::sync::{LazyLock, RwLock};
+use std::sync::LazyLock;
+use tidb_goruntime::sync::RwLock;
 
 use prometheus::{
     Counter, CounterVec, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, Opts,
@@ -243,7 +244,8 @@ pub mod domain_metrics {
         Counter, Gauge, HISTORICAL_STATS_COUNTER, PLAN_REPLAYER_REGISTER_TASK_GAUGE,
         PLAN_REPLAYER_TASK_COUNTER,
     };
-    use std::sync::{LazyLock, RwLock};
+    use std::sync::LazyLock;
+    use tidb_goruntime::sync::RwLock;
 
     #[derive(Clone)]
     struct MetricsVars {

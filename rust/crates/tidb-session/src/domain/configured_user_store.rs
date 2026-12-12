@@ -192,7 +192,7 @@ impl AuthenticatedIdentity {
 /// and the session factory's `CREATE USER`/`GRANT` executor be one store.
 #[derive(Clone)]
 pub struct ConfiguredUserStore {
-    login_storage: Arc<std::sync::RwLock<Option<Arc<dyn LoginPolicyStorage>>>>,
+    login_storage: Arc<tidb_goruntime::sync::RwLock<Option<Arc<dyn LoginPolicyStorage>>>>,
     accounts: PrivilegeRegistry,
     /// The shared `SET GLOBAL`-scope sysvar table, so a `default_password_lifetime`
     /// a session sets is what this login path reads back for the NEXT login
@@ -321,7 +321,7 @@ impl ConfiguredUserStore {
             accounts: PrivilegeRegistry::bootstrapped_from(provisioned),
             global_vars: GlobalSysvars::new(),
             identity_policy: IdentityLookupPolicy::default(),
-            login_storage: Arc::new(std::sync::RwLock::new(None)),
+            login_storage: Arc::new(tidb_goruntime::sync::RwLock::new(None)),
         })
     }
 
@@ -338,7 +338,7 @@ impl ConfiguredUserStore {
             accounts,
             global_vars: GlobalSysvars::new(),
             identity_policy: IdentityLookupPolicy::default(),
-            login_storage: Arc::new(std::sync::RwLock::new(None)),
+            login_storage: Arc::new(tidb_goruntime::sync::RwLock::new(None)),
         }
     }
 

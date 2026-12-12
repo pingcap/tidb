@@ -16,7 +16,9 @@
 //! the mock store through the session, as Go's testkit runs it.
 
 use crate::support::testkit::*;
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Barrier;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `TestParallelDDLBeforeRunDDLJob`: a session runs a DDL built on an
 /// outdated information schema (another session's DDL finished after both

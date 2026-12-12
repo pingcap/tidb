@@ -1096,7 +1096,7 @@ impl tidb_lightning_backend::EngineWriter for EngineWriter {
 /// `TestWriterKeyHints` (4239a9df1b5).
 #[cfg(test)]
 mod key_hint_tests {
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
 
     use super::*;
     use crate::kv_reader::KVReader;

@@ -14,7 +14,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -97,7 +98,7 @@ impl MockGlobalStateSelector {
 #[derive(Default)]
 struct CampaignStop {
     stopped: Mutex<bool>,
-    wake: std::sync::Condvar,
+    wake: tidb_goruntime::sync::Condvar,
 }
 
 impl CampaignStop {

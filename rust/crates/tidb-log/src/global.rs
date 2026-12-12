@@ -10,7 +10,8 @@
 //! portion of `log.go`.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::OnceLock;
+use tidb_goruntime::sync::RwLock;
 
 use crate::{init_logger, AtomicLevel, Config, Field, Level, Logger, SugaredLogger};
 

@@ -18,7 +18,8 @@
 //! WithCustomFunctions, WithCustomDynPrivs)` and `extension.Setup`.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::EvalType;
 use tidb_exprctx::EvalError;

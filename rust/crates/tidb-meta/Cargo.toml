@@ -17,6 +17,7 @@ nextgen = ["tidb-config/nextgen"]
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 memchr = "2"
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }

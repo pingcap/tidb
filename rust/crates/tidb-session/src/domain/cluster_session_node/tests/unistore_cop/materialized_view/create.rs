@@ -259,7 +259,7 @@ fn test_create_materialized_view_rollback_rechecks_job_meta_after_reopen_txn() {
     let _build = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockCreateMaterializedViewBuildErr", "return");
     let _version = fail_rollback_schema_version_once();
 
-    let tk_concurrent = Arc::new(std::sync::Mutex::new(new_mview_test_kit(&stack, 2603)));
+    let tk_concurrent = Arc::new(tidb_goruntime::sync::Mutex::new(new_mview_test_kit(&stack, 2603)));
     let expected_error_count = Arc::new(std::sync::atomic::AtomicI64::new(-1));
     let concurrent_update_done = Latch::default();
     let update_once = std::sync::Once::new();
@@ -366,7 +366,7 @@ fn test_create_materialized_view_retry_with_residual_build_rows_rollback() {
     // Go master (5c04db44fbc): a retry reuses a persisted build result, so
     // drop it once the build is recorded; an imported table without a
     // durable success result is still unsafe to reuse.
-    let check = std::sync::Mutex::new(new_mview_test_kit(&stack, 2609));
+    let check = tidb_goruntime::sync::Mutex::new(new_mview_test_kit(&stack, 2609));
     // Go master 741a24acaf2: the failed step's job returns to its entry
     // baseline, so the committed build result, not the job's SnapshotVer,
     // marks the retry.

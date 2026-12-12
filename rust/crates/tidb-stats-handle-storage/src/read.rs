@@ -886,7 +886,7 @@ pub fn table_stats_from_storage<C: StatsSessionContext + ?Sized>(
             CopyIntent::BothMapsWritable
         }),
         None => Table {
-            existence_map: Some(std::sync::Arc::new(std::sync::RwLock::new(
+            existence_map: Some(std::sync::Arc::new(tidb_goruntime::sync::RwLock::new(
                 ColAndIdxExistenceMap::new(table_info.columns.len(), table_info.indices.len()),
             ))),
             hist_coll: HistColl::new(table_id, 0, 0, 4, 4),

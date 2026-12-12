@@ -15,7 +15,8 @@
 //! Go `syncer.go`: the readers of `mysql.tidb_runaway_watch` and
 //! `mysql.tidb_runaway_watch_done` that keep every node's watch list in step.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};

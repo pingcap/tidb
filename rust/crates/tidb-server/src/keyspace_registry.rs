@@ -30,7 +30,8 @@
 //! whose reservation fails or is lost is refused like a failed login.
 
 use std::collections::HashMap;
-use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::sync::{mpsc, Arc};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -139,7 +140,9 @@ type TlsInstall = (Arc<dyn tidb_sessmgr::TlsManager>, Vec<(&'static str, String)
 /// them, and the connections only receive the keyspace's factory and
 /// accounts.
 enum OpenerRequest {
-    Open(String, mpsc::Sender<Option<RoutedKeyspace>>),
+    /// The reply is a goroutine channel: the connection waiting for it
+    /// suspends, and the other tenants' connections on its worker run on.
+    Open(String, tidb_goruntime::chan::Sender<Option<RoutedKeyspace>>),
     Close,
 }
 
@@ -257,7 +260,7 @@ impl KeyspaceRegistry {
     /// owned by this connection) and publishes the outcome to the
     /// connections waiting on it.
     fn open_entry(&self, keyspace: &str, entry: &Entry) -> Option<RoutedKeyspace> {
-        let (reply, outcome) = mpsc::channel();
+        let (reply, outcome) = tidb_goruntime::chan::bounded(1);
         let sent = self
             .requests
             .lock()
@@ -623,6 +626,59 @@ mod tests {
         assert_eq!(sibling_target.0.load(std::sync::atomic::Ordering::SeqCst), 1);
         configured.factory().close();
         tenant.factory().close();
+    }
+
+    /// A connection whose login opens its keyspace waits as a goroutine: a
+    /// connection of another keyspace on the same worker runs meanwhile,
+    /// as does a second login to the keyspace being opened.
+    #[test]
+    fn opening_a_keyspace_leaves_the_worker_to_the_others() {
+        use tidb_session::domain::mock_store::MockStoreDomain;
+
+        let store = MockStoreDomain::create().unwrap();
+        let users = Arc::new(ConfiguredUserStore::parse("root\t%\tmysql_native_password\t\n").unwrap());
+        let (requests, receiver) = mpsc::channel();
+        let (ran, another_ran) = mpsc::channel();
+        // Opens nothing until the other connection ran.
+        let opener = std::thread::spawn(move || {
+            let Ok(OpenerRequest::Open(keyspace, reply)) = receiver.recv() else { panic!("no open was requested") };
+            let answered = another_ran.recv_timeout(Duration::from_secs(5)).is_ok();
+            reply.send(None).unwrap();
+            (keyspace, answered)
+        });
+        let registry = Arc::new(KeyspaceRegistry {
+            primary_keyspace: "ks_a".to_owned(),
+            primary: (Arc::clone(store.factory()), users),
+            allow: vec!["ks_b".to_owned()],
+            tls: Arc::default(),
+            entries: Mutex::default(),
+            requests: Mutex::new(requests),
+            opener: Mutex::new(None),
+        });
+        let served = Arc::clone(&registry);
+        tidb_goruntime::proc::spawn(1 << 20, move || {
+            let logins: Vec<_> = (1..=2)
+                .map(|id| {
+                    let registry = Arc::clone(&served);
+                    tidb_goruntime::proc::spawn_local(1 << 20, move || registry.route("ks_b.root", id, None).is_none())
+                        .unwrap()
+                })
+                .collect();
+            let other = tidb_goruntime::proc::spawn_local(1 << 20, move || {
+                assert!(served.route("root", 3, None).is_some());
+                ran.send(()).unwrap();
+            })
+            .unwrap();
+            other.join().unwrap();
+            for login in logins {
+                assert!(login.join().unwrap(), "the keyspace did not open");
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(opener.join().unwrap(), ("ks_b".to_owned(), true), "the open held up the worker");
+        store.factory().close();
     }
 
     /// Design §6.6: one ID reserved in every served keyspace needs the

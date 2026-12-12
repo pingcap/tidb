@@ -16,7 +16,7 @@
 //! backup response or a storage call reports.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_log::{Field, Value};
 use tidb_proto::backup;

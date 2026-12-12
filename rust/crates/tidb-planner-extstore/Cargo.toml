@@ -10,6 +10,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-config = { path = "../tidb-config" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }

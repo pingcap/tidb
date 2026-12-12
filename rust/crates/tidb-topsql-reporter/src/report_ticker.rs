@@ -14,7 +14,7 @@
 
 //! Go `pkg/util/topsql/reporter/report_ticker.go`.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tidb_topsql_state::DEF_TIDB_TOP_SQL_REPORT_INTERVAL_SECONDS;

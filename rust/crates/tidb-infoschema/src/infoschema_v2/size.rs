@@ -63,7 +63,7 @@ impl<T: Heap> Heap for GoShared<T> {
         if !s.pointers.insert((&*value as *const T) as usize) {
             return 0;
         }
-        size_of::<std::sync::RwLock<T>>() + 2 * size_of::<usize>() + value.heap(s)
+        size_of::<tidb_goruntime::sync::RwLock<T>>() + 2 * size_of::<usize>() + value.heap(s)
     }
 }
 impl<T: Heap> Heap for GoSharedSlice<T> {
@@ -75,7 +75,7 @@ impl<T: Heap> Heap for GoSharedSlice<T> {
             if !values.is_empty() && !s.pointers.insert(values.as_ptr() as usize) {
                 return 0;
             }
-            size_of::<std::sync::RwLock<Vec<T>>>()
+            size_of::<tidb_goruntime::sync::RwLock<Vec<T>>>()
                 + 2 * size_of::<usize>()
                 + self.capacity() * size_of::<T>()
                 + values.iter().map(|v| v.heap(s)).sum::<usize>()
@@ -162,7 +162,7 @@ pub(super) fn table_size(info: &TableInfo, table: &crate::TableEntry) -> u64 {
     s.pointers.insert(info as *const TableInfo as usize);
     let mut bytes = size_of::<super::CachedTable>()
         + size_of::<super::TableCacheKey>()
-        + size_of::<std::sync::RwLock<TableInfo>>()
+        + size_of::<tidb_goruntime::sync::RwLock<TableInfo>>()
         + 2 * size_of::<usize>()
         + info.heap(&mut s);
     bytes += size_of::<crate::TableEntry>();

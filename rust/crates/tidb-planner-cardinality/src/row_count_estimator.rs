@@ -3164,8 +3164,8 @@ impl IndexEstimationPins {
 /// The read guards of [`IndexEstimationPins`].
 pub struct IndexEstimationGuards<'a> {
     pins: &'a IndexEstimationPins,
-    indexes: Vec<std::sync::RwLockReadGuard<'a, tidb_stats::index::Index>>,
-    columns: Vec<std::sync::RwLockReadGuard<'a, tidb_stats::column::Column>>,
+    indexes: Vec<tidb_goruntime::sync::RwLockReadGuard<'a, tidb_stats::index::Index>>,
+    columns: Vec<tidb_goruntime::sync::RwLockReadGuard<'a, tidb_stats::column::Column>>,
 }
 
 impl IndexEstimationGuards<'_> {

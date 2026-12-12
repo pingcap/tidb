@@ -18,7 +18,7 @@
 //! hardware vectors are the executor's `calibrate_resource` tests.
 
 use std::collections::HashMap;
-use std::sync::MutexGuard;
+use tidb_goruntime::sync::MutexGuard;
 
 use chrono::{DateTime, Datelike as _, Duration, Timelike as _, Utc};
 use tidb_datatype::{CoreTime, Datum, Time, TimeType};

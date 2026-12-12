@@ -62,6 +62,15 @@ const PAID: Opens = Opens {
     max_ts: 0,
 };
 
+/// The mock catalog has no `mysql.tidb_masking_policy`, so the startup
+/// preload (Go `Loader.preloadMaskingPolicies`) skips it and the first query
+/// over a table loads the policy cache through internal SQL, as Go's
+/// `loadMaskingPoliciesIfNeeded` does. A cluster always has the table after
+/// bootstrap; tests that count a statement's timestamps run that load first.
+pub(super) fn warm_masking_policy_cache(session: &mut Session) {
+    rows(session, "SELECT id FROM t WHERE id < 0");
+}
+
 fn seed(session: &mut Session) {
     session
         .node_conn()
@@ -414,6 +423,7 @@ fn preparing_a_range_only_plans_metadata() {
 fn an_aggregate_point_get_prepares_and_waits_for_one_ordinary_snapshot() {
     let (mut session, node) = open_session();
     seed(&mut session);
+    warm_masking_policy_cache(&mut session);
     let prepared = node.prepared.load(Ordering::Acquire);
 
     let opens = opens_of(&node, || {

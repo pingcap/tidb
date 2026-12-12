@@ -16,7 +16,8 @@
 //! read through `InjectCheckForIndexPrune` as Go reads them.
 
 use crate::support::testkit::*;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `TestIndexPruneWithSharedClusteredPrefix` (its queries up to the
 /// hinted index; the classic planner).

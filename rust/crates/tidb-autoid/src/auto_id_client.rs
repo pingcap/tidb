@@ -17,7 +17,8 @@
 use crate::cluster_auto_id::{
     AutoIdServiceAllocRequest, AutoIdServiceRebaseRequest, AutoIdServiceRpc, AutoIdServiceRpcError,
 };
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use crate::AutoIdCall;
 use tidb_pd_client::{secure_endpoint, ClusterSecurity, EtcdClient};

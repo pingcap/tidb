@@ -15,7 +15,8 @@
 //! A test session's `SessionVars` as Go `sessionexpr` hands them to
 //! builtins: the current-user and session-vars providers.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_parser::auth::{RoleIdentity, UserIdentity};
 

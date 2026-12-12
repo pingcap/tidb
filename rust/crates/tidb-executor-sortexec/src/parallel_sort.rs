@@ -26,7 +26,8 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
 
 use crossbeam_channel::Receiver;
 use tidb_chunk::chunk::Chunk;

@@ -299,7 +299,7 @@ fn build_cluster_session_catalog(
 /// table version is reported once per process, as a structured warning the
 /// production replay gate fails on.
 fn report_unbuildable_table(schema: &str, table: &TableInfo, reason: &str) {
-    static REPORTED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(i64, u64)>>> =
+    static REPORTED: std::sync::LazyLock<tidb_goruntime::sync::Mutex<std::collections::HashSet<(i64, u64)>>> =
         std::sync::LazyLock::new(Default::default);
     let first = REPORTED
         .lock()
@@ -333,7 +333,7 @@ fn cluster_view(table: &TableInfo) -> Result<ViewDef, String> {
 #[cfg(test)]
 mod tests {
 use super::*;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
 use tidb_table::table_from_meta::kv_index;
 

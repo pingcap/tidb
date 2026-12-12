@@ -14,7 +14,8 @@
 
 //! Go `pkg/extworkload/manager_test.go` and `util_test.go`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use super::*;
 

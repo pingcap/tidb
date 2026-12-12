@@ -2183,7 +2183,7 @@ impl Drop for CollectInsertSnapshotStats<'_> {
 /// Go `InsertRuntimeStat` as `InsertExec.Close` registers it on its plan:
 /// its `BasicRuntimeStats` is the executor's, whose time `prepare` reads.
 pub(crate) struct RegisteredInsertRuntimeStat {
-    pub(crate) stat: Arc<std::sync::Mutex<InsertRuntimeStat>>,
+    pub(crate) stat: Arc<tidb_goruntime::sync::Mutex<InsertRuntimeStat>>,
     pub(crate) basic_time: std::time::Duration,
 }
 
@@ -2213,7 +2213,7 @@ impl tidb_execdetails::RuntimeStats for RegisteredInsertRuntimeStat {
     fn clone_box(&self) -> Box<dyn tidb_execdetails::RuntimeStats> {
         let stat = self.stat.lock().unwrap();
         Box::new(Self {
-            stat: Arc::new(std::sync::Mutex::new(InsertRuntimeStat {
+            stat: Arc::new(tidb_goruntime::sync::Mutex::new(InsertRuntimeStat {
                 snapshot: Arc::new((*stat.snapshot).clone()),
                 allocator: Arc::new(stat.allocator.clone_stats()),
                 check_insert_time: stat.check_insert_time,

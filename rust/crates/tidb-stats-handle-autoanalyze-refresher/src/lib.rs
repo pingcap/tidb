@@ -21,7 +21,8 @@ use tidb_jemalloc as _;
 use chrono::Utc;
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
 use tidb_stats_handle_autoanalyze_priorityqueue::{
     AnalysisPriorityQueue, AutoAnalysisTimeWindow, PartitionPruneMode, PriorityQueueSnapshot,
     QueueError, RunningAnalysisJob,

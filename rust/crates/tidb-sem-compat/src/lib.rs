@@ -78,7 +78,8 @@ pub fn is_restricted_privilege(privilege: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::{Mutex, MutexGuard};
 
     use super::*;
     use tidb_sem_v2::{

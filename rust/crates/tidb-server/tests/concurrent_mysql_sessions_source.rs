@@ -8,7 +8,9 @@
 use tidb_executor::adapter::{ResultFieldMetadata, ResultFieldTypeMetadata};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Barrier;
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use sha1::{Digest, Sha1};

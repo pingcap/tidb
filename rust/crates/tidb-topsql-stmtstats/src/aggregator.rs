@@ -17,7 +17,8 @@
 //! collectors once a second.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -108,7 +109,7 @@ impl Aggregator {
         })
     }
 
-    fn lock_stats(&self) -> std::sync::MutexGuard<'_, IndexMap<usize, Arc<StatementStats>>> {
+    fn lock_stats(&self) -> tidb_goruntime::sync::MutexGuard<'_, IndexMap<usize, Arc<StatementStats>>> {
         self.stats_set.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -453,7 +454,7 @@ mod tests {
     };
     use super::*;
     use tidb_topsql_state::{disable_top_sql, enable_top_ru, enable_top_sql};
-    use std::sync::Barrier;
+    use tidb_goruntime::sync::Barrier;
 
     const SECOND_NS: u64 = 1_000_000_000;
     const MILLISECOND_NS: u64 = 1_000_000;

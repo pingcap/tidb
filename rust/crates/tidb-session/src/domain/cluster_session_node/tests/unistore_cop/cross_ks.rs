@@ -620,7 +620,7 @@ fn test_manager_etcd() {
         target_mode: tidb_model::TableMode::IMPORT,
         ..Default::default()
     };
-    struct Unblock(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    struct Unblock(Arc<(tidb_goruntime::sync::Mutex<bool>, tidb_goruntime::sync::Condvar)>);
     impl Drop for Unblock {
         /// Go `TestDomainAlterTableModeInKeyspaceSubmitOnly` deferred worker release.
         fn drop(&mut self) {
@@ -628,7 +628,7 @@ fn test_manager_etcd() {
             self.0 .1.notify_all();
         }
     }
-    let blocked = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let blocked = Arc::new((tidb_goruntime::sync::Mutex::new(false), tidb_goruntime::sync::Condvar::new()));
     let hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs",
         {

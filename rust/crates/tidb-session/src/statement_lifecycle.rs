@@ -25,7 +25,8 @@
 //! advanced `for_update_ts`.
 
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_store_driver_txn::cluster_table_storage::{
     LockKeysOutcome, StatementLockFailure, StatementLockFailureSlot,

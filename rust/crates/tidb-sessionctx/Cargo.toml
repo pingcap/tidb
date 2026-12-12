@@ -8,6 +8,7 @@ repository.workspace = true
 description = "TiDB session context: Go pkg/sessionctx, the context a session hands every statement's planner and executor (Rust rewrite)."
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-expropt = { path = "../tidb-expropt" }
 tidb-sessionexpr = { path = "../tidb-sessionexpr" }

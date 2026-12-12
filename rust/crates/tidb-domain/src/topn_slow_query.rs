@@ -606,7 +606,7 @@ impl DomainSlowQueries {
 /// single-keyspace node keeps one, under the empty name; a node serving
 /// several keyspaces keeps one per keyspace (design §6.8).
 static SLOW_QUERIES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<String, DomainSlowQueries>>,
+    tidb_goruntime::sync::Mutex<std::collections::HashMap<String, DomainSlowQueries>>,
 > = std::sync::LazyLock::new(Default::default);
 
 /// The key of `keyspace`'s slow-query memory: its name on a node serving

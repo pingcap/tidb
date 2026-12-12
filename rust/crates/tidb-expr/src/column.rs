@@ -30,7 +30,8 @@ use tidb_exprctx::context::EvalError;
 use crate::expr_collation::CollationInfo;
 use crate::expression::{ConstLevel, Expression, COLUMN_FLAG};
 use crate::schema::Schema;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 use tidb_chunk::row::Row;
 use tidb_codec::encode_int;
 use tidb_datatype::{Datum, FieldType};
@@ -161,6 +162,12 @@ impl Column {
             }
             _ => false,
         }
+    }
+
+    /// Go `Column.CleanHashCode`: drops the cached hash code, which a change
+    /// of `UniqueID` leaves stale.
+    pub fn clean_hash_code(&mut self) {
+        self.hashcode.clear();
     }
 
     /// Go `HashCode`: `[columnFlag, EncodeInt(UniqueID)]`, cached on first call.

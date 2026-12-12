@@ -208,7 +208,7 @@ impl<'sql> Parser<'sql> {
     /// `INTERSECT`), returning either a `Select` or a `SetOpr` statement.
     pub(crate) fn parse_select_or_setopr(&mut self) -> PResult<QueryStmt> {
         // Parenthesized queries recurse here without passing through parse_expr.
-        stacker::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
+        tidb_goruntime::proc::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
             self.parse_select_or_setopr_inner()
         })
     }

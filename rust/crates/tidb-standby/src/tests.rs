@@ -16,7 +16,8 @@
 //! starter cases run on a next-gen kernel build only, as Go's build tag).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use super::*;

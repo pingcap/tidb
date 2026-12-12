@@ -2909,7 +2909,7 @@ impl TableCommon {
     }
 
     /// Borrows the table metadata without retaining a separate shared handle.
-    pub fn read_meta(&self) -> std::sync::RwLockReadGuard<'_, tidb_model::TableInfo> {
+    pub fn read_meta(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, tidb_model::TableInfo> {
         self.meta.read()
     }
 

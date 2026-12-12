@@ -1212,7 +1212,7 @@ fn test_fast_admin_check_quick_pass_skip_bucketed() {
 #[test]
 fn test_fast_admin_check_propagate_session_vars_to_sys_session() {
     let expected = ["2147483648", "7", "9", "600000", "600000"];
-    let seen = std::sync::Arc::new(std::sync::Mutex::new(None::<Vec<String>>));
+    let seen = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(None::<Vec<String>>));
     let recorder = std::sync::Arc::clone(&seen);
     let f: std::sync::Arc<tidb_executor::fast_check_table::AfterInitSessCtxFn> = std::sync::Arc::new(move |se, _| {
         let rows = tidb_sqlexec::exec_sql(

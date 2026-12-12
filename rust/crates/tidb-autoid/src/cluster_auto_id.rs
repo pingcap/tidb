@@ -56,7 +56,8 @@
 //! not an error.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -925,7 +926,7 @@ mod tests {
     }
     use std::collections::VecDeque;
     use std::sync::atomic::AtomicUsize;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
 
     #[derive(Debug)]
     struct MockAutoIdServiceRpc {

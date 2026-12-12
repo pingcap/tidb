@@ -25,7 +25,8 @@
 //! `InfoCache` resolves resource groups, the store reads and writes the
 //! `RUStats` meta key, and `sessPool` runs `ExecRCRestrictedSQL`.
 
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use tidb_domain::ru_stats::{

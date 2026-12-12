@@ -19,7 +19,8 @@
 use crate::{DriverError, StmtOutput};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 use tidb_ast::{BrieKind, BrieStmt};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, Time, TimeType};
@@ -690,7 +691,7 @@ pub trait BrieNode: Send + Sync {
     fn create_session(&self) -> Result<Box<dyn tidb_br::glue::Session>, String>;
 }
 
-static BRIE_NODE: std::sync::RwLock<Option<Arc<dyn BrieNode>>> = std::sync::RwLock::new(None);
+static BRIE_NODE: tidb_goruntime::sync::RwLock<Option<Arc<dyn BrieNode>>> = tidb_goruntime::sync::RwLock::new(None);
 
 /// Installs the node BRIE tasks run on.
 pub fn set_brie_node(node: Option<Arc<dyn BrieNode>>) {

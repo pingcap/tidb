@@ -83,6 +83,7 @@ mod joins;
 mod lockstats;
 mod masking_policy;
 mod masking_policy_ddl;
+mod masking_policy_projection;
 mod materialized_view;
 mod mem_quota;
 mod mpp_execution;
@@ -151,14 +152,7 @@ fn cop_backed_stack_with_stats_lease(
 pub(super) fn cop_backed_stack_with_config(
     f: impl FnOnce(&mut tidb_domain_core::node_config::NodeConfig),
 ) -> (UnistoreClusterStack, Arc<ConfiguredUserStore>) {
-    // Go `testenv.UpdateConfigForNextgen`, called by CreateMockStore.
-    if tidb_config_kerneltype::is_next_gen() {
-        tidb_config::config_tree::config::update_global(|config| {
-            config.keyspace_name = tidb_keyspace::SYSTEM.to_owned();
-            config.instance.tidb_service_scope = tidb_dxf_handle::NEXT_GEN_TARGET_SCOPE.to_owned();
-        });
-        tidb_vardef::set_service_scope(tidb_dxf_handle::NEXT_GEN_TARGET_SCOPE.to_owned());
-    }
+    update_config_for_nextgen();
     let mut config = tidb_domain_core::node_config::NodeConfig::with_defaults(
         |config| {
             config.store = tidb_config::store::StoreType("unistore".to_owned());
@@ -177,7 +171,7 @@ pub(super) fn cop_backed_stack_with_config(
     // dozens of DDL jobs run once per test binary, not once per test.
     let image = crate::domain::mock_store::bootstrap_image(&config.cluster_security)
         .expect("bootstrap image");
-    let stack = crate::domain::unistore_node::unistore_cluster_session_stack_from(
+    let mut stack = crate::domain::unistore_node::unistore_cluster_session_stack_from(
         &config,
         &users,
         None,
@@ -186,7 +180,35 @@ pub(super) fn cop_backed_stack_with_config(
         0,
     )
     .expect("unistore stack");
+    start_dist_task_loop_on_next_gen(&mut stack);
     (stack, users)
+}
+
+/// Go `testutil`'s DXF stores (`InitTableTest`, `NewDXFContext`): the domain's
+/// DXF loop is disabled (`MockDisableDistTask`) so the test drives its own
+/// managers and nodes.
+pub(super) fn dxf_cop_backed_stack() -> (UnistoreClusterStack, Arc<ConfiguredUserStore>) {
+    let _off = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/domain/MockDisableDistTask", "return(true)");
+    cop_backed_stack()
+}
+
+/// Go `testenv.UpdateConfigForNextgen`, called by CreateMockStore.
+pub(super) fn update_config_for_nextgen() {
+    if tidb_config_kerneltype::is_next_gen() {
+        tidb_config::config_tree::config::update_global(|config| {
+            config.keyspace_name = tidb_keyspace::SYSTEM.to_owned();
+            config.instance.tidb_service_scope = tidb_dxf_handle::NEXT_GEN_TARGET_SCOPE.to_owned();
+        });
+        tidb_vardef::set_service_scope(tidb_dxf_handle::NEXT_GEN_TARGET_SCOPE.to_owned());
+    }
+}
+
+/// Go's testkit domain runs `InitDistTaskLoop`: a NextGen DDL job sizes its
+/// resources from the DXF nodes (`initJobReorgMetaFromVariables`).
+pub(super) fn start_dist_task_loop_on_next_gen(stack: &mut UnistoreClusterStack) {
+    if tidb_config_kerneltype::is_next_gen() {
+        stack.dist_task_loop = Some(stack.factory.init_dist_task_loop().expect("dist task loop"));
+    }
 }
 
 pub(super) fn displayed(rows: Vec<Vec<Datum>>) -> Vec<Vec<String>> {
@@ -3638,7 +3660,7 @@ fn distinct_variance_is_computed_in_two_passes_like_go() {
 /// Delegates the analysis and fails the statement's closing cache update.
 struct FailingStatsCacheUpdate {
     inner: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze>,
-    updated: Arc<std::sync::Mutex<Vec<i64>>>,
+    updated: Arc<tidb_goruntime::sync::Mutex<Vec<i64>>>,
 }
 
 impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for FailingStatsCacheUpdate {
@@ -6602,7 +6624,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
         .expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE request_source (a INT PRIMARY KEY, b INT)");
-    let sent: Arc<std::sync::Mutex<Vec<(&'static str, String)>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<(&'static str, String)>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
@@ -6638,9 +6660,9 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     // Go's DDL worker: an ADD INDEX job's steps commit as `ddl_add_index`
     // (`prepareTxn`'s `setDDLSourceForDiagnosis`), and its backfill writes
     // the index with `ExplicitTypeDDL` beside it.
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let submitted: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let reorg_meta: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
+    let submitted: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
+    let reorg_meta: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let (recorded, recorded_submission, recorded_reorg) =
         (Arc::clone(&sent), Arc::clone(&submitted), Arc::clone(&reorg_meta));
     let reorg_table =
@@ -6679,7 +6701,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
 
     // Go `advisoryLock`: GET_LOCK's own session runs under
     // `kv.InternalTxnOthers`.
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
@@ -6705,7 +6727,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     // restricted SQL under `kv.InternalTxnSysVar`. Only the table's own
     // requests count: background work (an infoschema reload, whose Go
     // snapshot carries no source) may send `unknown` ones meanwhile.
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     let blacklist_table = tidb_tablecodec::table_key::gen_table_prefix(system_table_id(&mut session, "expr_pushdown_blacklist"));
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
@@ -6730,7 +6752,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
     assert!(!sent.is_empty() && sent.iter().all(|source| source == "internal_others"), "{sent:?}");
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
@@ -6754,7 +6776,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
 
     // Go bindinfo: the binding's rows are written under
     // `kv.InternalTxnBindInfo`.
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         if let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::kvrpcpb::PrewriteRequest>() {
@@ -6775,7 +6797,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
 
     // Go `SQLBindExec.reloadBindings`: the reload reads `mysql.bind_info`
     // on the binding maintenance session, under `kv.InternalTxnBindInfo`.
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
@@ -7327,7 +7349,7 @@ fn an_internal_statement_timestamp_read_carries_the_sessions_source() {
     let done_table =
         tidb_tablecodec::table_key::gen_table_prefix(system_table_id(&mut session, "gc_delete_range_done"));
     rows(&mut session, "INSERT INTO mysql.gc_delete_range VALUES (9001, 1, '745f61', '745f62', 1)");
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();

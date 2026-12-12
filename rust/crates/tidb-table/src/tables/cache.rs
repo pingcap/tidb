@@ -173,10 +173,10 @@ pub struct CacheData {
 /// and the one lock-meta handle (Go `tokenLimit`).
 pub struct CachedTable {
     table_id: i64,
-    cache_data: std::sync::Mutex<Option<std::sync::Arc<CacheData>>>,
+    cache_data: tidb_goruntime::sync::Mutex<Option<std::sync::Arc<CacheData>>>,
     total_size: std::sync::atomic::AtomicI64,
-    token: std::sync::Mutex<Option<Box<dyn super::state_remote::StateRemote>>>,
-    token_returned: std::sync::Condvar,
+    token: tidb_goruntime::sync::Mutex<Option<Box<dyn super::state_remote::StateRemote>>>,
+    token_returned: tidb_goruntime::sync::Condvar,
 }
 
 impl std::fmt::Debug for CachedTable {
@@ -194,10 +194,10 @@ impl CachedTable {
     pub fn new(table_id: i64) -> Self {
         Self {
             table_id,
-            cache_data: std::sync::Mutex::new(None),
+            cache_data: tidb_goruntime::sync::Mutex::new(None),
             total_size: std::sync::atomic::AtomicI64::new(0),
-            token: std::sync::Mutex::new(None),
-            token_returned: std::sync::Condvar::new(),
+            token: tidb_goruntime::sync::Mutex::new(None),
+            token_returned: tidb_goruntime::sync::Condvar::new(),
         }
     }
 
@@ -533,7 +533,8 @@ mod tests {
     }
 
     use super::super::state_remote::{lease_from_ts, CachedTableLockType, StateRemote};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     use std::time::Duration;
 
     /// A lock meta in memory, recording each call.
@@ -695,7 +696,7 @@ mod tests {
 /// renewal (`mockRenewLeaseABA2`) hand each other turns on.
 pub struct TestRendezvous {
     sender: std::sync::mpsc::SyncSender<()>,
-    receiver: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    receiver: tidb_goruntime::sync::Mutex<std::sync::mpsc::Receiver<()>>,
 }
 
 impl TestRendezvous {
@@ -713,5 +714,5 @@ impl TestRendezvous {
 /// Go `TestMockRenewLeaseABA2`.
 pub static TEST_MOCK_RENEW_LEASE_ABA2: std::sync::LazyLock<TestRendezvous> = std::sync::LazyLock::new(|| {
     let (sender, receiver) = std::sync::mpsc::sync_channel(0);
-    TestRendezvous { sender, receiver: std::sync::Mutex::new(receiver) }
+    TestRendezvous { sender, receiver: tidb_goruntime::sync::Mutex::new(receiver) }
 });

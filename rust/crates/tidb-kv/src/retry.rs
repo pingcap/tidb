@@ -62,7 +62,7 @@ pub fn retry_backoff_upper_bound_ms(attempts: u32) -> u64 {
 /// and returns it.
 pub fn back_off(attempts: u32) -> std::time::Duration {
     let sleep = back_off_duration(attempts);
-    std::thread::sleep(sleep);
+    tidb_goruntime::proc::sleep(sleep);
     sleep
 }
 

@@ -28,7 +28,9 @@ use std::sync::Arc;
 
 use tidb_log::{AtomicLevel, Core, Entry, Field, Level, Value};
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
+    // A connection holds its tenant for its whole life, and the goroutines
+    // of other tenants' connections share its worker thread.
     static TENANT: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 

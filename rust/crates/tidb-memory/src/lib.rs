@@ -84,7 +84,7 @@ pub use tracker::{
 #[cfg(test)]
 pub(crate) mod arbitrator_test_hooks {
     //! Go `mockWinupCB` (gated by `intest.InTest` in the source).
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
 
     type WindupCb = Box<dyn Fn(&super::arbitrator::RootPoolEntry) + Send>;
     pub(crate) static MOCK_WINDUP_CB: Mutex<Option<WindupCb>> = Mutex::new(None);

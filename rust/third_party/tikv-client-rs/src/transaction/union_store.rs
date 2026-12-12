@@ -70,8 +70,12 @@ impl<PdC: PdClient> UnionStore<PdC> {
     }
 
     /// client-go `KVUnionStore.Get`.
+    #[inline]
     pub async fn get(&self, key: impl Into<Key>) -> Result<Option<Value>> {
-        let key = key.into();
+        self.get_key(key.into()).await
+    }
+
+    async fn get_key(&self, key: Key) -> Result<Option<Value>> {
         if let Some(value) = self.buffered(&key)? {
             return Ok(value);
         }
@@ -80,12 +84,20 @@ impl<PdC: PdClient> UnionStore<PdC> {
 
     /// client-go `KVUnionStore.Get` with `GetOption`s: the buffer never
     /// supplies a commit timestamp.
+    #[inline]
     pub async fn get_with_options(
         &self,
         key: impl Into<Key>,
         options: &[GetOption],
     ) -> Result<Option<ValueEntry>> {
-        let key = key.into();
+        self.get_with_options_key(key.into(), options).await
+    }
+
+    async fn get_with_options_key(
+        &self,
+        key: Key,
+        options: &[GetOption],
+    ) -> Result<Option<ValueEntry>> {
         if let Some(value) = self.buffered(&key)? {
             return Ok(value.map(|value| ValueEntry::new(value, 0)));
         }

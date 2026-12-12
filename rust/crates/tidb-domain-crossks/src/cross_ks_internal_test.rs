@@ -147,7 +147,7 @@ fn test_acquire_runtime_handle() {
     let manager = Arc::new(TestManager::new("SYSTEM".into()));
     let session = TestSessionManager::new("concurrent");
     let creates = AtomicUsize::new(0);
-    let barrier = std::sync::Barrier::new(23);
+    let barrier = tidb_goruntime::sync::Barrier::new(23);
     let results = std::thread::scope(|scope| {
         let attempts: Vec<_> = (0..23)
             .map(|i| {

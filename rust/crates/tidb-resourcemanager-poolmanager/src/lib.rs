@@ -20,7 +20,8 @@ use tidb_jemalloc as _;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::SystemTime;
 
 const SHARD_COUNT: usize = 8;

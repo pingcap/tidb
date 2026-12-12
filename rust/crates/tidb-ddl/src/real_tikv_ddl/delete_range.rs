@@ -35,8 +35,8 @@ const DEL_BACK_LOG: usize = 128;
 /// The emulator's wake-up handle (Go `delRange.emulatorCh`) and its worker
 /// (Go `delRange.wait`).
 pub struct DelRangeEmulator {
-    wake: std::sync::Mutex<Option<SyncSender<()>>>,
-    worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    wake: tidb_goruntime::sync::Mutex<Option<SyncSender<()>>>,
+    worker: tidb_goruntime::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl DelRangeEmulator {
@@ -78,8 +78,8 @@ where
         .spawn(move || run_emulator(&opener, timeout, sess_pool.as_ref(), &woken))
         .map_err(|error| error.to_string())?;
     Ok(DelRangeEmulator {
-        wake: std::sync::Mutex::new(Some(wake)),
-        worker: std::sync::Mutex::new(Some(worker)),
+        wake: tidb_goruntime::sync::Mutex::new(Some(wake)),
+        worker: tidb_goruntime::sync::Mutex::new(Some(worker)),
     })
 }
 

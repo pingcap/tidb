@@ -20,7 +20,8 @@
 //! encrypted key it came from, and reused for as long as successive contents
 //! carry that same encrypted key.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use super::common::{METADATA_KEY_KMS_CIPHERTEXT_KEY, METADATA_KEY_KMS_VENDOR};

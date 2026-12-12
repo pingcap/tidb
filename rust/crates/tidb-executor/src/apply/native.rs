@@ -21,7 +21,8 @@ use crate::Executor;
 use crate::ExecutorMeta;
 use crate::StatementMemory;
 use crate::StmtContext;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use tidb_chunk::{
     chunk::Chunk,
     iterator::{Iterator4List, LendingIterator, ListIteratorPosition},

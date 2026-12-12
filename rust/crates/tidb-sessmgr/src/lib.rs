@@ -33,7 +33,8 @@
 use tidb_jemalloc as _;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -530,7 +531,7 @@ impl ProcessRegistry {
         manager.reload_tls(no_rollback_on_error)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, SharedProcessEntry>> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<u64, SharedProcessEntry>> {
         self.entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1471,6 +1472,22 @@ impl ProcessGuard {
         entry.statement_finished(db, state);
     }
 
+    /// Combines `statement_affected_rows` + `statement_finished` under one
+    /// uncontended per-connection entry lock without touching the global map.
+    pub fn statement_finished_with_affected_rows(
+        &self,
+        affected_rows: u64,
+        db: &str,
+        state: &str,
+    ) {
+        let mut entry = self
+            .entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.affected_rows = affected_rows;
+        entry.statement_finished(db, state);
+    }
+
     /// Direct per-entry variant of [`ProcessRegistry::statement_affected_rows`].
     pub fn statement_affected_rows(&self, affected_rows: u64) {
         let mut entry = self
@@ -1493,9 +1510,15 @@ impl ProcessGuard {
     }
 
     /// Direct per-entry callback for statement-state updates without touching the global registry map.
+    /// Holds `entry` weakly so phase observers retained inside `ProcessPlanInfo`
+    /// cannot form an `entry -> process_plan_info -> observer -> entry` cycle
+    /// after `ProcessGuard` drops.
     pub fn statement_state_updater(&self) -> impl Fn(&str) + Send + Sync + 'static {
-        let entry = Arc::clone(&self.entry);
+        let entry = Arc::downgrade(&self.entry);
         move |state: &str| {
+            let Some(entry) = entry.upgrade() else {
+                return;
+            };
             let mut entry = entry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);

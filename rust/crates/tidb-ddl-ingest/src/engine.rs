@@ -2,7 +2,8 @@
 //! Go `pkg/ddl/ingest/engine.go`.
 use crate::{Error, Result, mem_root::MemRootImpl};
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, RwLock};
 use tidb_ingestor_ingestctrl::{engine::Engine, local::Backend};
 
 /// Go `engineInfo`.

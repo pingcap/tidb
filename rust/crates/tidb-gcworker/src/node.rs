@@ -596,7 +596,7 @@ mod tests {
     /// A meta store that runs a hook once, after its next transaction.
     struct HookedStore {
         inner: Arc<dyn tidb_meta::MetaStore>,
-        after_next: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        after_next: tidb_goruntime::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl tidb_meta::MetaStore for HookedStore {
@@ -626,7 +626,7 @@ mod tests {
     fn gc_sees_a_held_rule_and_its_adoption_in_one_snapshot() {
         let (_pd, inner) = journal();
         let syncer = Arc::new(InfoSyncer::new(1));
-        let store = Arc::new(HookedStore { inner: Arc::clone(&inner), after_next: std::sync::Mutex::default() });
+        let store = Arc::new(HookedStore { inner: Arc::clone(&inner), after_next: tidb_goruntime::sync::Mutex::default() });
         let rules = NodeGcRules {
             journal: Arc::clone(&store) as Arc<dyn tidb_meta::MetaStore>,
             codec: tidb_domain_infosync::info_syncer::store_codec(1),

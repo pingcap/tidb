@@ -11,6 +11,7 @@ description = "TiDB pkg/timer/runtime: the timer runtime that schedules and fire
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-timer = { path = "../tidb-timer" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-timeutil = { path = "../tidb-timeutil" }

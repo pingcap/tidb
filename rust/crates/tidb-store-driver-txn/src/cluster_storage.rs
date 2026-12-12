@@ -62,7 +62,8 @@ use tidb_kv::mem_buffer::MemBufferSnapshot;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, OnceLock, PoisonError};
+use tidb_goruntime::sync::{Mutex, RwLock};
 
 use tidb_model::{GoShared, TableInfo};
 use tidb_kv::Key;
@@ -1103,7 +1104,7 @@ impl TableStorage for MemBufferStorage {
 /// it, so a statement's readers read at once.
 #[derive(Debug, Default)]
 pub struct SwappableSnapshot {
-    bound: std::sync::RwLock<Option<Arc<dyn ClusterSnapshot>>>,
+    bound: tidb_goruntime::sync::RwLock<Option<Arc<dyn ClusterSnapshot>>>,
     /// The session's read-timestamp slot, bound beside this one for a
     /// statement that reads at two timestamps (Go
     /// `GetSnapshotWithStmtReadTS` for its non-locking readers).
@@ -2151,7 +2152,7 @@ mod tests {
     #[derive(Debug)]
     struct RendezvousSnapshot {
         inside: Mutex<usize>,
-        arrived: std::sync::Condvar,
+        arrived: tidb_goruntime::sync::Condvar,
         readers: usize,
     }
 
@@ -2187,7 +2188,7 @@ mod tests {
     fn readers_of_one_statement_snapshot_overlap() {
         let snapshot: Arc<dyn ClusterSnapshot> = Arc::new(RendezvousSnapshot {
             inside: Mutex::new(0),
-            arrived: std::sync::Condvar::new(),
+            arrived: tidb_goruntime::sync::Condvar::new(),
             readers: 2,
         });
         let storage = ClusterTableStorage::new(MutationBuffer::new(), snapshot);

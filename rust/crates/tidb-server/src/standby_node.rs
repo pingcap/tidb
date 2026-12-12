@@ -18,7 +18,8 @@
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock};
+use tidb_goruntime::sync::{Mutex, RwLock};
 
 use tidb_standby::{
     IdleServer, LoadKeyspaceController, Request, Response, StandbyServer, StandbyShutdownServer,

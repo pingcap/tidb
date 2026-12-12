@@ -44,6 +44,7 @@ use tidb_jemalloc as _;
 mod cluster_bdr;
 /// Go `pkg/ddl/index.go` distributed-task control.
 pub mod index;
+pub mod reorg_util;
 pub mod stat;
 pub mod ddl_history;
 pub mod cluster_ddl;

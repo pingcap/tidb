@@ -11,6 +11,7 @@ description = "TiDB pkg/errno: TiDB's own error codes and messages (Rust)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-mysql = { path = "../tidb-mysql" }
 
 [dev-dependencies]

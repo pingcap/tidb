@@ -660,7 +660,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             },
             None => Vec::new(),
         };
+        // Go (ff28966df44): "Track nesting depth so masking is applied only on
+        // the outermost set-operator result."
+        self.building_set_opr_operands += 1;
         let result = self.build_set_opr_body(set_opr, &current_layer_ctes);
+        self.building_set_opr_operands -= 1;
         self.outer_ctes.truncate(outer_cte_depth);
         result
     }
@@ -728,6 +732,18 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // from `ORDER BY` clause, generate a `Projection` to remove them."
         if old_len != schema_len(&set_opr_plan) {
             set_opr_plan = self.build_set_opr_trim_projection(set_opr_plan, old_len);
+        }
+        if self.building_set_opr_operands == 1
+            && !self.is_cte
+            && !self.building_cte
+            && !self.building_result_set_node
+        {
+            // Go: "Apply masking at the final result stage (AT RESULT
+            // semantics). This ensures set operators (UNION/INTERSECT/EXCEPT)
+            // use original values. For CTEs and derived tables, we skip
+            // masking here because they should preserve original values for
+            // correct outer filtering/joining."
+            set_opr_plan = self.build_final_projection_with_masking(set_opr_plan, old_len)?;
         }
         Ok(self.try_to_build_sequence(current_layer_ctes, set_opr_plan))
     }

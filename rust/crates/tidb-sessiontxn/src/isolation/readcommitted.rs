@@ -21,7 +21,8 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_store_driver_error::pessimistic_lock_error::ERR_WRITE_CONFLICT;
 use tidb_store_driver_error::sql_query_error::SqlQueryError;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `PessimisticRCTxnContextProvider`: every statement reads at its own
 /// timestamp (`getStmtTS`), a future its first read or lock resolves --

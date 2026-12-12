@@ -15,6 +15,7 @@ test = false
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-variable = { path = "../tidb-variable" }
 tidb-autoid = { path = "../tidb-autoid" }

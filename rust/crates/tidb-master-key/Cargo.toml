@@ -11,6 +11,7 @@ description = "TiDB util/encrypt/master_key: Go pkg/util/encrypt/master_key (Rus
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-log = { path = "../tidb-log" }
 aes.workspace = true

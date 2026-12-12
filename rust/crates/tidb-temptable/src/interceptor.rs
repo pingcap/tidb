@@ -17,7 +17,8 @@
 //! the store.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_kv::storage::StorageError;
@@ -32,7 +33,7 @@ const TABLE_WITH_ID_PREFIX_LEN: usize = 9;
 /// The temporary tables of a session's infoschema by id, all Go's
 /// `temporaryTableInfoByID` reads of it; the session refreshes it as its
 /// infoschema changes.
-pub type TemporaryTableKinds = Arc<std::sync::RwLock<HashMap<i64, TempTableType>>>;
+pub type TemporaryTableKinds = Arc<tidb_goruntime::sync::RwLock<HashMap<i64, TempTableType>>>;
 
 /// Go `TemporaryTableSnapshotInterceptor`, wrapping the snapshot it
 /// intercepts (Go passes it to every `On*` call).

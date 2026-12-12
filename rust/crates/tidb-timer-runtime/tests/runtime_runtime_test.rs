@@ -26,7 +26,8 @@ use tidb_jemalloc as _;
 mod common;
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, bounded};
@@ -185,7 +186,7 @@ fn wait_group_allows_blocking_callbacks_to_run_concurrently() {
 #[test]
 fn wait_group_publishes_callback_results_across_reuse() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Barrier;
+    use tidb_goruntime::sync::Barrier;
 
     let group = WaitGroup::new();
     let results = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);

@@ -16,7 +16,8 @@
 //! checksum, statistics and merge option, written to the meta file.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
 
 use tidb_gocontext::Context;

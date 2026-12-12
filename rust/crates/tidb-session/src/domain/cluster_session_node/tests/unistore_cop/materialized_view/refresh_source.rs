@@ -51,7 +51,7 @@ fn test_m_view_refresh_source_info_rejects_missing_records() {
 fn test_m_view_refresh_source_info_cutover_cancel_rolls_back() {
     let (stack, mut tk, mview_id, mlog_id) = new_fixture();
     let before = rows_text(&mut tk, "select * from mysql.tidb_mview_refresh_info");
-    let tk_inject = Arc::new(std::sync::Mutex::new(super::create::new_mview_test_kit(&stack, 3941)));
+    let tk_inject = Arc::new(tidb_goruntime::sync::Mutex::new(super::create::new_mview_test_kit(&stack, 3941)));
     let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", {
         let (tk_inject, injected) = (tk_inject.clone(), injected.clone());
@@ -433,7 +433,7 @@ fn test_m_view_refresh_source_info_snapshot_identity() {
 /// retry's read TSO, and persists that TSO.
 #[test]
 fn test_m_view_refresh_source_info_read_ts_after_retry() {
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     for method in ["fast", "complete delta apply"] {
         let (_stack, mut tk, mview_id, _mlog_id) = new_fixture();
         must_exec_all(&mut tk, &["insert into t_source_init values (1, 5)"]);

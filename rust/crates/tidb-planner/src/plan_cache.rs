@@ -21,7 +21,8 @@ use crate::plan_cache_instance::InstancePlanCache;
 use crate::plan_cache_lru::{LruPlanCache, PlanCacheValue};
 pub use crate::plan_cache_utils::PhysicalPlanCacheKey;
 use crate::plan_cache_utils::{PreparedParameterType, prepared_parameter_types_compatible};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_ast::Stmt;
 use tidb_datatype::Datum;
 use tidb_driver_error::DriverError;
@@ -1200,7 +1201,7 @@ pub struct PlanCacheStmt {
     pub cache_key: String,
     /// The `LIMIT` values of the last execution, which `DEALLOCATE` deletes
     /// the entry under.
-    pub last_limit_values: std::sync::Mutex<Vec<u64>>,
+    pub last_limit_values: tidb_goruntime::sync::Mutex<Vec<u64>>,
     /// The qualified tables the statement reads, for transaction MDL.
     pub table_names: Vec<(String, String)>,
     /// Whether the statement calls a sequence builtin.
@@ -1219,7 +1220,7 @@ pub struct PlanFromCache {
     /// This execution's parameter values.
     pub parameters: std::sync::Arc<[Datum]>,
     /// The plan, shared with the cache when it was admitted.
-    pub cached_plan: std::sync::Arc<std::sync::Mutex<CachedPlan>>,
+    pub cached_plan: std::sync::Arc<tidb_goruntime::sync::Mutex<CachedPlan>>,
     /// The rebuild generation the execution may run.
     pub generation: u64,
     /// Go `SessionVars.FoundInPlanCache`.
@@ -1309,7 +1310,8 @@ impl PlanCacheStmt {
             &StmtContext,
         ) -> Result<Option<(CachedPlan, bool)>, DriverError>,
     ) -> Result<Option<PlanFromCache>, DriverError> {
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
+        use tidb_goruntime::sync::Mutex;
         // Single-pass live catalog resolution over `self.table_keys`: checks
         // temporary-table refusal, collects `(table_id, revision)` for both
         // `relate_version` and RR `snapshot_version`, collects dirty tables
@@ -1721,9 +1723,9 @@ pub struct PlanCacheExecution {
     plan: Arc<PlanCacheStmt>,
     schema_version: u64,
     cache_hit: bool,
-    cached_plan: Arc<std::sync::Mutex<CachedPlan>>,
+    cached_plan: Arc<tidb_goruntime::sync::Mutex<CachedPlan>>,
     generation: u64,
-    planning_warnings: std::sync::Mutex<Vec<tidb_context::SqlWarn>>,
+    planning_warnings: tidb_goruntime::sync::Mutex<Vec<tidb_context::SqlWarn>>,
 }
 
 impl PlanCacheStmt {
@@ -1927,7 +1929,7 @@ impl PlanCacheStmt {
             cache_hit: found.cache_hit,
             cached_plan: found.cached_plan,
             generation: found.generation,
-            planning_warnings: std::sync::Mutex::new(found.planning_warnings),
+            planning_warnings: tidb_goruntime::sync::Mutex::new(found.planning_warnings),
         }))
     }
 }

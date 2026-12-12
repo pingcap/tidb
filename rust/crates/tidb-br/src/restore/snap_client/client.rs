@@ -19,7 +19,8 @@
 //! hooks (`InstallPiTRSupport`, `GetPartitionMap`) are not ported.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_gocontext::Context;

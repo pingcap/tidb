@@ -11,6 +11,7 @@ description = "TiDB pkg/timer/tablestore: the system-table timer store and its e
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-timer = { path = "../tidb-timer" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }

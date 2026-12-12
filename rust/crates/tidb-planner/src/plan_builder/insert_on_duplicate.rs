@@ -361,6 +361,20 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         names: &[FieldName],
         target_len: usize,
     ) -> Result<Expression, PlanError> {
+        // Go `rewriteInsertOnDuplicateUpdate`'s `enterMaskedValueContext`.
+        self.mask_scalar_subquery_value += 1;
+        let rewritten = self.rewrite_on_duplicate_value_in_context(value, schema, names, target_len);
+        self.mask_scalar_subquery_value -= 1;
+        rewritten
+    }
+
+    fn rewrite_on_duplicate_value_in_context(
+        &mut self,
+        value: &Expr,
+        schema: &Schema,
+        names: &[FieldName],
+        target_len: usize,
+    ) -> Result<Expression, PlanError> {
         // `VALUES(col)` names a target column.
         let mut references = References::default();
         collect_references(value, &mut references);

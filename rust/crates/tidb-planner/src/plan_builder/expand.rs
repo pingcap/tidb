@@ -398,6 +398,9 @@ fn replace_grouping_expr(expr: Expression, block: &BlockExpand) -> Expression {
                 .into_iter()
                 .map(|arg| replace_grouping_expr(arg, block))
                 .collect();
+            // Go `InPlaceTransformer.Transform`: "The source of a function is
+            // kept in step with its arguments."
+            function.transform_substitute_source(|arg| replace_grouping_expr(arg, block));
             Expression::ScalarFunction(function)
         }
     }

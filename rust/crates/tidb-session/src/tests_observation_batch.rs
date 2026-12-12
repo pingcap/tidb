@@ -55,7 +55,7 @@ fn mock_plan_row_count_reaches_the_summary_plan() {
 }
 
 #[derive(Default)]
-struct Capture(std::sync::Mutex<StatementStatsMap>);
+struct Capture(tidb_goruntime::sync::Mutex<StatementStatsMap>);
 impl Collector for Capture {
     fn collect_stmt_stats_map(&self, data: &StatementStatsMap) {
         self.0.lock().unwrap().merge(data);
@@ -1382,7 +1382,8 @@ fn observation_binary_point_get_reaches_summary_and_top_sql() {
 /// stats key carries the same plan digest.
 #[test]
 fn observation_batch_top_sql_registers_texts_and_labels_the_thread() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     use tidb_topsql_reporter::reporter::TopSqlReporter;
 
     #[derive(Default)]
@@ -1543,7 +1544,8 @@ fn observation_batch_summary_keeps_no_refusal_reason_from_the_previous_statement
 /// executors run with Top SQL on.
 #[test]
 fn observation_batch_executors_register_the_statement_once_top_sql_is_on() {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     use tidb_topsql_reporter::reporter::TopSqlReporter;
 
     #[derive(Default)]

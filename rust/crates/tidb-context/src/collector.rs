@@ -16,7 +16,8 @@
 //! `StmtCtx` appends to (`contextutil.WarnHandler`), shared by an attached and
 //! a detached request.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 const MAX_WARNING_COUNT: usize = u16::MAX as usize;
 

@@ -26,7 +26,7 @@
 use tidb_planner_property::ColumnSortItem;
 
 use std::sync::Arc;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_ast::CiString;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};

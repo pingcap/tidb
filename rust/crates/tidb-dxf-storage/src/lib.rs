@@ -301,11 +301,11 @@ pub struct TaskManager {
 }
 
 /// Go `taskManagerInstance`.
-static TASK_MANAGER_INSTANCE: std::sync::RwLock<Option<Arc<TaskManager>>> = std::sync::RwLock::new(None);
+static TASK_MANAGER_INSTANCE: tidb_goruntime::sync::RwLock<Option<Arc<TaskManager>>> = tidb_goruntime::sync::RwLock::new(None);
 
 /// Go `dxfSvcTaskMgr`: only used on nextgen, and only initialized in a user
 /// keyspace, where it points to the SYSTEM keyspace.
-static DXF_SVC_TASK_MGR: std::sync::RwLock<Option<Arc<TaskManager>>> = std::sync::RwLock::new(None);
+static DXF_SVC_TASK_MGR: tidb_goruntime::sync::RwLock<Option<Arc<TaskManager>>> = tidb_goruntime::sync::RwLock::new(None);
 
 /// Go `GetTaskManager`: the task manager over this instance's storage.
 /// Not only DXF uses it: add-index and import-into reach internal sessions

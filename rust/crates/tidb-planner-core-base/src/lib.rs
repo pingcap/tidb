@@ -327,6 +327,12 @@ impl BasePlan {
         self.schema.as_ref()
     }
 
+    /// The operator's own schema for an in-place change, copied first when
+    /// another plan shares it (Go changes the `*expression.Schema` itself).
+    pub fn schema_mut(&mut self) -> Option<&mut Schema> {
+        self.schema.as_mut().map(Arc::make_mut)
+    }
+
     /// Sets the operator's own schema.
     pub fn set_schema(&mut self, schema: Option<Schema>) {
         self.schema = schema.map(Arc::new);

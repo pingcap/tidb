@@ -46,6 +46,8 @@ pub struct PlannerCatalog {
     /// The statement's `StmtCtx.RelatedTableIDs`, which `buildDataSource`
     /// fills.
     related_table_ids: Option<MdlRelatedTableRecorder>,
+    /// Go `infoSchema`'s masking policy cache, shared with the schema.
+    masking_policies: Option<Arc<crate::masking_policy::MaskingPolicyCache>>,
 }
 
 /// [`crate::table_source::PrivilegeVerifier`] over the
@@ -510,6 +512,17 @@ impl crate::table_source::TableSource for PlannerCatalog {
         self.schema_meta_version
     }
 
+    fn masking_policy_by_table_column(
+        &self,
+        table_id: i64,
+        column_id: i64,
+    ) -> Result<Option<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
+        let Some(cache) = &self.masking_policies else {
+            return Ok(None);
+        };
+        cache.masking_policy_by_table_column(&tidb_gocontext::Context::background(), table_id, column_id)
+    }
+
     fn hypo_indexes(
         &self,
         db_name: &str,
@@ -635,6 +648,7 @@ impl SessionExtendedInfoSchema {
             privilege_verifier: None,
             mdl_related_table: None,
             related_table_ids: None,
+            masking_policies: Some(Arc::clone(&self.schema.masking_policies)),
         }
     }
 

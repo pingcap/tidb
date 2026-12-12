@@ -11,6 +11,7 @@ description = "TiDB util/compress: Go pkg/util/compress (Rust rewrite)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-zeropool = { path = "../tidb-zeropool" }
 flate2 = { version = "1.1.10", features = ["zlib-rs"] }
 snap.workspace = true

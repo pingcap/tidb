@@ -910,7 +910,7 @@ mod tests {
         }
         use std::collections::HashMap;
         use std::sync::atomic::AtomicBool;
-        use std::sync::Mutex;
+        use tidb_goruntime::sync::Mutex;
         const LOCAL: &str = "select distinct digest, digest_text from information_schema.statements_summary";
         const GLOBAL: &str =
             "select distinct digest, digest_text from information_schema.cluster_statements_summary";
@@ -1354,7 +1354,7 @@ mod tests {
             }
         }
         /// The other TiDB: records the memory table each request reads.
-        struct OtherTiDb(Arc<std::sync::Mutex<Vec<i64>>>);
+        struct OtherTiDb(Arc<tidb_goruntime::sync::Mutex<Vec<i64>>>);
         #[tonic::async_trait]
         impl Tikv for OtherTiDb {
             async fn coprocessor(
@@ -1371,7 +1371,7 @@ mod tests {
             }
         }
         /// The owner: its coprocessor service, recording the tables read.
-        struct Owner(PeerService, Arc<std::sync::Mutex<Vec<i64>>>);
+        struct Owner(PeerService, Arc<tidb_goruntime::sync::Mutex<Vec<i64>>>);
         #[tonic::async_trait]
         impl Tikv for Owner {
             async fn coprocessor(
@@ -1386,7 +1386,7 @@ mod tests {
             }
         }
         let mut session = Session::new();
-        let owner_received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let owner_received = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let (owner_addr, _owner) = serve_peer(Owner(
             PeerService::new(
                 store_sessions(&session),
@@ -1396,7 +1396,7 @@ mod tests {
             ),
             owner_received.clone(),
         ));
-        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let (other_addr, _other) = serve_peer(OtherTiDb(received.clone()));
         let server = |id: &str, server_id: u64, addr: std::net::SocketAddr| {
             let mut info = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
@@ -2610,8 +2610,8 @@ mod tests {
             PrivilegeRegistry::default(),
             None,
         );
-        let captured = Arc::new(std::sync::Mutex::new(Vec::<coprocessor::Request>::new()));
-        struct Recorder(PeerService, Arc<std::sync::Mutex<Vec<coprocessor::Request>>>);
+        let captured = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::<coprocessor::Request>::new()));
+        struct Recorder(PeerService, Arc<tidb_goruntime::sync::Mutex<Vec<coprocessor::Request>>>);
         #[tonic::async_trait]
         impl Tikv for Recorder {
             async fn coprocessor(
@@ -2859,7 +2859,7 @@ mod tests {
     /// everything else is refused before execution.
     #[test]
     fn peer_broadcast_query_runs_only_the_go_statements() {
-        let ran = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let ran = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::<String>::new()));
         let recorded = Arc::clone(&ran);
         let broadcast = |service: &PeerService, query: &str| {
             let dag = tipb::DagRequest {

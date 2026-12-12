@@ -5,7 +5,7 @@ use crate::{
     rate_limiter_param,
 };
 use std::collections::HashMap;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_gocontext::Context;
 use tidb_proto::{errorpb, import_sstpb as sst, kvrpcpb, metapb};
@@ -2633,7 +2633,7 @@ mod scheduling_tests {
 /// Go `regionJob.ref/done` and `jobWg`, with scoped ownership instead of
 /// manually pairing WaitGroup.Add/Done across every cancellation branch.
 #[derive(Clone, Default)]
-pub(crate) struct JobTracker(std::sync::Arc<(Mutex<usize>, std::sync::Condvar)>);
+pub(crate) struct JobTracker(std::sync::Arc<(Mutex<usize>, tidb_goruntime::sync::Condvar)>);
 pub(crate) struct JobRef(JobTracker);
 impl JobTracker {
     /// Go `regionJob.ref`.

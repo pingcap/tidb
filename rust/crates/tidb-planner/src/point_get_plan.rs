@@ -292,12 +292,157 @@ fn try_fast_point_physical_plan_with_allocator_mode(
                 check(&tidb_hack::go_to_lower(database), &tidb_hack::go_to_lower(table))
             })
     });
+    let mut plan = plan;
+    // Go `maybeApplyPointGetMasking` (and `tryPointGetPlan`'s twin): only a
+    // real SELECT masks its point read, never the synthetic SELECT of an
+    // UPDATE / DELETE fast path. Fail-closed: when masking cannot be applied,
+    // the fast path is not used and the normal planner builds the statement.
+    if !dml_source {
+        if let Some(point) = plan.as_mut() {
+            if apply_point_get_masking(point, select, catalog, current_db, ctx).is_err() {
+                return Ok(None);
+            }
+        }
+    }
     if plan.is_some() {
         for warning in &of_warnings {
             ctx.append_warning_parts(1105, warning);
         }
     }
     Ok(plan)
+}
+
+/// Go `maybeApplyPointGetMasking`: builds and assigns the masking
+/// expressions of a point plan's output columns.
+fn apply_point_get_masking(
+    plan: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
+    select: &tidb_ast::SelectStmt,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &tidb_sessionctx::StmtContext,
+) -> Result<(), ()> {
+    let Some((database, name)) = sole_table_ref(&select.from)
+        .and_then(|table_ref| split_table_path(&table_ref.name, current_db).ok())
+    else {
+        return Ok(());
+    };
+    let Some(TableEntry::Kv(table)) = catalog.get_in(database, name) else {
+        return Ok(());
+    };
+    let tbl = table.meta();
+    let (schema, names) = (
+        plan.base().base.schema().cloned().unwrap_or_default(),
+        plan.base().base.output_names().to_vec(),
+    );
+    let masking_exprs = build_masking_exprs_for_point_get(ctx, catalog, &schema, &names, &tbl)?;
+    match plan {
+        tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(point) => point.masking_exprs = masking_exprs,
+        tidb_planner_core_operator_physicalop::PhysicalPlan::BatchPointGet(batch) => batch.masking_exprs = masking_exprs,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Go `buildMaskingExprsForPointGet`: the masking expressions of a
+/// PointGetPlan / BatchPointGetPlan. Their result datums must fit the fast
+/// executor's original column representation; `Err` is Go's error, which
+/// sends the statement to the normal planner.
+fn build_masking_exprs_for_point_get(
+    ctx: &tidb_sessionctx::StmtContext,
+    catalog: &SessionExtendedInfoSchema,
+    schema: &Schema,
+    names: &[tidb_datatype::FieldName],
+    tbl: &tidb_model::GoShared<tidb_model::TableInfo>,
+) -> Result<Option<Vec<Expression>>, ()> {
+    if names.is_empty() || tbl.read().temp_table_type != tidb_model::TempTableType::NONE {
+        return Ok(None);
+    }
+    if tidb_exprctx::context::Columns::in_restricted_sql(ctx) {
+        return Ok(None);
+    }
+    if !catalog.masking_policies_loaded() {
+        // Go: "masking policy cache requires normal planning".
+        return Err(());
+    }
+    let background = tidb_gocontext::Context::background();
+    if !catalog.has_masking_policies(&background).map_err(|_| ())? {
+        return Ok(None);
+    }
+    let cols = &schema.columns;
+    if cols.is_empty() || cols.len() != names.len() {
+        return Ok(None);
+    }
+    let mut replace_exprs: Vec<Expression> = cols.iter().cloned().map(Expression::Column).collect();
+    let column_ids = tidb_planner_core_base::ColumnIdAllocator::new();
+    let builder = tidb_expr::expr_util::RealFunctionBuilder::new(ctx);
+    let opts = tidb_expr::expr_util::SubstituteOptions::new(&builder);
+    let mut has_mask = false;
+    for (i, col) in cols.iter().enumerate() {
+        // Go `findMaskingPolicyForColumn`.
+        let col_name = if names[i].names.original_column.lower.is_empty() {
+            &names[i].names.column.lower
+        } else {
+            &names[i].names.original_column.lower
+        };
+        let (table_id, col_info) = {
+            let info = tbl.read();
+            let col_info = info.columns.iter_deref().find(|column| {
+                let column = column.read();
+                column.state == tidb_model::SchemaState::PUBLIC && column.name.lowercase() == col_name.as_str()
+            });
+            (info.id, col_info)
+        };
+        let Some(col_info) = col_info else {
+            continue;
+        };
+        let column_id = col_info.read().id;
+        let Some(policy) = catalog
+            .masking_policy_by_table_column(&background, table_id, column_id)
+            .map_err(|_| ())?
+        else {
+            continue;
+        };
+        if policy.status != tidb_model::MaskingPolicyStatus::ENABLE {
+            continue;
+        }
+        let (expr, placeholder) = crate::masking_policy_expr_cache::get_masking_policy_expr(
+            ctx,
+            &column_ids,
+            ctx.session_zone(),
+            &policy,
+            tbl,
+            &col_info,
+        )
+        .map_err(|_| ())?;
+        let (failed, masked) = tidb_expr::expr_util::substitute::column_substitute_all(
+            &expr,
+            &Schema::new(vec![placeholder]),
+            &[Expression::Column(col.clone())],
+            &opts,
+        );
+        if failed {
+            // Go: "masking policy cannot be preserved through expression substitution".
+            return Err(());
+        }
+        // Go: "Fast executors retain both the original chunk layout and result
+        // metadata, including integer width, string length/charset and temporal
+        // precision. Scalar real expressions produce float64 datums even for
+        // FLOAT columns."
+        let (Some(masked_type), Some(col_type)) = (masked.static_type(), col.ret_type.as_ref()) else {
+            return Err(());
+        };
+        let not_null = tidb_datatype::FieldTypeFlags::NOT_NULL;
+        if !masked_type.equal(col_type)
+            || col_type.code() == tidb_datatype::FieldTypeCode::Float
+            || masked_type.has_flag(not_null) != col_type.has_flag(not_null)
+        {
+            // Go: "masking result requires a different column representation".
+            return Err(());
+        }
+        replace_exprs[i] = masked;
+        has_mask = true;
+    }
+    Ok(has_mask.then_some(replace_exprs))
 }
 
 fn build_fast_point_physical_plan(
@@ -544,6 +689,7 @@ fn build_fast_point_physical_plan(
         let ranges = closed_point_ranges(&batch.key_values);
         return Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::BatchPointGet(
             tidb_planner_core_operator_physicalop::BatchPointGetPlan {
+                masking_exprs: None,
                 base,
                 table_id: table.table_id(),
                 index_id: batch.index.as_ref().map(|(id, _)| *id),
@@ -659,6 +805,7 @@ fn build_fast_point_physical_plan(
         .then_some(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Constants(constants));
     Ok(Some(tidb_planner_core_operator_physicalop::PhysicalPlan::PointGet(
         tidb_planner_core_operator_physicalop::PointGetPlan {
+            masking_exprs: None,
             base,
             table_id: table.table_id(),
             tbl_info: Some(table.meta()),

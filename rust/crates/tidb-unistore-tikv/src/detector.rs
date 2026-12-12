@@ -31,7 +31,7 @@
 //! observable order and is idiomatic here.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tidb_unistore_lockwaiter::WaitForEntry;
