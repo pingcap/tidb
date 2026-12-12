@@ -14,6 +14,7 @@ go_library(
         "action_spec.go",
         "add_column.go",
         "affinity.go",
+        "affinity_reconcile.go",
         "backfill_metrics.go",
         "backfilling.go",
         "backfilling_clean_s3.go",
@@ -264,6 +265,7 @@ go_test(
     srcs = [
         "action_spec_test.go",
         "affinity_internal_test.go",
+        "affinity_reconcile_test.go",
         "affinity_test.go",
         "attributes_sql_test.go",
         "backfill_metrics_test.go",
@@ -405,6 +407,7 @@ go_test(
         "//pkg/expression",
         "//pkg/expression/exprstatic",
         "//pkg/infoschema",
+        "//pkg/infoschema/context",
         "//pkg/infoschema/validatorapi",
         "//pkg/ingestor/errdef",
         "//pkg/ingestor/globalsort",
