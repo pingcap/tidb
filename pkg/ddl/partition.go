@@ -251,7 +251,7 @@ func configureAddPartitionTiFlashRules(tblInfo *model.TableInfo) error {
 // table label. These effects are not atomic; a label error can leave placement
 // rules installed. The caller retains ADD PARTITION's cancellation policy.
 func applyAddPartitionPlacementAndLabelRules(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo) error {
-	if _, err := alterTablePartitionBundles(jobCtx.metaMut, tblInfo, tblInfo.Partition.AddingDefinitions); err != nil {
+	if _, err := alterTablePartitionBundles(jobCtx.store.GetCodec(), jobCtx.metaMut, tblInfo, tblInfo.Partition.AddingDefinitions); err != nil {
 		return errors.Trace(err)
 	}
 	ids := getIDs([]*model.TableInfo{tblInfo})
@@ -340,7 +340,7 @@ func resetPartitionLabelRule(rule *label.Rule, codec tikv.Codec, schemaName, tab
 
 // buildAlterTablePartitionBundles keeps existing partition rules until the DDL
 // finishes, while including rules for the added partitions before writes begin.
-func buildAlterTablePartitionBundles(t placement.PolicyGetter, tblInfo *model.TableInfo, addDefs []model.PartitionDefinition) ([]*placement.Bundle, error) {
+func buildAlterTablePartitionBundles(codec tikv.Codec, t placement.PolicyGetter, tblInfo *model.TableInfo, addDefs []model.PartitionDefinition) ([]*placement.Bundle, error) {
 	tblInfo = tblInfo.Clone()
 	p := tblInfo.Partition
 	if p != nil {
@@ -352,7 +352,7 @@ func buildAlterTablePartitionBundles(t placement.PolicyGetter, tblInfo *model.Ta
 		p.Definitions = addDefs
 	}
 
-	tblBundle, err := placement.NewTableBundle(t, tblInfo)
+	tblBundle, err := placement.NewTableBundle(codec, t, tblInfo)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -360,7 +360,7 @@ func buildAlterTablePartitionBundles(t placement.PolicyGetter, tblInfo *model.Ta
 	if tblBundle != nil {
 		bundles = append(bundles, tblBundle)
 	}
-	partitionBundles, err := placement.NewPartitionListBundles(t, addDefs)
+	partitionBundles, err := placement.NewPartitionListBundles(codec, t, addDefs)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -373,8 +373,8 @@ func buildAlterTablePartitionBundles(t placement.PolicyGetter, tblInfo *model.Ta
 //     partitions' placement rules while their data is still needed.
 //  2. At finalization, call again with addDefs == nil and the final partition
 //     definitions to overwrite the table bundle with the final layout.
-func alterTablePartitionBundles(t *meta.Mutator, tblInfo *model.TableInfo, addDefs []model.PartitionDefinition) (bool, error) {
-	bundles, err := buildAlterTablePartitionBundles(t, tblInfo, addDefs)
+func alterTablePartitionBundles(codec tikv.Codec, t *meta.Mutator, tblInfo *model.TableInfo, addDefs []model.PartitionDefinition) (bool, error) {
+	bundles, err := buildAlterTablePartitionBundles(codec, t, tblInfo, addDefs)
 	if err != nil {
 		return false, err
 	}
@@ -384,15 +384,15 @@ func alterTablePartitionBundles(t *meta.Mutator, tblInfo *model.TableInfo, addDe
 	return false, nil
 }
 
-func buildDropPartitionBundles(t placement.PolicyGetter, tblInfo *model.TableInfo, dropPartitions []model.PartitionDefinition) ([]*placement.Bundle, error) {
+func buildDropPartitionBundles(codec tikv.Codec, t placement.PolicyGetter, tblInfo *model.TableInfo, dropPartitions []model.PartitionDefinition) ([]*placement.Bundle, error) {
 	// Keep dropped data's placement in standalone partition bundles before
 	// recomputing the table bundle without those ranges. Preserve this order
 	// for both policy reads and bundles.
-	bundles, err := partitionBundlesForDroppedDefinitions(t, tblInfo, dropPartitions)
+	bundles, err := partitionBundlesForDroppedDefinitions(codec, t, tblInfo, dropPartitions)
 	if err != nil {
 		return nil, err
 	}
-	tableBundle, err := placement.NewTableBundle(t, tblInfo)
+	tableBundle, err := placement.NewTableBundle(codec, t, tblInfo)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -402,19 +402,19 @@ func buildDropPartitionBundles(t placement.PolicyGetter, tblInfo *model.TableInf
 	return bundles, nil
 }
 
-func buildTruncatePartitionBundles(t placement.PolicyGetter, tblInfo *model.TableInfo, oldPartitions, newPartitions []model.PartitionDefinition) ([]*placement.Bundle, error) {
-	bundles, err := placement.NewPartitionListBundles(t, newPartitions)
+func buildTruncatePartitionBundles(codec tikv.Codec, t placement.PolicyGetter, tblInfo *model.TableInfo, oldPartitions, newPartitions []model.PartitionDefinition) ([]*placement.Bundle, error) {
+	bundles, err := placement.NewPartitionListBundles(codec, t, newPartitions)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	tableBundle, err := placement.NewTableBundle(t, tblInfo)
+	tableBundle, err := placement.NewTableBundle(codec, t, tblInfo)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
 	if tableBundle != nil {
 		bundles = append(bundles, tableBundle)
 	}
-	keepDroppedBundles, err := partitionBundlesForDroppedDefinitions(t, tblInfo, oldPartitions)
+	keepDroppedBundles, err := partitionBundlesForDroppedDefinitions(codec, t, tblInfo, oldPartitions)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -425,7 +425,7 @@ func buildTruncatePartitionBundles(t placement.PolicyGetter, tblInfo *model.Tabl
 // unnecessary region scheduling before delete-range GC. Recomputing the table
 // bundle removes inherited rules for the dropped range, so create a standalone
 // partition bundle to preserve those rules until GC.
-func partitionBundlesForDroppedDefinitions(t placement.PolicyGetter, tblInfo *model.TableInfo, dropPartitions []model.PartitionDefinition) ([]*placement.Bundle, error) {
+func partitionBundlesForDroppedDefinitions(codec tikv.Codec, t placement.PolicyGetter, tblInfo *model.TableInfo, dropPartitions []model.PartitionDefinition) ([]*placement.Bundle, error) {
 	partitions := make([]model.PartitionDefinition, 0, len(dropPartitions))
 	for _, def := range dropPartitions {
 		def = def.Clone()
@@ -436,7 +436,7 @@ func partitionBundlesForDroppedDefinitions(t placement.PolicyGetter, tblInfo *mo
 			partitions = append(partitions, def)
 		}
 	}
-	return placement.NewPartitionListBundles(t, partitions)
+	return placement.NewPartitionListBundles(codec, t, partitions)
 }
 
 // updatePartitionInfo merge `addingDefinitions` into `Definitions` in the tableInfo.
@@ -2397,7 +2397,7 @@ func (w *worker) rollbackLikeDropPartition(jobCtx *jobContext, job *model.Job) (
 		tblInfo.Partition.ClearReorgIntermediateInfo()
 	}
 
-	_, err = alterTablePartitionBundles(metaMut, tblInfo, nil)
+	_, err = alterTablePartitionBundles(jobCtx.store.GetCodec(), metaMut, tblInfo, nil)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Wrapf(err, "failed to notify PD the placement rules")
@@ -2548,7 +2548,7 @@ func applyDropPartitionLabelAndPlacementRules(jobCtx *jobContext, job *model.Job
 	if _, err := alterTableLabelRule(jobCtx.store.GetCodec(), job.SchemaName, tblInfo, getIDs([]*model.TableInfo{tblInfo})); err != nil {
 		return err
 	}
-	bundles, err := buildDropPartitionBundles(jobCtx.metaMut, tblInfo, tblInfo.Partition.DroppingDefinitions)
+	bundles, err := buildDropPartitionBundles(jobCtx.store.GetCodec(), jobCtx.metaMut, tblInfo, tblInfo.Partition.DroppingDefinitions)
 	if err != nil {
 		return err
 	}
@@ -2788,7 +2788,7 @@ func (w *worker) onTruncateTablePartition(jobCtx *jobContext, job *model.Job) (i
 			if err = clearTruncatePartitionTiflashStatus(tblInfo, newDefinitions, getPartitionIDsFromDefinitions(oldDefinitions)); err != nil {
 				return ver, errors.Trace(err)
 			}
-			if err = publishTruncatePartitionPlacementBundles(jobCtx.metaMut, tblInfo, oldDefinitions, newDefinitions); err != nil {
+			if err = publishTruncatePartitionPlacementBundles(jobCtx.store.GetCodec(), jobCtx.metaMut, tblInfo, oldDefinitions, newDefinitions); err != nil {
 				return ver, errors.Trace(err)
 			}
 			if err = updateTruncatePartitionLabelRules(jobCtx, job, newDefinitions, tblInfo); err != nil {
@@ -2933,8 +2933,8 @@ func clearTruncatePartitionTiflashStatus(tblInfo *model.TableInfo, newPartitions
 // publishTruncatePartitionPlacementBundles installs the replacement layout while
 // preserving the old partitions' placement until delete-range GC. Publication is
 // separate from label updates, so a later label failure does not undo these rules.
-func publishTruncatePartitionPlacementBundles(t *meta.Mutator, tblInfo *model.TableInfo, oldPartitions, newPartitions []model.PartitionDefinition) error {
-	bundles, err := buildTruncatePartitionBundles(t, tblInfo, oldPartitions, newPartitions)
+func publishTruncatePartitionPlacementBundles(codec tikv.Codec, t *meta.Mutator, tblInfo *model.TableInfo, oldPartitions, newPartitions []model.PartitionDefinition) error {
+	bundles, err := buildTruncatePartitionBundles(codec, t, tblInfo, oldPartitions, newPartitions)
 	if err != nil {
 		return err
 	}
@@ -3222,7 +3222,7 @@ func (w *worker) onExchangeTablePartition(jobCtx *jobContext, job *model.Job) (v
 	// the follow code is a swap function for rules of two partitions
 	// though partitions has exchanged their ID, swap still take effect
 
-	bundles, err := bundlesForExchangeTablePartition(metaMut, pt, partDef, nt)
+	bundles, err := bundlesForExchangeTablePartition(jobCtx.store.GetCodec(), metaMut, pt, partDef, nt)
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
@@ -3533,7 +3533,7 @@ func applyReorganizePartitionExternalEffects(jobCtx *jobContext, job *model.Job,
 		// StateDeleteOnly waits for the configured TiFlash replicas before writes.
 	}
 
-	changed, err := alterTablePartitionBundles(jobCtx.metaMut, tblInfo, tblInfo.Partition.AddingDefinitions)
+	changed, err := alterTablePartitionBundles(jobCtx.store.GetCodec(), jobCtx.metaMut, tblInfo, tblInfo.Partition.AddingDefinitions)
 	if err != nil {
 		if !changesMade {
 			return false, errors.Trace(err)
@@ -3885,7 +3885,7 @@ func (w *worker) finishReorganizePartition(jobCtx *jobContext, job *model.Job, t
 	}
 
 	// We need to update the Placement rule bundles with the final partitions.
-	_, err = alterTablePartitionBundles(metaMut, tblInfo, nil)
+	_, err = alterTablePartitionBundles(jobCtx.store.GetCodec(), metaMut, tblInfo, nil)
 	if err != nil {
 		return ver, err
 	}
@@ -4531,10 +4531,10 @@ func (w *worker) reorgPartitionDataAndIndex(
 	return nil
 }
 
-func bundlesForExchangeTablePartition(t *meta.Mutator, pt *model.TableInfo, newPar *model.PartitionDefinition, nt *model.TableInfo) ([]*placement.Bundle, error) {
+func bundlesForExchangeTablePartition(codec tikv.Codec, t *meta.Mutator, pt *model.TableInfo, newPar *model.PartitionDefinition, nt *model.TableInfo) ([]*placement.Bundle, error) {
 	bundles := make([]*placement.Bundle, 0, 3)
 
-	ptBundle, err := placement.NewTableBundle(t, pt)
+	ptBundle, err := placement.NewTableBundle(codec, t, pt)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -4542,7 +4542,7 @@ func bundlesForExchangeTablePartition(t *meta.Mutator, pt *model.TableInfo, newP
 		bundles = append(bundles, ptBundle)
 	}
 
-	parBundle, err := placement.NewPartitionBundle(t, *newPar)
+	parBundle, err := placement.NewPartitionBundle(codec, t, *newPar)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -4550,7 +4550,7 @@ func bundlesForExchangeTablePartition(t *meta.Mutator, pt *model.TableInfo, newP
 		bundles = append(bundles, parBundle)
 	}
 
-	ntBundle, err := placement.NewTableBundle(t, nt)
+	ntBundle, err := placement.NewTableBundle(codec, t, nt)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -4561,13 +4561,13 @@ func bundlesForExchangeTablePartition(t *meta.Mutator, pt *model.TableInfo, newP
 	if parBundle == nil && ntBundle != nil {
 		// newPar.ID is the ID of old table to exchange, so ntBundle != nil means it has some old placement settings.
 		// We should remove it in this situation
-		bundles = append(bundles, placement.NewBundle(newPar.ID))
+		bundles = append(bundles, placement.NewBundle(codec, newPar.ID))
 	}
 
 	if parBundle != nil && ntBundle == nil {
 		// nt.ID is the ID of old partition to exchange, so parBundle != nil means it has some old placement settings.
 		// We should remove it in this situation
-		bundles = append(bundles, placement.NewBundle(nt.ID))
+		bundles = append(bundles, placement.NewBundle(codec, nt.ID))
 	}
 
 	return bundles, nil

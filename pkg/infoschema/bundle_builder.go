@@ -21,6 +21,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ddl/placement"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/zap"
 )
 
@@ -37,6 +38,8 @@ func (p *policyGetter) GetPolicy(policyID int64) (*model.PolicyInfo, error) {
 
 type bundleInfoBuilder struct {
 	deltaUpdate bool
+	// codec is used to encode keyspace-aware placement bundle IDs and key ranges.
+	codec tikv.Codec
 	// tables or partitions that need to update placement bundle
 	updateTables map[int64]any
 	// all tables or partitions referring these policies should update placement bundle
@@ -108,7 +111,7 @@ func (b *bundleInfoBuilder) updateTableBundles(infoSchemaInterface InfoSchema, t
 	}
 
 	getter := &policyGetter{is: is}
-	bundle, err := placement.NewTableBundle(getter, tbl.Meta())
+	bundle, err := placement.NewTableBundle(b.codec, getter, tbl.Meta())
 	if err != nil {
 		logutil.BgLogger().Error("create table bundle failed", zap.Error(err))
 	} else if bundle != nil {
@@ -122,7 +125,7 @@ func (b *bundleInfoBuilder) updateTableBundles(infoSchemaInterface InfoSchema, t
 	}
 
 	for _, par := range tbl.Meta().Partition.Definitions {
-		bundle, err = placement.NewPartitionBundle(getter, par)
+		bundle, err = placement.NewPartitionBundle(b.codec, getter, par)
 		if err != nil {
 			logutil.BgLogger().Error("create partition bundle failed",
 				zap.Error(err),

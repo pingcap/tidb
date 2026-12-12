@@ -139,7 +139,7 @@ func createTable(w *worker, jobCtx *jobContext, job *model.Job, r autoid.Require
 			}
 		}
 
-		bundles, err := placement.NewFullTableBundles(metaMut, tbInfo)
+		bundles, err := placement.NewFullTableBundles(jobCtx.store.GetCodec(), metaMut, tbInfo)
 		if err != nil {
 			job.State = model.JobStateCancelled
 			return tbInfo, errors.Trace(err)
