@@ -1240,7 +1240,7 @@ func TestMultiSchemaChangeReplacePrimaryKeyAfterOtherDDL(t *testing.T) {
 		}
 		assert.Equal(t, testkit.Rows(tc.indexes...), tk.MustQuery("select key_name, column_name from information_schema.tidb_indexes "+
 			"where table_schema = 'test' and table_name = 't' order by key_name, seq_in_index").Sort().Rows(), name)
-		assert.Equal(t, tc.priCols, tk.MustQuery("select ifnull(group_concat(column_name), '') from information_schema.columns "+
+		assert.Equal(t, tc.priCols, tk.MustQuery("select ifnull(group_concat(column_name), '') from information_schema.columns " +
 			"where table_schema = 'test' and table_name = 't' and column_key = 'PRI'").Rows()[0][0], name)
 		tk.MustExec("admin check table t")
 	}
