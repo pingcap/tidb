@@ -132,6 +132,8 @@ func TestUnionDerivedTableWildcardRowID(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t_union_rowid")
+	defer tk.MustExec("drop table if exists t_union_rowid")
 	tk.MustExec("create table t_union_rowid(a int)")
 	tk.MustExec("insert into t_union_rowid values (7)")
 
