@@ -390,11 +390,9 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 				continue
 			}
 			if keyIsTempIdxKey {
-				tempVal := tablecodec.TempIndexValueElem{Value: idxVal, KeyVer: keyVer, Distinct: distinct}
-				val = tempVal.Encode(nil)
-				// during some step of add-index, such as in write-reorg state, this
-				// key is THE temp index key.
-				err = txn.GetMemBuffer().Set(key, val)
+				err = setTempIndexValue(ctx, txn, key, tablecodec.TempIndexValueElem{
+					Value: idxVal, KeyVer: keyVer, Distinct: distinct,
+				}, nil, false)
 			} else if c.mayDDLMergingTempIndex() {
 				// Here may have the situation:
 				// DML: Writing the normal index key.
@@ -410,9 +408,9 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 				metrics.DDLAddOneTempIndexWrite(sctx.ConnectionID(), c.tblInfo.ID, false)
 			}
 			if len(tempKey) > 0 {
-				tempVal := tablecodec.TempIndexValueElem{Value: idxVal, KeyVer: keyVer, Distinct: distinct}
-				val = tempVal.Encode(nil)
-				err = txn.GetMemBuffer().Set(tempKey, val)
+				err = setTempIndexValue(ctx, txn, tempKey, tablecodec.TempIndexValueElem{
+					Value: idxVal, KeyVer: keyVer, Distinct: distinct,
+				}, nil, false)
 				if err != nil {
 					return nil, err
 				}
@@ -510,10 +508,12 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 			lazyCheck := opt.DupKeyCheck() == table.DupKeyCheckLazy && err != nil
 			if hasTempKey {
 				if keyIsTempIdxKey {
-					tempVal := tablecodec.TempIndexValueElem{Value: idxVal, KeyVer: keyVer, Distinct: true}
-					val = tempVal.Encode(value)
+					err = setTempIndexValue(ctx, txn, key, tablecodec.TempIndexValueElem{
+						Value: idxVal, KeyVer: keyVer, Distinct: true,
+					}, value, true)
+				} else {
+					err = txn.GetMemBuffer().Set(key, val)
 				}
-				err = txn.GetMemBuffer().Set(key, val)
 				if err != nil {
 					return nil, err
 				}
@@ -521,9 +521,9 @@ func (c *index) create(sctx table.MutateContext, txn kv.Transaction, indexedValu
 					metrics.DDLAddOneTempIndexWrite(sctx.ConnectionID(), c.tblInfo.ID, false)
 				}
 				if len(tempKey) > 0 {
-					tempVal := tablecodec.TempIndexValueElem{Value: idxVal, KeyVer: keyVer, Distinct: true}
-					val = tempVal.Encode(value)
-					err = txn.GetMemBuffer().Set(tempKey, val)
+					err = setTempIndexValue(ctx, txn, tempKey, tablecodec.TempIndexValueElem{
+						Value: idxVal, KeyVer: keyVer, Distinct: true,
+					}, value, true)
 					if err != nil {
 						return nil, err
 					}
@@ -579,15 +579,6 @@ func (c *index) Delete(ctx table.MutateContext, txn kv.Transaction, indexedValue
 
 		key, tempKey, tempKeyVer := GenTempIdxKeyByState(c.idxInfo, key)
 		doubleWrite := tempKeyVer == tablecodec.TempIndexKeyTypeMerge
-		var originTempVal []byte
-		if len(tempKey) > 0 && c.idxInfo.Unique {
-			// Get the origin value of the unique temporary index key.
-			// Append the new delete operations to the end of the origin value.
-			originTempVal, err = getKeyInTxn(context.TODO(), txn, tempKey)
-			if err != nil {
-				return err
-			}
-		}
 
 		fullHandle := h
 		if c.idxInfo.Global {
@@ -625,15 +616,6 @@ func (c *index) Delete(ctx table.MutateContext, txn kv.Transaction, indexedValue
 					}
 				}
 			}
-			if len(tempKey) > 0 {
-				// Append to the end of the origin value for distinct value.
-				tempVal := tempValElem.Encode(originTempVal)
-				err = txn.GetMemBuffer().Set(tempKey, tempVal)
-				if err != nil {
-					return err
-				}
-				metrics.DDLAddOneTempIndexWrite(ctx.ConnectionID(), c.tblInfo.ID, doubleWrite)
-			}
 		} else {
 			if len(key) > 0 {
 				if c.mayDDLMergingTempIndex() {
@@ -649,14 +631,12 @@ func (c *index) Delete(ctx table.MutateContext, txn kv.Transaction, indexedValue
 					return err
 				}
 			}
-			if len(tempKey) > 0 {
-				tempVal := tempValElem.Encode(nil)
-				err = txn.GetMemBuffer().Set(tempKey, tempVal)
-				if err != nil {
-					return err
-				}
-				metrics.DDLAddOneTempIndexWrite(ctx.ConnectionID(), c.tblInfo.ID, doubleWrite)
+		}
+		if len(tempKey) > 0 {
+			if err = setTempIndexValue(context.TODO(), txn, tempKey, tempValElem, nil, false); err != nil {
+				return err
 			}
+			metrics.DDLAddOneTempIndexWrite(ctx.ConnectionID(), c.tblInfo.ID, doubleWrite)
 		}
 		if c.idxInfo.State == model.StatePublic {
 			// If the index is in public state, delete this index means it must exists.
@@ -811,19 +791,25 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 		originKey := tempKey.Clone()
 		tablecodec.TempIndexKey2IndexKey(originKey)
 		originVal, err := getKeyInTxn(ctx, txn, originKey)
-		if err != nil || originVal == nil {
+		if err != nil {
 			return nil, tempRawVal, err
+		}
+		if originVal == nil {
+			// When originKey has not been backfilled yet (or the row was deleted/updated
+			// before backfill), treat the delete marker as non-conflicting so we don't
+			// falsely match a handle whose indexed column was updated in DeleteOnly.
+			return nil, tempRawVal, nil
 		}
 		originHandle, err := tablecodec.DecodeHandleInIndexValue(originVal)
 		if err != nil {
 			return nil, tempRawVal, err
 		}
-		if originHandle.Equal(curElem.Handle) {
+		if curElem.KeyVer != tablecodec.TempIndexKeyTypeDelete && originHandle.Equal(curElem.Handle) {
 			// The key has been deleted. This is not a duplicated key.
 			return nil, tempRawVal, nil
 		}
-		// The inequality means multiple modifications happened in the same key.
-		// We use the handle in origin index value to check if the row exists.
+		// Either the delete marker is pre-reorg ('d') or handles differ across multiple
+		// modifications; check whether originHandle's row still exists.
 		tableID := tablecodec.DecodeTableID(tempKey)
 		recPrefix := tablecodec.GenTableRecordPrefix(tableID)
 		rowKey := tablecodec.EncodeRecordKey(recPrefix, originHandle)
@@ -837,6 +823,51 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 	// The value in temp index is not the delete marker.
 	h, err := tablecodec.DecodeHandleInIndexValue(curElem.Value)
 	return h, tempRawVal, err
+}
+
+// setTempIndexValue writes elem to tempKey, preserving and compacting history for distinct unique keys.
+func setTempIndexValue(
+	ctx context.Context,
+	txn kv.Transaction,
+	tempKey kv.Key,
+	elem tablecodec.TempIndexValueElem,
+	oldVal []byte,
+	hasOldVal bool,
+) error {
+	if !elem.Distinct {
+		return txn.GetMemBuffer().Set(tempKey, elem.Encode(nil))
+	}
+	if !hasOldVal {
+		var err error
+		oldVal, err = getKeyInTxn(ctx, txn, tempKey)
+		if err != nil {
+			return err
+		}
+	}
+	if len(oldVal) == 0 {
+		return txn.GetMemBuffer().Set(tempKey, elem.Encode(nil))
+	}
+	tempVal, err := tablecodec.DecodeTempIndexValue(oldVal)
+	if err != nil {
+		return err
+	}
+	tempVal = append(tempVal, &elem)
+	for _, e := range tempVal {
+		if e.Handle == nil {
+			e.Handle, err = tablecodec.DecodeHandleInIndexValue(e.Value)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	// FilterOverwritten will leave tomestones for different handle here due to the
+	// design of temp index. Currently, it's acceptable for us. We can enhance it later.
+	tempVal = tempVal.FilterOverwritten()
+	var buf []byte
+	for _, e := range tempVal {
+		buf = e.Encode(buf)
+	}
+	return txn.GetMemBuffer().Set(tempKey, buf)
 }
 
 // getKeyInTxn gets the value of the key in the transaction, and ignore the ErrNotExist error.
