@@ -1444,7 +1444,7 @@ func (e *InsertValues) handleDuplicateKey(ctx context.Context, txn kv.Transactio
 		}
 		return true, nil
 	}
-	handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn)
+	handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn, uk.tempKeyVer)
 	if err != nil {
 		return false, err
 	}

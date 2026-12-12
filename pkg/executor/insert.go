@@ -282,7 +282,7 @@ func (e *InsertExec) batchUpdateDupRows(ctx context.Context, newRows [][]types.D
 		}
 
 		for _, uk := range r.uniqueKeys {
-			handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn)
+			handle, err := tables.FetchDuplicatedHandle(ctx, uk.newKey, txn, uk.tempKeyVer)
 			if err != nil {
 				return err
 			}
