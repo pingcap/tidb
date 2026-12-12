@@ -1036,6 +1036,90 @@ func TestLoadStatsForBitColumn(t *testing.T) {
 	}
 }
 
+func TestLoadStatsForEnumColumnWithInvalidValue(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+
+	tk.MustExec("use test")
+	// In a non-strict SQL mode, a value that is not in the list is stored as the invalid value of ENUM. Its index is 0
+	// and its name is the empty string.
+	tk.MustExec("set @@sql_mode = ''")
+
+	testCases := []struct {
+		colType string
+		// values are the strings inserted into the column, in the order of the ENUM index they are stored as.
+		values []string
+		// expectedIndexes are the ENUM indexes of the values.
+		expectedIndexes []uint64
+		// expectedBoundsHex are the bounds of the values stored in mysql.stats_buckets.
+		expectedBoundsHex []string
+	}{
+		// The invalid value.
+		{"enum('a', 'b')", []string{"x", "a", "b"}, []uint64{0, 1, 2}, []string{"", "61", "62"}},
+		// The empty string is a valid element of the ENUM.
+		{"enum('', 'a', 'b')", []string{"", "a", "b"}, []uint64{1, 2, 3}, []string{"", "61", "62"}},
+		// U+200B is equal to the empty string in utf8mb4_unicode_ci, but it's not stored as an empty bound. So the
+		// empty bound is still the invalid value.
+		{
+			"enum('a', '\u200b') collate utf8mb4_unicode_ci",
+			[]string{"x", "a", "\u200b"}, []uint64{0, 1, 2}, []string{"", "61", "E2808B"},
+		},
+	}
+	for i, testCase := range testCases {
+		tableName := fmt.Sprintf("t%d", i)
+
+		tk.MustExec(fmt.Sprintf("create table %s(a %s);", tableName, testCase.colType))
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr(tableName))
+		require.NoError(t, err)
+		tblInfo := tbl.Meta()
+		colID := tblInfo.Columns[0].ID
+
+		expectedRows := make([]string, 0, len(testCase.values))
+		expectedBuckets := make([]string, 0, len(testCase.values))
+		for j, value := range testCase.values {
+			tk.MustExec(fmt.Sprintf("insert into %s values ('%s');", tableName, value))
+			boundHex := testCase.expectedBoundsHex[j]
+			expectedRows = append(expectedRows, fmt.Sprintf("%d %s", testCase.expectedIndexes[j], boundHex))
+			expectedBuckets = append(expectedBuckets, fmt.Sprintf("%s %s", boundHex, boundHex))
+		}
+		tk.MustQuery(fmt.Sprintf("select a + 0, hex(a) from %s order by a + 0", tableName)).Check(testkit.Rows(expectedRows...))
+		tk.MustExec(fmt.Sprintf("analyze table %s all columns with 0 topn;", tableName))
+
+		// Each value has its own bucket. The lowest value is stored as an empty bound in all cases.
+		checkBucketsInStorage := func() {
+			tk.MustQuery(
+				fmt.Sprintf("SELECT hex(lower_bound), hex(upper_bound) FROM mysql.stats_buckets WHERE table_id = %d ORDER BY bucket_id", tblInfo.ID),
+			).Check(testkit.Rows(expectedBuckets...))
+		}
+		checkBucketsInStorage()
+
+		h := dom.StatsHandle()
+		checkHistogram := func() {
+			statsTbl, err := h.Cache().TableStatsFromStorage(tblInfo, tblInfo.ID, true, 0)
+			require.NoError(t, err)
+			hist := &statsTbl.GetCol(colID).Histogram
+			require.Equal(t, len(testCase.expectedIndexes), hist.Len())
+			for bktIdx := range hist.Len() {
+				for _, bound := range []*types.Datum{hist.GetLower(bktIdx), hist.GetUpper(bktIdx)} {
+					require.Equal(t, types.KindMysqlEnum, bound.Kind())
+					require.Equal(t, testCase.expectedIndexes[bktIdx], bound.GetMysqlEnum().Value)
+				}
+			}
+			require.Equal(t, "", hist.GetLower(0).GetMysqlEnum().Name)
+		}
+		checkHistogram()
+
+		// The statistics can be dumped to JSON and loaded back.
+		jsonTbl, err := h.Storage().DumpStatsToJSON("test", tblInfo, nil, true)
+		require.NoError(t, err)
+		require.NoError(t, h.Storage().LoadStatsFromJSON(context.Background(), dom.InfoSchema(), jsonTbl, 0))
+		checkBucketsInStorage()
+		checkHistogram()
+
+		tk.MustExec("drop table " + tableName)
+	}
+}
+
 func TestStatsCacheShouldNotCacheSystemTable(t *testing.T) {
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
