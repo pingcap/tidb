@@ -143,6 +143,7 @@ func completeErr(err error, idxInfo *model.IndexInfo) error {
 	if expression.ErrInvalidJSONForFuncIndex.Equal(err) {
 		err = expression.ErrInvalidJSONForFuncIndex.GenWithStackByArgs(idxInfo.Name.O)
 	}
+	err = renameReplacingPrimaryKeyInDupErr(err, idxInfo)
 	return errors.Trace(err)
 }
 

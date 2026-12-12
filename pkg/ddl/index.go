@@ -858,6 +858,13 @@ func DropIndexColumnFlag(tblInfo *model.TableInfo, indexInfo *model.IndexInfo) {
 		for _, col := range indexInfo.Columns {
 			tblInfo.Columns[col.Offset].DelFlag(mysql.PriKeyFlag)
 		}
+		// While a statement replaces the primary key, the old and the new key
+		// coexist; dropping either one must keep the flags of the other.
+		for _, index := range tblInfo.Indices {
+			if index.Primary && index.ID != indexInfo.ID {
+				AddIndexColumnFlag(tblInfo, index)
+			}
+		}
 	} else if indexInfo.Unique && len(indexInfo.Columns) == 1 {
 		tblInfo.Columns[indexInfo.Columns[0].Offset].DelFlag(mysql.UniqueKeyFlag)
 	} else {
@@ -1065,6 +1072,12 @@ func checkAndBuildIndexInfo(
 			return nil, err
 		}
 		return indexInfo, nil
+	}
+
+	if isPK && args.IndexName.L == strings.ToLower(replacingPrimaryKeyName) && findPrimaryKeyToDrop(tblInfo) == nil {
+		// A job that ran after this statement was submitted dropped the primary key.
+		// Without it the drop sub-job has nothing to drop but the new key.
+		return nil, dbterror.ErrCantDropFieldOrKey.GenWithStackByArgs(mysql.PrimaryKeyName)
 	}
 
 	for _, hiddenCol := range args.HiddenCols {
@@ -1558,6 +1571,9 @@ SwitchIndexState:
 					}
 				}
 				indexInfo.State = model.StatePublic
+			}
+			if isPK {
+				publishReplacingPrimaryKey(tblInfo, allIndexInfos[0])
 			}
 
 			// Inject the failpoint to prevent the progress of index creation.
@@ -2572,6 +2588,63 @@ func isColumnUsedByOtherIndex(tblInfo *model.TableInfo, indexID int64, offset in
 	return false
 }
 
+// publishReplacingPrimaryKey runs when a primary key built under
+// replacingPrimaryKeyName becomes public. The old primary key stops being public in
+// the same schema version, so the keys swap their names and positions: PRIMARY always
+// refers to the public primary key, and model.TableInfo.GetPrimaryKey and
+// tables.FindPrimaryIndex, which return the first primary index, return it as well.
+// The old key keeps its Primary flag until its drop sub-job removes it.
+func publishReplacingPrimaryKey(tblInfo *model.TableInfo, newPK *model.IndexInfo) {
+	if !newPK.Primary || newPK.Name.L != strings.ToLower(replacingPrimaryKeyName) {
+		return
+	}
+	oldPK := findPrimaryKeyToDrop(tblInfo)
+	if oldPK == nil || oldPK.ID == newPK.ID {
+		// There is no key to replace. checkAndBuildIndexInfo rejects this case.
+		return
+	}
+	oldPK.Name, newPK.Name = newPK.Name, oldPK.Name
+	swapIndexInfoByID(tblInfo, oldPK.ID, newPK.ID)
+}
+
+// findPrimaryKeyToDrop returns the primary key that a DROP PRIMARY KEY job drops, or
+// nil if there is none. This is the key named PRIMARY, except while a statement
+// replaces the primary key: after publishReplacingPrimaryKey swaps the names, the old
+// key has the name replacingPrimaryKeyName and a smaller index ID than PRIMARY. The key
+// that the statement builds is never returned, even if it is the only primary key.
+func findPrimaryKeyToDrop(tblInfo *model.TableInfo) *model.IndexInfo {
+	pk := tblInfo.FindIndexByName(strings.ToLower(mysql.PrimaryKeyName))
+	if pk == nil || !pk.Primary {
+		return nil
+	}
+	other := tblInfo.FindIndexByName(strings.ToLower(replacingPrimaryKeyName))
+	if other != nil && other.Primary && other.ID < pk.ID {
+		return other
+	}
+	return pk
+}
+
+// renameReplacingPrimaryKeyInDupErr reports a duplicate entry found while building
+// a replacement primary key under the PRIMARY name the user asked for, instead of
+// the temporary replacingPrimaryKeyName.
+func renameReplacingPrimaryKeyInDupErr(err error, idxInfo *model.IndexInfo) error {
+	if idxInfo == nil || !idxInfo.Primary || idxInfo.Name.L != strings.ToLower(replacingPrimaryKeyName) || !kv.ErrKeyExists.Equal(err) {
+		return err
+	}
+	tErr, ok := errors.Cause(err).(*errors.Error)
+	if !ok {
+		return err
+	}
+	// The message ends with "for key 'table.index'", and the table can have any name.
+	// Do not use the arguments of the error: the distributed execution framework
+	// saves the error without them.
+	msg, ok := strings.CutSuffix(tErr.GetMsg(), replacingPrimaryKeyName+"'")
+	if !ok {
+		return err
+	}
+	return kv.ErrKeyExists.FastGen("%s", msg+mysql.PrimaryKeyName+"'")
+}
+
 func removeIndexInfo(tblInfo *model.TableInfo, idxInfo *model.IndexInfo) {
 	indices := tblInfo.Indices
 	offset := -1
@@ -2605,6 +2678,9 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 	indexInfos := make([]*model.IndexInfo, 0, len(args.IndexArgs))
 	for _, idxArg := range args.IndexArgs {
 		indexInfo := tblInfo.FindIndexByName(idxArg.IndexName.L)
+		if job.Type == model.ActionDropPrimaryKey {
+			indexInfo = findPrimaryKeyToDrop(tblInfo)
+		}
 		// Reject before the first transition; later drop states cannot be safely
 		// cancelled. Rollback of an add-index job must still be able to remove it.
 		if !job.IsRollingback() && (indexInfo == nil || indexInfo.State == model.StatePublic) {
@@ -2615,6 +2691,10 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 		}
 		if indexInfo == nil {
 			job.State = model.JobStateCancelled
+			if job.Type == model.ActionDropPrimaryKey && job.MultiSchemaInfo != nil {
+				// Report the same error as the sub-job that adds the replacing key.
+				return nil, nil, idxArg.IfExist, dbterror.ErrCantDropFieldOrKey.GenWithStackByArgs(mysql.PrimaryKeyName)
+			}
 			return nil, nil, idxArg.IfExist, dbterror.ErrCantDropFieldOrKey.GenWithStack("index %s doesn't exist", idxArg.IndexName)
 		}
 
