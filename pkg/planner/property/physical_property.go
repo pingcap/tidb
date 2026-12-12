@@ -438,6 +438,12 @@ type IndexJoinRuntimeProp struct {
 	// deeper side like through join, the deeper DS's countAfterAccess should be
 	// thought twice.
 	AvgInnerRowCnt float64
+	// SingleKeyAccessRows is the estimated number of raw inner matches per outer
+	// row for one unconstrained equality key, before applying inner residuals.
+	SingleKeyAccessRows *float64
+	// BelowHashJoin means the probe is beneath another join. AvgInnerRowCnt
+	// then describes the joined subtree, not the parameterized table scan.
+	BelowHashJoin bool
 	// since tableRangeScan and indexRangeScan can't be told which one is better at
 	// copTask phase because of the latter attached operators into cop and the single
 	// and double reader cost consideration. Therefore, we introduce another bool to
@@ -687,6 +693,14 @@ func (p *PhysicalProperty) HashCode() []byte {
 			p.hashcode = append(p.hashcode, col.HashCode()...)
 		}
 		p.hashcode = codec.EncodeFloat(p.hashcode, p.IndexJoinProp.AvgInnerRowCnt)
+		if rows := p.IndexJoinProp.SingleKeyAccessRows; rows != nil {
+			p.hashcode = codec.EncodeFloat(p.hashcode, *rows)
+		}
+		if p.IndexJoinProp.BelowHashJoin {
+			p.hashcode = codec.EncodeInt(p.hashcode, 1)
+		} else {
+			p.hashcode = codec.EncodeInt(p.hashcode, 0)
+		}
 		if p.IndexJoinProp.TableRangeScan {
 			p.hashcode = codec.EncodeInt(p.hashcode, 1)
 		} else {
