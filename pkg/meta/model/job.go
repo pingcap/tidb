@@ -1169,6 +1169,8 @@ type MultiSchemaInfo struct {
 	// table definition from which their attributes and defaults were copied.
 	CollationSourceID       int64  `json:"collation_source_id,omitempty"`
 	CollationSourceRevision uint64 `json:"collation_source_revision,omitempty"`
+	// CollationFKCheck is foreign_key_checks of the session that submitted the CONVERT TO.
+	CollationFKCheck bool `json:"collation_fk_check,omitempty"`
 
 	// SkipVersion is used to control whether generating a new schema version for a sub-job.
 	SkipVersion bool `json:"-"`

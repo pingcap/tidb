@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/errno"
@@ -2320,4 +2321,70 @@ func TestConvertSelfReferencingForeignKeyKeepsMatches(t *testing.T) {
 	reset("utf8mb4_general_ci")
 	tk.MustExec("set @@foreign_key_checks=0")
 	tk.MustExec("alter table s convert to character set utf8mb4 collate utf8mb4_bin")
+}
+
+func TestConvertParentWithQueuedAddForeignKey(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("use test")
+
+	const addFK = "alter table child add constraint fk foreign key (k) references parent(k)"
+	const convert = "alter table parent convert to character set utf8mb4 collate utf8mb4_0900_ai_ci"
+	// run plans both statements before either job starts. The jobs run in the given order.
+	run := func(fkChecks int, first, second string) (err1, err2 error) {
+		tk.MustExec("drop table if exists child, parent")
+		tk.MustExec("create table parent (id int primary key, k varchar(20), unique key(k)) charset utf8 collate utf8_bin")
+		tk.MustExec("create table child (id int primary key, k varchar(20), key(k)) charset utf8 collate utf8_bin")
+
+		submitted := make(chan struct{}, 2)
+		start := make(chan struct{})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs", func() { <-start })
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh", func(chan *ddl.JobWrapper) {
+			submitted <- struct{}{}
+		})
+		var wg sync.WaitGroup
+		exec := func(sql string, err *error) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tk1 := testkit.NewTestKit(t, store)
+				tk1.MustExec("use test")
+				tk1.MustExec(fmt.Sprintf("set @@foreign_key_checks=%d", fkChecks))
+				*err = tk1.ExecToErr(sql)
+			}()
+		}
+		exec(first, &err1)
+		<-submitted
+		exec(second, &err2)
+		require.Eventually(t, func() bool {
+			jobs, err := ddl.GetAllDDLJobs(context.Background(), tk.Session())
+			require.NoError(t, err)
+			return len(jobs) == 2
+		}, 10*time.Second, 50*time.Millisecond)
+		close(start)
+		wg.Wait()
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeLoadAndDeliverJobs")
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterGetJobFromLimitCh")
+		return err1, err2
+	}
+	parentCollation := "select collation_name from information_schema.columns where table_schema='test' and table_name='parent' and column_name='k'"
+
+	// The conversion was planned without the foreign key, so it is checked again when it runs.
+	addErr, convertErr := run(1, addFK, convert)
+	require.NoError(t, addErr)
+	require.ErrorContains(t, convertErr, "Referencing column 'k' and referenced column 'k' in foreign key constraint 'fk' are incompatible")
+	tk.MustQuery(parentCollation).Check(testkit.Rows("utf8_bin"))
+	tk.MustExec("admin check table parent")
+
+	// ADD FOREIGN KEY already checks the current columns when it runs.
+	convertErr, addErr = run(1, convert, addFK)
+	require.NoError(t, convertErr)
+	require.ErrorContains(t, addErr, "are incompatible")
+
+	// foreign_key_checks = 0 allows the mismatch, like a foreign key that existed before.
+	addErr, convertErr = run(0, addFK, convert)
+	require.NoError(t, addErr)
+	require.NoError(t, convertErr)
+	tk.MustQuery(parentCollation).Check(testkit.Rows("utf8mb4_0900_ai_ci"))
 }

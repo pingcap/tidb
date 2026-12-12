@@ -127,6 +127,26 @@ func discardRevertibleSubJobFailure(
 	return 0, err
 }
 
+// recheckConvertCharsetWithForeignKeys repeats the foreign key check of CONVERT TO when the job
+// starts. Another session can add a foreign key that references the table after the statement is
+// planned, which does not change the revision of this table. It cannot do so while the job runs,
+// because both jobs involve this table.
+func recheckConvertCharsetWithForeignKeys(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo) error {
+	for i, sub := range job.MultiSchemaInfo.SubJobs {
+		if sub.Type != model.ActionModifyTableCharsetAndCollate {
+			continue
+		}
+		proxyJob := sub.ToProxyJob(job, i)
+		args, err := model.GetModifyTableCharsetAndCollateArgs(&proxyJob)
+		if err != nil {
+			return err
+		}
+		return checkConvertCharsetWithForeignKeys(jobCtx.infoCache.GetLatest(), job.SchemaName, tblInfo,
+			args.ToCharset, args.ToCollate, job.MultiSchemaInfo.CollationFKCheck, false)
+	}
+	return nil
+}
+
 func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	jobCtx.inInnerRunOneJobStep = true
 	jobCtx.deferStorageClassTransitionStaging = false
@@ -147,6 +167,10 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 		if tbl.ID != info.CollationSourceID || tbl.Revision != info.CollationSourceRevision {
 			job.State = model.JobStateCancelled
 			return 0, dbterror.ErrRunMultiSchemaChanges.GenWithStack("Table definition changed before collation conversion; retry the ALTER TABLE")
+		}
+		if err = recheckConvertCharsetWithForeignKeys(jobCtx, job, tbl); err != nil {
+			job.State = model.JobStateCancelled
+			return 0, errors.Trace(err)
 		}
 		info.CollationSourceID = 0
 		info.CollationSourceRevision = 0
