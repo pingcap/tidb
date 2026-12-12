@@ -57,6 +57,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/logutil/consistency"
@@ -905,7 +906,7 @@ func (e *IndexLookUpExecutor) startIndexWorker(ctx context.Context, initBatchSiz
 	e.idxWorkerWg.Add(1)
 	e.pool.submit(func() {
 		defer trace.StartRegion(ctx, "IndexLookUpIndexTask").End()
-		growWorkerStack16K()
+		hack.GrowStack16K()
 		defer func() {
 			close(e.resultCh)
 			e.idxWorkerWg.Done()
@@ -1794,7 +1795,7 @@ func (w *indexWorker) buildAndDispatchLookupTasks(ctx context.Context, curResult
 				case <-e.finished:
 					return
 				default:
-					growWorkerStack16K()
+					hack.GrowStack16K()
 					execTableTask(e, tableLookUpTask)
 				}
 			})

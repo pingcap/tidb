@@ -79,6 +79,7 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/util"
+	"github.com/pingcap/tidb/pkg/util/coldpath"
 	"github.com/pingcap/tidb/pkg/util/fastrand"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/kvcache"
@@ -822,16 +823,20 @@ func (s *Server) onConn(conn *clientConn) {
 	// init the connInfo
 	_, _, err := conn.PeerHost("", false)
 	if err != nil {
-		logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-			Error("get peer host failed", zap.Error(err))
+		coldpath.Run(func() {
+			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
+				Error("get peer host failed", zap.Error(err))
+		})
 		terror.Log(conn.Close())
 		return
 	}
 
 	extensions, err := extension.GetExtensions()
 	if err != nil {
-		logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-			Error("error in get extensions", zap.Error(err))
+		coldpath.Run(func() {
+			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
+				Error("error in get extensions", zap.Error(err))
+		})
 		terror.Log(conn.Close())
 		return
 	}
@@ -847,37 +852,7 @@ func (s *Server) onConn(conn *clientConn) {
 	ctx := logutil.WithConnID(context.Background(), conn.connectionID)
 
 	if err := conn.handshake(ctx); err != nil {
-		conn.onExtensionConnEvent(extension.ConnHandshakeRejected, err)
-		if plugin.IsEnable(plugin.Audit) && conn.getCtx() != nil {
-			conn.getCtx().GetSessionVars().ConnectionInfo = conn.connectInfo()
-			err = plugin.ForeachPlugin(plugin.Audit, func(p *plugin.Plugin) error {
-				authPlugin := plugin.DeclareAuditManifest(p.Manifest)
-				if authPlugin.OnConnectionEvent != nil {
-					pluginCtx := context.WithValue(context.Background(), plugin.RejectReasonCtxValue{}, err.Error())
-					return authPlugin.OnConnectionEvent(pluginCtx, plugin.Reject, conn.ctx.GetSessionVars().ConnectionInfo)
-				}
-				return nil
-			})
-			terror.Log(err)
-		}
-		switch errors.Cause(err) {
-		case io.EOF:
-			// `EOF` means the connection is closed normally, we do not treat it as a noticeable error and log it in 'DEBUG' level.
-			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-				Debug("EOF", zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
-		case servererr.ErrConCount:
-			if err := conn.writeError(ctx, err); err != nil {
-				logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-					Warn("error in writing errConCount", zap.Error(err),
-						zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
-			}
-		default:
-			metrics.HandShakeErrorCounter.Inc()
-			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-				Warn("Server.onConn handshake", zap.Error(err),
-					zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
-		}
-		terror.Log(conn.Close())
+		conn.handleHandshakeError(ctx, err)
 		return
 	}
 
@@ -890,9 +865,11 @@ func (s *Server) onConn(conn *clientConn) {
 
 	releaseUserConnection, err := conn.increaseUserConnectionsCount()
 	if err != nil {
-		logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
-			Warn("failed to increase the count of connections", zap.Error(err),
-				zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
+		coldpath.Run(func() {
+			logutil.BgLogger().With(zap.Uint64("conn", conn.connectionID)).
+				Warn("failed to increase the count of connections", zap.Error(err),
+					zap.String("remote addr", conn.bufReadConn.RemoteAddr().String()))
+		})
 		return
 	}
 	defer releaseUserConnection()
@@ -927,7 +904,9 @@ func (s *Server) onConn(conn *clientConn) {
 			sessionVars.ConnectionInfo.Duration = float64(time.Since(connectedTime)) / float64(time.Millisecond)
 			err := authPlugin.OnConnectionEvent(context.Background(), plugin.Disconnect, sessionVars.ConnectionInfo)
 			if err != nil {
-				logutil.BgLogger().Warn("do connection event failed", zap.String("plugin", authPlugin.Name), zap.Error(err))
+				coldpath.Run(func() {
+					logutil.BgLogger().Warn("do connection event failed", zap.String("plugin", authPlugin.Name), zap.Error(err))
+				})
 			}
 		}
 		return nil
@@ -935,6 +914,44 @@ func (s *Server) onConn(conn *clientConn) {
 	if err != nil {
 		return
 	}
+}
+
+// Keep cold handshake rejection, audit reporting, and error logging out of
+// Server.onConn's stack frame.
+//
+//go:noinline
+func (cc *clientConn) handleHandshakeError(ctx context.Context, err error) {
+	cc.onExtensionConnEvent(extension.ConnHandshakeRejected, err)
+	if plugin.IsEnable(plugin.Audit) && cc.getCtx() != nil {
+		cc.getCtx().GetSessionVars().ConnectionInfo = cc.connectInfo()
+		err = plugin.ForeachPlugin(plugin.Audit, func(p *plugin.Plugin) error {
+			authPlugin := plugin.DeclareAuditManifest(p.Manifest)
+			if authPlugin.OnConnectionEvent != nil {
+				pluginCtx := context.WithValue(context.Background(), plugin.RejectReasonCtxValue{}, err.Error())
+				return authPlugin.OnConnectionEvent(pluginCtx, plugin.Reject, cc.ctx.GetSessionVars().ConnectionInfo)
+			}
+			return nil
+		})
+		terror.Log(err)
+	}
+	switch errors.Cause(err) {
+	case io.EOF:
+		// `EOF` means the connection is closed normally, we do not treat it as a noticeable error and log it in 'DEBUG' level.
+		logutil.BgLogger().With(zap.Uint64("conn", cc.connectionID)).
+			Debug("EOF", zap.String("remote addr", cc.bufReadConn.RemoteAddr().String()))
+	case servererr.ErrConCount:
+		if err := cc.writeError(ctx, err); err != nil {
+			logutil.BgLogger().With(zap.Uint64("conn", cc.connectionID)).
+				Warn("error in writing errConCount", zap.Error(err),
+					zap.String("remote addr", cc.bufReadConn.RemoteAddr().String()))
+		}
+	default:
+		metrics.HandShakeErrorCounter.Inc()
+		logutil.BgLogger().With(zap.Uint64("conn", cc.connectionID)).
+			Warn("Server.onConn handshake", zap.Error(err),
+				zap.String("remote addr", cc.bufReadConn.RemoteAddr().String()))
+	}
+	terror.Log(cc.Close())
 }
 
 func (cc *clientConn) logConnectionEvent(ctx context.Context, event string) {
