@@ -83,6 +83,199 @@ func TestMaskingPolicyCaseExpression(t *testing.T) {
 		Check(testkit.Rows("1"))
 }
 
+func TestMaskingPolicyUnsupportedExpressions(t *testing.T) {
+	operations := []struct {
+		name           string
+		existingPolicy bool
+		sql            string
+	}{
+		{name: "create", sql: "create masking policy p_masking on t_masking(c) as %s"},
+		{name: "create_disabled", sql: "create masking policy p_masking on t_masking(c) as %s disable"},
+		{name: "replace", existingPolicy: true, sql: "create or replace masking policy p_masking on t_masking(c) as %s"},
+		{name: "modify", existingPolicy: true, sql: "alter table t_masking modify masking policy p_masking set expression=%s"},
+	}
+	for _, operation := range operations {
+		t.Run("implicit_commit/"+operation.name, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t_masking(c bigint, b bigint default 10)")
+			if operation.existingPolicy {
+				tk.MustExec("create masking policy p_masking on t_masking(c) as c")
+			}
+			tk.MustExec("begin")
+			tk.MustExec("insert into t_masking(c) values (7)")
+			tk.MustGetErrCode(fmt.Sprintf(operation.sql, "default(b)"), errno.ErrUnsupportedDDLOperation)
+			tk.MustExec("rollback")
+			observer := testkit.NewTestKit(t, store)
+			observer.MustQuery("select count(*) from test.t_masking").Check(testkit.Rows("1"))
+		})
+	}
+
+	for _, tc := range []struct {
+		name, sql string
+		action    model.ActionType
+	}{
+		{"create", "create masking policy p on t(c) as c", model.ActionCreateMaskingPolicy},
+		{"modify", "alter table t modify masking policy p set expression=c+1", model.ActionAlterMaskingPolicy},
+	} {
+		t.Run("owner_validation/"+tc.name, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t(c bigint default 10)")
+			if tc.action == model.ActionAlterMaskingPolicy {
+				tk.MustExec("create masking policy p on t(c) as c")
+			}
+			const policy = "select policy_id, column_id, expression, status, updated_at from mysql.tidb_masking_policy where policy_name='p'"
+			before := tk.MustQuery(policy).Rows()
+			var injected atomic.Bool
+			// Simulate a persisted job from an older submitter that accepted DEFAULT().
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type != tc.action {
+					return
+				}
+				args, err := model.GetMaskingPolicyArgs(job)
+				if err != nil || args.Policy == nil {
+					return
+				}
+				args.Policy.Expression = "DEFAULT(c)"
+				job.FillArgs(args)
+				_, err = job.Encode(true)
+				injected.Store(err == nil)
+			})
+			tk.MustGetErrCode(tc.sql, errno.ErrUnsupportedDDLOperation)
+			require.True(t, injected.Load())
+			tk.MustQuery(policy).Check(before)
+		})
+	}
+
+	for _, expr := range []string{
+		"default(c)",
+		"DEFAULT(test.t_masking.c)",
+		"concat(default(t_masking.c), c)",
+		"case when 1 then c else default(c) end",
+		"nextval(s_unsupported)",
+		"NeXtVaL(test.s_unsupported)",
+		"next value for s_unsupported",
+		"ifnull(c, nextval(s_unsupported))",
+		"if(1, c, nextval(s_unsupported))",
+		"setval(s_unsupported, 50)",
+		"LaStVaL(s_unsupported)",
+		"nextval(s_missing)",
+		"`lastval`('s_unsupported')",
+	} {
+		for _, operation := range operations {
+			t.Run(expr+"/"+operation.name, func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("create sequence s_unsupported start with 11 nocache")
+				tk.MustExec("create table t_masking(c bigint not null default 10)")
+				tk.MustExec("insert into t_masking values (7)")
+				result := "7"
+				if operation.existingPolicy {
+					tk.MustExec("create masking policy p_masking on t_masking(c) as c * 0")
+					result = "0"
+				}
+				query := "select column_id, column_name, expression, status from mysql.tidb_masking_policy where policy_name='p_masking'"
+				before := tk.MustQuery(query).Rows()
+				sql := fmt.Sprintf(operation.sql, expr)
+				tk.MustGetErrCode(sql, errno.ErrUnsupportedDDLOperation)
+				tk.MustQuery(query).Check(before)
+				tk.MustQuery("select c from t_masking").Check(testkit.Rows(result))
+				tk.MustQuery("select nextval(s_unsupported)").Check(testkit.Rows("11"))
+			})
+		}
+	}
+
+	for _, exhausted := range []bool{false, true} {
+		for _, operation := range operations {
+			t.Run(fmt.Sprintf("sequence_default/exhausted=%t/%s", exhausted, operation.name), func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				tk.MustExec("create sequence s_default start with 11 maxvalue 20 nocache")
+				tk.MustExec("create table t_masking(c bigint default next value for s_default)")
+				tk.MustExec("insert into t_masking values (7)")
+				result := "7"
+				if operation.existingPolicy {
+					tk.MustExec("create masking policy p_masking on t_masking(c) as c * 0 restrict on (ctas)")
+					result = "0"
+				}
+				if exhausted {
+					tk.MustQuery("select setval(s_default, 20)").Check(testkit.Rows("20"))
+				}
+				query := "select policy_id, db_name, table_name, table_id, column_name, column_id, expression, status, masking_type, restrict_on, created_at, updated_at, created_by from mysql.tidb_masking_policy where policy_name='p_masking'"
+				before := tk.MustQuery(query).Rows()
+				for _, expr := range []string{"default(c)", "nextval(s_default)"} {
+					sql := fmt.Sprintf(operation.sql, expr)
+					tk.MustGetErrCode(sql, errno.ErrUnsupportedDDLOperation)
+					tk.MustQuery(query).Check(before)
+					tk.MustQuery("select c from t_masking").Check(testkit.Rows(result))
+				}
+				tk.MustQuery("select lastval(s_default)").Check(testkit.Rows("<nil>"))
+				if exhausted {
+					require.EqualError(t, tk.QueryToErr("select nextval(s_default)"), "[table:4135]Sequence 'test.s_default' has run out")
+				} else {
+					tk.MustQuery("select nextval(s_default)").Check(testkit.Rows("11"))
+				}
+			})
+		}
+	}
+
+	t.Run("supported_defaults_and_literals", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create sequence s_default start with 11 nocache")
+		tk.MustExec("create table t_default(c bigint default next value for s_default)")
+		tk.MustExec("create masking policy p_default on t_default(c) as c * 0")
+		tk.MustExec("insert into t_default values (default)")
+		tk.MustQuery("select c from t_default").Check(testkit.Rows("0"))
+		tk.MustExec("alter table t_default disable masking policy p_default")
+		tk.MustQuery("select c from t_default").Check(testkit.Rows("11"))
+		tk.MustQuery("select nextval(s_default)").Check(testkit.Rows("12"))
+		tk.MustQuery("select `lastval`('s_default')").Check(testkit.Rows("12"))
+		tk.MustGetErrCode("select nextval(s_missing)", errno.ErrNoSuchTable)
+		tk.MustExec("create table t_literal(c bigint default 10)")
+		tk.MustExec("insert into t_literal values (default)")
+		tk.MustQuery("select c, default(c) from t_literal").Check(testkit.Rows("10 10"))
+		tk.MustExec("create masking policy p_literal on t_literal(c) as concat('DEFAULT(c) NEXTVAL(s_default)', c)")
+		tk.MustQuery("select c from t_literal").Check(testkit.Rows("DEFAULT(c) NEXTVAL(s_default)10"))
+	})
+
+	t.Run("expression_default", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_expr(c varchar(36) default (uuid()))")
+		tk.MustExec("insert into t_expr values (default)")
+		tk.MustQuery("select length(c), length(default(c)) from t_expr").Check(testkit.Rows("36 36"))
+		tk.MustGetErrCode("create masking policy p_expr on t_expr(c) as default(c)", errno.ErrUnsupportedDDLOperation)
+		tk.MustExec("create masking policy p_expr on t_expr(c) as mask_full(c)")
+		tk.MustQuery("select c from t_expr").Check(testkit.Rows(strings.Repeat("X", 36)))
+	})
+
+	const legacySequenceExpr = "NEXTVAL(test.s_enable)"
+	t.Run("enable_legacy/"+legacySequenceExpr, func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create sequence s_enable start with 11 nocache")
+		tk.MustExec("create table t_enable(c bigint)")
+		tk.MustExec("create masking policy p_enable on t_enable(c) as c disable")
+		// Simulate a disabled policy persisted by an older binary and refresh the policy snapshot.
+		tk.MustExec("update mysql.tidb_masking_policy set expression=? where policy_name='p_enable'", legacySequenceExpr)
+		tk.MustExec("alter table t_enable disable masking policy p_enable")
+
+		tk.MustExec("alter table t_enable enable masking policy p_enable")
+		tk.MustQuery("select expression, status from mysql.tidb_masking_policy where policy_name='p_enable'").
+			Check(testkit.Rows(legacySequenceExpr + " ENABLED"))
+		tk.MustQuery("select nextval(s_enable)").Check(testkit.Rows("11"))
+	})
+}
+
 func TestMaskingPolicyCreateWithRestrictOn(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -236,6 +429,44 @@ func TestMaskingPolicyRenameColumnUpdatesPolicy(t *testing.T) {
 	tk.MustQuery("select column_name, expression from mysql.tidb_masking_policy where policy_name = 'p_rename_col'").
 		Check(testkit.Rows("c_new MASK_FULL(`c_new`)"))
 	tk.MustQuery("select c_new from t_rename_col").Check(testkit.Rows("XXXXX"))
+
+	for _, alter := range []string{
+		"rename column c to c_new",
+		"change column c c_new varchar(20) not null default 'redacted'",
+	} {
+		for _, tc := range []struct {
+			name, expr, rewritten, result string
+		}{
+			{"column", "c", "`c_new`", "secret"},
+			{"nested_column", "concat(c, '-', c)", "CONCAT(`c_new`, _UTF8MB4'-', `c_new`)", "secret-secret"},
+		} {
+			for _, status := range []string{"enable", "disable"} {
+				t.Run(alter+"/"+tc.name+"/"+status, func(t *testing.T) {
+					store := testkit.CreateMockStore(t)
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("create table t(c varchar(20) not null default 'redacted')")
+					tk.MustExec("insert into t values ('secret')")
+					tk.MustExec("create masking policy p on t(c) as " + tc.expr + " " + status)
+					result, savedStatus := tc.result, "ENABLED"
+					if status == "disable" {
+						result, savedStatus = "secret", "DISABLED"
+					}
+					tk.MustQuery("select c from t").Check(testkit.Rows(result))
+
+					tk.MustExec("alter table t " + alter)
+					tk.MustQuery("select column_name, expression, status from mysql.tidb_masking_policy where policy_name = 'p'").
+						Check(testkit.Rows("c_new " + tc.rewritten + " " + savedStatus))
+					tk.MustQuery("select c_new from t").Check(testkit.Rows(result))
+					tk.MustQuery("select * from t").Check(testkit.Rows(result))
+					if status == "disable" {
+						tk.MustExec("alter table t enable masking policy p")
+						tk.MustQuery("select c_new from t").Check(testkit.Rows(tc.result))
+					}
+				})
+			}
+		}
+	}
 }
 
 func TestMaskingPolicyModifyColumnGuard(t *testing.T) {
@@ -944,20 +1175,125 @@ func TestMaskingPolicyRejectFoldedDependencies(t *testing.T) {
 	}
 	tk.MustExec("create masking policy p on t_dependencies(a) as mask_full(a)")
 	tk.MustGetErrCode("alter table t_dependencies modify masking policy p set expression=if(1,a,b)", errno.ErrMaskingPolicyExprInvalidColumn)
+
+	type invalidExpression struct {
+		expr string
+		code int
+	}
+	for _, tc := range []struct {
+		name, columns, values, validExpr, original, masked string
+		invalid                                            []invalidExpression
+	}{
+		{
+			name: "not_null",
+			columns: "a varchar(20) not null default '', " +
+				"b varchar(20) not null default ''",
+			values:    "'secret', 'backup'",
+			validExpr: "mask_full(a)", original: "secret", masked: "XXXXXX",
+			invalid: []invalidExpression{
+				{"mask_full(ifnull(a,b))", errno.ErrMaskingPolicyExprInvalidColumn},
+				{"mask_full(ifnull(t_dependencies.a,t_dependencies.b))", errno.ErrMaskingPolicyExprInvalidColumn},
+				{"mask_full(ifnull(test.t_dependencies.a,test.t_dependencies.b))", errno.ErrMaskingPolicyExprInvalidColumn},
+				{"if(1,a,b)", errno.ErrMaskingPolicyExprInvalidColumn},
+				{"case when 1 then a else b end", errno.ErrMaskingPolicyExprInvalidColumn},
+				{"default(b)", errno.ErrUnsupportedDDLOperation},
+				{"concat(a, default(t_dependencies.b))", errno.ErrUnsupportedDDLOperation},
+				{"if(1,a,default(b))", errno.ErrUnsupportedDDLOperation},
+			},
+		},
+		{
+			name: "unsigned",
+			columns: "a bigint unsigned not null default 0, " +
+				"b bigint unsigned not null default 0",
+			values:    "7, 9",
+			validExpr: "a", original: "7", masked: "7",
+			invalid: []invalidExpression{
+				{"b >= 0", errno.ErrMaskingPolicyExprInvalidColumn},
+				{"b >= default(a)", errno.ErrUnsupportedDDLOperation},
+				{"test.t_dependencies.b >= 0", errno.ErrMaskingPolicyExprInvalidColumn},
+			},
+		},
+	} {
+		for _, invalid := range tc.invalid {
+			expr := invalid.expr
+			for _, operation := range []string{"create", "replace", "modify"} {
+				t.Run(tc.name+"/"+expr+"/"+operation, func(t *testing.T) {
+					store := testkit.CreateMockStore(t)
+					tk := testkit.NewTestKit(t, store)
+					tk.MustExec("use test")
+					tk.MustExec("create table t_dependencies(" + tc.columns + ")")
+					tk.MustExec("insert into t_dependencies values (" + tc.values + ")")
+					result := tc.original
+					if operation != "create" {
+						tk.MustExec("create masking policy p on t_dependencies(a) as " + tc.validExpr)
+						result = tc.masked
+					}
+					query := "select column_id, column_name, expression, status from mysql.tidb_masking_policy where policy_name='p'"
+					before := tk.MustQuery(query).Rows()
+					stmt := "create masking policy p on t_dependencies(a) as " + expr
+					switch operation {
+					case "replace":
+						stmt = "create or replace masking policy p on t_dependencies(a) as " + expr
+					case "modify":
+						stmt = "alter table t_dependencies modify masking policy p set expression=" + expr
+					}
+					tk.MustGetErrCode(stmt, invalid.code)
+					tk.MustQuery(query).Check(before)
+					// A schema change must not expose a saved dependency on b.
+					tk.MustExec("alter table t_dependencies drop column b")
+					tk.MustQuery("select a from t_dependencies").Check(testkit.Rows(result))
+				})
+			}
+		}
+	}
+
+	t.Run("valid_target_references", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t_valid(a varchar(20) not null default 'redacted', b varchar(20) not null default 'redacted')")
+		tk.MustExec("insert into t_valid values ('secret', 'hidden')")
+		for _, tc := range []struct{ expr, result string }{
+			{"mask_full(a)", "XXXXXX"},
+			{"mask_full(ifnull(a,a))", "XXXXXX"},
+			{"mask_full(test.t_valid.a)", "XXXXXX"},
+			{"if(1,a,a)", "secret"},
+		} {
+			tk.MustExec("create or replace masking policy p_valid on t_valid(a) as " + tc.expr)
+			tk.MustQuery("select a from t_valid").Check(testkit.Rows(tc.result))
+			tk.MustExec("alter table t_valid modify masking policy p_valid set expression=" + tc.expr)
+			tk.MustQuery("select a from t_valid").Check(testkit.Rows(tc.result))
+		}
+		for _, expr := range []string{"default(a)", "concat(default(t_valid.A), '-', a)", "default(t_valid.missing)"} {
+			tk.MustGetErrCode("create or replace masking policy p_valid on t_valid(a) as "+expr, errno.ErrUnsupportedDDLOperation)
+			tk.MustGetErrCode("alter table t_valid modify masking policy p_valid set expression="+expr, errno.ErrUnsupportedDDLOperation)
+		}
+		tk.MustGetErrCode("create masking policy p_unknown on t_valid(a) as missing", errno.ErrBadField)
+	})
 }
 
 func TestMaskingPolicyMultiRenameRollbackIsAtomic(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("use test")
-	tk.MustExec("create table t_multi_atomic(a varchar(20), b varchar(20))")
-	tk.MustExec("insert into t_multi_atomic values ('secret', 'hidden')")
-	tk.MustExec("create masking policy p1 on t_multi_atomic(a) as mask_full(a)")
-	tk.MustExec("create masking policy p2 on t_multi_atomic(b) as mask_full(b)")
-	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMaskingPolicyUpdateError", "1*off->1*return(true)->off")
-	require.Error(t, tk.ExecToErr("alter table t_multi_atomic change a aa varchar(20), change b bb varchar(20)"))
-	tk.MustQuery("select column_name,expression from mysql.tidb_masking_policy where table_name='t_multi_atomic' order by policy_name").Check(testkit.Rows("a MASK_FULL(`a`)", "b MASK_FULL(`b`)"))
-	tk.MustQuery("select a,b from t_multi_atomic").Check(testkit.Rows("XXXXXX XXXXXX"))
+	for _, tc := range []struct {
+		name, expr, rewrittenA, rewrittenB, result string
+	}{
+		{"column", "mask_full(%[1]s)", "MASK_FULL(`a`)", "MASK_FULL(`b`)", "XXXXXX XXXXXX"},
+		{"nested_column", "concat(%[1]s, '-', %[1]s)", "CONCAT(`a`, _UTF8MB4'-', `a`)", "CONCAT(`b`, _UTF8MB4'-', `b`)", "secret-secret hidden-hidden"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := testkit.CreateMockStore(t)
+			tk := testkit.NewTestKit(t, store)
+			tk.MustExec("use test")
+			tk.MustExec("create table t_multi_atomic(a varchar(20) default 'redacted', b varchar(20) default 'redacted')")
+			tk.MustExec("insert into t_multi_atomic values ('secret', 'hidden')")
+			tk.MustExec("create masking policy p1 on t_multi_atomic(a) as " + fmt.Sprintf(tc.expr, "a"))
+			tk.MustExec("create masking policy p2 on t_multi_atomic(b) as " + fmt.Sprintf(tc.expr, "b"))
+			testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockMaskingPolicyUpdateError", "1*off->1*return(true)->off")
+			require.Error(t, tk.ExecToErr("alter table t_multi_atomic change a aa varchar(20) default 'redacted', change b bb varchar(20) default 'redacted'"))
+			tk.MustQuery("select column_name,expression from mysql.tidb_masking_policy where table_name='t_multi_atomic' order by policy_name").
+				Check(testkit.Rows("a "+tc.rewrittenA, "b "+tc.rewrittenB))
+			tk.MustQuery("select a,b from t_multi_atomic").Check(testkit.Rows(tc.result))
+		})
+	}
 }
 
 func TestMaskingPolicyConcurrentAlterAttributes(t *testing.T) {

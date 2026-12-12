@@ -1346,6 +1346,7 @@ func (b *Builder) createSchemaTablesForDB(di *model.DBInfo, tableFromMeta tableF
 	}
 	// Add the rest name to ID mappings.
 	if b.enableV2 {
+		b.infoData.writeMu.Lock()
 		for name, id := range di.TableName2ID {
 			item := tableItem{
 				dbName:        di.Name,
@@ -1357,6 +1358,7 @@ func (b *Builder) createSchemaTablesForDB(di *model.DBInfo, tableFromMeta tableF
 			btreeSet(&b.infoData.byID, &item)
 			btreeSet(&b.infoData.byName, &item)
 		}
+		b.infoData.writeMu.Unlock()
 	}
 	b.addDB(schemaVersion, di, schTbls)
 

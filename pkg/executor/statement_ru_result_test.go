@@ -191,7 +191,7 @@ func TestStatementRUResultFinalizationAndPublication(t *testing.T) {
 	require.Equal(t, int64(1), calibrationCount.Load())
 	require.Equal(t, statementRUCalibrationIncomplete, snapshot.State)
 	require.Equal(t, ruv2.StmtUnits{
-		OperatorNum:          2,
+		OperatorNum:          1,
 		ScanBytes:            10,
 		NetBytes:             20,
 		FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
@@ -239,7 +239,7 @@ func TestStatementRUResultProjectionCompleteness(t *testing.T) {
 		totalBefore := testutil.ToFloat64(metrics.RUV2Total)
 		fixture.stmt.RecordStatementRUFinalOutcome(true)
 		fixture.stmt.finishStatementRUForTest(nil)
-		require.InDelta(t, float64(37), testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
+		require.InDelta(t, float64(36), testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
 		require.Equal(t, statementRUCalibrationIncomplete, snapshot.State)
 		require.Zero(t, snapshot.Units.ScanBytes)
 		require.Equal(t, float64(20), snapshot.Units.NetBytes)
@@ -255,7 +255,7 @@ func TestStatementRUResultProjectionCompleteness(t *testing.T) {
 		totalBefore := testutil.ToFloat64(metrics.RUV2Total)
 		fixture.stmt.RecordStatementRUFinalOutcome(true)
 		fixture.stmt.finishStatementRUForTest(nil)
-		require.InDelta(t, float64(27), testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
+		require.InDelta(t, float64(26), testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
 		require.Equal(t, statementRUCalibrationIncomplete, snapshot.State)
 		require.Equal(t, float64(10), snapshot.Units.ScanBytes)
 		require.Zero(t, snapshot.Units.NetBytes)
@@ -271,7 +271,7 @@ func TestStatementRUResultProjectionCompleteness(t *testing.T) {
 		totalBefore := testutil.ToFloat64(metrics.RUV2Total)
 		fixture.stmt.RecordStatementRUFinalOutcome(true)
 		fixture.stmt.finishStatementRUForTest(nil)
-		require.InDelta(t, float64(37), testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
+		require.InDelta(t, float64(36), testutil.ToFloat64(metrics.RUV2Total)-totalBefore, 1e-9)
 		require.Equal(t, statementRUCalibrationIncomplete, snapshot.State)
 		require.Zero(t, snapshot.Units.CPUWork)
 		require.Zero(t, snapshot.Units.ScanBytes)
@@ -447,6 +447,7 @@ func TestStatementRUResultValueContracts(t *testing.T) {
 				JoinOutputRows:       8,
 			},
 		}
+		calculator.recordOperatorUnits(statementRUTiDB, calculator.units)
 		finalized, ok := calculator.finalize()
 		require.True(t, ok)
 		require.Equal(t, ruv2.StmtResult{TotalRU: 65}, finalized.result)

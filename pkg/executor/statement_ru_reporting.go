@@ -37,9 +37,6 @@ const (
 
 var statementRUEngineNames = [...]string{"tidb", "tikv", "tiflash"}
 
-// Temporary multiplier for TiFlash RU experiments.
-const statementRUTiFlashMultiplier = 10
-
 // Operator work follows its execution engine. A TiDB Reader additionally owns
 // remote scan evidence, which is attributed to the corresponding storage engine.
 type statementRUComputeUnits struct {
@@ -196,25 +193,26 @@ func (report *statementRUFullReport) addOperator(engine statementRUEngine, opera
 	}
 }
 
-func (calculator statementRUCalculator) engineResult(weights ruv2.StmtWeights) statementRUEngineResult {
+func (calculator statementRUCalculator) engineUnits() StatementUnits {
 	tidb, tikv, tiflash := calculator.compute[statementRUTiDB], calculator.compute[statementRUTiKV], calculator.compute[statementRUTiFlash]
 	units := calculator.units
-	return statementRUEngineResult{
-		TiDB: weights.CPUWork*tidb.cpuWork + weights.HashStateRow*tidb.hashStateRows +
-			weights.OperatorNum*tidb.operatorNum + weights.JoinOutputRow*(units.JoinOutputRows-tiflash.joinOutputRows) +
-			weights.FrontendCompileByte*units.FrontendCompileBytes + weights.WriteStatement*units.WriteStatement,
-		TiKV: weights.CPUWork*tikv.cpuWork + weights.HashStateRow*tikv.hashStateRows +
-			weights.OperatorNum*tikv.operatorNum + weights.ScanByte*(units.ScanBytes-tiflash.scanBytes) +
-			weights.NetByte*(units.NetBytes-tiflash.netBytes) + weights.WriteKey*units.WriteKeys + weights.WriteByte*units.WriteBytes,
-		TiFlash: calculator.tiFlashRU(weights),
+	return StatementUnits{
+		TiDB: ruv2.StmtUnits{
+			CPUWork: tidb.cpuWork, HashStateRows: tidb.hashStateRows, OperatorNum: tidb.operatorNum,
+			JoinOutputRows:       units.JoinOutputRows - tiflash.joinOutputRows,
+			FrontendCompileBytes: units.FrontendCompileBytes, WriteStatement: units.WriteStatement,
+		},
+		TiKV: ruv2.StmtUnits{
+			CPUWork: tikv.cpuWork, HashStateRows: tikv.hashStateRows, OperatorNum: tikv.operatorNum,
+			ScanBytes: units.ScanBytes - tiflash.scanBytes, NetBytes: units.NetBytes - tiflash.netBytes,
+			WriteKeys: units.WriteKeys, WriteBytes: units.WriteBytes,
+		},
+		TiFlash: ruv2.StmtUnits{
+			CPUWork: tiflash.cpuWork, HashStateRows: tiflash.hashStateRows, OperatorNum: tiflash.operatorNum,
+			JoinOutputRows: tiflash.joinOutputRows, ScanBytes: tiflash.scanBytes,
+			NetBytes: tiflash.netBytes, CrossAZNetBytes: tiflash.crossAZNetBytes,
+		},
 	}
-}
-
-func (calculator statementRUCalculator) tiFlashRU(weights ruv2.StmtWeights) float64 {
-	tiflash := calculator.compute[statementRUTiFlash]
-	return weights.CPUWork*tiflash.cpuWork + weights.HashStateRow*tiflash.hashStateRows +
-		weights.OperatorNum*tiflash.operatorNum + weights.JoinOutputRow*tiflash.joinOutputRows +
-		weights.ScanByte*tiflash.scanBytes + weights.NetByte*tiflash.netBytes + weights.CrossAZNetByte*tiflash.crossAZNetBytes
 }
 
 // freeze adds statement-level evidence to an independent copy of the operator report.
