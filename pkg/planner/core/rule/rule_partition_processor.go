@@ -887,6 +887,15 @@ func (s *PartitionProcessor) prune(ds *logicalop.DataSource) (base.LogicalPlan, 
 	// They must be kept in sync to ensure correctness after PR #61571.
 	ds.PushedDownConds = applyPredicateSimplification(ds.SCtx(), ds.PushedDownConds, false, nil)
 	ds.AllConds = applyPredicateSimplification(ds.SCtx(), ds.AllConds, false, nil)
+	// Partition selection precedes access-range construction, which also removes
+	// lossless casts. Keep both condition lists in sync when normalizing them.
+	exprCtx := ds.SCtx().GetExprCtx()
+	for i, cond := range ds.PushedDownConds {
+		ds.PushedDownConds[i] = expression.EliminateNoPrecisionLossCast(exprCtx, cond)
+	}
+	for i, cond := range ds.AllConds {
+		ds.AllConds[i] = expression.EliminateNoPrecisionLossCast(exprCtx, cond)
+	}
 	// Return table dual when filter is constant false or null.
 	dual := logicalop.Conds2TableDual(ds, ds.AllConds)
 	if dual != nil {
