@@ -529,6 +529,38 @@ func TestStmtSummarySensitiveQuery(t *testing.T) {
 			"create user {user_sensitive@% password = ***}",
 			"set password for user user_sensitive@%",
 		))
+
+	oldMode := tk.MustQuery("select @@global.tidb_redact_log").Rows()[0][0].(string)
+	t.Cleanup(func() { tk.MustExec("set global tidb_redact_log = " + oldMode) })
+	tk.MustExec("set global tidb_redact_log = ON")
+	tk.MustExec("set session tidb_redact_log = ON")
+	tk.MustExec("create user 'summary_observer'@'localhost'")
+	tk.MustExec("grant process on *.* to 'summary_observer'@'localhost'")
+	tk.MustExec("create database sensitive_prepared")
+	tk.MustExec("use sensitive_prepared")
+	tk.MustExec(`prepare stmt from "create user 'prepared_user'@'%' identified by 'create_secret'"`)
+	tk.MustExec("execute stmt")
+	tk.MustExec(`prepare stmt from "alter user 'prepared_user'@'%' identified by 'alter_secret'"`)
+	tk.MustExec("execute stmt")
+	tk.MustExec(`prepare stmt from "set password for 'prepared_user'@'%' = 'password_secret'"`)
+	tk.MustExec("execute stmt")
+
+	observer := newTestKit(t, store)
+	require.NoError(t, observer.Session().Auth(&auth.UserIdentity{
+		Username:     "summary_observer",
+		Hostname:     "localhost",
+		AuthUsername: "summary_observer",
+		AuthHostname: "localhost",
+	}, nil, nil, nil))
+	for _, table := range []string{"statements_summary", "statements_summary_history"} {
+		observer.MustQuery("select query_sample_text from information_schema." + table +
+			" where schema_name = 'sensitive_prepared' and prepared = 1 order by query_sample_text").
+			Check(testkit.Rows(
+				"alter user {prepared_user@% password = ***}",
+				"create user {prepared_user@% password = ***}",
+				"set password for user prepared_user@%",
+			))
+	}
 }
 
 func TestStmtSummarySampleRedaction(t *testing.T) {
