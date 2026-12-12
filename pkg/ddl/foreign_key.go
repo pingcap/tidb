@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 )
@@ -443,6 +444,17 @@ func sameCharsetAndCollation(col, relatedCol *model.ColumnInfo) bool {
 	return col.GetCharset() == relatedCol.GetCharset() && col.GetCollate() == relatedCol.GetCollate()
 }
 
+// collationKeepsEqualValues returns whether all values that are equal in collation from are also
+// equal in collation to. It can return false for collations that it does not know to be safe.
+func collationKeepsEqualValues(from, to string) bool {
+	if !collate.NewCollationEnabled() || collate.CompatibleCollate(from, to) {
+		return true
+	}
+	// Values that are equal in a binary collation are identical, except for the trailing spaces
+	// that a PAD SPACE collation ignores.
+	return collate.IsBinCollation(from) && (!collate.IsPadSpaceCollation(from) || collate.IsPadSpaceCollation(to))
+}
+
 func isSelfReferencingFK(dbName string, tbInfo *model.TableInfo, fkInfo *model.FKInfo) bool {
 	return fkInfo.RefSchema.L == dbName && fkInfo.RefTable.L == tbInfo.Name.L
 }
@@ -455,32 +467,37 @@ func isSelfReferencingFK(dbName string, tbInfo *model.TableInfo, fkInfo *model.F
 // It returns ErrFKIncompatibleColumns if the statement changes the charset or collation of one of
 // the two columns and they end up different. Like MySQL, existing foreign keys are checked only
 // when fkCheck is on, and added foreign keys are always checked, like ADD FOREIGN KEY.
+//
+// Unlike MySQL, it also rejects changing both columns of a self-referencing foreign key when fkCheck
+// is on and the new collation can separate values that were equal, because a row could silently lose
+// its parent. Checking the rows instead is not enough: until the new definitions are published, other
+// sessions can still insert rows that match only in the old collation.
 func checkFKCollationsAfterAlter(is infoschema.InfoSchema, dbName string, tbInfo *model.TableInfo, newCols map[string]*model.ColumnInfo, droppedFKs map[string]struct{}, addedFKs []*model.FKInfo, fkCheck bool) error {
 	if len(newCols) == 0 {
 		return nil
 	}
-	colAfterAlter := func(name ast.CIStr) (col *model.ColumnInfo, collationChanged bool) {
+	colAfterAlter := func(name ast.CIStr) (col *model.ColumnInfo, collationChanged, keepsEqualValues bool) {
 		origCol := model.FindColumnInfo(tbInfo.Columns, name.L)
 		if origCol == nil {
-			return nil, false
+			return nil, false, true
 		}
 		if newCol, ok := newCols[name.L]; ok {
-			return newCol, !sameCharsetAndCollation(newCol, origCol)
+			return newCol, !sameCharsetAndCollation(newCol, origCol), collationKeepsEqualValues(origCol.GetCollate(), newCol.GetCollate())
 		}
-		return origCol, false
+		return origCol, false, true
 	}
 	checkFK := func(fkInfo *model.FKInfo) error {
 		selfReferencing := isSelfReferencingFK(dbName, tbInfo, fkInfo)
 		var referTblInfo *model.TableInfo
 		for i := 0; i < len(fkInfo.Cols) && i < len(fkInfo.RefCols); i++ {
-			childCol, childChanged := colAfterAlter(fkInfo.Cols[i])
+			childCol, childChanged, childKeeps := colAfterAlter(fkInfo.Cols[i])
 			if childCol == nil {
 				continue
 			}
 			var referCol *model.ColumnInfo
-			referChanged := false
+			referChanged, referKeeps := false, true
 			if selfReferencing {
-				referCol, referChanged = colAfterAlter(fkInfo.RefCols[i])
+				referCol, referChanged, referKeeps = colAfterAlter(fkInfo.RefCols[i])
 			} else if childChanged {
 				// WARN: is maybe nil. The referenced table may not exist if the foreign key was
 				// created with foreign_key_checks off.
@@ -501,6 +518,12 @@ func checkFKCollationsAfterAlter(is infoschema.InfoSchema, dbName string, tbInfo
 			}
 			if !sameCharsetAndCollation(childCol, referCol) {
 				return dbterror.ErrFKIncompatibleColumns.GenWithStackByArgs(fkInfo.Cols[i], fkInfo.RefCols[i], fkInfo.Name)
+			}
+			if fkCheck && childChanged && referChanged && !(childKeeps && referKeeps) {
+				return dbterror.ErrUnsupportedModifyCollation.GenWithStack(
+					"Unsupported modifying collation of column '%s' to '%s' when self-referencing foreign key '%s' is defined on it, because existing rows may no longer match. "+
+						"Drop the foreign key, change the collation, and add the foreign key again in separate statements",
+					fkInfo.Cols[i], childCol.GetCollate(), fkInfo.Name)
 			}
 		}
 		return nil

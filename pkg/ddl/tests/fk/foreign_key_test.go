@@ -1988,12 +1988,12 @@ func TestModifySelfReferencingForeignKeyColumnCollation(t *testing.T) {
 		collation string
 	}{
 		// CONVERT TO that rebuilds the indexes.
-		{"alter table t convert to character set utf8mb4 collate utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci"},
+		{"alter table t convert to character set utf8mb4 collate utf8mb4_unicode_ci", "utf8mb4_unicode_ci"},
 		// CONVERT TO that only changes the metadata.
 		{"alter table t convert to character set utf8mb4 collate utf8mb4_bin", "utf8mb4_bin"},
 		{"alter table t convert to character set utf8mb4 collate utf8mb4_bin, add column x int", "utf8mb4_bin"},
 		// Both columns in one statement.
-		{"alter table t modify c varchar(20) character set utf8mb4 collate utf8mb4_0900_ai_ci, modify p varchar(20) character set utf8mb4 collate utf8mb4_0900_ai_ci", "utf8mb4_0900_ai_ci"},
+		{"alter table t modify c varchar(20) character set utf8mb4 collate utf8mb4_unicode_ci, modify p varchar(20) character set utf8mb4 collate utf8mb4_unicode_ci", "utf8mb4_unicode_ci"},
 		{"alter table t modify p varchar(20) collate utf8_general_ci, modify c varchar(20) collate utf8_general_ci", "utf8_general_ci"},
 	} {
 		reset()
@@ -2006,7 +2006,7 @@ func TestModifySelfReferencingForeignKeyColumnCollation(t *testing.T) {
 		tk.MustExec("admin check table t")
 	}
 	reset()
-	tk.MustExec("alter table t convert to character set utf8mb4 collate utf8mb4_0900_ai_ci")
+	tk.MustExec("alter table t convert to character set utf8mb4 collate utf8mb4_unicode_ci")
 	tk.MustExec("insert into t values (3, 'c', 'A')")
 
 	// Changing only one of the two columns, or both to different collations, leaves them
@@ -2252,4 +2252,72 @@ func TestDropForeignKeyIsAtomicWithCollationChange(t *testing.T) {
 		tk.MustExec("insert into child values (3, 'z')")
 		tk.MustExec("admin check table child")
 	}
+}
+
+func TestConvertSelfReferencingForeignKeyKeepsMatches(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("use test")
+
+	reset := func(collation string) {
+		tk.MustExec("set @@foreign_key_checks=1")
+		tk.MustExec("drop table if exists s")
+		tk.MustExec("create table s (id int primary key, p varchar(20), c varchar(20), unique key(p), constraint fk foreign key (c) references s(p)) charset utf8mb4 collate " + collation)
+		tk.MustExec("insert into s values (1, 'a', null)")
+	}
+	orphans := "select s.id from s left join s r on s.c = r.p where s.c is not null and r.id is null"
+
+	// Values that are equal before the change can differ after it, so a row could lose its parent.
+	for _, tc := range []struct {
+		from, to, child string
+	}{
+		{"utf8mb4_general_ci", "utf8mb4_bin", "A"},
+		{"utf8mb4_general_ci", "utf8mb4_unicode_ci", "A"},
+		// utf8mb4_bin ignores trailing spaces and utf8mb4_0900_ai_ci does not.
+		{"utf8mb4_bin", "utf8mb4_0900_ai_ci", "a "},
+	} {
+		for _, alter := range []string{
+			"alter table s convert to character set utf8mb4 collate " + tc.to,
+			"alter table s modify p varchar(20) collate " + tc.to + ", modify c varchar(20) collate " + tc.to,
+			// ADD FOREIGN KEY checks the rows before the columns change.
+			"alter table s drop foreign key fk, modify p varchar(20) collate " + tc.to + ", modify c varchar(20) collate " + tc.to + ", add constraint fk2 foreign key (c) references s(p)",
+		} {
+			reset(tc.from)
+			tk.MustExec("insert into s values (2, 'b', ?)", tc.child)
+			tk.MustContainErrMsg(alter, "Unsupported modifying collation of column 'c' to '"+tc.to+"' when self-referencing foreign key")
+			tk.MustQuery("select distinct collation_name from information_schema.columns where table_schema='test' and table_name='s' and collation_name is not null").Check(testkit.Rows(tc.from))
+			tk.MustQuery("select constraint_name from information_schema.referential_constraints where constraint_schema='test' and table_name='s'").Check(testkit.Rows("fk"))
+			tk.MustQuery(orphans).Check(testkit.Rows())
+		}
+	}
+
+	// A change that keeps equal values equal is allowed.
+	for _, tc := range []struct{ from, to string }{
+		{"utf8mb4_bin", "utf8mb4_general_ci"},
+		{"utf8mb4_bin", "utf8mb4_unicode_ci"},
+		{"utf8mb4_0900_bin", "utf8mb4_0900_ai_ci"},
+	} {
+		reset(tc.from)
+		child := "a "
+		if tc.from == "utf8mb4_0900_bin" {
+			child = "a"
+		}
+		tk.MustExec("insert into s values (2, 'b', ?)", child)
+		tk.MustExec("alter table s convert to character set utf8mb4 collate " + tc.to)
+		tk.MustQuery(orphans).Check(testkit.Rows())
+		tk.MustExec("admin check table s")
+	}
+
+	// The way to convert the table is to add the foreign key again, which checks the rows.
+	reset("utf8mb4_general_ci")
+	tk.MustExec("insert into s values (2, 'b', 'A')")
+	tk.MustExec("alter table s drop foreign key fk")
+	tk.MustExec("alter table s convert to character set utf8mb4 collate utf8mb4_bin")
+	tk.MustGetErrCode("alter table s add constraint fk foreign key (c) references s(p)", errno.ErrNoReferencedRow2)
+
+	// Like in MySQL, foreign_key_checks = 0 skips the check.
+	reset("utf8mb4_general_ci")
+	tk.MustExec("set @@foreign_key_checks=0")
+	tk.MustExec("alter table s convert to character set utf8mb4 collate utf8mb4_bin")
 }
