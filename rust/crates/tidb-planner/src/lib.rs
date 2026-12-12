@@ -132,6 +132,7 @@ pub mod plan_cacheable_checker;
 pub mod plan_builder;
 mod masking_policy_expr_cache;
 mod masking_policy_projection;
+mod masking_policy_restrict;
 pub mod plan_cache_lru;
 pub mod plan_cache;
 pub mod plan_cache_instance;

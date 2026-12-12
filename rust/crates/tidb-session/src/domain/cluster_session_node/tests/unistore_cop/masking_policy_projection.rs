@@ -534,3 +534,114 @@ fn masking_policy_stored_scalar_subquery_values() {
     run(&mut tk, "insert into t_copy values (1, (select c from t_stored where id = 1))");
     assert_eq!(text(&mut tk, "select c from t_copy"), ["XXXXXX"]);
 }
+
+fn login(stack: &UnistoreClusterStack, users: &ConfiguredUserStore, user: &str, connection_id: u64) -> Session {
+    let identity = users
+        .authenticate_native(
+            user,
+            "127.0.0.1",
+            &super::super::node_fixture::SALT,
+            &super::super::node_fixture::scramble(b"pw", &super::super::node_fixture::SALT),
+        )
+        .unwrap_or_else(|_| panic!("{user} logs in"));
+    let mut session = stack
+        .factory
+        .open_session(super::super::node_fixture::session_context_with_identity(connection_id, identity))
+        .unwrap();
+    rows(&mut session, "USE test");
+    session
+}
+
+const MASKED_COLUMN_DENIED: &str = "8278|";
+
+/// Go `TestMaskingPolicyRestrictOnSubquerySources`.
+#[test]
+fn masking_policy_restrict_on_subquery_sources() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = stack.factory.open_session(session_context(2131)).unwrap();
+    rows(&mut root, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut root, "USE test");
+    run(&mut root, "create table src_restrict(c varchar(20))");
+    run(&mut root, "create table src_none(c varchar(20))");
+    run(&mut root, "create table dst(c varchar(20))");
+    run(&mut root, "insert into src_restrict values ('secret')");
+    run(&mut root, "insert into src_none values ('secret')");
+    run(
+        &mut root,
+        "create masking policy p_restrict on src_restrict(c) as \
+         case when current_user() = 'root@%' then c else mask_full(c) end \
+         restrict on (insert_into_select, update_select, delete_select) enable",
+    );
+    run(
+        &mut root,
+        "create masking policy p_none on src_none(c) as \
+         case when current_user() = 'root@%' then c else mask_full(c) end enable",
+    );
+    run(&mut root, "create user if not exists 'u1'@'%' identified by 'pw'");
+    run(&mut root, "grant select, insert, update, delete on test.* to 'u1'@'%'");
+    let mut user = login(&stack, &users, "u1", 2132);
+    for sql in [
+        "insert into dst select c from src_restrict",
+        "update dst set c = (select c from src_restrict limit 1)",
+    ] {
+        let error = refused(&mut user, sql);
+        assert!(error.starts_with(MASKED_COLUMN_DENIED), "{sql}: {error}");
+    }
+    run(&mut user, "insert into dst values ('secret')");
+    let error = refused(&mut user, "delete from dst where c = (select c from src_restrict limit 1)");
+    assert!(error.starts_with(MASKED_COLUMN_DENIED), "{error}");
+    run(&mut user, "insert into dst select c from src_none");
+    assert_eq!(text(&mut user, "select c from dst order by c"), ["XXXXXX", "secret"]);
+    run(&mut root, "insert into dst select c from src_restrict");
+    run(&mut root, "update dst set c = (select c from src_restrict limit 1)");
+    run(&mut root, "delete from dst where c = (select c from src_restrict limit 1)");
+}
+
+/// Go `TestMaskingPolicyRestrictOnConstantDerivedOutput`.
+#[test]
+fn masking_policy_restrict_on_constant_derived_output() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table src_constant(c varchar(20))");
+    run(&mut tk, "create table dst_constant(c varchar(20))");
+    run(&mut tk, "insert into src_constant values ('secret')");
+    run(&mut tk, "create masking policy p on src_constant(c) as 'X' restrict on (insert_into_select)");
+    for source in [
+        "select c from src_constant",
+        "select concat(c, '!') as v from src_constant",
+        "select v from (select concat(c, '!') as v from src_constant) d",
+        "with x as (select concat(c, '!') as v from src_constant) select v from x",
+    ] {
+        let error = refused(&mut tk, &format!("insert into dst_constant {source}"));
+        assert!(error.starts_with(MASKED_COLUMN_DENIED), "{source}: {error}");
+    }
+    run(&mut tk, "insert into dst_constant select 'public' from src_constant");
+    run(&mut tk, "alter table src_constant modify masking policy p set restrict on none");
+    run(&mut tk, "insert into dst_constant select concat(c, '!') from src_constant");
+    assert_eq!(text(&mut tk, "select c from dst_constant order by c"), ["X!", "public"]);
+}
+
+/// Go `TestMaskingPolicyRestrictOnNoneToggle`.
+#[test]
+fn masking_policy_restrict_on_none_toggle() {
+    let (stack, users) = cop_backed_stack();
+    let mut root = stack.factory.open_session(session_context(2131)).unwrap();
+    rows(&mut root, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut root, "USE test");
+    run(&mut root, "create table src_toggle(c varchar(20))");
+    run(&mut root, "create table dst_toggle(c varchar(20))");
+    run(&mut root, "insert into src_toggle values ('secret')");
+    run(
+        &mut root,
+        "create masking policy p_toggle on src_toggle(c) as \
+         case when current_user() = 'root@%' then c else mask_full(c) end \
+         restrict on (insert_into_select) enable",
+    );
+    run(&mut root, "create user if not exists 'u_toggle'@'%' identified by 'pw'");
+    run(&mut root, "grant select, insert on test.* to 'u_toggle'@'%'");
+    let mut user = login(&stack, &users, "u_toggle", 2133);
+    let error = refused(&mut user, "insert into dst_toggle select c from src_toggle");
+    assert!(error.starts_with(MASKED_COLUMN_DENIED), "{error}");
+    run(&mut root, "alter table src_toggle modify masking policy p_toggle set restrict on none");
+    run(&mut user, "insert into dst_toggle select c from src_toggle");
+    assert_eq!(text(&mut user, "select c from dst_toggle"), ["XXXXXX"]);
+}

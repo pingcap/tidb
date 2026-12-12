@@ -40,6 +40,19 @@ pub struct SingleUpdateAssignment {
 }
 
 impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
+    /// The `ColumnInfo.ID` of a single-table UPDATE's target column at
+    /// `offset` in the table's stored row.
+    pub(crate) fn single_update_target_column_id(&self, update: &UpdateStmt, offset: usize) -> Option<i64> {
+        let UpdateKind::Single(table_ref) = &update.kind else {
+            return None;
+        };
+        let (database, written) = self.update_table_path(table_ref).ok()?;
+        let table = self.source.find_table(&database, &written)?;
+        let info = table.table_info.as_ref()?;
+        let info = info.read();
+        info.columns.iter_deref().nth(offset).map(|column| column.read().id)
+    }
+
     /// Resolves every assignment of a single-table UPDATE, in `SET` order.
     pub fn resolve_single_update_assignments(
         &self,

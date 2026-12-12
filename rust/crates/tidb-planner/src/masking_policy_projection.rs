@@ -1578,6 +1578,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         proj.base.base.set_schema(Some(Schema::new(columns)));
         proj.base.base.set_output_names(names);
         proj.base.set_children(vec![plan]);
+        self.masking_source_plans.insert(proj.base.base.id());
         Ok(LogicalPlan::Projection(proj))
     }
 }

@@ -62,7 +62,7 @@ M5. RESTRICT ON (INSERT ... SELECT, UPDATE/DELETE sources, assignments, ON
 - [ ] M2: preserveMaskingDependencies, skipNotNullFolding (with a6576b26f03 and refineArgs' keepNotNull), SubstituteSources with IN/BETWEEN rebuilds and ROLLUP's transformSubstituteSource are done. Explicit CAST and COLLATE sources (`buildExplicitCast`, `applyExplicitCollation`, `Wrap`) are done. Left: `deferCollation` (a collation invalid for the column's charset but valid for the policy's value, with `SubstituteSources.Defer` and Build's `PendingError`), the IFNULL-to-CAST shortcut guard, and the session-wide masking expression cache.
 - [ ] M3: maskSubqueryResult (IN/ANY/ALL), handleScalarSubquery's result/stored/predicate/relational classification, comparedSubquery and the stored-value contexts (SET, INSERT values, ON DUPLICATE, UPDATE assignments) are done. Left: `maskingOuterPlans` (the outer plan as a correlated source, and LATERAL's left side), `scalarSubqueryClause` for aggregate/window arguments, `rewritingWindowKey`, and DO.
 - [x] M4
-- [ ] M5
+- [ ] M5: RESTRICT ON for INSERT ... SELECT, UPDATE/DELETE subqueries and UPDATE assignments (checkMaskingPolicyRestrictOnSelectPlan / OnAssignment / OnSources, canCurrentSessionReadUnmaskedColumn) is done. Left: ON DUPLICATE KEY UPDATE and derived/view/CTE sources of UPDATE/DELETE, the InInsertStmt ordering in buildFinalProjectionWithMasking, checkMaskingPolicyStateWrite (user variables, SETVAL), StmtCtx.MaskingPolicyChecks and the plan-cache access checks, read recording and diagnostics, EXPLAIN redaction, SHOW.
 
 ## Decisions
 
