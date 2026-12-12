@@ -26,6 +26,7 @@ import (
 	"github.com/pingcap/kvproto/pkg/keyspacepb"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/keyspace"
+	autoid1 "github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -113,6 +114,36 @@ func TestConcurrent(t *testing.T) {
 	wg.Wait()
 	// Check the result is increased by 30
 	checkCurrValue(t, cli, to, 666+concurrency, 666+concurrency, keyspaceID)
+}
+
+func TestCurrValueAfterLeaderChange(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t2 (id int key auto_increment);")
+	is := dom.InfoSchema()
+	dbInfo, ok := is.SchemaByName(ast.NewCIStr("test"))
+	require.True(t, ok)
+	tbl, err := is.TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t2"))
+	require.NoError(t, err)
+	to := dest{dbID: dbInfo.ID, tblID: tbl.Meta().ID}
+
+	var keyspaceID uint32
+	if kerneltype.IsClassic() {
+		keyspaceID = uint32(tikv.NullspaceID)
+	} else {
+		// use keyspace ID of SYSTEM
+		keyspaceID = uint32(0xFFFFFF - 1)
+	}
+	oldLeader := &mockClient{Service{autoIDMap: make(map[autoIDKey]*autoIDValue), store: store}}
+	newLeader := &mockClient{Service{autoIDMap: make(map[autoIDKey]*autoIDValue), store: store}}
+
+	autoIDRequest(t, oldLeader, to, false, 2, keyspaceID).check(0, 2)
+	autoIDRequest(t, newLeader, to, false, 5, keyspaceID).check(4000, 4005)
+	// An ordinary lookup is answered from the cache.
+	checkCurrValue(t, oldLeader, to, 2, 2, keyspaceID)
+	// A transfer must not get a current value below IDs already handed out.
+	autoIDRequest(t, oldLeader, to, false, 0, keyspaceID, autoid1.ReadStoredCounter).check(8000, 8000)
 }
 
 type dest struct {
