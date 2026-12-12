@@ -300,13 +300,8 @@ pub struct EmbeddedResourceGroups {
     controller: Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController>,
 }
 
-impl EmbeddedResourceGroups {
-    /// Go `dom.ResourceGroupsController()`: the store's controller.
-    #[must_use]
-    pub fn controller(&self) -> &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController> {
-        &self.controller
-    }
-}
+#[path = "unistore_node_keyspace.rs"]
+mod multi_keyspace;
 
 impl Drop for EmbeddedResourceGroups {
     fn drop(&mut self) {
