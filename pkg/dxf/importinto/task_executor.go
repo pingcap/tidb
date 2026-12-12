@@ -367,7 +367,7 @@ func (s *importStepExecutor) RunSubtask(ctx context.Context, subtask *proto.Subt
 	}
 
 	sourceOp := operator.NewSimpleDataSource(wctx, tasks)
-	op := newEncodeAndSortOperator(wctx, s, sharedVars, s, subtask.ID, s.concurrency)
+	op := newEncodeAndSortOperator(wctx, s, sharedVars, s, subtask.ID, s.concurrency, subtaskMeta.SingleSubtask)
 	operator.Compose(sourceOp, op)
 
 	ops := []operator.Operator{sourceOp, op}

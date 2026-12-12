@@ -46,6 +46,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/tikv/client-go/v2/tikv"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 var (
@@ -227,14 +228,16 @@ func dummyOnWriterCloseFunc(*WriterSummary) {}
 
 // WriterBuilder builds a new Writer.
 type WriterBuilder struct {
-	groupOffset  int
-	memSizeLimit uint64
-	blockSize    int
-	propSizeDist uint64
-	propKeysDist uint64
-	onClose      OnWriterCloseFunc
-	tikvCodec    tikv.Codec
-	onDup        engineapi.OnDuplicateKey
+	groupOffset    int
+	memSizeLimit   uint64
+	blockSize      int
+	propSizeDist   uint64
+	propKeysDist   uint64
+	onClose        OnWriterCloseFunc
+	tikvCodec      tikv.Codec
+	onDup          engineapi.OnDuplicateKey
+	directIngest   DirectIngestFunc
+	directIngestTS func(context.Context) (uint64, error)
 }
 
 // NewWriterBuilder creates a WriterBuilder.
@@ -305,6 +308,14 @@ func (b *WriterBuilder) SetOnDup(onDup engineapi.OnDuplicateKey) *WriterBuilder 
 	return b
 }
 
+// SetDirectIngest configures an optional in-memory direct ingest fast-path
+// used when all KVs for this writer fit in memory without spilling to external storage.
+func (b *WriterBuilder) SetDirectIngest(fn DirectIngestFunc, getTS func(context.Context) (uint64, error)) *WriterBuilder {
+	b.directIngest = fn
+	b.directIngestTS = getTS
+	return b
+}
+
 // Build builds a new Writer. The files writer will create are under the prefix
 // of "{prefix}/{writerID}".
 func (b *WriterBuilder) Build(
@@ -318,6 +329,10 @@ func (b *WriterBuilder) Build(
 		membuf.WithBlockSize(b.blockSize),
 	)
 	rnd := rand.New(rand.NewSource(getHash(filenamePrefix)))
+	var keyPrefix []byte
+	if b.tikvCodec != nil {
+		keyPrefix = b.tikvCodec.GetKeyspace()
+	}
 	ret := &Writer{
 		rc:             NewRangePropertiesCollector(b.propSizeDist, b.propKeysDist),
 		store:          store,
@@ -334,6 +349,9 @@ func (b *WriterBuilder) Build(
 		fileMinKeys:    make([]tidbkv.Key, 0, MultiFileStatNum),
 		fileMaxKeys:    make([]tidbkv.Key, 0, MultiFileStatNum),
 		tikvCodec:      b.tikvCodec,
+		keyPrefix:      keyPrefix,
+		directIngest:   b.directIngest,
+		directIngestTS: b.directIngestTS,
 	}
 
 	return ret
@@ -489,7 +507,12 @@ type Writer struct {
 	// since we have 1 stat file per kv file, so no need to count it separately.
 	kvFileCount int
 
-	tikvCodec tikv.Codec
+	tikvCodec       tikv.Codec
+	keyPrefix       []byte
+	directIngest    DirectIngestFunc
+	directIngestTS  func(context.Context) (uint64, error)
+	sortedForDirect bool
+	sortScratch     []condenseLocation
 	// duplicate key's statistics.
 	conflictInfo engineapi.ConflictInfo
 }
@@ -523,14 +546,22 @@ func (w *Writer) updateCommonPrefix(key []byte) {
 // suffixes are zero-padded (such as "x" vs "x\x00"), exactHints is false so
 // equal hints still fall back to full suffix comparison.
 func (w *Writer) updateKeyHints() (exactHints bool) {
+	exactHints, _, _, _ = w.updateKeyHintsAndCheckSorted()
+	return exactHints
+}
+
+func (w *Writer) updateKeyHintsAndCheckSorted() (exactHints bool, alreadySorted bool, dupFound bool, dupLoc condenseLocation) {
 	if len(w.kvLocations) == 0 {
-		return true
+		return true, true, false, condenseLocation{}
 	}
 	prefixLen := len(w.commonPrefix)
 	firstKeyLen := -1
 	exactHints = true
-	for i, loc := range w.kvLocations {
-		key := w.getKeyByLoc(&loc)
+	alreadySorted = true
+	var prevHint uint64
+	var prevKey []byte
+	for i := range w.kvLocations {
+		key := w.getKeyByLoc(&w.kvLocations[i])
 		if firstKeyLen == -1 {
 			firstKeyLen = len(key)
 			if firstKeyLen-prefixLen > keyHintBytes {
@@ -540,24 +571,47 @@ func (w *Writer) updateKeyHints() (exactHints bool) {
 			exactHints = false
 		}
 		suffix := key[prefixLen:]
+		var hint uint64
 		if len(suffix) >= keyHintBytes {
-			w.kvLocations[i].keyHint = binary.BigEndian.Uint64(suffix)
+			hint = binary.BigEndian.Uint64(suffix)
 		} else {
 			var tempBuf [keyHintBytes]byte
 			copy(tempBuf[:], suffix)
-			w.kvLocations[i].keyHint = binary.BigEndian.Uint64(tempBuf[:])
+			hint = binary.BigEndian.Uint64(tempBuf[:])
 		}
+		w.kvLocations[i].keyHint = hint
+		if i > 0 && alreadySorted {
+			if prevHint > hint {
+				alreadySorted = false
+			} else if prevHint == hint {
+				if exactHints {
+					dupFound = true
+					dupLoc = w.kvLocations[i]
+				} else {
+					c := bytes.Compare(prevKey[prefixLen:], suffix)
+					if c > 0 {
+						alreadySorted = false
+					} else if c == 0 && !dupFound {
+						dupFound = true
+						dupLoc = w.kvLocations[i]
+					}
+				}
+			}
+		}
+		prevHint = hint
+		prevKey = key
 	}
-	return exactHints
+	return exactHints, alreadySorted, dupFound, dupLoc
 }
 
 // WriteRow implements ingest.Writer.
 func (w *Writer) WriteRow(ctx context.Context, key, val []byte, handle tidbkv.Handle) error {
-	if w.tikvCodec != nil {
+	prefixLen := len(w.keyPrefix)
+	if w.tikvCodec != nil && prefixLen == 0 {
 		key = w.tikvCodec.EncodeKey(key)
 	}
 
-	keyLen := len(key)
+	keyLen := prefixLen + len(key)
 	length := keyLen + len(val) + LengthBytes*2
 	dataBuf, loc := w.kvBuffer.AllocBytesWithSliceLocation(length)
 	if dataBuf == nil {
@@ -570,9 +624,12 @@ func (w *Writer) WriteRow(ctx context.Context, key, val []byte, handle tidbkv.Ha
 			return errors.Errorf("failed to allocate kv buffer: %d", length)
 		}
 	}
-	binary.BigEndian.AppendUint64(dataBuf[:0], uint64(keyLen))
-	binary.BigEndian.AppendUint64(dataBuf[:LengthBytes], uint64(len(val)))
-	copy(dataBuf[2*LengthBytes:], key)
+	binary.BigEndian.PutUint64(dataBuf[:LengthBytes], uint64(keyLen))
+	binary.BigEndian.PutUint64(dataBuf[LengthBytes:2*LengthBytes], uint64(len(val)))
+	if prefixLen > 0 {
+		copy(dataBuf[2*LengthBytes:], w.keyPrefix)
+	}
+	copy(dataBuf[2*LengthBytes+prefixLen:], key)
 	copy(dataBuf[2*LengthBytes+keyLen:], val)
 
 	w.updateCommonPrefix(dataBuf[2*LengthBytes : 2*LengthBytes+keyLen])
@@ -593,6 +650,92 @@ func (w *Writer) LockForWrite() func() {
 // WrittenBytes returns the number of bytes written by this writer.
 func (w *Writer) WrittenBytes() int64 {
 	return int64(w.totalSize)
+}
+
+// CanDirectIngest reports whether this writer has not spilled any files to
+// external storage and can participate in in-memory direct ingest.
+func (w *Writer) CanDirectIngest() bool {
+	return w.currentSeq == 0
+}
+
+// HasPendingKVs reports whether this writer currently holds buffered KVs.
+func (w *Writer) HasPendingKVs() bool {
+	return len(w.kvLocations) > 0
+}
+
+// PrepareForDirectIngest sorts buffered KVs in place and enforces duplicate-key
+// checks without flushing to storage or destroying the buffer. Used to sort
+// multiple workers in parallel before deciding whether to merge-ingest directly
+// or fall back to Close().
+func (w *Writer) PrepareForDirectIngest() error {
+	if w.closed || len(w.kvLocations) == 0 || w.sortedForDirect {
+		return nil
+	}
+	sortStart := time.Now()
+	dupFound, dupLoc := w.sortKVs()
+	sortDuration := time.Since(sortStart)
+	metrics.GlobalSortWriteToCloudStorageDuration.WithLabelValues("sort").Observe(sortDuration.Seconds())
+	metrics.GlobalSortWriteToCloudStorageRate.WithLabelValues("sort").Observe(float64(w.batchSize) / 1024.0 / 1024.0 / sortDuration.Seconds())
+	if dupFound && w.onDup == engineapi.OnDuplicateKeyError {
+		dupKey := slices.Clone(w.getKeyByLoc(&dupLoc))
+		dupValue := slices.Clone(w.getValueByLoc(&dupLoc))
+		return common.ErrFoundDuplicateKeys.FastGenByArgs(dupKey, dupValue)
+	}
+	w.sortedForDirect = true
+	return nil
+}
+
+// MarkDirectIngested finalizes a writer whose buffered KVs were directly ingested
+// via a merged in-memory engine, releasing its memory buffer and reporting its summary.
+func (w *Writer) MarkDirectIngested(ctx context.Context) {
+	if w.closed {
+		return
+	}
+	w.closed = true
+	if len(w.kvLocations) > 0 {
+		w.totalCnt += uint64(len(w.kvLocations))
+		w.totalSize += uint64(w.kvSize)
+		minKey, maxKey := w.getKeyByLoc(&w.kvLocations[0]), w.getKeyByLoc(&w.kvLocations[len(w.kvLocations)-1])
+		w.recordMinMax(minKey, maxKey)
+		w.currentSeq++
+	}
+	logutil.Logger(ctx).Info("close writer (direct ingested)",
+		zap.String("writerID", w.writerID),
+		zap.Int("kv-cnt-cap", cap(w.kvLocations)),
+		zap.String("minKey", hex.EncodeToString(w.minKey)),
+		zap.String("maxKey", hex.EncodeToString(w.maxKey)),
+		zap.Int("kv-file-count", w.kvFileCount),
+		zap.String("total-size", units.BytesSize(float64(w.totalSize))),
+		zap.Uint64("total-kv-cnt", w.totalCnt),
+	)
+	w.kvLocations = nil
+	w.kvSize = 0
+	w.commonPrefix = nil
+	w.batchSize = 0
+	w.kvBuffer.Destroy()
+	w.onClose(&WriterSummary{
+		WriterID:           w.writerID,
+		GroupOffset:        w.groupOffset,
+		Seq:                w.currentSeq,
+		Min:                w.minKey,
+		Max:                w.maxKey,
+		TotalSize:          w.totalSize,
+		TotalCnt:           w.totalCnt,
+		KVFileCount:        w.kvFileCount,
+		MultipleFilesStats: w.multiFileStats,
+		ConflictInfo:       w.conflictInfo,
+	})
+}
+
+// Abort releases the writer's memory buffer without flushing if Close/MarkDirectIngested
+// was not already called. Safe to call multiple times.
+func (w *Writer) Abort() {
+	if w.closed {
+		return
+	}
+	w.closed = true
+	w.kvLocations = nil
+	w.kvBuffer.Destroy()
 }
 
 // Close closes the writer.
@@ -645,9 +788,94 @@ func (w *Writer) recordMinMax(newMin, newMax tidbkv.Key) {
 
 const flushKVsRetryTimes = 3
 
+func (w *Writer) radixSortByKeyHint() {
+	n := len(w.kvLocations)
+	if cap(w.sortScratch) < n {
+		w.sortScratch = make([]condenseLocation, n)
+	}
+	src := w.kvLocations
+	dst := w.sortScratch[:n]
+	var counts [8][256]int
+	for i := range src {
+		h := src[i].keyHint
+		counts[0][h&0xff]++
+		counts[1][(h>>8)&0xff]++
+		counts[2][(h>>16)&0xff]++
+		counts[3][(h>>24)&0xff]++
+		counts[4][(h>>32)&0xff]++
+		counts[5][(h>>40)&0xff]++
+		counts[6][(h>>48)&0xff]++
+		counts[7][(h>>56)&0xff]++
+	}
+	swapped := false
+	for pass := range 8 {
+		c := &counts[pass]
+		// Skip pass if all keys share the exact same byte at this position.
+		firstByte := (src[0].keyHint >> (pass * 8)) & 0xff
+		if c[firstByte] == n {
+			continue
+		}
+		var offsets [256]int
+		sum := 0
+		for b := range 256 {
+			offsets[b] = sum
+			sum += c[b]
+		}
+		shift := uint(pass * 8)
+		for i := range src {
+			b := (src[i].keyHint >> shift) & 0xff
+			dst[offsets[b]] = src[i]
+			offsets[b]++
+		}
+		src, dst = dst, src
+		swapped = !swapped
+	}
+	if swapped {
+		copy(w.kvLocations, src)
+	}
+}
+
 func (w *Writer) sortKVs() (dupFound bool, dupLoc condenseLocation) {
 	prefixLen := len(w.commonPrefix)
-	if w.updateKeyHints() {
+	exactHints, alreadySorted, fastDupFound, fastDupLoc := w.updateKeyHintsAndCheckSorted()
+	if alreadySorted {
+		return fastDupFound, fastDupLoc
+	}
+	if len(w.kvLocations) >= 256 {
+		w.radixSortByKeyHint()
+		locs := w.kvLocations
+		if exactHints {
+			for i := 1; i < len(locs); i++ {
+				if locs[i-1].keyHint == locs[i].keyHint {
+					return true, locs[i]
+				}
+			}
+			return false, condenseLocation{}
+		}
+		for i := 0; i < len(locs); {
+			j := i + 1
+			h := locs[i].keyHint
+			for j < len(locs) && locs[j].keyHint == h {
+				j++
+			}
+			if j-i > 1 {
+				sub := locs[i:j]
+				slices.SortFunc(sub, func(a, b condenseLocation) int {
+					res := bytes.Compare(
+						w.getKeyByLoc(&a)[prefixLen:],
+						w.getKeyByLoc(&b)[prefixLen:])
+					if res == 0 && !dupFound {
+						dupFound = true
+						dupLoc = a
+					}
+					return res
+				})
+			}
+			i = j
+		}
+		return dupFound, dupLoc
+	}
+	if exactHints {
 		slices.SortFunc(w.kvLocations, func(i, j condenseLocation) int {
 			if i.keyHint != j.keyHint {
 				return cmp.Compare(i.keyHint, j.keyHint)
@@ -686,10 +914,19 @@ func (w *Writer) flushKVs(ctx context.Context, fromClose bool) (err error) {
 		zap.Int("sequence-number", w.currentSeq),
 	)
 	sortStart := time.Now()
-	dupFound, dupLoc := w.sortKVs()
-	sortDuration := time.Since(sortStart)
-	metrics.GlobalSortWriteToCloudStorageDuration.WithLabelValues("sort").Observe(sortDuration.Seconds())
-	metrics.GlobalSortWriteToCloudStorageRate.WithLabelValues("sort").Observe(float64(w.batchSize) / 1024.0 / 1024.0 / sortDuration.Seconds())
+	var (
+		dupFound     bool
+		dupLoc       condenseLocation
+		sortDuration time.Duration
+	)
+	if w.sortedForDirect {
+		w.sortedForDirect = false
+	} else {
+		dupFound, dupLoc = w.sortKVs()
+		sortDuration = time.Since(sortStart)
+		metrics.GlobalSortWriteToCloudStorageDuration.WithLabelValues("sort").Observe(sortDuration.Seconds())
+		metrics.GlobalSortWriteToCloudStorageRate.WithLabelValues("sort").Observe(float64(w.batchSize) / 1024.0 / 1024.0 / sortDuration.Seconds())
+	}
 
 	batchKVCnt := len(w.kvLocations)
 	var (
@@ -715,6 +952,36 @@ func (w *Writer) flushKVs(ctx context.Context, fromClose bool) (err error) {
 	}
 
 	writeStartTime := time.Now()
+	if fromClose && w.currentSeq == 0 && w.directIngest != nil && w.directIngestTS != nil && len(w.kvLocations) > 0 && len(dupLocs) == 0 {
+		ts, tsErr := w.directIngestTS(ctx)
+		if tsErr != nil {
+			return tsErr
+		}
+		memEng := newInMemEngine(w, ts, 0, 0)
+		if err = w.directIngest(ctx, memEng); err != nil {
+			return err
+		}
+		writeDuration := time.Since(writeStartTime)
+		logger.Info("direct ingest sorted kv from memory",
+			zap.Uint64("bytes", w.batchSize),
+			zap.Int("kv-cnt", batchKVCnt),
+			zap.Duration("sort-time", sortDuration),
+			zap.Duration("ingest-time", writeDuration),
+			zap.String("writer-id", w.writerID),
+		)
+		w.totalCnt += uint64(len(w.kvLocations))
+		w.totalSize += uint64(w.kvSize)
+		minKey, maxKey := w.getKeyByLoc(&w.kvLocations[0]), w.getKeyByLoc(&w.kvLocations[len(w.kvLocations)-1])
+		w.recordMinMax(minKey, maxKey)
+		w.kvLocations = w.kvLocations[:0]
+		w.kvSize = 0
+		w.commonPrefix = nil
+		w.kvBuffer.Reset()
+		w.batchSize = 0
+		w.currentSeq++
+		return nil
+	}
+
 	var dataFile, statFile, dupFile string
 	// due to current semantic of OnDuplicateKeyRecord, if len(w.kvLocations) = 0,
 	// len(dupLocs) is also 0
@@ -824,29 +1091,48 @@ func (w *Writer) flushSortedKVs(ctx context.Context, dupLocs []condenseLocation)
 		}
 	}()
 	w.rc.Reset()
-	kvStore := NewKeyValueStore(ctx, dataWriter, w.rc)
-
+	const flushStageBufSize = 1 << 20 // 1 MiB batched write staging
+	stageBuf := make([]byte, 0, flushStageBufSize)
+	var offset uint64
 	for _, pair := range w.kvLocations {
 		s := w.getSlice(pair)
-		err = kvStore.addEncodedData(s)
-		if err != nil {
+		offset += uint64(len(s))
+		w.rc.onNextEncodedData(s, offset)
+		if len(stageBuf)+len(s) > cap(stageBuf) && len(stageBuf) > 0 {
+			if _, err = dataWriter.Write(ctx, stageBuf); err != nil {
+				return "", "", "", err
+			}
+			stageBuf = stageBuf[:0]
+		}
+		if len(s) > cap(stageBuf) {
+			if _, err = dataWriter.Write(ctx, s); err != nil {
+				return "", "", "", err
+			}
+		} else {
+			stageBuf = append(stageBuf, s...)
+		}
+	}
+	if len(stageBuf) > 0 {
+		if _, err = dataWriter.Write(ctx, stageBuf); err != nil {
 			return "", "", "", err
 		}
 	}
 
-	kvStore.Finish()
+	w.rc.onFileEnd()
 	encodedStat := w.rc.Encode()
 	statSize := len(encodedStat)
-	_, err = statWriter.Write(ctx, encodedStat)
-	if err != nil {
-		return "", "", "", err
-	}
-	err = dataWriter.Close(ctx)
+	eg, gCtx := errgroup.WithContext(ctx)
+	eg.Go(func() error {
+		return dataWriter.Close(gCtx)
+	})
+	eg.Go(func() error {
+		if _, wErr := statWriter.Write(gCtx, encodedStat); wErr != nil {
+			return wErr
+		}
+		return statWriter.Close(gCtx)
+	})
+	err = eg.Wait()
 	dataWriter = nil
-	if err != nil {
-		return "", "", "", err
-	}
-	err = statWriter.Close(ctx)
 	statWriter = nil
 	if err != nil {
 		return "", "", "", err
@@ -912,6 +1198,13 @@ func (w *Writer) getValueByLoc(loc *condenseLocation) []byte {
 	keyLen := int(binary.BigEndian.Uint64(block[:LengthBytes]))
 	valLen := int(binary.BigEndian.Uint64(block[LengthBytes : 2*LengthBytes]))
 	return block[2*LengthBytes+keyLen : 2*LengthBytes+keyLen+valLen]
+}
+
+func (w *Writer) getKVByLoc(loc *condenseLocation) (key, val []byte) {
+	block := w.kvBuffer.GetUnboundedSlice(loc.bufIndex, loc.offset)
+	keyLen := int(binary.BigEndian.Uint64(block[:LengthBytes]))
+	valLen := int(binary.BigEndian.Uint64(block[LengthBytes : 2*LengthBytes]))
+	return block[2*LengthBytes : 2*LengthBytes+keyLen], block[2*LengthBytes+keyLen : 2*LengthBytes+keyLen+valLen]
 }
 
 func (w *Writer) getSlice(loc condenseLocation) []byte {
@@ -1004,6 +1297,11 @@ type EngineWriter struct {
 // NewEngineWriter creates a new EngineWriter.
 func NewEngineWriter(w *Writer) *EngineWriter {
 	return &EngineWriter{w: w}
+}
+
+// Writer returns the underlying simplesst.Writer.
+func (e *EngineWriter) Writer() *Writer {
+	return e.w
 }
 
 // AppendRows implements backend.EngineWriter interface.

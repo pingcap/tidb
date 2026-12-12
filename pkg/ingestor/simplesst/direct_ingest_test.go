@@ -1,0 +1,97 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package simplesst
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
+	"github.com/pingcap/tidb/pkg/lightning/common"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMergedInMemEngine(t *testing.T) {
+	ctx := context.Background()
+	makeWriter := func(id string, keys []string) *Writer {
+		w := NewWriterBuilder().
+			SetMemorySizeLimit(10<<20).
+			SetOnDup(engineapi.OnDuplicateKeyError).
+			Build(nil, "prefix", id)
+		for _, k := range keys {
+			require.NoError(t, w.WriteRow(ctx, []byte(k), []byte("v-"+k), nil))
+		}
+		require.NoError(t, w.PrepareForDirectIngest())
+		return w
+	}
+
+	w1 := makeWriter("w1", []string{"k05", "k01", "k09", "k03"})
+	w2 := makeWriter("w2", []string{"k06", "k02", "k08", "k04"})
+	w3 := makeWriter("w3", []string{"k07", "k00"})
+	defer w1.Abort()
+	defer w2.Abort()
+	defer w3.Abort()
+
+	eng := NewMergedInMemEngine("data", []*Writer{w1, w2, w3}, 12345, true, 64, 3)
+	require.NotNil(t, eng)
+	start, end, err := eng.GetKeyRange()
+	require.NoError(t, err)
+	require.Equal(t, []byte("k00"), start)
+	require.Equal(t, []byte("k09\x00"), end)
+
+	splitKeys, err := eng.GetRegionSplitKeys()
+	require.NoError(t, err)
+	require.Greater(t, len(splitKeys), 2)
+	require.Equal(t, start, splitKeys[0])
+	require.Equal(t, end, splitKeys[len(splitKeys)-1])
+	for i := 1; i < len(splitKeys); i++ {
+		require.True(t, string(splitKeys[i-1]) < string(splitKeys[i]))
+	}
+
+	// Verify full sorted k-way merge iteration.
+	ingestData := eng.(engineapi.IngestData)
+	it := ingestData.NewIter(ctx, nil, nil, nil)
+	var got []string
+	for it.First(); it.Valid(); it.Next() {
+		got = append(got, fmt.Sprintf("%s=%s", string(it.Key()), string(it.Value())))
+	}
+	require.NoError(t, it.Error())
+	require.Len(t, got, 10)
+	for i := range 10 {
+		require.Equal(t, fmt.Sprintf("k0%d=v-k0%d", i, i), got[i])
+	}
+
+	// Verify range bounded iteration [k03, k07).
+	itRange := ingestData.NewIter(ctx, []byte("k03"), []byte("k07"), nil)
+	var gotRange []string
+	for itRange.First(); itRange.Valid(); itRange.Next() {
+		gotRange = append(gotRange, string(itRange.Key()))
+	}
+	require.NoError(t, itRange.Error())
+	require.Equal(t, []string{"k03", "k04", "k05", "k06"}, gotRange)
+
+	// Verify cross-worker duplicate detection when checkDup == true.
+	wd1 := makeWriter("wd1", []string{"a", "c"})
+	wd2 := makeWriter("wd2", []string{"b", "c"})
+	defer wd1.Abort()
+	defer wd2.Abort()
+	dupEng := NewMergedInMemEngine("dup", []*Writer{wd1, wd2}, 12345, true, 1<<20, 1000)
+	dupIt := dupEng.(engineapi.IngestData).NewIter(ctx, nil, nil, nil)
+	for dupIt.First(); dupIt.Valid(); dupIt.Next() {
+	}
+	require.Error(t, dupIt.Error())
+	require.True(t, common.ErrFoundDuplicateKeys.Equal(dupIt.Error()))
+}
