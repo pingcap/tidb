@@ -1074,6 +1074,12 @@ func checkAndBuildIndexInfo(
 		return indexInfo, nil
 	}
 
+	if isPK && args.IndexName.L == strings.ToLower(replacingPrimaryKeyName) && findPrimaryKeyToDrop(tblInfo) == nil {
+		// A job that ran after this statement was submitted dropped the primary key.
+		// Without it the drop sub-job has nothing to drop but the new key.
+		return nil, dbterror.ErrCantDropFieldOrKey.GenWithStackByArgs(mysql.PrimaryKeyName)
+	}
+
 	for _, hiddenCol := range args.HiddenCols {
 		columnInfo := model.FindColumnInfo(tblInfo.Columns, hiddenCol.Name.L)
 		if columnInfo != nil && columnInfo.State == model.StatePublic {
@@ -2593,20 +2599,27 @@ func publishReplacingPrimaryKey(tblInfo *model.TableInfo, newPK *model.IndexInfo
 		return
 	}
 	oldPK := findPrimaryKeyToDrop(tblInfo)
+	if oldPK == nil || oldPK.ID == newPK.ID {
+		// There is no key to replace. checkAndBuildIndexInfo rejects this case.
+		return
+	}
 	oldPK.Name, newPK.Name = newPK.Name, oldPK.Name
 	swapIndexInfoByID(tblInfo, oldPK.ID, newPK.ID)
 }
 
 // findPrimaryKeyToDrop returns the primary key that a DROP PRIMARY KEY job drops, or
-// nil if there is no primary index. While a statement replaces the primary key, the
-// old and the new key coexist and publishReplacingPrimaryKey swaps their names, so the
-// name does not tell them apart. The old key always has the smaller index ID.
+// nil if there is none. This is the key named PRIMARY, except while a statement
+// replaces the primary key: after publishReplacingPrimaryKey swaps the names, the old
+// key has the name replacingPrimaryKeyName and a smaller index ID than PRIMARY. The key
+// that the statement builds is never returned, even if it is the only primary key.
 func findPrimaryKeyToDrop(tblInfo *model.TableInfo) *model.IndexInfo {
-	var pk *model.IndexInfo
-	for _, idx := range tblInfo.Indices {
-		if idx.Primary && (pk == nil || idx.ID < pk.ID) {
-			pk = idx
-		}
+	pk := tblInfo.FindIndexByName(strings.ToLower(mysql.PrimaryKeyName))
+	if pk == nil || !pk.Primary {
+		return nil
+	}
+	other := tblInfo.FindIndexByName(strings.ToLower(replacingPrimaryKeyName))
+	if other != nil && other.Primary && other.ID < pk.ID {
+		return other
 	}
 	return pk
 }
@@ -2678,6 +2691,10 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 		}
 		if indexInfo == nil {
 			job.State = model.JobStateCancelled
+			if job.Type == model.ActionDropPrimaryKey && job.MultiSchemaInfo != nil {
+				// Report the same error as the sub-job that adds the replacing key.
+				return nil, nil, idxArg.IfExist, dbterror.ErrCantDropFieldOrKey.GenWithStackByArgs(mysql.PrimaryKeyName)
+			}
 			return nil, nil, idxArg.IfExist, dbterror.ErrCantDropFieldOrKey.GenWithStack("index %s doesn't exist", idxArg.IndexName)
 		}
 

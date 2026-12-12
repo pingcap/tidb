@@ -458,3 +458,41 @@ func TestRenameReplacingPrimaryKeyInDupErr(t *testing.T) {
 	otherErr := errors.New("for key 't._ReplacingPK$_PRIMARY'")
 	require.Equal(t, otherErr, renameReplacingPrimaryKeyInDupErr(otherErr, newPK))
 }
+
+func TestFindPrimaryKeyToDrop(t *testing.T) {
+	newTable := func(indices ...*model.IndexInfo) *model.TableInfo {
+		return &model.TableInfo{Indices: indices}
+	}
+	index := func(id int64, name string, primary bool) *model.IndexInfo {
+		return &model.IndexInfo{ID: id, Name: ast.NewCIStr(name), Primary: primary}
+	}
+
+	// The keys swap their names and positions, and the old key is found before and after it.
+	oldPK, newPK := index(1, "PRIMARY", true), index(3, replacingPrimaryKeyName, true)
+	tblInfo := newTable(oldPK, index(2, "k", false), newPK)
+	require.Equal(t, oldPK, findPrimaryKeyToDrop(tblInfo))
+	publishReplacingPrimaryKey(tblInfo, newPK)
+	require.Equal(t, "PRIMARY", newPK.Name.O)
+	require.Equal(t, replacingPrimaryKeyName, oldPK.Name.O)
+	require.Equal(t, []*model.IndexInfo{newPK, tblInfo.Indices[1], oldPK}, tblInfo.Indices)
+	require.Equal(t, oldPK, findPrimaryKeyToDrop(tblInfo))
+
+	// Without an old key, the new key is neither dropped nor swapped with another index.
+	for _, indices := range [][]*model.IndexInfo{
+		nil,
+		{index(1, "PRIMARY", false)},
+		{index(1, "renamed_pk", true)},
+	} {
+		newPK = index(3, replacingPrimaryKeyName, true)
+		tblInfo = newTable(append(indices, newPK)...)
+		expected := tblInfo.Clone()
+		require.Nil(t, findPrimaryKeyToDrop(tblInfo))
+		publishReplacingPrimaryKey(tblInfo, newPK)
+		require.Equal(t, expected, tblInfo.Clone())
+	}
+
+	// Another index can have the temporary name.
+	pk := index(2, "PRIMARY", true)
+	require.Equal(t, pk, findPrimaryKeyToDrop(newTable(index(1, replacingPrimaryKeyName, false), pk)))
+	require.Nil(t, findPrimaryKeyToDrop(newTable()))
+}

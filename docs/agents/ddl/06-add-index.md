@@ -70,7 +70,8 @@ At each boundary, the worker updates table metadata and schema version so all no
 - Partitioned table: rejected; run the two clauses as separate statements.
 - Nonclustered primary key: a multi-schema change with an `ActionDropPrimaryKey` sub-job and an `ActionAddPrimaryKey` sub-job. Sub-jobs find their index by name, so the new key is built as `replacingPrimaryKeyName` while the old `PRIMARY` index still exists, and both indexes have `Primary` set until the old one is removed.
   - The new key becomes public in the same schema version in which the old key stops being public. In that version, `publishReplacingPrimaryKey` swaps the names and positions of the two keys, so `PRIMARY` (for example in `USE INDEX (PRIMARY)` and `SHOW INDEX`) and `GetPrimaryKey`/`FindPrimaryIndex` always refer to the public key.
-  - The drop sub-job finds the old key by its smaller index ID (`findPrimaryKeyToDrop`), because the keys swap their names while the sub-job runs.
+  - The old key is the index named `PRIMARY` before the swap, and the one with the temporary name and the smaller index ID after it (`findPrimaryKeyToDrop`). The drop sub-job looks it up in every step, because the keys swap their names while the sub-job runs.
+  - Another DDL job can change the table after the statement is submitted. If the table has no `PRIMARY` key when the add sub-job starts, `checkAndBuildIndexInfo` cancels the statement with `ErrCantDropFieldOrKey`, so the drop sub-job never finds only the new key. If the other job replaced the primary key, the statement replaces that new key.
   - A duplicate entry found by backfill is reported for `PRIMARY` (`renameReplacingPrimaryKeyInDupErr`). If the add sub-job fails or is cancelled before it becomes public, the multi-schema rollback keeps the old key.
 
 ## Reorg stage = backfill + optional ANALYZE
