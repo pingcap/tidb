@@ -451,7 +451,6 @@ fn poll_terminal(terminal: &mpsc::Receiver<WorkerTerminal>) -> Result<(), SqlNod
 #[derive(Default)]
 struct ActiveSockets {
     streams: Mutex<Vec<ActiveSocket>>,
-    poisoned: AtomicBool,
 }
 
 struct ActiveSocket {
@@ -478,81 +477,38 @@ impl Drop for ActiveSocketRegistration {
 }
 
 impl ActiveSockets {
-    fn lock_streams(&self) -> (tidb_goruntime::sync::MutexGuard<'_, Vec<ActiveSocket>>, bool) {
-        match self.streams.lock() {
-            Ok(streams) => (streams, false),
-            Err(poisoned) => {
-                self.poisoned.store(true, Ordering::Release);
-                self.streams.clear_poison();
-                (poisoned.into_inner(), true)
-            }
-        }
+    fn lock_streams(&self) -> tidb_goruntime::sync::MutexGuard<'_, Vec<ActiveSocket>> {
+        self.streams.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn take_poisoned(&self, observed: bool) -> bool {
-        let recorded = self.poisoned.swap(false, Ordering::AcqRel);
-        observed || recorded
-    }
-
-    fn register(
-        &self,
-        key: u64,
-        stream: ClientSocket,
-        cancellation: ConnectionCancellation,
-    ) -> Result<(), SqlNodeError> {
-        self.streams
-            .lock()
-            .map_err(|_| SqlNodeError::WorkerStatePoisoned)?
-            .push(ActiveSocket {
-                key,
-                stream,
-                cancellation,
-            });
-        Ok(())
+    fn register(&self, key: u64, stream: ClientSocket, cancellation: ConnectionCancellation) {
+        self.lock_streams().push(ActiveSocket {
+            key,
+            stream,
+            cancellation,
+        });
     }
 
     fn remove(&self, key: u64) {
-        let (mut streams, _) = self.lock_streams();
-        streams.retain(|socket| socket.key != key);
+        self.lock_streams().retain(|socket| socket.key != key);
     }
 
-    fn len(&self) -> Result<usize, SqlNodeError> {
-        let (streams, observed) = self.lock_streams();
-        let len = streams.len();
-        drop(streams);
-        if self.take_poisoned(observed) {
-            Err(SqlNodeError::WorkerStatePoisoned)
-        } else {
-            Ok(len)
-        }
+    fn len(&self) -> usize {
+        self.lock_streams().len()
     }
 
-    fn shutdown_all(&self) -> (usize, Option<SqlNodeError>) {
-        let (streams, observed) = self.lock_streams();
-        let forced = streams.len();
+    fn shutdown_all(&self) -> usize {
+        let streams = self.lock_streams();
         for socket in streams.iter() {
             socket.cancellation.cancel();
             let _ = socket.stream.shutdown(Shutdown::Both);
         }
-        drop(streams);
-        let error = if self.take_poisoned(observed) {
-            Some(SqlNodeError::WorkerStatePoisoned)
-        } else {
-            None
-        };
-        (forced, error)
+        streams.len()
     }
 
-    fn cancel_queries(&self) -> Result<(), SqlNodeError> {
-        let (streams, observed) = self.lock_streams();
-        for socket in streams.iter() {
+    fn cancel_queries(&self) {
+        for socket in self.lock_streams().iter() {
             socket.cancellation.cancel();
-        }
-        drop(streams);
-        if self.take_poisoned(observed) {
-            Err(SqlNodeError::WorkerStatePoisoned)
-        } else {
-            Ok(())
         }
     }
 }
@@ -854,8 +810,8 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         let _identity_registration = self.tracker.identity.as_ref().map(|identity| {
             let sockets = Arc::clone(&active_sockets);
             identity.set_connection_killer(Some(Arc::new(move || {
-                let _ = sockets.cancel_queries();
-                let _ = sockets.shutdown_all();
+                sockets.cancel_queries();
+                sockets.shutdown_all();
             })));
             IdentitySocketRegistration(Arc::clone(identity))
         });
@@ -960,7 +916,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
                 connection_key,
                 stream.try_clone().map_err(SqlNodeError::Listener)?,
                 cancellation.clone(),
-            )?;
+            );
             let registration =
                 ActiveSocketRegistration::new(connection_key, Arc::clone(&active_sockets));
             // Fast path: an idle warm-pool thread. An empty channel also means
@@ -1452,23 +1408,17 @@ fn drain_workers(
     let logger = tidb_logutil::bg_logger();
     logger.info("start drain clients", &[]);
     let mut failures = Vec::new();
-    if let Err(error) = active_sockets.cancel_queries() {
-        failures.push(error);
-    }
+    active_sockets.cancel_queries();
     let deadline = Instant::now() + grace;
     loop {
         match active_sockets.len() {
-            Ok(0) => {
+            0 => {
                 logger.info("all sessions quit in drain wait time", &[]);
                 break;
             }
-            Ok(_) if Instant::now() < deadline => std::thread::sleep(ACCEPT_POLL_INTERVAL),
-            Ok(_) => {
+            _ if Instant::now() < deadline => std::thread::sleep(ACCEPT_POLL_INTERVAL),
+            _ => {
                 logger.info("timeout waiting all sessions quit", &[]);
-                break;
-            }
-            Err(error) => {
-                failures.push(error);
                 break;
             }
         }
@@ -1481,17 +1431,8 @@ fn drain_workers(
             tidb_log::Value::Str("server".to_owned()),
         )],
     );
-    match active_sockets.len() {
-        Ok(0) => {}
-        Ok(_) => {
-            let (_, error) = active_sockets.shutdown_all();
-            failures.extend(error);
-        }
-        Err(error) => {
-            failures.push(error);
-            let (_, error) = active_sockets.shutdown_all();
-            failures.extend(error);
-        }
+    if active_sockets.len() != 0 {
+        active_sockets.shutdown_all();
     }
     failures.extend(join_worker_failures(workers));
     if failures.is_empty() {
@@ -1544,7 +1485,6 @@ pub enum SqlNodeError {
         indexes: Vec<usize>,
     },
     /// Shared admission or active-socket state was poisoned.
-    WorkerStatePoisoned,
     /// One accepted connection failed in a direct lifecycle proof.
     Connection(MysqlConnectionError),
     /// Server TLS material for the MySQL port could not be obtained.
@@ -1567,7 +1507,6 @@ impl fmt::Display for SqlNodeError {
             Self::WorkersPanicked { indexes } => {
                 write!(formatter, "SQL workers panicked during join: {indexes:?}")
             }
-            Self::WorkerStatePoisoned => formatter.write_str("SQL worker state is poisoned"),
             Self::Connection(error) => write!(formatter, "MySQL connection failed: {error}"),
             Self::Tls(detail) => write!(formatter, "MySQL port TLS is unusable: {detail}"),
             Self::Multiple(failures) => {
@@ -1589,7 +1528,6 @@ impl std::error::Error for SqlNodeError {
             Self::WorkerQueueClosed
             | Self::WorkerTerminated { .. }
             | Self::WorkersPanicked { .. }
-            | Self::WorkerStatePoisoned
             | Self::Tls(_)
             | Self::Multiple(_) => None,
         }
@@ -1975,8 +1913,7 @@ mod tests {
                 connection_key,
                 server.try_clone().unwrap().into(),
                 cancellation.clone(),
-            )
-            .unwrap();
+            );
         let registration = ActiveSocketRegistration::new(connection_key, Arc::clone(&sockets));
         let (work_tx, work_rx) = mpsc::channel();
         let (available_tx, available_rx) = mpsc::sync_channel(1);
@@ -2005,7 +1942,7 @@ mod tests {
                 kind: WorkerTerminalKind::Panicked,
             }
         );
-        assert_eq!(sockets.len().unwrap(), 0);
+        assert_eq!(sockets.len(), 0);
         assert!(worker.join().is_err());
     }
 
@@ -2150,8 +2087,7 @@ mod tests {
                 connection_key,
                 server.try_clone().unwrap().into(),
                 cancellation.clone(),
-            )
-            .unwrap();
+            );
         let registration = ActiveSocketRegistration::new(connection_key, Arc::clone(&sockets));
         let (sender, receiver) = mpsc::channel();
         sender
@@ -2165,39 +2101,7 @@ mod tests {
 
         drop(receiver);
 
-        assert_eq!(sockets.len().unwrap(), 0);
-    }
-
-    #[test]
-    fn poisoned_active_socket_state_still_cancels_and_forces_shutdown() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let mut client = TcpStream::connect(address).unwrap();
-        client
-            .set_read_timeout(Some(Duration::from_secs(1)))
-            .unwrap();
-        let (server, _) = listener.accept().unwrap();
-        let sockets = Arc::new(ActiveSockets::default());
-        let cancellation = ConnectionCancellation::default();
-        sockets.register(23, server.into(), cancellation.clone()).unwrap();
-        let poisoned_sockets = Arc::clone(&sockets);
-        assert!(std::thread::spawn(move || {
-            let _guard = poisoned_sockets.streams.lock().unwrap();
-            panic!("injected active-socket state poison");
-        })
-        .join()
-        .is_err());
-        let workers = vec![WorkerHandle {
-            index: 0,
-            join: std::thread::spawn(|| {}),
-        }];
-
-        let error = drain_workers(workers, sockets.as_ref(), Duration::ZERO).unwrap_err();
-
-        assert!(matches!(error, SqlNodeError::WorkerStatePoisoned));
-        assert!(cancellation.is_cancelled());
-        let mut byte = [0_u8; 1];
-        assert_eq!(client.read(&mut byte).unwrap(), 0);
+        assert_eq!(sockets.len(), 0);
     }
 
     #[test]

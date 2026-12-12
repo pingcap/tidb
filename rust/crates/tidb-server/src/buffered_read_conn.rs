@@ -196,9 +196,6 @@ impl TerminalRead {
 /// Go `BufferedReadConn`'s read side: a `bufio.Reader` over the
 /// connection. Only the connection's reader owns it.
 pub(crate) struct BufferedReadConn {
-    /// The goroutine reader's netpoller entry for `socket`; dropped first,
-    /// before the descriptor closes.
-    fd: Option<tidb_goruntime::proc::Fd>,
     stream: ClientStream,
     /// The socket `poll` waits on (a handle on the stream's socket).
     socket: ClientSocket,
@@ -215,12 +212,10 @@ impl BufferedReadConn {
     pub(crate) fn new(stream: ClientStream) -> io::Result<Self> {
         let socket = stream.socket_handle()?;
         let goroutine = tidb_goruntime::proc::is_goroutine();
-        let fd = goroutine.then(|| tidb_goruntime::proc::Fd::new(std::os::fd::AsRawFd::as_raw_fd(&std::os::fd::AsFd::as_fd(&socket))));
         let (wake, poke) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         poke.set_nonblocking(true)?;
         Ok(Self {
-            fd,
             stream,
             socket,
             wake,
@@ -281,7 +276,7 @@ impl BufferedReadConn {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 result => break result,
             }
-            if let Some(fd) = &self.fd {
+            if self.state.goroutine {
                 // Go's netpoller: the goroutine waits on its worker's
                 // reactor. A poke or the old deadline's timer ends the wait;
                 // the loop then rereads the deadline.
@@ -290,9 +285,7 @@ impl BufferedReadConn {
                     Err(error) => break Err(error),
                 };
                 let (stream, buf) = (&self.stream, &mut self.buf[self.end..]);
-                let waited = fd.wait_io(tidb_goruntime::proc::Interest::Read, deadline, Some(&self.state.interrupt), || {
-                    stream.read_nonblocking(buf)
-                });
+                let waited = self.socket.wait_readable(deadline, &self.state.interrupt, || stream.read_nonblocking(buf));
                 self.state.end_poll();
                 match waited {
                     Err(error) if matches!(error.kind(), io::ErrorKind::Interrupted | io::ErrorKind::TimedOut) => {}

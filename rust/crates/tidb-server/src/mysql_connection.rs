@@ -4992,10 +4992,10 @@ impl ConnectionExtensions {
             .map_err(|error| MysqlConnectionError::Handshake(format!("{error:?}")))?
             .map(|es| es.new_session_extensions())
             .unwrap_or_default();
-        let local = match socket {
-            ClientSocket::Tcp(s) => s.local_addr().ok(),
+        let local = match socket.kind() {
+            crate::client_socket::SocketKind::Tcp(s) => s.local_addr().ok(),
             #[cfg(unix)]
-            ClientSocket::Unix(_) => None,
+            crate::client_socket::SocketKind::Unix(_) => None,
         };
         let info = tidb_variable::connection_info::ConnectionInfo {
             connection_id,
@@ -5056,7 +5056,7 @@ mod extension_connection_info_tests {
     fn test_extension_conn_event() {
         let (socket, _client) = std::os::unix::net::UnixStream::pair().unwrap();
         let events = ConnectionExtensions::new(
-            &ClientSocket::Unix(socket),
+            &ClientSocket::from(socket),
             PeerAddress::Unix,
             42,
             Some(14000),

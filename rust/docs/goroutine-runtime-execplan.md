@@ -72,8 +72,6 @@ loop and `BufferedReadConn` goroutine modes; goroutine-aware TiKV waits
    `READ_VIEW_DEPTH`, tracing spans and regions, cpuprofile labels,
    `query_metrics::COMMAND_FAILED`, `driver::HELD_OPTIMIZE_REGION`,
    `relevant_opt::RECORDING`) become goroutine-local; caches stay.
-4. Client socket writes and handshake reads through `Fd` (today a slow
-   client blocks the worker on a full send buffer or a handshake read).
 5. Connections on goroutines by default (`sql_node.rs`: Go's
    `go s.onConn(conn)`; the warm pool goes), measured with bench.sh.
 6. TiKV batch connections per worker, so a request, its h2 stream and its
@@ -100,6 +98,11 @@ deadline change, several per command), `ClientStream::write` 23 s. Go spends
 ~29 us in all syscalls.
 
 ## Decision Log
+
+- 2026-12-12: a goroutine's client socket is O_NONBLOCK (set on its first
+  wait, shared by every handle on the socket): macOS blocks a large send
+  despite MSG_DONTWAIT, on TCP and Unix sockets alike (checked in C). A
+  plain thread on such a socket waits in poll for the socket's timeout.
 
 - 2026-12-12: goroutines are pinned to their worker (Go migrates them): a
   suspended stack holds `!Send` state (lock guards, thread-local addresses
