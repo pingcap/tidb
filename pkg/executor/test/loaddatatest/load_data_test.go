@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -696,6 +697,141 @@ func TestLoadDataAutoRandomError(t *testing.T) {
 
 	err := tk.ExecToErr("load data local infile '/tmp/test.csv' into table t_auto_random")
 	require.ErrorIs(t, err, dbterror.ErrInvalidAutoRandom)
+}
+
+func TestLoadDataGeometry(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("CREATE TABLE t (id INT PRIMARY KEY, g GEOMETRY, p POINT SRID 4326)")
+	ctx := tk.Session().(sessionctx.Context)
+	load := func(data, sql string) error {
+		var reader io.ReadCloser = mydump.NewStringReader(data)
+		ctx.SetValue(executor.LoadDataReaderBuilderKey, executor.LoadDataReaderBuilder{
+			Build: func(_ string) (r io.ReadCloser, err error) { return reader, nil },
+			Wg:    &sync.WaitGroup{},
+		})
+		return tk.ExecToErr(sql)
+	}
+	stored := func(sql string) []string {
+		var out []string
+		for _, row := range tk.MustQuery(sql).Rows() {
+			if row[1] == "<nil>" {
+				out = append(out, fmt.Sprintf("%v <nil>", row[0]))
+			} else {
+				out = append(out, fmt.Sprintf("%v %X", row[0], row[1]))
+			}
+		}
+		return out
+	}
+
+	// MySQL 9.7.2's INTO OUTFILE file: POINT(1 2) at SRID 0 and at 4326, and NULL.
+	file := "1\t\\0\\0\\0\\0\x01\x01\\0\\0\\0\\0\\0\\0\\0\\0\\0\xf0?\\0\\0\\0\\0\\0\\0\\0@\t" +
+		"\xe6\x10\\0\\0\x01\x01\\0\\0\\0\\0\\0\\0\\0\\0\\0\\0@\\0\\0\\0\\0\\0\\0\xf0?\n" +
+		"2\t\\N\t\\N\n"
+	require.NoError(t, load(file, "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE t"))
+	require.Equal(t, "Records: 2  Deleted: 0  Skipped: 0  Warnings: 0", tk.Session().LastMessage())
+	// A SET clause's value not typed GEOMETRY is a bare value too.
+	require.NoError(t, load("3\t000000000101000000000000000000F03F0000000000000040\n",
+		"LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE t (id, @h) SET g = UNHEX(@h)"))
+	require.Equal(t, []string{
+		"1 01000000000101000000000000000000F03F0000000000000040",
+		"2 <nil>",
+		"3 01000000000101000000000000000000F03F0000000000000040",
+	}, stored("SELECT id, g FROM t ORDER BY id"))
+	require.Equal(t, []string{"1 01E610000001010000000000000000000040000000000000F03F"}, stored("SELECT id, p FROM t WHERE p IS NOT NULL"))
+
+	// Errors whatever the SQL mode and IGNORE, as in MySQL 9.7.2.
+	bad := "4\t\\0\x01\t\\N\n"
+	wrongSRID := "4\t\\N\t\\0\\0\\0\\0\x01\x01\\0\\0\\0\\0\\0\\0\\0\\0\\0\xf0?\\0\\0\\0\\0\\0\\0\\0@\n"
+	for _, sql := range []string{
+		"LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE t",
+		"LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' IGNORE INTO TABLE t",
+	} {
+		for _, sqlMode := range []string{"DEFAULT", "''"} {
+			tk.MustExec("SET sql_mode = " + sqlMode)
+			err := load(bad, sql)
+			require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%s: %v", sql, err)
+			err = load(wrongSRID, sql)
+			require.True(t, types.ErrWrongSRIDForColumn.Equal(err), "%s: %v", sql, err)
+		}
+	}
+	tk.MustExec("SET sql_mode = DEFAULT")
+	tk.MustQuery("SELECT COUNT(*) FROM t").Check(testkit.Rows("3"))
+
+	// A bare value with a Z coordinate is taken; a stored value is not a bare value.
+	escape := strings.NewReplacer("\\", "\\\\", "\x00", "\\0", "\t", "\\t", "\n", "\\n").Replace
+	pointZ := "\x00\x00\x00\x00\x01\x01\x00\x00\x80\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x00\x00\x00\x08\x40"
+	require.NoError(t, load("5\t"+escape(pointZ)+"\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE t"))
+	require.NoError(t, load("6\t000000000101000000000000000000F03F0000000000000040\n",
+		"LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE t (id, @h) SET g = UNHEX(@h)"))
+	require.Equal(t, []string{
+		"5 01000000000101000080000000000000F03F00000000000000400000000000000840",
+		"6 01000000000101000000000000000000F03F0000000000000040",
+	}, stored("SELECT id, g FROM t WHERE id >= 5 ORDER BY id"))
+	stored0 := "\x01\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40"
+	for _, line := range []string{
+		stored0,
+		// A linestring of one point.
+		"\x00\x00\x00\x00\x01\x02\x00\x00\x00\x01\x00\x00\x00" + strings.Repeat("\x00", 16),
+	} {
+		err := load("7\t"+escape(line)+"\t\\N\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE t")
+		require.True(t, types.ErrCantCreateGeometryObject.Equal(err), "%v", err)
+	}
+	tk.MustQuery("SELECT COUNT(*) FROM t").Check(testkit.Rows("5"))
+
+	// NULL, given or missing, for a NOT NULL geometry column: 1263 even under IGNORE (MySQL 9.7.2).
+	tk.MustExec("CREATE TABLE nn (id INT PRIMARY KEY, g GEOMETRY NOT NULL)")
+	for _, data := range []string{"1\t\\N\n", "1\n"} {
+		for _, sql := range []string{
+			"LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE nn",
+			"LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' IGNORE INTO TABLE nn",
+		} {
+			err := load(data, sql)
+			require.ErrorContains(t, err, "[executor:1263]Column set to default value; NULL supplied to NOT NULL column 'g'", "%q, %s", data, sql)
+		}
+	}
+	// A column the statement does not list: error 1364, as in MySQL.
+	for _, sql := range []string{
+		"LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE nn (id)",
+		"LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' IGNORE INTO TABLE nn (id)",
+	} {
+		err := load("1\n", sql)
+		require.ErrorContains(t, err, "[table:1364]Field 'g' doesn't have a default value", sql)
+	}
+	tk.MustQuery("SELECT COUNT(*) FROM nn").Check(testkit.Rows("0"))
+
+	// Other NOT NULL columns keep warning 1364 and their zero value.
+	tk.MustExec("CREATE TABLE nz (id INT PRIMARY KEY, n INT NOT NULL, v VARCHAR(10) NOT NULL)")
+	tk.MustExec("CREATE TABLE nzg (id INT PRIMARY KEY, n INT NOT NULL, v VARCHAR(10) NOT NULL, g GEOMETRY NOT NULL)")
+	const point0Hex = "000000000101000000000000000000F03F0000000000000040" // POINT(1 2)
+	for _, c := range []struct{ data, sql string }{
+		{"1\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE nz (id)"},
+		{"1\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' IGNORE INTO TABLE nz (id)"},
+		{"1\t" + point0Hex + "\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE nzg (id, @h) SET g = UNHEX(@h)"},
+		{"1\t" + point0Hex + "\n", "LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' IGNORE INTO TABLE nzg (id, @h) SET g = UNHEX(@h)"},
+	} {
+		tk.MustExec("DELETE FROM nz")
+		tk.MustExec("DELETE FROM nzg")
+		require.NoError(t, load(c.data, c.sql))
+		require.Equal(t, "Records: 1  Deleted: 0  Skipped: 0  Warnings: 2", tk.Session().LastMessage(), c.sql)
+		tk.MustQuery("SHOW WARNINGS").Check(testkit.Rows(
+			"Warning 1364 Field 'n' doesn't have a default value",
+			"Warning 1364 Field 'v' doesn't have a default value"))
+		tk.MustQuery("SELECT id, n, v FROM nz UNION ALL SELECT id, n, v FROM nzg").Check(testkit.Rows("1 0 "))
+	}
+
+	// An AUTO_INCREMENT column without a default keeps warning 1364 and skips the row.
+	tk.MustExec("CREATE TABLE ai (a INT AUTO_INCREMENT, b INT, g GEOMETRY, KEY (a))")
+	tk.MustExec("ALTER TABLE ai ALTER COLUMN a DROP DEFAULT")
+	for _, sql := range []string{
+		"LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' INTO TABLE ai (b)",
+		"LOAD DATA LOCAL INFILE '/tmp/nonexistence.tsv' IGNORE INTO TABLE ai (b)",
+	} {
+		require.NoError(t, load("1\n", sql))
+		tk.MustQuery("SHOW WARNINGS").Check(testkit.Rows("Warning 1364 Field 'a' doesn't have a default value"))
+	}
+	tk.MustQuery("SELECT COUNT(*) FROM ai").Check(testkit.Rows("0"))
 }
 
 type checkKVPrioClient struct {

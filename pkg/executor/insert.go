@@ -521,6 +521,11 @@ func (e *InsertExec) doDupRowUpdate(
 		c := assign.Col.ToInfo()
 		idx := assign.Col.Index
 		c.Name = assign.ColName
+		// c lacks the SRID that cols[idx] has.
+		val, err = table.CastExprValueIfGeometry(evalCtx, val, assign.Expr, cols[idx].ColumnInfo)
+		if err != nil {
+			return err
+		}
 		val, err = table.CastValue(sctx, val, c, false, false)
 		if err != nil {
 			return err

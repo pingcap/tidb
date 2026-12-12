@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/context"
+	"github.com/pingcap/tidb/pkg/util/geocodec"
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -365,6 +366,22 @@ func CastColumnValue(ctx expression.BuildContext, val types.Datum, col *model.Co
 
 // castColumnValue casts a value based on column type.
 func castColumnValue(tc types.Context, ec errctx.Context, sqlMode mysql.SQLMode, val types.Datum, ft *types.FieldType, colName string, connID uint64, returnErr, forceIgnoreTruncate bool) (casted types.Datum, err error) {
+	// CastValueIfGeometry must have run first.
+	intest.AssertFunc(func() bool {
+		if ft.GetType() != mysql.TypeGeometry || val.IsNull() {
+			return true
+		}
+		b, err := val.ToBytes()
+		if err != nil {
+			return false
+		}
+		bare, err := geocodec.StoredToBare(b)
+		if err != nil {
+			return false
+		}
+		_, _, err = geocodec.Header(bare)
+		return err == nil
+	}, "a geometry value must be in the stored format before it is cast to its column")
 	casted, err = val.ConvertTo(tc, ft)
 	// TODO: make sure all truncate errors are handled by ConvertTo.
 	if returnErr && err != nil {
@@ -518,6 +535,7 @@ func CheckOnce(cols []*Column) error {
 // When caller is LOAD DATA, `rowCntInLoadData` should be greater than 0 and it
 // will return a ErrWarnNullToNotnull when error.
 // Otherwise, it will return a ErrColumnCantNull when error.
+// For geometry, ErrColumnCantNullNotIgnored.
 func (c *Column) CheckNotNull(data *types.Datum, rowCntInLoadData uint64) error {
 	if (mysql.HasNotNullFlag(c.GetFlag()) || mysql.HasPreventNullInsertFlag(c.GetFlag())) && data.IsNull() {
 		if c.FieldType.EvalType().IsVectorKind() {
@@ -528,6 +546,10 @@ func (c *Column) CheckNotNull(data *types.Datum, rowCntInLoadData uint64) error 
 		if rowCntInLoadData > 0 {
 			return ErrWarnNullToNotnull.GenWithStackByArgs(c.Name, rowCntInLoadData)
 		}
+		if c.GetType() == mysql.TypeGeometry {
+			// MySQL raises 3673 here, not 1048.
+			return ErrColumnCantNullNotIgnored.GenWithStackByArgs(c.Name)
+		}
 		return ErrColumnCantNull.GenWithStackByArgs(c.Name)
 	}
 	return nil
@@ -536,14 +558,15 @@ func (c *Column) CheckNotNull(data *types.Datum, rowCntInLoadData uint64) error 
 // HandleBadNull handles the bad null error.
 // When caller is LOAD DATA, `rowCntInLoadData` should be greater than 0 the
 // error is ErrWarnNullToNotnull.
-// Otherwise, the error is ErrColumnCantNull.
+// Otherwise, the error is ErrColumnCantNull, or ErrColumnCantNullNotIgnored.
 // If BadNullAsWarning is true, it will append the error as a warning, else return the error.
 func (c *Column) HandleBadNull(
 	ec errctx.Context,
 	d *types.Datum,
 	rowCntInLoadData uint64) error {
 	if err := c.CheckNotNull(d, rowCntInLoadData); err != nil {
-		if ec.HandleError(err) == nil {
+		// Geometry has no zero value: always an error.
+		if c.GetType() != mysql.TypeGeometry && ec.HandleError(err) == nil {
 			*d = GetZeroValue(c.ToInfo())
 			return nil
 		}
@@ -610,6 +633,9 @@ func EvalColDefaultExpr(ctx expression.BuildContext, col *model.ColumnInfo, defa
 	if err != nil {
 		return types.Datum{}, err
 	}
+	if d, err = CastValueIfGeometry(d, nil, col); err != nil {
+		return types.Datum{}, err
+	}
 	// Check the evaluated data type by cast.
 	value, err := CastColumnValue(ctx, d, col, false, false)
 	if err != nil {
@@ -627,6 +653,9 @@ func getColDefaultExprValue(ctx expression.BuildContext, col *model.ColumnInfo, 
 	}
 	d, err := expression.EvalSimpleAst(ctx, defaultExpr)
 	if err != nil {
+		return types.Datum{}, err
+	}
+	if d, err = CastValueIfGeometry(d, nil, col); err != nil {
 		return types.Datum{}, err
 	}
 	// Check the evaluated data type by cast.
@@ -698,6 +727,10 @@ func getColDefaultValueFromNil(ctx expression.BuildContext, col *model.ColumnInf
 	if mysql.HasAutoIncrementFlag(col.GetFlag()) {
 		// Auto increment column doesn't have default value and we should not return error.
 		return GetZeroValue(col), nil
+	}
+	if col.GetType() == mysql.TypeGeometry {
+		// Geometry has no zero value: always an error.
+		return types.Datum{}, ErrNoDefaultValue.GenWithStackByArgs(col.Name)
 	}
 	evalCtx := ctx.GetEvalCtx()
 	var strictSQLMode bool

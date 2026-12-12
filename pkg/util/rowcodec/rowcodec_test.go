@@ -25,6 +25,7 @@ import (
 
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/sessionctx/stmtctx"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -312,6 +313,13 @@ func TestTypesNewRowCodec(t *testing.T) {
 	varStrTp := types.NewFieldType(mysql.TypeVarString)
 	varStrTp.SetCollate(mysql.DefaultCollationName)
 
+	geomTp := types.NewFieldType(mysql.TypeGeometry)
+	geomTp.SetCharset(charset.CharsetBin)
+	geomTp.SetCollate(charset.CollationBin)
+	// POINT(1 2) at SRID 0 in the stored format.
+	geomVal := "\x01\x01\x01\x00\x00\x20\x00\x00\x00\x00" +
+		"\x00\x00\x00\x00\x00\x00\xf0\x3f\x00\x00\x00\x00\x00\x00\x00\x40"
+
 	smallTestDataList := []testData{
 		{
 			1,
@@ -454,6 +462,14 @@ func TestTypesNewRowCodec(t *testing.T) {
 			varStrTp,
 			types.NewStringDatum(""),
 			types.NewBytesDatum([]byte("")),
+			nil,
+			false,
+		},
+		{
+			120,
+			geomTp,
+			types.NewCollationStringDatum(geomVal, charset.CollationBin),
+			types.NewBytesDatum([]byte(geomVal)),
 			nil,
 			false,
 		},
