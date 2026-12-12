@@ -99,7 +99,7 @@ type PhysicalHashJoin struct {
 
 	// KeepProbeOrder makes the join deliver its rows in probe-side order, letting an
 	// ORDER BY be served by an ordered probe child instead of a Sort above the join. The
-	// executor pays for it by probing with a single worker. Only ever set for hash join
+	// executor probes in parallel and emits the results in probe-chunk order. Only ever set for hash join
 	// v2 and only when the build side is the inner side; see canKeepProbeOrder.
 	KeepProbeOrder bool
 
