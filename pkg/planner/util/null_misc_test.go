@@ -38,7 +38,7 @@ func TestNullRejectBuiltinRegistrySnapshot(t *testing.T) {
 	sum := sha256.Sum256([]byte(strings.Join(names, "\n")))
 
 	require.NotEmpty(t, names)
-	require.Equal(t, "86e8b9a9a4c008750e33443770da958e2ff342a5d2211efb4d70e296056acb73", hex.EncodeToString(sum[:]))
+	require.Equal(t, "4d81635059fb1ed566236f3879b11169fa453d688bad2113f30b0cbcbc645aa2", hex.EncodeToString(sum[:]))
 
 	internalScalarNames := map[string]struct{}{
 		ast.Cast: {},
