@@ -893,7 +893,7 @@ pub fn rewrite_expr_resolved(
     // deepest single step below ([`rewrite_leaf`]'s split keeps one level
     // under ~30 KB in a debug build); the check itself is a few instructions
     // on the non-growing path.
-    stacker::maybe_grow(128 * 1024, 4 * 1024 * 1024, || {
+    tidb_goruntime::proc::maybe_grow(128 * 1024, 4 * 1024 * 1024, || {
         rewrite_expr_resolved_inner(expr, resolver)
     })
 }

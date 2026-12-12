@@ -616,6 +616,8 @@ impl Executor for SqlKillerCheckExec {
         {
             tidb_tracing::thread_event(|| event.clone());
         }
+        // A goroutine past its time slice yields between operators.
+        tidb_goruntime::proc::preempt_point();
         let start = self.runtime_stats.as_ref().map(|_| Instant::now());
         if let Some(register) = &self.top_profiling {
             register();

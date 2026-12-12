@@ -15,6 +15,7 @@ event-listener = "5.4"
 itoa = "1"
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
+stacker.workspace = true
 simdutf8 = { version = "0.1.5", features = ["aarch64_neon"] }
 tidb-hack = { path = "../tidb-hack" }
 tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }

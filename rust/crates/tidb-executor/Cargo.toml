@@ -196,7 +196,6 @@ tonic.workspace = true
 reqwest = { workspace = true, features = ["blocking"] }
 signal-hook = { workspace = true }
 base64 = { workspace = true }
-stacker = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 crc32fast = { workspace = true }

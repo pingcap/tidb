@@ -63,6 +63,11 @@ struct Running {
     /// The goroutine's [`GoroutineLocal`] values, by local index; boxed so a
     /// value's address is stable while the vector grows.
     locals: std::cell::RefCell<Vec<Option<Box<dyn Any>>>>,
+    /// When the worker last resumed the goroutine ([`preempt_point`]).
+    resumed_at: Cell<std::time::Instant>,
+    /// The goroutine stack's lowest and highest usable addresses
+    /// ([`maybe_grow`]).
+    stack: (usize, usize),
 }
 
 thread_local! {
@@ -171,6 +176,7 @@ impl Future for Task {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let task = &mut *self;
         task.running.cx.set(std::ptr::from_mut(cx).cast());
+        task.running.resumed_at.set(std::time::Instant::now());
         let previous = RUNNING.with(|running| running.replace(&*task.running));
         let resumed = task.coroutine.resume(());
         RUNNING.with(|running| running.set(previous));
@@ -183,13 +189,17 @@ impl Future for Task {
 }
 
 fn task(job: impl FnOnce() + 'static, stack_bytes: usize) -> std::io::Result<Task> {
+    use corosensei::stack::Stack;
+    let stack = DefaultStack::new(stack_bytes)?;
+    let bounds = (stack.limit().get(), stack.base().get());
     let running = Box::new(Running {
         cx: Cell::new(std::ptr::null_mut()),
         yielder: Cell::new(std::ptr::null()),
         locals: std::cell::RefCell::new(Vec::new()),
+        resumed_at: Cell::new(std::time::Instant::now()),
+        stack: bounds,
     });
     let slot: *const Running = &*running;
-    let stack = DefaultStack::new(stack_bytes)?;
     let coroutine = Coroutine::with_stack(stack, move |yielder: &Yielder<(), ()>, ()| {
         // SAFETY: `slot` points into the box the task owns for as long as
         // the coroutine exists; the box never moves.
@@ -302,6 +312,41 @@ pub fn yield_now() {
         cx.waker().wake_by_ref();
         Poll::Pending
     }));
+}
+
+/// Go's preemption of a goroutine that runs past its time slice (10 ms,
+/// `forcePreemptNS`): a goroutine that has run that long since it was last
+/// resumed yields, so the others on its worker (and the worker's netpoller)
+/// run. Called at operator boundaries; free off a goroutine.
+pub fn preempt_point() {
+    const TIME_SLICE: std::time::Duration = std::time::Duration::from_millis(10);
+    let running = running();
+    if running.is_null() {
+        return;
+    }
+    // SAFETY: the running goroutine's state outlives this call.
+    if unsafe { (*running).resumed_at.get() }.elapsed() >= TIME_SLICE {
+        yield_now();
+    }
+}
+
+/// `stacker::maybe_grow` that knows goroutine stacks: stacker measures the
+/// remaining stack against the OS thread's bounds, which a goroutine's stack
+/// is not within, so on a goroutine it would allocate a fresh segment on
+/// every call. Here a goroutine measures against its own stack; anywhere
+/// else (a plain thread, a segment stacker grew) stacker decides.
+pub fn maybe_grow<R>(red_zone: usize, stack_size: usize, callback: impl FnOnce() -> R) -> R {
+    let running = running();
+    if !running.is_null() {
+        // SAFETY: the running goroutine's state outlives this call.
+        let (limit, base) = unsafe { (*running).stack };
+        let marker = 0_u8;
+        let sp = std::ptr::addr_of!(marker) as usize;
+        if sp > limit && sp <= base {
+            return if sp - limit >= red_zone { callback() } else { stacker::grow(stack_size, callback) };
+        }
+    }
+    stacker::maybe_grow(red_zone, stack_size, callback)
 }
 
 /// Go `time.Sleep`.
@@ -860,6 +905,49 @@ mod tests {
         .unwrap();
         assert_eq!(seen, ("first".to_owned(), 0, ("other".to_owned(), 7)));
         NAME.with(|name| assert!(name.borrow().is_empty()));
+    }
+
+    /// A goroutine that keeps computing lets a sibling on its worker run once
+    /// its slice is spent.
+    #[test]
+    fn a_long_running_goroutine_is_preempted_at_its_preempt_points() {
+        let sibling_ran_early = spawn(STACK, || {
+            let ran = std::rc::Rc::new(Cell::new(false));
+            let flag = std::rc::Rc::clone(&ran);
+            let sibling = spawn_local(STACK, move || flag.set(true)).unwrap();
+            let start = Instant::now();
+            while !ran.get() && start.elapsed() < Duration::from_secs(2) {
+                std::hint::black_box((0..1000).sum::<u64>());
+                preempt_point();
+            }
+            sibling.join().unwrap();
+            start.elapsed() < Duration::from_secs(1)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert!(sibling_ran_early);
+    }
+
+    /// On a goroutine, `maybe_grow` runs the callback in place while the
+    /// goroutine's own stack has room (stacker alone would see the OS
+    /// thread's bounds and grow a segment every time).
+    #[test]
+    fn maybe_grow_measures_a_goroutines_own_stack() {
+        let (in_place, sp_ok) = spawn(1 << 20, || {
+            let outer = 0_u8;
+            let outer_sp = std::ptr::addr_of!(outer) as usize;
+            let inner_sp = maybe_grow(64 * 1024, 1 << 20, || {
+                let inner = 0_u8;
+                std::ptr::addr_of!(inner) as usize
+            });
+            // In place: the callback's frame sits just below the caller's.
+            (outer_sp.abs_diff(inner_sp) < 64 * 1024, inner_sp != 0)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert!(in_place && sp_ok);
     }
 
     /// A goroutine's stack is its own: deep recursion within the reserved

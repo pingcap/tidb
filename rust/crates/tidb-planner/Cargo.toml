@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
-stacker = { workspace = true }
 tidb-stmtctx = { path = "../tidb-stmtctx" }
 tidb-lock = { path = "../tidb-lock" }
 tidb-privilege = { path = "../tidb-privilege" }
