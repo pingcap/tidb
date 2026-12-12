@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -28,10 +27,6 @@ import (
 	"github.com/docker/go-units"
 	"github.com/google/btree"
 	"github.com/pingcap/errors"
-	"github.com/pingcap/kvproto/pkg/errorpb"
-	"github.com/pingcap/kvproto/pkg/import_sstpb"
-	"github.com/pingcap/kvproto/pkg/kvrpcpb"
-	berrors "github.com/pingcap/tidb/br/pkg/errors"
 	"github.com/pingcap/tidb/br/pkg/logutil"
 	"github.com/pingcap/tidb/br/pkg/restore/split"
 	"github.com/pingcap/tidb/lightning/pkg/errormanager"
@@ -52,10 +47,8 @@ import (
 	"github.com/pingcap/tidb/pkg/util"
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/hack"
-	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/ranger"
 	"github.com/tikv/client-go/v2/tikv"
-	kvutil "github.com/tikv/client-go/v2/util"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
@@ -239,180 +232,9 @@ func tableIndexKeyRanges(tableInfo *model.TableInfo, indexInfo *model.IndexInfo)
 	return distsql.IndexRangesToKVRangesForTables(nil, tableIDs, indexInfo.ID, ranger.FullRange())
 }
 
-// DupKVStream is a streaming interface for collecting duplicate key-value pairs.
-type DupKVStream interface {
-	// Next returns the next key-value pair or any error it encountered.
-	// At the end of the stream, the error is io.EOF.
-	Next() (key, val []byte, err error)
-	// Close closes the stream.
-	Close() error
-}
-
-// DupKVStreamImpl implements the interface of DupKVStream.
-// It collects duplicate key-value pairs from a pebble.DB.
-//
-//goland:noinspection GoNameStartsWithPackageName
-type DupKVStreamImpl struct {
-	iter Iter
-}
-
-// NewLocalDupKVStream creates a new DupKVStreamImpl with the given duplicate db and key range.
-func NewLocalDupKVStream(dupDB *pebble.DB, keyAdapter common.KeyAdapter, keyRange tidbkv.KeyRange) *DupKVStreamImpl {
-	opts := &pebble.IterOptions{
-		LowerBound: keyRange.StartKey,
-		UpperBound: keyRange.EndKey,
-	}
-	iter := newDupDBIter(dupDB, keyAdapter, opts)
-	iter.First()
-	return &DupKVStreamImpl{iter: iter}
-}
-
-// Next implements the interface of DupKVStream.
-func (s *DupKVStreamImpl) Next() (key, val []byte, err error) {
-	if !s.iter.Valid() {
-		err = s.iter.Error()
-		if err == nil {
-			err = io.EOF
-		}
-		return
-	}
-	key = append(key, s.iter.Key()...)
-	val = append(val, s.iter.Value()...)
-	s.iter.Next()
-	return
-}
-
-// Close implements the interface of DupKVStream.
-func (s *DupKVStreamImpl) Close() error {
-	return s.iter.Close()
-}
-
-type regionError struct {
-	inner *errorpb.Error
-}
-
-// Error implements the interface of error.
-func (r regionError) Error() string {
-	return r.inner.String()
-}
-
-// RemoteDupKVStream implements the interface of DupKVStream.
-// It collects duplicate key-value pairs from a TiKV region.
-type RemoteDupKVStream struct {
-	cli    import_sstpb.ImportSST_DuplicateDetectClient
-	kvs    []*import_sstpb.KvPair
-	atEOF  bool
-	cancel context.CancelFunc
-}
-
-func getDupDetectClient(
-	ctx context.Context,
-	region *split.RegionInfo,
-	keyRange tidbkv.KeyRange,
-	importClientFactory importClientFactory,
-	resourceGroupName string,
-	taskType string,
-	minCommitTS uint64,
-) (import_sstpb.ImportSST_DuplicateDetectClient, error) {
-	leader := region.Leader
-	if leader == nil {
-		return nil, errors.Annotatef(berrors.ErrPDLeaderNotFound,
-			"region id %d has no leader", region.Region.Id)
-	}
-	importClient, err := importClientFactory.create(ctx, leader.GetStoreId())
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	reqCtx := &kvrpcpb.Context{
-		RegionId:    region.Region.GetId(),
-		RegionEpoch: region.Region.GetRegionEpoch(),
-		Peer:        leader,
-		ResourceControlContext: &kvrpcpb.ResourceControlContext{
-			ResourceGroupName: resourceGroupName,
-		},
-		RequestSource: kvutil.BuildRequestSource(true, tidbkv.InternalTxnLightning, taskType),
-	}
-	req := &import_sstpb.DuplicateDetectRequest{
-		Context:     reqCtx,
-		StartKey:    keyRange.StartKey,
-		EndKey:      keyRange.EndKey,
-		MinCommitTs: minCommitTS,
-	}
-	cli, err := importClient.DuplicateDetect(ctx, req)
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	return cli, nil
-}
-
-// NewRemoteDupKVStream creates a new RemoteDupKVStream.
-func NewRemoteDupKVStream(
-	ctx context.Context,
-	region *split.RegionInfo,
-	keyRange tidbkv.KeyRange,
-	importClientFactory importClientFactory,
-	resourceGroupName string,
-	taskType string,
-	minCommitTS uint64,
-) (*RemoteDupKVStream, error) {
-	subCtx, cancel := context.WithCancel(ctx)
-	cli, err := getDupDetectClient(subCtx, region, keyRange, importClientFactory, resourceGroupName, taskType, minCommitTS)
-	if err != nil {
-		cancel()
-		return nil, errors.Trace(err)
-	}
-	s := &RemoteDupKVStream{cli: cli, cancel: cancel}
-	// call tryRecv to see if there are some region errors.
-	if err := s.tryRecv(); err != nil && errors.Cause(err) != io.EOF {
-		cancel()
-		return nil, errors.Trace(err)
-	}
-	return s, nil
-}
-
-func (s *RemoteDupKVStream) tryRecv() error {
-	resp, err := s.cli.Recv()
-	if err != nil {
-		if errors.Cause(err) == io.EOF {
-			s.atEOF = true
-			err = io.EOF
-		}
-		return err
-	}
-	if resp.RegionError != nil {
-		return errors.Cause(regionError{inner: resp.RegionError})
-	}
-	if resp.KeyError != nil {
-		return errors.Errorf("meet key error in duplicate detect response: %s", resp.KeyError.Message)
-	}
-	s.kvs = resp.Pairs
-	return nil
-}
-
-// Next implements the interface of DupKVStream.
-func (s *RemoteDupKVStream) Next() (key, val []byte, err error) {
-	for len(s.kvs) == 0 {
-		if s.atEOF {
-			return nil, nil, io.EOF
-		}
-		if err := s.tryRecv(); err != nil {
-			return nil, nil, errors.Trace(err)
-		}
-	}
-	key, val = s.kvs[0].Key, s.kvs[0].Value
-	s.kvs = s.kvs[1:]
-	return
-}
-
-// Close implements the interface of DupKVStream.
-func (s *RemoteDupKVStream) Close() error {
-	s.cancel()
-	return nil
-}
-
 // dupeDetector provides methods to collect and decode duplicated KV pairs into
 // row data. The results are stored into the errorMgr. This object can only be
-// used once, either for local or remote deduplication.
+// used once for one table, either for local or remote deduplication.
 type dupeDetector struct {
 	tbl               table.Table
 	tableName         string
@@ -767,6 +589,25 @@ type dupTask struct {
 	indexInfo *model.IndexInfo
 }
 
+func (m *dupeDetector) appendDupTasks(tasks []dupTask, keyRanges *tidbkv.KeyRanges, indexInfo *model.IndexInfo) []dupTask {
+	keyRanges.ForEachPartition(func(ranges []tidbkv.KeyRange) {
+		if len(ranges) == 0 {
+			return
+		}
+		// The table ID belongs to the raw key, before keyspace encoding.
+		tid := tablecodec.DecodeTableID(ranges[0].StartKey)
+		for _, r := range ranges {
+			r.StartKey, r.EndKey = m.tikvCodec.EncodeRange(r.StartKey, r.EndKey)
+			tasks = append(tasks, dupTask{
+				KeyRange:  r,
+				tableID:   tid,
+				indexInfo: indexInfo,
+			})
+		}
+	})
+	return tasks
+}
+
 func (m *dupeDetector) buildDupTasks() ([]dupTask, error) {
 	if m.indexID != 0 {
 		return m.buildIndexDupTasks()
@@ -776,22 +617,7 @@ func (m *dupeDetector) buildDupTasks() ([]dupTask, error) {
 		return nil, errors.Trace(err)
 	}
 	tasks := make([]dupTask, 0, keyRanges.TotalRangeNum()*(1+len(m.tbl.Meta().Indices)))
-	putToTaskFunc := func(ranges []tidbkv.KeyRange, indexInfo *model.IndexInfo) {
-		if len(ranges) == 0 {
-			return
-		}
-		tid := tablecodec.DecodeTableID(ranges[0].StartKey)
-		for _, r := range ranges {
-			tasks = append(tasks, dupTask{
-				KeyRange:  r,
-				tableID:   tid,
-				indexInfo: indexInfo,
-			})
-		}
-	}
-	keyRanges.ForEachPartition(func(ranges []tidbkv.KeyRange) {
-		putToTaskFunc(ranges, nil)
-	})
+	tasks = m.appendDupTasks(tasks, keyRanges, nil)
 	for _, indexInfo := range m.tbl.Meta().Indices {
 		if indexInfo.State != model.StatePublic || !indexInfo.Unique {
 			continue
@@ -800,15 +626,9 @@ func (m *dupeDetector) buildDupTasks() ([]dupTask, error) {
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
-		keyRanges.ForEachPartition(func(ranges []tidbkv.KeyRange) {
-			putToTaskFunc(ranges, indexInfo)
-		})
+		tasks = m.appendDupTasks(tasks, keyRanges, indexInfo)
 	}
 
-	// Encode all the tasks
-	for i := range tasks {
-		tasks[i].StartKey, tasks[i].EndKey = m.tikvCodec.EncodeRange(tasks[i].StartKey, tasks[i].EndKey)
-	}
 	return tasks, nil
 }
 
@@ -822,23 +642,7 @@ func (m *dupeDetector) buildIndexDupTasks() ([]dupTask, error) {
 			return nil, errors.Trace(err)
 		}
 		tasks := make([]dupTask, 0, keyRanges.TotalRangeNum())
-		keyRanges.ForEachPartition(func(ranges []tidbkv.KeyRange) {
-			if len(ranges) == 0 {
-				return
-			}
-			tid := tablecodec.DecodeTableID(ranges[0].StartKey)
-			for _, r := range ranges {
-				tasks = append(tasks, dupTask{
-					KeyRange:  r,
-					tableID:   tid,
-					indexInfo: indexInfo,
-				})
-			}
-		})
-		for i := range tasks {
-			tasks[i].StartKey, tasks[i].EndKey = m.tikvCodec.EncodeRange(tasks[i].StartKey, tasks[i].EndKey)
-		}
-		return tasks, nil
+		return m.appendDupTasks(tasks, keyRanges, indexInfo), nil
 	}
 	return nil, nil
 }
@@ -923,22 +727,26 @@ func (m *dupeDetector) CollectDuplicateRowsFromDupDB(ctx context.Context, dupDB 
 	return errors.Trace(g.Wait())
 }
 
+type scannedRegionRange struct {
+	region   *split.RegionInfo
+	keyRange tidbkv.KeyRange
+}
+
 func (m *dupeDetector) splitKeyRangeByRegions(
 	ctx context.Context, keyRange tidbkv.KeyRange,
-) ([]*split.RegionInfo, []tidbkv.KeyRange, error) {
+) ([]scannedRegionRange, error) {
 	allRegions, err := split.PaginateScanRegionWithCodecAware(ctx, m.splitCli, keyRange.StartKey, keyRange.EndKey, 1024)
 	if err != nil {
-		return nil, nil, errors.Trace(err)
+		return nil, errors.Trace(err)
 	}
-	regions := make([]*split.RegionInfo, 0, len(allRegions))
-	keyRanges := make([]tidbkv.KeyRange, 0, len(allRegions))
+	ranges := make([]scannedRegionRange, 0, len(allRegions))
 	for _, region := range allRegions {
 		startKey := keyRange.StartKey
 		endKey := keyRange.EndKey
 		if len(region.Region.StartKey) > 0 {
 			_, regionStartKey, err := codec.DecodeBytes(region.Region.StartKey, nil)
 			if err != nil {
-				return nil, nil, errors.Trace(err)
+				return nil, errors.Trace(err)
 			}
 			if bytes.Compare(startKey, regionStartKey) < 0 {
 				startKey = regionStartKey
@@ -947,21 +755,23 @@ func (m *dupeDetector) splitKeyRangeByRegions(
 		if len(region.Region.EndKey) > 0 {
 			_, regionEndKey, err := codec.DecodeBytes(region.Region.EndKey, nil)
 			if err != nil {
-				return nil, nil, errors.Trace(err)
+				return nil, errors.Trace(err)
 			}
 			if bytes.Compare(endKey, regionEndKey) > 0 {
 				endKey = regionEndKey
 			}
 		}
 		if bytes.Compare(startKey, endKey) < 0 {
-			regions = append(regions, region)
-			keyRanges = append(keyRanges, tidbkv.KeyRange{
-				StartKey: startKey,
-				EndKey:   endKey,
+			ranges = append(ranges, scannedRegionRange{
+				region: region,
+				keyRange: tidbkv.KeyRange{
+					StartKey: startKey,
+					EndKey:   endKey,
+				},
 			})
 		}
 	}
-	return regions, keyRanges, nil
+	return ranges, nil
 }
 
 func (m *dupeDetector) processRemoteDupTaskOnce(
@@ -974,29 +784,26 @@ func (m *dupeDetector) processRemoteDupTaskOnce(
 	algorithm config.DuplicateResolutionAlgorithm,
 ) (madeProgress bool, err error) {
 	//nolint: prealloc
-	var regions []*split.RegionInfo
-	//nolint: prealloc
-	var keyRanges []tidbkv.KeyRange
+	var ranges []scannedRegionRange
 
 	for _, kr := range remainKeyRanges.list() {
-		subRegions, subKeyRanges, err := m.splitKeyRangeByRegions(ctx, kr)
+		subRanges, err := m.splitKeyRangeByRegions(ctx, kr)
 		if err != nil {
 			return false, errors.Trace(err)
 		}
-		regions = append(regions, subRegions...)
-		keyRanges = append(keyRanges, subKeyRanges...)
+		ranges = append(ranges, subRanges...)
 	}
 
 	var metErr common.OnceError
 	wg := &sync.WaitGroup{}
 	atomicMadeProgress := atomic.NewBool(false)
-	for i := range regions {
+	for _, r := range ranges {
 		if ctx.Err() != nil {
 			metErr.Set(ctx.Err())
 			break
 		}
-		region := regions[i]
-		kr := keyRanges[i]
+		region := r.region
+		kr := r.keyRange
 		wg.Add(1)
 		regionPool.Apply(func() {
 			defer wg.Done()
@@ -1124,165 +931,4 @@ func (m *dupeDetector) collectDuplicateRowsFromTiKV(
 		})
 	}
 	return errors.Trace(g.Wait())
-}
-
-// DupeController is used to collect duplicate keys from local and remote data source and resolve duplication.
-type DupeController struct {
-	splitCli  split.SplitClient
-	tikvCli   *tikv.KVStore
-	tikvCodec tikv.Codec
-	errorMgr  *errormanager.ErrorManager
-	// number of workers to do duplicate detection on local db and TiKV
-	// on TiKV, it is the max number of regions being checked concurrently
-	dupeConcurrency     int
-	duplicateDB         *pebble.DB
-	keyAdapter          common.KeyAdapter
-	importClientFactory importClientFactory
-	resourceGroupName   string
-	taskType            string
-}
-
-// CollectLocalDuplicateRows collect duplicate keys from local db. We will store the duplicate keys which
-// may be repeated with other keys in local data source.
-func (local *DupeController) CollectLocalDuplicateRows(ctx context.Context, tbl table.Table, tableName string, opts *encode.SessionOptions, algorithm config.DuplicateResolutionAlgorithm) (hasDupe bool, err error) {
-	logger := log.Wrap(tidblogutil.Logger(ctx)).With(zap.String("table", tableName)).Begin(zap.InfoLevel, "[detect-dupe] collect local duplicate keys")
-	defer func() {
-		logger.End(zap.ErrorLevel, err)
-	}()
-
-	duplicateManager, err := NewDupeDetector(tbl, tableName, local.splitCli, local.tikvCli, local.tikvCodec,
-		local.errorMgr, opts, local.dupeConcurrency, log.Wrap(tidblogutil.Logger(ctx)), local.resourceGroupName, local.taskType)
-	if err != nil {
-		return false, errors.Trace(err)
-	}
-	if err := duplicateManager.CollectDuplicateRowsFromDupDB(ctx, local.duplicateDB, local.keyAdapter, algorithm); err != nil {
-		return false, errors.Trace(err)
-	}
-	return duplicateManager.HasDuplicate(), nil
-}
-
-// CollectRemoteDuplicateRows collect duplicate keys from remote TiKV storage. This keys may be duplicate with
-// the data import by other lightning.
-// TODO: revise the returned arguments to (hasDupe bool, dupInfo *DupInfo, err error) to distinguish the conflict error and the common error
-func (local *DupeController) CollectRemoteDuplicateRows(
-	ctx context.Context,
-	tbl table.Table,
-	tableName string,
-	opts *encode.SessionOptions,
-	algorithm config.DuplicateResolutionAlgorithm,
-) (hasDupe bool, err error) {
-	logger := log.Wrap(tidblogutil.Logger(ctx)).With(zap.String("table", tableName)).Begin(zap.InfoLevel, "[detect-dupe] collect remote duplicate keys")
-	defer func() {
-		logger.End(zap.ErrorLevel, err)
-	}()
-
-	duplicateManager, err := NewDupeDetector(tbl, tableName, local.splitCli, local.tikvCli, local.tikvCodec,
-		local.errorMgr, opts, local.dupeConcurrency, log.Wrap(tidblogutil.Logger(ctx)), local.resourceGroupName, local.taskType)
-	if err != nil {
-		return false, errors.Trace(err)
-	}
-	err = duplicateManager.collectDuplicateRowsFromTiKV(ctx, local.importClientFactory, algorithm)
-	if err != nil {
-		return common.ErrFoundDataConflictRecords.Equal(err) || common.ErrFoundIndexConflictRecords.Equal(err), errors.Trace(err)
-	}
-	return duplicateManager.HasDuplicate(), nil
-}
-
-// ResolveDuplicateRows resolves duplicated rows by deleting/inserting data
-// according to the required algorithm.
-func (local *DupeController) ResolveDuplicateRows(ctx context.Context, tbl table.Table, tableName string, algorithm config.DuplicateResolutionAlgorithm) (err error) {
-	logger := log.Wrap(tidblogutil.Logger(ctx)).With(zap.String("table", tableName)).Begin(zap.InfoLevel, "[resolve-dupe] resolve duplicate rows")
-	defer func() {
-		logger.End(zap.ErrorLevel, err)
-	}()
-
-	switch algorithm {
-	case config.NoneOnDup:
-		logger.Warn("skipping resolution due to selected algorithm. this table will become inconsistent!", zap.String("category", "resolve-dupe"), zap.Stringer("algorithm", algorithm))
-		return nil
-	case config.ReplaceOnDup:
-	default:
-		panic(fmt.Sprintf("[resolve-dupe] unknown conflict.strategy algorithm %v", algorithm))
-	}
-
-	pool := util.NewWorkerPool(uint(local.dupeConcurrency), "resolve duplicate rows")
-
-	tblInfo, err := json.Marshal(tbl.Meta())
-	if err != nil {
-		return errors.Trace(err)
-	}
-	logger.Debug("got tblInfo from tbl",
-		zap.ByteString("tblInfo", tblInfo))
-
-	err = local.errorMgr.ReplaceConflictKeys(
-		ctx, tbl, tableName, pool,
-		func(ctx context.Context, key []byte) ([]byte, error) {
-			value, err := local.getLatestValue(ctx, logger, key)
-			if err != nil {
-				return nil, errors.Trace(err)
-			}
-			return value, nil
-		},
-		func(ctx context.Context, keys [][]byte) error {
-			err := local.deleteDuplicateRows(ctx, logger, keys)
-			if err != nil {
-				logger.Warn("delete duplicate rows encounter error", log.ShortError(err))
-				return common.ErrResolveDuplicateRows.Wrap(errors.Trace(err)).GenWithStackByArgs(tableName)
-			}
-			return nil
-		},
-	)
-
-	return errors.Trace(err)
-}
-
-func (local *DupeController) getLatestValue(
-	ctx context.Context,
-	logger *log.Task,
-	key []byte,
-) ([]byte, error) {
-	snapshot := local.tikvCli.GetSnapshot(math.MaxUint64)
-	entry, err := snapshot.Get(ctx, key)
-	value := entry.Value
-	logger.Debug("getLatestValue",
-		logutil.Key("key", key),
-		zap.Binary("value", value),
-		zap.Error(err))
-	if err != nil {
-		return nil, errors.Trace(err)
-	}
-	return value, nil
-}
-
-func (local *DupeController) deleteDuplicateRows(
-	ctx context.Context,
-	logger *log.Task,
-	keys [][]byte,
-) (err error) {
-	// Starts a Delete transaction.
-	txn, err := local.tikvCli.Begin()
-	if err != nil {
-		return errors.Trace(err)
-	}
-	defer func() {
-		if err == nil {
-			err = txn.Commit(ctx)
-		} else {
-			if rollbackErr := txn.Rollback(); rollbackErr != nil {
-				logger.Warn("failed to rollback transaction", zap.Error(rollbackErr))
-			}
-		}
-	}()
-
-	for _, key := range keys {
-		logger.Debug("deleteDuplicateRows will delete key",
-			zap.String("category", "resolve-dupe"),
-			logutil.Key("key", key))
-		if err := txn.Delete(key); err != nil {
-			return errors.Trace(err)
-		}
-	}
-
-	logger.Debug("number of KV pairs deleted", zap.String("category", "resolve-dupe"), zap.Int("count", txn.Len()))
-	return nil
 }
