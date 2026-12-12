@@ -231,10 +231,14 @@ func GeneratePlanCacheStmtWithAST(ctx context.Context, sctx sessionctx.Context, 
 		relateVersion[id] = tbl.Meta().Revision
 	}
 
+	stmtCharset, stmtCollation := vars.GetCharsetInfo()
 	preparedObj := &PlanCacheStmt{
 		PreparedAst:         prepared,
 		ResolveCtx:          nodeW.GetResolveContext(),
 		StmtDB:              vars.CurrentDB,
+		StmtSQLMode:         vars.SQLMode,
+		StmtCharset:         stmtCharset,
+		StmtCollation:       stmtCollation,
 		StmtText:            paramSQL,
 		VisitInfos:          destBuilder.GetVisitInfo(),
 		NormalizedSQL:       normalizedSQL,
@@ -816,11 +820,14 @@ const (
 
 // PlanCacheStmt store prepared ast from PrepareExec and other related fields
 type PlanCacheStmt struct {
-	PreparedAst *ast.Prepared
-	ResolveCtx  *resolve.Context
-	StmtDB      string // which DB the statement will be processed over
-	VisitInfos  []visitInfo
-	Params      []ast.ParamMarkerExpr
+	PreparedAst   *ast.Prepared
+	ResolveCtx    *resolve.Context
+	StmtDB        string // which DB the statement will be processed over
+	StmtSQLMode   mysql.SQLMode
+	StmtCharset   string
+	StmtCollation string
+	VisitInfos    []visitInfo
+	Params        []ast.ParamMarkerExpr
 
 	// exactDecimalParamOffsets indexes Params for arguments of COALESCE in
 	// eligible non-prepared UPDATE assignments. Other parameters keep the

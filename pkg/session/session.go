@@ -3503,6 +3503,9 @@ func (s *session) rebuildFromPrepareCache(
 
 		// Immutable fields – safe to share with the cached template:
 		StmtDB:              cached.Stmt.StmtDB,
+		StmtSQLMode:         cached.Stmt.StmtSQLMode,
+		StmtCharset:         cached.Stmt.StmtCharset,
+		StmtCollation:       cached.Stmt.StmtCollation,
 		StmtText:            cached.Stmt.StmtText,
 		VisitInfos:          cached.Stmt.VisitInfos,
 		NormalizedSQL:       cached.Stmt.NormalizedSQL,
