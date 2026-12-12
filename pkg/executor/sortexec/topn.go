@@ -196,7 +196,7 @@ func (e *TopNExec) greaterRow(rowI, rowJ chunk.Row) bool {
 	for i, colIdx := range e.keyColumns {
 		cmpFunc := e.keyCmpFuncs[i]
 		cmp := cmpFunc(rowI, colIdx, rowJ, colIdx)
-		if e.ByItems[i].Desc {
+		if e.keyByItems[i].Desc {
 			cmp = -cmp
 		}
 		if cmp > 0 {

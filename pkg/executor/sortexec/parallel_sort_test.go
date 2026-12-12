@@ -187,3 +187,27 @@ func TestIssue55344(t *testing.T) {
 	tk.MustExec("delete from mysql.opt_rule_blacklist where name='column_prune' or name='predicate_push_down';")
 	tk.MustExec("ADMIN reload opt_rule_blacklist;")
 }
+
+func TestIssue74386(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t")
+	tk.MustExec("CREATE TABLE t (id INT PRIMARY KEY, a VARCHAR(5))")
+	tk.MustExec("INSERT INTO t VALUES (1, NULL), (2, 'b'), (3, 'b'), (4, 'a')")
+	tk.MustExec("INSERT INTO mysql.opt_rule_blacklist VALUES('column_prune');")
+	tk.MustExec("ADMIN reload opt_rule_blacklist;")
+	defer func() {
+		tk.MustExec("delete from mysql.opt_rule_blacklist where name='column_prune';")
+		tk.MustExec("ADMIN reload opt_rule_blacklist;")
+	}()
+
+	// Sort, constant first.
+	tk.MustQuery("SELECT a FROM t ORDER BY NULL, a, id").Check(testkit.Rows("<nil>", "a", "b", "b"))
+	// Sort, the Desc flag must stay on id.
+	tk.MustQuery("SELECT a, id FROM t ORDER BY a, NULL, id DESC").Check(testkit.Rows("<nil> 1", "a 4", "b 3", "b 2"))
+	tk.MustQuery("SELECT a, id FROM t ORDER BY NULL, a DESC, 1, id").Check(testkit.Rows("b 2", "b 3", "a 4", "<nil> 1"))
+	// TopN shares the same key layout.
+	tk.MustQuery("SELECT a, id FROM t ORDER BY NULL, a, id DESC LIMIT 3").Check(testkit.Rows("<nil> 1", "a 4", "b 3"))
+	tk.MustQuery("SELECT a, id FROM t ORDER BY a, NULL, id DESC LIMIT 3").Check(testkit.Rows("<nil> 1", "a 4", "b 3"))
+}
