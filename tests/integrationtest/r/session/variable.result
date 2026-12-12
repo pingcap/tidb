@@ -82,6 +82,12 @@ set @@global.tidb_memory_usage_alarm_ratio=default;
 DROP TABLE IF EXISTS t_sel_in_share;
 CREATE TABLE t_sel_in_share (id int DEFAULT NULL);
 insert into t_sel_in_share values (11);
+begin pessimistic;
+select * from t_sel_in_share where id=11 lock in share mode;
+id
+11
+rollback;
+set @@tidb_enable_shared_lock_promotion = 0;
 select * from t_sel_in_share lock in share mode;
 Error 1235 (42000): function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
 set @@tidb_enable_noop_functions = 1;
@@ -89,6 +95,7 @@ select * from t_sel_in_share lock in share mode;
 id
 11
 DROP TABLE t_sel_in_share;
+set @@tidb_enable_shared_lock_promotion = default;
 set @@tidb_enable_noop_functions = default;
 set tidb_enable_table_partition=off;
 show warnings;

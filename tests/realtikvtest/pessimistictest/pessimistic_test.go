@@ -3841,6 +3841,8 @@ func TestForShareWithPromotionPlanCache(t *testing.T) {
 	tk.MustExec(`set @pk=1`)
 
 	tk.MustExec(fmt.Sprintf("set @@tidb_enable_noop_functions = %v", 1))
+	// Start with promotion disabled so the OFF -> ON switch below must invalidate the cached plan.
+	tk.MustExec(fmt.Sprintf("set @@tidb_enable_shared_lock_promotion = %v", 0))
 	tk.MustExec(`prepare st from 'select * from t where a=? for share'`)
 
 	tk.MustExec(`execute st using @pk`)

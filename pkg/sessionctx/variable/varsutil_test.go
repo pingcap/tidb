@@ -57,6 +57,8 @@ func TestTiDBOptOn(t *testing.T) {
 
 func TestNewSessionVars(t *testing.T) {
 	vars := NewSessionVars(nil)
+	require.True(t, vars.SharedLockPromotion)
+	require.Equal(t, vardef.On, GetSysVar(vardef.TiDBEnableSharedLockPromotion).Value)
 	require.Equal(t, vardef.On, vars.EnableRedactLog)
 	require.Equal(t, vardef.On, GetSysVar(vardef.TiDBRedactLog).Value)
 
