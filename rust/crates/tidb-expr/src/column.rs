@@ -163,6 +163,12 @@ impl Column {
         }
     }
 
+    /// Go `Column.CleanHashCode`: drops the cached hash code, which a change
+    /// of `UniqueID` leaves stale.
+    pub fn clean_hash_code(&mut self) {
+        self.hashcode.clear();
+    }
+
     /// Go `HashCode`: `[columnFlag, EncodeInt(UniqueID)]`, cached on first call.
     pub fn hash_code(&mut self) -> &[u8] {
         if self.hashcode.is_empty() {

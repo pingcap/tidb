@@ -114,6 +114,24 @@ pub fn column_substitute_all(
     (outcome.has_fail, outcome.expr)
 }
 
+/// Go `ColumnSubstituteAllFromSource` (`util.go`): [`column_substitute_all`]
+/// for new expressions whose types may differ from the columns they replace.
+/// The error is the one of building a function again from the new
+/// expressions.
+///
+/// # Errors
+///
+/// A function could not be built from the new expressions.
+pub fn column_substitute_all_from_source(
+    expr: &Expression,
+    schema: &Schema,
+    new_exprs: &[Expression],
+    opts: &SubstituteOptions<'_>,
+) -> Result<(bool, Expression), crate::EvalError> {
+    let outcome = column_substitute_impl(expr, schema, new_exprs, true, opts);
+    Ok((outcome.has_fail, outcome.expr))
+}
+
 /// Go `ColumnSubstituteImpl` (`util.go:566`): the full substitution walk.
 ///
 /// `fail1return` is Go's parameter of the same name: when set, the walk
@@ -234,11 +252,24 @@ fn substitute_cast_or_grouping(
 
     // Go captures the ORIGINAL flag and restores it onto the rebuilt node,
     // because cast construction recomputes flags from the new argument.
-    let original_flags = function
+    let mut original_flags = function
         .ret_type
         .as_ref()
         .map(tidb_datatype::FieldType::flags);
     let is_cast = is_cast_name(function.func_name.lowercase());
+    // Go (ff28966df44): "A substituted argument can become nullable (for
+    // example after result masking). Do not restore the old non-null
+    // guarantee."
+    if is_cast
+        && !inner
+            .expr
+            .static_type()
+            .is_some_and(|tp| tp.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL))
+    {
+        if let Some(flags) = &mut original_flags {
+            *flags &= !tidb_datatype::FieldTypeFlags::NOT_NULL;
+        }
+    }
 
     let rebuilt = if is_cast {
         // Go deep-copies the new argument's RetType first: cast construction

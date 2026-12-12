@@ -4354,6 +4354,7 @@ fn find_best_task_4_logical_data_source_paths(
                         && (ds.pk_is_handle() || common_handle.is_some() || explicit_physical_id.is_some());
                     let mut point = if ranges.len() == 1 {
                         PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PointGetPlan {
+                            masking_exprs: None,
                             base: point_base,
                             tbl_info: ds.table_info.clone(),
                             table_id: ds.physical_table_id,
@@ -4373,6 +4374,7 @@ fn find_best_task_4_logical_data_source_paths(
                         })
                     } else {
                         PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
+                            masking_exprs: None,
                             base: point_base,
                             table_id: explicit_physical_id.unwrap_or(ds.physical_table_id),
                             index_id: None,
@@ -5249,6 +5251,7 @@ fn find_best_task_4_logical_data_source_paths(
                     );
                     let mut point = if ranges.len() == 1 {
                         PhysicalPlan::PointGet(tidb_planner_core_operator_physicalop::PointGetPlan {
+                            masking_exprs: None,
                             base: point_base,
                             tbl_info: ds.table_info.clone(),
                             table_id: ds.physical_table_id,
@@ -5276,6 +5279,7 @@ fn find_best_task_4_logical_data_source_paths(
                         })
                     } else {
                         PhysicalPlan::BatchPointGet(tidb_planner_core_operator_physicalop::BatchPointGetPlan {
+                            masking_exprs: None,
                             base: point_base,
                             table_id: ds.physical_table_id,
                             index_id: Some(source_index.read().id),

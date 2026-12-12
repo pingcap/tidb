@@ -1,0 +1,250 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Go `pkg/planner/core/masking_policy_projection_test.go`: masking policies
+//! applied to query results (AT RESULT), with predicates, joins, grouping and
+//! set operators comparing raw values.
+
+use super::table_mode::refusal;
+use super::*;
+
+fn text(session: &mut Session, sql: &str) -> Vec<String> {
+    displayed(rows(session, sql))
+        .into_iter()
+        .map(|row| row.join(" "))
+        .collect()
+}
+
+fn sorted(session: &mut Session, sql: &str) -> Vec<String> {
+    let mut rows = text(session, sql);
+    rows.sort();
+    rows
+}
+
+fn run(session: &mut Session, sql: &str) {
+    assert_eq!(refusal(session, sql), None, "{sql}");
+}
+
+fn refused(session: &mut Session, sql: &str) -> String {
+    refusal(session, sql).unwrap_or_else(|| panic!("{sql} ran"))
+}
+
+fn open() -> (UnistoreClusterStack, Session) {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(2131)).unwrap();
+    rows(&mut session, "CREATE DATABASE IF NOT EXISTS test");
+    rows(&mut session, "USE test");
+    (stack, session)
+}
+
+/// Go `TestMaskingPolicyResultShapes`.
+#[test]
+fn masking_policy_result_shapes() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_shapes(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into t_shapes values (1, 'aa'), (2, 'bb'), (3, 'aa')");
+    run(&mut tk, "create masking policy p_shapes on t_shapes(c) as concat('[', c, ']') enable");
+    for sql in [
+        "select concat(c, '-') from t_shapes limit 1",
+        "select concat(c, '-') from t_shapes order by c limit 1",
+        "select concat(c, '-') from t_shapes where c = 'aa' limit 1",
+        "select concat(d, '-') from (select concat(c, '') as d from t_shapes) s where d = 'aa' limit 1",
+    ] {
+        assert_eq!(text(&mut tk, sql), ["[aa]-"], "{sql}");
+    }
+    assert_eq!(text(&mut tk, "select concat(c, '-') from t_shapes order by c desc limit 1"), ["[bb]-"]);
+    assert_eq!(text(&mut tk, "select *, concat(c, '-') from t_shapes where id = 1 limit 1"), ["1 [aa] [aa]-"]);
+    assert_eq!(
+        text(&mut tk, "select concat(c, '-') as d from t_shapes having d = 'bb-' order by d limit 1"),
+        ["[bb]-"]
+    );
+    assert_eq!(
+        text(&mut tk, "with s as (select c from t_shapes) select /*+ no_merge(s) */ concat(c, '-') from s where c = 'bb' limit 1"),
+        ["[bb]-"]
+    );
+    assert_eq!(
+        text(&mut tk, "with s as (select c from t_shapes) select concat(s1.c, '-') from s s1 join s s2 on s1.c = s2.c where s1.c = 'bb' limit 1"),
+        ["[bb]-"]
+    );
+    assert_eq!(
+        text(&mut tk, "select concat(s.c, '-') from (select c from t_shapes where id = 2) s left join t_shapes t on s.c = t.c limit 1"),
+        ["[bb]-"]
+    );
+    assert_eq!(text(&mut tk, "select max(c), min(c) from t_shapes"), ["[bb] [aa]"]);
+
+    // ROLLUP grouping-set rows keep NULL instead of masking the raw value.
+    assert_eq!(
+        text(&mut tk, "select c, count(*) from t_shapes group by c with rollup order by c"),
+        ["NULL 3", "[aa] 2", "[bb] 1"]
+    );
+    assert_eq!(
+        text(&mut tk, "select c, id from t_shapes where id < 3 group by c, id with rollup order by c, id"),
+        ["NULL NULL", "[aa] NULL", "[aa] 1", "[bb] NULL", "[bb] 2"]
+    );
+    // A NULL that is present in the data still goes through the policy.
+    run(&mut tk, "create table t_rollup_null(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into t_rollup_null values (1, 'aa'), (2, null)");
+    run(&mut tk, "create masking policy p_rollup_null on t_rollup_null(c) as ifnull(c, 'N/A') enable");
+    assert_eq!(
+        text(&mut tk, "select c, count(*) from t_rollup_null group by c with rollup order by grouping(c), c"),
+        ["N/A 1", "aa 1", "NULL 2"]
+    );
+
+    // DISTINCT compares raw result values, even when they have the same masked display.
+    run(&mut tk, "alter table t_shapes modify masking policy p_shapes set expression = mask_full(c)");
+    assert_eq!(text(&mut tk, "select distinct concat(c, '-') from t_shapes order by 1 limit 2"), ["XX-", "XX-"]);
+    assert_eq!(text(&mut tk, "select concat(c, '-') from t_shapes group by c having c = 'bb' limit 1"), ["XX-"]);
+}
+
+/// Go `TestMaskingPolicyUnionOrigins`.
+#[test]
+fn masking_policy_union_origins() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_union_origins(c varchar(10))");
+    run(&mut tk, "insert into t_union_origins values ('aa'), ('bb')");
+    run(&mut tk, "create masking policy p_union_origins on t_union_origins(c) as mask_full(c) enable");
+    run(&mut tk, "create table t_other_origins(c varchar(10))");
+    run(&mut tk, "insert into t_other_origins values ('cc')");
+    run(&mut tk, "create masking policy p_other_origins on t_other_origins(c) as concat('[', c, ']') enable");
+    for sql in [
+        "select 'public' as c union all select c from t_union_origins",
+        "select c from t_union_origins union all select 'public'",
+        "select 'public' as c union select c from t_union_origins",
+        "select c from t_union_origins union select c from t_other_origins",
+        "select c from t_union_origins union select concat(c, '-') from t_union_origins",
+        "select c from (select 'public' as c union all select c from t_union_origins) s",
+        "with s as (select 'public' as c union all select c from t_union_origins) select s1.c from s s1 join s s2 on s1.c = s2.c",
+    ] {
+        let error = refused(&mut tk, sql);
+        assert!(error.contains("masking policy cannot be preserved through UNION"), "{sql}: {error}");
+    }
+    assert_eq!(text(&mut tk, "select c from t_union_origins union select c from t_union_origins"), ["XX", "XX"]);
+    assert_eq!(text(&mut tk, "select c from t_union_origins intersect select 'bb'"), ["XX"]);
+    assert_eq!(text(&mut tk, "select c from t_union_origins except select 'bb'"), ["XX"]);
+    assert_eq!(text(&mut tk, "select 'bb' intersect select c from t_union_origins"), ["bb"]);
+    assert_eq!(
+        text(&mut tk, "select count(*) from (select 'public' as c union all select c from t_union_origins) s"),
+        ["3"]
+    );
+    run(&mut tk, "alter table t_union_origins disable masking policy p_union_origins");
+    assert_eq!(
+        sorted(&mut tk, "select 'public' as c union all select c from t_union_origins"),
+        ["aa", "bb", "public"]
+    );
+}
+
+/// Go `TestMaskingPolicyProjection`.
+#[test]
+fn masking_policy_projection() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into t values (1, 'a'), (2, 'b')");
+    run(&mut tk, "create masking policy p on t(c) as concat(c, 'x') enable");
+    assert_eq!(text(&mut tk, "select c from t order by id"), ["ax", "bx"]);
+    assert_eq!(text(&mut tk, "select concat(c, '-') from t where c = 'a'"), ["ax-"]);
+    // Predicate should still use original value.
+    assert!(text(&mut tk, "select c from t where c = 'ax'").is_empty());
+    // Exercise the masking builtin, DDL cache invalidation, and both fast paths together.
+    run(&mut tk, "alter table t modify masking policy p set expression = mask_full(c)");
+    assert_eq!(text(&mut tk, "select c from t order by id"), ["X", "X"]);
+    assert_eq!(text(&mut tk, "select c from t where id = 1"), ["X"]);
+    assert_eq!(text(&mut tk, "select c from t where id in (1, 2)"), ["X", "X"]);
+    run(&mut tk, "alter table t disable masking policy p");
+    assert_eq!(text(&mut tk, "select c from t order by id"), ["a", "b"]);
+    run(&mut tk, "alter table t enable masking policy p");
+    assert_eq!(text(&mut tk, "select c from t order by id"), ["X", "X"]);
+}
+
+/// Go `TestMaskingPolicyPointGet`.
+#[test]
+fn masking_policy_point_get() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_pointget(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into t_pointget values (1, 'secret'), (2, 'hidden')");
+    run(&mut tk, "create masking policy p_pointget on t_pointget(c) as concat('***', c) enable");
+    assert_eq!(text(&mut tk, "select c from t_pointget where id = 1"), ["***secret"]);
+    assert_eq!(text(&mut tk, "select c from t_pointget where id = 2"), ["***hidden"]);
+    assert_eq!(text(&mut tk, "select id, c from t_pointget where id = 1"), ["1 ***secret"]);
+    assert_eq!(text(&mut tk, "select concat(c, '-') from t_pointget where id = 1"), ["***secret-"]);
+    run(&mut tk, "create unique index idx_c on t_pointget(c)");
+    assert_eq!(text(&mut tk, "select c from t_pointget where c = 'secret'"), ["***secret"]);
+    // Predicate should still use original value
+    assert!(text(&mut tk, "select c from t_pointget where c = '***secret'").is_empty());
+}
+
+/// Go `TestMaskingPolicyBatchPointGet`.
+#[test]
+fn masking_policy_batch_point_get() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_batch_pointget(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into t_batch_pointget values (1, 'secret'), (2, 'hidden'), (3, 'masked')");
+    run(&mut tk, "create masking policy p_batch on t_batch_pointget(c) as concat('***', c) enable");
+    assert_eq!(text(&mut tk, "select c from t_batch_pointget where id in (1, 2)"), ["***secret", "***hidden"]);
+    assert_eq!(
+        text(&mut tk, "select c from t_batch_pointget where id in (1, 2, 3)"),
+        ["***secret", "***hidden", "***masked"]
+    );
+    assert_eq!(
+        text(&mut tk, "select id, c from t_batch_pointget where id in (1, 2)"),
+        ["1 ***secret", "2 ***hidden"]
+    );
+    assert_eq!(text(&mut tk, "select concat(c, '-') from t_batch_pointget where id in (1)"), ["***secret-"]);
+    run(&mut tk, "create unique index idx_c on t_batch_pointget(c)");
+    assert_eq!(
+        sorted(&mut tk, "select c from t_batch_pointget where c in ('secret', 'hidden')"),
+        ["***hidden", "***secret"]
+    );
+    assert!(text(&mut tk, "select c from t_batch_pointget where c in ('***secret')").is_empty());
+    assert_eq!(text(&mut tk, "select c from t_batch_pointget where id in (1)"), ["***secret"]);
+}
+
+/// Go `TestMaskingPolicyFastPathTypes`: a masked value of the column's own
+/// representation stays on the fast path; any other falls back to the
+/// ordinary plan, with the same results.
+#[test]
+fn masking_policy_fast_path_types() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_mask_types(id int primary key, c int, f float)");
+    run(&mut tk, "insert into t_mask_types values (1, 123456789, 1.5), (2, 987654321, 2.5)");
+    run(&mut tk, "create masking policy p_mask_types on t_mask_types(c) as concat('x', c) enable");
+    run(&mut tk, "create masking policy p_mask_float on t_mask_types(f) as f + 1 enable");
+    for suffix in ["", " where id = 1", " where id in (1, 2)"] {
+        let want: &[&str] = if suffix == " where id = 1" {
+            &["x123456789 2.5"]
+        } else {
+            &["x123456789 2.5", "x987654321 3.5"]
+        };
+        assert_eq!(sorted(&mut tk, &format!("select c, f from t_mask_types{suffix}")), want, "{suffix}");
+    }
+    assert_eq!(text(&mut tk, "select f from t_mask_types where id = 1"), ["2.5"]);
+    assert_eq!(sorted(&mut tk, "select f from t_mask_types where id in (1, 2)"), ["2.5", "3.5"]);
+    run(&mut tk, "alter table t_mask_types modify masking policy p_mask_types set expression = c + 1");
+    assert_eq!(text(&mut tk, "select c from t_mask_types where id = 1"), ["123456790"]);
+    assert_eq!(sorted(&mut tk, "select c from t_mask_types where id in (1, 2)"), ["123456790", "987654322"]);
+}
+
+/// Go `TestMaskingPolicyViewIgnoresTemporaryShadow`.
+#[test]
+fn masking_policy_view_ignores_temporary_shadow() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table view_source(c varchar(20))");
+    run(&mut tk, "insert into view_source values ('secret')");
+    run(&mut tk, "create view masked_view as select c from view_source");
+    run(&mut tk, "create masking policy p on view_source(c) as mask_full(c)");
+    assert_eq!(text(&mut tk, "select c from masked_view"), ["XXXXXX"]);
+    run(&mut tk, "create temporary table view_source(c varchar(20))");
+    run(&mut tk, "insert into view_source values ('public')");
+    assert_eq!(text(&mut tk, "select c from masked_view"), ["XXXXXX"]);
+    assert_eq!(text(&mut tk, "select c from view_source"), ["public"]);
+}

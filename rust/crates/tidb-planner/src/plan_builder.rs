@@ -758,6 +758,16 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
 
     /// Go `buildingCTE`.
     pub building_cte: bool,
+    /// Go `buildingSetOprOperands`: the nesting depth while building
+    /// set-operator operands.
+    pub building_set_opr_operands: usize,
+    /// Go `buildingResultSetNode`: true while building a subquery inside a
+    /// FROM clause or an expression, so the final masking projection is
+    /// built only for the outermost query block.
+    pub building_result_set_node: bool,
+    /// Go `maskingPolicyTables`: whether a table read by the statement has a
+    /// masking policy, by table ID.
+    pub(crate) masking_policy_tables: std::collections::HashMap<i64, bool>,
     /// Go `isCTE`.
     pub is_cte: bool,
     /// Go `buildingRecursivePartForCTE`.
@@ -1899,6 +1909,9 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             proj_name_index: None,
             correlated_agg_columns: Vec::new(),
             building_cte: false,
+            building_set_opr_operands: 0,
+            building_result_set_node: false,
+            masking_policy_tables: std::collections::HashMap::new(),
             is_cte: false,
             building_recursive_part_for_cte: false,
             name_map_cte: BTreeSet::new(),
@@ -3220,7 +3233,10 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         self.sub_query_ctx = subquery_ctx;
         let old_hint_flags = self.sub_query_hint_flags;
         self.sub_query_hint_flags = 0;
+        // Go `buildSubquery` builds the query through `buildResultSetNode`.
+        let saved_building_result_set_node = std::mem::replace(&mut self.building_result_set_node, true);
         let inner = self.build_query_stmt(query, false);
+        self.building_result_set_node = saved_building_result_set_node;
         let hint_flags = self.sub_query_hint_flags;
         self.sub_query_hint_flags = old_hint_flags;
         self.sub_query_ctx = old_sub_query_ctx;
@@ -4427,6 +4443,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // outside the CTE body proper, so a derived table's `MERGE()` there is
         // inapplicable.
         self.is_cte = false;
+        // Go: "Mark that we are inside a result-set node so that derived-table
+        // subqueries do not apply AT RESULT masking (the outer query needs
+        // original values)."
+        let saved_building_result_set_node = std::mem::replace(&mut self.building_result_set_node, true);
+        let built = self.build_result_set_node_inner(node);
+        self.building_result_set_node = saved_building_result_set_node;
+        built
+    }
+
+    fn build_result_set_node_inner(&mut self, node: &JoinNode) -> Result<LogicalPlan, PlanError> {
         match node {
             JoinNode::Table(table_ref) => self.build_data_source(table_ref),
             // Both the single-table wrapper (`Join{Right: nil}`) and a real
@@ -6585,6 +6611,16 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             plan = self.build_trim_projection(plan, old_len);
         }
         self.all_names.pop();
+        // Go: "Apply masking at the final result stage (AT RESULT semantics).
+        // This ensures HAVING, ORDER BY, set operators, etc. all used original
+        // values. For CTEs, we skip masking here."
+        if self.building_set_opr_operands == 0
+            && !self.is_cte
+            && !self.building_cte
+            && !self.building_result_set_node
+        {
+            plan = self.build_final_projection_with_masking(plan, old_len)?;
+        }
         Ok((plan, self.get_opt_flag()))
     }
 }

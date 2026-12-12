@@ -12203,6 +12203,7 @@ dependencies = [
  "tidb-fixcontrol",
  "tidb-go-regexp",
  "tidb-go-url",
+ "tidb-gocontext",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-hint",

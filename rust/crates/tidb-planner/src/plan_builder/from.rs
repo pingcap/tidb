@@ -566,7 +566,9 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         check_non_uniq_table_alias_in_join(join, self.oracle_mode)?;
         // Go `buildTableRefs` enters `buildResultSetNode(ctx, from, false)`.
         self.is_cte = false;
+        let saved_building_result_set_node = std::mem::replace(&mut self.building_result_set_node, true);
         let result = self.build_join(join);
+        self.building_result_set_node = saved_building_result_set_node;
         // Go resets this per query block. Multiple recursive SELECT blocks
         // may each reference the CTE once; a second reference in one block
         // is still rejected before this deferred reset runs.

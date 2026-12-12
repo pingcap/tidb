@@ -581,6 +581,21 @@ pub trait TableSource {
         0
     }
 
+    /// Go `b.is.MaskingPolicyByTableColumn(ctx, tableID, columnID)`: the
+    /// masking policy on a table column. A catalog without the masking policy
+    /// cache has none.
+    ///
+    /// # Errors
+    ///
+    /// The policies could not be loaded.
+    fn masking_policy_by_table_column(
+        &self,
+        _table_id: i64,
+        _column_id: i64,
+    ) -> Result<Option<tidb_model::MaskingPolicyInfo>, tidb_terror::MysqlError> {
+        Ok(None)
+    }
+
     /// Go `tableInfo.IsView()` plus `tableInfo.View`
     /// (`logical_plan_builder.go:5047`): the stored definition
     /// `BuildDataSourceFromView` expands.

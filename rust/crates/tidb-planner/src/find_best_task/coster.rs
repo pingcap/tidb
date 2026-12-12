@@ -1260,6 +1260,7 @@ mod tests {
         base.base
             .set_schema(Some(Schema::new(vec![column.clone()])));
         PhysicalPlan::PointGet(PointGetPlan {
+            masking_exprs: None,
             base,
             lock: false,
             table_id: i64::from(id),

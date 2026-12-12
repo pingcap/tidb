@@ -83,6 +83,7 @@ mod joins;
 mod lockstats;
 mod masking_policy;
 mod masking_policy_ddl;
+mod masking_policy_projection;
 mod materialized_view;
 mod mem_quota;
 mod mpp_execution;

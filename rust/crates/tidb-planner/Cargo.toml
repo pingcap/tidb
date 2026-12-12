@@ -92,6 +92,7 @@ tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-hint = { path = "../tidb-hint" }
 tidb-infoschema = { path = "../tidb-infoschema" }
+tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }
 tracing = "0.1"

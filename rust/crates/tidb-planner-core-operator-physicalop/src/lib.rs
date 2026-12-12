@@ -3445,6 +3445,9 @@ pub struct PointGetPlan {
     /// which the executor applies around this read. `None` for a write's
     /// point plan, whose statement locks its rows itself.
     pub select_lock: Option<(tidb_planner_core_operator_logicalop::SelectLockType, u64)>,
+    /// Go `MaskingExprs`: the masking expressions of the output columns, which
+    /// the executor evaluates over each row it reads.
+    pub masking_exprs: Option<Vec<tidb_expr::expression::Expression>>,
 }
 
 /// Go `PointGetPlan.PartitionNames` and its execution-time `PartitionIdx`.
@@ -3492,6 +3495,9 @@ pub struct BatchPointGetPlan {
     pub lock: bool,
     /// See [`PointGetPlan::select_lock`].
     pub select_lock: Option<(tidb_planner_core_operator_logicalop::SelectLockType, u64)>,
+    /// Go `MaskingExprs`: the masking expressions of the output columns, which
+    /// the executor evaluates over each row it reads.
+    pub masking_exprs: Option<Vec<tidb_expr::expression::Expression>>,
 }
 
 /// Go `physicalop.PhysicalIndexMergeReader`. Each partial access path owns a
@@ -6309,6 +6315,7 @@ impl PhysicalPlan {
                 range_rebuild: op.range_rebuild.clone(),
                 lock: op.lock,
                 select_lock: op.select_lock,
+                masking_exprs: op.masking_exprs.clone(),
             }),
             Self::BatchPointGet(op) => Self::BatchPointGet(BatchPointGetPlan {
                 base: base_of(&op.base),
@@ -6324,6 +6331,7 @@ impl PhysicalPlan {
                 desc: op.desc,
                 lock: op.lock,
                 select_lock: op.select_lock,
+                masking_exprs: op.masking_exprs.clone(),
             }),
             Self::IndexMergeReader(op) => Self::IndexMergeReader(PhysicalIndexMergeReader {
                 base: base_of(&op.base),

@@ -233,6 +233,12 @@ pub struct BuildOptions {
     pub target_field_type: Option<FieldType>,
     /// Go `UseNewCollate`. See this module's boundary note.
     pub use_new_collate: bool,
+    /// Go `DisableFold`: preserves the expression tree while a caller
+    /// classifies its dependencies.
+    pub disable_fold: bool,
+    /// Go `DeferredFunctions`: functions kept as deferred constants, evaluated
+    /// in the execution context rather than at build time.
+    pub deferred_functions: Vec<&'static str>,
 }
 
 impl BuildOptions {
@@ -310,6 +316,23 @@ impl BuildOptions {
         self.use_new_collate = use_new_collate;
         self
     }
+
+    /// Go `WithDisableConstantFolding()`: preserves functions when building a
+    /// simple expression.
+    #[must_use]
+    pub fn with_disable_constant_folding(mut self) -> Self {
+        self.disable_fold = true;
+        self
+    }
+
+    /// Go `WithDeferredFunctions(functions)`: keeps the named functions as
+    /// deferred constants. Callers must ensure each function is constant
+    /// within a statement and has no column arguments.
+    #[must_use]
+    pub fn with_deferred_functions(mut self, functions: &[&'static str]) -> Self {
+        self.deferred_functions = functions.to_vec();
+        self
+    }
 }
 
 /// Go `expressionRewriter`'s schema/name scope, as a [`ColumnResolver`].
@@ -327,6 +350,8 @@ pub struct SchemaNameResolver<'a> {
     base: &'a dyn ColumnResolver,
     schema: &'a Schema,
     names: &'a [FieldName],
+    /// Go `rewriter.disableFoldCounter++` for `BuildOptions.DisableFold`.
+    disable_fold: bool,
 }
 
 impl<'a> SchemaNameResolver<'a> {
@@ -337,6 +362,7 @@ impl<'a> SchemaNameResolver<'a> {
             base,
             schema,
             names,
+            disable_fold: false,
         }
     }
 }
@@ -415,6 +441,9 @@ impl ColumnResolver for SchemaNameResolver<'_> {
     }
 
     fn fold_mode(&self) -> ConstantFoldMode {
+        if self.disable_fold {
+            return ConstantFoldMode::Disabled;
+        }
         self.base.fold_mode()
     }
 
@@ -521,9 +550,13 @@ pub fn build_simple_expr(
     // unqualified name is "unknown column" rather than a panic.
     let empty = Schema::default();
     let schema = options.input_schema.as_ref().unwrap_or(&empty);
-    let resolver = SchemaNameResolver::new(ctx, schema, &options.input_names);
+    let mut resolver = SchemaNameResolver::new(ctx, schema, &options.input_names);
+    resolver.disable_fold = options.disable_fold;
 
-    let expr = rewrite_expr_resolved(node, &resolver)?;
+    let mut expr = rewrite_expr_resolved(node, &resolver)?;
+    if !options.deferred_functions.is_empty() {
+        defer_functions(&mut expr, &options.deferred_functions);
+    }
     match &options.target_field_type {
         Some(target) => Ok(crate::builtin_cast::build_cast_function(
             &crate::builtin::ResolverBuildContext(&resolver),
@@ -532,6 +565,31 @@ pub fn build_simple_expr(
         )?),
         None => Ok(expr),
     }
+}
+
+/// Go `expressionRewriter.funcCallToExpression`'s `forceDeferred` arm: a call
+/// of one of `functions` becomes a `Constant` whose `DeferredExpr` is the
+/// function, so it is evaluated where the expression runs. Go wraps the call
+/// as it builds it, under `DisableFold`; the tree is the same when the calls
+/// are wrapped after the build.
+fn defer_functions(expr: &mut Expression, functions: &[&'static str]) {
+    let Expression::ScalarFunction(function) = expr else {
+        return;
+    };
+    if let (true, Some(ret_type)) = (
+        functions.contains(&function.func_name.lowercase()),
+        function.ret_type.clone(),
+    ) {
+        let call = std::mem::replace(expr, Expression::Constant(crate::expression::Constant::new(tidb_datatype::Datum::Null, ret_type)));
+        if let Expression::Constant(constant) = expr {
+            constant.deferred_expr = Some(Box::new(call));
+        }
+        return;
+    }
+    for arg in &mut function.args {
+        defer_functions(arg, functions);
+    }
+    function.clean_hash_code();
 }
 
 /// Go `BuildCastCollationFunction` (`builtin_cast.go:2577`): a string

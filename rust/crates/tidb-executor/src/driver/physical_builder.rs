@@ -4896,6 +4896,7 @@ fn build_point_get(
             )
             .with_partition_names(allowed)
             .with_lock(point_lock(point.lock, point.select_lock, ctx))
+            .with_masking(point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())))
             .with_consistency_report((!ctx.weak_consistency()).then(|| crate::admin_check::ReportContext::of(ctx))),
         );
         return Ok(wrap_point_index_usage(
@@ -4923,7 +4924,8 @@ fn build_point_get(
             output_columns,
             RowDecodeContext::for_query(ctx),
         )
-        .with_lock(point_lock(point.lock, point.select_lock, ctx)),
+        .with_lock(point_lock(point.lock, point.select_lock, ctx))
+            .with_masking(point.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone()))),
     );
     Ok(wrap_point_index_usage(
         child,
@@ -4990,6 +4992,7 @@ fn build_batch_point_get(
             )
             .with_partition_names(allowed)
             .with_lock(point_lock(batch.lock, batch.select_lock, ctx))
+            .with_masking(batch.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone())))
             .with_consistency_report((!ctx.weak_consistency()).then(|| crate::admin_check::ReportContext::of(ctx))),
         );
         return Ok(wrap_point_index_usage(
@@ -5039,7 +5042,8 @@ fn build_batch_point_get(
             RowDecodeContext::for_query(ctx),
         )
         .with_partition_ids(partition_ids)
-        .with_lock(point_lock(batch.lock, batch.select_lock, ctx)),
+        .with_lock(point_lock(batch.lock, batch.select_lock, ctx))
+            .with_masking(batch.masking_exprs.clone().map(|exprs| crate::point_get::PointMasking::new(exprs, ctx.clone()))),
     );
     Ok(wrap_point_index_usage(
         child,
