@@ -376,73 +376,122 @@ func TestAddIndexForGeneratedColumn(t *testing.T) {
 	tk.MustExec("admin check table gcai_table")
 }
 
-func TestAnalyzeStuck(t *testing.T) {
+// TestDDLWaitsForAnalyze checks that a DDL waits for a slow ANALYZE over many status
+// checks, and that the job then records a finished ANALYZE.
+func TestDDLWaitsForAnalyze(t *testing.T) {
 	store := testkit.CreateMockStoreWithSchemaLease(t, indexModifyLease, mockstore.WithDDLChecker())
-
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("set @@tidb_stats_update_during_ddl = 1")
 	tk.MustExec("use test")
-	tk.MustExec("drop table if exists t_add_index_stuck")
-	tk.MustExec("create table t_add_index_stuck (c1 int, c2 int, c3 int)")
+	tk.MustExec("create table t (a int, b int, key idx_b(b))")
+	tk.MustExec("insert into t values (1, 1)")
 
-	for i := 0; i < 10; i++ {
-		tk.MustExec("insert into t_add_index_stuck values (?, ?, ?)", i, i, i)
-	}
+	oldCheckInterval := ddl.DefaultAnalyzeCheckInterval
+	ddl.DefaultAnalyzeCheckInterval = 50 * time.Millisecond
+	t.Cleanup(func() { ddl.DefaultAnalyzeCheckInterval = oldCheckInterval })
 
-	oldCumulativeTimeout := ddl.DefaultCumulativeTimeout
-	defer func() {
-		ddl.DefaultCumulativeTimeout = oldCumulativeTimeout
-	}()
-	ddl.DefaultCumulativeTimeout = 2 * time.Second
-
-	// enable failpoint to simulate analyze stuck
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	// Unblock the ANALYZE also when the test fails, so that the store can close.
+	t.Cleanup(func() { close(release) })
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAnalyzeTable", func() {
-		time.Sleep(ddl.DefaultCumulativeTimeout + 10*time.Second)
+		started <- struct{}{}
+		<-release
+	})
+	var jobID atomic.Int64
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/analyzeTableDone", func(job *model.Job) {
+		jobID.Store(job.ID)
+	})
+
+	for _, sql := range []string{
+		"alter table t add index idx_a(a)",
+		"alter table t modify column b varchar(16)", // rebuilds idx_b
+	} {
+		done := make(chan error, 1)
+		go func() {
+			_, err := tk.Session().Execute(context.Background(), sql)
+			done <- err
+		}()
+		<-started
+		select {
+		case err := <-done:
+			t.Fatalf("%q finished before its ANALYZE, err: %v", sql, err)
+		case <-time.After(2 * time.Second):
+		}
+		release <- struct{}{}
+		require.NoError(t, <-done)
+		historyJob, err := ddl.GetHistoryJobByID(tk.Session(), jobID.Load())
+		require.NoError(t, err)
+		require.Equal(t, int8(model.AnalyzeStateDone), historyJob.ReorgMeta.AnalyzeState, sql)
+	}
+}
+
+// TestDDLAnalyzeScanConcurrency checks the scan concurrency of the ANALYZE that
+// each kind of DDL runs, when the DDL session has tidb_distsql_scan_concurrency 7.
+func TestDDLAnalyzeScanConcurrency(t *testing.T) {
+	store := testkit.CreateMockStoreWithSchemaLease(t, indexModifyLease, mockstore.WithDDLChecker())
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int, b int, c int, key idx_b(b), key idx_c(c))")
+	tk.MustExec("insert into t values (1, 1, 1)")
+	tk.MustExec("set @@tidb_stats_update_during_ddl = 1")
+	tk.MustExec("set @@tidb_distsql_scan_concurrency = 7")
+
+	var concurrency atomic.Int64
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/executor/analyzeColumnsRequestBuilt", func(req *kv.Request) {
+		concurrency.Store(int64(req.Concurrency))
+	})
+	for _, sql := range []string{
+		"alter table t add index idx_a(a)",
+		"alter table t modify column b varchar(16)",   // rebuilds idx_b
+		"alter table t change column c c varchar(16)", // rebuilds idx_c
+		"alter table t add index idx_ab(a, b), add column d int",
+	} {
+		concurrency.Store(0)
+		tk.MustExec(sql)
+		require.Equal(t, int64(7), concurrency.Load(), sql)
+	}
+}
+
+// TestCancelDDLStopsAnalyze checks that cancelling a DDL that waits for its
+// ANALYZE also stops the ANALYZE.
+func TestCancelDDLStopsAnalyze(t *testing.T) {
+	store := testkit.CreateMockStoreWithSchemaLease(t, indexModifyLease, mockstore.WithDDLChecker())
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (a int)")
+	tk.MustExec("insert into t values (1)")
+	tk.MustExec("set @@tidb_stats_update_during_ddl = 1")
+
+	oldCheckInterval := ddl.DefaultAnalyzeCheckInterval
+	ddl.DefaultAnalyzeCheckInterval = 50 * time.Millisecond
+	t.Cleanup(func() { ddl.DefaultAnalyzeCheckInterval = oldCheckInterval })
+
+	// The ANALYZE runs until its context is cancelled.
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/executor/mockSlowAnalyzeV2", "return(true)")
+	var jobID atomic.Int64
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/analyzeTableDone", func(job *model.Job) {
+		jobID.Store(job.ID)
+	})
+	analyzeErr := make(chan error, 1)
+	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterAnalyzeTable", func(err *error) {
+		analyzeErr <- *err
 	})
 
 	done := make(chan error, 1)
 	go func() {
-		_, err := tk.Session().Execute(context.Background(), "alter table t_add_index_stuck add index c3_index(c3)")
+		_, err := tk.Session().Execute(context.Background(), "alter table t add index idx_a(a)")
 		done <- err
 	}()
+	require.Eventually(t, func() bool { return jobID.Load() != 0 }, time.Minute, 10*time.Millisecond)
+	testkit.NewTestKit(t, store).MustExec(fmt.Sprintf("admin cancel ddl jobs %d", jobID.Load()))
+	require.ErrorContains(t, <-done, "Cancelled DDL job")
 	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(10*time.Second + time.Minute):
-		t.Fatalf("add index did not finish in expected time")
+	case err := <-analyzeErr:
+		require.Error(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the ANALYZE did not stop after its DDL was cancelled")
 	}
-
-	tbl := external.GetTableByName(t, tk, "test", "t_add_index_stuck")
-	var found bool
-	for _, idx := range tbl.Indices() {
-		if strings.EqualFold(idx.Meta().Name.L, "c3_index") {
-			found = true
-			break
-		}
-	}
-	require.True(t, found)
-
-	// verify analyze eventually executes successfully by checking stats_meta
-	require.Eventually(t, func() bool {
-		rows := tk.MustQuery("show stats_meta where table_name = 't_add_index_stuck'").Rows()
-		return len(rows) > 0
-	}, time.Minute, 200*time.Millisecond)
-
-	go func() {
-		_, err := tk.Session().Execute(context.Background(), "alter table t_add_index_stuck modify column c2 bigint")
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(10*time.Second + time.Minute):
-		t.Fatalf("modify column did not finish in expected time")
-	}
-
-	require.Eventually(t, func() bool {
-		rows := tk.MustQuery("show stats_meta where table_name = 't_add_index_stuck'").Rows()
-		return len(rows) > 0
-	}, time.Minute, 200*time.Millisecond)
 }
 
 func TestAnalyzeTableWithQuotedIdentifiers(t *testing.T) {
