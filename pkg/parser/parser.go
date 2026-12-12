@@ -26462,7 +26462,13 @@ yynewstate:
 		}
 	case 2833:
 		{
-			parser.yyVAL.item = &ast.FloatOpt{Flen: int(yyS[yypt-3].item.(uint64)), Decimal: int(yyS[yypt-1].item.(uint64))}
+			flen, decimal := int(yyS[yypt-3].item.(uint64)), int(yyS[yypt-1].item.(uint64))
+			if flen < 0 || decimal < 0 {
+				// The value does not fit in an int and would wrap to a negative length or scale.
+				yylex.AppendError(yylex.Errorf(""))
+				return 1
+			}
+			parser.yyVAL.item = &ast.FloatOpt{Flen: flen, Decimal: decimal}
 		}
 	case 2834:
 		{
