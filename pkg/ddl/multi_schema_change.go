@@ -902,6 +902,7 @@ func checkMultiSchemaInfo(
 		return err
 	}
 
+	//nolint:forbidigo
 	err = checkFKCollationsAfterSubJobs(info, is, t.Meta(), schemaName.L, sctx.GetSessionVars().ForeignKeyChecks)
 	if err != nil {
 		return err

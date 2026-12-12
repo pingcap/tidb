@@ -2261,6 +2261,7 @@ func GetModifiableColumnJob(
 	// a self-referencing one, so checkMultiSchemaInfo checks it after all specs are collected.
 	if is != nil && sctx.GetSessionVars().StmtCtx.MultiSchemaInfo == nil {
 		newCols := map[string]*model.ColumnInfo{col.Name.L: newCol.ColumnInfo}
+		//nolint:forbidigo
 		if err = checkFKCollationsAfterAlter(is, schema.Name.L, t.Meta(), newCols, nil, nil, sctx.GetSessionVars().ForeignKeyChecks); err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -2279,6 +2280,7 @@ func buildModifyColumnJob(ctx context.Context, sctx sessionctx.Context, is infos
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	//nolint:forbidigo
 	if err = checkModifyColumnWithForeignKeyConstraint(is, schema.Name.L, t.Meta(), col.ColumnInfo, newCol.ColumnInfo, sctx.GetSessionVars().ForeignKeyChecks); err != nil {
 		return nil, errors.Trace(err)
 	}
