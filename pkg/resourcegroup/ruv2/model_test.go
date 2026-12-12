@@ -95,6 +95,7 @@ func TestCalculateRejectsInvalidInput(t *testing.T) {
 		units   StmtUnits
 		weights StmtWeights
 	}{
+		{name: "negative expression count", units: StmtUnits{ExprUnits: ExprUnits{ExprJSON: -1}}, weights: DefaultWeights()},
 		{name: "negative unit", units: StmtUnits{CPUWork: -1}, weights: DefaultWeights()},
 		{name: "NaN unit", units: StmtUnits{ScanBytes: math.NaN()}, weights: DefaultWeights()},
 		{name: "infinite unit", units: StmtUnits{WriteBytes: math.Inf(1)}, weights: DefaultWeights()},
@@ -136,12 +137,14 @@ func TestStmtUnitsValid(t *testing.T) {
 
 func TestStmtUnitsArithmetic(t *testing.T) {
 	left := StmtUnits{
-		CPUWork: 1, ScanBytes: 2, NetBytes: 3, FrontendCompileBytes: 4,
+		ExprUnits: ExprUnits{ExprLike: 1, ExprJSON: 2, ExprRegexp: 3, ExprHash: 4},
+		CPUWork:   1, ScanBytes: 2, NetBytes: 3, FrontendCompileBytes: 4,
 		HashStateRows: 5, JoinOutputRows: 6, WriteStatement: 7,
 		OperatorNum: 8, WriteKeys: 9, WriteBytes: 10,
 	}
 	right := StmtUnits{
-		CPUWork: 10, ScanBytes: 9, NetBytes: 8, FrontendCompileBytes: 7,
+		ExprUnits: ExprUnits{ExprLike: 5, ExprJSON: 6, ExprRegexp: 7, ExprHash: 8},
+		CPUWork:   10, ScanBytes: 9, NetBytes: 8, FrontendCompileBytes: 7,
 		HashStateRows: 6, JoinOutputRows: 5, WriteStatement: 4,
 		OperatorNum: 3, WriteKeys: 2, WriteBytes: 1,
 	}
@@ -153,7 +156,8 @@ func TestStmtUnitsArithmetic(t *testing.T) {
 	}
 
 	want := StmtUnits{
-		CPUWork: 11, ScanBytes: 11, NetBytes: 11, FrontendCompileBytes: 11,
+		ExprUnits: ExprUnits{ExprLike: 6, ExprJSON: 8, ExprRegexp: 10, ExprHash: 12},
+		CPUWork:   11, ScanBytes: 11, NetBytes: 11, FrontendCompileBytes: 11,
 		HashStateRows: 11, JoinOutputRows: 11, WriteStatement: 11,
 		OperatorNum: 11, WriteKeys: 11, WriteBytes: 11,
 	}
@@ -193,7 +197,8 @@ func TestCrossAZNetwork(t *testing.T) {
 func BenchmarkCompiledFormulaCalculate(b *testing.B) {
 	const linearAllUnits = "cpuwork * 1.5 + scanbyte * 0.125 + netbyte * 0.25 + crossaznetbyte * 0.5 + " +
 		"frontendcompilebyte * 0.125 + hashstaterow * 2 + joinoutputrow * 3 + " +
-		"writestatement * 4 + operatornum * 5 + writekey * 6 + writebyte * 0.0625"
+		"writestatement * 4 + operatornum * 5 + writekey * 6 + writebyte * 0.0625 + " +
+		"expr_like + expr_json + expr_regexp + expr_hash"
 	units := StatementUnits{
 		TiDB: StmtUnits{CPUWork: 128, FrontendCompileBytes: 192, HashStateRows: 24, OperatorNum: 4, WriteStatement: 1},
 		TiKV: StmtUnits{ScanBytes: 16384, NetBytes: 4096, OperatorNum: 3, WriteKeys: 32, WriteBytes: 2048},

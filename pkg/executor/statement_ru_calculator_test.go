@@ -161,7 +161,8 @@ func TestFormulaCalculator(t *testing.T) {
 
 func TestFormulaCalculatorUnitNames(t *testing.T) {
 	units := StatementUnits{TiDB: ruv2.StmtUnits{
-		CPUWork: 1, ScanBytes: 2, NetBytes: 4, CrossAZNetBytes: 3,
+		ExprUnits: ruv2.ExprUnits{ExprLike: 12, ExprJSON: 13, ExprRegexp: 14, ExprHash: 15},
+		CPUWork:   1, ScanBytes: 2, NetBytes: 4, CrossAZNetBytes: 3,
 		FrontendCompileBytes: 5, HashStateRows: 6, JoinOutputRows: 7,
 		WriteStatement: 8, OperatorNum: 9, WriteKeys: 10, WriteBytes: 11,
 	}}
@@ -181,15 +182,19 @@ func TestFormulaCalculatorUnitNames(t *testing.T) {
 		{"operator_num", "operatornum", 9},
 		{"write_keys", "writekey", 10},
 		{"write_bytes", "writebyte", 11},
+		{"expr_like", "exprlike", 12},
+		{"expr_json", "exprjson", 13},
+		{"expr_regexp", "exprregexp", 14},
+		{"expr_hash", "exprhash", 15},
 	} {
 		for _, name := range []string{tc.name, tc.alias} {
 			t.Run(name, func(t *testing.T) {
-				calculator, err := CompileFormula(name, "0", "0", "tidbRU")
+				calculator, err := CompileFormula(name, "0", "0", "tidbRU + "+name)
 				require.NoError(t, err)
 				tidb, _, _, total, err := calculator.Calculate(units)
 				require.NoError(t, err)
 				require.Equal(t, tc.want, tidb)
-				require.Equal(t, tc.want, total)
+				require.Equal(t, 2*tc.want, total)
 			})
 		}
 	}

@@ -383,16 +383,6 @@ func publishStatementRUCalibrationSafely(
 		"observeStatementRUCalibrationUnitsForTest",
 		connectionID,
 		snapshot.State.String(),
-		snapshot.Units.CPUWork,
-		snapshot.Units.ScanBytes,
-		snapshot.Units.NetBytes,
-		snapshot.Units.FrontendCompileBytes,
-		snapshot.Units.HashStateRows,
-		snapshot.Units.JoinOutputRows,
-		snapshot.Units.WriteStatement,
-		snapshot.Units.OperatorNum,
-		snapshot.Units.WriteKeys,
-		snapshot.Units.WriteBytes,
-		snapshot.Units.CrossAZNetBytes,
+		snapshot.Units,
 	)
 }

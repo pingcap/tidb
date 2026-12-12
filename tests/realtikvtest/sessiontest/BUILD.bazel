@@ -24,6 +24,7 @@ go_test(
         "//pkg/meta",
         "//pkg/metrics",
         "//pkg/parser/ast",
+        "//pkg/resourcegroup/ruv2",
         "//pkg/session",
         "//pkg/sessionctx/vardef",
         "//pkg/store/helper",

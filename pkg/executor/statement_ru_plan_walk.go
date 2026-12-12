@@ -609,6 +609,7 @@ func calculateStatementRUPlanChildFirst(
 		return statementRUOperatorResult{state: statementRUOperatorInvalid}
 	}
 
+	beforeExpr := calculator.units.ExprUnits
 	beforeCPU, beforeHashState := calculator.units.CPUWork, calculator.units.HashStateRows
 	beforeJoinOutput, beforeNet, beforeCrossAZ := calculator.units.JoinOutputRows, calculator.units.NetBytes, calculator.units.CrossAZNetBytes
 	var beforeOperator ruv2.StmtUnits
@@ -782,17 +783,12 @@ func calculateStatementRUPlanChildFirst(
 			return statementRUOperatorResult{state: statementRUOperatorUnsupported}
 		}
 	case *physicalop.PhysicalProjection:
-		// Projection CPU work is one expression slot per actual input row. This
-		// is linear across repeated executions, so merged child rows are the
-		// sufficient statistic for the current model.
+		// Expression counts scale linearly with input rows across repeated executions.
 		if !statementRUOperatorRunsAtSupportedSite(operator) || len(children) != 1 {
 			return statementRUOperatorResult{state: statementRUOperatorUnsupported}
 		}
-		expressionCount := len(origin.Exprs)
-		if !addStatementRUCPUWork(
-			calculator,
-			float64(children[0].outputRows)*float64(expressionCount),
-		) {
+		work := statementRUExprWork{evaluateDeferred: operator.IsRoot}
+		if !work.addExprs(origin.Exprs, true) || !addStatementRUExprWork(calculator, work, float64(children[0].outputRows)) {
 			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
 	case *physicalop.PhysicalUnionScan:
@@ -873,29 +869,26 @@ func calculateStatementRUPlanChildFirst(
 		}
 	case *physicalop.PhysicalSelection:
 		// CPU work for Selection is defined as the child output-row count
-		// multiplied by len(Conditions), not the surviving output-row count.
-		// Condition slots are counted without modeling short-circuit evaluation.
+		// multiplied by per-row expression work.
+		// Count all condition trees even when evaluation can short-circuit.
 		if !statementRUOperatorRunsAtSupportedSite(operator) || len(children) != 1 {
 			return statementRUOperatorResult{state: statementRUOperatorUnsupported}
 		}
-		if !addStatementRUCPUWork(calculator, float64(children[0].outputRows)*float64(len(origin.Conditions))) {
+		work := statementRUExprWork{evaluateDeferred: operator.IsRoot}
+		if !work.addExprs(origin.Conditions, true) || !addStatementRUExprWork(calculator, work, float64(children[0].outputRows)) {
 			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
 	case *physicalop.PhysicalWindow:
-		// CPUWork = child rows * (window functions + partition keys + order keys
-		// + start/end range-frame CalcFuncs). A child Sort owns sorting work
-		// separately; this formula applies to both root and MPP Window.
+		// Charge window functions and their arguments, partition/order keys and
+		// frame-bound calculations per input row. The child Sort owns sorting work.
 		if !operator.IsRoot && !statementRUOperatorRunsAtMPP(operator) {
 			return statementRUOperatorResult{state: statementRUOperatorUnsupported}
 		}
 		if len(children) != 1 {
 			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
-		expressionCount := statementRUWindowExpressionCount(origin)
-		if !addStatementRUCPUWork(
-			calculator,
-			float64(children[0].outputRows)*float64(expressionCount),
-		) {
+		work := statementRUExprWork{evaluateDeferred: operator.IsRoot}
+		if !work.addWindow(origin) || !addStatementRUExprWork(calculator, work, float64(children[0].outputRows)) {
 			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
 	case *physicalop.PhysicalSort:
@@ -921,7 +914,6 @@ func calculateStatementRUPlanChildFirst(
 		if !statementRUOperatorRunsAtSupportedSite(operator) || len(children) != 1 {
 			return statementRUOperatorResult{state: statementRUOperatorUnsupported}
 		}
-		statementRUAssertOrderingMaterialized(origin.ByItems)
 		var retainedRows uint64
 		if operator.IsRoot {
 			if origin.Count == 0 {
@@ -937,6 +929,15 @@ func calculateStatementRUPlanChildFirst(
 				return statementRUOperatorResult{state: statementRUOperatorUnsupported}
 			}
 			retainedRows = origin.Count
+		}
+		if !operator.IsRoot && operator.StoreType == kv.TiKV {
+			// Cop TopN can evaluate ordering expressions directly on each input row.
+			var work statementRUExprWork
+			if !work.addOrderBy(origin.ByItems) || !addStatementRUExprWork(calculator, work, float64(children[0].outputRows)) {
+				return statementRUOperatorResult{state: statementRUOperatorInvalid}
+			}
+		} else {
+			statementRUAssertOrderingMaterialized(origin.ByItems)
 		}
 		if !addStatementRUCPUWork(calculator, statementRUSortWork(children[0].outputRows, retainedRows)) {
 			return statementRUOperatorResult{state: statementRUOperatorInvalid}
@@ -1015,6 +1016,10 @@ func calculateStatementRUPlanChildFirst(
 		engine = statementRUTiKV
 	}
 	compute := &calculator.compute[engine]
+	compute.ExprLike += calculator.units.ExprLike - beforeExpr.ExprLike
+	compute.ExprJSON += calculator.units.ExprJSON - beforeExpr.ExprJSON
+	compute.ExprRegexp += calculator.units.ExprRegexp - beforeExpr.ExprRegexp
+	compute.ExprHash += calculator.units.ExprHash - beforeExpr.ExprHash
 	compute.cpuWork += calculator.units.CPUWork - beforeCPU
 	compute.hashStateRows += calculator.units.HashStateRows - beforeHashState
 	if countOperators {
@@ -1073,7 +1078,7 @@ func calculateStatementRUPlanChildFirst(
 // collectStatementRUJoinUnits charges one supported root Join or MPP HashJoin using
 // these formulas:
 //
-//	CPUWork = (left child rows + right child rows) * input expression count + joined rows * other condition count
+//	CPUWork = (left child rows + right child rows) * input expression count + max(outer rows, range builds) * range argument work + joined rows * other condition count
 //	JoinOutputRows = candidate pairs processed before other conditions
 //	HashStateRows = constructed HashJoin lookup-state rows
 //
@@ -1117,8 +1122,29 @@ func collectStatementRUJoinUnits(
 		}
 	}
 	inputRows := float64(children[0].outputRows) + float64(children[1].outputRows)
-	cpuWork := inputRows*float64(contract.inputExpressionCount) + joinedRows*float64(contract.otherConditionCount)
-	if !addStatementRUCPUWork(&delta, cpuWork) ||
+	input := statementRUExprWork{base: float64(contract.keySlots), evaluateDeferred: operator.IsRoot}
+	if filters := contract.compareFilters; filters != nil {
+		input.base += float64(len(filters.OpType))
+		// Keep the outer-row estimate even when lookup keys were deduplicated,
+		// but account for repeated range builds across partitions.
+		rangeRows := runtimeStatsColl.GetIndexJoinRangeRows(operator.Origin.ID())
+		if rangeRows < 0 {
+			return statementRUOperatorInvalid
+		}
+		// The outer (build) side comes first unless the flat plan says otherwise.
+		outer := 0
+		if operator.NeedReverseDriverSide {
+			outer = 1
+		}
+		rangeWork := statementRUExprWork{evaluateDeferred: true}
+		if !rangeWork.addExprs(filters.RangeArgs(), false) ||
+			!addStatementRUExprWork(&delta, rangeWork, float64(max(rangeRows, children[outer].outputRows))) {
+			return statementRUOperatorInvalid
+		}
+	}
+	other := statementRUExprWork{evaluateDeferred: operator.IsRoot}
+	if !input.addExprs(contract.left, true) || !input.addExprs(contract.right, true) || !other.addExprs(contract.other, true) ||
+		!addStatementRUExprWork(&delta, input, inputRows) || !addStatementRUExprWork(&delta, other, joinedRows) ||
 		!addStatementRUJoinOutputRows(&delta, joinedRows) {
 		return statementRUOperatorInvalid
 	}
@@ -1134,9 +1160,10 @@ func collectStatementRUJoinUnits(
 }
 
 type statementRUJoinContract struct {
-	inputExpressionCount int
-	otherConditionCount  int
-	hashState            bool
+	keySlots           int
+	compareFilters     *physicalop.ColWithCmpFuncManager
+	left, right, other expression.CNFExprs
+	hashState          bool
 }
 
 // statementRUJoinContractForPlan is the single support matrix for root Join and MPP HashJoin
@@ -1149,41 +1176,32 @@ type statementRUJoinContract struct {
 //	IndexMergeJoin = CompareFuncs + OuterCompareFuncs + LeftConditions + RightConditions + CompareFilters.OpType
 func statementRUJoinContractForPlan(plan base.Plan) (statementRUJoinContract, bool) {
 	contract := statementRUJoinContract{}
-	compareFilterCount := func(filters *physicalop.ColWithCmpFuncManager) int {
-		if filters == nil {
-			return 0
-		}
-		return len(filters.OpType)
-	}
 	var joinType base.JoinType
 	switch join := plan.(type) {
 	case *physicalop.PhysicalHashJoin:
-		contract.otherConditionCount = len(join.OtherConditions)
+		contract.left, contract.right, contract.other = join.LeftConditions, join.RightConditions, join.OtherConditions
 		joinType = join.JoinType
 		contract.hashState = true
-		contract.inputExpressionCount = len(join.EqualConditions) + len(join.NAEqualConditions) +
-			len(join.LeftConditions) + len(join.RightConditions)
+		contract.keySlots = len(join.EqualConditions) + len(join.NAEqualConditions)
 	case *physicalop.PhysicalMergeJoin:
-		contract.otherConditionCount = len(join.OtherConditions)
+		contract.left, contract.right, contract.other = join.LeftConditions, join.RightConditions, join.OtherConditions
 		joinType = join.JoinType
-		contract.inputExpressionCount = len(join.CompareFuncs) + len(join.LeftConditions) +
-			len(join.RightConditions)
+		contract.keySlots = len(join.CompareFuncs)
 	case *physicalop.PhysicalIndexJoin:
-		contract.otherConditionCount = len(join.OtherConditions)
+		contract.left, contract.right, contract.other = join.LeftConditions, join.RightConditions, join.OtherConditions
 		joinType = join.JoinType
-		contract.inputExpressionCount = len(join.OuterJoinKeys) + len(join.LeftConditions) +
-			len(join.RightConditions) + compareFilterCount(join.CompareFilters)
+		contract.keySlots = len(join.OuterJoinKeys)
+		contract.compareFilters = join.CompareFilters
 	case *physicalop.PhysicalIndexHashJoin:
-		contract.otherConditionCount = len(join.OtherConditions)
+		contract.left, contract.right, contract.other = join.LeftConditions, join.RightConditions, join.OtherConditions
 		joinType = join.JoinType
-		contract.inputExpressionCount = len(join.OuterHashKeys) + len(join.LeftConditions) +
-			len(join.RightConditions) + compareFilterCount(join.CompareFilters)
+		contract.keySlots = len(join.OuterHashKeys)
+		contract.compareFilters = join.CompareFilters
 	case *physicalop.PhysicalIndexMergeJoin:
-		contract.otherConditionCount = len(join.OtherConditions)
+		contract.left, contract.right, contract.other = join.LeftConditions, join.RightConditions, join.OtherConditions
 		joinType = join.JoinType
-		contract.inputExpressionCount = len(join.CompareFuncs) + len(join.OuterCompareFuncs) +
-			len(join.LeftConditions) + len(join.RightConditions) +
-			compareFilterCount(join.CompareFilters)
+		contract.keySlots = len(join.CompareFuncs) + len(join.OuterCompareFuncs)
+		contract.compareFilters = join.CompareFilters
 	default:
 		return statementRUJoinContract{}, false
 	}
@@ -1193,7 +1211,7 @@ func statementRUJoinContractForPlan(plan base.Plan) (statementRUJoinContract, bo
 // collectStatementRUAggregationUnits charges one supported root, TiKV cop, or MPP
 // Aggregation occurrence using these formulas:
 //
-//	CPUWork = child rows * (GroupByItems + AggFuncs)
+//	CPUWork = child rows * group and aggregate expression work
 //	HashStateRows = constructed root HashAgg group-map rows, or observed TiKV HashAgg output rows
 //	HashStateRows = reported TiFlash hash-table sizes for MPP HashAgg
 //
@@ -1225,11 +1243,8 @@ func collectStatementRUAggregationUnits(
 	default:
 		return statementRUOperatorUnsupported
 	}
-	expressionCount := len(baseAgg.GroupByItems) + len(baseAgg.AggFuncs)
-	if !addStatementRUCPUWork(
-		&delta,
-		float64(children[0].outputRows)*float64(expressionCount),
-	) {
+	work := statementRUExprWork{evaluateDeferred: operator.IsRoot}
+	if !work.addAgg(baseAgg) || !addStatementRUExprWork(&delta, work, float64(children[0].outputRows)) {
 		return statementRUOperatorInvalid
 	}
 	if !hashAgg {
@@ -1276,22 +1291,9 @@ func collectStatementRUHashStateRows(
 	return statementRUOperatorComplete
 }
 
-func statementRUWindowExpressionCount(window *physicalop.PhysicalWindow) int {
-	count := len(window.WindowFuncDescs) + len(window.PartitionBy) + len(window.OrderBy)
-	if window.Frame != nil {
-		if window.Frame.Start != nil {
-			count += len(window.Frame.Start.CalcFuncs)
-		}
-		if window.Frame.End != nil {
-			count += len(window.Frame.End.CalcFuncs)
-		}
-	}
-	return count
-}
-
 // collectStatementRUShuffleUnits computes CPUWork = sum_i(n_i * (k_i + 1)),
 // where n_i is DataSources[i]'s output-row count and k_i is
-// len(ByItemArrays[i]). The +1 accounts for partitioning each row.
+// the expression work of ByItemArrays[i]. The +1 accounts for partitioning each row.
 // Worker clones share row statistics, so concurrency is not another multiplier.
 func collectStatementRUShuffleUnits(
 	shuffle *physicalop.PhysicalShuffle,
@@ -1306,8 +1308,8 @@ func collectStatementRUShuffleUnits(
 		if rows.Invalid() {
 			return statementRUOperatorInvalid
 		}
-		multiplier := len(shuffle.ByItemArrays[sourceOrdinal]) + 1
-		if !addStatementRUCPUWork(calculator, float64(rows.Rows)*float64(multiplier)) {
+		work := statementRUExprWork{base: 1, evaluateDeferred: true}
+		if !work.addExprs(shuffle.ByItemArrays[sourceOrdinal], true) || !addStatementRUExprWork(calculator, work, float64(rows.Rows)) {
 			return statementRUOperatorInvalid
 		}
 	}
@@ -1542,6 +1544,14 @@ func statementRUAssertOrderingMaterialized(byItems []*plannercoreutil.ByItems) {
 	}, "statement RU expects Sort/TopN ordering expressions to be materialized")
 }
 
+func addStatementRUExprWork(calculator *statementRUCalculator, work statementRUExprWork, rows float64) bool {
+	calculator.units.ExprLike += rows * work.ExprLike
+	calculator.units.ExprJSON += rows * work.ExprJSON
+	calculator.units.ExprRegexp += rows * work.ExprRegexp
+	calculator.units.ExprHash += rows * work.ExprHash
+	return addStatementRUCPUWork(calculator, rows*work.base)
+}
+
 func addStatementRUCPUWork(calculator *statementRUCalculator, work float64) bool {
 	if calculator == nil || work < 0 || math.IsNaN(work) || math.IsInf(work, 0) {
 		return false
@@ -1581,13 +1591,10 @@ func mergeStatementRUUnitDelta(calculator *statementRUCalculator, delta ruv2.Stm
 	if calculator == nil {
 		return false
 	}
-	merged := *calculator
-	if !addStatementRUCPUWork(&merged, delta.CPUWork) ||
-		!addStatementRUScanBytes(&merged, delta.ScanBytes) ||
-		!addStatementRUHashStateRows(&merged, delta.HashStateRows) ||
-		!addStatementRUJoinOutputRows(&merged, delta.JoinOutputRows) {
+	merged := calculator.units.Add(delta)
+	if !delta.Valid() || !merged.Valid() {
 		return false
 	}
-	*calculator = merged
+	calculator.units = merged
 	return true
 }

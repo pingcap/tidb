@@ -189,16 +189,27 @@ func ruFormulaVariable(name string, total bool) (int, bool) {
 		return 9, true
 	case "write_bytes", "writebyte":
 		return 10, true
+	case "expr_like", "exprlike":
+		return 11, true
+	case "expr_json", "exprjson":
+		return 12, true
+	case "expr_regexp", "exprregexp":
+		return 13, true
+	case "expr_hash", "exprhash":
+		return 14, true
 	default:
 		return 0, false
 	}
 }
 
-func ruFormulaValues(units StmtUnits) [11]float64 {
-	return [11]float64{
+const ruFormulaUnitCount = 15
+
+func ruFormulaValues(units StmtUnits) [ruFormulaUnitCount]float64 {
+	return [ruFormulaUnitCount]float64{
 		units.CPUWork, units.ScanBytes, units.NetBytes, units.CrossAZNetBytes,
 		units.FrontendCompileBytes, units.HashStateRows, units.JoinOutputRows,
 		units.WriteStatement, units.OperatorNum, units.WriteKeys, units.WriteBytes,
+		units.ExprLike, units.ExprJSON, units.ExprRegexp, units.ExprHash,
 	}
 }
 
@@ -244,7 +255,7 @@ func (expr *ruFormulaExpr) eval(values []float64) (float64, error) {
 
 // Calculate evaluates each engine formula and then the total formula.
 func (calculator *CompiledFormula) Calculate(units StatementUnits) (tidbRU, tikvRU, tiflashRU, totalRU float64, err error) {
-	var totalValues [14]float64
+	var totalValues [3 + ruFormulaUnitCount]float64
 	for engineIndex, item := range []struct {
 		name    string
 		units   StmtUnits
