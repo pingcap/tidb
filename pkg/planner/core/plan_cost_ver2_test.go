@@ -981,7 +981,8 @@ func TestHashAggMemCostGatedOnFreeOrdering(t *testing.T) {
 func TestIndexLookUpDoubleReadTasksSkipConstantIndexColumns(t *testing.T) {
 	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
 		tk.MustExec("use test")
-		tk.MustExec("create table t(id int primary key, a int, b int, c int, pad varchar(64), key ab(a, b), key ac(a, c))")
+		tk.MustExec("create table t(id int primary key, a int, b int, c int, d int, e int, f int, g int, pad varchar(64), " +
+			"key ab(a, b), key ac(a, c), key dc(d, c), key eb(e, b), key fc(f, c), key g(g))")
 		var buf strings.Builder
 		buf.WriteString("insert into t values ")
 		for i := range 1000 {
@@ -989,12 +990,27 @@ func TestIndexLookUpDoubleReadTasksSkipConstantIndexColumns(t *testing.T) {
 				buf.WriteString(",")
 			}
 			// a is constant, b is a permutation unrelated to the handle order and
-			// c follows the handle order.
-			fmt.Fprintf(&buf, "(%d, 1, %d, %d, 'padding')", i, (i*7919)%1000, i)
+			// c follows the handle order. d is 1 in a few scattered rows and NULL in
+			// the others. e is NULL in most rows and follows the handle order in the
+			// others. f is always NULL. g is not related to the handle order and is
+			// NULL in half of the rows.
+			d, e, g := "NULL", "NULL", "NULL"
+			if i%100 == 7 {
+				d = "1"
+			}
+			if i%10 == 3 {
+				e = strconv.Itoa(i)
+			}
+			if i%2 == 1 {
+				g = strconv.Itoa((i * 7919) % 1000)
+			}
+			fmt.Fprintf(&buf, "(%d, 1, %d, %d, %s, %s, NULL, %s, 'padding')", i, (i*7919)%1000, i, d, e, g)
 		}
 		tk.MustExec(buf.String())
 		tk.MustExec("analyze table t all columns")
 
+		// Use small batches, so every lookup below has more than one batch.
+		tk.MustExec("set tidb_index_lookup_size = 2")
 		tasksPattern := regexp.MustCompile(`doubleRead\(tasks\(([0-9.e+-]+)\)`)
 		doubleReadTasks := func(query string) float64 {
 			for _, r := range tk.MustQuery("explain format='cost_trace' " + query).Rows() {
@@ -1021,5 +1037,26 @@ func TestIndexLookUpDoubleReadTasksSkipConstantIndexColumns(t *testing.T) {
 		// handle order, so the batches stay clustered.
 		q = "select %s * from t use index(ac) where a = 1 and c between 0 and 999"
 		require.Less(t, doubleReadTasks(fmt.Sprintf(q, "")), doubleReadTasks(fmt.Sprintf(q, noAdjust)))
+		// A column that is always NULL is constant as well.
+		q = "select %s * from t use index(fc) where f is null and c between 0 and 999"
+		require.Less(t, doubleReadTasks(fmt.Sprintf(q, "")), doubleReadTasks(fmt.Sprintf(q, noAdjust)))
+
+		// NDV does not count NULL, so `d` is not constant although its NDV is 1. The
+		// rows with d = 1 are spread over the whole table.
+		for _, cond := range []string{"d = 1", "d is null"} {
+			q = "select %s * from t use index(dc) where " + cond + " and c between 0 and 999"
+			require.Equal(t, doubleReadTasks(fmt.Sprintf(q, noAdjust)), doubleReadTasks(fmt.Sprintf(q, "")), cond)
+		}
+
+		// The correlation of `e` does not describe its NULL entries, which are
+		// ordered by `b`.
+		for _, cond := range []string{"e is null and b between 0 and 999", "b >= 0"} {
+			q = "select %s * from t use index(eb) where " + cond
+			require.Equal(t, doubleReadTasks(fmt.Sprintf(q, noAdjust)), doubleReadTasks(fmt.Sprintf(q, "")), cond)
+		}
+
+		// ANALYZE reports a too high correlation for a column with NULLs.
+		q = "select %s * from t use index(g) where g > 10"
+		require.Equal(t, doubleReadTasks(fmt.Sprintf(q, noAdjust)), doubleReadTasks(fmt.Sprintf(q, "")))
 	})
 }

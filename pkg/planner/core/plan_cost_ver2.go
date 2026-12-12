@@ -471,10 +471,17 @@ func indexLookUpDoubleReadTasks(p *physicalop.PhysicalIndexLookUpReader, doubleR
 	// in the whole table. A constant column (NDV <= 1) always reports a perfect
 	// correlation because ANALYZE keeps the sample order of equal values, so it
 	// says nothing about where the handles of a batch are.
+	// NDV and the correlation do not cover NULLs: a column with NULLs and one value
+	// is not constant although its NDV is 1, the order of the NULL entries is
+	// unknown, and ANALYZE reports a too high correlation (even above 1) for the
+	// other entries. Keep the default for these columns.
 	corr := -1.0
 	for _, idxCol := range is.IdxCols {
 		colStats := is.TblColHists.GetCol(idxCol.UniqueID)
 		if colStats == nil || !colStats.IsStatsInitialized() {
+			return tasks
+		}
+		if colStats.NDV > 0 && colStats.NullCount > 0 {
 			return tasks
 		}
 		if colStats.NDV > 1 {
