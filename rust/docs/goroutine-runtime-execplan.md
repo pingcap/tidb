@@ -72,8 +72,6 @@ loop and `BufferedReadConn` goroutine modes; goroutine-aware TiKV waits
    `READ_VIEW_DEPTH`, tracing spans and regions, cpuprofile labels,
    `query_metrics::COMMAND_FAILED`, `driver::HELD_OPTIMIZE_REGION`,
    `relevant_opt::RECORDING`) become goroutine-local; caches stay.
-5. Connections on goroutines by default (`sql_node.rs`: Go's
-   `go s.onConn(conn)`; the warm pool goes), measured with bench.sh.
 6. TiKV batch connections per worker, so a request, its h2 stream and its
    response stay on the goroutine's worker (the spike profile's largest
    remaining cost is cross-thread wakes between the store runtime and the

@@ -33,7 +33,7 @@ use crate::mysql_connection::{
     serve_mysql_connection_with_runtime, MysqlConnectionError, MysqlConnectionRuntime,
 };
 use crate::mysql_tls::{MysqlTlsManager, TlsRotation};
-use crate::node_config::{NodeConfig, MAX_CONNECTION_WORKERS};
+use crate::node_config::NodeConfig;
 pub use crate::session_api::*;
 use crate::driver::QuerySessionFactory;
 
@@ -348,17 +348,6 @@ struct ConnectionWork {
     registration: ActiveSocketRegistration,
 }
 
-struct WorkerPool {
-    workers: Vec<WorkerHandle>,
-    work_senders: Vec<mpsc::Sender<ConnectionWork>>,
-    available_workers: mpsc::Receiver<usize>,
-    available_sender: mpsc::SyncSender<usize>,
-    /// A live clone so the accept loop can hand dedicated (per-connection)
-    /// threads the same terminal guard the warm pool uses to report panics.
-    terminal_sender: TerminalSender,
-    terminal_workers: mpsc::Receiver<WorkerTerminal>,
-}
-
 #[derive(Clone)]
 struct WorkerConnectionConfig {
     server_port: u16,
@@ -368,7 +357,35 @@ struct WorkerConnectionConfig {
 
 struct WorkerHandle {
     index: usize,
-    join: JoinHandle<()>,
+    join: WorkerJoin,
+}
+
+/// A connection's goroutine (a thread in the drain tests).
+enum WorkerJoin {
+    Thread(JoinHandle<()>),
+    Goroutine(tidb_goruntime::proc::JoinHandle<()>),
+}
+
+impl WorkerJoin {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Thread(thread) => thread.is_finished(),
+            Self::Goroutine(goroutine) => goroutine.is_finished(),
+        }
+    }
+
+    fn join(self) -> std::thread::Result<()> {
+        match self {
+            Self::Thread(thread) => thread.join(),
+            Self::Goroutine(goroutine) => goroutine.join(),
+        }
+    }
+}
+
+impl From<JoinHandle<()>> for WorkerJoin {
+    fn from(thread: JoinHandle<()>) -> Self {
+        Self::Thread(thread)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -431,8 +448,8 @@ impl Drop for WorkerTerminalGuard {
     }
 }
 
-/// Surfaces a PANICKED serving thread to the accept loop so admission stops,
-/// draining everything else. A dedicated thread reporting `Returned` is just
+/// Surfaces a PANICKED connection goroutine to the accept loop so admission
+/// stops, draining everything else. A goroutine reporting `Returned` is just
 /// its one client disconnecting -- exactly how Go's per-connection goroutines
 /// end, thousands of times over a server's life -- so only an actual panic
 /// stops admission here.
@@ -513,9 +530,8 @@ impl ActiveSockets {
     }
 }
 
-/// A loopback SQL node serving accepted connections on a warm worker pool
-/// that grows with one dedicated thread per connection past its size --
-/// Go's `go s.onConn(clientConn)` per accept -- under a bounded
+/// A loopback SQL node serving each accepted connection on its own goroutine
+/// -- Go's `go s.onConn(clientConn)` per accept -- under a bounded
 /// accepted-socket queue.
 pub struct ConcurrentSqlNode<F: QuerySessionFactory> {
     listener: TcpListener,
@@ -535,11 +551,6 @@ pub struct ConcurrentSqlNode<F: QuerySessionFactory> {
     _tls_rotation: Option<TlsRotation>,
     /// Go `Server.authTokenCancelFunc`: stops the JWKS reload on drop.
     _auth_token_jwks: Option<AuthTokenJwksReload>,
-    /// The configured `Instance.MaxConnections` at startup, which bounds the
-    /// warm pool; demand past it spawns one dedicated thread per connection.
-    /// The limit itself is checked when a connection opens its session
-    /// ([`ServerClients::check_connection_count`]).
-    worker_count: usize,
     shutdown: ShutdownHandle,
     /// A test override of Go `GracefulCloseConnectionsTimeout`.
     shutdown_grace: Option<Duration>,
@@ -709,7 +720,6 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             _statistics: statistics,
             _tls_rotation: tls_rotation,
             _auth_token_jwks: auth_token_jwks,
-            worker_count: config.max_connections,
             shutdown,
             shutdown_grace: None,
             auto_id: None,
@@ -815,36 +825,18 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             })));
             IdentitySocketRegistration(Arc::clone(identity))
         });
-        // Go pre-spawns nothing: `go s.onConn(clientConn)` runs one goroutine
-        // per accepted connection. The warm pool keeps a bounded set of
-        // threads for the common small fan-out (and for the deterministic
-        // lifecycle proofs); demand past it is served by spawning exactly
-        // what Go would -- a thread per connection.
-        let warm_workers = self.worker_count.min(MAX_CONNECTION_WORKERS);
-        let WorkerPool {
-            mut workers,
-            work_senders: worker_senders,
-            available_workers,
-            available_sender,
-            terminal_sender,
-            terminal_workers,
-        } = spawn_workers(
-            warm_workers,
-            &self.factory,
-            &self.users,
-            &self.tracker,
-            WorkerConnectionConfig {
-                server_port: self.server_port,
-                max_allowed_packet: self.max_allowed_packet,
-                tls: Some(Arc::clone(&self.tls)),
-            },
-            self.shutdown.waker.clone(),
-        )?;
+        // Go `go s.onConn(clientConn)`: one goroutine per accepted
+        // connection, nothing pre-spawned.
+        let (terminal_channel, terminal_workers) = mpsc::channel();
+        let terminal_sender = TerminalSender {
+            sender: terminal_channel,
+            waker: self.shutdown.waker.clone(),
+        };
 
         let (acceptors, incoming) = Acceptors::start(&self.listener, self.socket.as_ref())?;
         let mut accepted = 0_usize;
         let mut dedicated_workers: Vec<WorkerHandle> = Vec::new();
-        let mut next_worker_index = warm_workers;
+        let mut next_worker_index = 0;
         let connection_config = WorkerConnectionConfig {
             server_port: self.server_port,
             max_allowed_packet: self.max_allowed_packet,
@@ -858,11 +850,8 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             // the terminal channel is polled on every iteration -- not only
             // while the loop idles inside accept.
             poll_terminal(&terminal_workers)?;
-            // Reap dedicated threads whose client has gone: a joinable
-            // thread's stack stays MAPPED until `join`, so deferring every
-            // join to the drain would hold one dead stack per finished
-            // connection -- tens of thousands of VMAs under connection
-            // churn, exactly what Go never retains when a goroutine ends.
+            // Reap connection goroutines whose client has gone, so the
+            // drain's join list holds only live connections.
             dedicated_workers = dedicated_workers
                 .drain(..)
                 .filter_map(|handle| {
@@ -919,54 +908,29 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             );
             let registration =
                 ActiveSocketRegistration::new(connection_key, Arc::clone(&active_sockets));
-            // Fast path: an idle warm-pool thread. An empty channel also means
-            // "momentarily between hands", but that no longer refuses (or
-            // waits for) anything: Go serves each accepted connection on its
-            // own goroutine (`go s.onConn(clientConn)`), so a pool-less moment
-            // simply grows by one dedicated thread for this socket.
-            match available_workers.try_recv() {
-                Ok(worker_index) => {
-                    if worker_senders[worker_index]
-                        .send(ConnectionWork {
-                            stream,
-                            peer_addr,
-                            cancellation,
-                            registration,
-                        })
-                        .is_err()
-                    {
-                        break Err(SqlNodeError::WorkerQueueClosed);
-                    }
+            // Go `go s.onConn(clientConn)`: every connection on its own
+            // goroutine.
+            {
+                let index = next_worker_index;
+                next_worker_index += 1;
+                let job = dedicated_connection_job(
+                    index,
+                    stream,
+                    peer_addr,
+                    cancellation,
+                    registration,
+                    Arc::clone(&self.factory),
+                    Arc::clone(&self.users),
+                    Arc::clone(&self.tracker),
+                    connection_config.clone(),
+                    terminal_sender.clone(),
+                );
+                match tidb_goruntime::proc::spawn(SQL_WORKER_STACK_BYTES, job) {
+                    Ok(join) => dedicated_workers.push(WorkerHandle { index, join: WorkerJoin::Goroutine(join) }),
+                    Err(error) => break Err(SqlNodeError::WorkerSpawn(error)),
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    let index = next_worker_index;
-                    next_worker_index += 1;
-                    let job = dedicated_connection_job(
-                        index,
-                        stream,
-                        peer_addr,
-                        cancellation,
-                        registration,
-                        Arc::clone(&self.factory),
-                        Arc::clone(&self.users),
-                        Arc::clone(&self.tracker),
-                        connection_config.clone(),
-                        terminal_sender.clone(),
-                    );
-                    match std::thread::Builder::new()
-                        .name(format!("tidb-sql-connection-{index}"))
-                        .stack_size(SQL_WORKER_STACK_BYTES)
-                        .spawn(job)
-                    {
-                        Ok(join) => dedicated_workers.push(WorkerHandle { index, join }),
-                        Err(error) => break Err(SqlNodeError::WorkerSpawn(error)),
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    break Err(SqlNodeError::WorkerQueueClosed)
-                }
+                accepted += 1;
             }
-            accepted += 1;
         })();
 
         acceptors.stop(&self.shutdown.waker);
@@ -977,10 +941,8 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             session_manager: self.session_manager.clone(),
             auto_id: self.auto_id.clone(),
         }));
-        drop(worker_senders);
-        drop(available_sender);
         drop(terminal_sender);
-        workers.append(&mut dedicated_workers);
+        let workers = dedicated_workers;
         // Go `cleanup`: a forced starter shutdown waits for no client.
         let drain_client_wait = if tidb_config_deploymode::is_starter()
             && crate::standby_node::get_force_shutdown()
@@ -1162,32 +1124,7 @@ impl Acceptors {
 
 type WorkerJob = Box<dyn FnOnce() + Send + 'static>;
 
-fn run_worker<S>(
-    index: usize,
-    work_receiver: mpsc::Receiver<ConnectionWork>,
-    available: mpsc::SyncSender<usize>,
-    terminal: TerminalSender,
-    mut serve: S,
-) where
-    S: FnMut(ConnectionWork),
-{
-    let _terminal = WorkerTerminalGuard { index, terminal };
-    if available.send(index).is_err() {
-        return;
-    }
-    loop {
-        let Ok(work) = work_receiver.recv() else {
-            return;
-        };
-        serve(work);
-        if available.send(index).is_err() {
-            return;
-        }
-    }
-}
-
-/// Serves one accepted connection to completion. Shared verbatim by the warm
-/// pool and the dedicated per-connection threads so both paths run the same
+/// Serves one accepted connection to completion on its goroutine: the
 /// handshake/query loop Go runs inside every `onConn` goroutine.
 fn serve_connection_work<F: QuerySessionFactory>(
     work: ConnectionWork,
@@ -1256,11 +1193,10 @@ fn log_connection_error(error: &MysqlConnectionError, peer_addr: PeerAddress) {
     }
 }
 
-/// Builds the job for a dedicated thread that serves exactly ONE accepted
-/// socket, the direct analogue of Go's per-connection goroutine
-/// (`server.go`: `go s.onConn(clientConn)`). The terminal guard reports a
-/// panic through the same channel the warm pool uses, so admission still
-/// stops when a serving thread dies unexpectedly.
+/// Builds the job for the goroutine that serves exactly ONE accepted socket,
+/// Go's per-connection goroutine (`server.go`: `go s.onConn(clientConn)`).
+/// The terminal guard reports a panic, so admission stops when a connection
+/// goroutine dies unexpectedly.
 #[allow(clippy::too_many_arguments)]
 fn dedicated_connection_job<F: QuerySessionFactory>(
     index: usize,
@@ -1288,100 +1224,6 @@ fn dedicated_connection_job<F: QuerySessionFactory>(
             &tracker,
             &connection,
         );
-    })
-}
-
-fn spawn_workers<F: QuerySessionFactory>(
-    count: usize,
-    factory: &Arc<F>,
-    users: &Arc<ConfiguredUserStore>,
-    tracker: &Arc<ConnectionTracker>,
-    connection: WorkerConnectionConfig,
-    waker: AcceptWaker,
-) -> Result<WorkerPool, SqlNodeError> {
-    spawn_workers_with(count, factory, users, tracker, connection, waker, |index, job| {
-        std::thread::Builder::new()
-            .name(format!("tidb-sql-connection-{index}"))
-            .stack_size(SQL_WORKER_STACK_BYTES)
-            .spawn(job)
-    })
-}
-
-fn spawn_workers_with<F, S>(
-    count: usize,
-    factory: &Arc<F>,
-    users: &Arc<ConfiguredUserStore>,
-    tracker: &Arc<ConnectionTracker>,
-    connection: WorkerConnectionConfig,
-    waker: AcceptWaker,
-    mut spawn: S,
-) -> Result<WorkerPool, SqlNodeError>
-where
-    F: QuerySessionFactory,
-    S: FnMut(usize, WorkerJob) -> std::io::Result<JoinHandle<()>>,
-{
-    let mut workers = Vec::with_capacity(count);
-    let mut work_senders = Vec::with_capacity(count);
-    let (available_sender, available_receiver) = mpsc::sync_channel(count);
-    let (terminal_channel, terminal_receiver) = mpsc::channel();
-    let terminal_sender = TerminalSender {
-        sender: terminal_channel,
-        waker,
-    };
-    for index in 0..count {
-        let (work_sender, work_receiver) = mpsc::channel::<ConnectionWork>();
-        let factory = Arc::clone(factory);
-        let users = Arc::clone(users);
-        let worker_tracker = Arc::clone(tracker);
-        let worker_available = available_sender.clone();
-        let worker_terminal = terminal_sender.clone();
-        let worker_connection = connection.clone();
-        let job: WorkerJob = Box::new(move || {
-            run_worker(
-                index,
-                work_receiver,
-                worker_available,
-                worker_terminal,
-                move |work| {
-                    serve_connection_work(
-                        work,
-                        &factory,
-                        &users,
-                        &worker_tracker,
-                        &worker_connection,
-                    );
-                },
-            );
-        });
-        let worker = match spawn(index, job) {
-            Ok(worker) => worker,
-            Err(error) => {
-                drop(work_sender);
-                drop(work_senders);
-                drop(available_receiver);
-                drop(available_sender);
-                drop(terminal_sender);
-                let mut failures = vec![SqlNodeError::WorkerSpawn(error)];
-                failures.extend(join_worker_failures(workers));
-                return Err(collapse_node_failures(failures));
-            }
-        };
-        work_senders.push(work_sender);
-        workers.push(WorkerHandle {
-            index,
-            join: worker,
-        });
-    }
-    // The original terminal sender moves into the returned pool: the accept
-    // loop clones it for every dedicated (per-connection) thread so those
-    // report panics through the same channel as the warm pool.
-    Ok(WorkerPool {
-        workers,
-        work_senders,
-        available_workers: available_receiver,
-        available_sender,
-        terminal_sender,
-        terminal_workers: terminal_receiver,
     })
 }
 
@@ -1561,9 +1403,7 @@ mod tests {
     use crate::node_config::MemoryArbitratorConfig;
     use std::io::Read;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::path::PathBuf;
     use tidb_store_driver_error::sql_query_error::SqlQueryError;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn cluster_lifecycle_batch_disabled_global_kill_uses_simple_ids() {
@@ -1786,63 +1626,19 @@ mod tests {
     }
 
     #[test]
-    fn partial_worker_spawn_failure_joins_every_spawned_prefix() {
-        let users = Arc::new(
-            ConfiguredUserStore::parse(
-                "root\t127.0.0.1\tmysql_native_password\t*0000000000000000000000000000000000000000\n",
-            )
-            .unwrap(),
-        );
-        let factory = Arc::new(UnusedFactory);
-        let tracker = Arc::new(ConnectionTracker::default());
-        let joined = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&joined);
-
-        let result = spawn_workers_with(
-            3,
-            &factory,
-            &users,
-            &tracker,
-            WorkerConnectionConfig {
-                server_port: 0,
-                max_allowed_packet: tidb_protocol::DEFAULT_MAX_ALLOWED_PACKET,
-                tls: None,
-            },
-            AcceptWaker::default(),
-            move |index, job: WorkerJob| {
-                if index == 1 {
-                    return Err(std::io::Error::other("injected second spawn failure"));
-                }
-                let observed = Arc::clone(&observed);
-                std::thread::Builder::new().spawn(move || {
-                    job();
-                    observed.fetch_add(1, Ordering::AcqRel);
-                })
-            },
-        );
-        let error = match result {
-            Ok(_) => panic!("injected worker spawn failure unexpectedly succeeded"),
-            Err(error) => error,
-        };
-
-        assert!(matches!(error, SqlNodeError::WorkerSpawn(_)));
-        assert_eq!(joined.load(Ordering::Acquire), 1);
-    }
-
-    #[test]
     fn worker_join_collects_every_panic_index() {
         let workers = vec![
             WorkerHandle {
                 index: 0,
-                join: std::thread::spawn(|| panic!("first worker panic")),
+                join: std::thread::spawn(|| panic!("first worker panic")).into(),
             },
             WorkerHandle {
                 index: 1,
-                join: std::thread::spawn(|| {}),
+                join: std::thread::spawn(|| {}).into(),
             },
             WorkerHandle {
                 index: 2,
-                join: std::thread::spawn(|| panic!("last worker panic")),
+                join: std::thread::spawn(|| panic!("last worker panic")).into(),
             },
         ];
 
@@ -1882,7 +1678,7 @@ mod tests {
                 panicked: true,
             }
         ));
-        // A dedicated thread whose client simply disconnected reports
+        // A connection goroutine whose client simply disconnected reports
         // `Returned`; that is normal goroutine completion and must not stop
         // admission.
         let (returned_tx, returned_rx) = mpsc::channel();
@@ -1915,23 +1711,18 @@ mod tests {
                 cancellation.clone(),
             );
         let registration = ActiveSocketRegistration::new(connection_key, Arc::clone(&sockets));
-        let (work_tx, work_rx) = mpsc::channel();
-        let (available_tx, available_rx) = mpsc::sync_channel(1);
         let (terminal_tx, terminal_rx) = mpsc::channel();
-        let worker = std::thread::spawn(move || {
-            run_worker(2, work_rx, available_tx, terminal_tx.into(), |_work| {
-                panic!("injected post-admission worker panic");
-            });
-        });
-        assert_eq!(available_rx.recv().unwrap(), 2);
-        work_tx
-            .send(ConnectionWork {
+        let worker = tidb_goruntime::proc::spawn(1 << 20, move || {
+            let _terminal = WorkerTerminalGuard { index: 2, terminal: terminal_tx.into() };
+            let _work = ConnectionWork {
                 stream: server.into(),
                 peer_addr: peer_addr.into(),
                 cancellation,
                 registration,
-            })
-            .unwrap();
+            };
+            panic!("injected post-admission worker panic");
+        })
+        .unwrap();
 
         let terminal = terminal_rx.recv_timeout(Duration::from_secs(1)).unwrap();
 

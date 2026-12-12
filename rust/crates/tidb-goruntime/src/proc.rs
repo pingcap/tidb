@@ -428,9 +428,16 @@ impl Fd {
 /// goroutine caller). Dropping it detaches the goroutine, as Go's `go` does.
 pub struct JoinHandle<T> {
     result: tokio::sync::oneshot::Receiver<std::thread::Result<T>>,
+    finished: Arc<AtomicBool>,
 }
 
 impl<T> JoinHandle<T> {
+    /// Whether the goroutine has ended (`std::thread::JoinHandle::is_finished`).
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
     /// Waits for the goroutine and returns its result, or the payload it
     /// panicked with.
     ///
@@ -449,12 +456,16 @@ where
     T: 'static,
 {
     let (sender, result) = tokio::sync::oneshot::channel();
+    let finished = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&finished);
     let job = move || {
         // A panic ends the goroutine, not its worker: the payload goes to
         // whoever joins it; the panic hook has already reported it.
-        let _ = sender.send(catch_unwind(AssertUnwindSafe(f)));
+        let result = catch_unwind(AssertUnwindSafe(f));
+        done.store(true, Ordering::Release);
+        let _ = sender.send(result);
     };
-    (job, JoinHandle { result })
+    (job, JoinHandle { result, finished })
 }
 
 /// One worker's state that wakers and spawners on other threads reach.
