@@ -88,7 +88,8 @@ type BaseScheduler struct {
 	Extension
 
 	// rand is for generating random selection of nodes.
-	rand *rand.Rand
+	rand              *rand.Rand
+	immediateNextTick bool
 }
 
 // NewBaseScheduler creates a new BaseScheduler.
@@ -181,11 +182,21 @@ func (s *BaseScheduler) scheduleTask() {
 	ticker := time.NewTicker(CheckTaskFinishedInterval)
 	defer ticker.Stop()
 	for {
-		select {
-		case <-s.ctx.Done():
-			s.logger.Info("schedule task exits")
-			return
-		case <-ticker.C:
+		if s.immediateNextTick {
+			s.immediateNextTick = false
+			if s.ctx.Err() != nil {
+				s.logger.Info("schedule task exits")
+				return
+			}
+		} else {
+			subtaskDoneCh := handle.SubscribeSubtaskDone()
+			select {
+			case <-s.ctx.Done():
+				s.logger.Info("schedule task exits")
+				return
+			case <-ticker.C:
+			case <-subtaskDoneCh:
+			}
 		}
 
 		failpoint.InjectCall("beforeRefreshTask", s.GetTask())
@@ -576,6 +587,7 @@ func (s *BaseScheduler) switch2NextStep() error {
 		task.State = proto.TaskStateSucceed
 		s.task.Store(task)
 		onTaskFinished(task.State, task.Error)
+		handle.NotifySubtasksReady()
 		return nil
 	}
 
@@ -609,6 +621,14 @@ func (s *BaseScheduler) switch2NextStep() error {
 	task.State = proto.TaskStateRunning
 	// and OnNextSubtasksBatch might change meta of task.
 	s.task.Store(task)
+	if len(metas) > 0 {
+		handle.NotifySubtasksReady()
+	} else {
+		// When a step produces 0 subtasks (e.g., skipped merge-sort or conflict
+		// resolution), advance on the next loop iteration immediately without
+		// waiting CheckTaskFinishedInterval, while still running refresh/pause/cancel checks.
+		s.immediateNextTick = true
+	}
 	return nil
 }
 

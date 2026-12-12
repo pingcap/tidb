@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/br/pkg/streamhelper/daemon"
 	"github.com/pingcap/tidb/pkg/bindinfo"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/ddl/placement"
@@ -51,6 +52,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
+	dxfhandle "github.com/pingcap/tidb/pkg/dxf/framework/handle"
 	"github.com/pingcap/tidb/pkg/dxf/framework/metering"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/scheduler"
@@ -628,6 +630,8 @@ func (do *Domain) Close() {
 		do.info.RemoveMinStartTS()
 		do.info.ServerInfoSyncer().RemoveTopologyInfo()
 	}
+	dxfhandle.ClearTaskNotifyEtcdClient(do.unprefixedEtcdCli)
+	dxfhandle.ClearTaskNotifyEtcdClient(do.etcdClient)
 	if do.unprefixedEtcdCli != nil {
 		terror.Log(errors.Trace(do.unprefixedEtcdCli.Close()))
 	}
@@ -1245,6 +1249,11 @@ func (do *Domain) checkReplicaRead(ctx context.Context, pdClient pd.Client) erro
 func (do *Domain) InitDistTaskLoop() error {
 	taskManager := storage.NewTaskManager(do.dxfSessionPool)
 	storage.SetTaskManager(taskManager)
+	dxfEtcdCli := do.etcdClient
+	if kerneltype.IsNextGen() {
+		dxfEtcdCli = do.unprefixedEtcdCli
+	}
+	dxfhandle.SetTaskNotifyEtcdClient(dxfEtcdCli)
 	failpoint.Inject("MockDisableDistTask", func() {
 		failpoint.Return(nil)
 	})

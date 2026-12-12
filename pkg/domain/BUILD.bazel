@@ -40,6 +40,7 @@ go_library(
         "//pkg/domain/metrics",
         "//pkg/domain/serverinfo",
         "//pkg/domain/sqlsvrapi",
+        "//pkg/dxf/framework/handle",
         "//pkg/dxf/framework/metering",
         "//pkg/dxf/framework/proto",
         "//pkg/dxf/framework/scheduler",

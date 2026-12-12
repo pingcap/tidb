@@ -395,7 +395,7 @@ func doSubmitImportTask(ctx context.Context, plan *importer.Plan, stmt string, i
 			return 0, nil, err2
 		}
 	}
-	handle.NotifyTaskChange()
+	handle.NotifyTaskChangeRemote(ctx)
 	task, err := dxfTaskMgr.GetTaskBaseByID(ctx, taskID)
 	if err != nil {
 		return 0, nil, err
