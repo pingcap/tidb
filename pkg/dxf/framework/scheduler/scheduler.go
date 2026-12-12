@@ -848,6 +848,11 @@ func (s *BaseScheduler) GetTaskMgr() TaskManager {
 	return s.taskMgr
 }
 
+// GetNodesInScope returns the managed nodes in the target scope of the task, sorted by host.
+func (s *BaseScheduler) GetNodesInScope() []string {
+	return filterByScope(s.nodeMgr.getNodes(), s.GetTask().TargetScope)
+}
+
 func (*BaseScheduler) isStepSucceed(cntByStates map[proto.SubtaskState]int64) bool {
 	_, ok := cntByStates[proto.SubtaskStateSucceed]
 	return len(cntByStates) == 0 || (len(cntByStates) == 1 && ok)
