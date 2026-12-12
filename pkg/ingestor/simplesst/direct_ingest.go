@@ -29,8 +29,11 @@ import (
 )
 
 const (
-	defaultDirectSplitSize int64 = 96 * units.MiB
-	defaultDirectSplitKeys int64 = 960_000
+	defaultDirectSplitSize     int64 = 96 * units.MiB
+	defaultDirectSplitKeys     int64 = 960_000
+	directSubRangeTargetBytes  int64 = 64 * units.MiB
+	maxDirectSubRanges         int64 = 8
+	coalescedSingleSSTMaxBytes int64 = 32 * units.MiB
 )
 
 // DirectIngestFunc ingests a single-batch sorted in-memory engine directly
@@ -52,6 +55,20 @@ func findWriterBounds(w *Writer, lowerBound, upperBound []byte) (startIdx, endId
 		})
 	}
 	return startIdx, endIdx
+}
+
+func buildRangesFromBounds(bounds [][]byte) []engineapi.Range {
+	if len(bounds) < 2 {
+		return nil
+	}
+	ranges := make([]engineapi.Range, 0, len(bounds)-1)
+	for i := 0; i < len(bounds)-1; i++ {
+		ranges = append(ranges, engineapi.Range{
+			Start: bounds[i],
+			End:   bounds[i+1],
+		})
+	}
+	return ranges
 }
 
 // inMemEngine implements engineapi.Engine directly over a sorted Writer buffer.
@@ -76,6 +93,9 @@ var (
 	_ engineapi.Engine      = (*mergedInMemEngine)(nil)
 	_ engineapi.IngestData  = (*mergedInMemEngine)(nil)
 	_ engineapi.ForwardIter = (*mergedInMemIter)(nil)
+	_ engineapi.Engine      = (*concatInMemEngine)(nil)
+	_ engineapi.IngestData  = (*concatInMemEngine)(nil)
+	_ engineapi.ForwardIter = (*concatInMemIter)(nil)
 )
 
 func newInMemEngine(w *Writer, ts uint64, splitSize, splitKeys int64) *inMemEngine {
@@ -104,15 +124,48 @@ func (e *inMemEngine) ID() string {
 	return e.id
 }
 
+func (e *inMemEngine) splitBoundsForCount(numSplits int64) [][]byte {
+	n := len(e.w.kvLocations)
+	if numSplits <= 1 || n <= 1 {
+		return [][]byte{e.startKey, e.endKey}
+	}
+	keys := make([][]byte, 0, numSplits+1)
+	keys = append(keys, e.startKey)
+	prev := e.startKey
+	for i := int64(1); i < numSplits; i++ {
+		idx := int(i * int64(n) / numSplits)
+		if idx <= 0 || idx >= n {
+			continue
+		}
+		k := e.w.getKeyByLoc(&e.w.kvLocations[idx])
+		if bytes.Compare(k, prev) > 0 && bytes.Compare(k, e.endKey) < 0 {
+			cloned := tidbkv.Key(k).Clone()
+			keys = append(keys, cloned)
+			prev = cloned
+		}
+	}
+	keys = append(keys, e.endKey)
+	return keys
+}
+
 func (e *inMemEngine) LoadIngestData(ctx context.Context, outCh chan<- engineapi.DataAndRanges) error {
+	// Split large engines (> 64 MiB) into parallel non-overlapping sub-ranges so
+	// tikv-worker can build and upload multiple SSTs concurrently even inside a single
+	// 500 MiB CSE region.
+	var sortedRanges []engineapi.Range
+	if e.totalKVSize > directSubRangeTargetBytes {
+		numRanges := min(maxDirectSubRanges, (e.totalKVSize+directSubRangeTargetBytes-1)/directSubRangeTargetBytes)
+		sortedRanges = buildRangesFromBounds(e.splitBoundsForCount(numRanges))
+	}
+	if len(sortedRanges) == 0 {
+		sortedRanges = []engineapi.Range{{Start: e.startKey, End: e.endKey}}
+	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case outCh <- engineapi.DataAndRanges{
-		Data: e,
-		SortedRanges: []engineapi.Range{
-			{Start: e.startKey, End: e.endKey},
-		},
+		Data:         e,
+		SortedRanges: sortedRanges,
 	}:
 		return nil
 	}
@@ -139,27 +192,7 @@ func (e *inMemEngine) GetRegionSplitKeys() ([][]byte, error) {
 		(e.totalKVSize+e.splitSize-1)/e.splitSize,
 		(e.totalKVCount+e.splitKeys-1)/e.splitKeys,
 	)
-	n := len(e.w.kvLocations)
-	if numSplits <= 1 || n <= 1 {
-		return [][]byte{e.startKey, e.endKey}, nil
-	}
-	keys := make([][]byte, 0, numSplits+1)
-	keys = append(keys, e.startKey)
-	prev := e.startKey
-	for i := int64(1); i < numSplits; i++ {
-		idx := int(i * int64(n) / numSplits)
-		if idx <= 0 || idx >= n {
-			continue
-		}
-		k := e.w.getKeyByLoc(&e.w.kvLocations[idx])
-		if bytes.Compare(k, prev) > 0 && bytes.Compare(k, e.endKey) < 0 {
-			cloned := tidbkv.Key(k).Clone()
-			keys = append(keys, cloned)
-			prev = cloned
-		}
-	}
-	keys = append(keys, e.endKey)
-	return keys, nil
+	return e.splitBoundsForCount(numSplits), nil
 }
 
 func (*inMemEngine) Close() error {
@@ -332,43 +365,9 @@ func (e *mergedInMemEngine) ID() string {
 	return e.id
 }
 
-func (e *mergedInMemEngine) LoadIngestData(ctx context.Context, outCh chan<- engineapi.DataAndRanges) error {
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case outCh <- engineapi.DataAndRanges{
-		Data: e,
-		SortedRanges: []engineapi.Range{
-			{Start: e.startKey, End: e.endKey},
-		},
-	}:
-		return nil
-	}
-}
-
-func (e *mergedInMemEngine) KVStatistics() (int64, int64) {
-	return e.totalKVSize, e.totalKVCount
-}
-
-func (e *mergedInMemEngine) ImportedStatistics() (int64, int64) {
-	return e.importedSize.Load(), e.importedCount.Load()
-}
-
-func (*mergedInMemEngine) ConflictInfo() engineapi.ConflictInfo {
-	return engineapi.ConflictInfo{}
-}
-
-func (e *mergedInMemEngine) GetKeyRange() ([]byte, []byte, error) {
-	return e.startKey, e.endKey, nil
-}
-
-func (e *mergedInMemEngine) GetRegionSplitKeys() ([][]byte, error) {
-	numSplits := max(
-		(e.totalKVSize+e.splitSize-1)/e.splitSize,
-		(e.totalKVCount+e.splitKeys-1)/e.splitKeys,
-	)
+func (e *mergedInMemEngine) splitBoundsForCount(numSplits int64) [][]byte {
 	if numSplits <= 1 {
-		return [][]byte{e.startKey, e.endKey}, nil
+		return [][]byte{e.startKey, e.endKey}
 	}
 	samplesPerWriter := min(int(numSplits)*8, 4096)
 	samples := make([][]byte, 0, len(e.writers)*samplesPerWriter)
@@ -396,7 +395,51 @@ func (e *mergedInMemEngine) GetRegionSplitKeys() ([][]byte, error) {
 		}
 	}
 	keys = append(keys, e.endKey)
-	return keys, nil
+	return keys
+}
+
+func (e *mergedInMemEngine) LoadIngestData(ctx context.Context, outCh chan<- engineapi.DataAndRanges) error {
+	var sortedRanges []engineapi.Range
+	if e.totalKVSize > directSubRangeTargetBytes {
+		numRanges := min(maxDirectSubRanges, (e.totalKVSize+directSubRangeTargetBytes-1)/directSubRangeTargetBytes)
+		sortedRanges = buildRangesFromBounds(e.splitBoundsForCount(numRanges))
+	}
+	if len(sortedRanges) == 0 {
+		sortedRanges = []engineapi.Range{{Start: e.startKey, End: e.endKey}}
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case outCh <- engineapi.DataAndRanges{
+		Data:         e,
+		SortedRanges: sortedRanges,
+	}:
+		return nil
+	}
+}
+
+func (e *mergedInMemEngine) KVStatistics() (int64, int64) {
+	return e.totalKVSize, e.totalKVCount
+}
+
+func (e *mergedInMemEngine) ImportedStatistics() (int64, int64) {
+	return e.importedSize.Load(), e.importedCount.Load()
+}
+
+func (*mergedInMemEngine) ConflictInfo() engineapi.ConflictInfo {
+	return engineapi.ConflictInfo{}
+}
+
+func (e *mergedInMemEngine) GetKeyRange() ([]byte, []byte, error) {
+	return e.startKey, e.endKey, nil
+}
+
+func (e *mergedInMemEngine) GetRegionSplitKeys() ([][]byte, error) {
+	numSplits := max(
+		(e.totalKVSize+e.splitSize-1)/e.splitSize,
+		(e.totalKVCount+e.splitKeys-1)/e.splitKeys,
+	)
+	return e.splitBoundsForCount(numSplits), nil
 }
 
 func (*mergedInMemEngine) Close() error {
@@ -550,3 +593,318 @@ func (it *mergedInMemIter) Error() error {
 }
 
 func (*mergedInMemIter) ReleaseBuf() {}
+
+type concatSubEngine struct {
+	eng      engineapi.Engine
+	data     engineapi.IngestData
+	startKey []byte
+	endKey   []byte
+}
+
+// NewConcatInMemEngine coalesces multiple strictly non-overlapping in-memory
+// engines (e.g. index/1 < index/2 < ... < data of the same table) into a single
+// engineapi.Engine so small multi-index imports stream 1 SST + 1 ingest_s3
+// instead of N separate PD/tikv-worker/TiKV round-trips.
+// Returns nil if any sub-engines overlap or cannot be cast to IngestData.
+func NewConcatInMemEngine(id string, engines []engineapi.Engine, ts uint64) engineapi.Engine {
+	if len(engines) == 0 {
+		return nil
+	}
+	if len(engines) == 1 {
+		return engines[0]
+	}
+	subs := make([]concatSubEngine, 0, len(engines))
+	var totalSize, totalCount int64
+	for _, eng := range engines {
+		if eng == nil {
+			continue
+		}
+		data, ok := eng.(engineapi.IngestData)
+		if !ok {
+			return nil
+		}
+		sk, ek, err := eng.GetKeyRange()
+		if err != nil || len(sk) == 0 || len(ek) == 0 {
+			return nil
+		}
+		sz, cnt := eng.KVStatistics()
+		if cnt == 0 {
+			continue
+		}
+		totalSize += sz
+		totalCount += cnt
+		subs = append(subs, concatSubEngine{
+			eng:      eng,
+			data:     data,
+			startKey: sk,
+			endKey:   ek,
+		})
+	}
+	if len(subs) == 0 {
+		return nil
+	}
+	if len(subs) == 1 {
+		return subs[0].eng
+	}
+	slices.SortFunc(subs, func(a, b concatSubEngine) int {
+		return bytes.Compare(a.startKey, b.startKey)
+	})
+	for i := 1; i < len(subs); i++ {
+		if bytes.Compare(subs[i-1].endKey, subs[i].startKey) > 0 {
+			return nil
+		}
+	}
+	return &concatInMemEngine{
+		id:           "inmem-concat-" + id,
+		subs:         subs,
+		startKey:     subs[0].startKey,
+		endKey:       subs[len(subs)-1].endKey,
+		totalKVSize:  totalSize,
+		totalKVCount: totalCount,
+		ts:           ts,
+	}
+}
+
+type concatInMemEngine struct {
+	id            string
+	subs          []concatSubEngine
+	startKey      []byte
+	endKey        []byte
+	totalKVSize   int64
+	totalKVCount  int64
+	importedSize  atomic.Int64
+	importedCount atomic.Int64
+	ts            uint64
+}
+
+func (e *concatInMemEngine) ID() string {
+	return e.id
+}
+
+func (e *concatInMemEngine) subRangeBounds() [][]byte {
+	if e.totalKVSize <= coalescedSingleSSTMaxBytes {
+		return [][]byte{e.startKey, e.endKey}
+	}
+	// Produce strictly ascending, continuous range boundaries across all sub-engines
+	// so every KV group (and 64 MiB sub-chunks of large groups) streams in parallel to
+	// tikv-worker AFTER a single upfront region split — preventing EpochNotMatch retries.
+	bounds := make([][]byte, 0, len(e.subs)*2+1)
+	bounds = append(bounds, e.startKey)
+	prev := e.startKey
+	appendBound := func(k []byte) {
+		if bytes.Compare(k, prev) > 0 && bytes.Compare(k, e.endKey) < 0 {
+			bounds = append(bounds, k)
+			prev = k
+		}
+	}
+	for i := range e.subs {
+		sub := &e.subs[i]
+		appendBound(sub.startKey)
+		sz, _ := sub.eng.KVStatistics()
+		if sz > directSubRangeTargetBytes {
+			numSub := min(maxDirectSubRanges, (sz+directSubRangeTargetBytes-1)/directSubRangeTargetBytes)
+			var subBounds [][]byte
+			switch se := sub.eng.(type) {
+			case *inMemEngine:
+				subBounds = se.splitBoundsForCount(numSub)
+			case *mergedInMemEngine:
+				subBounds = se.splitBoundsForCount(numSub)
+			}
+			for _, k := range subBounds {
+				appendBound(k)
+			}
+		}
+	}
+	bounds = append(bounds, e.endKey)
+	return bounds
+}
+
+func (e *concatInMemEngine) LoadIngestData(ctx context.Context, outCh chan<- engineapi.DataAndRanges) error {
+	sortedRanges := buildRangesFromBounds(e.subRangeBounds())
+	if len(sortedRanges) == 0 {
+		sortedRanges = []engineapi.Range{{Start: e.startKey, End: e.endKey}}
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case outCh <- engineapi.DataAndRanges{
+		Data:         e,
+		SortedRanges: sortedRanges,
+	}:
+		return nil
+	}
+}
+
+func (e *concatInMemEngine) KVStatistics() (int64, int64) {
+	return e.totalKVSize, e.totalKVCount
+}
+
+func (e *concatInMemEngine) ImportedStatistics() (int64, int64) {
+	return e.importedSize.Load(), e.importedCount.Load()
+}
+
+func (*concatInMemEngine) ConflictInfo() engineapi.ConflictInfo {
+	return engineapi.ConflictInfo{}
+}
+
+func (e *concatInMemEngine) GetKeyRange() ([]byte, []byte, error) {
+	return e.startKey, e.endKey, nil
+}
+
+func (e *concatInMemEngine) GetRegionSplitKeys() ([][]byte, error) {
+	keys := make([][]byte, 0, len(e.subs)*2+1)
+	keys = append(keys, e.startKey)
+	prev := e.startKey
+	for i := range e.subs {
+		subKeys, err := e.subs[i].eng.GetRegionSplitKeys()
+		if err != nil {
+			return nil, err
+		}
+		for _, k := range subKeys {
+			if bytes.Compare(k, prev) > 0 && bytes.Compare(k, e.endKey) < 0 {
+				keys = append(keys, k)
+				prev = k
+			}
+		}
+	}
+	keys = append(keys, e.endKey)
+	return keys, nil
+}
+
+func (*concatInMemEngine) Close() error {
+	return nil
+}
+
+func (e *concatInMemEngine) GetFirstAndLastKey(lowerBound, upperBound []byte) ([]byte, []byte, error) {
+	var first, last []byte
+	for i := range e.subs {
+		sub := &e.subs[i]
+		if len(lowerBound) > 0 && bytes.Compare(sub.endKey, lowerBound) <= 0 {
+			continue
+		}
+		if len(upperBound) > 0 && bytes.Compare(sub.startKey, upperBound) >= 0 {
+			break
+		}
+		f, l, err := sub.data.GetFirstAndLastKey(lowerBound, upperBound)
+		if err != nil {
+			return nil, nil, err
+		}
+		if f == nil {
+			continue
+		}
+		if first == nil {
+			first = f
+		}
+		last = l
+	}
+	return first, last, nil
+}
+
+func (e *concatInMemEngine) NewIter(ctx context.Context, lowerBound, upperBound []byte, pool *membuf.Pool) engineapi.ForwardIter {
+	iters := make([]engineapi.ForwardIter, 0, len(e.subs))
+	for i := range e.subs {
+		sub := &e.subs[i]
+		if len(lowerBound) > 0 && bytes.Compare(sub.endKey, lowerBound) <= 0 {
+			continue
+		}
+		if len(upperBound) > 0 && bytes.Compare(sub.startKey, upperBound) >= 0 {
+			break
+		}
+		iters = append(iters, sub.data.NewIter(ctx, lowerBound, upperBound, pool))
+	}
+	return &concatInMemIter{
+		iters: iters,
+	}
+}
+
+func (e *concatInMemEngine) GetTS() uint64 {
+	return e.ts
+}
+
+func (*concatInMemEngine) IncRef() {}
+func (*concatInMemEngine) DecRef() {}
+
+func (e *concatInMemEngine) Finish(totalBytes, totalCount int64) {
+	e.importedSize.Add(totalBytes)
+	e.importedCount.Add(totalCount)
+}
+
+type concatInMemIter struct {
+	iters  []engineapi.ForwardIter
+	curIdx int
+	valid  bool
+	err    error
+}
+
+func (it *concatInMemIter) advanceToNextValid() bool {
+	for it.curIdx < len(it.iters) {
+		cur := it.iters[it.curIdx]
+		if cur.First() {
+			it.valid = true
+			return true
+		}
+		if err := cur.Error(); err != nil {
+			it.err = err
+			it.valid = false
+			return false
+		}
+		it.curIdx++
+	}
+	it.valid = false
+	return false
+}
+
+func (it *concatInMemIter) First() bool {
+	it.err = nil
+	it.curIdx = 0
+	return it.advanceToNextValid()
+}
+
+func (it *concatInMemIter) Valid() bool {
+	return it.valid
+}
+
+func (it *concatInMemIter) Next() bool {
+	if !it.valid {
+		return false
+	}
+	cur := it.iters[it.curIdx]
+	if cur.Next() {
+		return true
+	}
+	if err := cur.Error(); err != nil {
+		it.err = err
+		it.valid = false
+		return false
+	}
+	it.curIdx++
+	return it.advanceToNextValid()
+}
+
+func (it *concatInMemIter) Key() []byte {
+	return it.iters[it.curIdx].Key()
+}
+
+func (it *concatInMemIter) Value() []byte {
+	return it.iters[it.curIdx].Value()
+}
+
+func (it *concatInMemIter) Close() error {
+	var firstErr error
+	for _, sub := range it.iters {
+		if err := sub.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (it *concatInMemIter) Error() error {
+	return it.err
+}
+
+func (it *concatInMemIter) ReleaseBuf() {
+	if it.curIdx < len(it.iters) {
+		it.iters[it.curIdx].ReleaseBuf()
+	}
+}

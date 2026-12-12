@@ -1564,7 +1564,10 @@ func (local *Ingestor) ingestEngine(
 		defer removeTableSplitRange()
 	}
 
-	if local.PausePDSchedulerScope == config.PausePDSchedulerScopeTable {
+	// Skip PD scheduler pause/resume HTTP round-trips for small single-region ingests
+	// that do not split any region and finish in milliseconds.
+	if local.PausePDSchedulerScope == config.PausePDSchedulerScopeTable &&
+		(len(splitKeys) > 2 || lfTotalSize > 64*units.MiB) {
 		tidblogutil.Logger(ctx).Info("pause pd scheduler of table scope")
 		subCtx, cancel := context.WithCancel(ctx)
 		defer cancel()

@@ -181,6 +181,11 @@ func (s *BaseScheduler) refreshTaskIfNeeded() error {
 func (s *BaseScheduler) scheduleTask() {
 	ticker := time.NewTicker(CheckTaskFinishedInterval)
 	defer ticker.Stop()
+	// Start newly submitted pending tasks immediately without waiting CheckTaskFinishedInterval,
+	// while keeping non-pending states (pausing/reverting/cancelling) on the regular tick.
+	if s.GetTask().State == proto.TaskStatePending {
+		s.immediateNextTick = true
+	}
 	for {
 		if s.immediateNextTick {
 			s.immediateNextTick = false

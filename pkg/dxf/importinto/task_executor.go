@@ -27,6 +27,7 @@ import (
 	"github.com/pingcap/failpoint"
 	brlogutil "github.com/pingcap/tidb/br/pkg/logutil"
 	tidbconfig "github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain/sqlsvrapi"
 	"github.com/pingcap/tidb/pkg/dxf/framework/handle"
 	"github.com/pingcap/tidb/pkg/dxf/framework/metering"
@@ -169,7 +170,13 @@ func (s *importStepExecutor) Init(ctx context.Context) (err error) {
 	}
 	// when creating the table importer, it's using plan.ThreadCnt, not the resource
 	// CPU, we should refactor it later, that requires refactors the local backend.
-	tableImporter.Ingestor().SetWorkerConcurrency(int(s.GetResource().CPU.Capacity()))
+	workerConc := int(s.GetResource().CPU.Capacity())
+	if kerneltype.IsNextGen() {
+		// NextGen streams SSTs over HTTP to tikv-worker; allow at least 8 concurrent I/O
+		// streams so coalesced KV groups & 64 MiB sub-chunks overlap tikv-worker SST builds.
+		workerConc = max(workerConc, 8)
+	}
+	tableImporter.Ingestor().SetWorkerConcurrency(workerConc)
 	s.tableImporter = tableImporter
 	defer func() {
 		if err == nil {

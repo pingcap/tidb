@@ -63,7 +63,6 @@ type encodeAndSortOperator struct {
 	indicesGenKV       map[int64]importer.GenKVIndex
 	onDupKey           importer.OnDupKeyMode
 	enableDirectIngest bool
-	multiWorkerDirect  bool
 	store              tidbkv.Storage
 	directTSMu         sync.Mutex
 	directTS           uint64
@@ -106,7 +105,6 @@ func newEncodeAndSortOperator(
 		indicesGenKV:       executor.indicesGenKV,
 		onDupKey:           onDupKey,
 		enableDirectIngest: enableDirectIngest,
-		multiWorkerDirect:  enableDirectIngest && concurrency > 1,
 		store:              executor.store,
 	}
 	pool := workerpool.NewWorkerPool(
@@ -118,7 +116,7 @@ func newEncodeAndSortOperator(
 				executor.dataKVMemSizePerCon, executor.perIndexKVMemSizePerCon,
 				executor.dataBlockSize, executor.indexBlockSize,
 			)
-			if op.multiWorkerDirect {
+			if op.enableDirectIngest {
 				op.workersMu.Lock()
 				op.workers = append(op.workers, w)
 				op.workersMu.Unlock()
@@ -160,55 +158,16 @@ func (op *encodeAndSortOperator) abortUnclosedWriters() {
 	}
 }
 
-func (op *encodeAndSortOperator) finalizeWriterGroup(
-	ctx context.Context,
-	groupID string,
-	writers []*simplesst.Writer,
-	checkDup bool,
-) error {
-	if len(writers) == 0 {
-		return nil
-	}
-	canDirect := true
-	hasPending := false
-	for _, w := range writers {
-		if !w.CanDirectIngest() {
-			canDirect = false
-			break
-		}
-		if w.HasPendingKVs() {
-			hasPending = true
-		}
-	}
-	if canDirect && hasPending {
-		ts, err := op.getDirectIngestTS(ctx)
-		if err != nil {
-			return err
-		}
-		splitSize := int64(config.SplitRegionSize)
-		splitKeys := int64(config.SplitRegionKeys)
-		memEng := simplesst.NewMergedInMemEngine(groupID, writers, ts, checkDup, splitSize, splitKeys)
-		if memEng != nil {
-			startTime := time.Now()
-			if err := op.tableImporter.Ingestor().IngestEngine(ctx, memEng, splitSize, splitKeys); err != nil {
-				return err
-			}
-			totalSize, totalCnt := memEng.KVStatistics()
-			op.logger.Info("direct ingest merged sorted kv from memory",
-				zap.String("group", groupID),
-				zap.Int("workers", len(writers)),
-				zap.Int64("bytes", totalSize),
-				zap.Int64("kv-cnt", totalCnt),
-				zap.Duration("ingest-time", time.Since(startTime)),
-			)
-		}
-		for _, w := range writers {
-			w.MarkDirectIngested(ctx)
-		}
-		return nil
-	}
+type directKVGroup struct {
+	groupID  string
+	writers  []*simplesst.Writer
+	checkDup bool
+	canDir   bool
+	hasPend  bool
+	eng      engineapi.Engine
+}
 
-	// Fallback: either empty or at least one worker spilled to external storage.
+func (op *encodeAndSortOperator) closeGroupFallback(ctx context.Context, writers []*simplesst.Writer) error {
 	eg, gCtx := errgroup.WithContext(ctx)
 	for _, w := range writers {
 		eg.Go(func() error {
@@ -218,11 +177,13 @@ func (op *encodeAndSortOperator) finalizeWriterGroup(
 	return eg.Wait()
 }
 
-// Close closes the operator and, in multi-worker direct-ingest mode, merges and
-// ingests all in-memory KV groups directly (or falls back to cloud storage per group).
+// Close closes the operator and, when direct ingest is enabled on NextGen,
+// ingests all in-memory KV groups directly (coalescing small multi-index tables
+// into a single SST, or streaming large groups concurrently) with seamless cloud
+// storage fallback per KV group if any worker spilled.
 func (op *encodeAndSortOperator) Close() error {
 	err := op.AsyncOperator.Close()
-	if !op.multiWorkerDirect {
+	if !op.enableDirectIngest {
 		return err
 	}
 	defer op.abortUnclosedWriters()
@@ -247,11 +208,12 @@ func (op *encodeAndSortOperator) Close() error {
 		}
 	}
 
-	eg, gCtx := errgroup.WithContext(op.wctx)
+	groups := make([]directKVGroup, 0, 1+len(indexWriters))
 	if len(dataWriters) > 0 {
-		dataCheckDup := getOnDupForConflictedKV(op.onDupKey) == engineapi.OnDuplicateKeyError
-		eg.Go(func() error {
-			return op.finalizeWriterGroup(gCtx, globalsort.DataKVGroup, dataWriters, dataCheckDup)
+		groups = append(groups, directKVGroup{
+			groupID:  globalsort.DataKVGroup,
+			writers:  dataWriters,
+			checkDup: getOnDupForConflictedKV(op.onDupKey) == engineapi.OnDuplicateKeyError,
 		})
 	}
 	for indexID, writers := range indexWriters {
@@ -259,11 +221,116 @@ func (op *encodeAndSortOperator) Close() error {
 		if err != nil {
 			return err
 		}
-		idxCheckDup := onDup == engineapi.OnDuplicateKeyError
-		groupID := path.Join("index", globalsort.IndexID2KVGroup(indexID))
-		eg.Go(func() error {
-			return op.finalizeWriterGroup(gCtx, groupID, writers, idxCheckDup)
+		groups = append(groups, directKVGroup{
+			groupID:  path.Join("index", globalsort.IndexID2KVGroup(indexID)),
+			writers:  writers,
+			checkDup: onDup == engineapi.OnDuplicateKeyError,
 		})
+	}
+
+	splitSize := int64(config.SplitRegionSize)
+	splitKeys := int64(config.SplitRegionKeys)
+	var (
+		ts            uint64
+		directEngines []engineapi.Engine
+	)
+	for i := range groups {
+		g := &groups[i]
+		g.canDir = true
+		for _, w := range g.writers {
+			if !w.CanDirectIngest() {
+				g.canDir = false
+				break
+			}
+			if w.HasPendingKVs() {
+				g.hasPend = true
+			}
+		}
+		if !g.canDir || !g.hasPend {
+			continue
+		}
+		if ts == 0 {
+			ts, err = op.getDirectIngestTS(op.wctx)
+			if err != nil {
+				return err
+			}
+		}
+		g.eng = simplesst.NewMergedInMemEngine(g.groupID, g.writers, ts, g.checkDup, splitSize, splitKeys)
+		if g.eng != nil {
+			directEngines = append(directEngines, g.eng)
+		}
+	}
+
+	// Coalesce all direct-ingestible KV groups (index/1 < index/2 < ... < data) into
+	// a single IngestEngine call so region splitting happens once upfront before any
+	// SST streams start (eliminating cross-group EpochNotMatch retries), while
+	// LoadIngestData still streams > 32 MiB groups/sub-chunks concurrently to tikv-worker.
+	if len(directEngines) > 1 {
+		if concatEng := simplesst.NewConcatInMemEngine(strconv.FormatInt(op.subtaskID, 10), directEngines, ts); concatEng != nil {
+			eg, gCtx := errgroup.WithContext(op.wctx)
+			eg.Go(func() error {
+				startTime := time.Now()
+				if err := op.tableImporter.Ingestor().IngestEngine(gCtx, concatEng, splitSize, splitKeys); err != nil {
+					return err
+				}
+				totalSize, totalCnt := concatEng.KVStatistics()
+				op.logger.Info("direct ingest coalesced sorted kv from memory",
+					zap.Int("kv-groups", len(directEngines)),
+					zap.Int("workers", len(workers)),
+					zap.Int64("bytes", totalSize),
+					zap.Int64("kv-cnt", totalCnt),
+					zap.Duration("ingest-time", time.Since(startTime)),
+				)
+				for i := range groups {
+					if groups[i].canDir {
+						for _, w := range groups[i].writers {
+							w.MarkDirectIngested(gCtx)
+						}
+					}
+				}
+				return nil
+			})
+			for i := range groups {
+				if !groups[i].canDir {
+					g := &groups[i]
+					eg.Go(func() error {
+						return op.closeGroupFallback(gCtx, g.writers)
+					})
+				}
+			}
+			return eg.Wait()
+		}
+	}
+
+	eg, gCtx := errgroup.WithContext(op.wctx)
+	for i := range groups {
+		g := &groups[i]
+		if g.canDir && g.hasPend {
+			eg.Go(func() error {
+				if g.eng != nil {
+					startTime := time.Now()
+					if err := op.tableImporter.Ingestor().IngestEngine(gCtx, g.eng, splitSize, splitKeys); err != nil {
+						return err
+					}
+					totalSize, totalCnt := g.eng.KVStatistics()
+					op.logger.Info("direct ingest sorted kv from memory",
+						zap.String("group", g.groupID),
+						zap.Int("workers", len(g.writers)),
+						zap.Int64("bytes", totalSize),
+						zap.Int64("kv-cnt", totalCnt),
+						zap.Duration("ingest-time", time.Since(startTime)),
+					)
+				}
+				for _, w := range g.writers {
+					w.MarkDirectIngested(gCtx)
+				}
+				return nil
+			})
+		} else {
+			eg.Go(func() error {
+				return op.closeGroupFallback(gCtx, g.writers)
+			})
+		}
 	}
 	return eg.Wait()
 }
@@ -293,17 +360,6 @@ func newChunkWorker(
 	if op.tableImporter.IsGlobalSort() {
 		// in case on network partition, 2 nodes might run the same subtask.
 		workerUUID := uuid.New().String()
-		var directIngestFn simplesst.DirectIngestFunc
-		var directIngestTS func(context.Context) (uint64, error)
-		// Single-worker direct ingest runs directly inside Writer.Close; multi-worker
-		// direct ingest is coordinated across workers in encodeAndSortOperator.Close.
-		if op.enableDirectIngest && !op.multiWorkerDirect {
-			ing := op.tableImporter.Ingestor()
-			directIngestFn = func(ctx context.Context, eng engineapi.Engine) error {
-				return ing.IngestEngine(ctx, eng, int64(config.SplitRegionSize), int64(config.SplitRegionKeys))
-			}
-			directIngestTS = op.getDirectIngestTS
-		}
 		// sorted index kv storage path: /{taskID}/{subtaskID}/index/{indexID}/{workerID}
 		indexWriterFn := func(indexID int64) (*simplesst.Writer, error) {
 			onDup, err := getOnDupForIndex(op.indicesGenKV, indexID, op.onDupKey)
@@ -319,9 +375,6 @@ func newChunkWorker(
 				SetBlockSize(indexBlockSize).
 				SetOnDup(onDup).
 				SetTiKVCodec(op.tableImporter.Ingestor().GetTiKVCodec())
-			if directIngestFn != nil {
-				builder.SetDirectIngest(directIngestFn, directIngestTS)
-			}
 			prefix := subtaskPrefix(op.taskID, op.subtaskID)
 			// writer id for index: index/{indexID}/{workerID}
 			writerID := path.Join("index", globalsort.IndexID2KVGroup(indexID), workerUUID)
@@ -339,9 +392,6 @@ func newChunkWorker(
 			SetBlockSize(dataBlockSize).
 			SetOnDup(getOnDupForConflictedKV(op.onDupKey)).
 			SetTiKVCodec(op.tableImporter.Ingestor().GetTiKVCodec())
-		if directIngestFn != nil {
-			builder.SetDirectIngest(directIngestFn, directIngestTS)
-		}
 		prefix := subtaskPrefix(op.taskID, op.subtaskID)
 		// writer id for data: data/{workerID}
 		writerID := path.Join(globalsort.DataKVGroup, workerUUID)
@@ -361,7 +411,7 @@ func (w *chunkWorker) HandleTask(task *importStepMinimalTask, _ func(workerpool.
 }
 
 func (w *chunkWorker) Close() error {
-	if w.op.multiWorkerDirect {
+	if w.op.enableDirectIngest {
 		if w.ctx.Err() != nil {
 			return nil
 		}

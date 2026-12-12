@@ -5,6 +5,7 @@ package checksum
 import (
 	"context"
 	"slices"
+	"sync"
 
 	"github.com/gogo/protobuf/proto"
 	"github.com/pingcap/errors"
@@ -377,7 +378,7 @@ func (exec *Executor) Execute(
 	updateFn func(),
 ) (*tipb.ChecksumResponse, error) {
 	checksumResp := &tipb.ChecksumResponse{}
-	for _, req := range exec.reqs {
+	runOne := func(reqCtx context.Context, req *kv.Request) (*tipb.ChecksumResponse, error) {
 		// Pointer to SessionVars.Killed
 		// Killed is a flag to indicate that this query is killed.
 		//
@@ -387,12 +388,12 @@ func (exec *Executor) Execute(
 			resp *tipb.ChecksumResponse
 			err  error
 		)
-		err = utils.WithRetry(ctx, func() error {
+		err = utils.WithRetry(reqCtx, func() error {
 			vars := kv.NewVariables(&killed)
 			if exec.backoffWeight > 0 {
 				vars.BackOffWeight = exec.backoffWeight
 			}
-			resp, err = sendChecksumRequest(ctx, client, req, vars)
+			resp, err = sendChecksumRequest(reqCtx, client, req, vars)
 			failpoint.Inject("checksumRetryErr", func(val failpoint.Value) {
 				// first time reach here. return error
 				if val.(bool) {
@@ -407,8 +408,68 @@ func (exec *Executor) Execute(
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
-		updateChecksumResponse(checksumResp, resp)
-		updateFn()
+		return resp, nil
+	}
+
+	if len(exec.reqs) <= 1 {
+		for _, req := range exec.reqs {
+			resp, err := runOne(ctx, req)
+			if err != nil {
+				return nil, err
+			}
+			updateChecksumResponse(checksumResp, resp)
+			updateFn()
+		}
+		return checksumResp, checkContextDone(ctx)
+	}
+
+	// Execute table record and index checksum requests concurrently (bounded to 8)
+	// so multi-index tables utilize TiKV coprocessor parallelism instead of scanning serially.
+	execCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	maxConc := min(len(exec.reqs), 8)
+	sem := make(chan struct{}, maxConc)
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+	)
+loop:
+	for _, req := range exec.reqs {
+		select {
+		case <-execCtx.Done():
+			break loop
+		case sem <- struct{}{}:
+		}
+		if execCtx.Err() != nil {
+			<-sem
+			break loop
+		}
+		wg.Add(1)
+		go func(r *kv.Request) {
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
+			resp, err := runOne(execCtx, r)
+			if err != nil {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+					cancel()
+				}
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			updateChecksumResponse(checksumResp, resp)
+			updateFn()
+			mu.Unlock()
+		}(req)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return checksumResp, checkContextDone(ctx)
 }

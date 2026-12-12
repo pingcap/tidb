@@ -95,3 +95,51 @@ func TestMergedInMemEngine(t *testing.T) {
 	require.Error(t, dupIt.Error())
 	require.True(t, common.ErrFoundDuplicateKeys.Equal(dupIt.Error()))
 }
+
+func TestConcatInMemEngine(t *testing.T) {
+	ctx := context.Background()
+	makeWriter := func(id string, keys []string) *Writer {
+		w := NewWriterBuilder().
+			SetMemorySizeLimit(10<<20).
+			SetOnDup(engineapi.OnDuplicateKeyError).
+			Build(nil, "prefix", id)
+		for _, k := range keys {
+			require.NoError(t, w.WriteRow(ctx, []byte(k), []byte("v-"+k), nil))
+		}
+		require.NoError(t, w.PrepareForDirectIngest())
+		return w
+	}
+
+	// Simulate disjoint index/1, index/2, and data engines passed out-of-order.
+	wData := makeWriter("data", []string{"r01", "r02", "r03"})
+	wIdx2 := makeWriter("idx2", []string{"i2_a", "i2_b"})
+	wIdx1 := makeWriter("idx1", []string{"i1_a", "i1_b"})
+	defer wData.Abort()
+	defer wIdx2.Abort()
+	defer wIdx1.Abort()
+
+	eData := NewMergedInMemEngine("data", []*Writer{wData}, 99, true, 0, 0)
+	eIdx2 := NewMergedInMemEngine("idx2", []*Writer{wIdx2}, 99, true, 0, 0)
+	eIdx1 := NewMergedInMemEngine("idx1", []*Writer{wIdx1}, 99, true, 0, 0)
+
+	concat := NewConcatInMemEngine("sub1", []engineapi.Engine{eData, eIdx2, eIdx1}, 99)
+	require.NotNil(t, concat)
+	sk, ek, err := concat.GetKeyRange()
+	require.NoError(t, err)
+	require.Equal(t, []byte("i1_a"), sk)
+	require.Equal(t, []byte("r03\x00"), ek)
+
+	it := concat.(engineapi.IngestData).NewIter(ctx, nil, nil, nil)
+	var got []string
+	for it.First(); it.Valid(); it.Next() {
+		got = append(got, string(it.Key()))
+	}
+	require.NoError(t, it.Error())
+	require.Equal(t, []string{"i1_a", "i1_b", "i2_a", "i2_b", "r01", "r02", "r03"}, got)
+
+	// Verify overlapping engines return nil (safe fallback).
+	wOverlap := makeWriter("ov", []string{"i1_b", "i2_a"})
+	defer wOverlap.Abort()
+	eOverlap := NewMergedInMemEngine("ov", []*Writer{wOverlap}, 99, true, 0, 0)
+	require.Nil(t, NewConcatInMemEngine("ov", []engineapi.Engine{eIdx1, eOverlap}, 99))
+}
