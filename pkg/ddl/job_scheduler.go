@@ -339,6 +339,7 @@ func (s *jobScheduler) schedule() error {
 	trace := traceevent.NewTrace()
 	ctx := tracing.WithFlightRecorder(s.schCtx, trace)
 
+	needUpdateState := false
 	for {
 		if err := s.schCtx.Err(); err != nil {
 			return err
@@ -365,9 +366,12 @@ func (s *jobScheduler) schedule() error {
 		case <-s.schCtx.Done():
 			return s.schCtx.Err()
 		}
-		if err := s.checkAndUpdateClusterState(false); err != nil {
+		if err := s.checkAndUpdateClusterState(needUpdateState); err != nil {
+			// the watch event may be consumed already, so read the state again next time.
+			needUpdateState = true
 			continue
 		}
+		needUpdateState = false
 		failpoint.InjectCall("beforeLoadAndDeliverJobs")
 		if err := s.loadAndDeliverJobs(ctx, se); err != nil {
 			logutil.SampleLogger().Warn("load and deliver jobs failed", zap.Error(err))
@@ -379,8 +383,8 @@ func (s *jobScheduler) schedule() error {
 // TODO make it run in a separate routine.
 func (s *jobScheduler) checkAndUpdateClusterState(needUpdate bool) error {
 	select {
-	case _, ok := <-s.serverStateSyncer.WatchChan():
-		if !ok {
+	case resp, ok := <-s.serverStateSyncer.WatchChan():
+		if !ok || resp.Err() != nil {
 			// TODO serverStateSyncer should only be started when we are the owner, and use
 			// the context of scheduler, will refactor it later.
 			s.serverStateSyncer.Rewatch(s.ddlCtx.ctx)
