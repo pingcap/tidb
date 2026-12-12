@@ -1621,7 +1621,7 @@ func RefineComparedConstant(ctx BuildContext, targetFieldType types.FieldType, c
 		if resultCon, ok := resultExpr.(*Constant); ok {
 			return tryToConvertConstantInt(ctx, &targetFieldType, resultCon)
 		}
-	case opcode.NullEQ, opcode.EQ:
+	case opcode.NullEQ, opcode.EQ, opcode.NE:
 		switch con.GetType(ctx.GetEvalCtx()).EvalType() {
 		// An integer value equal or NULL-safe equal to a float value which contains
 		// non-zero decimal digits is definitely false.
@@ -1629,6 +1629,9 @@ func RefineComparedConstant(ctx BuildContext, targetFieldType types.FieldType, c
 		//   1. "integer  =  1.1" is definitely false.
 		//   2. "integer <=> 1.1" is definitely false.
 		case types.ETReal, types.ETDecimal:
+			if op == opcode.NE {
+				return con, false
+			}
 			return con, true
 		case types.ETString:
 			// We try to convert the string constant to double.
@@ -1648,6 +1651,9 @@ func RefineComparedConstant(ctx BuildContext, targetFieldType types.FieldType, c
 				return con, false
 			}
 			if doubleDatum.GetFloat64() != math.Trunc(doubleDatum.GetFloat64()) {
+				if op == opcode.NE {
+					return con, false
+				}
 				return con, true
 			}
 			return &Constant{
