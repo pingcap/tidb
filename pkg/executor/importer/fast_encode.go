@@ -504,9 +504,13 @@ func fastCastDecimal(s string, ft *types.FieldType) (types.Datum, bool) {
 	fracDigits := 0
 	seenDot := false
 	leadingNonZero := false
+	anyNonZero := false
 	for ; i < len(s); i++ {
 		c := s[i]
 		if c >= '0' && c <= '9' {
+			if c != '0' {
+				anyNonZero = true
+			}
 			if seenDot {
 				fracDigits++
 			} else {
@@ -527,8 +531,8 @@ func fastCastDecimal(s string, ft *types.FieldType) (types.Datum, bool) {
 	if fracDigits > frac || intDigits > flen-frac {
 		return types.Datum{}, false
 	}
-	// Reject "-0" / "-0.00" just in case of sign normalization edge cases.
-	if neg && !leadingNonZero && fracDigits == 0 {
+	// Reject "-0" / "-0.00" so sign normalization stays on slow path.
+	if neg && !anyNonZero {
 		return types.Datum{}, false
 	}
 	var dec types.MyDecimal
