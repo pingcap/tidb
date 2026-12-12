@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::LazyLock;
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     static COMMAND_FAILED: Cell<bool> = const { Cell::new(false) };
     static GROUPS: RefCell<HashMap<String, Rc<GroupMetrics>>> = RefCell::default();
     /// The resource group the CURRENT connection last ran a command in, on

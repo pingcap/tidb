@@ -51,7 +51,7 @@ pub fn derive_constant_null_flag(expr: &mut Expression) {
     let _ = fold_value(expr);
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     static FOLDING_SUSPENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -59,7 +59,7 @@ fn folding_suspended() -> bool {
     FOLDING_SUSPENDED.with(std::cell::Cell::get)
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     static SKIP_NOT_NULL_FOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 

@@ -60,6 +60,9 @@ type Job = Box<dyn FnOnce() + Send>;
 struct Running {
     cx: Cell<*mut Context<'static>>,
     yielder: Cell<*const Yielder<(), ()>>,
+    /// The goroutine's [`GoroutineLocal`] values, by local index; boxed so a
+    /// value's address is stable while the vector grows.
+    locals: std::cell::RefCell<Vec<Option<Box<dyn Any>>>>,
 }
 
 thread_local! {
@@ -77,6 +80,82 @@ fn running() -> *const Running {
 #[must_use]
 pub fn is_goroutine() -> bool {
     !running().is_null()
+}
+
+/// A thread-local whose value belongs to the goroutine using it: on a
+/// goroutine each one has its own (Go code keeps such state in the
+/// goroutine's call chain or `ctx`); on a plain thread it is the thread's.
+/// Goroutines sharing a worker thread never see each other's values. Declare
+/// with [`crate::goroutine_local!`]; the API is `LocalKey`'s.
+pub struct GoroutineLocal<T: 'static> {
+    thread: &'static std::thread::LocalKey<T>,
+    init: fn() -> T,
+    index: OnceLock<usize>,
+}
+
+static GOROUTINE_LOCALS: AtomicUsize = AtomicUsize::new(0);
+
+impl<T: 'static> GoroutineLocal<T> {
+    #[doc(hidden)]
+    pub const fn new(thread: &'static std::thread::LocalKey<T>, init: fn() -> T) -> Self {
+        Self { thread, init, index: OnceLock::new() }
+    }
+
+    /// `LocalKey::with`.
+    pub fn with<R>(&'static self, f: impl FnOnce(&T) -> R) -> R {
+        let running = running();
+        if running.is_null() {
+            return self.thread.with(f);
+        }
+        let index = *self.index.get_or_init(|| GOROUTINE_LOCALS.fetch_add(1, Ordering::Relaxed));
+        // SAFETY: the running goroutine's state outlives this call.
+        let locals = unsafe { &(*running).locals };
+        let value: *const T = {
+            let mut locals = locals.borrow_mut();
+            if locals.len() <= index {
+                locals.resize_with(index + 1, || None);
+            }
+            let slot = locals[index].get_or_insert_with(|| Box::new((self.init)()));
+            slot.downcast_ref::<T>().expect("goroutine local type")
+        };
+        // SAFETY: the boxed value lives until the goroutine ends and is never
+        // replaced; the vector borrow is released so `f` may use other locals.
+        f(unsafe { &*value })
+    }
+}
+
+impl<T: Copy + 'static> GoroutineLocal<Cell<T>> {
+    /// `LocalKey<Cell<T>>::get`.
+    pub fn get(&'static self) -> T {
+        self.with(Cell::get)
+    }
+
+    /// `LocalKey<Cell<T>>::set`.
+    pub fn set(&'static self, value: T) {
+        self.with(|cell| cell.set(value));
+    }
+}
+
+/// Declares [`GoroutineLocal`]s as `thread_local!` declares thread-locals.
+#[macro_export]
+macro_rules! goroutine_local {
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $ty:ty = const { $init:expr }; $($rest:tt)*) => {
+        $crate::goroutine_local!($(#[$attr])* $vis static $name: $ty = $init; $($rest)*);
+    };
+    ($(#[$attr:meta])* $vis:vis static $name:ident: $ty:ty = $init:expr; $($rest:tt)*) => {
+        $(#[$attr])*
+        $vis static $name: $crate::proc::GoroutineLocal<$ty> = {
+            fn init() -> $ty {
+                $init
+            }
+            ::std::thread_local! {
+                static THREAD: $ty = init();
+            }
+            $crate::proc::GoroutineLocal::new(&THREAD, init)
+        };
+        $crate::goroutine_local!($($rest)*);
+    };
+    () => {};
 }
 
 /// One goroutine as a worker task: each poll resumes the coroutine until it
@@ -104,7 +183,11 @@ impl Future for Task {
 }
 
 fn task(job: impl FnOnce() + 'static, stack_bytes: usize) -> std::io::Result<Task> {
-    let running = Box::new(Running { cx: Cell::new(std::ptr::null_mut()), yielder: Cell::new(std::ptr::null()) });
+    let running = Box::new(Running {
+        cx: Cell::new(std::ptr::null_mut()),
+        yielder: Cell::new(std::ptr::null()),
+        locals: std::cell::RefCell::new(Vec::new()),
+    });
     let slot: *const Running = &*running;
     let stack = DefaultStack::new(stack_bytes)?;
     let coroutine = Coroutine::with_stack(stack, move |yielder: &Yielder<(), ()>, ()| {
@@ -735,6 +818,37 @@ mod tests {
         })
         .unwrap();
         assert!(outside.join().unwrap());
+    }
+
+    /// Two goroutines on one worker each see their own goroutine-local
+    /// value across a suspend; a plain thread sees its own.
+    #[test]
+    fn goroutine_locals_belong_to_their_goroutine() {
+        crate::goroutine_local! {
+            static NAME: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+            static DEPTH: Cell<u32> = const { Cell::new(0) };
+        }
+        let seen = spawn(STACK, || {
+            let (go, mut gone) = tokio::sync::mpsc::channel::<()>(1);
+            let other = spawn_local(STACK, move || {
+                NAME.with(|name| *name.borrow_mut() = "other".to_owned());
+                DEPTH.set(7);
+                block_on(gone.recv());
+                (NAME.with(|name| name.borrow().clone()), DEPTH.get())
+            })
+            .unwrap();
+            NAME.with(|name| *name.borrow_mut() = "first".to_owned());
+            yield_now();
+            let mine = NAME.with(|name| name.borrow().clone());
+            let depth = DEPTH.get();
+            block_on(go.send(())).unwrap();
+            (mine, depth, other.join().unwrap())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert_eq!(seen, ("first".to_owned(), 0, ("other".to_owned(), 7)));
+        NAME.with(|name| assert!(name.borrow().is_empty()));
     }
 
     /// A goroutine's stack is its own: deep recursion within the reserved

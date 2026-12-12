@@ -141,7 +141,7 @@ pub trait SchemaValidator {
     ) -> (Option<RelatedSchemaChange>, CheckResult);
 }
 
-/// Go `time.Sleep`, made injectable so the retry loop is testable.
+/// The retry loop's sleep, injectable so the loop is testable.
 ///
 /// boundary: Go `time.Sleep` as called by `CheckBySchemaVer`.
 pub trait RetrySleeper {
@@ -149,13 +149,14 @@ pub trait RetrySleeper {
     fn sleep(&self, d: Duration);
 }
 
-/// The production [`RetrySleeper`]: exactly Go's `time.Sleep`.
+/// The production [`RetrySleeper`]: Go's `time.Sleep`
+/// ([`tidb_goruntime::proc::sleep`]), which suspends a goroutine.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ThreadSleeper;
 
 impl RetrySleeper for ThreadSleeper {
     fn sleep(&self, d: Duration) {
-        std::thread::sleep(d);
+        tidb_goruntime::proc::sleep(d);
     }
 }
 

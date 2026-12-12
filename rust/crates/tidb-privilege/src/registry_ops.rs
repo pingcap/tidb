@@ -2240,7 +2240,7 @@ impl<'de> serde::Deserialize<'de> for GlobalPrivJsonFields {
     }
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
     /// How many [`PrivilegeReadView`]s this thread holds.
     static READ_VIEW_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
