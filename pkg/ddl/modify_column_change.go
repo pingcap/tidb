@@ -252,13 +252,20 @@ func isCharsetMetadataCompatible(oldCol, newCol *model.ColumnInfo) bool {
 }
 
 func classifyByStringRowValue(oldCol, newCol *model.ColumnInfo) model.ModifyColumnType {
-	if oldCol.GetType() == mysql.TypeString && newCol.GetType() == mysql.TypeString &&
-		types.IsBinaryStr(&oldCol.FieldType) && types.IsBinaryStr(&newCol.FieldType) {
-		// BINARY pads with zero bytes; widening changes existing values too.
-		if oldCol.GetFlen() == newCol.GetFlen() {
-			return model.ModifyTypeNoReorg
+	if newCol.GetType() == mysql.TypeString {
+		if types.IsBinaryStr(&newCol.FieldType) {
+			// BINARY(N) requires exactly N bytes, including zero padding.
+			if oldCol.GetType() == mysql.TypeString && types.IsBinaryStr(&oldCol.FieldType) &&
+				oldCol.GetFlen() == newCol.GetFlen() {
+				return model.ModifyTypeNoReorg
+			}
+			return model.ModifyTypeReorg
 		}
-		return model.ModifyTypeReorg
+		// CHAR strips trailing spaces. Only VARCHAR has an online precheck
+		// that proves existing values can be reused without trimming.
+		if oldCol.GetType() != mysql.TypeString && !types.IsTypeVarchar(oldCol.GetType()) {
+			return model.ModifyTypeReorg
+		}
 	}
 	if needsStringByteLengthCheck(oldCol, newCol) {
 		if oldCol.GetCharset() == newCol.GetCharset() {
@@ -297,7 +304,7 @@ func stringLengthInBytes(col *model.ColumnInfo) bool {
 // retains the historical unrestricted-length behavior.
 func preservesColumnRange(oldCol, newCol *model.ColumnInfo) bool {
 	return mysql.HasUnsignedFlag(oldCol.GetFlag()) == mysql.HasUnsignedFlag(newCol.GetFlag()) &&
-		(newCol.GetFlen() <= 0 ||
+		(newCol.GetFlen() == types.UnspecifiedLength ||
 			(newCol.GetFlen() >= oldCol.GetFlen() && newCol.GetDecimal() >= oldCol.GetDecimal()))
 }
 
@@ -397,8 +404,7 @@ func hasIncompatibleStatsEncoding(oldCol, newCol *model.ColumnInfo) bool {
 // should start in ModifyTypePrecheck to verify no existing values have trailing
 // spaces before deciding between a no-row-reorg path and full reorg.
 func needsVarcharToCharPrecheck(oldCol, newCol *model.ColumnInfo, modifyType model.ModifyColumnType) bool {
-	return oldCol.GetType() == mysql.TypeVarchar &&
-		newCol.GetType() == mysql.TypeString &&
+	return isVarcharToChar(oldCol, newCol) &&
 		(modifyType == model.ModifyTypeNoReorgWithCheck || modifyType == model.ModifyTypeIndexReorg)
 }
 
