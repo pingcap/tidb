@@ -52,35 +52,24 @@ is `cargo build --release -p tidb-server` copied to `bench/bin/tidb-server-rust`
 
 ## Milestones (remaining)
 
-Landed: the read-deadline fix (201 -> 177 us/query); the runtime core
-(`tidb-goruntime/src/proc.rs`: pinned goroutines, per-worker netpoller,
-`block_on`, `block_on_in`, `Fd`, `sleep`, `spawn`, `spawn_local`); the read
-loop and `BufferedReadConn` goroutine modes; goroutine-aware TiKV waits
-(`block_on_runtime`, `wait_with_call`, client-rust's `BlockingBridge`).
+State (2026-12-13): goroutines are LocalSet tasks of their worker's
+current-thread runtime, placed packed (4 per worker under 70% busy); a
+goroutine's point reads and writes use a per-worker TiKV transport; Go-style
+locks, barrier and channel. sysbench 16 threads vs Go: point select 87 vs
+101 us/query; read_only 164 vs 141; update_non_index 278 vs 239; insert
+402 vs 343.
 
-1. Goroutine-aware locks (Go's `sync`): `tidb_goruntime::sync::{Mutex,
-   RwLock, Condvar}` with std's API (no poisoning, as Go), built on tokio's
-   semaphore-based locks through `block_on`; then every workspace crate
-   switches from `std::sync`'s, enforced by clippy `disallowed-types`. Why:
-   a std lock held across a wait (the catalog reload lock,
-   `tidb-ddl/src/worker.rs` `reload_catalog`) deadlocks two goroutines on one
-   worker; with `GOMAXPROCS=4` sysbench prepare hung there.
-2. Goroutine-aware channels, `thread::sleep`, `JoinHandle::join` on the
-   statement path (same deadlock when the producer is a goroutine on the
-   caller's worker; a stall otherwise).
-3. Thread-local audit: the scoped flags (`constant_fold`, privilege
-   `READ_VIEW_DEPTH`, tracing spans and regions, cpuprofile labels,
-   `query_metrics::COMMAND_FAILED`, `driver::HELD_OPTIMIZE_REGION`,
-   `relevant_opt::RECORDING`) become goroutine-local; caches stay.
-6. Contended locks. Goroutine-aware locks (async-lock) cost more than
-   pthread's under contention (event-listener's notify takes a mutex):
-   `ProcessRegistry`'s global map lock, taken several times per statement,
-   showed as 6.6% of point-select CPU. Remove such per-statement global
-   locks (Go keeps the process info per session); a faster raw lock
-   (`tidb-wt/rawlocks/`, spin + waiter queue) cut point
-   select to 156 us but hung `oltp_read_only` (a lost wakeup not found by
-   its stress tests) and is shelved until reproduced in a test.
-7. Blocking watchdog for debug and test builds.
+1. Close the write and range-read gaps: profile update/insert/read_only
+   with nothing else running (a gate skews it). Leads: crossbeam channel
+   wakes on the write path, TSO and other PD traffic on the shared store
+   runtime (cross-thread wakes), coprocessor workers on their own runtime.
+2. Remaining thread-blocking waits on the statement path (std/crossbeam
+   channels, JoinHandle::join, thread::sleep): with packed placement a wait
+   whose producer is a worker-mate deadlocks, any other stalls the worker.
+   Convert to tidb_goruntime::chan / proc::sleep as found.
+3. Contended locks: per-statement global locks (Go keeps such state per
+   session); the shelved raw lock (tidb-wt/rawlocks/) hangs oltp_read_only.
+4. Blocking watchdog for debug and test builds.
 
 ## Findings
 
@@ -107,6 +96,14 @@ deadline change, several per command), `ClientStream::write` 23 s. Go spends
 ~29 us in all syscalls.
 
 ## Decision Log
+
+- 2026-12-13: goroutines run as tasks of their worker's runtime (reversing
+  "goroutine code outside any runtime context"): tokio wakes a
+  current-thread runtime from outside its scheduler with a driver-unpark
+  syscall, 26 us per point select. Runtime blocking calls go through
+  proc::GoBlockOn; block_in_place helpers check is_goroutine first.
+- 2026-12-13: packed placement instead of round-robin: one goroutine per
+  worker woke a parked thread on every hand-off (kevent 34 us/query).
 
 - 2026-12-12: a goroutine's client socket is O_NONBLOCK (set on its first
   wait, shared by every handle on the socket): macOS blocks a large send
