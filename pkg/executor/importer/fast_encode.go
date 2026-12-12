@@ -15,6 +15,7 @@
 package importer
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 	"strconv"
@@ -22,10 +23,12 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/errctx"
 	tidbkv "github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/backend/kv"
 	"github.com/pingcap/tidb/pkg/lightning/common"
+	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/table"
@@ -33,12 +36,15 @@ import (
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/pingcap/tidb/pkg/util/codec"
+	"github.com/pingcap/tidb/pkg/util/collate"
 	"github.com/pingcap/tidb/pkg/util/rowcodec"
+	"github.com/pingcap/tidb/pkg/util/stringutil"
 )
 
 var (
-	nonUniqueIndexVal = []byte{'0'}
-	zeroPad10         [10]byte
+	nonUniqueIndexVal          = []byte{'0'}
+	nonUniqueCommonHandleV1Val = []byte{0, tablecodec.IndexVersionFlag, 1}
+	zeroPad10                  [10]byte
 )
 
 type fastIndexMeta struct {
@@ -51,6 +57,13 @@ type fastIndexMeta struct {
 	valBuf           []types.Datum
 	singleBuf        [1]types.Datum
 	restoredEnc      rowcodec.Encoder
+
+	// CommonHandle v1 restored-data metadata (precomputed once to avoid per-row allocations).
+	// Each entry records a non-PK index column that needs restored data in the index value.
+	chIdxRestoredPos   []int   // index into colOffsets / valBuf
+	chIdxRestoredIsBin []bool  // true if bin collation -> store tail space count
+	chRestoredColIDs   []int64 // non-PK restored index col IDs followed by PK restored col IDs
+	chRestoredBuf      []types.Datum
 }
 
 // fastRowEncoder encodes standard non-partitioned public-column rows directly
@@ -58,16 +71,34 @@ type fastIndexMeta struct {
 type fastRowEncoder struct {
 	en           *TableKVEncoder
 	tblInfo      *model.TableInfo
-	pkOffset     int // >= 0 if PKIsHandle, -1 if implicit _tidb_rowid
+	pkOffset     int // >= 0 if PKIsHandle, -1 if implicit _tidb_rowid or CommonHandle
 	useNewCollat bool
 	recordPrefix tidbkv.Key
 	colIDs       []int64
 	colTypes     []*types.FieldType
 	colNotNull   []bool
-	skipCol      []bool // true for PKIsHandle column (skipped in RowV2 value)
+	skipCol      []bool // true for PK handle columns skipped in RowV2 value (matches TableCommon.canSkip)
 	skipNull     []bool // true when NULL value should be skipped in RowV2 (matches TableCommon.canSkip)
 	indices      []fastIndexMeta
 	indexIDs     []int64
+
+	// CommonHandle (clustered composite / non-int PK, CommonHandleVersion == 1) metadata.
+	isCommonHandle      bool
+	pkColOffsets        []int
+	pkRestoredOffsets   []int
+	pkRestoredIsBin     []bool
+	pkRestoredColIDs    []int64
+	pkEncodedBuf        []byte
+	pkSingleBuf         [1]types.Datum
+
+	// Deferred allocator rebase tracking for AUTO_INCREMENT / AUTO_RANDOM columns.
+	autoIncColOffset  int
+	autoRandColOffset int
+	autoRandMask      int64
+	maxAutoIncID      int64
+	hasAutoIncID      bool
+	maxAutoRandID     int64
+	hasAutoRandID     bool
 
 	rowEncoder  rowcodec.Encoder
 	idxEncoder  codec.Encoder
@@ -84,16 +115,18 @@ func tryNewFastRowEncoder(en *TableKVEncoder) *fastRowEncoder {
 	if tblInfo == nil {
 		return nil
 	}
-	// Restrict to standard non-partitioned, non-temporary, int-handle tables
+	// Restrict to standard non-partitioned, non-temporary tables
 	// without generated columns, constraints, SET assignments, or user vars.
 	if tblInfo.Partition != nil ||
 		tblInfo.TempTableType != model.TempTableNone ||
-		tblInfo.IsCommonHandle ||
 		len(en.GenCols) > 0 ||
 		len(en.columnAssignments) > 0 ||
 		len(tblInfo.Constraints) > 0 ||
 		len(en.insertColumns) != len(en.Columns) ||
 		len(en.fieldMappings) != len(en.Columns) {
+		return nil
+	}
+	if tblInfo.IsCommonHandle && tblInfo.CommonHandleVersion != 1 {
 		return nil
 	}
 	tctx := en.SessionCtx.GetTableCtx()
@@ -105,13 +138,50 @@ func tryNewFastRowEncoder(en *TableKVEncoder) *fastRowEncoder {
 		return nil
 	}
 
+	useNewCollate := en.TableUseNewCollate()
+
 	pkOffset := -1
+	var (
+		isCommonHandle    bool
+		pkColOffsets      []int
+		pkRestoredOffsets []int
+		pkRestoredIsBin   []bool
+		pkRestoredColIDs  []int64
+		pkSkipSet         map[int]bool
+	)
 	if tblInfo.PKIsHandle {
 		pkCol := tblInfo.GetPkColInfo()
 		if pkCol == nil {
 			return nil
 		}
 		pkOffset = pkCol.Offset
+	} else if tblInfo.IsCommonHandle {
+		isCommonHandle = true
+		pkIdx := tables.FindPrimaryIndex(tblInfo)
+		if pkIdx == nil || pkIdx.State != model.StatePublic || len(pkIdx.Columns) == 0 {
+			return nil
+		}
+		pkColOffsets = make([]int, len(pkIdx.Columns))
+		pkSkipSet = make(map[int]bool, len(pkIdx.Columns))
+		for j, ic := range pkIdx.Columns {
+			// Skip prefix primary keys (rare; fall back to TableCommon.AddRecord).
+			if ic.Length != types.UnspecifiedLength || ic.Offset < 0 || ic.Offset >= len(en.Columns) {
+				return nil
+			}
+			pkCol := tblInfo.Columns[ic.Offset]
+			if pkCol.Hidden {
+				return nil
+			}
+			pkColOffsets[j] = ic.Offset
+			needRestore := types.NeedRestoredDataWithCollate(&pkCol.FieldType, useNewCollate)
+			if !needRestore {
+				pkSkipSet[ic.Offset] = true
+			} else {
+				pkRestoredOffsets = append(pkRestoredOffsets, ic.Offset)
+				pkRestoredIsBin = append(pkRestoredIsBin, collate.IsBinCollation(pkCol.GetCollate()))
+				pkRestoredColIDs = append(pkRestoredColIDs, pkCol.ID)
+			}
+		}
 	} else if !common.TableHasAutoRowID(tblInfo) {
 		return nil
 	}
@@ -122,25 +192,43 @@ func tryNewFastRowEncoder(en *TableKVEncoder) *fastRowEncoder {
 	colNotNull := make([]bool, nCols)
 	skipCol := make([]bool, nCols)
 	skipNull := make([]bool, nCols)
+	autoIncColOffset := -1
+	autoRandColOffset := -1
+	var autoRandMask int64
 	for i, col := range en.Columns {
 		if col.State != model.StatePublic ||
 			col.ChangeStateInfo != nil ||
 			col.IsGenerated() ||
 			en.fieldMappings[i].Column == nil ||
 			en.fieldMappings[i].Column.Offset != i ||
-			en.insertColumns[i].Offset != i ||
-			kv.IsAutoIncCol(col.ToInfo()) ||
-			en.IsAutoRandomCol(col.ToInfo()) {
+			en.insertColumns[i].Offset != i {
 			return nil
+		}
+		if kv.IsAutoIncCol(col.ToInfo()) {
+			if autoIncColOffset >= 0 {
+				return nil
+			}
+			autoIncColOffset = i
+		}
+		if en.IsAutoRandomCol(col.ToInfo()) {
+			if autoRandColOffset >= 0 {
+				return nil
+			}
+			autoRandColOffset = i
+			shardFmt := autoid.NewShardIDFormat(&col.FieldType, tblInfo.AutoRandomBits, tblInfo.AutoRandomRangeBits)
+			autoRandMask = shardFmt.IncrementalMask()
 		}
 		colIDs[i] = col.ID
 		colTypes[i] = &col.FieldType
 		colNotNull[i] = mysql.HasNotNullFlag(col.GetFlag())
-		skipCol[i] = tblInfo.PKIsHandle && mysql.HasPriKeyFlag(col.GetFlag())
+		if tblInfo.PKIsHandle {
+			skipCol[i] = mysql.HasPriKeyFlag(col.GetFlag())
+		} else if isCommonHandle {
+			skipCol[i] = pkSkipSet[i]
+		}
 		skipNull[i] = col.GetDefaultValue() == nil && col.GetOriginDefaultValue() == nil
 	}
 
-	useNewCollate := en.TableUseNewCollate()
 	idxEncoder := codec.NewEncoder(useNewCollate)
 
 	indices := make([]fastIndexMeta, 0, len(tblInfo.Indices))
@@ -168,41 +256,68 @@ func tryNewFastRowEncoder(en *TableKVEncoder) *fastRowEncoder {
 			idxColIDs[j] = tblInfo.Columns[ic.Offset].ID
 		}
 		idxPrefix := codec.EncodeInt(tablecodec.GenTableIndexPrefix(tblInfo.ID), idxInfo.ID)
-		indices = append(indices, fastIndexMeta{
+		needRestore := tables.NeedRestoredData(useNewCollate, idxInfo.Columns, tblInfo.Columns)
+		meta := fastIndexMeta{
 			info:             idxInfo,
 			indexID:          idxInfo.ID,
 			indexPrefix:      idxPrefix,
 			colOffsets:       offsets,
 			colIDs:           idxColIDs,
-			needRestoredData: tables.NeedRestoredData(useNewCollate, idxInfo.Columns, tblInfo.Columns),
+			needRestoredData: needRestore,
 			valBuf:           make([]types.Datum, len(offsets)),
 			restoredEnc:      rowcodec.Encoder{Enable: true},
-		})
+		}
+		if isCommonHandle && (needRestore || len(pkRestoredColIDs) > 0) {
+			for j, ic := range idxInfo.Columns {
+				col := tblInfo.Columns[ic.Offset]
+				if mysql.HasPriKeyFlag(col.GetFlag()) {
+					continue
+				}
+				ft := model.GetIdxChangingFieldType(ic, col)
+				if types.NeedRestoredDataWithCollate(ft, useNewCollate) {
+					meta.chIdxRestoredPos = append(meta.chIdxRestoredPos, j)
+					meta.chIdxRestoredIsBin = append(meta.chIdxRestoredIsBin, collate.IsBinCollation(ft.GetCollate()))
+					meta.chRestoredColIDs = append(meta.chRestoredColIDs, col.ID)
+				}
+			}
+			meta.chRestoredColIDs = append(meta.chRestoredColIDs, pkRestoredColIDs...)
+			meta.chRestoredBuf = make([]types.Datum, len(meta.chRestoredColIDs))
+		}
+		indices = append(indices, meta)
 		indexIDs = append(indexIDs, idxInfo.ID)
 	}
 
 	evalCtx := en.SessionCtx.GetExprCtx().GetEvalCtx()
 	return &fastRowEncoder{
-		en:           en,
-		tblInfo:      tblInfo,
-		pkOffset:     pkOffset,
-		useNewCollat: useNewCollate,
-		recordPrefix: tablecodec.GenTableRecordPrefix(tblInfo.ID),
-		colIDs:       colIDs,
-		colTypes:     colTypes,
-		colNotNull:   colNotNull,
-		skipCol:      skipCol,
-		skipNull:     skipNull,
-		indices:      indices,
-		indexIDs:     indexIDs,
-		rowEncoder:   rowcodec.Encoder{Enable: true},
-		idxEncoder:   idxEncoder,
-		rowValColID:  make([]int64, 0, nCols),
-		rowValDatum:  make([]types.Datum, 0, nCols),
-		keyBuf:       make([]byte, 0, 128),
-		valBuf:       make([]byte, 0, 512),
-		loc:          evalCtx.Location(),
-		ec:           evalCtx.ErrCtx(),
+		en:                en,
+		tblInfo:           tblInfo,
+		pkOffset:          pkOffset,
+		useNewCollat:      useNewCollate,
+		recordPrefix:      tablecodec.GenTableRecordPrefix(tblInfo.ID),
+		colIDs:            colIDs,
+		colTypes:          colTypes,
+		colNotNull:        colNotNull,
+		skipCol:           skipCol,
+		skipNull:          skipNull,
+		indices:           indices,
+		indexIDs:          indexIDs,
+		isCommonHandle:    isCommonHandle,
+		pkColOffsets:      pkColOffsets,
+		pkRestoredOffsets: pkRestoredOffsets,
+		pkRestoredIsBin:   pkRestoredIsBin,
+		pkRestoredColIDs:  pkRestoredColIDs,
+		pkEncodedBuf:      make([]byte, 0, 64),
+		autoIncColOffset:  autoIncColOffset,
+		autoRandColOffset: autoRandColOffset,
+		autoRandMask:      autoRandMask,
+		rowEncoder:        rowcodec.Encoder{Enable: true},
+		idxEncoder:        idxEncoder,
+		rowValColID:       make([]int64, 0, nCols),
+		rowValDatum:       make([]types.Datum, 0, nCols),
+		keyBuf:            make([]byte, 0, 128),
+		valBuf:            make([]byte, 0, 512),
+		loc:               evalCtx.Location(),
+		ec:                evalCtx.ErrCtx(),
 	}
 }
 
@@ -329,7 +444,7 @@ func fastCastStringDatum(d types.Datum, ft *types.FieldType) (types.Datum, bool)
 		}
 		return types.NewFloat64Datum(v), true
 
-	case mysql.TypeVarchar:
+	case mysql.TypeVarchar, mysql.TypeString:
 		cs := ft.GetCharset()
 		if cs != "utf8mb4" && cs != "utf8" {
 			return types.Datum{}, false
@@ -363,7 +478,7 @@ func (f *fastRowEncoder) prepareRow(parserData []types.Datum, rowID int64) (row 
 	for i := range nCols {
 		d := parserData[i]
 		if d.IsNull() {
-			if f.colNotNull[i] {
+			if f.colNotNull[i] || i == f.autoIncColOffset || i == f.autoRandColOffset {
 				return nil, 0, usedSlowCast, false, nil
 			}
 			row[i] = d
@@ -377,14 +492,46 @@ func (f *fastRowEncoder) prepareRow(parserData []types.Datum, rowID int64) (row 
 			if castErr != nil {
 				return nil, 0, usedSlowCast, false, f.en.LogKVConvertFailed(parserData, i, f.en.Columns[i].ToInfo(), castErr)
 			}
-			if casted.IsNull() && f.colNotNull[i] {
+			if casted.IsNull() && (f.colNotNull[i] || i == f.autoIncColOffset || i == f.autoRandColOffset) {
 				return nil, 0, usedSlowCast, false, nil
 			}
 			row[i] = casted
 		}
 	}
 
-	if f.pkOffset >= 0 {
+	if f.autoIncColOffset >= 0 {
+		recID := kv.GetAutoRecordID(row[f.autoIncColOffset], f.colTypes[f.autoIncColOffset])
+		if !f.hasAutoIncID || recID > f.maxAutoIncID {
+			f.maxAutoIncID = recID
+			f.hasAutoIncID = true
+		}
+	}
+	if f.autoRandColOffset >= 0 {
+		incVal := row[f.autoRandColOffset].GetInt64() & f.autoRandMask
+		if !f.hasAutoRandID || incVal > f.maxAutoRandID {
+			f.maxAutoRandID = incVal
+			f.hasAutoRandID = true
+		}
+	}
+
+	if f.isCommonHandle {
+		f.pkEncodedBuf = f.pkEncodedBuf[:0]
+		for _, off := range f.pkColOffsets {
+			d := row[off]
+			if d.Kind() == types.KindInt64 {
+				f.pkEncodedBuf = codec.EncodeInt(append(f.pkEncodedBuf, codec.IntHandleFlag), d.GetInt64())
+			} else {
+				f.pkSingleBuf[0] = d
+				var encErr error
+				f.pkEncodedBuf, encErr = f.idxEncoder.EncodeKey(f.loc, f.pkEncodedBuf, f.pkSingleBuf[:]...)
+				if encErr != nil {
+					if encErr = f.ec.HandleError(encErr); encErr != nil {
+						return nil, 0, usedSlowCast, false, encErr
+					}
+				}
+			}
+		}
+	} else if f.pkOffset >= 0 {
 		handleID = row[f.pkOffset].GetInt64()
 	} else {
 		handleID = f.en.AutoIDFn(rowID)
@@ -393,6 +540,25 @@ func (f *fastRowEncoder) prepareRow(parserData []types.Datum, rowID int64) (row 
 		}
 	}
 	return row, handleID, usedSlowCast, true, nil
+}
+
+// rebaseAutoIDs flushes deferred AUTO_INCREMENT / AUTO_RANDOM max IDs to table allocators once on close.
+func (f *fastRowEncoder) rebaseAutoIDs() error {
+	if f.hasAutoIncID {
+		alloc := f.en.TableAllocators().Get(autoid.AutoIncrementType)
+		if err := alloc.Rebase(context.Background(), f.maxAutoIncID, false); err != nil {
+			return errors.Trace(err)
+		}
+		f.hasAutoIncID = false
+	}
+	if f.hasAutoRandID {
+		alloc := f.en.TableAllocators().Get(autoid.AutoRandomType)
+		if err := alloc.Rebase(context.Background(), f.maxAutoRandID, false); err != nil {
+			return errors.Trace(err)
+		}
+		f.hasAutoRandID = false
+	}
+	return nil
 }
 
 func (f *fastRowEncoder) encodeRecordKV(row []types.Datum, handleID int64) (key, val []byte, err error) {
@@ -405,7 +571,11 @@ func (f *fastRowEncoder) encodeRecordKV(row []types.Datum, handleID int64) (key,
 		f.rowValColID = append(f.rowValColID, f.colIDs[i])
 		f.rowValDatum = append(f.rowValDatum, row[i])
 	}
-	f.keyBuf = codec.EncodeInt(append(f.keyBuf[:0], f.recordPrefix...), handleID)
+	if f.isCommonHandle {
+		f.keyBuf = append(append(f.keyBuf[:0], f.recordPrefix...), f.pkEncodedBuf...)
+	} else {
+		f.keyBuf = codec.EncodeInt(append(f.keyBuf[:0], f.recordPrefix...), handleID)
+	}
 	f.valBuf, err = f.rowEncoder.Encode(f.loc, f.rowValColID, f.rowValDatum, nil, f.valBuf[:0])
 	if err != nil {
 		return nil, nil, err
@@ -435,7 +605,56 @@ func (f *fastRowEncoder) encodeIndexKV(idx *fastIndexMeta, row []types.Datum, ha
 		}
 	}
 	if !distinct {
-		f.keyBuf = codec.EncodeInt(append(f.keyBuf, codec.IntHandleFlag), handleID)
+		if f.isCommonHandle {
+			f.keyBuf = append(f.keyBuf, f.pkEncodedBuf...)
+		} else {
+			f.keyBuf = codec.EncodeInt(append(f.keyBuf, codec.IntHandleFlag), handleID)
+		}
+	}
+
+	if f.isCommonHandle {
+		// Matches tablecodec.GenIndexValueForClusteredIndexVersion1 for non-global, untouched=false.
+		if len(idx.chRestoredColIDs) == 0 {
+			if !distinct {
+				return f.keyBuf, nonUniqueCommonHandleV1Val, nil
+			}
+			hLen := uint16(len(f.pkEncodedBuf))
+			f.valBuf = append(f.valBuf[:0], 0, tablecodec.IndexVersionFlag, 1, tablecodec.CommonHandleFlag, byte(hLen>>8), byte(hLen))
+			f.valBuf = append(f.valBuf, f.pkEncodedBuf...)
+			return f.keyBuf, f.valBuf, nil
+		}
+		f.valBuf = append(f.valBuf[:0], 0, tablecodec.IndexVersionFlag, 1)
+		if distinct {
+			hLen := uint16(len(f.pkEncodedBuf))
+			f.valBuf = append(f.valBuf, tablecodec.CommonHandleFlag, byte(hLen>>8), byte(hLen))
+			f.valBuf = append(f.valBuf, f.pkEncodedBuf...)
+		}
+		k := 0
+		for j, pos := range idx.chIdxRestoredPos {
+			d := idx.valBuf[pos]
+			if idx.chIdxRestoredIsBin[j] {
+				idx.chRestoredBuf[k] = types.NewUintDatum(uint64(stringutil.GetTailSpaceCount(d.GetString())))
+			} else {
+				idx.chRestoredBuf[k] = d
+			}
+			k++
+		}
+		for j, pkOff := range f.pkRestoredOffsets {
+			d := row[pkOff]
+			if f.pkRestoredIsBin[j] {
+				idx.chRestoredBuf[k] = types.NewUintDatum(uint64(stringutil.GetTailSpaceCount(d.GetString())))
+			} else {
+				idx.chRestoredBuf[k] = d
+			}
+			k++
+		}
+		f.valBuf, err = idx.restoredEnc.Encode(f.loc, idx.chRestoredColIDs, idx.chRestoredBuf, nil, f.valBuf)
+		if err != nil {
+			if err = f.ec.HandleError(err); err != nil {
+				return nil, nil, err
+			}
+		}
+		return f.keyBuf, f.valBuf, nil
 	}
 
 	if !idx.needRestoredData {

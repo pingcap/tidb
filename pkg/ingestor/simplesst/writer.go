@@ -1091,34 +1091,16 @@ func (w *Writer) flushSortedKVs(ctx context.Context, dupLocs []condenseLocation)
 		}
 	}()
 	w.rc.Reset()
-	const flushStageBufSize = 1 << 20 // 1 MiB batched write staging
-	stageBuf := make([]byte, 0, flushStageBufSize)
-	var offset uint64
+	bw := newS2BlockWriter(dataWriter, w.rc)
 	for _, pair := range w.kvLocations {
 		s := w.getSlice(pair)
-		offset += uint64(len(s))
-		w.rc.onNextEncodedData(s, offset)
-		if len(stageBuf)+len(s) > cap(stageBuf) && len(stageBuf) > 0 {
-			if _, err = dataWriter.Write(ctx, stageBuf); err != nil {
-				return "", "", "", err
-			}
-			stageBuf = stageBuf[:0]
-		}
-		if len(s) > cap(stageBuf) {
-			if _, err = dataWriter.Write(ctx, s); err != nil {
-				return "", "", "", err
-			}
-		} else {
-			stageBuf = append(stageBuf, s...)
-		}
-	}
-	if len(stageBuf) > 0 {
-		if _, err = dataWriter.Write(ctx, stageBuf); err != nil {
+		if err = bw.writeEncodedKV(ctx, s); err != nil {
 			return "", "", "", err
 		}
 	}
-
-	w.rc.onFileEnd()
+	if err = bw.finish(ctx); err != nil {
+		return "", "", "", err
+	}
 	encodedStat := w.rc.Encode()
 	statSize := len(encodedStat)
 	eg, gCtx := errgroup.WithContext(ctx)

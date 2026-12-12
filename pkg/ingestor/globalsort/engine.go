@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/docker/go-units"
-	"github.com/jfcg/sorty/v2"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/ingestor/engineapi"
@@ -350,27 +349,13 @@ func (e *Engine) loadRangeBatchData(
 			}
 		}
 	} else {
-		oldSortyGor := sorty.MaxGor
-		sorty.MaxGor = uint64(e.workerConcurrency.Load() * 2)
-		sorty.Sort(len(e.memKVsAndBuffers.kvs), func(i, k, r, s int) bool {
-			cmp := bytes.Compare(e.memKVsAndBuffers.kvs[i].Key, e.memKVsAndBuffers.kvs[k].Key)
-			if cmp < 0 { // strict comparator like < or >
-				if r != s {
-					e.memKVsAndBuffers.kvs[r], e.memKVsAndBuffers.kvs[s] = e.memKVsAndBuffers.kvs[s], e.memKVsAndBuffers.kvs[r]
-				}
-				return true
-			}
-			if cmp == 0 && i != k {
-				if dupKey.Load() == nil {
-					key := slices.Clone(e.memKVsAndBuffers.kvs[i].Key)
-					dupKey.Store(&key)
-					value := slices.Clone(e.memKVsAndBuffers.kvs[i].Value)
-					dupVal.Store(&value)
-				}
-			}
-			return false
-		})
-		sorty.MaxGor = oldSortyGor
+		dupIdx := simplesst.SortKVPairs(e.memKVsAndBuffers.kvs, int(e.workerConcurrency.Load()*2), true)
+		if dupIdx >= 0 {
+			key := slices.Clone(e.memKVsAndBuffers.kvs[dupIdx].Key)
+			dupKey.Store(&key)
+			value := slices.Clone(e.memKVsAndBuffers.kvs[dupIdx].Value)
+			dupVal.Store(&value)
+		}
 	}
 	sortDur := time.Since(sortStart)
 	sortSecond := sortDur.Seconds()

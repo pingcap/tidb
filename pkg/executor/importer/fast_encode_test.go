@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
+	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/meta/metabuild"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -130,6 +131,144 @@ func TestFastRowEncoderByteIdentical(t *testing.T) {
 	require.Equal(t, slowBatch.groupChecksum.MergedChecksum(), fastBatch.groupChecksum.MergedChecksum())
 	slowBatch.reset()
 	fastBatch.reset()
+}
+
+func TestFastRowEncoderAutoIncAndCommonHandle(t *testing.T) {
+	testCases := []struct {
+		name      string
+		ddl       string
+		rows      [][]types.Datum
+		checkAuto autoid.AllocatorType
+		wantBase  int64
+	}{
+		{
+			name: "AutoIncrementSignedAndUnsigned",
+			ddl:  "CREATE TABLE t_ai (id BIGINT AUTO_INCREMENT PRIMARY KEY, k BIGINT NOT NULL, c CHAR(16) NOT NULL, v VARCHAR(32), KEY idx_k (k), UNIQUE KEY uk_c (c))",
+			rows: [][]types.Datum{
+				types.MakeDatums("10", "100", "alpha", "hello"),
+				types.MakeDatums("500", "200", "beta", nil),
+				types.MakeDatums(nil, "300", "gamma", "fallback_null_autoinc"),
+				types.MakeDatums("250", "400", "delta ", "trailing_char"),
+			},
+			checkAuto: autoid.AutoIncrementType,
+			wantBase:  500,
+		},
+		{
+			name: "AutoRandomPK",
+			ddl:  "CREATE TABLE t_ar (id BIGINT PRIMARY KEY AUTO_RANDOM(5), v VARCHAR(32) NOT NULL, KEY idx_v (v))",
+			rows: [][]types.Datum{
+				types.MakeDatums("42", "row1"),
+				types.MakeDatums("1000", "row2"),
+				types.MakeDatums(nil, "row3_auto"),
+			},
+			checkAuto: autoid.AutoRandomType,
+			wantBase:  1000,
+		},
+		{
+			name: "CommonHandleCompositeIntPK",
+			ddl:  "CREATE TABLE t_ch_int (w_id INT NOT NULL, d_id INT NOT NULL, o_id BIGINT NOT NULL, ol_num INT NOT NULL, qty INT NOT NULL, tag CHAR(12) NOT NULL, note VARCHAR(32), PRIMARY KEY (w_id, d_id, o_id, ol_num) CLUSTERED, KEY idx_qty (qty), UNIQUE KEY uk_tag (tag))",
+			rows: [][]types.Datum{
+				types.MakeDatums("1", "2", "100", "1", "5", "tag1", "note1"),
+				types.MakeDatums("1", "2", "100", "2", "10", "tag2", nil),
+				types.MakeDatums("3", "9", "99999", "15", "-1", "tag3 ", "utf8_数据"),
+			},
+		},
+		{
+			name: "CommonHandleVarcharPKNewCollate",
+			ddl:  "CREATE TABLE t_ch_str (k1 VARCHAR(32) COLLATE utf8mb4_general_ci NOT NULL, k2 VARCHAR(16) COLLATE utf8mb4_bin NOT NULL, v1 VARCHAR(32) COLLATE utf8mb4_general_ci, v2 VARCHAR(16) COLLATE utf8mb4_bin, n BIGINT, PRIMARY KEY (k1, k2) CLUSTERED, KEY idx_v1 (v1), KEY idx_v2_k1 (v2, k1), UNIQUE KEY uk_n (n), UNIQUE KEY uk_v1 (v1))",
+			rows: [][]types.Datum{
+				types.MakeDatums("AbC", "x1", "Hello", "b1", "10"),
+				types.MakeDatums("def", "x2 ", "World ", "b2  ", "20"),
+				types.MakeDatums("ghi", "x3", nil, nil, nil),
+			},
+		},
+	}
+
+	p := parser.New()
+	mode, err := mysql.GetSQLMode(mysql.DefaultSQLMode)
+	require.NoError(t, err)
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			stmt, err := p.ParseOneStmt(tc.ddl, "", "")
+			require.NoError(t, err)
+			tblInfo, err := ddl.BuildTableInfoFromAST(metabuild.NewContext(), stmt.(*ast.CreateTableStmt))
+			require.NoError(t, err)
+			tblInfo.ID = 200
+			tblInfo.State = model.StatePublic
+			for _, col := range tblInfo.Columns {
+				col.State = model.StatePublic
+			}
+			for _, idx := range tblInfo.Indices {
+				idx.State = model.StatePublic
+			}
+
+			makeEncoder := func(fast bool) (*TableKVEncoder, autoid.Allocators) {
+				allocs := kv.NewPanickingAllocators(tblInfo.SepAutoInc())
+				tbl, err := tables.TableFromMeta(allocs, tblInfo)
+				require.NoError(t, err)
+				var mappings []*FieldMapping
+				for _, col := range tbl.Cols() {
+					mappings = append(mappings, &FieldMapping{Column: col})
+				}
+				ctrl := &LoadDataController{
+					Plan:          &Plan{TableInfo: tblInfo},
+					ASTArgs:       &ASTArgs{},
+					Table:         tbl,
+					FieldMappings: mappings,
+					InsertColumns: tbl.Cols(),
+				}
+				cfg := &encode.EncodingConfig{
+					SessionOptions: encode.SessionOptions{
+						SQLMode:        mode,
+						SysVars:        map[string]string{"tidb_row_format_version": "2"},
+						AutoRandomSeed: 42,
+					},
+					Table:  tbl,
+					Logger: log.L(),
+				}
+				en, err := NewTableKVEncoder(cfg, ctrl)
+				require.NoError(t, err)
+				en.SkipRowIDEncode = true
+				if fast {
+					require.NotNil(t, en.fastEnc, "expected fastRowEncoder to be enabled for %s", tc.name)
+				} else {
+					en.fastEnc = nil
+				}
+				return en, allocs
+			}
+
+			fastEn, fastAllocs := makeEncoder(true)
+			slowEn, slowAllocs := makeEncoder(false)
+
+			slowBatch := newEncodedKVGroupBatch(nil, len(tc.rows))
+			fastBatch := newEncodedKVGroupBatch(nil, len(tc.rows))
+			for idx, row := range tc.rows {
+				slowKVs, err := slowEn.Encode(row, int64(idx+1))
+				require.NoError(t, err)
+				_, err = slowBatch.add(slowKVs)
+				require.NoError(t, err)
+
+				_, err = fastEn.EncodeIntoBatch(row, int64(idx+1), fastBatch)
+				require.NoError(t, err)
+			}
+			require.NoError(t, fastEn.Close())
+			require.NoError(t, slowEn.Close())
+
+			fastBatch.finalizeFastIndices()
+			require.Equal(t, slowBatch.dataKVs, fastBatch.dataKVs)
+			require.Equal(t, len(slowBatch.indexKVs), len(fastBatch.indexKVs))
+			for idxID, slowPairs := range slowBatch.indexKVs {
+				require.ElementsMatch(t, slowPairs, fastBatch.indexKVs[idxID], "index %d KV mismatch", idxID)
+			}
+			require.Equal(t, slowBatch.groupChecksum.MergedChecksum(), fastBatch.groupChecksum.MergedChecksum())
+			if tc.wantBase > 0 {
+				require.Equal(t, slowAllocs.Get(tc.checkAuto).Base(), fastAllocs.Get(tc.checkAuto).Base())
+				require.GreaterOrEqual(t, fastAllocs.Get(tc.checkAuto).Base(), tc.wantBase)
+			}
+			slowBatch.reset()
+			fastBatch.reset()
+		})
+	}
 }
 
 type bytesReadSeekCloser struct {

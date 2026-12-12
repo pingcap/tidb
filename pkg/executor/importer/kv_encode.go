@@ -274,15 +274,20 @@ func (en *TableKVEncoder) fillRow(row []types.Datum, hasValue []bool, rowID int6
 
 // Close the TableKVEncoder.
 func (en *TableKVEncoder) Close() error {
+	var firstErr error
+	if en.fastEnc != nil {
+		if err := en.fastEnc.rebaseAutoIDs(); err != nil {
+			firstErr = err
+		}
+	}
 	if en.maxRowID > 0 && common.TableHasAutoRowID(en.TableMeta()) {
 		alloc := en.TableAllocators().Get(autoid.RowIDAllocType)
-		if err := alloc.Rebase(context.Background(), en.maxRowID, false); err != nil {
-			en.SessionCtx.Close()
-			return errors.Trace(err)
+		if err := alloc.Rebase(context.Background(), en.maxRowID, false); err != nil && firstErr == nil {
+			firstErr = errors.Trace(err)
 		}
 	}
 	en.SessionCtx.Close()
-	return nil
+	return firstErr
 }
 
 // GetNumOfIndexGenKV gets the number of indices that generate index KVs.
