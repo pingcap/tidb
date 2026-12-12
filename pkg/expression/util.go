@@ -2167,7 +2167,23 @@ func ConstExprConsiderPlanCache(expr Expression, inPlanCache bool) bool {
 
 // ExprsHasSideEffects checks if any of the expressions has side effects.
 func ExprsHasSideEffects(exprs []Expression) bool {
-	return slices.ContainsFunc(exprs, ExprHasSetVarOrSleep)
+	return slices.ContainsFunc(exprs, ExprHasSideEffects)
+}
+
+// ExprHasSideEffects checks if the expression contains a function with side effects.
+func ExprHasSideEffects(expr Expression) bool {
+	switch x := expr.(type) {
+	case *ScalarFunction:
+		if _, ok := sideEffectFunctions[x.FuncName.L]; ok {
+			return true
+		}
+		return slices.ContainsFunc(x.GetArgs(), ExprHasSideEffects)
+	case *Constant:
+		if x.DeferredExpr != nil {
+			return ExprHasSideEffects(x.DeferredExpr)
+		}
+	}
+	return false
 }
 
 // ExprHasSetVarOrSleep checks if the expression has SetVar function or Sleep function.

@@ -1108,3 +1108,42 @@ func TestLockFunctionsKeepEveryEvaluation(t *testing.T) {
 	plus := func() Expression { return build(ast.Plus, NewOne(), &Column{UniqueID: 1, RetType: tp}) }
 	require.Len(t, RemoveDupExprs([]Expression{plus(), plus()}), 1)
 }
+
+func TestExprHasSideEffects(t *testing.T) {
+	ctx := mock.NewContext()
+	tp := types.NewFieldType(mysql.TypeLonglong)
+	strTp := types.NewFieldType(mysql.TypeVarString)
+	seqName := &Constant{Value: types.NewStringDatum("seq"), RetType: strTp}
+	lockName := &Constant{Value: types.NewStringDatum("lock"), RetType: strTp}
+	varName := &Constant{Value: types.NewStringDatum("v"), RetType: strTp}
+	build := func(funcName string, args ...Expression) Expression {
+		f, err := NewFunctionBase(ctx, funcName, tp, args...)
+		require.NoError(t, err)
+		return f
+	}
+
+	for _, tc := range []struct {
+		funcName string
+		args     []Expression
+		expected bool
+	}{
+		{ast.SetVar, []Expression{varName, NewOne()}, true},
+		{ast.Sleep, []Expression{NewZero()}, true},
+		{ast.NextVal, []Expression{seqName}, true},
+		{ast.SetVal, []Expression{seqName, NewOne()}, true},
+		{ast.GetLock, []Expression{lockName, NewZero()}, true},
+		{ast.ReleaseLock, []Expression{lockName}, true},
+		{ast.ReleaseAllLocks, nil, true},
+		{ast.Benchmark, []Expression{NewOne(), NewOne()}, true},
+		{ast.LastVal, []Expression{seqName}, false},
+		{ast.Rand, nil, false},
+		{ast.UUID, nil, false},
+	} {
+		fn := build(tc.funcName, tc.args...)
+		require.Equal(t, tc.expected, ExprHasSideEffects(fn), tc.funcName)
+		require.Equal(t, tc.expected, ExprsHasSideEffects([]Expression{NewOne(), fn}), tc.funcName)
+		wrapped := build(ast.Plus, fn, NewOne())
+		require.Equal(t, tc.expected, ExprHasSideEffects(wrapped), tc.funcName)
+	}
+	require.False(t, ExprHasSideEffects(&Column{UniqueID: 1, RetType: tp}))
+}

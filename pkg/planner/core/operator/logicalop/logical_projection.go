@@ -91,7 +91,7 @@ func (p *LogicalProjection) HashCode() []byte {
 
 // PredicatePushDown implements base.LogicalPlan.<1st> interface.
 func (p *LogicalProjection) PredicatePushDown(predicates []expression.Expression) (ret []expression.Expression, retPlan base.LogicalPlan, err error) {
-	if slices.ContainsFunc(p.Exprs, expression.HasAssignSetVarFunc) {
+	if slices.ContainsFunc(p.Exprs, expression.HasAssignSetVarFunc) || expression.ExprsHasSideEffects(p.Exprs) {
 		_, child, err := p.BaseLogicalPlan.PredicatePushDown(nil)
 		return predicates, child, err
 	}
@@ -101,15 +101,15 @@ func (p *LogicalProjection) PredicatePushDown(predicates []expression.Expression
 }
 
 // PruneColumns implements base.LogicalPlan.<2nd> interface.
-// If any expression has SetVar function or Sleep function, we do not prune it.
+// If any expression has side effects, we do not prune it.
 func (p *LogicalProjection) PruneColumns(parentUsedCols []*expression.Column) (base.LogicalPlan, error) {
 	used := expression.GetUsedList(p.SCtx().GetExprCtx().GetEvalCtx(), parentUsedCols, p.Schema())
 	prunedColumns := make([]*expression.Column, 0)
 
 	allPruned := true
 	for i, b := range used {
-		if b || expression.ExprHasSetVarOrSleep(p.Exprs[i]) {
-			// Set to true to avoid the ExprHasSetVarOrSleep be called multiple times.
+		if b || expression.ExprHasSideEffects(p.Exprs[i]) {
+			// Set to true to avoid ExprHasSideEffects being called multiple times.
 			used[i] = true
 			allPruned = false
 			break
@@ -138,7 +138,7 @@ func (p *LogicalProjection) PruneColumns(parentUsedCols []*expression.Column) (b
 
 	// for implicit projected cols, once the ancestor doesn't use it, the implicit expr will be automatically pruned here.
 	for i := len(used) - 1; i >= 0; i-- {
-		if !used[i] && !expression.ExprHasSetVarOrSleep(p.Exprs[i]) {
+		if !used[i] && !expression.ExprHasSideEffects(p.Exprs[i]) {
 			prunedColumns = append(prunedColumns, p.Schema().Columns[i])
 			p.Schema().Columns = slices.Delete(p.Schema().Columns, i, i+1)
 			p.Exprs = slices.Delete(p.Exprs, i, i+1)
@@ -667,6 +667,10 @@ func breakDownPredicates(p *LogicalProjection, predicates []expression.Expressio
 	canNotBePushed = make([]expression.Expression, 0, len(predicates))
 	exprCtx := p.SCtx().GetExprCtx()
 	for _, cond := range predicates {
+		if ruleutil.HasMutableSubstitutedExpr(cond, p.Schema(), p.Exprs) {
+			canNotBePushed = append(canNotBePushed, cond)
+			continue
+		}
 		substituted, hasFailed, newFilter := expression.ColumnSubstituteImpl(exprCtx, cond, p.Schema(), p.Exprs, true)
 		if substituted && !hasFailed && !expression.HasGetSetVarFunc(newFilter) {
 			canBePushed = append(canBePushed, newFilter)

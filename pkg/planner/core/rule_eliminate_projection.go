@@ -187,7 +187,7 @@ func (pe *ProjectionEliminator) eliminate(p base.LogicalPlan, replace map[string
 
 	// eliminate duplicate projection: projection with child projection
 	if isProj {
-		if child, ok := p.Children()[0].(*logicalop.LogicalProjection); ok && !expression.ExprsHasSideEffects(child.Exprs) {
+		if child, ok := p.Children()[0].(*logicalop.LogicalProjection); ok && ruleutil.CanInlineProjectionExprs(proj.Exprs, child.Schema(), child.Exprs) {
 			ctx := p.SCtx()
 			for i := range proj.Exprs {
 				proj.Exprs[i] = ruleutil.ReplaceColumnOfExpr(proj.Exprs[i], child.Exprs, child.Schema())
