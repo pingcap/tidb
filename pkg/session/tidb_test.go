@@ -332,6 +332,7 @@ func TestResourceGroupAllowsPagingSizeBytesWithoutInfoSchema(t *testing.T) {
 	// A domain that is not initialized yet has no info schema and no resource group
 	// controller, like the SYSTEM domain while it loads the masking policies at startup.
 	dom := domain.NewDomain(store, time.Second, 0, 0, nil)
+	defer dom.Close()
 	require.Nil(t, dom.ResourceGroupsController())
 	require.Nil(t, dom.InfoSchema())
 	require.NotPanics(t, func() {
