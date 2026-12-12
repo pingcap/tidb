@@ -69,8 +69,8 @@ At each boundary, the worker updates table metadata and schema version so all no
 - Clustered primary key (`PKIsHandle` or `IsCommonHandle`): rejected with `ErrUnsupportedModifyPrimaryKey`. The key is the row handle, so replacing it rewrites every row and index key; no online table-rebuild path exists.
 - Partitioned table: rejected; run the two clauses as separate statements.
 - Nonclustered primary key: a multi-schema change with an `ActionDropPrimaryKey` sub-job and an `ActionAddPrimaryKey` sub-job. Sub-jobs find their index by name, so the new key is built as `replacingPrimaryKeyName` while the old `PRIMARY` index still exists, and both indexes have `Primary` set until the old one is removed.
-  - When the new key becomes public, `moveReplacingPrimaryKeyFirst` moves it ahead of the old key so `GetPrimaryKey`/`FindPrimaryIndex` return the public key.
-  - When the drop sub-job removes the old key, `finishReplacingPrimaryKey` renames the new key to `PRIMARY`. Until then, the public key appears under the temporary name, for example in `SHOW INDEX`.
+  - The new key becomes public in the same schema version in which the old key stops being public. In that version, `publishReplacingPrimaryKey` swaps the names and positions of the two keys, so `PRIMARY` (for example in `USE INDEX (PRIMARY)` and `SHOW INDEX`) and `GetPrimaryKey`/`FindPrimaryIndex` always refer to the public key.
+  - The drop sub-job finds the old key by its smaller index ID (`findPrimaryKeyToDrop`), because the keys swap their names while the sub-job runs.
   - A duplicate entry found by backfill is reported for `PRIMARY` (`renameReplacingPrimaryKeyInDupErr`). If the add sub-job fails or is cancelled before it becomes public, the multi-schema rollback keeps the old key.
 
 ## Reorg stage = backfill + optional ANALYZE

@@ -1567,7 +1567,7 @@ SwitchIndexState:
 				indexInfo.State = model.StatePublic
 			}
 			if isPK {
-				moveReplacingPrimaryKeyFirst(tblInfo, allIndexInfos[0])
+				publishReplacingPrimaryKey(tblInfo, allIndexInfos[0])
 			}
 
 			// Inject the failpoint to prevent the progress of index creation.
@@ -2478,9 +2478,6 @@ func onDropIndex(sctx sessionctx.Context, jobCtx *jobContext, job *model.Job) (v
 			removeIndexInfo(tblInfo, indexInfo)
 			indexIDs = append(indexIDs, indexInfo.ID)
 		}
-		if job.Type == model.ActionDropPrimaryKey && !job.IsRollingback() {
-			finishReplacingPrimaryKey(tblInfo)
-		}
 
 		failpoint.Inject("mockExceedErrorLimit", func(val failpoint.Value) {
 			//nolint:forcetypeassert
@@ -2585,25 +2582,33 @@ func isColumnUsedByOtherIndex(tblInfo *model.TableInfo, indexID int64, offset in
 	return false
 }
 
-// moveReplacingPrimaryKeyFirst runs when a primary key built under
-// replacingPrimaryKeyName becomes public. The old primary key keeps its name and
-// Primary flag until its drop sub-job removes it, so move the new key in front of
-// it: model.TableInfo.GetPrimaryKey and tables.FindPrimaryIndex return the first
-// primary index and must return the public one.
-func moveReplacingPrimaryKeyFirst(tblInfo *model.TableInfo, newPK *model.IndexInfo) {
+// publishReplacingPrimaryKey runs when a primary key built under
+// replacingPrimaryKeyName becomes public. The old primary key stops being public in
+// the same schema version, so the keys swap their names and positions: PRIMARY always
+// refers to the public primary key, and model.TableInfo.GetPrimaryKey and
+// tables.FindPrimaryIndex, which return the first primary index, return it as well.
+// The old key keeps its Primary flag until its drop sub-job removes it.
+func publishReplacingPrimaryKey(tblInfo *model.TableInfo, newPK *model.IndexInfo) {
 	if !newPK.Primary || newPK.Name.L != strings.ToLower(replacingPrimaryKeyName) {
 		return
 	}
+	oldPK := findPrimaryKeyToDrop(tblInfo)
+	oldPK.Name, newPK.Name = newPK.Name, oldPK.Name
+	swapIndexInfoByID(tblInfo, oldPK.ID, newPK.ID)
+}
+
+// findPrimaryKeyToDrop returns the primary key that a DROP PRIMARY KEY job drops, or
+// nil if there is no primary index. While a statement replaces the primary key, the
+// old and the new key coexist and publishReplacingPrimaryKey swaps their names, so the
+// name does not tell them apart. The old key always has the smaller index ID.
+func findPrimaryKeyToDrop(tblInfo *model.TableInfo) *model.IndexInfo {
+	var pk *model.IndexInfo
 	for _, idx := range tblInfo.Indices {
-		if idx.ID == newPK.ID {
-			// Already in front of any other primary index.
-			return
-		}
-		if idx.Primary {
-			swapIndexInfoByID(tblInfo, idx.ID, newPK.ID)
-			return
+		if idx.Primary && (pk == nil || idx.ID < pk.ID) {
+			pk = idx
 		}
 	}
+	return pk
 }
 
 // renameReplacingPrimaryKeyInDupErr reports a duplicate entry found while building
@@ -2625,19 +2630,6 @@ func renameReplacingPrimaryKeyInDupErr(err error, idxInfo *model.IndexInfo) erro
 		return err
 	}
 	return kv.ErrKeyExists.FastGen("%s", msg+mysql.PrimaryKeyName+"'")
-}
-
-// finishReplacingPrimaryKey runs after a DROP PRIMARY KEY sub-job removes the old
-// primary key. If the same statement added a primary key under
-// replacingPrimaryKeyName, that key is public by now (it becomes public in the
-// same schema version in which the old key stops being public), so give it the
-// PRIMARY name. DropIndexColumnFlag has already kept the column flags of the new key.
-func finishReplacingPrimaryKey(tblInfo *model.TableInfo) {
-	newPK := tblInfo.FindIndexByName(strings.ToLower(replacingPrimaryKeyName))
-	if newPK == nil || !newPK.Primary || newPK.State != model.StatePublic {
-		return
-	}
-	newPK.Name = ast.NewCIStr(mysql.PrimaryKeyName)
 }
 
 func removeIndexInfo(tblInfo *model.TableInfo, idxInfo *model.IndexInfo) {
@@ -2673,6 +2665,9 @@ func checkDropIndex(sctx sessionctx.Context, infoCache *infoschema.InfoCache, t 
 	indexInfos := make([]*model.IndexInfo, 0, len(args.IndexArgs))
 	for _, idxArg := range args.IndexArgs {
 		indexInfo := tblInfo.FindIndexByName(idxArg.IndexName.L)
+		if job.Type == model.ActionDropPrimaryKey {
+			indexInfo = findPrimaryKeyToDrop(tblInfo)
+		}
 		// Reject before the first transition; later drop states cannot be safely
 		// cancelled. Rollback of an add-index job must still be able to remove it.
 		if !job.IsRollingback() && (indexInfo == nil || indexInfo.State == model.StatePublic) {

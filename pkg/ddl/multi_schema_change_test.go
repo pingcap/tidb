@@ -1053,6 +1053,46 @@ func TestMultiSchemaChangeReplacePrimaryKey(t *testing.T) {
 	tk.MustGetErrCode("alter table t drop primary key, add primary key (a, c), add primary key (b, c)", errno.ErrMultiplePriKey)
 	checkOldPK()
 
+	// PRIMARY is always the public primary key while it is replaced.
+	for _, sql := range []string{
+		"alter table t drop primary key, add primary key (c, a, b)",
+		"alter table t add primary key (c, a, b), drop primary key",
+	} {
+		createTable()
+		var (
+			checkErr error
+			pkCols   []string
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", func(job *model.Job) {
+			if checkErr != nil || job.Type != model.ActionMultiSchemaChange {
+				return
+			}
+			tk2 := testkit.NewTestKit(t, store)
+			tk2.MustExec("use test")
+			var rs sqlexec.RecordSet
+			if rs, checkErr = tk2.Exec("select * from t use index(primary)"); checkErr != nil {
+				return
+			}
+			if checkErr = rs.Close(); checkErr != nil {
+				return
+			}
+			if _, checkErr = tk2.Exec("admin check index t `primary`"); checkErr != nil {
+				return
+			}
+			rows := tk2.MustQuery("select group_concat(column_name order by seq_in_index) from information_schema.statistics " +
+				"where table_schema = 'test' and table_name = 't' and index_name = 'PRIMARY'").Rows()
+			if cols := rows[0][0].(string); len(pkCols) == 0 || pkCols[len(pkCols)-1] != cols {
+				pkCols = append(pkCols, cols)
+			}
+		})
+		tk.MustExec(sql)
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced")
+		require.NoError(t, checkErr, sql)
+		require.Equal(t, []string{"a,b", "c,a,b"}, pkCols, sql)
+		tk.MustQuery("select * from t use index(primary) order by c").Check(testkit.Rows("1 1 10", "1 2 11"))
+		tk.MustExec("admin check table t")
+	}
+
 	// A duplicate entry is reported for the PRIMARY key of the right table.
 	tk.MustExec("create table `_ReplacingPK$_PRIMARY` (a int, b int, primary key (a, b) nonclustered)")
 	tk.MustExec("insert into `_ReplacingPK$_PRIMARY` values (1, 1), (1, 2)")

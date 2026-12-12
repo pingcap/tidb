@@ -5700,7 +5700,7 @@ func (e *executor) CreatePrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexN
 // createPrimaryKey submits an ADD PRIMARY KEY job. When replacing is true, the same
 // ALTER TABLE statement also drops the existing nonclustered primary key (see
 // checkReplacePrimaryKeyInOneStatement), so the new key is built under
-// replacingPrimaryKeyName and renamed to PRIMARY when the old key is removed.
+// replacingPrimaryKeyName and gets the PRIMARY name when it becomes public.
 func (e *executor) createPrimaryKey(ctx sessionctx.Context, ti ast.Ident, indexName ast.CIStr,
 	indexPartSpecifications []*ast.IndexPartSpecification, indexOption *ast.IndexOption, replacing bool) error {
 	if indexOption != nil && indexOption.Condition != nil {
@@ -6631,9 +6631,9 @@ const errMsgReplaceClusteredPrimaryKey = errMsgDropClusteredPrimaryKey + ". " +
 // replacingPrimaryKeyName is the temporary name of a primary key that replaces the
 // existing nonclustered primary key in one `ALTER TABLE ... DROP PRIMARY KEY, ADD PRIMARY KEY (...)`.
 // Both keys exist while the new one is built, and DDL sub-jobs look indexes up by name,
-// so the new key keeps this name until the drop sub-job removes the old key and renames
-// it to PRIMARY (see finishReplacingPrimaryKey). It must not use the modify-column
-// temporary index prefixes.
+// so the new key keeps this name until it becomes public. Then the keys swap their names
+// and the old key keeps this name until the drop sub-job removes it (see
+// publishReplacingPrimaryKey). It must not use the modify-column temporary index prefixes.
 const replacingPrimaryKeyName = "_ReplacingPK$_PRIMARY"
 
 // checkReplacePrimaryKeyInOneStatement checks `ALTER TABLE ... DROP PRIMARY KEY, ADD PRIMARY KEY (...)`
