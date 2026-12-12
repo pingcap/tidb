@@ -1053,6 +1053,14 @@ func TestMultiSchemaChangeReplacePrimaryKey(t *testing.T) {
 	tk.MustGetErrCode("alter table t drop primary key, add primary key (a, c), add primary key (b, c)", errno.ErrMultiplePriKey)
 	checkOldPK()
 
+	// A duplicate entry is reported for the PRIMARY key of the right table.
+	tk.MustExec("create table `_ReplacingPK$_PRIMARY` (a int, b int, primary key (a, b) nonclustered)")
+	tk.MustExec("insert into `_ReplacingPK$_PRIMARY` values (1, 1), (1, 2)")
+	tk.MustContainErrMsg("alter table `_ReplacingPK$_PRIMARY` drop primary key, add primary key (a)", "for key '_ReplacingPK$_PRIMARY.PRIMARY'")
+	// Other indexes can use the temporary name.
+	tk.MustContainErrMsg("alter table `_ReplacingPK$_PRIMARY` add unique key `_ReplacingPK$_PRIMARY` (a)",
+		"for key '_ReplacingPK$_PRIMARY._ReplacingPK$_PRIMARY'")
+
 	// The statement is atomic: if the new key fails, the old key is kept.
 	createTable()
 	tk.MustContainErrMsg("alter table t add primary key (a), drop primary key", "for key 't.PRIMARY'")

@@ -28,7 +28,9 @@ import (
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/ingestor/errdef"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/stretchr/testify/require"
@@ -426,4 +428,33 @@ func TestModifyTaskParamLoop(t *testing.T) {
 			e.jobID, e.taskID, 1, 2, 3)
 		require.True(t, e.ctrl.Satisfied())
 	})
+}
+
+func TestRenameReplacingPrimaryKeyInDupErr(t *testing.T) {
+	newPK := &model.IndexInfo{Name: ast.NewCIStr(replacingPrimaryKeyName), Primary: true}
+	uniqueIdx := &model.IndexInfo{Name: ast.NewCIStr(replacingPrimaryKeyName), Unique: true}
+	for _, tc := range []struct {
+		idxInfo  *model.IndexInfo
+		table    string
+		expected string
+	}{
+		{newPK, "t", "Duplicate entry '100%d' for key 't.PRIMARY'"},
+		{newPK, replacingPrimaryKeyName, "Duplicate entry '100%d' for key '_ReplacingPK$_PRIMARY.PRIMARY'"},
+		{uniqueIdx, "t", "Duplicate entry '100%d' for key 't._ReplacingPK$_PRIMARY'"},
+	} {
+		err := kv.GenKeyExistsErr([]string{"100%d"}, tc.table+"."+replacingPrimaryKeyName)
+		// The distributed execution framework saves the error as JSON, which keeps the
+		// message but not the arguments.
+		data, jsonErr := errors.Cause(err).(*errors.Error).MarshalJSON()
+		require.NoError(t, jsonErr)
+		dxfErr := &errors.Error{}
+		require.NoError(t, dxfErr.UnmarshalJSON(data))
+		for _, dupErr := range []error{err, errors.Trace(err), dxfErr, errors.Trace(dxfErr)} {
+			got := renameReplacingPrimaryKeyInDupErr(dupErr, tc.idxInfo)
+			require.True(t, kv.ErrKeyExists.Equal(got))
+			require.Equal(t, tc.expected, errors.Cause(got).(*errors.Error).GetMsg())
+		}
+	}
+	otherErr := errors.New("for key 't._ReplacingPK$_PRIMARY'")
+	require.Equal(t, otherErr, renameReplacingPrimaryKeyInDupErr(otherErr, newPK))
 }

@@ -2610,19 +2610,21 @@ func moveReplacingPrimaryKeyFirst(tblInfo *model.TableInfo, newPK *model.IndexIn
 // a replacement primary key under the PRIMARY name the user asked for, instead of
 // the temporary replacingPrimaryKeyName.
 func renameReplacingPrimaryKeyInDupErr(err error, idxInfo *model.IndexInfo) error {
-	if idxInfo == nil || idxInfo.Name.L != strings.ToLower(replacingPrimaryKeyName) || !kv.ErrKeyExists.Equal(err) {
+	if idxInfo == nil || !idxInfo.Primary || idxInfo.Name.L != strings.ToLower(replacingPrimaryKeyName) || !kv.ErrKeyExists.Equal(err) {
 		return err
 	}
 	tErr, ok := errors.Cause(err).(*errors.Error)
-	if !ok || len(tErr.Args()) != 2 {
-		return err
-	}
-	keyName, ok := tErr.Args()[1].(string)
 	if !ok {
 		return err
 	}
-	return kv.ErrKeyExists.FastGenByArgs(tErr.Args()[0],
-		strings.Replace(keyName, replacingPrimaryKeyName, mysql.PrimaryKeyName, 1))
+	// The message ends with "for key 'table.index'", and the table can have any name.
+	// Do not use the arguments of the error: the distributed execution framework
+	// saves the error without them.
+	msg, ok := strings.CutSuffix(tErr.GetMsg(), replacingPrimaryKeyName+"'")
+	if !ok {
+		return err
+	}
+	return kv.ErrKeyExists.FastGen("%s", msg+mysql.PrimaryKeyName+"'")
 }
 
 // finishReplacingPrimaryKey runs after a DROP PRIMARY KEY sub-job removes the old
