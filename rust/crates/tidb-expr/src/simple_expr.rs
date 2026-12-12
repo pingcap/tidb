@@ -368,6 +368,10 @@ impl<'a> SchemaNameResolver<'a> {
 }
 
 impl ColumnResolver for SchemaNameResolver<'_> {
+    fn masking_sources(&self) -> Option<&crate::substitute_source::SubstituteSources> {
+        self.base.masking_sources()
+    }
+
     fn user_vars(&self) -> Option<&tidb_variable::user_vars::UserVars> {
         self.base.user_vars()
     }

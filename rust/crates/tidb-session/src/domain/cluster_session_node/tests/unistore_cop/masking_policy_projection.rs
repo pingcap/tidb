@@ -280,3 +280,92 @@ fn masking_policy_keeps_not_null_dependencies_in_results() {
     assert_eq!(text(&mut tk, "select c from t where c = 'alice'"), ["XXXXX"]);
     assert_eq!(text(&mut tk, "select count(*), max(c) from t"), ["2 XXX"]);
 }
+
+/// Go `TestMaskingPolicyTypeChangingResultExpressions`: an expression over a
+/// column whose policy returns another type is built again from its source
+/// arguments, so comparisons, IN, BETWEEN, CASE and arithmetic follow the
+/// masked value's type.
+#[test]
+fn masking_policy_type_changing_result_expressions() {
+    let (_stack, mut tk) = open();
+    run(
+        &mut tk,
+        "create table type_source(id int primary key, ti tinyint not null, c int, d datetime, y year, \
+         dec2 decimal(5,2), s varchar(10), u int)",
+    );
+    run(&mut tk, "insert into type_source values (1, 1, 1, '2024-01-02 03:04:05', 2012, 1.5, 'x2', 1)");
+    let cases: &[(&str, &str, &str)] = &[
+        ("ti < 1.3", "1", "0"), ("ti = 1.5", "0", "1"), ("ti <=> 1.5", "0", "1"), ("ti = 1", "1", "0"),
+        ("ti between 1.4 and 1.6", "0", "1"), ("ti not between 1.4 and 1.6", "1", "0"),
+        ("ti in (1.5)", "0", "1"), ("ti in (1.5, 7)", "0", "1"), ("ti not in (1.5, 7)", "1", "0"),
+        ("not (ti < 1.3)", "0", "1"), ("if(ti = 1.5, 'y', 'n')", "n", "y"),
+        ("case when ti = 1.5 then 'y' else 'n' end", "n", "y"), ("case ti when 1.5 then 'y' else 'n' end", "n", "y"),
+        ("(ti, 1) = (1.5, 1)", "0", "1"), ("nullif(ti, 1.5)", "1", "NULL"), ("ti + 1", "2", "2.5"),
+        ("cast(ti as signed)", "1", "2"), ("cast(ti as signed) = 2", "0", "1"),
+        ("ti = dec2", "0", "1"), ("dec2 = ti", "0", "1"), ("c < s", "0", "1"), ("s > c", "0", "1"), ("c = u", "1", "0"),
+        ("c = 'x1'", "0", "1"), ("c <=> 'x1'", "0", "1"), ("c = 1", "1", "0"), ("c = 0", "0", "1"), ("c + 1", "2", "1"),
+        ("c in ('x1')", "0", "1"), ("c in ('x1', 'y')", "0", "1"), ("c between 'x0' and 'x2'", "0", "1"),
+        ("case c when 'x1' then 'y' else 'n' end", "n", "y"), ("if(c = 'x1', c, 'no')", "no", "x1"),
+        ("concat(c, '!')", "1!", "x1!"), ("coalesce(c, 'z')", "1", "x1"),
+        ("d = '2024'", "NULL", "1"), ("d = 2024", "0", "1"), ("d > '2024-01-01'", "1", "0"),
+        ("d between '2023' and '2025'", "NULL", "1"), ("d in ('2024', '2')", "NULL", "1"),
+        ("y = 12", "1", "0"), ("y = '2012'", "1", "1"), ("y < 13", "1", "0"), ("y between 11 and 13", "1", "0"),
+    ];
+    let check = |tk: &mut Session, masked: bool| {
+        let mut wrong = Vec::new();
+        for (expr, raw, mask) in cases {
+            let want = if masked { mask } else { raw };
+            for sql in [
+                format!("select {expr} from type_source"),
+                format!("select x from (select {expr} as x from type_source) z"),
+            ] {
+                let got = text(tk, &sql);
+                if got != [*want] {
+                    wrong.push(format!("{sql}: got {got:?} want {want}"));
+                }
+            }
+            let counted = text(tk, &format!("select count(*) from type_source where ({expr}) <=> '{raw}'"));
+            let want_count = if *raw == "NULL" { "0" } else { "1" };
+            if counted != [want_count] {
+                wrong.push(format!("count {expr}: got {counted:?} want {want_count}"));
+            }
+        }
+        assert!(wrong.is_empty(), "masked={masked}:\n{}", wrong.join("\n"));
+    };
+    check(&mut tk, false);
+    run(&mut tk, "create table type_other(c int)");
+    run(&mut tk, "create masking policy p on type_other(c) as mask_null(c)");
+    check(&mut tk, false);
+    run(&mut tk, "create masking policy p_ti on type_source(ti) as ti + 0.5");
+    run(&mut tk, "create masking policy p_c on type_source(c) as concat('x', c)");
+    run(&mut tk, "create masking policy p_d on type_source(d) as date_format(d, '%Y')");
+    run(&mut tk, "create masking policy p_y on type_source(y) as concat(y, '')");
+    check(&mut tk, true);
+    // WITH ROLLUP replaces the grouping columns of a built expression in place.
+    assert_eq!(
+        sorted(&mut tk, "select ti < 1.3, ti = 1.5, c = 'x1', count(*) from type_source group by ti, c with rollup"),
+        ["0 1 1 1", "0 1 NULL 1", "NULL NULL NULL 1"]
+    );
+    assert_eq!(
+        text(
+            &mut tk,
+            "select max(ti) < 1.3, min(ti) between 1.4 and 1.6, distinct_x from \
+             (select distinct ti = 1.5 as distinct_x, ti from type_source) z group by distinct_x"
+        ),
+        ["0 1 1"]
+    );
+    assert_eq!(
+        text(&mut tk, "select a.ti < 1.3, b.c = 'x1', a.ti = b.dec2 from type_source a join type_source b on a.ti = b.c"),
+        ["0 1 1"]
+    );
+    // A view and a CTE are query blocks of their own.
+    run(
+        &mut tk,
+        "create view type_view as select ti < 1.3 as lt, c = 'x1' as eq, d between '2023' and '2025' as bt from type_source",
+    );
+    assert_eq!(text(&mut tk, "select lt, eq, bt, not lt from type_view"), ["0 1 1 1"]);
+    assert_eq!(
+        text(&mut tk, "with w as (select ti in (1.5, 7) as x, c in ('x1') as y from type_source) select x, y, x + y from w"),
+        ["1 1 2"]
+    );
+}

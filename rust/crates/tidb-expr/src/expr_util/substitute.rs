@@ -128,9 +128,17 @@ pub fn column_substitute_all_from_source(
     new_exprs: &[Expression],
     opts: &SubstituteOptions<'_>,
 ) -> Result<(bool, Expression), crate::EvalError> {
-    let outcome = column_substitute_impl(expr, schema, new_exprs, true, opts);
-    Ok((outcome.has_fail, outcome.expr))
+    let build_err = std::cell::RefCell::new(None);
+    let outcome = column_substitute_impl_with(expr, schema, new_exprs, true, opts, Some(&build_err));
+    match build_err.into_inner() {
+        Some(err) => Err(err),
+        None => Ok((outcome.has_fail, outcome.expr)),
+    }
 }
+
+/// Go `columnSubstituteImpl`'s `buildErr`: set, the walk builds a function
+/// with a source again from it and keeps the first build error here.
+type BuildErr<'e> = Option<&'e std::cell::RefCell<Option<crate::EvalError>>>;
 
 /// Go `ColumnSubstituteImpl` (`util.go:566`): the full substitution walk.
 ///
@@ -156,6 +164,63 @@ pub fn column_substitute_impl(
     fail1return: bool,
     opts: &SubstituteOptions<'_>,
 ) -> SubstituteOutcome {
+    column_substitute_impl_with(expr, schema, new_exprs, fail1return, opts, None)
+}
+
+/// Go `columnSubstituteImpl`: [`column_substitute_impl`] that uses the
+/// sources of functions when `build_err` is set.
+fn column_substitute_impl_with(
+    expr: &Expression,
+    schema: &Schema,
+    new_exprs: &[Expression],
+    fail1return: bool,
+    opts: &SubstituteOptions<'_>,
+    build_err: BuildErr<'_>,
+) -> SubstituteOutcome {
+    if let (Some(build_err), Expression::ScalarFunction(function)) = (build_err, expr) {
+        if let Some(source) = function.substitute_source().filter(|source| source.matches(function)) {
+            let mut args = crate::substitute_source::clone_constants(&source.args);
+            let mut substituted = false;
+            for arg in &mut args {
+                let inner = column_substitute_impl_with(arg, schema, new_exprs, fail1return, opts, Some(build_err));
+                if inner.has_fail {
+                    return SubstituteOutcome {
+                        substituted: inner.substituted,
+                        has_fail: true,
+                        expr: expr.clone(),
+                    };
+                }
+                if inner.substituted {
+                    *arg = inner.expr;
+                    substituted = true;
+                }
+            }
+            if !substituted {
+                return unchanged(expr);
+            }
+            return match (source.build)(opts.builder, args) {
+                Ok(built) => {
+                    source.mark_rebuilt();
+                    SubstituteOutcome {
+                        substituted: true,
+                        has_fail: false,
+                        expr: built,
+                    }
+                }
+                Err(err) => {
+                    let mut slot = build_err.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some(err);
+                    }
+                    SubstituteOutcome {
+                        substituted: true,
+                        has_fail: true,
+                        expr: expr.clone(),
+                    }
+                }
+            };
+        }
+    }
     match expr {
         Expression::Column(column) => {
             let id = schema.column_index(column);
@@ -185,7 +250,7 @@ pub fn column_substitute_impl(
 
             // (1) CAST / GROUPING: first argument only.
             if is_cast_name(&name) || name == "grouping" {
-                return substitute_cast_or_grouping(expr, schema, new_exprs, fail1return, opts);
+                return substitute_cast_or_grouping(expr, schema, new_exprs, fail1return, opts, build_err);
             }
 
             // (2) The PAD SPACE guard on LENGTH() during constant propagation.
@@ -210,7 +275,7 @@ pub fn column_substitute_impl(
                 }
             }
 
-            substitute_function_args(expr, schema, new_exprs, fail1return, opts)
+            substitute_function_args(expr, schema, new_exprs, fail1return, opts, build_err)
         }
         _ => unchanged(expr),
     }
@@ -231,6 +296,7 @@ fn substitute_cast_or_grouping(
     new_exprs: &[Expression],
     fail1return: bool,
     opts: &SubstituteOptions<'_>,
+    build_err: BuildErr<'_>,
 ) -> SubstituteOutcome {
     let Expression::ScalarFunction(function) = expr else {
         return unchanged(expr);
@@ -238,7 +304,7 @@ fn substitute_cast_or_grouping(
     let Some(arg0) = function.get_args().first() else {
         return unchanged(expr);
     };
-    let inner = column_substitute_impl(arg0, schema, new_exprs, fail1return, opts);
+    let inner = column_substitute_impl_with(arg0, schema, new_exprs, fail1return, opts, build_err);
     if fail1return && inner.has_fail {
         return SubstituteOutcome {
             substituted: inner.substituted,
@@ -326,6 +392,7 @@ fn substitute_function_args(
     new_exprs: &[Expression],
     fail1return: bool,
     opts: &SubstituteOptions<'_>,
+    build_err: BuildErr<'_>,
 ) -> SubstituteOutcome {
     let Expression::ScalarFunction(function) = expr else {
         return unchanged(expr);
@@ -349,7 +416,7 @@ fn substitute_function_args(
     let mut substituted = false;
     let mut has_fail = false;
     for (idx, arg) in function.get_args().iter().enumerate() {
-        let inner = column_substitute_impl(arg, schema, new_exprs, fail1return, opts);
+        let inner = column_substitute_impl_with(arg, schema, new_exprs, fail1return, opts, build_err);
         if fail1return && inner.has_fail {
             return SubstituteOutcome {
                 substituted: inner.substituted,

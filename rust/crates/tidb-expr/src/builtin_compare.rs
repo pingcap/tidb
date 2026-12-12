@@ -666,7 +666,12 @@ fn refine_int_operand_constant(
         }
         // Mutable values cannot be replaced by a plan-time truth value, and
         // nullable operands must retain NULL propagation (Go refineArgs).
-        if target.flags() & FieldTypeFlags::NOT_NULL == 0
+        // Go master: "A comparison that is always true or false for a NOT
+        // NULL argument is NULL once that argument is replaced by a nullable
+        // expression" (`keepNotNull := !skipNotNullFolding(ctx)`).
+        let keep_not_null = !crate::constant_fold::skip_not_null_folding();
+        if !keep_not_null
+            || target.flags() & FieldTypeFlags::NOT_NULL == 0
             || constant.param_marker.is_some()
             || constant.deferred_expr.is_some()
         {

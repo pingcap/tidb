@@ -768,6 +768,13 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `maskingPolicyTables`: whether a table read by the statement has a
     /// masking policy, by table ID.
     pub(crate) masking_policy_tables: std::collections::HashMap<i64, bool>,
+    /// Go `maskingSources`: the sources recorded for the result expressions
+    /// of the statement being built. The functions hold weak references to
+    /// it, so dropping it with the builder is Go's `Release`.
+    pub(crate) masking_sources: Option<tidb_expr::substitute_source::SubstituteSources>,
+    /// Go `rewriter.preserveMaskingDependencies` for the expression being
+    /// rewritten.
+    pub(crate) preserve_masking_dependencies: std::cell::Cell<bool>,
     /// Go `isCTE`.
     pub is_cte: bool,
     /// Go `buildingRecursivePartForCTE`.
@@ -1116,6 +1123,8 @@ pub struct PlanScopeResolver<'a> {
     /// contract cannot raise, so an ambiguous path records its written name
     /// here and the rewrite caller swaps the 1054 fall-through for 1052.
     ambiguous_column: std::cell::RefCell<Option<String>>,
+    /// Go `preserveMaskingDependencies` with `b.maskingSources`.
+    masking_sources: Option<&'a tidb_expr::substitute_source::SubstituteSources>,
     /// Go `expressionRewriter.allowBuildCastArray`: only the rebuild of a
     /// virtual generated column may contain `CAST(... AS ... ARRAY)`.
     allow_build_cast_array: bool,
@@ -1223,6 +1232,7 @@ impl<'a> PlanScopeResolver<'a> {
             clause_message: "expression",
             over_union_all: false,
             ambiguous_column: std::cell::RefCell::new(None),
+            masking_sources: None,
             allow_build_cast_array: false,
             default_lookup: None,
             values_scope: None,
@@ -1265,6 +1275,7 @@ impl<'a> PlanScopeResolver<'a> {
             clause_message: "expression",
             over_union_all: false,
             ambiguous_column: std::cell::RefCell::new(None),
+            masking_sources: None,
             allow_build_cast_array: false,
             default_lookup: None,
             values_scope: None,
@@ -1299,6 +1310,18 @@ impl<'a> PlanScopeResolver<'a> {
     /// resolver, preserving `SET NAMES` through planning.
     #[must_use]
     pub fn with_connection_charset_info(mut self, info: (&str, &str)) -> Self {
+        self.with_connection_charset_info_inner(info)
+    }
+
+    /// Go `rewriter.preserveMaskingDependencies`: the functions built record
+    /// their sources in `sources`.
+    #[must_use]
+    pub fn with_masking_sources(mut self, sources: Option<&'a tidb_expr::substitute_source::SubstituteSources>) -> Self {
+        self.masking_sources = sources;
+        self
+    }
+
+    fn with_connection_charset_info_inner(mut self, info: (&str, &str)) -> Self {
         self.connection_charset = info.0.to_owned();
         self.connection_collation = info.1.to_owned();
         self
@@ -1572,6 +1595,10 @@ pub(crate) fn field_name_ambiguity(names: &[FieldName], path: &[String]) -> Opti
 }
 
 impl ColumnResolver for PlanScopeResolver<'_> {
+    fn masking_sources(&self) -> Option<&tidb_expr::substitute_source::SubstituteSources> {
+        self.masking_sources
+    }
+
     fn resolve_values(&self, path: &[String]) -> Option<(usize, FieldType)> {
         if let Some((target_len, schema, names)) = self.values_scope {
             let index = find_field_name(&names[..target_len.min(names.len())], path)?;
@@ -1912,6 +1939,8 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             building_set_opr_operands: 0,
             building_result_set_node: false,
             masking_policy_tables: std::collections::HashMap::new(),
+            masking_sources: None,
+            preserve_masking_dependencies: std::cell::Cell::new(false),
             is_cte: false,
             building_recursive_part_for_cte: false,
             name_map_cte: BTreeSet::new(),
@@ -2525,7 +2554,12 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         .with_over_union_all(self.rewriting_over_union_all.get())
         .with_allow_build_cast_array(self.allow_build_cast_array.get())
         .with_warning_context(self.ctx)
-        .with_field_name_index(self.proj_name_index.as_ref());
+        .with_field_name_index(self.proj_name_index.as_ref())
+        .with_masking_sources(
+            self.masking_sources
+                .as_ref()
+                .filter(|_| self.preserve_masking_dependencies.get()),
+        );
         resolver.block_expand = self.current_block_expand.as_ref();
         let default_lookup = |path: &[String]| self.eval_default_expr(path, names);
         let mut resolver = resolver.with_default_lookup(&default_lookup);
@@ -5174,8 +5208,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 // `maskingProjectionBuildContext`), since a policy can make a
                 // NOT NULL column NULL.
                 let preserve = self.cur_clause == ClauseCode::FieldList && self.masking_enabled(&[&plan])?;
+                if preserve && self.masking_sources.is_none() {
+                    self.masking_sources = Some(tidb_expr::substitute_source::SubstituteSources::default());
+                }
                 let _skip_not_null = tidb_expr::constant_fold::skip_not_null_folding_scope(preserve);
-                self.rewrite_scalar_with_plan(&scratch, &plan, &current_markers)?
+                let saved_preserve = self.preserve_masking_dependencies.replace(preserve);
+                let rewritten = self.rewrite_scalar_with_plan(&scratch, &plan, &current_markers);
+                self.preserve_masking_dependencies.set(saved_preserve);
+                rewritten?
             };
             let built = self.replace_grouping_func(built);
             let (_, names) = snapshot_schema_and_names(&plan);
@@ -5334,9 +5374,15 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
             }
             // Go `rewriteWithPreprocess`'s `preserveMaskingDependencies`.
             let preserve = self.masking_enabled(&[&plan])?;
+            if preserve && self.masking_sources.is_none() {
+                self.masking_sources = Some(tidb_expr::substitute_source::SubstituteSources::default());
+            }
             let skip_not_null = tidb_expr::constant_fold::skip_not_null_folding_scope(preserve);
-            let built = self.rewrite_scalar_with_plan(&field.expr, &plan, markers)?;
+            let saved_preserve = self.preserve_masking_dependencies.replace(preserve);
+            let built = self.rewrite_scalar_with_plan(&field.expr, &plan, markers);
+            self.preserve_masking_dependencies.set(saved_preserve);
             drop(skip_not_null);
+            let built = built?;
             let built = self.replace_grouping_func(built);
             let resolved_index = match &built {
                 Expression::Column(column) => usize::try_from(column.index).ok(),

@@ -146,10 +146,46 @@ fn expression_new_function(
     args: Vec<Expression>,
     resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
+    // Go `newFunctionWithInit`'s `maskingSource(args)`: the arguments before
+    // the function's refinement and implicit casts adapt them.
+    let source = resolver
+        .masking_sources()
+        .map(|_| tidb_expr::substitute_source::clone_constants(&args));
     let mut call =
         class_scalar_function(class, name, args, resolver).map(Expression::ScalarFunction)?;
     resolver.fold_constant(&mut call, resolver.fold_mode());
+    if let (Some(sources), Some(source)) = (resolver.masking_sources(), source) {
+        // Folding may return an argument, which keeps its own source.
+        if !source.iter().any(|arg| arg.equal(&call)) {
+            set_masking_source(sources, &mut call, source, name);
+        }
+    }
     Ok(call)
+}
+
+/// Go `setMaskingSource` for a function `newFunction` builds: built again,
+/// it is `NewFunction(ctx, name, ...)` over the substituted arguments.
+fn set_masking_source(
+    sources: &tidb_expr::substitute_source::SubstituteSources,
+    call: &mut Expression,
+    source: Vec<Expression>,
+    name: &str,
+) {
+    let Expression::ScalarFunction(function) = call else {
+        return;
+    };
+    let name = name.to_owned();
+    sources.set(
+        function,
+        source,
+        std::sync::Arc::new(move |builder: &dyn tidb_expr::expr_util::FunctionBuilder, args| {
+            builder.new_function(&name, None, args).map_err(|error| {
+                error
+                    .error
+                    .unwrap_or_else(|| EvalError::IncorrectArguments(error.reason))
+            })
+        }),
+    );
 }
 
 /// Go `newFunctionWithInit`'s
@@ -176,6 +212,196 @@ fn class_scalar_function(
         FieldType::new(FieldTypeCode::Unspecified),
         f,
     ))
+}
+
+/// Go `maskingSource` / `setMaskingSource(expr, source, maskingRebuilder(...))`
+/// around a rewrite of its own: `build` makes the expression from `args`, and
+/// built again for other arguments it runs as for an ordinary expression over
+/// them, in the context it is given.
+fn with_masking_rebuild<R: ColumnResolver>(
+    args: Vec<Expression>,
+    resolver: &R,
+    build: impl Fn(Vec<Expression>, &dyn ColumnResolver) -> Result<Expression, EvalError> + Send + Sync + 'static,
+) -> Result<Expression, EvalError> {
+    let source = resolver
+        .masking_sources()
+        .map(|_| tidb_expr::substitute_source::clone_constants(&args));
+    let build = std::sync::Arc::new(build);
+    let mut built = build(args, resolver)?;
+    if let (Some(sources), Some(source), Expression::ScalarFunction(function)) =
+        (resolver.masking_sources(), source, &mut built)
+    {
+        let rebuild = std::sync::Arc::clone(&build);
+        sources.set(
+            function,
+            source,
+            std::sync::Arc::new(move |builder: &dyn tidb_expr::expr_util::FunctionBuilder, args| {
+                rebuild(args, &tidb_expr::column_resolver::ContextResolver(builder.fold_context()))
+            }),
+        );
+    }
+    Ok(built)
+}
+/// Go `expressionRewriter.inToExpression` over the rewritten arguments: the
+/// tested value, then the list.
+fn in_to_expression(
+    mut args: Vec<Expression>,
+    not: bool,
+    resolver: &impl ColumnResolver,
+) -> Result<Expression, EvalError> {
+    // Go `inToExpression`: every candidate has the tested value's width.
+    let l = tidb_expr::expr_util::get_row_len(&args[0]);
+    if args[1..].iter().any(|candidate| tidb_expr::expr_util::get_row_len(candidate) != l) {
+        return Err(EvalError::OperandColumns(l));
+    }
+    let ctx = resolver.comparison_context().unwrap_or(&tidb_exprctx::NoColumns);
+    tidb_expr::builtin_compare::refine_integer_in_arguments(&mut args, ctx)?;
+    let left = &args[0];
+    let left_type = left.static_type();
+    if left_type.is_some_and(|field| field.code() == FieldTypeCode::Null) {
+        return Ok(Expression::Constant(Constant::new_null()));
+    }
+    fn operand(expression: &Expression) -> tidb_expr::builtin_compare::CmpOperand<'_> {
+        tidb_expr::builtin_compare::CmpOperand {
+            field_type: expression.static_type().expect("typed IN argument"),
+            is_constant: matches!(expression, Expression::Constant(_)),
+            is_column: matches!(expression, Expression::Column(_)),
+        }
+    }
+    let all_same_type = left_type.is_some_and(|field| {
+        args[1..].iter().all(|argument| {
+            argument.static_type().is_some_and(|other| {
+                other.code() == FieldTypeCode::Null
+                    || tidb_expr::builtin_compare::get_accurate_cmp_type(
+                        operand(left),
+                        operand(argument),
+                    ) == field.eval_type()
+            })
+        })
+    });
+    if !(all_same_type && l == 1 && args.len() > 2) {
+        // Go `deriveCollationForIn` + `castCollationForIn`: one
+        // collation over the whole IN, and each string member not
+        // already in it cast to it (EXPLICIT) before the equalities
+        // are built, so `a IN ('b' COLLATE utf8mb4_general_ci, 'A', 3)`
+        // compares `a` with 'A' under general_ci.
+        // Neither handles a tuple: `(a, b) IN ((x, y), ...)` compares
+        // each element under its own pair's collation.
+        if l == 1 && tidb_datatype::new_collation_enabled() {
+            let derived = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
+                "IN",
+                EvalType::Int,
+                &args,
+            )?;
+            for index in 1..args.len() {
+                let compares_as_string = tidb_expr::builtin_compare::get_accurate_cmp_type(
+                    operand(&args[0]),
+                    operand(&args[index]),
+                ) == EvalType::String;
+                if let Some(mut cast) = tidb_expr::simple_expr::build_cast_collation_function(
+                    &tidb_expr::builtin::ResolverBuildContext(resolver),
+                    &args[index],
+                    &derived,
+                    compares_as_string,
+                )? {
+                    tidb_expr::collation_derive::set_coercibility(
+                        &mut cast,
+                        tidb_expr::expr_collation::Coercibility::EXPLICIT,
+                    );
+                    args[index] = cast;
+                }
+            }
+        }
+        let left = &args[0];
+        let mut equalities = Vec::with_capacity(args.len() - 1);
+        for right in &args[1..] {
+            equalities.push(construct_binary_op_function(left, right, BinaryOp::Eq, resolver)?);
+        }
+        let call = compose_condition_with_binary_op(equalities, "or", resolver);
+        return if not {
+            new_function(unary_op_name(UnaryOp::Not), vec![call], resolver)
+        } else {
+            Ok(call)
+        };
+    }
+    not_to_expression(not, "in", args, resolver)
+}
+
+/// Go `expressionRewriter.betweenToExpression` over the rewritten operands:
+/// `value BETWEEN low AND high` is `value >= low AND value <= high`, and the
+/// negated form is `NOT` over it.
+fn between_to_expression(
+    value: Expression,
+    low: Expression,
+    high: Expression,
+    not: bool,
+    resolver: &impl ColumnResolver,
+) -> Result<Expression, EvalError> {
+    // Go `betweenToExpression`.
+    ensure_single_column(&[&value, &low, &high])?;
+    let [value, low, high] = wrap_between_arguments(
+        &tidb_expr::builtin::ResolverBuildContext(resolver),
+        [&value, &low, &high],
+        resolve_type4_between([&value, &low, &high]),
+    )?;
+    // Go `betweenToExpression`: one collation over all three
+    // operands, each cast to it, so `a BETWEEN binary_col AND
+    // ci_col` compares both bounds as binary instead of picking a
+    // collation per comparison.
+    let derived = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
+        "BETWEEN",
+        EvalType::Int,
+        &[value.clone(), low.clone(), high.clone()],
+    )?;
+    let accurate = |left: &Expression, right: &Expression| match (
+        left.static_type(),
+        right.static_type(),
+    ) {
+        (Some(left_type), Some(right_type)) => {
+            tidb_expr::builtin_compare::get_accurate_cmp_type(
+                tidb_expr::builtin_compare::CmpOperand {
+                    field_type: left_type,
+                    is_constant: matches!(left, Expression::Constant(_)),
+                    is_column: matches!(left, Expression::Column(_)),
+                },
+                tidb_expr::builtin_compare::CmpOperand {
+                    field_type: right_type,
+                    is_constant: matches!(right, Expression::Constant(_)),
+                    is_column: matches!(right, Expression::Column(_)),
+                },
+            )
+        }
+        _ => EvalType::Int,
+    };
+    let enum_or_set_real_type_is_str =
+        accurate(&value, &low) != EvalType::Int && accurate(&value, &high) != EvalType::Int;
+    let cast = |operand: Expression| -> Result<Expression, EvalError> {
+        Ok(tidb_expr::simple_expr::build_cast_collation_function(
+            &tidb_expr::builtin::ResolverBuildContext(resolver),
+            &operand,
+            &derived,
+            enum_or_set_real_type_is_str,
+        )?
+        .unwrap_or(operand))
+    };
+    let (value, low, high) = (cast(value)?, cast(low)?, cast(high)?);
+    // Go builds each bound with `expression.NewFunction`, which
+    // settles its collation and folds it on the spot; the joining AND
+    // then folds over two constants, so `'a' BETWEEN 'g' AND 'f'` is a
+    // constant false and the scan becomes a TableDual. Only the
+    // joining function is the rewriter's own `newFunction`.
+    let compare = |op: BinaryOp, left: Expression, right: Expression| {
+        let name = binary_op_name(op);
+        let class = tidb_expr::builtin::funcs(name).expect("builtin.go registers the operator");
+        expression_new_function(class, name, vec![left, right], resolver)
+    };
+    let lower = compare(BinaryOp::Ge, value.clone(), low)?;
+    let upper = compare(BinaryOp::Le, value, high)?;
+    let function = new_function("and", vec![lower, upper], resolver)?;
+    if not {
+        return new_function(unary_op_name(UnaryOp::Not), vec![function], resolver);
+    }
+    Ok(function)
 }
 
 /// Go `notToExpression`: `op` over `args` through `newFunction` -- which
@@ -1197,82 +1423,8 @@ fn rewrite_leaf_compound(
             for item in list {
                 args.push(rewrite_expr_resolved(item, resolver)?);
             }
-            // Go `inToExpression`: every candidate has the tested value's width.
-            let l = tidb_expr::expr_util::get_row_len(&args[0]);
-            if args[1..].iter().any(|candidate| tidb_expr::expr_util::get_row_len(candidate) != l) {
-                return Err(EvalError::OperandColumns(l));
-            }
-            let ctx = resolver.comparison_context().unwrap_or(&tidb_exprctx::NoColumns);
-            tidb_expr::builtin_compare::refine_integer_in_arguments(&mut args, ctx)?;
-            let left = &args[0];
-            let left_type = left.static_type();
-            if left_type.is_some_and(|field| field.code() == FieldTypeCode::Null) {
-                return Ok(Expression::Constant(Constant::new_null()));
-            }
-            fn operand(expression: &Expression) -> tidb_expr::builtin_compare::CmpOperand<'_> {
-                tidb_expr::builtin_compare::CmpOperand {
-                    field_type: expression.static_type().expect("typed IN argument"),
-                    is_constant: matches!(expression, Expression::Constant(_)),
-                    is_column: matches!(expression, Expression::Column(_)),
-                }
-            }
-            let all_same_type = left_type.is_some_and(|field| {
-                args[1..].iter().all(|argument| {
-                    argument.static_type().is_some_and(|other| {
-                        other.code() == FieldTypeCode::Null
-                            || tidb_expr::builtin_compare::get_accurate_cmp_type(
-                                operand(left),
-                                operand(argument),
-                            ) == field.eval_type()
-                    })
-                })
-            });
-            if !(all_same_type && l == 1 && list.len() > 1) {
-                // Go `deriveCollationForIn` + `castCollationForIn`: one
-                // collation over the whole IN, and each string member not
-                // already in it cast to it (EXPLICIT) before the equalities
-                // are built, so `a IN ('b' COLLATE utf8mb4_general_ci, 'A', 3)`
-                // compares `a` with 'A' under general_ci.
-                // Neither handles a tuple: `(a, b) IN ((x, y), ...)` compares
-                // each element under its own pair's collation.
-                if l == 1 && tidb_datatype::new_collation_enabled() {
-                    let derived = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
-                        "IN",
-                        EvalType::Int,
-                        &args,
-                    )?;
-                    for index in 1..args.len() {
-                        let compares_as_string = tidb_expr::builtin_compare::get_accurate_cmp_type(
-                            operand(&args[0]),
-                            operand(&args[index]),
-                        ) == EvalType::String;
-                        if let Some(mut cast) = tidb_expr::simple_expr::build_cast_collation_function(
-                            &tidb_expr::builtin::ResolverBuildContext(resolver),
-                            &args[index],
-                            &derived,
-                            compares_as_string,
-                        )? {
-                            tidb_expr::collation_derive::set_coercibility(
-                                &mut cast,
-                                tidb_expr::expr_collation::Coercibility::EXPLICIT,
-                            );
-                            args[index] = cast;
-                        }
-                    }
-                }
-                let left = &args[0];
-                let mut equalities = Vec::with_capacity(list.len());
-                for right in &args[1..] {
-                    equalities.push(construct_binary_op_function(left, right, BinaryOp::Eq, resolver)?);
-                }
-                let call = compose_condition_with_binary_op(equalities, "or", resolver);
-                return if *not {
-                    new_function(unary_op_name(UnaryOp::Not), vec![call], resolver)
-                } else {
-                    Ok(call)
-                };
-            }
-            not_to_expression(*not, "in", args, resolver)
+            let not = *not;
+            with_masking_rebuild(args, resolver, move |args, resolver| in_to_expression(args, not, &resolver))
         }
         // Go `expressionRewriter.betweenToExpression`: `x BETWEEN l AND h`
         // is `x >= l AND x <= h`, and the negated form is `NOT` over it.
@@ -1285,71 +1437,12 @@ fn rewrite_leaf_compound(
             let value = rewrite_expr_resolved(expr, resolver)?;
             let low = rewrite_expr_resolved(low, resolver)?;
             let high = rewrite_expr_resolved(high, resolver)?;
-            // Go `betweenToExpression`.
-            ensure_single_column(&[&value, &low, &high])?;
-            let [value, low, high] = wrap_between_arguments(
-                &tidb_expr::builtin::ResolverBuildContext(resolver),
-                [&value, &low, &high],
-                resolve_type4_between([&value, &low, &high]),
-            )?;
-            // Go `betweenToExpression`: one collation over all three
-            // operands, each cast to it, so `a BETWEEN binary_col AND
-            // ci_col` compares both bounds as binary instead of picking a
-            // collation per comparison.
-            let derived = tidb_expr::collation_derive::check_and_derive_collation_from_exprs(
-                "BETWEEN",
-                EvalType::Int,
-                &[value.clone(), low.clone(), high.clone()],
-            )?;
-            let accurate = |left: &Expression, right: &Expression| match (
-                left.static_type(),
-                right.static_type(),
-            ) {
-                (Some(left_type), Some(right_type)) => {
-                    tidb_expr::builtin_compare::get_accurate_cmp_type(
-                        tidb_expr::builtin_compare::CmpOperand {
-                            field_type: left_type,
-                            is_constant: matches!(left, Expression::Constant(_)),
-                            is_column: matches!(left, Expression::Column(_)),
-                        },
-                        tidb_expr::builtin_compare::CmpOperand {
-                            field_type: right_type,
-                            is_constant: matches!(right, Expression::Constant(_)),
-                            is_column: matches!(right, Expression::Column(_)),
-                        },
-                    )
-                }
-                _ => EvalType::Int,
-            };
-            let enum_or_set_real_type_is_str =
-                accurate(&value, &low) != EvalType::Int && accurate(&value, &high) != EvalType::Int;
-            let cast = |operand: Expression| -> Result<Expression, EvalError> {
-                Ok(tidb_expr::simple_expr::build_cast_collation_function(
-                    &tidb_expr::builtin::ResolverBuildContext(resolver),
-                    &operand,
-                    &derived,
-                    enum_or_set_real_type_is_str,
-                )?
-                .unwrap_or(operand))
-            };
-            let (value, low, high) = (cast(value)?, cast(low)?, cast(high)?);
-            // Go builds each bound with `expression.NewFunction`, which
-            // settles its collation and folds it on the spot; the joining AND
-            // then folds over two constants, so `'a' BETWEEN 'g' AND 'f'` is a
-            // constant false and the scan becomes a TableDual. Only the
-            // joining function is the rewriter's own `newFunction`.
-            let compare = |op: BinaryOp, left: Expression, right: Expression| {
-                let name = binary_op_name(op);
-                let class = tidb_expr::builtin::funcs(name).expect("builtin.go registers the operator");
-                expression_new_function(class, name, vec![left, right], resolver)
-            };
-            let lower = compare(BinaryOp::Ge, value.clone(), low)?;
-            let upper = compare(BinaryOp::Le, value, high)?;
-            let function = new_function("and", vec![lower, upper], resolver)?;
-            if *not {
-                return new_function(unary_op_name(UnaryOp::Not), vec![function], resolver);
-            }
-            Ok(function)
+            let not = *not;
+            with_masking_rebuild(vec![value, low, high], resolver, move |args, resolver| {
+                let [value, low, high]: [Expression; 3] =
+                    args.try_into().map_err(|_| EvalError::IncorrectArguments("between".to_owned()))?;
+                between_to_expression(value, low, high, not, &resolver)
+            })
         }
         // Go `patternLikeOrIlikeToExpression`: `like(expr, pattern, escape)`,
         // whose third argument is the escape byte as an integer.
