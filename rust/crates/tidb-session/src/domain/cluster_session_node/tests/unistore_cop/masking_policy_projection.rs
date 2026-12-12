@@ -263,3 +263,20 @@ fn a_cold_masking_policy_load_keeps_the_statement_warnings() {
     assert_eq!(text(&mut tk, "select cast('abcdef' as char(3)) from cd"), ["abc"]);
     assert_eq!(text(&mut tk, "show warnings"), ["Warning 1406 Data Too Long, field len 3, data len 6"]);
 }
+
+/// Go `TestMaskingPolicyNotNullResultExpressions`' shape, pinned by
+/// `./gorun-master`: a policy can make a NOT NULL column NULL, so the select
+/// list keeps `n IS NULL` until the policy is substituted, where Go's
+/// ordinary folding would have made it 0.
+#[test]
+fn masking_policy_keeps_not_null_dependencies_in_results() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t(id int primary key, c varchar(20), n int not null)");
+    run(&mut tk, "insert into t values (1, 'alice', 10), (2, 'bob', 20)");
+    run(&mut tk, "create masking policy pc on t(c) as mask_full(c) enable");
+    run(&mut tk, "create masking policy pn on t(n) as null enable");
+    assert_eq!(text(&mut tk, "select * from t order by id"), ["1 XXXXX NULL", "2 XXX NULL"]);
+    assert_eq!(text(&mut tk, "select c, n is null from t where id = 1"), ["XXXXX 1"]);
+    assert_eq!(text(&mut tk, "select c from t where c = 'alice'"), ["XXXXX"]);
+    assert_eq!(text(&mut tk, "select count(*), max(c) from t"), ["2 XXX"]);
+}

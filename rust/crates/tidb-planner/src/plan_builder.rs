@@ -5168,6 +5168,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 let (schema, _) = snapshot_schema_and_names(&plan);
                 let mut current_markers = markers.clone();
                 current_markers.insert(MarkerKind::Column, schema.columns.clone());
+                // Go `rewriteWithPreprocess`: a field-list expression over a
+                // plan that reads a masked table keeps its column
+                // dependencies (`preserveMaskingDependencies`, built under
+                // `maskingProjectionBuildContext`), since a policy can make a
+                // NOT NULL column NULL.
+                let preserve = self.cur_clause == ClauseCode::FieldList && self.masking_enabled(&[&plan])?;
+                let _skip_not_null = tidb_expr::constant_fold::skip_not_null_folding_scope(preserve);
                 self.rewrite_scalar_with_plan(&scratch, &plan, &current_markers)?
             };
             let built = self.replace_grouping_func(built);
@@ -5325,7 +5332,11 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 projection_names.push(names.get(index).cloned().unwrap_or_default());
                 continue;
             }
+            // Go `rewriteWithPreprocess`'s `preserveMaskingDependencies`.
+            let preserve = self.masking_enabled(&[&plan])?;
+            let skip_not_null = tidb_expr::constant_fold::skip_not_null_folding_scope(preserve);
             let built = self.rewrite_scalar_with_plan(&field.expr, &plan, markers)?;
+            drop(skip_not_null);
             let built = self.replace_grouping_func(built);
             let resolved_index = match &built {
                 Expression::Column(column) => usize::try_from(column.index).ok(),

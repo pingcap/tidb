@@ -59,6 +59,36 @@ fn folding_suspended() -> bool {
     FOLDING_SUSPENDED.with(std::cell::Cell::get)
 }
 
+thread_local! {
+    static SKIP_NOT_NULL_FOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Go `skipNotNullFolding(ctx)`: expressions are being built for a result
+/// whose columns may later be replaced by nullable expressions, as result
+/// masking does. Rewrites that rely on a column's NOT NULL constraint must
+/// then be left to the rebuild that follows the replacement. Go marks the
+/// build context (`maskingProjectionBuildContext`); this tier's builds do not
+/// carry one context, so the planner scopes the mark on the thread.
+#[must_use]
+pub fn skip_not_null_folding() -> bool {
+    SKIP_NOT_NULL_FOLDING.with(std::cell::Cell::get)
+}
+
+/// Restores the previous [`skip_not_null_folding`] mark when dropped.
+#[must_use = "the mark is restored when the guard is dropped"]
+pub struct SkipNotNullFolding(bool);
+
+impl Drop for SkipNotNullFolding {
+    fn drop(&mut self) {
+        SKIP_NOT_NULL_FOLDING.with(|flag| flag.set(self.0));
+    }
+}
+
+/// Sets the [`skip_not_null_folding`] mark to `on` until the guard drops.
+pub fn skip_not_null_folding_scope(on: bool) -> SkipNotNullFolding {
+    SkipNotNullFolding(SKIP_NOT_NULL_FOLDING.with(|flag| flag.replace(on)))
+}
+
 /// Restores constant folding when dropped; see [`suspend_constant_folding`].
 #[must_use = "folding resumes when the guard is dropped"]
 pub struct FoldingSuspended(bool);
@@ -331,6 +361,11 @@ fn special_fold(
                 .static_type()
                 .is_some_and(|field| field.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL))
             {
+                // Go: "Result masking can make a base column nullable. Keep
+                // its dependency until the planner substitutes the policy."
+                if skip_not_null_folding() {
+                    return Some(None);
+                }
                 Some(Folded::Constant(crate::constant::Constant::new_zero(), false))
             } else {
                 None
