@@ -15,6 +15,8 @@
 package runaway
 
 import (
+	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,7 +24,11 @@ import (
 
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikvrpc"
+	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"github.com/tikv/client-go/v2/util"
+	rmclient "github.com/tikv/pd/client/resource_group/controller"
 )
 
 func TestActiveGroupCounterOrdering(t *testing.T) {
@@ -406,4 +412,129 @@ func TestMarkRunawayBySettingsCAS(t *testing.T) {
 	assert.True(t, c.markedByIdentifyInRunawaySettings.Load())
 	// CAS ensures only one goroutine successfully marks and enqueues a record.
 	assert.Equal(t, 1, len(m.runawayQueriesChan))
+}
+
+func TestWriteRunawayCommitAdmission(t *testing.T) {
+	makeChecker := func(action rmpb.RunawayAction) *WriteChecker {
+		m := &Manager{runawayQueriesChan: make(chan *Record, 2)}
+		c := NewChecker(m, "source", &rmpb.RunawaySettings{Action: action, Rule: &rmpb.RunawayRule{RequestUnit: 100}}, "insert into t values (1)", "digest", "", time.Now())
+		return &WriteChecker{Checker: c, RUDetails: util.NewRUDetailsWith(10, 60, 0), cfg: &rmclient.RUConfig{WriteBytesCost: 1}, ruleGroup: "target"}
+	}
+	for _, size := range []float64{29, 30, 31} {
+		w := makeChecker(rmpb.RunawayAction_Kill)
+		err := w.BeforeCommit(transaction.CommitCost{WeightedWriteRequests: 1, WeightedWriteBytes: size})
+		if size < 30 {
+			require.NoError(t, err)
+		} else {
+			require.ErrorContains(t, err, "estimated commit WRU")
+		}
+		require.Equal(t, 60.0, w.RUDetails.WRU())
+	}
+	t.Run("dry run watch with a kill rule", func(t *testing.T) {
+		w := makeChecker(rmpb.RunawayAction_Kill)
+		w.markRunawayByQueryWatchRule(rmpb.RunawayAction_DryRun, "", "")
+		require.True(t, w.NeedsCommitEstimate())
+		require.ErrorContains(t, w.BeforeCommit(transaction.CommitCost{WeightedWriteRequests: 1, WeightedWriteBytes: 30}), "estimated commit WRU")
+	})
+	t.Run("cancellation stays armed during commit preparation", func(t *testing.T) {
+		for _, protected := range []bool{false, true} {
+			w := makeChecker(rmpb.RunawayAction_Kill)
+			w.execution, w.stop = context.WithCancel(context.Background())
+			w.cancel = func() {}
+			ctx, stop := w.CommitContext(context.Background())
+			if protected {
+				require.NoError(t, w.BeforeCommit(transaction.CommitCost{}))
+			}
+			w.RUDetails.Update(&rmpb.Consumption{WRU: 31}, 0)
+			w.CheckRuleKillAction()
+			if protected {
+				require.NoError(t, ctx.Err())
+			} else {
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Second):
+					t.Fatal("precommit context did not cancel")
+				}
+			}
+			stop()
+			w.Finish()
+		}
+	})
+	t.Run("normalized write sample with an exact rule", func(t *testing.T) {
+		w := makeChecker(rmpb.RunawayAction_DryRun)
+		w.settings.Watch = &rmpb.RunawayWatch{Type: rmpb.RunawayWatchType_Exact}
+		w.sampleSQL = "insert into t values ( ? )"
+		w.markRunawayByQueryWatchRule(rmpb.RunawayAction_DryRun, "", "")
+		require.Equal(t, w.sampleSQL, (<-w.manager.runawayQueriesChan).SampleText)
+		require.Equal(t, "insert into t values (1)", w.getSettingConvictIdentifier())
+	})
+	for _, action := range []rmpb.RunawayAction{rmpb.RunawayAction_SwitchGroup, rmpb.RunawayAction_CoolDown, rmpb.RunawayAction_DryRun} {
+		w := makeChecker(action)
+		provider := tikvrpc.ResourceControlContextProvider(w.snapshot)
+		old := provider.Context("source")
+		require.NoError(t, w.BeforeCommit(transaction.CommitCost{}))
+		w.RUDetails.Update(&rmpb.Consumption{WRU: 30}, 0)
+		current := provider.Context("source")
+		require.Equal(t, "source", old.ResourceGroupName)
+		require.Zero(t, old.OverridePriority)
+		switch action {
+		case rmpb.RunawayAction_SwitchGroup:
+			require.Equal(t, "target", current.ResourceGroupName)
+		case rmpb.RunawayAction_CoolDown:
+			require.EqualValues(t, 1, current.OverridePriority)
+		}
+		w.Finish()
+		require.Len(t, w.manager.runawayQueriesChan, 1)
+	}
+	// Deliver the queued background check on either side of the commit boundary.
+	for _, commitFirst := range []bool{false, true} {
+		w := makeChecker(rmpb.RunawayAction_Kill)
+		var signals atomic.Int32
+		w.cancel = func() { signals.Add(1) }
+		if commitFirst {
+			require.NoError(t, w.BeforeCommit(transaction.CommitCost{}))
+		}
+		w.RUDetails.Update(&rmpb.Consumption{WRU: 30}, 0)
+		_, dispatch := w.CheckRuleKillAction()
+		require.False(t, dispatch)
+		if commitFirst {
+			require.Zero(t, signals.Load())
+			require.NoError(t, w.BeforeCommit(transaction.CommitCost{}))
+		} else {
+			require.EqualValues(t, 1, signals.Load())
+			require.Error(t, w.BeforeCommit(transaction.CommitCost{}))
+		}
+	}
+	for range 30 {
+		w := makeChecker(rmpb.RunawayAction_Kill)
+		var signals atomic.Int32
+		w.cancel = func() { signals.Add(1) }
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			w.RUDetails.Update(&rmpb.Consumption{WRU: 30}, 0)
+			w.CheckRuleKillAction()
+		}()
+		err := w.BeforeCommit(transaction.CommitCost{})
+		<-done
+		if err == nil {
+			require.Zero(t, signals.Load())
+		} else {
+			require.EqualValues(t, 1, signals.Load())
+		}
+	}
+	t.Run("oversized exact watch", func(t *testing.T) {
+		w := makeChecker(rmpb.RunawayAction_DryRun)
+		w.settings.Watch = &rmpb.RunawayWatch{Type: rmpb.RunawayWatchType_Exact}
+		prefix := strings.Repeat("a", maxRunawayTextBytes-1)
+		w.originalSQL = prefix + "界"
+		w.sampleSQL = w.originalSQL
+		w.RUDetails.Update(&rmpb.Consumption{WRU: 31}, 0)
+		w.Finish()
+		record := <-w.manager.runawayQueriesChan
+		require.Equal(t, prefix, record.SampleText)
+		require.Equal(t, prefix+"界", w.originalSQL)
+		_, err := w.manager.AddRunawayWatch(&QuarantineRecord{WatchText: w.originalSQL})
+		require.ErrorContains(t, err, "65535-byte limit")
+	})
 }

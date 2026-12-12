@@ -24,6 +24,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/infoschema"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
@@ -97,11 +98,18 @@ func setWatchOption(ctx context.Context,
 				record.WatchText = digest.String()
 			case ast.WatchPlan:
 				sqlExecutor := newSctx.GetSQLExecutor()
-				if _, err := sqlExecutor.ExecuteInternal(ctx, fmt.Sprintf("explain %s", stmts[0].Text())); err != nil {
+				ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnOthers)
+				rs, err := sqlExecutor.ExecuteInternal(ctx, fmt.Sprintf("explain %s", sql))
+				if err != nil {
 					return err
 				}
+				if rs != nil {
+					if err := rs.Close(); err != nil {
+						return err
+					}
+				}
 				_, digest := newSctx.GetSessionVars().StmtCtx.GetPlanDigest()
-				if digest == nil {
+				if digest == nil || digest.String() == "" {
 					return errors.Errorf("no plan digest")
 				}
 				record.WatchText = digest.String()
