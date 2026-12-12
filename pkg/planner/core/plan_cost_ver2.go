@@ -789,13 +789,9 @@ func getPlanCostVer24PhysicalHashJoin(pp base.PhysicalPlan, taskType property.Ta
 	buildRows := max(MinNumRows, getCardinality(build, option.CostFlag))
 	probeRows := getCardinality(probe, option.CostFlag)
 	buildRowSize := max(MinRowSize, getAvgRowSize(build.StatsInfo(), build.Schema().Columns))
-	// An order-preserving join probes on one worker to keep the probe-row order, so the
-	// probe half of the cost is not divided down by the join's concurrency. Build is
-	// unaffected and is not divided by concurrency here either way.
+	// An order-preserving join still probes on all of its workers; the executor restores
+	// the probe-row order afterwards.
 	tidbProbeConcurrency := float64(p.Concurrency)
-	if p.KeepProbeOrder {
-		tidbProbeConcurrency = 1
-	}
 	mppConcurrency := float64(3) // TODO: remove this empirical value
 	cpuFactor := getTaskCPUFactorVer2(p, taskType)
 	memFactor := getTaskMemFactorVer2(p, taskType)

@@ -1080,6 +1080,7 @@ func TestOrderPreservingHashJoin(t *testing.T) {
 	tk := testkit.NewTestKit(t, store)
 	orderPreservingHashJoinData(t, tk)
 
+	var plan string
 	// The shapes the optimization is meant for: the ordering comes from the probe side and
 	// the parent only wants a few rows, so the Sort/TopN disappears.
 	for _, q := range []string{
@@ -1087,7 +1088,7 @@ func TestOrderPreservingHashJoin(t *testing.T) {
 		"select /*+ hash_join(probe, build) */ probe.b from probe where probe.a in (select a from build) order by probe.b limit 10",
 		"select /*+ hash_join(probe, build) */ probe.b from probe where not exists (select 1 from build where build.a = probe.a) order by probe.b limit 10",
 	} {
-		plan := tk.MustQuery("explain " + q).String()
+		plan = tk.MustQuery("explain " + q).String()
 		require.Containsf(t, plan, "keep probe order:true", "expected an order-preserving hash join for %s, got:\n%s", q, plan)
 		require.NotContainsf(t, plan, "TopN", "the TopN should be gone for %s, got:\n%s", q, plan)
 		requireOrderedBy(t, tk.MustQuery(q).Rows(), 0)
@@ -1100,6 +1101,25 @@ func TestOrderPreservingHashJoin(t *testing.T) {
 	rows := tk.MustQuery(q).Rows()
 	require.Len(t, rows, 2000)
 	requireOrderedBy(t, rows, 0)
+
+	// All probe workers run, and the rows must still be exactly the ones a TopN over an
+	// ordinary hash join returns, whether the Limit stops inside the first small probe
+	// fetch or only after most of the probe side has been read.
+	plan = tk.MustQuery("explain analyze select /*+ hash_join(probe, build) */ probe.b from probe join build on probe.a = build.a order by probe.b limit 10").String()
+	require.Contains(t, plan, "keep probe order:true")
+	require.Contains(t, plan, "probe:{concurrency:5")
+	for _, limit := range []int{1, 31, 33, 1025, 9000, 15999, 20000} {
+		q := fmt.Sprintf("select /*+ hash_join(probe, build) */ probe.b, build.c from probe join build on probe.a = build.a order by probe.b limit %d", limit)
+		tk.MustExec("set @@tidb_hash_join_version = 'legacy'")
+		want := tk.MustQuery(q).Rows()
+		tk.MustExec("set @@tidb_hash_join_version = 'optimized'")
+		if limit <= 1025 {
+			require.Contains(t, tk.MustQuery("explain "+q).String(), "keep probe order:true")
+		}
+		for range 5 {
+			require.Equal(t, want, tk.MustQuery(q).Rows(), "limit %d", limit)
+		}
+	}
 }
 
 // TestOrderPreservingHashJoinRejected pins the cases the planner must not claim it can

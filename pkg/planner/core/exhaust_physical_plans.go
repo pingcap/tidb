@@ -248,7 +248,7 @@ func getHashJoins(super base.LogicalPlan, prop *property.PhysicalProperty) (join
 // the right). The semi paths only hold for right-side build, which useOuterToBuild already
 // guarantees.
 //
-// Only hash join v2 implements single-worker probing (see HashJoinCtxV2.probeConcurrency).
+// Only hash join v2 implements ordered probing (see HashJoinCtxV2.orderedResultQueue).
 // If this join would fall back to hash join v1 the executor ignores KeepProbeOrder entirely
 // and the output order is undefined, so v2 admissibility is a hard precondition here rather
 // than something the executor can compensate for.

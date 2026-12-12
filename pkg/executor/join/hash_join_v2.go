@@ -283,21 +283,27 @@ type HashJoinCtxV2 struct {
 	spillAction   *hashJoinSpillAction
 
 	// KeepProbeOrder makes this join deliver its rows in probe-side order, which the
-	// planner relies on to drop a Sort above the join. Probing then runs on a single
-	// worker so joined rows leave the operator in probe-row order.
+	// planner relies on to drop a Sort above the join. All probe workers still run; the
+	// order is restored through orderedResultQueue.
 	KeepProbeOrder bool
+	// orderedResultQueue is only used when KeepProbeOrder is set. The probe fetcher puts
+	// one result channel into it per probe chunk, in fetch order, before handing the
+	// chunk to a worker. The worker sends that chunk's join results to the channel and
+	// closes it; the main thread drains the channels in queue order. Its capacity bounds
+	// how many finished chunks may wait for the main thread.
+	orderedResultQueue chan chan *hashjoinWorkerResult
+	// orderedDrained counts the probe chunks whose results the main thread has taken
+	// completely, and orderedDrainedNotify wakes the probe fetcher after each change.
+	// The fetcher uses them to bound its read-ahead, see probeFetchPace.
+	orderedDrained       atomic.Int64
+	orderedDrainedNotify chan struct{}
 }
 
-// probeConcurrency returns the number of probe workers to run. Joined rows only come out
-// in probe-row order if exactly one worker produces them, so an order-preserving join
-// serializes probing. The build phase is unaffected and still uses Concurrency workers.
+// probeConcurrency returns the number of probe workers to run.
 //
 // Anything that indexes into ProbeWorkers, or that splits work by worker id, has to agree
-// with this value rather than with Concurrency - only these workers get initialized.
+// with this value.
 func (hCtx *HashJoinCtxV2) probeConcurrency() uint {
-	if hCtx.KeepProbeOrder {
-		return 1
-	}
 	return hCtx.Concurrency
 }
 
@@ -363,6 +369,49 @@ type ProbeWorkerV2 struct {
 	JoinProbe ProbeV2
 
 	restoredChkBuf *chunk.Chunk
+
+	// orderedOutCh carries, for each probe chunk given to this worker by an
+	// order-preserving join, the channel that chunk's results must go to. The fetcher
+	// fills it before it sends the chunk, so it never holds more than one entry.
+	orderedOutCh chan chan *hashjoinWorkerResult
+	// curOrderedOut is the result channel of the probe chunk being processed, nil when
+	// the join does not keep the probe order.
+	curOrderedOut chan *hashjoinWorkerResult
+}
+
+// sendJoinResult hands a result chunk to the main thread. It returns false if the
+// executor was closed before the result could be sent.
+func (w *ProbeWorkerV2) sendJoinResult(joinResult *hashjoinWorkerResult) bool {
+	if w.curOrderedOut == nil {
+		w.HashJoinCtx.joinResultCh <- joinResult
+		return true
+	}
+	select {
+	case w.curOrderedOut <- joinResult:
+		return true
+	case <-w.HashJoinCtx.closeCh:
+		return false
+	}
+}
+
+// finishOrderedProbeChunk flushes what the current probe chunk produced and closes its
+// result channel, so that the main thread moves on to the next probe chunk. Results of
+// different probe chunks never share a result chunk. It returns false if the worker
+// must stop.
+func (w *ProbeWorkerV2) finishOrderedProbeChunk(joinResult *hashjoinWorkerResult) (bool, *hashjoinWorkerResult) {
+	out := w.curOrderedOut
+	w.curOrderedOut = nil
+	if joinResult.chk.NumRows() == 0 {
+		close(out)
+		return true, joinResult
+	}
+	select {
+	case out <- joinResult:
+	case <-w.HashJoinCtx.closeCh:
+		return false, joinResult
+	}
+	close(out)
+	return w.getNewJoinResult()
 }
 
 func (w *ProbeWorkerV2) updateProbeStatistic(start time.Time, probeTime int64) {
@@ -640,6 +689,10 @@ type HashJoinV2Exec struct {
 	prepared  bool
 	inRestore bool
 
+	// curOrderedOut is the result channel the main thread is draining when the join
+	// keeps the probe order, nil between probe chunks.
+	curOrderedOut chan *hashjoinWorkerResult
+
 	IsGA bool
 
 	isMemoryClearedForTest bool
@@ -721,9 +774,8 @@ func (e *HashJoinV2Exec) OpenSelf() error {
 	needScanRowTableAfterProbeDone := e.ProbeWorkers[0].JoinProbe.NeedScanRowTable()
 	e.HashJoinCtxV2.needScanRowTableAfterProbeDone = needScanRowTableAfterProbeDone
 	// Rows emitted from the row table after probing has finished do not follow the probe
-	// order, and the scan is split across Concurrency workers while only probeConcurrency()
-	// of them run. canKeepProbeOrder rejects every build-side choice that needs this scan,
-	// so the two must never be set together.
+	// order and do not go through orderedResultQueue. canKeepProbeOrder rejects every
+	// build-side choice that needs this scan, so the two must never be set together.
 	intest.Assert(!e.KeepProbeOrder || !needScanRowTableAfterProbeDone,
 		"an order-preserving hash join must not need to scan the row table after probing")
 	if e.RightAsBuildSide {
@@ -817,12 +869,46 @@ func (e *HashJoinV2Exec) initializeForProbe() {
 		e.ProbeWorkers[i].initializeForProbe(e.ProbeSideTupleFetcher.probeChkResourceCh, e.ProbeSideTupleFetcher.probeResultChs[i], e)
 		e.ProbeWorkers[i].JoinProbe.ResetProbeCollision()
 	}
+
+	e.curOrderedOut = nil
+	if !e.KeepProbeOrder {
+		return
+	}
+	e.orderedResultQueue = make(chan chan *hashjoinWorkerResult, probeConcurrency)
+	for i := range probeConcurrency {
+		e.ProbeWorkers[i].orderedOutCh = make(chan chan *hashjoinWorkerResult, 1)
+		e.ProbeWorkers[i].curOrderedOut = nil
+	}
+	queue, closeCh, workers := e.orderedResultQueue, e.closeCh, e.ProbeWorkers
+	e.orderedDrained.Store(0)
+	e.orderedDrainedNotify = make(chan struct{}, 1)
+	e.ProbeSideTupleFetcher.pace = &probeFetchPace{
+		rows:      min(e.InitCap(), e.MaxChunkSize()),
+		window:    1,
+		maxWindow: int(probeConcurrency),
+		drained:   &e.orderedDrained,
+		notify:    e.orderedDrainedNotify,
+	}
+	e.ProbeSideTupleFetcher.beforeDispatch = func(workerID uint) bool {
+		out := make(chan *hashjoinWorkerResult, 1)
+		select {
+		case queue <- out:
+		case <-closeCh:
+			return false
+		}
+		workers[workerID].orderedOutCh <- out
+		return true
+	}
 }
 
 func (e *HashJoinV2Exec) startProbeFetcher(ctx context.Context) {
 	if !e.inRestore {
 		fetchProbeSideChunksFunc := func() {
 			defer trace.StartRegion(ctx, "HashJoinProbeSideFetcher").End()
+			if e.KeepProbeOrder {
+				// No more probe chunks will be queued once the fetcher is gone.
+				defer close(e.orderedResultQueue)
+			}
 			e.ProbeSideTupleFetcher.fetchProbeSideChunks(
 				ctx,
 				e.MaxChunkSize(),
@@ -986,7 +1072,9 @@ func (w *ProbeWorkerV2) probeAndSendResult(joinResult *hashjoinWorkerResult) (bo
 		failpoint.Inject("processOneProbeChunkPanic", nil)
 		if joinResult.chk.IsFull() {
 			waitStart := time.Now()
-			w.HashJoinCtx.joinResultCh <- joinResult
+			if !w.sendJoinResult(joinResult) {
+				return false, waitTime, joinResult
+			}
 			ok, joinResult = w.getNewJoinResult()
 			waitTime += int64(time.Since(waitStart))
 			if !ok {
@@ -1015,7 +1103,8 @@ func (w *ProbeWorkerV2) runJoinWorker(start time.Time) {
 
 	// Read and filter probeSideResult, and join the probeSideResult with the build side rows.
 	emptyProbeSideResult := &probeChkResource{
-		dest: w.probeResultCh,
+		dest:     w.probeResultCh,
+		workerID: w.WorkerID,
 	}
 	for ok := true; ok; {
 		select {
@@ -1034,12 +1123,26 @@ func (w *ProbeWorkerV2) runJoinWorker(start time.Time) {
 			break
 		}
 
+		if w.HashJoinCtx.KeepProbeOrder {
+			select {
+			case <-w.HashJoinCtx.closeCh:
+				return
+			case w.curOrderedOut = <-w.orderedOutCh:
+			}
+		}
+
 		start := time.Now()
 		waitTime := int64(0)
 		ok, waitTime, joinResult = w.processOneProbeChunk(probeSideResult, joinResult)
 		probeTime += int64(time.Since(start)) - waitTime
 		if !ok {
 			break
+		}
+		if w.curOrderedOut != nil {
+			ok, joinResult = w.finishOrderedProbeChunk(joinResult)
+			if !ok {
+				return
+			}
 		}
 		probeSideResult.Reset()
 		emptyProbeSideResult.chk = probeSideResult
@@ -1203,7 +1306,13 @@ func (e *HashJoinV2Exec) Next(ctx context.Context, req *chunk.Chunk) (err error)
 	}
 	req.Reset()
 
-	result, ok := <-e.joinResultCh
+	var result *hashjoinWorkerResult
+	var ok bool
+	if e.KeepProbeOrder {
+		result, ok = e.nextOrderedResult()
+	} else {
+		result, ok = <-e.joinResultCh
+	}
 	if !ok {
 		return nil
 	}
@@ -1214,6 +1323,50 @@ func (e *HashJoinV2Exec) Next(ctx context.Context, req *chunk.Chunk) (err error)
 	req.SwapColumns(result.chk)
 	result.src <- result.chk
 	return nil
+}
+
+// nextOrderedResult returns the next result chunk in probe-row order, or false when the
+// join is exhausted. In an order-preserving join joinResultCh carries only errors, and
+// its closing still marks the end of the join.
+func (e *HashJoinV2Exec) nextOrderedResult() (*hashjoinWorkerResult, bool) {
+	errCh := e.joinResultCh
+	for {
+		if e.curOrderedOut == nil {
+			select {
+			case out, ok := <-e.orderedResultQueue:
+				if !ok {
+					// Every probe chunk has been consumed. Wait for the workers to
+					// exit, which also surfaces an error raised on the way out.
+					result, ok := <-e.joinResultCh
+					return result, ok
+				}
+				e.curOrderedOut = out
+			case result, ok := <-errCh:
+				if ok {
+					return result, true
+				}
+				errCh = nil
+			}
+			continue
+		}
+		select {
+		case result, ok := <-e.curOrderedOut:
+			if ok {
+				return result, true
+			}
+			e.curOrderedOut = nil
+			e.orderedDrained.Add(1)
+			select {
+			case e.orderedDrainedNotify <- struct{}{}:
+			default:
+			}
+		case result, ok := <-errCh:
+			if ok {
+				return result, true
+			}
+			errCh = nil
+		}
+	}
 }
 
 func (e *HashJoinV2Exec) handleFetchAndBuildHashTablePanic(r any) {
