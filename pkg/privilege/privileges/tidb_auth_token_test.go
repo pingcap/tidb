@@ -443,6 +443,15 @@ func TestMatchGlobalPrivUsesAccountHost(t *testing.T) {
 
 	p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: []globalPrivRecord{exact}})
 	require.Nil(t, p.matchGlobalPriv(user, "other.example"))
+
+	t.Run("falls back to a host pattern when the exact row is absent", func(t *testing.T) {
+		p := NewMySQLPrivilege()
+		pattern := newRecord("%.example", SslTypeX509)
+		p.globalPriv.ReplaceOrInsert(itemGlobalPriv{username: user, data: []globalPrivRecord{pattern}})
+
+		require.Equal(t, &pattern, p.matchGlobalPriv(user, "client.example"))
+		require.Nil(t, p.matchGlobalPriv(user, "client.test"))
+	})
 }
 
 func (p *MySQLPrivilege) User() []UserRecord {
