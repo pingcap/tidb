@@ -226,7 +226,8 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 		cacheEnabled = vars.EnableNonPreparedPlanCache
 	}
 	if stmt.StmtCacheable && cacheEnabled && !metadataLockFailed && vars.IsIsolation(ast.RepeatableRead) && !stmt.ForUpdateRead && IsReadOnly(stmtAst.Stmt, vars) {
-		stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt)
+		reuseTables := !schemaChanged && IsAutoCommitTxn(vars) && vars.StmtCtx.IsReadOnly
+		stmt.snapshotVersion = planCacheSnapshotVersions(ctx, is, stmt, reuseTables)
 	}
 
 	// step 5: handle expiration
@@ -256,11 +257,14 @@ func planCachePreprocess(ctx context.Context, sctx sessionctx.Context, isNonPrep
 
 // planCacheSnapshotVersions records the table revisions in the transaction's
 // original schema, before the session's MDL table overrides are applied.
-func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, stmt *PlanCacheStmt) map[int64]uint64 {
+func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, stmt *PlanCacheStmt, reuseTables bool) map[int64]uint64 {
 	for {
 		extended, ok := is.(*infoschema.SessionExtendedInfoSchema)
 		if !ok {
 			break
+		}
+		if extended.LocalTemporaryTables != nil || extended.MdlTables != nil {
+			reuseTables = false
 		}
 		is = extended.InfoSchema
 	}
@@ -276,6 +280,26 @@ func planCacheSnapshotVersions(ctx context.Context, is infoschema.InfoSchema, st
 	}
 	if hasPolicies, err := is.HasMaskingPolicies(ctx); err != nil || hasPolicies {
 		return nil
+	}
+
+	if reuseTables {
+		for i, tbl := range stmt.tbls {
+			if tbl.Meta().IsView() || !tbl.Type().IsNormalTable() {
+				return nil
+			}
+			if tbl.Meta().Name.L != stmt.tblName[i].L {
+				reuseTables = false
+				break
+			}
+			if _, ok := stmt.RelateVersion[tbl.Meta().ID]; !ok {
+				return nil
+			}
+		}
+		if reuseTables {
+			// The first lookup used the snapshot tables. RelateVersion is rebuilt
+			// before the next plan-cache key is computed.
+			return stmt.RelateVersion
+		}
 	}
 
 	versions := make(map[int64]uint64, len(stmt.tbls))
