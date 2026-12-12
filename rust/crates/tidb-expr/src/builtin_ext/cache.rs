@@ -19,7 +19,8 @@
 //! read lock keeps the ordinary per-row hit path cheap; the write lock is the
 //! once-only construction path used by concurrent evaluators.
 
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::RwLock;
 
 #[derive(Debug)]
 struct CacheItem<T> {

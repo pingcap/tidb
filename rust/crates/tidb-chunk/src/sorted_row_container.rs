@@ -24,7 +24,8 @@ use std::cmp::Ordering;
 use std::ops::Deref;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::AtomicI64;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use tidb_datatype::FieldType;
 use tidb_disk::Tracker as DiskTracker;

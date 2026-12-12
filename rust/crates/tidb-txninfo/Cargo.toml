@@ -15,6 +15,7 @@ test = false
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tikv-client.workspace = true
 serde_json = { workspace = true }
 tidb-datatype = { path = "../tidb-datatype" }

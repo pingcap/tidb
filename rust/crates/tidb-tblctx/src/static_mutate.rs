@@ -21,7 +21,8 @@
 //! (`pkg/ddl/reorg.go`). Here the system-table writer uses one too, where Go
 //! writes `mysql.*` rows through an internal session's `INSERT`.
 
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::{ConversionFlags, DateModes, Datum, SessionTimeZone};
 use tidb_exprctx::Columns;
@@ -42,7 +43,7 @@ struct Shared {
     warnings: Mutex<Vec<tidb_context::SqlWarn>>,
     row_id_shard: OnceLock<u64>,
     /// Go `StaticMutateContext.reservedRowIDAlloc`.
-    reserved_row_id_alloc: std::sync::Mutex<tidb_stmtctx::ReservedRowIdAlloc>,
+    reserved_row_id_alloc: tidb_goruntime::sync::Mutex<tidb_stmtctx::ReservedRowIdAlloc>,
 }
 
 /// A statement context with no session behind it.
@@ -234,7 +235,7 @@ impl StaticMutateContext {
         }
     }
 
-    fn warnings(&self) -> std::sync::MutexGuard<'_, Vec<tidb_context::SqlWarn>> {
+    fn warnings(&self) -> tidb_goruntime::sync::MutexGuard<'_, Vec<tidb_context::SqlWarn>> {
         self.shared
             .warnings
             .lock()
@@ -474,7 +475,7 @@ impl MutateContext for StaticMutateContext {
             .get_or_init(|| u64::from(tidb_fastrand::uint32()))
     }
 
-    fn get_reserved_row_id_alloc(&self) -> Option<&std::sync::Mutex<tidb_stmtctx::ReservedRowIdAlloc>> {
+    fn get_reserved_row_id_alloc(&self) -> Option<&tidb_goruntime::sync::Mutex<tidb_stmtctx::ReservedRowIdAlloc>> {
         Some(&self.shared.reserved_row_id_alloc)
     }
 

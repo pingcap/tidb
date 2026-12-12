@@ -62,7 +62,8 @@ use tidb_unistore_dbreader::ScanReq;
 use tidb_unistore_kverrors::KvError;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::{RwLock, RwLockReadGuard};
 
 use tidb_proto::{KvrpcLockInfo, KvrpcMutation, KvrpcOp, KvrpcTxnAction};
 

@@ -376,10 +376,10 @@ struct SpillHelperLock {
 /// Go `parallelHashAggSpillHelper`: the parallel HashAgg's spill state the
 /// action, the fetcher and the workers share.
 pub(crate) struct ParallelHashAggSpillHelper {
-    lock: std::sync::Mutex<SpillHelperLock>,
-    wait_if_in_spilling: std::sync::Condvar,
+    lock: tidb_goruntime::sync::Mutex<SpillHelperLock>,
+    wait_if_in_spilling: tidb_goruntime::sync::Condvar,
     pub(crate) mem_tracker: Arc<Tracker>,
-    pub(crate) disk_tracker: std::sync::Mutex<Option<Arc<tidb_disk::Tracker>>>,
+    pub(crate) disk_tracker: tidb_goruntime::sync::Mutex<Option<Arc<tidb_disk::Tracker>>>,
     has_error: AtomicBool,
     /// The partial functions, used only to restore what partial workers
     /// spilled.
@@ -406,16 +406,16 @@ impl ParallelHashAggSpillHelper {
             return Err(ExecError::internal("len(aggFuncsForRestoring) != len(finalWorkerAggFuncs)"));
         }
         Ok(Self {
-            lock: std::sync::Mutex::new(SpillHelperLock {
+            lock: tidb_goruntime::sync::Mutex::new(SpillHelperLock {
                 next_partition_idx: SPILLED_PARTITION_NUM as isize - 1,
                 spilled_chunks_io: (0..SPILLED_PARTITION_NUM).map(|_| Vec::new()).collect(),
                 status: SpillStatus::NoSpill,
                 memory_consumption: 0,
                 memory_quota: 0,
             }),
-            wait_if_in_spilling: std::sync::Condvar::new(),
+            wait_if_in_spilling: tidb_goruntime::sync::Condvar::new(),
             mem_tracker: Arc::clone(tracker),
-            disk_tracker: std::sync::Mutex::new(None),
+            disk_tracker: tidb_goruntime::sync::Mutex::new(None),
             has_error: AtomicBool::new(false),
             agg_funcs_for_restoring,
             final_worker_agg_funcs,
@@ -426,7 +426,7 @@ impl ParallelHashAggSpillHelper {
         })
     }
 
-    fn locked(&self) -> std::sync::MutexGuard<'_, SpillHelperLock> {
+    fn locked(&self) -> tidb_goruntime::sync::MutexGuard<'_, SpillHelperLock> {
         self.lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

@@ -38,7 +38,8 @@
 //! `util.InternalHTTPClient`.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
+use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -912,7 +913,7 @@ mod tests {
     }
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
 
     #[derive(Default)]
     struct Ddl {

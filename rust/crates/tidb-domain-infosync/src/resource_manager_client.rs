@@ -20,7 +20,8 @@
 //! without PD gets (`InfoSyncer.initResourceManagerClient(nil)`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::{Mutex, RwLock};
 
 use tidb_proto::resource_manager as rmpb;
 

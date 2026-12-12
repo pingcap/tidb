@@ -61,7 +61,7 @@ fn signal_before_wait_schema_synced(
     matches: impl Fn(&tidb_model::Job, i64) -> bool + Send + Sync + 'static,
 ) -> (tidb_failpoint::Guard, mpsc::Receiver<()>) {
     let (signal_tx, signal) = mpsc::channel();
-    let signal_tx = std::sync::Mutex::new(Some(signal_tx));
+    let signal_tx = tidb_goruntime::sync::Mutex::new(Some(signal_tx));
     let guard = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", move |arg| {
         let (job, schema_version) = arg.downcast_mut::<(tidb_model::Job, i64)>().unwrap();
         if matches(job, *schema_version) {

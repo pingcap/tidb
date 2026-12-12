@@ -16,6 +16,7 @@ workspace = true
 failpoints = []
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 fail = "0.4"
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 

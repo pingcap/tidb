@@ -18,7 +18,8 @@
 
 use crate::testkit::TestKit;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `TestModifyColumnReorgCheckpoint`.
 #[test]

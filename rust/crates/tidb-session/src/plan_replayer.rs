@@ -38,7 +38,7 @@ type PlanReplayerHandle =
 
 /// The dumping session as Go's `sctx`: its `GetSQLExecutor()` and session
 /// variables.
-struct SessionSql<'a>(std::sync::Mutex<&'a mut Session>);
+struct SessionSql<'a>(tidb_goruntime::sync::Mutex<&'a mut Session>);
 
 impl SessionSql<'_> {
     /// One statement of the session; a query's rows become its record set.
@@ -326,7 +326,7 @@ impl Session {
         let variables = self.plan_replayer_sys_var_registry();
         let mut archive = ArchiveWriter(tidb_replayer::zip::ZipWriter::new(Vec::new()));
         let outcome = {
-            let sql = SessionSql(std::sync::Mutex::new(&mut *self));
+            let sql = SessionSql(tidb_goruntime::sync::Mutex::new(&mut *self));
             let seams = replayer::DumpSeams {
                 sql: &sql,
                 extract_schema: &catalog,
@@ -409,7 +409,7 @@ impl Session {
     /// executor, the `instance` column from `infosync.GetServerInfo()`.
     fn insert_plan_replayer_status(&mut self, records: &[replayer::PlanReplayerStatusRecord]) {
         let info = SessionServerInfo(self.server_info_syncer.clone());
-        let exec = SessionSql(std::sync::Mutex::new(self));
+        let exec = SessionSql(tidb_goruntime::sync::Mutex::new(self));
         replayer::insert_plan_replayer_status(&exec, &info, records);
     }
 
@@ -432,13 +432,13 @@ impl Session {
 /// `DumpPlanReplayerInfo` runs on a worker session.
 pub struct PlanReplayerWorkerDumper {
     open_session: Box<dyn Fn() -> Result<Session, String> + Send + Sync>,
-    files: std::sync::Mutex<std::collections::HashMap<String, Box<dyn tidb_replayer::WriteCloser + Send>>>,
+    files: tidb_goruntime::sync::Mutex<std::collections::HashMap<String, Box<dyn tidb_replayer::WriteCloser + Send>>>,
 }
 
 impl PlanReplayerWorkerDumper {
     /// A dumper whose worker sessions `open_session` opens.
     pub fn new(open_session: impl Fn() -> Result<Session, String> + Send + Sync + 'static) -> Self {
-        Self { open_session: Box::new(open_session), files: std::sync::Mutex::default() }
+        Self { open_session: Box::new(open_session), files: tidb_goruntime::sync::Mutex::default() }
     }
 
     fn take_file(&self, file_name: &str) -> Option<Box<dyn tidb_replayer::WriteCloser + Send>> {
@@ -506,7 +506,7 @@ impl tidb_domain::extract::ExtractSessionContext for ExtractWorkerSession {
         let stats = StatsSource(session.domain_services().map(|services| (services.stats)(&session)));
         let variables = session.plan_replayer_sys_var_registry();
         let session_vars = session.plan_replayer_session_vars();
-        let sql = SessionSql(std::sync::Mutex::new(&mut session));
+        let sql = SessionSql(tidb_goruntime::sync::Mutex::new(&mut session));
         let seams = tidb_domain::extract::ExtractSeams {
             sql: &sql,
             extract_schema: &catalog,

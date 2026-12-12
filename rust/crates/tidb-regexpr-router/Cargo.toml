@@ -11,6 +11,7 @@ description = "TiDB util/regexpr-router: Go pkg/util/regexpr-router (Rust rewrit
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-filter = { path = "../tidb-filter" }
 tidb-table-filter = { path = "../tidb-table-filter" }
 tidb-table-router = { path = "../tidb-table-router" }

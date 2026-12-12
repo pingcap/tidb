@@ -15,7 +15,8 @@
 //! Go `expired_file_daemon.go`: the owner's cleanup of expired
 //! conflict-row files.
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 
 use tidb_dxf_scheduler::{run_periodic, Daemon, DaemonParam};

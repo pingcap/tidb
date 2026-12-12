@@ -17,7 +17,8 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::task::{Wake, Waker};
 
 use tidb_kv::rpc::{

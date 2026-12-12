@@ -23,7 +23,8 @@
 
 use crate::domain::cluster_session_node::DomainTestSessions as _;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+use tidb_goruntime::sync::Mutex;
 
 use crate::domain::cluster_session_node::NodeConn;
 use crate::domain::configured_user_store::ConfiguredUserStore;

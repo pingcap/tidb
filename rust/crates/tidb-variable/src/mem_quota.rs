@@ -57,7 +57,8 @@
 //! runs to completion here where TiDB cancels it.
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::{estimated_mem_usage, Datum};
 use tidb_memory::{

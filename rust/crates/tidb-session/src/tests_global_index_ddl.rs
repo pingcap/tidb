@@ -18,7 +18,8 @@
 //! partitions `IDsInDDLToIgnore` names out of a full read.
 
 use std::any::Any;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_model::Job;
 

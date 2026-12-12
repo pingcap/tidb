@@ -11,6 +11,7 @@ description = "TiDB util/filter: Go pkg/util/filter (Rust rewrite)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-go-regexp = { path = "../tidb-go-regexp" }
 tidb-table-filter = { path = "../tidb-table-filter" }
 tidb-table-rule-selector = { path = "../tidb-table-rule-selector" }

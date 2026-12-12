@@ -668,7 +668,7 @@ mod tests {
     #[derive(Default)]
     struct CapturingOutput {
         payload: Vec<u8>,
-        recorded_errors: std::sync::Mutex<Vec<u16>>,
+        recorded_errors: tidb_goruntime::sync::Mutex<Vec<u16>>,
     }
 
     impl ConnectionPacketOutput for CapturingOutput {

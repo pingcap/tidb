@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use crate::mdl_enabled;

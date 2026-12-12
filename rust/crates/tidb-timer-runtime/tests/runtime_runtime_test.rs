@@ -26,7 +26,8 @@ use tidb_jemalloc as _;
 mod common;
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, bounded};

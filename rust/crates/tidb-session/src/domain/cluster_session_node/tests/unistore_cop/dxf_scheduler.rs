@@ -19,7 +19,7 @@
 
 use super::*;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_dxf::*;
 use tidb_dxf_mock::{MockCleaner, MockScheduler, MockSchedulerExtension};

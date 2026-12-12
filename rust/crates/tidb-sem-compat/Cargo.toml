@@ -15,6 +15,7 @@ enableassert = ["tidb-intest/enableassert", "tidb-sem/enableassert", "tidb-sem-v
 intest = ["tidb-intest/intest", "tidb-sem/intest", "tidb-sem-v2/intest"]
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-sem = { path = "../tidb-sem" }
 tidb-sem-v2 = { path = "../tidb-sem-v2" }

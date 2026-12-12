@@ -15,7 +15,8 @@
 //! Shared deadline scheduler for Go context's runtime timers.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Weak};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use super::{CtxError, Inner};

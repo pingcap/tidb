@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 /// Go `execdetails.LoadTiKVExecDetails(util.ExecDetails)`'s snapshot: the
 /// statement's client-go waits and traffic the `KV_total` .. `Unpacked_*`
 /// lines print.

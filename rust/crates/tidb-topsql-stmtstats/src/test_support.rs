@@ -16,7 +16,7 @@
 //! `stmtstats_test.go`, shared here because Rust splits the package's tests
 //! across module files.
 
-use std::sync::{Mutex, MutexGuard};
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use tidb_topsql_state::GLOBAL_TEST_LOCK;
 

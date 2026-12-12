@@ -47,9 +47,9 @@ fn arm_ddl_step_panic(msg: &str) -> (Arc<AtomicBool>, Arc<AtomicI64>, tidb_failp
 }
 
 /// Go `withDDLErrorCountLimit`: restores the limit on drop.
-struct ErrorCountLimit(String, Arc<std::sync::Mutex<crate::testkit::TestKit>>);
+struct ErrorCountLimit(String, Arc<tidb_goruntime::sync::Mutex<crate::testkit::TestKit>>);
 
-fn with_ddl_error_count_limit(tk: &Arc<std::sync::Mutex<crate::testkit::TestKit>>, limit: i64) -> ErrorCountLimit {
+fn with_ddl_error_count_limit(tk: &Arc<tidb_goruntime::sync::Mutex<crate::testkit::TestKit>>, limit: i64) -> ErrorCountLimit {
     let mut kit = tk.lock().unwrap();
     let original = kit.must_query("select @@global.tidb_ddl_error_count_limit").rows()[0][0].clone();
     kit.must_exec(&format!("set global tidb_ddl_error_count_limit = {limit}"));
@@ -113,7 +113,7 @@ fn test_multi_schema_rollback_sub_job_panic_advances_and_finishes() {
     tk.must_exec("INSERT INTO t VALUES (1, 1), (2, 1)");
 
     let (arm, _hits, _panic) = arm_ddl_step_panic("injected rollback panic");
-    let state = Arc::new(std::sync::Mutex::new((0_i64, 0_u8)));
+    let state = Arc::new(tidb_goruntime::sync::Mutex::new((0_i64, 0_u8)));
     let saw_sub0_panic = Arc::new(AtomicBool::new(false));
     let saw_sub0_cancelled = Arc::new(AtomicBool::new(false));
     let _hook = {
@@ -183,7 +183,7 @@ fn test_multi_schema_rollback_sub_job_panic_advances_and_finishes() {
 #[test]
 fn test_multi_schema_cancelling_sub_job_panics_past_limit() {
     let (stack, _users) = cop_backed_stack();
-    let tk = Arc::new(std::sync::Mutex::new(testkit(&stack, 9402)));
+    let tk = Arc::new(tidb_goruntime::sync::Mutex::new(testkit(&stack, 9402)));
     tk.lock().unwrap().must_exec("use test");
     tk.lock().unwrap().must_exec("CREATE TABLE t2 (id INT, c1 INT)");
     tk.lock().unwrap().must_exec("INSERT INTO t2 VALUES (1, 1), (2, 1)");
@@ -243,7 +243,7 @@ fn test_multi_schema_cancelling_sub_job_panics_past_limit() {
 #[test]
 fn test_multi_schema_non_revertible_sub_job_panics_past_limit() {
     let (stack, _users) = cop_backed_stack();
-    let tk = Arc::new(std::sync::Mutex::new(testkit(&stack, 9403)));
+    let tk = Arc::new(tidb_goruntime::sync::Mutex::new(testkit(&stack, 9403)));
     tk.lock().unwrap().must_exec("use test");
     tk.lock().unwrap().must_exec("CREATE TABLE t4 (id INT PRIMARY KEY, c1 INT, INDEX idx_c1(c1))");
     tk.lock().unwrap().must_exec("INSERT INTO t4 VALUES (1, 10), (2, 20)");
@@ -295,14 +295,14 @@ fn test_multi_schema_non_revertible_sub_job_panics_past_limit() {
 #[test]
 fn test_step_savepoint_panic() {
     let (stack, _users) = cop_backed_stack();
-    let tk = Arc::new(std::sync::Mutex::new(testkit(&stack, 9404)));
+    let tk = Arc::new(tidb_goruntime::sync::Mutex::new(testkit(&stack, 9404)));
     tk.lock().unwrap().must_exec("use test");
 
     // panic resets LastSchemaVersion and preserves error count on retry
     tk.lock().unwrap().must_exec("CREATE TABLE t (a INT)");
     {
         let _limit = with_ddl_error_count_limit(&tk, 2);
-        let retry = Arc::new(std::sync::Mutex::new(None::<(JobState, i64, i64)>));
+        let retry = Arc::new(tidb_goruntime::sync::Mutex::new(None::<(JobState, i64, i64)>));
         let job_id = Arc::new(AtomicI64::new(0));
         let _hook = {
             let (retry, job_id) = (Arc::clone(&retry), Arc::clone(&job_id));
@@ -406,7 +406,7 @@ fn test_add_primary_key_null_rollback_preserves_schema_version() {
     tk.must_exec("use test");
     tk.must_exec("create table t_pk_null_rb (a int)");
     tk.must_exec("insert into t_pk_null_rb values (1), (null)");
-    let synced = Arc::new(std::sync::Mutex::new(None::<(i64, i64, tidb_model::SchemaState)>));
+    let synced = Arc::new(tidb_goruntime::sync::Mutex::new(None::<(i64, i64, tidb_model::SchemaState)>));
     let _sync = {
         let synced = Arc::clone(&synced);
         tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced", move |arg| {

@@ -588,10 +588,10 @@ struct DomainSlowQueries {
     last_expired: std::time::Instant,
 }
 
-static SLOW_QUERIES: std::sync::LazyLock<std::sync::Mutex<DomainSlowQueries>> =
+static SLOW_QUERIES: std::sync::LazyLock<tidb_goruntime::sync::Mutex<DomainSlowQueries>> =
     std::sync::LazyLock::new(|| {
         let config = tidb_config::config_tree::config::get_global_config();
-        std::sync::Mutex::new(DomainSlowQueries {
+        tidb_goruntime::sync::Mutex::new(DomainSlowQueries {
             queries: TopNSlowQueries::new(
                 usize::try_from(config.in_mem_slow_query_topn_num).unwrap_or(0),
                 std::time::Duration::from_secs(60 * 60 * 24 * 7),

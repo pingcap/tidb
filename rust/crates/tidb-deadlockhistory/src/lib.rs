@@ -20,7 +20,8 @@ use tidb_jemalloc as _;
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use tidb_datatype::{Datum, StringDatum, Time, TimeType, MAX_FSP};
 use tidb_charset::Collation;

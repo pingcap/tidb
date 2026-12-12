@@ -16,7 +16,8 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::{Condvar, Mutex, RwLock, RwLockReadGuard};
 use std::time::Duration;
 
 use crate::ldap_conn::{self, Conn};
@@ -315,7 +316,7 @@ impl LdapAuthImpl {
         self.state.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, LdapAuthState> {
+    fn write(&self) -> tidb_goruntime::sync::RwLockWriteGuard<'_, LdapAuthState> {
         self.state.write().unwrap_or_else(PoisonError::into_inner)
     }
 

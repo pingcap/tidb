@@ -224,11 +224,11 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
 
     fn plan_cache_catalog(
         &self,
-    ) -> Result<std::sync::MutexGuard<'_, tidb_infoschema::SessionExtendedInfoSchema>, DriverError> {
+    ) -> Result<tidb_goruntime::sync::MutexGuard<'_, tidb_infoschema::SessionExtendedInfoSchema>, DriverError> {
         tidb_executor::simple::account_tables::AccountSession::lock_catalog(self)
     }
 
-    fn plan_cache_domain_info_schema(&self) -> std::sync::Arc<std::sync::Mutex<tidb_infoschema::SessionExtendedInfoSchema>> {
+    fn plan_cache_domain_info_schema(&self) -> std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_infoschema::SessionExtendedInfoSchema>> {
         tidb_executor::stmt_ctx_build::StmtCtxSession::domain_info_schema(self)
     }
 

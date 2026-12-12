@@ -15,7 +15,8 @@
 //! Go `pkg/ttl/ttlworker/task_manager.go`.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
@@ -365,7 +366,7 @@ impl TaskManager {
         se.execute_sql(&self.ctx, sql, args).map_err(|err| wrap_execute_sql(err, sql))
     }
 
-    fn cache(&self) -> std::sync::MutexGuard<'_, InfoSchemaCache> {
+    fn cache(&self) -> tidb_goruntime::sync::MutexGuard<'_, InfoSchemaCache> {
         self.info_schema_cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

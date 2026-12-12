@@ -29,7 +29,8 @@
 //! watch side are documented in [`tidb_infoschema_issyncer::catalog_watch`]'s module doc.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_kv::cluster_storage::ClusterSnapshot;
@@ -760,7 +761,7 @@ impl DdlJobDoneChMap {
 #[derive(Debug, Default)]
 pub struct JobDoneCh {
     closed: Mutex<bool>,
-    condvar: std::sync::Condvar,
+    condvar: tidb_goruntime::sync::Condvar,
 }
 
 impl JobDoneCh {

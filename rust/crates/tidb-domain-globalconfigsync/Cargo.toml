@@ -11,6 +11,7 @@ description = "TiDB pkg/domain/globalconfigsync: the global config syncer (Rust)
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-proto = { path = "../tidb-proto" }
 tracing = "0.1"
 

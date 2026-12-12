@@ -14,7 +14,7 @@
 
 //! Go `br/pkg/backup/limit.go`.
 
-use std::sync::{Condvar, Mutex};
+use tidb_goruntime::sync::{Condvar, Mutex};
 
 /// Go `ResourceConcurrentLimiter`: how many sub-ranges are being sent to
 /// TiKV at once; an acquire waits while the count is at the threshold.

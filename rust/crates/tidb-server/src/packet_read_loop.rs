@@ -20,7 +20,8 @@
 //! statement's liveness probe reports the connection gone.
 
 use std::io::{self, Read};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use tidb_goruntime::proc::block_on;

@@ -21,7 +21,8 @@ use tidb_jemalloc as _;
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use tidb_log::Field;
@@ -1112,7 +1113,7 @@ mod tests {
     // tests that install a tracer or edit the mask take this lock.
     static GLOBAL_STATE: Mutex<()> = Mutex::new(());
 
-    fn lock_global_state() -> std::sync::MutexGuard<'static, ()> {
+    fn lock_global_state() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
         GLOBAL_STATE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

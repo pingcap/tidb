@@ -35,7 +35,8 @@ use tidb_driver_error::panic_recovery::recover_worker_panic;
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::Executor;
 use tidb_variable::mem_quota::StatementMemory;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// The immutable part of a build call that a persistent worker can own.
 /// `BuildContext` remains the public borrowed fixture used by source tests;
@@ -514,7 +515,7 @@ impl HashJoinV2Exec {
             .build_workers
             .iter_mut()
             .zip(&mut self.hash_table_context.row_tables)
-            .map(std::sync::Mutex::new)
+            .map(tidb_goruntime::sync::Mutex::new)
             .collect();
         std::thread::scope(|scope| {
             let (input_tx, input_rx) = bounded(1);

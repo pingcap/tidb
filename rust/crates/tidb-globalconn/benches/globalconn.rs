@@ -20,7 +20,8 @@ use tidb_jemalloc as _;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering::SeqCst};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier};
+use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
 
 use tidb_globalconn::{

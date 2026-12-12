@@ -15,7 +15,8 @@
 //! Transcreation of Go `pkg/util/context/plancache.go`.
 
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::sync::{Arc, Once};
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use super::warn::WarnAppender;
 use super::WarnErr;

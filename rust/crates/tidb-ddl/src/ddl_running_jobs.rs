@@ -16,7 +16,7 @@
 //! hold, which decide whether the job scheduler may start another job now.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_model::job::{INVOLVING_ALL, INVOLVING_NONE};
 use tidb_model::{InvolvingSchemaInfo, InvolvingSchemaInfoMode};
@@ -71,13 +71,13 @@ impl RunningJobs {
         Self::default()
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, RunningJobsInner> {
+    fn read(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, RunningJobsInner> {
         self.mu
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, RunningJobsInner> {
+    fn write(&self) -> tidb_goruntime::sync::RwLockWriteGuard<'_, RunningJobsInner> {
         self.mu
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -372,7 +372,7 @@ pub struct Credentials {
     static_credential: Option<reqsign::AzureStorageCredential>,
     identity: Option<DefaultAzureCredential>,
     direct: Option<Arc<dyn TokenCredential>>,
-    cached: std::sync::Mutex<Cache>,
+    cached: tidb_goruntime::sync::Mutex<Cache>,
     refreshing: tokio::sync::Mutex<()>,
 }
 #[derive(Default)]
@@ -390,7 +390,7 @@ impl Credentials {
             static_credential: None,
             identity: None,
             direct: None,
-            cached: std::sync::Mutex::new(Cache::default()),
+            cached: tidb_goruntime::sync::Mutex::new(Cache::default()),
             refreshing: tokio::sync::Mutex::new(()),
         };
         if let Some(token) = config.sas_token {
@@ -697,7 +697,7 @@ mod cache_tests {
             static_credential: None,
             identity: None,
             direct: Some(native.clone()),
-            cached: std::sync::Mutex::new(Cache::default()),
+            cached: tidb_goruntime::sync::Mutex::new(Cache::default()),
             refreshing: tokio::sync::Mutex::new(()),
         };
         tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -782,7 +782,7 @@ mod transport_tests {
                 static_credential: None,
                 identity: None,
                 direct: Some(native.clone()),
-                cached: std::sync::Mutex::new(Cache::default()),
+                cached: tidb_goruntime::sync::Mutex::new(Cache::default()),
                 refreshing: tokio::sync::Mutex::new(()),
             });
             let transport = Transport {

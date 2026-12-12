@@ -20,7 +20,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use tidb_datatype::{str_to_float, ConversionContext, ConversionFlags, ConversionLocation, Datum, STRICT_FLAGS};

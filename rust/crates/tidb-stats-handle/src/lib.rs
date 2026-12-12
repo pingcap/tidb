@@ -38,10 +38,10 @@ pub use source::{StatisticsSource, StatisticsView};
 pub struct StatsHandle {
     /// Go `Handle`'s statistics view over the domain's canonical cache, when
     /// a cluster node installed one; it answers instead of `values`.
-    pub view: std::sync::RwLock<Option<Arc<StatisticsView>>>,
-    pub values: std::sync::RwLock<HashMap<i64, Arc<tidb_stats::Table>>>,
-    pub loader: std::sync::RwLock<Option<Arc<dyn StatisticsItemLoader>>>,
-    pub sync_load: std::sync::RwLock<Option<Arc<tidb_stats_handle_syncload::sync_load::SyncLoadService>>>,
+    pub view: tidb_goruntime::sync::RwLock<Option<Arc<StatisticsView>>>,
+    pub values: tidb_goruntime::sync::RwLock<HashMap<i64, Arc<tidb_stats::Table>>>,
+    pub loader: tidb_goruntime::sync::RwLock<Option<Arc<dyn StatisticsItemLoader>>>,
+    pub sync_load: tidb_goruntime::sync::RwLock<Option<Arc<tidb_stats_handle_syncload::sync_load::SyncLoadService>>>,
 }
 
 impl std::fmt::Debug for StatsHandle {

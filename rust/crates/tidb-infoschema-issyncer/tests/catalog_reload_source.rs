@@ -1095,7 +1095,7 @@ fn a_failed_diff_load_falls_back_to_a_full_load() {
             ActionType::ACTION_EXCHANGE_TABLE_PARTITION.0
         ),
     );
-    let loaded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let loaded = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let seen = std::sync::Arc::clone(&loaded);
     let _after = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/infoschema/issyncer/afterLoadSchemaDiffs",

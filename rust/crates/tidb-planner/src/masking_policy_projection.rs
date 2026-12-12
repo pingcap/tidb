@@ -26,7 +26,8 @@
 //! The caches are keyed by plan ID and column unique ID, as Go keys them.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_datatype::{Datum, FieldName, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_expr::collation_derive::{coercibility_of, repertoire_of};

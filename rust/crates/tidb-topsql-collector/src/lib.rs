@@ -22,7 +22,8 @@ use tidb_jemalloc as _;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
 

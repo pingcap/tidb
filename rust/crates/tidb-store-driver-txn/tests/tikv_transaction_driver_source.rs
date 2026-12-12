@@ -551,7 +551,8 @@ fn test_named_keyspace_commit_ts_expired() {
 /// without checking secondaries again. API V2 still encodes every ResolveLock key.
 #[test]
 fn test_lock_resolver_cache() {
-    use std::{any::Any, sync::Mutex};
+    use std::any::Any;
+    use tidb_goruntime::sync::Mutex;
     use tikv_client::{
         proto::kvrpcpb,
         request::{ApiV2Codec, KeyMode},

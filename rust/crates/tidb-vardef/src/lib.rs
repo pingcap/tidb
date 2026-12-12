@@ -238,10 +238,10 @@ pub static ENABLE_FAST_REORG: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_EN
 
 /// Go `vardef.ServiceScope` (`tidb_service_scope`), lowercase: the DXF
 /// target scope of the tasks this instance submits.
-pub static SERVICE_SCOPE: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+pub static SERVICE_SCOPE: tidb_goruntime::sync::RwLock<String> = tidb_goruntime::sync::RwLock::new(String::new());
 
 /// Go `vardef.CloudStorageURI`. SQL getters redact this value.
-pub static CLOUD_STORAGE_URI: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+pub static CLOUD_STORAGE_URI: tidb_goruntime::sync::RwLock<String> = tidb_goruntime::sync::RwLock::new(String::new());
 
 /// Go `vardef.ServiceScope.Load()`.
 #[must_use]
@@ -269,11 +269,11 @@ pub static TTL_DELETE_BATCH_SIZE: AtomicI64 =
 pub static TTL_DELETE_RATE_LIMIT: AtomicI64 =
     AtomicI64::new(defaults::DEF_TIDB_TTL_DELETE_RATE_LIMIT);
 /// Go `vardef.TTLJobScheduleWindowStartTime`.
-pub static TTL_JOB_SCHEDULE_WINDOW_START_TIME: std::sync::RwLock<DayTime> =
-    std::sync::RwLock::new(DayTime::new(0, 0, 0));
+pub static TTL_JOB_SCHEDULE_WINDOW_START_TIME: tidb_goruntime::sync::RwLock<DayTime> =
+    tidb_goruntime::sync::RwLock::new(DayTime::new(0, 0, 0));
 /// Go `vardef.TTLJobScheduleWindowEndTime`.
-pub static TTL_JOB_SCHEDULE_WINDOW_END_TIME: std::sync::RwLock<DayTime> =
-    std::sync::RwLock::new(DayTime::new(23, 59, 0));
+pub static TTL_JOB_SCHEDULE_WINDOW_END_TIME: tidb_goruntime::sync::RwLock<DayTime> =
+    tidb_goruntime::sync::RwLock::new(DayTime::new(23, 59, 0));
 /// Go `vardef.TTLScanWorkerCount`.
 pub static TTL_SCAN_WORKER_COUNT: AtomicI32 =
     AtomicI32::new(defaults::DEF_TIDB_TTL_SCAN_WORKER_COUNT as i32);
@@ -378,8 +378,8 @@ pub static LOW_RESOLUTION_TSO_UPDATE_INTERVAL: AtomicU32 =
 
 /// Go `vardef.SchemaCacheSizeOriginText`: the value text `tidb_schema_cache_size`
 /// was set with, which its `GetGlobal` reads back.
-pub static SCHEMA_CACHE_SIZE_ORIGIN_TEXT: std::sync::LazyLock<std::sync::Mutex<String>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(defaults::DEF_TIDB_SCHEMA_CACHE_SIZE.to_string()));
+pub static SCHEMA_CACHE_SIZE_ORIGIN_TEXT: std::sync::LazyLock<tidb_goruntime::sync::Mutex<String>> =
+    std::sync::LazyLock::new(|| tidb_goruntime::sync::Mutex::new(defaults::DEF_TIDB_SCHEMA_CACHE_SIZE.to_string()));
 
 /// Go `vardef.CircuitBreakerPDMetadataErrorRateThresholdRatio`, stored as
 /// the IEEE-754 bit pattern for lock-free process-wide reads by the PD
@@ -670,7 +670,7 @@ pub static PREPARED_PLAN_CACHE_MEMORY_GUARD_RATIO: AtomicU64 =
     AtomicU64::new(defaults::DEF_TIDB_PREP_PLAN_CACHE_MEMORY_GUARD_RATIO.to_bits());
 
 /// Go `vardef.AnalyzeColumnOptions`; empty reads as the default.
-pub static ANALYZE_COLUMN_OPTIONS: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+pub static ANALYZE_COLUMN_OPTIONS: tidb_goruntime::sync::RwLock<String> = tidb_goruntime::sync::RwLock::new(String::new());
 
 /// Go `vardef.AdvancerCheckPointLagLimit`, in nanoseconds.
 pub static ADVANCER_CHECK_POINT_LAG_LIMIT: AtomicI64 =

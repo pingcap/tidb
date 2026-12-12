@@ -20,7 +20,8 @@
 //! so a later point-in-time restore ingests them too.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use prost::Message as _;

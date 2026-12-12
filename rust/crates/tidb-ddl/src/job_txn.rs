@@ -218,17 +218,17 @@ pub struct JobStepContext {
     /// Go `jobCtx.multiSchemaDiff`: the related tables (`(schema ID, table
     /// ID)`) sub-jobs update while they cross the non-revertible boundary in
     /// the same transaction; `None` outside such a batch.
-    pub multi_schema_diff: std::sync::Mutex<Option<Vec<(i64, i64)>>>,
+    pub multi_schema_diff: tidb_goruntime::sync::Mutex<Option<Vec<(i64, i64)>>>,
     /// Go `jobCtx.stepOutcome` (2098c6222d2): the outcome a handler chose
     /// for the step; `None` lets the transit resolve it from the result.
-    pub(crate) step_outcome: std::sync::Mutex<Option<crate::cluster_ddl::step_savepoint::StepOutcome>>,
+    pub(crate) step_outcome: tidb_goruntime::sync::Mutex<Option<crate::cluster_ddl::step_savepoint::StepOutcome>>,
 }
 
 /// A shared [`JobStepContext`].
 pub type JobStepContextRef = std::sync::Arc<JobStepContext>;
 
 /// The slot of a step's one session (see [`StepSession::sql`]).
-pub type StepSqlSlot = std::sync::Arc<std::sync::Mutex<Option<tidb_ddl_session::DdlSession>>>;
+pub type StepSqlSlot = std::sync::Arc<tidb_goruntime::sync::Mutex<Option<tidb_ddl_session::DdlSession>>>;
 
 impl StepSession {
     /// Go `w.sess`: the step's one session, opened at its first statement.

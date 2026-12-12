@@ -677,11 +677,11 @@ fn eventually(timeout: Duration, tick: Duration, mut condition: impl FnMut() -> 
 /// Go `collectedRuntimeInfo`.
 #[derive(Default)]
 struct CollectedRuntimeInfo {
-    curr_task_meta: std::sync::Mutex<Option<Vec<u8>>>,
+    curr_task_meta: tidb_goruntime::sync::Mutex<Option<Vec<u8>>>,
     curr_task_concurrency: std::sync::atomic::AtomicI64,
     active_subtask_count: std::sync::atomic::AtomicI64,
     /// Go `subtaskRuntimeInfo`s: each subtask's step and concurrency.
-    subtask_infos: std::sync::Mutex<Vec<(Step, isize)>>,
+    subtask_infos: tidb_goruntime::sync::Mutex<Vec<(Step, isize)>>,
 }
 
 impl CollectedRuntimeInfo {
@@ -821,7 +821,7 @@ fn test_modify_task_concurrency_and_meta() {
     // modify pending task concurrency
     {
         let (modify_sync_ch, modify_sync_rx) = crossbeam_channel::bounded::<()>(0);
-        let the_task = Arc::new(std::sync::Mutex::new(None::<Task>));
+        let the_task = Arc::new(tidb_goruntime::sync::Mutex::new(None::<Task>));
         {
             let (once, task_mgr, scope, the_task) =
                 (std::sync::Once::new(), Arc::clone(&c.task_mgr), scope.clone(), Arc::clone(&the_task));
@@ -913,7 +913,7 @@ fn test_modify_task_concurrency_and_meta() {
     // modify paused task concurrency
     {
         let (sync_ch, sync_rx) = crossbeam_channel::bounded::<()>(0);
-        let the_task = Arc::new(std::sync::Mutex::new(None::<Task>));
+        let the_task = Arc::new(tidb_goruntime::sync::Mutex::new(None::<Task>));
         {
             let (once, task_mgr, scope, the_task) =
                 (std::sync::Once::new(), Arc::clone(&c.task_mgr), scope.clone(), Arc::clone(&the_task));
@@ -947,7 +947,7 @@ fn test_modify_task_concurrency_and_meta() {
     // modify pending task concurrency, but other owner already done it
     {
         let (modify_sync_ch, modify_sync_rx) = crossbeam_channel::bounded::<()>(0);
-        let the_task = Arc::new(std::sync::Mutex::new(None::<Task>));
+        let the_task = Arc::new(tidb_goruntime::sync::Mutex::new(None::<Task>));
         {
             let (once, task_mgr, scope, the_task) =
                 (std::sync::Once::new(), Arc::clone(&c.task_mgr), scope.clone(), Arc::clone(&the_task));
@@ -993,7 +993,7 @@ fn test_modify_task_concurrency_and_meta() {
     // modify pending task meta, only check the scheduler part
     {
         let (modify_sync_ch, modify_sync_rx) = crossbeam_channel::bounded::<()>(0);
-        let the_task = Arc::new(std::sync::Mutex::new(None::<Task>));
+        let the_task = Arc::new(tidb_goruntime::sync::Mutex::new(None::<Task>));
         {
             let (once, task_mgr, scope, the_task) =
                 (std::sync::Once::new(), Arc::clone(&c.task_mgr), scope.clone(), Arc::clone(&the_task));
@@ -1394,7 +1394,7 @@ fn test_max_runtime_slots() {
             let on_prepare_called = Arc::clone(&on_prepare_called);
             scheduler_ext.expect("OnPrepare", Times::N(1), move |input| {
                 on_prepare_called.fetch_add(1, Ordering::SeqCst);
-                let mut task = input.downcast_ref::<std::sync::Mutex<Task>>().expect("the task").lock().unwrap();
+                let mut task = input.downcast_ref::<tidb_goruntime::sync::Mutex<Task>>().expect("the task").lock().unwrap();
                 task.meta = PREPARE_META.to_vec();
                 task.base.required_slots = PREPARE_SLOTS;
                 task.base.max_node_count = PREPARE_NODE_CAP;
@@ -1403,7 +1403,7 @@ fn test_max_runtime_slots() {
         }
         scheduler_ext.expect("OnNextSubtasksBatch", Times::N(1), |input| {
             let (task, _, next_step) =
-                input.downcast_ref::<(std::sync::Mutex<Task>, usize, Step)>().expect("(task, node count, step)");
+                input.downcast_ref::<(tidb_goruntime::sync::Mutex<Task>, usize, Step)>().expect("(task, node count, step)");
             let task = task.lock().unwrap();
             assert_eq!(*next_step, STEP_ONE);
             assert_eq!(task.base.step, STEP_PREPARED);
@@ -1470,7 +1470,7 @@ fn test_max_runtime_slots() {
         // OnPrepare: Times(0), so a call is unexpected.
         scheduler_ext.expect("OnNextSubtasksBatch", Times::N(1), |input| {
             let (task, _, next_step) =
-                input.downcast_ref::<(std::sync::Mutex<Task>, usize, Step)>().expect("(task, node count, step)");
+                input.downcast_ref::<(tidb_goruntime::sync::Mutex<Task>, usize, Step)>().expect("(task, node count, step)");
             let task = task.lock().unwrap();
             assert_eq!(*next_step, STEP_ONE);
             assert_eq!(task.base.step, STEP_INIT);
@@ -1505,9 +1505,9 @@ type SubtaskChannels = std::collections::HashMap<i64, std::collections::HashMap<
 /// Go `resourceCtrlCaseContext`.
 struct ResourceCtrlCaseContext {
     c: Arc<testutil::TestDxfContext>,
-    task_wg: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    task_wg: tidb_goruntime::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
     /// task-id -> subtask-id -> channel
-    channel_map: Arc<std::sync::RwLock<SubtaskChannels>>,
+    channel_map: Arc<tidb_goruntime::sync::RwLock<SubtaskChannels>>,
     total_subtask_count: Arc<AtomicI32>,
     _registered: testutil::RegisteredTaskType,
     _stack: UnistoreClusterStack,
@@ -1520,7 +1520,7 @@ fn new_resource_ctrl_case_context(
 ) -> ResourceCtrlCaseContext {
     let (stack, task_mgr) = store_and_task_manager();
     let c = testutil::new_test_dxf_context(task_mgr, node_cnt, 16, true);
-    let channel_map: Arc<std::sync::RwLock<SubtaskChannels>> = Arc::default();
+    let channel_map: Arc<tidb_goruntime::sync::RwLock<SubtaskChannels>> = Arc::default();
     let total_subtask_count = Arc::new(AtomicI32::new(0));
 
     let step_transition = |step: Step| {
@@ -1541,7 +1541,7 @@ fn new_resource_ctrl_case_context(
     });
     scheduler_ext.expect("OnNextSubtasksBatch", Times::Any, move |input| {
         let (task, _, next_step) =
-            input.downcast_ref::<(std::sync::Mutex<Task>, usize, Step)>().expect("(task, node count, step)");
+            input.downcast_ref::<(tidb_goruntime::sync::Mutex<Task>, usize, Step)>().expect("(task, node count, step)");
         let task_id = task.lock().unwrap().base.id;
         let cnt = subtask_cnt_map.get(&task_id).and_then(|steps| steps.get(next_step)).copied().unwrap_or(0);
         Ok::<Vec<Vec<u8>>, tidb_dxf_scheduler::Error>((0..cnt).map(|i| format!("subtask-{i}").into_bytes()).collect())
@@ -1570,7 +1570,7 @@ fn new_resource_ctrl_case_context(
     let registered = register_example_task(&c.mock_ctrl, scheduler_ext, &c.test_context, Some(run_subtask_fn));
     ResourceCtrlCaseContext {
         c,
-        task_wg: std::sync::Mutex::default(),
+        task_wg: tidb_goruntime::sync::Mutex::default(),
         channel_map,
         total_subtask_count,
         _registered: registered,

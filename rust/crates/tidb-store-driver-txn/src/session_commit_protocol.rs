@@ -171,7 +171,7 @@ impl Eq for CommitTsUpperBoundCheck {}
 /// they are the same session's set.
 #[derive(Clone, Debug, Default)]
 pub struct TemporaryTableIds(
-    pub std::sync::Arc<std::sync::RwLock<std::collections::HashSet<i64>>>,
+    pub std::sync::Arc<tidb_goruntime::sync::RwLock<std::collections::HashSet<i64>>>,
 );
 
 impl PartialEq for TemporaryTableIds {

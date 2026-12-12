@@ -108,7 +108,7 @@ impl Notifications {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     use std::time::Duration;
 
     #[derive(Default)]

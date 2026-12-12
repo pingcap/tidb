@@ -21,10 +21,8 @@ use crate::{ExecError, Executor, ExecutorMeta, StatementMemory, StmtContext};
 use tidb_goruntime::goroutine::GiveBack;
 use crossbeam_channel::{bounded, select_biased, Receiver, Sender, TryRecvError};
 use std::collections::BTreeMap;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, Mutex, MutexGuard,
-};
+use std::sync::{atomic::{AtomicU64, Ordering}, Arc};
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use tidb_goruntime::goroutine::GoHandle;
 use tidb_chunk::{
     chunk::Chunk,

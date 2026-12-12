@@ -17,7 +17,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, PoisonError, RwLock};
+use std::sync::{LazyLock, PoisonError};
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Local};

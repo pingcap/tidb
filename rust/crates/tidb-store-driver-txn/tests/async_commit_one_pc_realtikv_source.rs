@@ -22,7 +22,8 @@
 //! timestamp, which is the only way to show the derivation was correct.
 
 use crate::realtikv_fixture::CommitMutations;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_kv::transaction::BufferMutation;
@@ -89,7 +90,7 @@ fn a_real_async_commit_transaction_commits_at_its_prewrite_timestamps() {
     let mut transaction = opener.begin().expect("allocate one real start timestamp");
     let start_ts = transaction.start_ts();
     // Go `kv.CommitHook`: client-go's `TxnInfo` names the protocol granted.
-    let commit_info = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let commit_info = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(String::new()));
     let slot = commit_info.clone();
     transaction.set_commit_hook(tidb_store_driver_txn::session_commit_protocol::CommitHook(
         std::sync::Arc::new(move |info, _| *slot.lock().unwrap() = info),
@@ -170,7 +171,7 @@ fn a_real_one_pc_transaction_publishes_no_commit_command() {
     let mut transaction = opener.begin().expect("allocate one real start timestamp");
     let start_ts = transaction.start_ts();
     // Go `kv.CommitHook`: client-go's `TxnInfo` names the protocol granted.
-    let commit_info = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let commit_info = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(String::new()));
     let slot = commit_info.clone();
     transaction.set_commit_hook(tidb_store_driver_txn::session_commit_protocol::CommitHook(
         std::sync::Arc::new(move |info, _| *slot.lock().unwrap() = info),

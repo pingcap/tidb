@@ -264,9 +264,9 @@ pub trait CteOptimizer {
     /// BEFORE the recursive part is optimized, so its `CTETable` sees them.
     fn optimize_cte(
         &self,
-        class: &std::sync::Arc<std::sync::RwLock<super::cte::CteClass>>,
+        class: &std::sync::Arc<tidb_goruntime::sync::RwLock<super::cte::CteClass>>,
         seed_stat: Option<
-            &std::sync::Arc<std::sync::RwLock<tidb_planner_property::stats_info::StatsInfo>>,
+            &std::sync::Arc<tidb_goruntime::sync::RwLock<tidb_planner_property::stats_info::StatsInfo>>,
         >,
         context: &RuleContext<'_>,
     ) -> Result<(), PlanError>;

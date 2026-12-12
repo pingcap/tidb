@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use super::*;
 use crate::bootstrap::{execute_internal, get_tidb_var, TxnUpgradeStore, UpgradeSession, UpgradeStore};

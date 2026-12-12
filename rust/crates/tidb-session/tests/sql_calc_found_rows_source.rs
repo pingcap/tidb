@@ -154,7 +154,7 @@ fn test_sql_calc_found_rows_non_prepared_cache() {
 #[test]
 fn test_sql_calc_found_rows_statement_snapshot() {
     let mut reader = TestKit::new();
-    let writer = std::sync::Arc::new(std::sync::Mutex::new(reader.new_tk()));
+    let writer = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(reader.new_tk()));
     reader.must_exec("use test");
     writer.lock().unwrap().must_exec("use test");
     reader.must_exec("create table found_rows (id int primary key)");

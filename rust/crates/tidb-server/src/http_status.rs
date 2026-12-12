@@ -1544,7 +1544,7 @@ mod tests {
 
     #[test]
     fn peer_host_batch_http_framing_and_shutdown_release_route_owners() {
-        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let captured = calls.clone();
         let settings = crate::http_settings::Settings::new(
             tidb_domain::global_sysvars::GlobalSysvars::default(),
@@ -2477,7 +2477,7 @@ mod schema_route_tests {
 
     /// A DDL history that records each scan's arguments.
     #[derive(Default)]
-    struct RecordingHistory(std::sync::Mutex<Vec<(i64, i32)>>);
+    struct RecordingHistory(tidb_goruntime::sync::Mutex<Vec<(i64, i32)>>);
 
     impl tidb_ddl::ddl_history::DdlJobHistoryStore for RecordingHistory {
         fn all_ddl_jobs(&self) -> Result<(Vec<tidb_model::Job>, Vec<tidb_model::Job>), String> {
@@ -2580,7 +2580,7 @@ mod schema_route_tests {
     /// `dumpPartitionStats` (true by default, `strconv.ParseBool`).
     #[test]
     fn the_stats_dump_route_reads_its_names_and_flag() {
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
         let dump: StatsDump = Arc::new(move |db: &str, table: &str, request: StatsDumpRequest| {
             record.lock().unwrap().push((db.to_owned(), table.to_owned(), format!("{request:?}")));
@@ -2781,9 +2781,9 @@ mod schema_route_tests {
     #[cfg(feature = "failpoints")]
     #[test]
     fn test_handler_resolves_locks_like_go() {
-        let resolved = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let nested = Arc::new(std::sync::Mutex::new(None));
-        let routes = Arc::new(std::sync::Mutex::new(StatusRoutes::default()));
+        let resolved = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
+        let nested = Arc::new(tidb_goruntime::sync::Mutex::new(None));
+        let routes = Arc::new(tidb_goruntime::sync::Mutex::new(StatusRoutes::default()));
         let (seen, inner, inner_routes) = (Arc::clone(&resolved), Arc::clone(&nested), Arc::downgrade(&routes));
         let resolver: GcResolveLocks = Arc::new(move |safe_point| {
             seen.lock().unwrap().push(safe_point);
@@ -2944,7 +2944,7 @@ mod schema_route_tests {
     /// a bad `type` or time is `WriteError`'s 400 with the error text.
     #[test]
     fn metrics_profile_route_draws_the_window_from_metrics_schema() {
-        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let queries = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let seen = Arc::clone(&queries);
         let session: crate::tikv_handler::MetricsProfileSession = Arc::new(move |body| {
             body(&|sql| {
@@ -3051,7 +3051,7 @@ mod schema_route_tests {
     /// Go `SchemaStorageHandler`'s three routes.
     #[test]
     fn the_schema_storage_routes_pass_their_names() {
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
         let storage: SchemaStorage = Arc::new(move |db: Option<&str>, table: Option<&str>| {
             record.lock().unwrap().push((db.map(str::to_owned), table.map(str::to_owned)));
@@ -3087,7 +3087,7 @@ mod schema_route_tests {
         archive.create_file("schema/schema_meta.txt", b"test.t1;test.t2;").unwrap();
         archive.close().unwrap();
         std::fs::write(base.join("replayer/capture_replayer_x_1.zip"), archive.into_inner()).unwrap();
-        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
         let dump: StatsDump = Arc::new(move |db: &str, table: &str, request: StatsDumpRequest| {
             record.lock().unwrap().push(format!("{db}.{table} {request:?}"));

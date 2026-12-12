@@ -23,7 +23,8 @@ pub mod node;
 
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 

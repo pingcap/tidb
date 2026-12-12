@@ -176,7 +176,7 @@ pub struct Binding {
     /// Digest of [`Self::original_sql`], and the store's own key.
     pub sql_digest: String,
     pub plan_digest: String,
-    pub usage: std::sync::Arc<std::sync::Mutex<BindingUsageTimes>>,
+    pub usage: std::sync::Arc<tidb_goruntime::sync::Mutex<BindingUsageTimes>>,
     pub create_time: String,
     pub update_time: String,
     /// Digest of the HINTED statement restored WITHOUT its schema, which is

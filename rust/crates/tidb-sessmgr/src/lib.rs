@@ -33,7 +33,8 @@
 use tidb_jemalloc as _;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
@@ -517,7 +518,7 @@ impl ProcessRegistry {
         manager.reload_tls(no_rollback_on_error)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, SharedProcessEntry>> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<u64, SharedProcessEntry>> {
         self.entries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

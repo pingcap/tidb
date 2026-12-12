@@ -318,7 +318,7 @@ fn test_add_index_ingest_cancel() {
     let _backend = inject_mock_backend_ctx();
     tk.must_exec("create table t (a int, b int);");
     tk.must_exec("insert into t (a, b) values (1, 1), (2, 2), (3, 3);");
-    let tk2 = std::sync::Mutex::new(tk.new_tk());
+    let tk2 = tidb_goruntime::sync::Mutex::new(tk.new_tk());
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = cancelled.clone();
     let hook = tidb_failpoint::enable_call_for_test(
@@ -379,7 +379,7 @@ fn test_add_index_get_chunk_cancel() {
             }
         },
     );
-    let tk2 = std::sync::Mutex::new(tk.new_tk());
+    let tk2 = tidb_goruntime::sync::Mutex::new(tk.new_tk());
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = cancelled.clone();
     let _chunk = tidb_failpoint::enable_call_for_test(
@@ -403,7 +403,7 @@ fn test_add_index_get_chunk_cancel() {
 fn test_add_index_cancel_on_none_state() {
     let _serial = serial();
     let mut tk = TestKit::new();
-    let tk_cancel = std::sync::Mutex::new(tk.new_tk());
+    let tk_cancel = tidb_goruntime::sync::Mutex::new(tk.new_tk());
     let _backend = inject_mock_backend_ctx();
     tk.must_exec("create table t (c1 int, c2 int, c3 int)");
     tk.must_exec("insert into t values(1, 1, 1);");
@@ -538,7 +538,7 @@ fn test_multi_schema_add_index_merge() {
     let _serial = serial();
     let mut tk = TestKit::new();
     let _backend = inject_mock_backend_ctx();
-    let tk2 = Arc::new(std::sync::Mutex::new(tk.new_tk()));
+    let tk2 = Arc::new(tidb_goruntime::sync::Mutex::new(tk.new_tk()));
     tk2.lock().unwrap().must_exec("use test");
     let _reset = ResetHook;
     for create_table_sql in [
@@ -549,7 +549,7 @@ fn test_multi_schema_add_index_merge() {
         tk.must_exec(create_table_sql);
         tk.must_exec("insert into t values (1, 1), (2, 2), (3, 3);");
         let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let tk2_err = Arc::new(std::sync::Mutex::new(None));
+        let tk2_err = Arc::new(tidb_goruntime::sync::Mutex::new(None));
         let (hook_first, hook_err, hook_tk2) = (first.clone(), tk2_err.clone(), tk2.clone());
         *tidb_ddl_ingest::mock::MOCK_EXEC_AFTER_WRITE_ROW.lock().unwrap() = Some(Box::new(move || {
             if !hook_first.swap(false, Ordering::SeqCst) {
@@ -620,10 +620,10 @@ fn test_index_change_with_modify_column() {
     let _backend = inject_mock_backend_ctx();
     tk.must_exec("create table t (b int, c varchar(100) collate utf8mb4_unicode_ci)");
     tk.must_exec("insert t values (1, 'aa'), (2, 'bb'), (3, 'cc');");
-    let tkddl = Arc::new(std::sync::Mutex::new(tk.new_tk()));
+    let tkddl = Arc::new(tidb_goruntime::sync::Mutex::new(tk.new_tk()));
     tkddl.lock().unwrap().must_exec("use test");
-    let check_err = Arc::new(std::sync::Mutex::new(None));
-    let handle = Arc::new(std::sync::Mutex::new(None));
+    let check_err = Arc::new(tidb_goruntime::sync::Mutex::new(None));
+    let handle = Arc::new(tidb_goruntime::sync::Mutex::new(None));
     let run_modify_column = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (hook_err, hook_handle, hook_tk) = (check_err.clone(), handle.clone(), tkddl.clone());
     let _hook = tidb_failpoint::enable_call_for_test(
@@ -671,7 +671,7 @@ fn test_add_global_index_in_ingest_with_update() {
     tk.must_exec("create table t (a int, b int) partition by hash(a) partitions 5");
     tk.must_exec("insert into t (a, b) values (1, 1), (2, 2), (3, 3)");
     let i = Arc::new(std::sync::atomic::AtomicI32::new(3));
-    let tk2 = std::sync::Mutex::new(tk.new_tk());
+    let tk2 = tidb_goruntime::sync::Mutex::new(tk.new_tk());
     let _hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced",
         move |arg| {
@@ -718,7 +718,7 @@ fn test_add_index_ingest_partition_checkpoint() {
     );
     let row_cnt = Arc::new(AtomicUsize::new(0));
     let counted = row_cnt.clone();
-    let tk2 = std::sync::Mutex::new(tk.new_tk());
+    let tk2 = tidb_goruntime::sync::Mutex::new(tk.new_tk());
     let _write = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/ingest/onMockWriterWriteRow",
         move |_| {
@@ -754,7 +754,7 @@ fn test_add_index_ingest_job_write_conflict() {
     tk.must_exec("set global tidb_enable_dist_task = off;");
     let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let seen = injected.clone();
-    let tk2 = std::sync::Mutex::new(tk.new_tk());
+    let tk2 = tidb_goruntime::sync::Mutex::new(tk.new_tk());
     let _hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/afterRunIngestReorgJob",
         move |arg| {
@@ -812,7 +812,7 @@ fn test_checkpoint_physical_id_validation() {
         partition_rows.rows().iter().map(|row| row[0].parse().unwrap()).collect();
     let observed = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let seen = observed.clone();
-    let tk2 = std::sync::Mutex::new(tk.new_tk());
+    let tk2 = tidb_goruntime::sync::Mutex::new(tk.new_tk());
     let _hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/ingest/onMockWriterWriteRow",
         move |_| {
@@ -858,7 +858,7 @@ fn test_add_global_index_in_ingest() {
     tk.must_exec("create table t (a int, b int) partition by hash(a) partitions 5");
     tk.must_exec("insert into t (a, b) values (1, 1), (2, 2), (3, 3)");
     let i = Arc::new(std::sync::atomic::AtomicI32::new(3));
-    let tk2 = std::sync::Mutex::new(tk.new_tk());
+    let tk2 = tidb_goruntime::sync::Mutex::new(tk.new_tk());
     let _hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/writeLocalExec",
         move |_| {
@@ -901,9 +901,9 @@ fn test_add_index_duplicate_message() {
     let _backend = inject_mock_backend_ctx();
     tk.must_exec("create table t(id int primary key, b int, k int);");
     tk.must_exec("insert into t values (1, 1, 1);");
-    let tk1 = std::sync::Mutex::new(tk.new_tk());
+    let tk1 = tidb_goruntime::sync::Mutex::new(tk.new_tk());
     tk1.lock().unwrap().must_exec("use test");
-    let err_dml = Arc::new(std::sync::Mutex::new(None));
+    let err_dml = Arc::new(tidb_goruntime::sync::Mutex::new(None));
     let recorded = err_dml.clone();
     let once = std::sync::Once::new();
     let _hook = tidb_failpoint::enable_call_for_test(
@@ -971,9 +971,9 @@ fn test_add_index_with_empty_partitions() {
     assert_eq!(partition_rows.rows().len(), 4);
     let all_part_ids: std::collections::HashSet<i64> =
         partition_rows.rows().iter().map(|row| row[0].parse().unwrap()).collect();
-    let observed_ids = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+    let observed_ids = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::<i64>::new()));
     let observed = observed_ids.clone();
-    let tk2 = std::sync::Mutex::new(tk.new_tk());
+    let tk2 = tidb_goruntime::sync::Mutex::new(tk.new_tk());
     let _hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/afterUpdatePartitionReorgInfo",
         move |arg| {
@@ -1022,8 +1022,8 @@ fn test_add_index_set_internal_sessions() {
     tk.must_exec("set @@tidb_ddl_reorg_worker_cnt = 1;");
     tk.must_exec("create table t (a int);");
     tk.must_exec("insert into t values (1);");
-    let expect_internal_ts = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
-    let actual_internal_ts = Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+    let expect_internal_ts = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::<u64>::new()));
+    let actual_internal_ts = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::<u64>::new()));
     let expected = expect_internal_ts.clone();
     let _start = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/ddl/wrapInBeginRollbackStartTS",

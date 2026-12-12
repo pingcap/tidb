@@ -18,7 +18,8 @@
 //! metadata retains its typed string/base64/uint64 source contract.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use tidb_goruntime::sync::Mutex;
 
 use serde_json::value::RawValue;
 use tidb_goruntime::GoString;
@@ -692,7 +693,7 @@ impl std::fmt::Debug for JobMutex {
 }
 
 impl JobMutex {
-    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, ()> {
         self.0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

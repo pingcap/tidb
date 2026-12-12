@@ -37,11 +37,11 @@
             .expect("ordinary planning");
     }
 
-    static STATS_LOAD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static STATS_LOAD_TEST_LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
     #[derive(Default)]
     struct RecordingLoader {
-        requests: std::sync::Mutex<Vec<tidb_model::StatsLoadItem>>,
+        requests: tidb_goruntime::sync::Mutex<Vec<tidb_model::StatsLoadItem>>,
         delay: std::time::Duration,
         failure: Option<String>,
     }

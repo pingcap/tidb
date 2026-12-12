@@ -2,10 +2,8 @@
 //! Go `pkg/ingestor/ingestctrl/checksum.go`: service GC safepoint ownership.
 use crate::{Error, Result};
 use std::collections::BTreeMap;
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tidb_gocontext::Context;

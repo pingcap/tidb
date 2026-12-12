@@ -19,7 +19,7 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicI64};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::go_runtime::GoSharedSlice;
 use tidb_model::{GoField, GoShared};
 use tidb_domain_affinity::{

@@ -18,7 +18,7 @@
 //! test therefore follows its real source path independently; this target must
 //! never grow a synthetic FieldType/Datum/conversion/format pipeline.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::{parse_hex_str, ConversionContext, ConversionLocation, Datum, DatumKind, FieldType, FieldTypeCode, STRICT_FLAGS};
 use tidb_parser_format::output_format;

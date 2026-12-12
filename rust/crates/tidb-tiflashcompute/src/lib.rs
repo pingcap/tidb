@@ -23,7 +23,8 @@ use tidb_jemalloc as _;
 pub mod tiflashcompute_errors;
 
 use reqwest::blocking::Client;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::RwLock;
 use tidb_config::tiflash::{get_auto_scaler_type, AutoScalerType};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

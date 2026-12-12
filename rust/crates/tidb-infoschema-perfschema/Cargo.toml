@@ -11,6 +11,7 @@ description = "TiDB pkg/infoschema/perfschema: the performance_schema tables (Ru
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-ddl-build = { path = "../tidb-ddl-build" }
 tidb-driver-error = { path = "../tidb-driver-error" }

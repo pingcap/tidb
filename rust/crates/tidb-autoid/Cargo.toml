@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Go pkg/meta/autoid for the TiDB Rust rewrite: the auto id allocator below pkg/table."
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-dbterror = { path = "../tidb-dbterror" }

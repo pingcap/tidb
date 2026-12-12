@@ -22,7 +22,7 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tidb_mysql::errors::SqlError;
@@ -1410,11 +1410,11 @@ mod tests {
     #[derive(Default)]
     struct RecordingAnalyzeJobs {
         next_id: std::sync::atomic::AtomicU64,
-        events: std::sync::Mutex<Vec<String>>,
+        events: tidb_goruntime::sync::Mutex<Vec<String>>,
     }
 
     struct RecordingApproximateCount {
-        call: std::sync::Mutex<Option<(String, i64, String, String, String)>>,
+        call: tidb_goruntime::sync::Mutex<Option<(String, i64, String, String, String)>>,
     }
 
     impl ApproximateTableCountProvider for RecordingApproximateCount {
@@ -1440,7 +1440,7 @@ mod tests {
     #[test]
     fn automatic_sample_rate_uses_pdhelper_identity_and_stale_count() {
         let provider = RecordingApproximateCount {
-            call: std::sync::Mutex::new(None),
+            call: tidb_goruntime::sync::Mutex::new(None),
         };
         assert_eq!(
             automatic_sample_rate(Some(10_000), &provider, "oltp", 42, "test", "orders", "p0",).0,

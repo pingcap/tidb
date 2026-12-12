@@ -432,7 +432,7 @@ struct NativeCopShared<S: ?Sized> {
     keep_order: bool,
     /// Go `ClientHelper`'s resolved and committed locks for this snapshot,
     /// shared by its tasks.
-    snapshot_locks: Arc<std::sync::Mutex<SnapshotLockSet>>,
+    snapshot_locks: Arc<tidb_goruntime::sync::Mutex<SnapshotLockSet>>,
     /// Go `copIterator.buildTaskElapsed`.
     build_task_elapsed: Duration,
 }
@@ -1574,7 +1574,7 @@ fn opt_row_hint(request_source_internal: bool) -> bool {
 mod lock_hint_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     use tidb_proto::{CoprocessorRequest, CoprocessorResponse, KvrpcLockInfo, StoreBatchTaskResponse};
     use tidb_kv::lock::LockRecoveryResult;
     use tidb_kv::{KeyRange, KvRequestMetadata, PartitionedKeyRanges, RequestType, StoreType};
@@ -1769,7 +1769,7 @@ mod lock_hint_tests {
             timeout: Duration::from_secs(60),
             metadata: runtime.request_metadata_arc(),
             keep_order,
-            snapshot_locks: Arc::new(std::sync::Mutex::new(locks)),
+            snapshot_locks: Arc::new(tidb_goruntime::sync::Mutex::new(locks)),
             build_task_elapsed: Duration::ZERO,
         });
         NativeCopResponse {
@@ -1877,7 +1877,7 @@ mod lock_hint_tests {
 #[cfg(test)]
 mod pre_charge_hint_tests {
     use super::*;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     use tidb_proto::{
         CoprocessorExecDetailsV2, CoprocessorKeyRange, CoprocessorRequest, CoprocessorResponse,
         CoprocessorScanDetailV2, KvrpcLockInfo,

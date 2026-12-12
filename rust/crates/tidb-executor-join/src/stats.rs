@@ -17,7 +17,8 @@
 //! (`build_hash_table:{...}, probe:{...}`).
 
 use std::any::Any;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tidb_execdetails::{format_duration, RuntimeStats, TP_HASH_JOIN_RUNTIME_STATS_V2};

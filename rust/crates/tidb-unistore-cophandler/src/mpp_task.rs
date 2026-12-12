@@ -19,7 +19,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::AtomicI32;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};

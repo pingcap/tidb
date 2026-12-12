@@ -20,7 +20,8 @@
 //! classic cluster's PD stores them.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_gocontext::Context;

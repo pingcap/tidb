@@ -19,7 +19,8 @@
 //! applies the group in one pass, so requests never contend for the writer.
 
 use std::sync::mpsc;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::RwLock;
 
 use tidb_proto::KvrpcOp;
 use tidb_unistore_lockstore::{Hint, MemStore};

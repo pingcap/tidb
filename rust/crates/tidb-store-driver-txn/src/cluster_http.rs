@@ -19,7 +19,8 @@
 //! [`block_on_pd_http`].
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `util.InternalHTTPClient()`: built once (`internalClientInit`) and
 /// shared. Go builds it from the global config's cluster security; a process

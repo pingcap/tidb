@@ -18,7 +18,8 @@
 
 use tidb_domain_serverinfo::serverinfo_syncer::{EtcdOps, Syncer};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 use tidb_globalconn::{MAX_SERVER_ID32, MAX_SERVER_ID64};
 

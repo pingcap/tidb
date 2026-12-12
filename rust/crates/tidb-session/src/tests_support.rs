@@ -89,7 +89,7 @@ pub(crate) fn store_requests<R>(
     body: impl FnOnce(&mut Session) -> R,
 ) -> (R, StoreRequests) {
     use tikv_client::proto::{coprocessor, kvrpcpb};
-    let counted = std::sync::Arc::new(std::sync::Mutex::new(StoreRequests::default()));
+    let counted = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(StoreRequests::default()));
     let recorder = std::sync::Arc::clone(&counted);
     let catalog = tidb_telemetry::Session::info_schema(&*session);
     session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
@@ -500,8 +500,8 @@ mod tests {
 /// switch, and a load or replacement of a whole GLOBAL table (which
 /// republishes every switch from it), must not interleave with a test that
 /// reads the switch back.
-pub(crate) fn process_switch_tests() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) fn process_switch_tests() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
+    static LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
     LOCK.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

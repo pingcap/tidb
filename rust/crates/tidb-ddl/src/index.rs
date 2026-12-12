@@ -4,7 +4,7 @@ use tidb_model::GoShared;
 
 /// Go `MockDMLExecution`: the hook the `mockDMLExecution` failpoint calls
 /// after a backfill or global-index cleanup batch, test-only.
-pub static MOCK_DML_EXECUTION: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+pub static MOCK_DML_EXECUTION: tidb_goruntime::sync::Mutex<Option<Box<dyn Fn() + Send>>> = tidb_goruntime::sync::Mutex::new(None);
 
 /// An adapter over `inject`: Go `failpoint.Inject("mockDMLExecution", ...)`: `MockDMLExecution` runs
 /// when the failpoint answers true.
@@ -20,7 +20,7 @@ pub(crate) fn inject_mock_dml_execution() {
 
 /// Go `MockDMLExecutionMerging`: the hook the `mockDMLExecutionMerging`
 /// failpoint calls after a temp-index merge batch, test-only.
-pub static MOCK_DML_EXECUTION_MERGING: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> = std::sync::Mutex::new(None);
+pub static MOCK_DML_EXECUTION_MERGING: tidb_goruntime::sync::Mutex<Option<Box<dyn Fn() + Send>>> = tidb_goruntime::sync::Mutex::new(None);
 
 /// Go `failpoint.Inject("mockDMLExecutionMerging", ...)`:
 /// `MockDMLExecutionMerging` runs when the failpoint answers true.
@@ -391,7 +391,7 @@ mod tests {
     /// each call must be the next expectation (`GetJobByID` answers a job
     /// whose reorg meta is `jobs[i]`).
     struct Script {
-        calls: std::sync::Mutex<std::collections::VecDeque<Call>>,
+        calls: tidb_goruntime::sync::Mutex<std::collections::VecDeque<Call>>,
         jobs: Vec<(i64, i64, i64)>,
     }
     impl Script {
@@ -471,7 +471,7 @@ mod tests {
             ]
         };
         let run = |calls: Vec<Call>, close_done: bool| {
-            let script = Script { calls: std::sync::Mutex::new(calls.into()), jobs: jobs.clone() };
+            let script = Script { calls: tidb_goruntime::sync::Mutex::new(calls.into()), jobs: jobs.clone() };
             let (done_tx, done) = crossbeam_channel::bounded::<()>(0);
             if close_done {
                 drop(done_tx);

@@ -4,7 +4,8 @@
 //! want it to init session once, to avoid DDL owner change after upgrade").
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_ddl_util::DDL_OWNER_KEY;
 use tidb_pd_client::EtcdClient;
@@ -38,7 +39,7 @@ impl OwnerManager {
     }
 }
 
-fn managers() -> std::sync::MutexGuard<'static, HashMap<String, Arc<OwnerManager>>> {
+fn managers() -> tidb_goruntime::sync::MutexGuard<'static, HashMap<String, Arc<OwnerManager>>> {
     GLOBAL_OWNER_MANAGERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

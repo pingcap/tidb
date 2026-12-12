@@ -59,7 +59,8 @@ pub mod auto_id_client;
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Go `SystemSchemaIDFlag`: the highest id bit marks a memory (system)
@@ -628,7 +629,7 @@ pub struct AllocatorRuntimeStats {
     /// Go `*txnsnapshot.SnapshotRuntimeStats`.
     snapshot: Arc<tikv_client::SnapshotRuntimeStats>,
     /// Go `*execdetails.RuntimeStatsWithCommit`, created by the first commit.
-    commit: std::sync::Mutex<Option<tidb_execdetails::runtime_stats::RuntimeStatsWithCommit>>,
+    commit: tidb_goruntime::sync::Mutex<Option<tidb_execdetails::runtime_stats::RuntimeStatsWithCommit>>,
     alloc_count: std::sync::atomic::AtomicUsize,
     rebase_count: std::sync::atomic::AtomicUsize,
 }
@@ -655,7 +656,7 @@ impl AllocatorRuntimeStats {
     pub fn clone_stats(&self) -> Self {
         Self {
             snapshot: Arc::new((*self.snapshot).clone()),
-            commit: std::sync::Mutex::new(
+            commit: tidb_goruntime::sync::Mutex::new(
                 self.commit
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -764,7 +765,7 @@ struct InMemoryAutoId {
 }
 
 impl InMemoryAutoId {
-    fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, u64> {
         self.base.lock().expect("in-memory auto id poisoned")
     }
 

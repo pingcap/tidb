@@ -387,7 +387,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
         let steps = build_mv_refresh_observe_steps(s.mode);
         let mut refresh_stmt = s.clone();
         refresh_stmt.observe_type = tidb_ast::RefreshMaterializedViewObserveType::None;
-        let collector = std::sync::Arc::new(std::sync::Mutex::new(MvRefreshObserveCollector::default()));
+        let collector = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(MvRefreshObserveCollector::default()));
         self.set_mv_refresh_observer(Some(std::sync::Arc::clone(&collector)));
         let refreshed = self.refresh_materialized_view(&refresh_stmt, sql);
         self.set_mv_refresh_observer(None);

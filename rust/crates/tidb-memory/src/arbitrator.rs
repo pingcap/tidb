@@ -37,7 +37,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use crossbeam_channel::{bounded, never, Receiver, Select, Sender};
@@ -1308,7 +1309,7 @@ pub struct MemArbitrator {
 
 #[cfg(test)]
 pub(crate) mod test_time {
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     use std::time::SystemTime;
     pub(crate) static MOCK_NOW: Mutex<Option<fn() -> SystemTime>> = Mutex::new(None);
     pub(crate) static MOCK_NOW_DYN: Mutex<Option<Box<dyn Fn() -> SystemTime + Send>>> =

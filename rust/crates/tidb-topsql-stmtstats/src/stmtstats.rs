@@ -17,7 +17,8 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use super::aggregator::global_aggregator;
 use super::rustats::{normalize_ru_version, ExecutionContext, RuIncrementMap, RuKey};

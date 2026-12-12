@@ -31,7 +31,8 @@
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
 
 use crate::client_socket::ClientSocket;
@@ -80,7 +81,7 @@ impl Deadline {
 }
 
 impl ReadConnState {
-    fn lock_deadline(&self) -> std::sync::MutexGuard<'_, Deadline> {
+    fn lock_deadline(&self) -> tidb_goruntime::sync::MutexGuard<'_, Deadline> {
         self.deadline.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

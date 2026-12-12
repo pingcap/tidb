@@ -16,7 +16,8 @@
 //! of the layers built on it.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_kv::Key;
 
@@ -48,7 +49,7 @@ impl SharedMockSnapshot {
         Self(Mutex::new(snapshot))
     }
 
-    pub fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, MockSnapshot>> {
+    pub fn lock(&self) -> std::sync::LockResult<tidb_goruntime::sync::MutexGuard<'_, MockSnapshot>> {
         self.0.lock()
     }
 }

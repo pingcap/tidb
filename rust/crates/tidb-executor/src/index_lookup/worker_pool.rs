@@ -16,7 +16,8 @@
 //! lookups share the same FIFO and concurrency limit.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex};
 
 type Job = Box<dyn FnOnce() + Send>;
 

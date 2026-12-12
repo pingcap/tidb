@@ -3820,7 +3820,7 @@ fn a_login_loads_its_user_and_counts_against_max_user_connections_like_go() {
 /// Go `pkg/extension/event_listener_test.go:TestExtensionStmtEvents`, through TCP.
 #[test]
 fn test_extension_stmt_events() {
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     use tidb_extension::{ConnEventTp, StmtEventTp};
     #[derive(Clone, Debug)]
     struct Record {
@@ -4502,7 +4502,7 @@ fn test_extension_conn_event() {
     }
     let _reset = Reset;
     tidb_extension::reset();
-    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let events = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let captured = events.clone();
     tidb_extension::register(
         "test",

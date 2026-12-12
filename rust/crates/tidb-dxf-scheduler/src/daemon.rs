@@ -16,7 +16,8 @@
 //! ownership term.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 
 use tidb_gocontext::Context;

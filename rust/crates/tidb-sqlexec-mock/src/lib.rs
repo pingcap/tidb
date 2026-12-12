@@ -19,7 +19,7 @@
 use tidb_jemalloc as _;
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_ast::Stmt;
 use tidb_datatype::Datum;

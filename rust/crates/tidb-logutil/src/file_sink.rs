@@ -22,7 +22,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// A log sink: either a rotating file or a raw stream (stdout/stderr).
 pub enum Sink {

@@ -8,6 +8,7 @@ publish = false
 name = "operator"
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
 tidb-resourcemanager-poolmanager = { path = "../tidb-resourcemanager-poolmanager" }
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }

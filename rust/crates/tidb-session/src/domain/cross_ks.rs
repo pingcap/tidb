@@ -2,7 +2,8 @@
 //! Go `pkg/domain/crossks`: the target runtime over its own native store.
 
 use super::cluster_session_node::{new_cross_ks_session_pool, CrossKsSessionResources};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_domain_core::cluster_transactions::{ClusterTransactions, RealClusterTransactions};
 use tidb_domain_serverinfo::serverinfo_syncer::{

@@ -17,7 +17,8 @@
 //! shares. A reader at another timestamp reads its own snapshot (Go
 //! `getSnapshotByTS` -> `GetSnapshotWithTS`), never moves a shared one.
 
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use tikv_client::PdClient;
 

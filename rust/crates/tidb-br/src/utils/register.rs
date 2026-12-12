@@ -296,7 +296,7 @@ fn sleep_retry_interval() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
 
     #[derive(Default)]
     struct Etcd {

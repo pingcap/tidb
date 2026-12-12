@@ -2,7 +2,8 @@
 //! use, with their readers, writers and the compressing part buffer.
 
 use std::io::{self, Read, Write};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::Mutex;
 
 use crate::error::{Error, Result};
 

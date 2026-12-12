@@ -19,7 +19,8 @@
 use super::*;
 use tidb_autoid::sequence::calc_sequence_batch_size;
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 

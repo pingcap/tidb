@@ -49,7 +49,8 @@ pub type Matrix = Vec<SampleStream>;
 pub mod mock {
     use super::{Datum, Matrix};
     use std::collections::HashMap;
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::PoisonError;
+    use tidb_goruntime::sync::Mutex;
 
     static METRICS_TABLE_DATA: Mutex<Option<HashMap<String, Vec<Vec<Datum>>>>> = Mutex::new(None);
     static METRICS_PROM_DATA: Mutex<Option<Matrix>> = Mutex::new(None);

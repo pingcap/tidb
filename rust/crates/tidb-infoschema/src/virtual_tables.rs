@@ -17,7 +17,8 @@
 //! package registers once (`RegisterVirtualTable`), which every infoschema
 //! then serves beside the stored ones (`initVirtualTables`).
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_hack::GoToLower;
 use tidb_model::db::DBInfo;

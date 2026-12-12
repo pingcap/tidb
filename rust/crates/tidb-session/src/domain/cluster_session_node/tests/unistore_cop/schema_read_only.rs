@@ -180,8 +180,8 @@ fn test_schema_read_only_rollback_retries() {
         });
         let (entry_tx, entry_rx) = std::sync::mpsc::channel::<i64>();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
-        let resume_rx = std::sync::Mutex::new(resume_rx);
-        let entry_tx = std::sync::Mutex::new(entry_tx);
+        let resume_rx = tidb_goruntime::sync::Mutex::new(resume_rx);
+        let entry_tx = tidb_goruntime::sync::Mutex::new(entry_tx);
         let _transit = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", move |arg| {
             let job_w = arg.downcast_mut::<tidb_model::JobW>().unwrap();
             let job = job_w.job.as_ref().unwrap().read();

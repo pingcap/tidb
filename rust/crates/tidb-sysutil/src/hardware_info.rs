@@ -14,7 +14,7 @@
 
 //! Go `hardware_info.go`.
 
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_proto::diagnosticspb as pb;
 

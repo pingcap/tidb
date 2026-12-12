@@ -1114,7 +1114,7 @@ impl<C: PropSessionContext + ?Sized + 'static> ExproptSessionContext for Session
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
 
     use tidb_datatype::STRICT_FLAGS;
     use tidb_errctx::{ErrGroup, Level};

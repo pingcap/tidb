@@ -31,7 +31,8 @@ use tidb_ddl_build::partition_reorg::KvTablePartitionReorg;
 use tidb_ddl_build::table_backfill::KvTableBackfill;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use tidb_store_driver_txn::transaction::StoreClient;
@@ -5236,7 +5237,7 @@ mod reorg_context_tests {
 #[cfg(test)]
 mod classic_compatibility_tests {
     use super::*;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     use tidb_meta::transaction::MemoryTransaction;
 
     /// Go `mockstore.NewMockStore` as the detector uses it: one meta

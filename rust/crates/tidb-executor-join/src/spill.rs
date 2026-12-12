@@ -17,7 +17,8 @@
 //! The build coordinator owns mutation; workers get disjoint lanes. Probe
 //! workers route deferred rows here; the executor owns recursive restore rounds.
 
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex};
 
 use tidb_chunk::{chunk::Chunk, chunk_in_disk::DataInDiskByChunks};
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};

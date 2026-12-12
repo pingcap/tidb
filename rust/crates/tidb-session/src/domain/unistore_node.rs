@@ -169,7 +169,7 @@ mod transaction_buffer_tests {
     fn bound_session_commit_checks_tables_from_appended_mutations() {
         use tidb_kv::transaction::{SchemaLeaseChecker, SchemaLeaseError};
         #[derive(Default)]
-        struct CheckedTables(std::sync::Mutex<Vec<Vec<i64>>>);
+        struct CheckedTables(tidb_goruntime::sync::Mutex<Vec<Vec<i64>>>);
         impl SchemaLeaseChecker for CheckedTables {
             fn check_by_schema_ver(&self, _: u64, tables: &[i64]) -> Result<(), SchemaLeaseError> {
                 self.0.lock().unwrap().push(tables.to_vec());

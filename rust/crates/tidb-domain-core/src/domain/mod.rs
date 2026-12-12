@@ -33,7 +33,8 @@ pub mod dist_task;
 pub mod stats_maintenance;
 
 use std::collections::HashSet;
-use std::sync::{Arc, Condvar, Mutex, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool as _;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -658,7 +659,7 @@ pub struct Domain {
     schema_builder_domain: Arc<std::sync::OnceLock<Weak<Domain>>>,
     /// The `SHOW STATUS` providers this domain registered as it started its
     /// DDL and binding handle, unregistered when it closes.
-    statistics: std::sync::Mutex<Vec<Arc<dyn tidb_variable::statusvar::Statistics>>>,
+    statistics: tidb_goruntime::sync::Mutex<Vec<Arc<dyn tidb_variable::statusvar::Statistics>>>,
     /// The write/read capability every connection's statements open their
     /// snapshots and publish their commits through.
     pub transactions: Arc<dyn ClusterTransactions>,
@@ -1111,7 +1112,7 @@ impl Domain {
             sys_session_opener,
             transactions,
             bindings: BindingHandleSlot::default(),
-            statistics: std::sync::Mutex::default(),
+            statistics: tidb_goruntime::sync::Mutex::default(),
             global_config_syncer: None,
             binding_session_factory: Weak::new(),
             schema_builder_domain,

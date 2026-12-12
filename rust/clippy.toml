@@ -1,0 +1,9 @@
+# Go's locks are goroutine-aware: a goroutine waiting for one suspends, so a
+# holder suspended on the same worker runs and releases it. std's block the
+# worker thread (tidb-goruntime/src/sync.rs). The crates tidb-goruntime
+# itself depends on, and its scheduler, keep std's.
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "use tidb_goruntime::sync::Mutex (goroutine-aware)" },
+    { path = "std::sync::RwLock", reason = "use tidb_goruntime::sync::RwLock (goroutine-aware)" },
+    { path = "std::sync::Condvar", reason = "use tidb_goruntime::sync::Condvar (goroutine-aware)" },
+]

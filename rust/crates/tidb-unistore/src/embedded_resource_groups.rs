@@ -20,7 +20,7 @@
 //! client (`initResourceGroupsController`), which is what prices every
 //! request and response into the statement's `RUDetails`.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use async_trait::async_trait;
 use prost::Message;

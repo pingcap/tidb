@@ -16,7 +16,7 @@
 //! catalog at a timestamp, as `tidb_meta`'s `Mutator` over a read-only
 //! snapshot.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_meta::MetaError;
 use tidb_structure::transaction::{RawRangeVisitor, RawTransaction};

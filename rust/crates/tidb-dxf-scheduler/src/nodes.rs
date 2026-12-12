@@ -15,7 +15,8 @@
 //! Go `nodes.go`.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, RwLock};
 
 use tidb_dxf::ManagedNode;
 use tidb_log::{Field, Value};

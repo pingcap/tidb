@@ -90,19 +90,19 @@ impl tidb_metaservice::etcd::PdClient for MetaServicePd<'_> {
 }
 
 /// Go `store/driver.mc`: one storage authority per cluster and keyspace.
-static STORE_CACHE: std::sync::LazyLock<std::sync::Mutex<std::collections::BTreeMap<String, TikvStore>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+static STORE_CACHE: std::sync::LazyLock<tidb_goruntime::sync::Mutex<std::collections::BTreeMap<String, TikvStore>>> =
+    std::sync::LazyLock::new(|| tidb_goruntime::sync::Mutex::new(std::collections::BTreeMap::new()));
 
 /// Go `storeCache.keyspaceLocks` (f40c81944cc): each keyspace name's
 /// lifecycle lock and its holders and waiters.
-static KEYSPACE_LOCKS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (Arc<KeyspaceLock>, usize)>>> =
+static KEYSPACE_LOCKS: std::sync::LazyLock<tidb_goruntime::sync::Mutex<std::collections::HashMap<String, (Arc<KeyspaceLock>, usize)>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Go `keyspaceLock`.
 #[derive(Default)]
 struct KeyspaceLock {
-    held: std::sync::Mutex<bool>,
-    released: std::sync::Condvar,
+    held: tidb_goruntime::sync::Mutex<bool>,
+    released: tidb_goruntime::sync::Condvar,
 }
 
 /// A held [`lock_keyspace`]; dropping it unlocks.

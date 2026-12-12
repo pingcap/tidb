@@ -422,4 +422,4 @@ mod tests {
 }
 
 #[doc(hidden)]
-pub static SEM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub static SEM_TEST_LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());

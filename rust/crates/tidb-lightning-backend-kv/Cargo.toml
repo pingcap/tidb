@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Go pkg/lightning/backend/kv: Lightning's row-to-KV encoder over the table layer, as IMPORT INTO's physical import uses it (Rust rewrite)."
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-chunk = { path = "../tidb-chunk" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }

@@ -11,6 +11,7 @@ description = "TiDB pkg/table/temptable: the session's temporary-table DDL (Rust
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-driver-error = { path = "../tidb-driver-error" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-infoschema = { path = "../tidb-infoschema" }

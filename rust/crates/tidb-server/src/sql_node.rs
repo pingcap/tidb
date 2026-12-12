@@ -19,7 +19,8 @@ use tidb_worker_stack::SQL_WORKER_STACK_BYTES;
 use std::fmt;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
+use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -42,7 +43,7 @@ const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// same wake for a listener the loop keeps owning.
 #[derive(Clone, Debug, Default)]
 struct AcceptWaker {
-    address: Arc<std::sync::Mutex<Option<SocketAddr>>>,
+    address: Arc<tidb_goruntime::sync::Mutex<Option<SocketAddr>>>,
 }
 
 impl AcceptWaker {
@@ -477,7 +478,7 @@ impl Drop for ActiveSocketRegistration {
 }
 
 impl ActiveSockets {
-    fn lock_streams(&self) -> (std::sync::MutexGuard<'_, Vec<ActiveSocket>>, bool) {
+    fn lock_streams(&self) -> (tidb_goruntime::sync::MutexGuard<'_, Vec<ActiveSocket>>, bool) {
         match self.streams.lock() {
             Ok(streams) => (streams, false),
             Err(poisoned) => {

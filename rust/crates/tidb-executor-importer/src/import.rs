@@ -1052,8 +1052,8 @@ fn get_harmonic_mean(rs: &[f64]) -> f64 {
 /// sampled, their harmonic mean stands for the rest.
 #[derive(Default)]
 struct CompressionEstimator {
-    records: std::sync::Mutex<std::collections::BTreeMap<tidb_lightning_mydump::Compression, Vec<f64>>>,
-    ratio: std::sync::RwLock<std::collections::BTreeMap<tidb_lightning_mydump::Compression, f64>>,
+    records: tidb_goruntime::sync::Mutex<std::collections::BTreeMap<tidb_lightning_mydump::Compression, Vec<f64>>>,
+    ratio: tidb_goruntime::sync::RwLock<std::collections::BTreeMap<tidb_lightning_mydump::Compression, f64>>,
 }
 
 impl CompressionEstimator {

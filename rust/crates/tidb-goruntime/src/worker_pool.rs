@@ -8,7 +8,8 @@ use std::collections::{HashMap, VecDeque};
 
 type LaneTask = Box<dyn FnOnce() + Send + 'static>;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use crate::sync::{Condvar, Mutex};
 
 struct LaneActivity {
     state: Mutex<LaneActivityState>,

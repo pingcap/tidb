@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 /// Number of map shards in the source implementation.
 pub const SHARD_COUNT: usize = 320;

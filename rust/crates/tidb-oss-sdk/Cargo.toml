@@ -11,6 +11,7 @@ description = "Go Aliyun OSS SDK credential and V4 signing boundary."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 reqsign-aliyun-oss = "=3.2.0"
 reqsign-core = "=3.3.2"
 reqsign-file-read-tokio = "=3.0.7"

@@ -17,7 +17,8 @@
 //! in-memory mock; and `info.go`'s `PutRuleBundlesWithDefaultRetry`.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_placement::pd::PeerRoleType;

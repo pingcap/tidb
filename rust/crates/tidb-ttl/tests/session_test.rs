@@ -44,7 +44,8 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::{CoreTime, Datum, Time, TimeType};
 use tidb_sqlkiller::{KillSignal, SqlKiller};

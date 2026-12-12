@@ -8,6 +8,7 @@ repository.workspace = true
 description = "TiDB optimizer-hint interpretation and AST hint binding."
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-dbterror = { path = "../tidb-dbterror" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-plannererrors = { path = "../tidb-plannererrors" }

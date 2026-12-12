@@ -357,7 +357,7 @@ impl<V: SchemaValidator + ?Sized, S: RetrySleeper> SchemaChecker<'_, V, S> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::sync::{Mutex, MutexGuard};
+    use tidb_goruntime::sync::{Mutex, MutexGuard};
 
     use super::*;
 

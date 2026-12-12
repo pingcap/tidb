@@ -22,7 +22,7 @@ use tidb_jemalloc as _;
 
 use std::any::Any;
 use std::hint::black_box;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
 use tidb_zeropool::Pool;
 

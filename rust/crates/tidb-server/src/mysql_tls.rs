@@ -35,7 +35,8 @@
 use std::fs;
 use std::io::{self, BufReader, IoSlice, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -357,14 +358,14 @@ impl rustls::server::ResolvesServerCert for PemResolver {
 /// One process configuration, shared by SQL reload and each new connection.
 pub(crate) struct MysqlTlsManager {
     config: crate::NodeConfig,
-    current: std::sync::RwLock<Option<MysqlServerTls>>,
+    current: tidb_goruntime::sync::RwLock<Option<MysqlServerTls>>,
 }
 
 impl MysqlTlsManager {
     pub(crate) fn new(config: &crate::NodeConfig) -> Result<Arc<Self>, MysqlTlsError> {
         Ok(Arc::new(Self {
             config: config.clone(),
-            current: std::sync::RwLock::new(resolve_server_tls(config)?),
+            current: tidb_goruntime::sync::RwLock::new(resolve_server_tls(config)?),
         }))
     }
 

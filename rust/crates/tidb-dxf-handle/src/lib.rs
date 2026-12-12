@@ -26,7 +26,8 @@ mod status;
 
 pub use status::*;
 
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 
 use tidb_dxf::{ExtraParams, Task, TaskBase, TaskType, TASK_STATE_FAILED, TASK_STATE_PAUSED, TASK_STATE_REVERTED, TASK_STATE_SUCCEED};

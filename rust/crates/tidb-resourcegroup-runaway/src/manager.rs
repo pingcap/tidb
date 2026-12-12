@@ -16,7 +16,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Utc};
@@ -71,7 +72,7 @@ struct RecordChannels {
 }
 
 impl RecordChannels {
-    fn lock(&self) -> std::sync::MutexGuard<'_, RecordQueues> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, RecordQueues> {
         self.queues.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

@@ -28,7 +28,8 @@
 //! [`DEFAULT_AUTO_ID_STEP`]: tidb_autoid::DEFAULT_AUTO_ID_STEP
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_store_driver_txn::transaction::StoreClient;
 

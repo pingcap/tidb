@@ -38,7 +38,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use tidb_kvcache::SimpleLruCache;
 use tidb_memory::{KillStop, Tracker, LABEL_FOR_APPLY_CACHE};
 

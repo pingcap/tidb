@@ -23,7 +23,7 @@
 //! `sessiontxn.TxnManager`), which the transaction statements reach through
 //! [`TxnManagerOps`] as Go's executors reach `sessiontxn.GetTxnManager(sctx)`.
 
-use std::sync::MutexGuard;
+use tidb_goruntime::sync::MutexGuard;
 
 use tidb_ast::{SessionStmt, Stmt};
 use tidb_datatype::Datum;

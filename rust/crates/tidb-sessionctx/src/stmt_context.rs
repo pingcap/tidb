@@ -19,7 +19,8 @@ use tidb_kv::keys_read::KeysReadBudget;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::Datum;
 use tidb_context::WarningLevel;
@@ -1850,7 +1851,7 @@ pub type LockedTables = Arc<BTreeMap<i64, tidb_model::TableLockTpInfo>>;
 pub struct SessionTableLocks(Arc<Mutex<BTreeMap<i64, tidb_model::TableLockTpInfo>>>);
 
 impl SessionTableLocks {
-    fn locks(&self) -> std::sync::MutexGuard<'_, BTreeMap<i64, tidb_model::TableLockTpInfo>> {
+    fn locks(&self) -> tidb_goruntime::sync::MutexGuard<'_, BTreeMap<i64, tidb_model::TableLockTpInfo>> {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -2635,20 +2636,20 @@ pub struct StmtContextData {
     /// (INTERVAL, FIRST / LAST PARTITION): the clause's source text and its
     /// replacement. Shared by every copy of this statement's context, so a
     /// production DDL plan reads what its shared helpers recorded.
-    ddl_query_rewrite: Arc<std::sync::Mutex<Option<(String, String)>>>,
+    ddl_query_rewrite: Arc<tidb_goruntime::sync::Mutex<Option<(String, String)>>>,
     /// Go `setHypoTiFlashReplica`'s writes to `SessionVars.HypoTiFlashReplicas`
     /// in statement order (schema, table, add), which the session applies
     /// whether or not the statement then fails.
-    hypo_tiflash_replica_writes: Arc<std::sync::Mutex<Vec<(String, String, bool)>>>,
+    hypo_tiflash_replica_writes: Arc<tidb_goruntime::sync::Mutex<Vec<(String, String, bool)>>>,
     /// `SessionVars.HypoIndexes` as this statement's DDL left it (Go's
     /// `addHypoIndexIntoCtx` / `dropHypoIndexFromCtx` write the session's
     /// map directly): `None` until the statement touches it, then the
     /// session's map with every write applied, which the session takes back
     /// whether or not the statement then fails.
-    hypo_index_writes: Arc<std::sync::Mutex<Option<tidb_variable::hypo_index::HypoIndexes>>>,
+    hypo_index_writes: Arc<tidb_goruntime::sync::Mutex<Option<tidb_variable::hypo_index::HypoIndexes>>>,
     /// Go `ctx.Value(autoid.AllocatorRuntimeStatsCtxKey)`, which a write
     /// executor whose runtime stats are collected sets around its writes.
-    allocator_runtime_stats: Arc<std::sync::Mutex<Option<Arc<tidb_autoid::AllocatorRuntimeStats>>>>,
+    allocator_runtime_stats: Arc<tidb_goruntime::sync::Mutex<Option<Arc<tidb_autoid::AllocatorRuntimeStats>>>>,
     /// Go `SessionVars.CDCWriteSource`, persisted in every user DDL job.
     ddl_cdc_write_source: u64,
     /// Go `SessionVars.EnableRowLevelChecksum`, captured for DDL admission.
@@ -6827,7 +6828,7 @@ impl StmtContext {
 
     /// Go `b.Ti` under `withStmtCtxLock`: the statement's telemetry, which
     /// its executor build writes.
-    pub fn telemetry_info(&self) -> std::sync::MutexGuard<'_, crate::telemetry_info::TelemetryInfo> {
+    pub fn telemetry_info(&self) -> tidb_goruntime::sync::MutexGuard<'_, crate::telemetry_info::TelemetryInfo> {
         self.0
             .telemetry_info
             .lock()
@@ -8820,7 +8821,7 @@ impl tidb_tblctx::MutateContext for StmtContext {
         StmtContext::next_row_id_shard(self, count)
     }
 
-    fn get_reserved_row_id_alloc(&self) -> Option<&std::sync::Mutex<tidb_stmtctx::ReservedRowIdAlloc>> {
+    fn get_reserved_row_id_alloc(&self) -> Option<&tidb_goruntime::sync::Mutex<tidb_stmtctx::ReservedRowIdAlloc>> {
         Some(&self.reserved_row_id_alloc)
     }
 
@@ -9357,10 +9358,10 @@ mod tests {
                 (String::new(), false)
             }
         }
-        let derived = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let derived = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let context = |answer: Result<String, tidb_terror::TerrorError>| {
             let derived = Arc::clone(&derived);
-            let answer = std::sync::Mutex::new(Some(answer));
+            let answer = tidb_goruntime::sync::Mutex::new(Some(answer));
             let deriver: RunawayDeriver = Arc::new(move |group: &str, plan_digest: &str| {
                 derived.lock().unwrap().push((group.to_owned(), plan_digest.to_owned()));
                 answer.lock().unwrap().take().map(|answer| Arc::new(Switching(answer)) as Arc<dyn tidb_kv::RunawayChecker>)
@@ -9412,7 +9413,7 @@ mod tests {
     /// cell the process list reads.
     #[test]
     fn a_queued_ddl_job_reaches_the_process_list_cell() {
-        let cell = std::sync::Arc::new(std::sync::Mutex::new(tidb_stmtctx::ProcessPlanInfo::default()));
+        let cell = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(tidb_stmtctx::ProcessPlanInfo::default()));
         let ctx = super::StmtContext::for_query().with_process_plan_info_sink(std::sync::Arc::clone(&cell));
         ctx.set_ddl_job_in_queue(true);
         assert!(cell.lock().unwrap().is_ddl_job_in_queue);

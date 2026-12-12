@@ -18,7 +18,8 @@
 //! This is a finding repair, not whole-package acceptance of pkg/bindinfo.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_driver_error::DriverError;
 
@@ -210,7 +211,7 @@ pub struct BindingCache {
     digest_bi_map: RwLock<DigestBiMapImpl>,
     store: tidb_ristretto::Cache<Arc<Binding>>,
     callbacks: Arc<BindingCallbacks>,
-    last_update_time: std::sync::Mutex<String>,
+    last_update_time: tidb_goruntime::sync::Mutex<String>,
 }
 impl BindingCache {
     /// Go newBindingCache: independent budget, deferred Binding.size cost,
@@ -227,7 +228,7 @@ impl BindingCache {
             digest_bi_map: RwLock::new(DigestBiMapImpl::new()),
             store: tidb_ristretto::Cache::new(config).expect("binding cache configuration"),
             callbacks,
-            last_update_time: std::sync::Mutex::new(String::new()),
+            last_update_time: tidb_goruntime::sync::Mutex::new(String::new()),
         }
     }
     /// Initial load uses the same update path as subsequent refreshes.
@@ -307,7 +308,7 @@ impl BindingCache {
         *self.callbacks.observer.write().unwrap() = Some(callback);
     }
     /// Read the Go digest index under its owner lock.
-    pub fn digest_bi_map(&self) -> std::sync::RwLockReadGuard<'_, DigestBiMapImpl> {
+    pub fn digest_bi_map(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, DigestBiMapImpl> {
         self.digest_bi_map.read().unwrap()
     }
     /// Retain candidates while matching, so eviction/reload cannot invalidate

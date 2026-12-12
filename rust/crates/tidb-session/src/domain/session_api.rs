@@ -19,7 +19,8 @@
 
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_ast::Stmt;
 use tidb_executor::adapter::ResultFieldMetadata;

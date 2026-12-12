@@ -4,7 +4,8 @@
 use super::Storage;
 use prost::Message;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
+use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use tidb_gocontext::Context;
 use tidb_proto::backup::{BackupMeta, CipherInfo, File, MetaFile, Schema};

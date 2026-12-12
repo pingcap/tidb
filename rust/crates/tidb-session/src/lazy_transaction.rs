@@ -33,7 +33,8 @@
 //! activation opens the transaction at its first read.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;

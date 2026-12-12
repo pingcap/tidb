@@ -16,7 +16,7 @@
 //! (`task_executor_testkit_test.go`), over the embedded unistore node.
 
 use super::*;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 use tidb_dxf::*;
 use tidb_dxf_storage::TaskManager;

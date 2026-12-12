@@ -31,7 +31,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_topsql_reporter_metrics::{IGNORE_EXCEED_PLAN_COUNTER, IGNORE_EXCEED_SQL_COUNTER};
 use tidb_topsql_state::{self, DEF_TIDB_TOP_SQL_REPORT_INTERVAL_SECONDS};

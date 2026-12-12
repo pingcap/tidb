@@ -911,7 +911,7 @@ impl Drop for CommandToken<'_> {
 mod command_token_tests {
     use super::*;
 
-    static METRICS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static METRICS: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
     #[test]
     fn command_token_wait_is_observed_on_acquisition() {
@@ -4473,7 +4473,7 @@ mod check_auth_plugin_tests {
         use tidb_privilege_ldap::LDAP_SIMPLE_AUTH_IMPL;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        let binds = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let binds = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let seen = std::sync::Arc::clone(&binds);
         std::thread::spawn(move || {
             for tcp in listener.incoming() {

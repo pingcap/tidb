@@ -161,6 +161,6 @@ fn update_reorg_meta(
 }
 
 /// Go `job.ReorgMeta`, which every alterable job carries.
-fn reorg_meta(job: &Job) -> std::sync::RwLockReadGuard<'_, tidb_model::DDLReorgMeta> {
+fn reorg_meta(job: &Job) -> tidb_goruntime::sync::RwLockReadGuard<'_, tidb_model::DDLReorgMeta> {
     job.reorg_meta.as_ref().expect("an alterable job has reorg meta").read()
 }

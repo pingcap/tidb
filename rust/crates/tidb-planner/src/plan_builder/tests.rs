@@ -159,7 +159,7 @@ struct Harness {
 }
 
 #[derive(Default)]
-struct WarningColumns(std::sync::Mutex<Vec<(u16, String)>>);
+struct WarningColumns(tidb_goruntime::sync::Mutex<Vec<(u16, String)>>);
 
 impl Columns for WarningColumns {
     fn get(&self, _: &[String]) -> Option<Datum> {

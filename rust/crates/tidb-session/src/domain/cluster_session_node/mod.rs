@@ -169,7 +169,8 @@ use tidb_planner::optimize::PlanCacheContext as _;
 use tidb_executor::ddl_exec::TemporaryTableDdlExec;
 use crate::statement_lifecycle::CatalogFollowing as _;
 use crate::store_session::{sql_query_error, StoreTxnOps};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_executor::compiler::PreparedAstCompile;
 use tidb_executor::compiler::PrepareExec;
@@ -3246,13 +3247,13 @@ impl tidb_sqlexec::RestrictedSqlExecutor for NodeRestrictedSql {
 
 /// A system session of the domain (Go `BaseExecutor.GetSysSession`) as its
 /// `GetSQLExecutor()`.
-pub struct SystemSqlExecutor(std::sync::Mutex<Session>);
+pub struct SystemSqlExecutor(tidb_goruntime::sync::Mutex<Session>);
 
 impl SystemSqlExecutor {
     /// `session` as its `GetSQLExecutor()`.
     #[must_use]
     pub fn new(session: Session) -> Self {
-        Self(std::sync::Mutex::new(session))
+        Self(tidb_goruntime::sync::Mutex::new(session))
     }
 
     fn record_set(

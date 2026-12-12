@@ -4,7 +4,8 @@ use crate::region_job::ImportClient;
 use tidb_proto::import_sstpb as sst;
 use crate::{Error, Result, engine::Engine};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use tidb_gocontext::Context;
 
 fn str_field(key: &'static str, value: &str) -> tidb_log::Field {
@@ -1141,7 +1142,7 @@ fn call_on_stores(stores: &[(u64, String)], message: &str, call: impl Fn(u64) ->
 #[cfg(test)]
 mod external_tests {
     use super::*;
-    use std::sync::Mutex as StdMutex;
+    use tidb_goruntime::sync::Mutex as StdMutex;
     use tidb_ingestor_engineapi::OnDuplicateKey;
     use tidb_proto::{import_sstpb as sst, metapb};
 

@@ -230,7 +230,7 @@ impl Session {
     /// The session's usage cell, which its planner counts into.
     pub(crate) fn builtin_function_usage_cell(
         &self,
-    ) -> std::sync::Arc<std::sync::Mutex<tidb_telemetry::BuiltinFunctionsUsage>> {
+    ) -> std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_telemetry::BuiltinFunctionsUsage>> {
         std::sync::Arc::clone(&self.builtin_function_usage)
     }
 
@@ -253,7 +253,7 @@ impl Session {
 /// `updateTelemetryMetric` reads: Go's `s.isInternal()` and
 /// `StoreBatchSize`.
 pub(crate) struct StatementTelemetry {
-    info: std::sync::Arc<std::sync::Mutex<TelemetryInfo>>,
+    info: std::sync::Arc<tidb_goruntime::sync::Mutex<TelemetryInfo>>,
     internal: bool,
     store_batch_size: i64,
 }

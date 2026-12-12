@@ -31,7 +31,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_proto::metapb;
@@ -216,7 +217,7 @@ impl GcStatesManagerSimulator {
         Self::default()
     }
 
-    fn states(&self) -> std::sync::MutexGuard<'_, HashMap<u32, KeyspaceGcState>> {
+    fn states(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<u32, KeyspaceGcState>> {
         self.keyspace_gc_states
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

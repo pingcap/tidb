@@ -25,7 +25,8 @@
 use tidb_jemalloc as _;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_gocontext::Context;
 use tidb_objstore::storeapi::Storage;

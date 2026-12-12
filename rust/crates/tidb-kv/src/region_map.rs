@@ -335,7 +335,7 @@ impl Default for StoreRegions {
 /// once and never scatters (unistore's mock PD answers every operator query
 /// with SUCCESS).
 #[derive(Debug, Default)]
-pub struct LocalRegionStore(std::sync::RwLock<RegionMap>);
+pub struct LocalRegionStore(tidb_goruntime::sync::RwLock<RegionMap>);
 
 impl RegionStore for LocalRegionStore {
     fn split_regions(

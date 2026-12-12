@@ -35,7 +35,8 @@ use tidb_executor::mview::{mlog_purge::MlogPurgeExec as _, mv_refresh_observabil
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use tidb_executor::compiler::PreparedAstCompile;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_ast::Stmt;
@@ -54,7 +55,7 @@ use tidb_vardef::txn_mode::{SessionTxnMode, PESSIMISTIC_TXN_MODE};
 /// directly. Go runs them before `main`; here the server's start and a
 /// test that sets extensions up run this.
 pub fn init_extension_hooks() {
-    fn set<F>(slot: &std::sync::RwLock<Option<F>>, f: F) {
+    fn set<F>(slot: &tidb_goruntime::sync::RwLock<Option<F>>, f: F) {
         *slot.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(f);
     }
     set(&tidb_extension::REGISTER_DYNAMIC_PRIVILEGE, tidb_privilege::register_dynamic_privilege);
@@ -308,7 +309,7 @@ impl SharedCatalog {
     }
 
     /// Locks the catalog image.
-    pub fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, SessionExtendedInfoSchema>> {
+    pub fn lock(&self) -> std::sync::LockResult<tidb_goruntime::sync::MutexGuard<'_, SessionExtendedInfoSchema>> {
         self.catalog.lock()
     }
 
@@ -474,10 +475,10 @@ pub struct Session {
     /// The running statement's chunk pool (Go `SessionVars.chunkPool`, the
     /// hooked allocator `GetChunkAllocator` returns while it is valid).
     statement_chunk_pool:
-        std::sync::Arc<std::sync::Mutex<Option<tidb_executor::stmt_ctx_build::StatementChunkPool>>>,
+        std::sync::Arc<tidb_goruntime::sync::Mutex<Option<tidb_executor::stmt_ctx_build::StatementChunkPool>>>,
     /// The chunk an executor took from `chunk_alloc` for the connection to
     /// write the statement's result through (Go `ExplainExec`'s record set).
-    result_write_chunk: std::sync::Arc<std::sync::Mutex<Option<tidb_chunk::chunk::Chunk>>>,
+    result_write_chunk: std::sync::Arc<tidb_goruntime::sync::Mutex<Option<tidb_chunk::chunk::Chunk>>>,
     /// Go `session.commitWaitGroup` (`GetCommitWaitGroup`) plus pre-built
     /// transaction lifecycle and `last_txn_info` hooks reused across statements.
     commit_wait_group: SessionCommitWaitState,
@@ -493,7 +494,7 @@ pub struct Session {
     nested_chunk_alloc: bool,
     /// Go `SessionVars.MemDBFootprint`: the transaction buffer's size,
     /// counted under the session tracker that `tidb_mem_quota_query` limits.
-    mem_db_footprint: Arc<std::sync::Mutex<Option<Arc<tidb_memory::Tracker>>>>,
+    mem_db_footprint: Arc<tidb_goruntime::sync::Mutex<Option<Arc<tidb_memory::Tracker>>>>,
     global_config_syncer: Option<Arc<tidb_domain_globalconfigsync::GlobalConfigSyncer>>,
     catalog: SharedCatalog,
     /// The system session an account statement's executor runs its
@@ -883,10 +884,10 @@ pub struct Session {
     mdl_statement_locks: MdlStatementLocks,
     /// The tables the running statement has already locked: Go's
     /// `GetRelatedTableForMDL().Load(id)` check, so each is recorded once.
-    mdl_statement_tables: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<i64>>>,
+    mdl_statement_tables: std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::HashSet<i64>>>,
     /// Go `StmtCtx.RelatedTableIDs`: the tables, views and sequences the
     /// statement's planner resolved; a statement starts with none.
-    pub(crate) stmt_related_table_ids: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<i64>>>,
+    pub(crate) stmt_related_table_ids: std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeSet<i64>>>,
     /// Go `ExecuteStmt(ctx, ...)`'s `ctx`: the running statement's context,
     /// which a materialized view task's context derives from (Go
     /// `newMVTaskCancelController(kctx)`); a connection's statements run
@@ -900,14 +901,14 @@ pub struct Session {
     /// statement publishes. The session owns the cell and lends it to every
     /// [`tidb_sessionctx::StmtContext`] the statement builds, so an allocating
     /// INSERT and `LAST_INSERT_ID(expr)` write one place, not two.
-    published_last_insert_id: Arc<std::sync::Mutex<Option<u64>>>,
+    published_last_insert_id: Arc<tidb_goruntime::sync::Mutex<Option<u64>>>,
     /// Go `SessionVars.RetryInfo`'s auto-increment half: the ids the statement
     /// running now has assigned, kept across a write-conflict replay so the
     /// replay writes the ids the losing attempt picked. It lives on the
     /// session because the retry loop is above the statement -- each attempt
     /// builds its own `StmtContext`, and this is the one thing that has to
     /// cross between them. See `tidb_sessionctx::RetryAutoIds`.
-    retry_auto_ids: Arc<std::sync::Mutex<tidb_sessionctx::RetryAutoIds>>,
+    retry_auto_ids: Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RetryAutoIds>>,
     /// Go `SessionVars.RetryInfo.Retrying`: the connection is re-running a
     /// statement its transaction asked to retry (`StmtErrAfterQuery`).
     retrying: bool,
@@ -936,7 +937,7 @@ pub struct Session {
     stmt_is_read_only: bool,
     /// Go `SessionVars.RowIDShardGenerator`: retains one random shard for
     /// `@@tidb_shard_allocate_step` generated IDs across statement contexts.
-    row_id_shards: Arc<std::sync::Mutex<tidb_sessionctx::RowIdShardGenerator>>,
+    row_id_shards: Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RowIdShardGenerator>>,
     /// Go's separate non-prepared statement metadata LRU.
     non_prepared_plan_cache: non_prepared_plan_cache::NonPreparedPlanCache,
     plan_cache_rebuild: tidb_executor::SessionPlanCache,
@@ -976,7 +977,7 @@ pub struct Session {
     /// reports. It is SESSION state, not the sequence's stored counter -- a
     /// fresh session reads `NULL` from a sequence other sessions have advanced
     /// (captured: `lastval` before any `nextval` is `<nil>`).
-    sequence_last_values: Arc<std::sync::Mutex<HashMap<i64, i64>>>,
+    sequence_last_values: Arc<tidb_goruntime::sync::Mutex<HashMap<i64, i64>>>,
     /// Whether the front end's parse already opened THIS statement's warning
     /// boundary (go `ResetContextOfStmt` runs once per statement): a second
     /// boundary for the same statement would reset the counts the first one
@@ -1071,10 +1072,10 @@ pub struct Session {
     txn_fair_locking: (bool, bool),
     /// Go `ExecStmt.Ti` of the statement now running, which
     /// `updateTelemetryMetric` counts.
-    telemetry_info: Arc<std::sync::Mutex<tidb_sessionctx::telemetry_info::TelemetryInfo>>,
+    telemetry_info: Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::telemetry_info::TelemetryInfo>>,
     /// Go `session.functionUsageMu.builtinFunctionUsage`, which `Close`
     /// hands to telemetry.
-    builtin_function_usage: Arc<std::sync::Mutex<tidb_telemetry::BuiltinFunctionsUsage>>,
+    builtin_function_usage: Arc<tidb_goruntime::sync::Mutex<tidb_telemetry::BuiltinFunctionsUsage>>,
     /// Go `StmtCtx.WaitLockLeaseTime`: how long this statement's commit
     /// waited for cached tables' write locks.
     wait_lock_lease_time: std::time::Duration,
@@ -1085,10 +1086,10 @@ pub struct Session {
     mpp_attempt_completed: bool,
     /// Go `ProcessInfo.BriefBinaryPlan`, populated from the ordinary physical
     /// tree before executor construction.
-    process_plan_info: Arc<std::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>>,
+    process_plan_info: Arc<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>>,
     /// Go master `RefreshMaterializedViewExec.stepObserver`: the step
     /// collector of a REFRESH ... WITH PROFILE this session runs.
-    pub(crate) mv_refresh_observer: Option<Arc<std::sync::Mutex<tidb_executor::mview::mv_refresh_observability::MvRefreshObserveCollector>>>,
+    pub(crate) mv_refresh_observer: Option<Arc<tidb_goruntime::sync::Mutex<tidb_executor::mview::mv_refresh_observability::MvRefreshObserveCollector>>>,
     /// Go `SessionVars.RewritePhaseInfo`, `DurationOptimizer` and
     /// `DurationWaitTS`, set by the planner and the transaction tier.
     phase_durations: tidb_variable::phase_durations::SessionPhaseDurations,
@@ -2468,7 +2469,7 @@ impl Session {
     /// clears when the statement is finally over. See
     /// `tidb_sessionctx::RetryAutoIds`.
     #[must_use]
-    pub fn retry_auto_ids(&self) -> &Arc<std::sync::Mutex<tidb_sessionctx::RetryAutoIds>> {
+    pub fn retry_auto_ids(&self) -> &Arc<tidb_goruntime::sync::Mutex<tidb_sessionctx::RetryAutoIds>> {
         &self.retry_auto_ids
     }
 
@@ -4289,7 +4290,7 @@ struct PipelinedDmlDecision {
     internal: bool,
     in_txn: bool,
     autocommit: bool,
-    phases: Option<Arc<std::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>>,
+    phases: Option<Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>>,
 }
 
 impl std::fmt::Debug for PipelinedDmlDecision {

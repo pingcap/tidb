@@ -19,7 +19,8 @@
 use tidb_jemalloc as _;
 
 use crossbeam_channel::{bounded, select, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 

@@ -18,7 +18,8 @@
 //! shuffles mapper `i` to final worker `i` -- or, once the aggregation has
 //! spilled, writes its mappers to 256 partitions on disk.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
 use crossbeam_channel::{select, Receiver, Sender};

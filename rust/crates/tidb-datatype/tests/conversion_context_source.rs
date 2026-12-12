@@ -15,7 +15,7 @@
 //! Direct obligations from `pkg/types/context_test.go` plus the declared
 //! BinaryLiteral consumer integration.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::{parse_hex_str, ConversionContext, ConversionFlags, ConversionLocation, DEFAULT_STATEMENT_FLAGS, STRICT_FLAGS};
 use tidb_context::ConversionWarningAppender;

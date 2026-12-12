@@ -19,7 +19,7 @@
 use tidb_jemalloc as _;
 
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_ddl::ddl_job_scheduler::SchemaLoader;
 use tidb_ddl_systable::{DdlSession, Manager, SystemTableManagerError};

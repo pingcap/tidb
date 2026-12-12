@@ -99,7 +99,7 @@
 //! exactly what Go does.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, RwLock};
+use tidb_goruntime::sync::{Mutex, RwLock};
 
 /// The one query `fetchTableValues` runs.
 pub const SYSVAR_TABLE_QUERY: &str =
@@ -430,7 +430,7 @@ impl SysVarCache {
             .global = global;
     }
 
-    fn read_maps(&self) -> std::sync::RwLockReadGuard<'_, CacheMaps> {
+    fn read_maps(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, CacheMaps> {
         self.maps
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

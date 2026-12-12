@@ -11,6 +11,7 @@ description = "TiDB pkg/util/replayer: plan replayer file helpers (Rust)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 getrandom.workspace = true
 base64.workspace = true

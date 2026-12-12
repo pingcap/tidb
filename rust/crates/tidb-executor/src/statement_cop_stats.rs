@@ -138,7 +138,7 @@ pub struct RuntimeStatsCollSink {
     inner: Option<std::sync::Arc<dyn CopResponseSink>>,
     /// Go `selectResult.stats`, by select result: registered on its root
     /// plan when the select result closes.
-    streams: std::sync::Mutex<
+    streams: tidb_goruntime::sync::Mutex<
         HashMap<u64, tidb_distsql::select_result_stats::SelectResultRuntimeStats>,
     >,
     /// Go `r.ctx.InRestrictedSQL`, which keeps internal reads out of the
@@ -162,7 +162,7 @@ impl RuntimeStatsCollSink {
         Self {
             coll,
             inner,
-            streams: std::sync::Mutex::default(),
+            streams: tidb_goruntime::sync::Mutex::default(),
             in_restricted_sql: false,
         }
     }

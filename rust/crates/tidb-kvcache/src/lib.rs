@@ -102,10 +102,10 @@ struct MemoryGuard {
     quota: u64,
     // Wrapped in Mutex so SimpleLruCache<K, V> is Sync when shared behind an
     // RwLock; only called via `&mut self` using `get_mut()` (zero lock cost).
-    probe: std::sync::Mutex<Box<dyn FnMut() -> Result<u64, MemoryProbeError> + Send>>,
+    probe: tidb_goruntime::sync::Mutex<Box<dyn FnMut() -> Result<u64, MemoryProbeError> + Send>>,
 }
 
-type EvictionCallback<K, V> = std::sync::Mutex<Box<dyn FnMut(&K, &V) + Send>>;
+type EvictionCallback<K, V> = tidb_goruntime::sync::Mutex<Box<dyn FnMut(&K, &V) + Send>>;
 
 const SMALL_CACHE_SLOTS: usize = 8;
 const LONG_KEY_THRESHOLD: usize = 64;
@@ -195,7 +195,7 @@ impl<K: CacheKey, V> SimpleLruCache<K, V> {
             cache.memory_guard = Some(MemoryGuard {
                 guard,
                 quota,
-                probe: std::sync::Mutex::new(Box::new(probe)),
+                probe: tidb_goruntime::sync::Mutex::new(Box::new(probe)),
             });
         }
         cache
@@ -206,7 +206,7 @@ impl<K: CacheKey, V> SimpleLruCache<K, V> {
     where
         F: FnMut(&K, &V) + Send + 'static,
     {
-        self.on_evict = Some(std::sync::Mutex::new(Box::new(callback)));
+        self.on_evict = Some(tidb_goruntime::sync::Mutex::new(Box::new(callback)));
     }
 
     /// Looks up a value and promotes it to most recently used.

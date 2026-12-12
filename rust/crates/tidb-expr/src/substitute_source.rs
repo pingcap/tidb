@@ -27,7 +27,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::sync::Mutex;
 
 use crate::expr_util::FunctionBuilder;
 use crate::expression::Expression;

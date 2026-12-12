@@ -6,7 +6,7 @@ use tidb_ingestor_ingestctrl::local::BackendConfig;
 
 /// Go `ImporterRangeConcurrencyForTest`: when set, the backend's worker
 /// concurrency is twice it, whatever the job's concurrency.
-pub static IMPORTER_RANGE_CONCURRENCY_FOR_TEST: std::sync::RwLock<Option<usize>> = std::sync::RwLock::new(None);
+pub static IMPORTER_RANGE_CONCURRENCY_FOR_TEST: tidb_goruntime::sync::RwLock<Option<usize>> = tidb_goruntime::sync::RwLock::new(None);
 
 /// Go `genConfig`, DDL's local-sort backend settings.
 pub fn gen_config(

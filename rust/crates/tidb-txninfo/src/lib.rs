@@ -153,7 +153,7 @@ fn fnv1a_digest(sql_digests: &[String]) -> u64 {
 /// Go TrxHistoryRecorder: one synchronized policy and cache per process.
 #[derive(Debug)]
 pub struct TransactionHistoryRecorder {
-    state: std::sync::Mutex<HistoryState>,
+    state: tidb_goruntime::sync::Mutex<HistoryState>,
 }
 
 #[derive(Debug)]
@@ -166,7 +166,7 @@ impl TransactionHistoryRecorder {
     /// Creates a recorder; Go's unconfigured recorder has capacity zero.
     pub fn new(capacity: usize, min_duration: std::time::Duration) -> Self {
         Self {
-            state: std::sync::Mutex::new(HistoryState {
+            state: tidb_goruntime::sync::Mutex::new(HistoryState {
                 min_duration,
                 summaries: TransactionSummaryCache::new(capacity),
             }),

@@ -15,6 +15,7 @@ test = false
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc" }

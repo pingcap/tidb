@@ -405,7 +405,7 @@ fn counted_parameter(order: i64) -> Expression {
     Expression::Constant(parameter)
 }
 
-struct CountedParameters(std::sync::Arc<std::sync::Mutex<Vec<usize>>>);
+struct CountedParameters(std::sync::Arc<tidb_goruntime::sync::Mutex<Vec<usize>>>);
 
 impl Columns for CountedParameters {
     fn get(&self, _: &[String]) -> Option<Datum> {
@@ -419,7 +419,7 @@ impl Columns for CountedParameters {
 
 #[test]
 fn moving_count_evaluates_only_entering_and_leaving_rows() {
-    let evaluations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let evaluations = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let child = MemTableSourceExec::new(
         ExecutorMeta::new(schema(1), 1, 100, 100),
         (0..100).map(|i| vec![Datum::Int(i)]).collect(),
@@ -689,7 +689,7 @@ fn upstream_ordered_window_partitioned_row_number() {
 #[test]
 fn partition_aggregates_are_evaluated_once_across_chunks() {
     for explicit_frame in [false, true] {
-        let evaluations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let evaluations = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let child = ChunkedSource {
             inner: MemTableSourceExec::new(
                 ExecutorMeta::new(schema(1), 1, 12, 12),
@@ -749,7 +749,7 @@ fn partition_aggregates_are_evaluated_once_across_chunks() {
 #[test]
 fn partition_update_precedes_lead_lag_result_evaluation() {
     for pipelined in [false, true] {
-        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let child = MemTableSourceExec::new(
             ExecutorMeta::new(schema(1), 1, 2, 2),
             vec![vec![Datum::Int(1)], vec![Datum::Int(2)]],

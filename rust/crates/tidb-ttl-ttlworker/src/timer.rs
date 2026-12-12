@@ -15,7 +15,8 @@
 //! Go `pkg/ttl/ttlworker/timer.go`.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -79,7 +80,7 @@ pub trait TtlJobAdapter: Send + Sync {
 /// Go `timeutil.WithinDayTimePeriod(TTLJobScheduleWindowStartTime,
 /// TTLJobScheduleWindowEndTime, now)`.
 pub fn within_ttl_job_schedule_window(now: &GoTime) -> bool {
-    let read = |time: &std::sync::RwLock<tidb_vardef::DayTime>| {
+    let read = |time: &tidb_goruntime::sync::RwLock<tidb_vardef::DayTime>| {
         *time.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     };
     // Go compares the UTC hour and minute only; any day carries them.

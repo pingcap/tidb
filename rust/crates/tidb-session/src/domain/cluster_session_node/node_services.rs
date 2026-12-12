@@ -17,7 +17,8 @@
 //! session, and Go's `Domain` holds none of them. The domain carries them for
 //! the session layer ([`Domain::set_session_services`]), which owns the type.
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_executor::cluster_analyze_seam::ClusterAnalyze;
 use tidb_executor::cluster_config::ClusterConfigClient;

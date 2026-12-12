@@ -20,7 +20,8 @@ use tidb_jemalloc as _;
 
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -616,7 +617,7 @@ impl StatsCache {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::{Mutex, RwLock};
+    use tidb_goruntime::sync::{Mutex, RwLock};
 
     use tidb_stats::ColAndIdxExistenceMap;
     use tidb_stats_handle_cache_internal_testutil::new_mock_statistics_table;

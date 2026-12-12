@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_RAND_VALUE: u32 = 0x3fff_ffff;

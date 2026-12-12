@@ -28,7 +28,8 @@ use crate::column_slot::ColumnSlot;
 use parking_lot::Mutex as StateMutex;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once, PoisonError, Weak};
+use std::sync::{Arc, Once, PoisonError, Weak};
+use tidb_goruntime::sync::Mutex;
 use tidb_datatype::FieldType;
 
 const DEFAULT_MAX_FREE_CHUNKS: usize = 64;

@@ -18,7 +18,8 @@
 //! and closes the observation (Go `session.runStmt`) and logs the statement
 //! (`logStmt`); what the statement measured lives in [`StatementObservation`].
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_hack::GoToLower;

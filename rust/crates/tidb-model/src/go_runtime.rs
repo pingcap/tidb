@@ -20,7 +20,8 @@
 //! migrate away from Rust-only deep ownership.
 
 use std::ops::ControlFlow;
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
+use std::sync::{Arc, TryLockError};
+use tidb_goruntime::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 pub(crate) use tidb_goruntime::go_runtime::{
     go_64_next_slice_capacity_for_element, go_64_slice_decode_capacity,

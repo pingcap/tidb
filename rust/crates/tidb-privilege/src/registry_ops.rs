@@ -168,25 +168,25 @@ impl PrivilegeRegistry {
         }
     }
 
-    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), UserRecord>> {
+    pub(super) fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<(String, String), UserRecord>> {
         self.users
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_db(&self) -> std::sync::MutexGuard<'_, HashMap<DbPrivKey, u64>> {
+    fn lock_db(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<DbPrivKey, u64>> {
         self.db_privs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_table(&self) -> std::sync::MutexGuard<'_, HashMap<TablePrivKey, u64>> {
+    fn lock_table(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<TablePrivKey, u64>> {
         self.table_privs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_column(&self) -> std::sync::MutexGuard<'_, Vec<ColumnPrivRecord>> {
+    fn lock_column(&self) -> tidb_goruntime::sync::MutexGuard<'_, Vec<ColumnPrivRecord>> {
         self.column_privs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -240,19 +240,19 @@ impl PrivilegeRegistry {
             })
     }
 
-    fn lock_dynamic(&self) -> std::sync::MutexGuard<'_, HashMap<(String, String), DynamicPrivs>> {
+    fn lock_dynamic(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<(String, String), DynamicPrivs>> {
         self.dynamic_privs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_role_edges(&self) -> std::sync::MutexGuard<'_, HashMap<Account, BTreeSet<Account>>> {
+    fn lock_role_edges(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<Account, BTreeSet<Account>>> {
         self.role_edges
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_default_roles(&self) -> std::sync::MutexGuard<'_, HashMap<Account, BTreeSet<Account>>> {
+    fn lock_default_roles(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<Account, BTreeSet<Account>>> {
         self.default_roles
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2248,7 +2248,7 @@ thread_local! {
 /// A reader's hold on one consistent privilege image (see
 /// [`PrivilegeRegistry::read_view`]).
 pub(crate) struct PrivilegeReadView<'a> {
-    _guard: Option<std::sync::RwLockReadGuard<'a, ()>>,
+    _guard: Option<tidb_goruntime::sync::RwLockReadGuard<'a, ()>>,
 }
 
 impl Drop for PrivilegeReadView<'_> {

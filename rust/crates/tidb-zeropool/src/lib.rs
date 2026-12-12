@@ -23,7 +23,7 @@
 use tidb_jemalloc as _;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 const SHARDS: usize = 16;
 static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);

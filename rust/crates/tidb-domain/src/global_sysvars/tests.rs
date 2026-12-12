@@ -30,8 +30,8 @@ fn session_vars() -> SessionVars {
 mod session_vars {
     /// Serializes the tests that flip process-wide switches (Go `vardef`
     /// globals) within this test binary.
-    fn process_switch_tests() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn process_switch_tests() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
+        static LOCK: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -100,7 +100,7 @@ mod session_vars {
         let _lock = process_switch_tests();
         let old = tidb_vardef::SCHEMA_CACHE_SIZE.load(std::sync::atomic::Ordering::Acquire);
         let globals = GlobalSysvars::new();
-        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let calls = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         globals.register_set_global_hook(tidb_vardef::tidb_vars::TIDB_SCHEMA_CACHE_SIZE, Arc::new({
             let calls = calls.clone();
             move |value| {
@@ -1294,7 +1294,7 @@ mod pd_region_batch_tests {
 
     /// Records Go's `opt.EnableRouterClient`.
     #[derive(Debug, Default)]
-    struct RouterPolicy(std::sync::Mutex<Vec<bool>>);
+    struct RouterPolicy(tidb_goruntime::sync::Mutex<Vec<bool>>);
     impl PdRegionPolicy for RouterPolicy {
         fn set_follower_handle(&self, _value: bool) {}
         fn set_enable_router_client(&self, enabled: bool) {
@@ -1357,7 +1357,8 @@ mod pd_region_batch_tests {
 
     #[test]
     fn pd_region_batch_concurrent_publication_keeps_the_latest_value() {
-        use std::sync::{mpsc, Mutex};
+        use std::sync::mpsc;
+        use tidb_goruntime::sync::Mutex;
         use std::time::Duration;
         #[derive(Debug)]
         struct BlockingPolicy {

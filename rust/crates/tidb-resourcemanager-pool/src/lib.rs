@@ -20,7 +20,7 @@ use tidb_jemalloc as _;
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::SystemTime;
 
 /// Errors returned by resource-manager pools.

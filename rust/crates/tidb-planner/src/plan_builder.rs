@@ -328,10 +328,10 @@ pub struct OuterCte {
     pub opt_flag: u64,
     /// Go `cteInfo.seedStat`, aliased by every `LogicalCTE`/`LogicalCTETable`
     /// for this CTE; see [`tidb_planner_core_operator_logicalop::cte`]'s header.
-    pub seed_stat: std::sync::Arc<std::sync::RwLock<tidb_planner_property::stats_info::StatsInfo>>,
+    pub seed_stat: std::sync::Arc<tidb_goruntime::sync::RwLock<tidb_planner_property::stats_info::StatsInfo>>,
     /// Go `cteInfo.cteClass`, created at the FIRST reference and shared.
     pub cte_class: Option<
-        std::sync::Arc<std::sync::RwLock<tidb_planner_core_operator_logicalop::cte::CteClass>>,
+        std::sync::Arc<tidb_goruntime::sync::RwLock<tidb_planner_core_operator_logicalop::cte::CteClass>>,
     >,
     /// Go `cteInfo.isInline`.
     pub is_inline: bool,
@@ -366,7 +366,7 @@ impl Default for OuterCte {
             limit_bounds: None,
             storage_id: 0,
             opt_flag: 0,
-            seed_stat: std::sync::Arc::new(std::sync::RwLock::new(
+            seed_stat: std::sync::Arc::new(tidb_goruntime::sync::RwLock::new(
                 tidb_planner_property::stats_info::StatsInfo::new(0.0, []),
             )),
             cte_class: None,
@@ -481,7 +481,7 @@ struct NoIndexLookupPushDownHint {
 struct QueryBlockHintFrame {
     hints: RewriterHints,
     join_hints: std::sync::Arc<tidb_planner_util::misc::JoinHints>,
-    plan_hints: Option<std::sync::Arc<std::sync::RwLock<tidb_hint::PlanHints>>>,
+    plan_hints: Option<std::sync::Arc<tidb_goruntime::sync::RwLock<tidb_hint::PlanHints>>>,
     index_merge_hints: Vec<IndexMergeHint>,
     index_hints: Vec<IndexHint>,
     no_index_lookup_push_down_hints: Vec<NoIndexLookupPushDownHint>,
@@ -657,7 +657,7 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `SessionVars.PlannerSelectBlockAsName`: each derived table's alias
     /// by its query block, which join-hint aliases read.
     pub(crate) select_block_as_names:
-        std::sync::Arc<std::sync::RwLock<std::collections::BTreeMap<i32, String>>>,
+        std::sync::Arc<tidb_goruntime::sync::RwLock<std::collections::BTreeMap<i32, String>>>,
     /// Go `allowBuildCastArray`: set only around a virtual generated column's
     /// rebuild, where a multi-valued index's `CAST(... AS ... ARRAY)` lives.
     allow_build_cast_array: std::cell::Cell<bool>,
@@ -874,7 +874,7 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// `SetPreferredJoinTypeAndOrder`; see [`tidb_planner_util::misc::JoinHints`].
     pub join_hints: std::sync::Arc<tidb_planner_util::misc::JoinHints>,
     /// Canonical Go `PlanHints` for the current query block.
-    plan_hints: Option<std::sync::Arc<std::sync::RwLock<tidb_hint::PlanHints>>>,
+    plan_hints: Option<std::sync::Arc<tidb_goruntime::sync::RwLock<tidb_hint::PlanHints>>>,
     /// Go `PlanHints.IndexMergeHintList` for the current query block.
     index_merge_hints: Vec<IndexMergeHint>,
     /// Go `PlanHints.IndexHintList` for the current query block.
@@ -2326,7 +2326,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         // Go resolves conflicting aggregation hints only when the aggregate
         // is physicalized (`LogicalAggregation.ResetHintIfConflicted`).
         let current_hints = RewriterHints::from_plan_hints(&parsed_plan_hints);
-        let current_plan_hints = std::sync::Arc::new(std::sync::RwLock::new(parsed_plan_hints));
+        let current_plan_hints = std::sync::Arc::new(tidb_goruntime::sync::RwLock::new(parsed_plan_hints));
         let current_join_hints = std::sync::Arc::new(tidb_planner_util::misc::JoinHints::from_plan_hints(
             std::sync::Arc::clone(&current_plan_hints),
             select_offset,

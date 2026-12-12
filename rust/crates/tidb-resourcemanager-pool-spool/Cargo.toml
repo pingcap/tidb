@@ -11,6 +11,7 @@ description = "TiDB resourcemanager/pool/spool: Go pkg/resourcemanager/pool/spoo
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-resourcemanager-pool = { path = "../tidb-resourcemanager-pool" }
 tidb-resourcemanager-poolmanager = { path = "../tidb-resourcemanager-poolmanager" }
 tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }

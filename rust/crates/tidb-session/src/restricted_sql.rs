@@ -25,7 +25,8 @@
 //! the issuing session itself, as Go's `useCurrentSession` does, including
 //! its transaction, variables and temporary tables.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_context::SqlWarn;
 use tidb_datatype::Datum;
@@ -56,7 +57,7 @@ struct RestrictedSqlIssuerState {
 }
 
 impl RestrictedSqlIssuer {
-    fn state(&self) -> std::sync::MutexGuard<'_, RestrictedSqlIssuerState> {
+    fn state(&self) -> tidb_goruntime::sync::MutexGuard<'_, RestrictedSqlIssuerState> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

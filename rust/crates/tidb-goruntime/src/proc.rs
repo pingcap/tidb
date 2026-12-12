@@ -34,6 +34,10 @@
 //! suspended goroutine on the same worker, a std channel fed by one) stalls
 //! that worker; waits between goroutines go through [`block_on`].
 
+// The scheduler's own queues are std locks, held briefly and never across a
+// suspend: a goroutine-aware lock here would wait on the scheduler itself.
+#![allow(clippy::disallowed_types)]
+
 use std::any::Any;
 use std::cell::Cell;
 use std::future::Future;

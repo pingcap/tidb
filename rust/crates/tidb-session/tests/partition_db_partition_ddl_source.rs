@@ -1297,7 +1297,7 @@ fn issue_57780_add_and_change_column_on_partitioned_table() {
 /// Each global-index check of a DDL hook: `(schema state, label, rows or
 /// error)`, asserted after the job finishes (a panic on the DDL worker would
 /// not reach the test).
-type Observed = std::sync::Arc<std::sync::Mutex<Vec<(tidb_model::SchemaState, &'static str, String)>>>;
+type Observed = std::sync::Arc<tidb_goruntime::sync::Mutex<Vec<(tidb_model::SchemaState, &'static str, String)>>>;
 
 fn observe(tk: &mut TestKit, sql: &str) -> String {
     match tk.exec_rs(sql) {
@@ -1334,8 +1334,8 @@ fn truncate_partition_with_global_index() {
     };
 
     let observed: Observed = Default::default();
-    let tk1 = std::sync::Mutex::new(tk.new_tk());
-    let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+    let tk1 = tidb_goruntime::sync::Mutex::new(tk.new_tk());
+    let seen = tidb_goruntime::sync::Mutex::new(std::collections::HashSet::new());
     let record = observed.clone();
     let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
         let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
@@ -1433,7 +1433,7 @@ fn global_index_reader_in_drop_partition() {
     tk.must_exec("insert into test_global values (1, 1, 1), (8, 8, 8), (11, 11, 11), (12, 12, 12);");
 
     let observed: Observed = Default::default();
-    let tk1 = std::sync::Mutex::new(tk.new_tk());
+    let tk1 = tidb_goruntime::sync::Mutex::new(tk.new_tk());
     let record = observed.clone();
     let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
         let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
@@ -1478,7 +1478,7 @@ fn exchange_partition_hook_generated_and_auto_inc() {
     tk.must_exec("insert into nt_gen (a) values (1)");
 
     let observed: Observed = Default::default();
-    let tk_insert = std::sync::Arc::new(std::sync::Mutex::new(tk.new_tk()));
+    let tk_insert = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(tk.new_tk()));
     for (table, statements) in [
         ("pt_gen", vec!["insert into nt_gen (a) values (10)", "insert into nt_gen (a) select 10"]),
         ("pt_ai", vec!["insert into nt_ai () values ()"]),

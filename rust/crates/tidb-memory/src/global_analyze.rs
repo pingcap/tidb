@@ -49,7 +49,7 @@ pub const GLOBAL_PANIC_ANALYZE_MEMORY_EXCEED: &str = "Out Of Global Analyze Memo
 #[derive(Default)]
 pub struct GlobalPanicOnExceed {
     base: BaseOomAction,
-    mutex: std::sync::Mutex<()>,
+    mutex: tidb_goruntime::sync::Mutex<()>,
 }
 
 impl ActionOnExceed for GlobalPanicOnExceed {

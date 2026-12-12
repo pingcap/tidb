@@ -1493,7 +1493,7 @@ mod tests {
             cte_as_name: String::new(),
             cte_name: String::new(),
 
-            cte: std::sync::Arc::new(std::sync::RwLock::new(
+            cte: std::sync::Arc::new(tidb_goruntime::sync::RwLock::new(
                 tidb_planner_core_operator_logicalop::cte::CteClass {
                     id_for_storage: 1,
                     is_distinct: false,

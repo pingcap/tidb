@@ -22,7 +22,8 @@
 //! as the thread's span (`tidb_tracing`), the regions opened under it
 //! are the recorded spans, and the formats render what was recorded.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::{core_time_from_datetime, Datum, FieldType, FieldTypeCode, Time, TimeType};
 use tidb_tracing::{RawSpan, ThreadSpanGuard, Tracer, TRACE_EVENT_KEY};

@@ -11,6 +11,7 @@ description = "TiDB statistics handle Ristretto LFU cache."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 foldhash.workspace = true
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-memory = { path = "../tidb-memory" }

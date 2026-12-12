@@ -29,7 +29,8 @@ use crate::DriverError;
 /// `mockMergeMockInspectionTables` failpoint reads.
 pub mod mock {
     use super::{HashMap, TableSnapshot};
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::PoisonError;
+    use tidb_goruntime::sync::Mutex;
 
     static INSPECTION_TABLES: Mutex<Option<HashMap<String, TableSnapshot>>> = Mutex::new(None);
 

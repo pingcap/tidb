@@ -1,7 +1,7 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `conflictrows/cleanup_test.go`, over a local store.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use chrono::{TimeZone, Utc};
 use tidb_dxf::TaskType;

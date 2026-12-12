@@ -21,7 +21,8 @@ pub mod runtime_info;
 pub mod scheduler;
 pub mod task_executor;
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 pub use tidb_dxf_importinto_taskkey::for_job as task_key;
 

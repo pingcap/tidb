@@ -15,6 +15,7 @@ workspace = true
 test-util = []
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-domain-infosync = { path = "../tidb-domain-infosync" }

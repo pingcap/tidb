@@ -17,7 +17,7 @@
 //! accumulates the same map per session.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::SystemTime;
 
 /// Go `variable.TableDelta`.

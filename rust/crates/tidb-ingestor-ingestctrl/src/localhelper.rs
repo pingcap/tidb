@@ -2,7 +2,7 @@
 //! Go `pkg/ingestor/ingestctrl/localhelper.go`.
 use crate::{Error, Result, rate_limiter::IngestLimiter};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 use tidb_gocontext::Context;
 use tidb_proto::{import_sstpb as sst, metapb};

@@ -27,7 +27,8 @@
 //! which tables are read: the plan does.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::Mutex;
 use tidb_datatype::Datum;
 use tidb_planner_core_operator_logicalop::mem_table::QueryTimeRange;
 use tidb_planner::memtable_predicate_extractor::MemTableExtractor;
@@ -212,7 +213,7 @@ impl MemTableRetrieval {
         !self.lock().pending.is_empty()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, RetrievalState> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, RetrievalState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

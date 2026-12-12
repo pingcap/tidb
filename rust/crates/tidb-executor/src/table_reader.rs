@@ -84,8 +84,8 @@ pub(crate) fn paging_size_bytes(ctx: &crate::StmtContext) -> u64 {
 /// group.
 pub type ResourceGroupRuntimeState = std::sync::Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>;
 
-static RESOURCE_GROUP_RUNTIME_STATE: std::sync::RwLock<Option<ResourceGroupRuntimeState>> =
-    std::sync::RwLock::new(None);
+static RESOURCE_GROUP_RUNTIME_STATE: tidb_goruntime::sync::RwLock<Option<ResourceGroupRuntimeState>> =
+    tidb_goruntime::sync::RwLock::new(None);
 
 /// Installs (or, with `None`, removes) the running domain's resource-group
 /// controller lookup, Go `dom.ResourceGroupsController()`.

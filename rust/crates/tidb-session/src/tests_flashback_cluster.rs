@@ -18,7 +18,8 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use chrono::TimeZone as _;
 use tidb_domain_infosync::schedule_manager::{get_pd_schedule_config, set_pd_schedule_config};

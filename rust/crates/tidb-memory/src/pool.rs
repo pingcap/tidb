@@ -37,7 +37,8 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// The default allocation alignment size (Go `DefPoolAllocAlignSize`).
 pub const DEF_POOL_ALLOC_ALIGN_SIZE: i64 = 10 * 1024;

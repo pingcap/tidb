@@ -12,6 +12,7 @@ description = "TiDB generic statistics usage collector."
 test = false
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 crossbeam-channel = "0.5"
 
 [lints]

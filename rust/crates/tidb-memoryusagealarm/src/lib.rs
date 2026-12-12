@@ -115,7 +115,7 @@ pub struct Handle {
     exit: crossbeam_channel::Receiver<()>,
     // The outer option is Go's nil atomic pointer (SetSessionManager was
     // never called); the inner option is a stored nil sessmgr.Manager.
-    sm: std::sync::Mutex<Option<Option<Arc<dyn SessionManager>>>>,
+    sm: tidb_goruntime::sync::Mutex<Option<Option<Arc<dyn SessionManager>>>>,
     config_provider: Arc<dyn ConfigProvider>,
 }
 
@@ -127,7 +127,7 @@ impl Handle {
     ) -> Handle {
         Handle {
             exit,
-            sm: std::sync::Mutex::new(None),
+            sm: tidb_goruntime::sync::Mutex::new(None),
             config_provider,
         }
     }
@@ -940,7 +940,7 @@ mod tests {
     struct MockConfigProvider {
         log_dir: PathBuf,
         component_name: String,
-        ratio: std::sync::Mutex<f64>,
+        ratio: tidb_goruntime::sync::Mutex<f64>,
         keep_num: std::sync::atomic::AtomicI64,
     }
 
@@ -949,7 +949,7 @@ mod tests {
             MockConfigProvider {
                 log_dir: std::env::temp_dir(),
                 component_name: component_name.to_owned(),
-                ratio: std::sync::Mutex::new(ratio),
+                ratio: tidb_goruntime::sync::Mutex::new(ratio),
                 keep_num: std::sync::atomic::AtomicI64::new(keep_num),
             }
         }

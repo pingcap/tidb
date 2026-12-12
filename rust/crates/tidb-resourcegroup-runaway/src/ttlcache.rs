@@ -25,7 +25,7 @@
 //! new item's map entry).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Condvar, Mutex};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// `ttlcache.EvictionReason`.
@@ -102,7 +102,7 @@ impl<V: Clone> Cache<V> {
         self.eviction.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(Box::new(callback));
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Items<V>> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, Items<V>> {
         self.items.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
@@ -254,7 +254,8 @@ impl<V: Clone> Cache<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex as StdMutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex as StdMutex;
 
     #[test]
     fn capacity_evicts_the_least_recently_used_and_get_does_not_touch() {

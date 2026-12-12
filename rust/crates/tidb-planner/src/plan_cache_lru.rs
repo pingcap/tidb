@@ -422,8 +422,8 @@ mod tests {
     #[test]
     fn set_capacity_refuses_below_one_and_shrinks_by_evicting() {
         let mut cache = LruPlanCache::<TestValue>::new(5, 0, 0.0);
-        let evicted: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let evicted: std::sync::Arc<tidb_goruntime::sync::Mutex<Vec<String>>> =
+            std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let evicted_sink = std::sync::Arc::clone(&evicted);
         cache.set_on_evict(Box::new(move |key, _| {
             evicted_sink.lock().unwrap().push(key.to_owned());
@@ -478,8 +478,8 @@ mod tests {
     #[test]
     fn memory_usage_tracks_puts_evictions_and_deletes() {
         let mut cache = LruPlanCache::<TestValue>::new(3, 0, 0.0);
-        let evicted_total: std::sync::Arc<std::sync::Mutex<i64>> =
-            std::sync::Arc::new(std::sync::Mutex::new(0));
+        let evicted_total: std::sync::Arc<tidb_goruntime::sync::Mutex<i64>> =
+            std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(0));
         let evicted_total_sink = std::sync::Arc::clone(&evicted_total);
         cache.set_on_evict(Box::new(move |key, value| {
             // Each eviction removes `len(key) + usage` from the total.

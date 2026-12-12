@@ -22,7 +22,8 @@
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 use crate::mem_table_retrieval::StmtMemTableRetrieval as _;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::access_path::{HandleOutputColumn, LookupProbePart};
@@ -8970,7 +8971,7 @@ use super::*;
             cte_as_name: "r".to_owned(),
             cte_name: "r".to_owned(),
 
-            cte: std::sync::Arc::new(std::sync::RwLock::new(
+            cte: std::sync::Arc::new(tidb_goruntime::sync::RwLock::new(
                 tidb_planner_core_operator_logicalop::cte::CteClass {
                     id_for_storage: storage_id,
                     is_distinct: distinct,

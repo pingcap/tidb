@@ -21,7 +21,8 @@ use tidb_jemalloc as _;
 use std::backtrace::Backtrace;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut, Range};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
 
 /// Go `defaultPoolSize`: how many blocks the pool caches.
 const DEFAULT_POOL_SIZE: isize = 1024;
@@ -174,7 +175,7 @@ impl Limiter {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, LimiterInner> {
+    fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, LimiterInner> {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -335,7 +336,7 @@ impl Pool {
         }
     }
 
-    fn cache(&self) -> std::sync::MutexGuard<'_, PoolState> {
+    fn cache(&self) -> tidb_goruntime::sync::MutexGuard<'_, PoolState> {
         self.block_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -519,7 +520,7 @@ impl Bytes {
 
 /// Read guard for a native Go-style byte slice.
 pub struct BytesRef<'a> {
-    guard: std::sync::RwLockReadGuard<'a, Block>,
+    guard: tidb_goruntime::sync::RwLockReadGuard<'a, Block>,
     range: Range<usize>,
 }
 
@@ -533,7 +534,7 @@ impl Deref for BytesRef<'_> {
 
 /// Write guard for a native Go-style byte slice.
 pub struct BytesMut<'a> {
-    guard: std::sync::RwLockWriteGuard<'a, Block>,
+    guard: tidb_goruntime::sync::RwLockWriteGuard<'a, Block>,
     range: Range<usize>,
 }
 

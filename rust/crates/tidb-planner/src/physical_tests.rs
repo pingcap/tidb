@@ -2368,7 +2368,7 @@ fn a_cte_scan_explains_as_cte_full_scan_like_go_master() {
     // `physical_cte.go:178`). Before this correction the Rust tree named the
     // scan row with the logical type, printing `CTE_N` for both rows.
     use std::sync::Arc;
-    use std::sync::RwLock;
+    use tidb_goruntime::sync::RwLock;
     use tidb_planner_core_operator_logicalop::cte::CteClass;
     use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalCTE};
 
@@ -2727,7 +2727,8 @@ fn a_select_lock_over_a_point_get_becomes_the_point_gets_lock() {
 /// ExhaustPhysicalPlans4LogicalCTE retain the logical class pointer.
 #[test]
 fn test_physical_cte_class_sharing() {
-    use std::sync::{Arc, RwLock};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::RwLock;
     use tidb_planner_core_operator_logicalop::{cte::CteClass, BaseLogicalPlan, LogicalCTE};
     use tidb_planner_core_operator_physicalop::exhaust_physical_plans_4_logical_cte;
 

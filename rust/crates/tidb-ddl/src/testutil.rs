@@ -1,7 +1,7 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ddl/testutil/operator.go`: a source and a sink for operator tests.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 
 use operator::{Operator, OperatorError, SimpleDataChannel, WithSink, WithSource};

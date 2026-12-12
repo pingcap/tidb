@@ -18,7 +18,8 @@
 //! statistics back is Go's statements in [`crate::read`].
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_datatype::{
     FieldType,

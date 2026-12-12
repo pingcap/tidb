@@ -119,7 +119,7 @@ pub struct BasePhysicalPlan {
 /// shared reference, so the cache is interior-mutable. A clone copies the
 /// cached cost, as Go's shallow copy does.
 #[derive(Debug, Default)]
-pub struct PlanCostVer2Cache(std::sync::Mutex<Option<CostVer2>>);
+pub struct PlanCostVer2Cache(tidb_goruntime::sync::Mutex<Option<CostVer2>>);
 
 impl PlanCostVer2Cache {
     /// The cached cost, `None` while `PlanCostInit` is false.
@@ -136,7 +136,7 @@ impl PlanCostVer2Cache {
 
 impl Clone for PlanCostVer2Cache {
     fn clone(&self) -> Self {
-        Self(std::sync::Mutex::new(self.get()))
+        Self(tidb_goruntime::sync::Mutex::new(self.get()))
     }
 }
 
@@ -1892,7 +1892,7 @@ pub struct PhysicalCTEStorage {
     /// Go `CteName`.
     pub cte_name: String,
     /// Go `CTE`: the same class retained by the logical plan and every physical clone.
-    pub cte: std::sync::Arc<std::sync::RwLock<tidb_planner_core_operator_logicalop::cte::CteClass>>,
+    pub cte: std::sync::Arc<tidb_goruntime::sync::RwLock<tidb_planner_core_operator_logicalop::cte::CteClass>>,
 }
 
 impl PhysicalCTEStorage {
@@ -2006,7 +2006,7 @@ pub struct PhysicalCTE {
     /// Go `CteName`.
     pub cte_name: String,
     /// Go `CTE`: the same class retained by the logical plan and every physical clone.
-    pub cte: std::sync::Arc<std::sync::RwLock<tidb_planner_core_operator_logicalop::cte::CteClass>>,
+    pub cte: std::sync::Arc<tidb_goruntime::sync::RwLock<tidb_planner_core_operator_logicalop::cte::CteClass>>,
 }
 
 impl PhysicalCTE {
@@ -6391,7 +6391,7 @@ impl PhysicalPlan {
             Self::ShuffleReceiver(op) => Self::ShuffleReceiver(PhysicalShuffleReceiverStub {
                 base: base_of(&op.base),
                 data_source: op.data_source.clone(),
-                receiver: std::sync::Mutex::new(op.receiver.lock().unwrap().clone()),
+                receiver: tidb_goruntime::sync::Mutex::new(op.receiver.lock().unwrap().clone()),
             }),
             Self::Shuffle(op) => Self::Shuffle(PhysicalShuffle {
                 base: base_of(&op.base),
@@ -6801,7 +6801,7 @@ pub fn clone_for_apply_worker(plan: &PhysicalPlan) -> PhysicalPlan {
         if let Some(old) = &column.data {
             let identity = std::sync::Arc::as_ptr(old).addr();
             let binding = bindings.entry(identity).or_insert_with(|| {
-                std::sync::Arc::new(std::sync::RwLock::new(
+                std::sync::Arc::new(tidb_goruntime::sync::RwLock::new(
                     old.read()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .clone(),

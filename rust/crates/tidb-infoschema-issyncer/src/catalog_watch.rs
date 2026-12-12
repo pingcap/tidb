@@ -86,7 +86,8 @@
 //! privilege reloader from the schema-version key would be a guess.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -362,7 +363,7 @@ impl InfoCache {
 
     /// Serializes one reload (load, validator update, publication), as Go's
     /// `Syncer.Reload` holds `s.m`.
-    pub fn lock_reload(&self) -> std::sync::MutexGuard<'_, ()> {
+    pub fn lock_reload(&self) -> tidb_goruntime::sync::MutexGuard<'_, ()> {
         self.reload
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

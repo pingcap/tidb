@@ -16,7 +16,8 @@
 //! 33bdc22d43d, cd9601b3f2f, d64475d5ae7): statement-local admission control
 //! for an early-stop ordered LIMIT scan.
 
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock, PoisonError};
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender};

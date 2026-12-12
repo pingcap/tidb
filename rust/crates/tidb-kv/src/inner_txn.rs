@@ -18,7 +18,8 @@
 //! timestamp conversion, and long-running diagnostic side effect together.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 /// Duration after which an internal transaction is considered long-running.

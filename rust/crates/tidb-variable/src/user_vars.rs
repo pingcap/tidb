@@ -24,7 +24,8 @@
 //! through the interior lock, so clones of a handle still see one store.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 #[cfg(test)]
 use tidb_datatype::FieldTypeCode;
@@ -63,13 +64,13 @@ impl UserVars {
         Self::default()
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, UserVarsInner> {
+    fn read(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, UserVarsInner> {
         self.inner
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, UserVarsInner> {
+    fn write(&self) -> tidb_goruntime::sync::RwLockWriteGuard<'_, UserVarsInner> {
         self.inner
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())

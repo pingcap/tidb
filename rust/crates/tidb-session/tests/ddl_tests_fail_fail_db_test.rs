@@ -160,7 +160,8 @@ fn test_fail_before_decode_args() {
 #[test]
 fn test_cancel_add_index_job_error() {
     use std::sync::atomic::{AtomicI64, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     let mut tk = TestKit::new();
     let tk1 = Arc::new(Mutex::new(tk.new_tk()));
     tk.must_exec("use test");
@@ -264,7 +265,8 @@ fn update_handle_failed_past_the_error_limit_fails_the_job() {
 #[test]
 fn test_cancel_add_index_panic() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
     let mut tk = TestKit::new();
     let tk_cancel = Arc::new(Mutex::new(tk.new_tk()));
     let _panic = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/errorMockPanic", "return(true)");

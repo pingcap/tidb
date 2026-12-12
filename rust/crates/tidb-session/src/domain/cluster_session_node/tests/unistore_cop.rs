@@ -3660,7 +3660,7 @@ fn distinct_variance_is_computed_in_two_passes_like_go() {
 /// Delegates the analysis and fails the statement's closing cache update.
 struct FailingStatsCacheUpdate {
     inner: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze>,
-    updated: Arc<std::sync::Mutex<Vec<i64>>>,
+    updated: Arc<tidb_goruntime::sync::Mutex<Vec<i64>>>,
 }
 
 impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for FailingStatsCacheUpdate {
@@ -6623,7 +6623,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
         .expect("session opens");
     rows(&mut session, "USE test");
     rows(&mut session, "CREATE TABLE request_source (a INT PRIMARY KEY, b INT)");
-    let sent: Arc<std::sync::Mutex<Vec<(&'static str, String)>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<(&'static str, String)>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
@@ -6659,9 +6659,9 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     // Go's DDL worker: an ADD INDEX job's steps commit as `ddl_add_index`
     // (`prepareTxn`'s `setDDLSourceForDiagnosis`), and its backfill writes
     // the index with `ExplicitTypeDDL` beside it.
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let submitted: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let reorg_meta: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
+    let submitted: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
+    let reorg_meta: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let (recorded, recorded_submission, recorded_reorg) =
         (Arc::clone(&sent), Arc::clone(&submitted), Arc::clone(&reorg_meta));
     let reorg_table =
@@ -6700,7 +6700,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
 
     // Go `advisoryLock`: GET_LOCK's own session runs under
     // `kv.InternalTxnOthers`.
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
@@ -6726,7 +6726,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     // restricted SQL under `kv.InternalTxnSysVar`. Only the table's own
     // requests count: background work (an infoschema reload, whose Go
     // snapshot carries no source) may send `unknown` ones meanwhile.
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     let blacklist_table = tidb_tablecodec::table_key::gen_table_prefix(system_table_id(&mut session, "expr_pushdown_blacklist"));
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
@@ -6751,7 +6751,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
     stack.rpc.set_send_hook(None);
     let sent = sent.lock().unwrap().clone();
     assert!(!sent.is_empty() && sent.iter().all(|source| source == "internal_others"), "{sent:?}");
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
@@ -6775,7 +6775,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
 
     // Go bindinfo: the binding's rows are written under
     // `kv.InternalTxnBindInfo`.
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         if let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::kvrpcpb::PrewriteRequest>() {
@@ -6796,7 +6796,7 @@ fn a_statements_requests_carry_its_label_as_their_source() {
 
     // Go `SQLBindExec.reloadBindings`: the reload reads `mysql.bind_info`
     // on the binding maintenance session, under `kv.InternalTxnBindInfo`.
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();
@@ -7348,7 +7348,7 @@ fn an_internal_statement_timestamp_read_carries_the_sessions_source() {
     let done_table =
         tidb_tablecodec::table_key::gen_table_prefix(system_table_id(&mut session, "gc_delete_range_done"));
     rows(&mut session, "INSERT INTO mysql.gc_delete_range VALUES (9001, 1, '745f61', '745f62', 1)");
-    let sent: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<String>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let any = request.as_any();

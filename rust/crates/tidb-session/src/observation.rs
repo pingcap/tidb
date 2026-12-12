@@ -68,7 +68,7 @@ fn statement_text_in(sql: &str, client: tidb_charset::Encoding) -> std::borrow::
 /// pairs of a statement's visit infos (a global visit names none), into the
 /// statement's observed phases.
 pub(crate) fn observe_statement_tables_in<'a>(
-    phases: &std::sync::Mutex<StatementPhases>,
+    phases: &tidb_goruntime::sync::Mutex<StatementPhases>,
     names: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
     let mut tables = Vec::new();
@@ -1449,7 +1449,7 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
         std::borrow::Cow::Borrowed(self.current_identity().map_or("", |(user, _)| user))
     }
 
-    fn process_plan_info_cell(&self) -> Arc<std::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
+    fn process_plan_info_cell(&self) -> Arc<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
         Arc::clone(&self.process_plan_info)
     }
 }

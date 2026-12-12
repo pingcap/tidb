@@ -18,7 +18,7 @@
 use tidb_jemalloc as _;
 
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use openssl::asn1::Asn1Time;

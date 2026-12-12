@@ -14,7 +14,8 @@
 
 //! Go simple.killRemoteConn and store/copr memory-table requests on the real wire.
 use prost::Message;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
+use tidb_goruntime::sync::Mutex;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, SessionTimeZone};
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
 use tidb_executor::cluster_peer::{peer_addresses, ClusterPeerClient};

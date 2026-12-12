@@ -2076,7 +2076,7 @@ fn a_tiflash_request_names_no_resource_group_without_resource_control_like_go() 
     rows(&mut session, "set @@session.tidb_allow_tiflash_cop=ON");
     rows(&mut session, "set @@session.tidb_allow_mpp=OFF");
 
-    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sent = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let recorded = std::sync::Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(std::sync::Arc::new(move |request| {
         let any = request.as_any();

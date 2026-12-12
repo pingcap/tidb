@@ -15,7 +15,8 @@
 //! Instance error and warning summaries from `pkg/errno/infoschema.go`.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::OnceLock;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
 /// Error and warning counters for one MySQL error code.

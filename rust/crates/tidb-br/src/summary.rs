@@ -59,7 +59,8 @@
 //!   in key order.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use tidb_log::{Field, Value};
@@ -500,8 +501,8 @@ pub fn log(msg: &str, fields: &[Field]) {
 mod tests {
     /// Serializes this module's tests, which point the process-wide logger
     /// at their own sink.
-    fn global_logger_test_guard() -> std::sync::MutexGuard<'static, ()> {
-        static GLOBAL_TEST_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn global_logger_test_guard() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
+        static GLOBAL_TEST_GUARD: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
         GLOBAL_TEST_GUARD
             .lock()
             .unwrap_or_else(|error| error.into_inner())

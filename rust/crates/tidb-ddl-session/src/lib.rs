@@ -21,7 +21,8 @@ use tidb_jemalloc as _;
 use std::error::Error as StdError;
 use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use prometheus::{exponential_buckets, HistogramOpts, HistogramVec};

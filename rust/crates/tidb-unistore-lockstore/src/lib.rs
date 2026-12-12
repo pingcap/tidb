@@ -93,7 +93,8 @@ pub use iterator::Iterator;
 
 use std::cmp::Ordering;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::Mutex;
 
 use arc_swap::ArcSwap;
 
@@ -341,7 +342,7 @@ impl MemStore {
         ls
     }
 
-    fn lock_writer(&self) -> std::sync::MutexGuard<'_, Writer> {
+    fn lock_writer(&self) -> tidb_goruntime::sync::MutexGuard<'_, Writer> {
         self.writer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -702,7 +703,7 @@ impl MemStore {
 /// [`MemStore::writer`]: writes applied under one hold of the writer.
 pub struct MemStoreWriter<'a> {
     ls: &'a MemStore,
-    writer: std::sync::MutexGuard<'a, Writer>,
+    writer: tidb_goruntime::sync::MutexGuard<'a, Writer>,
 }
 
 impl MemStoreWriter<'_> {
@@ -788,7 +789,8 @@ fn default_seed() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, RwLock};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::RwLock;
     use std::time::{Duration, Instant};
 
     use super::*;

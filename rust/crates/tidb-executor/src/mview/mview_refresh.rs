@@ -1042,7 +1042,7 @@ fn collect_mlog_scan_plan_ids(plan: &tidb_planner_core_operator_physicalop::Phys
 }
 
 /// Go `mvRefreshSchemaReloadMu`.
-static MV_REFRESH_SCHEMA_RELOAD_MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static MV_REFRESH_SCHEMA_RELOAD_MU: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
 /// Go `ensureMVRefreshSchemaVersion`: under the advisory lock, a refresh
 /// reloads this node's schema when the store holds a committed DDL that

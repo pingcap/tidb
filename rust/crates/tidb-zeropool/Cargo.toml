@@ -11,6 +11,7 @@ description = "TiDB util/zeropool: Go pkg/util/zeropool (Rust rewrite)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 
 [[bench]]
 name = "zeropool"

@@ -15,7 +15,8 @@
 //! Go `pkg/util/topsql/reporter/reporter.go`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -266,11 +267,11 @@ impl RemoteTopSqlReporter {
         }
     }
 
-    fn lock_collecting(&self) -> std::sync::MutexGuard<'_, Collecting> {
+    fn lock_collecting(&self) -> tidb_goruntime::sync::MutexGuard<'_, Collecting> {
         self.collecting.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn lock_stmt_stats_buffer(&self) -> std::sync::MutexGuard<'_, HashMap<u64, StatementStatsMap>> {
+    fn lock_stmt_stats_buffer(&self) -> tidb_goruntime::sync::MutexGuard<'_, HashMap<u64, StatementStatsMap>> {
         self.stmt_stats_buffer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

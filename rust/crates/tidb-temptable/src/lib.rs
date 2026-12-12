@@ -23,7 +23,8 @@ use tidb_jemalloc as _;
 use tidb_driver_error::DriverError;
 use tidb_hack::go_to_lower;
 use tidb_infoschema::session_tables::{self, SessionTables};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_kv::storage::StorageError;
 use tidb_model::db::DBInfo;

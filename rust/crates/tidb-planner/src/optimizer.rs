@@ -833,7 +833,7 @@ pub fn record_used_item_stats_status(
     );
 }
 
-fn read<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+fn read<T>(lock: &tidb_goruntime::sync::RwLock<T>) -> tidb_goruntime::sync::RwLockReadGuard<'_, T> {
     lock.read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -1133,8 +1133,8 @@ impl tidb_planner_core_operator_logicalop::plan_context::CteOptimizer
 {
     fn optimize_cte(
         &self,
-        class: &Arc<std::sync::RwLock<CteClass>>,
-        seed_stat: Option<&Arc<std::sync::RwLock<StatsInfo>>>,
+        class: &Arc<tidb_goruntime::sync::RwLock<CteClass>>,
+        seed_stat: Option<&Arc<tidb_goruntime::sync::RwLock<StatsInfo>>>,
         rule_context: &RuleContext<'_>,
     ) -> Result<(), tidb_planner_core_base::PlanError> {
         if class.read().unwrap().seed_part_physical_plan.is_some() {
@@ -1155,8 +1155,8 @@ impl tidb_planner_core_operator_logicalop::plan_context::CteOptimizer
 impl StatementCteOptimizer<'_> {
     fn optimize_class(
         &self,
-        class: &Arc<std::sync::RwLock<CteClass>>,
-        seed_stat: Option<&Arc<std::sync::RwLock<StatsInfo>>>,
+        class: &Arc<tidb_goruntime::sync::RwLock<CteClass>>,
+        seed_stat: Option<&Arc<tidb_goruntime::sync::RwLock<StatsInfo>>>,
         rule_context: &RuleContext<'_>,
     ) -> Result<(), tidb_planner_core_base::PlanError> {
         let (mut seed, mut opt_flag, predicates) = {

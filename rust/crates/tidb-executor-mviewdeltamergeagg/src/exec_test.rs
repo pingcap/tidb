@@ -14,7 +14,8 @@
 
 //! Go master `pkg/executor/mviewdeltamergeagg/exec_test.go`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_chunk::chunk::Chunk;
@@ -893,7 +894,7 @@ impl Executor for RowsExec {
 /// on each `Open`, the rows for the bound key.
 struct MockSingleRowRecomputeExec {
     inner: RowsExec,
-    key: Arc<std::sync::RwLock<tidb_datatype::Datum>>,
+    key: Arc<tidb_goruntime::sync::RwLock<tidb_datatype::Datum>>,
     values: std::collections::HashMap<i64, Vec<i64>>,
     calls: Arc<std::sync::atomic::AtomicUsize>,
 }
