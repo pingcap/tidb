@@ -70,7 +70,7 @@ func (w *statementRUExprWork) addExpr(expr expression.Expression, rootSlot bool)
 				return false
 			}
 			args := e.GetArgs()
-			if e.FuncName.L == ast.In && e.HasLiteralInList() {
+			if e.FuncName.L == ast.In && e.HasLeafOnlyInList() {
 				args = args[:1] // Only the probe can contribute expression work.
 			}
 			switch e.FuncName.L {

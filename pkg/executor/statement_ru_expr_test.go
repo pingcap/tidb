@@ -55,30 +55,39 @@ func TestStatementRUExprWork(t *testing.T) {
 		inArgs = append(inArgs, &expression.Constant{Value: types.NewIntDatum(int64(i)), RetType: intType})
 	}
 	in := fn(ast.In, intType, inArgs...).(*expression.ScalarFunction)
-	require.True(t, in.HasLiteralInList())
-	require.True(t, in.Clone().(*expression.ScalarFunction).HasLiteralInList())
+	require.True(t, in.HasLeafOnlyInList())
+	require.True(t, in.Clone().(*expression.ScalarFunction).HasLeafOnlyInList())
 	assertBase(in, 1)
 
 	md5 := fn(ast.MD5, textCol.RetType, textCol)
 	literal := &expression.Constant{Value: types.NewStringDatum("abc"), RetType: textCol.RetType}
 	constHash := fn(ast.MD5, textCol.RetType, literal)
 	for _, tc := range []struct {
-		rhs         expression.Expression
-		literalList bool
-		hashes      float64
+		rhs          expression.Expression
+		leafOnlyList bool
+		hashes       float64
 	}{
 		{literal, true, 1},
+		{textCol, true, 1},
+		{&expression.CorrelatedColumn{Column: *textCol, Data: &literal.Value}, true, 1},
 		{md5, false, 2},
 		{constHash, false, 2},
 		{&expression.Constant{RetType: textCol.RetType, DeferredExpr: constHash}, false, 2},
 	} {
 		in := fn(ast.In, intType, md5, literal, tc.rhs).(*expression.ScalarFunction)
-		require.Equal(t, tc.literalList, in.HasLiteralInList())
+		require.Equal(t, tc.leafOnlyList, in.HasLeafOnlyInList())
 		work := statementRUExprWork{evaluateDeferred: true}
 		require.True(t, work.addExpr(in, true))
 		require.Equal(t, tc.hashes, work.ExprHash)
 		require.Equal(t, 1+tc.hashes, work.base)
 	}
+	// Projection elimination may substitute an expression for a cloned column.
+	rewritten := fn(ast.In, intType, textCol, literal, textCol).Clone().(*expression.ScalarFunction)
+	rewritten.GetArgs()[2] = md5
+	var rewrittenWork statementRUExprWork
+	require.True(t, rewrittenWork.addExpr(rewritten, true))
+	require.Equal(t, float64(1), rewrittenWork.ExprHash)
+
 	for _, tc := range []struct {
 		name string
 		want ruv2.ExprUnits

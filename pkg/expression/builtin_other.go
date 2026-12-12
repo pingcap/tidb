@@ -98,11 +98,16 @@ func (c *inFunctionClass) getFunction(ctx BuildContext, args []Expression) (sig 
 	if err != nil {
 		return nil, err
 	}
-	in := baseInSig{baseBuiltinFunc: bf, literalList: true}
+	in := baseInSig{baseBuiltinFunc: bf, leafOnlyList: true}
 	for i := 1; i < len(args); i++ {
-		if in.literalList {
-			c, ok := args[i].(*Constant)
-			in.literalList = ok && c.DeferredExpr == nil && c.ParamMarker == nil
+		if in.leafOnlyList {
+			switch arg := args[i].(type) {
+			case *Column, *CorrelatedColumn:
+			case *Constant:
+				in.leafOnlyList = arg.DeferredExpr == nil && arg.ParamMarker == nil
+			default:
+				in.leafOnlyList = false
+			}
 		}
 		DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 	}
@@ -196,27 +201,28 @@ type baseInSig struct {
 	// It works with builtinInXXXSig.hashset to accelerate 'eval'.
 	nonConstArgsIdx []int
 	hasNull         bool
-	literalList     bool // Every RHS argument is a literal after coercion.
+	leafOnlyList    bool // Only plain constants and columns on the RHS after coercion.
 
 	// NOTE: Any new fields added here must be thread-safe or immutable during execution,
 	// as this expression may be shared across sessions.
 	// If a field does not meet these requirements, set SafeToShareAcrossSession to false.
 }
 
-// HasLiteralInList reports whether the IN signature knows that every list item
-// is a plain constant. Other signatures and unclassified lists return false.
-func (sf *ScalarFunction) HasLiteralInList() bool {
-	in, ok := sf.Function.(interface{ hasLiteralInList() bool })
-	return ok && in.hasLiteralInList()
+// HasLeafOnlyInList reports whether the IN signature knows that every list item
+// is a plain constant or column after coercion.
+func (sf *ScalarFunction) HasLeafOnlyInList() bool {
+	in, ok := sf.Function.(interface{ hasLeafOnlyInList() bool })
+	return ok && in.hasLeafOnlyInList()
 }
 
-func (b *baseInSig) hasLiteralInList() bool { return b.literalList }
+func (b *baseInSig) hasLeafOnlyInList() bool { return b.leafOnlyList }
 
 func (b *baseInSig) cloneFrom(from *baseInSig) {
 	b.baseBuiltinFunc.cloneFrom(&from.baseBuiltinFunc)
 	b.nonConstArgsIdx = slices.Clone(from.nonConstArgsIdx)
 	b.hasNull = from.hasNull
-	b.literalList = from.literalList
+	// Projection elimination can replace a column in the cloned list with a function.
+	b.leafOnlyList = from.leafOnlyList && len(from.nonConstArgsIdx) == 0
 }
 
 // builtinInIntSig see https://dev.mysql.com/doc/refman/5.7/en/comparison-operators.html#function_in
