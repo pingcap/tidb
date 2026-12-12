@@ -1796,6 +1796,11 @@ error = '''
 Query execution was interrupted
 '''
 
+["executor:1319"]
+error = '''
+Undefined CONDITION: %s
+'''
+
 ["executor:1347"]
 error = '''
 '%-.192s.%-.192s' is not %s
@@ -1829,6 +1834,11 @@ Plugin '%-.192s' is not loaded
 ["executor:1568"]
 error = '''
 Transaction characteristics can't be changed while a transaction is in progress
+'''
+
+["executor:1648"]
+error = '''
+Data too long for condition item '%s'
 '''
 
 ["executor:1699"]

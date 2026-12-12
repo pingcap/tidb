@@ -1747,6 +1747,7 @@ func (cc *clientConn) writeError(ctx context.Context, e error) error {
 		te *terror.Error
 		ok bool
 	)
+	extendMsg := true
 	originErr := errors.Cause(e)
 	if te, ok = originErr.(*terror.Error); ok {
 		m = terror.ToSQLError(te)
@@ -1755,11 +1756,17 @@ func (cc *clientConn) writeError(ctx context.Context, e error) error {
 		switch y := e.(type) {
 		case *terror.Error:
 			m = terror.ToSQLError(y)
+		case *mysql.SignalError:
+			// The message is given by the SIGNAL statement, so it must not be extended.
+			m = &y.SQLError
+			extendMsg = false
 		default:
 			m = mysql.NewErrf(mysql.ErrUnknown, "%s", nil, e.Error())
 		}
 	}
-	errmsg.Extend(m)
+	if extendMsg {
+		errmsg.Extend(m)
+	}
 
 	cc.lastCode = m.Code
 	defer errno.IncrementError(m.Code, cc.user, cc.peerHost)

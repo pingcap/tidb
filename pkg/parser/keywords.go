@@ -602,6 +602,7 @@ var Keywords = []KeywordsType{
 	{"SHARE", false, "unreserved"},
 	{"SHARED", false, "unreserved"},
 	{"SHUTDOWN", false, "unreserved"},
+	{"SIGNAL", false, "unreserved"},
 	{"SIGNED", false, "unreserved"},
 	{"SIMPLE", false, "unreserved"},
 	{"SKIP", false, "unreserved"},
