@@ -262,6 +262,68 @@ func TestAnalyzeSuiteRegression(t *testing.T) {
 				}
 			}
 		}
+
+		// issue:74399
+		tk.MustExec("use test")
+		// The WordPress schema uses zero-date defaults.
+		tk.MustExec("set @@session.sql_mode = ''")
+		tk.MustExec("CREATE TABLE `wp_posts` (" +
+			"  `ID` bigint unsigned NOT NULL AUTO_INCREMENT," +
+			"  `post_author` bigint unsigned NOT NULL DEFAULT '0'," +
+			"  `post_date` datetime NOT NULL DEFAULT '0000-00-00 00:00:00'," +
+			"  `post_date_gmt` datetime NOT NULL DEFAULT '0000-00-00 00:00:00'," +
+			"  `post_content` longtext NOT NULL," +
+			"  `post_title` text NOT NULL," +
+			"  `post_excerpt` text NOT NULL," +
+			"  `post_status` varchar(20) NOT NULL DEFAULT 'publish'," +
+			"  `comment_status` varchar(20) NOT NULL DEFAULT 'open'," +
+			"  `ping_status` varchar(20) NOT NULL DEFAULT 'open'," +
+			"  `post_password` varchar(255) NOT NULL DEFAULT ''," +
+			"  `post_name` varchar(200) NOT NULL DEFAULT ''," +
+			"  `to_ping` text NOT NULL," +
+			"  `pinged` text NOT NULL," +
+			"  `post_modified` datetime NOT NULL DEFAULT '0000-00-00 00:00:00'," +
+			"  `post_modified_gmt` datetime NOT NULL DEFAULT '0000-00-00 00:00:00'," +
+			"  `post_content_filtered` longtext NOT NULL," +
+			"  `post_parent` bigint unsigned NOT NULL DEFAULT '0'," +
+			"  `guid` varchar(255) NOT NULL DEFAULT ''," +
+			"  `menu_order` int NOT NULL DEFAULT '0'," +
+			"  `post_type` varchar(20) NOT NULL DEFAULT 'post'," +
+			"  `post_mime_type` varchar(100) NOT NULL DEFAULT ''," +
+			"  `comment_count` bigint NOT NULL DEFAULT '0'," +
+			"  PRIMARY KEY (`ID`)," +
+			"  KEY `post_name` (`post_name`(191))," +
+			"  KEY `type_status_date` (`post_type`,`post_status`,`post_date`,`ID`)," +
+			"  KEY `post_parent` (`post_parent`)," +
+			"  KEY `post_author` (`post_author`)," +
+			"  KEY `type_status_author` (`post_type`,`post_status`,`post_author`)" +
+			") DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
+		tk.MustExec("CREATE TABLE `wp_term_relationships` (" +
+			"  `object_id` bigint unsigned NOT NULL DEFAULT '0'," +
+			"  `term_taxonomy_id` bigint unsigned NOT NULL DEFAULT '0'," +
+			"  `term_order` int NOT NULL DEFAULT '0'," +
+			"  PRIMARY KEY (`object_id`,`term_taxonomy_id`)," +
+			"  KEY `term_taxonomy_id` (`term_taxonomy_id`)" +
+			") DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci")
+		tk.MustExec("set @@session.sql_mode = default")
+		// 50K products (ID 1..50000) followed by 1M order placeholders, so post_type
+		// is correlated with the handle order and the products are clustered.
+		require.NoError(t, testkit.LoadTableStats("issue74399.wp_posts.json", dom))
+		require.NoError(t, testkit.LoadTableStats("issue74399.wp_term_relationships.json", dom))
+		var input74399 []string
+		var output74399 []struct {
+			SQL  string
+			Plan []string
+		}
+		analyzeSuiteData.LoadTestCasesByName("TestIssue74399", t, &input74399, &output74399, cascades, caller)
+		for i, tt := range input74399 {
+			plan := tk.MustQuery(tt)
+			testdata.OnRecord(func() {
+				output74399[i].SQL = tt
+				output74399[i].Plan = testdata.ConvertRowsToStrings(plan.Rows())
+			})
+			plan.Check(testkit.Rows(output74399[i].Plan...))
+		}
 	})
 }
 

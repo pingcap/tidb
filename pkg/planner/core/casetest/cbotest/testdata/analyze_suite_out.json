@@ -535,6 +535,48 @@
     ]
   },
   {
+    "Name": "TestIssue74399",
+    "Cases": [
+      {
+        "SQL": "explain format = 'brief' select menu_order, post_title from wp_posts where post_type = 'product' and post_status = 'publish'",
+        "Plan": [
+          "Projection 50000.00 root  test.wp_posts.menu_order, test.wp_posts.post_title",
+          "└─IndexLookUp 50000.00 root  ",
+          "  ├─IndexRangeScan(Build) 50000.00 cop[tikv] table:wp_posts, index:type_status_author(post_type, post_status, post_author) range:[\"\\x1e\\f\\x1e3\\x1d\\xdd\\x1c\\x8f\\x1e\\xb5\\x1cz\\x1e\\x95\" \"\\x1e\\f\\x1e\\xb5\\x1c`\\x1dw\\x1d2\\x1eq\\x1d\\x18\",\"\\x1e\\f\\x1e3\\x1d\\xdd\\x1c\\x8f\\x1e\\xb5\\x1cz\\x1e\\x95\" \"\\x1e\\f\\x1e\\xb5\\x1c`\\x1dw\\x1d2\\x1eq\\x1d\\x18\"], keep order:false",
+          "  └─TableRowIDScan(Probe) 50000.00 cop[tikv] table:wp_posts keep order:false"
+        ]
+      },
+      {
+        "SQL": "explain format = 'brief' select /*+ SET_VAR(tidb_opt_enable_correlation_adjustment=0) */ menu_order, post_title from wp_posts where post_type = 'product' and post_status = 'publish'",
+        "Plan": [
+          "Projection 50000.00 root  test.wp_posts.menu_order, test.wp_posts.post_title",
+          "└─TableReader 50000.00 root  data:Selection",
+          "  └─Selection 50000.00 cop[tikv]  eq(test.wp_posts.post_status, \"publish\"), eq(test.wp_posts.post_type, \"product\")",
+          "    └─TableFullScan 1050000.00 cop[tikv] table:wp_posts keep order:false"
+        ]
+      },
+      {
+        "SQL": "explain format = 'brief' SELECT SQL_CALC_FOUND_ROWS wp_posts.ID FROM wp_posts WHERE 1=1 AND ( wp_posts.ID NOT IN ( SELECT object_id FROM wp_term_relationships WHERE term_taxonomy_id IN (7) ) ) AND ((wp_posts.post_type = 'product' AND (wp_posts.post_status = 'publish'))) GROUP BY wp_posts.ID ORDER BY wp_posts.menu_order ASC, wp_posts.post_title ASC LIMIT 160, 16",
+        "Plan": [
+          "CalcFoundRows 16.00 root  ",
+          "├─TopN 16.00 root  test.wp_posts.menu_order, test.wp_posts.post_title, offset:160, count:16",
+          "│ └─HashJoin 40000.00 root  anti semi join, left side:IndexLookUp, equal:[eq(test.wp_posts.id, test.wp_term_relationships.object_id)]",
+          "│   ├─IndexReader(Build) 1.00 root  index:IndexRangeScan",
+          "│   │ └─IndexRangeScan 1.00 cop[tikv] table:wp_term_relationships, index:term_taxonomy_id(term_taxonomy_id) range:[7,7], keep order:false",
+          "│   └─IndexLookUp(Probe) 50000.00 root  ",
+          "│     ├─IndexRangeScan(Build) 50000.00 cop[tikv] table:wp_posts, index:type_status_author(post_type, post_status, post_author) range:[\"\\x1e\\f\\x1e3\\x1d\\xdd\\x1c\\x8f\\x1e\\xb5\\x1cz\\x1e\\x95\" \"\\x1e\\f\\x1e\\xb5\\x1c`\\x1dw\\x1d2\\x1eq\\x1d\\x18\",\"\\x1e\\f\\x1e3\\x1d\\xdd\\x1c\\x8f\\x1e\\xb5\\x1cz\\x1e\\x95\" \"\\x1e\\f\\x1e\\xb5\\x1c`\\x1dw\\x1d2\\x1eq\\x1d\\x18\"], keep order:false",
+          "│     └─TableRowIDScan(Probe) 50000.00 cop[tikv] table:wp_posts keep order:false",
+          "└─HashAgg 1.00 root  funcs:count(1)->Column#58",
+          "  └─HashJoin 40000.00 root  anti semi join, left side:IndexReader, equal:[eq(test.wp_posts.id, test.wp_term_relationships.object_id)]",
+          "    ├─IndexReader(Build) 1.00 root  index:IndexRangeScan",
+          "    │ └─IndexRangeScan 1.00 cop[tikv] table:wp_term_relationships, index:term_taxonomy_id(term_taxonomy_id) range:[7,7], keep order:false",
+          "    └─IndexReader(Probe) 50000.00 root  index:IndexRangeScan",
+          "      └─IndexRangeScan 50000.00 cop[tikv] table:wp_posts, index:type_status_author(post_type, post_status, post_author) range:[\"\\x1e\\f\\x1e3\\x1d\\xdd\\x1c\\x8f\\x1e\\xb5\\x1cz\\x1e\\x95\" \"\\x1e\\f\\x1e\\xb5\\x1c`\\x1dw\\x1d2\\x1eq\\x1d\\x18\",\"\\x1e\\f\\x1e3\\x1d\\xdd\\x1c\\x8f\\x1e\\xb5\\x1cz\\x1e\\x95\" \"\\x1e\\f\\x1e\\xb5\\x1c`\\x1dw\\x1d2\\x1eq\\x1d\\x18\"], keep order:false"
+        ]
+      }
+    ]
+  },
+  {
     "Name": "TestIssue61389",
     "Cases": [
       {
@@ -583,9 +625,9 @@
       {
         "SQL": "explain format = 'cost_trace' \nSELECT\n  /*+ QB_NAME(`listObjectsWithPrefix_FilterByCreated_Since_Securable`) */\n  path,\n  updated_ms,\n  size,\n  etag,\n  seq,\n  last_seen_ms\nFROM\n  objects FORCE INDEX(idx_metastore_securable_seq)\nWHERE\n  metastore_uuid = 0x3CBCC26CA7E740A48DD164D74757DEE2\n  AND securable_id = 2238365063123291\n  AND (\n    seq > 17299834\n    AND TRUE\n  )\nORDER BY\n  seq\nLIMIT\n  5001;",
         "Plan": [
-          "Projection_32 5001.00 9909305.39 (((((((net(5001*rowsize(54.67)*tidb_kv_net_factor(3.96))) + (((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00)))/15.00) + (((((net(5001*rowsize(273.515)*tidb_kv_net_factor(3.96))) + ((scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(5001*tidb_cpu_factor(49.9))) + (doubleRead(tasks(8.0016)*tidb_request_factor(6e+06)))))/5.00))*1.00)*1.00) + ((cpu(5001*filters(0.08)*tidb_cpu_factor(49.9)))/5.00)) + ((cpu(5001*filters(0.060000000000000005)*tidb_cpu_factor(49.9)))/5.00) root  test.objects.path, test.objects.updated_ms, test.objects.size, test.objects.etag, test.objects.seq, test.objects.last_seen_ms",
-          "└─Projection_31 5001.00 9906310.79 ((((((net(5001*rowsize(54.67)*tidb_kv_net_factor(3.96))) + (((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00)))/15.00) + (((((net(5001*rowsize(273.515)*tidb_kv_net_factor(3.96))) + ((scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(5001*tidb_cpu_factor(49.9))) + (doubleRead(tasks(8.0016)*tidb_request_factor(6e+06)))))/5.00))*1.00)*1.00) + ((cpu(5001*filters(0.08)*tidb_cpu_factor(49.9)))/5.00) root  test.objects.path, test.objects.updated_ms, test.objects.size, test.objects.etag, test.objects.seq, test.objects.last_seen_ms, test.objects.metastore_uuid, test.objects.securable_id",
-          "  └─IndexLookUp_30 5001.00 9902317.99 (((((net(5001*rowsize(54.67)*tidb_kv_net_factor(3.96))) + (((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00)))/15.00) + (((((net(5001*rowsize(273.515)*tidb_kv_net_factor(3.96))) + ((scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(5001*tidb_cpu_factor(49.9))) + (doubleRead(tasks(8.0016)*tidb_request_factor(6e+06)))))/5.00))*1.00)*1.00 root  limit embedded(offset:0, count:5001)",
+          "Projection_32 5001.00 1507385.39 (((((((net(5001*rowsize(54.67)*tidb_kv_net_factor(3.96))) + (((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00)))/15.00) + (((((net(5001*rowsize(273.515)*tidb_kv_net_factor(3.96))) + ((scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(5001*tidb_cpu_factor(49.9))) + (doubleRead(tasks(1)*tidb_request_factor(6e+06)))))/5.00))*1.00)*1.00) + ((cpu(5001*filters(0.08)*tidb_cpu_factor(49.9)))/5.00)) + ((cpu(5001*filters(0.060000000000000005)*tidb_cpu_factor(49.9)))/5.00) root  test.objects.path, test.objects.updated_ms, test.objects.size, test.objects.etag, test.objects.seq, test.objects.last_seen_ms",
+          "└─Projection_31 5001.00 1504390.79 ((((((net(5001*rowsize(54.67)*tidb_kv_net_factor(3.96))) + (((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00)))/15.00) + (((((net(5001*rowsize(273.515)*tidb_kv_net_factor(3.96))) + ((scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(5001*tidb_cpu_factor(49.9))) + (doubleRead(tasks(1)*tidb_request_factor(6e+06)))))/5.00))*1.00)*1.00) + ((cpu(5001*filters(0.08)*tidb_cpu_factor(49.9)))/5.00) root  test.objects.path, test.objects.updated_ms, test.objects.size, test.objects.etag, test.objects.seq, test.objects.last_seen_ms, test.objects.metastore_uuid, test.objects.securable_id",
+          "  └─IndexLookUp_30 5001.00 1500397.99 (((((net(5001*rowsize(54.67)*tidb_kv_net_factor(3.96))) + (((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00)))/15.00) + (((((net(5001*rowsize(273.515)*tidb_kv_net_factor(3.96))) + ((scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(5001*tidb_cpu_factor(49.9))) + (doubleRead(tasks(1)*tidb_request_factor(6e+06)))))/5.00))*1.00)*1.00 root  limit embedded(offset:0, count:5001)",
           "    ├─Limit_29(Build) 5001.00 1253699.35 ((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00) cop[tikv]  offset:0, count:5001",
           "    │ └─IndexRangeScan_27 5001.00 1253699.35 (scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00 cop[tikv] table:objects, index:idx_metastore_securable_seq(metastore_uuid, securable_id, seq) range:(\"<\\xbc\\xc2l\\xa7\\xe7@\\xa4\\x8d\\xd1d\\xd7GW\\xde\\xe2\" 2238365063123291 17299834,\"<\\xbc\\xc2l\\xa7\\xe7@\\xa4\\x8d\\xd1d\\xd7GW\\xde\\xe2\" 2238365063123291 +inf], keep order:true",
           "    └─TableRowIDScan_28(Probe) 5001.00 1688011.54 (scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00 cop[tikv] table:objects keep order:false"
@@ -594,9 +636,9 @@
       {
         "SQL": "explain format = 'cost_trace' \nSELECT\n  /*+ limit_to_cop(), QB_NAME(`listObjectsWithPrefix_FilterByCreated_Since_Securable`) */\n  path,\n  updated_ms,\n  size,\n  etag,\n  seq,\n  last_seen_ms\nFROM\n  objects FORCE INDEX(idx_metastore_securable_seq)\nWHERE\n  metastore_uuid = 0x3CBCC26CA7E740A48DD164D74757DEE2\n  AND securable_id = 2238365063123291\n  AND (\n    seq > 17299834\n    AND TRUE\n  )\nORDER BY\n  seq\nLIMIT\n  5001;",
         "Plan": [
-          "Projection_32 5001.00 9909305.39 (((((((net(5001*rowsize(54.67)*tidb_kv_net_factor(3.96))) + (((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00)))/15.00) + (((((net(5001*rowsize(273.515)*tidb_kv_net_factor(3.96))) + ((scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(5001*tidb_cpu_factor(49.9))) + (doubleRead(tasks(8.0016)*tidb_request_factor(6e+06)))))/5.00))*1.00)*1.00) + ((cpu(5001*filters(0.08)*tidb_cpu_factor(49.9)))/5.00)) + ((cpu(5001*filters(0.060000000000000005)*tidb_cpu_factor(49.9)))/5.00) root  test.objects.path, test.objects.updated_ms, test.objects.size, test.objects.etag, test.objects.seq, test.objects.last_seen_ms",
-          "└─Projection_31 5001.00 9906310.79 ((((((net(5001*rowsize(54.67)*tidb_kv_net_factor(3.96))) + (((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00)))/15.00) + (((((net(5001*rowsize(273.515)*tidb_kv_net_factor(3.96))) + ((scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(5001*tidb_cpu_factor(49.9))) + (doubleRead(tasks(8.0016)*tidb_request_factor(6e+06)))))/5.00))*1.00)*1.00) + ((cpu(5001*filters(0.08)*tidb_cpu_factor(49.9)))/5.00) root  test.objects.path, test.objects.updated_ms, test.objects.size, test.objects.etag, test.objects.seq, test.objects.last_seen_ms, test.objects.metastore_uuid, test.objects.securable_id",
-          "  └─IndexLookUp_30 5001.00 9902317.99 (((((net(5001*rowsize(54.67)*tidb_kv_net_factor(3.96))) + (((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00)))/15.00) + (((((net(5001*rowsize(273.515)*tidb_kv_net_factor(3.96))) + ((scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(5001*tidb_cpu_factor(49.9))) + (doubleRead(tasks(8.0016)*tidb_request_factor(6e+06)))))/5.00))*1.00)*1.00 root  limit embedded(offset:0, count:5001)",
+          "Projection_32 5001.00 1507385.39 (((((((net(5001*rowsize(54.67)*tidb_kv_net_factor(3.96))) + (((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00)))/15.00) + (((((net(5001*rowsize(273.515)*tidb_kv_net_factor(3.96))) + ((scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(5001*tidb_cpu_factor(49.9))) + (doubleRead(tasks(1)*tidb_request_factor(6e+06)))))/5.00))*1.00)*1.00) + ((cpu(5001*filters(0.08)*tidb_cpu_factor(49.9)))/5.00)) + ((cpu(5001*filters(0.060000000000000005)*tidb_cpu_factor(49.9)))/5.00) root  test.objects.path, test.objects.updated_ms, test.objects.size, test.objects.etag, test.objects.seq, test.objects.last_seen_ms",
+          "└─Projection_31 5001.00 1504390.79 ((((((net(5001*rowsize(54.67)*tidb_kv_net_factor(3.96))) + (((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00)))/15.00) + (((((net(5001*rowsize(273.515)*tidb_kv_net_factor(3.96))) + ((scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(5001*tidb_cpu_factor(49.9))) + (doubleRead(tasks(1)*tidb_request_factor(6e+06)))))/5.00))*1.00)*1.00) + ((cpu(5001*filters(0.08)*tidb_cpu_factor(49.9)))/5.00) root  test.objects.path, test.objects.updated_ms, test.objects.size, test.objects.etag, test.objects.seq, test.objects.last_seen_ms, test.objects.metastore_uuid, test.objects.securable_id",
+          "  └─IndexLookUp_30 5001.00 1500397.99 (((((net(5001*rowsize(54.67)*tidb_kv_net_factor(3.96))) + (((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00)))/15.00) + (((((net(5001*rowsize(273.515)*tidb_kv_net_factor(3.96))) + ((scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00))/15.00) + ((double-read-cpu(5001*tidb_cpu_factor(49.9))) + (doubleRead(tasks(1)*tidb_request_factor(6e+06)))))/5.00))*1.00)*1.00 root  limit embedded(offset:0, count:5001)",
           "    ├─Limit_29(Build) 5001.00 1253699.35 ((scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00) cop[tikv]  offset:0, count:5001",
           "    │ └─IndexRangeScan_27 5001.00 1253699.35 (scan(5001*logrowsize(71.47926389640116)*tikv_scan_factor(40.7)))*1.00 cop[tikv] table:objects, index:idx_metastore_securable_seq(metastore_uuid, securable_id, seq) range:(\"<\\xbc\\xc2l\\xa7\\xe7@\\xa4\\x8d\\xd1d\\xd7GW\\xde\\xe2\" 2238365063123291 17299834,\"<\\xbc\\xc2l\\xa7\\xe7@\\xa4\\x8d\\xd1d\\xd7GW\\xde\\xe2\" 2238365063123291 +inf], keep order:true",
           "    └─TableRowIDScan_28(Probe) 5001.00 1688011.54 (scan(5001*logrowsize(313.69926389640113)*tikv_scan_factor(40.7)))*1.00 cop[tikv] table:objects keep order:false"

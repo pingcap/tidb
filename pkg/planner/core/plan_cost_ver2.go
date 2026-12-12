@@ -414,8 +414,7 @@ func getPlanCostVer24PhysicalIndexLookUpReader(pp base.PhysicalPlan, taskType pr
 		indexRows*cpuFactor.Value,
 		func() string { return fmt.Sprintf("double-read-cpu(%v*%v)", doubleReadRows, cpuFactor) })
 	batchSize := float64(p.SCtx().GetSessionVars().IndexLookupSize)
-	taskPerBatch := 32.0 // TODO: remove this magic number
-	doubleReadTasks := doubleReadRows / batchSize * taskPerBatch
+	doubleReadTasks := indexLookUpDoubleReadTasks(p, doubleReadRows, batchSize)
 	doubleReadRequestCost := doubleReadCostVer2(option, doubleReadTasks, requestFactor)
 	doubleReadCost := costusage.SumCostVer2(doubleReadCPUCost, doubleReadRequestCost)
 
@@ -437,6 +436,64 @@ func getPlanCostVer24PhysicalIndexLookUpReader(pp base.PhysicalPlan, taskType pr
 	p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().IndexLookupCostFactor)
 	p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptIndexLookupCostFactor)
 	return p.PlanCostVer2, nil
+}
+
+// indexLookUpDoubleReadTasks returns the number of table-side cop tasks sent by
+// an IndexLookUp that reads doubleReadRows handles in batches of batchSize.
+// By default the handles of each batch are assumed to be spread over many
+// regions (taskPerBatch). When the index order is highly correlated with the
+// handle order, consecutive index entries point to adjacent rows, so each batch
+// reads about one region, and the lookup still sends at least one request.
+// Use the same guards as the other correlation-based adjustments, and keep the
+// default when the statistics are unavailable.
+func indexLookUpDoubleReadTasks(p *physicalop.PhysicalIndexLookUpReader, doubleReadRows, batchSize float64) float64 {
+	taskPerBatch := 32.0 // TODO: remove this magic number
+	tasks := doubleReadRows / batchSize * taskPerBatch
+	sessVars := p.SCtx().GetSessionVars()
+	if !sessVars.EnableCorrelationAdjustment {
+		return tasks
+	}
+	var is *physicalop.PhysicalIndexScan
+	for plan := p.IndexPlan; plan != nil; {
+		if scan, ok := plan.(*physicalop.PhysicalIndexScan); ok {
+			is = scan
+			break
+		}
+		if len(plan.Children()) == 0 {
+			break
+		}
+		plan = plan.Children()[0]
+	}
+	if is == nil || is.TblColHists == nil || is.TblColHists.Pseudo {
+		return tasks
+	}
+	// The index order is decided by the first index column that is not constant
+	// in the whole table. A constant column (NDV <= 1) always reports a perfect
+	// correlation because ANALYZE keeps the sample order of equal values, so it
+	// says nothing about where the handles of a batch are.
+	// NDV and the correlation do not cover NULLs: a column with NULLs and one value
+	// is not constant although its NDV is 1, the order of the NULL entries is
+	// unknown, and ANALYZE reports a too high correlation (even above 1) for the
+	// other entries. Keep the default for these columns.
+	corr := -1.0
+	for _, idxCol := range is.IdxCols {
+		colStats := is.TblColHists.GetCol(idxCol.UniqueID)
+		if colStats == nil || !colStats.IsStatsInitialized() {
+			return tasks
+		}
+		if colStats.NDV > 0 && colStats.NullCount > 0 {
+			return tasks
+		}
+		if colStats.NDV > 1 {
+			corr = math.Abs(colStats.Correlation)
+			break
+		}
+	}
+	if corr < 0 || corr < sessVars.CorrelationThreshold {
+		return tasks
+	}
+	clusteredTaskPerBatch := 1 + (taskPerBatch-1)*(1-corr)
+	return min(tasks, max(1, doubleReadRows/batchSize*clusteredTaskPerBatch))
 }
 
 // GetPlanCostVer24PhysicalIndexMergeReader returns the plan-cost of this sub-plan, which is:
