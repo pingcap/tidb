@@ -12,13 +12,19 @@ impl NodeConn {
     /// over an API-V1 store.
     pub(crate) fn keyspace_context(&self) -> Option<Arc<tidb_keyspace::KeyspaceContext>> {
         if let Some(target) = &self.cross_ks_store {
-            return tidb_keyspace::KeyspaceContext::of_store(&target.keyspace, target.transactions.keyspace_id())
-                .map(Arc::new);
+            return tidb_keyspace::KeyspaceContext::of_store(
+                &target.keyspace,
+                target.transactions.keyspace_id(),
+            )
+            .map(Arc::new);
         }
         if let Some(domain) = &self.domain {
             return domain.keyspace_context().cloned();
         }
-        tidb_keyspace::KeyspaceContext::of_store(&self.transactions.store_keyspace(), self.transactions.keyspace_id())
-            .map(Arc::new)
+        tidb_keyspace::KeyspaceContext::of_store(
+            &self.transactions.store_keyspace(),
+            self.transactions.keyspace_id(),
+        )
+        .map(Arc::new)
     }
 }

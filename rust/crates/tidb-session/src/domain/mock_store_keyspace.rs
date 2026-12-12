@@ -14,7 +14,12 @@ impl MockStoreDomain {
     ///
     /// Never: every mock store's domain has one.
     pub fn info_syncer(&self) -> Arc<tidb_domain_infosync::info_syncer::InfoSyncer> {
-        Arc::clone(self.stack.factory.info_syncer().expect("a mock store's domain has an info syncer"))
+        Arc::clone(
+            self.stack
+                .factory
+                .info_syncer()
+                .expect("a mock store's domain has an info syncer"),
+        )
     }
 
     /// Go `dom.ResourceGroupsController()`: the controller this store's

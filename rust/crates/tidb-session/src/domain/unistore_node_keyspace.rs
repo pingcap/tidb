@@ -9,7 +9,9 @@ use super::EmbeddedResourceGroups;
 impl EmbeddedResourceGroups {
     /// Go `dom.ResourceGroupsController()`: the store's controller.
     #[must_use]
-    pub fn controller(&self) -> &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController> {
+    pub fn controller(
+        &self,
+    ) -> &Arc<tikv_client::pd_resource_group::controller::ResourceGroupsController> {
         &self.controller
     }
 }

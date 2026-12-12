@@ -27,6 +27,8 @@ impl Session {
         self.domain_services()
             .and_then(|services| services.domain.upgrade())
             .and_then(|domain| domain.ru_version_provider())
-            .map_or_else(tidb_topsql_stmtstats::bound_ru_version, |provider| provider.get_ru_version())
+            .map_or_else(tidb_topsql_stmtstats::bound_ru_version, |provider| {
+                provider.get_ru_version()
+            })
     }
 }
