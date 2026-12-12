@@ -98,6 +98,8 @@ func TestSQLMode(t *testing.T) {
 func TestVersionSeparator(t *testing.T) {
 	// DO NOT change the value of VersionSeparator.
 	require.Equal(t, "-TiDB-", VersionSeparator)
+	// WordPress dbDelta ignores integer display widths starting with MySQL 8.0.17.
+	require.Equal(t, "8.0.17-TiDB-"+TiDBReleaseVersion, ServerVersion)
 }
 
 func TestBuildTiDBXReleaseVersion(t *testing.T) {
@@ -111,11 +113,11 @@ func TestBuildTiDBXReleaseVersion(t *testing.T) {
 
 	serverVersion, err := BuildTiDBXServerVersion("v26.3.0")
 	require.NoError(t, err)
-	require.Equal(t, "8.0.11-TiDB-CLOUD.202603.0", serverVersion)
+	require.Equal(t, "8.0.17-TiDB-CLOUD.202603.0", serverVersion)
 
 	serverVersion, err = BuildTiDBXServerVersion("v26.3.0-xxx")
 	require.NoError(t, err)
-	require.Equal(t, "8.0.11-TiDB-CLOUD.202603.0-xxx", serverVersion)
+	require.Equal(t, "8.0.17-TiDB-CLOUD.202603.0-xxx", serverVersion)
 
 	for _, ver := range []string{"26.1.1", "v26xxxx", "v24.1.1", "v26.0.1", "v26.13.1"} {
 		_, err = BuildTiDBXReleaseVersion(ver)
