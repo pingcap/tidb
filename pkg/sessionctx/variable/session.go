@@ -18,6 +18,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/json"
 	"maps"
 	"math"
 	"math/rand"
@@ -43,6 +44,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/parser/terror"
 	ptypes "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/resourcegroup"
 	"github.com/pingcap/tidb/pkg/sessionctx/sessionstates"
@@ -74,6 +76,7 @@ import (
 	tikvstore "github.com/tikv/client-go/v2/kv"
 	"github.com/tikv/client-go/v2/oracle"
 	"github.com/tikv/client-go/v2/tikv"
+	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"github.com/twmb/murmur3"
 	atomic2 "go.uber.org/atomic"
 	"go.uber.org/zap"
@@ -1497,8 +1500,9 @@ type SessionVars struct {
 	// ShardAllocateStep indicates the max size of continuous rowid shard in one transaction.
 	ShardAllocateStep int64
 
-	// LastTxnInfo keeps track the info of last committed transaction.
-	LastTxnInfo string
+	// lastTxnInfo keeps track of the info of the last committed/ended transaction.
+	// When set before txn end, JSON marshaling is deferred until read.
+	lastTxnInfo lastTxnInfo
 
 	// LastQueryInfo keeps track the info of last query.
 	LastQueryInfo sessionstates.QueryInfo
@@ -3354,7 +3358,7 @@ func (s *SessionVars) EncodeSessionStates(_ context.Context, sessionStates *sess
 	sessionStates.PreparedStmtID = s.preparedStmtID
 	sessionStates.Status = s.status.Load()
 	sessionStates.CurrentDB = s.CurrentDB
-	sessionStates.LastTxnInfo = s.LastTxnInfo
+	sessionStates.LastTxnInfo = s.GetLastTxnInfo()
 	if s.LastQueryInfo.StartTS != 0 {
 		sessionStates.LastQueryInfo = &s.LastQueryInfo
 	}
@@ -3389,7 +3393,7 @@ func (s *SessionVars) DecodeSessionStates(_ context.Context, sessionStates *sess
 	s.preparedStmtID = sessionStates.PreparedStmtID
 	s.status.Store(sessionStates.Status)
 	s.CurrentDB = sessionStates.CurrentDB
-	s.LastTxnInfo = sessionStates.LastTxnInfo
+	s.SetLastTxnInfo(sessionStates.LastTxnInfo)
 	if sessionStates.LastQueryInfo != nil {
 		s.LastQueryInfo = *sessionStates.LastQueryInfo
 	}
@@ -4231,6 +4235,43 @@ func RemoveLockDDLJobs(sv *SessionVars, jobs map[int64]*mdldef.JobMDL, printLog 
 
 // MemArbitratorWaitAverseMode is the definition for global memory arbitrator to handle wait-averse mode.
 type MemArbitratorWaitAverseMode int
+
+// lastTxnInfo stores the last transaction info either as a pre-marshaled JSON string
+// (from client-go CommitHook or decoded session states) or as pending fields
+// (txnScope, startTS) to be lazily marshaled on read.
+type lastTxnInfo struct {
+	raw      string
+	txnScope string
+	startTS  uint64
+}
+
+// SetLastTxnInfoBeforeTxnEnd records the provisional last transaction info before
+// commit/rollback without eagerly marshaling JSON.
+func (s *SessionVars) SetLastTxnInfoBeforeTxnEnd(txnScope string, startTS uint64) {
+	s.lastTxnInfo = lastTxnInfo{
+		txnScope: txnScope,
+		startTS:  startTS,
+	}
+}
+
+// SetLastTxnInfo sets the already-marshaled JSON string for the last transaction info.
+func (s *SessionVars) SetLastTxnInfo(info string) {
+	s.lastTxnInfo = lastTxnInfo{raw: info}
+}
+
+// GetLastTxnInfo returns the JSON string of the last transaction info,
+// lazily marshaling pending fields on first read.
+func (s *SessionVars) GetLastTxnInfo() string {
+	if s.lastTxnInfo.raw == "" && s.lastTxnInfo.startTS != 0 {
+		b, err := json.Marshal(transaction.TxnInfo{
+			TxnScope: s.lastTxnInfo.txnScope,
+			StartTS:  s.lastTxnInfo.startTS,
+		})
+		terror.Log(err)
+		s.lastTxnInfo = lastTxnInfo{raw: string(b)}
+	}
+	return s.lastTxnInfo.raw
+}
 
 // NoLimit indicates that the memory arbitrator will not control current session
 // Enable indicates that the session will be controlled by the wait-averse mode
