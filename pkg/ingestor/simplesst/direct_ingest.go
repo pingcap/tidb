@@ -62,7 +62,7 @@ func buildRangesFromBounds(bounds [][]byte) []engineapi.Range {
 		return nil
 	}
 	ranges := make([]engineapi.Range, 0, len(bounds)-1)
-	for i := 0; i < len(bounds)-1; i++ {
+	for i := range len(bounds) - 1 {
 		ranges = append(ranges, engineapi.Range{
 			Start: bounds[i],
 			End:   bounds[i+1],
