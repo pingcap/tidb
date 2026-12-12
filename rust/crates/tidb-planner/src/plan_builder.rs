@@ -775,6 +775,13 @@ pub struct PlanBuilder<'a, S: TableSource, C: Columns> {
     /// Go `rewriter.preserveMaskingDependencies` for the expression being
     /// rewritten.
     pub(crate) preserve_masking_dependencies: std::cell::Cell<bool>,
+    /// Go `maskScalarSubqueryValue`: positive while building expressions
+    /// whose values are stored or returned without a final SELECT projection
+    /// (SET, DO, UPDATE assignments, INSERT values).
+    pub(crate) mask_scalar_subquery_value: usize,
+    /// Go `comparedSubquery`: the fields of the subquery being built are only
+    /// compared by an UPDATE or DELETE, not displayed.
+    pub(crate) compared_subquery: bool,
     /// Go `isCTE`.
     pub is_cte: bool,
     /// Go `buildingRecursivePartForCTE`.
@@ -1941,6 +1948,8 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
             masking_policy_tables: std::collections::HashMap::new(),
             masking_sources: None,
             preserve_masking_dependencies: std::cell::Cell::new(false),
+            mask_scalar_subquery_value: 0,
+            compared_subquery: false,
             is_cte: false,
             building_recursive_part_for_cte: false,
             name_map_cte: BTreeSet::new(),
@@ -2980,6 +2989,19 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                             return true;
                         }
                     };
+                // Go `handleScalarSubquery` / `maskSubqueryResult`.
+                let masked = match &form {
+                    Form::Scalar => self.builder.mask_scalar_subquery(inner, &outer),
+                    Form::Compare { .. } | Form::In { .. } => self.builder.mask_subquery_result(inner, &outer),
+                    Form::Exists { .. } => Ok(inner),
+                };
+                let inner = match masked {
+                    Ok(inner) => inner,
+                    Err(error) => {
+                        self.error = Some(error);
+                        return true;
+                    }
+                };
                 let mut rewriter = self.builder.expression_rewriter();
                 rewriter.as_scalar = true;
                 let lowered = match form {
@@ -3267,6 +3289,14 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         self.sub_query_ctx = subquery_ctx;
         let old_hint_flags = self.sub_query_hint_flags;
         self.sub_query_hint_flags = 0;
+        // Go `buildSubquery`: "The inner query block is not a value context
+        // of the outer statement" and "UPDATE and DELETE only compare or sort
+        // by the subqueries outside their assignments".
+        let saved_value_ctx = std::mem::replace(&mut self.mask_scalar_subquery_value, 0);
+        let saved_compared_subquery = self.compared_subquery;
+        self.compared_subquery = self.in_update_or_delete_stmt
+            && saved_value_ctx == 0
+            && (parent_clause != ClauseCode::FieldList || saved_compared_subquery);
         // Go `buildSubquery` builds the query through `buildResultSetNode`.
         let saved_building_result_set_node = std::mem::replace(&mut self.building_result_set_node, true);
         let inner = self.build_query_stmt(query, false);
@@ -3274,6 +3304,8 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         let hint_flags = self.sub_query_hint_flags;
         self.sub_query_hint_flags = old_hint_flags;
         self.sub_query_ctx = old_sub_query_ctx;
+        self.mask_scalar_subquery_value = saved_value_ctx;
+        self.compared_subquery = saved_compared_subquery;
         self.reset_cte_check_for_subquery(&modified_ctes);
         self.outer_schemas.pop();
         self.outer_names.pop();
@@ -3330,6 +3362,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 let (outer, left) = self.rewrite_quantified_left(outer, left, markers)?;
                 let (inner, hint_flags) =
                     self.build_expression_subquery(&outer, subquery, SubQueryCtx::Compare)?;
+                let inner = self.mask_subquery_result(inner, &outer)?;
                 let op = match op {
                     tidb_ast::BinaryOp::Eq => CompareOp::Eq,
                     tidb_ast::BinaryOp::NullEq => CompareOp::NullEq,
@@ -3367,6 +3400,7 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
                 let (outer, left) = self.rewrite_quantified_left(outer, expr, markers)?;
                 let (inner, hint_flags) =
                     self.build_expression_subquery(&outer, subquery, SubQueryCtx::In)?;
+                let inner = self.mask_subquery_result(inner, &outer)?;
                 let mut rewriter = self.expression_rewriter();
                 rewriter.ctx_stack_append(left.clone(), FieldName::default());
                 let plan = rewriter
@@ -6037,7 +6071,12 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                         continue;
                     };
                     let mut scratch = Self::clause_scratch(value);
-                    let (next_plan, _) = builder.lower_scalar_subqueries(plan, &mut scratch)?;
+                    // Go `buildUpdateLists`' `enterMaskedValueContext`: an
+                    // assignment stores its value.
+                    builder.mask_scalar_subquery_value += 1;
+                    let lowered = builder.lower_scalar_subqueries(plan, &mut scratch);
+                    builder.mask_scalar_subquery_value -= 1;
+                    let (next_plan, _) = lowered?;
                     plan = next_plan;
                     let (schema, names) = snapshot_schema_and_names(&plan);
                     let mut markers = BTreeMap::new();

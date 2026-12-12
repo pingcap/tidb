@@ -474,3 +474,63 @@ fn masking_policy_explicit_collation_and_length() {
     }
     assert!(wrong.is_empty(), "{} differ:\n{}", wrong.len(), wrong.join("\n"));
 }
+
+/// Go `TestMaskingPolicyUnsupportedResults`: a result that cannot carry its
+/// policy is refused rather than returned unmasked.
+#[test]
+fn masking_policy_unsupported_results() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_unsupported(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into t_unsupported values (1, 'secret')");
+    run(&mut tk, "create masking policy p_unsupported on t_unsupported(c) as mask_full(c) enable");
+    for (sql, shape) in [
+        ("select group_concat(c) from t_unsupported", "aggregate"),
+        ("select (select c from t_unsupported where id = 1)", "scalar subquery"),
+        ("select (select t.c) from t_unsupported t", "scalar subquery"),
+        ("select concat(c, rand()) from t_unsupported order by 1", "mutable expression"),
+    ] {
+        let error = refused(&mut tk, sql);
+        assert!(
+            error.contains(&format!("masking policy cannot be preserved through {shape}")),
+            "{sql}: {error}"
+        );
+    }
+    // Predicate subqueries compare with their masked results.
+    assert!(text(&mut tk, "select id from t_unsupported where c = (select c from t_unsupported where id = 1)").is_empty());
+    assert_eq!(
+        text(&mut tk, "select id from t_unsupported where 'XXXXXX' = (select c from t_unsupported where id = 1)"),
+        ["1"]
+    );
+}
+
+/// Go `TestMaskingPolicySubqueryPreservesOuterClause`.
+#[test]
+fn masking_policy_subquery_preserves_outer_clause() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table clause_source(id int primary key, c varchar(20) not null)");
+    run(&mut tk, "insert into clause_source values (1,'secret')");
+    run(&mut tk, "create masking policy p on clause_source(c) as mask_null(c)");
+    for predicate in [
+        "1 in (select id from clause_source order by id limit 1)",
+        "1 = any (select id from clause_source order by id limit 1)",
+        "1 = all (select id from clause_source order by id limit 1)",
+    ] {
+        assert_eq!(text(&mut tk, &format!("select {predicate}, c is null from clause_source")), ["1 1"], "{predicate}");
+    }
+}
+
+
+/// Go `handleScalarSubquery`'s stored values, pinned by `./gorun-master`: a
+/// scalar subquery whose value SET stores masks its own result.
+#[test]
+fn masking_policy_stored_scalar_subquery_values() {
+    let (_stack, mut tk) = open();
+    run(&mut tk, "create table t_stored(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into t_stored values (1, 'secret')");
+    run(&mut tk, "create masking policy p_stored on t_stored(c) as mask_full(c) enable");
+    run(&mut tk, "set @v = (select c from t_stored where id = 1)");
+    assert_eq!(text(&mut tk, "select @v"), ["XXXXXX"]);
+    run(&mut tk, "create table t_copy(id int primary key, c varchar(10))");
+    run(&mut tk, "insert into t_copy values (1, (select c from t_stored where id = 1))");
+    assert_eq!(text(&mut tk, "select c from t_copy"), ["XXXXXX"]);
+}

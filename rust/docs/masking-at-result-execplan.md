@@ -60,7 +60,7 @@ M5. RESTRICT ON (INSERT ... SELECT, UPDATE/DELETE sources, assignments, ON
 
 - [x] M1 (final projection over every operator shape; the policy expression is built per use, Go's session cache not kept)
 - [ ] M2: preserveMaskingDependencies, skipNotNullFolding (with a6576b26f03 and refineArgs' keepNotNull), SubstituteSources with IN/BETWEEN rebuilds and ROLLUP's transformSubstituteSource are done. Explicit CAST and COLLATE sources (`buildExplicitCast`, `applyExplicitCollation`, `Wrap`) are done. Left: `deferCollation` (a collation invalid for the column's charset but valid for the policy's value, with `SubstituteSources.Defer` and Build's `PendingError`), the IFNULL-to-CAST shortcut guard, and the session-wide masking expression cache.
-- [ ] M3
+- [ ] M3: maskSubqueryResult (IN/ANY/ALL), handleScalarSubquery's result/stored/predicate/relational classification, comparedSubquery and the stored-value contexts (SET, INSERT values, ON DUPLICATE, UPDATE assignments) are done. Left: `maskingOuterPlans` (the outer plan as a correlated source, and LATERAL's left side), `scalarSubqueryClause` for aggregate/window arguments, `rewritingWindowKey`, and DO.
 - [x] M4
 - [ ] M5
 

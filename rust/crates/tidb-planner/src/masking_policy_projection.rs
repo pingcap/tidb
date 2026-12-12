@@ -1423,6 +1423,94 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         self.build_masking_projection(plan, old_len, false)
     }
 
+    /// Go `PlanBuilder.buildPredicateProjectionWithMasking`: masks each result
+    /// column a predicate uses. A column whose policy cannot be preserved
+    /// keeps its original value, while the other columns of the same row are
+    /// still masked.
+    pub(crate) fn build_predicate_projection_with_masking(
+        &mut self,
+        plan: LogicalPlan,
+    ) -> Result<LogicalPlan, PlanError> {
+        let len = schema_of(&plan).len();
+        self.build_masking_projection(plan, len, true)
+    }
+
+    /// Go `expressionRewriter.maskSubqueryResult`: a compared (IN, ANY, ALL)
+    /// subquery compares against the masked values of its result.
+    pub(crate) fn mask_subquery_result(
+        &mut self,
+        np: LogicalPlan,
+        outer: &LogicalPlan,
+    ) -> Result<LogicalPlan, PlanError> {
+        if !self.masking_enabled(&[&np, outer])? {
+            return Ok(np);
+        }
+        self.build_predicate_projection_with_masking(np)
+    }
+
+    /// Go `expressionRewriter.handleScalarSubquery`'s masking of the
+    /// subquery's own result, decided by where the subquery is used:
+    /// - in the displayed fields, the outer final projection masks the
+    ///   result, but scalar preprocessing may turn it into a constant that
+    ///   loses its policy identity, so a masked result is refused;
+    /// - a stored value (SET, DO, UPDATE assignments, INSERT values) is
+    ///   masked by a final projection of its own;
+    /// - a predicate compares against the masked value;
+    /// - a grouping, ordering or window key keeps the original value.
+    pub(crate) fn mask_scalar_subquery(
+        &mut self,
+        mut np: LogicalPlan,
+        outer: &LogicalPlan,
+    ) -> Result<LogicalPlan, PlanError> {
+        use crate::expression_rewriter::ClauseCode;
+        let clause = self.cur_clause;
+        let result_field = clause == ClauseCode::FieldList && !self.compared_subquery;
+        let stored_value = self.mask_scalar_subquery_value > 0;
+        let relational_key = matches!(
+            clause,
+            ClauseCode::GroupBy | ClauseCode::OrderBy | ClauseCode::GlobalOrderBy
+        ) && !stored_value;
+        let predicate_value = !stored_value && !result_field && !relational_key;
+        if !self.masking_enabled(&[&np, outer])? {
+            return Ok(np);
+        }
+        if predicate_value {
+            return self.build_predicate_projection_with_masking(np);
+        }
+        if stored_value {
+            let len = schema_of(&np).len();
+            return self.build_final_projection_with_masking(np, len);
+        }
+        if relational_key {
+            return Ok(np);
+        }
+        let cols = schema_of(&np).columns;
+        let mut m = MaskingResultBuilder {
+            b: self,
+            main: &mut np,
+            roots: vec![PlanRoot::Main],
+            cache: HashMap::new(),
+            join_matches: HashMap::new(),
+            cte_results: HashMap::new(),
+            cte_policies: HashMap::new(),
+            predicate: false,
+        };
+        let root = PlanRef {
+            root: 0,
+            path: Vec::new(),
+        };
+        for col in &cols {
+            match m.column(&root, col) {
+                Ok(result) if result.masked => {
+                    return Err(MaskingError::NotPreserved("scalar subquery").into_plan_error());
+                }
+                Ok(_) => {}
+                Err((_, err)) => return Err(err.into_plan_error()),
+            }
+        }
+        Ok(np)
+    }
+
     /// Go `PlanBuilder.buildMaskingProjection`.
     fn build_masking_projection(
         &mut self,
