@@ -358,7 +358,7 @@ func parseFastPosInt(s string) (uint64, bool) {
 
 // fastCastStringDatum handles the hot path for clean CSV string inputs into common SQL types.
 // Returns (datum, true) on fast-path hit, or (_, false) to fall back to table.CastColumnValue.
-func fastCastStringDatum(d types.Datum, ft *types.FieldType) (types.Datum, bool) {
+func fastCastStringDatum(d types.Datum, ft *types.FieldType, loc *time.Location) (types.Datum, bool) {
 	if d.Kind() != types.KindString {
 		return types.Datum{}, false
 	}
@@ -461,8 +461,191 @@ func fastCastStringDatum(d types.Datum, ft *types.FieldType) (types.Datum, bool)
 			return types.Datum{}, false
 		}
 		return types.NewCollationStringDatum(s, ft.GetCollate()), true
+
+	case mysql.TypeNewDecimal:
+		return fastCastDecimal(s, ft)
+
+	case mysql.TypeDate:
+		return fastCastDate(s)
+
+	case mysql.TypeDatetime:
+		return fastCastDateTime(s, ft, mysql.TypeDatetime, false)
+
+	case mysql.TypeTimestamp:
+		if loc == time.UTC {
+			return fastCastDateTime(s, ft, mysql.TypeTimestamp, true)
+		}
+		return types.Datum{}, false
 	}
 	return types.Datum{}, false
+}
+
+func fastCastDecimal(s string, ft *types.FieldType) (types.Datum, bool) {
+	flen, frac := ft.GetFlen(), ft.GetDecimal()
+	if flen <= 0 || frac < 0 || flen < frac || len(s) > 65 {
+		return types.Datum{}, false
+	}
+	// Accept only clean canonical ASCII decimals: optional sign + digits + optional '.' + digits.
+	i := 0
+	neg := false
+	if s[0] == '-' {
+		if mysql.HasUnsignedFlag(ft.GetFlag()) {
+			return types.Datum{}, false
+		}
+		neg = true
+		i = 1
+	} else if s[0] == '+' {
+		i = 1
+	}
+	if i >= len(s) {
+		return types.Datum{}, false
+	}
+	intDigits := 0
+	fracDigits := 0
+	seenDot := false
+	leadingNonZero := false
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			if seenDot {
+				fracDigits++
+			} else {
+				if c != '0' {
+					leadingNonZero = true
+				}
+				if leadingNonZero {
+					intDigits++
+				}
+			}
+		} else if c == '.' && !seenDot {
+			seenDot = true
+		} else {
+			return types.Datum{}, false
+		}
+	}
+	// Reject rounding or overflow cases so exact MySQL warnings/rounding stay on slow path.
+	if fracDigits > frac || intDigits > flen-frac {
+		return types.Datum{}, false
+	}
+	// Reject "-0" / "-0.00" just in case of sign normalization edge cases.
+	if neg && !leadingNonZero && fracDigits == 0 {
+		return types.Datum{}, false
+	}
+	var dec types.MyDecimal
+	if err := dec.FromString(unsafe.Slice(unsafe.StringData(s), len(s))); err != nil {
+		return types.Datum{}, false
+	}
+	if dec.IsNegative() && mysql.HasUnsignedFlag(ft.GetFlag()) {
+		return types.Datum{}, false
+	}
+	if int(dec.GetDigitsFrac()) < frac {
+		if err := dec.Round(&dec, frac, types.ModeHalfUp); err != nil {
+			return types.Datum{}, false
+		}
+	}
+	var out types.Datum
+	out.SetMysqlDecimal(&dec)
+	out.SetFrac(frac)
+	out.SetLength(flen)
+	return out, true
+}
+
+func parse2Digits(s string) (int, bool) {
+	d0, d1 := s[0]-'0', s[1]-'0'
+	if d0 > 9 || d1 > 9 {
+		return 0, false
+	}
+	return int(d0)*10 + int(d1), true
+}
+
+func parse4Digits(s string) (int, bool) {
+	hi, ok1 := parse2Digits(s[0:2])
+	lo, ok2 := parse2Digits(s[2:4])
+	if !ok1 || !ok2 {
+		return 0, false
+	}
+	return hi*100 + lo, true
+}
+
+func isValidCalendarDate(y, m, d int) bool {
+	if y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 {
+		return false
+	}
+	maxDay := 31
+	switch m {
+	case 4, 6, 9, 11:
+		maxDay = 30
+	case 2:
+		if (y%4 == 0 && y%100 != 0) || y%400 == 0 {
+			maxDay = 29
+		} else {
+			maxDay = 28
+		}
+	}
+	return d <= maxDay
+}
+
+func fastCastDate(s string) (types.Datum, bool) {
+	if len(s) != 10 || s[4] != '-' || s[7] != '-' {
+		return types.Datum{}, false
+	}
+	y, ok1 := parse4Digits(s[0:4])
+	m, ok2 := parse2Digits(s[5:7])
+	d, ok3 := parse2Digits(s[8:10])
+	if !ok1 || !ok2 || !ok3 || !isValidCalendarDate(y, m, d) {
+		return types.Datum{}, false
+	}
+	t := types.NewTime(types.FromDate(y, m, d, 0, 0, 0, 0), mysql.TypeDate, 0)
+	return types.NewTimeDatum(t), true
+}
+
+func fastCastDateTime(s string, ft *types.FieldType, tp uint8, isTimestamp bool) (types.Datum, bool) {
+	fsp := ft.GetDecimal()
+	if fsp == types.UnspecifiedFsp {
+		fsp = 0
+	}
+	if fsp < 0 || fsp > 6 {
+		return types.Datum{}, false
+	}
+	n := len(s)
+	if n < 19 || s[4] != '-' || s[7] != '-' || s[10] != ' ' || s[13] != ':' || s[16] != ':' {
+		return types.Datum{}, false
+	}
+	y, ok1 := parse4Digits(s[0:4])
+	m, ok2 := parse2Digits(s[5:7])
+	d, ok3 := parse2Digits(s[8:10])
+	hh, ok4 := parse2Digits(s[11:13])
+	mm, ok5 := parse2Digits(s[14:16])
+	ss, ok6 := parse2Digits(s[17:19])
+	if !ok1 || !ok2 || !ok3 || !ok4 || !ok5 || !ok6 ||
+		!isValidCalendarDate(y, m, d) || hh > 23 || mm > 59 || ss > 59 {
+		return types.Datum{}, false
+	}
+	if isTimestamp && (y < 1971 || y > 2037) {
+		return types.Datum{}, false
+	}
+	var micro int
+	if n > 19 {
+		if s[19] != '.' {
+			return types.Datum{}, false
+		}
+		fracLen := n - 20
+		if fracLen == 0 || fracLen > fsp {
+			return types.Datum{}, false
+		}
+		for i := range fracLen {
+			dig := s[20+i] - '0'
+			if dig > 9 {
+				return types.Datum{}, false
+			}
+			micro = micro*10 + int(dig)
+		}
+		for i := fracLen; i < 6; i++ {
+			micro *= 10
+		}
+	}
+	t := types.NewTime(types.FromDate(y, m, d, hh, mm, ss, micro), tp, fsp)
+	return types.NewTimeDatum(t), true
 }
 
 func (f *fastRowEncoder) prepareRow(parserData []types.Datum, rowID int64) (row []types.Datum, handleID int64, usedSlowCast bool, ok bool, err error) {
@@ -484,7 +667,7 @@ func (f *fastRowEncoder) prepareRow(parserData []types.Datum, rowID int64) (row 
 			row[i] = d
 			continue
 		}
-		if casted, fastOK := fastCastStringDatum(d, f.colTypes[i]); fastOK {
+		if casted, fastOK := fastCastStringDatum(d, f.colTypes[i], f.loc); fastOK {
 			row[i] = casted
 		} else {
 			usedSlowCast = true

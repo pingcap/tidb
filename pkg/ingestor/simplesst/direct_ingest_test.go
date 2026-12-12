@@ -143,3 +143,49 @@ func TestConcatInMemEngine(t *testing.T) {
 	eOverlap := NewMergedInMemEngine("ov", []*Writer{wOverlap}, 99, true, 0, 0)
 	require.Nil(t, NewConcatInMemEngine("ov", []engineapi.Engine{eIdx1, eOverlap}, 99))
 }
+
+func TestStreamingDirectIngestMultiFlush(t *testing.T) {
+	ctx := context.Background()
+	var (
+		flushCount int
+		ingested   []string
+		summary    *WriterSummary
+	)
+	w := NewWriterBuilder().
+		SetMemorySizeLimit(2048).
+		SetBlockSize(2048).
+		SetOnDup(engineapi.OnDuplicateKeyError).
+		SetOnCloseFunc(func(s *WriterSummary) { summary = s }).
+		SetStreamingDirectIngest(
+			func(ingCtx context.Context, eng engineapi.Engine) error {
+				flushCount++
+				it := eng.(engineapi.IngestData).NewIter(ingCtx, nil, nil, nil)
+				for it.First(); it.Valid(); it.Next() {
+					ingested = append(ingested, string(it.Key()))
+				}
+				return it.Error()
+			},
+			func(context.Context) (uint64, error) { return 777, nil },
+			1<<20,
+			1000,
+		).
+		Build(nil, "prefix", "stream-data")
+
+	// Write enough rows to force multiple mid-stream spills plus final close flush,
+	// with store == nil proving zero external storage I/O occurs.
+	const totalRows = 120
+	want := make([]string, totalRows)
+	for i := range totalRows {
+		k := []byte(fmt.Sprintf("r_%05d", i))
+		v := []byte("0123456789abcdef0123456789abcdef")
+		want[i] = string(k)
+		require.NoError(t, w.WriteRow(ctx, k, v, nil))
+	}
+	require.NoError(t, w.Close(ctx))
+	require.Greater(t, flushCount, 1, "expected multiple streaming direct-ingest flushes")
+	require.Equal(t, want, ingested)
+	require.NotNil(t, summary)
+	require.Equal(t, uint64(totalRows), summary.TotalCnt)
+	require.Equal(t, 0, summary.KVFileCount)
+	require.Empty(t, summary.MultipleFilesStats)
+}

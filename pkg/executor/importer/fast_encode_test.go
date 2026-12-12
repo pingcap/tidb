@@ -106,7 +106,7 @@ func TestFastRowEncoderByteIdentical(t *testing.T) {
 		types.MakeDatums("3", "-9223372036854775808", "100", "7", "trailing ", "utf8_中文", "-55", "0", "0.00", "abc "),
 	}
 	// Verify Go-only float syntax ("1_000") is rejected by fastCastStringDatum so it falls back to SQL cast.
-	_, ok := fastCastStringDatum(types.NewStringDatum("1_000"), &tblInfo.Columns[7].FieldType)
+	_, ok := fastCastStringDatum(types.NewStringDatum("1_000"), &tblInfo.Columns[7].FieldType, fastEn.fastEnc.loc)
 	require.False(t, ok)
 	slowBatch := newEncodedKVGroupBatch(nil, len(rows))
 	fastBatch := newEncodedKVGroupBatch(nil, len(rows))
@@ -180,6 +180,17 @@ func TestFastRowEncoderAutoIncAndCommonHandle(t *testing.T) {
 				types.MakeDatums("AbC", "x1", "Hello", "b1", "10"),
 				types.MakeDatums("def", "x2 ", "World ", "b2  ", "20"),
 				types.MakeDatums("ghi", "x3", nil, nil, nil),
+			},
+		},
+		{
+			name: "DecimalDateDatetimeTimestamp",
+			ddl:  "CREATE TABLE t_dt (id BIGINT PRIMARY KEY, amt DECIMAL(12,2) NOT NULL, uamt DECIMAL(10,4) UNSIGNED, dt DATE NOT NULL, ts DATETIME NOT NULL, ts3 DATETIME(3), utc_ts TIMESTAMP, utc_ts6 TIMESTAMP(6), KEY idx_amt (amt), KEY idx_dt (dt), KEY idx_ts (ts))",
+			rows: [][]types.Datum{
+				types.MakeDatums("1", "12345.67", "99.5", "2026-02-28", "2026-12-12 23:59:59", "2024-02-29 12:34:56.78", "2025-06-15 08:30:00", "2025-06-15 08:30:00.123456"),
+				types.MakeDatums("2", "-0.05", "0.0000", "2024-02-29", "2000-01-01 00:00:00", "2026-01-01 01:02:03", "1971-01-01 00:00:01", "2037-12-31 23:59:59.999999"),
+				types.MakeDatums("3", "0", nil, "1999-12-31", "2026-05-01 10:20:30", nil, nil, nil),
+				// Edge cases that should seamlessly fall back to slow path (rounding decimal, extra frac digits):
+				types.MakeDatums("4", "12.345", "1.23456", "2026-03-15", "2026-03-15 09:08:07", "2026-03-15 09:08:07.12345", "1970-01-02 00:00:00", "2026-03-15 09:08:07"),
 			},
 		},
 	}

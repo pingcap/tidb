@@ -172,9 +172,9 @@ func (s *importStepExecutor) Init(ctx context.Context) (err error) {
 	// CPU, we should refactor it later, that requires refactors the local backend.
 	workerConc := int(s.GetResource().CPU.Capacity())
 	if kerneltype.IsNextGen() {
-		// NextGen streams SSTs over HTTP to tikv-worker; allow at least 8 concurrent I/O
-		// streams so coalesced KV groups & 64 MiB sub-chunks overlap tikv-worker SST builds.
-		workerConc = max(workerConc, 8)
+		// NextGen streams SSTs over HTTP to tikv-worker; allow 3x CPU (12..16) concurrent
+		// I/O streams so SST builds and S3 uploads overlap cleanly without starving CPU.
+		workerConc = min(max(workerConc*3, 12), 16)
 	}
 	tableImporter.Ingestor().SetWorkerConcurrency(workerConc)
 	s.tableImporter = tableImporter
@@ -772,7 +772,11 @@ func (e *writeAndIngestStepExecutor) Init(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tableImporter.Ingestor().SetWorkerConcurrency(int(e.GetResource().CPU.Capacity()))
+	workerConc := int(e.GetResource().CPU.Capacity())
+	if kerneltype.IsNextGen() {
+		workerConc = min(max(workerConc*3, 12), 16)
+	}
+	tableImporter.Ingestor().SetWorkerConcurrency(workerConc)
 	e.tableImporter = tableImporter
 	return nil
 }
@@ -843,6 +847,11 @@ func (e *writeAndIngestStepExecutor) RunSubtask(ctx context.Context, subtask *pr
 		}
 		ts = ver.Ver
 	}
+	engConc := int(e.GetResource().CPU.Capacity())
+	if kerneltype.IsNextGen() {
+		memCap := e.GetResource().Mem.Capacity()
+		engConc = min(max(engConc*2, 8), max(1, int(memCap/(512*units.MiB))))
+	}
 	eng := globalsort.NewExternalEngine(ctx, &globalsort.EngineConfig{
 		ExtStore:      objStore,
 		DataFiles:     sm.DataFiles,
@@ -857,7 +866,7 @@ func (e *writeAndIngestStepExecutor) RunSubtask(ctx context.Context, subtask *pr
 		MemCapacity:   e.GetResource().Mem.Capacity(),
 		OnDup:         onDup,
 		FilePrefix:    subtaskPrefix(e.taskID, subtask.ID),
-	}, int(e.GetResource().CPU.Capacity()), ts)
+	}, engConc, ts)
 	defer func() {
 		if err := eng.Close(); err != nil {
 			e.logger.Warn("failed to close engine", zap.Error(err))

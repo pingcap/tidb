@@ -1848,7 +1848,14 @@ func (local *Ingestor) newRegionJobWorker(
 		tlsConfig := local.tls.TLSConfig()
 		local.nextgenHTTPCliMu.Lock()
 		if local.nextgenHTTPCli == nil {
-			local.nextgenHTTPCli = util.ClientWithTLS(tlsConfig)
+			httpCli := util.ClientWithTLS(tlsConfig)
+			if tr, ok := httpCli.Transport.(*http.Transport); ok {
+				tr.MaxIdleConns = 128
+				tr.MaxIdleConnsPerHost = 64
+				tr.WriteBufferSize = 256 * 1024
+				tr.ReadBufferSize = 64 * 1024
+			}
+			local.nextgenHTTPCli = httpCli
 		}
 		httpCli := local.nextgenHTTPCli
 		local.nextgenHTTPCliMu.Unlock()

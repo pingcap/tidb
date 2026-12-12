@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort"
 	"github.com/pingcap/tidb/pkg/ingestor/simplesst"
 	tidbkv "github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/resourcemanager/pool/workerpool"
 	"github.com/pingcap/tidb/pkg/resourcemanager/util"
@@ -61,11 +62,13 @@ type encodeAndSortOperator struct {
 	logger             *zap.Logger
 	errCh              chan error
 	indicesGenKV       map[int64]importer.GenKVIndex
-	onDupKey           importer.OnDupKeyMode
-	enableDirectIngest bool
-	store              tidbkv.Storage
-	directTSMu         sync.Mutex
-	directTS           uint64
+	onDupKey               importer.OnDupKeyMode
+	enableDirectIngest     bool
+	streamDataDirectIngest bool
+	store                  tidbkv.Storage
+	directTSMu             sync.Mutex
+	directTS               uint64
+	streamIngestMu         sync.Mutex
 
 	workersMu sync.Mutex
 	workers   []*chunkWorker
@@ -85,27 +88,34 @@ func newEncodeAndSortOperator(
 	singleSubtask bool,
 ) *encodeAndSortOperator {
 	onDupKey := executor.taskMeta.Plan.GetOnDupKeyMode()
-	enableDirectIngest := kerneltype.IsNextGen() &&
+	canNextGenDirect := kerneltype.IsNextGen() &&
 		executor.tableImporter.IsGlobalSort() &&
-		singleSubtask &&
 		concurrency >= 1 &&
 		onDupKey == importer.OnDupKeyModeError &&
 		executor.store != nil &&
 		executor.tableImporter.Ingestor() != nil
+	enableDirectIngest := canNextGenDirect && singleSubtask
+	// For implicit _tidb_rowid tables, every chunk gets a strictly disjoint RowID range,
+	// so DATA writers can stream-ingest every flushed batch directly to tikv-worker on
+	// NextGen without ever spilling DATA KVs to cloud sort storage, regardless of table size.
+	streamDataDirectIngest := canNextGenDirect &&
+		executor.taskMeta.Plan.TableInfo != nil &&
+		common.TableHasAutoRowID(executor.taskMeta.Plan.TableInfo)
 	op := &encodeAndSortOperator{
-		wctx:               wctx,
-		collector:          collector,
-		taskID:             executor.taskID,
-		subtaskID:          subtaskID,
-		taskKeyspace:       executor.taskMeta.Plan.Keyspace,
-		tableImporter:      executor.tableImporter,
-		sharedVars:         sharedVars,
-		logger:             executor.logger,
-		errCh:              make(chan error),
-		indicesGenKV:       executor.indicesGenKV,
-		onDupKey:           onDupKey,
-		enableDirectIngest: enableDirectIngest,
-		store:              executor.store,
+		wctx:                   wctx,
+		collector:              collector,
+		taskID:                 executor.taskID,
+		subtaskID:              subtaskID,
+		taskKeyspace:           executor.taskMeta.Plan.Keyspace,
+		tableImporter:          executor.tableImporter,
+		sharedVars:             sharedVars,
+		logger:                 executor.logger,
+		errCh:                  make(chan error),
+		indicesGenKV:           executor.indicesGenKV,
+		onDupKey:               onDupKey,
+		enableDirectIngest:     enableDirectIngest,
+		streamDataDirectIngest: streamDataDirectIngest,
+		store:                  executor.store,
 	}
 	pool := workerpool.NewWorkerPool(
 		"encodeAndSortOperator",
@@ -392,6 +402,20 @@ func newChunkWorker(
 			SetBlockSize(dataBlockSize).
 			SetOnDup(getOnDupForConflictedKV(op.onDupKey)).
 			SetTiKVCodec(op.tableImporter.Ingestor().GetTiKVCodec())
+		if op.streamDataDirectIngest {
+			splitSize := int64(config.SplitRegionSize)
+			splitKeys := int64(config.SplitRegionKeys)
+			builder.SetStreamingDirectIngest(
+				func(ingCtx context.Context, eng engineapi.Engine) error {
+					op.streamIngestMu.Lock()
+					defer op.streamIngestMu.Unlock()
+					return op.tableImporter.Ingestor().IngestEngine(ingCtx, eng, splitSize, splitKeys)
+				},
+				op.getDirectIngestTS,
+				splitSize,
+				splitKeys,
+			)
+		}
 		prefix := subtaskPrefix(op.taskID, op.subtaskID)
 		// writer id for data: data/{workerID}
 		writerID := path.Join(globalsort.DataKVGroup, workerUUID)

@@ -236,8 +236,11 @@ type WriterBuilder struct {
 	onClose        OnWriterCloseFunc
 	tikvCodec      tikv.Codec
 	onDup          engineapi.OnDuplicateKey
-	directIngest   DirectIngestFunc
-	directIngestTS func(context.Context) (uint64, error)
+	directIngest       DirectIngestFunc
+	directIngestTS     func(context.Context) (uint64, error)
+	streamDirectIngest bool
+	directSplitSize    int64
+	directSplitKeys    int64
 }
 
 // NewWriterBuilder creates a WriterBuilder.
@@ -316,6 +319,22 @@ func (b *WriterBuilder) SetDirectIngest(fn DirectIngestFunc, getTS func(context.
 	return b
 }
 
+// SetStreamingDirectIngest configures direct in-memory ingest on every flush
+// (both mid-stream spills and final close), completely bypassing external storage
+// for writers whose key ranges are guaranteed globally disjoint (e.g., implicit _tidb_rowid DATA).
+func (b *WriterBuilder) SetStreamingDirectIngest(
+	fn DirectIngestFunc,
+	getTS func(context.Context) (uint64, error),
+	splitSize, splitKeys int64,
+) *WriterBuilder {
+	b.directIngest = fn
+	b.directIngestTS = getTS
+	b.streamDirectIngest = true
+	b.directSplitSize = splitSize
+	b.directSplitKeys = splitKeys
+	return b
+}
+
 // Build builds a new Writer. The files writer will create are under the prefix
 // of "{prefix}/{writerID}".
 func (b *WriterBuilder) Build(
@@ -350,8 +369,11 @@ func (b *WriterBuilder) Build(
 		fileMaxKeys:    make([]tidbkv.Key, 0, MultiFileStatNum),
 		tikvCodec:      b.tikvCodec,
 		keyPrefix:      keyPrefix,
-		directIngest:   b.directIngest,
-		directIngestTS: b.directIngestTS,
+		directIngest:       b.directIngest,
+		directIngestTS:     b.directIngestTS,
+		streamDirectIngest: b.streamDirectIngest,
+		directSplitSize:    b.directSplitSize,
+		directSplitKeys:    b.directSplitKeys,
 	}
 
 	return ret
@@ -509,10 +531,14 @@ type Writer struct {
 
 	tikvCodec       tikv.Codec
 	keyPrefix       []byte
-	directIngest    DirectIngestFunc
-	directIngestTS  func(context.Context) (uint64, error)
-	sortedForDirect bool
-	sortScratch     []condenseLocation
+	directIngest         DirectIngestFunc
+	directIngestTS       func(context.Context) (uint64, error)
+	streamDirectIngest   bool
+	streamDirectIngested bool
+	directSplitSize      int64
+	directSplitKeys      int64
+	sortedForDirect      bool
+	sortScratch          []condenseLocation
 	// duplicate key's statistics.
 	conflictInfo engineapi.ConflictInfo
 }
@@ -952,14 +978,19 @@ func (w *Writer) flushKVs(ctx context.Context, fromClose bool) (err error) {
 	}
 
 	writeStartTime := time.Now()
-	if fromClose && w.currentSeq == 0 && w.directIngest != nil && w.directIngestTS != nil && len(w.kvLocations) > 0 && len(dupLocs) == 0 {
+	useDirect := w.directIngest != nil && w.directIngestTS != nil && len(w.kvLocations) > 0 && len(dupLocs) == 0 &&
+		((fromClose && w.currentSeq == 0) || (w.streamDirectIngest && (!fromClose || w.streamDirectIngested || w.currentSeq == 0)))
+	if useDirect {
 		ts, tsErr := w.directIngestTS(ctx)
 		if tsErr != nil {
 			return tsErr
 		}
-		memEng := newInMemEngine(w, ts, 0, 0)
+		memEng := newInMemEngine(w, ts, w.directSplitSize, w.directSplitKeys)
 		if err = w.directIngest(ctx, memEng); err != nil {
 			return err
+		}
+		if w.streamDirectIngest {
+			w.streamDirectIngested = true
 		}
 		writeDuration := time.Since(writeStartTime)
 		logger.Info("direct ingest sorted kv from memory",
