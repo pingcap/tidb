@@ -484,3 +484,41 @@ func TestBenchDaily(t *testing.T) {
 		BenchmarkInfoschemaTables,
 	)
 }
+
+func TestIssue74206(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t, totals")
+	// customer is the first primary key column but the second table column.
+	tk.MustExec("create table t (id int not null, customer varchar(20) collate utf8mb4_general_ci not null, amount int not null, primary key (customer, id) clustered)")
+	tk.MustExec("create table totals (customer varchar(20) collate utf8mb4_general_ci, total int)")
+	tk.MustExec("insert into t values (1,'alice',10),(2,'Bob',20),(3,'carol',30),(4,'Dave',40),(5,'bob',50)")
+
+	tk.MustExec("begin")
+	tk.MustExec("insert into t values (6,'Alice',60),(7,'BOB',70),(8,'dave',80)")
+
+	tk.MustQuery("select id, customer from t order by customer, id").Check(testkit.Rows(
+		"1 alice", "6 Alice",
+		"2 Bob", "5 bob", "7 BOB",
+		"3 carol",
+		"4 Dave", "8 dave",
+	))
+	tk.MustQuery("select customer, sum(amount) from t group by customer").Check(testkit.Rows(
+		"alice 70", "Bob 140", "carol 30", "Dave 120",
+	))
+	tk.MustExec("insert into totals select customer, sum(amount) from t group by customer")
+	tk.MustQuery("select id from t order by customer, id limit 3").Check(testkit.Rows("1", "6", "2"))
+
+	// The two rows the ORDER BY puts first must be the ones removed.
+	tk.MustExec("delete from t order by customer, id limit 2")
+	tk.MustQuery("select id from t order by id").Check(testkit.Rows("2", "3", "4", "5", "7", "8"))
+
+	tk.MustExec("commit")
+	tk.MustQuery("select id, customer from t order by id").Check(testkit.Rows(
+		"2 Bob", "3 carol", "4 Dave", "5 bob", "7 BOB", "8 dave",
+	))
+	tk.MustQuery("select customer, total from totals order by customer, total").Check(testkit.Rows(
+		"alice 70", "Bob 140", "carol 30", "Dave 120",
+	))
+}

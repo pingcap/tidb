@@ -298,3 +298,47 @@ SELECT /*+ USE_INDEX(repro_union_scan_hint) */ * FROM repro_union_scan_hint WHER
 ROLLBACK;
 DROP TABLE repro_union_scan_hint;
 
+# https://github.com/pingcap/tidb/issues/74206
+# `customer` is the first primary key column but the second table column, so the
+# UnionScan merge used to compare it with `id`'s collator.
+drop table if exists t, totals;
+create table t (id int not null, customer varchar(20) collate utf8mb4_general_ci not null, amount int not null, primary key (customer, id) clustered);
+create table totals (customer varchar(20) collate utf8mb4_general_ci, total int);
+insert into t values (1,'alice',10),(2,'Bob',20),(3,'carol',30),(4,'Dave',40),(5,'bob',50);
+begin;
+insert into t values (6,'Alice',60),(7,'BOB',70),(8,'dave',80);
+select id, customer from t order by customer, id;
+select id, customer from t order by customer desc, id desc;
+--sorted_result
+select customer, sum(amount) from t group by customer;
+insert into totals select customer, sum(amount) from t group by customer;
+select id from t order by customer, id limit 3;
+delete from t order by customer, id limit 2;
+select id from t order by id;
+commit;
+select id, customer from t order by id;
+select customer, total from totals order by customer, total;
+drop table if exists t, totals;
+
+# Both primary key columns are strings and each sits at the other one's row
+# position, so both were compared with the wrong collator.
+drop table if exists t2;
+create table t2 (b varchar(20) collate utf8mb4_bin not null, a varchar(20) collate utf8mb4_general_ci not null, primary key (a, b) clustered);
+insert into t2 values ('x','alice'),('y','Bob'),('z','carol');
+begin;
+insert into t2 values ('p','Alice'),('q','BOB');
+select a, b from t2 order by a, b;
+select a, b from t2 order by a desc, b desc;
+commit;
+select a, b from t2 order by a, b;
+drop table if exists t2;
+
+# utf8mb4_bin is case sensitive, so this one must not change.
+drop table if exists t3;
+create table t3 (id int not null, customer varchar(20) collate utf8mb4_bin not null, primary key (customer, id) clustered);
+insert into t3 values (1,'alice'),(2,'Bob'),(3,'carol');
+begin;
+insert into t3 values (4,'Alice'),(5,'BOB');
+select id, customer from t3 order by customer, id;
+commit;
+drop table if exists t3;
