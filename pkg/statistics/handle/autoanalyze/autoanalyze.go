@@ -23,8 +23,10 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl/notifier"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/sysproctrack"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
@@ -53,6 +55,12 @@ func newAnalyzeJobRecorder(pool statsutil.SessionPool) *analyzeJobRecorder {
 	return &analyzeJobRecorder{pool: pool}
 }
 
+// NewAnalyzeJobRecorder creates a statstypes.AnalyzeJobRecorder that records the jobs in the
+// sessions of pool. It needs no stats cache.
+func NewAnalyzeJobRecorder(pool statsutil.SessionPool) statstypes.AnalyzeJobRecorder {
+	return newAnalyzeJobRecorder(pool)
+}
+
 // Analyzer analyzes the outdated tables in the background, and manages the analyze jobs.
 type Analyzer struct {
 	*analyzeJobRecorder
@@ -63,7 +71,8 @@ type Analyzer struct {
 }
 
 // NewAnalyzer creates an Analyzer that analyzes the outdated tables in the sessions
-// of pool. It finds them from the stats in statsCache and tableStats.
+// of pool. It finds them from the stats in statsCache and tableStats. A non-nil dispatcher
+// runs the statements when exec.EnableDistTaskAutoAnalyze is true.
 func NewAnalyzer(
 	ctx context.Context,
 	pool statsutil.SessionPool,
@@ -73,8 +82,9 @@ func NewAnalyzer(
 	tableStats statstypes.NonPseudoPhysicalTableStatsGetter,
 	sysProcTracker sysproctrack.Tracker,
 	ddlNotifier *notifier.DDLNotifier,
+	dispatcher exec.Dispatcher,
 ) *Analyzer {
-	runner := exec.NewRunner(procIDs, sysProcTracker)
+	runner := exec.NewRunner(procIDs, sysProcTracker, dispatcher)
 	r := refresher.NewRefresher(ctx, pool, tables, statsCache, tableStats, runner, ddlNotifier)
 	return &Analyzer{
 		analyzeJobRecorder: newAnalyzeJobRecorder(pool),
@@ -256,6 +266,21 @@ func CleanupCorruptedAnalyzeJobsOnDeadInstances(
 	for _, info := range serverInfo {
 		instance := net.JoinHostPort(info.IP, strconv.Itoa(int(info.Port)))
 		instances[instance] = struct{}{}
+	}
+	if kerneltype.IsNextGen() {
+		// A job can also run on a DXF service node, which is not a server of this keyspace. Its node
+		// ID is also IP:Port. On a list error the function returns: it marks no live job as failed.
+		taskMgr, err := storage.GetDXFSvcTaskMgr()
+		if err != nil {
+			return errors.Trace(err)
+		}
+		nodes, err := taskMgr.GetAllNodes(statsutil.StatsCtx)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		for _, node := range nodes {
+			instances[node.ID] = struct{}{}
+		}
 	}
 
 	jobIDs := make([]string, 0, len(rows))

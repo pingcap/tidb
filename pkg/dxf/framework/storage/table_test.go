@@ -204,6 +204,45 @@ func TestTaskTable(t *testing.T) {
 	task, err = gm.GetTaskByID(ctx, id)
 	require.NoError(t, err)
 	require.Equal(t, proto.TaskStatePaused, task.State)
+
+	// get active tasks by key prefix, in which \, _ and % match themselves
+	for _, key := range []string{"ks_a/1/a", "ksXa/1/a", "ks%a/1/a", `ks\a/1/a`} {
+		_, err = gm.CreateTask(ctx, key, "test", "", 4, "", 0, proto.ExtraParams{}, []byte(key))
+		require.NoError(t, err)
+	}
+	id, err = gm.CreateTask(ctx, "ks_a/1/b", "test", "", 4, "", 0, proto.ExtraParams{}, []byte("ks_a/1/b"))
+	require.NoError(t, err)
+	task, err = gm.GetTaskByID(ctx, id)
+	require.NoError(t, err)
+	require.NoError(t, gm.SwitchTaskStep(ctx, task, proto.TaskStateRunning, proto.StepOne, nil))
+	id, err = gm.CreateTask(ctx, "ks_a/1/c", "test", "", 4, "", 0, proto.ExtraParams{}, []byte("ks_a/1/c"))
+	require.NoError(t, err)
+	require.NoError(t, gm.FailTask(ctx, id, proto.TaskStatePending, errors.New("test error")))
+	// a task with a larger ID can be created earlier, for example on another node
+	require.NoError(t, gm.WithNewSession(func(se sessionctx.Context) error {
+		_, err := se.GetSQLExecutor().ExecuteInternal(ctx, `
+			update mysql.tidb_global_task
+			set create_time = timestampadd(minute, -10, create_time)
+			where task_key = 'ks_a/1/b'`)
+		return err
+	}))
+	// the meta of each task is its key
+	getTaskMetas := func(tasks []*proto.Task) []string {
+		taskMetas := make([]string, 0, len(tasks))
+		for _, task := range tasks {
+			taskMetas = append(taskMetas, string(task.Meta))
+		}
+		return taskMetas
+	}
+	tasks, err := gm.GetActiveTasksByKeyPrefix(ctx, "ks_a/1/")
+	require.NoError(t, err)
+	require.Equal(t, []string{"ks_a/1/b", "ks_a/1/a"}, getTaskMetas(tasks))
+	tasks, err = gm.GetActiveTasksByKeyPrefix(ctx, "ks%a/")
+	require.NoError(t, err)
+	require.Equal(t, []string{"ks%a/1/a"}, getTaskMetas(tasks))
+	tasks, err = gm.GetActiveTasksByKeyPrefix(ctx, `ks\a/`)
+	require.NoError(t, err)
+	require.Equal(t, []string{`ks\a/1/a`}, getTaskMetas(tasks))
 }
 
 func checkAfterSwitchStep(t *testing.T, startTime time.Time, task *proto.Task, subtasks []*proto.Subtask, step proto.Step) {
