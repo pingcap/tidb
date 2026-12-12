@@ -11,6 +11,7 @@ description = "Go pkg/store/gcworker: the GC leader that advances safe points, r
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }

@@ -11,6 +11,7 @@ description = "TiDB pkg/lightning/mydump: the CSV and SQL dump parsers, file met
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-charset = { path = "../tidb-charset" }
 tidb-datatype = { path = "../tidb-datatype" }
 bytes.workspace = true

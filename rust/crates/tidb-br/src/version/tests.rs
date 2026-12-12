@@ -17,7 +17,7 @@
 //! `TestCheckClusterVersion` to every release, store version and checker
 //! pairing and records Go's exact error texts.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use serde_json::Value as Json;
 use tidb_proto::metapb;

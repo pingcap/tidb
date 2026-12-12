@@ -24,7 +24,7 @@
 use tidb_jemalloc as _;
 
 use std::collections::HashMap;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_model::{StatsLoadItem, TableItemID};
 

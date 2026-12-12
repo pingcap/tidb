@@ -7,10 +7,8 @@ pub use crate::iterator::EngineIterator;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
-};
+use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}};
+use tidb_goruntime::sync::Mutex;
 use tidb_extsort::{DiskSorter, DiskSorterOptions, ExternalSorter, open_disk_sorter};
 
 /// Go `common.DupDetectKeyAdapter.Encode`.

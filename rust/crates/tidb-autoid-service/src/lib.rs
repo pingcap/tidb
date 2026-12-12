@@ -24,7 +24,8 @@
 use tidb_jemalloc as _;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::sync::{Arc, Once, PoisonError};
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_autoid::cluster_auto_id::{ClusterAutoIdStore, AUTO_ID_LEADER_PATH};
@@ -846,7 +847,7 @@ mod autoid_test {
         // canceled startup revokes ownership
         let manager = CampaignManager::new(None);
         let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
-        let cancel = std::sync::Mutex::new(Some(cancel));
+        let cancel = tidb_goruntime::sync::Mutex::new(Some(cancel));
         let _guard = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/autoid_service/afterAutoIDCampaign",
             move |service| {

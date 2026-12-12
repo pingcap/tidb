@@ -17,7 +17,8 @@
 //! the one-retry worker contract.
 
 use std::collections::HashMap;
-use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::{mpsc, Arc, Weak};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tidb_stats_handle_types::stats_cache::StatsCache;

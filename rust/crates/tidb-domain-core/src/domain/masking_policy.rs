@@ -63,3 +63,24 @@ pub(super) fn session_factory(domain: Arc<OnceLock<Weak<Domain>>>) -> MaskingPol
         Ok(Box::new(Session(session)))
     })
 }
+
+/// Go `Loader.preloadMaskingPolicies`: warms the candidate schema before it is
+/// published. A failure is retried by policy access and must not stop the
+/// schema load. Go's budget is `min(1s, schemaLease/4)`; the schema builder has
+/// no lease, so it takes the production cap.
+pub(super) fn preload_masking_policies(schema: &tidb_infoschema::SessionExtendedInfoSchema) {
+    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/infoschema/issyncer/skipLoadMaskingPolicies").is_some() {
+        return;
+    }
+    if !schema.table_exists("mysql", "tidb_masking_policy") {
+        return;
+    }
+    let (ctx, cancel) = tidb_gocontext::Context::with_timeout(
+        &tidb_gocontext::Context::background(),
+        std::time::Duration::from_secs(1),
+    );
+    if let Err(error) = schema.preload_masking_policies(&ctx) {
+        tidb_logutil::bg_logger().warn("failed to preload masking policies", &[tidb_logutil::zap_error(&error)]);
+    }
+    cancel.cancel();
+}

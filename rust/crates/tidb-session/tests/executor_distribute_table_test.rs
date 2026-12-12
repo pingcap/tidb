@@ -17,7 +17,8 @@
 //! (`infosync.SetPDHttpCliForTest`).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use serde_json::{json, Value};
 use tikv_client::pd_http;

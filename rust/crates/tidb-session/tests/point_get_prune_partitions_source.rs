@@ -40,9 +40,9 @@ fn run(ddl: &str, action: ActionType) -> Vec<(SchemaState, String, String)> {
          (partition p0 values less than (10), partition p1 values less than (20), partition p2 values less than (30))",
     );
     tk.must_exec("insert into t values (5,5),(15,15),(25,25)");
-    let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let record = observed.clone();
-    let tk1 = std::sync::Mutex::new(tk.new_tk());
+    let tk1 = tidb_goruntime::sync::Mutex::new(tk.new_tk());
     let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", move |arg| {
         let job = arg.downcast_mut::<tidb_model::Job>().unwrap();
         if job.type_ != action || record.lock().unwrap().iter().any(|(state, _, _)| *state == job.schema_state) {

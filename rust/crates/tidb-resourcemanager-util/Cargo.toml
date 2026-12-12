@@ -11,6 +11,7 @@ description = "TiDB resourcemanager/util: Go pkg/resourcemanager/util (Rust rewr
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-intest = { path = "../tidb-intest" }
 
 [dev-dependencies]

@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering as AtomicOrdering,
 };
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use tidb_log::{Field, Logger, Value};
@@ -453,7 +454,7 @@ impl ReaderPool {
         }
     }
 
-    fn block_cache(&self) -> std::sync::MutexGuard<'_, RunBlockCache> {
+    fn block_cache(&self) -> tidb_goruntime::sync::MutexGuard<'_, RunBlockCache> {
         self.blocks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1831,7 +1832,7 @@ fn build_compactions(files: &[FileMetadata], max_compaction_size: usize) -> Vec<
 #[cfg(test)]
 mod tests {
     use std::panic::AssertUnwindSafe;
-    use std::sync::Barrier;
+    use tidb_goruntime::sync::Barrier;
 
     use super::*;
 

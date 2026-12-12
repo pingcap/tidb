@@ -15,7 +15,8 @@
 //! Go `pkg/timer/api/client_test.go`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_timer::client::{
     with_id, with_key, with_key_prefix, with_set_enable, with_set_sched_expr,

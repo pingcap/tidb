@@ -6,7 +6,8 @@ use crate::{
     checkpoint::CheckpointManager,
     engine::{IngestEngine, IngestWriter},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_gocontext::Context;
 use tidb_store_driver_txn::{
@@ -213,5 +214,5 @@ impl IngestWriter for MockWriter {
 
 /// Go `MockExecAfterWriteRow`: a test hook the mock writer calls after each
 /// row it writes.
-pub static MOCK_EXEC_AFTER_WRITE_ROW: std::sync::Mutex<Option<Box<dyn Fn() + Send>>> =
-    std::sync::Mutex::new(None);
+pub static MOCK_EXEC_AFTER_WRITE_ROW: tidb_goruntime::sync::Mutex<Option<Box<dyn Fn() + Send>>> =
+    tidb_goruntime::sync::Mutex::new(None);

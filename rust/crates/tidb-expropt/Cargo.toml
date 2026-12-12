@@ -11,6 +11,7 @@ description = "TiDB pkg/expression/expropt (Rust)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-infoschema-context = { path = "../tidb-infoschema-context" }

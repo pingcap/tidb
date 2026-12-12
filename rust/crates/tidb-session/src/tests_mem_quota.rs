@@ -668,3 +668,51 @@ fn test_panic_on_rollback_killed_txn() {
     let closed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(tk)));
     assert!(closed.is_ok(), "closing the session panicked");
 }
+
+
+#[test]
+fn consecutive_statements_reuse_cached_stmt_ctx_trackers_with_process_registry() {
+    let registry = tidb_sessmgr::ProcessRegistry::default();
+    let mut session = Session::new();
+    session.attach_process(88, registry.register_internal(88, String::new()));
+    session.run("CREATE TABLE t (id BIGINT PRIMARY KEY, v BIGINT)").unwrap();
+    session.run("INSERT INTO t VALUES (1, 10)").unwrap();
+
+    let run_and_capture = |session: &mut Session, sql: &str| {
+        session.run(sql).unwrap();
+        let authority = session.statement_result_authority.borrow();
+        let memory = authority.as_ref().expect("statement authority").statement_memory();
+        (
+            std::sync::Arc::as_ptr(memory.stmt_tracker()),
+            std::sync::Arc::as_ptr(memory.stmt_disk_tracker()),
+        )
+    };
+
+    // Two-slot alternation: ProcessRegistry holds the preceding statement's
+    // tracker while the next statement runs, so statements 1 & 2 use slots 0 & 1
+    // and statements 3 & 4 re-initialize slots 0 & 1 in place.
+    let s1 = run_and_capture(&mut session, "SELECT v FROM t WHERE id = 1");
+    let s2 = run_and_capture(&mut session, "SELECT v FROM t WHERE id = 1");
+    assert_ne!(s1.0, s2.0);
+    assert_ne!(s1.1, s2.1);
+
+    let s3 = run_and_capture(&mut session, "SELECT v FROM t WHERE id = 1");
+    assert_eq!(s3, s1, "statement 3 must reuse slot 0 trackers in place");
+    let s4 = run_and_capture(&mut session, "SELECT v FROM t WHERE id = 1");
+    assert_eq!(s4, s2, "statement 4 must reuse slot 1 trackers in place");
+
+    // A retained handle (e.g. an open cursor or ProcessInfo snapshot) prevents
+    // mutating that slot and falls back to fresh trackers.
+    let held_s4 = session
+        .statement_result_authority
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .statement_memory();
+    let s5 = run_and_capture(&mut session, "SELECT v FROM t WHERE id = 1");
+    assert_eq!(s5, s1, "slot 0 remains reusable while slot 1 is held");
+    let s6 = run_and_capture(&mut session, "SELECT v FROM t WHERE id = 1");
+    assert_ne!(s6.0, s4.0, "held slot 1 mem tracker must not be mutated");
+    assert_ne!(s6.1, s4.1, "held slot 1 disk tracker must not be mutated");
+    drop(held_s4);
+}

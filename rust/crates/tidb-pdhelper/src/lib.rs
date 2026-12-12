@@ -193,11 +193,11 @@ pub async fn load_record_region_stats(
 /// `(0, false)`, cached for the next 30 seconds (Go `defaultPDHelper`'s
 /// capacity and TTL).
 #[derive(Debug)]
-pub struct NoPdApproximateTableCounts(std::sync::Mutex<ApproximateTableCountCache>);
+pub struct NoPdApproximateTableCounts(tidb_goruntime::sync::Mutex<ApproximateTableCountCache>);
 
 impl Default for NoPdApproximateTableCounts {
     fn default() -> Self {
-        Self(std::sync::Mutex::new(ApproximateTableCountCache::new(
+        Self(tidb_goruntime::sync::Mutex::new(ApproximateTableCountCache::new(
             1024 * 1024,
             Duration::from_secs(30),
         )))

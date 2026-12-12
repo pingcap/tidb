@@ -24,7 +24,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use tidb_ddl_label::{CodecV1, LabelCodec};
@@ -308,7 +309,9 @@ pub fn global_info_syncer() -> Arc<InfoSyncer> {
     )
 }
 
-thread_local! {
+tidb_goruntime::goroutine_local! {
+    // A statement waits inside its scope, and other tenants' goroutines run
+    // on its worker thread meanwhile.
     static ENTERED: RefCell<Option<Arc<InfoSyncer>>> = const { RefCell::new(None) };
 }
 

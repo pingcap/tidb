@@ -17,7 +17,8 @@
 //! collector, the dump workers and the dump-file GC, over the domain's
 //! internal sessions and the global external storage.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_domain::plan_replayer::{
@@ -179,7 +180,7 @@ impl PlanReplayerRuntime {
         let handle = Arc::new(PlanReplayerHandle::new(PlanReplayerTaskCollectorHandle::new(sql.clone()), 16));
         let stop = Arc::new(UsageWorkerStop {
             stopped: Mutex::new(false),
-            wake: std::sync::Condvar::new(),
+            wake: tidb_goruntime::sync::Condvar::new(),
         });
         let mut threads = Vec::new();
         // Go "PlanReplayerTaskCollectHandle": collect every lease.

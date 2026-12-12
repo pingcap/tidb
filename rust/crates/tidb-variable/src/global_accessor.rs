@@ -22,7 +22,7 @@
 //! context installs the mock.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use crate::sysvar::{get_sys_var, sys_var_index_lookup};
 use crate::VarError;

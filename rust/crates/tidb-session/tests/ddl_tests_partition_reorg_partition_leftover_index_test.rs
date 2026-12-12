@@ -17,7 +17,8 @@
 //! kit has no seam to resign the DDL owner between two job steps.
 
 use crate::support::testkit::TestKit;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use tidb_infoschema::TableEntry;
 use tidb_model::{ActionType, SchemaState};
 

@@ -16,7 +16,8 @@
 //! (455bee4611b): standalone TiDB adds partial indexes with a transactional
 //! backfill and a temporary-index merge.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use crate::support::testkit::TestKit;
 

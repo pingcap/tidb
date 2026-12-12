@@ -20,7 +20,8 @@
 //! Go durations are `i64` nanoseconds here, as `tidb_timer::go_time`
 //! keeps them.
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::Instant;
 
 use crossbeam_channel::{bounded, never, Receiver, Sender};

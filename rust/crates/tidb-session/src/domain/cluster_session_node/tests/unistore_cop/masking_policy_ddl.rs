@@ -18,7 +18,7 @@
 
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 const DDL: &str = "github.com/pingcap/tidb/pkg/ddl/";
 

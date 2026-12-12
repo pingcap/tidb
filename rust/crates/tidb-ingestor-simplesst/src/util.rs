@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_gocontext::Context;
 use tidb_objstore::storeapi::{Storage, WalkOption};

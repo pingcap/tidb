@@ -39,7 +39,7 @@ pub struct CopRuntimeInfo {
 }
 
 use std::any::Any;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration as StdDuration;
 
 /// Go `TpBasicRuntimeStats`: the tp for `BasicRuntimeStats`.

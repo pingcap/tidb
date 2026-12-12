@@ -30,7 +30,7 @@
 use tidb_privilege::load::cluster_image_from_registry;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::sync::{Condvar, Mutex};
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 

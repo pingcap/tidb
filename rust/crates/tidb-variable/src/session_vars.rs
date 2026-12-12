@@ -732,6 +732,9 @@ pub struct DdlReorgVars {
     /// Go master `CaptureMViewExecutionSessionVars`, which CREATE
     /// MATERIALIZED VIEW snapshots into its job.
     pub mview_execution: crate::mview_execution::MViewExecutionSessionVars,
+    /// Go `sctx.Value(sessionctx.Initing) != nil`: the session runs the
+    /// bootstrap or an upgrade.
+    pub initing: bool,
 }
 
 impl Default for DdlReorgVars {
@@ -754,6 +757,7 @@ impl Default for DdlReorgVars {
             sql_mode_var: String::new(),
             time_zone_var: "SYSTEM".to_owned(),
             mview_execution: crate::mview_execution::MViewExecutionSessionVars::default(),
+            initing: false,
         }
     }
 }

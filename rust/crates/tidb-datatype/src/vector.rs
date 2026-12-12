@@ -20,7 +20,8 @@ use std::fmt;
 use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 #[cfg(target_endian = "little")]
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{OnceLock, PoisonError};
+use tidb_goruntime::sync::Mutex;
 
 #[cfg(target_endian = "little")]
 use bytes::Buf;

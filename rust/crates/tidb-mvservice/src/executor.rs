@@ -18,7 +18,8 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI32, AtomicI64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex, RwLock};
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use tidb_log::{Field, Value};

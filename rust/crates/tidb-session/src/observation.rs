@@ -68,7 +68,7 @@ fn statement_text_in(sql: &str, client: tidb_charset::Encoding) -> std::borrow::
 /// pairs of a statement's visit infos (a global visit names none), into the
 /// statement's observed phases.
 pub(crate) fn observe_statement_tables_in<'a>(
-    phases: &std::sync::Mutex<StatementPhases>,
+    phases: &tidb_goruntime::sync::Mutex<StatementPhases>,
     names: impl IntoIterator<Item = (&'a str, &'a str)>,
 ) {
     let mut tables = Vec::new();
@@ -247,7 +247,7 @@ impl Session {
         let process = self
             .process
             .as_ref()
-            .map(|guard| (guard.registry().clone(), guard.id()));
+            .map(tidb_sessmgr::ProcessGuard::statement_state_updater);
         let autocommit = self.is_autocommit();
         let in_trans_after_build = self.server_status_in_trans_after_build();
         Some(Arc::new(move |phase| {
@@ -279,11 +279,11 @@ impl Session {
                     // a physical plan-ready notification. Do not fabricate a
                     // compile duration from work that has already executed.
                     phases.compile_finished = true;
-                    if let Some((registry, id)) = &process {
-                        registry.statement_state(
-                            *id,
-                            &crate::txn::server_status_2_str(in_trans_after_build(), autocommit),
-                        );
+                    if let Some(update_state) = &process {
+                        update_state(crate::txn::server_status_2_str_static(
+                            in_trans_after_build(),
+                            autocommit,
+                        ));
                     }
                 }
             }
@@ -871,8 +871,7 @@ impl Session {
                     .statement_observation
                     .as_ref()
                     .map(|o| o.digest.to_string());
-                guard.registry().statement_started_with_digest(
-                    guard.id(),
+                guard.record_statement_started_with_digest(
                     &self.statement_text(sql),
                     digest.as_deref(),
                     &self.server_status_2_str(),
@@ -1399,6 +1398,10 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
         self.domain_ru_version()
     }
 
+    fn observed_resource_group_str(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(self.active_resource_group.as_str())
+    }
+
     fn wait_lock_lease_time(&self) -> std::time::Duration {
         Session::wait_lock_lease_time(self)
     }
@@ -1470,7 +1473,11 @@ impl tidb_executor::exec_stmt_observation::ExecStmtObservation for Session {
             .to_owned()
     }
 
-    fn process_plan_info_cell(&self) -> Arc<std::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
+    fn summary_user_str(&self) -> std::borrow::Cow<'_, str> {
+        std::borrow::Cow::Borrowed(self.current_identity().map_or("", |(user, _)| user))
+    }
+
+    fn process_plan_info_cell(&self) -> Arc<tidb_goruntime::sync::Mutex<tidb_stmtctx::ProcessPlanInfo>> {
         Arc::clone(&self.process_plan_info)
     }
 }

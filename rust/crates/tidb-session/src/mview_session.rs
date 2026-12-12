@@ -16,7 +16,8 @@
 //! (`tidb_executor::mview::MvSession`): this session, its domain's system
 //! sessions, snapshots and DDL.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_driver_error::DriverError;
 use tidb_executor::mview::mv_refresh_observability::MvRefreshObserveCollector;

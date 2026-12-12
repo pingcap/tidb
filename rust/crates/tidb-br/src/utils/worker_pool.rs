@@ -15,7 +15,8 @@
 //! Go `pkg/util.WorkerPool` with `golang.org/x/sync/errgroup`: at most
 //! `limit` tasks run at once; the first error cancels the group's context.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use tidb_gocontext::{CancelFunc, Context};

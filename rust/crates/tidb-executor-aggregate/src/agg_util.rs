@@ -317,13 +317,13 @@ pub(crate) fn get_group_key(ctx: &dyn Columns, input: &Chunk, group_key: &mut Gr
 /// Go's `sync.WaitGroup`.
 #[derive(Default)]
 pub(crate) struct WaitGroup {
-    count: std::sync::Mutex<usize>,
-    done: std::sync::Condvar,
+    count: tidb_goruntime::sync::Mutex<usize>,
+    done: tidb_goruntime::sync::Condvar,
 }
 
 impl WaitGroup {
     pub(crate) fn new(count: usize) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { count: std::sync::Mutex::new(count), done: std::sync::Condvar::new() })
+        std::sync::Arc::new(Self { count: tidb_goruntime::sync::Mutex::new(count), done: tidb_goruntime::sync::Condvar::new() })
     }
 
     /// Go `Add(1)`.

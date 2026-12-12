@@ -11,6 +11,7 @@ description = "Go pkg/ingestor/ingestctrl: local engines and TiKV ingest control
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-lightning-verification = { path = "../tidb-lightning-verification" }
 tidb-lightning-importdef = { path = "../tidb-lightning-importdef" }
 tidb-log = { path = "../tidb-log" }

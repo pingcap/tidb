@@ -19,7 +19,7 @@
 //! the bundle keeps Go's shape without this package inventing an engine.
 //! The lock store is the real ported [`tidb_unistore::MemStore`].
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_proto::KvrpcContext;
 

@@ -26,11 +26,6 @@ use tidb_config::config_tree::Config as SourceConfig;
 use tidb_pd_client::ClusterSecurity;
 use tidb_spill_storage::{SpillEncryptionMethod, SpillStorageSpec};
 
-/// The warm connection-worker pool never pre-spawns more than this many
-/// threads; demand past it (or all of it, when the limit is 0/unlimited) is
-/// served by one dedicated thread per accepted connection, mirroring Go's
-/// `go s.onConn(clientConn)` per accept.
-pub const MAX_CONNECTION_WORKERS: usize = 256;
 /// Go's `tidb-server --lease` default: the DDL schema lease. The catalog
 /// reload thread ticks at half of it, matching Go's domain reload loop.
 const DEFAULT_SCHEMA_LEASE_MS: u64 = 45_000;

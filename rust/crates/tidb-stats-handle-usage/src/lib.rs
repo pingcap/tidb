@@ -21,7 +21,8 @@ use tidb_jemalloc as _;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 use tidb_model::TableItemID;

@@ -284,7 +284,7 @@ fn test_start_task_executor_cross_keyspace_runtime() {
             );
         }
         tc.ctrl.ret(executor.key("Init"), Ok::<(), Error>(()));
-        let run_tx = std::sync::Mutex::new(Some(run_tx));
+        let run_tx = tidb_goruntime::sync::Mutex::new(Some(run_tx));
         tc.ctrl.expect(executor.key("Run"), ONCE, move |_| drop(run_tx.lock().unwrap().take()));
         {
             let task = tc.task.base.clone();
@@ -706,7 +706,7 @@ fn test_start_task_executor_resolve_task_runtime_from_task_keyspace() {
     server.acquire.lock().unwrap().push_back(Ok(Arc::clone(&runtime_handle)));
 
     let mock_executor = MockTaskExecutor::new(&ctrl, "executor");
-    let got_store = Arc::new(std::sync::Mutex::new(None::<String>));
+    let got_store = Arc::new(tidb_goruntime::sync::Mutex::new(None::<String>));
     {
         let (mock_executor, got_store) = (Arc::clone(&mock_executor), Arc::clone(&got_store));
         register_task_type(

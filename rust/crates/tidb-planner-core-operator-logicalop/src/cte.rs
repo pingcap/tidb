@@ -57,7 +57,7 @@
 //!   driver, so the flag is carried and the move is not performed here.
 
 use std::sync::Arc;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_expr::column::{Column, CorrelatedColumn};
 use tidb_expr::expression::Expression;

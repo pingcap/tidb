@@ -1,7 +1,7 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ddl/ingest/mem_root.go`.
 use std::collections::HashMap;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 #[derive(Default)]
 struct State {

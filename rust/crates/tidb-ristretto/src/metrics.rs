@@ -14,10 +14,8 @@
 
 //! Ristretto cache.go policy counters and z.HistogramData lifetime snapshots.
 use std::fmt;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Mutex,
-};
+use std::sync::{atomic::{AtomicU64, Ordering}};
+use tidb_goruntime::sync::Mutex;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Metric {

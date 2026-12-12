@@ -11,6 +11,7 @@ description = "Go pkg/dxf/framework/metering: the distributed execution framewor
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-metering-sdk = { path = "../tidb-metering-sdk" }
 getrandom.workspace = true
 crossbeam-channel = "0.5"

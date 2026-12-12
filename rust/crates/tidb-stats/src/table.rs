@@ -16,7 +16,8 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::{
     CmsSketch, ColAndIdxExistenceMap, Column, ColumnMemUsage, FmSketch, Histogram, Index,

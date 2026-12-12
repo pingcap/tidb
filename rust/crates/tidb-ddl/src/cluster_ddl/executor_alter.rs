@@ -14,7 +14,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
     action: &tidb_ast::AlterTableAction,
     default_schema: &str,
     context: &DdlContext,
-    store_count: usize,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
     multi_schema: bool,
     tiflash_stores: &dyn Fn() -> Result<u64, String>,
     has_null: &mut dyn FnMut(&str, &TableInfo, i64) -> Result<bool, DdlPlanError>,
@@ -27,7 +27,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
             index,
             default_schema,
             context,
-            store_count,
+            reorg_store,
             has_null,
         ),
         tidb_ast::AlterTableAction::AddForeignKey(definition) => {
@@ -39,7 +39,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                 &table,
                 definition,
                 context,
-                store_count,
+                reorg_store,
             )
         }
         tidb_ast::AlterTableAction::Cache(mode) => {
@@ -445,7 +445,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                 &(None),
                 &(*if_exists),
                 context.as_ref(),
-                store_count,
+                reorg_store,
                 has_null,
             )
         }
@@ -473,7 +473,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                 &(Some(old.clone())),
                 &(*if_exists),
                 context.as_ref(),
-                store_count,
+                reorg_store,
                 has_null,
             );
         }
@@ -487,7 +487,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                 &(rename.from.clone()),
                 &(rename.to.clone()),
                 context.as_ref(),
-                store_count,
+                reorg_store,
                 has_null,
             );
         }
@@ -677,7 +677,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                     action,
                     context,
                     context.as_ref(),
-                    store_count,
+                    reorg_store,
                 ),
             }
         }
@@ -704,7 +704,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                     action,
                     context,
                     context.as_ref(),
-                    store_count,
+                    reorg_store,
                 ),
             }
         }
@@ -739,7 +739,7 @@ fn build_alter_table_spec<S: MetaSnapshot>(
                 action,
                 context,
                 context.as_ref(),
-                store_count,
+                reorg_store,
             )
         }
         tidb_ast::AlterTableAction::Partition(
@@ -895,7 +895,7 @@ fn create_index_from_constraint<S: MetaSnapshot>(
     index: &IndexConstraintDefinition,
     default_schema: &str,
     context: &DdlContext,
-    store_count: usize,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
     has_null: &mut dyn FnMut(&str, &TableInfo, i64) -> Result<bool, DdlPlanError>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     // go's `ADD PRIMARY KEY` is a unique index named PRIMARY whose columns
@@ -963,7 +963,7 @@ fn create_index_from_constraint<S: MetaSnapshot>(
         default_schema,
         primary,
         context,
-        store_count,
+        reorg_store,
     )
 }
 
@@ -1010,7 +1010,7 @@ fn create_foreign_key_job<S: MetaSnapshot>(
     table: &str,
     definition: &tidb_ast::ForeignKeyConstraintDefinition,
     context: &DdlContext,
-    store_count: usize,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let (_, stored) = locate_table(catalog, schema, table)?;
     let name = foreign_key::foreign_key_name(definition, &stored.read(), 0);
@@ -1023,7 +1023,7 @@ fn create_foreign_key_job<S: MetaSnapshot>(
         definition,
         &DdlStatementContext(context.clone()),
         context.as_ref(),
-        store_count,
+        reorg_store,
     )?;
     let job = if jobs.len() == 1 {
         jobs.pop().unwrap()
@@ -1034,7 +1034,7 @@ fn create_foreign_key_job<S: MetaSnapshot>(
             table,
             jobs,
             context.as_ref(),
-            store_count,
+            reorg_store,
         )?
     };
     Ok(Some(AddIndexSubmission::Job(Box::new(job), Vec::new())))
@@ -1052,7 +1052,7 @@ pub(crate) fn alter_table_job<S: MetaSnapshot>(
     // Go master `alterTable`'s `allowMaterializedViewRelated`: ALTER
     // MATERIALIZED VIEW's own COMMENT skips the materialized view checks.
     allow_materialized_view_related: bool,
-    store_count: usize,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
     tiflash_stores: &dyn Fn() -> Result<u64, String>,
     has_null: &mut dyn FnMut(&str, &TableInfo, i64) -> Result<bool, DdlPlanError>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
@@ -1098,7 +1098,7 @@ pub(crate) fn alter_table_job<S: MetaSnapshot>(
             action,
             default_schema,
             context,
-            store_count,
+            reorg_store,
             false,
             tiflash_stores,
             has_null,
@@ -1126,7 +1126,7 @@ pub(crate) fn alter_table_job<S: MetaSnapshot>(
                 definition,
                 &DdlStatementContext(context.clone()),
                 context.as_ref(),
-                store_count,
+                reorg_store,
             )? {
                 multi_schema::append_to_sub_jobs(&mut specs, spec)?;
             }
@@ -1145,7 +1145,7 @@ pub(crate) fn alter_table_job<S: MetaSnapshot>(
                 &part.actions[0],
                 default_schema,
                 context,
-                store_count,
+                reorg_store,
                 true,
                 tiflash_stores,
                 has_null,
@@ -1179,7 +1179,7 @@ pub(crate) fn alter_table_job<S: MetaSnapshot>(
         &table,
         specs,
         context.as_ref(),
-        store_count,
+        reorg_store,
     )?;
     submit_built_job(
         snapshot,
@@ -1204,7 +1204,7 @@ pub(crate) fn add_materialized_view_log_columns<S: MetaSnapshot>(
     context: &DdlContext,
     start_ts: u64,
     upgrading: bool,
-    store_count: usize,
+    reorg_store: crate::reorg_util::ReorgStore<'_>,
 ) -> Result<Option<AddIndexSubmission>, DdlPlanError> {
     let catalog = tidb_infoschema::cluster_catalog::load_executor_info_schema(snapshot)?;
     let position = after.map_or(tidb_ast::ColumnPosition::First, |after| tidb_ast::ColumnPosition::After(after.to_owned()));
@@ -1252,6 +1252,6 @@ pub(crate) fn add_materialized_view_log_columns<S: MetaSnapshot>(
     if specs.is_empty() {
         return Ok(None);
     }
-    let job = multi_schema::build_multi_schema_job(&catalog, &schema, &mlog, specs, context.as_ref(), store_count)?;
+    let job = multi_schema::build_multi_schema_job(&catalog, &schema, &mlog, specs, context.as_ref(), reorg_store)?;
     submit_built_job(snapshot, Some(AddIndexSubmission::Job(Box::new(job), Vec::new())), start_ts, upgrading)
 }

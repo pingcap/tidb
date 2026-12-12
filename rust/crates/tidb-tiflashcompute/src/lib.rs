@@ -23,7 +23,8 @@ use tidb_jemalloc as _;
 pub mod tiflashcompute_errors;
 
 use reqwest::blocking::Client;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::RwLock;
 use tidb_config::tiflash::{get_auto_scaler_type, AutoScalerType};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -603,7 +604,7 @@ mod tests {
     #[test]
     fn compute_topology_batch_concurrent_timestamp_publication() {
         let fetcher = Arc::new(AwsTopoFetcher::new("unused", "cluster", false).unwrap());
-        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let barrier = Arc::new(tidb_goruntime::sync::Barrier::new(16));
         std::thread::scope(|scope| {
             for timestamp in 0..16 {
                 let fetcher = Arc::clone(&fetcher);

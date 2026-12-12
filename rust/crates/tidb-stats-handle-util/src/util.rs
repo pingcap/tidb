@@ -515,7 +515,8 @@ mod tests {
     use std::any::TypeId;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
 
     use tidb_ast::Stmt;
     use tidb_datatype::{Datum, UNSPECIFIED_LENGTH};

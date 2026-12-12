@@ -17,7 +17,8 @@
 //! TiDB for the same purpose.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::Datum;
 use tidb_gocontext::Context;
@@ -73,7 +74,7 @@ pub struct MockCluster(pub Arc<Mutex<ClusterState>>);
 
 impl MockCluster {
     /// The state, locked.
-    pub fn state(&self) -> std::sync::MutexGuard<'_, ClusterState> {
+    pub fn state(&self) -> tidb_goruntime::sync::MutexGuard<'_, ClusterState> {
         self.0.lock().unwrap()
     }
 

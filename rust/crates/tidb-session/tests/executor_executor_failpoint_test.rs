@@ -110,7 +110,7 @@ fn point_get_repeatable_read(table: &str, create: &str, insert: &str, query: &st
     let step1 = format!("github.com/pingcap/tidb/pkg/executor/{table}RepeatableReadTest-step1");
     let step2 = format!("github.com/pingcap/tidb/pkg/executor/{table}RepeatableReadTest-step2");
     let (update_wait_tx, update_wait_ch) = std::sync::mpsc::sync_channel(1);
-    let update_wait_tx = std::sync::Mutex::new(update_wait_tx);
+    let update_wait_tx = tidb_goruntime::sync::Mutex::new(update_wait_tx);
     let step1_guard = tidb_failpoint::enable_call_for_test(&step1, move |_| {
         let _ = update_wait_tx.lock().unwrap().try_send(());
     });

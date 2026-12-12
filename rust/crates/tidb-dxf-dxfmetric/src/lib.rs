@@ -22,7 +22,8 @@
 use tidb_jemalloc as _;
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
+use tidb_goruntime::sync::Mutex;
 
 use prometheus::core::{Collector as PromCollector, Desc};
 use prometheus::proto::{Gauge, LabelPair, Metric, MetricFamily, MetricType};

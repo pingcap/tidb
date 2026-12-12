@@ -36,7 +36,7 @@
 //! [`IGNORE_LATE_COMPACTED_RU_TOTAL_COUNTER`].
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_topsql_reporter_metrics::{
     IGNORE_LATE_COMPACTED_RU_KEYS_COUNTER, IGNORE_LATE_COMPACTED_RU_TOTAL_COUNTER,

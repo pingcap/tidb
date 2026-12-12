@@ -17,7 +17,8 @@
 use tikv_client::proto::kvrpcpb::{MvccInfo, MvccWrite};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::thread;
 
 use chrono::TimeZone;
@@ -2174,7 +2175,7 @@ fn dxf_and_ru_stats_match_go_json_shapes_including_null() {
 #[derive(Default)]
 struct RecordedMvcc {
     expected_key: Vec<u8>,
-    requested_timestamp: std::sync::Mutex<Option<u64>>,
+    requested_timestamp: tidb_goruntime::sync::Mutex<Option<u64>>,
     result: Option<MvccInfo>,
     error: Option<String>,
 }

@@ -38,7 +38,7 @@ use tidb_proto::perftools::profiles as protos;
 use flamegraph::{FlamegraphCollector, FlamegraphNode};
 
 /// Go `CPUProfileInterval`: how long the CPU profile samples.
-pub static CPU_PROFILE_INTERVAL: std::sync::RwLock<Duration> = std::sync::RwLock::new(Duration::from_secs(30));
+pub static CPU_PROFILE_INTERVAL: tidb_goruntime::sync::RwLock<Duration> = tidb_goruntime::sync::RwLock::new(Duration::from_secs(30));
 
 /// Go `CPUProfileInterval`'s current value.
 #[must_use]

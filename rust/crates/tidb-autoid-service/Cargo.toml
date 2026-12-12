@@ -11,6 +11,7 @@ description = "Go pkg/autoid_service (the AUTO_ID_CACHE 1 allocation service) fo
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-autoid = { path = "../tidb-autoid" }
 tidb-meta = { path = "../tidb-meta" }
 tidb-owner = { path = "../tidb-owner" }

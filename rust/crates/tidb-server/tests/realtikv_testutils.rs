@@ -17,7 +17,8 @@
 //! (concurrent DDL, multi-schema change) executors.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use crate::realtikvtest::{RealTiKV, Tk};
 

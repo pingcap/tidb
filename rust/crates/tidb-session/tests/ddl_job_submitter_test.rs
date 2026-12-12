@@ -14,7 +14,8 @@
 
 //! Go `pkg/ddl/job_submitter_test.go`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use crate::support::testkit::TestKit;
 

@@ -392,7 +392,7 @@ fn create_table_like_involves_its_source_shared_like_go() {
 /// with the session's `tidb_scatter_region`.
 #[test]
 fn create_table_pre_splits_and_scatters_once() {
-    let scopes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let scopes = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let _pre_split =
         tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/preSplitAndScatter", {
             let scopes = scopes.clone();

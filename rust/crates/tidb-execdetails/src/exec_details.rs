@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 /// Go `execdetails.LoadTiKVExecDetails(util.ExecDetails)`'s snapshot: the
 /// statement's client-go waits and traffic the `KV_total` .. `Unpacked_*`
 /// lines print.
@@ -266,24 +266,48 @@ impl P90Summary {
         time_detail: &TimeDetail,
     ) {
         self.num_cop_tasks += 1;
-        self.process_time_percentile.add(DurationWithAddr {
-            d: duration_nanos_i64(time_detail.process_time),
-            addr: callee_address.to_owned(),
-        });
-        self.wait_time_percentile.add(DurationWithAddr {
-            d: duration_nanos_i64(time_detail.wait_time),
-            addr: callee_address.to_owned(),
-        });
+        self.process_time_percentile
+            .add_duration_with_addr(duration_nanos_i64(time_detail.process_time), callee_address);
+        self.wait_time_percentile
+            .add_duration_with_addr(duration_nanos_i64(time_detail.wait_time), callee_address);
         for (backoff, times) in backoff_times {
             let sleep = backoff_sleep.get(backoff).copied().unwrap_or_default();
             let info = self.backoff_info.entry(backoff.clone()).or_default();
             info.req_times += 1;
             info.tot_backoff_time = info.tot_backoff_time.saturating_add(sleep);
             info.tot_backoff_times += times;
-            info.backoff_percentile.add(DurationWithAddr {
-                d: duration_nanos_i64(sleep),
-                addr: callee_address.to_owned(),
-            });
+            info.backoff_percentile
+                .add_duration_with_addr(duration_nanos_i64(sleep), callee_address);
+        }
+    }
+
+    /// Borrowed counterpart of [`Self::merge`] accepting raw `BTreeMap`
+    /// backoff counters directly so callers avoid allocating temporary
+    /// `HashMap`s and `callee_address` copies on every coprocessor response.
+    pub fn merge_borrowed(
+        &mut self,
+        backoff_sleep_ns: &[(String, u64)],
+        backoff_times: &[(String, u64)],
+        callee_address: &str,
+        time_detail: &TimeDetail,
+    ) {
+        self.num_cop_tasks += 1;
+        self.process_time_percentile
+            .add_duration_with_addr(duration_nanos_i64(time_detail.process_time), callee_address);
+        self.wait_time_percentile
+            .add_duration_with_addr(duration_nanos_i64(time_detail.wait_time), callee_address);
+        for (backoff, times) in backoff_times {
+            let sleep = backoff_sleep_ns
+                .iter()
+                .rev()
+                .find(|(kind, _)| kind == backoff)
+                .map_or(Duration::ZERO, |(_, nanos)| Duration::from_nanos(*nanos));
+            let info = self.backoff_info.entry(backoff.clone()).or_default();
+            info.req_times += 1;
+            info.tot_backoff_time = info.tot_backoff_time.saturating_add(sleep);
+            info.tot_backoff_times += *times as i64;
+            info.backoff_percentile
+                .add_duration_with_addr(duration_nanos_i64(sleep), callee_address);
         }
     }
 }
@@ -380,6 +404,49 @@ impl SyncExecDetails {
         let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
         let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
         merge_read_pool_task_details(&mut inner.exec_details.read_pool_task_details, Some(details));
+    }
+
+    /// Borrowed counterpart of [`Self::merge_cop_exec_details`] avoiding
+    /// per-response `CopExecDetails` / `HashMap` / `String` allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn merge_cop_exec_details_borrowed(
+        &self,
+        scan_detail: Option<&ScanDetail>,
+        time_detail: &TimeDetail,
+        callee_address: &str,
+        backoff_time: Duration,
+        backoff_times: &[(String, u64)],
+        backoff_sleep_ns: &[(String, u64)],
+        cop_time: Duration,
+    ) {
+        let mut guard = self.inner.lock().expect("SyncExecDetails mutex poisoned");
+        let inner = guard.get_or_insert_with(|| Box::new(SyncExecDetailsInner::default()));
+        inner.exec_details.cop_time = inner.exec_details.cop_time.saturating_add(cop_time);
+        inner.exec_details.cop_exec_details.backoff_time = inner
+            .exec_details
+            .cop_exec_details
+            .backoff_time
+            .saturating_add(backoff_time);
+        inner.exec_details.request_count += 1;
+        merge_scan_detail(&mut inner.exec_details.cop_exec_details.scan_detail, scan_detail);
+        inner.exec_details.cop_exec_details.time_detail.process_time = inner
+            .exec_details
+            .cop_exec_details
+            .time_detail
+            .process_time
+            .saturating_add(time_detail.process_time);
+        inner.exec_details.cop_exec_details.time_detail.wait_time = inner
+            .exec_details
+            .cop_exec_details
+            .time_detail
+            .wait_time
+            .saturating_add(time_detail.wait_time);
+        inner.details_summary.merge_borrowed(
+            backoff_sleep_ns,
+            backoff_times,
+            callee_address,
+            time_detail,
+        );
     }
 
     /// Go `MergeLockKeysExecDetails`.

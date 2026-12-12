@@ -12,14 +12,15 @@
 use tidb_jemalloc as _;
 
 use std::io;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::{Condvar, Mutex};
 
 use tidb_log::{
     debug, error, info, init_test_logger, l, lock_with_timeout, lock_with_timeout_action, replace_globals, s, warn, with,
     Config, Field, LoggerOptions, MemorySink, Value, WriteSyncer, ZAP_ENCODING_NAME,
 };
 
-fn global_test_lock() -> std::sync::MutexGuard<'static, ()> {
+fn global_test_lock() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(())).lock().unwrap()
 }

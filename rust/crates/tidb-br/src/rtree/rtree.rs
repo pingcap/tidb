@@ -17,7 +17,8 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Included, Unbounded};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use tidb_tablecodec::table_key::decode_key_head;
 use tidb_proto::{backup::File, kvrpcpb};

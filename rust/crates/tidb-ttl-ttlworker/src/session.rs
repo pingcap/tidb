@@ -504,7 +504,7 @@ pub fn validate_ttl_work(ctx: &tidb_gocontext::Context, s: &Session, tbl: &Physi
 mod tests {
     use super::*;
     use crate::SessionVars;
-    use std::sync::Mutex;
+    use tidb_goruntime::sync::Mutex;
     use tidb_timeutil::TimeZone;
 
     /// Go `prepareSessionMock` with `failAfterExecuteSession` folded in: the
@@ -540,7 +540,7 @@ mod tests {
             }))
         }
 
-        fn state(&self) -> std::sync::MutexGuard<'_, MockState> {
+        fn state(&self) -> tidb_goruntime::sync::MutexGuard<'_, MockState> {
             self.0.lock().unwrap()
         }
 

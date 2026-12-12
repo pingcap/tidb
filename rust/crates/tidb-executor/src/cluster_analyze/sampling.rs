@@ -954,8 +954,8 @@ where
         let _ = task_tx.send(task);
     }
     drop(task_tx);
-    let results = std::sync::Mutex::new(Vec::with_capacity(special_indexes.len()));
-    let failure = std::sync::Mutex::new(None);
+    let results = tidb_goruntime::sync::Mutex::new(Vec::with_capacity(special_indexes.len()));
+    let failure = tidb_goruntime::sync::Mutex::new(None);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let task_rx = task_rx.clone();

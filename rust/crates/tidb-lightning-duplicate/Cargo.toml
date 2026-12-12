@@ -11,6 +11,7 @@ description = "TiDB lightning/duplicate: Go pkg/lightning/duplicate (Rust rewrit
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-lightning-log = { path = "../tidb-lightning-log" }
 tidb-extsort = { path = "../tidb-extsort" }
 crossbeam-channel = "0.5"

@@ -24,7 +24,8 @@
 //! is handed the node's manager.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::{Mutex, RwLock};
 
 use tidb_ddl_label::{
     use_keyspace_aware_rules, LabelCodec, LabelRulePatch, Rule, KEYSPACE_PREFIX,

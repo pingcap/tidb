@@ -476,7 +476,7 @@ impl ClusterDdl for MockDdl {
 /// `mysql.*` tables; the unistore fixtures run those.
 pub(super) struct MockAccountWriter {
     /// What the "cluster" stores: its privilege tables' rows.
-    pub(super) stored: std::sync::Mutex<tidb_privilege::loaded::ClusterPrivileges>,
+    pub(super) stored: tidb_goruntime::sync::Mutex<tidb_privilege::loaded::ClusterPrivileges>,
     /// The node's live table.
     pub(super) live: PrivilegeRegistry,
 }
@@ -485,7 +485,7 @@ impl MockAccountWriter {
     pub(super) fn new() -> Self {
         let live = PrivilegeRegistry::default();
         Self {
-            stored: std::sync::Mutex::new(tidb_privilege::load::cluster_image_from_registry(&live)),
+            stored: tidb_goruntime::sync::Mutex::new(tidb_privilege::load::cluster_image_from_registry(&live)),
             live,
         }
     }

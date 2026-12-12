@@ -393,8 +393,8 @@ impl std::fmt::Display for TaskInfoRedacted<'_> {
 mod tests {
     use super::*;
 
-    fn redaction_mode_guard() -> std::sync::MutexGuard<'static, ()> {
-        static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn redaction_mode_guard() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
+        static GUARD: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
         GUARD.lock().unwrap_or_else(|error| error.into_inner())
     }
 

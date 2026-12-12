@@ -33,7 +33,8 @@
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_domain_serverinfo::serverinfo::{DynamicInfo, ServerInfo, StaticInfo, TopologyInfo};
 use tidb_domain_serverinfo::serverinfo_syncer::{server_info_key_path, EtcdOps, Syncer};

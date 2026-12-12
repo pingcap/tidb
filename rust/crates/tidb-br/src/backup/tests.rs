@@ -5,7 +5,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Once};
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use crossbeam_channel::{select, Sender};

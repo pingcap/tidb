@@ -37,7 +37,8 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// The default allocation alignment size (Go `DefPoolAllocAlignSize`).
 pub const DEF_POOL_ALLOC_ALIGN_SIZE: i64 = 10 * 1024;
@@ -890,7 +891,7 @@ mod tests {
 
     #[test]
     fn explicit_reserve_serializes_the_child_budget_mutation() {
-        use std::sync::Barrier;
+        use tidb_goruntime::sync::Barrier;
 
         let entered_parent_action = Arc::new(Barrier::new(2));
         let release_parent_action = Arc::new(Barrier::new(2));

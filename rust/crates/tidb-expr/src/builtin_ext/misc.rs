@@ -14,7 +14,8 @@
 //! Miscellaneous scalar builtins. This is a separate family so unrelated
 //! expression workers do not have to edit the central dispatcher.
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use tidb_goruntime::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::coerce::coerce_str;

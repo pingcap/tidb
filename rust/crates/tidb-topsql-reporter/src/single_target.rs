@@ -15,7 +15,8 @@
 //! Go `pkg/util/topsql/reporter/single_target.go`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use prometheus::Histogram;
@@ -109,11 +110,11 @@ impl SingleTargetDataSink {
             .spawn(move || ds.recover_run(send_task_rx));
     }
 
-    fn lock_cur_rpc_addr(&self) -> std::sync::MutexGuard<'_, String> {
+    fn lock_cur_rpc_addr(&self) -> tidb_goruntime::sync::MutexGuard<'_, String> {
         self.cur_rpc_addr.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn lock_conn(&self) -> std::sync::MutexGuard<'_, Option<Channel>> {
+    fn lock_conn(&self) -> tidb_goruntime::sync::MutexGuard<'_, Option<Channel>> {
         self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

@@ -41,7 +41,8 @@
 //! table exactly as it was.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -237,14 +238,14 @@ impl SysvarPublicationFence {
         None
     }
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, SysvarPublicationState> {
+    fn lock_state(&self) -> tidb_goruntime::sync::MutexGuard<'_, SysvarPublicationState> {
         match self.state.lock() {
             Ok(state) => state,
             Err(poisoned) => poisoned.into_inner(),
         }
     }
 
-    fn lock_secure_transport_floor(&self) -> std::sync::MutexGuard<'_, SecureTransportFloor> {
+    fn lock_secure_transport_floor(&self) -> tidb_goruntime::sync::MutexGuard<'_, SecureTransportFloor> {
         match self.secure_transport_floor.lock() {
             Ok(floor) => floor,
             Err(poisoned) => poisoned.into_inner(),

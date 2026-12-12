@@ -481,7 +481,7 @@ pub type SchedulerFactoryFn =
     std::sync::Arc<dyn Fn(&tidb_gocontext::Context, Task, Param) -> std::sync::Arc<dyn crate::Scheduler> + Send + Sync>;
 
 /// Go `schedulerFactoryMap`.
-static SCHEDULER_FACTORY_MAP: std::sync::LazyLock<std::sync::RwLock<HashMap<tidb_dxf::TaskType, SchedulerFactoryFn>>> =
+static SCHEDULER_FACTORY_MAP: std::sync::LazyLock<tidb_goruntime::sync::RwLock<HashMap<tidb_dxf::TaskType, SchedulerFactoryFn>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Go `RegisterSchedulerFactory`: registers the scheduler factory of a task
@@ -532,7 +532,7 @@ pub trait BatchCleaner: Cleaner {
 pub type CleanerFactoryFn = std::sync::Arc<dyn Fn() -> std::sync::Arc<dyn Cleaner> + Send + Sync>;
 
 /// Go `cleanerFactoryMap`.
-static CLEANER_FACTORY_MAP: std::sync::LazyLock<std::sync::RwLock<HashMap<tidb_dxf::TaskType, CleanerFactoryFn>>> =
+static CLEANER_FACTORY_MAP: std::sync::LazyLock<tidb_goruntime::sync::RwLock<HashMap<tidb_dxf::TaskType, CleanerFactoryFn>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Go `CleanUpRoutine`: the pre-`Cleaner` cleanup contract, kept for task

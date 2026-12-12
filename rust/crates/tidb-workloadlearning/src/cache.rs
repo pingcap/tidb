@@ -16,7 +16,8 @@
 //! in `mysql.tidb_workload_values`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::RwLock;
 
 use tidb_log::{Field, Value};
 use tidb_sqlescape::SqlArg;

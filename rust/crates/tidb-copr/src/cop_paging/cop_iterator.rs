@@ -17,7 +17,8 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::task::{Wake, Waker};
 
 use tidb_kv::rpc::{
@@ -27,8 +28,32 @@ use tidb_kv::Response;
 use tidb_kv::QueryResponseError;
 use tidb_kv::QueryResultSubset;
 
+pub(crate) type CopNextFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<Option<QueryResultSubset>, QueryResponseError>>
+            + Send
+            + 'a,
+    >,
+>;
+
 pub(crate) trait CopTaskSource: tidb_kv::Response {
     fn try_next(&mut self) -> Result<Option<QueryResultSubset>, QueryResponseError>;
+    /// Non-blocking check for an already-buffered response (e.g. batched child
+    /// responses or EOF after draining) so async workers avoid boxing and
+    /// polling a future when no network I/O is needed.
+    fn try_next_ready(
+        &mut self,
+    ) -> Option<Result<Option<QueryResultSubset>, QueryResponseError>> {
+        None
+    }
+    fn next_async(&mut self) -> CopNextFuture<'_> {
+        Box::pin(std::future::ready(self.try_next()))
+    }
+    /// Whether `set_waker` is used by this source (async-native sources return
+    /// `false` so workers skip allocating a `TaskWake` per task).
+    fn needs_waker(&self) -> bool {
+        true
+    }
     fn task_count(&self) -> usize;
     fn has_remaining_work(&self) -> bool;
     fn call(&self) -> tidb_gocontext::Context;
@@ -428,6 +453,7 @@ const CONTINUATION_SPIN_ROUNDS: u32 = 2048;
 struct Task<R> {
     source: Option<R>,
     rows: VecDeque<Row>,
+    in_flight: usize,
     finished: bool,
     response_capacity: usize,
     lane: usize,
@@ -478,22 +504,54 @@ impl Wake for TaskWake {
     }
 }
 
-struct WorkerExit<R>(Arc<WorkerGroup<R>>);
+struct WorkerExit<R> {
+    group: Arc<WorkerGroup<R>>,
+    exited: bool,
+    failpoint_evaluated: bool,
+}
+
+impl<R> WorkerExit<R> {
+    fn new(group: Arc<WorkerGroup<R>>) -> Self {
+        Self {
+            group,
+            exited: false,
+            failpoint_evaluated: false,
+        }
+    }
+
+    fn eval_exit_failpoint() -> bool {
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ticase-4169")
+            .is_some_and(|val| val.bool())
+    }
+
+    fn consume_exit_failpoint(group: &WorkerGroup<R>) {
+        if let Some(tracker) = &group.mem_tracker {
+            let _ = tracker.consume(10 * super::MOCK_RESPONSE_SIZE_FOR_TEST);
+            let _ = tracker.consume(10 * super::MOCK_RESPONSE_SIZE_FOR_TEST);
+        }
+    }
+}
 
 impl<R> Drop for WorkerExit<R> {
     /// Go `copIteratorWorker.run`'s defer.
     fn drop(&mut self) {
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ticase-4169").is_some_and(|val| val.bool()) {
-            if let Some(tracker) = &self.0.mem_tracker {
-                let _ = tracker.consume(10 * super::MOCK_RESPONSE_SIZE_FOR_TEST);
-                let _ = tracker.consume(10 * super::MOCK_RESPONSE_SIZE_FOR_TEST);
-            }
+        if self.exited {
+            return;
         }
-        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        if !self.failpoint_evaluated && Self::eval_exit_failpoint() {
+            Self::consume_exit_failpoint(&self.group);
+        }
+        let mut state = self.group.state.lock().unwrap_or_else(|p| p.into_inner());
         state.live_workers -= 1;
         drop(state);
-        self.0.joined.notify_all();
+        self.group.joined.notify_all();
     }
+}
+
+enum TaskFinishAction<R> {
+    Next(usize, R),
+    Wait,
+    Exit,
 }
 
 impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
@@ -553,9 +611,27 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
         }
     }
 
+    async fn wait_unordered_drain(&self, index: usize) -> bool {
+        loop {
+            let notified = self.spaces[index].notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if self.closed.load(Ordering::Acquire) {
+                    return false;
+                }
+                if state.tasks[index].in_flight == 0 {
+                    return true;
+                }
+            }
+            notified.await;
+        }
+    }
+
     async fn send_row(&self, index: usize, row: Row) -> bool {
         if !self.ordered {
-            return self.send_unordered(index, Event::Row(row)).await;
+            return self.send_unordered(index, row).await;
         }
         let mut row = Some(row);
         loop {
@@ -563,6 +639,12 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
             let published = {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 if self.closed.load(Ordering::Acquire) {
+                    drop(state);
+                    if let Some((_, charge)) = row.take() {
+                        if charge != 0 {
+                            self.release_response(charge);
+                        }
+                    }
                     return false;
                 }
                 if state.tasks[index].rows.len() < state.tasks[index].response_capacity {
@@ -584,35 +666,162 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
         }
     }
 
-    async fn send_unordered(&self, index: usize, event: Event) -> bool {
-        {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if self.closed.load(Ordering::Acquire) {
-                return false;
+    async fn send_unordered(&self, index: usize, row: Row) -> bool {
+        if !self.wait_unordered_drain(index).await {
+            if row.1 != 0 {
+                self.release_response(row.1);
             }
-            state.ready.push_back((index, event));
-        }
-        self.ready.notify_one();
-        // Exactly one consumer acknowledgment permits this worker's next
-        // send. Notify retains an early acknowledgment; no second copy of
-        // channel state or polling of the iterator mutex is needed.
-        self.spaces[index].notified().await;
-        !self.closed.load(Ordering::Acquire)
-    }
-
-    async fn finish_task(&self, index: usize) {
-        if !self.ordered {
-            self.send_unordered(index, Event::Finished).await;
-            return;
+            return false;
         }
         let wake_reader = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.tasks[index].finished = true;
-            index == state.current
+            if self.closed.load(Ordering::Acquire) {
+                drop(state);
+                if row.1 != 0 {
+                    self.release_response(row.1);
+                }
+                return false;
+            }
+            let was_empty = state.ready.is_empty();
+            state.tasks[index].in_flight += 1;
+            state.ready.push_back((index, Event::Row(row)));
+            was_empty
         };
         if wake_reader {
             self.ready.notify_one();
         }
+        // Match Go's unbuffered `!KeepOrder` `it.respCh <- resp`: wait until
+        // the consumer drains this RPC's response before fetching the next page.
+        self.wait_unordered_drain(index).await
+    }
+
+    async fn send_unordered_batch(&self, index: usize, rows: &mut Vec<Row>) -> bool {
+        if rows.is_empty() {
+            return !self.closed.load(Ordering::Acquire);
+        }
+        if !self.wait_unordered_drain(index).await {
+            let total: i64 = rows.drain(..).map(|(_, charge)| charge).sum();
+            if total != 0 {
+                self.release_response(total);
+            }
+            return false;
+        }
+        let wake_reader = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.closed.load(Ordering::Acquire) {
+                drop(state);
+                let total: i64 = rows.drain(..).map(|(_, charge)| charge).sum();
+                if total != 0 {
+                    self.release_response(total);
+                }
+                return false;
+            }
+            let was_empty = state.ready.is_empty();
+            state.tasks[index].in_flight += rows.len();
+            for item in rows.drain(..) {
+                state.ready.push_back((index, Event::Row(item)));
+            }
+            was_empty
+        };
+        if wake_reader {
+            self.ready.notify_one();
+        }
+        // Publish all already-received store-batched responses of this single
+        // RPC under one lock, then wait for the consumer to drain the batch
+        // before issuing the next paging RPC.
+        self.wait_unordered_drain(index).await
+    }
+
+    async fn send_unordered_finished(&self, index: usize) {
+        if !self.wait_unordered_drain(index).await {
+            return;
+        }
+        let wake_reader = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let was_empty = state.ready.is_empty();
+            state.tasks[index].in_flight += 1;
+            state.ready.push_back((index, Event::Finished));
+            was_empty
+        };
+        if wake_reader {
+            self.ready.notify_one();
+        }
+        let _ = self.wait_unordered_drain(index).await;
+    }
+
+    /// Publishes task completion, merges limiter wait stats, and either claims
+    /// the next ready task in `lane` or marks this worker exited — all under
+    /// one `state` lock — so `live_workers` reaches zero before the reader
+    /// wakes on the final task and `close()` avoids a `Condvar::wait` hop.
+    fn finish_task_and_next(
+        &self,
+        index: usize,
+        lane: usize,
+        limiter_wait: tidb_kv::LimiterWaitStats,
+        exit: &mut WorkerExit<R>,
+    ) -> TaskFinishAction<R> {
+        let mut wake_reader = false;
+        let mut notify_joined = false;
+        let mut run_failpoint_after_unlock = false;
+        let action = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.limiter_wait.merge(limiter_wait);
+            let closed = self.closed.load(Ordering::Acquire);
+            if !closed && self.ordered {
+                state.tasks[index].finished = true;
+                wake_reader = index == state.current;
+            }
+            let should_exit = if closed {
+                true
+            } else {
+                self.admit_tasks(&mut state);
+                if let Some(next_index) = state.waiting[lane].take() {
+                    let next_source = state.tasks[next_index].source.take().unwrap();
+                    self.admit_tasks(&mut state);
+                    return {
+                        drop(state);
+                        if wake_reader {
+                            self.ready.notify_one();
+                        }
+                        TaskFinishAction::Next(next_index, next_source)
+                    };
+                }
+                state.next_task == state.tasks.len()
+            };
+            if should_exit {
+                exit.failpoint_evaluated = true;
+                if WorkerExit::<R>::eval_exit_failpoint() {
+                    // Defer mem_tracker consumption and live_workers decrement
+                    // until after releasing `state` so we never hold the state
+                    // lock across failpoint/mem_tracker actions.
+                    run_failpoint_after_unlock = true;
+                } else {
+                    state.live_workers -= 1;
+                    exit.exited = true;
+                    notify_joined = state.live_workers == 0;
+                }
+                TaskFinishAction::Exit
+            } else {
+                TaskFinishAction::Wait
+            }
+        };
+        if run_failpoint_after_unlock {
+            WorkerExit::consume_exit_failpoint(self);
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.live_workers -= 1;
+            exit.exited = true;
+            notify_joined = state.live_workers == 0;
+        }
+        if notify_joined {
+            self.joined.notify_all();
+        }
+        if wake_reader {
+            self.ready.notify_one();
+        }
+        action
     }
 
     /// Go `Next` on a finished task: its token returns to `sendRate` unless
@@ -649,8 +858,8 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
                 }
                 if let Some((row, charge)) = state.tasks[index].rows.pop_front() {
                     drop(state);
-                    self.spaces[index].notify_one();
                     self.release_response(charge);
+                    self.spaces[index].notify_one();
                     return Some(row.map(Some));
                 }
                 if !state.tasks[index].finished {
@@ -667,16 +876,24 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
             };
             match event {
                 Event::Row((row, charge)) => {
+                    state.tasks[index].in_flight = state.tasks[index].in_flight.saturating_sub(1);
+                    let drained = state.tasks[index].in_flight == 0;
                     drop(state);
-                    self.spaces[index].notify_one();
                     self.release_response(charge);
+                    if drained {
+                        self.spaces[index].notify_one();
+                    }
                     return Some(row.map(Some));
                 }
                 Event::Finished => {
+                    state.tasks[index].in_flight = state.tasks[index].in_flight.saturating_sub(1);
+                    let drained = state.tasks[index].in_flight == 0;
                     self.retire_task(&mut state);
                     self.admit_tasks(&mut state);
                     drop(state);
-                    self.spaces[index].notify_one();
+                    if drained {
+                        self.spaces[index].notify_one();
+                    }
                 }
             }
         }
@@ -696,25 +913,39 @@ impl<R: CopTaskSource + Send + 'static> WorkerGroup<R> {
         for space in &self.spaces {
             space.notify_one();
         }
-        let pending = {
+        let (pending, unconsumed_charge, need_wait) = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.ready.clear();
-            state
+            let mut unconsumed: i64 = 0;
+            for (_, event) in state.ready.drain(..) {
+                if let Event::Row((_, charge)) = event {
+                    unconsumed += charge;
+                }
+            }
+            let pending = state
                 .tasks
                 .iter_mut()
                 .filter_map(|task| {
-                    task.rows.clear();
+                    task.in_flight = 0;
+                    for (_, charge) in task.rows.drain(..) {
+                        unconsumed += charge;
+                    }
                     task.source.take()
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (pending, unconsumed, state.live_workers != 0)
         };
+        if unconsumed_charge != 0 {
+            self.release_response(unconsumed_charge);
+        }
         drop(pending);
-        blocking(|| {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            while state.live_workers != 0 {
-                state = self.joined.wait(state).unwrap_or_else(|p| p.into_inner());
-            }
-        });
+        if need_wait {
+            blocking(|| {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                while state.live_workers != 0 {
+                    state = self.joined.wait(state).unwrap_or_else(|p| p.into_inner());
+                }
+            });
+        }
         self.ready.notify_one();
     }
 }
@@ -737,36 +968,133 @@ fn spin_pending<R: CopTaskSource>(
     result
 }
 
+struct CatchUnwindFuture<'a>(CopNextFuture<'a>);
+
+impl std::future::Future for CatchUnwindFuture<'_> {
+    type Output = Result<Option<QueryResultSubset>, QueryResponseError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.0.as_mut().poll(cx)
+        })) {
+            Ok(poll) => poll,
+            Err(panic) => {
+                let message = panic
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| panic.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-string panic payload");
+                std::task::Poll::Ready(Err(QueryResponseError::Source(message.to_owned())))
+            }
+        }
+    }
+}
+
 async fn run_worker<R: CopWorkerSource + Send + 'static>(
-    exit: WorkerExit<R>,
+    mut exit: WorkerExit<R>,
     wake: Arc<tokio::sync::Notify>,
     lane: usize,
 ) {
-    let group = &exit.0;
-    while let Some((index, mut source)) = group.next_task(lane).await {
+    let group = Arc::clone(&exit.group);
+    let mut current = group.next_task(lane).await;
+    let mut ready_batch: Vec<Row> = Vec::new();
+    while let Some((index, mut source)) = current {
         source.start_worker();
-        source.set_waker(Waker::from(Arc::new(TaskWake(Arc::clone(&wake)))));
+        let needs_waker = source.needs_waker();
+        if needs_waker {
+            source.set_waker(Waker::from(Arc::new(TaskWake(Arc::clone(&wake)))));
+        }
         loop {
-            let completed = wake.notified();
             if group.closed.load(Ordering::Acquire) {
                 break;
             }
-            match recover(|| source.try_next()) {
-                Err(QueryResponseError::Pending) => match spin_pending(&mut source) {
-                    Err(QueryResponseError::Pending) => completed.await,
-                    Ok(Some(row)) => {
-                        if !group.send_row(index, (Ok(row), source.take_response_charge())).await {
+            let ready = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                source.try_next_ready()
+            })) {
+                Ok(ready) => ready,
+                Err(panic) => {
+                    let message = panic
+                        .downcast_ref::<String>()
+                        .map(String::as_str)
+                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                        .unwrap_or("non-string panic payload");
+                    Some(Err(QueryResponseError::Source(message.to_owned())))
+                }
+            };
+            let next = match ready {
+                Some(result) => result,
+                None => {
+                    let completed = needs_waker.then(|| wake.notified());
+                    match CatchUnwindFuture(source.next_async()).await {
+                        Err(QueryResponseError::Pending) => match spin_pending(&mut source) {
+                            Err(QueryResponseError::Pending) => {
+                                if let Some(completed) = completed {
+                                    completed.await;
+                                }
+                                continue;
+                            }
+                            other => other,
+                        },
+                        other => other,
+                    }
+                }
+            };
+            match next {
+                Err(QueryResponseError::Pending) => continue,
+
+                Ok(Some(row)) => {
+                    if !group.ordered {
+                        // Drain any remaining already-buffered sub-responses
+                        // (e.g., store-batched responses from the same RPC)
+                        // so they publish under a single mutex lock & wakeup.
+                        ready_batch.clear();
+                        ready_batch.push((Ok(row), source.take_response_charge()));
+                        let mut task_done = false;
+                        while ready_batch.len() < 8 {
+                            let more = match std::panic::catch_unwind(
+                                std::panic::AssertUnwindSafe(|| source.try_next_ready()),
+                            ) {
+                                Ok(more) => more,
+                                Err(panic) => {
+                                    let message = panic
+                                        .downcast_ref::<String>()
+                                        .map(String::as_str)
+                                        .or_else(|| panic.downcast_ref::<&str>().copied())
+                                        .unwrap_or("non-string panic payload");
+                                    Some(Err(QueryResponseError::Source(message.to_owned())))
+                                }
+                            };
+                            match more {
+                                Some(Ok(Some(extra))) => {
+                                    ready_batch.push((Ok(extra), source.take_response_charge()));
+                                }
+                                Some(Ok(None)) => {
+                                    task_done = true;
+                                    break;
+                                }
+                                Some(Err(QueryResponseError::Pending)) | None => break,
+                                Some(Err(error)) => {
+                                    ready_batch.push((Err(error), source.take_response_charge()));
+                                    task_done = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if ready_batch.len() == 1 {
+                            let only = ready_batch.pop().unwrap();
+                            if !group.send_unordered(index, only).await {
+                                break;
+                            }
+                        } else if !group.send_unordered_batch(index, &mut ready_batch).await {
                             break;
                         }
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        group.send_row(index, (Err(error), source.take_response_charge())).await;
-                        break;
-                    }
-                },
-                Ok(Some(row)) => {
-                    if !group.send_row(index, (Ok(row), source.take_response_charge())).await {
+                        if task_done {
+                            break;
+                        }
+                    } else if !group.send_row(index, (Ok(row), source.take_response_charge())).await {
                         break;
                     }
                 }
@@ -779,17 +1107,20 @@ async fn run_worker<R: CopWorkerSource + Send + 'static>(
         }
         // Drop this task's pending handles before publishing its finish.
         // It does not cancel the shared query or another worker's task.
-        group
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .limiter_wait
-            .merge(source.limiter_wait_stats());
+        let limiter_wait = source.limiter_wait_stats();
         drop(source);
-        if group.closed.load(Ordering::Acquire) {
-            return;
+        if !group.ordered && !group.closed.load(Ordering::Acquire) {
+            group.send_unordered_finished(index).await;
         }
-        group.finish_task(index).await;
+        match group.finish_task_and_next(index, lane, limiter_wait, &mut exit) {
+            TaskFinishAction::Next(next_index, next_source) => {
+                current = Some((next_index, next_source));
+            }
+            TaskFinishAction::Wait => {
+                current = group.next_task(lane).await;
+            }
+            TaskFinishAction::Exit => return,
+        }
     }
 }
 
@@ -904,6 +1235,7 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
                         lane: usize::from(small_workers > 0 && task.is_small()),
                         source: Some(source),
                         rows: VecDeque::new(),
+                        in_flight: 0,
                         finished: false,
                     }
                 })
@@ -931,14 +1263,21 @@ pub(crate) fn start_concurrent<R: CopWorkerSource + Send + 'static>(
         action_on_exceed,
         mem_tracker: mem_tracker.clone(),
     });
+    let inherited_labels = tidb_cpuprofile::labels::goroutine_labels();
     for (index, wake) in group.worker_wakes.iter().enumerate() {
         // Go's `copIteratorWorker` goroutines inherit the statement's
-        // profiler labels.
-        drop(runtime.spawn(tidb_cpuprofile::labels::inherit_future(run_worker(
-            WorkerExit(Arc::clone(&group)),
+        // profiler labels; when none are active, spawn `run_worker` directly
+        // without an extra `Box::pin` + `PollFn` wrapper.
+        let worker = run_worker(
+            WorkerExit::new(Arc::clone(&group)),
             Arc::clone(wake),
             usize::from(index >= normal_workers),
-        ))));
+        );
+        if inherited_labels.is_some() {
+            drop(runtime.spawn(tidb_cpuprofile::labels::inherit_future(worker)));
+        } else {
+            drop(runtime.spawn(worker));
+        }
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/ticase-4171").is_some_and(|val| val.bool()) {
         if let Some(tracker) = &mem_tracker {

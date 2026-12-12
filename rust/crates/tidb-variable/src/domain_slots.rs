@@ -16,7 +16,8 @@
 //! `initDomainSysVars`: variables whose `SetGlobal` needs the domain call
 //! through them, and a slot nobody filled is Go's noop.
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 
 use crate::error::VarError;

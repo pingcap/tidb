@@ -117,15 +117,15 @@ struct RetainedSelectPlan<'a> {
     used: &'a mut bool,
 }
 
-// The statement compiles this thread is inside, innermost last: whether each
+// The statement compiles this goroutine is inside, innermost last: whether each
 // compiles an EXECUTE, and whether it is the prepared statement an EXECUTE
 // runs (which Go plans inside the EXECUTE's compile).
-thread_local! {
+tidb_goruntime::goroutine_local! {
     static COMPILES: std::cell::RefCell<Vec<(bool, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// One statement compile on this thread; see [`COMPILES`].
+/// One statement compile on this goroutine; see [`COMPILES`].
 struct CompileDepth {
     nested: bool,
 }
@@ -145,7 +145,7 @@ impl CompileDepth {
         Self { nested }
     }
 
-    /// How many statement compiles this thread is inside.
+    /// How many statement compiles this goroutine is inside.
     fn depth() -> usize {
         COMPILES.with(|compiles| compiles.borrow().len())
     }

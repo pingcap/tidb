@@ -405,7 +405,8 @@ fn do_sleep(duration: std::time::Duration, vars: &dyn tidb_expropt::SessionVars)
         if elapsed >= duration {
             return false;
         }
-        std::thread::sleep(tick.min(duration - elapsed));
+        // Suspends a goroutine: the worker's other connections keep running.
+        tidb_goruntime::proc::sleep(tick.min(duration - elapsed));
         if started.elapsed() >= duration {
             return false;
         }

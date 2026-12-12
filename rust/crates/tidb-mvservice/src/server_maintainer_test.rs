@@ -15,7 +15,8 @@
 //! Go master `pkg/mvservice/server_maintainer_test.go`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
 
 use tidb_gocontext::Context;

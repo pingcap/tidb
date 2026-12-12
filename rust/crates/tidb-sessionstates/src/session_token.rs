@@ -16,7 +16,8 @@
 //! `tidb_session_token` login presents, so a proxy can move a session to
 //! another TiDB without the user's password.
 
-use std::sync::{LazyLock, RwLock};
+use std::sync::LazyLock;
+use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 
 use chrono::{DateTime, FixedOffset};

@@ -442,7 +442,7 @@ pub struct HashJoinCtxV2 {
     pub stats: Option<stats::SharedHashJoinRuntimeStatsV2>,
     /// Each probe worker's `joinRowCounter` (Go `ProbeWorkers[i].JoinProbe`),
     /// kept across probe rounds; present while runtime stats are collected.
-    pub joined_rows: Option<Arc<Vec<std::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>>,
+    pub joined_rows: Option<Arc<Vec<tidb_goruntime::sync::Mutex<tidb_execdetails::runtime_stats::JoinedRowsRuntimeStats>>>>,
     /// Go `HashJoinV2Exec.hashStateStats`, which each build round adds to
     /// (`fetchAndBuildHashTable`); present while runtime stats are collected.
     pub hash_state_stats: Option<Arc<tidb_execdetails::runtime_stats::HashStateRuntimeStats>>,

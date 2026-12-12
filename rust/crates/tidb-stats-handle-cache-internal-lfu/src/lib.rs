@@ -20,7 +20,8 @@ use tidb_jemalloc as _;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+use tidb_goruntime::sync::{RwLock, RwLockReadGuard};
 
 use tidb_log::{Field, Value};
 use tidb_ristretto::{Cache, Callback, Config, Item};
@@ -130,7 +131,7 @@ struct State {
     primary: OnceLock<Weak<Primary>>,
     // Pause a live primary handle at the precise shutdown race in tests.
     #[cfg(test)]
-    before_trigger: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    before_trigger: tidb_goruntime::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl State {
@@ -260,7 +261,7 @@ impl Lfu {
             closed: AtomicBool::new(false),
             primary: OnceLock::new(),
             #[cfg(test)]
-            before_trigger: std::sync::Mutex::new(None),
+            before_trigger: tidb_goruntime::sync::Mutex::new(None),
         });
         let mut config = Config::new(
             usize::try_from((cost / 128).clamp(10, 1_000_000)).unwrap_or(10),

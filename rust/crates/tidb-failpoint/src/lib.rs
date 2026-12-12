@@ -88,7 +88,7 @@ static ACTIVE_FAILPOINTS: std::sync::atomic::AtomicUsize =
 /// Serializes every configuration change with its count refresh: two
 /// threads each reading `fail::list()` and storing its length would let the
 /// older reading land last and hide an enabled failpoint from `eval`.
-static CONFIGURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CONFIGURE: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
 /// Applies one configuration change and republishes the active count.
 fn configure<R>(change: impl FnOnce() -> R) -> R {
@@ -191,7 +191,7 @@ pub fn enable_from_env() -> Result<(), String> {
 /// The functions `enable_call` registers, by failpoint name.
 type CallFn = std::sync::Arc<dyn Fn(&mut dyn std::any::Any) + Send + Sync>;
 
-static CALLS: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<String, CallFn>>> =
+static CALLS: std::sync::LazyLock<tidb_goruntime::sync::RwLock<std::collections::HashMap<String, CallFn>>> =
     std::sync::LazyLock::new(Default::default);
 
 /// Go `failpoint.InjectCall(name, args...)`: while the failpoint is enabled,

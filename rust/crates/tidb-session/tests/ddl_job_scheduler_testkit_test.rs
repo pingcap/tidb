@@ -16,7 +16,8 @@
 //! mock store through the session, as Go's testkit runs it.
 
 use crate::support::testkit::*;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `TestDDLScheduling`: ten DDLs submitted while the scheduler waits,
 /// delivered in an order that never interleaves two jobs over one table

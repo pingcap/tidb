@@ -15,7 +15,8 @@
 use super::row_container_test_hooks::*;
 use super::*;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{mpsc, Barrier};
+use std::sync::mpsc;
+use tidb_goruntime::sync::Barrier;
 use tidb_datatype::FieldTypeCode as C;
 use tidb_memory::BaseOomAction;
 

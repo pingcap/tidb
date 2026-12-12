@@ -28,7 +28,8 @@ use crate::column_slot::ColumnSlot;
 use parking_lot::Mutex as StateMutex;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once, PoisonError, Weak};
+use std::sync::{Arc, Once, PoisonError, Weak};
+use tidb_goruntime::sync::Mutex;
 use tidb_datatype::FieldType;
 
 const DEFAULT_MAX_FREE_CHUNKS: usize = 64;
@@ -1134,7 +1135,7 @@ mod tests {
     #[test]
     fn reuse_hook_blocks_concurrent_alloc_until_hook_returns() {
         let (hook_entered_tx, hook_entered_rx) = mpsc::channel();
-        let release_hook = Arc::new(std::sync::Barrier::new(2));
+        let release_hook = Arc::new(tidb_goruntime::sync::Barrier::new(2));
         let hook_release = Arc::clone(&release_hook);
         let (allocated_tx, allocated_rx) = mpsc::channel();
         let allocator = Arc::new(new_reuse_hook_allocator(

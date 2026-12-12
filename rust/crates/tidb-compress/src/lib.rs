@@ -384,7 +384,8 @@ mod tests {
         GzipReader, GzipReaderPool, GzipWriter, GzipWriterPool, GZIP_HEADER, MAX_BLOCK_SIZE,
     };
     use std::io::{self, Cursor, Read, Write};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
 
     #[derive(Clone)]
     struct SharedBuffer(Arc<Mutex<Vec<u8>>>);

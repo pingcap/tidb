@@ -129,7 +129,7 @@ pub struct PhysicalShuffleReceiverStub {
     /// Go DataSource, rendered below the receiver but built outside its worker.
     pub data_source: Box<PhysicalPlan>,
     /// Go `Receiver`: executorBuilder sets the pointer before building each worker.
-    pub receiver: std::sync::Mutex<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>>,
+    pub receiver: tidb_goruntime::sync::Mutex<Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
 impl Clone for PhysicalShuffleReceiverStub {
@@ -138,7 +138,7 @@ impl Clone for PhysicalShuffleReceiverStub {
         Self {
             base: self.base.clone(),
             data_source: self.data_source.clone(),
-            receiver: std::sync::Mutex::new(self.receiver.lock().unwrap().clone()),
+            receiver: tidb_goruntime::sync::Mutex::new(self.receiver.lock().unwrap().clone()),
         }
     }
 }

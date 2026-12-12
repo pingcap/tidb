@@ -14,7 +14,8 @@
 
 //! Go `pkg/extension/manifest.go`.
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_exprctx::EvalError;
 use tidb_mysql::privilege::PrivilegeType;

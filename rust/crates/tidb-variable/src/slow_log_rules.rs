@@ -565,7 +565,7 @@ fn match_condition(field: &str, threshold: &Threshold, values: &SlowLogRuleValue
 
 /// Go `vardef.GlobalSlowLogRules`: the global rules the last
 /// `tidb_slow_log_rules` `SetGlobal` stored, as their encoded `RawRules`.
-static GLOBAL_SLOW_LOG_RULES: std::sync::RwLock<String> = std::sync::RwLock::new(String::new());
+static GLOBAL_SLOW_LOG_RULES: tidb_goruntime::sync::RwLock<String> = tidb_goruntime::sync::RwLock::new(String::new());
 static GLOBAL_SLOW_LOG_RULES_NONEMPTY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 

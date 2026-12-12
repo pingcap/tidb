@@ -24,7 +24,8 @@
 //! each is a goroutine in Go, connected by Go's channels.
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Instant;
 
 use tidb_goruntime::goroutine::GiveBack;

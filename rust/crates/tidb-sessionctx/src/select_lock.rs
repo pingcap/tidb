@@ -16,7 +16,8 @@
 //! operators and its owner (Go `SelectLockExec`'s `doLockKeys` inputs).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_kv::transaction::LockWaitTime;
 

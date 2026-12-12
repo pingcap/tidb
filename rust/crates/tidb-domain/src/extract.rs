@@ -18,7 +18,7 @@
 //! directory (which the dump-file GC also walks).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 use base64::engine::general_purpose::URL_SAFE;
 use base64::Engine as _;

@@ -418,7 +418,8 @@ impl Executor for CopIndexUsageExec {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
 
     use tidb_stats_handle_usage_indexusage::{Collector, StmtIndexUsageCollector};
 

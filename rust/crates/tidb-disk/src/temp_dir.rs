@@ -15,7 +15,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+use tidb_goruntime::sync::Mutex;
 
 const LOCK_FILE: &str = "_dir.lock";
 const RECORD_DIR: &str = "record";

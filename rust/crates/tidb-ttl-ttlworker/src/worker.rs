@@ -14,7 +14,8 @@
 
 //! Go `pkg/ttl/ttlworker/worker.go`: the lifecycle every TTL worker shares.
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};

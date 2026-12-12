@@ -287,7 +287,8 @@ mod tests {
     use crate::serverinfo::StaticInfo;
     use crate::serverinfo_syncer::EtcdOps;
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
 
     #[derive(Default)]
     struct FakeClaims {

@@ -57,7 +57,8 @@
 //! runs to completion here where TiDB cancels it.
 
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::{estimated_mem_usage, Datum};
 use tidb_memory::{
@@ -399,27 +400,55 @@ impl SessionMemory {
         reserve_size: i64,
         digest_key: &str,
     ) -> StatementMemory {
+        self.statement_with_arbitration_trackers(
+            Tracker::new(LABEL_FOR_SQL_TEXT, -1),
+            Tracker::new(LABEL_FOR_SQL_TEXT, -1),
+            wait_averse,
+            reserve_size,
+            digest_key,
+        )
+    }
+
+    /// Starts one statement using statement trackers already initialized via
+    /// Go `StatementContext.InitMemTracker` / `InitDiskTracker`
+    /// (`pkg/sessionctx/stmtctx/stmtctx.go:1078-1088`).
+    #[must_use]
+    pub fn statement_with_arbitration_trackers(
+        &self,
+        stmt: Arc<Tracker>,
+        disk_stmt: Arc<Tracker>,
+        wait_averse: Option<bool>,
+        reserve_size: i64,
+        digest_key: &str,
+    ) -> StatementMemory {
         let connection_id = self.session.session_id.load(SeqCst);
-        let config = self.config.lock().unwrap().clone();
+        let (oom_action, tmp_storage_on_oom, log_hook, spill_storage, arbitrator) = {
+            let config = self.config.lock().unwrap();
+            (
+                config.oom_action,
+                config.tmp_storage_on_oom,
+                config.log_hook.clone(),
+                config.spill_storage.clone(),
+                wait_averse.and_then(|_| config.arbitrator.clone()),
+            )
+        };
         let killer = install_oom_action(
             &self.session,
-            config.oom_action,
+            oom_action,
             connection_id,
-            config.log_hook.as_ref(),
+            log_hook.as_ref(),
         );
         if self.query_cancellation.requested() {
             killer.send_kill_signal(KillSignal::QueryInterrupted);
         }
 
-        let stmt = Tracker::new(LABEL_FOR_SQL_TEXT, -1);
         stmt.session_id.store(connection_id, SeqCst);
         stmt.attach_to(&self.session);
 
-        let disk_stmt = Tracker::new(LABEL_FOR_SQL_TEXT, -1);
         disk_stmt.session_id.store(connection_id, SeqCst);
         disk_stmt.attach_to(&self.disk_session);
 
-        if let (Some(arbitrator), Some(wait_averse)) = (config.arbitrator.as_ref(), wait_averse) {
+        if let (Some(arbitrator), Some(wait_averse)) = (arbitrator.as_ref(), wait_averse) {
             if arbitrator.work_mode() != tidb_memory::ArbitratorWorkMode::Disable {
                 let _ = stmt.init_mem_arbitrator(
                     Arc::clone(arbitrator),
@@ -440,8 +469,8 @@ impl SessionMemory {
             }),
             session: Arc::clone(&self.session),
             disk_session: Arc::clone(&self.disk_session),
-            spill_storage: config.spill_storage,
-            tmp_storage_on_oom: config.tmp_storage_on_oom,
+            spill_storage,
+            tmp_storage_on_oom,
             killer,
             coprocessor_scope: None,
         }

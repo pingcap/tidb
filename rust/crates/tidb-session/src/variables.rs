@@ -281,9 +281,7 @@ impl Session {
     /// process-list entry.
     pub(crate) fn publish_statement_resource_group(&self) {
         if let Some(guard) = &self.process {
-            guard
-                .registry()
-                .statement_resource_group(guard.id(), self.active_resource_group.clone());
+            guard.statement_resource_group(&self.active_resource_group);
         }
     }
 

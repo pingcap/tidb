@@ -376,7 +376,7 @@ fn auto_analyze_window_check_kills_only_outside_the_window_like_go() {
 /// there): called once with the domain's notifier.
 #[test]
 fn after_ddl_notifier_created_sees_the_domains_notifier() {
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let recorded = Arc::clone(&seen);
     let _guard = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/domain/afterDDLNotifierCreated",
@@ -703,7 +703,7 @@ fn analyze_samples_the_go_handle_ranges() {
     ] {
         rows(&mut session, statement);
     }
-    let sent: Arc<std::sync::Mutex<Vec<(Vec<u8>, Vec<u8>)>>> = Arc::default();
+    let sent: Arc<tidb_goruntime::sync::Mutex<Vec<(Vec<u8>, Vec<u8>)>>> = Arc::default();
     let recorded = Arc::clone(&sent);
     stack.rpc.set_send_hook(Some(Arc::new(move |request| {
         let Some(request) = request.as_any().downcast_ref::<coprocessor::Request>() else {
@@ -2218,7 +2218,7 @@ fn failed_stats_cache_update_fails_the_analyze_statement() {
     rows(&mut session, "CREATE TABLE analyze_update_b (a INT)");
     rows(&mut session, "INSERT INTO analyze_update_a VALUES (1), (2)");
     rows(&mut session, "INSERT INTO analyze_update_b VALUES (3)");
-    let updated = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let updated = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let analyze = Arc::new(FailingStatsCacheUpdate {
         inner: crate::domain::cluster_session_node::node_services(session.node().domain()).analyze(),
         updated: Arc::clone(&updated),
@@ -2623,7 +2623,7 @@ fn slow_stats_delta_dump_bumps_the_stats_meta_version() {
     );
 
     let (ready_tx, ready) = mpsc::channel::<()>();
-    let ready_tx = std::sync::Mutex::new(Some(ready_tx));
+    let ready_tx = tidb_goruntime::sync::Mutex::new(Some(ready_tx));
     let _before_dump = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/statistics/handle/usage/beforeDumpStatsDeltaToKV",
         move |_| {
@@ -3174,8 +3174,8 @@ fn insert_col_stats_2_kv_does_not_deadlock_with_analyze_save() {
 
     let (entered_tx, entered) = mpsc::channel::<()>();
     let (release_tx, release) = mpsc::channel::<()>();
-    let release = std::sync::Mutex::new(release);
-    let entered_tx = std::sync::Mutex::new(entered_tx);
+    let release = tidb_goruntime::sync::Mutex::new(release);
+    let entered_tx = tidb_goruntime::sync::Mutex::new(entered_tx);
     let _pause = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/statistics/handle/storage/pauseBeforeInsertColStatsMetaUpdate",
         move |_| {

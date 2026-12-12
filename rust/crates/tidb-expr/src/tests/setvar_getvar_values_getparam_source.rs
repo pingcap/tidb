@@ -34,7 +34,7 @@ use tidb_datatype::{FieldType, FieldTypeCode as C, Time, TimeType};
 
 /// Go `SessionVars.SetUserVarVal` over a test's variable map.
 #[derive(Clone, Default)]
-struct VarMap(std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Datum>>>);
+struct VarMap(std::sync::Arc<tidb_goruntime::sync::Mutex<std::collections::BTreeMap<String, Datum>>>);
 
 impl tidb_expropt::SessionVars for VarMap {
     fn set_user_var_val(&self, name: &str, value: Datum) {
@@ -319,7 +319,7 @@ fn getvar_time_variable_signature() {
     let time = Time::from_date_checked(2025, 1, 2, 3, 4, 5, 0, TimeType::Timestamp, 0)
         .expect("a valid fixed timestamp");
     let store = VarStore {
-        vars: VarMap(std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::from([("h".to_owned(), Datum::Time(time))])))),
+        vars: VarMap(std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(BTreeMap::from([("h".to_owned(), Datum::Time(time))])))),
     };
     assert_eq!(eval_getvar("time", "h", &store).unwrap(), Datum::Time(time));
     assert_eq!(eval_getvar("time", "missing", &store).unwrap(), Datum::Null);
@@ -340,7 +340,7 @@ fn getvar_reads_typed_session_value_by_signature_kind() {
         vars.insert(name.to_owned(), value);
     }
     let store = VarStore {
-        vars: VarMap(std::sync::Arc::new(std::sync::Mutex::new(vars))),
+        vars: VarMap(std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(vars))),
     };
 
     // String rows: builtinGetStringVarSig returns ToString() of whatever is
@@ -398,7 +398,7 @@ fn eval_getvar(kind: &str, name: &str, ctx: &VarStore) -> Result<Datum, EvalErro
 #[test]
 fn type_conversion_read_one_stored_int_through_decimal_and_real_signatures() {
     let store = VarStore {
-        vars: VarMap(std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::from([("a".to_owned(), Datum::Int(3))])))),
+        vars: VarMap(std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(BTreeMap::from([("a".to_owned(), Datum::Int(3))])))),
     };
     assert_eq!(
         eval_getvar("decimal", "a", &store).unwrap(),

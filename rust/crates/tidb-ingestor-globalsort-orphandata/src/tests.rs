@@ -15,7 +15,8 @@
 //! Go `scan_test.go` and `cleaner_test.go`.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_gocontext::Context;

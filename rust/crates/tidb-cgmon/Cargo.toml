@@ -11,6 +11,7 @@ description = "TiDB util/cgmon: Go pkg/util/cgmon (Rust rewrite)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-cgroup = { path = "../tidb-cgroup" }
 tidb-memory = { path = "../tidb-memory" }
 prometheus = { version = "0.14", default-features = false }

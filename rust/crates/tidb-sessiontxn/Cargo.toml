@@ -11,6 +11,7 @@ description = "Go pkg/sessiontxn: the transaction context providers a session's 
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-domain-core = { path = "../tidb-domain-core" }

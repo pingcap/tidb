@@ -17,6 +17,7 @@ intest = ["tidb-memory/intest"]
 jemalloc = ["tidb-memory/jemalloc"]
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-memory = { path = "../tidb-memory" }
 tidb-config = { path = "../tidb-config" }

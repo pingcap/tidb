@@ -2,10 +2,8 @@
 //! Go `ossstore.NewOSSStorage`: static credentials or the Aliyun default chain.
 use reqsign_aliyun_oss as native;
 use reqsign_core::{Context, OsEnv, ProvideCredential};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
-};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 enum Provider {
     Static(native::StaticCredentialProvider),

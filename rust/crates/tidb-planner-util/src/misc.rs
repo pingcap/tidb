@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_datatype::FieldName;
 use tidb_expr::column::Column;

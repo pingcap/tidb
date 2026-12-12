@@ -33,7 +33,8 @@
 //!   does not hold the store; they arrive with the store-holding cluster.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use tidb_proto::{errorpb, kvrpcpb, metapb};
 use tidb_unistore_cophandler::mpp_task::MppTaskHandler;
@@ -61,7 +62,7 @@ pub struct Latches {
 #[derive(Default)]
 struct LatchWaitGroup {
     done: Mutex<bool>,
-    released: std::sync::Condvar,
+    released: tidb_goruntime::sync::Condvar,
 }
 
 impl LatchWaitGroup {
@@ -523,7 +524,7 @@ impl MockRegionManager {
         }
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+    fn state(&self) -> tidb_goruntime::sync::MutexGuard<'_, State> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

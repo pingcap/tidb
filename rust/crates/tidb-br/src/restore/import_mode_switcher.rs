@@ -15,7 +15,8 @@
 //! Go `br/pkg/restore/import_mode_switcher.go`: TiKV's import mode during
 //! an offline restore, and the schedulers paused around it.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_gocontext::{CancelFunc, Context};

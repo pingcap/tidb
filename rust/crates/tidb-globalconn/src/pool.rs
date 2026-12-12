@@ -23,7 +23,7 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::SeqCst};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 
 /// Invalid value from an [`IdPool`] (Go `IDPoolInvalidValue`).
 pub const ID_POOL_INVALID_VALUE: u64 = u64::MAX;

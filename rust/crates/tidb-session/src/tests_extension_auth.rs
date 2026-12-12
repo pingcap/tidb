@@ -15,7 +15,8 @@
 //! Go `pkg/extension/auth_test.go`: executable authentication and authorization.
 use crate::domain::{configured_user_store::ConfiguredUserStore, mock_store::MockStoreDomain};
 use crate::tests_support::query_text;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use tidb_extension::AuthPlugin;
 
 const PLUGIN: &str = "authentication_test_plugin";

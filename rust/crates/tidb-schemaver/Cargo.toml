@@ -14,6 +14,7 @@ workspace = true
 nextgen = ["tidb-config/nextgen"]
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-gocontext = { path = "../tidb-gocontext" }

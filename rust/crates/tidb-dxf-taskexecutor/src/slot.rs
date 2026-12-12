@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 use tidb_dxf::TaskBase;
 
@@ -43,11 +43,11 @@ impl SlotManager {
         Self { inner: RwLock::default(), capacity, available: AtomicIsize::new(capacity) }
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, SlotInner> {
+    fn read(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, SlotInner> {
         self.inner.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, SlotInner> {
+    fn write(&self) -> tidb_goruntime::sync::RwLockWriteGuard<'_, SlotInner> {
         self.inner.write().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

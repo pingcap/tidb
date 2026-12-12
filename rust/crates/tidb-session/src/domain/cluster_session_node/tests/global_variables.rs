@@ -108,19 +108,22 @@ fn a_session_copies_the_global_tier_at_its_first_statement_as_go() {
     let globals = GlobalSysvars::from_cluster_rows([]);
     let factory = factory_with_globals(&node, globals.clone()).shared();
     let mut session = factory.open_session(session_context(53)).expect("session");
+    // The values only mark which tier answers; they are long enough never to
+    // expire, since max_execution_time also limits this SELECT (an 11 ms
+    // marker timed the statement out under load).
     session
-        .set_session_sys_var("max_execution_time", "11".to_owned())
+        .set_session_sys_var("max_execution_time", "1100000".to_owned())
         .unwrap();
     globals.load_from_cluster([
         ("div_precision_increment".to_owned(), "7".to_owned()),
-        ("max_execution_time".to_owned(), "22".to_owned()),
+        ("max_execution_time".to_owned(), "2200000".to_owned()),
     ]);
     assert_eq!(
         session
             .node_conn()
             .execute_internal("SELECT @@div_precision_increment, @@max_execution_time")
             .unwrap(),
-        [[tidb_datatype::Datum::Int(7), tidb_datatype::Datum::Int(11)]]
+        [[tidb_datatype::Datum::Int(7), tidb_datatype::Datum::Int(1100000)]]
     );
 }
 

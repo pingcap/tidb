@@ -17,7 +17,8 @@
 //! server; these tests sort in a local `file://` directory.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Once};
+use tidb_goruntime::sync::Mutex;
 
 type Pipe = Arc<operator::AsyncPipeline>;
 

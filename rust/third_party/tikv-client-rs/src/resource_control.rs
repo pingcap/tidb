@@ -365,6 +365,8 @@ struct GlobalResourceControl {
     controller: Option<ResourceGroupControllerHandle>,
 }
 
+pub(crate) struct GlobalControllerBox(pub(crate) ResourceGroupControllerHandle);
+
 static GLOBAL_RESOURCE_CONTROL_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -379,15 +381,32 @@ fn global_resource_control() -> &'static RwLock<GlobalResourceControl> {
     RESOURCE_CONTROL.get_or_init(|| RwLock::new(GlobalResourceControl::default()))
 }
 
+pub(crate) fn global_controller_cache() -> &'static arc_swap::ArcSwapOption<GlobalControllerBox> {
+    static CACHE: OnceLock<arc_swap::ArcSwapOption<GlobalControllerBox>> = OnceLock::new();
+    CACHE.get_or_init(arc_swap::ArcSwapOption::empty)
+}
+
+fn publish_global_controller_cache(guard: &GlobalResourceControl) {
+    let active = guard
+        .enabled
+        .then(|| {
+            guard
+                .controller
+                .as_ref()
+                .map(|c| Arc::new(GlobalControllerBox(c.clone())))
+        })
+        .flatten();
+    let is_active = active.is_some();
+    global_controller_cache().store(active);
+    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(is_active, std::sync::atomic::Ordering::Release);
+}
+
 /// Enables the process-wide source-compatible resource-control dispatch path.
 pub fn enable_resource_control() {
     let mut guard = global_resource_control().write().unwrap();
     guard.enabled = true;
     RESOURCE_CONTROL_SWITCH.store(true, std::sync::atomic::Ordering::Release);
-    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(
-        guard.controller.is_some(),
-        std::sync::atomic::Ordering::Release,
-    );
+    publish_global_controller_cache(&guard);
 }
 
 /// Disables the process-wide source-compatible resource-control dispatch path.
@@ -395,7 +414,7 @@ pub fn disable_resource_control() {
     let mut guard = global_resource_control().write().unwrap();
     guard.enabled = false;
     RESOURCE_CONTROL_SWITCH.store(false, std::sync::atomic::Ordering::Release);
-    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    publish_global_controller_cache(&guard);
 }
 
 /// Whether the process-wide resource-control dispatch path is enabled.
@@ -407,14 +426,14 @@ pub fn resource_control_enabled() -> bool {
 pub fn set_resource_control_interceptor(controller: ResourceGroupControllerHandle) {
     let mut guard = global_resource_control().write().unwrap();
     guard.controller = Some(controller);
-    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(guard.enabled, std::sync::atomic::Ordering::Release);
+    publish_global_controller_cache(&guard);
 }
 
 /// Removes the controller used by process-wide resource control.
 pub fn unset_resource_control_interceptor() {
     let mut guard = global_resource_control().write().unwrap();
     guard.controller = None;
-    GLOBAL_RESOURCE_CONTROL_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    publish_global_controller_cache(&guard);
 }
 
 /// One store's resource-control interceptor: client-go's
@@ -471,11 +490,10 @@ pub(crate) fn global_controller() -> Option<ResourceGroupControllerHandle> {
     if !GLOBAL_RESOURCE_CONTROL_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
         return None;
     }
-    let resource_control = global_resource_control().read().unwrap();
-    resource_control
-        .enabled
-        .then(|| resource_control.controller.clone())
-        .flatten()
+    global_controller_cache()
+        .load()
+        .as_ref()
+        .map(|boxed| boxed.0.clone())
 }
 
 pub(crate) struct SelectedResourceControl {

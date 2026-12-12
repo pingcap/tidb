@@ -18,7 +18,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use std::sync::{OnceLock, RwLock};
+use std::sync::OnceLock;
+use tidb_goruntime::sync::RwLock;
 
 /// Go `CommunityEdition`.
 pub const COMMUNITY_EDITION: &str = "Community";

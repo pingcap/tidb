@@ -311,7 +311,7 @@ fn on_before_send_req_ctx_sees_every_coprocessor_request() {
         "insert into t_before_send values(1,10,100),(2,20,200),(3,30,300)",
         "set @@tidb_session_alias='test_before_send_req_ctx'",
     ]);
-    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let hooked = Arc::clone(&seen);
     let _hook = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx",
@@ -403,7 +403,7 @@ fn skip_scan_reaches_the_coprocessor_request() {
         &format!("set session tidb_session_alias = '{ALIAS}'"),
     ]);
     let query_and_capture = |tk: &mut _, sql: &str, want: &[&str]| -> Vec<Vec<u8>> {
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let requests = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let hooked = Arc::clone(&requests);
         let _hook = tidb_failpoint::enable_call_for_test(
             "github.com/pingcap/tidb/pkg/store/copr/onBeforeSendReqCtx",

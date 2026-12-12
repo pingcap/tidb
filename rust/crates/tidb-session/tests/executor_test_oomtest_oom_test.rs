@@ -18,7 +18,8 @@
 //! its quota or which filtered message was logged.
 
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use crate::support::testkit::*;
 

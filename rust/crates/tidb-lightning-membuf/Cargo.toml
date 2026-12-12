@@ -11,6 +11,7 @@ description = "TiDB lightning/membuf: Go pkg/lightning/membuf (Rust rewrite)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 getrandom.workspace = true
 tracing = "0.1"
 

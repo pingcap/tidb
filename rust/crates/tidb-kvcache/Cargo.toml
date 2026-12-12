@@ -15,6 +15,7 @@ test = false
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 foldhash = "0.2"
 hashbrown.workspace = true
 tidb-memory = { path = "../tidb-memory" }

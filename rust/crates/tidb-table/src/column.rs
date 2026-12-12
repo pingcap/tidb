@@ -60,7 +60,7 @@ impl Column {
     }
 
     /// The shared `ColumnInfo`, read.
-    pub fn read(&self) -> std::sync::RwLockReadGuard<'_, tidb_model::ColumnInfo> {
+    pub fn read(&self) -> tidb_goruntime::sync::RwLockReadGuard<'_, tidb_model::ColumnInfo> {
         self.info.read()
     }
 

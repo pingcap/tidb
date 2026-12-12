@@ -930,7 +930,7 @@ impl GoAny {
                         0
                     } else {
                         v.bytes.capacity()
-                            + size_of::<std::sync::RwLock<Vec<u8>>>()
+                            + size_of::<tidb_goruntime::sync::RwLock<Vec<u8>>>()
                             + 2 * size_of::<usize>()
                     }
                 }),
@@ -957,7 +957,7 @@ impl GoAny {
                         return header;
                     }
                     let values = values.read();
-                    size_of::<std::sync::RwLock<BTreeMap<GoString, GoAny>>>()
+                    size_of::<tidb_goruntime::sync::RwLock<BTreeMap<GoString, GoAny>>>()
                         + 2 * size_of::<usize>()
                         + (values.len() as f64 * 10.79) as usize
                         + values
@@ -976,7 +976,7 @@ impl GoAny {
                     if !visited.insert(value.identity_address()) {
                         return header;
                     }
-                    size_of::<std::sync::RwLock<GoAny>>()
+                    size_of::<tidb_goruntime::sync::RwLock<GoAny>>()
                         + 2 * size_of::<usize>()
                         + value.read().retained_memory_usage(visited)
                 }

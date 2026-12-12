@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 
 /// The generic version of a mutex-guarded map (Go's `SyncMap`).
 ///

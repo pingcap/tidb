@@ -286,6 +286,6 @@ pub fn estimate_column_ndv(
     Some(ndv)
 }
 
-fn read<T>(lock: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+fn read<T>(lock: &tidb_goruntime::sync::RwLock<T>) -> tidb_goruntime::sync::RwLockReadGuard<'_, T> {
     lock.read().unwrap_or_else(std::sync::PoisonError::into_inner)
 }

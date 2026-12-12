@@ -13,7 +13,8 @@
 // limitations under the License.
 
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use tidb_goruntime::sync::Mutex;
 
 use tidb_kvcache::SimpleLruCache;
 

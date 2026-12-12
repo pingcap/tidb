@@ -828,7 +828,7 @@ fn a_resumed_add_partition_writes_no_tiflash_progress_on_a_multi_keyspace_node()
     assert_eq!(cache(p1), Some(1.0));
 
     // Saved at REPLICA_ONLY, resumed on a multi-keyspace node.
-    let adding = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let adding = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let seeded = adding.clone();
     let _resume = before_resumed_step(
         tidb_model::ActionType::ACTION_ADD_TABLE_PARTITION,
@@ -948,7 +948,7 @@ fn a_multi_keyspace_node_refuses_flashback_cluster() {
 /// A schedule manager that keeps its configuration and counts its writes.
 #[derive(Debug, Default)]
 struct CountingSchedule {
-    config: std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
+    config: tidb_goruntime::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>,
     writes: std::sync::atomic::AtomicUsize,
 }
 
@@ -995,7 +995,7 @@ fn a_resumed_flashback_without_a_pd_schedule_record_is_cancelled_on_a_multi_keys
     let schedule = std::sync::Arc::new(CountingSchedule::default());
     schedule.config.lock().unwrap().insert("merge-schedule-limit".to_owned(), serde_json::json!(9));
     tidb_domain_infosync::info_syncer::init_schedule_manager(Some(schedule.clone()));
-    let states = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let states = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let seen = states.clone();
     let _after = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterRunOneJobStep", move |job| {
         if let Some(job) = job.downcast_mut::<tidb_model::Job>() {
@@ -1062,7 +1062,7 @@ fn an_opening_keyspace_shows_its_ddl_statuses_to_no_other_keyspace() {
     };
     let _a = MockStoreDomain::create_for_keyspace("ks_a").unwrap();
     let a_id = server_id("ks_a");
-    let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let held = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let seen = held.clone();
     let hold = tidb_failpoint::enable_call_for_test(
         "github.com/pingcap/tidb/pkg/domain/afterRegisterDDLStatistics",
@@ -1153,6 +1153,10 @@ fn two_keyspaces_run_ddl_with_colliding_ids_at_once() {
         return;
     }
     let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    // A reorganizing DDL job sizes itself from the DXF nodes and tune
+    // factors in SYSTEM's storage, which a mock keyspace store cannot reach
+    // by itself: SYSTEM's store installs the process's DXF task manager.
+    let _system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
     let stores = [
         ("a", 3, MockStoreDomain::create_for_keyspace("ks_a").unwrap()),
         ("b", 5, MockStoreDomain::create_for_keyspace("ks_b").unwrap()),
@@ -1659,7 +1663,7 @@ fn two_keyspaces_keep_their_own_placement() {
 /// groups keyed by keyspace ID, which each runtime's client names (Go's
 /// `ResourceGroup.KeyspaceId`, which the store's PD client fills in).
 #[derive(Default)]
-struct KeyspacedResourceManager(std::sync::Mutex<std::collections::BTreeMap<(u32, String), tidb_proto::resource_manager::ResourceGroup>>);
+struct KeyspacedResourceManager(tidb_goruntime::sync::Mutex<std::collections::BTreeMap<(u32, String), tidb_proto::resource_manager::ResourceGroup>>);
 
 /// One keyspace's view of [`KeyspacedResourceManager`].
 struct KeyspaceResourceClient {
@@ -1753,7 +1757,7 @@ fn two_keyspaces_keep_their_own_resource_groups() {
 /// controller looks up.
 struct LookupRecordingClient {
     inner: std::sync::Arc<dyn tidb_domain_infosync::resource_manager_client::ResourceManagerClient>,
-    lookups: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    lookups: std::sync::Arc<tidb_goruntime::sync::Mutex<Vec<String>>>,
 }
 
 impl tidb_domain_infosync::resource_manager_client::ResourceManagerClient for LookupRecordingClient {
@@ -1828,7 +1832,7 @@ fn each_keyspace_charges_its_own_resource_group_controller() {
     let b = MockStoreDomain::create_for_keyspace("ks_b").unwrap();
     let mut lookups = Vec::new();
     for store in [&a, &b] {
-        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
         let inner = store.info_syncer().resource_manager_client();
         store.info_syncer().init_resource_manager_client(Some(std::sync::Arc::new(LookupRecordingClient {
             inner,
@@ -2040,4 +2044,153 @@ fn an_unqualified_global_bundle_stays_visible_and_in_use_until_the_operator_remo
             assert_eq!(refusal(&mut session, sql), None, "{sql}");
         }
     }
+}
+
+/// Runs the jobs as goroutines of one worker and waits for them. They take
+/// turns on its thread, as the connections a node places on one worker do.
+fn on_one_worker(jobs: Vec<Box<dyn FnOnce() + Send>>) {
+    tidb_goruntime::proc::spawn(1 << 20, move || {
+        let goroutines: Vec<_> = jobs
+            .into_iter()
+            .map(|job| tidb_goruntime::proc::spawn_local(tidb_worker_stack::SQL_WORKER_STACK_BYTES, job).unwrap())
+            .collect();
+        for goroutine in goroutines {
+            if let Err(panic) = goroutine.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    })
+    .unwrap()
+    .join()
+    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+/// The tenant scopes a connection enters (the keyspace's global variables,
+/// its info syncer, the log tenant) are the goroutine's, not its worker
+/// thread's: while one tenant's connection waits inside its scopes, another
+/// tenant's runs on the same thread, enters its own, and leaves them in any
+/// order.
+#[test]
+fn tenants_on_one_worker_keep_their_own_scopes() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::sync::Arc;
+
+    let jobs = ["ks_a", "ks_b", "ks_c"]
+        .into_iter()
+        .enumerate()
+        .map(|(index, keyspace)| -> Box<dyn FnOnce() + Send> {
+            Box::new(move || {
+                let mark = 100 + index as i32;
+                let vardef = Arc::new(tidb_vardef::snapshot::VardefSnapshot::per_keyspace());
+                vardef.ddl_reorg_batch_size().store(mark, SeqCst);
+                let syncer = Arc::new(tidb_domain_infosync::info_syncer::InfoSyncer::default());
+                let check = |when: &str| {
+                    assert_eq!(
+                        tidb_vardef::snapshot::current().ddl_reorg_batch_size().load(SeqCst),
+                        mark,
+                        "{keyspace} read another keyspace's variables {when}"
+                    );
+                    assert!(
+                        Arc::ptr_eq(&tidb_domain_infosync::info_syncer::get(), &syncer),
+                        "{keyspace} read another keyspace's info syncer {when}"
+                    );
+                    assert_eq!(
+                        tidb_logutil::current_tenant().as_deref(),
+                        Some(keyspace),
+                        "{keyspace} logs as another keyspace {when}"
+                    );
+                };
+                {
+                    let _log = tidb_logutil::enter_tenant(keyspace);
+                    let _vardef = tidb_vardef::snapshot::enter(Arc::clone(&vardef));
+                    let _syncer = tidb_domain_infosync::info_syncer::enter(Arc::clone(&syncer));
+                    check("on entering");
+                    // The first to enter leaves first, so the others' scopes
+                    // outlive one entered before them.
+                    for _ in 0..=index {
+                        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
+                        check("after a wait");
+                    }
+                }
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
+                assert!(tidb_vardef::snapshot::entered().is_none(), "{keyspace} left a snapshot entered");
+                assert_eq!(tidb_logutil::current_tenant(), None, "{keyspace} left a log tenant entered");
+            })
+        })
+        .collect();
+    on_one_worker(jobs);
+}
+
+/// Two tenants' sessions run statements in turns on one worker: a
+/// statement that waits half-way, while the other tenant's statements run,
+/// still reads its own keyspace's PD managers afterwards.
+#[test]
+fn tenants_statements_on_one_worker_read_their_own_keyspace() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), false);
+    let jobs = [("ks_a", "merge_option=deny"), ("ks_b", "merge_option=allow")]
+        .into_iter()
+        .map(|(keyspace, rule)| -> Box<dyn FnOnce() + Send> {
+            let store = MockStoreDomain::create_for_keyspace(keyspace).unwrap();
+            let mut session = store.new_session().unwrap();
+            for sql in [
+                "use test".to_owned(),
+                "create table t (a int primary key)".to_owned(),
+                "insert into t values (1)".to_owned(),
+                format!("alter table t attributes = '{rule}'"),
+            ] {
+                session.run(&sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+            }
+            drop(session);
+            Box::new(move || {
+                let mut session = store.new_session().unwrap();
+                session.run("use test").unwrap();
+                // The subquery runs while the statement is planned, so the
+                // attributes are read after the wait.
+                let sql = "select attributes from information_schema.attributes \
+                           where id like '%schema/test/t' and (select sleep(0.05) from t) = 0";
+                for round in 0..5 {
+                    assert_eq!(row_text(session.run(sql)), [[format!("\"{rule}\"")]], "{keyspace}, round {round}");
+                }
+            })
+        })
+        .collect();
+    on_one_worker(jobs);
+}
+
+/// `SLEEP` suspends the connection, not its worker: another tenant's
+/// statements on the same worker run meanwhile.
+#[test]
+fn a_tenants_sleep_leaves_the_worker_to_the_others() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let a_store = MockStoreDomain::create_for_keyspace("ks_a").unwrap();
+    let b_store = MockStoreDomain::create_for_keyspace("ks_b").unwrap();
+    let answered = Arc::new(AtomicUsize::new(0));
+    let during_sleep = Arc::clone(&answered);
+    on_one_worker(vec![
+        Box::new(move || {
+            let mut a = a_store.new_session().unwrap();
+            let before = during_sleep.load(SeqCst);
+            a.run("select sleep(1)").unwrap();
+            assert!(during_sleep.load(SeqCst) >= before + 10, "ks_a's SLEEP held up ks_b's statements");
+        }),
+        Box::new(move || {
+            let mut b = b_store.new_session().unwrap();
+            for _ in 0..20 {
+                b.run("select 1").unwrap();
+                answered.fetch_add(1, SeqCst);
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
+            }
+        }),
+    ]);
 }

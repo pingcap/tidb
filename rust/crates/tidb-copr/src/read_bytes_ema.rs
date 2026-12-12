@@ -19,7 +19,7 @@
 //! Extracting it from the future iterator/RPC owner preserves the source's
 //! synchronization and time-decay contract without inventing transport state.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 const DEFAULT_TAU: Duration = Duration::from_secs(1);

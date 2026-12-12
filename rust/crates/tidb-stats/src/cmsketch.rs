@@ -24,8 +24,9 @@ use std::{
     collections::HashMap,
     fmt,
     hash::BuildHasher,
-    sync::{Arc, OnceLock, RwLock},
+    sync::{Arc, OnceLock},
 };
+use tidb_goruntime::sync::RwLock;
 
 use crate::{estimate::calculate_estimate_ndv, scalar_geometry::common_prefix_length};
 use tidb_goruntime::go_pdqsort::go_sort_func_by;

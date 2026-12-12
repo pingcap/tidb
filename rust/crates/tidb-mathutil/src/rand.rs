@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_RAND_VALUE: u32 = 0x3fff_ffff;
@@ -165,7 +165,7 @@ mod tests {
         expected.sort_unstable();
 
         let shared = MysqlRng::new_with_seed(42);
-        let ready = std::sync::Barrier::new(WORKERS);
+        let ready = tidb_goruntime::sync::Barrier::new(WORKERS);
         let mut actual = thread::scope(|scope| {
             let workers = (0..WORKERS)
                 .map(|_| {

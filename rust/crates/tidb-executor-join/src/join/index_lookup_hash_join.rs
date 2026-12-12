@@ -46,7 +46,7 @@ const MAX_ROWS_PER_FETCH: usize = 4096;
 
 /// Go `indexHashJoinResult`: a filled join chunk and the worker's resource
 /// channel it goes back to, or an error.
-type HashJoinResult = Result<(Chunk, SyncSender<Chunk>), ExecError>;
+type HashJoinResult = Result<(Chunk, crossbeam_channel::Sender<Chunk>), ExecError>;
 
 /// Go `indexHashJoinTask`, as the outer worker hands it on.
 struct IndexHashJoinTask {
@@ -222,7 +222,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> IndexNestedLoopHashJoin<C> {
                 .stmt_tracker()
                 .consume(self.worker_ranges_bytes);
             // Go `joinChkResourceCh[i]`.
-            let (resource_tx, resource_rx) = sync_channel(held);
+            let (resource_tx, resource_rx) = crossbeam_channel::bounded(held);
             for _ in 0..held {
                 // Go `exec.NewFirstChunk(e)`.
                 let _ = resource_tx.send(self.meta.new_first_chunk());
@@ -397,8 +397,8 @@ struct HashJoinInnerWorker<C: Columns> {
     null_eq: Vec<bool>,
     /// Go `maxFetchSize`.
     max_fetch_rows: Option<usize>,
-    resource_tx: SyncSender<Chunk>,
-    resource_rx: Receiver<Chunk>,
+    resource_tx: crossbeam_channel::Sender<Chunk>,
+    resource_rx: crossbeam_channel::Receiver<Chunk>,
     /// Go `iw.resultCh`, unordered only.
     result_ch: Option<SyncSender<HashJoinResult>>,
 }
@@ -414,8 +414,19 @@ impl<C: Columns> HashJoinInnerWorker<C> {
         std::mem::take(self.joiner.join_row_counter())
     }
 
+    /// Go `getNewJoinResult`: a free join chunk, or `None` once the workers'
+    /// context is done. Go selects on `ctx.Done()`: the worker holds a sender
+    /// of its own resource channel, so a plain receive would wait forever for
+    /// a chunk an executor closed on an error never hands back.
+    fn get_new_join_chunk(&self) -> Option<Chunk> {
+        crossbeam_channel::select! {
+            recv(self.resource_rx) -> chk => chk.ok(),
+            recv(self.ctx.done()) -> _ => None,
+        }
+    }
+
     fn run_tasks(&mut self, task_ch: &crossbeam_channel::Receiver<IndexHashJoinTask>) {
-        let Ok(mut join_chk) = self.resource_rx.recv() else {
+        let Some(mut join_chk) = self.get_new_join_chunk() else {
             return;
         };
         // Go: every task taken from `taskCh` is handled; the worker ends when
@@ -446,7 +457,7 @@ impl<C: Columns> HashJoinInnerWorker<C> {
                     if task_result.is_none() {
                         return;
                     }
-                    let Ok(chk) = self.resource_rx.recv() else {
+                    let Some(chk) = self.get_new_join_chunk() else {
                         return;
                     };
                     join_chk = chk;
@@ -602,9 +613,8 @@ impl<C: Columns> HashJoinInnerWorker<C> {
         result_ch
             .send(Ok((chk, self.resource_tx.clone())))
             .map_err(|_| ExecError::internal("the index hash join stopped"))?;
-        self.resource_rx
-            .recv()
-            .map_err(|_| ExecError::internal("indexHashJoinInnerWorker.doJoinUnordered failed"))
+        self.get_new_join_chunk()
+            .ok_or_else(|| ExecError::internal("indexHashJoinInnerWorker.doJoinUnordered failed"))
     }
 
     /// Go `doJoinUnordered` over one window of inner rows; once the inner
@@ -648,9 +658,8 @@ impl<C: Columns> HashJoinInnerWorker<C> {
                             .map_err(|_| ExecError::internal("the index hash join stopped"))?;
                         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/join/joinMatchedInnerRow2Chunk", &mut ());
                         chk = self
-                            .resource_rx
-                            .recv()
-                            .map_err(|_| ExecError::internal("indexHashJoinInnerWorker.doJoinUnordered failed"))?;
+                            .get_new_join_chunk()
+                            .ok_or_else(|| ExecError::internal("indexHashJoinInnerWorker.doJoinUnordered failed"))?;
                     }
                 }
             }

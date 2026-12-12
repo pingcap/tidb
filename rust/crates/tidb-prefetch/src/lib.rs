@@ -27,7 +27,8 @@ use std::io::{self, Cursor, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread;
 
 /// The producer's final status, exposed after the last buffer is consumed.
@@ -373,7 +374,8 @@ mod tests {
     use super::{PrefetchReader, new_reader};
     use std::io::{Cursor, ErrorKind, Read};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, mpsc};
+    use std::sync::{Arc, mpsc};
+    use tidb_goruntime::sync::Mutex;
     use std::time::{Duration, Instant};
 
     fn eventually(cond: impl Fn() -> bool) {

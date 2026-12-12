@@ -248,7 +248,7 @@ fn test_add_index_dist_cancel_with_partition() {
     let _restore = tidb_dxf_testutil::reduce_check_interval_for_test();
     let store = realtikv!();
     let mut tk = store.new_tk();
-    let tk1 = std::sync::Mutex::new(store.new_tk());
+    let tk1 = tidb_goruntime::sync::Mutex::new(store.new_tk());
     tk.must_exec("drop database if exists test;");
     tk.must_exec("create database test;");
     tk.must_exec("use test;");
@@ -361,7 +361,7 @@ fn test_add_index_dist_auto_pause_on_kv_disk_full() {
 fn test_add_index_dist_pause_and_resume() {
     let store = realtikv!();
     let mut tk = store.new_tk();
-    let tk1 = std::sync::Arc::new(std::sync::Mutex::new(store.new_tk()));
+    let tk1 = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(store.new_tk()));
     tk.must_exec("drop database if exists test;");
     tk.must_exec("create database test;");
     tk.must_exec("use test;");
@@ -500,9 +500,9 @@ fn test_add_index_schedule_away() {
         },
     );
     let once = std::sync::Once::new();
-    let after_cancel = std::sync::Mutex::new(after_cancel);
+    let after_cancel = tidb_goruntime::sync::Mutex::new(after_cancel);
     // The connection opens here: the store is not shared across threads.
-    let tk1 = std::sync::Mutex::new(store.new_tk());
+    let tk1 = tidb_goruntime::sync::Mutex::new(store.new_tk());
     let _finish = {
         let job_id = std::sync::Arc::clone(&job_id);
         tidb_failpoint::enable_call_for_test(
@@ -533,7 +533,7 @@ fn test_add_index_schedule_away() {
     };
     // Go's `require` runs in the executor's goroutine; here the executor's
     // observations are asserted on the test's thread.
-    let canceled = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let canceled = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
     let _after_run = {
         let canceled = std::sync::Arc::clone(&canceled);
         tidb_failpoint::enable_call_ref_for_test::<tidb_dxf_taskexecutor::AfterRunSubtask>(

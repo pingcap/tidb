@@ -16,7 +16,8 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
+use tidb_goruntime::sync::Mutex;
 use tidb_goruntime::goroutine::GoHandle;
 
 use tidb_goruntime::goroutine::GiveBack;

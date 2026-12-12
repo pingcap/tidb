@@ -4,7 +4,8 @@
 use crate::{cluster_catalog::ClusterCatalogError, sieve::Sieve, TableEntry};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, RwLock};
 use tidb_ast::CiString;
 use tidb_hack::GoToLower;
 use tidb_model::db::DBInfo;
@@ -231,7 +232,7 @@ pub struct Data {
 #[derive(Debug, Default)]
 struct LoadCall {
     result: Mutex<Option<Result<Arc<CachedTable>, ClusterCatalogError>>>,
-    ready: std::sync::Condvar,
+    ready: tidb_goruntime::sync::Condvar,
 }
 impl Default for Data {
     fn default() -> Self {

@@ -24,7 +24,7 @@ use tidb_jemalloc as _;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tidb_goruntime::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 // 1. asterisk (`*`) matches zero or more characters and must be the last
 //    character of a wildcard word;

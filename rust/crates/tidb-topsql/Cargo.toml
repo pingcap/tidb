@@ -11,6 +11,7 @@ description = "TiDB util/topsql: Go pkg/util/topsql (Rust rewrite)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-log = { path = "../tidb-log" }

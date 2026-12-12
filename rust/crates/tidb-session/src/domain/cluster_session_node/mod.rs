@@ -169,7 +169,8 @@ use tidb_planner::optimize::PlanCacheContext as _;
 use tidb_executor::ddl_exec::TemporaryTableDdlExec;
 use crate::statement_lifecycle::CatalogFollowing as _;
 use crate::store_session::{sql_query_error, StoreTxnOps};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_executor::compiler::PreparedAstCompile;
 use tidb_executor::compiler::PrepareExec;
@@ -3279,13 +3280,13 @@ impl tidb_sqlexec::RestrictedSqlExecutor for NodeRestrictedSql {
 
 /// A system session of the domain (Go `BaseExecutor.GetSysSession`) as its
 /// `GetSQLExecutor()`.
-pub struct SystemSqlExecutor(std::sync::Mutex<Session>);
+pub struct SystemSqlExecutor(tidb_goruntime::sync::Mutex<Session>);
 
 impl SystemSqlExecutor {
     /// `session` as its `GetSQLExecutor()`.
     #[must_use]
     pub fn new(session: Session) -> Self {
-        Self(std::sync::Mutex::new(session))
+        Self(tidb_goruntime::sync::Mutex::new(session))
     }
 
     fn record_set(
@@ -3464,6 +3465,9 @@ fn with_exec_option_of<H, T>(
     let original_snapshot_schema = session.snapshot_schema.clone();
     let original_ruv2 = session.last_ruv2_metrics.clone();
     let original_observation = if option.use_cur_session { session.statement_observation.take() } else { None };
+    // The enclosing statement's pending fold warnings stay its own: Go runs
+    // the restricted statement under a statement context of its own.
+    let outer_fold_warnings = tidb_context::fold_warnings::take_fold_warnings();
     let prev_stats_ver = previous(session, TIDB_ANALYZE_VERSION);
     let prev_analyze_snapshot = previous(session, TIDB_ENABLE_ANALYZE_SNAPSHOT);
     let prev_prune_mode = previous(session, TIDB_PARTITION_PRUNE_MODE);
@@ -3525,6 +3529,7 @@ fn with_exec_option_of<H, T>(
         session.last_ruv2_metrics = original_ruv2;
         session.statement_observation = original_observation;
     }
+    tidb_context::fold_warnings::restore_fold_warnings(outer_fold_warnings);
     result
 }
 

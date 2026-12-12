@@ -17,7 +17,8 @@
 //! (`pkg/util/breakpoint`) until the foreground continues it.
 
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_context::ValueStoreContext as _;

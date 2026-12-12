@@ -15,7 +15,8 @@
 //! Ported from Go `pkg/table/temptable/interceptor_test.go`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use super::*;
 
@@ -85,7 +86,7 @@ fn session_data(data: &[(Vec<u8>, &str)]) -> Arc<Mutex<TemporaryTableData>> {
 
 /// Go `newMockedInfoSchema(t).AddTable(None, 1).AddTable(Global, 3).AddTable(Local, 5)`.
 fn info_schema() -> TemporaryTableKinds {
-    Arc::new(std::sync::RwLock::new(HashMap::from([
+    Arc::new(tidb_goruntime::sync::RwLock::new(HashMap::from([
         (1, TempTableType::NONE),
         (3, TempTableType::GLOBAL),
         (5, TempTableType::LOCAL),

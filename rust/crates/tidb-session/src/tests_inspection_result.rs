@@ -16,7 +16,8 @@
 //! expected rows of Go's `pkg/executor/inspection_result_test.go`.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::PoisonError;
+use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use tidb_datatype::{CoreTime, Datum, Time, TimeType};
 use tidb_executor::memtable_reader::TableSnapshot;

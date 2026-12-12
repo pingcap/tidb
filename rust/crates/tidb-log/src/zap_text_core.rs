@@ -10,7 +10,8 @@
 //! and a dynamically adjustable level gate.
 
 use std::io;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 use crate::{Entry, Field, Level, TextEncoder};
 

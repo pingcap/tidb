@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::{Arc, Barrier};
+use std::sync::Arc;
+use tidb_goruntime::sync::Barrier;
 
 use super::RowContainer;
 

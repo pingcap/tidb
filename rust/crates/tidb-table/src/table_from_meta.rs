@@ -22,7 +22,8 @@
 //! stand-in does not carry.
 
 use std::ops::ControlFlow;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use tidb_datatype::FieldTypeFlags;
 use crate::sequence::SequenceDef;
 use crate::tables::{Index, TableCommon, TableAutoId};

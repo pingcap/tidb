@@ -14,7 +14,8 @@
 
 //! Go `scheduler_manager_nokit_test.go`.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_dxf::{

@@ -11,6 +11,7 @@ description = "Go pkg/ttl/ttlworker: the TTL job manager, task manager, scan and
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 chrono = { workspace = true }
 crossbeam-channel = "0.5"
 serde = { workspace = true }

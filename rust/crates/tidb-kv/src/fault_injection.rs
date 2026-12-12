@@ -18,7 +18,8 @@
 //! is configured, commit does the same for a commit error, and every other
 //! canonical storage/transaction/snapshot operation delegates unchanged.
 
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::RwLock;
 
 use crate::{
     BatchGetError, BatchGetOptions, BatchGetter, FairLockingController, GetOptions, Getter, Key,

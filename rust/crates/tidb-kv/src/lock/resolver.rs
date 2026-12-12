@@ -16,7 +16,8 @@
 //! (the store's `GetLockResolver()`) does the resolving.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 use tidb_proto::KvrpcContext;
 

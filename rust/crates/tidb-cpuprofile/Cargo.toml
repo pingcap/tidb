@@ -11,6 +11,7 @@ description = "TiDB util/cpuprofile: Go pkg/util/cpuprofile (Rust rewrite) over 
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 pprof = "0.15"
 prost.workspace = true
 flate2 = "1"

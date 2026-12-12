@@ -164,7 +164,7 @@ mod tests {
 
     #[test]
     fn visitor_splits_message_from_fields_in_call_site_order() {
-        struct Capture(std::sync::Mutex<Vec<(String, Vec<Field>)>>);
+        struct Capture(tidb_goruntime::sync::Mutex<Vec<(String, Vec<Field>)>>);
         impl Subscriber for Capture {
             fn enabled(&self, _metadata: &Metadata<'_>) -> bool {
                 true
@@ -185,7 +185,7 @@ mod tests {
             fn enter(&self, _span: &Id) {}
             fn exit(&self, _span: &Id) {}
         }
-        let capture = std::sync::Arc::new(Capture(std::sync::Mutex::new(Vec::new())));
+        let capture = std::sync::Arc::new(Capture(tidb_goruntime::sync::Mutex::new(Vec::new())));
         let error = std::io::Error::other("disk full");
         ::tracing::subscriber::with_default(std::sync::Arc::clone(&capture), || {
             ::tracing::warn!(error = %error, table_id = 7_i64, "spill to disk failed");

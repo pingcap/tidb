@@ -80,7 +80,7 @@ fn test_show_via_sql() {
 
 /// Serializes the tests that read the store type `buildBRIE` checks, since
 /// one of them sets Go's `modifyStore` failpoint for the whole process.
-static STORE_TYPE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static STORE_TYPE: tidb_goruntime::sync::Mutex<()> = tidb_goruntime::sync::Mutex::new(());
 
 /// Go `TestShowBackupQueryRedact`: query inspection over the registered job.
 /// The job information is `buildBRIE`'s (the S3 options are moved out of the

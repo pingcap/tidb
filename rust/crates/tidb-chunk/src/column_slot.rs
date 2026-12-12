@@ -20,9 +20,8 @@
 
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::sync::{
-    Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
-};
+use std::sync::{Arc, PoisonError, TryLockError};
+use tidb_goruntime::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::alloc::ColumnRecycleRegistration;
 use crate::column::Column;

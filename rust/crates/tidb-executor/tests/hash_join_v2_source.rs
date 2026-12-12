@@ -62,7 +62,7 @@ struct BuildSource {
     chunks: std::collections::VecDeque<Chunk>,
     owner: std::thread::ThreadId,
     allocations: std::cell::Cell<usize>,
-    observations: Option<std::sync::Arc<std::sync::Mutex<ProbeSourceObservations>>>,
+    observations: Option<std::sync::Arc<tidb_goruntime::sync::Mutex<ProbeSourceObservations>>>,
     calls: usize,
     fail_at: Option<usize>,
     panic_at: Option<usize>,
@@ -77,7 +77,7 @@ struct BuildSource {
 
 struct SourceLifecycle {
     side: &'static str,
-    events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    events: std::sync::Arc<tidb_goruntime::sync::Mutex<Vec<String>>>,
     chunks: Vec<Chunk>,
     memory: StatementMemory,
     fail_open: bool,
@@ -2565,7 +2565,7 @@ fn native_hash_join_executor_lifecycle_source() {
                 for mode in 0..17 {
                     let memory =
                         StatementMemory::new(if mode == 9 { 1 } else { -1 }, OomAction::Cancel, 1);
-                    let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                    let events = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(Vec::new()));
                     let int = FieldType::new(FieldTypeCode::LongLong);
                     let make_chunk = |values: &[Option<i64>]| {
                         let mut chunk = Chunk::new_chunk_with_capacity(&[int.clone()], values.len() + 1);
@@ -2941,7 +2941,7 @@ fn native_probe_stage_next_close_and_error_source() {
                 );
                 let lane_fixture = Arc::clone(&fixture);
                 let observations =
-                    Arc::new(std::sync::Mutex::new(ProbeSourceObservations::default()));
+                    Arc::new(tidb_goruntime::sync::Mutex::new(ProbeSourceObservations::default()));
                 source.observations = Some(Arc::clone(&observations));
                 let mut source = Some(Box::new(source) as Box<dyn Executor>);
                 let mut stage = ProbeStage::new(

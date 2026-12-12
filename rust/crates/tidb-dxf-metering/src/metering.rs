@@ -2,7 +2,8 @@
 //! Go `pkg/dxf/framework/metering/metering.go`.
 use crate::{CATEGORY, Data, MeterItem, Recorder, TaskBase};
 use std::collections::BTreeMap;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tidb_gocontext::Context;
 

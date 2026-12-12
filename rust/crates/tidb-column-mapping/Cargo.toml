@@ -11,6 +11,7 @@ description = "TiDB util/column-mapping: Go pkg/util/column-mapping (Rust rewrit
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-table-rule-selector = { path = "../tidb-table-rule-selector" }
 tidb-mysql = { path = "../tidb-mysql" }
 serde.workspace = true

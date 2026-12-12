@@ -288,7 +288,7 @@ fn partition_storage_classes_follow_their_scope() {
 /// each group lookup and answers no group.
 #[derive(Default)]
 struct RecordingAffinityClient {
-    gets: std::sync::Mutex<Vec<Vec<String>>>,
+    gets: tidb_goruntime::sync::Mutex<Vec<Vec<String>>>,
     get_alls: std::sync::atomic::AtomicUsize,
 }
 
@@ -400,8 +400,8 @@ fn show_affinity_lists_only_visible_tables() {
 /// and records it.
 #[derive(Default)]
 struct ScriptedAffinityClient {
-    states: std::sync::Mutex<tidb_domain_affinity::AffinityGroupStates>,
-    gets: std::sync::Mutex<Vec<Vec<String>>>,
+    states: tidb_goruntime::sync::Mutex<tidb_domain_affinity::AffinityGroupStates>,
+    gets: tidb_goruntime::sync::Mutex<Vec<Vec<String>>>,
 }
 
 impl tidb_domain_affinity::PdAffinityClient for ScriptedAffinityClient {

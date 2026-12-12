@@ -24,7 +24,8 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Mutex, MutexGuard, RwLock};
 
 use tidb_table_rule_selector::{InsertType, Selector, TrieSelector};
 use serde::{Deserialize, Serialize};

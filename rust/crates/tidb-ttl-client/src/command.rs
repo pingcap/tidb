@@ -15,7 +15,8 @@
 //! Go `pkg/ttl/client/command.go`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
@@ -438,7 +439,7 @@ pub struct MockClient {
 }
 
 impl MockClient {
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, MockState> {
+    pub(crate) fn lock(&self) -> tidb_goruntime::sync::MutexGuard<'_, MockState> {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 

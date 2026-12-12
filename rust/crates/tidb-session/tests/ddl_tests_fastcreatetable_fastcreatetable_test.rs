@@ -14,7 +14,7 @@
 
 //! Go `pkg/ddl/tests/fastcreatetable/fastcreatetable_test.go`.
 
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use crate::support::testkit::TestKit;

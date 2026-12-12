@@ -12,6 +12,7 @@ description = "TiDB expensive-query handle: Go pkg/util/expensivequery (Rust rew
 test = false
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-sessmgr = { path = "../tidb-sessmgr" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-memoryusagealarm = { path = "../tidb-memoryusagealarm" }

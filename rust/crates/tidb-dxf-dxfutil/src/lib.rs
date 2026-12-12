@@ -109,7 +109,8 @@ pub fn gen_holder_id(component: &str, task_id: i64) -> String {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
+    use tidb_goruntime::sync::Mutex;
 
     use tidb_domain_sqlsvrapi::{KsRuntimeHandle, Runtime, Server};
     use tidb_dxf_storage::{Result, SessionContext, StorageError};

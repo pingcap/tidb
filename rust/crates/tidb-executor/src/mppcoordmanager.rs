@@ -19,7 +19,8 @@
 
 use std::collections::HashMap;
 use std::sync::mpsc::{RecvTimeoutError, Sender};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, PoisonError};
+use tidb_goruntime::sync::Mutex;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -95,7 +96,7 @@ impl MppCoordinatorManager {
         }
     }
 
-    fn registry(&self) -> std::sync::MutexGuard<'_, Registry> {
+    fn registry(&self) -> tidb_goruntime::sync::MutexGuard<'_, Registry> {
         self.mu.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

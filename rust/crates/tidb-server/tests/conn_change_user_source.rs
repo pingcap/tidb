@@ -11,7 +11,8 @@
 #![allow(missing_docs)]
 
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 use sha1::{Digest, Sha1};
 use tidb_privilege::load::registry_from_user_rows;

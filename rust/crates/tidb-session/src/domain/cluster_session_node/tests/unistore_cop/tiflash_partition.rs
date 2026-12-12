@@ -59,6 +59,7 @@ pub(super) fn tiflash_stack(nodes: usize) -> UnistoreClusterStack {
     // Go's tests never split a table (`ddl.EnableSplitTableRegion` stays 0
     // outside tidb-server's main), so the mock TiFlash peer of the store's
     // one region covers every new partition.
+    update_config_for_nextgen();
     let mut global = (*tidb_config::config_tree::config::get_global_config()).clone();
     global.split_table = false;
     tidb_config::config_tree::config::store_global_config(global);
@@ -74,8 +75,10 @@ pub(super) fn tiflash_stack(nodes: usize) -> UnistoreClusterStack {
         ConfiguredUserStore::parse(&format!("root\t%\tmysql_native_password\t{ABC_HASH}\n"))
             .expect("configured user store"),
     );
-    crate::domain::unistore_node::unistore_cluster_session_stack_from(&config, &users, None, None, None, nodes)
-        .expect("unistore stack")
+    let mut stack = crate::domain::unistore_node::unistore_cluster_session_stack_from(&config, &users, None, None, None, nodes)
+        .expect("unistore stack");
+    start_dist_task_loop_on_next_gen(&mut stack);
+    stack
 }
 
 /// Go `TestTiFlashAvailableAfterAddPartition`: the new partition's regions

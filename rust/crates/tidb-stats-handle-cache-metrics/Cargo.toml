@@ -11,6 +11,7 @@ description = "TiDB statistics cache metric bindings."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 prometheus = { version = "0.14", default-features = false }
 tidb-zeropool = { path = "../tidb-zeropool" }
 

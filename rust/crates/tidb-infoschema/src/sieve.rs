@@ -2,7 +2,8 @@
 //! Go `pkg/infoschema/sieve.go`: byte-accounted SIEVE with a stable clock hand.
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::Mutex;
 
 /// Go `sieveStatusHook`; callbacks run under the cache lock.
 pub trait SieveStatusHook: std::fmt::Debug + Send + Sync {

@@ -172,6 +172,7 @@ mod region_request;
 mod resource_control;
 mod stats;
 mod store;
+pub use store::connection_thread;
 mod timestamp;
 pub mod util;
 
@@ -366,6 +367,7 @@ pub use crate::transaction::UnionStore;
 pub use crate::transaction::SyncTransaction;
 #[doc(inline)]
 pub use crate::transaction::SyncTransactionClient;
+pub use crate::transaction::{set_blocking_bridge, BlockingBridge};
 #[doc(inline)]
 pub use crate::transaction::Transaction;
 #[doc(inline)]

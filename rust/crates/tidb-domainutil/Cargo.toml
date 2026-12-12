@@ -11,6 +11,7 @@ description = "TiDB pkg/util/domainutil: the repair-mode table lists (Rust)."
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
 

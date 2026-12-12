@@ -16,7 +16,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::RwLock;
+use tidb_goruntime::sync::RwLock;
 use std::time::Duration;
 
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
@@ -149,11 +149,11 @@ pub struct BaseScheduler {
     pub param: Param,
     /// The task, which other threads read: replaced whole, never changed in
     /// place.
-    task: std::sync::RwLock<Arc<Task>>,
+    task: tidb_goruntime::sync::RwLock<Arc<Task>>,
     logger: tidb_logutil::Logger,
     sample_logger: tidb_logutil::SampledLogger,
     /// Go's embedded `Extension`, which the factory MUST set.
-    extension: std::sync::RwLock<Option<Weak<dyn Extension>>>,
+    extension: tidb_goruntime::sync::RwLock<Option<Weak<dyn Extension>>>,
 }
 
 impl BaseScheduler {
@@ -173,10 +173,10 @@ impl BaseScheduler {
         Self {
             ctx: ctx.clone(),
             param,
-            task: std::sync::RwLock::new(Arc::new(task)),
+            task: tidb_goruntime::sync::RwLock::new(Arc::new(task)),
             logger,
             sample_logger,
-            extension: std::sync::RwLock::new(None),
+            extension: tidb_goruntime::sync::RwLock::new(None),
         }
     }
 

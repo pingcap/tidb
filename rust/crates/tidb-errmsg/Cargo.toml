@@ -12,6 +12,7 @@ description = "Transcreation of TiDB pkg/util/errmsg."
 test = false
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-config = { path = "../tidb-config" }
 

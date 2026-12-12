@@ -24,7 +24,8 @@
 //! (`rust/docs/design/2026-11-24-multi-keyspace-server.md`, §6.5).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock};
+use tidb_goruntime::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 /// Duration after which an internal transaction is considered long-running.

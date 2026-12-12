@@ -16,7 +16,8 @@
 //! often since the previous report.
 
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, PoisonError};
+use std::sync::PoisonError;
+use tidb_goruntime::sync::Mutex;
 
 use serde::Serialize;
 use tidb_log::{Field, Value};
@@ -320,7 +321,7 @@ static INITIAL: Mutex<InitialCounters> = Mutex::new(InitialCounters {
     fair_locking_usage: m::FairLockingUsageCounter { txn_fair_locking_used: 0, txn_fair_locking_effective: 0 },
 });
 
-fn initial() -> std::sync::MutexGuard<'static, InitialCounters> {
+fn initial() -> tidb_goruntime::sync::MutexGuard<'static, InitialCounters> {
     INITIAL.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

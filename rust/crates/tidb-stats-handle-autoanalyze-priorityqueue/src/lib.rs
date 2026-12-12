@@ -24,7 +24,8 @@ use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
+use tidb_goruntime::sync::{Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tidb_model::{SchemaState, TableInfo};
@@ -1688,13 +1689,13 @@ impl AnalysisPriorityQueue {
         }
     }
 
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, QueueState> {
+    fn lock_state(&self) -> tidb_goruntime::sync::MutexGuard<'_, QueueState> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn lock_worker(&self) -> std::sync::MutexGuard<'_, Option<QueueWorker>> {
+    fn lock_worker(&self) -> tidb_goruntime::sync::MutexGuard<'_, Option<QueueWorker>> {
         self.worker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2501,7 +2502,7 @@ fn format_go_duration(duration: i64) -> String {
 mod tests {
     use super::*;
     use std::fmt::Write as _;
-    use std::sync::RwLock;
+    use tidb_goruntime::sync::RwLock;
     use tidb_ast::CiString;
     use tidb_model::go_runtime::{GoShared, GoSharedPointerSlice};
     use tidb_goruntime::go_runtime::GoSharedSlice;

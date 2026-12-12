@@ -66,7 +66,7 @@ fn test_purge_materialized_view_log_uses_current_session_mv_maintain_mem_quota()
         "set @@global.tidb_mview_maintain_mem_quota = 536870912",
         "set @@session.tidb_mview_maintain_mem_quota = 268435456",
     ]);
-    let applied = Arc::new(std::sync::Mutex::new(None::<(i64, i64)>));
+    let applied = Arc::new(tidb_goruntime::sync::Mutex::new(None::<(i64, i64)>));
     let _fp = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/executor/mvMaintainMemQuotaAppliedOnPurgeSession", {
         let applied = applied.clone();
         move |arg: &mut dyn std::any::Any| *applied.lock().unwrap() = arg.downcast_ref::<(i64, i64)>().copied()
@@ -103,7 +103,7 @@ fn test_purge_materialized_view_log_internal_sql_falls_back_when_apply_maintenan
         "set @@session.tidb_mview_maintain_mem_quota = 268435456",
     ]);
     let _error = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/mockMVMaintenanceMemQuotaApplyError", "return(true)");
-    let applied = Arc::new(std::sync::Mutex::new(None::<(i64, i64)>));
+    let applied = Arc::new(tidb_goruntime::sync::Mutex::new(None::<(i64, i64)>));
     let _applied = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/executor/mvMaintainMemQuotaAppliedOnPurgeSession", {
         let applied = applied.clone();
         move |arg: &mut dyn std::any::Any| *applied.lock().unwrap() = arg.downcast_ref::<(i64, i64)>().copied()
@@ -114,8 +114,8 @@ fn test_purge_materialized_view_log_internal_sql_falls_back_when_apply_maintenan
 
 /// Captures the last `(current, target)` read engines the purge session
 /// reported.
-fn capture_purge_engines() -> (Arc<std::sync::Mutex<Option<(String, String)>>>, tidb_failpoint::Guard) {
-    let got = Arc::new(std::sync::Mutex::new(None));
+fn capture_purge_engines() -> (Arc<tidb_goruntime::sync::Mutex<Option<(String, String)>>>, tidb_failpoint::Guard) {
+    let got = Arc::new(tidb_goruntime::sync::Mutex::new(None));
     let guard = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/executor/mvMaintainIsolationReadEnginesAppliedOnPurgeSession", {
         let got = got.clone();
         move |arg: &mut dyn std::any::Any| *got.lock().unwrap() = arg.downcast_ref::<(String, String)>().cloned()
@@ -999,8 +999,8 @@ fn test_purge_materialized_view_log_tiflash_threads() {
             "set @@session.tidb_mlog_purge_delete_tiflash_threads = 2",
             "set @@session.tidb_mlog_purge_batch_size = 1",
         ]);
-        let applied = Arc::new(std::sync::Mutex::new(Vec::<(i64, i64)>::new()));
-        let counted = Arc::new(std::sync::Mutex::new(Vec::<i64>::new()));
+        let applied = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::<(i64, i64)>::new()));
+        let counted = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::<i64>::new()));
         let _apply = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/executor/mvMLogPurgeDeleteTiFlashThreadsAppliedOnPurgeDeleteSession", {
             let applied = applied.clone();
             move |arg: &mut dyn std::any::Any| applied.lock().unwrap().extend(arg.downcast_ref::<(i64, i64)>().copied())
@@ -1047,7 +1047,7 @@ fn test_purge_materialized_view_log_uses_row_id_range_delete_sql() {
         "insert into t_purge_rowid_range values (1, 10), (2, 20), (3, 30), (4, 40), (5, 50)",
         "set @@session.tidb_mlog_purge_batch_size = 2",
     ]);
-    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::<String>::new()));
     let _sql = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/executor/purgeMaterializedViewLogDeleteSQL", {
         let seen = seen.clone();
         move |arg: &mut dyn std::any::Any| seen.lock().unwrap().extend(arg.downcast_ref::<String>().cloned())

@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 #[cfg(target_os = "linux")]
-use std::sync::Mutex;
+use tidb_goruntime::sync::Mutex;
 #[cfg(any(target_os = "linux", test))]
 use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
