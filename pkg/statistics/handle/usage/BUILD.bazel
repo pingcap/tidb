@@ -45,7 +45,12 @@ go_test(
     shard_count = 15,
     deps = [
         "//pkg/meta/model",
+<<<<<<< HEAD
         "//pkg/parser/model",
+=======
+        "//pkg/parser/ast",
+        "//pkg/statistics/handle/storage",
+>>>>>>> 63d5c7553ac (statistics: lock table ID buckets before rows in stats delta dumps (#74211))
         "//pkg/statistics/handle/usage/indexusage",
         "//pkg/testkit",
         "@com_github_stretchr_testify//require",
