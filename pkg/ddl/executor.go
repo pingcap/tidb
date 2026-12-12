@@ -5159,9 +5159,10 @@ func (e *executor) dropTableObject(
 // later job. Cycles retain their input order and are rejected by the owner-side
 // foreign-key check unless foreign_key_checks is disabled.
 func orderDropTableObjectsByForeignKey(is infoschema.InfoSchema, objects []*ast.TableName) []*ast.TableName {
-	objectIndex := make(map[schemaAndTable]int, len(objects))
+	objectIndexes := make(map[schemaAndTable][]int, len(objects))
 	for i, object := range objects {
-		objectIndex[schemaAndTable{schema: object.Schema.L, table: object.Name.L}] = i
+		key := schemaAndTable{schema: object.Schema.L, table: object.Name.L}
+		objectIndexes[key] = append(objectIndexes[key], i)
 	}
 
 	children := make([][]int, len(objects))
@@ -5180,17 +5181,21 @@ func orderDropTableObjectsByForeignKey(is infoschema.InfoSchema, objects []*ast.
 			if parentSchema == "" {
 				parentSchema = child.Schema.L
 			}
-			parentIdx, ok := objectIndex[schemaAndTable{schema: parentSchema, table: fk.RefTable.L}]
-			if !ok || childIdx == parentIdx {
+			if parentSchema == child.Schema.L && fk.RefTable.L == child.Name.L {
 				continue
 			}
-			edge := [2]int{childIdx, parentIdx}
-			if _, ok := edges[edge]; ok {
-				continue
+			// Every occurrence of a parent must follow the child, including
+			// repeated identifiers in the DROP TABLE list.
+			parentKey := schemaAndTable{schema: parentSchema, table: fk.RefTable.L}
+			for _, parentIdx := range objectIndexes[parentKey] {
+				edge := [2]int{childIdx, parentIdx}
+				if _, ok := edges[edge]; ok {
+					continue
+				}
+				edges[edge] = struct{}{}
+				children[childIdx] = append(children[childIdx], parentIdx)
+				indegree[parentIdx]++
 			}
-			edges[edge] = struct{}{}
-			children[childIdx] = append(children[childIdx], parentIdx)
-			indegree[parentIdx]++
 		}
 	}
 
