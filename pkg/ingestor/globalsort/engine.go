@@ -336,28 +336,42 @@ func (e *Engine) loadRangeBatchData(
 	readDurHist.Observe(readSecond)
 
 	sortStart := time.Now()
-	oldSortyGor := sorty.MaxGor
-	sorty.MaxGor = uint64(e.workerConcurrency.Load() * 2)
 	var dupKey, dupVal atomic.Pointer[[]byte]
-	sorty.Sort(len(e.memKVsAndBuffers.kvs), func(i, k, r, s int) bool {
-		cmp := bytes.Compare(e.memKVsAndBuffers.kvs[i].Key, e.memKVsAndBuffers.kvs[k].Key)
-		if cmp < 0 { // strict comparator like < or >
-			if r != s {
-				e.memKVsAndBuffers.kvs[r], e.memKVsAndBuffers.kvs[s] = e.memKVsAndBuffers.kvs[s], e.memKVsAndBuffers.kvs[r]
-			}
-			return true
-		}
-		if cmp == 0 && i != k {
-			if dupKey.Load() == nil {
-				key := slices.Clone(e.memKVsAndBuffers.kvs[i].Key)
+	if len(e.dataFiles) == 1 {
+		// Single data file is already strictly sorted; only scan for adjacent duplicates.
+		kvs := e.memKVsAndBuffers.kvs
+		for i := 1; i < len(kvs); i++ {
+			if bytes.Equal(kvs[i-1].Key, kvs[i].Key) {
+				key := slices.Clone(kvs[i].Key)
 				dupKey.Store(&key)
-				value := slices.Clone(e.memKVsAndBuffers.kvs[i].Value)
+				value := slices.Clone(kvs[i].Value)
 				dupVal.Store(&value)
+				break
 			}
 		}
-		return false
-	})
-	sorty.MaxGor = oldSortyGor
+	} else {
+		oldSortyGor := sorty.MaxGor
+		sorty.MaxGor = uint64(e.workerConcurrency.Load() * 2)
+		sorty.Sort(len(e.memKVsAndBuffers.kvs), func(i, k, r, s int) bool {
+			cmp := bytes.Compare(e.memKVsAndBuffers.kvs[i].Key, e.memKVsAndBuffers.kvs[k].Key)
+			if cmp < 0 { // strict comparator like < or >
+				if r != s {
+					e.memKVsAndBuffers.kvs[r], e.memKVsAndBuffers.kvs[s] = e.memKVsAndBuffers.kvs[s], e.memKVsAndBuffers.kvs[r]
+				}
+				return true
+			}
+			if cmp == 0 && i != k {
+				if dupKey.Load() == nil {
+					key := slices.Clone(e.memKVsAndBuffers.kvs[i].Key)
+					dupKey.Store(&key)
+					value := slices.Clone(e.memKVsAndBuffers.kvs[i].Value)
+					dupVal.Store(&value)
+				}
+			}
+			return false
+		})
+		sorty.MaxGor = oldSortyGor
+	}
 	sortDur := time.Since(sortStart)
 	sortSecond := sortDur.Seconds()
 	sortDurHist.Observe(sortSecond)

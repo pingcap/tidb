@@ -281,3 +281,41 @@ func histogramSampleSum(t *testing.T, histogram *prometheus.HistogramVec, labelV
 	require.NoError(t, metric.Write(pbMetric))
 	return pbMetric.GetHistogram().GetSampleSum()
 }
+
+func TestBufPipeCancelAndRecycle(t *testing.T) {
+	p := newBufPipe()
+	// Verify multi-chunk streaming and buffer recycling.
+	type readRes struct {
+		data []byte
+		err  error
+	}
+	done := make(chan readRes, 1)
+	go func() {
+		all, err := io.ReadAll(p)
+		done <- readRes{data: all, err: err}
+	}()
+	var expected []byte
+	for i := range 10 {
+		chunk := p.acquireBuf(32)
+		payload := []byte(strings.Repeat(string(rune('a'+i)), 16))
+		chunk = append(chunk, payload...)
+		expected = append(expected, payload...)
+		require.NoError(t, p.sendBuf(chunk))
+	}
+	require.NoError(t, p.CloseWrite())
+	res := <-done
+	require.NoError(t, res.err)
+	require.Equal(t, expected, res.data)
+
+	// Verify reader Close() unblocks a blocked Read() and subsequent sendBuf().
+	p2 := newBufPipe()
+	readErrCh := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 8)
+		_, err := p2.Read(buf)
+		readErrCh <- err
+	}()
+	require.NoError(t, p2.Close())
+	require.ErrorIs(t, <-readErrCh, io.ErrClosedPipe)
+	require.ErrorIs(t, p2.sendBuf([]byte("x")), io.ErrClosedPipe)
+}

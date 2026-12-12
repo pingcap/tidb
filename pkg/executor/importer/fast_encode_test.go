@@ -1,0 +1,261 @@
+// Copyright 2026 PingCAP, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package importer
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"math/rand"
+	"strconv"
+	"testing"
+
+	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/ddl"
+	"github.com/pingcap/tidb/pkg/lightning/backend/encode"
+	"github.com/pingcap/tidb/pkg/lightning/backend/kv"
+	"github.com/pingcap/tidb/pkg/lightning/config"
+	"github.com/pingcap/tidb/pkg/lightning/log"
+	"github.com/pingcap/tidb/pkg/lightning/mydump"
+	"github.com/pingcap/tidb/pkg/meta/metabuild"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/parser"
+	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
+	"github.com/pingcap/tidb/pkg/table/tables"
+	"github.com/pingcap/tidb/pkg/types"
+	"github.com/stretchr/testify/require"
+)
+
+func TestFastRowEncoderByteIdentical(t *testing.T) {
+	p := parser.New()
+	stmt, err := p.ParseOneStmt(
+		"CREATE TABLE t (id BIGINT PRIMARY KEY, k1 BIGINT NOT NULL, k2 BIGINT UNSIGNED NOT NULL, k3 INT NOT NULL, k4 VARCHAR(16) NOT NULL, v VARCHAR(16), u BIGINT, d DOUBLE, d2 DOUBLE(10,2), vb VARBINARY(16), KEY idx_k1 (k1), KEY idx_k2 (k2), KEY idx_k3 (k3, k1), KEY idx_k4 (k4), UNIQUE KEY uk_u (u), UNIQUE KEY uk_k4 (k4))",
+		"", "",
+	)
+	require.NoError(t, err)
+	tblInfo, err := ddl.BuildTableInfoFromAST(metabuild.NewContext(), stmt.(*ast.CreateTableStmt))
+	require.NoError(t, err)
+	tblInfo.ID = 100
+	tblInfo.State = model.StatePublic
+	for _, col := range tblInfo.Columns {
+		col.State = model.StatePublic
+	}
+	for _, idx := range tblInfo.Indices {
+		idx.State = model.StatePublic
+	}
+
+	tbl, err := tables.TableFromMeta(kv.NewPanickingAllocators(tblInfo.SepAutoInc()), tblInfo)
+	require.NoError(t, err)
+
+	var mappings []*FieldMapping
+	for _, col := range tbl.Cols() {
+		mappings = append(mappings, &FieldMapping{Column: col})
+	}
+	ctrl := &LoadDataController{
+		Plan: &Plan{
+			TableInfo: tblInfo,
+		},
+		ASTArgs:       &ASTArgs{},
+		Table:         tbl,
+		FieldMappings: mappings,
+		InsertColumns: tbl.Cols(),
+	}
+	mode, err := mysql.GetSQLMode(mysql.DefaultSQLMode)
+	require.NoError(t, err)
+	cfg := &encode.EncodingConfig{
+		SessionOptions: encode.SessionOptions{
+			SQLMode: mode,
+			SysVars: map[string]string{
+				"tidb_row_format_version": "2",
+			},
+		},
+		Table:  tbl,
+		Logger: log.L(),
+	}
+
+	fastEn, err := NewTableKVEncoder(cfg, ctrl)
+	require.NoError(t, err)
+	defer fastEn.Close()
+	require.NotNil(t, fastEn.fastEnc)
+	fastEn.SkipRowIDEncode = true
+
+	slowEn, err := NewTableKVEncoder(cfg, ctrl)
+	require.NoError(t, err)
+	defer slowEn.Close()
+	slowEn.fastEnc = nil
+	slowEn.SkipRowIDEncode = true
+
+	rows := [][]types.Datum{
+		types.MakeDatums("1", "123456789", "987654", "42", "key_100", "val_1", "100", "123.456", "12.34", "bin1"),
+		types.MakeDatums("2", "0", "18446744073709551615", "-2147483648", "", nil, nil, "-0.25", "99.99", ""),
+		types.MakeDatums("3", "-9223372036854775808", "100", "7", "trailing ", "utf8_中文", "-55", "0", "0.00", "abc "),
+	}
+	// Verify Go-only float syntax ("1_000") is rejected by fastCastStringDatum so it falls back to SQL cast.
+	_, ok := fastCastStringDatum(types.NewStringDatum("1_000"), &tblInfo.Columns[7].FieldType)
+	require.False(t, ok)
+	slowBatch := newEncodedKVGroupBatch(nil, len(rows))
+	fastBatch := newEncodedKVGroupBatch(nil, len(rows))
+	for idx, row := range rows {
+		fastKVs, err := fastEn.Encode(row, int64(idx+1))
+		require.NoError(t, err)
+		slowKVs, err := slowEn.Encode(row, int64(idx+1))
+		require.NoError(t, err)
+		require.Equal(t, len(slowKVs.Pairs), len(fastKVs.Pairs), "row %d pair count mismatch", idx)
+		for i := range slowKVs.Pairs {
+			require.Equal(t, slowKVs.Pairs[i].Key, fastKVs.Pairs[i].Key, "row %d pair %d key mismatch", idx, i)
+			require.Equal(t, slowKVs.Pairs[i].Val, fastKVs.Pairs[i].Val, "row %d pair %d val mismatch", idx, i)
+		}
+		_, err = slowBatch.add(slowKVs)
+		require.NoError(t, err)
+		_, err = fastEn.EncodeIntoBatch(row, int64(idx+1), fastBatch)
+		require.NoError(t, err)
+	}
+	fastBatch.finalizeFastIndices()
+	require.Equal(t, slowBatch.dataKVs, fastBatch.dataKVs)
+	require.Equal(t, slowBatch.indexKVs, fastBatch.indexKVs)
+	require.Equal(t, slowBatch.groupChecksum.MergedChecksum(), fastBatch.groupChecksum.MergedChecksum())
+	slowBatch.reset()
+	fastBatch.reset()
+}
+
+type bytesReadSeekCloser struct {
+	*bytes.Reader
+}
+
+func (bytesReadSeekCloser) Close() error { return nil }
+
+func BenchmarkImportPipeline(b *testing.B) {
+	runBench := func(b *testing.B, ddlSQL string, csvBytes []byte, fast bool) {
+		p := parser.New()
+		stmt, err := p.ParseOneStmt(ddlSQL, "", "")
+		require.NoError(b, err)
+		tblInfo, err := ddl.BuildTableInfoFromAST(metabuild.NewContext(), stmt.(*ast.CreateTableStmt))
+		require.NoError(b, err)
+		tblInfo.ID = 100
+		tblInfo.State = model.StatePublic
+		for _, col := range tblInfo.Columns {
+			col.State = model.StatePublic
+		}
+		for _, idx := range tblInfo.Indices {
+			idx.State = model.StatePublic
+		}
+		tbl, err := tables.TableFromMeta(kv.NewPanickingAllocators(tblInfo.SepAutoInc()), tblInfo)
+		require.NoError(b, err)
+		var mappings []*FieldMapping
+		for _, col := range tbl.Cols() {
+			mappings = append(mappings, &FieldMapping{Column: col})
+		}
+		ctrl := &LoadDataController{
+			Plan:          &Plan{TableInfo: tblInfo},
+			ASTArgs:       &ASTArgs{},
+			Table:         tbl,
+			FieldMappings: mappings,
+			InsertColumns: tbl.Cols(),
+		}
+		mode, err := mysql.GetSQLMode(mysql.DefaultSQLMode)
+		require.NoError(b, err)
+		cfg := &encode.EncodingConfig{
+			SessionOptions: encode.SessionOptions{
+				SQLMode: mode,
+				SysVars: map[string]string{"tidb_row_format_version": "2"},
+			},
+			Table:  tbl,
+			Logger: log.L(),
+		}
+		csvCfg := &config.CSVConfig{
+			FieldsTerminatedBy: ",",
+			FieldsEnclosedBy:   `"`,
+			LinesTerminatedBy:  "\n",
+			FieldNullDefinedBy: []string{`\N`},
+		}
+		b.ResetTimer()
+		for range b.N {
+			en, err := NewTableKVEncoder(cfg, ctrl)
+			require.NoError(b, err)
+			en.SkipRowIDEncode = true
+			if !fast {
+				en.fastEnc = nil
+			}
+			csvP, err := mydump.NewCSVParser(context.Background(), csvCfg, bytesReadSeekCloser{bytes.NewReader(csvBytes)}, 256*1024, nil, false, nil)
+			require.NoError(b, err)
+			var rowID int64
+			batch := newEncodedKVGroupBatch(nil, 512)
+			var batchBytes int64
+			var batchRows int
+			for {
+				err := csvP.ReadRow()
+				if errors.Cause(err) == io.EOF {
+					break
+				}
+				require.NoError(b, err)
+				rowID++
+				r := csvP.LastRow()
+				sz, err := en.EncodeIntoBatch(r.Row, rowID, batch)
+				require.NoError(b, err)
+				csvP.RecycleRow(r)
+				batchBytes += sz
+				batchRows++
+				if uint64(batchBytes) >= DefaultMinDeliverBytes || batchRows >= DefaultMinDeliverRowCnt {
+					batch.finalizeFastIndices()
+					batch.reset()
+					batch = newEncodedKVGroupBatch(nil, min(DefaultMinDeliverRowCnt, max(64, batchRows+32)))
+					batchBytes = 0
+					batchRows = 0
+				}
+			}
+			batch.finalizeFastIndices()
+			batch.reset()
+			_ = en.Close()
+		}
+	}
+
+	// Build 100k narrow 4-index CSV (~5 MiB)
+	var narrowBuf bytes.Buffer
+	rng := rand.New(rand.NewSource(1001))
+	for id := int64(1); id <= 100_000; id++ {
+		fmt.Fprintf(&narrowBuf, "%d,%d,%d,%d,key_%d,val_%d\n",
+			id, rng.Int63n(100_000_000), rng.Int63n(100_000_000), rng.Intn(1_000_000), rng.Intn(500_000), id%100000)
+	}
+	narrowDDL := "CREATE TABLE t (id BIGINT PRIMARY KEY, k1 BIGINT NOT NULL, k2 BIGINT NOT NULL, k3 INT NOT NULL, k4 VARCHAR(16) NOT NULL, v VARCHAR(16) NOT NULL, KEY idx_k1 (k1), KEY idx_k2 (k2), KEY idx_k3 (k3, k1), KEY idx_k4 (k4))"
+
+	// Build 50k wide 1-index CSV (~20 MiB)
+	var wideBuf bytes.Buffer
+	pad50 := "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMN"
+	for id := int64(1); id <= 50_000; id++ {
+		c1 := rng.Int63n(100_000_000)
+		c2 := rng.Intn(1_000_000)
+		wideBuf.WriteString(strconv.FormatInt(id, 10))
+		wideBuf.WriteByte(',')
+		wideBuf.WriteString(strconv.FormatInt(c1, 10))
+		wideBuf.WriteByte(',')
+		wideBuf.WriteString(strconv.Itoa(c2))
+		wideBuf.WriteString(",12345.6789,tag_")
+		wideBuf.WriteString(strconv.Itoa(c2 % 100000))
+		for j := range 6 {
+			wideBuf.WriteByte(',')
+			wideBuf.WriteString(pad50)
+			wideBuf.WriteString(strconv.FormatInt((id+int64(j))%100000000, 10))
+		}
+		wideBuf.WriteByte('\n')
+	}
+	wideDDL := "CREATE TABLE tw (id BIGINT PRIMARY KEY, c1 BIGINT NOT NULL, c2 INT NOT NULL, c3 DOUBLE NOT NULL, c4 VARCHAR(32) NOT NULL, c5 VARCHAR(64) NOT NULL, c6 VARCHAR(64) NOT NULL, c7 VARCHAR(64) NOT NULL, c8 VARCHAR(64) NOT NULL, c9 VARCHAR(64) NOT NULL, c10 VARCHAR(64) NOT NULL, KEY idx_c1 (c1))"
+
+	b.Run("W1_Narrow4Idx_Slow", func(b *testing.B) { runBench(b, narrowDDL, narrowBuf.Bytes(), false) })
+	b.Run("W1_Narrow4Idx_Fast", func(b *testing.B) { runBench(b, narrowDDL, narrowBuf.Bytes(), true) })
+	b.Run("W3_Wide1Idx_Slow", func(b *testing.B) { runBench(b, wideDDL, wideBuf.Bytes(), false) })
+	b.Run("W3_Wide1Idx_Fast", func(b *testing.B) { runBench(b, wideDDL, wideBuf.Bytes(), true) })
+}

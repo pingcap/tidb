@@ -43,6 +43,8 @@ type TableKVEncoder struct {
 	insertColumnRowCache []types.Datum
 	rowCache             []types.Datum
 	hasValueCache        []bool
+	fastEnc              *fastRowEncoder
+	maxRowID             int64
 }
 
 type simpleColAssignExprCreator interface {
@@ -82,12 +84,14 @@ func newTableKVEncoderInner(
 		return nil, err
 	}
 
-	return &TableKVEncoder{
+	en := &TableKVEncoder{
 		BaseKVEncoder:     baseKVEncoder,
 		columnAssignments: colAssignExprs,
 		fieldMappings:     fieldMappings,
 		insertColumns:     insertColumns,
-	}, nil
+	}
+	en.fastEnc = tryNewFastRowEncoder(en)
+	return en, nil
 }
 
 // Encode table row into KVs.
@@ -97,12 +101,37 @@ func (en *TableKVEncoder) Encode(row []types.Datum, rowID int64) (*kv.Pairs, err
 	// when generating error such as mysql.ErrDataOutOfRange, the data will be part of the error, causing the buf
 	// unable to release. So we truncate the warnings here.
 	defer en.TruncateWarns()
+	if en.fastEnc != nil && en.SkipRowIDEncode {
+		kvs, err := en.fastEnc.encodeFast(row, rowID)
+		if err != nil || kvs != nil {
+			return kvs, err
+		}
+	}
 	record, err := en.parserData2TableData(row, rowID)
 	if err != nil {
 		return nil, err
 	}
 
 	return en.Record2KV(record, row, rowID)
+}
+
+// EncodeIntoBatch encodes a table row directly into batch, avoiding per-row *kv.Pairs
+// allocations and key-type/index-ID re-decoding when the fast encoder applies.
+func (en *TableKVEncoder) EncodeIntoBatch(row []types.Datum, rowID int64, batch *encodedKVGroupBatch) (int64, error) {
+	if en.fastEnc != nil && en.SkipRowIDEncode {
+		kvBytes, ok, err := en.fastEnc.encodeIntoBatch(row, rowID, batch)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			return kvBytes, nil
+		}
+	}
+	kvs, err := en.Encode(row, rowID)
+	if err != nil {
+		return 0, err
+	}
+	return batch.add(kvs)
 }
 
 // todo merge with code in load_data.go
@@ -245,6 +274,13 @@ func (en *TableKVEncoder) fillRow(row []types.Datum, hasValue []bool, rowID int6
 
 // Close the TableKVEncoder.
 func (en *TableKVEncoder) Close() error {
+	if en.maxRowID > 0 && common.TableHasAutoRowID(en.TableMeta()) {
+		alloc := en.TableAllocators().Get(autoid.RowIDAllocType)
+		if err := alloc.Rebase(context.Background(), en.maxRowID, false); err != nil {
+			en.SessionCtx.Close()
+			return errors.Trace(err)
+		}
+	}
 	en.SessionCtx.Close()
 	return nil
 }

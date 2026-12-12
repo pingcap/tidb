@@ -573,8 +573,13 @@ type Ingestor struct {
 	ingestLimiter atomic.Pointer[ingestLimiter]
 	logger        log.Logger
 
-	bufferPool     *membuf.Pool
-	nextgenHTTPCli *http.Client
+	bufferPool       *membuf.Pool
+	nextgenHTTPCliMu sync.Mutex
+	nextgenHTTPCli   *http.Client
+	splitConfMu      sync.Mutex
+	splitConfLoaded  bool
+	cachedSplitSize  int64
+	cachedSplitKeys  int64
 }
 
 // Backend manages local engines and ingests their sorted data to TiKV.
@@ -1475,6 +1480,15 @@ func (local *Ingestor) IngestExternalEngine(
 	e *globalsort.Engine,
 	regionSplitSize, regionSplitKeys int64,
 ) error {
+	return local.IngestEngine(ctx, e, regionSplitSize, regionSplitKeys)
+}
+
+// IngestEngine ingests any engineapi.Engine (external or in-memory) to TiKV.
+func (local *Ingestor) IngestEngine(
+	ctx context.Context,
+	e engineapi.Engine,
+	regionSplitSize, regionSplitKeys int64,
+) error {
 	regionSplitSize, regionSplitKeys = local.adjustRegionSplitSizeKeys(ctx, regionSplitSize, regionSplitKeys)
 	return local.ingestEngine(ctx, e, regionSplitSize, regionSplitKeys)
 }
@@ -1485,16 +1499,29 @@ func (local *Ingestor) adjustRegionSplitSizeKeys(
 	ctx context.Context,
 	regionSplitSize, regionSplitKeys int64,
 ) (adjustedSize, adjustedKeys int64) {
-	kvRegionSplitSize, kvRegionSplitKeys, err := GetRegionSplitSizeKeys(ctx, local.pdCli, local.tls)
-	if err == nil {
-		if kvRegionSplitSize > regionSplitSize {
-			regionSplitSize = kvRegionSplitSize
+	local.splitConfMu.Lock()
+	loaded := local.splitConfLoaded
+	kvRegionSplitSize, kvRegionSplitKeys := local.cachedSplitSize, local.cachedSplitKeys
+	local.splitConfMu.Unlock()
+
+	if !loaded {
+		var err error
+		kvRegionSplitSize, kvRegionSplitKeys, err = GetRegionSplitSizeKeys(ctx, local.pdCli, local.tls)
+		if err != nil {
+			tidblogutil.Logger(ctx).Warn("fail to get region split keys and size", zap.Error(err))
+			return regionSplitSize, regionSplitKeys
 		}
-		if kvRegionSplitKeys > regionSplitKeys {
-			regionSplitKeys = kvRegionSplitKeys
-		}
-	} else {
-		tidblogutil.Logger(ctx).Warn("fail to get region split keys and size", zap.Error(err))
+		local.splitConfMu.Lock()
+		local.cachedSplitSize = kvRegionSplitSize
+		local.cachedSplitKeys = kvRegionSplitKeys
+		local.splitConfLoaded = true
+		local.splitConfMu.Unlock()
+	}
+	if kvRegionSplitSize > regionSplitSize {
+		regionSplitSize = kvRegionSplitSize
+	}
+	if kvRegionSplitKeys > regionSplitKeys {
+		regionSplitKeys = kvRegionSplitKeys
 	}
 	return regionSplitSize, regionSplitKeys
 }
@@ -1816,12 +1843,15 @@ func (local *Ingestor) newRegionJobWorker(
 	}
 	if kerneltype.IsNextGen() {
 		tlsConfig := local.tls.TLSConfig()
+		local.nextgenHTTPCliMu.Lock()
 		if local.nextgenHTTPCli == nil {
 			local.nextgenHTTPCli = util.ClientWithTLS(tlsConfig)
 		}
+		httpCli := local.nextgenHTTPCli
+		local.nextgenHTTPCliMu.Unlock()
 		isHTTPS := tlsConfig != nil
 		cloudW := &objStoreRegionJobWorker{
-			ingestCli:      ingestcli.NewClient(local.TiKVWorkerURL, clusterID, isHTTPS, local.nextgenHTTPCli, local.splitCli),
+			ingestCli:      ingestcli.NewClient(local.TiKVWorkerURL, clusterID, isHTTPS, httpCli, local.splitCli),
 			writeBatchSize: local.KVWriteBatchSize,
 			bufPool:        local.bufferPool,
 			collector:      local.collector,
