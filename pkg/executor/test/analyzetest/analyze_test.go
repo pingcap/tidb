@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,10 +39,14 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/session/sessionapi"
+	"github.com/pingcap/tidb/pkg/session/syssession"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics"
+	statsanalyze "github.com/pingcap/tidb/pkg/statistics/handle/analyze"
 	statstestutil "github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
+	statsstorage "github.com/pingcap/tidb/pkg/statistics/handle/storage"
+	statsutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/analyzehelper"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
@@ -58,6 +63,23 @@ func (sm *killQuerySessionManager) Kill(connID uint64, query bool, maxExecutionT
 	if sess := sm.Conn[connID]; sess != nil {
 		sess.GetSessionVars().SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
 	}
+}
+
+// sessionCounter counts the sessions that the stats components take from a pool.
+type sessionCounter struct {
+	syssession.Pool
+	count atomic.Int64
+	// err fails the next sessions when it is set.
+	err error
+}
+
+// WithSession implements syssession.Pool.
+func (p *sessionCounter) WithSession(fn func(*syssession.Session) error) error {
+	if p.err != nil {
+		return p.err
+	}
+	p.count.Add(1)
+	return p.Pool.WithSession(fn)
 }
 
 func TestAnalyzePartition(t *testing.T) {
@@ -1425,6 +1447,17 @@ PARTITION BY RANGE ( a ) (
 	require.Equal(t, statistics.Version1, h.GetPhysicalTableStats(tableInfo.ID, tableInfo).StatsVer)
 	require.Equal(t, statistics.Version1, h.GetPhysicalTableStats(pi.Definitions[0].ID, tableInfo).StatsVer)
 	require.Equal(t, statistics.Version1, h.GetPhysicalTableStats(pi.Definitions[1].ID, tableInfo).StatsVer)
+	// A handle without a stats cache, as on a DXF service node, finds the versions in the storage.
+	sessions := &sessionCounter{Pool: h.Pool().SPool()}
+	storageHandle := statsanalyze.NewHandleWithoutCache(statsutil.NewSessionPool(sessions), h.Pool(), h)
+	matches, err := storageHandle.AnalyzeVersionMatches(legacyTableIDs, statistics.Version2)
+	require.NoError(t, err)
+	require.False(t, matches)
+	// A failed read is an error: taken as a match, it would skip the rewrite.
+	sessions.err = errors.New("injected read failure")
+	_, err = storageHandle.AnalyzeVersionMatches(legacyTableIDs, statistics.Version2)
+	require.ErrorContains(t, err, "injected read failure")
+	sessions.err = nil
 
 	tk.MustExec("analyze table t partition p0")
 	tk.MustQuery("show warnings").CheckContain(
@@ -1438,6 +1471,26 @@ PARTITION BY RANGE ( a ) (
 		fmt.Sprintf("%d 2", legacyTableIDs[1]),
 		fmt.Sprintf("%d 2", legacyTableIDs[2]),
 	))
+	// It reads the versions of all the partitions with one session.
+	matches, err = storageHandle.AnalyzeVersionMatches(legacyTableIDs, statistics.Version2)
+	require.NoError(t, err)
+	require.True(t, matches)
+	require.EqualValues(t, 2, sessions.count.Load())
+	// Within a table, the version of the last histogram counts, as when the stats are loaded.
+	tk.MustExec("update mysql.stats_histograms set stats_ver = 1 where table_id = ? and is_index = 0", legacyTableIDs[1])
+	h.ClearForTest()
+	require.NoError(t, h.Cache().Update(context.Background(), dom.InfoSchema(), legacyTableIDs...))
+	cached, err := h.AnalyzeHandle().AnalyzeVersionMatches(legacyTableIDs, statistics.Version2)
+	require.NoError(t, err)
+	require.True(t, cached)
+	matches, err = storageHandle.AnalyzeVersionMatches(legacyTableIDs, statistics.Version2)
+	require.NoError(t, err)
+	require.Equal(t, cached, matches)
+	// The query does not need window functions, which a keyspace can turn off.
+	tk.MustExec("set @@session.tidb_enable_window_function = 0")
+	versions, err := statsstorage.AnalyzedStatsVersions(tk.Session(), legacyTableIDs)
+	require.NoError(t, err)
+	require.Equal(t, map[int64]int64{legacyTableIDs[0]: 2, legacyTableIDs[1]: 2, legacyTableIDs[2]: 2}, versions)
 }
 
 func TestAnalyzePartitionStaticModeMismatchKeepsColumnScope(t *testing.T) {

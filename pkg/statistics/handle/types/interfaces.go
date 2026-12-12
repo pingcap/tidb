@@ -228,7 +228,7 @@ type PhysicalIDsOfTable []int64
 type AnalyzeVersionChecker interface {
 	// AnalyzeVersionMatches reports whether the stats of each ID in physicalIDs are missing, pseudo,
 	// unanalyzed, or of requestedVersion.
-	AnalyzeVersionMatches(physicalIDs PhysicalIDsOfTable, requestedVersion int) bool
+	AnalyzeVersionMatches(physicalIDs PhysicalIDsOfTable, requestedVersion int) (bool, error)
 }
 
 // NonPseudoPhysicalTableStatsGetter gives the cached statistics of a table or partition.

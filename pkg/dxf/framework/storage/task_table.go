@@ -62,6 +62,9 @@ const (
 var (
 	maxSubtaskBatchSize = 16 * units.MiB
 
+	// likePrefixEscaper escapes the wildcards and the escape character of LIKE.
+	likePrefixEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
 	// ErrUnstableSubtasks is the error when we detected that the subtasks are
 	// unstable, i.e. count, order and content of the subtasks are changed on
 	// different call.
@@ -618,6 +621,27 @@ func (mgr *TaskManager) GetTaskBaseByKeyWithHistory(ctx context.Context, key str
 	}
 
 	return row2TaskBasic(rs[0]), nil
+}
+
+// GetActiveTasksByKeyPrefix gets the pending and running tasks whose keys start with keyPrefix, in the order of creation.
+func (mgr *TaskManager) GetActiveTasksByKeyPrefix(ctx context.Context, keyPrefix string) ([]*proto.Task, error) {
+	if err := injectfailpoint.DXFRandomErrorWithOnePercent(); err != nil {
+		return nil, err
+	}
+	// Without the hint, the optimizer uses the state index and reads all active tasks.
+	rs, err := mgr.ExecuteSQLWithNewSession(ctx, `
+		select `+TaskColumns+` from mysql.tidb_global_task t use index(task_key)
+		where task_key like %? and state in (%?, %?) order by create_time, id`,
+		likePrefixEscaper.Replace(keyPrefix)+"%", proto.TaskStatePending, proto.TaskStateRunning)
+	if err != nil {
+		return nil, err
+	}
+
+	tasks := make([]*proto.Task, 0, len(rs))
+	for _, r := range rs {
+		tasks = append(tasks, Row2Task(r))
+	}
+	return tasks, nil
 }
 
 // GetSubtasksByExecIDAndStepAndStates gets all subtasks by given states on one node.
