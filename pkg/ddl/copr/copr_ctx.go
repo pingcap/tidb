@@ -24,6 +24,8 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/collate"
+	"github.com/pingcap/tipb/go-tipb"
 )
 
 // CopContext contains the information that is needed when building a coprocessor request.
@@ -46,6 +48,15 @@ type CopContextBase struct {
 	ExprCtx        exprctx.BuildContext
 	PushDownFlags  uint64
 	RequestSource  string
+
+	// ScanColumnInfos are the columns read by TiKV TableScan (and visible to
+	// pushed-down Selection). Equal to ColumnInfos when ProjectionPBExprs is nil.
+	ScanColumnInfos []*model.ColumnInfo
+	scanExpColInfos []*expression.Column
+	// ProjectionPBExprs are pre-encoded TiKV Projection expressions evaluated over
+	// ScanColumnInfos. When non-nil, ColumnInfos, FieldTypes, ExprColumnInfos,
+	// and all output offsets describe the Projection output schema.
+	ProjectionPBExprs []*tipb.Expr
 
 	ColumnInfos []*model.ColumnInfo
 	FieldTypes  []*types.FieldType
@@ -139,19 +150,25 @@ func NewCopContextBase(
 	hdColOffsets := resolveIndicesForHandle(expColInfos, handleIDs)
 	vColOffsets, vColFts := collectVirtualColumnOffsetsAndTypes(exprCtx.GetEvalCtx(), expColInfos)
 
-	return &CopContextBase{
+	base := &CopContextBase{
 		TableInfo:                   tblInfo,
 		PrimaryKeyInfo:              primaryIdx,
 		ExprCtx:                     exprCtx,
 		PushDownFlags:               pushDownFlags,
 		RequestSource:               requestSource,
+		ScanColumnInfos:             colInfos,
+		scanExpColInfos:             expColInfos,
 		ColumnInfos:                 colInfos,
 		FieldTypes:                  fieldTps,
 		ExprColumnInfos:             expColInfos,
 		HandleOutputOffsets:         hdColOffsets,
 		VirtualColumnsOutputOffsets: vColOffsets,
 		VirtualColumnsFieldTypes:    vColFts,
-	}, nil
+	}
+	if len(base.VirtualColumnsOutputOffsets) > 0 && exprCtx.NewCollationEnabled() == collate.NewCollationEnabled() {
+		base.initProjectionPlan(idxCols)
+	}
+	return base, nil
 }
 
 // NewCopContext creates a CopContext. The new-collation mode is carried by `exprCtx`.
@@ -223,7 +240,7 @@ func (c *CopContextSingleIndex) GetCondition() (expression.Expression, error) {
 		return nil, nil
 	}
 
-	schema, names := c.GetBase().GetSchemaAndNames()
+	schema, names := c.GetBase().scanSchemaAndNames()
 
 	expr, err := expression.ParseSimpleExpr(c.GetBase().ExprCtx,
 		c.idxInfo.ConditionExprString,
@@ -313,7 +330,7 @@ func (c *CopContextMultiIndex) GetCondition() (expression.Expression, error) {
 			return nil, nil
 		}
 
-		schema, names := c.GetBase().GetSchemaAndNames()
+		schema, names := c.GetBase().scanSchemaAndNames()
 		expr, err := expression.ParseSimpleExpr(c.GetBase().ExprCtx,
 			idxInfo.ConditionExprString,
 			expression.WithInputSchemaAndNames(schema, names, c.GetBase().TableInfo))
@@ -408,28 +425,36 @@ func collectVirtualColumnOffsetsAndTypes(ctx expression.EvalContext, cols []*exp
 
 // GetSchemaAndNames returns the schema and nameslice returned from the internal cop request.
 func (c *CopContextBase) GetSchemaAndNames() (*expression.Schema, types.NameSlice) {
-	exprColumns := make([]*expression.Column, 0, len(c.ExprColumnInfos))
-	names := types.NameSlice{}
-	for i, col := range c.ExprColumnInfos {
+	return buildSchemaAndNames(c.TableInfo, c.ExprColumnInfos)
+}
+
+func (c *CopContextBase) scanSchemaAndNames() (*expression.Schema, types.NameSlice) {
+	return buildSchemaAndNames(c.TableInfo, c.scanExpColInfos)
+}
+
+func buildSchemaAndNames(tblInfo *model.TableInfo, cols []*expression.Column) (*expression.Schema, types.NameSlice) {
+	exprColumns := make([]*expression.Column, 0, len(cols))
+	names := make(types.NameSlice, 0, len(cols))
+	for i, col := range cols {
 		newCol := col.Clone().(*expression.Column)
 		newCol.Index = i
 		exprColumns = append(exprColumns, newCol)
 
-		// Specially handle the extra handle column.
-		// We cannot get the name of extra handle column from tableInfo.
+		// Specially handle the extra handle column and synthetic projection columns.
 		var colName ast.CIStr
-		if col.ID == model.ExtraHandleID {
+		switch col.ID {
+		case model.ExtraHandleID:
 			colName = model.ExtraHandleName
-		} else {
-			colName = c.TableInfo.Columns[col.Index].Name
+		case 0:
+			// Synthetic projected sub-expression; not addressable by table column name.
+		default:
+			colName = tblInfo.Columns[col.Index].Name
 		}
 
 		names = append(names, &types.FieldName{
-			TblName: c.TableInfo.Name,
+			TblName: tblInfo.Name,
 			ColName: colName,
 		})
 	}
-	schema := expression.NewSchema(exprColumns...)
-
-	return schema, names
+	return expression.NewSchema(exprColumns...), names
 }
