@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/statistics/handle/storage"
 	"github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/testkit"
+	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/stretchr/testify/require"
 )
 
@@ -176,6 +177,22 @@ func TestLoadStats(t *testing.T) {
 	topN := idx.TopN
 	require.Greater(t, float64(topN.TotalCount())+hg.TotalRowCount(), float64(0))
 	require.True(t, idx.IsFullLoad())
+
+	// The versions of the partitions of a large table are read without a scan of the stats of other
+	// tables: every table in the query is limited to the requested IDs.
+	tableIDs := make([]int64, 0, 2000)
+	for id := range int64(2000) {
+		tableIDs = append(tableIDs, tableInfo.ID+id)
+	}
+	sql, args := storage.AnalyzedStatsVersionsSQL(tableIDs)
+	query, err := sqlescape.EscapeSQL(sql, args...)
+	require.NoError(t, err)
+	for _, row := range testKit.MustQuery("explain format = 'brief' " + query).Rows() {
+		require.NotContains(t, row[0], "TableFullScan", "%v", row)
+	}
+	versions, err := storage.AnalyzedStatsVersions(testKit.Session(), tableIDs)
+	require.NoError(t, err)
+	require.Equal(t, map[int64]int64{tableInfo.ID: statistics.Version2}, versions)
 }
 
 func TestReadColumnDistributionStatsUsesOneSnapshot(t *testing.T) {

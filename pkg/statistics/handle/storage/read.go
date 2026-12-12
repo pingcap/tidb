@@ -618,6 +618,24 @@ func columnStatsFromStorage(sctx sessionctx.Context, row chunk.Row, table *stati
 	return nil
 }
 
+// AnalyzedStatsVersions reads the stats version of each table in tableIDs that has analyzed stats:
+// the last non-zero stats_ver of its histograms, in the order that TableStatsFromStorage reads them.
+func AnalyzedStatsVersions(sctx sessionctx.Context, tableIDs []int64) (map[int64]int64, error) {
+	versions := make(map[int64]int64, len(tableIDs))
+	if len(tableIDs) == 0 {
+		return versions, nil
+	}
+	sql, args := analyzedStatsVersionsSQL(tableIDs)
+	rows, _, err := util.ExecRows(sctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		versions[row.GetInt64(0)] = row.GetInt64(1)
+	}
+	return versions, nil
+}
+
 // TableStatsFromStorage loads table stats info from storage.
 func TableStatsFromStorage(sctx sessionctx.Context, snapshot uint64, tableInfo *model.TableInfo, tableID int64, loadAll bool, lease time.Duration, table *statistics.Table) (_ *statistics.Table, err error) {
 	tracker := memory.NewTracker(memory.LabelForAnalyzeMemory, -1)
@@ -1068,4 +1086,23 @@ func convertBoundFromBlob(ctx types.Context, blob types.Datum, tp *types.FieldTy
 		return ret, errors.Trace(err)
 	}
 	return blob.ConvertTo(ctx, tp)
+}
+
+// analyzedStatsVersionsSQL returns the query of AnalyzedStatsVersions and its arguments.
+func analyzedStatsVersionsSQL(tableIDs []int64) (string, []any) {
+	tableIDStrs := make([]string, 0, len(tableIDs))
+	for _, id := range tableIDs {
+		tableIDStrs = append(tableIDStrs, strconv.FormatInt(id, 10))
+	}
+	// One row per table: the version of its last histogram. The order key puts is_index before hist_id,
+	// as hist_id is far below 2^40. No window function: a keyspace can turn them off. Each table has
+	// its own filter on the IDs: without it, the plan can scan the stats of all the tables.
+	const isIndexWeight = int64(1) << 40
+	const sql = "select h.table_id, h.stats_ver from mysql.stats_histograms h " +
+		"join (select table_id, max(is_index * %? + hist_id) as last_key from mysql.stats_histograms " +
+		"where table_id in (%?) and stats_ver != 0 group by table_id) l " +
+		"on h.table_id = l.table_id and h.is_index * %? + h.hist_id = l.last_key " +
+		"join mysql.stats_meta m on m.table_id = h.table_id " +
+		"where h.table_id in (%?) and m.table_id in (%?)"
+	return sql, []any{isIndexWeight, tableIDStrs, isIndexWeight, tableIDStrs, tableIDStrs}
 }
