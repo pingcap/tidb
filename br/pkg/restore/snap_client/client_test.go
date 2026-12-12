@@ -910,5 +910,9 @@ func TestSnapClientCloseClosesImporterWithoutRestorer(t *testing.T) {
 	srv.Stop()
 	<-serveDone
 
-	require.NoError(t, goleak.Find(baseline))
+	// The shared mock cluster can start this worker after the baseline snapshot.
+	// TestMain checks for leaks after shutting down that cluster.
+	require.NoError(t, goleak.Find(baseline,
+		goleak.IgnoreTopFunction("github.com/pingcap/tidb/pkg/domain.(*planReplayerTaskDumpWorker).run"),
+	))
 }
