@@ -65,7 +65,7 @@ func wrapInBeginRollback(se *sess.Session, f func(startTS uint64) error) error {
 }
 
 func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *distsqlctx.DistSQLContext, startTS uint64, start, end kv.Key, selectExpr expression.Expression) (distsql.SelectResult, bool, error) {
-	dagPB, conditionPushed, err := buildDAGPB(ctx, c.ExprCtx, distSQLCtx, c.PushDownFlags, c.TableInfo, c.ColumnInfos, selectExpr)
+	dagPB, conditionPushed, err := buildDAGPB(ctx, c, distSQLCtx, selectExpr)
 	if err != nil {
 		return nil, false, err
 	}
@@ -78,7 +78,7 @@ func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *dis
 		SetKeepOrder(true).
 		SetFromSessionVars(distSQLCtx).
 		SetConcurrency(1)
-	if selectExpr != nil {
+	if selectExpr != nil || len(c.ProjectionPBExprs) > 0 {
 		// DDL will not push down to TiFlash currently, so we can just specify `kv.TiKV` here to make it clearer.
 		builder.SetStoreType(kv.TiKV)
 	}
@@ -106,7 +106,7 @@ func buildTableScan(ctx context.Context, c *copr.CopContextBase, distSQLCtx *dis
 	// Executor2: tableScanCopID + 2
 	// ...
 	// ExecutorN: tableScanCopID + N
-	copPlanIDs := make([]int, 0, 2)
+	copPlanIDs := make([]int, 0, len(dagPB.Executors))
 	copPlanIDs = append(copPlanIDs, tableScanCopID)
 	rootPlanID := tableScanCopID
 	for i := range dagPB.Executors {
@@ -173,17 +173,19 @@ func getRestoreData(useNewCollate bool, tblInfo *model.TableInfo, targetIdx, pkI
 	return dtToRestored
 }
 
-func buildDAGPB(ctx context.Context, exprCtx exprctx.BuildContext, distSQLCtx *distsqlctx.DistSQLContext, pushDownFlags uint64, tblInfo *model.TableInfo, colInfos []*model.ColumnInfo, selectExpr expression.Expression) (*tipb.DAGRequest, bool, error) {
+func buildDAGPB(ctx context.Context, c *copr.CopContextBase, distSQLCtx *distsqlctx.DistSQLContext, selectExpr expression.Expression) (*tipb.DAGRequest, bool, error) {
 	conditionPushed := false
+	exprCtx := c.ExprCtx
+	tblInfo := c.TableInfo
 	useNewCollate := exprCtx.NewCollationEnabled()
 
 	dagReq := &tipb.DAGRequest{}
 	dagReq.TimeZoneName, dagReq.TimeZoneOffset = timeutil.Zone(exprCtx.GetEvalCtx().Location())
-	dagReq.Flags = pushDownFlags
-	for i := range colInfos {
+	dagReq.Flags = c.PushDownFlags
+	for i := range c.FieldTypes {
 		dagReq.OutputOffsets = append(dagReq.OutputOffsets, uint32(i))
 	}
-	tblScanPB, err := constructTableScanPB(exprCtx, tblInfo, colInfos)
+	tblScanPB, err := constructTableScanPB(exprCtx, tblInfo, c.ScanColumnInfos)
 	if err != nil {
 		return nil, false, err
 	}
@@ -219,6 +221,16 @@ func buildDAGPB(ctx context.Context, exprCtx exprctx.BuildContext, distSQLCtx *d
 			}
 		}
 		dagReq.Executors = append(dagReq.Executors, tblScanPB)
+	}
+
+	if len(c.ProjectionPBExprs) > 0 {
+		dagReq.Executors = append(dagReq.Executors, &tipb.Executor{
+			Tp: tipb.ExecType_TypeProjection,
+			Projection: &tipb.Projection{
+				Exprs: c.ProjectionPBExprs,
+				Child: dagReq.Executors[len(dagReq.Executors)-1],
+			},
+		})
 	}
 
 	distsql.SetEncodeType(distSQLCtx, dagReq)

@@ -43,6 +43,7 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
+	maskingmeta "github.com/pingcap/tidb/pkg/meta/masking"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -207,6 +208,8 @@ func (e *ShowExec) fetchAll(ctx context.Context) error {
 		return e.fetchShowCreatePlacementPolicy()
 	case ast.ShowCreateResourceGroup:
 		return e.fetchShowCreateResourceGroup()
+	case ast.ShowMaskingPolicies:
+		return e.fetchShowMaskingPolicies(ctx)
 	case ast.ShowDatabases:
 		return e.fetchShowDatabases()
 	case ast.ShowEngines:
@@ -841,6 +844,49 @@ func (e *ShowExec) fetchShowColumns(ctx context.Context) error {
 	return nil
 }
 
+func (e *ShowExec) fetchShowMaskingPolicies(ctx context.Context) error {
+	tb, err := e.getTable()
+	if err != nil {
+		return errors.Trace(err)
+	}
+
+	checker := privilege.GetPrivilegeManager(e.Ctx())
+	activeRoles := e.Ctx().GetSessionVars().ActiveRoles
+	if checker != nil && e.Ctx().GetSessionVars().User != nil && !checker.RequestVerification(activeRoles, e.DBName.O, tb.Meta().Name.O, "", mysql.InsertPriv|mysql.SelectPriv|mysql.UpdatePriv|mysql.ReferencesPriv) {
+		return e.tableAccessDenied("SELECT", tb.Meta().Name.O)
+	}
+
+	policies, err := e.is.AllMaskingPolicies(ctx)
+	if err != nil {
+		return err
+	}
+	rows := make([]*model.MaskingPolicyInfo, 0, len(policies))
+	for _, policy := range policies {
+		if policy.TableID == tb.Meta().ID {
+			rows = append(rows, policy)
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].ColumnName.L == rows[j].ColumnName.L {
+			return rows[i].Name.L < rows[j].Name.L
+		}
+		return rows[i].ColumnName.L < rows[j].ColumnName.L
+	})
+
+	for _, policy := range rows {
+		restrictOn := maskingmeta.RestrictOpsToString(policy.RestrictOps)
+		e.appendRow([]any{
+			policy.Name.O,
+			policy.ColumnName.O,
+			policy.Expression,
+			policy.Status.String(),
+			string(policy.MaskingType),
+			restrictOn,
+		})
+	}
+	return nil
+}
+
 func (e *ShowExec) fetchShowIndex() error {
 	do := domain.GetDomain(e.Ctx())
 	h := do.StatsHandle()
@@ -1100,6 +1146,51 @@ func getDefaultCollate(charsetName string) string {
 	return ch.DefaultCollation
 }
 
+func formatFullTextIndexField(field ast.FullTextIndexFieldInfo, sqlMode mysql.SQLMode) string {
+	parserName := field.IndexFieldOption.AnalyzerType.SQLName()
+	switch field.IndexFieldOption.AnalyzerType {
+	case ast.FullTextParserTypeNgramV1:
+		minGram := ast.DefaultFullTextNgramMinGram
+		maxGram := ast.DefaultFullTextNgramMaxGram
+		granularity := ast.DefaultFullTextNgramGranularity
+		lowerCase := ast.DefaultFullTextNgramLowerCase
+		if field.IndexFieldOption.Ngram != nil {
+			minGram = field.IndexFieldOption.Ngram.MinGram
+			maxGram = field.IndexFieldOption.Ngram.MaxGram
+			granularity = field.IndexFieldOption.Ngram.Granularity
+			lowerCase = field.IndexFieldOption.Ngram.LowerCase
+		}
+		result := fmt.Sprintf(
+			"%s(MIN_GRAM = %d, MAX_GRAM = %d, GRANULARITY = '%s'",
+			parserName,
+			minGram,
+			maxGram,
+			strings.ToLower(string(granularity)),
+		)
+		if !lowerCase {
+			result += ", LOWER_CASE = FALSE"
+		}
+		return result + ")"
+	case ast.FullTextParserTypePathHierarchyV1:
+		delimiter := ast.DefaultFullTextPathHierarchyDelimiter
+		if field.IndexFieldOption.PathHierarchy != nil {
+			delimiter = field.IndexFieldOption.PathHierarchy.Delimiter
+		}
+		return fmt.Sprintf("%s(DELIMITER = '%s')", parserName, formatFullTextDelimiter(delimiter, sqlMode))
+	default:
+		return parserName
+	}
+}
+
+// formatFullTextDelimiter escapes a PATH_HIERARCHY delimiter according to the
+// session SQL mode so that the SHOW CREATE output can be replayed.
+func formatFullTextDelimiter(delimiter string, sqlMode mysql.SQLMode) string {
+	if sqlMode.HasNoBackslashEscapesMode() {
+		return strings.ReplaceAll(delimiter, "'", "''")
+	}
+	return format.OutputFormat(delimiter)
+}
+
 // ConstructResultOfShowCreateTable renders SHOW CREATE TABLE in the named database,
 // including schema qualifiers for foreign keys referencing another database.
 func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, tableInfo *model.TableInfo, allocators autoid.Allocators, buf *bytes.Buffer) (err error) {
@@ -1110,6 +1201,23 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 	if tableInfo.IsSequence() {
 		ConstructResultOfShowCreateSequence(ctx, tableInfo, buf)
 		return nil
+	}
+	tableInfo, hypoIndexes := ctx.GetSessionVars().GetHypoIndexTableInfo(dbName.L, tableInfo)
+
+	var maskingPolicies map[int64]*model.MaskingPolicyInfo
+	if ctx != nil && tableInfo.TempTableType == model.TempTableNone {
+		if is, ok := ctx.GetInfoSchema().(infoschema.InfoSchema); ok {
+			allPolicies, loadErr := is.AllMaskingPolicies(context.Background())
+			if loadErr != nil {
+				return loadErr
+			}
+			maskingPolicies = make(map[int64]*model.MaskingPolicyInfo)
+			for _, policy := range allPolicies {
+				if policy.TableID == tableInfo.ID {
+					maskingPolicies[policy.ColumnID] = policy
+				}
+			}
+		}
 	}
 
 	tblCharset := tableInfo.Charset
@@ -1235,6 +1343,11 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		if len(col.Comment) > 0 {
 			fmt.Fprintf(buf, " COMMENT '%s'", format.OutputFormat(col.Comment))
 		}
+		if maskingPolicies != nil {
+			if policy := maskingPolicies[col.ID]; policy != nil {
+				fmt.Fprintf(buf, " /* MASKING POLICY %s %s */", stringutil.Escape(policy.Name.O, sqlMode), policy.Status.String())
+			}
+		}
 		if i != len(tableInfo.Cols())-1 {
 			needAddComma = true
 		}
@@ -1257,22 +1370,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		}
 	}
 
-	// consider hypo-indexes
-	hypoIndexes := ctx.GetSessionVars().HypoIndexes
-	if hypoIndexes != nil {
-		schemaName := dbName.L
-		tblName := tableInfo.Name.L
-		if hypoIndexes[schemaName] != nil && hypoIndexes[schemaName][tblName] != nil {
-			hypoIndexList := make([]*model.IndexInfo, 0, len(hypoIndexes[schemaName][tblName]))
-			for _, index := range hypoIndexes[schemaName][tblName] {
-				hypoIndexList = append(hypoIndexList, index)
-			}
-			sort.Slice(hypoIndexList, func(i, j int) bool { // to make the result stable
-				return hypoIndexList[i].Name.O < hypoIndexList[j].Name.O
-			})
-			publicIndices = append(publicIndices, hypoIndexList...)
-		}
-	}
+	publicIndices = append(publicIndices, hypoIndexes...)
 	if len(publicIndices) > 0 {
 		buf.WriteString(",\n")
 	}
@@ -1292,6 +1390,7 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 			fmt.Fprintf(buf, "  KEY %s ", stringutil.Escape(idxInfo.Name.O, sqlMode))
 		}
 
+		fullTextColumnSyntax := idxInfo.FullTextInfo != nil && idxInfo.FullTextInfo.ParserType == "" && len(idxInfo.FullTextInfo.IndexFields) > 0
 		cols := make([]string, 0, len(idxInfo.Columns))
 		var colInfo string
 		for _, c := range idxInfo.Columns {
@@ -1302,6 +1401,15 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 				if c.Length != types.UnspecifiedLength {
 					colInfo = fmt.Sprintf("%s(%s)", colInfo, strconv.Itoa(c.Length))
 				}
+			}
+			if fullTextColumnSyntax {
+				columnID := tableInfo.Columns[c.Offset].ID
+				indexFields := idxInfo.FullTextInfo.IndexFieldsForColumn(columnID)
+				parserSpecs := make([]string, 0, len(indexFields))
+				for _, indexField := range indexFields {
+					parserSpecs = append(parserSpecs, formatFullTextIndexField(indexField, sqlMode))
+				}
+				colInfo = fmt.Sprintf("%s WITH (%s)", colInfo, strings.Join(parserSpecs, ", "))
 			}
 			cols = append(cols, colInfo)
 		}
@@ -1315,8 +1423,15 @@ func ConstructResultOfShowCreateTable(ctx sessionctx.Context, dbName ast.CIStr, 
 		if idxInfo.InvertedInfo != nil {
 			fmt.Fprintf(buf, " USING INVERTED")
 		}
-		if idxInfo.FullTextInfo != nil {
-			fmt.Fprintf(buf, " WITH PARSER %s", idxInfo.FullTextInfo.ParserType.SQLName())
+		if idxInfo.FullTextInfo != nil && !fullTextColumnSyntax {
+			var columnID int64
+			if len(idxInfo.Columns) > 0 {
+				columnID = tableInfo.Columns[idxInfo.Columns[0].Offset].ID
+			}
+			indexField, ok := idxInfo.FullTextInfo.PrimaryIndexFieldForColumn(columnID)
+			if ok {
+				fmt.Fprintf(buf, " WITH PARSER %s", formatFullTextIndexField(*indexField, sqlMode))
+			}
 		}
 		if idxInfo.ConditionExprString != "" {
 			fmt.Fprintf(buf, " WHERE %s", idxInfo.ConditionExprString)
@@ -3250,7 +3365,7 @@ func runWithSystemSession(ctx context.Context, sctx sessionctx.Context, fn func(
 	}
 	defer b.ReleaseSysSession(ctx, sysCtx)
 
-	if err = loadSnapshotInfoSchemaIfNeeded(sysCtx, sctx.GetSessionVars().SnapshotTS); err != nil {
+	if err = LoadSnapshotInfoSchemaIfNeeded(sysCtx, sctx.GetSessionVars().SnapshotTS); err != nil {
 		return err
 	}
 	// `fn` may use KV transaction, so initialize the txn here

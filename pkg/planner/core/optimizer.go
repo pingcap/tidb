@@ -299,7 +299,7 @@ func CheckTableLock(ctx tablelock.TableLockReadContext, is infoschema.InfoSchema
 }
 
 // CheckTableMode checks if the table is accessible by table mode, only TableModeNormal can be accessed.
-func CheckTableMode(node *resolve.NodeW) error {
+func CheckTableMode(node *resolve.NodeW, extraTables ...*model.TableInfo) error {
 	// First make exceptions for stmt that only visit table meta;
 	// For example, `describe <table_name>` and `show create table <table_name>`;
 	switch node.Node.(type) {
@@ -314,6 +314,14 @@ func CheckTableMode(node *resolve.NodeW) error {
 		}
 		for _, tblNameW := range node.GetResolveContext().GetTableNames() {
 			if err := dbutil.CheckTableModeIsNormal(tblNameW.Name, tblNameW.TableInfo.Mode); err != nil {
+				return err
+			}
+		}
+		for _, tblInfo := range extraTables {
+			if tblInfo == nil {
+				continue
+			}
+			if err := dbutil.CheckTableModeIsNormal(tblInfo.Name, tblInfo.Mode); err != nil {
 				return err
 			}
 		}
@@ -343,6 +351,9 @@ func CascadesOptimize(ctx context.Context, sctx base.PlanContext, flag uint64, l
 	flag = adjustOptimizationFlags(flag, logic)
 	logic, err := normalizeOptimize(ctx, flag, logic)
 	if err != nil {
+		return nil, nil, 0, err
+	}
+	if err := recordMaskingPolicyReads(ctx, sctx, logic); err != nil {
 		return nil, nil, 0, err
 	}
 	if !AllowCartesianProduct.Load() && existsCartesianProduct(logic) {
@@ -376,6 +387,9 @@ func VolcanoOptimize(ctx context.Context, sctx base.PlanContext, flag uint64, lo
 	flag = adjustOptimizationFlags(flag, logic)
 	logic, err := logicalOptimize(ctx, flag, logic)
 	if err != nil {
+		return nil, nil, 0, err
+	}
+	if err := recordMaskingPolicyReads(ctx, sctx, logic); err != nil {
 		return nil, nil, 0, err
 	}
 	if !AllowCartesianProduct.Load() && existsCartesianProduct(logic) {
