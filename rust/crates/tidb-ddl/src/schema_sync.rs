@@ -535,6 +535,9 @@ fn run_ack_loop(
             }
             continue;
         }
+        // The passes this iteration has seen: one that ends after this read
+        // wakes the wait below.
+        let observed_passes = reload_waker.passes();
         let loaded = catalog.get_latest().schema_meta_version();
         let reload_pass = reload_stats().passes;
         let mdl_enabled = tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen());
@@ -663,7 +666,7 @@ fn run_ack_loop(
             if remaining.is_zero() {
                 break;
             }
-            if reload_waker.wait_for_reload_pass(remaining.min(Duration::from_millis(50))) {
+            if reload_waker.wait_for_reload_pass_since(observed_passes, remaining.min(Duration::from_millis(50))) {
                 break;
             }
         }

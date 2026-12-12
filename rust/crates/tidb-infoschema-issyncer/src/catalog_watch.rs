@@ -838,12 +838,26 @@ impl CatalogReloadWaker {
     /// pass that ends while the checker waits wakes it.
     /// Answers whether a pass ended (rather than the timeout).
     pub fn wait_for_reload_pass(&self, timeout: Duration) -> bool {
+        self.wait_for_reload_pass_since(self.passes(), timeout)
+    }
+
+    /// The reload passes completed so far.
+    #[must_use]
+    pub fn passes(&self) -> u64 {
+        *self.passes.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// [`Self::wait_for_reload_pass`] for a pass after the `seen`-th: the MDL
+    /// check loop reads its state, then waits in slices, so a pass that ends
+    /// between the read and a slice still wakes it. Go's loop also wakes on its
+    /// 50 ms ticker, which bounds such a miss there; this loop's tick is the
+    /// caller's.
+    pub fn wait_for_reload_pass_since(&self, seen: u64, timeout: Duration) -> bool {
         let (lock, condvar) = &*self.passes;
         let count = match lock.lock() {
             Ok(count) => count,
             Err(poisoned) => poisoned.into_inner(),
         };
-        let seen = *count;
         let (count, _) = match condvar.wait_timeout_while(count, timeout, |count| *count == seen) {
             Ok(woken) => woken,
             Err(poisoned) => poisoned.into_inner(),
