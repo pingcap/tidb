@@ -1180,6 +1180,9 @@ func ResetContextOfStmt(ctx sessionctx.Context, s ast.StmtNode) (err error) {
 		}
 		// return warning instead of error when load data meet no partition for value
 		errLevels[errctx.ErrGroupNoMatchedPartition] = errctx.LevelWarn
+		// Interpret dates the same way INSERT does under the current sql_mode,
+		// e.g. keep '1980-05-00' when NO_ZERO_IN_DATE is off.
+		sc.SetTypeFlags(util.GetTypeFlagsForInsert(sc.TypeFlags(), vars.SQLMode, false))
 	case *ast.ImportIntoStmt:
 		sc.MemSensitive = true
 		inImportInto = true
