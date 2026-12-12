@@ -193,6 +193,17 @@ func (c *KVGroupChecksum) UpdateOneIndexKV(indexID int64, kv common.KvPair) {
 	cksum.UpdateOne(kv)
 }
 
+// GetOrCreateChecksum returns the KVChecksum pointer for groupID (DataKVGroupID or indexID),
+// creating it if needed so callers can update it repeatedly without per-KV map lookups.
+func (c *KVGroupChecksum) GetOrCreateChecksum(groupID int64) *KVChecksum {
+	cksum := c.m[groupID]
+	if cksum == nil {
+		cksum = NewKVChecksumWithKeyspace(c.keyspace)
+		c.m[groupID] = cksum
+	}
+	return cksum
+}
+
 // Add adds the checksum of another KVGroupChecksum.
 func (c *KVGroupChecksum) Add(other *KVGroupChecksum) {
 	for id, cksum := range other.m {

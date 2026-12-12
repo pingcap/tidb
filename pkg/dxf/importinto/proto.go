@@ -65,6 +65,9 @@ type ImportStepMeta struct {
 	//
 	// Note: the comma in json tag is necessary to make omitempty work.
 	RecordedConflictKVCount uint64 `json:",omitempty"`
+	// SingleSubtask is true when this import step has only one encode subtask,
+	// allowing in-memory direct ingest on NextGen when all KVs fit in RAM.
+	SingleSubtask bool `json:",omitempty"`
 }
 
 // Marshal marshals the import step meta to JSON.

@@ -148,6 +148,25 @@ func (mb *MemBuf) Set(k kv.Key, v []byte) error {
 	return nil
 }
 
+// AppendKV copies (k, v) into the underlying BytesBuf and returns the stored KvPair
+// without appending to mb.kvPairs. If the current BytesBuf rolled over, overflowBuf
+// is the previous full BytesBuf that the caller must Recycle after consuming the batch.
+func (mb *MemBuf) AppendKV(k, v []byte) (pair common.KvPair, overflowBuf *BytesBuf) {
+	size := len(k) + len(v)
+	if mb.buf == nil || mb.buf.cap-mb.buf.idx < size {
+		if mb.buf != nil {
+			overflowBuf = mb.buf
+		}
+		mb.AllocateBuf(size)
+	}
+	pair = common.KvPair{
+		Key: mb.buf.add(k),
+		Val: mb.buf.add(v),
+	}
+	mb.size += size
+	return pair, overflowBuf
+}
+
 // SetWithFlags implements the kv.MemBuffer interface.
 func (mb *MemBuf) SetWithFlags(k kv.Key, v []byte, _ ...kv.FlagsOp) error {
 	return mb.Set(k, v)

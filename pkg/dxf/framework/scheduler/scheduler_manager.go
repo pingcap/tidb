@@ -172,6 +172,9 @@ func (sm *Manager) Start() {
 	sm.nodeMgr.refreshNodes(sm.ctx, sm.taskMgr, sm.slotMgr)
 
 	sm.wg.Run(sm.scheduleTaskLoop)
+	sm.wg.Run(func() {
+		handle.WatchTaskNotify(sm.ctx, handle.NotifyTaskChange)
+	})
 	sm.wg.Run(sm.gcSubtaskHistoryTableLoop)
 	sm.wg.Run(sm.cleanTaskLoop)
 	sm.startDaemons()

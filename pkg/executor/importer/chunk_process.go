@@ -21,6 +21,7 @@ import (
 
 	"github.com/docker/go-units"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/dumpformat/parsedef"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor/execute"
 	"github.com/pingcap/tidb/pkg/ingestor/simplesst"
 	"github.com/pingcap/tidb/pkg/lightning/backend"
@@ -38,6 +39,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/syncutil"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 )
 
 // constants, make it a variable for test
@@ -64,8 +66,9 @@ type rowToEncode struct {
 	endOffset int64
 	// startPos is the offset when the parser start parsing current row.
 	// it will be negative if the data source is not file.
-	startPos int64
-	resetFn  func()
+	startPos      int64
+	recycleParser mydump.Parser
+	recycleRow    parsedef.Row
 }
 
 type encodeReaderFn func(ctx context.Context, row []types.Datum) (data rowToEncode, closed bool, err error)
@@ -93,11 +96,12 @@ func parserEncodeReader(parser mydump.Parser, endOffset int64, filename string) 
 		}
 		lastRow := parser.LastRow()
 		data = rowToEncode{
-			row:       lastRow.Row,
-			rowID:     lastRow.RowID,
-			endOffset: currOffset,
-			startPos:  readPos,
-			resetFn:   func() { parser.RecycleRow(lastRow) },
+			row:           lastRow.Row,
+			rowID:         lastRow.RowID,
+			endOffset:     currOffset,
+			startPos:      readPos,
+			recycleParser: parser,
+			recycleRow:    lastRow,
 		}
 		return
 	}
@@ -144,7 +148,6 @@ func (r *queryChunkEncodeReader) readRow(ctx context.Context, row []types.Datum)
 		rowID:     r.currChk.RowIDOffset + int64(r.cursor),
 		endOffset: -1,
 		startPos:  -1,
-		resetFn:   func() {},
 	}
 	return
 }
@@ -161,8 +164,15 @@ type encodedKVGroupBatch struct {
 	dataKVs  []common.KvPair
 	indexKVs map[int64][]common.KvPair // indexID -> pairs
 
-	bytesBuf *kv.BytesBuf
-	memBuf   *kv.MemBuf
+	// Direct-routing caches populated by fastRowEncoder.encodeIntoBatch (zero map lookups/row).
+	fastIdxIDs    []int64
+	fastIdxSlices [][]common.KvPair
+	fastIdxChks   []*verify.KVChecksum
+	fastDataChk   *verify.KVChecksum
+
+	bytesBuf     *kv.BytesBuf
+	overflowBufs []*kv.BytesBuf
+	memBuf       *kv.MemBuf
 
 	groupChecksum *verify.KVGroupChecksum
 }
@@ -172,9 +182,62 @@ func (b *encodedKVGroupBatch) reset() {
 		return
 	}
 	// mimic kv.Pairs.Clear
-	b.memBuf.Recycle(b.bytesBuf)
-	b.bytesBuf = nil
+	if b.bytesBuf != nil {
+		b.memBuf.Recycle(b.bytesBuf)
+		b.bytesBuf = nil
+	}
+	for _, buf := range b.overflowBufs {
+		b.memBuf.Recycle(buf)
+	}
+	b.overflowBufs = nil
 	b.memBuf = nil
+}
+
+func (b *encodedKVGroupBatch) addOverflowBuf(buf *kv.BytesBuf, mb *kv.MemBuf) {
+	if b.memBuf == nil {
+		b.memBuf = mb
+	}
+	if b.bytesBuf == nil {
+		b.bytesBuf = buf
+	} else {
+		b.overflowBufs = append(b.overflowBufs, buf)
+	}
+}
+
+func (b *encodedKVGroupBatch) initFastIndices(indexIDs []int64) {
+	if b.fastDataChk != nil {
+		return
+	}
+	b.fastDataChk = b.groupChecksum.GetOrCreateChecksum(verify.DataKVGroupID)
+	if len(indexIDs) == 0 {
+		return
+	}
+	b.fastIdxIDs = indexIDs
+	b.fastIdxSlices = make([][]common.KvPair, len(indexIDs))
+	b.fastIdxChks = make([]*verify.KVChecksum, len(indexIDs))
+	initCap := cap(b.dataKVs)
+	for i, id := range indexIDs {
+		b.fastIdxSlices[i] = make([]common.KvPair, 0, initCap)
+		b.fastIdxChks[i] = b.groupChecksum.GetOrCreateChecksum(id)
+	}
+}
+
+func (b *encodedKVGroupBatch) finalizeFastIndices() {
+	for i, id := range b.fastIdxIDs {
+		s := b.fastIdxSlices[i]
+		if len(s) == 0 {
+			continue
+		}
+		if existing := b.indexKVs[id]; len(existing) == 0 {
+			b.indexKVs[id] = s
+		} else {
+			b.indexKVs[id] = append(existing, s...)
+		}
+	}
+	b.fastIdxSlices = nil
+	b.fastIdxChks = nil
+	b.fastIdxIDs = nil
+	b.fastDataChk = nil
 }
 
 func newEncodedKVGroupBatch(keyspace []byte, count int) *encodedKVGroupBatch {
@@ -206,9 +269,8 @@ func (b *encodedKVGroupBatch) add(kvs *kv.Pairs) (kvBytes int64, err error) {
 	}
 
 	// the related buf is shared, so we only need to record any one of them.
-	if b.bytesBuf == nil && kvs.BytesBuf != nil {
-		b.bytesBuf = kvs.BytesBuf
-		b.memBuf = kvs.MemBuf
+	if kvs.BytesBuf != nil {
+		b.addOverflowBuf(kvs.BytesBuf, kvs.MemBuf)
 	}
 	return kvBytes, nil
 }
@@ -264,10 +326,16 @@ func (p *chunkEncoder) encodeLoop(ctx context.Context) error {
 		encodedBytesCounter, encodedRowsCounter prometheus.Counter
 		readDur, encodeDur                      time.Duration
 		rowCount                                int
-		rowBatch                                = make([]*kv.Pairs, 0, DefaultMinDeliverRowCnt)
 		rowBatchByteSize                        uint64
 		currOffset                              int64
+		initBatchCap                            = min(p.minDeliverRowCnt, 256)
 	)
+	kvGroupBatch := newEncodedKVGroupBatch(p.keyspace, initBatchCap)
+	defer func() {
+		if kvGroupBatch != nil {
+			kvGroupBatch.reset()
+		}
+	}()
 	metrics, _ := metric.GetCommonMetric(ctx)
 	if metrics != nil {
 		encodedBytesCounter = metrics.BytesCounter.WithLabelValues(metric.StateRestored)
@@ -276,7 +344,7 @@ func (p *chunkEncoder) encodeLoop(ctx context.Context) error {
 	}
 
 	recordSendReset := func() error {
-		if len(rowBatch) == 0 {
+		if rowCount == 0 {
 			return nil
 		}
 
@@ -303,29 +371,24 @@ func (p *chunkEncoder) encodeLoop(ctx context.Context) error {
 		p.encodeTotalDur += encodeDur
 		p.readTotalDur += readDur
 
-		kvGroupBatch := newEncodedKVGroupBatch(p.keyspace, rowCount)
-		var totalKVBytes int64
-		for _, kvs := range rowBatch {
-			sz, err := kvGroupBatch.add(kvs)
-			if err != nil {
-				return errors.Trace(err)
-			}
-			totalKVBytes += sz
-		}
-
+		kvGroupBatch.finalizeFastIndices()
 		p.groupChecksum.Add(kvGroupBatch.groupChecksum)
 
-		if err := p.sendFn(ctx, kvGroupBatch); err != nil {
+		sendBatch := kvGroupBatch
+		// Clear local reference before send so defer won't double-reset once ownership transfers.
+		kvGroupBatch = nil
+		if err := p.sendFn(ctx, sendBatch); err != nil {
+			sendBatch.reset()
 			return err
 		}
 
 		if p.collector != nil {
-			p.collector.Processed(totalKVBytes, int64(rowCount))
+			p.collector.Processed(int64(rowBatchByteSize), int64(rowCount))
 		}
 
-		// the ownership of rowBatch is transferred to the receiver of sendFn, we should
-		// not touch it anymore.
-		rowBatch = make([]*kv.Pairs, 0, DefaultMinDeliverRowCnt)
+		// Adapt next batch initial capacity to observed batch row count.
+		initBatchCap = min(p.minDeliverRowCnt, max(64, rowCount+32))
+		kvGroupBatch = newEncodedKVGroupBatch(p.keyspace, initBatchCap)
 		rowBatchByteSize = 0
 		rowCount = 0
 		readDur = 0
@@ -337,8 +400,16 @@ func (p *chunkEncoder) encodeLoop(ctx context.Context) error {
 		readRowCache []types.Datum
 		rowNumber    int
 	)
+	const sampleMask = 63 // sample read/encode timing every 64 rows to avoid 4 clock calls/row
+	var batchReadSample, batchEncodeSample time.Duration
+	var sampledRows int
+	batchStart := time.Now()
 	for {
-		readDurStart := time.Now()
+		sampleThisRow := (rowNumber & sampleMask) == 0
+		var readDurStart time.Time
+		if sampleThisRow {
+			readDurStart = time.Now()
+		}
 		data, closed, err := p.readFn(ctx, readRowCache)
 		if err != nil {
 			return errors.Trace(err)
@@ -348,30 +419,60 @@ func (p *chunkEncoder) encodeLoop(ctx context.Context) error {
 		}
 		rowNumber++
 		readRowCache = data.row
-		readDur += time.Since(readDurStart)
+		var encodeDurStart time.Time
+		if sampleThisRow {
+			encodeDurStart = time.Now()
+			batchReadSample += encodeDurStart.Sub(readDurStart)
+		}
 
-		encodeDurStart := time.Now()
-		kvs, encodeErr := p.encoder.Encode(data.row, data.rowID)
+		kvBytes, encodeErr := p.encoder.EncodeIntoBatch(data.row, data.rowID, kvGroupBatch)
 		currOffset = data.endOffset
-		data.resetFn()
+		if data.recycleParser != nil {
+			data.recycleParser.RecycleRow(data.recycleRow)
+		}
 		if encodeErr != nil {
 			err2 := common.ErrEncodeKV.Wrap(encodeErr).GenWithStackByArgs(p.chunkName, data.startPos)
 			return errors.Annotatef(err2, "when encoding %d-th data row in this chunk", rowNumber)
 		}
-		encodeDur += time.Since(encodeDurStart)
+		if sampleThisRow {
+			batchEncodeSample += time.Since(encodeDurStart)
+			sampledRows++
+		}
 
 		rowCount++
-		rowBatch = append(rowBatch, kvs)
-		rowBatchByteSize += kvs.Size()
+		rowBatchByteSize += uint64(kvBytes)
 		// pebble cannot allow > 4.0G kv in one batch.
 		// we will meet pebble panic when import sql file and each kv has the size larger than 4G / maxKvPairsCnt.
 		// so add this check.
-		if rowBatchByteSize >= p.minDeliverBytes || len(rowBatch) >= p.minDeliverRowCnt {
+		if rowBatchByteSize >= p.minDeliverBytes || rowCount >= p.minDeliverRowCnt {
+			totalBatchDur := time.Since(batchStart)
+			sampleTotal := batchReadSample + batchEncodeSample
+			if sampleTotal > 0 {
+				readDur = time.Duration(float64(totalBatchDur) * (float64(batchReadSample) / float64(sampleTotal)))
+				encodeDur = totalBatchDur - readDur
+			} else {
+				encodeDur = totalBatchDur
+			}
 			if err := recordSendReset(); err != nil {
 				return err
 			}
+			batchReadSample = 0
+			batchEncodeSample = 0
+			sampledRows = 0
+			batchStart = time.Now()
 		}
 	}
+	if rowCount > 0 {
+		totalBatchDur := time.Since(batchStart)
+		sampleTotal := batchReadSample + batchEncodeSample
+		if sampleTotal > 0 {
+			readDur = time.Duration(float64(totalBatchDur) * (float64(batchReadSample) / float64(sampleTotal)))
+			encodeDur = totalBatchDur - readDur
+		} else {
+			encodeDur = totalBatchDur
+		}
+	}
+	_ = sampledRows
 
 	return recordSendReset()
 }
@@ -642,16 +743,19 @@ func (w *IndexRouteWriter) AppendRows(ctx context.Context, _ []string, rows enco
 		return errors.Errorf("invalid kv pairs type for IndexRouteWriter: %T", rows)
 	}
 	for indexID, kvs := range groupedKvs {
-		for _, item := range kvs {
-			writer, ok := w.writers[indexID]
-			if !ok {
-				var err error
-				writer, err = w.writerFactory(indexID)
-				if err != nil {
-					return errors.Trace(err)
-				}
-				w.writers[indexID] = writer
+		if len(kvs) == 0 {
+			continue
+		}
+		writer, ok := w.writers[indexID]
+		if !ok {
+			var err error
+			writer, err = w.writerFactory(indexID)
+			if err != nil {
+				return errors.Trace(err)
 			}
+			w.writers[indexID] = writer
+		}
+		for _, item := range kvs {
 			if err := writer.WriteRow(ctx, item.Key, item.Val, nil); err != nil {
 				return errors.Trace(err)
 			}
@@ -666,16 +770,31 @@ func (*IndexRouteWriter) IsSynced() bool {
 	return true
 }
 
+// Writers returns the underlying per-index simplesst writers.
+func (w *IndexRouteWriter) Writers() map[int64]*simplesst.Writer {
+	return w.writers
+}
+
 // Close implements backend.EngineWriter interface.
 func (w *IndexRouteWriter) Close(ctx context.Context) (common.ChunkFlushStatus, error) {
-	var firstErr error
-	for _, writer := range w.writers {
-		if err := writer.Close(ctx); err != nil {
-			if firstErr == nil {
-				firstErr = err
+	if len(w.writers) <= 1 {
+		for _, writer := range w.writers {
+			if err := writer.Close(ctx); err != nil {
+				w.logger.Error("close index writer failed", zap.Error(err))
+				return nil, err
 			}
-			w.logger.Error("close index writer failed", zap.Error(err))
 		}
+		return nil, nil
 	}
-	return nil, firstErr
+	eg, gCtx := errgroup.WithContext(ctx)
+	for _, writer := range w.writers {
+		eg.Go(func() error {
+			if err := writer.Close(gCtx); err != nil {
+				w.logger.Error("close index writer failed", zap.Error(err))
+				return err
+			}
+			return nil
+		})
+	}
+	return nil, eg.Wait()
 }

@@ -20,6 +20,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"unsafe"
 
 	"github.com/pingcap/errors"
 	tidbconfig "github.com/pingcap/tidb/pkg/config"
@@ -74,6 +75,7 @@ type CSVParser struct {
 	// E.g., For the row `a,"b","c""d",e`, recordBuffer will contain `abc"de`
 	// and fieldIndexes will contain the indexes [1, 2, 5, 6].
 	recordBuffer []byte
+	strArena     []byte
 
 	// fieldIndexes is an index of fields inside recordBuffer.
 	// The i-th field ends at offset fieldIndexes[i] in recordBuffer.
@@ -89,6 +91,15 @@ type CSVParser struct {
 	allowEmptyLine   bool
 	quotedNullIsText bool
 	unescapedQuote   bool
+
+	// Precomputed flags for SIMD fast-path parsing of simple unquoted, unescaped lines.
+	fastLineOK     bool
+	fastNullSimple bool
+	fastCommaByte  byte
+	fastQuoteByte  byte
+	fastEscByte    byte
+	fastHasQuote   bool
+	fastHasEsc     bool
 }
 
 type field struct {
@@ -152,6 +163,21 @@ func NewCSVParser(
 		}
 	}
 	metrics, _ := metric.FromContext(ctx)
+	fastLineOK := charsetConvertor == nil &&
+		len(fieldTerminator) == 1 &&
+		len(cfg.LinesStartingBy) == 0 &&
+		len(delimiter) <= 1 &&
+		len(cfg.FieldsEscapedBy) <= 1 &&
+		(len(lineTerminator) == 0 || (len(lineTerminator) == 1 && lineTerminator[0] == '\n'))
+	fastNullSimple := cfg.NotNull ||
+		(len(cfg.FieldNullDefinedBy) == 1 && len(cfg.FieldsEscapedBy) == 1 && cfg.FieldNullDefinedBy[0] == cfg.FieldsEscapedBy+"N")
+	var fastQuoteByte, fastEscByte byte
+	if len(delimiter) == 1 {
+		fastQuoteByte = delimiter[0]
+	}
+	if len(cfg.FieldsEscapedBy) == 1 {
+		fastEscByte = cfg.FieldsEscapedBy[0]
+	}
 	return &CSVParser{
 		blockParser: makeBlockParser(
 			reader, blockBufSize, ioWorkers, metrics, log.Wrap(logutil.Logger(ctx)),
@@ -172,6 +198,13 @@ func NewCSVParser(
 		allowEmptyLine:    cfg.AllowEmptyLine,
 		quotedNullIsText:  cfg.QuotedNullIsText,
 		unescapedQuote:    cfg.UnescapedQuote,
+		fastLineOK:        fastLineOK,
+		fastNullSimple:    fastNullSimple,
+		fastCommaByte:     fieldTerminator[0],
+		fastQuoteByte:     fastQuoteByte,
+		fastEscByte:       fastEscByte,
+		fastHasQuote:      len(delimiter) == 1,
+		fastHasEsc:        len(cfg.FieldsEscapedBy) == 1,
 	}, nil
 }
 
@@ -197,23 +230,33 @@ func encodeSpecialSymbols(cfg *config.CSVConfig, cc *CharsetConvertor) (separato
 }
 
 func (parser *CSVParser) unescapeString(input field) (unescaped string, isNull bool, err error) {
-	// Convert the input from another charset to utf8mb4 before we return the string.
-	if unescaped, err = parser.charsetConvertor.Decode(input.content); err != nil {
-		return
+	// Fast path when no charset conversion is needed.
+	if parser.charsetConvertor != nil {
+		if unescaped, err = parser.charsetConvertor.Decode(input.content); err != nil {
+			return
+		}
+	} else {
+		unescaped = input.content
 	}
-	if parser.escFlavor == escapeFlavorMySQLWithNull && unescaped == parser.escapedBy+`N` {
+	if parser.escFlavor == escapeFlavorMySQLWithNull && len(unescaped) == 2 && unescaped[0] == parser.escapedBy[0] && unescaped[1] == 'N' {
 		return input.content, true, nil
 	}
-	if len(parser.escapedBy) > 0 {
+	if len(parser.escapedBy) > 0 && strings.IndexByte(unescaped, parser.escapedBy[0]) >= 0 {
 		unescaped = unescape(unescaped, "", parser.escFlavor, parser.escapedBy[0])
 	}
 	if !(len(parser.quote) > 0 && parser.quotedNullIsText && input.quoted) {
 		// this branch represents "quote is not configured" or "quoted null is null" or "this field has no quote"
 		// we check null for them
-		isNull = !parser.cfg.NotNull &&
-			slices.Contains(parser.cfg.FieldNullDefinedBy, unescaped)
+		if !parser.cfg.NotNull {
+			for _, nullStr := range parser.cfg.FieldNullDefinedBy {
+				if unescaped == nullStr {
+					isNull = true
+					break
+				}
+			}
+		}
 		// avoid \\N becomes NULL
-		if parser.escFlavor == escapeFlavorMySQLWithNull && unescaped == parser.escapedBy+`N` {
+		if isNull && parser.escFlavor == escapeFlavorMySQLWithNull && len(unescaped) == 2 && unescaped[0] == parser.escapedBy[0] && unescaped[1] == 'N' {
 			isNull = false
 		}
 	}
@@ -534,9 +577,22 @@ outside:
 		prevToken = firstToken
 		isEmptyLine = false
 	}
-	// Create a single string and create slices out of it.
-	// This pins the memory of the fields together, but allocates once.
-	str := string(parser.recordBuffer) // Convert to string once to batch allocations
+	// Batch row string allocations into a 64 KiB slab arena to avoid 1 heap alloc per row
+	// while keeping returned strings immutable for callers that retain rows.
+	var str string
+	recLen := len(parser.recordBuffer)
+	if recLen > 0 {
+		if recLen > 16*1024 {
+			str = string(parser.recordBuffer)
+		} else {
+			if cap(parser.strArena)-len(parser.strArena) < recLen {
+				parser.strArena = make([]byte, 0, 64*1024)
+			}
+			start := len(parser.strArena)
+			parser.strArena = append(parser.strArena, parser.recordBuffer...)
+			str = unsafe.String(&parser.strArena[start], recLen)
+		}
+	}
 	dst = dst[:0]
 	if cap(dst) < len(parser.fieldIndexes) {
 		dst = make([]field, len(parser.fieldIndexes))
@@ -641,6 +697,13 @@ func (parser *CSVParser) ReadRow() error {
 	parser.beginRowLenCheck()
 	defer parser.endRowLenCheck()
 
+	// SIMD fast path for simple unquoted, unescaped lines wholly inside parser.buf.
+	if parser.fastLineOK && len(parser.buf) > 0 {
+		if ok, err := parser.tryReadRowFast(); ok || err != nil {
+			return errors.Trace(err)
+		}
+	}
+
 	fields, err := parser.readRecord(parser.lastRecord)
 	if err != nil {
 		return errors.Trace(err)
@@ -674,6 +737,85 @@ func (parser *CSVParser) ReadRow() error {
 	}
 
 	return nil
+}
+
+// tryReadRowFast parses a single unquoted, unescaped CSV line directly from
+// parser.buf into row.Row using SIMD bytes.IndexByte and a single arena copy.
+// Returns (false, nil) to fall back to the general readRecord slow path on any
+// special token, empty/whitespace line, or block boundary.
+func (parser *CSVParser) tryReadRowFast() (bool, error) {
+	nlIdx := bytes.IndexByte(parser.buf, '\n')
+	if nlIdx <= 0 || nlIdx > 16*1024 {
+		return false, nil
+	}
+	line := parser.buf[:nlIdx]
+	// Bail out on leading ASCII whitespace/control bytes (e.g. whitespace-only line) or CR when newLine is auto.
+	if line[0] <= ' ' {
+		return false, nil
+	}
+	if len(parser.newLine) == 0 && bytes.IndexByte(line, '\r') >= 0 {
+		return false, nil
+	}
+	if parser.fastHasQuote && bytes.IndexByte(line, parser.fastQuoteByte) >= 0 {
+		return false, nil
+	}
+	if parser.fastHasEsc && bytes.IndexByte(line, parser.fastEscByte) >= 0 {
+		return false, nil
+	}
+	if err := parser.rowLenExceedsLimit(int64(nlIdx + 1)); err != nil {
+		return true, err
+	}
+
+	parser.buf = parser.buf[nlIdx+1:]
+	parser.pos += int64(nlIdx + 1)
+
+	if cap(parser.strArena)-len(parser.strArena) < nlIdx {
+		parser.strArena = make([]byte, 0, 64*1024)
+	}
+	start := len(parser.strArena)
+	parser.strArena = append(parser.strArena, line...)
+	lineStr := unsafe.String(&parser.strArena[start], nlIdx)
+
+	row := &parser.lastRow
+	datums := parser.acquireDatumSlice()[:0]
+	comma := parser.fastCommaByte
+	rem := lineStr
+	for {
+		idx := strings.IndexByte(rem, comma)
+		var val string
+		last := idx < 0
+		if last {
+			val = rem
+		} else {
+			val = rem[:idx]
+			rem = rem[idx+1:]
+		}
+		if last && parser.cfg.TrimLastEmptyField && len(val) == 0 {
+			break
+		}
+		row.Length += len(val)
+		isNull := false
+		if !parser.fastNullSimple && !parser.cfg.NotNull {
+			for _, nullStr := range parser.cfg.FieldNullDefinedBy {
+				if val == nullStr {
+					isNull = true
+					break
+				}
+			}
+		}
+		var d types.Datum
+		if isNull {
+			d.SetNull()
+		} else {
+			d.SetString(val, "utf8mb4_bin")
+		}
+		datums = append(datums, d)
+		if last {
+			break
+		}
+	}
+	row.Row = datums
+	return true, nil
 }
 
 // ReadColumns reads the columns of this CSV file.

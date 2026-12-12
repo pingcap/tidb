@@ -425,6 +425,9 @@ func generateImportSpecs(pCtx planner.PlanCtx, p *LogicalPlan) ([]planner.Pipeli
 		}
 		importSpecs = append(importSpecs, importSpec)
 	}
+	if len(importSpecs) == 1 {
+		importSpecs[0].(*ImportSpec).SingleSubtask = true
+	}
 	return importSpecs, nil
 }
 
@@ -539,6 +542,14 @@ func generateWriteIngestSpecs(planCtx planner.PlanCtx, p *LogicalPlan) ([]planne
 		return nil, err
 	}
 
+	regionSplitSize, regionSplitKeys, err := importer.GetRegionSplitSizeKeys(ctx)
+	if err != nil {
+		logutil.Logger(ctx).Warn("fail to get region split size and keys", zap.Error(err))
+	}
+	defRegionSplitSize, defRegionSplitKeys := handle.GetDefaultRegionSplitConfig()
+	regionSplitSize = max(regionSplitSize, defRegionSplitSize)
+	regionSplitKeys = max(regionSplitKeys, defRegionSplitKeys)
+
 	specs := make([]planner.PipelineSpec, 0, 16)
 	for kvGroup, kvMeta := range kvMetas {
 		if len(kvMeta.MultipleFilesStats) == 0 {
@@ -550,7 +561,7 @@ func generateWriteIngestSpecs(planCtx planner.PlanCtx, p *LogicalPlan) ([]planne
 		if kvGroup == globalsort.DataKVGroup {
 			p.summary.RowCnt += int64(kvMeta.TotalKVCnt)
 		}
-		specsForOneSubtask, err3 := splitForOneSubtask(ctx, store, kvGroup, kvMeta, ver.Ver)
+		specsForOneSubtask, err3 := splitForOneSubtaskWithConfig(ctx, store, kvGroup, kvMeta, ver.Ver, regionSplitSize, regionSplitKeys)
 		if err3 != nil {
 			return nil, err3
 		}
@@ -566,7 +577,25 @@ func splitForOneSubtask(
 	kvMeta *globalsort.SortedKVMeta,
 	ts uint64,
 ) ([]planner.PipelineSpec, error) {
-	splitter, err := getRangeSplitter(ctx, extStorage, kvMeta)
+	regionSplitSize, regionSplitKeys, err := importer.GetRegionSplitSizeKeys(ctx)
+	if err != nil {
+		logutil.Logger(ctx).Warn("fail to get region split size and keys", zap.Error(err))
+	}
+	defRegionSplitSize, defRegionSplitKeys := handle.GetDefaultRegionSplitConfig()
+	regionSplitSize = max(regionSplitSize, defRegionSplitSize)
+	regionSplitKeys = max(regionSplitKeys, defRegionSplitKeys)
+	return splitForOneSubtaskWithConfig(ctx, extStorage, kvGroup, kvMeta, ts, regionSplitSize, regionSplitKeys)
+}
+
+func splitForOneSubtaskWithConfig(
+	ctx context.Context,
+	extStorage storeapi.Storage,
+	kvGroup string,
+	kvMeta *globalsort.SortedKVMeta,
+	ts uint64,
+	regionSplitSize, regionSplitKeys int64,
+) ([]planner.PipelineSpec, error) {
+	splitter, err := getRangeSplitter(ctx, extStorage, kvMeta, regionSplitSize, regionSplitKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -739,14 +768,8 @@ func getRangeSplitter(
 	ctx context.Context,
 	store storeapi.Storage,
 	kvMeta *globalsort.SortedKVMeta,
+	regionSplitSize, regionSplitKeys int64,
 ) (*globalsort.RangeSplitter, error) {
-	regionSplitSize, regionSplitKeys, err := importer.GetRegionSplitSizeKeys(ctx)
-	if err != nil {
-		logutil.Logger(ctx).Warn("fail to get region split size and keys", zap.Error(err))
-	}
-	defRegionSplitSize, defRegionSplitKeys := handle.GetDefaultRegionSplitConfig()
-	regionSplitSize = max(regionSplitSize, defRegionSplitSize)
-	regionSplitKeys = max(regionSplitKeys, defRegionSplitKeys)
 	nodeRc := storage.GetNodeResource()
 	rangeSize, rangeKeys := globalsort.CalRangeSize(nodeRc.TotalMem/int64(nodeRc.TotalCPU), regionSplitSize, regionSplitKeys)
 	logutil.Logger(ctx).Info("split kv range with split size and keys",

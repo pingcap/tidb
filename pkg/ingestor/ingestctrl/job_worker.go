@@ -383,7 +383,10 @@ func (w *objStoreRegionJobWorker) write(ctx context.Context, job *regionJob) (*t
 		return nil, errors.New("data commitTS is 0")
 	}
 
+	writeBatchSize := max(w.writeBatchSize, 1<<20) // 1 MiB staging for HTTP PUT pipe to tikv-worker
+	pairStorage := make([]sst.Pair, defaultKVBatchCount)
 	pairs := make([]*sst.Pair, 0, defaultKVBatchCount)
+	count := 0
 	size := int64(0)
 	totalCount := int64(0)
 	totalSize := int64(0)
@@ -394,33 +397,42 @@ func (w *objStoreRegionJobWorker) write(ctx context.Context, job *regionJob) (*t
 
 	flushKVs := func() error {
 		in := &ingestcli.WriteRequest{
-			Pairs: pairs,
+			Pairs: pairs[:count],
 		}
 		if err := writeCli.Write(in); err != nil {
 			return errors.Trace(err)
 		}
 
 		if w.collector != nil {
-			w.collector.Processed(size, int64(len(pairs)))
+			w.collector.Processed(size, int64(count))
 		}
 
-		totalCount += int64(len(pairs))
+		totalCount += int64(count)
 		totalSize += size
 		size = 0
-		pairs = pairs[:0]
+		count = 0
 		iter.ReleaseBuf()
 		return nil
 	}
 
 	for iter.First(); iter.Valid(); iter.Next() {
 		k, v := iter.Key(), iter.Value()
-		pairs = append(pairs, &sst.Pair{
-			Key:   k,
-			Value: v,
-		})
+		if count < len(pairs) {
+			pairs[count].Key = k
+			pairs[count].Value = v
+		} else {
+			if count < len(pairStorage) {
+				pairStorage[count].Key = k
+				pairStorage[count].Value = v
+				pairs = append(pairs, &pairStorage[count])
+			} else {
+				pairs = append(pairs, &sst.Pair{Key: k, Value: v})
+			}
+		}
+		count++
 		size += int64(len(k) + len(v))
 
-		if size >= w.writeBatchSize {
+		if size >= writeBatchSize {
 			if err := flushKVs(); err != nil {
 				return nil, errors.Trace(err)
 			}
@@ -431,7 +443,7 @@ func (w *objStoreRegionJobWorker) write(ctx context.Context, job *regionJob) (*t
 		return nil, errors.Trace(iter.Error())
 	}
 
-	if len(pairs) > 0 {
+	if count > 0 {
 		if err := flushKVs(); err != nil {
 			return nil, errors.Trace(err)
 		}
