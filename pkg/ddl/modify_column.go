@@ -83,12 +83,18 @@ func getChangingCol(
 	args *model.ModifyColumnArgs,
 	tblInfo *model.TableInfo,
 	oldCol *model.ColumnInfo,
+	reorgMeta *model.DDLReorgMeta,
 ) (*model.ColumnInfo, error) {
 	changingCol := args.ChangingColumn
 	if changingCol == nil {
 		changingCol = args.Column.Clone()
 		changingCol.Name = ast.NewCIStr(model.GenUniqueChangingColumnName(tblInfo, oldCol))
 		changingCol.ChangeStateInfo = &model.ChangeStateInfo{DependencyColumnOffset: oldCol.Offset}
+		if reorgMeta != nil && reorgMeta.Location != nil {
+			// Copy it, the job's location is shared with the reorg workers.
+			loc := reorgMeta.Location.Clone()
+			changingCol.ChangeStateInfo.Location = &loc
+		}
 		InitAndAddColumnToTable(tblInfo, changingCol)
 
 		var redundantIdxs []int64
@@ -347,7 +353,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 			jobCtx, job, dbInfo, tblInfo, oldCol, args)
 	}
 
-	changingCol, err := getChangingCol(args, tblInfo, oldCol)
+	changingCol, err := getChangingCol(args, tblInfo, oldCol, job.ReorgMeta)
 	if err != nil {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)

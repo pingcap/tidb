@@ -104,3 +104,21 @@ func TestDefaultValue(t *testing.T) {
 	require.Equal(t, mysql.NotNullFlag, extraPhysTblIDCol.GetFlag())
 	require.Equal(t, mysql.TypeLonglong, extraPhysTblIDCol.GetType())
 }
+
+func TestChangeStateInfoLocationCompat(t *testing.T) {
+	// Metadata written before Location existed decodes with a nil Location.
+	var old ChangeStateInfo
+	require.NoError(t, json.Unmarshal([]byte(`{"relative_col_offset":2}`), &old))
+	require.Equal(t, 2, old.DependencyColumnOffset)
+	require.Nil(t, old.Location)
+
+	b, err := json.Marshal(&ChangeStateInfo{DependencyColumnOffset: 2})
+	require.NoError(t, err)
+	require.NotContains(t, string(b), "location")
+
+	var got ChangeStateInfo
+	b, err = json.Marshal(&ChangeStateInfo{Location: &TimeZoneLocation{Name: "UTC"}})
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(b, &got))
+	require.Equal(t, "UTC", got.Location.Name)
+}
