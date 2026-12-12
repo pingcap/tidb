@@ -621,7 +621,11 @@ func (m *Mutator) checkResourceGroupExists(groupKey []byte) error {
 }
 
 func (m *Mutator) checkDBExists(dbKey []byte) error {
-	v, err := m.txn.HGet(mDBs, dbKey)
+	return m.checkDBExistsWithContext(context.TODO(), dbKey)
+}
+
+func (m *Mutator) checkDBExistsWithContext(ctx context.Context, dbKey []byte) error {
+	v, err := m.txn.HGetWithContext(ctx, mDBs, dbKey)
 	if err == nil && v == nil {
 		err = ErrDBNotExists.GenWithStack("database doesn't exist")
 	}
@@ -1800,7 +1804,7 @@ func (m *Mutator) GetTables(ctx context.Context, dbID int64, tableIDs []int64) (
 		return nil, nil
 	}
 	dbKey := m.dbKey(dbID)
-	if err := m.checkDBExists(dbKey); err != nil {
+	if err := m.checkDBExistsWithContext(ctx, dbKey); err != nil {
 		return nil, errors.Trace(err)
 	}
 	fields := make([][]byte, len(tableIDs))

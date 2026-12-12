@@ -242,6 +242,46 @@ func TestResourceGroup(t *testing.T) {
 	require.Error(t, err)
 }
 
+type cancelingMetaSnapshot struct {
+	kv.Snapshot
+	cancel        context.CancelFunc
+	cancelOnBatch bool
+}
+
+func (*cancelingMetaSnapshot) SetOption(int, any) {}
+
+func (s *cancelingMetaSnapshot) cancelRead(ctx context.Context) error {
+	// Cancel only after the storage read starts, past GetTables' entry check.
+	s.cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return errors.New("metadata read did not observe cancellation")
+}
+
+func (s *cancelingMetaSnapshot) Get(ctx context.Context, _ kv.Key, _ ...kv.GetOption) (kv.ValueEntry, error) {
+	if s.cancelOnBatch {
+		return kv.ValueEntry{Value: []byte("{}")}, nil
+	}
+	return kv.ValueEntry{}, s.cancelRead(ctx)
+}
+
+func (s *cancelingMetaSnapshot) BatchGet(ctx context.Context, _ []kv.Key, _ ...kv.BatchGetOption) (map[string]kv.ValueEntry, error) {
+	return nil, s.cancelRead(ctx)
+}
+
+func TestGetTablesCancellation(t *testing.T) {
+	for _, phase := range []string{"database", "tables"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			m := meta.NewReader(&cancelingMetaSnapshot{cancel: cancel, cancelOnBatch: phase == "tables"})
+			_, err := m.GetTables(ctx, 1, []int64{2})
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
+}
+
 func TestMeta(t *testing.T) {
 	store, err := mockstore.NewMockStore(mockstore.WithStoreType(mockstore.EmbedUnistore))
 	require.NoError(t, err)
