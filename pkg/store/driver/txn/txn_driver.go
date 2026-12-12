@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	"github.com/pingcap/tidb/pkg/util/tracing"
 	tikverr "github.com/tikv/client-go/v2/error"
 	tikvstore "github.com/tikv/client-go/v2/kv"
@@ -473,7 +474,7 @@ func (f TiDBKVFilter) IsUnnecessaryKeyValue(key, value []byte, flags tikvstore.K
 	isUntouchedValue := tablecodec.IsUntouchedIndexKValue(key, value)
 	if isUntouchedValue && flags.HasPresumeKeyNotExists() {
 		logutil.BgLogger().Error("unexpected path the untouched key value with PresumeKeyNotExists flag",
-			zap.Stringer("key", kv.Key(key)), zap.Stringer("value", kv.Key(value)),
+			zap.String("key", redact.Key(key)), zap.String("value", redact.Key(value)),
 			zap.Uint16("flags", uint16(flags)), zap.Stack("stack"))
 		return false, errors.Errorf(
 			"unexpected path the untouched key=%s value=%s contains PresumeKeyNotExists flag keyFlags=%v",

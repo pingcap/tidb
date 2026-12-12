@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/tablecodec"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	topsqlstate "github.com/pingcap/tidb/pkg/util/topsql/state"
 	"go.uber.org/zap"
 )
@@ -272,8 +273,8 @@ func (dr *delRange) doTask(sctx sessionctx.Context, r util.DelRangeTask) error {
 			logutil.DDLLogger().Info("delRange emulator complete task",
 				zap.Int64("jobID", r.JobID),
 				zap.Int64("elementID", r.ElementID),
-				zap.Stringer("startKey", startKey),
-				zap.Stringer("endKey", endKey))
+				zap.String("startKey", redact.Key(startKey)),
+				zap.String("endKey", redact.Key(endKey)))
 			break
 		}
 		if err := util.UpdateDeleteRange(sctx, r, newStartKey, oldStartKey); err != nil {

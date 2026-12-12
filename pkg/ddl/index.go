@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	goerrors "errors"
 	"fmt"
@@ -88,6 +87,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/generatedexpr"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	tidblogutil "github.com/pingcap/tidb/pkg/util/logutil"
+	"github.com/pingcap/tidb/pkg/util/redact"
 	decoder "github.com/pingcap/tidb/pkg/util/rowDecoder"
 	"github.com/pingcap/tidb/pkg/util/size"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
@@ -4187,8 +4187,8 @@ func updateReorgInfo(sessPool *sess.Pool, t table.PartitionedTable, reorg *reorg
 		zap.Int64("jobID", reorg.Job.ID),
 		zap.Stringer("element", reorg.currElement),
 		zap.Int64("partitionTableID", pid),
-		zap.String("startKey", hex.EncodeToString(reorg.StartKey)),
-		zap.String("endKey", hex.EncodeToString(reorg.EndKey)), zap.Error(err))
+		zap.String("startKey", redact.Key(reorg.StartKey)),
+		zap.String("endKey", redact.Key(reorg.EndKey)), zap.Error(err))
 	return false, errors.Trace(err)
 }
 
@@ -4472,8 +4472,8 @@ func (w *worker) updateReorgInfoForPartitions(t table.PartitionedTable, reorg *r
 	err = reorg.UpdateReorgMeta(reorg.StartKey, w.sessPool)
 	logutil.DDLLogger().Info("job update reorg info", zap.Int64("jobID", reorg.Job.ID),
 		zap.Stringer("element", reorg.currElement),
-		zap.Int64("partition table ID", pid), zap.String("start key", hex.EncodeToString(start)),
-		zap.String("end key", hex.EncodeToString(end)), zap.Error(err))
+		zap.Int64("partition table ID", pid), zap.String("start key", redact.Key(start)),
+		zap.String("end key", redact.Key(end)), zap.Error(err))
 	return false, errors.Trace(err)
 }
 
