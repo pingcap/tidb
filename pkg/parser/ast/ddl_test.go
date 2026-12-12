@@ -923,6 +923,82 @@ func TestCreatePlacementPolicyRestore(t *testing.T) {
 	}
 }
 
+func TestAffinityTableGroupRestoreWithSpecialComment(t *testing.T) {
+	testCases := []NodeRestoreTestCase{
+		{"create affinity table group if not exists g partitions 4 member_slots 8", "/*T![affinity_table_group] CREATE AFFINITY TABLE GROUP IF NOT EXISTS `g` PARTITIONS 4 MEMBER_SLOTS = 8 */"},
+		{"drop affinity table group if exists g", "/*T![affinity_table_group] DROP AFFINITY TABLE GROUP IF EXISTS `g` */"},
+		{"admin repair affinity table group g force", "ADMIN REPAIR AFFINITY TABLE GROUP `g` FORCE"},
+		{"create table t (a int) affinity table group 'g' partition by hash (a) partitions 4", "CREATE TABLE `t` (`a` INT) /*T![affinity_table_group] AFFINITY TABLE GROUP = `g` */ PARTITION BY HASH (`a`) PARTITIONS 4"},
+		{"alter table t affinity table group g", "ALTER TABLE `t` /*T![affinity_table_group] AFFINITY TABLE GROUP = `g` */"},
+	}
+	extractNodeFunc := func(node Node) Node {
+		return node
+	}
+	runNodeRestoreTestWithFlags(t, testCases, "%s", extractNodeFunc, format.DefaultRestoreFlags|format.RestoreTiDBSpecialComment)
+
+	// CREATE and DROP are DDL statements; ADMIN REPAIR is a synchronous admin command, not a DDL job.
+	p := parser.New()
+	createStmt, err := p.ParseOneStmt("create affinity table group g partitions 4", "", "")
+	require.NoError(t, err)
+	_, isDDL := createStmt.(DDLNode)
+	require.True(t, isDDL)
+	require.Equal(t, CreateAffinityTableGroupCommand, createStmt.SEMCommand())
+
+	dropStmt, err := p.ParseOneStmt("drop affinity table group g", "", "")
+	require.NoError(t, err)
+	_, isDDL = dropStmt.(DDLNode)
+	require.True(t, isDDL)
+	require.Equal(t, DropAffinityTableGroupCommand, dropStmt.SEMCommand())
+
+	repairStmt, err := p.ParseOneStmt("admin repair affinity table group g force", "", "")
+	require.NoError(t, err)
+	_, isDDL = repairStmt.(DDLNode)
+	require.False(t, isDDL)
+	require.False(t, IsReadOnly(repairStmt, false))
+	require.Equal(t, AdminRepairAffinityTableGroupCommand, repairStmt.SEMCommand())
+
+	// Group names containing "*/" cannot be safely wrapped inside a TiDB special comment.
+	for _, tc := range []struct {
+		name     string
+		node     Node
+		plainSQL string
+	}{
+		{
+			name: "create group",
+			node: &CreateAffinityTableGroupStmt{
+				GroupName:  NewCIStr("a*/b"),
+				Partitions: 4,
+			},
+			plainSQL: "CREATE AFFINITY TABLE GROUP `a*/b` PARTITIONS 4",
+		},
+		{
+			name: "drop group",
+			node: &DropAffinityTableGroupStmt{
+				GroupName: NewCIStr("a*/b"),
+			},
+			plainSQL: "DROP AFFINITY TABLE GROUP `a*/b`",
+		},
+		{
+			name: "table option",
+			node: &TableOption{
+				Tp:       TableOptionAffinityTableGroup,
+				StrValue: "a*/b",
+			},
+			plainSQL: "AFFINITY TABLE GROUP = `a*/b`",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sb strings.Builder
+			err := tc.node.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags|format.RestoreTiDBSpecialComment, &sb))
+			require.ErrorContains(t, err, "comment terminator")
+			require.Empty(t, sb.String())
+
+			require.NoError(t, tc.node.Restore(format.NewRestoreCtx(format.DefaultRestoreFlags, &sb)))
+			require.Equal(t, tc.plainSQL, sb.String())
+		})
+	}
+}
+
 func TestAlterPlacementPolicyRestore(t *testing.T) {
 	sourceSQL := "alter placement policy p1 primary_region=\"r1\" regions='r1,r2' followers=1"
 	cases := []struct {
