@@ -107,6 +107,16 @@ func onDropForeignKey(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 		job.State = model.JobStateCancelled
 		return ver, errors.Trace(err)
 	}
+	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
+		if model.FindFKInfoByName(tblInfo.ForeignKeys, args.FkName.L) == nil {
+			job.State = model.JobStateCancelled
+			return ver, infoschema.ErrForeignKeyNotExists.GenWithStackByArgs(args.FkName)
+		}
+		// Dropping a foreign key cannot be rolled back, so wait until the other sub-jobs, such as
+		// a column change that rebuilds a unique index, can no longer fail.
+		job.MarkNonRevertible()
+		return ver, nil
+	}
 	return dropForeignKey(jobCtx, job, tblInfo, args.FkName)
 }
 

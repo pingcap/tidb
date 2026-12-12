@@ -2186,3 +2186,70 @@ func TestDropForeignKeyAndModifyColumnCollation(t *testing.T) {
 	require.Equal(t, []string{"child.k=utf8mb4_unicode_ci", "gp.k=utf8mb4_bin", "parent.k=utf8mb4_unicode_ci"}, collations())
 	require.Empty(t, foreignKeys())
 }
+
+func TestDropForeignKeyIsAtomicWithCollationChange(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tkCancel := testkit.NewTestKit(t, store)
+	tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+	tk.MustExec("set @@foreign_key_checks=1")
+	tk.MustExec("use test")
+
+	reset := func() {
+		tk.MustExec("drop table if exists child, parent, parent2")
+		tk.MustExec("create table parent (k varchar(20) primary key) charset utf8mb4 collate utf8mb4_bin")
+		tk.MustExec("create table parent2 (k varchar(20) primary key) charset utf8mb4 collate utf8mb4_bin")
+		tk.MustExec("create table child (id int primary key, k varchar(20), unique key uk(k), constraint fk foreign key (k) references parent(k), constraint fk2 foreign key (k) references parent2(k)) charset utf8mb4 collate utf8mb4_bin")
+		tk.MustExec("insert into parent values ('a'), ('A')")
+		tk.MustExec("insert into parent2 values ('a'), ('A')")
+		tk.MustExec("insert into child values (1, 'a'), (2, 'A')")
+	}
+	checkUnchanged := func(alter string) {
+		tk.MustQuery("select constraint_name from information_schema.referential_constraints where constraint_schema='test' and table_name='child' order by constraint_name").Check(testkit.Rows("fk", "fk2"))
+		tk.MustQuery("select collation_name from information_schema.columns where table_schema='test' and table_name='child' and column_name='k'").Check(testkit.Rows("utf8mb4_bin"))
+		for _, parent := range []string{"parent", "parent2"} {
+			require.ErrorContains(t, tk.ExecToErr("delete from "+parent+" where k = 'a'"), "foreign key constraint fails", alter)
+		}
+		require.ErrorContains(t, tk.ExecToErr("insert into child values (3, 'z')"), "foreign key constraint fails", alter)
+		tk.MustExec("admin check table child")
+	}
+
+	for _, alter := range []string{
+		"alter table child drop foreign key fk, drop foreign key fk2, modify k varchar(20) collate utf8mb4_unicode_ci",
+		"alter table child drop foreign key fk, modify k varchar(20) collate utf8mb4_unicode_ci, drop foreign key fk2",
+		"alter table child modify k varchar(20) collate utf8mb4_unicode_ci, drop foreign key fk, drop foreign key fk2",
+	} {
+		// Rebuilding the unique index finds a duplicate.
+		reset()
+		tk.MustGetErrCode(alter, errno.ErrDupEntry)
+		checkUnchanged(alter)
+
+		// The job is cancelled while the index is being rebuilt.
+		reset()
+		tk.MustExec("delete from child where id = 2")
+		cancelled := false
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if cancelled || job.Type != model.ActionMultiSchemaChange {
+				return
+			}
+			for _, sub := range job.MultiSchemaInfo.SubJobs {
+				if sub.Type == model.ActionModifyColumn && sub.SchemaState == model.StateWriteReorganization {
+					cancelled = true
+					jobID := fmt.Sprint(job.ID)
+					tkCancel.MustQuery("admin cancel ddl jobs " + jobID).Check(testkit.Rows(jobID + " successful"))
+				}
+			}
+		})
+		tk.MustGetErrCode(alter, errno.ErrCancelledDDLJob)
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+		require.True(t, cancelled, alter)
+		checkUnchanged(alter)
+
+		// Without the duplicate the same statement drops both foreign keys.
+		tk.MustExec(alter)
+		tk.MustQuery("select constraint_name from information_schema.referential_constraints where constraint_schema='test' and table_name='child'").Check(testkit.Rows())
+		tk.MustExec("delete from parent")
+		tk.MustExec("insert into child values (3, 'z')")
+		tk.MustExec("admin check table child")
+	}
+}
