@@ -459,6 +459,10 @@ func (e *IndexReaderExecutor) open(ctx context.Context, kvRanges []kv.KeyRange) 
 		for _, kvReq := range kvReqs {
 			result, err := e.SelectResult(ctx, e.dctx, kvReq, exec.RetTypes(e), getPhysicalPlanIDs(e.plans), e.ID())
 			if err != nil {
+				// e.result is not set yet, so Close cannot release these.
+				for _, r := range results {
+					_ = r.Close()
+				}
 				return err
 			}
 			results = append(results, result)
