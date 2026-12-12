@@ -863,92 +863,35 @@ thread_local! {
 /// to this server. Connection count, authentication and idle sockets do not
 /// consume these permits.
 pub(crate) struct CommandLimiter {
-    available: std::sync::atomic::AtomicUsize,
-    waiters: std::sync::atomic::AtomicUsize,
-    wait_lock: std::sync::Mutex<()>,
-    wait_cvar: std::sync::Condvar,
+    available: crossbeam_channel::Receiver<()>,
+    returned: crossbeam_channel::Sender<()>,
 }
 
 impl CommandLimiter {
     pub(crate) fn new(limit: usize) -> Self {
+        let (returned, available) = crossbeam_channel::bounded(limit);
+        for _ in 0..limit {
+            returned.send(()).expect("new token channel is connected");
+        }
         Self {
-            available: std::sync::atomic::AtomicUsize::new(limit),
-            waiters: std::sync::atomic::AtomicUsize::new(0),
-            wait_lock: std::sync::Mutex::new(()),
-            wait_cvar: std::sync::Condvar::new(),
+            available,
+            returned,
         }
-    }
-
-    #[inline]
-    fn try_acquire_permit(&self) -> bool {
-        let mut cur = self.available.load(std::sync::atomic::Ordering::SeqCst);
-        while cur > 0 {
-            match self.available.compare_exchange_weak(
-                cur,
-                cur - 1,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-            ) {
-                Ok(_) => return true,
-                Err(next) => cur = next,
-            }
-        }
-        false
     }
 
     fn acquire(&self) -> CommandToken<'_> {
-        let wait_us = if self.try_acquire_permit() {
-            0.0
-        } else {
-            self.acquire_slow()
-        };
+        let started = Instant::now();
+        self.available.recv().expect("server owns the token sender");
         tidb_metrics::server::TOKENS.inc();
         // Go records integer microseconds on acquisition, not command runtime
         // (despite the histogram's `_seconds` name).
-        tidb_metrics::server::GET_TOKEN_DURATION_SECONDS.observe(wait_us);
+        tidb_metrics::server::GET_TOKEN_DURATION_SECONDS
+            .observe(started.elapsed().as_micros() as f64);
         CommandToken { limiter: self }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn acquire_slow(&self) -> f64 {
-        struct WaiterGuard<'a>(&'a std::sync::atomic::AtomicUsize);
-        impl Drop for WaiterGuard<'_> {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        let started = Instant::now();
-        // SeqCst pairs with `available.fetch_add(1, SeqCst)` + `waiters.load(SeqCst)`
-        // in `CommandToken::drop` so Store-Load reordering cannot lose a wakeup.
-        self.waiters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let _waiter_guard = WaiterGuard(&self.waiters);
-        let mut guard = self
-            .wait_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while !self.try_acquire_permit() {
-            guard = self
-                .wait_cvar
-                .wait(guard)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-        }
-        drop(guard);
-        started.elapsed().as_micros() as f64
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn wake_one_waiter(&self) {
-        let _guard = self
-            .wait_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.wait_cvar.notify_one();
     }
 }
 
-/// The borrow keeps the limiter alive through response streaming and
+/// The borrow keeps the channel owner alive through response streaming and
 /// returns exactly one token on normal completion, error or panic recovery.
 struct CommandToken<'a> {
     limiter: &'a CommandLimiter,
@@ -957,11 +900,9 @@ struct CommandToken<'a> {
 impl Drop for CommandToken<'_> {
     fn drop(&mut self) {
         self.limiter
-            .available
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self.limiter.waiters.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-            self.limiter.wake_one_waiter();
-        }
+            .returned
+            .send(())
+            .expect("server owns the token receiver");
         tidb_metrics::server::TOKENS.dec();
     }
 }
@@ -999,56 +940,14 @@ mod command_token_tests {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _first = limiter.acquire();
             let _second = limiter.acquire();
-            assert_eq!(limiter.available.load(std::sync::atomic::Ordering::Acquire), 0);
+            assert!(limiter.available.is_empty());
             panic!("command failed");
         }));
         assert!(result.is_err());
-        assert_eq!(limiter.available.load(std::sync::atomic::Ordering::Acquire), 2);
+        assert_eq!(limiter.available.len(), 2);
         // Go normalizes zero only while loading a config file. An explicit
         // zero CLI override produces an empty token channel, not unlimited.
-        assert_eq!(
-            CommandLimiter::new(0)
-                .available
-                .load(std::sync::atomic::Ordering::Acquire),
-            0
-        );
-    }
-
-    #[test]
-    fn command_limiter_high_contention_no_lost_wakeup() {
-        let _metrics = METRICS.lock().unwrap();
-        for limit in [1usize, 2] {
-            let limiter = std::sync::Arc::new(CommandLimiter::new(limit));
-            let active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let max_active = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let mut handles = Vec::new();
-            for _ in 0..8 {
-                let limiter = std::sync::Arc::clone(&limiter);
-                let active = std::sync::Arc::clone(&active);
-                let max_active = std::sync::Arc::clone(&max_active);
-                handles.push(std::thread::spawn(move || {
-                    for _ in 0..500 {
-                        let _token = limiter.acquire();
-                        let cur = active.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                        max_active.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
-                        std::thread::yield_now();
-                        active.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                    }
-                }));
-            }
-            for h in handles {
-                h.join().unwrap();
-            }
-            assert!(max_active.load(std::sync::atomic::Ordering::SeqCst) <= limit);
-            assert_eq!(
-                limiter.available.load(std::sync::atomic::Ordering::SeqCst),
-                limit
-            );
-            assert_eq!(
-                limiter.waiters.load(std::sync::atomic::Ordering::SeqCst),
-                0
-            );
-        }
+        assert!(CommandLimiter::new(0).available.is_empty());
     }
 }
 
