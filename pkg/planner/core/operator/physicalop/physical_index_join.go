@@ -271,6 +271,12 @@ func (cwc *ColWithCmpFuncManager) AppendNewExpr(opName string, arg expression.Ex
 	}
 }
 
+// RangeArgs returns the expressions evaluated by BuildRangesByRow on the outer row.
+// Callers must treat the returned slice and its expressions as read-only.
+func (cwc *ColWithCmpFuncManager) RangeArgs() []expression.Expression {
+	return cwc.opArg
+}
+
 // CompareRow compares the rows for deduplicate.
 func (cwc *ColWithCmpFuncManager) CompareRow(lhs, rhs chunk.Row) int {
 	for i, col := range cwc.AffectedColSchema.Columns {

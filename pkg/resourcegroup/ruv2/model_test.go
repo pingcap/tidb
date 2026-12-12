@@ -69,20 +69,6 @@ func TestDefaultDDLWeights(t *testing.T) {
 }
 
 func TestCalculate(t *testing.T) {
-	t.Run("relative expression premium", func(t *testing.T) {
-		units := StmtUnits{CPUWork: 10, ExprUnits: ExprUnits{ExprLike: 1, ExprJSON: 2, ExprRegexp: 3, ExprHash: 4}}
-		weights := StmtWeights{CPUWork: 2, ExprLikeExtraMultiplier: 1, ExprJSONExtraMultiplier: 3, ExprRegexpExtraMultiplier: 5, ExprHashExtraMultiplier: 7}
-		const want = 2 * (10 + 1*1 + 2*3 + 3*5 + 4*7)
-		if got, ok := Calculate(units, weights); !ok || got.TotalRU != want {
-			t.Fatalf("Calculate() = %+v, %v, want %d RU", got, ok, want)
-		}
-		// Operator-local CPUWork can round down when subtracting subtree totals.
-		units.CPUWork = math.Nextafter(10, 0)
-		if !units.Valid() {
-			t.Fatal("rounded operator CPU work must remain valid")
-		}
-	})
-
 	units := StmtUnits{
 		CPUWork: 1, ScanBytes: 2, NetBytes: 3, FrontendCompileBytes: 4,
 		HashStateRows: 5, JoinOutputRows: 6, WriteStatement: 7,
@@ -110,7 +96,6 @@ func TestCalculateRejectsInvalidInput(t *testing.T) {
 		weights StmtWeights
 	}{
 		{name: "negative expression count", units: StmtUnits{ExprUnits: ExprUnits{ExprJSON: -1}}, weights: DefaultWeights()},
-		{name: "infinite extra multiplier", weights: StmtWeights{ExprRegexpExtraMultiplier: math.Inf(1)}},
 		{name: "negative unit", units: StmtUnits{CPUWork: -1}, weights: DefaultWeights()},
 		{name: "NaN unit", units: StmtUnits{ScanBytes: math.NaN()}, weights: DefaultWeights()},
 		{name: "infinite unit", units: StmtUnits{WriteBytes: math.Inf(1)}, weights: DefaultWeights()},
@@ -206,5 +191,63 @@ func TestCrossAZNetwork(t *testing.T) {
 	weights.CrossAZNetByte = -1
 	if _, ok := Calculate(StmtUnits{}, weights); ok {
 		t.Fatal("negative cross-AZ weight")
+	}
+}
+
+func BenchmarkCompiledFormulaCalculate(b *testing.B) {
+	const linearAllUnits = "cpuwork * 1.5 + scanbyte * 0.125 + netbyte * 0.25 + crossaznetbyte * 0.5 + " +
+		"frontendcompilebyte * 0.125 + hashstaterow * 2 + joinoutputrow * 3 + " +
+		"writestatement * 4 + operatornum * 5 + writekey * 6 + writebyte * 0.0625 + " +
+		"expr_like + expr_json + expr_regexp + expr_hash"
+	units := StatementUnits{
+		TiDB: StmtUnits{CPUWork: 128, FrontendCompileBytes: 192, HashStateRows: 24, OperatorNum: 4, WriteStatement: 1},
+		TiKV: StmtUnits{ScanBytes: 16384, NetBytes: 4096, OperatorNum: 3, WriteKeys: 32, WriteBytes: 2048},
+		TiFlash: StmtUnits{
+			CPUWork: 640, ScanBytes: 32768, NetBytes: 8192, CrossAZNetBytes: 2048,
+			HashStateRows: 64, JoinOutputRows: 128, OperatorNum: 5,
+		},
+	}
+	for _, scenario := range []struct {
+		name    string
+		tidb    string
+		tikv    string
+		tiflash string
+		total   string
+	}{
+		{name: "zero", tidb: "0", tikv: "0", tiflash: "0", total: "0"},
+		{
+			name:    "linear",
+			tidb:    "cpuwork * 1.5",
+			tikv:    "scanbyte * 0.125",
+			tiflash: "(cpuwork + scanbyte) * 10",
+			total:   "tidbRU + tikvRU + tiflashRU",
+		},
+		{
+			name:    "linear-all-units",
+			tidb:    linearAllUnits,
+			tikv:    linearAllUnits,
+			tiflash: linearAllUnits,
+			total:   "tidbRU + tikvRU + tiflashRU",
+		},
+		{
+			name:    "nonlinear",
+			tidb:    "cpuwork * (1 + hashstaterow * 0.01) + frontendcompilebyte * 0.125",
+			tikv:    "scanbyte * 0.125 + netbyte * (1 + operatornum * 0.01)",
+			tiflash: "10 * (cpuwork + scanbyte * 0.125 + crossaznetbyte * 0.5) + hashstaterow * joinoutputrow * 0.01",
+			total:   "tidbRU + tikvRU + tiflashRU + operatornum * operatornum",
+		},
+	} {
+		b.Run(scenario.name, func(b *testing.B) {
+			calculator, err := CompileFormula(scenario.tidb, scenario.tikv, scenario.tiflash, scenario.total)
+			if err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, _, _, _, err := calculator.Calculate(units); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

@@ -553,11 +553,9 @@ func calculateStatementRUPlanChildFirst(
 	if operator == nil || operator.Origin == nil {
 		return statementRUOperatorResult{state: statementRUOperatorInvalid}
 	}
-	var beforeSubtree ruv2.StmtUnits
-	var beforeSubtreeTiFlashRU float64
+	var beforeSubtree StatementUnits
 	if operatorRUs != nil {
-		beforeSubtree = calculator.units
-		beforeSubtreeTiFlashRU = calculator.tiFlashRU(currentStatementRUWeights())
+		beforeSubtree = calculator.engineUnits()
 	}
 	children := make([]statementRUOperatorResult, len(operator.ChildrenIdx))
 	childState := statementRUOperatorComplete
@@ -615,12 +613,12 @@ func calculateStatementRUPlanChildFirst(
 	beforeCPU, beforeHashState := calculator.units.CPUWork, calculator.units.HashStateRows
 	beforeJoinOutput, beforeNet, beforeCrossAZ := calculator.units.JoinOutputRows, calculator.units.NetBytes, calculator.units.CrossAZNetBytes
 	var beforeOperator ruv2.StmtUnits
-	var beforeOperatorTiFlashRU float64
+	var beforeOperatorEngineUnits StatementUnits
 	if calculator.report != nil || operatorRUs != nil {
 		beforeOperator = calculator.units
 	}
 	if operatorRUs != nil {
-		beforeOperatorTiFlashRU = calculator.tiFlashRU(currentStatementRUWeights())
+		beforeOperatorEngineUnits = calculator.engineUnits()
 	}
 
 	switch origin := operator.Origin.(type) {
@@ -1047,19 +1045,28 @@ func calculateStatementRUPlanChildFirst(
 		if len(operatorRUs) != len(tree) {
 			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
-		cumUnits := calculator.units.Sub(beforeSubtree)
-		if operatorIndex == 0 {
-			selfUnits = selfUnits.Add(rootOwnedUnits)
-			cumUnits = cumUnits.Add(rootOwnedUnits)
+		formula := StatementRUFormulaCalculator
+		if formula == nil {
+			return statementRUOperatorResult{state: statementRUOperatorInvalid}
 		}
-		weights := currentStatementRUWeights()
-		selfResult, _ := ruv2.Calculate(selfUnits, weights)
-		cumResult, _ := ruv2.Calculate(cumUnits, weights)
-		tiFlashRU := calculator.tiFlashRU(weights)
-		selfResult.TotalRU += (tiFlashRU - beforeOperatorTiFlashRU) * (statementRUTiFlashMultiplier - 1)
-		cumResult.TotalRU += (tiFlashRU - beforeSubtreeTiFlashRU) * (statementRUTiFlashMultiplier - 1)
-		operatorRUs[operatorIndex].SelfRU = selfResult.TotalRU
-		operatorRUs[operatorIndex].CumRU = cumResult.TotalRU
+		engineUnits := calculator.engineUnits()
+		selfEngineUnits := engineUnits.Sub(beforeOperatorEngineUnits)
+		cumEngineUnits := engineUnits.Sub(beforeSubtree)
+		if operatorIndex == 0 {
+			rootEngineUnits := (statementRUCalculator{units: rootOwnedUnits}).engineUnits()
+			selfEngineUnits = selfEngineUnits.Add(rootEngineUnits)
+			cumEngineUnits = cumEngineUnits.Add(rootEngineUnits)
+		}
+		_, _, _, selfRU, err := formula.Calculate(selfEngineUnits)
+		if err != nil || selfRU < 0 || math.IsNaN(selfRU) || math.IsInf(selfRU, 0) {
+			return statementRUOperatorResult{state: statementRUOperatorInvalid}
+		}
+		_, _, _, cumRU, err := formula.Calculate(cumEngineUnits)
+		if err != nil || cumRU < 0 || math.IsNaN(cumRU) || math.IsInf(cumRU, 0) {
+			return statementRUOperatorResult{state: statementRUOperatorInvalid}
+		}
+		operatorRUs[operatorIndex].SelfRU = selfRU
+		operatorRUs[operatorIndex].CumRU = cumRU
 	}
 
 	return statementRUOperatorResult{
@@ -1071,7 +1078,7 @@ func calculateStatementRUPlanChildFirst(
 // collectStatementRUJoinUnits charges one supported root Join or MPP HashJoin using
 // these formulas:
 //
-//	CPUWork = (left child rows + right child rows) * input expression count + joined rows * other condition count
+//	CPUWork = (left child rows + right child rows) * input expression count + max(outer rows, range builds) * range argument work + joined rows * other condition count
 //	JoinOutputRows = candidate pairs processed before other conditions
 //	HashStateRows = constructed HashJoin lookup-state rows
 //
@@ -1116,6 +1123,25 @@ func collectStatementRUJoinUnits(
 	}
 	inputRows := float64(children[0].outputRows) + float64(children[1].outputRows)
 	input := statementRUExprWork{base: float64(contract.keySlots), evaluateDeferred: operator.IsRoot}
+	if filters := contract.compareFilters; filters != nil {
+		input.base += float64(len(filters.OpType))
+		// Keep the outer-row estimate even when lookup keys were deduplicated,
+		// but account for repeated range builds across partitions.
+		rangeRows := runtimeStatsColl.GetIndexJoinRangeRows(operator.Origin.ID())
+		if rangeRows < 0 {
+			return statementRUOperatorInvalid
+		}
+		// The outer (build) side comes first unless the flat plan says otherwise.
+		outer := 0
+		if operator.NeedReverseDriverSide {
+			outer = 1
+		}
+		rangeWork := statementRUExprWork{evaluateDeferred: true}
+		if !rangeWork.addExprs(filters.RangeArgs(), false) ||
+			!addStatementRUExprWork(&delta, rangeWork, float64(max(rangeRows, children[outer].outputRows))) {
+			return statementRUOperatorInvalid
+		}
+	}
 	other := statementRUExprWork{evaluateDeferred: operator.IsRoot}
 	if !input.addExprs(contract.left, true) || !input.addExprs(contract.right, true) || !other.addExprs(contract.other, true) ||
 		!addStatementRUExprWork(&delta, input, inputRows) || !addStatementRUExprWork(&delta, other, joinedRows) ||
@@ -1135,6 +1161,7 @@ func collectStatementRUJoinUnits(
 
 type statementRUJoinContract struct {
 	keySlots           int
+	compareFilters     *physicalop.ColWithCmpFuncManager
 	left, right, other expression.CNFExprs
 	hashState          bool
 }
@@ -1149,12 +1176,6 @@ type statementRUJoinContract struct {
 //	IndexMergeJoin = CompareFuncs + OuterCompareFuncs + LeftConditions + RightConditions + CompareFilters.OpType
 func statementRUJoinContractForPlan(plan base.Plan) (statementRUJoinContract, bool) {
 	contract := statementRUJoinContract{}
-	compareFilterCount := func(filters *physicalop.ColWithCmpFuncManager) int {
-		if filters == nil {
-			return 0
-		}
-		return len(filters.OpType)
-	}
 	var joinType base.JoinType
 	switch join := plan.(type) {
 	case *physicalop.PhysicalHashJoin:
@@ -1169,16 +1190,18 @@ func statementRUJoinContractForPlan(plan base.Plan) (statementRUJoinContract, bo
 	case *physicalop.PhysicalIndexJoin:
 		contract.left, contract.right, contract.other = join.LeftConditions, join.RightConditions, join.OtherConditions
 		joinType = join.JoinType
-		contract.keySlots = len(join.OuterJoinKeys) + compareFilterCount(join.CompareFilters)
+		contract.keySlots = len(join.OuterJoinKeys)
+		contract.compareFilters = join.CompareFilters
 	case *physicalop.PhysicalIndexHashJoin:
 		contract.left, contract.right, contract.other = join.LeftConditions, join.RightConditions, join.OtherConditions
 		joinType = join.JoinType
-		contract.keySlots = len(join.OuterHashKeys) + compareFilterCount(join.CompareFilters)
+		contract.keySlots = len(join.OuterHashKeys)
+		contract.compareFilters = join.CompareFilters
 	case *physicalop.PhysicalIndexMergeJoin:
 		contract.left, contract.right, contract.other = join.LeftConditions, join.RightConditions, join.OtherConditions
 		joinType = join.JoinType
-		contract.keySlots = len(join.CompareFuncs) + len(join.OuterCompareFuncs) +
-			compareFilterCount(join.CompareFilters)
+		contract.keySlots = len(join.CompareFuncs) + len(join.OuterCompareFuncs)
+		contract.compareFilters = join.CompareFilters
 	default:
 		return statementRUJoinContract{}, false
 	}

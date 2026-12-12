@@ -2219,6 +2219,31 @@ func TestStatementRUReportModesSQL(t *testing.T) {
 			tk.MustExec("update ru_report_modes set v = 2 where id = 1")
 		})
 	}
+	t.Run("index join range hash without candidates", func(t *testing.T) {
+		config.UpdateGlobal(func(c *config.Config) { c.RUV2.ReportMode = config.RUReportModeFull })
+		tk.MustExec("create table ru_outer(k int not null, s varchar(32) not null)")
+		tk.MustExec("insert into ru_outer values (1, 'a'), (2, 'b')")
+		const sql = "select /*+ INL_JOIN(i) */ o.k from ru_outer o join ru_inner i on i.k = o.k and i.s > md5(o.s)"
+		counter := metrics.RUV2Unit.WithLabelValues("tidb", "lookup_join", metrics.LblRUV2UnitExprHash)
+		tk.MustExec("set @@tidb_partition_prune_mode = 'dynamic'")
+		for _, tc := range []struct {
+			indexAndPartition string
+			hashes            float64
+		}{
+			{"key(k, s))", 2},
+			{"primary key(k, s) clustered) partition by hash(k) partitions 4", 2},
+			// The equality key cannot locate the partition, so each partition builds its own ranges.
+			{"primary key(k, s) clustered) partition by key(s) partitions 4", 8},
+		} {
+			tk.MustExec("create table ru_inner(k int not null, s varchar(32) not null, " + tc.indexAndPartition)
+			tk.MustExec("insert into ru_inner values (3, 'c')")
+			tk.MustExec("analyze table ru_inner")
+			before := testutil.ToFloat64(counter)
+			tk.MustQuery(sql).Check(testkit.Rows())
+			require.Equal(t, tc.hashes, testutil.ToFloat64(counter)-before, tc.indexAndPartition)
+			tk.MustExec("drop table ru_inner")
+		}
+	})
 	t.Run("prepared deferred hash", func(t *testing.T) {
 		config.UpdateGlobal(func(c *config.Config) { c.RUV2.ReportMode = config.RUReportModeFull })
 		tk.MustExec("create table ru_deferred(a varchar(10))")

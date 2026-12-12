@@ -146,7 +146,6 @@ func TestStatementRUMPPPublication(t *testing.T) {
 	config.UpdateGlobal(func(c *config.Config) {
 		c.RUV2.ReportMode = config.RUReportModeFull
 		c.RUV2.StmtWeights.NetByte = 2
-		c.RUV2.StmtWeights.ExprHashExtraMultiplier = 4
 	})
 	fixture := newStatementRUSimpleSelectFixture(t)
 	ctx := fixture.stmt.Ctx.(*mock.Context)
@@ -209,8 +208,15 @@ func TestStatementRUMPPPublication(t *testing.T) {
 	require.Equal(t, float64(19+20*2), withResidual.units.CPUWork)
 	require.Equal(t, float64(20), withResidual.units.JoinOutputRows)
 	require.Equal(t, float64(20), withResidual.units.ExprHash)
-	require.Equal(t, float64((20*2+20*4)*statementRUTiFlashMultiplier), withResidual.engineRU.TiFlash-finalized.engineRU.TiFlash)
+	require.Equal(t, float64(20*2*statementRUTiFlashMultiplier), withResidual.engineRU.TiFlash-finalized.engineRU.TiFlash)
 	requireStatementRUReportConservation(t, withResidual)
+	t.Run("TiFlash expression formula", func(t *testing.T) {
+		useStatementRUFormula(t, "0", "0", "4 * expr_hash")
+		priced, ok := calculateStatementRU(flat, sc.RuntimeStatsColl, ctx.GetSessionVars().RUV2Metrics, statementRUWriteSnapshot{}, fixture.owner.calculationSetup, true)
+		require.True(t, ok)
+		require.Equal(t, 80.0, priced.engineRU.TiFlash)
+		require.Equal(t, 80.0, priced.result.TotalRU)
+	})
 	join.OtherConditions = nil
 	require.Equal(t, float64(300), finalized.units.ScanBytes)
 	require.Equal(t, float64(50), finalized.units.NetBytes)

@@ -76,17 +76,25 @@ func TestStatementRUExprWork(t *testing.T) {
 	} {
 		in := fn(ast.In, intType, md5, literal, tc.rhs).(*expression.ScalarFunction)
 		require.Equal(t, tc.leafOnlyList, in.HasLeafOnlyInList())
+		resolved, err := in.ResolveIndices(expression.NewSchema(textCol))
+		require.NoError(t, err)
+		require.Equal(t, tc.leafOnlyList, resolved.(*expression.ScalarFunction).HasLeafOnlyInList())
 		work := statementRUExprWork{evaluateDeferred: true}
-		require.True(t, work.addExpr(in, true))
+		require.True(t, work.addExpr(resolved, true))
 		require.Equal(t, tc.hashes, work.ExprHash)
 		require.Equal(t, 1+tc.hashes, work.base)
 	}
 	// Projection elimination may substitute an expression for a cloned column.
-	rewritten := fn(ast.In, intType, textCol, literal, textCol).Clone().(*expression.ScalarFunction)
+	// Duplicate literals are removed before the column index is recorded.
+	rewritten := fn(ast.In, intType, textCol, literal, literal, textCol).Clone().(*expression.ScalarFunction)
+	require.Len(t, rewritten.GetArgs(), 3)
+	require.True(t, rewritten.HasLeafOnlyInList())
 	rewritten.GetArgs()[2] = md5
+	require.False(t, rewritten.HasLeafOnlyInList())
 	var rewrittenWork statementRUExprWork
 	require.True(t, rewrittenWork.addExpr(rewritten, true))
 	require.Equal(t, float64(1), rewrittenWork.ExprHash)
+	require.Equal(t, float64(2), rewrittenWork.base)
 
 	for _, tc := range []struct {
 		name string
@@ -165,20 +173,37 @@ func TestStatementRUJSONCast(t *testing.T) {
 	}
 }
 
-func BenchmarkStatementRUConstantInList(b *testing.B) {
+func BenchmarkStatementRUInList(b *testing.B) {
 	ctx := mock.NewContext().GetExprCtx()
 	tp := types.NewFieldType(mysql.TypeLonglong)
-	args := []expression.Expression{&expression.Column{RetType: tp}}
-	for i := range 10000 {
-		args = append(args, &expression.Constant{Value: types.NewIntDatum(int64(i)), RetType: tp})
-	}
-	in, err := expression.NewFunctionBase(ctx, ast.In, tp, args...)
-	require.NoError(b, err)
-	b.ReportAllocs()
-	for b.Loop() {
-		var work statementRUExprWork
-		if !work.addExpr(in, true) || work.base != 1 {
-			b.Fatal(work)
-		}
+	col := &expression.Column{RetType: tp}
+	for _, tc := range []struct {
+		name    string
+		columns int
+	}{
+		{"constants", 0},
+		{"mixed", 1},
+		{"columns", 10000},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			args := []expression.Expression{col}
+			for i := range 10000 - tc.columns {
+				args = append(args, &expression.Constant{Value: types.NewIntDatum(int64(i)), RetType: tp})
+			}
+			for range tc.columns {
+				args = append(args, col)
+			}
+			in, err := expression.NewFunctionBase(ctx, ast.In, tp, args...)
+			require.NoError(b, err)
+			resolved, err := in.ResolveIndices(expression.NewSchema(col))
+			require.NoError(b, err)
+			b.ReportAllocs()
+			for b.Loop() {
+				var work statementRUExprWork
+				if !work.addExpr(resolved, true) || work.base != 1 {
+					b.Fatal(work)
+				}
+			}
+		})
 	}
 }

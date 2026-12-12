@@ -98,17 +98,9 @@ func (c *inFunctionClass) getFunction(ctx BuildContext, args []Expression) (sig 
 	if err != nil {
 		return nil, err
 	}
-	in := baseInSig{baseBuiltinFunc: bf, leafOnlyList: true}
+	in := baseInSig{baseBuiltinFunc: bf, leafOnlyAtBuild: true}
 	for i := 1; i < len(args); i++ {
-		if in.leafOnlyList {
-			switch arg := args[i].(type) {
-			case *Column, *CorrelatedColumn:
-			case *Constant:
-				in.leafOnlyList = arg.DeferredExpr == nil && arg.ParamMarker == nil
-			default:
-				in.leafOnlyList = false
-			}
-		}
+		in.leafOnlyAtBuild = in.leafOnlyAtBuild && isInListLeaf(args[i])
 		DisableParseJSONFlag4Expr(ctx.GetEvalCtx(), args[i])
 	}
 	bf.tp.SetFlen(1)
@@ -201,7 +193,7 @@ type baseInSig struct {
 	// It works with builtinInXXXSig.hashset to accelerate 'eval'.
 	nonConstArgsIdx []int
 	hasNull         bool
-	leafOnlyList    bool // Only plain constants and columns on the RHS after coercion.
+	leafOnlyAtBuild bool // Only plain constants and columns on the RHS after coercion.
 
 	// NOTE: Any new fields added here must be thread-safe or immutable during execution,
 	// as this expression may be shared across sessions.
@@ -215,14 +207,36 @@ func (sf *ScalarFunction) HasLeafOnlyInList() bool {
 	return ok && in.hasLeafOnlyInList()
 }
 
-func (b *baseInSig) hasLeafOnlyInList() bool { return b.leafOnlyList }
+func isInListLeaf(arg Expression) bool {
+	switch x := arg.(type) {
+	case *Column, *CorrelatedColumn:
+		return true
+	case *Constant:
+		return x.DeferredExpr == nil && x.ParamMarker == nil
+	default:
+		return false
+	}
+}
+
+func (b *baseInSig) hasLeafOnlyInList() bool {
+	if !b.leafOnlyAtBuild {
+		return false
+	}
+	// Projection elimination can replace columns after cloning. Recheck just
+	// their positions in the deduplicated list, leaving literals untouched.
+	for _, i := range b.nonConstArgsIdx {
+		if !isInListLeaf(b.args[i]) {
+			return false
+		}
+	}
+	return true
+}
 
 func (b *baseInSig) cloneFrom(from *baseInSig) {
 	b.baseBuiltinFunc.cloneFrom(&from.baseBuiltinFunc)
 	b.nonConstArgsIdx = slices.Clone(from.nonConstArgsIdx)
 	b.hasNull = from.hasNull
-	// Projection elimination can replace a column in the cloned list with a function.
-	b.leafOnlyList = from.leafOnlyList && len(from.nonConstArgsIdx) == 0
+	b.leafOnlyAtBuild = from.leafOnlyAtBuild
 }
 
 // builtinInIntSig see https://dev.mysql.com/doc/refman/5.7/en/comparison-operators.html#function_in

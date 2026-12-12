@@ -1566,6 +1566,12 @@ func preSplitAndScatterTable(ctx sessionctx.Context, store kv.Storage, tbInfo *m
 }
 
 func (e *executor) FlashbackCluster(ctx sessionctx.Context, flashbackTS uint64) error {
+	if kerneltype.IsNextGen() {
+		return variable.ErrNotSupportedInNextGen.GenWithStackByArgs(
+			"FLASHBACK CLUSTER",
+		)
+	}
+
 	logutil.DDLLogger().Info("get flashback cluster job", zap.Stringer("flashbackTS", oracle.GetTimeFromTS(flashbackTS)))
 	nowTS, err := ctx.GetStore().GetOracle().GetTimestamp(e.ctx, &oracle.Option{})
 	if err != nil {
@@ -7776,7 +7782,7 @@ func (e *executor) ModifyMaskingPolicyExpression(ctx sessionctx.Context, ident a
 	}
 
 	// Validate and restore the new expression.
-	exprStr, err := restoreMaskingExpression(spec.MaskingPolicyExpr)
+	exprStr, err := checkAndRestoreMaskingExpression(spec.MaskingPolicyExpr)
 	if err != nil {
 		return errors.Trace(err)
 	}
@@ -8909,4 +8915,8 @@ func checkAndWarnMissingRegionSplitPolicy(ctx sessionctx.Context, tblInfo *model
 		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackError(
 			"It is recommended to add a region split strategy to the new index '" + newIndexName.O + "' to avoid write hotspots"))
 	}
+}
+
+func checkTableModeIsNormal(tblInfo *model.TableInfo) error {
+	return dbutil.CheckTableModeIsNormal(tblInfo.Name, tblInfo.Mode)
 }

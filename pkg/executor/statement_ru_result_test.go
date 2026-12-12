@@ -438,6 +438,7 @@ func TestStatementRUResultValueContracts(t *testing.T) {
 				JoinOutputRows:       8,
 			},
 		}
+		calculator.recordOperatorUnits(statementRUTiDB, calculator.units)
 		finalized, ok := calculator.finalize()
 		require.True(t, ok)
 		require.Equal(t, ruv2.StmtResult{TotalRU: 65}, finalized.result)

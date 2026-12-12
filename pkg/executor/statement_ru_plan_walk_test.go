@@ -199,6 +199,7 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		}
 	})
 	t.Run("projection hash work after fractional sort", func(t *testing.T) {
+		useStatementRUFormula(t, "cpu_work + 4 * expr_hash + operator_num", "0", "0")
 		ctx := mock.NewContext()
 		stats := &property.StatsInfo{}
 		mem := physicalop.PhysicalMemTable{}.Init(ctx, stats, 0)
@@ -221,8 +222,8 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 		finalized, ok := calculator.finalize()
 		require.True(t, ok)
 		require.Equal(t, 5.0, finalized.units.ExprHash)
-		requireStatementRUReportConservation(t, finalized)
-		require.InDelta(t, 6, operators[0].SelfRU, 1e-9)
+		require.Equal(t, 5.0, finalized.report.matrix()[statementRUTiDB][statementRUProjection].ExprHash)
+		require.InDelta(t, 26, operators[0].SelfRU, 1e-9)
 		require.InDelta(t, finalized.result.TotalRU, operators[0].CumRU, 1e-9)
 	})
 	t.Run("DML requires typed processed work", func(t *testing.T) {
@@ -883,6 +884,36 @@ func TestStatementRUCalculationTraversal(t *testing.T) {
 	}
 
 	for _, kind := range []string{"index", "index_hash", "index_merge"} {
+		t.Run(kind+" range expression without candidates", func(t *testing.T) {
+			fixture := newStatementRUSimpleSelectFixture(t)
+			join, outer, inner := newJoin(fixture, kind)
+			col := &expression.Column{RetType: types.NewFieldType(mysql.TypeVarString)}
+			hash, err := expression.NewFunctionBase(fixture.stmt.Ctx.GetExprCtx(), ast.MD5, col.RetType, col)
+			require.NoError(t, err)
+			filters := &physicalop.ColWithCmpFuncManager{TargetCol: col, AffectedColSchema: expression.NewSchema()}
+			filters.AppendNewExpr(ast.GT, hash, []*expression.Column{col})
+			switch j := join.(type) {
+			case *physicalop.PhysicalIndexJoin:
+				j.CompareFilters = filters
+			case *physicalop.PhysicalIndexHashJoin:
+				j.CompareFilters = filters
+				// Deduplicating three outer rows into one lookup must not lower the outer-row estimate.
+				fixture.stmt.Ctx.GetSessionVars().StmtCtx.RuntimeStatsColl.RecordIndexJoinRangeRows(j.ID(), 1)
+			case *physicalop.PhysicalIndexMergeJoin:
+				j.CompareFilters = filters
+				// Exercise the flat plan with the probe side first.
+				j.InnerChildIdx = 0
+				j.SetChildren(inner, outer)
+			}
+			recordRootRows(fixture, outer, 3)
+			recordRootRows(fixture, inner, 0)
+			recordRootRows(fixture, join, 0)
+			setPlan(fixture, join)
+			requirePublication(t, fixture, ruv2.StmtUnits{
+				OperatorNum: 3, NetBytes: 20, CPUWork: 9, ExprUnits: ruv2.ExprUnits{ExprHash: 3},
+				FrontendCompileBytes: float64(len(statementRUSimpleSelectSQLForTest)),
+			})
+		})
 		t.Run(kind+" requires observed empty outer to skip probe", func(t *testing.T) {
 			fixture := newStatementRUSimpleSelectFixture(t)
 			join, outer, _ := newJoin(fixture, kind)
