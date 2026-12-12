@@ -21,11 +21,13 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	tidbconfig "github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
+	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/dxf/framework/proto"
 	"github.com/pingcap/tidb/pkg/dxf/framework/storage"
 	"github.com/pingcap/tidb/pkg/dxf/framework/taskexecutor"
@@ -36,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/importer"
 	"github.com/pingcap/tidb/pkg/ingestor/globalsort"
 	"github.com/pingcap/tidb/pkg/keyspace"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	"github.com/pingcap/tidb/pkg/objstore"
@@ -122,6 +125,93 @@ func TestPostProcessStepExecutor(t *testing.T) {
 	executor = importinto.NewPostProcessStepExecutor(1, store, taskMgr, taskMeta, taskKS, zap.NewExample())
 	err = executor.RunSubtask(context.Background(), &proto.Subtask{Meta: bytes})
 	require.NoError(t, err)
+
+	if kerneltype.IsNextGen() {
+		t.Run("nextgen_affinity_checksum_read_timeout", func(t *testing.T) {
+			ctx := context.Background()
+			require.NoError(t, infosync.SetPDScheduleConfig(ctx, map[string]any{
+				"max-affinity-merge-region-size": float64(1024),
+			}))
+			t.Cleanup(func() {
+				_ = infosync.SetPDScheduleConfig(ctx, map[string]any{
+					"max-affinity-merge-region-size": nil,
+				})
+			})
+
+			tk.MustExec("create table t_affinity (a int primary key, b int, index idx_b(b)) affinity = 'table'")
+			tk.MustExec("insert into t_affinity values (1, 2), (3, 4)")
+
+			runWithRecordedTimeouts := func(tblName string, checksumMode config.PostOpLevel) []uint64 {
+				checksumRows := tk.MustQuery("admin checksum table " + tblName).Rows()
+				meta := &importinto.PostProcessStepMeta{
+					Checksum: map[int64]importinto.Checksum{
+						-1: {
+							Sum:  uint64(asInt(checksumRows[0][2].(string))),
+							KVs:  uint64(asInt(checksumRows[0][3].(string))),
+							Size: uint64(asInt(checksumRows[0][4].(string))),
+						},
+					},
+				}
+				metaBytes, err := json.Marshal(meta)
+				require.NoError(t, err)
+
+				tbl, err := dom.InfoSchema().TableByName(ctx, ast.NewCIStr("test"), ast.NewCIStr(tblName))
+				require.NoError(t, err)
+				tm := &taskinfo.TaskMeta{
+					Plan: importer.Plan{
+						DBID:             db.ID,
+						Checksum:         checksumMode,
+						TableInfo:        tbl.Meta(),
+						DesiredTableInfo: tbl.Meta(),
+						DBName:           "test",
+					},
+				}
+				recCli := &recordingChecksumClient{Client: store.GetClient()}
+				recStore := &recordingChecksumStorage{
+					Storage:       store,
+					StorageWithPD: store.(kv.StorageWithPD),
+					cli:           recCli,
+				}
+				stepExec := importinto.NewPostProcessStepExecutor(1, recStore, taskMgr, tm, taskKS, zap.NewNop())
+				require.NoError(t, stepExec.RunSubtask(ctx, &proto.Subtask{Meta: metaBytes}))
+				return recCli.timeouts
+			}
+
+			// Affinity table carries the PD-derived deadline on both table and index requests.
+			require.Equal(t, []uint64{1034000, 1034000}, runWithRecordedTimeouts("t_affinity", config.OpLevelRequired))
+			// Plain table keeps 0 (global copr-req-timeout default).
+			require.Equal(t, []uint64{0}, runWithRecordedTimeouts("t", config.OpLevelRequired))
+			// Turned-off checksum sends no checksum RPCs.
+			require.Empty(t, runWithRecordedTimeouts("t_affinity", config.OpLevelOff))
+		})
+	}
+}
+
+type recordingChecksumClient struct {
+	kv.Client
+	mu       sync.Mutex
+	timeouts []uint64
+}
+
+func (c *recordingChecksumClient) Send(
+	ctx context.Context, req *kv.Request, vars any, option *kv.ClientSendOption,
+) kv.Response {
+	if req.Tp == kv.ReqTypeChecksum {
+		c.mu.Lock()
+		c.timeouts = append(c.timeouts, req.TiKVClientReadTimeout)
+		c.mu.Unlock()
+	}
+	return c.Client.Send(ctx, req, vars, option)
+}
+
+type recordingChecksumStorage struct {
+	kv.Storage
+	kv.StorageWithPD
+	cli *recordingChecksumClient
+}
+
+func (s *recordingChecksumStorage) GetClient() kv.Client {
+	return s.cli
 }
 
 func TestImportStepExecutorCleanupAllLocalEnginesOnRetry(t *testing.T) {

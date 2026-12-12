@@ -392,6 +392,20 @@ type buildCopTaskOpt struct {
 	exceedsBoundRetry int
 }
 
+// rebuildIgnoreReadTimeout reports whether rebuilt cop tasks should drop
+// kv.Request.TiKVClientReadTimeout and fall back to the default CoprReqTimeout
+// budget. Checksum requests carrying a budget longer than CoprReqTimeout are
+// the exception: they cannot page, so dropping back to CoprReqTimeout on
+// rebuild re-arms the livelock on large affinity regions. Short hedging
+// timeouts (<= CoprReqTimeout) and other request types keep falling back to
+// CoprReqTimeout on rebuild.
+func rebuildIgnoreReadTimeout(req *kv.Request) bool {
+	if req.Tp != kv.ReqTypeChecksum {
+		return true
+	}
+	return time.Duration(req.TiKVClientReadTimeout)*time.Millisecond <= config.GetGlobalConfig().TiKVClient.CoprReqTimeout
+}
+
 const (
 	rangeIssueDuplicate    = "duplicate"
 	rangeIssueOverlap      = "overlap"
@@ -2281,7 +2295,7 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, lockHints *req
 			cache:                       worker.store.GetRegionCache(),
 			respChan:                    false,
 			eventCb:                     task.eventCb,
-			ignoreTiKVClientReadTimeout: true,
+			ignoreTiKVClientReadTimeout: rebuildIgnoreReadTimeout(worker.req),
 		})
 		if err != nil {
 			return nil, err
@@ -2339,7 +2353,7 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, lockHints *req
 					cache:                       worker.store.GetRegionCache(),
 					respChan:                    false,
 					eventCb:                     task.eventCb,
-					ignoreTiKVClientReadTimeout: true,
+					ignoreTiKVClientReadTimeout: rebuildIgnoreReadTimeout(worker.req),
 					skipBuckets:                 true,
 					exceedsBoundRetry:           task.exceedsBoundRetry + 1,
 				})
@@ -2372,7 +2386,7 @@ func (worker *copIteratorWorker) handleCopResponse(bo *Backoffer, lockHints *req
 				cache:                       worker.store.GetRegionCache(),
 				respChan:                    false,
 				eventCb:                     task.eventCb,
-				ignoreTiKVClientReadTimeout: true,
+				ignoreTiKVClientReadTimeout: rebuildIgnoreReadTimeout(worker.req),
 				skipBuckets:                 true,
 				exceedsBoundRetry:           task.exceedsBoundRetry + 1,
 			})
@@ -2478,7 +2492,7 @@ func (worker *copIteratorWorker) rebuildStoreBatchAfterRegionCacheMiss(bo *Backo
 		cache:                       worker.store.GetRegionCache(),
 		respChan:                    false,
 		eventCb:                     task.eventCb,
-		ignoreTiKVClientReadTimeout: true,
+		ignoreTiKVClientReadTimeout: rebuildIgnoreReadTimeout(&req),
 	})
 	if err != nil {
 		return nil, err
@@ -2576,7 +2590,7 @@ func (worker *copIteratorWorker) handleBatchCopResponse(bo *Backoffer, lockHints
 				cache:                       worker.store.GetRegionCache(),
 				respChan:                    false,
 				eventCb:                     task.eventCb,
-				ignoreTiKVClientReadTimeout: true,
+				ignoreTiKVClientReadTimeout: rebuildIgnoreReadTimeout(worker.req),
 				skipBuckets:                 task.skipBuckets,
 				exceedsBoundRetry:           task.exceedsBoundRetry,
 			})
