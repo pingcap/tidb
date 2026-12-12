@@ -15,6 +15,7 @@
 package ddl
 
 import (
+	"context"
 	"sync"
 
 	sess "github.com/pingcap/tidb/pkg/ddl/session"
@@ -25,12 +26,42 @@ import (
 
 type actionStepFunc func(w *worker, jobCtx *jobContext, job *model.Job) (int64, error)
 
+// actionGC bundles delete-range eligibility, range generation, and test sanity-check
+// counting so an action cannot opt into GC without implementing cleanup.
+type actionGC struct {
+	needGC              func(*model.Job) bool
+	insertDelRange      func(context.Context, DelRangeExecWrapper, *model.Job, *elementIDAlloc) error
+	expectedDelRangeCnt func(delRangeCntCtx, *model.Job) (int, error)
+}
+
+var (
+	// noActionGC explicitly opts an active action out of delete-range GC.
+	noActionGC = &actionGC{}
+
+	dropTableGC = &actionGC{
+		needGC:              gcUnlessCancelled,
+		insertDelRange:      insertDropTableDelRange,
+		expectedDelRangeCnt: expectedDropTableDelRangeCnt,
+	}
+	addIndexGC = &actionGC{
+		needGC:              gcUnlessCancelled,
+		insertDelRange:      insertAddIndexDelRange,
+		expectedDelRangeCnt: expectedAddIndexDelRangeCnt,
+	}
+	reorganizePartitionGC = &actionGC{
+		needGC:              gcUnlessCancelled,
+		insertDelRange:      insertReorganizePartitionDelRange,
+		expectedDelRangeCnt: expectedTablePartitionDelRangeCnt,
+	}
+)
+
 // actionSpec declares the worker-side execution, cancellation, and delete-range GC
-// contract for an active model.ActionType. Every active action must populate all three fields.
+// contract for an active model.ActionType. Every active action must populate all three fields
+// (using noActionGC to opt out of delete-range GC).
 type actionSpec struct {
 	runStep    actionStepFunc
 	cancelStep actionStepFunc
-	needGC     func(*model.Job) bool
+	gc         *actionGC
 }
 
 func statelessStep(fn func(jobCtx *jobContext, job *model.Job) (int64, error)) actionStepFunc {
@@ -82,10 +113,6 @@ func cancelMultiSchemaChangeStep(_ *worker, _ *jobContext, job *model.Job) (int6
 	return 0, rollingBackMultiSchemaChange(job)
 }
 
-func noGC(*model.Job) bool {
-	return false
-}
-
 func gcUnlessCancelled(job *model.Job) bool {
 	return !job.IsCancelled()
 }
@@ -95,7 +122,7 @@ func gcSubJobs(job *model.Job) bool {
 		return false
 	}
 	for i, sub := range job.MultiSchemaInfo.SubJobs {
-		if sub == nil {
+		if sub == nil || sub.Type == model.ActionMultiSchemaChange {
 			continue
 		}
 		proxyJob := sub.ToProxyJob(job, i)
@@ -141,442 +168,486 @@ func buildActionSpecs() *[256]actionSpec {
 		model.ActionCreateSchema: {
 			runStep:    statelessStep(onCreateSchema),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionDropSchema: {
 			runStep:    (*worker).onDropSchema,
 			cancelStep: errOnlyStep(rollingbackDropSchema),
-			needGC:     gcUnlessCancelled,
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertDropSchemaDelRange,
+				expectedDelRangeCnt: expectedDropSchemaDelRangeCnt,
+			},
 		},
 		model.ActionCreateTable: {
 			runStep:    (*worker).onCreateTable,
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionDropTable: {
 			runStep:    (*worker).onDropTableOrView,
 			cancelStep: errOnlyStep(rollingbackDropTableOrView),
-			needGC:     gcUnlessCancelled,
+			gc:         dropTableGC,
 		},
 		model.ActionAddColumn: {
 			runStep:    (*worker).onAddColumn,
 			cancelStep: statelessStep(rollingbackAddColumn),
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionDropColumn: {
 			runStep:    (*worker).onDropColumn,
 			cancelStep: statelessStep(rollingbackDropColumn),
-			needGC:     gcUnlessCancelled,
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertDropColumnDelRange,
+				expectedDelRangeCnt: expectedDropColumnDelRangeCnt,
+			},
 		},
 		model.ActionAddIndex: {
 			runStep:    runAddIndexStep,
 			cancelStep: statelessStep(rollingbackAddIndex),
-			needGC:     gcUnlessCancelled,
+			gc:         addIndexGC,
 		},
 		model.ActionDropIndex: {
 			runStep:    sessionCtxStep(onDropIndex),
 			cancelStep: sessionCtxStep(rollingbackDropIndex),
-			needGC:     dropIndexNeedGC,
+			gc: &actionGC{
+				needGC:              dropIndexNeedGC,
+				insertDelRange:      insertDropIndexDelRange,
+				expectedDelRangeCnt: expectedDropIndexDelRangeCnt,
+			},
 		},
 		model.ActionAddForeignKey: {
 			runStep:    (*worker).onCreateForeignKey,
 			cancelStep: cancelAtStateNone,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionDropForeignKey: {
 			runStep:    statelessStep(onDropForeignKey),
 			cancelStep: cancelAtStatePublic,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionTruncateTable: {
 			runStep:    (*worker).onTruncateTable,
 			cancelStep: statelessStep(rollingbackTruncateTable),
-			needGC:     gcUnlessCancelled,
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertTruncateTableDelRange,
+				expectedDelRangeCnt: expectedTruncateTableDelRangeCnt,
+			},
 		},
 		model.ActionModifyColumn: {
 			runStep:    (*worker).onModifyColumn,
 			cancelStep: statelessStep(rollingbackModifyColumn),
-			needGC:     gcUnlessCancelled,
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertModifyColumnDelRange,
+				expectedDelRangeCnt: expectedModifyColumnDelRangeCnt,
+			},
 		},
 		model.ActionRebaseAutoID: {
 			runStep:    statelessStep(onRebaseAutoIncrementIDType),
 			cancelStep: cancelAtStateNone,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionRenameTable: {
 			runStep:    (*worker).onRenameTable,
 			cancelStep: cancelAtStateNone,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionSetDefaultValue: {
 			runStep:    statelessStep(onSetDefaultValue),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionShardRowID: {
 			runStep:    (*worker).onShardRowID,
 			cancelStep: cancelAtStateNone,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionModifyTableComment: {
 			runStep:    statelessStep(onModifyTableComment),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionRenameIndex: {
 			runStep:    statelessStep(onRenameIndex),
 			cancelStep: statelessStep(rollingbackRenameIndex),
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAddTablePartition: {
 			runStep:    (*worker).onAddTablePartition,
 			cancelStep: statelessStep(rollingbackAddTablePartition),
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionDropTablePartition: {
 			runStep:    (*worker).onDropTablePartition,
 			cancelStep: statelessStep(rollingbackDropTablePartition),
-			needGC:     gcUnlessCancelled,
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertDropTablePartitionDelRange,
+				expectedDelRangeCnt: expectedTablePartitionDelRangeCnt,
+			},
 		},
 		model.ActionCreateView: {
 			runStep:    statelessStep(onCreateView),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionModifyTableCharsetAndCollate: {
 			runStep:    statelessStep(onModifyTableCharsetAndCollate),
 			cancelStep: cancelAtStateNone,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionTruncateTablePartition: {
 			runStep:    (*worker).onTruncateTablePartition,
 			cancelStep: statelessStep(rollingbackTruncateTablePartition),
-			needGC:     gcUnlessCancelled,
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertTruncateTablePartitionDelRange,
+				expectedDelRangeCnt: expectedTruncateTablePartitionDelRangeCnt,
+			},
 		},
 		model.ActionDropView: {
 			runStep:    (*worker).onDropTableOrView,
 			cancelStep: errOnlyStep(rollingbackDropTableOrView),
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionRecoverTable: {
 			runStep:    (*worker).onRecoverTable,
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionModifySchemaCharsetAndCollate: {
 			runStep:    statelessStep(onModifySchemaCharsetAndCollate),
 			cancelStep: cancelAtStateNone,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionLockTable: {
 			runStep:    statelessStep(onLockTables),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionUnlockTable: {
 			runStep:    statelessStep(onUnlockTables),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionRepairTable: {
 			runStep:    statelessStep(onRepairTable),
 			cancelStep: cancelAtStateNone,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionSetTiFlashReplica: {
 			runStep:    (*worker).onSetTableFlashReplica,
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionUpdateTiFlashReplicaStatus: {
 			runStep:    statelessStep(onUpdateTiFlashReplicaStatus),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAddPrimaryKey: {
 			runStep:    runAddPrimaryKeyStep,
 			cancelStep: statelessStep(rollingbackAddIndex),
-			needGC:     gcUnlessCancelled,
+			gc:         addIndexGC,
 		},
 		model.ActionDropPrimaryKey: {
 			runStep:    sessionCtxStep(onDropIndex),
 			cancelStep: sessionCtxStep(rollingbackDropIndex),
-			needGC:     gcUnlessCancelled,
+			gc: &actionGC{
+				needGC:              gcUnlessCancelled,
+				insertDelRange:      insertDropIndexDelRange,
+				expectedDelRangeCnt: expectedDropIndexDelRangeCnt,
+			},
 		},
 		model.ActionCreateSequence: {
 			runStep:    statelessStep(onCreateSequence),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterSequence: {
 			runStep:    statelessStep(onAlterSequence),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionDropSequence: {
 			runStep:    (*worker).onDropTableOrView,
 			cancelStep: errOnlyStep(rollingbackDropTableOrView),
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionModifyTableAutoIDCache: {
 			runStep:    statelessStep(onModifyTableAutoIDCache),
 			cancelStep: cancelAtStateNone,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionRebaseAutoRandomBase: {
 			runStep:    statelessStep(onRebaseAutoRandomType),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterIndexVisibility: {
 			runStep:    sessionCtxStep(onAlterIndexVisibility),
 			cancelStep: cancelAtStateNone,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionExchangeTablePartition: {
 			runStep:    (*worker).onExchangeTablePartition,
 			cancelStep: statelessStep(rollingbackExchangeTablePartition),
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAddCheckConstraint: {
 			runStep:    (*worker).onAddCheckConstraint,
 			cancelStep: statelessStep(rollingBackAddConstraint),
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionDropCheckConstraint: {
 			runStep:    statelessStep(onDropCheckConstraint),
 			cancelStep: statelessStep(rollingBackDropConstraint),
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterCheckConstraint: {
 			runStep:    (*worker).onAlterCheckConstraint,
 			cancelStep: statelessStep(rollingBackAlterConstraint),
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionRenameTables: {
 			runStep:    (*worker).onRenameTables,
 			cancelStep: cancelAtStateNone,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterTableAttributes: {
 			runStep:    statelessStep(onAlterTableAttributes),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterTablePartitionAttributes: {
 			runStep:    statelessStep(onAlterTablePartitionAttributes),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionCreatePlacementPolicy: {
 			runStep:    statelessStep(onCreatePlacementPolicy),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterPlacementPolicy: {
 			runStep:    statelessStep(onAlterPlacementPolicy),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionDropPlacementPolicy: {
 			runStep:    statelessStep(onDropPlacementPolicy),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterTablePartitionPlacement: {
 			runStep:    statelessStep(onAlterTablePartitionPlacement),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionModifySchemaDefaultPlacement: {
 			runStep:    statelessStep(onModifySchemaDefaultPlacement),
 			cancelStep: cancelAtStateNone,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterTablePlacement: {
 			runStep:    statelessStep(onAlterTablePlacement),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterCacheTable: {
 			runStep:    statelessStep(onAlterCacheTable),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterNoCacheTable: {
 			runStep:    statelessStep(onAlterNoCacheTable),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionCreateTables: {
 			runStep:    (*worker).onCreateTables,
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionMultiSchemaChange: {
 			runStep:    onMultiSchemaChange,
 			cancelStep: cancelMultiSchemaChangeStep,
-			needGC:     gcSubJobs,
+			gc: &actionGC{
+				needGC:              gcSubJobs,
+				insertDelRange:      insertJobIntoDeleteRangeTableMultiSchema,
+				expectedDelRangeCnt: expectedMultiSchemaDelRangeCnt,
+			},
 		},
 		model.ActionFlashbackCluster: {
 			runStep:    (*worker).onFlashbackCluster,
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionRecoverSchema: {
 			runStep:    (*worker).onRecoverSchema,
 			cancelStep: cancelAtStateNone,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionReorganizePartition: {
 			runStep:    (*worker).onReorganizePartition,
 			cancelStep: statelessStep(onRollbackReorganizePartition),
-			needGC:     gcUnlessCancelled,
+			gc:         reorganizePartitionGC,
 		},
 		model.ActionAlterTTLInfo: {
 			runStep:    statelessStep(onTTLInfoChange),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterTTLRemove: {
 			runStep:    statelessStep(onTTLInfoRemove),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionCreateResourceGroup: {
 			runStep:    statelessStep(onCreateResourceGroup),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterResourceGroup: {
 			runStep:    statelessStep(onAlterResourceGroup),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionDropResourceGroup: {
 			runStep:    statelessStep(onDropResourceGroup),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterTablePartitioning: {
 			runStep:    (*worker).onReorganizePartition,
 			cancelStep: statelessStep(onRollbackReorganizePartition),
-			needGC:     gcUnlessCancelled,
+			gc:         reorganizePartitionGC,
 		},
 		model.ActionRemovePartitioning: {
 			runStep:    (*worker).onReorganizePartition,
 			cancelStep: statelessStep(onRollbackReorganizePartition),
-			needGC:     gcUnlessCancelled,
+			gc:         reorganizePartitionGC,
 		},
 		model.ActionAddColumnarIndex: {
 			runStep:    (*worker).onCreateColumnarIndex,
 			cancelStep: rollingbackAddColumanrIndex,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionModifyEngineAttribute: {
 			runStep:    (*worker).onModifyTableEngineAttribute,
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterTableMode: {
 			runStep:    statelessStep(onAlterTableMode),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionRefreshMeta: {
 			runStep:    statelessStep(onRefreshMeta),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionModifySchemaReadOnly: {
 			runStep:    (*worker).onModifySchemaReadOnly,
 			cancelStep: statelessStep(rollbackModifySchemaReadOnly),
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterTableAffinity: {
 			runStep:    statelessStep(onAlterTableAffinity),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionCreateMaskingPolicy: {
 			runStep:    (*worker).onCreateMaskingPolicy,
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterMaskingPolicy: {
 			runStep:    (*worker).onAlterMaskingPolicy,
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionDropMaskingPolicy: {
 			runStep:    (*worker).onDropMaskingPolicy,
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterTableSetRegionSplitPolicy: {
 			runStep:    (*worker).onAlterTableSetRegionSplitPolicy,
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionCreateMaterializedViewLog: {
 			runStep:    (*worker).onCreateMaterializedViewLog,
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionCreateMaterializedView: {
 			runStep:    (*worker).onCreateMaterializedView,
 			cancelStep: statelessStep(rollingbackCreateMaterializedView),
-			needGC:     createMaterializedViewNeedGC,
+			gc: &actionGC{
+				needGC:              createMaterializedViewNeedGC,
+				insertDelRange:      insertCreateMaterializedViewDelRange,
+				expectedDelRangeCnt: expectedCreateMaterializedViewDelRangeCnt,
+			},
 		},
 		model.ActionDropMaterializedViewLog: {
 			runStep:    (*worker).onDropTableOrView,
 			cancelStep: errOnlyStep(rollingbackDropTableOrView),
-			needGC:     gcUnlessCancelled,
+			gc:         dropTableGC,
 		},
 		model.ActionDropMaterializedView: {
 			runStep:    (*worker).onDropTableOrView,
 			cancelStep: errOnlyStep(rollingbackDropTableOrView),
-			needGC:     gcUnlessCancelled,
+			gc:         dropTableGC,
 		},
 		model.ActionAlterMaterializedViewRefresh: {
 			runStep:    sessStep(onAlterMaterializedViewRefresh),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterMaterializedViewLogPurge: {
 			runStep:    sessStep(onAlterMaterializedViewLogPurge),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionAlterMaterializedViewAttributes: {
 			runStep:    sessStep(onAlterMaterializedViewAttributes),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionMViewRefreshOutOfPlaceCutover: {
 			runStep:    (*worker).onRefreshMaterializedViewCompleteOutOfPlaceCutover,
 			cancelStep: cancelAtStateNone,
-			needGC:     mviewCutoverNeedGC,
+			gc: &actionGC{
+				needGC:              mviewCutoverNeedGC,
+				insertDelRange:      insertMViewCutoverDelRange,
+				expectedDelRangeCnt: expectedMViewCutoverDelRangeCnt,
+			},
 		},
 		model.ActionCreateMaterializedViewShadow: {
 			runStep:    (*worker).onCreateMaterializedViewShadow,
 			cancelStep: cancelAtStateNone,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionDropMaterializedViewShadow: {
 			runStep:    (*worker).onDropTableOrView,
 			cancelStep: errOnlyStep(rollingbackDropTableOrView),
-			needGC:     gcUnlessCancelled,
+			gc:         dropTableGC,
 		},
 		model.ActionAlterTableAffinityPolicy: {
 			runStep:    statelessStep(onAlterTableAffinityPolicy),
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 		model.ActionRecalculateStorageClassInterval: {
 			runStep:    (*worker).onModifyTableEngineAttribute,
 			cancelStep: cancelDirectly,
-			needGC:     noGC,
+			gc:         noActionGC,
 		},
 	}
 }

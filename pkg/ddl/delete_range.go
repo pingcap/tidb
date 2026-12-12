@@ -127,7 +127,9 @@ func AddDelRangeJobInternal(ctx context.Context, wrapper DelRangeExecWrapper, jo
 	var err error
 	var ea elementIDAlloc
 	if job.MultiSchemaInfo != nil {
-		err = insertJobIntoDeleteRangeTableMultiSchema(ctx, wrapper, job, &ea)
+		if spec, ok := lookupActionSpec(model.ActionMultiSchemaChange); ok && spec.gc != nil && spec.gc.insertDelRange != nil {
+			err = spec.gc.insertDelRange(ctx, wrapper, job, &ea)
+		}
 	} else {
 		err = insertJobIntoDeleteRangeTable(ctx, wrapper, job, &ea)
 	}
@@ -135,7 +137,13 @@ func AddDelRangeJobInternal(ctx context.Context, wrapper DelRangeExecWrapper, jo
 }
 
 func insertJobIntoDeleteRangeTableMultiSchema(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error {
+	if job.MultiSchemaInfo == nil {
+		return nil
+	}
 	for i, sub := range job.MultiSchemaInfo.SubJobs {
+		if sub == nil || sub.Type == model.ActionMultiSchemaChange {
+			continue
+		}
 		proxyJob := sub.ToProxyJob(job, i)
 		if JobNeedGC(&proxyJob) {
 			err := insertJobIntoDeleteRangeTable(ctx, wrapper, &proxyJob, ea)
@@ -293,179 +301,220 @@ func insertJobIntoDeleteRangeTable(ctx context.Context, wrapper DelRangeExecWrap
 	}
 
 	ctx = kv.WithInternalSourceType(ctx, getDDLRequestSource(job.Type))
-	switch job.Type {
-	case model.ActionDropSchema:
-		args, err := model.GetFinishedDropSchemaArgs(job)
-		if err != nil {
+	spec, ok := lookupActionSpec(job.Type)
+	if !ok || spec.gc == nil || spec.gc.insertDelRange == nil {
+		return nil
+	}
+	return spec.gc.insertDelRange(ctx, wrapper, job, ea)
+}
+
+func insertDropSchemaDelRange(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error {
+	args, err := model.GetFinishedDropSchemaArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	tableIDs := args.AllDroppedTableIDs
+	for i := 0; i < len(tableIDs); i += batchInsertDeleteRangeSize {
+		batchEnd := min(len(tableIDs), i+batchInsertDeleteRangeSize)
+		if err := doBatchDeleteTablesRange(ctx, wrapper, job.ID, tableIDs[i:batchEnd], ea, "drop schema: table IDs"); err != nil {
 			return errors.Trace(err)
 		}
-		tableIDs := args.AllDroppedTableIDs
-		for i := 0; i < len(tableIDs); i += batchInsertDeleteRangeSize {
-			batchEnd := min(len(tableIDs), i+batchInsertDeleteRangeSize)
-			if err := doBatchDeleteTablesRange(ctx, wrapper, job.ID, tableIDs[i:batchEnd], ea, "drop schema: table IDs"); err != nil {
-				return errors.Trace(err)
-			}
-		}
-	case model.ActionDropTable, model.ActionDropMaterializedView, model.ActionDropMaterializedViewLog, model.ActionDropMaterializedViewShadow:
-		tableID := job.TableID
-		// The startKey here is for compatibility with previous versions, old version did not endKey so don't have to deal with.
-		args, err := model.GetFinishedDropTableArgs(job)
-		if err != nil {
+	}
+	return nil
+}
+
+func insertDropTableDelRange(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error {
+	tableID := job.TableID
+	// The startKey here is for compatibility with previous versions, old version did not endKey so don't have to deal with.
+	args, err := model.GetFinishedDropTableArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	physicalTableIDs := args.OldPartitionIDs
+	if len(physicalTableIDs) > 0 {
+		if err := doBatchDeleteTablesRange(ctx, wrapper, job.ID, physicalTableIDs, ea, "drop table: partition table IDs"); err != nil {
 			return errors.Trace(err)
 		}
-		physicalTableIDs := args.OldPartitionIDs
-		if len(physicalTableIDs) > 0 {
-			if err := doBatchDeleteTablesRange(ctx, wrapper, job.ID, physicalTableIDs, ea, "drop table: partition table IDs"); err != nil {
-				return errors.Trace(err)
-			}
-			// logical table may contain global index regions, so delete the logical table range.
-			return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, []int64{tableID}, ea, "drop table: table ID"))
-		}
+		// logical table may contain global index regions, so delete the logical table range.
 		return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, []int64{tableID}, ea, "drop table: table ID"))
-	case model.ActionCreateMaterializedView:
-		if !job.IsRollbackDone() || job.TableID == 0 {
+	}
+	return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, []int64{tableID}, ea, "drop table: table ID"))
+}
+
+func insertCreateMaterializedViewDelRange(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error {
+	if !job.IsRollbackDone() || job.TableID == 0 {
+		return nil
+	}
+	return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, []int64{job.TableID}, ea, "create materialized view rollback: table ID"))
+}
+
+func insertMViewCutoverDelRange(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error {
+	args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if args == nil {
+		return errors.Errorf("missing finished args for %s job %d", job.Type, job.ID)
+	}
+	tableIDs := []int64{args.OldMViewID}
+	if job.IsCancelled() {
+		if args.NewMLogID == 0 {
 			return nil
 		}
-		return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, []int64{job.TableID}, ea, "create materialized view rollback: table ID"))
-	case model.ActionMViewRefreshOutOfPlaceCutover:
-		args, err := model.GetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(job)
-		if err != nil {
+		tableIDs = []int64{args.NewMLogID}
+	} else if args.OldMLogID != 0 {
+		tableIDs = append(tableIDs, args.OldMLogID)
+	}
+	return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, tableIDs, ea, "refresh materialized view out-of-place cutover: retired table ID"))
+}
+
+func insertTruncateTableDelRange(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error {
+	tableID := job.TableID
+	args, err := model.GetFinishedTruncateTableArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	oldPartitionIDs := args.OldPartitionIDs
+	if len(oldPartitionIDs) > 0 {
+		if err := doBatchDeleteTablesRange(ctx, wrapper, job.ID, oldPartitionIDs, ea, "truncate table: partition table IDs"); err != nil {
 			return errors.Trace(err)
 		}
-		tableIDs := []int64{args.OldMViewID}
-		if job.IsCancelled() {
-			tableIDs = []int64{args.NewMLogID}
-		} else if args.OldMLogID != 0 {
-			tableIDs = append(tableIDs, args.OldMLogID)
-		}
-		return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, tableIDs, ea, "refresh materialized view out-of-place cutover: retired table ID"))
-	case model.ActionTruncateTable:
-		tableID := job.TableID
-		args, err := model.GetFinishedTruncateTableArgs(job)
-		if err != nil {
+	}
+	// always delete the table range, even when it's a partitioned table where
+	// it may contain global index regions.
+	return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, []int64{tableID}, ea, "truncate table: table ID"))
+}
+
+func insertDropTablePartitionDelRange(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error {
+	args, err := model.GetFinishedTablePartitionArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, args.OldPhysicalTblIDs, ea, "drop partition: physical table ID(s)"))
+}
+
+func insertReorganizePartitionDelRange(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error {
+	// Delete dropped partitions, as well as replaced global indexes.
+	args, err := model.GetFinishedTablePartitionArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	for _, idx := range args.OldGlobalIndexes {
+		if err := doBatchDeleteIndiceRange(ctx, wrapper, job.ID, idx.TableID, []int64{idx.IndexID}, ea, "reorganize partition, replaced global indexes"); err != nil {
 			return errors.Trace(err)
 		}
-		oldPartitionIDs := args.OldPartitionIDs
-		if len(oldPartitionIDs) > 0 {
-			if err := doBatchDeleteTablesRange(ctx, wrapper, job.ID, oldPartitionIDs, ea, "truncate table: partition table IDs"); err != nil {
+	}
+	return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, args.OldPhysicalTblIDs, ea, "reorganize partition: physical table ID(s)"))
+}
+
+func insertTruncateTablePartitionDelRange(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error {
+	args, err := model.GetTruncateTableArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, args.OldPartitionIDs, ea, "truncate partition: physical table ID(s)"))
+}
+
+// insertAddIndexDelRange handles ActionAddIndex and ActionAddPrimaryKey, which also
+// need delete-range cleanup when rolled back after cancellation.
+func insertAddIndexDelRange(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error {
+	args, err := model.GetFinishedModifyIndexArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	// Determine the physicalIDs to be added.
+	physicalIDs := []int64{job.TableID}
+	if len(args.PartitionIDs) > 0 {
+		physicalIDs = args.PartitionIDs
+	}
+	for _, indexArg := range args.IndexArgs {
+		// Determine the index IDs to be added.
+		tempIdxID := tablecodec.TempIndexPrefix | indexArg.IndexID
+		var indexIDs []int64
+		if job.State == model.JobStateRollbackDone {
+			indexIDs = []int64{indexArg.IndexID, tempIdxID}
+		} else {
+			indexIDs = []int64{tempIdxID}
+		}
+		if indexArg.IsGlobal {
+			if err := doBatchDeleteIndiceRange(ctx, wrapper, job.ID, job.TableID, indexIDs, ea, "add index: physical table ID(s)"); err != nil {
 				return errors.Trace(err)
 			}
-		}
-		// always delete the table range, even when it's a partitioned table where
-		// it may contain global index regions.
-		return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, []int64{tableID}, ea, "truncate table: table ID"))
-	case model.ActionDropTablePartition:
-		args, err := model.GetFinishedTablePartitionArgs(job)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, args.OldPhysicalTblIDs, ea, "drop partition: physical table ID(s)"))
-	case model.ActionReorganizePartition, model.ActionRemovePartitioning, model.ActionAlterTablePartitioning:
-		// Delete dropped partitions, as well as replaced global indexes.
-		args, err := model.GetFinishedTablePartitionArgs(job)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		for _, idx := range args.OldGlobalIndexes {
-			if err := doBatchDeleteIndiceRange(ctx, wrapper, job.ID, idx.TableID, []int64{idx.IndexID}, ea, "reorganize partition, replaced global indexes"); err != nil {
-				return errors.Trace(err)
-			}
-		}
-		return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, args.OldPhysicalTblIDs, ea, "reorganize partition: physical table ID(s)"))
-	case model.ActionTruncateTablePartition:
-		args, err := model.GetTruncateTableArgs(job)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		return errors.Trace(doBatchDeleteTablesRange(ctx, wrapper, job.ID, args.OldPartitionIDs, ea, "truncate partition: physical table ID(s)"))
-	// ActionAddIndex, ActionAddPrimaryKey needs do it, because it needs to be rolled back when it's canceled.
-	case model.ActionAddIndex, model.ActionAddPrimaryKey:
-		args, err := model.GetFinishedModifyIndexArgs(job)
-		if err != nil {
-			return errors.Trace(err)
-		}
-		// Determine the physicalIDs to be added.
-		physicalIDs := []int64{job.TableID}
-		if len(args.PartitionIDs) > 0 {
-			physicalIDs = args.PartitionIDs
-		}
-		for _, indexArg := range args.IndexArgs {
-			// Determine the index IDs to be added.
-			tempIdxID := tablecodec.TempIndexPrefix | indexArg.IndexID
-			var indexIDs []int64
-			if job.State == model.JobStateRollbackDone {
-				indexIDs = []int64{indexArg.IndexID, tempIdxID}
-			} else {
-				indexIDs = []int64{tempIdxID}
-			}
-			if indexArg.IsGlobal {
-				if err := doBatchDeleteIndiceRange(ctx, wrapper, job.ID, job.TableID, indexIDs, ea, "add index: physical table ID(s)"); err != nil {
-					return errors.Trace(err)
-				}
-			} else {
-				for _, pid := range physicalIDs {
-					if err := doBatchDeleteIndiceRange(ctx, wrapper, job.ID, pid, indexIDs, ea, "add index: physical table ID(s)"); err != nil {
-						return errors.Trace(err)
-					}
-				}
-			}
-		}
-	case model.ActionDropIndex, model.ActionDropPrimaryKey:
-		args, err := model.GetFinishedModifyIndexArgs(job)
-		if err != nil {
-			return errors.Trace(err)
-		}
-
-		tableID := job.TableID
-		partitionIDs := args.PartitionIDs
-		indexIDs := []int64{args.IndexArgs[0].IndexID}
-
-		// partitionIDs len is 0 if the dropped index is a global index, even if it is a partitioned table.
-		if len(partitionIDs) == 0 {
-			return errors.Trace(doBatchDeleteIndiceRange(ctx, wrapper, job.ID, tableID, indexIDs, ea, "drop index: table ID"))
-		}
-		failpoint.Inject("checkDropGlobalIndex", func(val failpoint.Value) {
-			if val.(bool) {
-				panic("drop global index must not delete partition index range")
-			}
-		})
-		for _, pid := range partitionIDs {
-			if err := doBatchDeleteIndiceRange(ctx, wrapper, job.ID, pid, indexIDs, ea, "drop index: partition table ID"); err != nil {
-				return errors.Trace(err)
-			}
-		}
-	case model.ActionDropColumn:
-		args, err := model.GetTableColumnArgs(job)
-		if err != nil {
-			return errors.Trace(err)
-		}
-
-		if len(args.IndexIDs) > 0 {
-			if len(args.PartitionIDs) == 0 {
-				return errors.Trace(doBatchDeleteIndiceRange(ctx, wrapper, job.ID, job.TableID, args.IndexIDs, ea, "drop column: table ID"))
-			}
-			for _, pid := range args.PartitionIDs {
-				if err := doBatchDeleteIndiceRange(ctx, wrapper, job.ID, pid, args.IndexIDs, ea, "drop column: partition table ID"); err != nil {
+		} else {
+			for _, pid := range physicalIDs {
+				if err := doBatchDeleteIndiceRange(ctx, wrapper, job.ID, pid, indexIDs, ea, "add index: physical table ID(s)"); err != nil {
 					return errors.Trace(err)
 				}
 			}
 		}
-	case model.ActionModifyColumn:
-		args, err := model.GetFinishedModifyColumnArgs(job)
-		if err != nil {
+	}
+	return nil
+}
+
+func insertDropIndexDelRange(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error {
+	args, err := model.GetFinishedModifyIndexArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	if args == nil || len(args.IndexArgs) == 0 || args.IndexArgs[0] == nil {
+		return errors.Errorf("missing finished index args for %s job %d", job.Type, job.ID)
+	}
+
+	tableID := job.TableID
+	partitionIDs := args.PartitionIDs
+	indexIDs := []int64{args.IndexArgs[0].IndexID}
+
+	// partitionIDs len is 0 if the dropped index is a global index, even if it is a partitioned table.
+	if len(partitionIDs) == 0 {
+		return errors.Trace(doBatchDeleteIndiceRange(ctx, wrapper, job.ID, tableID, indexIDs, ea, "drop index: table ID"))
+	}
+	failpoint.Inject("checkDropGlobalIndex", func(val failpoint.Value) {
+		if val.(bool) {
+			panic("drop global index must not delete partition index range")
+		}
+	})
+	for _, pid := range partitionIDs {
+		if err := doBatchDeleteIndiceRange(ctx, wrapper, job.ID, pid, indexIDs, ea, "drop index: partition table ID"); err != nil {
 			return errors.Trace(err)
 		}
-		indexIDs, partitionIDs := args.IndexIDs, args.PartitionIDs
-		if len(indexIDs) == 0 {
-			return nil
+	}
+	return nil
+}
+
+func insertDropColumnDelRange(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error {
+	args, err := model.GetTableColumnArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+
+	if len(args.IndexIDs) > 0 {
+		if len(args.PartitionIDs) == 0 {
+			return errors.Trace(doBatchDeleteIndiceRange(ctx, wrapper, job.ID, job.TableID, args.IndexIDs, ea, "drop column: table ID"))
 		}
-		if len(partitionIDs) == 0 {
-			return doBatchDeleteIndiceRange(ctx, wrapper, job.ID, job.TableID, indexIDs, ea, "modify column: table ID")
-		}
-		for _, pid := range partitionIDs {
-			if err := doBatchDeleteIndiceRange(ctx, wrapper, job.ID, pid, indexIDs, ea, "modify column: partition table ID"); err != nil {
+		for _, pid := range args.PartitionIDs {
+			if err := doBatchDeleteIndiceRange(ctx, wrapper, job.ID, pid, args.IndexIDs, ea, "drop column: partition table ID"); err != nil {
 				return errors.Trace(err)
 			}
+		}
+	}
+	return nil
+}
+
+func insertModifyColumnDelRange(ctx context.Context, wrapper DelRangeExecWrapper, job *model.Job, ea *elementIDAlloc) error {
+	args, err := model.GetFinishedModifyColumnArgs(job)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	indexIDs, partitionIDs := args.IndexIDs, args.PartitionIDs
+	if len(indexIDs) == 0 {
+		return nil
+	}
+	if len(partitionIDs) == 0 {
+		return doBatchDeleteIndiceRange(ctx, wrapper, job.ID, job.TableID, indexIDs, ea, "modify column: table ID")
+	}
+	for _, pid := range partitionIDs {
+		if err := doBatchDeleteIndiceRange(ctx, wrapper, job.ID, pid, indexIDs, ea, "modify column: partition table ID"); err != nil {
+			return errors.Trace(err)
 		}
 	}
 	return nil
