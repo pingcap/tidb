@@ -51,6 +51,7 @@ go_test(
     flaky = True,
     deps = [
         "//pkg/parser/charset",
+        "//pkg/parser/mysql",
         "//pkg/testkit/testsetup",
         "//pkg/util/collate/ucadata",
         "@com_github_stretchr_testify//require",
