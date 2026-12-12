@@ -522,3 +522,78 @@ func TestRefineArgsWithNullableColumn(t *testing.T) {
 		require.Zero(t, value)
 	}
 }
+
+func TestYearStringComparisonRefinement(t *testing.T) {
+	ctx := createContext(t)
+	yearTp := types.NewFieldType(mysql.TypeYear)
+	yearCol := &Column{Index: 0, RetType: yearTp}
+	rows := []any{int64(2000), int64(2023), int64(2024), int64(2069), int64(1970), int64(1999), nil}
+	input := chunk.NewChunkWithCapacity([]*types.FieldType{yearTp}, len(rows))
+	for _, r := range rows {
+		d := types.NewDatum(r)
+		input.AppendDatum(0, &d)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		strVal      string
+		matchedYear int64 // -1 means no year row matches
+	}{
+		{"zero", "0", 2000},
+		{"double-zero", "00", 2000},
+		{"two-digit-2000s", "24", 2024},
+		{"two-digit-2069", "69", 2069},
+		{"two-digit-1970", "70", 1970},
+		{"two-digit-1999", "99", 1999},
+		{"four-digit", "2024", 2024},
+		{"fractional", "24.5", -1},
+	} {
+		strConst := primitiveValsToConstants(ctx, []any{tc.strVal})[0]
+		for _, op := range []string{ast.EQ, ast.NE} {
+			for _, swap := range []bool{false, true} {
+				order := "col-const"
+				args := []Expression{yearCol, strConst}
+				if swap {
+					order = "const-col"
+					args = []Expression{strConst, yearCol}
+				}
+				t.Run(tc.name+"/"+op+"/"+order, func(t *testing.T) {
+					expr, err := NewFunction(ctx, op, types.NewFieldType(mysql.TypeTiny), args...)
+					require.NoError(t, err)
+					for i, r := range rows {
+						got, isNull, err := expr.EvalInt(ctx, input.GetRow(i))
+						require.NoError(t, err)
+						if r == nil {
+							require.True(t, isNull)
+							continue
+						}
+						require.False(t, isNull)
+						eq := r.(int64) == tc.matchedYear
+						want := int64(0)
+						if (op == ast.EQ && eq) || (op == ast.NE && !eq) {
+							want = 1
+						}
+						require.Equal(t, want, got, "row %d year=%v", i, r)
+					}
+					if expr.Vectorized() {
+						result := chunk.NewColumn(expr.GetType(ctx), len(rows))
+						require.NoError(t, expr.VecEvalInt(ctx, input, result))
+						for i, r := range rows {
+							if r == nil {
+								require.True(t, result.IsNull(i))
+								continue
+							}
+							require.False(t, result.IsNull(i))
+							eq := r.(int64) == tc.matchedYear
+							want := int64(0)
+							if (op == ast.EQ && eq) || (op == ast.NE && !eq) {
+								want = 1
+							}
+							require.Equal(t, want, result.GetInt64(i), "vec row %d year=%v", i, r)
+						}
+					}
+				})
+			}
+		}
+	}
+}
