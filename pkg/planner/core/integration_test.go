@@ -128,6 +128,47 @@ func TestUnionStringCastLength(t *testing.T) {
 	tk.MustQuery("select char_length(v) from (select cast('q' as char(255)) v where false union all select repeat('z',1592) union all select cast(10 as double)*cast(10 as double) where false)u").Check(testkit.Rows("1592"))
 }
 
+func TestUnionDerivedTableWildcardRowID(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t_union_rowid(a int)")
+	tk.MustExec("insert into t_union_rowid values (7)")
+
+	for _, tc := range []struct {
+		name string
+		sql  string
+		rows []string
+	}{
+		{
+			name: "union-all-star",
+			sql:  "select * from (select a, _tidb_rowid as rid from t_union_rowid union all select a, _tidb_rowid as rid from t_union_rowid) as u",
+			rows: []string{"7 1", "7 1"},
+		},
+		{
+			name: "union-all-qualified-star",
+			sql:  "select u.* from (select a, _tidb_rowid as rid from t_union_rowid union all select a, _tidb_rowid as rid from t_union_rowid) as u",
+			rows: []string{"7 1", "7 1"},
+		},
+		{
+			name: "union-distinct-star",
+			sql:  "select * from (select a, _tidb_rowid as rid from t_union_rowid union select a, _tidb_rowid as rid from t_union_rowid) as u",
+			rows: []string{"7 1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rs, err := tk.Exec(tc.sql)
+			require.NoError(t, err)
+			fields := rs.Fields()
+			require.Len(t, fields, 2)
+			require.Equal(t, "a", fields[0].ColumnAsName.L)
+			require.Equal(t, "rid", fields[1].ColumnAsName.L)
+			require.NoError(t, rs.Close())
+			tk.MustQuery(tc.sql).Check(testkit.Rows(tc.rows...))
+		})
+	}
+}
+
 func TestNoneAccessPathsFoundByIsolationRead(t *testing.T) {
 	testkit.RunTestUnderCascades(t, func(t *testing.T, testKit *testkit.TestKit, cascades, caller string) {
 		testKit.MustExec("use test")
