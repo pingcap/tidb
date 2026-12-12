@@ -4174,9 +4174,6 @@ func (s *SessionVars) UseLowResolutionTSO() bool {
 // statement execution. There are cases the `for update` clause should not take effect, like being
 // executed in an autocommit session.
 func (s *SessionVars) PessimisticLockEligible() bool {
-	if s.StmtCtx.ForShareLockEnabledByNoop {
-		return false
-	}
 	// Pessimistic locks is needed for DML statements even they are executed in auto-commit mode.
 	if !s.IsAutocommit() || s.InTxn() ||
 		s.StmtCtx.InInsertStmt || s.StmtCtx.InUpdateStmt || s.StmtCtx.InDeleteStmt {

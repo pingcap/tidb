@@ -65,6 +65,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/rule"
 	plannerutil "github.com/pingcap/tidb/pkg/planner/util"
@@ -831,11 +832,15 @@ func (b *executorBuilder) buildSelectLock(v *physicalop.PhysicalLock) exec.Execu
 	if b.err != nil {
 		return nil
 	}
-	if !b.sctx.GetSessionVars().PessimisticLockEligible() {
+	sessVars := b.sctx.GetSessionVars()
+	if !sessVars.PessimisticLockEligible() ||
+		logicalop.IsNoopSelectForShareLock(v.Lock.LockType, sessVars.SharedLockPromotion) {
 		// Locking of rows for update using SELECT FOR UPDATE only applies when autocommit
 		// is disabled (either by beginning transaction with START TRANSACTION or by setting
 		// autocommit to 0. If autocommit is enabled, the rows matching the specification are not locked.
 		// See https://dev.mysql.com/doc/refman/5.7/en/innodb-locking-reads.html
+		// A `for share` clause that is only a noop acquires no locks either. This is decided for
+		// this lock clause alone, the lock clauses of other query blocks are not affected.
 		return src
 	}
 	// If the `PhysicalLock` is not ignored by the above logic, set the `hasLock` flag.
