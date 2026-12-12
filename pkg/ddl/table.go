@@ -2413,6 +2413,11 @@ func (w *worker) onRefreshMaterializedViewCompleteOutOfPlaceCutover(jobCtx *jobC
 		job.State = model.JobStateCancelled
 		return ver, dbterror.ErrInvalidDDLJob.GenWithStack("refresh materialized view complete OUT OF PLACE cutover: invalid build read tso")
 	}
+	if args.AcquireRefreshLock {
+		if err := w.acquireMVRefreshAdvisoryLockForCutover(job); err != nil {
+			return ver, err
+		}
+	}
 	oldMViewTblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, job.SchemaID)
 	if err != nil {
 		return ver, errors.Trace(err)
@@ -2694,6 +2699,10 @@ func (w *worker) migrateMViewRefreshInfoForOutOfPlaceCutover(
 		ctx = w.workCtx
 	}
 
+	// A refresh lock held by the submitter or worker excludes further refreshes.
+	// If another refresh committed after this optimistic transaction began, the
+	// info-row write conflicts. The worker retries this check in a new transaction
+	// while the refresh lock remains held.
 	oldRows, err := w.sess.Execute(
 		ctx,
 		"SELECT MVIEW_ID, LAST_SUCCESS_READ_TSO, LAST_SUCCESS_REFRESH_END_UNIX_SECONDS, NEXT_REFRESH_UNIX_SECONDS FROM mysql.tidb_mview_refresh_info WHERE MVIEW_ID = %?",

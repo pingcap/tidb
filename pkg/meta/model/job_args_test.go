@@ -777,6 +777,7 @@ func TestGetRefreshMaterializedViewCompleteOutOfPlaceCutoverArgs(t *testing.T) {
 			NextRefreshUnixSeconds:             &nextRefreshUnixSeconds,
 			ShouldUpdateNextRefreshUnixSeconds: true,
 			OldMViewHasAffinity:                true,
+			AcquireRefreshLock:                 true,
 		},
 		{
 			OldMViewID:                         101,

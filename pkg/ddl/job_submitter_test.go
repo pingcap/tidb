@@ -707,10 +707,11 @@ func TestRefreshMaterializedViewCompleteOutOfPlaceCutoverJobTableIDs(t *testing.
 			},
 		},
 		&model.RefreshMaterializedViewCompleteOutOfPlaceCutoverArgs{
-			OldMViewID:    oldMViewID,
-			ShadowTableID: shadowTblID,
-			BuildReadTSO:  buildReadTSO,
-			OldMLogID:     oldMLogID,
+			OldMViewID:         oldMViewID,
+			ShadowTableID:      shadowTblID,
+			BuildReadTSO:       buildReadTSO,
+			OldMLogID:          oldMLogID,
+			AcquireRefreshLock: true,
 		},
 		false,
 	)
