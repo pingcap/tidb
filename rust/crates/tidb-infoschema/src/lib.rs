@@ -267,6 +267,23 @@ impl V1TableNameIndex {
     }
 }
 
+/// A value derived from one schema image: a copy of the image (a writer's
+/// `Arc::make_mut`) starts without it.
+#[derive(Debug)]
+struct ImageMemo<T>(std::sync::OnceLock<Arc<T>>);
+
+impl<T> Default for ImageMemo<T> {
+    fn default() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+}
+
+impl<T> Clone for ImageMemo<T> {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Go `infoschema.InfoSchema`: one schema image -- databases, their tables,
 /// views and sequences, placement policies and resource groups -- shared by
 /// every session that reads it. Database and table names are
@@ -346,6 +363,10 @@ pub struct InfoSchema {
     /// The immutable domain index view belongs to this metadata version.
     /// SessionExtendedInfoSchema clones share the view; DDL invalidates only the mutated owner.
     latest_index_schema: std::sync::OnceLock<Arc<crate::table_source::LatestIndexSchema>>,
+    /// [`SessionExtendedInfoSchema::read_only_stored_schemas`] of this image,
+    /// computed once: every statement asks (its sequence check), and the
+    /// image is immutable once shared (`schema_mut` clears it).
+    read_only_schemas: ImageMemo<std::collections::BTreeMap<String, String>>,
     /// Memoized answer of walking EVERY database's table map for GLOBAL
     /// temporary tables, valid as of one `metadata_version`. Without the memo
     /// the walk runs twice per statement (`txn`'s overlay guard swaps global
@@ -502,7 +523,9 @@ impl SessionExtendedInfoSchema {
 
     /// The image for writing: copied first while another reader shares it.
     pub(crate) fn schema_mut(&mut self) -> &mut InfoSchema {
-        Arc::make_mut(&mut self.schema)
+        let schema = Arc::make_mut(&mut self.schema);
+        schema.read_only_schemas = ImageMemo::default();
+        schema
     }
 
     /// Go `IsV2` with the underlying implementation.
@@ -878,6 +901,7 @@ impl SessionExtendedInfoSchema {
                 metadata_version: next_metadata_version(),
                 schema_meta_version: 0,
                 latest_index_schema: std::sync::OnceLock::new(),
+                read_only_schemas: ImageMemo::default(),
                 temporary_sweep: None,
                 memory_columns: Arc::default(),
                 memory_planner_part: Arc::default(),
@@ -1274,17 +1298,21 @@ impl SessionExtendedInfoSchema {
     /// `(lowercase, original)` names: [`Self::stored_schemas`] filtered,
     /// without collecting or sorting the others.
     #[must_use]
-    pub fn read_only_stored_schemas(&self) -> std::collections::BTreeMap<String, String> {
-        self.schema
-            .databases
-            .values()
-            .filter(|database| database.id() & (1 << 62) == 0)
-            .filter_map(|database| {
-                let info = database.info.read();
-                info.read_only
-                    .then(|| (info.name.lowercase().to_owned(), info.name.original().to_owned()))
-            })
-            .collect()
+    pub fn read_only_stored_schemas(&self) -> Arc<std::collections::BTreeMap<String, String>> {
+        Arc::clone(self.schema.read_only_schemas.0.get_or_init(|| {
+            Arc::new(
+                self.schema
+                    .databases
+                    .values()
+                    .filter(|database| database.id() & (1 << 62) == 0)
+                    .filter_map(|database| {
+                        let info = database.info.read();
+                        info.read_only
+                            .then(|| (info.name.lowercase().to_owned(), info.name.original().to_owned()))
+                    })
+                    .collect(),
+            )
+        }))
     }
 
     /// Go `InfoSchema.SchemaByName`: the stored schema's `DBInfo`.
@@ -2612,6 +2640,31 @@ pub fn register_performance_schema(tables: fn() -> HashMap<String, Arc<TableEntr
 mod pr_t3_tests {
     use super::SessionExtendedInfoSchema;
     use tidb_hack::GoToLower;
+
+    /// The read-only schema map is computed once per image: a writer's
+    /// image (ALTER DATABASE ... READ ONLY through `edit_schema_by_id`) and
+    /// a copy a reader still shares both answer for themselves.
+    #[test]
+    fn read_only_schemas_follow_each_image() {
+        let mut catalog = SessionExtendedInfoSchema::new();
+        let info = tidb_model::db::DBInfo {
+            id: 2,
+            name: tidb_ast::CiString::new("RoDb"),
+            state: tidb_model::SchemaState::PUBLIC,
+            ..tidb_model::db::DBInfo::default()
+        };
+        catalog.create_schema_tables_for_db(tidb_model::GoShared::new(info));
+        assert!(catalog.read_only_stored_schemas().is_empty());
+        let reader = catalog.clone();
+        assert!(catalog.edit_schema_by_id(2, |database| database.read_only = true));
+        assert_eq!(catalog.read_only_stored_schemas().get("rodb").map(String::as_str), Some("RoDb"));
+        assert!(reader.read_only_stored_schemas().is_empty(), "the reader's image is unchanged");
+        let unique = catalog.clone();
+        drop(catalog);
+        let mut unique = unique;
+        assert!(unique.edit_schema_by_id(2, |database| database.read_only = false));
+        assert!(unique.read_only_stored_schemas().is_empty(), "an image edited in place recomputes");
+    }
 
     #[test]
     fn lower_cow_borrows_ascii_lowercase_and_matches_go_to_lower_for_non_ascii() {
