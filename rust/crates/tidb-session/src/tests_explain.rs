@@ -357,6 +357,22 @@ fn process_stats_info_reports_the_get_stats_table_version() {
     assert_eq!(stats_info(&mut session), Some(0));
 }
 
+/// Go `SetProcessInfo` builds `BriefBinaryPlan` before it publishes the
+/// process info: encoding it holds no lock that the statement's RPC
+/// taggers or a processlist reader take.
+#[test]
+fn the_brief_plan_is_encoded_outside_the_process_plan_lock() {
+    let session = Session::new();
+    let cell = Arc::clone(&session.process_plan_info);
+    let probe = Arc::clone(&cell);
+    cell.lock().unwrap().brief_plan_source = Some(tidb_stmtctx::BriefPlanSource(Arc::new(move || {
+        assert!(probe.try_lock().is_ok(), "the process plan cell is locked while the brief plan encodes");
+        "plan".to_owned()
+    })));
+    session.materialize_brief_binary_plan_if_pending();
+    assert_eq!(cell.lock().unwrap().brief_binary_plan, "plan");
+}
+
 #[test]
 fn ordinary_execution_publishes_the_brief_binary_plan() {
     let registry = process::ProcessRegistry::default();

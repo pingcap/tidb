@@ -2413,12 +2413,23 @@ impl Session {
     }
 
     fn materialize_brief_binary_plan_if_pending(&self) {
-        let mut cell = self
+        // Go `SetProcessInfo` builds `BriefBinaryPlan` before it publishes
+        // the process info: the encoding holds no lock, and readers see the
+        // previous plan until then. The cell's lock is also taken by the
+        // statement's RPC taggers, from the transaction's background commit
+        // among others.
+        let source = self
             .process_plan_info
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(source) = cell.brief_plan_source.take() {
-            cell.brief_binary_plan = (source.0)();
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .brief_plan_source
+            .take();
+        if let Some(source) = source {
+            let plan = (source.0)();
+            self.process_plan_info
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .brief_binary_plan = plan;
         }
     }
 
