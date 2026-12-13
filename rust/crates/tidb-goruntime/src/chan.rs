@@ -38,7 +38,7 @@ pub use crossbeam_channel::{
     RecvError, RecvTimeoutError, SendError, SendTimeoutError, TryRecvError, TrySendError,
 };
 
-use crate::proc::{block_on, block_on_until};
+use crate::proc::block_on_until;
 
 use parking_lot::{Mutex, MutexGuard};
 
@@ -73,17 +73,37 @@ pub struct Waiter {
     selected: AtomicUsize,
     /// Set after the completing side moved the value.
     done: AtomicBool,
-    waker: Mutex<Option<Waker>>,
+    /// Wakes the waiting goroutine or thread (Go `sudog.g`): set by
+    /// [`Self::take`] before any queue holds the waiter, read by the one
+    /// side that claims it, so it needs no lock.
+    waker: UnsafeCell<Option<Waker>>,
 }
+
+// SAFETY: `waker` is written only by the owner while no queue holds the
+// waiter (`take`), and read only by the claiming side before it publishes
+// `done` (`complete`); the rest is atomic.
+unsafe impl Send for Waiter {}
+// SAFETY: as above.
+unsafe impl Sync for Waiter {}
 
 impl Waiter {
     fn new() -> Arc<Self> {
-        Arc::new(Self { selected: AtomicUsize::new(NONE), done: AtomicBool::new(false), waker: Mutex::new(None) })
+        Arc::new(Self { selected: AtomicUsize::new(NONE), done: AtomicBool::new(false), waker: UnsafeCell::new(None) })
     }
 
-    /// A waiter from this thread's cache (Go's per-P `sudogcache`).
+    /// A waiter from this thread's cache (Go's per-P `sudogcache`), set to
+    /// wake the caller.
     fn take() -> Arc<Self> {
-        WAITERS.with(|cache| cache.borrow_mut().pop()).unwrap_or_else(Self::new)
+        let waiter = WAITERS.with(|cache| cache.borrow_mut().pop()).unwrap_or_else(Self::new);
+        crate::proc::with_current_waker(|current| {
+            // SAFETY: the waiter is this thread's alone (fresh or cached):
+            // no queue holds it yet.
+            let waker = unsafe { &mut *waiter.waker.get() };
+            if !waker.as_ref().is_some_and(|stored| stored.will_wake(current)) {
+                *waker = Some(current.clone());
+            }
+        });
+        waiter
     }
 
     /// Back to the cache, unless a completing side still holds it.
@@ -93,8 +113,8 @@ impl Waiter {
         }
         self.selected.store(NONE, Ordering::Relaxed);
         self.done.store(false, Ordering::Relaxed);
-        // The stored waker stays: the next wait on this thread is often the
-        // same goroutine's, and `will_wake` then skips the clone.
+        // The waker stays: the next wait on this thread is often the same
+        // goroutine's, and `will_wake` then skips the clone.
         WAITERS.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.len() < 16 {
@@ -110,8 +130,11 @@ impl Waiter {
     /// Publishes the completion; the caller wakes the returned waker after
     /// releasing the channel lock.
     fn complete(&self) -> Option<Waker> {
+        // SAFETY: this side claimed the waiter; the owner does not touch the
+        // waker again until it sees `done`, published after this read.
+        let waker = unsafe { (*self.waker.get()).clone() };
         self.done.store(true, Ordering::Release);
-        lock(&self.waker).take()
+        waker
     }
 
     fn is_done(&self) -> bool {
@@ -124,7 +147,8 @@ impl Waiter {
         // hand-off across threads often completes within a few hundred
         // nanoseconds, far below a park and unpark. A goroutine does not:
         // suspending it runs another goroutine at once.
-        if !crate::proc::is_goroutine() {
+        let goroutine = crate::proc::is_goroutine();
+        if !goroutine {
             for step in 0..SPIN_STEPS {
                 if self.is_done() {
                     return true;
@@ -134,13 +158,22 @@ impl Waiter {
                 }
             }
         }
-        let done = WaitDone(self);
         match deadline {
-            None => {
-                block_on(done);
+            // Go `gopark`: the claiming side wakes the waker set in `take`;
+            // any other wake of the goroutine or thread comes back here.
+            None if goroutine => {
+                while !self.is_done() {
+                    crate::proc::park_current();
+                }
                 true
             }
-            Some(deadline) => block_on_until(done, deadline).is_some(),
+            None => {
+                while !self.is_done() {
+                    std::thread::park();
+                }
+                true
+            }
+            Some(deadline) => block_on_until(WaitDone(self), deadline).is_some(),
         }
     }
 }
@@ -150,15 +183,9 @@ struct WaitDone<'a>(&'a Arc<Waiter>);
 impl Future for WaitDone<'_> {
     type Output = ();
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.0.is_done() {
-            return Poll::Ready(());
-        }
-        let mut waker = lock(&self.0.waker);
-        if !waker.as_ref().is_some_and(|stored| stored.will_wake(cx.waker())) {
-            *waker = Some(cx.waker().clone());
-        }
-        drop(waker);
+    fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        // The waiter's own waker (set in `take`, the goroutine's or the
+        // thread's) wakes whoever polls this.
         if self.0.is_done() { Poll::Ready(()) } else { Poll::Pending }
     }
 }
@@ -966,18 +993,17 @@ impl<'a, T> SelectCase<'a> for SendCase<'a, T> {
 /// The most cases one select takes ([`select!`](crate::select)'s limit).
 const MAX_CASES: usize = 32;
 
-/// The cases' channel locks, held (Go `sellock`) until dropped.
-#[allow(dead_code)]
-enum Locked<'a> {
-    /// A plain send or receive: no array to build and drop.
-    One(Option<MutexGuard<'a, ()>>),
-    Many([Option<MutexGuard<'a, ()>>; MAX_CASES]),
+/// The cases' channel locks, held (Go `sellock`) until dropped: small, so a
+/// plain send or receive moves four words, not an array of guards.
+struct Locked<'a> {
+    _first: Option<MutexGuard<'a, ()>>,
+    _rest: Vec<MutexGuard<'a, ()>>,
 }
 
 /// Locks the cases' channels in address order, each once (Go `sellock`).
 fn lock_all<'a>(cases: &[&mut (dyn SelectCase<'a> + '_)]) -> Locked<'a> {
     if let [case] = cases {
-        return Locked::One(case.chan_lock().map(|(_, mutex)| lock(mutex)));
+        return Locked { _first: case.chan_lock().map(|(_, mutex)| lock(mutex)), _rest: Vec::new() };
     }
     assert!(cases.len() <= MAX_CASES, "a select takes at most {MAX_CASES} cases");
     let mut locks: [Option<(usize, &'a Mutex<()>)>; MAX_CASES] = [None; MAX_CASES];
@@ -990,15 +1016,15 @@ fn lock_all<'a>(cases: &[&mut (dyn SelectCase<'a> + '_)]) -> Locked<'a> {
     }
     let locks = &mut locks[..len];
     locks.sort_unstable_by_key(|entry| entry.map(|(addr, _)| addr));
-    let mut guards: [Option<MutexGuard<'a, ()>>; MAX_CASES] = Default::default();
+    let mut rest = Vec::with_capacity(len);
     let mut previous = None;
-    for (slot, (addr, mutex)) in locks.iter().flatten().enumerate() {
+    for (addr, mutex) in locks.iter().flatten() {
         if previous != Some(*addr) {
-            guards[slot] = Some(lock(mutex));
+            rest.push(lock(mutex));
             previous = Some(*addr);
         }
     }
-    Locked::Many(guards)
+    Locked { _first: None, _rest: rest }
 }
 
 /// Go `cheaprandn`: the first case pass 1 polls, so no case starves.
@@ -1081,15 +1107,18 @@ pub fn select_cases<'a>(cases: &mut [&mut (dyn SelectCase<'a> + '_)], biased: bo
             continue 'select;
         }
 
-        // Pass 3: off every other queue.
+        // Pass 3: off every other queue (a lone case has none: the side
+        // that completed it popped its entry).
         let selected = waiter.selected.load(Ordering::Acquire);
-        let guards = lock_all(cases);
-        for (index, case) in cases.iter_mut().enumerate() {
-            if index != selected {
-                case.dequeue_locked(&waiter);
+        if len > 1 {
+            let guards = lock_all(cases);
+            for (index, case) in cases.iter_mut().enumerate() {
+                if index != selected {
+                    case.dequeue_locked(&waiter);
+                }
             }
+            drop(guards);
         }
-        drop(guards);
         cases[selected].finish();
         waiter.recycle();
         return selected;
@@ -1469,6 +1498,32 @@ mod tests {
         .join()
         .unwrap();
         println!("same-worker ping-pong round: {per_round:?}");
+    }
+
+    /// The scheduler alone: two goroutines on one worker yielding to each
+    /// other (run with `--ignored --nocapture`).
+    #[test]
+    #[ignore = "a profiling load"]
+    fn profile_same_worker_yield() {
+        let rounds: u32 = std::env::var("ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000_000);
+        let per_yield = proc::spawn(STACK, move || {
+            let other = proc::spawn_local(STACK, move || {
+                for _ in 0..rounds {
+                    proc::yield_now();
+                }
+            })
+            .unwrap();
+            let started = Instant::now();
+            for _ in 0..rounds {
+                proc::yield_now();
+            }
+            other.join().unwrap();
+            started.elapsed() / (2 * rounds)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        println!("same-worker yield: {per_yield:?}");
     }
 
     /// Uncontended and ping-pong costs against crossbeam (run with

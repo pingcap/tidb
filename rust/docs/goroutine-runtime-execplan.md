@@ -106,12 +106,15 @@ user CPU, not wakes or syscalls (update: user 185 vs 131, sys 82 vs 101).
       macOS, pthread_getcpuclockid on Linux); a poll still running, off
       CPU, with a pending wake for >= 1 s is reported with the goroutine's
       spawn location, and debug builds abort at 20 s.
-   e. Own run queue per worker (replacing tokio LocalSet task scheduling)
-      with priority classes: user statements above internal background
-      work (DDL, analyze, stats, TTL); resource-group priority within user
-      work; preemption points yield to higher classes. Runtime-internal, no
-      SQL-visible effect (Go has no scheduler priorities; resource-group
-      priority is enforced in TiKV).
+   e. DONE (run queue): each worker runs Go's schedule loop as its tokio
+      root future: G entries with an atomic state, a local run queue per
+      Priority class (High/Normal/Low; every 16th pick scans from Low), an
+      inject queue for wakes and spawns from other threads, 256 polls per
+      root poll; yield_now is Go's goschedImpl (a flag, no wake); chan waits
+      are gopark/goready (the waiter's waker is set before it is queued, no
+      lock). Release, one worker: yield 231 -> 72 ns (Go 35), unbuffered
+      round trip 957 -> 221 ns (Go 140). PENDING: set priorities from the
+      session (resource group PRIORITY; internal sessions Low).
    f. Executor workers become goroutines (Go's model) instead of exec-pool
       and lane threads, removing the session <-> worker thread hops.
 
