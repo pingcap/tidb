@@ -128,17 +128,18 @@ user CPU, not wakes or syscalls (update: user 185 vs 131, sys 82 vs 101).
       100 us (Go runqsteal), woken by the busy worker or sysmon. Needed the
       per-worker stack cache first: a fresh 32 MB stack per goroutine (mmap,
       mprotect, munmap) cost ~900 us per DISTINCT. read_only 159 -> 126
-      us/query, context switches 5.4 -> 2.7 (Go 136). Open: the concurrent
-      cop workers (multi-task reads) still run on the tikv-query-worker
-      runtime with the shared transport (~20 us/query in read_only), and
-      client-go's goroutines in client-rust (2PC batches, secondary commit,
-      multi-region shards) are tokio tasks on the tikv-store runtime: an
-      insert spends ~190 us/query there (two-region 2PC under load split).
-      They must become goroutines (proc::go), not tasks on a worker's
-      runtime: entering the worker runtime instead hung insert, because a
-      secondary-commit task called Session::publish_kv_context, whose
-      goroutine-aware Mutex parks a non-goroutine thread -- the worker the
-      lock holder runs on.
+      us/query, context switches 5.4 -> 2.7 (Go 136). DONE for client-go's
+      request goroutines in client-rust (tikv_client::go: GoSet for the
+      multi-region fan-outs, go_detached for the secondary commit and async
+      rollback; tidb-kv installs proc::go entered into the store runtime):
+      insert 413 -> 288 us/query (Go 332). They must be goroutines, not
+      tasks on a worker's runtime: entering the worker runtime instead hung
+      insert, because a secondary-commit task called
+      Session::publish_kv_context, whose goroutine-aware Mutex parks a
+      non-goroutine thread -- the worker the lock holder runs on. DONE for
+      the concurrent cop workers (spawn_cop_worker): read_only 126 -> 107
+      us/query. The stack cache evicts its oldest stack when full (a burst
+      of 1 MB client stacks left lanes mapping 32 MB ones).
 
 ## Findings
 
