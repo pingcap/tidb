@@ -433,18 +433,31 @@ impl From<mpsc::Sender<WorkerTerminal>> for TerminalSender {
 struct WorkerTerminalGuard {
     index: usize,
     terminal: TerminalSender,
+    kind: WorkerTerminalKind,
+}
+
+#[cfg(test)]
+mod terminal_progress;
+
+impl WorkerTerminalGuard {
+    fn new(index: usize, terminal: TerminalSender) -> Self {
+        Self { index, terminal, kind: WorkerTerminalKind::Panicked }
+    }
+
+    fn run(index: usize, terminal: TerminalSender, work: impl FnOnce()) {
+        // A sibling can suspend in Drop during unwinding. The thread's
+        // panic flag then belongs to that sibling, not this connection.
+        let mut guard = Self::new(index, terminal);
+        work();
+        guard.kind = WorkerTerminalKind::Returned;
+    }
 }
 
 impl Drop for WorkerTerminalGuard {
     fn drop(&mut self) {
-        let kind = if std::thread::panicking() {
-            WorkerTerminalKind::Panicked
-        } else {
-            WorkerTerminalKind::Returned
-        };
         let _ = self.terminal.send(WorkerTerminal {
             index: self.index,
-            kind,
+            kind: self.kind,
         });
     }
 }
@@ -1211,8 +1224,7 @@ fn dedicated_connection_job<F: QuerySessionFactory>(
     terminal: TerminalSender,
 ) -> WorkerJob {
     Box::new(move || {
-        let _terminal = WorkerTerminalGuard { index, terminal };
-        serve_connection_work(
+        WorkerTerminalGuard::run(index, terminal, || serve_connection_work(
             ConnectionWork {
                 stream,
                 peer_addr,
@@ -1223,7 +1235,7 @@ fn dedicated_connection_job<F: QuerySessionFactory>(
             &users,
             &tracker,
             &connection,
-        );
+        ));
     })
 }
 
@@ -1654,10 +1666,7 @@ mod tests {
         let (_available_tx, _available_rx) = mpsc::bounded::<usize>(1);
         let (terminal_tx, terminal_rx) = mpsc::unbounded();
         let worker = std::thread::spawn(move || {
-            let _terminal = WorkerTerminalGuard {
-                index: 3,
-                terminal: terminal_tx.into(),
-            };
+            let _terminal = WorkerTerminalGuard::new(3, terminal_tx.into());
             panic!("injected pre-availability worker panic");
         });
         // The panicked guard's terminal surfaces through the same poll the
@@ -1713,7 +1722,7 @@ mod tests {
         let registration = ActiveSocketRegistration::new(connection_key, Arc::clone(&sockets));
         let (terminal_tx, terminal_rx) = mpsc::unbounded();
         let worker = tidb_goruntime::proc::spawn(1 << 20, move || {
-            let _terminal = WorkerTerminalGuard { index: 2, terminal: terminal_tx.into() };
+            let _terminal = WorkerTerminalGuard::new(2, terminal_tx.into());
             let _work = ConnectionWork {
                 stream: server.into(),
                 peer_addr: peer_addr.into(),
