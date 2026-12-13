@@ -1498,21 +1498,26 @@ mod tests {
         assert_eq!(fallback.acted.load(Ordering::SeqCst), 2, "a disabled action falls back");
     }
 
-    /// Go's `copIteratorWorker` goroutines: one a goroutine starts runs on
-    /// that goroutine's thread, not on a query runtime thread.
+    /// Go's `copIteratorWorker` goroutines: one a goroutine starts is a
+    /// goroutine (on its caller's worker unless an idle worker took it), not
+    /// a task on a query runtime thread.
     #[test]
-    fn a_goroutines_cop_worker_runs_on_its_thread() {
+    fn a_goroutines_cop_worker_is_a_goroutine() {
         let runtime = Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap());
         let query = Arc::clone(&runtime);
-        let (caller, worker) = tidb_goruntime::proc::spawn(256 * 1024, move || {
+        let worker = tidb_goruntime::proc::spawn(256 * 1024, move || {
             let (sent, received) = tidb_goruntime::chan::bounded(1);
-            spawn_cop_worker(&query, async move { sent.send(std::thread::current().id()).unwrap() }, false);
-            (std::thread::current().id(), received.recv().unwrap())
+            spawn_cop_worker(
+                &query,
+                async move { sent.send((tidb_goruntime::proc::is_goroutine(), std::thread::current().name().map(str::to_owned))).unwrap() },
+                false,
+            );
+            received.recv().unwrap()
         })
         .unwrap()
         .join()
         .unwrap();
-        assert_eq!(caller, worker);
+        assert!(worker.0, "the cop worker ran off a goroutine, on {:?}", worker.1);
     }
 
     #[test]

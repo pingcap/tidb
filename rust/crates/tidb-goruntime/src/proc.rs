@@ -736,6 +736,15 @@ struct Unstarted {
 /// it, and only work that queues behind a busy worker moves.
 const STEAL_AFTER_NS: u64 = 100_000;
 
+/// [`STEAL_AFTER_NS`], raised by tests that check where a helper runs (an
+/// OS scheduling delay of the caller's thread would otherwise let an idle
+/// worker take it, as designed).
+static STEAL_AFTER: AtomicU64 = AtomicU64::new(STEAL_AFTER_NS);
+
+fn steal_after_ns() -> u64 {
+    STEAL_AFTER.load(Ordering::Relaxed)
+}
+
 /// What sysmon reads of a worker thread.
 struct WorkerThread {
     cpu: ThreadCpu,
@@ -1127,8 +1136,8 @@ impl Shared {
     /// Go `wakep`: an unstarted goroutine here waited [`STEAL_AFTER_NS`], so
     /// one idle worker is woken to take it (at most once per window).
     fn wake_thief(&self, now: u64) {
-        if now.saturating_sub(self.thief_woken_at.load(Ordering::Relaxed)) < STEAL_AFTER_NS
-            || !self.starving(now, STEAL_AFTER_NS)
+        if now.saturating_sub(self.thief_woken_at.load(Ordering::Relaxed)) < steal_after_ns()
+            || !self.starving(now, steal_after_ns())
         {
             return;
         }
@@ -1231,7 +1240,7 @@ impl LocalSched {
                 .shared
                 .iter()
                 .filter(|victim| !Arc::ptr_eq(victim, &self.shared))
-                .find_map(|victim| victim.take_unstarted(now, STEAL_AFTER_NS))
+                .find_map(|victim| victim.take_unstarted(now, steal_after_ns()))
         });
         let Some(Unstarted { job, stack_bytes, spawned_at, priority, .. }) = unstarted else {
             return false;
@@ -1305,7 +1314,7 @@ impl Future for Run {
                 // A goroutine queued on another worker may have aged while
                 // this one checked: Go's `findRunnable` re-checks after
                 // releasing its P.
-                if workers().shared.iter().any(|victim| victim.starving(nanotime(), STEAL_AFTER_NS)) {
+                if workers().shared.iter().any(|victim| victim.starving(nanotime(), steal_after_ns())) {
                     sched.shared.idle.store(false, Ordering::Release);
                     match sched.shared.thread.get() {
                         Some(thread) => thread.parking.rerun.store(true, Ordering::Relaxed),
@@ -1814,6 +1823,9 @@ mod tests {
     /// waits for them at once.
     #[test]
     fn go_runs_a_waiting_goroutines_helpers_on_its_worker() {
+        // No stealing: a loaded host may hold this worker's thread past the
+        // window. (Process-wide: nextest runs it alone.)
+        STEAL_AFTER.store(u64::MAX, Ordering::Relaxed);
         let (mine, theirs) = spawn(STACK, || {
             let mine = std::thread::current().id();
             let helpers: Vec<_> = (0..8).map(|_| go(STACK, || std::thread::current().id()).unwrap()).collect();
