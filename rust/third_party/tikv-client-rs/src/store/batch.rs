@@ -1004,25 +1004,17 @@ impl BatchRequestCollector {
             return;
         }
         let target = batch_wait_size.min(max_batch_size);
-        // Tokio's timer wheel has 1ms tick granularity; using `timeout_at` for
-        // sub-millisecond waits like BatchPolicyStandard's 100us stalls batches
-        // for ~1ms instead of 100us. Yield briefly and drain ready peers instead.
-        if wait < Duration::from_millis(1) {
-            let deadline = Instant::now() + wait;
-            for _ in 0..2 {
-                if builder.len() >= target || Instant::now() >= deadline {
-                    break;
-                }
-                tokio::task::yield_now().await;
-                Self::drain_ready(receiver, builder, max_batch_size);
-            }
-            return;
-        }
-        let deadline = tokio::time::Instant::now() + wait;
+        // client-go `time.NewTimer(maxWaitTime)`: Go's timers fire at their
+        // deadline, Tokio's wheel only on its next millisecond tick.
+        let mut timer = std::pin::pin!(crate::go::timer::sleep_until(Instant::now() + wait));
         while builder.len() < target {
-            match tokio::time::timeout_at(deadline, receiver.recv()).await {
-                Ok(Some(entry)) => builder.entries.push(entry),
-                Ok(None) | Err(_) => return,
+            tokio::select! {
+                biased;
+                entry = receiver.recv() => match entry {
+                    Some(entry) => builder.entries.push(entry),
+                    None => return,
+                },
+                () = &mut timer => return,
             }
         }
 
@@ -3163,6 +3155,33 @@ mod tests {
         );
         assert_eq!(collected.len(), 2);
         assert_eq!(receiver.len(), 1);
+    }
+
+    // BatchPolicyStandard waits 100µs for more requests (client-go
+    // `fetchMorePendingRequests`); a request arriving inside that wait joins
+    // the batch.
+    #[tokio::test]
+    async fn a_sub_millisecond_wait_collects_a_request_that_arrives_inside_it() {
+        let (sender, mut receiver) = mpsc::channel(4);
+        let mut source = BatchCommandsBuilder::new();
+        let delayed = queued_entry(&mut source, 2);
+        let sent = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_micros(150));
+            sender.blocking_send(delayed).unwrap();
+        });
+        let mut collected = BatchCommandsBuilder::new();
+        collected.entries.push(queued_entry(&mut source, 1));
+        let started = Instant::now();
+        BatchRequestCollector::collect_more(
+            &mut receiver,
+            &mut collected,
+            4,
+            2,
+            Duration::from_micros(900),
+        )
+        .await;
+        assert_eq!(collected.len(), 2, "gave up after {:?}", started.elapsed());
+        sent.join().unwrap();
     }
 
     #[tokio::test]

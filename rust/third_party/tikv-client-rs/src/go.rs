@@ -8,6 +8,8 @@
 //! caller's thread (Go starts a goroutine on its creator's P), and the locks
 //! the embedder's callbacks take park a goroutine, not a thread.
 
+pub mod timer;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::OnceLock;
