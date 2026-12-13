@@ -701,7 +701,37 @@ struct Shared {
     running_at: AtomicPtr<Location<'static>>,
     /// The worker thread's CPU clock and wake state, once it started.
     thread: OnceLock<WorkerThread>,
+    /// Go `p.runq`'s stealable entries: goroutines [`go`] started here that
+    /// have not run yet. The worker runs them when it has nothing else; an
+    /// idle worker takes those that waited [`STEAL_AFTER_NS`] (Go
+    /// `runqsteal`), so a short statement's helpers stay on its thread and a
+    /// long one's spread over idle workers.
+    runq: Mutex<VecDeque<Unstarted>>,
+    /// `runq`'s length (read without its lock).
+    runq_len: AtomicUsize,
+    /// The worker's last turn found nothing to run (Go `pidle`).
+    idle: AtomicBool,
+    /// When this worker last woke an idle one to steal from it.
+    thief_woken_at: AtomicU64,
 }
+
+/// A goroutine [`go`] started that has not run yet: its job, so any worker
+/// may start it (on its own stack).
+struct Unstarted {
+    job: Box<dyn FnOnce() + Send>,
+    stack_bytes: usize,
+    spawned_at: &'static Location<'static>,
+    priority: u8,
+    /// [`nanotime`] as it was queued.
+    queued_at: u64,
+}
+
+/// How long an unstarted goroutine waits on its worker before an idle
+/// worker may take it. Go steals any queued goroutine and protects only
+/// `runnext` for ~3 us; a goroutine here cannot move once it runs, so the
+/// window is longer: a short statement's helpers start on its worker within
+/// it, and only work that queues behind a busy worker moves.
+const STEAL_AFTER_NS: u64 = 100_000;
 
 /// What sysmon reads of a worker thread.
 struct WorkerThread {
@@ -1065,6 +1095,50 @@ impl Shared {
         self.wake_worker();
     }
 
+    /// Takes the oldest unstarted goroutine (the owner), or one that waited
+    /// at least `min_wait_ns` as of `now` (a thief).
+    fn take_unstarted(&self, now: u64, min_wait_ns: u64) -> Option<Unstarted> {
+        if self.runq_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut runq = self.runq.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if runq.front().is_none_or(|front| now.saturating_sub(front.queued_at) < min_wait_ns) {
+            return None;
+        }
+        let taken = runq.pop_front();
+        self.runq_len.store(runq.len(), Ordering::Release);
+        taken
+    }
+
+    /// Whether the oldest unstarted goroutine waited `wait_ns` as of `now`.
+    fn starving(&self, now: u64, wait_ns: u64) -> bool {
+        self.runq_len.load(Ordering::Acquire) != 0
+            && self
+                .runq
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .front()
+                .is_some_and(|front| now.saturating_sub(front.queued_at) >= wait_ns)
+    }
+
+    /// Go `wakep`: an unstarted goroutine here waited [`STEAL_AFTER_NS`], so
+    /// one idle worker is woken to take it (at most once per window).
+    fn wake_thief(&self, now: u64) {
+        if now.saturating_sub(self.thief_woken_at.load(Ordering::Relaxed)) < STEAL_AFTER_NS
+            || !self.starving(now, STEAL_AFTER_NS)
+        {
+            return;
+        }
+        self.thief_woken_at.store(now, Ordering::Relaxed);
+        if let Some(thief) = workers()
+            .shared
+            .iter()
+            .find(|worker| !std::ptr::eq(Arc::as_ptr(worker), self) && worker.idle.load(Ordering::Acquire))
+        {
+            thief.wake_worker();
+        }
+    }
+
     /// Wakes the worker's root future by [`Parking`]'s rule (a worker not
     /// started yet drains its queue as it starts).
     fn wake_worker(&self) {
@@ -1144,6 +1218,28 @@ impl LocalSched {
         queues.iter_mut().find_map(VecDeque::pop_front).or_else(|| runnext.take())
     }
 
+    /// Starts an unstarted goroutine on this worker: its own oldest when it
+    /// has nothing else to run, else one another worker left waiting
+    /// [`STEAL_AFTER_NS`] (Go `findRunnable`'s `runqsteal`).
+    fn start_unstarted(&self) -> bool {
+        let now = nanotime();
+        let unstarted = self.shared.take_unstarted(now, 0).or_else(|| {
+            workers()
+                .shared
+                .iter()
+                .filter(|victim| !Arc::ptr_eq(victim, &self.shared))
+                .find_map(|victim| victim.take_unstarted(now, STEAL_AFTER_NS))
+        });
+        let Some(Unstarted { job, stack_bytes, spawned_at, priority, .. }) = unstarted else {
+            return false;
+        };
+        match task(job, stack_bytes, spawned_at) {
+            Ok(task) => self.push(G::new(task, priority, &self.shared)),
+            Err(error) => eprintln!("goroutine stack: {error}"),
+        }
+        true
+    }
+
     /// Moves the inject queue onto the run queues, starting spawned ones.
     fn drain_inject(&self) {
         if !self.shared.injected.load(Ordering::Acquire) || !self.shared.injected.swap(false, Ordering::AcqRel) {
@@ -1182,17 +1278,38 @@ impl Future for Run {
         SCHED.with(|sched| {
             let sched = sched.get().expect("a worker's scheduler");
             sched.in_run.set(true);
+            sched.shared.idle.store(false, Ordering::Release);
             let started = nanotime();
             let mut ran = 0u32;
             let exhausted = loop {
                 sched.drain_inject();
-                let Some(g) = sched.pick() else { break false };
+                let g = match sched.pick() {
+                    Some(g) => g,
+                    None if sched.start_unstarted() => continue,
+                    None => break false,
+                };
                 run_g(sched, g, current);
                 ran = ran.wrapping_add(1);
+                if sched.shared.runq_len.load(Ordering::Relaxed) != 0 {
+                    sched.shared.wake_thief(nanotime());
+                }
                 if ran % RUN_CHECK == 0 && nanotime().saturating_sub(started) >= RUN_SLICE_NS {
                     break true;
                 }
             };
+            if !exhausted {
+                sched.shared.idle.store(true, Ordering::Release);
+                // A goroutine queued on another worker may have aged while
+                // this one checked: Go's `findRunnable` re-checks after
+                // releasing its P.
+                if workers().shared.iter().any(|victim| victim.starving(nanotime(), STEAL_AFTER_NS)) {
+                    sched.shared.idle.store(false, Ordering::Release);
+                    match sched.shared.thread.get() {
+                        Some(thread) => thread.parking.rerun.store(true, Ordering::Relaxed),
+                        None => cx.waker().wake_by_ref(),
+                    }
+                }
+            }
             sched.in_run.set(false);
             if exhausted {
                 match sched.shared.thread.get() {
@@ -1371,6 +1488,10 @@ fn workers() -> &'static Workers {
                     preempt: AtomicBool::new(false),
                     running_at: AtomicPtr::new(std::ptr::null_mut()),
                     thread: OnceLock::new(),
+                    runq: Mutex::new(VecDeque::new()),
+                    runq_len: AtomicUsize::new(0),
+                    idle: AtomicBool::new(false),
+                    thief_woken_at: AtomicU64::new(0),
                 });
                 let worker = Arc::clone(&shared);
                 std::thread::Builder::new()
@@ -1545,6 +1666,9 @@ fn sysmon(workers: &[Arc<Shared>]) {
             if same_poll {
                 shared.preempt.store(true, Ordering::Relaxed);
             }
+            // A worker held by one long poll cannot wake a thief for the
+            // goroutines queued behind it.
+            shared.wake_thief(nanotime());
             let off_cpu = used.is_some_and(|used| u128::from(used) * 10 < wall.as_nanos());
             if same_poll && off_cpu && thread.parking.pending.load(Ordering::SeqCst) {
                 seen.blocked += wall;
@@ -1614,6 +1738,40 @@ where
     Ok(handle)
 }
 
+/// Go `go f()` for a goroutine's helper that may run anywhere (an executor's
+/// workers): queued unstarted on the caller's worker, which runs it when it
+/// has nothing else, so a short statement's helpers share its thread; an
+/// idle worker takes it once it waited [`STEAL_AFTER_NS`] (Go `runqsteal`),
+/// so a long one's run in parallel. Off a goroutine it is [`spawn`].
+///
+/// # Errors
+///
+/// None today (see [`spawn`]).
+#[track_caller]
+pub fn go<F, T>(stack_bytes: usize, f: F) -> std::io::Result<JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    let Some(shared) = WORKER.with(|worker| worker.get().map(|local| Arc::clone(&local.shared))) else {
+        return spawn(stack_bytes, f);
+    };
+    if !is_goroutine() {
+        return spawn(stack_bytes, f);
+    }
+    let (job, handle) = with_result(f);
+    let mut runq = shared.runq.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    runq.push_back(Unstarted {
+        job: Box::new(job),
+        stack_bytes,
+        spawned_at: Location::caller(),
+        priority: priority() as u8,
+        queued_at: nanotime(),
+    });
+    shared.runq_len.store(runq.len(), Ordering::Release);
+    Ok(handle)
+}
+
 /// Go `go f()` from a goroutine, for a helper that works with it (a
 /// connection's read loop): it runs on the caller's worker, so their
 /// hand-offs never cross threads.
@@ -1648,6 +1806,49 @@ mod tests {
     use super::*;
 
     const STACK: usize = 256 * 1024;
+
+    /// A goroutine's helpers started with [`go`] run on its worker when it
+    /// waits for them at once.
+    #[test]
+    fn go_runs_a_waiting_goroutines_helpers_on_its_worker() {
+        let (mine, theirs) = spawn(STACK, || {
+            let mine = std::thread::current().id();
+            let helpers: Vec<_> = (0..8).map(|_| go(STACK, || std::thread::current().id()).unwrap()).collect();
+            (mine, helpers.into_iter().map(|helper| helper.join().unwrap()).collect::<Vec<_>>())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert!(theirs.iter().all(|id| *id == mine), "helpers left their worker: {theirs:?}");
+    }
+
+    /// Helpers queued behind busy work on one worker are taken by idle
+    /// workers once they waited (Go `runqsteal`), and run in parallel.
+    #[test]
+    fn idle_workers_take_helpers_left_waiting() {
+        if gomaxprocs() < 2 {
+            return;
+        }
+        let threads = spawn(STACK, || {
+            let helpers: Vec<_> = (0..4)
+                .map(|_| {
+                    go(STACK, || {
+                        let started = std::time::Instant::now();
+                        while started.elapsed() < Duration::from_millis(30) {
+                            std::hint::spin_loop();
+                        }
+                        std::thread::current().id()
+                    })
+                    .unwrap()
+                })
+                .collect();
+            helpers.into_iter().map(|helper| helper.join().unwrap()).collect::<std::collections::HashSet<_>>()
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        assert!(threads.len() > 1, "four 30 ms helpers ran on one worker");
+    }
 
     /// Go's per-P stack cache: goroutines started one after another on a
     /// worker run on the stacks their predecessors finished with.

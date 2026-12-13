@@ -384,6 +384,9 @@ where
     try_spawn_lane_detached_with_keep_alive(name, IDLE_LANE_KEEP_ALIVE, Box::new(task))
 }
 
+/// A lane's stack, on a goroutine or a lane thread.
+const LANE_STACK_BYTES: usize = 32 * 1024 * 1024;
+
 /// How long a lane thread with no lane to run waits for one before it exits.
 /// Go multiplexes goroutines onto threads it keeps; creating and tearing down
 /// an OS thread (its stack mappings, first-touch faults and allocator cache)
@@ -417,6 +420,17 @@ fn try_spawn_lane_detached_with_keep_alive(
     keep_alive: std::time::Duration,
     mut task: LaneTask,
 ) -> std::io::Result<()> {
+    // Go's executor workers are goroutines: a lane a goroutine starts is one
+    // (`proc::go`), on its worker unless an idle worker takes it, so a short
+    // statement's lanes hand off on one thread and a long one's spread out.
+    if crate::proc::is_goroutine() {
+        drop(crate::proc::go(LANE_STACK_BYTES, move || {
+            // A panicking lane is Go's crashed goroutine to its caller, as
+            // on a lane thread below.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+        })?);
+        return Ok(());
+    }
     loop {
         // The most recently idle thread is the warmest one; older ones are
         // left to retire.
@@ -440,7 +454,7 @@ fn try_spawn_lane_detached_with_keep_alive(
     // (`newosproc`); a lane that cannot start has no other home either.
     std::thread::Builder::new()
         .name(name.to_owned())
-        .stack_size(32 * 1024 * 1024)
+        .stack_size(LANE_STACK_BYTES)
         .spawn(move || run_lane_thread(name, id, keep_alive, task))?;
     Ok(())
 }
