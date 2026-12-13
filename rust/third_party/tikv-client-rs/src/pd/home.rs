@@ -22,6 +22,31 @@ pub type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 static HOME: OnceLock<fn(Job)> = OnceLock::new();
 
+thread_local! {
+    /// The home of the PD goroutines this thread starts instead of [`HOME`]
+    /// ([`with_local_home`]).
+    static LOCAL_HOME: std::cell::RefCell<Option<tokio::runtime::Handle>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with the PD client goroutines it starts (a per-thread TSO
+/// stream's receive loop and connection) homed on `handle`, the thread's
+/// own runtime, instead of the shared home.
+pub(crate) fn with_local_home<R>(handle: &tokio::runtime::Handle, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<tokio::runtime::Handle>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            LOCAL_HOME.with(|local| *local.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(LOCAL_HOME.with(|local| local.borrow_mut().replace(handle.clone())));
+    f()
+}
+
+fn local_home() -> Option<tokio::runtime::Handle> {
+    LOCAL_HOME.with(|local| local.borrow().clone())
+}
+
 /// Installs the executor that runs the PD client's goroutines; the first
 /// installation wins. Install it before connecting to PD.
 pub fn set_home(spawn: fn(Job)) {
@@ -56,23 +81,33 @@ where
     let job = async move {
         let _ = done.send(future.await);
     };
-    match HOME.get() {
-        Some(home) => home(Box::pin(job)),
-        None => drop(tokio::spawn(job)),
+    match (local_home(), HOME.get()) {
+        (Some(local), _) => drop(local.spawn(job)),
+        (None, Some(home)) => home(Box::pin(job)),
+        (None, None) => drop(tokio::spawn(job)),
     }
     Task(task)
 }
 
 /// The executor of the PD client's gRPC channels: their connection tasks
 /// are PD client goroutines too.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Executor;
+/// A channel made under [`with_local_home`] keeps that home.
+#[derive(Clone, Debug)]
+pub(crate) struct Executor(Option<tokio::runtime::Handle>);
+
+impl Executor {
+    /// The executor for a channel made now on this thread.
+    pub(crate) fn current() -> Self {
+        Self(local_home())
+    }
+}
 
 impl hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> for Executor {
     fn execute(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
-        match HOME.get() {
-            Some(home) => home(future),
-            None => drop(tokio::spawn(future)),
+        match (&self.0, HOME.get()) {
+            (Some(local), _) => drop(local.spawn(future)),
+            (None, Some(home)) => home(future),
+            (None, None) => drop(tokio::spawn(future)),
         }
     }
 }

@@ -80,7 +80,7 @@ pub fn lazy_channel(
         .grpc_dial_options
         .iter()
         .fold(endpoint, |endpoint, configure| configure(endpoint))
-        .executor(super::home::Executor)
+        .executor(super::home::Executor::current())
         .connect_lazy()
 }
 

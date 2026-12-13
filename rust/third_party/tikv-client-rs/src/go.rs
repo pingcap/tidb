@@ -55,7 +55,7 @@ where
 }
 
 /// A goroutine's result: the goroutine ended without one when it panicked.
-struct Goroutine<T> {
+pub(crate) struct Goroutine<T> {
     result: oneshot::Receiver<T>,
     abort: AbortHandle,
 }

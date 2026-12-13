@@ -193,6 +193,14 @@ deadline change, several per command), `ClientStream::write` 23 s. Go spends
 
 ## Decision Log
 
+- 2026-12-13: a goroutine worker keeps its own TSO stream to the leader
+  (client-rust pd/tso/local.rs), its channel and receive loop homed on the
+  worker's runtime; any failure drops it and the request goes to the shared
+  dispatcher. Each timestamp through the PD home thread cost two
+  cross-thread wakes (~16 us per TSO RPC vs ~3 us in client-go, two TSOs
+  per autocommit write). Timestamps from any stream are ordered by PD's one
+  allocator. Only PD's own TSO in the default keyspace group takes it.
+
 - 2026-12-13: helpers start unstarted on the caller's worker and move only
   when starved (proc::go): pinned to the caller (spawn_local) a short
   statement's lanes hand off on one thread, but a long aggregate loses its

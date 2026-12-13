@@ -98,6 +98,11 @@ pub fn is_active() -> bool {
     READ_REACTOR.try_with(|_| ()).is_ok()
 }
 
+/// The embedder's reactor for the current thread ([`set_local_reactor`]).
+pub(crate) fn local_reactor() -> Option<Handle> {
+    LOCAL_REACTOR.get().and_then(|reactor| reactor())
+}
+
 fn read_reactor() -> Option<Handle> {
     READ_REACTOR
         .try_with(Clone::clone)

@@ -706,7 +706,7 @@ fn ts_less_equal(physical: i64, logical: i64, other_physical: i64, other_logical
 
 /// Rust additionally rejects a range that cannot compose into timestamps
 /// before handing any of it out.
-fn check_batch(result: &TsoRequestResult) -> crate::Result<()> {
+pub(super) fn check_batch(result: &TsoRequestResult) -> crate::Result<()> {
     let response = pdpb::TsoResponse {
         header: None,
         count: result.count,
