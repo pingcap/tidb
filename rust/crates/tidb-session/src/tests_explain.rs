@@ -9957,6 +9957,9 @@ fn an_index_join_charges_its_inner_index_lookup_like_go() {
             session.run("CREATE TABLE u (id INT PRIMARY KEY, a INT, b INT, KEY(a))").unwrap();
             session.run("INSERT INTO u SELECT a + 1000, a, b FROM t WHERE a <= 50").unwrap();
         }
+        // The INSERTs' background secondaries must land first: a lookup
+        // meeting one of their locks falls back from its store batch.
+        session.commit_wait_group().wait();
         if let Some(size) = lookup_size {
             session.run(&format!("SET @@tidb_index_lookup_size = {size}")).unwrap();
         }
@@ -10013,7 +10016,12 @@ fn a_global_index_lookup_cuts_its_tasks_at_response_chunks_like_go() {
         .run("CREATE TABLE t (a INT, b INT, c INT, PRIMARY KEY (a) NONCLUSTERED, UNIQUE KEY ub (b) GLOBAL) PARTITION BY HASH(a) PARTITIONS 2")
         .unwrap();
     let values = (1..=100).map(|x| format!("({x}, {x}, {})", x % 5)).collect::<Vec<_>>().join(", ");
+    // The INSERT's secondaries commit in the background: a lookup meeting
+    // one of their locks falls back from its store batch and resolves it,
+    // RPCs Go's recording does not have. Go's session commit wait group
+    // orders the read after them.
     session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+    session.commit_wait_group().wait();
     session.run("SET tidb_index_lookup_size = 2").unwrap();
     let sql = "SELECT * FROM t USE INDEX(ub) WHERE b > 1";
     let rows = row_text(session.run(&format!("EXPLAIN ANALYZE {sql}")));
@@ -10074,6 +10082,9 @@ fn a_narrowed_global_index_lookup_filters_its_entries_in_the_store_like_go() {
             .unwrap();
         let values = (1..=100).map(|x| format!("({x}, {x}, {})", x % 5)).collect::<Vec<_>>().join(", ");
         session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+        // The INSERTs' background secondaries must land first: a lookup
+        // meeting one of their locks falls back from its store batch.
+        session.commit_wait_group().wait();
         if let Some(size) = lookup_size {
             session.run(&format!("SET tidb_index_lookup_size = {size}")).unwrap();
         }
@@ -10125,6 +10136,9 @@ fn a_keep_order_global_index_lookup_reads_its_index_remotely_like_go() {
             .unwrap();
         let values = (1..=100).map(|x| format!("({x}, {x}, {})", x % 5)).collect::<Vec<_>>().join(", ");
         session.run(&format!("INSERT INTO t VALUES {values}")).unwrap();
+        // The INSERTs' background secondaries must land first: a lookup
+        // meeting one of their locks falls back from its store batch.
+        session.commit_wait_group().wait();
         if let Some(size) = lookup_size {
             session.run(&format!("SET tidb_index_lookup_size = {size}")).unwrap();
         }
