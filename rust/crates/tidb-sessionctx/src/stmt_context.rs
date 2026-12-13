@@ -1160,9 +1160,26 @@ pub struct StmtCtxShared {
     /// successful statement does not imply this (a client can close a
     /// result set early).
     statement_ru_root_eof: AtomicBool,
+    /// Go `StmtCtx.SetPlanDigest`'s value for a cached plan: the cache
+    /// entry's normalized plan and digest cell, so a hit does not normalize
+    /// the plan again.
+    plan_digest: OnceLock<Arc<OnceLock<(String, String)>>>,
 }
 
 impl StmtCtxShared {
+    /// Go `GetPlanFromPlanCache`'s `stmtCtx.SetPlanDigest(stmt.NormalizedPlan,
+    /// stmt.PlanDigest)`: the statement runs this cached plan.
+    pub fn set_plan_digest(&self, digest: Arc<OnceLock<(String, String)>>) {
+        let _ = self.plan_digest.set(digest);
+    }
+
+    /// The cached plan's digest cell [`Self::set_plan_digest`] recorded
+    /// (Go `StmtCtx.GetPlanDigest` reads it).
+    #[must_use]
+    pub fn plan_digest(&self) -> Option<&Arc<OnceLock<(String, String)>>> {
+        self.plan_digest.get()
+    }
+
     /// Go `StmtCtx.IgnoreCalcFoundRows`.
     #[must_use]
     pub fn ignore_calc_found_rows(&self) -> bool {
@@ -1240,6 +1257,7 @@ impl StmtCtxShared {
             short_point_get,
             preserve_found_rows,
             statement_ru_root_eof,
+            plan_digest,
         } = self;
         *ignore_calc_found_rows.get_mut() = false;
         *found_rows
@@ -1249,6 +1267,7 @@ impl StmtCtxShared {
         *short_point_get.get_mut() = false;
         *preserve_found_rows.get_mut() = false;
         *statement_ru_root_eof.get_mut() = false;
+        plan_digest.take();
     }
 }
 
@@ -1331,10 +1350,6 @@ pub struct StmtContextSessionState {
     /// latest schema's read-only flag for a sequence's database, unless the
     /// session may write it.
     pub sequence_read_only_check: Option<SequenceReadOnlyCheck>,
-    /// Go `GetPlanFromPlanCache`'s `stmtCtx.SetPlanDigest(stmt.NormalizedPlan,
-    /// stmt.PlanDigest)`: the cached plan's digest cell, when the statement
-    /// runs a cached plan.
-    pub cached_plan_digest: Option<Arc<std::sync::OnceLock<(String, String)>>>,
     /// Go `RequestVerificationWithUser`, which the planner asks for a
     /// `SQL SECURITY DEFINER` view's definer; `None` is a session that
     /// enforces no privileges.
@@ -1412,7 +1427,6 @@ impl Default for StmtContextSessionState {
             dynamic_privilege: None,
             schema_read_only_write: None,
             sequence_read_only_check: None,
-            cached_plan_digest: None,
             view_definer_privilege: None,
             session_privilege: None,
             mdl_related_table: None,
@@ -4884,7 +4898,7 @@ impl StmtContext {
             process_plan_info: None,
             publish_brief_binary_plan: true,
             in_execute: false,
-            cached_plan_digest: session.cached_plan_digest,
+            cached_plan_digest: None,
             statement_phase_observer: None,
             phase_durations: Default::default(),
             sql_cpu_usages: None,
@@ -6958,7 +6972,7 @@ impl StmtContext {
     /// runs a cached plan.
     #[must_use]
     pub fn cached_plan_digest(&self) -> Option<&std::sync::OnceLock<(String, String)>> {
-        self.cached_plan_digest.as_deref()
+        self.cached_plan_digest.as_deref().or_else(|| self.shared.plan_digest().map(|digest| &**digest))
     }
 
     /// The planner's cost-model-v2 snapshot, when one is attached.

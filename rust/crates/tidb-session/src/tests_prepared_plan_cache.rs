@@ -483,6 +483,27 @@ fn prepared_update_rebuilds_and_executes_its_cached_physical_source() {
     );
 }
 
+/// Go `GetPlanFromPlanCache` sets the cache entry's `PlanDigest` on the
+/// hit's `StmtCtx` (`SetPlanDigest`): a cached UPDATE takes its normalized
+/// plan and digest from the entry instead of normalizing the plan again.
+#[test]
+fn a_cached_update_takes_its_plan_digest_from_the_cache_entry() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE cached_digest (id int primary key, v int)").unwrap();
+    session.run("INSERT INTO cached_digest VALUES (1, 10)").unwrap();
+    session.run("PREPARE update_digest FROM 'UPDATE cached_digest SET v = ? WHERE id = ?'").unwrap();
+    session.run("SET @v = 11, @id = 1").unwrap();
+    session.run("EXECUTE update_digest USING @v, @id").unwrap();
+    session.run("EXECUTE update_digest USING @v, @id").unwrap();
+    let digest = session
+        .stmt_ctx_shared
+        .plan_digest()
+        .expect("the cached UPDATE recorded the cache entry's digest cell");
+    let (normalized, plan_digest) = digest.get().expect("the statement filled the entry's digest");
+    assert!(!normalized.is_empty() && !plan_digest.is_empty());
+    assert_eq!(cache_flag(&mut session), "1");
+}
+
 #[test]
 fn prepared_insert_select_rebuilds_and_executes_its_cached_select_plan() {
     let mut session = Session::new();

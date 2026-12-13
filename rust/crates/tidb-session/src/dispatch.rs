@@ -1128,10 +1128,14 @@ impl Session {
         // (`stats_meta.count`), which `I_S.TABLES`' TABLE_ROWS reads back.
         let current_db = self.vars.current_db.clone();
         let mut stats_update: Option<(String, String, i64)> = None;
-        self.cached_dml_plan_digest = Some(execution.plan_digest_cell());
+        // Taken before `with_plan`, which holds the entry's plan lock.
+        let plan_digest = execution.plan_digest_cell();
         let output = execution
             .with_plan(|statement, physical| {
                 self.begin_prepared_statement_boundary(statement, Some(execution.parameters()));
+                // Go `GetPlanFromPlanCache`: `stmtCtx.SetPlanDigest` with the
+                // cache entry's digest, once the statement's context is reset.
+                self.stmt_ctx_shared.set_plan_digest(plan_digest);
                 for warning in execution.take_planning_warnings() {
                     self.append_sql_warning(warning);
                 }
@@ -1163,9 +1167,7 @@ impl Session {
                 DriverError::unsupported(
                     "cached DML plan generation changed before executor construction",
                 )
-            });
-        self.cached_dml_plan_digest = None;
-        let output = output??;
+            })??;
         if let Some((database, name, delta)) = stats_update {
             let _ = self.with_catalog_mut(|catalog| {
                 catalog.adjust_table_row_count(&database, &name, delta);

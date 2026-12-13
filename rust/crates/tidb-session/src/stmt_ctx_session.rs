@@ -550,10 +550,6 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
         Session::sequence_read_only_check(self)
     }
 
-    fn cached_plan_digest(&self) -> Option<std::sync::Arc<std::sync::OnceLock<(String, String)>>> {
-        self.cached_dml_plan_digest.clone()
-    }
-
     fn dynamic_privilege_check(&self) -> Option<tidb_sessionctx::DynamicPrivilegeCheck> {
         Session::dynamic_privilege_check(self)
     }
