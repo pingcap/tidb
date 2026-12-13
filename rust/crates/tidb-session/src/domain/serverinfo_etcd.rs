@@ -102,7 +102,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while client.get(b"/ready").is_err() {
             assert!(std::time::Instant::now() < deadline, "etcd startup failed");
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
         }
         let etcd = Arc::new(EtcdClientOps::new(Arc::new(client.clone())));
         let create = |name: &str| {
@@ -163,7 +163,7 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "identity recovery failed"
             );
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         }
         info.store_min_start_ts(12345).unwrap();
         let minimum = b"/tidb/server/minstartts/first";

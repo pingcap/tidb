@@ -566,7 +566,7 @@ impl CheckpointAdvancer {
                 Ok(ch) => break ch,
                 Err(err) => {
                     tidb_log::warn("failed to begin listening, retrying...", &[Field::new("error", Value::Str(err.to_string()))]);
-                    std::thread::sleep(self.config().get_backoff_time());
+                    tidb_goruntime::proc::sleep(self.config().get_backoff_time());
                 }
             }
         };

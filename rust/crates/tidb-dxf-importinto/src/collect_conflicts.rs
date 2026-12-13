@@ -121,7 +121,7 @@ impl CollectConflictsStepExecutor {
             let (handler_rxs, dispatch) = create_conflict_handler_channels(pair_rx, concurrency, target_idx.as_ref());
             let mut first_err: Option<Error> = None;
             let mut local_sets = Vec::new();
-            std::thread::scope(|scope| {
+            tidb_goruntime::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for (rx, encoder) in handler_rxs.into_iter().zip(encoders) {
                     let filename_prefix = tidb_dxf_importinto_conflictpath::new_file_name_prefix(self.task_id, state.subtask_id);

@@ -385,7 +385,7 @@ use tidb_goruntime::chan as mpsc;
             if cond() {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
         }
         assert!(cond(), "condition not met within 1s");
     }

@@ -63,7 +63,7 @@ fn test_ddl_scheduling() {
                     let _ = tk.exec(job);
                 }));
                 loop {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
                     let jobs = counter.lock().unwrap().must_query("select count(*) from mysql.tidb_ddl_job");
                     if jobs.rows()[0][0] == (i + 1).to_string() {
                         break;

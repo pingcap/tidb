@@ -820,7 +820,7 @@ fn slow_query_in_memory_original_query() {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "{rows:?}");
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     }
     // The direct SELECT above also drains any earlier writes through the FIFO
     // cache channel, so these misses cannot be caused by pending async writes.
@@ -909,7 +909,7 @@ fn slow_query_cache_queues_only_select() {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "the plain SELECT was never cached");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

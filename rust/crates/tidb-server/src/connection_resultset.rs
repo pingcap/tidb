@@ -666,7 +666,7 @@ mod tests {
             &mut self,
             max_rows: usize,
         ) -> Result<Vec<Vec<Datum>>, tidb_terror::MysqlError> {
-            std::thread::sleep(self.pull_delay);
+            tidb_goruntime::proc::sleep(self.pull_delay);
             self.inner.next_batch(max_rows)
         }
         fn fields(&mut self) -> Result<Vec<tidb_executor::adapter::ResultFieldMetadata>, tidb_terror::MysqlError> {

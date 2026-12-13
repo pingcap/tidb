@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Go pkg/lightning/backend: the engine manager, engines and writers the importer drives a backend through (Rust rewrite)."
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-ingestor-engineapi = { path = "../tidb-ingestor-engineapi" }
 tidb-lightning-verification = { path = "../tidb-lightning-verification" }

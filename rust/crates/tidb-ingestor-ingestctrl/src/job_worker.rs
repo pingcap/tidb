@@ -408,7 +408,7 @@ mod tests {
                 after_run_job_fn: None,
                 regenerate_jobs_fn: &regen,
             };
-            std::thread::scope(|scope| {
+            tidb_goruntime::thread::scope(|scope| {
                 for _ in 0..4 {
                     let jobs = &jobs;
                     let output = &output;

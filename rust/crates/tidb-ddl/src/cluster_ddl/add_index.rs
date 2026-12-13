@@ -1773,7 +1773,7 @@ pub(crate) fn stuck_until_sig_file(val: &tidb_failpoint::Value) -> Result<(), Dd
         return Ok(());
     };
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_secs(1));
         match std::fs::metadata(&sig_file) {
             Ok(_) => return Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,

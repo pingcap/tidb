@@ -148,7 +148,7 @@ fn test_acquire_runtime_handle() {
     let session = TestSessionManager::new("concurrent");
     let creates = AtomicUsize::new(0);
     let barrier = tidb_goruntime::sync::Barrier::new(23);
-    let results = std::thread::scope(|scope| {
+    let results = tidb_goruntime::thread::scope(|scope| {
         let attempts: Vec<_> = (0..23)
             .map(|i| {
                 let manager = &manager;
@@ -194,7 +194,7 @@ fn test_acquire_runtime_handle() {
             &session.pool
         ));
     }
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for handle in results.into_iter().filter_map(Result::ok) {
             scope.spawn(move || {
                 handle.release(false);
@@ -373,7 +373,7 @@ fn test_eager_runtime_release() {
             let _ = waits_tx.lock().unwrap().send(());
         },
     );
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
         let finish_tx = finish_tx;
         let releasing = scope.spawn(|| handle.release(true));
@@ -430,7 +430,7 @@ fn test_runtime_shutdown_during_initialization() {
             let _ = finish_rx.recv();
             Ok(runtime.clone())
         };
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
             let finish_tx = finish_tx;
             let initialized = scope.spawn(|| {
@@ -466,7 +466,7 @@ fn test_runtime_keyspaces_progress_independently() {
     let manager = Arc::new(TestManager::new("SYSTEM".into()));
     let (initializing_tx, initializing_rx) = tidb_goruntime::chan::unbounded::<()>();
     let (finish_tx, finish_rx) = tidb_goruntime::chan::unbounded::<()>();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
         let finish_tx = finish_tx;
         let blocked = scope.spawn(|| {
@@ -508,7 +508,7 @@ fn test_runtime_initialization_failure_wakes_waiters() {
         },
     );
     let creates = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
         let finish_tx = finish_tx;
         let failing = scope.spawn(|| {
@@ -569,7 +569,7 @@ fn test_runtime_retires_before_store_close() {
         let new_runtime = TestSessionManager::new(ks);
         let created_before_close = std::sync::atomic::AtomicBool::new(false);
         let (ctx, cancel) = Context::with_cancel(&Context::background());
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             // Go `defer unblock()`: a failed assertion unwinds this drop and frees the workers.
             let finish_tx = finish_tx;
             let closed = scope.spawn(|| match operation {
@@ -707,7 +707,7 @@ fn test_runtime_initialization_isolation() {
             Ok(TestSessionManager::new(ks))
         };
         let (ctx, cancel_waiter) = Context::with_cancel(&Context::background());
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             // Go `defer finishCreate()`.
             let finish_tx = finish_tx;
             let creator = scope.spawn(|| {
@@ -731,7 +731,7 @@ fn test_runtime_initialization_isolation() {
                 if other.is_finished() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                tidb_goruntime::proc::sleep(Duration::from_millis(10));
             }
             assert!(other.is_finished(), "unrelated keyspace acquire and release waited for cold initialization");
             other.join().unwrap().unwrap();

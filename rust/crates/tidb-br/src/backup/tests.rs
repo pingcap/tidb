@@ -436,7 +436,7 @@ fn resource_concurrent_limiter_bound() {
             let l = Arc::clone(&limiter);
             std::thread::spawn(move || {
                 let current = l.acquire(30);
-                std::thread::sleep(Duration::from_millis(10));
+                tidb_goruntime::proc::sleep(Duration::from_millis(10));
                 l.release(30);
                 assert!(current <= 120, "{current}");
             })
@@ -478,7 +478,7 @@ impl BackupSender for MockSender {
                 .cloned()
                 .unwrap_or_default();
             while resps.is_empty() {
-                std::thread::sleep(Duration::from_millis(100));
+                tidb_goruntime::proc::sleep(Duration::from_millis(100));
                 resps = me
                     .responses
                     .lock()
@@ -639,7 +639,7 @@ fn main_backup_loop() {
     let mut l = case.main_loop(&client, sender, &notifier);
     let (ctx, cancel) = Context::with_cancel(&bg);
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
         cancel.cancel();
     });
     assert!(client.run_loop(&ctx, &mut l).is_err());
@@ -681,7 +681,7 @@ fn main_backup_loop() {
     let mut l = case.main_loop(&client, sender, &notifier);
     let pd2 = Arc::clone(&pd);
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(500));
         pd2.stores
             .lock()
             .unwrap()
@@ -706,7 +706,7 @@ fn main_backup_loop() {
     };
     let mut l = case.main_loop(&client, sender, &notifier);
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(500));
         s2.lock().unwrap().insert(2, dropped);
     });
     client.run_loop(&bg, &mut l).unwrap();
@@ -815,7 +815,7 @@ fn timeout_recv() {
             .add_service(backuppb::backup_server::BackupServer::new(SilentBackup))
             .serve(addr),
     );
-    std::thread::sleep(Duration::from_millis(200));
+    tidb_goruntime::proc::sleep(Duration::from_millis(200));
     let origin = *super::store::TIMEOUT_ONE_RESPONSE.lock().unwrap();
     *super::store::TIMEOUT_ONE_RESPONSE.lock().unwrap() = Duration::from_millis(800);
     let (tx, _rx) = tidb_goruntime::chan::unbounded();

@@ -41,7 +41,7 @@ fn test_alter_db_read_only_block_by_txn() {
             }
         }
     });
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         let alter = scope.spawn(|| {
             let mut tk2 = factory.open_session(session_context(141)).expect("session opens");
             rows(&mut tk2, "alter database test_db read only = 1");
@@ -195,7 +195,7 @@ fn test_schema_read_only_rollback_retries() {
                 let _ = resume_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
             }
         });
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let alter = scope.spawn(|| {
                 let mut alter = factory.open_session(session_context(151)).expect("session opens");
                 query_error(&mut alter, "alter database ro read only = 1")

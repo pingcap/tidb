@@ -477,7 +477,7 @@ mod tests {
             if got.len() == 3 {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
         }
         got.sort();
         assert_eq!(got, ["plan:P1", "record:S1", "sql:S1"]);
@@ -487,7 +487,7 @@ mod tests {
             if !tidb_topsql_state::top_sql_enabled() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
         }
         assert!(!tidb_topsql_state::top_sql_enabled());
         ds.close();

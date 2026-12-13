@@ -53,7 +53,7 @@ pub(crate) fn eventually(mut cond: impl FnMut() -> bool, wait: Duration, tick: D
             return;
         }
         assert!(Instant::now() < deadline, "condition never satisfied");
-        std::thread::sleep(tick);
+        tidb_goruntime::proc::sleep(tick);
     }
 }
 

@@ -24,7 +24,7 @@ fn worker_pool_preserves_the_go_submission_contract() {
             let value = *value;
             move || {
                 if value % 3 == 0 {
-                    std::thread::sleep(std::time::Duration::from_micros(50));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_micros(50));
                 }
                 value * 2
             }

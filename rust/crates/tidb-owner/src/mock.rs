@@ -310,13 +310,13 @@ mod tests {
         manager.campaign_owner(&[]).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !manager.is_owner() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
         assert!(manager.is_owner());
         manager.resign_owner(&Context::background()).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_millis(100);
         while manager.is_owner() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
         assert!(!manager.is_owner(), "still the owner after the resign returned");
         manager.close();

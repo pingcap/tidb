@@ -276,7 +276,7 @@ fn test_switch_task_step() {
     let task = tm.get_task_by_id(&tidb_gocontext::Context::background(), task_id).unwrap();
     check_after_switch_step(start_time, &task, &subtasks_step_one, STEP_ONE);
     // switch step to step two
-    std::thread::sleep(Duration::from_secs(1));
+    tidb_goruntime::proc::sleep(Duration::from_secs(1));
     let task_start_time = task.start_time;
     let subtasks_step_two = new_subtasks(STEP_TWO, task_id);
     rows(&mut tk, "set tidb_mem_quota_query = 1024");
@@ -705,7 +705,7 @@ fn test_sub_task_table() {
     assert_eq!(cnt_by_states[&SUBTASK_STATE_PENDING], 1);
 
     let ts = Local::now().fixed_offset();
-    std::thread::sleep(Duration::from_secs(1));
+    tidb_goruntime::proc::sleep(Duration::from_secs(1));
     sm.start_subtask(&tidb_gocontext::Context::background(), 1, "tidb1").unwrap();
 
     let error = sm.start_subtask(&tidb_gocontext::Context::background(), 1, "tidb2").unwrap_err();
@@ -724,7 +724,7 @@ fn test_sub_task_table() {
     assert!(subtask.update_time >= ts);
 
     // check update time after state change to cancel
-    std::thread::sleep(Duration::from_secs(1));
+    tidb_goruntime::proc::sleep(Duration::from_secs(1));
     sm.fail_subtask(&tidb_gocontext::Context::background(), "tidb1", 1, Some(&err("mock err"))).unwrap();
     let subtask2 = sm.get_first_subtask_in_states(&tidb_gocontext::Context::background(), "tidb1", 1, STEP_ONE, &[SUBTASK_STATE_FAILED]).unwrap().unwrap();
     assert_eq!(subtask2.base.state, SUBTASK_STATE_FAILED);
@@ -991,7 +991,7 @@ fn test_subtask_history_table() {
         *interval.downcast_mut::<i64>().unwrap() = 1;
     })
     .unwrap();
-    std::thread::sleep(Duration::from_secs(2));
+    tidb_goruntime::proc::sleep(Duration::from_secs(2));
 
     let sub_task4 = testutil::create_sub_task(&sm, TASK_ID2, STEP_INIT, TIDB1, Some(META), &TASK_TYPE_EXAMPLE, 11);
     sm.update_subtask_state_and_error(&tidb_gocontext::Context::background(), TIDB1, sub_task4, &SUBTASK_STATE_FAILED, None).unwrap();
@@ -1527,7 +1527,7 @@ fn test_running_subtasks_back2_pending() {
 fn test_subtasks_state() {
     let (_stack, sm) = init_table_test();
     let ts = Local::now().fixed_offset();
-    std::thread::sleep(Duration::from_secs(1));
+    tidb_goruntime::proc::sleep(Duration::from_secs(1));
     // 1. test FailSubtask do update start/update time
     testutil::create_sub_task(&sm, 3, STEP_INIT, "for_test", Some(b"test"), &TASK_TYPE_EXAMPLE, 11);
     sm.fail_subtask(&tidb_gocontext::Context::background(), "for_test", 3, Some(&err("fail"))).unwrap();
@@ -1550,7 +1550,7 @@ fn test_subtasks_state() {
     assert!(subtask.base.start_time > ts);
     assert!(subtask.update_time > ts);
     let ts = Local::now().fixed_offset();
-    std::thread::sleep(Duration::from_secs(1));
+    tidb_goruntime::proc::sleep(Duration::from_secs(1));
     sm.finish_subtask(&tidb_gocontext::Context::background(), "for_test1", subtask.base.id, &[]).unwrap();
     let subtask2 =
         sm.get_first_subtask_in_states(&tidb_gocontext::Context::background(), "for_test1", 4, STEP_INIT, &[SUBTASK_STATE_SUCCEED]).unwrap().unwrap();
@@ -1900,7 +1900,7 @@ fn test_with_new_txn_rollback_on_canceled_ctx() {
     let err = gm.with_new_txn(&ctx, &mut |se| {
         let cancel = cancel.clone();
         let timer = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
             cancel.cancel();
         });
         let result = tidb_dxf_storage::exec_sql(&ctx, se, "select sleep(10)", &[]);
@@ -2055,7 +2055,7 @@ fn test_modify_task() {
             Subtask::new(STEP_ONE, task.base.id, task.base.tp.clone(), ":4000", task.base.required_slots, EMPTY_META.to_vec(), i + 1)
         })
         .collect();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         scope.spawn(|| {
             tx.send(()).unwrap();
             gm.switch_task_step(&tidb_gocontext::Context::background(), &task, &TASK_STATE_RUNNING, STEP_ONE, &subtasks).unwrap();
@@ -2120,7 +2120,7 @@ fn test_modify_task() {
         .unwrap();
     }
     let mut task_clone = task.clone();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         scope.spawn(|| {
             tx.send(()).unwrap();
             // NOTE: this will NOT happen in real case, because the task can NOT move

@@ -259,7 +259,7 @@ mod tests {
     #[test]
     fn concurrent_duplicate_admission_has_one_owner() {
         let cache = std::sync::Arc::new(InstancePlanCache::new(20, 40));
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..8 {
                 let cache = cache.clone();
                 scope.spawn(move || {

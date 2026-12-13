@@ -178,7 +178,7 @@ impl Syncer for MemSyncer {
     ) -> Result<SyncSummary, String> {
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/schemaver/mockOwnerCheckAllVersionSlow", |val| {
             if val.as_int() == Some(job_id) {
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_secs(2));
             }
         });
 

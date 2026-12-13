@@ -413,7 +413,7 @@ impl ByteReader {
                 return result;
             }
             last = result;
-            std::thread::sleep(Duration::from_millis(RETRY_INTERVAL_MS * i));
+            tidb_goruntime::proc::sleep(Duration::from_millis(RETRY_INTERVAL_MS * i));
         }
         last
     }

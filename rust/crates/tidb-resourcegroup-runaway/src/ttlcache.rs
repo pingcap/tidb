@@ -293,13 +293,13 @@ mod tests {
             let cache = Arc::clone(&cache);
             std::thread::spawn(move || cache.start())
         };
-        std::thread::sleep(Duration::from_millis(60));
+        tidb_goruntime::proc::sleep(Duration::from_millis(60));
         assert_eq!(cache.get("short"), None);
         assert_eq!(cache.items(), [2]);
         let deadline = Instant::now() + Duration::from_secs(5);
         while evicted.lock().unwrap().is_empty() {
             assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
         assert_eq!(*evicted.lock().unwrap(), [(EvictionReason::Expired, 1)]);
         assert_eq!(*inserted.lock().unwrap(), 2);

@@ -290,7 +290,7 @@ impl Meter {
     }
     /// Go `Meter.StartFlushLoop`: joins both loops before returning.
     pub fn start_flush_loop(&self, ctx: &Context) {
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| self.flush_loop(ctx));
             scope.spawn(|| self.retry_loop(ctx));
         });

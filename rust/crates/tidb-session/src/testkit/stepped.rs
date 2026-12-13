@@ -224,7 +224,7 @@ impl<T> SendTimeout<T> for Sender<T> {
                         return Err("send msg timeout".to_owned());
                     }
                     value = back;
-                    std::thread::sleep(Duration::from_millis(1));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(1));
                 }
             }
         }

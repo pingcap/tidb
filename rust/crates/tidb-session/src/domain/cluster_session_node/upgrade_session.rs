@@ -246,9 +246,11 @@ pub fn provision_accounts(
     accounts: &tidb_privilege::loaded::ClusterPrivileges,
 ) -> Result<(), String> {
     // A statement runs on a SQL worker's stack, never the caller's.
-    std::thread::scope(|scope| {
-        tidb_worker_stack::sql_worker_thread("tidb-account-fixture")
-            .spawn_scoped(scope, || provision_accounts_on_worker(domain, accounts))
+    tidb_goruntime::thread::scope(|scope| {
+        scope
+            .spawn_with(tidb_worker_stack::sql_worker_thread("tidb-account-fixture"), || {
+                provision_accounts_on_worker(domain, accounts)
+            })
             .map_err(|error| error.to_string())?
             .join()
             .map_err(|_| "the account seeding thread panicked".to_owned())?
@@ -320,9 +322,9 @@ fn provision_accounts_on_worker(
 /// first statement, it also loads the session's copy of the global tier,
 /// which builds the sysvar cache before `LoadSysVarCacheLoop` starts.
 pub fn init_privilege_loop_session(domain: &Arc<Domain>) -> Result<(), String> {
-    std::thread::scope(|scope| {
-        tidb_worker_stack::sql_worker_thread("tidb-privilege-loop")
-            .spawn_scoped(scope, || {
+    tidb_goruntime::thread::scope(|scope| {
+        scope
+            .spawn_with(tidb_worker_stack::sql_worker_thread("tidb-privilege-loop"), || {
                 let context = super::open_pool_session(domain, 0)?;
                 let mut result = None;
                 cluster_stats_session(&*context)

@@ -193,7 +193,7 @@ pub(crate) fn delay_for_async_commit() {
             tidb_log::Value::Duration(i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)),
         )],
     );
-    std::thread::sleep(duration);
+    tidb_goruntime::proc::sleep(duration);
 }
 
 // Go's test binary links `planner/core`, whose `init` sets `expression.BuildSimpleExpr`.

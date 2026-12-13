@@ -736,7 +736,7 @@ where
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| runtime.go_block_on(operation))
         }
-        Ok(_) => std::thread::scope(|scope| {
+        Ok(_) => tidb_goruntime::thread::scope(|scope| {
             scope
                 .spawn(|| runtime.go_block_on(operation))
                 .join()
@@ -822,7 +822,7 @@ mod keyspace_lock_tests {
                 acquired.store(true, Ordering::SeqCst);
             })
         };
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
         assert!(!acquired.load(Ordering::SeqCst), "the same keyspace must wait");
         drop(held);
         waiter.join().unwrap();

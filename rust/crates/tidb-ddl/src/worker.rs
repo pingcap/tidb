@@ -1046,7 +1046,7 @@ fn wait_ddl_retry_until_stopped(stop: &AtomicBool, delay: Duration) -> Result<()
         if now >= deadline {
             return Ok(());
         }
-        std::thread::sleep((deadline - now).min(Duration::from_millis(10)));
+        tidb_goruntime::proc::sleep((deadline - now).min(Duration::from_millis(10)));
     }
 }
 
@@ -2040,7 +2040,7 @@ where
                     if notify.is_none() {
                         let now = std::time::Instant::now();
                         if next_tick > now {
-                            std::thread::sleep(next_tick - now);
+                            tidb_goruntime::proc::sleep(next_tick - now);
                         }
                     }
                     checks += 1;
@@ -2311,7 +2311,7 @@ mod schema_sync_tests {
         start_owner(&upgrading, true, crate::StartMode::Upgrade).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !tidb_owner::Manager::is_owner(&upgrading) && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         }
         assert!(tidb_owner::Manager::is_owner(&upgrading));
 
@@ -3036,7 +3036,7 @@ mod schema_sync_tests {
                 ) {
                     Ok(_) => break,
                     Err(error) if error.code == 8027 && std::time::Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(50));
+                        tidb_goruntime::proc::sleep(Duration::from_millis(50));
                     }
                     Err(error) => panic!("{error:?}"),
                 }
@@ -3696,7 +3696,7 @@ mod schema_sync_tests {
         second.campaign_owner(&[]).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !(first.is_owner() && second.is_owner()) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
         }
         let both_owned = first.is_owner() && second.is_owner();
         let competing = local_ddl_owner("isolated-ddl-competing".to_owned(), u64::MAX - 1);

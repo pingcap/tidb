@@ -11045,6 +11045,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-ingestor-engineapi",
  "tidb-jemalloc",
  "tidb-lightning-verification",
@@ -11652,6 +11653,7 @@ name = "tidb-metaservice"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-keyspace",

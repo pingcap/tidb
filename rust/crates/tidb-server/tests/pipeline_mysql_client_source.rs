@@ -3649,7 +3649,7 @@ impl UnistoreServerProcess {
                     let log = std::fs::read_to_string(&server.log).unwrap_or_default();
                     panic!("tidb-server did not listen on {port} in 180 s:\n{log}");
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
             }
         }
         unreachable!()
@@ -3808,7 +3808,7 @@ fn a_login_loads_its_user_and_counts_against_max_user_connections_like_go() {
             break;
         }
         assert!(std::time::Instant::now() < again, "a closed connection releases its count: {answer}");
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     }
     run_write(&mut root, &mut root_reader, "SET GLOBAL max_user_connections = 1");
     assert_eq!(login("root").2, "1203 User root@% has exceeded the 'max_user_connections' resource");

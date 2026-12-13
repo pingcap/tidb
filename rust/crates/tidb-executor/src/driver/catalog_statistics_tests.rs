@@ -56,7 +56,7 @@
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = items.to_vec();
             if !self.delay.is_zero() {
-                std::thread::sleep(self.delay);
+                tidb_goruntime::proc::sleep(self.delay);
             }
             match &self.failure {
                 Some(error) => Err(error.clone()),
@@ -344,7 +344,7 @@
         let count = SYNC_LOAD_TOTAL.get();
         let observed = SYNC_LOAD_HISTOGRAM.get_sample_count();
         let elapsed = SYNC_LOAD_HISTOGRAM.get_sample_sum();
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         sync_wait_stats_load(&context)
             .expect("worker errors are delivered results");
         assert!(!context.sync_stats_failed());

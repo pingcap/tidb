@@ -118,7 +118,7 @@ impl StoreManager {
             if !file.is_empty() {
                 let _ = std::fs::File::create(file);
             }
-            std::thread::sleep(Duration::from_secs(3));
+            tidb_goruntime::proc::sleep(Duration::from_secs(3));
         });
         let store = self.pd_client.get_store(ctx, store_id)?;
         let addr = if store.peer_address.is_empty() { store.address.clone() } else { store.peer_address.clone() };
@@ -208,7 +208,7 @@ impl StoreManager {
                         "failed to reset grpc connection, retry it",
                         &[Field::new("retry time", Value::U64(retry)), Field::new("error", Value::Str(err.to_string()))],
                     );
-                    std::thread::sleep(Duration::from_secs(retry + 3));
+                    tidb_goruntime::proc::sleep(Duration::from_secs(retry + 3));
                     last = Some(err);
                 }
             }

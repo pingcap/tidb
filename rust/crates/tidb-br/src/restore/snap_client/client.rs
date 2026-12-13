@@ -472,7 +472,7 @@ pub fn set_speed_limit_callbacks(
                         ],
                     );
                     reset_err = Some(err);
-                    std::thread::sleep(Duration::from_secs(retry as u64 + 3));
+                    tidb_goruntime::proc::sleep(Duration::from_secs(retry as u64 + 3));
                 }
             }
         }
@@ -611,7 +611,7 @@ fn run_on_pool<T: Sync, R: Send>(
     let next = std::sync::atomic::AtomicUsize::new(0);
     let first: Mutex<Option<errors::Error>> = Mutex::new(None);
     let results: Mutex<Vec<Option<R>>> = Mutex::new((0..items.len()).map(|_| None).collect());
-    std::thread::scope(|s| {
+    tidb_goruntime::thread::scope(|s| {
         for db in pool.iter().take(items.len().max(1)) {
             let (ectx, next, first, results, f, cancel) =
                 (&ectx, &next, &first, &results, &f, &cancel);

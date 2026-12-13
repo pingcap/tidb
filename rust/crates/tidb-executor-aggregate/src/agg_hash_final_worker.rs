@@ -221,7 +221,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggFinalWorker<C> {
                     if num < 5 {
                         panic!("Intest panic: final worker is panicked when running");
                     } else if num < 10 {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
                     } else if num < 15 {
                         let _ = self.base.mem_tracker.consume(1_000_000);
                     } else if num < 20 {
@@ -276,7 +276,7 @@ fn intest_before_final_worker_start() {
                 if num < 3 {
                     panic!("Intest panic: final worker is panicked before start");
                 } else if num < 6 {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
                 }
             }
         },

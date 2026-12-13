@@ -207,7 +207,7 @@ mod tests {
             Duration::ZERO
         );
         durations.begin_optimize();
-        std::thread::sleep(Duration::from_millis(2));
+        tidb_goruntime::proc::sleep(Duration::from_millis(2));
         // A later round does not move the start.
         durations.begin_optimize();
         durations.finish_optimize();

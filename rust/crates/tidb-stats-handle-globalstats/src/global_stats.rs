@@ -429,7 +429,7 @@ impl<'a> GlobalStatsMerger<'a> {
             self.load_cmsketch(sctx, is_index, cmsketch)?;
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicSameTime", |value| {
                 if value.as_bool() == Some(true) {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_secs(1));
                     panic!("test for PanicSameTime");
                 }
             });
@@ -512,7 +512,7 @@ impl<'a> GlobalStatsMerger<'a> {
         let mut injected = None;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/ErrorSameTime", |value| {
             if value.as_bool() == Some(true) {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_secs(1));
                 injected = Some(GlobalStatsError::Other("ErrorSameTime returned error".to_owned()));
             }
         });
@@ -584,7 +584,7 @@ impl<'a> GlobalStatsMerger<'a> {
             self.deal_cm_sketch(&cmsketch)?;
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/PanicSameTime", |value| {
                 if value.as_bool() == Some(true) {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_secs(1));
                     panic!("test for PanicSameTime");
                 }
             });
@@ -644,7 +644,7 @@ impl<'a> GlobalStatsMerger<'a> {
         }
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/statistics/handle/globalstats/ErrorSameTime", |value| {
             if value.as_bool() == Some(true) {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_secs(1));
                 injected = Some(GlobalStatsError::Other("ErrorSameTime returned error".to_owned()));
             }
         });
@@ -772,7 +772,7 @@ impl<'a> GlobalStatsMerger<'a> {
             sketch_not_null: HashMap::new(),
             sampled_ndv: Vec::new(),
         };
-        let (io_result, cpu_result) = std::thread::scope(|scope| {
+        let (io_result, cpu_result) = tidb_goruntime::thread::scope(|scope| {
             let flag = &io_worker_exit_when_err;
             let merger = &mut cpu_merger;
             let cpu = scope.spawn(tidb_cpuprofile::labels::inherit(move || {

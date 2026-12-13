@@ -203,7 +203,7 @@ mod tests {
 
         let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&background);
         let canceller = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
             cancel.cancel();
         });
         assert_eq!(

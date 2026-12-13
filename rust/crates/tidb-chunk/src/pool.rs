@@ -621,7 +621,7 @@ mod tests {
         pool.put_chunk(&fields, &mut chunk);
         assert_eq!(pool.cached(8), 1);
 
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let mut reused = pool.get_chunk(&fields);
@@ -683,7 +683,7 @@ mod tests {
                     }
                 };
                 if peer_first {
-                    std::thread::scope(|scope| {
+                    tidb_goruntime::thread::scope(|scope| {
                         scope
                             .spawn(|| verify(&fields[..mid], &mut expected))
                             .join()
@@ -694,7 +694,7 @@ mod tests {
                     verify(&fields[..mid], &mut expected);
                 }
                 if split && !peer_first {
-                    std::thread::scope(|scope| {
+                    tidb_goruntime::thread::scope(|scope| {
                         scope
                             .spawn(|| verify(&fields[mid..], &mut expected))
                             .join()

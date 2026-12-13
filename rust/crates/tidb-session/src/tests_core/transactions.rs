@@ -562,7 +562,7 @@ fn read_staleness_is_clamped_by_the_stores_min_safe_ts() {
         .unwrap();
     let commit_ms = tikv_client::oracle::extract_physical(commit_ts);
     while (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64) <= commit_ms {
-        std::thread::sleep(std::time::Duration::from_millis(1));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
     }
     session.run("SET @@tidb_read_staleness = -1").unwrap();
     session.set_min_safe_ts_provider(std::sync::Arc::new(|_| u64::MAX));

@@ -8302,7 +8302,7 @@ use super::*;
                 Ok(())
             }
             fn close(&mut self) -> Result<(), crate::ExecError> {
-                std::thread::sleep(self.close_for);
+                tidb_goruntime::proc::sleep(self.close_for);
                 Ok(())
             }
             fn schema(&self) -> &Schema {
@@ -8373,8 +8373,8 @@ use super::*;
         let tracker = {
             let dml = DmlExec::new(&plan, &ctx);
             dml.next(|| {
-                dml.open(|| std::thread::sleep(pause));
-                dml.close(|| std::thread::sleep(pause));
+                dml.open(|| tidb_goruntime::proc::sleep(pause));
+                dml.close(|| tidb_goruntime::proc::sleep(pause));
             });
             dml.next(|| ());
             dml.mem_tracker.consume_checked(100).unwrap();
@@ -8729,7 +8729,7 @@ use super::*;
     impl PanickingExec {
         fn panic_if(&self, point: PanicAt) {
             if self.panic_at == point {
-                std::thread::sleep(Duration::from_millis(1));
+                tidb_goruntime::proc::sleep(Duration::from_millis(1));
                 panic!("executor panic at {point:?}");
             }
         }

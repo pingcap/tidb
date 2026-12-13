@@ -758,7 +758,7 @@ fn run_bootstrap_mode(
         tidb_ddl::StartMode::Upgrade => {
             // below sleep is used to mitigate https://github.com/pingcap/tidb/issues/57003,
             // to let the older owner have time to notice that it's already retired.
-            std::thread::sleep(std::time::Duration::from_millis(
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(
                 tidb_owner::WAIT_TIME_ON_FORCE_OWNER_MILLIS
                     .load(std::sync::atomic::Ordering::Acquire)
                     .max(0) as u64,
@@ -873,7 +873,7 @@ fn bootstrap(
             return Ok(());
         }
         boot_logger.info("bootstrap not done yet, waiting for owner to finish", &[]);
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
     }
 }
 

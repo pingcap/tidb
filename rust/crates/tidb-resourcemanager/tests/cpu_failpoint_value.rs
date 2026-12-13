@@ -40,7 +40,7 @@ fn test_failpoint_cpu_value() {
     }
     observer.start();
     for _ in 0..10 {
-        std::thread::sleep(Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(Duration::from_millis(200));
         let (value, unsupported) = tidb_cpu::get_cpu_usage();
         assert!(unsupported);
         assert_eq!(0.0, value);

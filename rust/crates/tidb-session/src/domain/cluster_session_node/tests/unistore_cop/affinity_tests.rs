@@ -1553,7 +1553,7 @@ fn test_affinity_policy_resolved_when_run() {
                 queued_tx.send(Ok(())).unwrap();
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         }
         queued_tx.send(Err("the policy job is not queued")).unwrap();
     });

@@ -54,7 +54,7 @@ fn test_parallel_ddl_before_run_ddl_job() {
         hook,
     );
 
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         scope.spawn(move || {
             tk1.must_exec("alter table test_table drop column c2");
             first_ddl_finished_tx.send(()).unwrap();

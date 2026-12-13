@@ -153,7 +153,7 @@ fn test_pause_schedulers_by_key_range() {
         Duration::from_secs(1),
     )
     .unwrap();
-    std::thread::sleep(Duration::from_secs(3));
+    tidb_goruntime::proc::sleep(Duration::from_secs(3));
     cancel.cancel();
     done.unwrap().join().unwrap();
     let calls = pd.calls.lock().unwrap().clone();

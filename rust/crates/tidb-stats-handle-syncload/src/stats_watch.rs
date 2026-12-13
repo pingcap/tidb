@@ -1565,7 +1565,7 @@ mod tests {
         )
         .unwrap();
 
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
         assert!(matches!(
             receiver.try_recv(),
             Err(mpsc::TryRecvError::Empty)

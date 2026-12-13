@@ -310,7 +310,7 @@ fn test_materialized_view_ddl_protects_min_max_supporting_base_table_indexes_aga
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while single_value(&mut tk, "select count(*) from mysql.tidb_ddl_job") != "2" {
         assert!(std::time::Instant::now() < deadline, "the second drop index job was never queued");
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     }
     drop(resume);
     assert_eq!(first.join().unwrap(), "OK");

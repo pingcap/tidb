@@ -312,7 +312,7 @@ fn auto_analyze_fills_missing_partition_statistics_like_go() {
             std::time::Instant::now() < reload_deadline,
             "statistics update did not run after FLUSH STATS_DELTA"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     rows(
         &mut session,
@@ -1236,7 +1236,7 @@ fn stats_gc_matches_go_partition_phases() {
     );
 
     rows(&mut session, "DROP TABLE stats_gc_partition");
-    std::thread::sleep(Duration::from_millis(2));
+    tidb_goruntime::proc::sleep(Duration::from_millis(2));
     stack
         .factory
         .gc_stats(Duration::ZERO, Duration::ZERO)
@@ -1253,7 +1253,7 @@ fn stats_gc_matches_go_partition_phases() {
         vec![vec!["0".to_owned()]]
     );
 
-    std::thread::sleep(Duration::from_millis(2));
+    tidb_goruntime::proc::sleep(Duration::from_millis(2));
     stack
         .factory
         .gc_stats(Duration::ZERO, Duration::ZERO)
@@ -1437,7 +1437,7 @@ fn partition_global_stats_health_matches_go() {
                 std::time::Instant::now() < deadline,
                 "statistics update did not run after FLUSH STATS_DELTA"
             );
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         }
     };
 
@@ -1810,7 +1810,7 @@ fn partition_scoped_analyze_refreshes_global_count_and_modify_count() {
             std::time::Instant::now() < deadline,
             "statistics cache did not refresh after dropping p2"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     assert_eq!(global_meta(&mut session)[5], "7");
     rows(&mut session, "ANALYZE TABLE global_stats_version");
@@ -1888,7 +1888,7 @@ fn truncate_partitions_refreshes_global_stats_meta_like_go() {
             std::time::Instant::now() < deadline,
             "statistics cache did not refresh"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     assert_eq!(global_count(&mut session), "11");
 

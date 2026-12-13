@@ -88,16 +88,17 @@ user CPU, not wakes or syscalls (update: user 185 vs 131, sys 82 vs 101).
       `select_biased!`, after/tick/never/at); worker_pool's submit, spawn,
       spawn_lane, map and TaskGroup wait through it; sort, top-N and the
       join probe pipeline use it.
-   b. Convert the remaining goroutine-side waits whose producers are pool or
-      lane threads: hash agg (final output, child hand-back), hash join
-      build (`select_biased!`), tidb-memory arbitrator (dynamic Select ->
-      `select!`), tidb-gocontext Done channels (every ctx select).
-   c. Enforce: workspace clippy disallowed-types/methods for
-      std::sync::mpsc, crossbeam_channel, std::sync::Condvar/Barrier,
-      std::thread::sleep/scope, futures::executor::block_on, allowed only in
-      tidb-goruntime and modules marked OS-thread-only; ratchet script
-      counting the allows (like go-failpoint-audit.py). Convert crate by
-      crate (~250 files), executors first.
+   b. DONE (aaedb51ac3): every crate's channels and selects are chan
+      (89 crates; tidb-wt/scripts/chan-convert.py, then hand edits);
+      crossbeam-channel remains only under tidb-goruntime. chan gained
+      Sender::send_unless / send_unless_timeout (Go's cancellable send; a
+      select arm cannot reuse a moved send value) and same_channel.
+   c. DONE: thread::sleep -> proc::sleep, thread::scope ->
+      tidb_goruntime::thread::scope (joins park a goroutine), futures
+      block_on -> proc::block_on. scripts/go-blocking-audit.py counts each
+      kind in production code outside tidb-goruntime; the gate's --check
+      holds every count at 0. Not covered textually: std JoinHandle::join
+      and other OS waits (milestone d's watchdog catches them at runtime).
    d. Sysmon (Go's): one monitor thread sets a worker's preempt flag when a
       goroutine has run past its slice (schedtick unchanged), samples
       worker thread CPU for placement (no clock reads on resume), and in

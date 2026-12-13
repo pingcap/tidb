@@ -68,7 +68,7 @@ where
             // Go `jobCtx.initStepCtx`: a step a reorg timeout ended leaves
             // its context to the next.
             let step_cancelled = reorg_slot.step_ctx();
-            std::thread::scope(|scope| {
+            tidb_goruntime::thread::scope(|scope| {
                 let (stop_checking_job_cancelled, stopped) = tidb_goruntime::chan::unbounded::<()>();
                 let step_cancelled = &step_cancelled;
                 let checker_pool = sess_pool.as_ref();
@@ -797,7 +797,7 @@ where
             {
                 let _ = TEST_REORG_GOROUTINE_RUNNING.0.send(());
                 while !step_cancelled.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(10));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(10));
                 }
                 // Job is cancelled. So it can't be done.
                 let error = tidb_terror::MysqlError::from_terror(
@@ -911,7 +911,7 @@ where
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |since| since.as_millis() as u64);
                     opener.store().store().update_txn_safe_point_cache(now << 18, std::time::Instant::now());
-                    std::thread::sleep(Duration::from_secs(3));
+                    tidb_goruntime::proc::sleep(Duration::from_secs(3));
                 }
             });
             // Go `updateReorgInfo`: the next partition's range, persisted.
@@ -1427,7 +1427,7 @@ mod tests {
         // The next step joins the running reorganization: no second start.
         let finish_later = finish.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
             let _ = finish_later.send(());
         });
         let second = slot.run(&step_cancelled, 17, &mut warnings, reorg_fn).unwrap();

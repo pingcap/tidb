@@ -71,7 +71,7 @@ impl NotificationClient for EtcdCommandClient {
                         ],
                     );
                     last = error.to_string();
-                    std::thread::sleep(KEY_OP_RETRY_INTERVAL);
+                    tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
                 }
             }
         }

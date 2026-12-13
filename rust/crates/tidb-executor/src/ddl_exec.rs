@@ -630,7 +630,7 @@ pub trait DdlExec {
             if pending_count < threshold {
                 return (false, origin_version, pending_count, false, 0);
             }
-            std::thread::sleep(wait);
+            tidb_goruntime::proc::sleep(wait);
         }
         (false, origin_version, pending_count, true, 0)
     }

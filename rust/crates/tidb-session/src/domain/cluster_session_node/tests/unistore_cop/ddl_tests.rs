@@ -578,7 +578,7 @@ fn ddl_notifier_table_store_delivers_in_order_and_cleans_up() {
             std::time::Instant::now() < deadline,
             "notifier did not process and clean up every event"
         );
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     tidb_owner::Listener::on_retire_owner(&notifier);
     assert_eq!(*seen.lock().unwrap(), [1000, 1001, 1002]);
@@ -2085,7 +2085,7 @@ fn concurrent_creates_both_succeed_like_gos_ddl_queue() {
     let (stack, _users) = cop_backed_stack();
     let factory = &stack.factory;
     let barrier = tidb_goruntime::sync::Barrier::new(2);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for worker in 0u64..2 {
             let barrier = &barrier;
             scope.spawn(move || {
@@ -2321,7 +2321,7 @@ fn historical_read_batch_schema_data_and_timestamp_lifetime() {
         .parse()
         .unwrap();
     session.node_conn().control_transaction("COMMIT").unwrap();
-    std::thread::sleep(Duration::from_millis(5));
+    tidb_goruntime::proc::sleep(Duration::from_millis(5));
     rows(&mut session, "UPDATE t SET v=20 WHERE id=1");
     rows(&mut session, "ALTER TABLE t ADD COLUMN extra INT DEFAULT 7");
     assert_eq!(
@@ -4601,7 +4601,7 @@ fn add_and_drop_column_run_as_persisted_jobs_like_go() {
             started.elapsed() < std::time::Duration::from_secs(30),
             "emulator stuck"
         );
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     }
     let done: Vec<String> = displayed(rows(
         &mut session,
@@ -5566,7 +5566,7 @@ fn modify_column_runs_as_a_persisted_job_like_go() {
     let started = std::time::Instant::now();
     while displayed(rows(&mut session, pending)) != [["0"]] {
         assert!(started.elapsed() < std::time::Duration::from_secs(30));
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     }
     let done: Vec<String> = displayed(rows(
         &mut session,
@@ -5693,7 +5693,7 @@ fn concurrent_create_tables_go_through_one_submit_loop() {
     let (stack, _users) = cop_backed_stack();
     let factory = &stack.factory;
     let barrier = tidb_goruntime::sync::Barrier::new(8);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for worker in 0u64..8 {
             let barrier = &barrier;
             scope.spawn(move || {
@@ -6054,7 +6054,7 @@ fn ddl_mdl_info_row_is_gos_replace_on_the_step_session() {
             std::time::Instant::now() < deadline,
             "the waiting ALTER never published its MDL row: {registered:?}"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
     }
     rows(&mut reader, "commit");
     alter.join().unwrap();
@@ -6130,7 +6130,7 @@ fn admin_commands_on_a_live_ddl_job_as_go() {
             std::time::Instant::now() < deadline,
             "the ALTER never waited on the reader: {jobs:?}"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
     };
     let command = |probe: &mut Session, sql: String| displayed(rows(probe, &sql));
     assert_eq!(
@@ -6209,7 +6209,7 @@ fn ddl_admission_and_switch_mdl_read_the_job_table_on_a_pooled_session_as_go() {
             std::time::Instant::now() < deadline,
             "the ALTER never waited on the reader"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
     }
     let error = probe
         .node_conn()

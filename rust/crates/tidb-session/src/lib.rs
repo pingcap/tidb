@@ -3416,7 +3416,7 @@ impl Session {
         // Go `session.ExecuteStmt`, after `LazyTxn.onStmtStart`.
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/session/mockStmtSlow", |value| {
             if sql.contains("/* sleep */") {
-                std::thread::sleep(std::time::Duration::from_millis(
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(
                     value.as_int().unwrap_or_default().max(0) as u64,
                 ));
             }
@@ -3965,7 +3965,7 @@ mod session_source_tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut sample = global.get_index_usage(41, 7);
         while sample.query_total == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
             sample = global.get_index_usage(41, 7);
         }
         assert_eq!(sample.query_total, 1);

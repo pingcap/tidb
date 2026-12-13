@@ -290,7 +290,7 @@ fn sleep_retry_interval() {
             interval = Duration::from_millis(v as u64);
         }
     });
-    std::thread::sleep(interval);
+    tidb_goruntime::proc::sleep(interval);
 }
 
 #[cfg(test)]
@@ -391,7 +391,7 @@ mod tests {
             "restore-u",
         );
         r.register_task().unwrap();
-        std::thread::sleep(Duration::from_millis(3500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(3500));
         r.close().unwrap();
         let calls = etcd.0.calls.lock().unwrap().clone();
         assert_eq!(
@@ -453,7 +453,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !cond() {
             assert!(std::time::Instant::now() < deadline, "condition never held");
-            std::thread::sleep(Duration::from_millis(50));
+            tidb_goruntime::proc::sleep(Duration::from_millis(50));
         }
     }
 
@@ -475,7 +475,7 @@ mod tests {
         // Past one keepalive interval (1s), so the failing grant or put is
         // retrying every 200ms when the failpoints go: the key must be back
         // well before a 10s `RegisterRetryInternal` would allow.
-        std::thread::sleep(Duration::from_millis(1500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1500));
 
         drop(stop);
         drop(failed);

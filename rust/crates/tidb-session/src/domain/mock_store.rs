@@ -550,7 +550,7 @@ mod tests {
         drop(session);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while domain.strong_count() != 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
         }
         assert_eq!(domain.strong_count(), 0, "the domain outlived its store");
     }

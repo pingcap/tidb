@@ -552,7 +552,7 @@ fn test_create_materialized_view_refresh_info_running_and_success() {
             }
         }
         assert!(std::time::Instant::now() < deadline, "the initial build never registered its refresh info");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     };
 
     let refused = answer(&mut root, "analyze table mv_state");
@@ -1076,7 +1076,7 @@ fn paused_purge(table: &str, heartbeat: bool) -> PausedPurge {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while answer(&mut root, &running) != r#"RS:[["1"]]"# {
         assert!(std::time::Instant::now() < deadline, "the purge never reached its running history row");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     }
     let job = answer(
         &mut root,
@@ -1194,7 +1194,7 @@ fn test_purge_materialized_view_log_running_hist_heartbeat() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while answer(&mut root, &heartbeat) == first {
         assert!(std::time::Instant::now() < deadline, "the heartbeat never moved");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     }
     tidb_failpoint::disable(PAUSE_PURGE);
     assert_eq!(purge.join().unwrap(), "OK");
@@ -1251,7 +1251,7 @@ fn cancel_materialized_view_refresh_job_as_go_master() {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while answer(&mut root, &running) != r#"RS:[["1"]]"# {
             assert!(std::time::Instant::now() < deadline, "{mode}: the refresh never reached its running history row");
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
         }
         let job = answer(
             &mut root,
@@ -1465,9 +1465,9 @@ fn next_compare_timestamp(session: &mut Session) -> String {
         .get(..2),
         Some("OK")
     );
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     let now = answer(session, "select now(6)");
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     serde_json::from_str::<Vec<Vec<String>>>(now.strip_prefix("RS:").expect("now(6) answers rows")).unwrap()[0][0].clone()
 }
 
@@ -2205,7 +2205,7 @@ fn eventually_answers(session: &mut Session, sql: &str, want: &str) {
             return;
         }
         assert!(std::time::Instant::now() < deadline, "{sql}: {got}, want {want}");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -2384,7 +2384,7 @@ fn materialized_view_service_freshness_and_accumulation() {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "{gauges:?}");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -3090,7 +3090,7 @@ fn next_refresh_target() -> chrono::DateTime<chrono::Utc> {
     let target = chrono::DateTime::from_timestamp_millis(now.timestamp_millis()).unwrap();
     let wait = (target + chrono::Duration::milliseconds(20)) - chrono::Utc::now();
     if let Ok(wait) = wait.to_std() {
-        std::thread::sleep(wait);
+        tidb_goruntime::proc::sleep(wait);
     }
     target
 }
@@ -3365,7 +3365,7 @@ fn test_flashback_cluster_with_materialized_views() {
         must_exec_all(&mut tk, before);
         mock_gc(&mut tk);
         // "Historical DDL-job checks use the physical time of the target TSO."
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         let ts = oracle_timestamp(&mut tk);
         must_exec_all(&mut tk, after);
         must_exec_all(&mut tk, &["insert into test.flashback_guard values (2)"]);
@@ -4728,7 +4728,7 @@ fn test_materialized_view_refresh_complete_out_of_place_concurrent_child_fast() 
     let id_sql = "select TIDB_TABLE_ID from information_schema.tables where TABLE_SCHEMA='test' and TABLE_NAME='mv_source_init'";
     while single_value(&mut tk, id_sql) == old_mv.to_string() {
         assert!(std::time::Instant::now() < deadline, "the parent's cutover did not land");
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     }
     release_tx.send(()).unwrap();
     let child_answer = child_done.join().unwrap();
@@ -4928,7 +4928,7 @@ fn test_alter_materialized_view_log_add_column_paused_rejects_out_of_place_refre
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while answer(&mut tk_ctl, &format!("select is_used_lock('{lock_name}') is null")) != r#"RS:[["1"]]"# {
             assert!(std::time::Instant::now() < deadline, "{name}: the paused job still holds {lock_name}");
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         }
 
         // "An OOP refresh must reject intermediate output-log metadata before
@@ -5158,7 +5158,7 @@ fn test_materialized_view_refresh_complete_out_of_place_purge_concurrency() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while single_value(&mut tk, id_sql) == old_mv.to_string() {
                 assert!(std::time::Instant::now() < deadline, "the cutover did not land");
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
             }
             release.open();
             let purged = purge.join().unwrap();
@@ -5208,7 +5208,7 @@ fn test_materialized_view_refresh_complete_out_of_place_purge_concurrency() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while !other.is_finished() {
                 assert!(std::time::Instant::now() < deadline, "{stage}: unrelated DDL while cutover waits");
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
             }
             assert_eq!(other.join().unwrap(), "OK");
             assert_eq!(single_value(&mut tk, id_sql), old_mv.to_string(), "{stage}");

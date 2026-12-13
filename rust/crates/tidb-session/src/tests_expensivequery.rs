@@ -368,9 +368,9 @@ fn kill_query_interrupts_a_pessimistic_lock_wait() {
     waiter.run("begin pessimistic").unwrap();
     let cancellation = waiter.begin_query_cancellation();
     let started = Instant::now();
-    let error = std::thread::scope(|scope| {
+    let error = tidb_goruntime::thread::scope(|scope| {
         let waiting = scope.spawn(|| waiter.run("update locked set v = 2 where id = 1").unwrap_err().to_mysql_error());
-        std::thread::sleep(Duration::from_millis(500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(500));
         cancellation.cancel_with(KillSignal::QueryInterrupted);
         waiting.join().unwrap()
     });

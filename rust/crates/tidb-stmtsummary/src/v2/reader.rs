@@ -2288,7 +2288,7 @@ pub(crate) mod tests {
             })
             .unwrap();
 
-        std::thread::sleep(Duration::from_millis(1_500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1_500));
         assert_eq!(receiver.recv().unwrap(), [0_u8; PAYLOAD_SIZE]);
         assert_eq!(
             receiver.recv_timeout(Duration::from_secs(1)).unwrap(),

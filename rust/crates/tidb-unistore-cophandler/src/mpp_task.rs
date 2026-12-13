@@ -265,7 +265,7 @@ mod tests {
         let handler = Arc::new(MppTaskHandler::new(task(1), Arc::new(NoRpc)));
         let registrar = Arc::clone(&handler);
         let register = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(Duration::from_millis(100));
             registrar.register_tunnel(Arc::new(ExchangerTunnel::new(task(1), task(2)))).unwrap();
         });
         let req = mpp::EstablishMppConnectionRequest {

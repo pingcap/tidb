@@ -989,7 +989,7 @@ mod permission_tests {
                                 if started.elapsed() > Duration::from_millis(500) {
                                     return (0, true);
                                 }
-                                std::thread::sleep(Duration::from_millis(2));
+                                tidb_goruntime::proc::sleep(Duration::from_millis(2));
                             }
                             Err(error) => panic!("fixture accept: {error}"),
                         }

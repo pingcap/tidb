@@ -133,7 +133,7 @@ impl Manager for GlobalManager {
                     write_signal_file(&sig_file, &sp.id);
                 }
                 // Provide a small observation window for test scripts.
-                std::thread::sleep(Duration::from_secs(3));
+                tidb_goruntime::proc::sleep(Duration::from_secs(3));
             });
         }
         let last = *res.as_ref().unwrap_or(&0);
@@ -202,7 +202,7 @@ impl Manager for KeyspaceManager {
                 write_signal_file(&sig_file, &format!("keyspace={}\nid={}\n", self.keyspace_id, sp.id));
             }
             // Provide a small observation window for test scripts.
-            std::thread::sleep(Duration::from_secs(3));
+            tidb_goruntime::proc::sleep(Duration::from_secs(3));
         });
         tidb_log::debug(
             "set keyspace GC barrier succeeded",

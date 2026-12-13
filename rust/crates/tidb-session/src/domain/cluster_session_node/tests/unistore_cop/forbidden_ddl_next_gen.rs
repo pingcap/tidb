@@ -99,7 +99,7 @@ fn test_forbidden_ddl_with_non_reserved_persisted_ids() {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while stack.factory.catalog.get_latest().schema_by_name("mysql").map(|db| db.read().id) != Some(mysql_id) {
         assert!(std::time::Instant::now() < deadline, "the renumbered schemas did not load");
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     let latest = stack.factory.catalog.get_latest();
     for (schema, table) in [("mysql", None), ("sys", None), ("mysql", Some("tidb_global_task")), ("mysql", Some("analyze_options"))] {

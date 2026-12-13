@@ -582,7 +582,7 @@ impl LoadKeyspaceController {
                             bg_logger().warn("manager free report timed out", &[]);
                             return false;
                         }
-                        std::thread::sleep(MANAGER_FREE_RETRY_INTERVAL);
+                        tidb_goruntime::proc::sleep(MANAGER_FREE_RETRY_INTERVAL);
                     }
                 }
             }

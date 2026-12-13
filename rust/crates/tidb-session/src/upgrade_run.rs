@@ -183,7 +183,7 @@ pub fn upgrade_with_mdl_migration(s: &mut dyn UpgradeSession, migration: LegacyM
                 ),
             ],
         );
-        std::thread::sleep(sleep_time);
+        tidb_goruntime::proc::sleep(sleep_time);
         // Check if TiDB is already upgraded.
         let v = get_bootstrap_version(s).map_err(|error| format!("upgrade failed: {error}"))?;
         if v >= CURRENT_BOOTSTRAP_VERSION {
@@ -257,7 +257,7 @@ fn is_upgrading_cluster_state_with_retry(
                 &[category(), old, latest, tidb_logutil::zap_error(&error)],
             );
         }
-        std::thread::sleep(interval);
+        tidb_goruntime::proc::sleep(interval);
     }
 }
 

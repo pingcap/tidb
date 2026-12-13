@@ -703,7 +703,7 @@ impl BaseTaskExecutor {
         let _subtask_cancel = CancelOnDrop(&subtask_cancel);
         self.curr_subtask_id.store(subtask.base.id, Ordering::SeqCst);
         let (check_ctx, check_cancel) = Context::with_cancel(&subtask_ctx);
-        let mut subtask_err: Option<Error> = std::thread::scope(|scope| {
+        let mut subtask_err: Option<Error> = tidb_goruntime::thread::scope(|scope| {
             // Go's `defer checkCancel(); wg.Wait()`: the helpers end with the run,
             // also when it panics.
             let _check_cancel = CancelOnDrop(&check_cancel);

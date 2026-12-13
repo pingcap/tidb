@@ -1108,11 +1108,11 @@ mod account_tls_batch_tests {
                 std::time::Instant::now() < deadline,
                 "automatic renewal did not publish"
             );
-            std::thread::sleep(Duration::from_millis(2));
+            tidb_goruntime::proc::sleep(Duration::from_millis(2));
         }
         drop(runner);
         let retired = manager.current().unwrap().certificates[0].clone();
-        std::thread::sleep(Duration::from_millis(25));
+        tidb_goruntime::proc::sleep(Duration::from_millis(25));
         assert_eq!(manager.current().unwrap().certificates[0], retired);
     }
 

@@ -1080,7 +1080,7 @@ mod tests {
 
         // Give the thread a few ticks to run, then confirm it never
         // published an empty table.
-        std::thread::sleep(Duration::from_millis(60));
+        tidb_goruntime::proc::sleep(Duration::from_millis(60));
         reloader.shutdown().unwrap();
 
         assert!(registry.user_exists("kept", "%"));

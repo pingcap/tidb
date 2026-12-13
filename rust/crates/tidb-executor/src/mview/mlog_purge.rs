@@ -764,7 +764,7 @@ impl MLogPurgeThrottlePlan {
         match expected.checked_sub(start.elapsed()) {
             Some(sleep_for) if !sleep_for.is_zero() => {
                 self.no_wait_streak = 0;
-                std::thread::sleep(sleep_for);
+                tidb_goruntime::proc::sleep(sleep_for);
             }
             _ => {
                 self.no_wait_streak += 1;

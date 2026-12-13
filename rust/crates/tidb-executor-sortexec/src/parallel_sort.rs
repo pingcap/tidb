@@ -142,7 +142,7 @@ fn inject_fail_point_for_worker_id(worker_id_for_test: usize, trigger_factor: i3
     inject_parallel_sort_random_fail(trigger_factor);
     tidb_failpoint::inject(FP_SLOW_SOME_WORKERS, |value| {
         if value.bool() && worker_id_for_test % 2 == 0 && tidb_go_rand::int31n(10000) < 10 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
         }
     });
 }

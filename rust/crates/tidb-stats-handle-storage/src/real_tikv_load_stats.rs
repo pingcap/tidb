@@ -169,14 +169,14 @@ fn run_load_workers<T: Sync>(
     let loaded_items = AtomicUsize::new(0);
     let first_error = Mutex::new(None);
     let workers = partition_load_concurrency(requested);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..workers {
             // Each worker commits transactions, which Go runs on a pool
             // goroutine; the default thread stack does not hold that path.
-            let spawned = std::thread::Builder::new()
+            let builder = std::thread::Builder::new()
                 .name("load-stats-partition".to_owned())
-                .stack_size(tidb_worker_stack::WORKER_STACK_BYTES)
-                .spawn_scoped(scope, || loop {
+                .stack_size(tidb_worker_stack::WORKER_STACK_BYTES);
+            let spawned = scope.spawn_with(builder, || loop {
                     if first_error
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)

@@ -1697,7 +1697,7 @@ fn test_builtin_func_cache_concurrency() {
             cache
                 .get_or_init_cache(7, || {
                     let call = invoked.fetch_add(1, Ordering::SeqCst) + 1;
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
                     Ok::<_, &'static str>(100 + call as i64)
                 })
                 .expect("cache constructor")

@@ -355,7 +355,7 @@ fn resolve_servers_with(
         return Ok(());
     }
     let chunk_size = servers.len().div_ceil(workers.max(1).min(servers.len()));
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         let handles: Vec<_> = servers
             .chunks_mut(chunk_size)
             .map(|chunk| {

@@ -349,7 +349,7 @@ impl StateRemote for StateRemoteHandle {
             if wait_and_retry.is_zero() {
                 return Ok(lease);
             }
-            std::thread::sleep(wait_and_retry);
+            tidb_goruntime::proc::sleep(wait_and_retry);
         }
     }
 

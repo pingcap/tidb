@@ -4195,7 +4195,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> JoinExec<C> {
         });
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/issue51998", |value| {
             if value.bool() {
-                std::thread::sleep(std::time::Duration::from_secs(2));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_secs(2));
             }
         });
         while !stop {

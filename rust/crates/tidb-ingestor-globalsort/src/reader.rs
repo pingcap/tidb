@@ -110,7 +110,7 @@ fn read_all_data_inner(
     let next = AtomicUsize::new(0);
     let first_err: Mutex<Option<crate::Error>> = Mutex::new(None);
     let shared = Mutex::new(std::mem::take(output));
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..read_conn {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);

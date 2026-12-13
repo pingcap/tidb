@@ -282,7 +282,7 @@ fn test_drop_materialized_view_rechecks_owned_log() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while single_value(&mut tk, "select count(*) from mysql.tidb_ddl_job") != "2" {
         assert!(std::time::Instant::now() < deadline, "the DROP was never queued");
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     }
     drop(allow_create);
     assert_eq!(create.join().unwrap(), "OK");

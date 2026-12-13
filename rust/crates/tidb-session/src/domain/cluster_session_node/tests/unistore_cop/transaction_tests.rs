@@ -1186,7 +1186,7 @@ fn racing_pessimistic_updates_both_commit_with_serial_effect() {
     );
     rows(&mut first, "UPDATE test.race_rw SET v = v + 1 WHERE id = 1");
 
-    let second = std::thread::scope(|scope| {
+    let second = tidb_goruntime::thread::scope(|scope| {
         let contender = scope.spawn(|| {
             let mut second = factory
                 .open_session(session_context(81))
@@ -1212,7 +1212,7 @@ fn racing_pessimistic_updates_both_commit_with_serial_effect() {
         // Give the contender time to reach the lock wait, so the interesting
         // interleaving -- blocked UPDATE, then the winner's COMMIT -- is the
         // one exercised. The assertions hold under any interleaving.
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         first
             .node_conn()
             .control_transaction("COMMIT")
@@ -1254,7 +1254,7 @@ fn a_lock_retry_keeps_the_statement_context_like_go() {
     );
     rows(&mut first, "UPDATE test.retry_ctx SET v = v + 1 WHERE v > 0");
 
-    let second = std::thread::scope(|scope| {
+    let second = tidb_goruntime::thread::scope(|scope| {
         let contender = scope.spawn(|| {
             let mut second = factory
                 .open_session(session_context(87))
@@ -1283,7 +1283,7 @@ fn a_lock_retry_keeps_the_statement_context_like_go() {
                 .control_transaction("COMMIT")
                 .expect("commit");
         });
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         first
             .node_conn()
             .control_transaction("COMMIT")
@@ -1673,7 +1673,7 @@ fn a_pessimistic_autocommit_lock_retry_keeps_its_transaction() {
     });
     holder.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin holder");
     rows(&mut holder, "UPDATE test.acretry SET v = v + 1 WHERE id = 1");
-    let writer_start_ts = std::thread::scope(|scope| {
+    let writer_start_ts = tidb_goruntime::thread::scope(|scope| {
         let contender = scope.spawn(|| {
             let mut writer = factory.open_session(session_context(111)).expect("session opens");
             writer
@@ -1682,7 +1682,7 @@ fn a_pessimistic_autocommit_lock_retry_keeps_its_transaction() {
                 .expect("the update waits, then retries");
             last_txn_info(&mut writer, "start_ts")
         });
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(300));
         holder.node_conn().control_transaction("COMMIT").expect("commit holder");
         contender.join().expect("contender joins")
     });
@@ -1716,13 +1716,13 @@ fn a_pessimistic_autocommit_insert_racing_a_unique_value_is_a_duplicate() {
     });
     holder.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin holder");
     rows(&mut holder, "INSERT INTO test.acuniq VALUES (1, 5)");
-    let outcome = std::thread::scope(|scope| {
+    let outcome = tidb_goruntime::thread::scope(|scope| {
         let contender = scope.spawn(|| {
             let mut writer = factory.open_session(session_context(109)).expect("session opens");
             let outcome = writer.node_conn().execute_write("INSERT INTO test.acuniq VALUES (2, 5)").map(|_| ());
             outcome
         });
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(300));
         holder.node_conn().control_transaction("COMMIT").expect("commit holder");
         contender.join().expect("contender joins")
     });
@@ -1757,7 +1757,7 @@ fn a_point_lock_inside_execution_shows_the_transaction_lock_waiting() {
         "SELECT * FROM test.lockstate WHERE id = 1 FOR UPDATE",
     );
     let (started_tx, started_rx) = tidb_goruntime::chan::unbounded();
-    let state = std::thread::scope(|scope| {
+    let state = tidb_goruntime::thread::scope(|scope| {
         let waiter = scope.spawn(|| {
             let mut writer = factory
                 .open_session(session_context(106))
@@ -1783,7 +1783,7 @@ fn a_point_lock_inside_execution_shows_the_transaction_lock_waiting() {
             .expect("session opens");
         let mut state = Vec::new();
         for _ in 0..40 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
             state = displayed(rows(
                 &mut observer,
                 "SELECT STATE FROM information_schema.TIDB_TRX WHERE SESSION_ID = 106",
@@ -2197,7 +2197,7 @@ fn a_prepared_point_update_locks_its_row_before_reading_it() {
     // the interleaving
     // [`racing_pessimistic_updates_both_commit_with_serial_effect`] pins for
     // the post-run lock step, now exercised by the PRE-lock.
-    let second = std::thread::scope(|scope| {
+    let second = tidb_goruntime::thread::scope(|scope| {
         let contender = scope.spawn(|| {
             let mut second = factory
                 .open_session(session_context(91))
@@ -2215,7 +2215,7 @@ fn a_prepared_point_update_locks_its_row_before_reading_it() {
                 .control_transaction("COMMIT")
                 .expect("commit");
         });
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         first
             .node_conn()
             .control_transaction("COMMIT")
@@ -2267,7 +2267,7 @@ fn a_text_point_update_locks_its_row_before_reading_it() {
 
     // A contender on the same row must block until this transaction commits:
     // the lock predates the statement's own read.
-    let second = std::thread::scope(|scope| {
+    let second = tidb_goruntime::thread::scope(|scope| {
         let contender = scope.spawn(|| {
             let mut second = factory
                 .open_session(session_context(97))
@@ -2288,7 +2288,7 @@ fn a_text_point_update_locks_its_row_before_reading_it() {
                 .control_transaction("COMMIT")
                 .expect("commit");
         });
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         first
             .node_conn()
             .control_transaction("COMMIT")
@@ -2488,7 +2488,7 @@ fn a_text_select_for_update_folds_its_read_into_its_lock() {
 
     // The row is already locked by the statement itself: a contender's update
     // waits for this transaction to end.
-    let second = std::thread::scope(|scope| {
+    let second = tidb_goruntime::thread::scope(|scope| {
         let contender = scope.spawn(|| {
             let mut second = factory
                 .open_session(session_context(100))
@@ -2509,7 +2509,7 @@ fn a_text_select_for_update_folds_its_read_into_its_lock() {
                 .control_transaction("COMMIT")
                 .expect("commit");
         });
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         rows(&mut first, "UPDATE test.foldsel SET v = v + 5 WHERE id = 1");
         first
             .node_conn()
@@ -3047,7 +3047,7 @@ fn a_locking_batch_locks_missing_primary_keys() {
 
         let (started_tx, started_rx) = tidb_goruntime::chan::unbounded();
         let (finished_tx, finished_rx) = tidb_goruntime::chan::unbounded();
-        let blocked = std::thread::scope(|scope| {
+        let blocked = tidb_goruntime::thread::scope(|scope| {
             let contender = scope.spawn(|| {
                 let mut second = factory.open_session(session_context(116)).expect("writer");
                 started_tx.send(()).expect("writer started");
@@ -4259,7 +4259,7 @@ fn binding_gc_commits_on_the_maintenance_thread() {
         move || long,
     )
     .expect("binding worker");
-    std::thread::sleep(Duration::from_millis(300));
+    tidb_goruntime::proc::sleep(Duration::from_millis(300));
     holder.node_conn().control_transaction("COMMIT").unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
@@ -4274,7 +4274,7 @@ fn binding_gc_commits_on_the_maintenance_thread() {
             std::time::Instant::now() < deadline,
             "the maintenance thread never collected the deleted binding: {left:?}"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
     }
     drop(worker);
 }
@@ -5043,7 +5043,7 @@ fn a_non_point_pessimistic_update_retries_after_a_conflict_found_by_its_lock() {
         &mut holder,
         "SELECT * FROM test.slretry WHERE id = 2 FOR UPDATE",
     );
-    let affected = std::thread::scope(|scope| {
+    let affected = tidb_goruntime::thread::scope(|scope| {
         let contender = scope.spawn(|| {
             let mut contender = factory
                 .open_session(session_context(2008))
@@ -5067,7 +5067,7 @@ fn a_non_point_pessimistic_update_retries_after_a_conflict_found_by_its_lock() {
                 .expect("commit");
             outcome.affected_rows
         });
-        std::thread::sleep(std::time::Duration::from_millis(700));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(700));
         holder
             .node_conn()
             .execute_write("UPDATE test.slretry SET w = 100 WHERE id = 2")
@@ -5269,7 +5269,7 @@ fn a_job_waiting_on_metadata_lock_does_not_block_other_tables_ddl_as_go() {
             std::time::Instant::now() < deadline,
             "the ALTER never waited on the reader"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
     }
     let (created_tx, created_rx) = tidb_goruntime::chan::unbounded();
     let create = std::thread::spawn({
@@ -5307,9 +5307,9 @@ fn a_job_waiting_on_metadata_lock_does_not_block_other_tables_ddl_as_go() {
             std::time::Instant::now() < deadline,
             "the second ALTER never queued: {jobs:?}"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
     };
-    std::thread::sleep(Duration::from_millis(500));
+    tidb_goruntime::proc::sleep(Duration::from_millis(500));
     let second_state = displayed(rows(
         &mut probe,
         &format!(
@@ -5841,7 +5841,7 @@ fn a_pessimistic_deadlock_rolls_the_victim_transaction_back() {
     // Go server start: `GlobalDeadlockHistory.Resize(DeadlockHistoryCapacity)`.
     tidb_deadlockhistory::recording::configure_deadlock_history(10, false);
     tidb_deadlockhistory::GLOBAL_DEADLOCK_HISTORY.clear();
-    let survivor_result = std::thread::scope(|scope| {
+    let survivor_result = tidb_goruntime::thread::scope(|scope| {
         let mut survivor = factory.open_session(session_context(1302)).expect("session opens");
         survivor.node_conn().control_transaction("BEGIN PESSIMISTIC").expect("begin");
         rows(&mut survivor, "UPDATE test.deadlock_rb SET v = 1 WHERE id = 1");
@@ -5853,7 +5853,7 @@ fn a_pessimistic_deadlock_rolls_the_victim_transaction_back() {
             let commit = survivor.node_conn().control_transaction("COMMIT");
             (result.map(|_| ()), commit.map(|_| ()))
         });
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(300));
         // Closes the cycle: row 1 is the survivor's.
         let error = victim
             .node_conn()

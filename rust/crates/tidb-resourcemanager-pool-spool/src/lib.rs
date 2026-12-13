@@ -274,7 +274,7 @@ impl Pool {
                 return (0, false);
             }
             drop(capacity);
-            std::thread::sleep(WAIT_INTERVAL);
+            tidb_goruntime::proc::sleep(WAIT_INTERVAL);
         }
     }
 
@@ -406,7 +406,7 @@ mod tests {
                 Instant::now() < deadline,
                 "condition was not met before timeout"
             );
-            std::thread::sleep(interval);
+            tidb_goruntime::proc::sleep(interval);
         }
     }
 
@@ -425,12 +425,12 @@ mod tests {
             submitters.push(std::thread::spawn(move || {
                 for _ in 0..30 {
                     let _ = pool.run(Box::new(|| {
-                        std::thread::sleep(Duration::from_micros(100));
+                        tidb_goruntime::proc::sleep(Duration::from_micros(100));
                     }));
                 }
             }));
         }
-        std::thread::sleep(Duration::from_micros(100));
+        tidb_goruntime::proc::sleep(Duration::from_micros(100));
         pool.release_and_wait();
         for submitter in submitters {
             submitter.join().unwrap();
@@ -572,7 +572,7 @@ mod tests {
         );
         assert_eq!(PoolError::Overload, pool.run(Box::new(|| {})).unwrap_err());
         functions.close();
-        std::thread::sleep(Duration::from_secs(1));
+        tidb_goruntime::proc::sleep(Duration::from_secs(1));
         assert_eq!(0, pool.running());
         pool.release_and_wait();
     }
@@ -599,7 +599,7 @@ mod tests {
             }));
         }
         functions.close();
-        std::thread::sleep(Duration::from_micros(100));
+        tidb_goruntime::proc::sleep(Duration::from_micros(100));
         assert_eq!(0, pool.running());
         assert_eq!(100, count.load(Ordering::SeqCst));
         pool.release_and_wait();
@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(1, pool.running());
 
         pool.tune(2);
-        std::thread::sleep(Duration::from_micros(100));
+        tidb_goruntime::proc::sleep(Duration::from_micros(100));
         assert_eq!(2, pool.running());
         pool.tune(3);
         wait_until(

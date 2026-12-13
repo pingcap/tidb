@@ -1108,7 +1108,7 @@ impl Drop for ForceTableSplitRange<'_> {
 /// The add/remove loops of Go `forceTableSplitRange`: one call per store,
 /// logging which stores succeeded and the first error.
 fn call_on_stores(stores: &[(u64, String)], message: &str, call: impl Fn(u64) -> Result<()> + Sync) {
-    let results: Vec<(String, Result<()>)> = std::thread::scope(|scope| {
+    let results: Vec<(String, Result<()>)> = tidb_goruntime::thread::scope(|scope| {
         let handles: Vec<_> = stores
             .iter()
             .map(|(id, addr)| (addr.clone(), scope.spawn(|| call(*id))))

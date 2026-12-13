@@ -784,7 +784,7 @@ fn run_notifier_test(notifier: std::sync::Arc<dyn TimerWatchEventNotifier>) {
     let (ctx2, cancel_fn2) = Context::with_cancel();
     let watcher2 = notifier.watch(&ctx2);
 
-    std::thread::sleep(Duration::from_secs(1));
+    tidb_goruntime::proc::sleep(Duration::from_secs(1));
     notifier.notify(WatchTimerEventType::Create, "1");
     notifier.notify(WatchTimerEventType::Create, "2");
     notifier.notify(WatchTimerEventType::Update, "1");
@@ -838,10 +838,10 @@ fn run_notifier_test(notifier: std::sync::Arc<dyn TimerWatchEventNotifier>) {
     notifier.notify(WatchTimerEventType::Create, "5");
     notifier.close();
     let watcher3 = notifier.watch(&Context::background());
-    std::thread::sleep(Duration::from_secs(1));
+    tidb_goruntime::proc::sleep(Duration::from_secs(1));
     notifier.notify(WatchTimerEventType::Delete, "4");
     let watcher4 = notifier.watch(&Context::background());
-    std::thread::sleep(Duration::from_secs(1));
+    tidb_goruntime::proc::sleep(Duration::from_secs(1));
     check_watcher_closed(&watcher2, false);
     check_watcher_closed(&watcher3, true);
     check_watcher_closed(&watcher4, true);

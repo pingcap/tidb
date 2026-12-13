@@ -368,7 +368,7 @@ fn wait_for_task_result(
             // Go's request goroutine retains task.ResultCh even when an expired
             // task is dropped because the timeout queue is full. In that case
             // only the original request timer completes the request.
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            tidb_goruntime::proc::sleep(deadline.saturating_duration_since(Instant::now()));
             SyncLoadOutcome::TransportError("sync load took too long to return".to_owned())
         }
     }
@@ -453,7 +453,7 @@ fn handle_task(task: NeededItemTask, retry_backoff: Duration) {
                     let jitter = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_or(0, |now| u64::from(now.subsec_nanos()) % 500);
-                    std::thread::sleep(retry_backoff + Duration::from_micros(jitter));
+                    tidb_goruntime::proc::sleep(retry_backoff + Duration::from_micros(jitter));
                 }
             }
         }
@@ -485,7 +485,7 @@ mod tests {
             self.calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if !self.delay.is_zero() {
-                std::thread::sleep(self.delay);
+                tidb_goruntime::proc::sleep(self.delay);
             }
             if self
                 .panics_remaining
@@ -598,7 +598,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("worker starts task");
         let releaser = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
             release_tx.send(()).expect("release worker");
         });
 

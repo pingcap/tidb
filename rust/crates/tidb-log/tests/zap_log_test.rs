@@ -49,7 +49,7 @@ fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) {
         if condition() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
     }
     assert!(condition(), "condition was not met before timeout");
 }

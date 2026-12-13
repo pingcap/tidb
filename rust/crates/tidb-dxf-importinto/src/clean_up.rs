@@ -122,7 +122,7 @@ fn send_meter_on_clean_in_parallel(
     };
     let (task_tx, task_rx) = tidb_goruntime::chan::bounded::<&Task>(0);
     let worker_count = CLEAN_METERING_CONCURRENCY.min(tasks.len());
-    let cancel_err = std::thread::scope(|scope| {
+    let cancel_err = tidb_goruntime::thread::scope(|scope| {
         // Go `close(taskCh)`: the sender drops when this closure returns,
         // before the scope joins its workers.
         let task_tx = task_tx;
@@ -338,7 +338,7 @@ mod tests {
             };
 
             let send_err: Error = plain("metering failed");
-            let err = std::thread::scope(|scope| {
+            let err = tidb_goruntime::thread::scope(|scope| {
                 let done = scope.spawn(|| send_meter_on_clean_in_parallel(&ctx, &tasks, &send_fn));
                 let started_task_ids: Vec<i64> = (0..CLEAN_METERING_CONCURRENCY)
                     .map(|_| started_rx.recv_timeout(Duration::from_secs(3)).expect("a worker started"))

@@ -773,7 +773,7 @@ fn fetch_data_and_split<C: Columns>(
     output: &Sender<ShuffleOutput>,
 ) {
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/shuffleExecFetchDataAndSplit").is_some_and(|val| val.bool()) {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
         panic!("shuffleExecFetchDataAndSplitPanic");
     }
     let mut results: Vec<Option<Chunk>> = (0..inboxes.len()).map(|_| None).collect();

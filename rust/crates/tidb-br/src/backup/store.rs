@@ -229,7 +229,7 @@ fn do_send_backup(
             if !file.is_empty() {
                 let _ = std::fs::File::create(file);
             }
-            std::thread::sleep(Duration::from_secs(3));
+            tidb_goruntime::proc::sleep(Duration::from_secs(3));
         },
     );
     let size = req.sub_ranges.len() as i64 + 1;
@@ -349,7 +349,7 @@ pub(crate) fn start_backup(
     let (ectx, ecancel) = Context::with_cancel(&ctx);
     let queue = Mutex::new(reqs.into_iter().enumerate().collect::<Vec<_>>());
     let first: Mutex<Option<errors::Error>> = Mutex::new(None);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..concurrency.max(1) {
             scope.spawn(|| loop {
                 let Some((req_index, bk_req)) = queue.lock().unwrap().pop() else { return };

@@ -1003,7 +1003,7 @@ fn dispatch_all(
         .iter()
         .map(|task| (task.meta.clone(), MppTaskState::Ready))
         .collect();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for (index, task) in mpp_reqs.into_iter().enumerate() {
             if reports.closed.load(Ordering::Acquire) {
                 break;
@@ -1131,7 +1131,7 @@ fn handle_dispatch_req(
         return;
     }
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/mpp/mppNonRootTaskError").is_some_and(|val| val.bool()) && !req.is_root {
-        std::thread::sleep(Duration::from_secs(1));
+        tidb_goruntime::proc::sleep(Duration::from_secs(1));
         reports.dispatch_failed.store(true, Ordering::Release);
         send_error(resp_tx, reports, client,
             &MppError::Sql(tidb_terror::MysqlError::from_terror(

@@ -778,7 +778,7 @@ mod tests {
                 })
                 .collect(),
         );
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for adder_index in 0..ADDERS {
                 let detector = detector.clone();
                 let canceled = Arc::clone(&canceled);

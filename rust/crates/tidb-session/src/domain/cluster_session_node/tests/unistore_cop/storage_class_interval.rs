@@ -93,7 +93,7 @@ fn eventually(mut f: impl FnMut() -> bool, what: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !f() {
         assert!(Instant::now() < deadline, "{what}");
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
 }
 
@@ -749,7 +749,7 @@ fn test_storage_class_interval_recalc_denied_by_bdr_does_not_fail_other_ddl() {
             let ch = ch.downcast_mut::<tidb_ddl::LimitJobCh>().unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             while ch.is_empty() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
+                tidb_goruntime::proc::sleep(Duration::from_millis(1));
             }
             batched.store(!ch.is_empty(), Ordering::SeqCst);
         }

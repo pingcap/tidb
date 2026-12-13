@@ -1688,7 +1688,7 @@ mod tests {
             if Instant::now() >= deadline {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
         }
     }
 
@@ -1699,7 +1699,7 @@ mod tests {
             if condition() {
                 return false;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
         }
         true
     }
@@ -2021,7 +2021,7 @@ mod tests {
             // Backup names carry millisecond timestamps (lumberjack would
             // overwrite same-millisecond backups); pace the writes so each
             // rotation lands in its own millisecond.
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(2));
         }
 
         let backups = backup_paths(&path);
@@ -2054,7 +2054,7 @@ mod tests {
         let writer = RotatingFileLogWriter::for_test(&path, 64, 0, 0);
         for i in 0..20 {
             writer.write_line(&format!("line-{i}-0123456789abcdef"));
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(2));
         }
 
         let backups = backup_paths(&path);

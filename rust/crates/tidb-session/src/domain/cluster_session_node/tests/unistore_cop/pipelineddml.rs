@@ -536,9 +536,9 @@ fn test_pipelined_dml_disable_retry() {
     rows(&mut tk1, "insert into t2 values (1, 1), (2, 1)");
     let pause = tidb_failpoint::enable_for_test("tikvclient/beforePipelinedFlush", "pause");
     rows(&mut tk1, "set session tidb_dml_type = bulk");
-    let err = std::thread::scope(|scope| {
+    let err = tidb_goruntime::thread::scope(|scope| {
         let statement = scope.spawn(|| error(&mut tk1, "insert into t1 select * from t2 order by a"));
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(500));
         rows(&mut tk2, "insert into t1 values (1,2)");
         drop(pause);
         statement.join().unwrap()

@@ -513,7 +513,7 @@ pub trait ImportIntoExec: ImportIntoSession {
         let stmt_ctx = self.import_statement_context();
         // Go's errgroup: one goroutine imports, one sends the SELECT's
         // chunks (`sendQueryChunks`); the first error cancels the other.
-        let (imported, sent) = std::thread::scope(|scope| {
+        let (imported, sent) = tidb_goruntime::thread::scope(|scope| {
             let importer = scope.spawn(|| {
                 let result = ti.import_selected_rows(&import_ctx, &chunk_rx);
                 if result.is_err() {

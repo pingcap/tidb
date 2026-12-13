@@ -41,7 +41,7 @@ pub fn profile_http_handler(seconds: &str) -> Result<Vec<u8>, (u16, String)> {
     let mut pc = Collector::new();
     pc.start_cpu_profile()
         .map_err(|error| (500, format!("Could not enable CPU profiling: {error}")))?;
-    std::thread::sleep(Duration::from_secs(sec as u64));
+    tidb_goruntime::proc::sleep(Duration::from_secs(sec as u64));
     pc.stop_cpu_profile()
         .map_err(|error| (500, format!("Could not enable CPU profiling: {error}")))
 }

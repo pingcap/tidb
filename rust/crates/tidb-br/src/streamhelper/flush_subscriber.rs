@@ -384,7 +384,7 @@ impl Listener {
         let (activity_tx, activity_rx) = tidb_goruntime::chan::bounded::<()>(1);
         let (watcher_done_tx, watcher_done_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let idle_timed_out = AtomicBool::new(false);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             if !self.idle_timeout.is_zero() {
                 let (activity_rx, watcher_done_rx, idle) = (&activity_rx, &watcher_done_rx, &idle_timed_out);
                 scope.spawn(move || self.start_timeout_watcher(ctx, watcher_done_rx, activity_rx, idle));

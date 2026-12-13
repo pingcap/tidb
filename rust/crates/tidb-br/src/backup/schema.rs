@@ -156,7 +156,7 @@ impl Schemas {
         let first: Mutex<Option<errors::Error>> = Mutex::new(None);
         let (ectx, ecancel) = Context::with_cancel(ctx);
         let meta_writer: &MetaWriter = args.meta_writer;
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..args.concurrency.max(1) {
                 scope.spawn(|| loop {
                     if ectx.err().is_some() {

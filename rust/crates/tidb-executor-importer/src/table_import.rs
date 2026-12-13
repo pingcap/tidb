@@ -754,7 +754,7 @@ impl TableImporter {
         let (worker_ctx, cancel) = Context::with_cancel(ctx);
         let failure: tidb_goruntime::sync::Mutex<Option<super::chunk_process::ChunkError>> = tidb_goruntime::sync::Mutex::new(None);
         let source = super::engine_process::ChunkSource::Query(chunk_ch);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..self.controller.plan.thread_cnt.max(1) {
                 scope.spawn(|| {
                     let chunk = Chunk::default();

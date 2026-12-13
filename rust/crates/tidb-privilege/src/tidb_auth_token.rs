@@ -276,7 +276,7 @@ impl JwksImpl {
                         if stop.load(std::sync::atomic::Ordering::Acquire) {
                             return;
                         }
-                        std::thread::sleep(Duration::from_millis(100).min(interval));
+                        tidb_goruntime::proc::sleep(Duration::from_millis(100).min(interval));
                     }
                     if self.load().is_err() {
                         tidb_logutil::bg_logger().error(

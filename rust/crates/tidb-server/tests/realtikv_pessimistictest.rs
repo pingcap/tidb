@@ -670,11 +670,11 @@ fn test_transaction_isolation_and_foreign_key() {
     tk2.must_exec("insert into t1 values (2)");
     tk.check("select * from t1", &["1", "2"]);
     tk.must_exec("insert into t2 values (2,2)");
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
 let worker = scope.spawn(|| {
     tk2.must_exec("delete from t1 where id=2");
     });
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     tk.must_exec("commit");
     worker.join().unwrap();
 });
@@ -1102,7 +1102,7 @@ fn test_optimistic_conflicts() {
     tk2.must_exec("update conflict set c = 3 where id = 1");
     tk2
     });
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     tk.must_exec("update conflict set c = 2 where id = 1");
     tk.must_exec("commit");
     let mut tk2 = worker.join().unwrap();
@@ -1232,7 +1232,7 @@ fn test_pessimistic_serializable() {
     tk1.must_exec("begin;");
     tk.must_exec("update test set value = value + 10;");
     
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
 let worker = scope.spawn(|| {
     let _ = tk1.exec("delete from test where value = 20;");
     });
@@ -1248,7 +1248,7 @@ let worker = scope.spawn(|| {
     tk.check("select * from test where id = 1;", &["1 10"]);
     tk1.check("select * from test where id = 1;", &["1 10"]);
     tk.must_exec("update test set value = 11 where id = 1;");
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
 let worker = scope.spawn(|| {
     let _ = tk1.exec("update test set value = 11 where id = 1;");
     });
@@ -1338,7 +1338,7 @@ fn test_pessimistic_read_committed() {
     tk1.must_exec("begin;");
     tk.must_exec("update t set i = -i;");
     
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
 let worker = scope.spawn(|| {
     tk1.must_exec("update t set i = -i;");
     });
@@ -1355,7 +1355,7 @@ let worker = scope.spawn(|| {
     tk.must_exec("begin;");
     tk1.must_exec("begin;");
     tk.must_exec("update t set i = -i;");
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
 let worker = scope.spawn(|| {
     tk1.must_exec("update t set i = -i;");
     });
@@ -1423,7 +1423,7 @@ fn test_wait_lock_kill() {
     tk.must_query("select * from test_kill where id = 1 for update");
     let killer = tk2.session().sql_killer();
     let worker = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(500));
         killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
         assert_eq!(killer.handle_signal().unwrap().code().value(), 1317);
     });
@@ -1487,11 +1487,11 @@ fn test_kill_wait_lock_txn() {
     tk2.must_exec("begin pessimistic");
     tk.must_query("select * from test_kill where id = 1 for update");
     let worker = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
         tk2.must_exec("update test_kill set c = c + 1 where id = 1");
         tk2
     });
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     let killer = tk.session().sql_killer();
     killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
     assert_eq!(killer.handle_signal().unwrap().code().value(), 1317);
@@ -1536,7 +1536,7 @@ fn test_lazy_uniqueness_check() {
     tk2.must_exec("commit");
 tk2
     });
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(500));
     tk.must_exec("commit");
     let mut tk2 = worker.join().unwrap();
     tk.check("select * from t2", &["1 12"]);
@@ -1712,7 +1712,7 @@ let worker = std::thread::spawn(move || {
     worker_tx.send(0).unwrap();
     tk1
 });
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     tx.send(1).unwrap();
     tk.must_exec("commit");
     assert_eq!(rx.recv().unwrap(), 1);
@@ -1730,7 +1730,7 @@ let worker = std::thread::spawn(move || {
     worker_tx.send(0).unwrap();
     tk1
 });
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     tx.send(1).unwrap();
     tk.must_exec("commit");
     assert_eq!(rx.recv().unwrap(), 1);
@@ -2213,7 +2213,7 @@ fn test_end_txn_on_lock_expire() {
         let _ = tk.exec("insert into t values (1, 1)");
         let _ = tk.exec("begin pessimistic");
         let _ = tk.exec("update t set b = 10 where a = 1");
-        std::thread::sleep(std::time::Duration::from_secs(1));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_secs(1));
         tk.must_contain_err_msg("select * from t", "TTL manager has timed out");
         tk.must_exec(end);
     }
@@ -2237,7 +2237,7 @@ fn test_issue40114() {
     tk2.must_exec("update t set v = v + 1 where id = 2");
     tk.must_get_err_code("delete from t where id = 1 or id = 2", 1205);
     tk2.must_exec("commit");
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     tk2.must_exec("begin pessimistic");
     tk2.must_get_err_code("select * from t where id = 1 for update nowait", 3572);
     tk2.must_exec("rollback");
@@ -2412,7 +2412,7 @@ let worker = std::thread::spawn(move || {
  let error = tk2.exec_to_err("select * from tk where c1 = 1 for update");
  (tk2, error, start.elapsed())
 });
-    std::thread::sleep(std::time::Duration::from_millis(100));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     drop(conflict);
     let (mut tk2, error, duration) = worker.join().unwrap();
 assert_eq!(error, "[tikv:1205]Lock wait timeout exceeded; try restarting transaction");
@@ -2448,7 +2448,7 @@ fn test_pessimistic_commit_read_lock() {
  drop(ttl);
  tk1.must_exec("commit");
 });
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     tk.must_exec("commit");
     worker.join().unwrap();
 
@@ -2477,7 +2477,7 @@ fn test_rollback_wakeup_blocked_txn() {
  let result = tk2.exec("update t1 set c3 = 100 where c1 = 1");
  (tk2, result)
 });
-    std::thread::sleep(std::time::Duration::from_millis(30));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(30));
     tk.must_exec("rollback");
     let (mut tk2, result) = worker.join().unwrap();
 result.unwrap();
@@ -2726,14 +2726,14 @@ fn test_statements_interrupted_on_disconnect() {
                 let rows = admin.must_query(&format!("select count(*) from information_schema.data_lock_waits l join information_schema.tidb_trx trx on l.trx_id = trx.id where trx.session_id = {id}"));
                 if rows[0][0] != "0" { break; }
                 assert!(std::time::Instant::now() < deadline, "{name}: did not enter a TiKV lock wait");
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
             }
             raw.shutdown(std::net::Shutdown::Both).unwrap();
             recv.recv_timeout(std::time::Duration::from_secs(5)).expect("client did not fail after disconnect");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while admin.must_query(&format!("select count(*) from information_schema.processlist where id = {id}"))[0][0] != "0" {
                 assert!(std::time::Instant::now() < deadline, "{name}: disconnected session retained");
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
             }
             admin.must_exec("set innodb_lock_wait_timeout = 5");
             admin.must_exec(&format!("update {table} set v = v + 1 where id = 1"));
@@ -2836,7 +2836,7 @@ fn test_pessimistic_txn() {
     send.send(()).unwrap();
 tk
 });
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     tk1.must_exec("update pessimistic set v = 3 where k = 1");
     tk1.must_exec("commit");
     recv.recv_timeout(std::time::Duration::from_secs(10)).unwrap();

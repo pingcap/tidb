@@ -205,7 +205,7 @@ fn test_add_index_dist_cancel() {
             }
         }),
     );
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         wg.spawn(|| tk.must_exec("alter table t add index idx(a);"));
         wg.spawn(|| tk2.must_exec("alter table t2 add index idx_b(b);"));
     });
@@ -228,7 +228,7 @@ fn test_add_index_dist_cancel() {
             let _ = ctx.sleep(std::time::Duration::from_secs(30));
         },
     );
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         let ddl = scope.spawn(|| tk2.exec("alter table t add index idx_ba(b, a);"));
         enter.recv().expect("a region job started");
         let job_id = tk.must_query("admin show ddl jobs 1;")[0][0].clone();
@@ -307,7 +307,7 @@ fn run_auto_pause_case(tk: &mut Tk, alter_sql: &str, check_sql: &str, verify_job
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while tk.exec(check_sql).is_err() {
         assert!(std::time::Instant::now() < deadline, "{check_sql} never succeeded");
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
     }
 }
 
@@ -323,7 +323,7 @@ fn test_add_index_dist_auto_pause_on_kv_disk_full() {
     let _run_step = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", |job| {
         let job = job.downcast_ref::<tidb_model::Job>().unwrap();
         if job.state == tidb_model::JobState::PAUSING && job.has_pause_reason(tidb_model::job::JOB_PAUSE_REASON_KV_DISK_FULL) {
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(300));
         }
     });
 
@@ -576,7 +576,7 @@ fn test_add_index_dist_clean_up_block() {
     tk.must_exec("use test;");
     tk.must_exec("set global tidb_enable_dist_task=1;");
     let tks: Vec<Tk> = (0..4).map(|_| store.new_tk()).collect();
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         for (i, mut tk) in tks.into_iter().enumerate() {
             wg.spawn(move || {
                 tk.must_exec(&format!("create table test.t{i} (a int, b int);"));

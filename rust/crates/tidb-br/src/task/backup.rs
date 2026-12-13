@@ -551,7 +551,7 @@ fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupC
             if !file.is_empty() {
                 let _ = std::fs::File::create(file);
             }
-            std::thread::sleep(Duration::from_secs(5));
+            tidb_goruntime::proc::sleep(Duration::from_secs(5));
         });
 
         mw(&mut metawriter).start_write_metas_async(&ctx, AppendOp::DataFile);

@@ -807,7 +807,7 @@ fn cluster_config_mock_server_info_replaces_discovery() {
             let (mut stream, _) = match listener.accept() {
                 Ok(pair) => pair,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(2));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(2));
                     continue;
                 }
                 Err(error) => panic!("{error}"),
@@ -897,7 +897,7 @@ fn cluster_config_live_http_filters_roles_warnings_and_prepared_reads() {
             let (mut stream, _) = match listener.accept() {
                 Ok(pair) => pair,
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(2));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(2));
                     continue;
                 }
                 Err(error) => panic!("{error}"),

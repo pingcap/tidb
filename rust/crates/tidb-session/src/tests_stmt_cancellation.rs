@@ -123,7 +123,7 @@ fn a_cop_rpc_that_outlives_the_deadline_answers_the_timeout() {
             .is_some_and(|request| reads_table(request, &prefix));
         if ours {
             hook_slept.store(true, std::sync::atomic::Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(300));
         }
     })));
     let result = session

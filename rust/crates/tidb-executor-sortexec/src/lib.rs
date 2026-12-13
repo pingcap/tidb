@@ -438,7 +438,7 @@ where
                 |value| {
                     if value.bool() {
                         // Ensure that spill can get `syncLock`.
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
                     }
                 },
             );
@@ -449,7 +449,7 @@ where
             |value| {
                 if value.bool() {
                     // Ensure that spill is triggered before returning data.
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
                 }
             },
         );

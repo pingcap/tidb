@@ -367,7 +367,7 @@ impl RpcClient {
             if mpp_handler.is_some() {
                 break;
             }
-            std::thread::sleep(Duration::from_secs(1));
+            tidb_goruntime::proc::sleep(Duration::from_secs(1));
         }
         let Some(mpp_handler) = mpp_handler else {
             return Err("task not found".to_owned());

@@ -158,7 +158,7 @@ fn slow_transaction_log_redacts_its_statements() {
     session.vars.set_enable_redact_log("MARKER".to_owned());
     session.run("select 'marked'").unwrap();
     session.vars.set_enable_redact_log("OFF".to_owned());
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
     session.run("commit").unwrap();
     let text = read();
     // Go reads the threshold when a transaction ends, so the `set` that

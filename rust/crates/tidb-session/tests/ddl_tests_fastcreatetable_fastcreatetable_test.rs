@@ -95,7 +95,7 @@ fn eventually(mut condition: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while !condition() {
         assert!(std::time::Instant::now() < deadline, "the condition never held");
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
     }
 }
 
@@ -115,7 +115,7 @@ fn test_merged_job() {
         let _ = start_rx.lock().unwrap().recv();
     });
 
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         // this job will be run first.
         let mut tk1 = tk.new_tk();
         scope.spawn(move || {
@@ -130,7 +130,7 @@ fn test_merged_job() {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while ch.len() != 1 {
                 assert!(std::time::Instant::now() < deadline, "the second job never queued");
-                std::thread::sleep(Duration::from_millis(100));
+                tidb_goruntime::proc::sleep(Duration::from_millis(100));
             }
         });
         let mut tk1 = tk.new_tk();
@@ -155,7 +155,7 @@ fn test_merged_job() {
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             while ch.len() != 1 {
                 assert!(std::time::Instant::now() < deadline, "the second job never queued");
-                std::thread::sleep(Duration::from_millis(100));
+                tidb_goruntime::proc::sleep(Duration::from_millis(100));
             }
         });
         let mut tk1 = tk.new_tk();

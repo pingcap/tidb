@@ -1872,7 +1872,7 @@ fn execute_shutdown(connection_id: u64) {
 /// handler turns into the graceful stop; SIGKILL once the stop overran its
 /// allowance ([`shutdown_kill_delay`]).
 fn async_delay_shutdown(delay: std::time::Duration) {
-    std::thread::sleep(delay);
+    tidb_goruntime::proc::sleep(delay);
     // Send SIGTERM instead of SIGKILL to allow graceful shutdown and cleanups
     // to work properly.
     signal_hook::low_level::raise(signal_hook::consts::SIGTERM).expect("SIGTERM this process");
@@ -1880,7 +1880,7 @@ fn async_delay_shutdown(delay: std::time::Duration) {
     // shutdown after GracefulWaitBeforeShutdown; this is here in case that
     // does not work for some reason.
     let config = tidb_config::config_tree::config::get_global_config();
-    std::thread::sleep(shutdown_kill_delay(&config));
+    tidb_goruntime::proc::sleep(shutdown_kill_delay(&config));
     tidb_logutil::bg_logger().info(
         "Killing process as grace period is over",
         &[

@@ -212,7 +212,7 @@ mod tests {
         counter.reset();
         assert_eq!(other.get(), 0);
 
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..8 {
                 scope.spawn(|| {
                     for _ in 0..2048 {

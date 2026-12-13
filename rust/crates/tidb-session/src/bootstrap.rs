@@ -418,7 +418,7 @@ pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
                 ),
             ],
         );
-        std::thread::sleep(sleep_time);
+        tidb_goruntime::proc::sleep(sleep_time);
         // Check if TiDB is already bootstrapped.
         if check_bootstrapped(s).map_err(|error1| format!("doDMLWorks failed: {error1}"))? {
             return Ok(());

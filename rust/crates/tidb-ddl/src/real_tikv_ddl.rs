@@ -1723,7 +1723,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     )?;
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockRunJobTime", |val| {
         if val.bool() {
-            std::thread::sleep(Duration::from_millis(tidb_go_rand::int31n(500) as u64));
+            tidb_goruntime::proc::sleep(Duration::from_millis(tidb_go_rand::int31n(500) as u64));
         }
     });
     let start_ts = transaction.start_ts();

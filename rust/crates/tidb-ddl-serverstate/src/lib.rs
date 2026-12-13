@@ -372,7 +372,7 @@ fn create_session(
                     );
                 }
                 last = Some(error);
-                std::thread::sleep(NEW_SESSION_RETRY_INTERVAL);
+                tidb_goruntime::proc::sleep(NEW_SESSION_RETRY_INTERVAL);
             }
         }
     }
@@ -464,7 +464,7 @@ impl EtcdSyncer {
                         ],
                     );
                     last = Some(error);
-                    std::thread::sleep(GET_KEY_RETRY_INTERVAL);
+                    tidb_goruntime::proc::sleep(GET_KEY_RETRY_INTERVAL);
                 }
             }
         }
@@ -505,7 +505,7 @@ impl EtcdSyncer {
                         ],
                     );
                     last = Some(error);
-                    std::thread::sleep(PUT_KEY_RETRY_INTERVAL);
+                    tidb_goruntime::proc::sleep(PUT_KEY_RETRY_INTERVAL);
                 }
             }
         }
@@ -954,7 +954,7 @@ mod tests {
 
         // The watch is established asynchronously, as in the PD-client
         // transport integration test.
-        std::thread::sleep(Duration::from_millis(500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(500));
         syncer
             .update_global_state(&context, &StateInfo::new(STATE_UPGRADING))
             .unwrap();

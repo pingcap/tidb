@@ -92,7 +92,7 @@ fn test_explain_refresh_mv_fast_plan_uses_for_update_ts_for_unbounded_refresh() 
     let last_success_tso = compose_ts(start_physical - 5000);
     let registered = registered_mlog_ids(&mut tk);
 
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
     execute_refresh_operator(
         &mut tk,
         unbounded_fast_implement("mv_mlog_commit_ts_for_update_est", last_success_tso, retained_lower_tso, registered),

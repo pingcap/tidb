@@ -89,7 +89,7 @@ fn truncate_partition_keeps_the_tables_update_ts() {
                        where table_schema = 'test' and table_name = 't'";
     let created = crate::support::text_rows(&mut session, create_time);
     // CREATE_TIME has second precision.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1100));
     session.run("alter table t truncate partition p1").unwrap();
     assert_eq!(crate::support::text_rows(&mut session, create_time), created);
     session
@@ -113,7 +113,7 @@ fn truncate_and_rename_table_keep_the_tables_update_ts() {
     };
     let created = crate::support::text_rows(&mut session, &create_time("t"));
     // CREATE_TIME has second precision.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1100));
     session.run("truncate table t").unwrap();
     assert_eq!(crate::support::text_rows(&mut session, &create_time("t")), created);
     session.run("rename table t to t2").unwrap();

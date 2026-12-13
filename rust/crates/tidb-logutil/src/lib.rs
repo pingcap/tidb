@@ -1601,7 +1601,7 @@ mod tests {
         // Backup names carry milliseconds (lumberjack's backupTimeFormat): a
         // second rotation in the same millisecond reuses the first backup's
         // name, as lumberjack's own does, so let the clock move on.
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(2));
         sink.write(b"d").unwrap();
         assert_eq!(backups(), 2, "size + len > max rotates");
 

@@ -284,7 +284,7 @@ pub(super) fn execute_and_close_pipeline(
     step_cancelled: &AtomicBool,
 ) -> Result<(), PipelineError> {
     pipe.execute().map_err(|error| PipelineError::of(&error))?;
-    let close_result = std::thread::scope(|scope| {
+    let close_result = tidb_goruntime::thread::scope(|scope| {
         let (done_tx, done_rx) = tidb_goruntime::chan::bounded::<()>(0);
         let watch_done = done_rx.clone();
         scope.spawn(move || loop {

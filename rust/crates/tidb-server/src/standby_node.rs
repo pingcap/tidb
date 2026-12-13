@@ -173,7 +173,7 @@ impl StandbyShutdownServer for NodeStandbyServer {
     /// closed.
     fn wait_zero_conn(&self) {
         while self.tracker.active() > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         }
     }
     fn get_need_request_mgr_free(&self) -> bool {

@@ -332,7 +332,7 @@ fn deliver_response(
                 {
                     return false;
                 }
-                thread::sleep(Duration::from_millis(1));
+                tidb_goruntime::proc::sleep(Duration::from_millis(1));
             }
         }
     }

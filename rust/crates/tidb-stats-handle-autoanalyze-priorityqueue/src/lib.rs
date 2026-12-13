@@ -1439,7 +1439,7 @@ impl AnalysisPriorityQueue {
             |_| {
                 let wait_for = Instant::now() + Duration::from_secs(5);
                 while Instant::now() < wait_for {
-                    std::thread::sleep(Duration::from_millis(10));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(10));
                     let _ = self.process_dml_changes();
                 }
             },
@@ -2968,7 +2968,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while queue.is_initialized() {
             assert!(Instant::now() < deadline, "the run panic did not reset the queue");
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
         queue.close();
         assert!(!queue.is_initialized());

@@ -386,7 +386,7 @@ impl<R: CopTaskSource> tidb_kv::Response for CopIterator<R> {
         {
             if let Some(tracker) = &self.mem_tracker {
                 while tracker.max_consumed() < 5 * super::MOCK_RESPONSE_SIZE_FOR_TEST {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
                 }
             }
         }

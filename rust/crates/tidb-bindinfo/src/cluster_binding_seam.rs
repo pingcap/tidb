@@ -389,7 +389,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while target.usage.load(Ordering::SeqCst) < 2 {
             assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(Duration::from_millis(1));
         }
         drop(worker);
         assert!(target.closed.load(Ordering::SeqCst));
@@ -399,7 +399,7 @@ mod tests {
             target.usage.load(Ordering::SeqCst),
         ];
         assert!(counts.iter().all(|count| *count >= 2));
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
         assert_eq!(
             counts,
             [

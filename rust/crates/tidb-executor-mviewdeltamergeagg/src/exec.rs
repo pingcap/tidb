@@ -708,7 +708,7 @@ impl Exec<'_> {
         let child = &mut self.child;
         let core = &self.core;
         let writer_stats = &mut stats.writer_detail;
-        let (reader_result, worker_results, writer_result) = std::thread::scope(|scope| {
+        let (reader_result, worker_results, writer_result) = tidb_goruntime::thread::scope(|scope| {
             let failed = &failed;
             let reader = scope.spawn(move || -> Result<Duration, ExecError> {
                 let mut total = Duration::ZERO;

@@ -349,7 +349,7 @@ fn native_build_partition_spill_source() {
                     .enumerate()
                     .filter_map(|(id, &spilled)| spilled.then_some(id))
                     .collect();
-                std::thread::scope(|scope| {
+                tidb_goruntime::thread::scope(|scope| {
                     let mut workers = Vec::new();
                     for worker in 0..concurrency {
                         let spill = &spill;
@@ -930,7 +930,7 @@ fn run_worker_stage(
     let (scan_ready, scan_rx) = tidb_goruntime::chan::bounded(0);
     let (worker, ports) = ProbeWorkerV2::new(0, output, events_tx, close_rx, scan_rx);
     let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         let consumer = scope.spawn(move || {
             let mut results = Vec::new();
             let mut inputs = chunks.into_iter();
@@ -1720,7 +1720,7 @@ fn outer_join_worker_scan_waits_for_all_probers_source() {
     );
     let fields = vec![FieldType::new(FieldTypeCode::LongLong); 2];
     let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         let (events_tx, events) = bounded(3);
         let (close, close_rx) = bounded(0);
         let (scan_ready, scan_rx) = bounded(0);
@@ -1854,7 +1854,7 @@ fn join_worker_close_and_kill_release_queue_waits_source() {
     for phase in 0..4 {
         for kill in [false, true] {
             let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
-            std::thread::scope(|scope| {
+            tidb_goruntime::thread::scope(|scope| {
                 let (events_tx, events) = bounded(if phase == 2 { 0 } else { 2 });
                 let (close, close_rx) = bounded(0);
                 let mut close = Some(close);

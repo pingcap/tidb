@@ -89,7 +89,7 @@ fn submit_task_and_check_success(
 
 /// Go `time.Sleep(time.Duration(random.Int63n(int64(3 * time.Second))))`.
 fn sleep_up_to_3s() {
-    std::thread::sleep(Duration::from_nanos(rand::random_range(0..3_000_000_000)));
+    tidb_goruntime::proc::sleep(Duration::from_nanos(rand::random_range(0..3_000_000_000)));
 }
 
 /// Go `TestRandomOwnerChangeWithMultipleTasks`.
@@ -100,7 +100,7 @@ fn test_random_owner_change_with_multiple_tasks() {
 
     let _registered =
         register_example_task(&c.mock_ctrl, testutil::get_mock_basic_scheduler_ext(&c.mock_ctrl), &c.test_context, None);
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         for i in 0..10 {
             let c = &c;
             wg.spawn(move || {
@@ -124,7 +124,7 @@ fn test_framework_scale_in_and_out() {
 
     let _registered =
         register_example_task(&c.mock_ctrl, testutil::get_mock_basic_scheduler_ext(&c.mock_ctrl), &c.test_context, None);
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         for i in 0..12 {
             let c = &c;
             wg.spawn(move || {
@@ -257,7 +257,7 @@ fn test_owner_change_when_schedule() {
         tidb_failpoint::enable_call("github.com/pingcap/tidb/pkg/dxf/framework/scheduler/mockOwnerChange", move |_| {
             if counter.fetch_add(1, Ordering::SeqCst) + 1 == 1 {
                 c.async_change_owner();
-                std::thread::sleep(Duration::from_secs(1));
+                tidb_goruntime::proc::sleep(Duration::from_secs(1));
             }
         }).unwrap();
     }
@@ -339,7 +339,7 @@ fn test_ha_multiple_owner() {
 
     let _registered =
         register_example_task(&c.mock_ctrl, testutil::get_mock_ha_test_scheduler_ext(&c.mock_ctrl), &c.test_context, None);
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         for i in 0..10 {
             let c = &c;
             wg.spawn(move || submit_task_and_check_success_for_ha(&c.ctx, &format!("key{i}"), &c.test_context));
@@ -449,7 +449,7 @@ fn test_on_task_error() {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while tm.get_task_by_id(&tidb_gocontext::Context::background(), task_id).unwrap().base.state != TASK_STATE_AWAITING_RESOLUTION {
             assert!(std::time::Instant::now() < deadline, "the task did not await resolution");
-            std::thread::sleep(Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(Duration::from_millis(100));
         }
         subtask_err_retryable.store(true, Ordering::SeqCst);
         (task_id, registered)
@@ -670,7 +670,7 @@ fn eventually(timeout: Duration, tick: Duration, mut condition: impl FnMut() -> 
     let deadline = std::time::Instant::now() + timeout;
     while !condition() {
         assert!(std::time::Instant::now() < deadline, "the condition was not met in {timeout:?}");
-        std::thread::sleep(tick);
+        tidb_goruntime::proc::sleep(tick);
     }
 }
 
@@ -1221,7 +1221,7 @@ fn test_scope_basic() {
 
     // 3. 2 "background" role.
     rows(&mut tk, r#"update mysql.dist_framework_meta set role = "background" where host = ":4001""#);
-    std::thread::sleep(Duration::from_secs(5));
+    tidb_goruntime::proc::sleep(Duration::from_secs(5));
     wait_sync_refresh();
     let task_id = submit_task_and_check_success_for_scope(&c.ctx, "😆", node_cnt, "background", &c.test_context);
     check_subtask_on_nodes(task_id, vec![":4000".to_owned(), ":4001".to_owned()]);
@@ -1241,7 +1241,7 @@ fn test_framework_with_query() {
 
     let _registered =
         register_example_task(&c.mock_ctrl, testutil::get_mock_basic_scheduler_ext(&c.mock_ctrl), &c.test_context, None);
-    std::thread::scope(|wg| {
+    tidb_goruntime::thread::scope(|wg| {
         wg.spawn(|| submit_task_and_check_success_for_basic(&c.ctx, "key1", &c.test_context));
 
         let mut tk = stack.factory.open_session(session_context(4006)).unwrap();

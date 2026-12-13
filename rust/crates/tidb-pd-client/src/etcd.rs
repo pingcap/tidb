@@ -1690,7 +1690,7 @@ where
                 );
                 last_error = Some(error);
                 if attempt + 1 < retry_cnt {
-                    std::thread::sleep(KEY_OP_RETRY_INTERVAL);
+                    tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
                 }
             }
         }
@@ -2630,7 +2630,7 @@ mod tests {
         .unwrap();
         // The stream is created asynchronously; a PUT that races its creation
         // would be missed by etcd itself, not by this code.
-        std::thread::sleep(Duration::from_millis(500));
+        tidb_goruntime::proc::sleep(Duration::from_millis(500));
 
         let client = EtcdClient::connect([endpoint.as_str()], timeout).unwrap();
         client.put_global_schema_version(4242).unwrap();

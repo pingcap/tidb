@@ -288,7 +288,7 @@ mod tests {
             Config::default(),
             &config,
         ));
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for i in 0..10 {
                 let writer = writer.clone();
                 scope.spawn(move || {

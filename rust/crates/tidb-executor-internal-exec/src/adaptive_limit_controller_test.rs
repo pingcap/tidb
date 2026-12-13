@@ -62,7 +62,7 @@ fn eventually(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(1);
     while !condition() {
         assert!(Instant::now() < deadline, "condition never held");
-        std::thread::sleep(Duration::from_millis(1));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1));
     }
 }
 

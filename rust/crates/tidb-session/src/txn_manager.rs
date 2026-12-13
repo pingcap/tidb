@@ -939,7 +939,7 @@ impl TxnManager {
         // temporary-table data.
         if !has_temporary_data {
             if let Some(ms) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockSleepBeforeTxnCommit") {
-                std::thread::sleep(std::time::Duration::from_millis(u64::try_from(ms.int()).unwrap_or(0)));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(u64::try_from(ms.int()).unwrap_or(0)));
             }
         }
         let commit_ts = transaction.commit(buffer)?;

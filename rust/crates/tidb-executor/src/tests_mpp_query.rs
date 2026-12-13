@@ -29,7 +29,7 @@ fn concurrent_gathers_share_query_identity_and_unique_counters() {
     let context = StmtContext::for_query();
     // Configuration detachment must retain the same statement effects.
     let detached = context.clone().with_connection_id(Some(17));
-    let results = std::thread::scope(|scope| {
+    let results = tidb_goruntime::thread::scope(|scope| {
         (0..32)
             .map(|_| {
                 let statement = crate::remote_scan::pushdown_statement_context(&detached);

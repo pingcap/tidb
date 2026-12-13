@@ -513,7 +513,7 @@ fn use_failpoints(failpos: usize) {
     let (failpath, in_term) = FAILPOINTS[failpos % 7];
     tidb_failpoint::enable(failpath, in_term).unwrap();
     eprintln!("[add index test] enable failpoints {failpath}");
-    std::thread::sleep(std::time::Duration::from_secs(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_secs(10));
     tidb_failpoint::disable(failpath);
     eprintln!("[add index test] disable failpoints {failpath}");
 }
@@ -604,7 +604,7 @@ fn insert_worker(shared: &Shared, tk: &mut Tk) -> Result<(), String> {
         return rs.map(drop);
     }
     shared.workload.lock().unwrap().insert_id += 1;
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     Ok(())
 }
 
@@ -637,7 +637,7 @@ fn update_worker(shared: &Shared, tk: &mut Tk) -> Result<(), String> {
         eprintln!("[add index test] workload update failed sql={up_str}");
         return rs.map(drop);
     }
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     Ok(())
 }
 
@@ -650,7 +650,7 @@ fn delete_worker(shared: &Shared, tk: &mut Tk) -> Result<(), String> {
         eprintln!("[add index test] workload delete failed sql={del_str}");
         return rs.map(drop);
     }
-    std::thread::sleep(std::time::Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
     Ok(())
 }
 

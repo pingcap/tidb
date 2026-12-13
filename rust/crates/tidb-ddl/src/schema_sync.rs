@@ -764,7 +764,7 @@ fn must_reload(
             if now.failures > before.failures || Instant::now() >= deadline {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
         }
         sleep_sliced(Duration::from_millis(200), stop);
     }
@@ -779,7 +779,7 @@ fn sleep_sliced(total: Duration, stop: &AtomicBool) {
     let mut remaining = total;
     while !stop.load(Ordering::SeqCst) && !remaining.is_zero() {
         let slice = remaining.min(Duration::from_millis(50));
-        std::thread::sleep(slice);
+        tidb_goruntime::proc::sleep(slice);
         remaining = remaining.saturating_sub(slice);
     }
 }
@@ -827,7 +827,7 @@ mod tests {
         syncer.owner_update_global_version(&context, 8).unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
         while reloader.stats().nudged == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
         assert_eq!(reloader.stats().nudged, 1);
 
@@ -870,7 +870,7 @@ mod tests {
         );
         let deadline = Instant::now() + Duration::from_secs(1);
         while reloader.stats().nudged == 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
         assert_eq!(reloader.stats().nudged, 1);
     }
@@ -1234,7 +1234,7 @@ mod tests {
                 if reporter.reports.lock().unwrap().contains(&(0, version)) {
                     return true;
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                tidb_goruntime::proc::sleep(Duration::from_millis(5));
             }
             false
         };

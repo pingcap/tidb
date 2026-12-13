@@ -85,7 +85,7 @@ pub fn for_all_stores(
         return Err(crate::Error::Other(e.to_string()));
     }
     let stores = client.get_stores()?;
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         let handles: Vec<_> = stores
             .iter()
             .filter(|(_, state)| *state <= max_state)

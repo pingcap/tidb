@@ -66,7 +66,7 @@ fn test_cursor_handle_close() {
 #[test]
 fn test_cursor_tracker_concurrent_create_delete() {
     let tracker = CursorTracker::new();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..100 {
             let tracker = tracker.clone();
             scope.spawn(move || {

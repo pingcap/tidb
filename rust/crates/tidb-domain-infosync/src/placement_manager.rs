@@ -221,7 +221,7 @@ pub fn put_rule_bundles_with_retry(
                         "Error occurs when PutRuleBundles, retry",
                         &[tidb_logutil::zap_error(error)],
                     );
-                    std::thread::sleep(interval);
+                    tidb_goruntime::proc::sleep(interval);
                 }
             }
         }

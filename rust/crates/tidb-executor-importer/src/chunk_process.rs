@@ -303,7 +303,7 @@ impl<'a> ChunkProcessor<'a> {
             let _ = first_error.set(error);
             cancel.cancel();
         };
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let deliver_ctx = &eg_ctx;
             let record_error = &record_error;
             scope.spawn(move || {

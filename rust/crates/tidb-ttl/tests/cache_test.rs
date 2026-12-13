@@ -82,7 +82,7 @@ use tidb_kv::Key;
 #[test]
 fn test_base_cache() {
     let mut base_cache = BaseCache::new(Duration::from_nanos(1));
-    std::thread::sleep(Duration::from_micros(1));
+    tidb_goruntime::proc::sleep(Duration::from_micros(1));
 
     assert!(base_cache.should_update());
 

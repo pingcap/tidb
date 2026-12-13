@@ -1617,7 +1617,7 @@ fn add_index_runs_as_a_persisted_job_like_go() {
             break;
         }
         assert!(std::time::Instant::now() < deadline, "reorg handles left behind: {left:?}");
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
     }
 }
 
@@ -1652,7 +1652,7 @@ fn add_index_stays_consistent_with_concurrent_dml() {
     }
     let done = std::sync::atomic::AtomicBool::new(false);
     let rounds = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         let (done, rounds) = (&done, &rounds);
         scope.spawn(move || {
             let mut session = factory.open_session(session_context(1937)).unwrap();

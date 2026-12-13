@@ -817,7 +817,7 @@ fn test_spill_action_dead_lock() {
     assert!(!rc.already_spilled());
     let action_tracker = Arc::clone(&tracker);
     let handle = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         ac.action(&action_tracker);
     });
     rc.add(int64_chunk(sz)).expect("add");

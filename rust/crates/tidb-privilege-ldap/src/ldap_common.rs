@@ -219,7 +219,7 @@ impl LdapAuthState {
                     if retry_count >= GET_CONNECTION_MAX_RETRY {
                         return Err(format!("fail to bind to anonymous user: {error}"));
                     }
-                    std::thread::sleep(GET_CONNECTION_RETRY_INTERVAL);
+                    tidb_goruntime::proc::sleep(GET_CONNECTION_RETRY_INTERVAL);
                 }
             }
         }

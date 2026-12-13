@@ -992,7 +992,7 @@ mod lifecycle_tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(dir.path().join("engine"), 1, false, 1024).unwrap();
         engine.set_importing(true);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let size = engine.file_size([1; 16]);
@@ -1079,7 +1079,7 @@ mod lifecycle_tests {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(dir.path().join("engine"), 42, false, 1024).unwrap();
         let total = AtomicU64::new(0);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for worker in 0..4 {
                 let engine = &engine;
                 let total = &total;

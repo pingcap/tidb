@@ -602,7 +602,7 @@ impl TiFlashReplicaManager {
                 let latest = self.catalog.get_latest();
                 if latest.table_by_id(table.id).is_none() && latest.find_table_by_partition_id(table.id).is_none() {
                     tidb_ddl_logutil::ddl_logger().info("waitForAddPartition", &[]);
-                    std::thread::sleep(Duration::from_secs(val.int() as u64));
+                    tidb_goruntime::proc::sleep(Duration::from_secs(val.int() as u64));
                 }
             }
         });

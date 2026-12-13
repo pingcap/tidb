@@ -260,7 +260,7 @@ impl TtlScanTask {
         // Keep the SQL execution context canceled when either the worker or the TTL task stops.
         let (scan_ctx, cancel_scan_ctx) = Context::with_cancel(ctx);
         let (do_scan_finished, set_do_scan_finished) = Context::with_cancel(&Context::background());
-        let result = std::thread::scope(|scope| {
+        let result = tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| {
                 tidb_goruntime::select! {
                     recv(task_ctx.done()) -> _ => {}

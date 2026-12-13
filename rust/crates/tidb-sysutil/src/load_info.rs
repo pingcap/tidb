@@ -39,7 +39,7 @@ fn get_cpu_load() -> Vec<pb::ServerInfoItem> {
     let Ok(t1s) = host::cpu_times() else {
         return results;
     };
-    std::thread::sleep(Duration::from_secs(1));
+    tidb_goruntime::proc::sleep(Duration::from_secs(1));
     let t2s = host::cpu_times();
     let (t1, t2) = match (t1s.as_slice(), t2s.as_deref()) {
         ([t1], Ok([t2])) => (t1, t2),
@@ -132,7 +132,7 @@ fn get_disk_load() -> Vec<pb::ServerInfoItem> {
     let Ok(snapshot) = host::disk_io_counters() else {
         return Vec::new();
     };
-    std::thread::sleep(Duration::from_millis(500));
+    tidb_goruntime::proc::sleep(Duration::from_millis(500));
     let Ok(current) = host::disk_io_counters() else {
         return Vec::new();
     };

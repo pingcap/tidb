@@ -818,7 +818,7 @@ impl<'a> AnalyzeRun<'a> {
         }
         drop(task_tx);
         let failure = tidb_goruntime::sync::Mutex::new(None);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..concurrency.clamp(1, total.max(1)) {
                 let (task_rx, built, failure, build) = (task_rx.clone(), &built, &failure, &build);
                 scope.spawn(tidb_cpuprofile::labels::inherit(move || {

@@ -337,7 +337,7 @@ fn test_brie_acquire_task_cancellation_records_terminal_state() {
     });
     let queued = (0..100)
         .find_map(|_| {
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
             GLOBAL_BRIE_QUEUE.tasks.lock().unwrap().iter().find(|(_, item)| item.info.lock().unwrap().storage == "noop://queued").map(|(id, _)| *id)
         })
         .expect("the task is queued");

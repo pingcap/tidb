@@ -1,0 +1,8 @@
+{
+ "crossbeam_channel": 0,
+ "futures_block_on": 0,
+ "std_condvar": 0,
+ "std_mpsc": 0,
+ "thread_scope": 0,
+ "thread_sleep": 0
+}

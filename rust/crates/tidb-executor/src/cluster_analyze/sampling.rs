@@ -832,7 +832,7 @@ where
         .enumerate()
         .filter(|(_, index)| index_requires_ndv_scan(table, &plan, index))
         .collect::<Vec<_>>();
-    let (collected, special) = std::thread::scope(|scope| {
+    let (collected, special) = tidb_goruntime::thread::scope(|scope| {
         let special = scope.spawn(tidb_cpuprofile::labels::inherit(|| {
             handle_ndv_for_special_indexes(
                 opener,
@@ -956,7 +956,7 @@ where
     drop(task_tx);
     let results = tidb_goruntime::sync::Mutex::new(Vec::with_capacity(special_indexes.len()));
     let failure = tidb_goruntime::sync::Mutex::new(None);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..workers {
             let task_rx = task_rx.clone();
             let (results, failure, cancellation, jobs, finish) = (&results, &failure, cancellation.clone(), &jobs, &finish);
@@ -1178,7 +1178,7 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
         tidb_goruntime::chan::bounded::<Result<RowSampleCollector, AnalyzeError>>(1);
     // Go `taskCancel`: a failed merge worker stops the reader.
     let task_canceled = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for index in 0..concurrency {
             let merge_task_rx = merge_task_rx.clone();
             let merge_result_tx = merge_result_tx.clone();
@@ -1520,7 +1520,7 @@ mod tests {
             if cancellation.is_cancelled() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
         }
         assert!(cancellation.is_cancelled());
         drop(guard);

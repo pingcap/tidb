@@ -944,7 +944,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         let err_exit_tx = Mutex::new(Some(err_exit_tx));
         let taken = (0..self.tasks.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect::<Vec<_>>();
         let mut global_stats_map = std::collections::BTreeMap::new();
-        let handled = std::thread::scope(|scope| {
+        let handled = tidb_goruntime::thread::scope(|scope| {
             let workers = (0..build_stats_concurrency)
                 .map(|_| {
                     let task_rx = task_rx.clone();
@@ -1130,7 +1130,7 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
         let (err_tx, err_rx) = tidb_goruntime::chan::bounded::<String>(save_stats_concurrency);
         let analyze_snapshot = session.analyze_snapshot;
         let need_global_stats = session.dynamic_partition_prune;
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let savers = (0..save_stats_concurrency)
                 .map(|_| {
                     let worker = crate::analyze_worker::AnalyzeSaveStatsWorker::new(save_rx.clone(), err_tx.clone(), self.killer);

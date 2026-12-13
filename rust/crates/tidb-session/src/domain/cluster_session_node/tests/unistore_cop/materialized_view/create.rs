@@ -459,7 +459,7 @@ fn wait_create_mview_write_reorganization(session: &mut Session) -> String {
             }
         }
         assert!(std::time::Instant::now() < deadline, "the job never reached write reorganization");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     }
 }
 
@@ -546,7 +546,7 @@ fn test_create_materialized_view_success_refresh_info_visibility_before_commit()
             }
         }
         assert!(std::time::Instant::now() < deadline, "the prewrite never stored its refresh info");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     };
     paused.wait_for("the post-upsert failpoint");
     assert_eq!(single_value(&mut tk, "select LAST_SUCCESS_READ_TSO from mysql.tidb_mview_refresh_info"), prewrite_ts.to_string());
@@ -582,7 +582,7 @@ fn test_create_materialized_view_pause_and_resume() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while ddl_job_state(&mut tk_ctl, &job_id).to_lowercase() != "paused" {
         assert!(std::time::Instant::now() < deadline, "the job never paused");
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
     }
     assert_eq!(answer(&mut tk, "show tables like 'mv_pause'"), r#"RS:[["mv_pause"]]"#);
     for sql in ["select * from mv_pause", "select * from mv_pause where a = 1", "select * from mv_pause where a in (1, 2)"] {
@@ -702,7 +702,7 @@ fn test_create_materialized_view_if_not_exists() {
         // creates the object"
         while single_value(&mut tk, "select count(*) from mysql.tidb_ddl_job") != "2" {
             assert!(std::time::Instant::now() < deadline, "both creators must pass the existence precheck");
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
         }
         release.open();
         let mut notes = 0;

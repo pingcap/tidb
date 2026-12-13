@@ -183,7 +183,7 @@ pub(crate) fn put_kv_to_etcd(
             Err(error) => {
                 log_put_kv_failed(key, value, &error, i);
                 last = Some(error);
-                std::thread::sleep(KEY_OP_RETRY_INTERVAL);
+                tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
             }
         }
     }
@@ -211,7 +211,7 @@ pub(crate) fn put_kv_to_etcd_mono(
             Err(error) => {
                 log_put_kv_failed(key, value, &error, i);
                 last = error;
-                std::thread::sleep(KEY_OP_RETRY_INTERVAL);
+                tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
                 continue;
             }
         };
@@ -220,7 +220,7 @@ pub(crate) fn put_kv_to_etcd_mono(
             Err(error) => {
                 log_put_kv_failed(key, value, &error, i);
                 last = error;
-                std::thread::sleep(KEY_OP_RETRY_INTERVAL);
+                tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
                 continue;
             }
         };
@@ -229,7 +229,7 @@ pub(crate) fn put_kv_to_etcd_mono(
         }
         last = "performing compare-and-swap during PutKVToEtcd failed".to_owned();
         log_put_kv_failed(key, value, &last, i);
-        std::thread::sleep(KEY_OP_RETRY_INTERVAL);
+        tidb_goruntime::proc::sleep(KEY_OP_RETRY_INTERVAL);
     }
     Err(last)
 }
@@ -434,7 +434,7 @@ impl Session {
                             }
                         }
                     }
-                    std::thread::sleep(STEP);
+                    tidb_goruntime::proc::sleep(STEP);
                     slept += STEP;
                 }
             })
@@ -664,7 +664,7 @@ impl EtcdSyncer {
                             ],
                         );
                     }
-                    std::thread::sleep(NEW_SESSION_RETRY_INTERVAL);
+                    tidb_goruntime::proc::sleep(NEW_SESSION_RETRY_INTERVAL);
                 }
             }
         }
@@ -798,7 +798,7 @@ impl Syncer for EtcdSyncer {
         check_assumed_server: bool,
     ) -> Result<SyncSummary, String> {
         if !mdl_enabled() {
-            std::thread::sleep(crate::check_vers_first_wait_time());
+            tidb_goruntime::proc::sleep(crate::check_vers_first_wait_time());
         }
         let mut not_match_ver_cnt: usize = 0;
         let interval_cnt =
@@ -1473,7 +1473,7 @@ mod tests {
         fn get_with_mod_revision(&self, key: &str) -> Result<(Option<Vec<u8>>, i64), String> {
             let delay = self.state.read_delay_micros.load(AtomicOrdering::Acquire);
             if delay > 0 {
-                std::thread::sleep(Duration::from_micros(delay));
+                tidb_goruntime::proc::sleep(Duration::from_micros(delay));
             }
             let kv = self.state.kv.lock().unwrap_or_else(|e| e.into_inner());
             Ok(match kv.get(key) {
@@ -1819,7 +1819,7 @@ mod tests {
                     std::time::Instant::now() < deadline,
                     "job 1's emptied entry must be gone"
                 );
-                std::thread::sleep(Duration::from_millis(5));
+                tidb_goruntime::proc::sleep(Duration::from_millis(5));
             }
             etcd.delete_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/2/aa"));
             etcd.delete_raw(&format!("{DDL_ALL_SCHEMA_VERSIONS_BY_JOB}/2/bb"));
@@ -1837,7 +1837,7 @@ mod tests {
                     std::time::Instant::now() < deadline,
                     "job 2's deletes must reach the syncer"
                 );
-                std::thread::sleep(Duration::from_millis(5));
+                tidb_goruntime::proc::sleep(Duration::from_millis(5));
             }
         }
 

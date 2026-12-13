@@ -80,7 +80,7 @@ impl Deleter {
         self.handler.row_handler.keys_tx = Some(tx);
         let store = Arc::clone(&self.store);
         let traffic = self.traffic_rec.clone();
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let delete_loop = scope.spawn(|| {
                 let r = delete_loop(&ctx, store.as_ref(), traffic.as_deref(), &keys_rx);
                 if r.is_err() {

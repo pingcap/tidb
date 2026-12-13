@@ -291,7 +291,7 @@ impl ClusterDiagnosticsClient {
         F: Future + Send,
         F::Output: Send,
     {
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope
                 .spawn(|| self.runtime.go_block_on(future))
                 .join()

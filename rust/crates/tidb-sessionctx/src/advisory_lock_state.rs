@@ -357,7 +357,7 @@ mod tests {
             })
         };
 
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
         held.release();
         waiter.join().unwrap();
         assert!(!service.is_used("a"));

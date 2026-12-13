@@ -1263,11 +1263,11 @@ mod tests {
                             let _ = m.allocate(to_reserve);
                             reserved += to_reserve;
                         }
-                        std::thread::sleep(Duration::from_micros(rng.intn(1000) as u64));
+                        tidb_goruntime::proc::sleep(Duration::from_micros(rng.intn(1000) as u64));
                     }
                     m.release(reserved);
                     m.stop();
-                    std::thread::sleep(Duration::from_micros(rng.intn(2000) as u64));
+                    tidb_goruntime::proc::sleep(Duration::from_micros(rng.intn(2000) as u64));
                 }
             }));
         }
@@ -1283,7 +1283,7 @@ mod tests {
             for m in &pools {
                 assert!(!m.name.is_empty());
             }
-            std::thread::sleep(Duration::from_micros(rng.intn(3000) as u64));
+            tidb_goruntime::proc::sleep(Duration::from_micros(rng.intn(3000) as u64));
         }
         done.store(true, SeqCst);
         for h in handles {

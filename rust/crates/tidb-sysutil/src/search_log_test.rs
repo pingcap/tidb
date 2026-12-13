@@ -707,7 +707,7 @@ fn test_read_and_append_log_file() {
         for i in 40..45 {
             let line = format!("[2020/07/07 06:{i}:17.011 -04:00] [INFO] appended logs\n");
             file_append.write_all(line.as_bytes()).unwrap();
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
         }
     });
 
@@ -739,7 +739,7 @@ fn test_read_and_append_log_file() {
         );
         i += 1;
         end_cursor -= read_bytes as i64;
-        std::thread::sleep(Duration::from_millis(15));
+        tidb_goruntime::proc::sleep(Duration::from_millis(15));
     }
     appender.join().unwrap();
 }

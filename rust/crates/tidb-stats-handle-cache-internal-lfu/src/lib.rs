@@ -618,7 +618,7 @@ mod tests {
     #[test]
     fn concurrent_puts_remain_enumerable() {
         let cache = Arc::new(Lfu::new_for_test(1_000_000).expect("LFU"));
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for id in 0..128_i64 {
                 let cache = Arc::clone(&cache);
                 scope.spawn(move || {

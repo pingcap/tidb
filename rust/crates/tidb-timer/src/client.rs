@@ -177,7 +177,7 @@ fn run_with_retry(
         if last.is_ok() || !retryable {
             return last;
         }
-        std::thread::sleep(std::time::Duration::from_millis(backoff * u64::from(round)));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(backoff * u64::from(round)));
     }
     last
 }

@@ -990,7 +990,7 @@ fn test_hook_worker_loop_panic_recover() {
         5 * SECOND,
     );
     first_call.wait_done(FIVE_SECONDS);
-    std::thread::sleep(Duration::from_millis(1));
+    tidb_goruntime::proc::sleep(Duration::from_millis(1));
     cancel.cancel();
     wait_group.wait();
 }

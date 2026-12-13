@@ -441,7 +441,7 @@ fn analyze_status_decision(
             } else {
                 set_analyze_start_time(job.id, Instant::now());
             }
-            std::thread::sleep(default_analyze_check_interval());
+            tidb_goruntime::proc::sleep(default_analyze_check_interval());
             (false, false, false, false)
         }
         AnalyzeStatus::Unknown => {

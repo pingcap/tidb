@@ -192,7 +192,7 @@ fn read_until_cached(session: &mut crate::Session, sql: &str, expected: &[Vec<i6
         if session.read_from_table_cache() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(Duration::from_millis(50));
     }
     panic!("{sql} never read the cache");
 }
@@ -303,7 +303,7 @@ fn read_in_txn_until_cached(session: &mut crate::Session, sql: &str, expected: &
         if cached {
             return;
         }
-        std::thread::sleep(Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(Duration::from_millis(50));
     }
     panic!("{sql} never read the cache");
 }

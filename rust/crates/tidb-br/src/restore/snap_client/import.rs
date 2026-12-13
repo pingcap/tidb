@@ -625,7 +625,7 @@ impl SnapFileImporter {
         let result: Mutex<HashMap<String, import_sstpb::SstMeta>> = Mutex::default();
         let (ectx, ecancel) = Context::with_cancel(ctx);
         let first: Mutex<Option<Error>> = Mutex::new(None);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for peer in &region.region.peers {
                 let (ectx, ecancel, first, result, reqs, metas) = (
                     &ectx,

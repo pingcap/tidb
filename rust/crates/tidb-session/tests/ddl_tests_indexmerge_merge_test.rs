@@ -609,7 +609,7 @@ fn test_next_gen_pessimistic_txn_not_fail_with_temp_index() {
                 tk2.must_exec("begin pessimistic");
                 tk2.must_exec("update t_pess set b = b + 10 where id = 1");
                 ready_tx.send(()).unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(200));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
                 let _ = done.send(tk2.exec_to_err("commit").map(|error| error.error_string()));
             });
             // Wait for the txn to hold the pessimistic lock

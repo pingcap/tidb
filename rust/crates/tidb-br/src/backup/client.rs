@@ -773,7 +773,7 @@ impl Client {
         let mut reset = true;
         'main: loop {
             round += 1;
-            std::thread::sleep(Duration::from_millis(200));
+            tidb_goruntime::proc::sleep(Duration::from_millis(200));
             tidb_log::info(
                 "This round of backup starts...",
                 &[Field::new("round", Value::U64(round))],

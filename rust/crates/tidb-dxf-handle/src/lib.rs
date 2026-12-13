@@ -487,7 +487,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !end.load(Ordering::SeqCst) {
             assert!(Instant::now() < deadline, "condition never satisfied");
-            std::thread::sleep(Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(Duration::from_millis(100));
         }
     }
 

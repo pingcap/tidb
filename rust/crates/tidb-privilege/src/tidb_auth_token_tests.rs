@@ -154,7 +154,7 @@ fn test_auth_token_claims() {
     expect_err(&verified, &record, DEFAULT_TOKEN_LIFE, "lack 'iat'");
     verified.insert("iat".into(), string("abc"));
     expect_err(&verified, &record, DEFAULT_TOKEN_LIFE, "iat: abc is not a value of time.Time");
-    std::thread::sleep(Duration::from_secs(2));
+    tidb_goruntime::proc::sleep(Duration::from_secs(2));
     verified.insert("iat".into(), Claim::Time(now_time));
     expect_err(&verified, &record, Duration::from_secs(1), "the token has been out of its life time");
     verified.insert("iat".into(), Claim::Time(now_time + Duration::from_secs(3600)));

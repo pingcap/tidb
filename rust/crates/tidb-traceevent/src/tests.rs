@@ -882,7 +882,7 @@ fn trace_control_extractor() {
     tidb_tracing::set_categories(TraceCategory::TIKV_REQUEST);
     let shared = Arc::new(Trace::new());
     let shared_context = empty_context.with_value::<Trace, _>(Arc::clone(&shared));
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..100 {
             let shared_context = shared_context.clone();
             scope.spawn(move || {

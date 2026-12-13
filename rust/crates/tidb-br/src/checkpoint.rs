@@ -794,7 +794,7 @@ pub fn remove_checkpoint_data(ctx: &Context, s: &Storage, sub_dir: &str) -> Resu
     let failed = std::sync::atomic::AtomicI64::new(0);
     let queue = Mutex::new(names);
     let first_err: Mutex<Option<errors::Error>> = Mutex::new(None);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| loop {
                 if first_err.lock().unwrap().is_some() {
@@ -982,7 +982,7 @@ impl ExternalCheckpointStorage {
             self.check_lock_file(ctx, p)?;
         }
         self.flush_lock(ctx, p)?;
-        std::thread::sleep(Duration::from_secs(3));
+        tidb_goruntime::proc::sleep(Duration::from_secs(3));
         self.check_lock_file(ctx, p)
     }
 }

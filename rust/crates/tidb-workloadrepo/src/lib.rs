@@ -471,7 +471,7 @@ impl Worker {
             {
                 return session;
             }
-            std::thread::sleep(Duration::from_secs(1));
+            tidb_goruntime::proc::sleep(Duration::from_secs(1));
         }
     }
 
@@ -612,7 +612,7 @@ impl Worker {
                 self.run_loops(owner, store, stop);
                 return;
             }
-            std::thread::sleep(Duration::from_secs(1));
+            tidb_goruntime::proc::sleep(Duration::from_secs(1));
         }
     }
 
@@ -622,7 +622,7 @@ impl Worker {
         store: Arc<dyn RepositoryStore>,
         stop: Arc<AtomicBool>,
     ) {
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| self.run_sampling_loop(&stop));
             scope.spawn(|| self.run_snapshot_loop(owner.as_ref(), store.as_ref(), &stop));
             scope.spawn(|| self.run_housekeeping_loop(owner.as_ref(), &stop));
@@ -652,7 +652,7 @@ impl Worker {
                 self.sample_all();
                 next = now + Duration::from_secs(interval);
             }
-            std::thread::sleep(Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
         }
     }
 
@@ -702,7 +702,7 @@ impl Worker {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
         }
     }
 
@@ -741,7 +741,7 @@ impl Worker {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
         }
     }
 
@@ -850,7 +850,7 @@ impl Worker {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for table in tables
                 .iter()
                 .filter(|table| table.table_type == TableType::Sampling)
@@ -873,7 +873,7 @@ impl Worker {
             .filter(|table| table.table_type == TableType::Snapshot)
             .collect::<Vec<_>>();
         let errors = Mutex::new(vec![None; snapshot_tables.len()]);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for (index, table) in snapshot_tables.into_iter().enumerate() {
                 let errors = &errors;
                 scope.spawn(move || {

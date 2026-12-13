@@ -646,7 +646,7 @@ pub(super) fn on_modify_schema_read_only(
             let mut uncommitted = uncommitted?;
             // Check and wait for every uncommitted transaction.
             while !uncommitted.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(300));
                 // The cluster table enumerates all connections even with an
                 // ID predicate, so confirm the whole pending set in one scan.
                 let ids = uncommitted.iter().map(i64::to_string).collect::<Vec<_>>().join(",");

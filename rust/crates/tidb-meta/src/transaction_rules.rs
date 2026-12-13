@@ -54,7 +54,7 @@ where
         })
         .collect();
 
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for (mut snapshot, (range_start, range_end)) in snapshots.into_iter().zip(ranges) {
             let callback = &callback;
             let stop = &stop;

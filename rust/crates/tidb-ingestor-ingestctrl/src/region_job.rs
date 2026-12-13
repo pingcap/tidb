@@ -372,7 +372,7 @@ impl<S: tikv_client::PdClient> ImportClient for RemoteImportClient<S> {
     ) -> Result<sst::WriteResponse> {
         let mut client = self.client(id)?;
         let (ctx, cancel) = Context::with_cancel(ctx);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let (tx, rx) = tokio::sync::mpsc::channel(1);
             let write_ctx = ctx.clone();
             let (stop_watch, stopped) = tidb_goruntime::chan::bounded::<()>(0);
@@ -655,7 +655,7 @@ pub fn do_import(
         after_run_job_fn: Some(&after),
         regenerate_jobs_fn: &regenerate,
     };
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         scope.spawn(|| retryer.run());
         scope.spawn(|| balancer.run(&ctx, jobs, to_worker));
         scope.spawn(|| {
@@ -1922,12 +1922,12 @@ mod tests {
                     let ctx = ctx.downcast_ref::<Context>().expect("beforeExecuteRegionJob passes the worker context");
                     let _ = started_tx.try_send(());
                     let _ = ctx.done().recv();
-                    std::thread::sleep(Duration::from_millis(200));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(200));
                     exited.store(true, std::sync::atomic::Ordering::SeqCst);
                 },
             )
         };
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let import = scope.spawn(|| do_import(&parent, &engine, &MockImportClient::default(), &cfg, 1, 960_000));
             started.recv_timeout(Duration::from_secs(10)).expect("a region job worker starts");
             cancel.cancel();
@@ -2461,7 +2461,7 @@ impl<'a> StoreBalancer<'a> {
     ) {
         let (wake_tx, wake) = tidb_goruntime::chan::bounded(1);
         let (ctx, cancel) = Context::with_cancel(ctx);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| loop {
                 tidb_goruntime::select! {
                     recv(ctx.done()) -> _ => return,
@@ -2525,7 +2525,7 @@ mod scheduling_tests {
         let (ctx, cancel) = Context::with_cancel(&Context::background());
         let (tx, rx) = tidb_goruntime::chan::bounded(0);
         let queue = RegionJobRetryer::new(&ctx, tx);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| queue.run());
             for id in 0..8 {
                 let mut job = job(id, &[]);
@@ -2544,7 +2544,7 @@ mod scheduling_tests {
                 123
             );
             assert!(queue.push(job(456, &[])).is_ok());
-            std::thread::sleep(Duration::from_millis(20));
+            tidb_goruntime::proc::sleep(Duration::from_millis(20));
             assert!(queue.push(job(789, &[])).is_ok());
             cancel.cancel();
         });
@@ -2552,7 +2552,7 @@ mod scheduling_tests {
         assert!(queue.push(job(1, &[])).is_err());
         let (tx, rx) = tidb_goruntime::chan::bounded(0);
         let queue = RegionJobRetryer::new(&Context::background(), tx);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| queue.run());
             assert!(queue.push(job(1, &[])).is_ok());
             rx.recv().unwrap();
@@ -2584,7 +2584,7 @@ mod scheduling_tests {
         let (tx, rx) = tidb_goruntime::chan::bounded(0);
         let (out, _rx) = tidb_goruntime::chan::bounded(0);
         let b = StoreBalancer::default();
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| b.run(&ctx, rx, out));
             for n in 0..20 {
                 tx.send(job(n, &[n % 10])).unwrap();
@@ -2601,7 +2601,7 @@ mod scheduling_tests {
         for n in 0..200 {
             b.push(job(n, &[n % 10, (n * 7) % 10]));
         }
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..4 {
                 let b = &b;
                 scope.spawn(move || {
@@ -2618,7 +2618,7 @@ mod scheduling_tests {
     #[test]
     fn test_update_and_get_limiter_concurrency_safety() {
         let limiter = crate::localhelper::StoreWriteLimiter::new(0);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for n in 0..100 {
                 let limiter = &limiter;
                 scope.spawn(move || limiter.update_limit(n));
@@ -2697,7 +2697,7 @@ mod job_reference_tests {
     fn test_ref_all_jobs_before_sending() {
         let tracker = JobTracker::default();
         let (sender, receiver) = tidb_goruntime::chan::bounded(0);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| send_region_jobs(&Context::background(), &tracker, jobs(5), &sender));
             for remaining in (1..=5).rev() {
                 let job = receiver.recv().unwrap();
@@ -2713,7 +2713,7 @@ mod job_reference_tests {
         let tracker = JobTracker::default();
         let (ctx, cancel) = Context::with_cancel(&Context::background());
         let (sender, receiver) = tidb_goruntime::chan::bounded(0);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| send_region_jobs(&ctx, &tracker, jobs(4), &sender));
             let job = receiver.recv().unwrap();
             assert_eq!(*tracker.0.0.lock().unwrap(), 4);

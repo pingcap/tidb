@@ -589,7 +589,7 @@ mod tests {
         let (visiting, started) = tidb_goruntime::chan::unbounded();
         let (updated, changed) = tidb_goruntime::chan::unbounded();
         let timeout = std::time::Duration::from_secs(2);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let scanner = scope.spawn(|| {
                 slice.find_deref(|item| {
                     if item.id == 1 {

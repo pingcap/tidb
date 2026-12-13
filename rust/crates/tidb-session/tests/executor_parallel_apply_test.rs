@@ -988,7 +988,7 @@ fn test_ordered_parallel_apply_kill_signal() {
     let killer = tk.session().sql_killer();
     killer.reset();
     let wg = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
     });
     let start = std::time::Instant::now();

@@ -494,7 +494,7 @@ mod tests {
         let (scope, cancel) = Context::with_cancel(&Context::background());
         let scope = Context::with_value::<Key, u8>(&scope, 7);
         let (call, _call_cancel) = Context::with_timeout(&scope, Duration::from_millis(1));
-        std::thread::sleep(Duration::from_millis(5));
+        tidb_goruntime::proc::sleep(Duration::from_millis(5));
         assert_eq!(call.err(), Some(CtxError::DeadlineExceeded));
         let scan = call.without_deadline();
         assert_eq!(scan.deadline(), None);
@@ -527,7 +527,7 @@ mod tests {
             let ctx = ctx.clone();
             move || block_on(ctx.done_async())
         });
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
         assert!(!waiter.is_finished());
         cancel.cancel();
         waiter.join().unwrap();
@@ -648,7 +648,7 @@ mod tests {
     fn deadline_registration_can_race_parent_cancellation() {
         for _ in 0..32 {
             let (parent, cancel_parent) = Context::with_cancel(&Context::background());
-            std::thread::scope(|scope| {
+            tidb_goruntime::thread::scope(|scope| {
                 let canceling = scope.spawn(|| cancel_parent.cancel());
                 let (child, _) = Context::with_timeout(&parent, Duration::from_secs(60));
                 canceling.join().unwrap();

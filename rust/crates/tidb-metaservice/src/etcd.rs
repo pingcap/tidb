@@ -100,7 +100,7 @@ pub fn get_pd_addrs(pd_client: Option<&dyn PdClient>, with_scheme: bool) -> Resu
                 if slept_ms >= GET_ALL_MEMBERS_BACKOFF_MS {
                     return Err(MetaServiceError::Other(error));
                 }
-                std::thread::sleep(Duration::from_millis(next_ms));
+                tidb_goruntime::proc::sleep(Duration::from_millis(next_ms));
                 slept_ms += next_ms;
                 next_ms = (next_ms * 2).min(BO_REGION_MISS_CAP_MS);
             }

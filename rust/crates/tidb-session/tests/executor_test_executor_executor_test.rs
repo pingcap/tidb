@@ -39,7 +39,7 @@ fn test_partition_hash_code() {
     tk.must_exec("use test");
     tk.must_exec(r#"create table t(c1 bigint, c2 bigint, c3 bigint, primary key(c1)) partition by hash (c1) partitions 4;"#);
     let sessions: Vec<TestKit> = (0..5).map(|_| tk.new_tk()).collect();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for mut tk1 in sessions {
             scope.spawn(move || {
                 tk1.must_exec("use test");

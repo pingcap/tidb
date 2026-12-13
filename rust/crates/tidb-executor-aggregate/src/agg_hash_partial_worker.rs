@@ -209,7 +209,7 @@ fn intest_before_partial_worker_run() {
                 if num < 2 {
                     panic!("Intest panic: partial worker is panicked before start");
                 } else if num < 4 {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
                 }
             }
         },
@@ -294,7 +294,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
 
                     // Slow some partial workers.
                     if self.id_for_test % 2 == 0 && num < 15 {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
                     }
                 }
             },
@@ -307,7 +307,7 @@ impl<C: Columns + Send + Sync + 'static> HashAggPartialWorker<C> {
                     let num = tidb_go_rand::int31n(10000);
                     // Slow some partial workers.
                     if self.id_for_test % 2 == 0 && num < 10 {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
                     }
                 }
             },

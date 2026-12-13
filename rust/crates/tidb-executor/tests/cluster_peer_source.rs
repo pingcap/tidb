@@ -227,7 +227,7 @@ fn cluster_peer_batch_kill_and_memory_scan_share_protocol_and_fleet() {
     let memory = tidb_executor::StatementMemory::default();
     let killer = memory.sql_killer().clone();
     let cancelled_context = StmtContext::for_query_with_memory(memory);
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         let call = scope
             .spawn(|| client.scan(&[server], 99, &columns, None, &cancelled_context, &zone, 1));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

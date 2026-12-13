@@ -129,7 +129,7 @@ fn schema_cache_size_switches_domain_loader_mode() {
                 std::time::Instant::now() < deadline,
                 "schema cache mode did not reload"
             );
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
         }
         assert!(!displayed(rows(
             &mut session,

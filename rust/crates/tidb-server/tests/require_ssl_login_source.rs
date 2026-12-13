@@ -88,7 +88,7 @@ impl QuerySession for Session {
                 self.interrupted.store(true, std::sync::atomic::Ordering::SeqCst);
                 return Err(tidb_terror::MysqlError::from_terror(&error).into());
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
         }
         Ok(None)
     }
@@ -375,7 +375,7 @@ fn a_tls_client_that_closes_mid_statement_interrupts_it() {
         stream.flush().unwrap();
     }
     // Let the statement start before the client goes away.
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
     let closed_at = std::time::Instant::now();
     connection.send_close_notify();
     while connection.wants_write() {

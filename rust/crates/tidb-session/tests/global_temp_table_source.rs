@@ -28,7 +28,7 @@ fn global_temp_table_parallel() {
     let threads = 8;
     let loops = 1;
     let sessions: Vec<TestKit> = (0..threads).map(|_| tk.new_tk()).collect();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for mut new_tk in sessions {
             scope.spawn(move || {
                 new_tk.must_exec("use test");

@@ -305,7 +305,7 @@ impl HookWorker {
             };
 
             if total_panic > 0 {
-                std::thread::sleep(Duration::from_nanos(wait.max(0) as u64));
+                tidb_goruntime::proc::sleep(Duration::from_nanos(wait.max(0) as u64));
                 bg_logger().info(
                     "handleRequestLoop resumed from panic",
                     &self.logger_fields(),

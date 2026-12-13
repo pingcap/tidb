@@ -1877,7 +1877,7 @@ impl ExchRecvExec<'_> {
         let field_types = &self.base.field_types;
         let handler = &self.mpp_ctx.task_handler;
         // for receiver: open conn worker for every receive meta.
-        let results: Vec<Result<Chunk, String>> = std::thread::scope(|scope| {
+        let results: Vec<Result<Chunk, String>> = tidb_goruntime::thread::scope(|scope| {
             let workers: Vec<_> = server_metas
                 .into_iter()
                 .map(|meta| scope.spawn(move || run_tunnel_worker(handler, &meta, field_types)))

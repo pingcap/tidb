@@ -111,7 +111,7 @@ impl ShutdownHandle {
                     tidb_log::Value::Duration(i64::try_from(wait_time.as_nanos()).unwrap_or(i64::MAX)),
                 )],
             );
-            std::thread::sleep(wait_time);
+            tidb_goruntime::proc::sleep(wait_time);
         }
         self.requested.store(true, Ordering::Release);
         self.waker.wake();
@@ -1259,7 +1259,7 @@ fn drain_workers(
                 logger.info("all sessions quit in drain wait time", &[]);
                 break;
             }
-            _ if Instant::now() < deadline => std::thread::sleep(ACCEPT_POLL_INTERVAL),
+            _ if Instant::now() < deadline => tidb_goruntime::proc::sleep(ACCEPT_POLL_INTERVAL),
             _ => {
                 logger.info("timeout waiting all sessions quit", &[]);
                 break;
@@ -1517,7 +1517,7 @@ mod tests {
     fn uptime_counts_from_the_server_infos_start_timestamp() {
         let uptime_start = tidb_session::domain::real_tikv_node::server_start_unix_timestamp();
         // A server info built a second later still carries the process start.
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1100));
         let info = tidb_session::domain::serverinfo_etcd::get_server_info(&test_config());
         assert_eq!(info.static_info.start_timestamp, uptime_start);
     }
@@ -1610,7 +1610,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while tracker.active() != 1 {
             assert!(Instant::now() < deadline, "first worker did not start");
-            std::thread::sleep(Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(Duration::from_millis(1));
         }
         let failed_setup_client = TcpStream::connect(address).unwrap();
         server.join().unwrap().unwrap();
@@ -1668,7 +1668,7 @@ mod tests {
         let surfaced = loop {
             match poll_terminal(&terminal_rx) {
                 Err(error @ SqlNodeError::WorkerTerminated { .. }) => break error,
-                _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                _ if Instant::now() < deadline => tidb_goruntime::proc::sleep(Duration::from_millis(5)),
                 _ => panic!("the panicked worker never surfaced through the terminal poll"),
             }
         };
@@ -1777,7 +1777,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !SERVER_HEALTH.load(Ordering::Acquire) {
             assert!(Instant::now() < deadline, "server should be healthy");
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
         shutdown.shutdown();
         server.join().unwrap().unwrap();
@@ -1859,7 +1859,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(2);
         while !server.is_finished() {
             assert!(Instant::now() < deadline, "shutdown did not stop admission");
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
         server.join().unwrap();
         assert_eq!(tracker.accepted(), 0);

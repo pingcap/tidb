@@ -379,7 +379,7 @@ impl RemoteTopSqlReporter {
                     // running, who writes to the data structure that `data`
                     // contains. So we wait for a little while to ensure that
                     // writes are finished.
-                    std::thread::sleep(Duration::from_millis(100));
+                    tidb_goruntime::proc::sleep(Duration::from_millis(100));
                     let rs = data.collected.get_report_records();
                     let keyspace_name = self.keyspace_name();
                     // Convert to protobuf data and do report.

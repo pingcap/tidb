@@ -121,7 +121,7 @@ impl SplitClient for FakeSplitClient {
     ) -> Result<Vec<RegionInfo>> {
         if let Some(max) = self.max_flight {
             let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(1));
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             assert!(cur <= max, "{cur} scans in flight");
             let leader = Some(metapb::Peer {
@@ -442,7 +442,7 @@ fn snap_importer_pd_scan_request_flow_control() {
         1,
     );
     let importer = SnapFileImporter::new(kvrpcpb::ApiVersion::V1, KvMode::TiDBFull, opt).unwrap();
-    std::thread::scope(|s| {
+    tidb_goruntime::thread::scope(|s| {
         for _ in 0..200 {
             s.spawn(|| {
                 importer

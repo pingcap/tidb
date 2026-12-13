@@ -115,7 +115,7 @@ fn point_get_repeatable_read(table: &str, create: &str, insert: &str, query: &st
         let _ = update_wait_tx.lock().unwrap().try_send(());
     });
     let step2_guard = tidb_failpoint::enable_for_test(&step2, "pause");
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         scope.spawn(move || {
             tk1.must_query(query).check(["1"]);
         });
@@ -195,7 +195,7 @@ fn test_tikv_client_read_timeout() {
             if current_ts >= expected_ts {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
         }
     };
     let explain_row = |tk: &mut TestKit, sql: &str, len: usize| {

@@ -903,7 +903,7 @@ impl Parser<'_> {
             let parser = &*self;
             let mem_consume = &mem_consume;
             #[allow(clippy::type_complexity)]
-            let parsed: Vec<(Result<(Vec<Vec<Datum>>, Vec<SlowQueryKey>), String>, Vec<String>, Duration)> = std::thread::scope(|scope| {
+            let parsed: Vec<(Result<(Vec<Vec<Datum>>, Vec<SlowQueryKey>), String>, Vec<String>, Duration)> = tidb_goruntime::thread::scope(|scope| {
                 let workers: Vec<_> = batches
                     .iter()
                     .map(|log| {
@@ -1431,7 +1431,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while global_unredacted_queries(vec![key.clone()]) != Some(vec![sql_text.to_owned()]) {
             assert!(std::time::Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(Duration::from_millis(5));
         }
 
         let columns = vec![(

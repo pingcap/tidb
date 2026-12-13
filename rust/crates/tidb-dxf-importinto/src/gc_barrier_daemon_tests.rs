@@ -150,7 +150,7 @@ fn expect_stalled_task(task_mgr: &MockTaskManager, id: i64, stall: Duration) {
     task_mgr.expect(
         format!("GetTaskByID:{id}"),
         Box::new(move || {
-            std::thread::sleep(stall);
+            tidb_goruntime::proc::sleep(stall);
             Err(StorageError::Other("context deadline exceeded".to_owned()))
         }) as TaskAnswer,
     );
@@ -383,7 +383,7 @@ fn run_until(mut d: GcBarrierDaemon, done: impl Fn() -> bool) {
     let handle = std::thread::spawn(move || d.run(&ctx));
     let deadline = Instant::now() + Duration::from_secs(2);
     while !done() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     assert!(done(), "the daemon did not renew in time");
     cancel.cancel();

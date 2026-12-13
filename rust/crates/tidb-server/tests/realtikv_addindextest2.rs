@@ -86,7 +86,7 @@ fn test_alter_job_on_dxf() {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
                 while !modified.load(Ordering::SeqCst) {
                     assert!(std::time::Instant::now() < deadline, "the task executor saw the modification");
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
                 }
                 *batch_size_after_alter.lock().unwrap() =
                     Some(reorg_meta.read().get_batch_size(tidb_ddl::index::reorg_defaults()));
@@ -132,7 +132,7 @@ fn test_alter_thread_right_after_job_finish() {
         let pipe_closed = Arc::clone(&pipe_closed);
         tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterPipeLineClose", move |_| {
             pipe_closed.store(true, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_secs(5));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_secs(5));
         })
     };
     let on_update_job_param = AtomicUsize::new(0);
@@ -141,7 +141,7 @@ fn test_alter_thread_right_after_job_finish() {
         tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/onUpdateJobParam", move |_| {
             if on_update_job_param.fetch_add(1, Ordering::SeqCst) == 0 {
                 while !pipe_closed.load(Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
                 }
             }
         })
@@ -685,7 +685,7 @@ fn test_alter_job_on_dxf_with_global_sort() {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 while !modified_read_index.load(Ordering::SeqCst) {
                     assert!(std::time::Instant::now() < deadline, "the task executor saw the modification");
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
                 }
                 *batch_size_after_alter.lock().unwrap() =
                     Some(reorg_meta.read().get_batch_size(tidb_ddl::index::reorg_defaults()));
@@ -708,7 +708,7 @@ fn test_alter_job_on_dxf_with_global_sort() {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 while !modified_merge.load(Ordering::SeqCst) {
                     assert!(std::time::Instant::now() < deadline, "the task executor saw the merge modification");
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
                 }
                 *merge_pool_size.lock().unwrap() = Some(op.get_worker_pool_size());
             });

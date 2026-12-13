@@ -835,7 +835,7 @@ impl PdSplitClient {
                 let queue = Mutex::new(split_key_map);
                 let (ectx, ecancel) = Context::with_cancel(ctx);
                 let first: Mutex<Option<Error>> = Mutex::new(None);
-                std::thread::scope(|scope| {
+                tidb_goruntime::thread::scope(|scope| {
                     for _ in 0..self.split_concurrency.max(1) {
                         scope.spawn(|| loop {
                             let Some((region, keys)) = queue.lock().unwrap().pop() else {

@@ -515,7 +515,7 @@ fn extract_handle_dumps_the_summarized_plans_like_go() {
     // window recorded is in the history view, not in this package.
     rows(&mut session, "SET GLOBAL tidb_stmt_summary_refresh_interval = 1");
     rows(&mut session, "SELECT id FROM extracted WHERE id = 42");
-    std::thread::sleep(std::time::Duration::from_millis(2200));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_millis(2200));
     rows(&mut session, "SELECT 1");
     let expired = displayed(rows(
         &mut session,
@@ -600,7 +600,7 @@ fn plan_replayer_capture_dumps_a_matching_statement_and_gc_expires_files() {
             break row;
         }
         assert!(std::time::Instant::now() < deadline, "no capture status record");
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     };
     assert_ne!(row[0], "");
     assert_eq!(row[1], sql);
@@ -638,14 +638,14 @@ fn plan_replayer_capture_dumps_a_matching_statement_and_gc_expires_files() {
             break row[0].clone();
         }
         assert!(std::time::Instant::now() < deadline, "no continuous capture status record");
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     };
     assert!(token.starts_with("capture_normal_replayer_"), "{token}");
     // The GC lease passes: expired files go, fresh ones stay.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while base.join(&old_dump).exists() || base.join(&old_extract).exists() {
         assert!(std::time::Instant::now() < deadline, "the dump-file GC never ran");
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
     }
     assert!(base.join(&fresh_dump).exists());
     assert!(base.join("replayer").join(&token).exists());

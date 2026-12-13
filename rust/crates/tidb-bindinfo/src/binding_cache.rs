@@ -642,7 +642,7 @@ mod tests {
         for _ in 0..1024 {
             assert!(cache.get_binding("hot").is_some());
         }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(20));
         cache.set_binding("cold", one).unwrap();
         assert!(
             cache.get_binding("hot").is_some(),

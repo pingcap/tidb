@@ -965,7 +965,7 @@ mod tests {
             done_tx.send(()).unwrap();
         });
 
-        std::thread::sleep(Duration::from_millis(50));
+        tidb_goruntime::proc::sleep(Duration::from_millis(50));
         assert!(done_rx.try_recv().is_err());
         buffer.reset();
         let _ = buffer.alloc_bytes(1024 * 1024);
@@ -1104,7 +1104,7 @@ mod tests {
         let current = Arc::new(AtomicIsize::new(0));
         let limiter = Arc::new(Limiter::new(limit));
 
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..100 {
                 let current = Arc::clone(&current);
                 let limiter = Arc::clone(&limiter);
@@ -1128,7 +1128,7 @@ mod tests {
 
         let (started_tx, started_rx) = mpsc::bounded(3);
         let (finished_tx, finished_rx) = mpsc::bounded(3);
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             for _ in 0..3 {
                 let limiter = Arc::clone(&limiter);
                 let started_tx = started_tx.clone();

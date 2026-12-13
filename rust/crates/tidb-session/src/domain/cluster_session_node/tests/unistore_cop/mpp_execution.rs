@@ -1284,7 +1284,7 @@ fn test_tiflash_support_stale_read() {
     rows(&mut session, "create table t(a bigint(20))");
     rows(&mut session, "alter table t set tiflash replica 1");
     replica_available(&stack, &mut session, "t");
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    tidb_goruntime::proc::sleep(std::time::Duration::from_secs(2));
     for _ in 0..6 {
         rows(&mut session, "insert into t values (9223372036854775807)");
     }
@@ -1846,7 +1846,7 @@ fn test_cancel_mpp_tasks() {
     tidb_failpoint::enable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppRecvHang", "return(true)").unwrap();
     let killer = session.routed_statement_memory().sql_killer().clone();
     let kill = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_secs(1));
+        tidb_goruntime::proc::sleep(Duration::from_secs(1));
         killer.send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
     });
     let (code, _) = query_error(&mut session, "select count(*) from t as t1 , t where t1.a = t.a");
@@ -2267,7 +2267,7 @@ fn test_tiflash_partition_table_scan() {
     let busy_for_100ms = || {
         tidb_failpoint::enable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcServerBusy", "return(true)").unwrap();
         std::thread::spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(100));
             tidb_failpoint::disable("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcServerBusy");
         })
     };

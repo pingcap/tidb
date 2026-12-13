@@ -486,7 +486,7 @@ impl<C: Columns> HashJoinInnerWorker<C> {
     fn handle_task(&mut self, mut task: IndexHashJoinTask, join_chk: Chunk) -> Result<Chunk, ExecError> {
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/join/testIssue54055_2", |value| {
             if value.bool() {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(10));
                 panic!("testIssue54055_2");
             }
         });

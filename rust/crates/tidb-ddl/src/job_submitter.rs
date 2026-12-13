@@ -763,7 +763,7 @@ mod tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while done_map.load(1).is_some() {
             assert!(std::time::Instant::now() < deadline, "the late acknowledgement removes the done signal");
-            std::thread::sleep(Duration::from_millis(1));
+            tidb_goruntime::proc::sleep(Duration::from_millis(1));
         }
     }
 

@@ -613,7 +613,7 @@ impl PdController {
             PAUSE_TIMEOUT,
         )
         .map_err(errors::errorf);
-        std::thread::sleep(Duration::from_millis(20));
+        tidb_goruntime::proc::sleep(Duration::from_millis(20));
         match res {
             Ok((done, rule_id)) => (
                 rule_id,
@@ -804,7 +804,7 @@ pub fn pause_schedulers_by_key_range(
     // Wait for the rule to take effect because the PD operator is processed
     // asynchronously (pingcap/tidb#49477): two times the default
     // `patrol-region-interval`.
-    std::thread::sleep(Duration::from_millis(20));
+    tidb_goruntime::proc::sleep(Duration::from_millis(20));
     let (done, _) = paused?;
     Ok(PausedSchedulers { cancel: Some(cancel), done })
 }

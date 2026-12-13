@@ -270,7 +270,7 @@ impl ChunkReader for StorageRange {
 fn open_columns(file: &StorageFile, metadata: &RowGroupMetaData) -> Result<Vec<StorageRange>, String> {
     let mut columns = Vec::with_capacity(metadata.num_columns());
     for batch in metadata.columns().chunks(COLUMN_OPEN_LIMIT) {
-        let opened = std::thread::scope(|scope| {
+        let opened = tidb_goruntime::thread::scope(|scope| {
             let handles: Vec<_> = batch
                 .iter()
                 .map(|column| {

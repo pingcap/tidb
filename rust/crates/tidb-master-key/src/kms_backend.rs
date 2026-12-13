@@ -132,7 +132,7 @@ fn retry_all_errors<T>(mut operation: impl FnMut() -> Result<T, String>) -> Resu
             Err(error) => all_errors.push(error),
         }
         if attempt + 1 < REMAINING_ATTEMPTS {
-            std::thread::sleep(delay);
+            tidb_goruntime::proc::sleep(delay);
             delay = (delay * 2).min(MAX_DELAY_TIME);
         }
     }

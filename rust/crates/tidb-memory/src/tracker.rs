@@ -1460,7 +1460,7 @@ mod tests {
     fn await_alloc_records_the_attempt_in_progress_and_its_duration() {
         let await_alloc = super::AwaitAlloc::default();
         let observed = await_alloc.timed(4096, || {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(5));
             (
                 await_alloc.start_utime.load(std::sync::atomic::Ordering::SeqCst),
                 await_alloc.size.load(std::sync::atomic::Ordering::SeqCst),

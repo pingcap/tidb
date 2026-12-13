@@ -616,7 +616,7 @@ mod reloader_tests {
         // is short, but a loaded CI box can still be slower than one tick.
         let deadline = std::time::Instant::now() + StdDuration::from_secs(2);
         while calls.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(StdDuration::from_millis(2));
+            tidb_goruntime::proc::sleep(StdDuration::from_millis(2));
         }
         reloader.shutdown().expect("shutdown joins cleanly");
         assert!(calls.load(Ordering::SeqCst) >= 1);
@@ -643,7 +643,7 @@ mod reloader_tests {
             }),
         )
         .expect("a nonzero interval spawns");
-        std::thread::sleep(StdDuration::from_millis(100));
+        tidb_goruntime::proc::sleep(StdDuration::from_millis(100));
         reloader.shutdown().expect("shutdown joins cleanly");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(reloader.stats().passes, 0);
@@ -666,7 +666,7 @@ mod reloader_tests {
         .expect("a nonzero interval spawns");
         let deadline = std::time::Instant::now() + StdDuration::from_secs(2);
         while reloader.stats().failures == 0 && std::time::Instant::now() < deadline {
-            std::thread::sleep(StdDuration::from_millis(2));
+            tidb_goruntime::proc::sleep(StdDuration::from_millis(2));
         }
         reloader.shutdown().expect("shutdown joins cleanly");
         assert_eq!(live.get("autocommit").as_deref(), Ok("OFF"));

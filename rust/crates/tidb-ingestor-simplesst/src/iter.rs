@@ -69,7 +69,7 @@ where
     let opened: Vec<Result<R>> = if openers.len() == 1 {
         openers.into_iter().map(|f| f()).collect()
     } else {
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             let handles: Vec<_> = openers.into_iter().map(|f| scope.spawn(f)).collect();
             handles
                 .into_iter()

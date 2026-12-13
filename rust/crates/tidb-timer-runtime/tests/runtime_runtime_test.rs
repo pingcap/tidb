@@ -1013,7 +1013,7 @@ fn test_watch_timer_retry() {
         < 2
     {
         assert!(std::time::Instant::now() < deadline, "wait done timeout");
-        std::thread::sleep(Duration::from_millis(1));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1));
     }
     runtime.stop();
     drop(normal_tx);
@@ -1155,7 +1155,7 @@ fn test_timer_runtime_loop_panic_recover() {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while mock_core.on_list.call_count() < 3 {
         assert!(std::time::Instant::now() < deadline, "wait done timeout");
-        std::thread::sleep(Duration::from_millis(1));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1));
     }
     mock_core.assert_expectations();
 
@@ -1169,7 +1169,7 @@ fn test_timer_runtime_loop_panic_recover() {
     mock_core.on_list.always(Outcome::Panic("store panic"));
     runtime.set_retry_loop_wait(1_000_000);
     runtime.start();
-    std::thread::sleep(Duration::from_millis(10));
+    tidb_goruntime::proc::sleep(Duration::from_millis(10));
 
     // can also stop
     runtime.stop();
@@ -1185,9 +1185,9 @@ fn test_timer_runtime_loop_panic_recover() {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while mock_core.on_list.call_count() < 1 {
         assert!(std::time::Instant::now() < deadline, "wait done timeout");
-        std::thread::sleep(Duration::from_millis(1));
+        tidb_goruntime::proc::sleep(Duration::from_millis(1));
     }
-    std::thread::sleep(Duration::from_millis(1));
+    tidb_goruntime::proc::sleep(Duration::from_millis(1));
 
     let stopped = Arc::new(Event::default());
     let stopping = Arc::clone(&stopped);

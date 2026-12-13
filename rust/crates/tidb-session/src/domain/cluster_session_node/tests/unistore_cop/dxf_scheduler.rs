@@ -53,7 +53,7 @@ fn eventually(timeout: Duration, tick: Duration, mut condition: impl FnMut() -> 
     let deadline = std::time::Instant::now() + timeout;
     while !condition() {
         assert!(std::time::Instant::now() < deadline, "the condition was not met in {timeout:?}");
-        std::thread::sleep(tick);
+        tidb_goruntime::proc::sleep(tick);
     }
 }
 

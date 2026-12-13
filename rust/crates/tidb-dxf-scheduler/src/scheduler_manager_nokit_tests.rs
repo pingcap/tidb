@@ -217,7 +217,7 @@ fn test_scheduler_clean_task() {
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while !loop_done.is_finished() {
         assert!(std::time::Instant::now() < deadline, "cleanup task loop did not stop");
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
     loop_done.join().unwrap();
     task_mgr.assert_satisfied();
@@ -628,7 +628,7 @@ fn test_fast_respond_no_need_resource_task_when_schedulers_reach_limit() {
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while !cancel_called.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(std::time::Instant::now() < deadline, "{state}: the no-resource task was not scheduled");
-            std::thread::sleep(Duration::from_millis(100));
+            tidb_goruntime::proc::sleep(Duration::from_millis(100));
         }
         drop(ch_tx);
         wait_schedulers(&mgr);

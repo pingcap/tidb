@@ -578,7 +578,7 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
             self.shared.cluster_id,
         );
         if let Some(millis) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/sleepCoprRequest") {
-            std::thread::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64));
+            tidb_goruntime::proc::sleep(std::time::Duration::from_millis(millis.int().max(0) as u64));
         }
         // Go `handleTaskOnce`: `RunawayChecker.BeforeCopRequest(req)`.
         if let Some(checker) = &self.shared.metadata.runaway_checker {

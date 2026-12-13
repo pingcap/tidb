@@ -168,7 +168,7 @@ fn read_range_from_props(
     let next = AtomicUsize::new(0);
     let first_err: Mutex<Option<crate::Error>> = Mutex::new(None);
     let workers = GET_READ_RANGE_FROM_PROPS_CONCURRENCY.min(paths.len());
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);

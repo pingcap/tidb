@@ -1729,7 +1729,7 @@ mod recover_gc_barrier_tests {
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         while !condition() {
             assert!(std::time::Instant::now() < deadline, "condition never held");
-            std::thread::sleep(Duration::from_millis(10));
+            tidb_goruntime::proc::sleep(Duration::from_millis(10));
         }
     }
 

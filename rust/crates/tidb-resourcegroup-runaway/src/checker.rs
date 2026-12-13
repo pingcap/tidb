@@ -348,7 +348,7 @@ impl Checker {
         let mut injected = None;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/resourcegroup/runaway/checkThresholds", |value| {
             if let Some(millis) = value.as_int() {
-                std::thread::sleep(std::time::Duration::from_millis(millis.max(0) as u64));
+                tidb_goruntime::proc::sleep(std::time::Duration::from_millis(millis.max(0) as u64));
                 if millis > 50 {
                     injected = Some(TerrorError::compatible(tidb_terror::TerrorCode::new(1105), DEADLINE));
                 }

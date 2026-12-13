@@ -536,7 +536,7 @@ use tidb_charset::Collation;
         let time = timestamp(2021, 5, 14, 15, 28, 30, 123_456);
         history.push(record(time));
         let held = history.get_all();
-        std::thread::scope(|scope| {
+        tidb_goruntime::thread::scope(|scope| {
             scope.spawn(|| {
                 for capacity in [8, 1, 0, 0, 64, 8].into_iter().cycle().take(120) {
                     history.resize(capacity);

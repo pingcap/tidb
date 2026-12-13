@@ -200,7 +200,7 @@ pub(crate) fn mvs_until(t: &GoTime) -> i64 {
 pub fn mvs_sleep(d: i64) {
     match current_mock_time_module() {
         Some(m) => m.sleep(d),
-        None => std::thread::sleep(std_duration(d)),
+        None => tidb_goruntime::proc::sleep(std_duration(d)),
     }
 }
 

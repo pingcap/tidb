@@ -71,7 +71,7 @@ fn settled_cost(cache: &Lfu, expected: i64) {
             "cost {} != {expected}",
             cache.cost()
         );
-        std::thread::sleep(Duration::from_millis(10));
+        tidb_goruntime::proc::sleep(Duration::from_millis(10));
     }
 }
 
@@ -128,7 +128,7 @@ fn oversized_and_enumerable_tables() {
 #[test]
 fn concurrent_distinct_tables() {
     let cache = Lfu::new_for_test(100_000_000_000).unwrap();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for worker in 0..32 {
             let cache = &cache;
             scope.spawn(move || {
@@ -154,7 +154,7 @@ fn concurrent_distinct_tables() {
 #[test]
 fn concurrent_replacements() {
     let cache = Lfu::new_for_test(100_000_000_000).unwrap();
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..5 {
             scope.spawn(|| {
                 for id in 0..1000 {
@@ -206,7 +206,7 @@ fn concurrent_small_capacity() {
     for id in 0..50 {
         cache.put(id, table(1, 1, true, true, true));
     }
-    std::thread::scope(|scope| {
+    tidb_goruntime::thread::scope(|scope| {
         for _ in 0..5 {
             scope.spawn(|| {
                 for _ in 0..1000 {

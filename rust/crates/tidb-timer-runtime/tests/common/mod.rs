@@ -88,7 +88,7 @@ impl Event {
     /// Go `checkNotDone(ch, after)`.
     pub fn check_not_done(&self, after: Duration) {
         if !after.is_zero() {
-            std::thread::sleep(after);
+            tidb_goruntime::proc::sleep(after);
         }
         assert!(
             !*self.state.lock().unwrap(),

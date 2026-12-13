@@ -197,7 +197,7 @@ fn eventually(timeout: Duration, mut f: impl FnMut() -> bool) {
         if f() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
     }
     panic!("condition not met within {timeout:?}");
 }
@@ -680,7 +680,7 @@ fn test_owner_dropped() {
         a.on_stop();
         stop_tx.send(()).unwrap();
     });
-    std::thread::sleep(Duration::from_millis(50));
+    tidb_goruntime::proc::sleep(Duration::from_millis(50));
     assert!(stop_rx.try_recv().is_err(), "OnStop returned before subscribeTick was released");
     drop(release_tx);
     drop(guard);
@@ -1093,7 +1093,7 @@ fn test_encounter_error() {
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while sub.pending_errors().is_ok() {
         assert!(std::time::Instant::now() < deadline, "the stream's error was never pending");
-        std::thread::sleep(Duration::from_millis(100));
+        tidb_goruntime::proc::sleep(Duration::from_millis(100));
     }
     sub.handle_errors();
     sub.pending_errors().unwrap();

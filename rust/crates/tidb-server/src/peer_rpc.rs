@@ -2158,7 +2158,7 @@ mod tests {
             );
             // The incoming identity loads default roles from the shared registry.
             // A store session blocks on its own runtime, so it runs off this one.
-            std::thread::scope(|scope| {
+            tidb_goruntime::thread::scope(|scope| {
                 scope.spawn(|| {
                     for sql in [
                         "CREATE ROLE observer",

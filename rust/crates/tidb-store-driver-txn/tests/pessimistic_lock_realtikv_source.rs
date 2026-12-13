@@ -134,7 +134,7 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
 
     // The client's own TTL manager must keep the primary alive past its
     // initial twenty-second lease; no TiDB-side heartbeat task participates.
-    std::thread::sleep(Duration::from_secs(21));
+    tidb_goruntime::proc::sleep(Duration::from_secs(21));
     let still_blocked = lock_keys(&mut waiter, &[CONTENDED_KEY.to_vec()], LockWaitTime::NoWait, &call())
         .expect_err("the holder's lock outlives its first lease");
     assert!(tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.equal(Some(&*still_blocked)));

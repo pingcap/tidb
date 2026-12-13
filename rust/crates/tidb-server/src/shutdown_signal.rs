@@ -124,7 +124,7 @@ mod tests {
         // process; with the handler set it only dumps the stacks.
         setup_usr1_handler().expect("SetupUSR1Handler");
         signal_hook::low_level::raise(SIGUSR1).expect("raise SIGUSR1");
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(200));
         let message = usr1_dump_message(
             chrono::Local::now(),
             "thread main:",

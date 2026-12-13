@@ -203,7 +203,7 @@ fn an_expired_pessimistic_lock_is_resolved_and_the_writer_commits() {
 
     // The owner is now gone: nothing refreshes this lock, so TiKV will report
     // it expired to the first CheckTxnStatus that asks after the TTL.
-    std::thread::sleep(Duration::from_millis(EXPIRING_LOCK_TTL_MS * 3));
+    tidb_goruntime::proc::sleep(Duration::from_millis(EXPIRING_LOCK_TTL_MS * 3));
 
     let writer = cluster
         .opener
@@ -393,7 +393,7 @@ fn an_orphaned_secondary_prewrite_lock_is_recoverable_by_a_later_reader() {
     );
 
     // Nothing will ever refresh or resolve this lock: its coordinator is gone.
-    std::thread::sleep(Duration::from_millis(EXPIRING_LOCK_TTL_MS * 3));
+    tidb_goruntime::proc::sleep(Duration::from_millis(EXPIRING_LOCK_TTL_MS * 3));
 
     // Pre-fix this read failed with a terminal KeyError carrying TxnNotFound,
     // and would have failed identically for every reader from then on.

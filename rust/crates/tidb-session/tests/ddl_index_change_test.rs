@@ -64,7 +64,7 @@ fn test_add_index_row_count_update() {
                 break;
             }
             assert!(Instant::now() < deadline, "the row count is never updated: {row:?}");
-            std::thread::sleep(Duration::from_millis(60));
+            tidb_goruntime::proc::sleep(Duration::from_millis(60));
         }
     });
     tk.must_exec("alter table t add index idx(c2);");

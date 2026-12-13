@@ -96,7 +96,7 @@ impl Collector {
     fn cpu_profile_graph(&self) -> Result<Vec<Vec<Datum>>, String> {
         let mut pc = tidb_cpuprofile::Collector::new();
         pc.start_cpu_profile()?;
-        std::thread::sleep(cpu_profile_interval());
+        tidb_goruntime::proc::sleep(cpu_profile_interval());
         let buffer = pc.stop_cpu_profile()?;
         self.profile_reader_to_datums(&buffer)
     }
