@@ -27,10 +27,15 @@
 //! it on its worker (a common-handle prefix lookup) or holds the shared
 //! source for its read.
 
+#[cfg(test)]
+mod worker_progress;
+
 use super::*;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+// Waiting for the outer task or its lookup must let a lock holder on the
+// same SQL worker resume and commit. Both channels have positive capacity.
+use tidb_goruntime::chan::{bounded as sync_channel, Receiver, Sender as SyncSender};
 use tidb_goruntime::goroutine::GoHandle;
 
 use tidb_chunk::iterator::{Iterator4RowPtr, LendingIterator};
