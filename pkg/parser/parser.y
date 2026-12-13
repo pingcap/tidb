@@ -5822,24 +5822,30 @@ LikeTableWithOrWithoutParen:
  *          as select Col1,Col2 from table WITH LOCAL CHECK OPTION
  *******************************************************************/
 CreateViewStmt:
-	"CREATE" OrReplace ViewAlgorithm ViewDefiner ViewSQLSecurity "VIEW" ViewName ViewFieldList "AS" CreateViewSelectOpt ViewCheckOption
+	"CREATE" OrReplace ViewAlgorithm ViewDefiner ViewSQLSecurity "VIEW" IfNotExists ViewName ViewFieldList "AS" CreateViewSelectOpt ViewCheckOption
 	{
+		// MySQL rejects `CREATE OR REPLACE VIEW IF NOT EXISTS` as a syntax error (1064).
+		if $2.(bool) && $7.(bool) {
+			yylex.AppendError(yylex.Errorf("OR REPLACE and IF NOT EXISTS cannot be used together"))
+			return 1
+		}
 		startOffset := parser.startOffset(&yyS[yypt-1])
 		endOffset := parser.yylval.offset
-		selStmt := $10.(ast.StmtNode)
+		selStmt := $11.(ast.StmtNode)
 		x := &ast.CreateViewStmt{
-			OrReplace: $2.(bool),
-			ViewName:  $7.(*ast.TableName),
-			Select:    selStmt,
-			Algorithm: $3.(ast.ViewAlgorithm),
-			Definer:   $4.(*auth.UserIdentity),
-			Security:  $5.(ast.ViewSecurity),
+			OrReplace:   $2.(bool),
+			IfNotExists: $7.(bool),
+			ViewName:    $8.(*ast.TableName),
+			Select:      selStmt,
+			Algorithm:   $3.(ast.ViewAlgorithm),
+			Definer:     $4.(*auth.UserIdentity),
+			Security:    $5.(ast.ViewSecurity),
 		}
-		if $8 != nil {
-			x.Cols = $8.([]ast.CIStr)
+		if $9 != nil {
+			x.Cols = $9.([]ast.CIStr)
 		}
-		if $11 != nil {
-			x.CheckOption = $11.(ast.ViewCheckOption)
+		if $12 != nil {
+			x.CheckOption = $12.(ast.ViewCheckOption)
 			endOffset = parser.startOffset(&yyS[yypt])
 		} else {
 			x.CheckOption = ast.CheckOptionCascaded

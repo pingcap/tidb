@@ -272,6 +272,18 @@ create or replace view v1 (c,d) as select a,b from t1 ;
 create table if not exists t1 (a int ,b int);
 -- error 1347
 create or replace view t1 as select * from t1;
+drop view if exists v_ine;
+create view if not exists v_ine as select 1 as a;
+create view if not exists v_ine as select 2 as a;
+show warnings;
+select * from v_ine;
+create view if not exists t1 as select 1;
+show warnings;
+-- error 1146
+create view if not exists v_ine as select * from no_such_table;
+-- error 1064
+create or replace view if not exists v_ine as select 3;
+drop view v_ine;
 prepare stmt from "create view v10 (x) as select 1";
 execute stmt;
 drop table if exists t1, t2;
