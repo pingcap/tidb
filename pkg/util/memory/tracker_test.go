@@ -1344,3 +1344,56 @@ func TestGlobalMemArbitrator(t *testing.T) {
 		}
 	}
 }
+
+func TestOOMActionResetWithConcurrentAndReusableChildren(t *testing.T) {
+	// Concurrent ResetWith and Action must be race-free.
+	tr := NewTracker(1, 10)
+	logAct := &LogOnExceed{}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			logAct.ResetWith(uint64(i), func(uint64) {})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			logAct.Action(tr)
+		}
+	}()
+	wg.Wait()
+
+	killer := &sqlkiller.SQLKiller{}
+	panicAct := &PanicOnExceed{Killer: killer}
+	panicAct.ResetWith(42, killer, func(uint64) {})
+	require.EqualValues(t, 42, panicAct.ConnID)
+	require.Same(t, killer, panicAct.Killer)
+
+	// TakeReusableChildren must clear stale child pointers and cap freeSlice capacity at 8.
+	parent := NewTracker(1, -1)
+	for range 20 {
+		child := NewTracker(100, -1)
+		child.AttachTo(parent)
+	}
+	rc := parent.TakeReusableChildren()
+	require.NotNil(t, rc.children)
+	require.Empty(t, rc.children)
+	require.LessOrEqual(t, cap(rc.freeSlice), maxReusableFreeSliceCap)
+
+	// Oversized children maps (> maxReusableChildrenEntries distinct labels) must be dropped,
+	// even if all children were detached prior to TakeReusableChildren().
+	wide := NewTracker(1, -1)
+	children := make([]*Tracker, 0, maxReusableChildrenEntries+5)
+	for i := range maxReusableChildrenEntries + 5 {
+		child := NewTracker(1000+i, -1)
+		child.AttachTo(wide)
+		children = append(children, child)
+	}
+	for _, child := range children {
+		child.Detach()
+	}
+	wideRC := wide.TakeReusableChildren()
+	require.Nil(t, wideRC.children)
+}

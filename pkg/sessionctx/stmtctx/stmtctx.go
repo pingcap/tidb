@@ -650,24 +650,41 @@ func NewStmtCtxWithTimeZone(tz *time.Location) *StatementContext {
 // Reset resets a statement context
 func (sc *StatementContext) Reset() bool {
 	// make sure no other goroutines still get locks.
+	muLocked := false
 	if sc.mu != nil {
 		if !sc.mu.TryLock() {
 			return false
 		}
-		defer sc.mu.Unlock()
+		muLocked = true
 	}
+	cacheLocked := false
 	if sc.stmtCache != nil {
 		if !sc.stmtCache.mu.TryLock() {
+			if muLocked {
+				sc.mu.Unlock()
+			}
 			return false
 		}
-		defer sc.stmtCache.mu.Unlock()
+		cacheLocked = true
 	}
+	staleLocked := false
 	if sc.StaleTSOProvider != nil {
 		if !sc.StaleTSOProvider.TryLock() {
+			if cacheLocked {
+				sc.stmtCache.mu.Unlock()
+			}
+			if muLocked {
+				sc.mu.Unlock()
+			}
 			return false
 		}
-		defer sc.StaleTSOProvider.Unlock()
+		staleLocked = true
 	}
+	memRC := sc.cache.MemTracker.TakeReusableChildren()
+	diskRC := sc.cache.DiskTracker.TakeReusableChildren()
+	mu := sc.mu
+	stmtCache := sc.stmtCache
+	staleTSO := sc.StaleTSOProvider
 	*sc = StatementContext{
 		ctxID:               contextutil.GenContextID(),
 		CTEStorageMap:       sc.CTEStorageMap,
@@ -678,14 +695,27 @@ func (sc *StatementContext) Reset() bool {
 		WarnHandler:         sc.WarnHandler,
 		ExtraWarnHandler:    sc.ExtraWarnHandler,
 		IndexUsageCollector: sc.IndexUsageCollector,
-		mu:                  sc.mu,
-		stmtCache:           sc.stmtCache,
-		StaleTSOProvider:    sc.StaleTSOProvider,
+		mu:                  mu,
+		stmtCache:           stmtCache,
+		StaleTSOProvider:    staleTSO,
 	}
+	sc.cache.MemTracker.RestoreReusableChildren(memRC)
+	sc.cache.DiskTracker.RestoreReusableChildren(diskRC)
 	sc.mu = sc.mu.reset()
 	sc.affectedRows.Store(0)
 	sc.stmtCache = sc.stmtCache.reset()
 	sc.StaleTSOProvider = sc.StaleTSOProvider.reset()
+	// Release locks before calling dynamic WarnHandler.Reset() hooks so a
+	// panicking custom handler cannot leave cached locks held permanently.
+	if staleLocked {
+		staleTSO.Unlock()
+	}
+	if cacheLocked {
+		stmtCache.mu.Unlock()
+	}
+	if muLocked {
+		mu.Unlock()
+	}
 	sc.typeCtx = types.NewContext(types.DefaultStmtFlags, time.UTC, sc.EvalWarnAppender())
 	sc.errCtx = newErrCtx(sc.typeCtx, DefaultStmtErrLevels, sc.EvalWarnAppender())
 	sc.PlanCacheTracker = contextutil.NewPlanCacheTracker(sc)
