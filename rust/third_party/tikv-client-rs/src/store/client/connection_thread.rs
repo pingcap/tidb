@@ -17,10 +17,14 @@ use crate::proto::kvrpcpb;
 use crate::store::Request;
 use crate::{Error, Result};
 
+mod route;
+use route::LocalRoute;
+
 #[derive(Default)]
 struct Connection {
     // Drop the last private pool before shutting down its reactor.
     pool: RefCell<Option<(Arc<ConnectionInfo>, Arc<KvRpcClient>)>>,
+    dial: Arc<tokio::sync::Mutex<()>>,
     runtime: OnceCell<Option<Rc<Runtime>>>,
 }
 
@@ -141,29 +145,29 @@ pub(super) fn dispatch_connection_read<'a>(
     let connector = shared.read_connector.as_deref()?;
     let identity = shared.connection.load_full()?;
     let timeout = timeout.unwrap_or(shared.timeout);
-    let cached = with_connection(|state| {
-        let pool = state.pool.borrow();
-        let (owner, client) = pool.as_ref()?;
-        (Arc::ptr_eq(&identity, owner) && !client.is_idle()).then(|| Arc::clone(client))
-    });
+    let route = with_connection(|state| state.local_route(&identity))?;
     // `transport()` already spawned the connection-local tonic/h2 driver and
     // batch worker onto `reactor`. Running `dispatch_uncollapsed()` outside
     // `on_runtime(&reactor, ...)` keeps its per-RPC `timeout_at` timer on the
     // shared runtime wheel instead of the idle-only local wheel, avoiding
     // spurious same-thread `unpark()` (`write(eventfd)` + immediate
     // `epoll_wait` wake) on every RPC.
-    if let Some(client) = cached {
-        return Some(Box::pin(async move {
-            client
-                .dispatch_uncollapsed(request, Some(timeout), forwarded_host)
-                .await
-        }));
-    }
+    let dial = match route {
+        LocalRoute::Reuse(client) => {
+            return Some(Box::pin(async move {
+                client
+                    .dispatch_uncollapsed(request, Some(timeout), forwarded_host)
+                    .await
+            }));
+        }
+        LocalRoute::Dial(permit) => permit,
+    };
     Some(Box::pin(async move {
         let (client, remaining) = on_runtime(&reactor, async {
             transport(shared, connector, &identity, timeout).await
         })
         .await?;
+        drop(dial);
         client
             .dispatch_uncollapsed(request, Some(remaining), forwarded_host)
             .await
@@ -176,14 +180,6 @@ async fn transport(
     identity: &Arc<ConnectionInfo>,
     timeout: Duration,
 ) -> Result<(Arc<KvRpcClient>, Duration)> {
-    let cached = with_connection(|state| {
-        let pool = state.pool.borrow();
-        let (owner, client) = pool.as_ref()?;
-        (Arc::ptr_eq(identity, owner) && !client.is_idle()).then(|| Arc::clone(client))
-    });
-    if let Some(client) = cached {
-        return Ok((client, timeout));
-    }
     let started = Instant::now();
     let mut client = tokio::time::timeout(
         timeout,
@@ -203,7 +199,8 @@ async fn transport(
     client.connection.store(Some(Arc::new(ConnectionInfo {
         address: identity.address.clone(),
         version: identity.version,
-        closed: Arc::clone(&identity.closed),
+        closed: AtomicBool::new(false),
+        parent: Some(Arc::clone(identity)),
         idle: AtomicBool::new(false),
     })));
     let mut local_batch_config = connector.batch_config.clone();
@@ -403,3 +400,6 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod store_switch;

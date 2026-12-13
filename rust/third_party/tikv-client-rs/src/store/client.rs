@@ -1549,7 +1549,10 @@ impl StoreMetrics {
 struct ConnectionInfo {
     address: String,
     version: u64,
-    closed: Arc<AtomicBool>,
+    closed: AtomicBool,
+    /// A private transport follows its store's invalidation. Its own idle
+    /// timeout must never close the store or another worker's transport.
+    parent: Option<Arc<ConnectionInfo>>,
     /// client-go `connPool.isIdle`: the batch loop found no request for its
     /// idle timeout and retired the pool; the next lookup recycles it.
     idle: AtomicBool,
@@ -2095,7 +2098,9 @@ impl KvRpcClient {
         forwarded_host: &str,
     ) -> Result<Box<dyn Any>> {
         if let Some(connection) = self.connection.load().as_deref() {
-            if connection.closed.load(Ordering::Acquire) {
+            if connection.closed.load(Ordering::Acquire)
+                || connection.parent.as_ref().is_some_and(|owner| owner.closed.load(Ordering::Acquire))
+            {
                 return Err(self.wrap_connection_error(crate::Error::GrpcAPI(
                     tonic::Status::unavailable("TiKV connection pool is closed"),
                 )));
@@ -2286,7 +2291,8 @@ impl KvClient for KvRpcClient {
         self.connection.store(Some(Arc::new(ConnectionInfo {
             address,
             version,
-            closed: Arc::new(AtomicBool::new(false)),
+            closed: AtomicBool::new(false),
+            parent: None,
             idle: AtomicBool::new(false),
         })));
         for index in 0..self.rpc_clients.len() {
