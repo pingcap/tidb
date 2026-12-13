@@ -2280,6 +2280,45 @@ fn statement_summary_records_plan_hint_and_binding_text_like_go() {
     );
 }
 
+/// Go `ExecStmt.GetBindingSQLAndDigest` for a binary EXECUTE: the summary
+/// asks once, when it starts the digest's record, and normalizes the
+/// statement PREPARE retained with the database filled in. Cached and missed
+/// executions answer the same text.
+#[test]
+fn statement_summary_records_a_binary_executes_binding_text() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1134)).unwrap();
+    session
+        .node_conn()
+        .execute_write("CREATE DATABASE IF NOT EXISTS ss_bind")
+        .unwrap();
+    session.node_conn().execute_write("USE ss_bind").unwrap();
+    session
+        .node_conn()
+        .execute_write("CREATE TABLE bt (a INT PRIMARY KEY, c INT)")
+        .unwrap();
+    session.node_conn().execute_write("INSERT INTO bt VALUES (1, 10), (2, 20)").unwrap();
+    let prepared = session
+        .node_conn()
+        .prepare_general("SELECT c FROM bt WHERE a = ?")
+        .unwrap();
+    for id in [1, 2, 1] {
+        session
+            .node_conn()
+            .execute_general(&prepared, &[tidb_param::PreparedValue::SignedLongLong(id)])
+            .unwrap();
+    }
+    let summary = displayed(rows(
+        &mut session,
+        "SELECT exec_count, binding_digest_text, binding_digest != '' FROM information_schema.statements_summary \
+         WHERE schema_name = 'ss_bind' AND digest_text LIKE 'select `c`%'",
+    ));
+    assert_eq!(
+        summary,
+        [["3", "select `c` from `ss_bind` . `bt` where `a` = ?", "1"]]
+    );
+}
+
 /// Go `selectResult.fetchResp` merges every coprocessor response's details
 /// into `StmtCtx.ExecDetails`, which the summary reads as `SUM_COP_TASK_NUM`
 /// and the key counts. Expected values: Go 1.27 on this branch (`TestZZ` probe

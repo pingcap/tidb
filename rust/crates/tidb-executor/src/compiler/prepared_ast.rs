@@ -187,6 +187,12 @@ impl PreparedAst {
         &self.statement
     }
 
+    /// The retained statement itself, shared by clones of the definition.
+    #[must_use]
+    pub fn shared_statement(&self) -> &Arc<Stmt> {
+        &self.statement
+    }
+
 
     /// The immutable DML plan compiled while the statement was prepared.
     #[must_use]

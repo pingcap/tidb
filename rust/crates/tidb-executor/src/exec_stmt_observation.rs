@@ -50,8 +50,7 @@ pub struct StatementObservation {
     /// after the query-block handler took the view hints out.
     pub original_table_hints: Vec<tidb_ast::Hint>,
     /// Go `ExecStmt.GetBindingSQLAndDigest`.
-    pub binding_sql: String,
-    pub binding_digest: String,
+    pub binding: StatementBinding,
     pub phases: Arc<Mutex<StatementPhases>>,
     pub kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// Go `StmtCtx.ExecDetails`: what the statement's coprocessor responses
@@ -137,6 +136,35 @@ impl std::fmt::Display for PlanCacheParams {
     }
 }
 
+/// Go `ExecStmt.GetBindingSQLAndDigest`: the statement's binding text and
+/// digest. Go computes them through `LazyInfo` only when the statement
+/// summary starts a record for the digest; a statement retained by PREPARE
+/// defers its normalization until then instead of paying it per EXECUTE.
+#[derive(Clone, Debug, Default)]
+pub enum StatementBinding {
+    /// Nothing observed (empty text and digest).
+    #[default]
+    None,
+    /// Normalized when the statement was observed.
+    Normalized { sql: String, digest: String },
+    /// A retained statement and the database current when it ran.
+    Deferred { stmt: Arc<tidb_ast::Stmt>, current_db: String },
+}
+
+impl StatementBinding {
+    /// The binding text and digest.
+    #[must_use]
+    pub fn sql_and_digest(&self) -> (String, String) {
+        match self {
+            Self::None => (String::new(), String::new()),
+            Self::Normalized { sql, digest } => (sql.clone(), digest.clone()),
+            Self::Deferred { stmt, current_db } => {
+                tidb_bindinfo::binding::normalize_stmt_for_binding(stmt, current_db)
+            }
+        }
+    }
+}
+
 struct LazyStatement {
     sql: String,
     /// The plan's encodings, rendered here once, when the summary first asks
@@ -147,8 +175,7 @@ struct LazyStatement {
     binary_plan_enabled: bool,
     plan_digest: String,
     plan_hint: String,
-    binding_sql: String,
-    binding_digest: String,
+    binding: StatementBinding,
 }
 impl LazyStatement {
     fn rendered(&self) -> &(String, String) {
@@ -173,7 +200,7 @@ impl StmtExecLazyInfo for LazyStatement {
         self.plan_digest.clone()
     }
     fn binding_sql_and_digest(&self) -> (String, String) {
-        (self.binding_sql.clone(), self.binding_digest.clone())
+        self.binding.sql_and_digest()
     }
 }
 
@@ -933,8 +960,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                     );
                     tidb_hint::restore_optimizer_hints(&hints)
                 },
-                binding_sql: observation.binding_sql.clone(),
-                binding_digest: observation.binding_digest.clone(),
+                binding: observation.binding.clone(),
                 sql: summary_sql,
                 plan_digest: if observation.routed {
                     String::new()

@@ -394,7 +394,18 @@ impl Session {
         stmt: &Stmt,
         parameters: Option<std::sync::Arc<[Datum]>>,
     ) {
-        self.observe_statement_node(stmt, true);
+        self.begin_prepared_statement_boundary_retained(stmt, parameters, None);
+    }
+
+    /// [`Self::begin_prepared_statement_boundary`] for `stmt` that is the
+    /// statement PREPARE retained (`retained`).
+    pub(crate) fn begin_prepared_statement_boundary_retained(
+        &mut self,
+        stmt: &Stmt,
+        parameters: Option<std::sync::Arc<[Datum]>>,
+        retained: Option<&std::sync::Arc<Stmt>>,
+    ) {
+        self.observe_statement_node_retained(stmt, true, retained);
         self.prepared_params = parameters;
         // Go's `ResetContextOfStmt` runs once per statement: a binary EXECUTE
         // opened this boundary before its plan-cache lookup.

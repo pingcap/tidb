@@ -3445,10 +3445,12 @@ impl Session {
     /// cache, and the execution that follows opens no second boundary. A
     /// boundary the sandbox refuses stays closed, and the statement's
     /// lifecycle reports the refusal.
-    pub fn reset_context_of_prepared_stmt(&mut self, sql: &str, stmt: &Stmt) {
+    /// `retained` is the statement PREPARE kept when `stmt` is it: its
+    /// observation defers the binding normalization to the summary.
+    pub fn reset_context_of_prepared_stmt(&mut self, sql: &str, stmt: &Stmt, retained: Option<&Arc<Stmt>>) {
         self.close_context_of_prepared_stmt();
         if self.begin_statement_execution(sql).is_ok() {
-            self.begin_prepared_statement_boundary(stmt, None);
+            self.begin_prepared_statement_boundary_retained(stmt, None, retained);
             self.context_of_stmt_reset = true;
             self.statement_boundary_open = true;
         }

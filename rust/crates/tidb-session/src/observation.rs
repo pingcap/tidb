@@ -416,8 +416,7 @@ impl Session {
             plan_replayer_continues_capture_valid: false,
             routed: false,
             original_table_hints: Vec::new(),
-            binding_sql: String::new(),
-            binding_digest: String::new(),
+            binding: Default::default(),
             kv_exec_counter: Default::default(),
             cop_stats: Arc::new(
                 tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(Arc::clone(
@@ -731,6 +730,18 @@ impl Session {
     }
 
     pub(crate) fn observe_statement_node(&mut self, stmt: &Stmt, prepared: bool) {
+        self.observe_statement_node_retained(stmt, prepared, None);
+    }
+
+    /// [`Self::observe_statement_node`]; `retained` is the statement PREPARE
+    /// kept when `stmt` is it, whose binding text the summary normalizes
+    /// when it asks (Go `LazyInfo`).
+    pub(crate) fn observe_statement_node_retained(
+        &mut self,
+        stmt: &Stmt,
+        prepared: bool,
+        retained: Option<&Arc<Stmt>>,
+    ) {
         self.set_request_source(stmt);
         if self.routed_statement_observation_depth != 0
             && self
@@ -784,8 +795,19 @@ impl Session {
                     observation.original_table_hints =
                         tidb_hint::extract_table_hints_from_stmt_node(&handled).0;
                 }
-                (observation.binding_sql, observation.binding_digest) =
-                    tidb_bindinfo::binding::normalize_stmt_for_binding(stmt, &self.vars.current_db);
+                observation.binding = match retained {
+                    Some(retained) if std::ptr::eq(retained.as_ref(), stmt) => {
+                        tidb_executor::exec_stmt_observation::StatementBinding::Deferred {
+                            stmt: Arc::clone(retained),
+                            current_db: self.vars.current_db.clone(),
+                        }
+                    }
+                    _ => {
+                        let (sql, digest) =
+                            tidb_bindinfo::binding::normalize_stmt_for_binding(stmt, &self.vars.current_db);
+                        tidb_executor::exec_stmt_observation::StatementBinding::Normalized { sql, digest }
+                    }
+                };
             }
             observation.prepared |= prepared;
             observation.plan_replayer_continues_capture_valid = observation.prepared

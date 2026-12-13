@@ -900,7 +900,7 @@ impl Session {
         prepared: &crate::PreparedAst,
     ) -> Result<crate::OpenedStatement, DriverError> {
         self.begin_statement_execution(prepared.sql())?;
-        self.observe_statement_node(prepared.statement(), true);
+        self.observe_statement_node_retained(prepared.statement(), true, Some(prepared.shared_statement()));
         let result = self.open_cached_prepared_select(execution, prepared)?;
         let result = match result {
             Some(result) => Ok(result),

@@ -2344,7 +2344,11 @@ impl<'s> ClusterServerSession<'s> {
                 self.lifecycle().on_provider_stmt_start(template)?;
             }
             self.session.set_binary_prepared_execution(true);
-            self.session.reset_context_of_prepared_stmt(&sql, template);
+            self.session.reset_context_of_prepared_stmt(
+                &sql,
+                template,
+                prepared_ast.as_ref().map(crate::PreparedAst::shared_statement),
+            );
             self.session.set_binary_prepared_execution(false);
             // Go `GetPlanFromPlanCache` step 3, before the lookups below.
             // The kept names are the retained statement's, not a binding's.
