@@ -339,15 +339,13 @@ pub fn yield_now() {
         std::thread::yield_now();
         return;
     }
-    let mut yielded = false;
-    block_on(std::future::poll_fn(|cx| {
-        if yielded {
-            return Poll::Ready(());
-        }
-        yielded = true;
-        cx.waker().wake_by_ref();
-        Poll::Pending
-    }));
+    // An immediate self-wake can keep the LocalSet runnable until Tokio's
+    // next periodic I/O poll. Defer once to let the reactor discover ready
+    // sockets and again to let newly woken transport tasks run.
+    block_on(async {
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+    });
 }
 
 /// Go's preemption of a goroutine that runs past its time slice (10 ms,
