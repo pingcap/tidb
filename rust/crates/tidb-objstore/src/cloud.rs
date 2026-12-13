@@ -8,6 +8,7 @@
 //! reported as its kind, annotated with the bucket and key the way Go
 //! annotates SDK errors.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::future::IntoFuture;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, LazyLock};
@@ -38,7 +39,7 @@ pub(crate) fn native_error(error: &opendal::Error) -> Error {
 /// Runs `future` on the storage runtime, stopping when `ctx` is done.
 pub(crate) fn run<T>(ctx: &Context, future: impl std::future::Future<Output = opendal::Result<T>>) -> Result<T> {
     check_ctx(ctx)?;
-    RUNTIME.block_on(async {
+    RUNTIME.go_block_on(async {
         tokio::pin!(future);
         loop {
             tokio::select! {
@@ -397,7 +398,7 @@ impl storeapi::Copier for CloudStorage {
             }
         };
         check_ctx(ctx)?;
-        RUNTIME.block_on(async {
+        RUNTIME.go_block_on(async {
             tokio::select! {
                 result = copy => result,
                 () = async { while check_ctx(ctx).is_ok() { tokio::time::sleep(Duration::from_millis(20)).await } } => check_ctx(ctx),
@@ -698,7 +699,7 @@ fn detect_bucket_region(
         }
         http.execute(request).await.map_err(|_| Error::other("HTTP request failed"))
     };
-    let response = RUNTIME.block_on(async {
+    let response = RUNTIME.go_block_on(async {
         tokio::pin!(head);
         loop {
             tokio::select! {
@@ -868,7 +869,7 @@ pub fn new_azure_blob_storage(ctx: &Context, az: &AzureBlobStorage, opts: &Optio
             }
             Ok(())
         };
-        RUNTIME.block_on(async {
+        RUNTIME.go_block_on(async {
             tokio::pin!(request);
             loop {
                 tokio::select! {

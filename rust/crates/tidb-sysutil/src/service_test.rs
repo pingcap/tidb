@@ -14,6 +14,7 @@
 
 //! Go `service_test.go`.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::time::Duration;
 
 use tidb_proto::diagnosticspb as pb;
@@ -25,7 +26,7 @@ use crate::DiagnosticsServer;
 fn test_rpc_server_info() {
     let s = serve(tempfile::tempdir().unwrap(), DiagnosticsServer::default());
     let address = format!("http://{}", s.address);
-    s.runtime.block_on(async move {
+    s.runtime.go_block_on(async move {
         // Set up a connection to the server.
         let mut client = pb::diagnostics_client::DiagnosticsClient::connect(address)
             .await

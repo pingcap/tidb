@@ -14,6 +14,7 @@
 
 //! Go `pkg/util/topsql/reporter/single_target.go`.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use tidb_goruntime::sync::Mutex;
@@ -124,7 +125,7 @@ impl SingleTargetDataSink {
             return;
         };
         let send_task_rx = Arc::new(tokio::sync::Mutex::new(send_task_rx));
-        runtime.block_on(async {
+        runtime.go_block_on(async {
             loop {
                 let (ds, rx) = (Arc::clone(&self), Arc::clone(&send_task_rx));
                 match tokio::spawn(async move { ds.run(&mut *rx.lock().await).await }).await {
@@ -444,7 +445,7 @@ mod tests {
         let received = Arc::clone(&agent.received);
         let (ready, address) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().go_block_on(async move {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 ready.send(listener.local_addr().unwrap()).unwrap();
                 tonic::transport::Server::builder()
@@ -501,7 +502,7 @@ mod tests {
         let agent = MockAgent::default();
         let (ready, address) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().go_block_on(async move {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 ready.send(listener.local_addr().unwrap()).unwrap();
                 tonic::transport::Server::builder()
@@ -520,7 +521,7 @@ mod tests {
                 data: Arc::new(ReportData::default()),
                 deadline: Instant::now() + Duration::from_secs(5),
             };
-            runtime.block_on(ds.do_send(&address, task));
+            runtime.go_block_on(ds.do_send(&address, task));
         };
         let panic_path = "github.com/pingcap/tidb/pkg/util/topsql/reporter/mockSingleTargetSendPanic";
         let failed_before = REPORT_ALL_DURATION_FAILED_HISTOGRAM.get_sample_count();

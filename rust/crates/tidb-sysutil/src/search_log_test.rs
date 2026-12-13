@@ -16,6 +16,7 @@
 
 extern crate test;
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -63,7 +64,7 @@ pub(crate) fn serve(tmp_dir: tempfile::TempDir, server: DiagnosticsServer) -> Se
         .build()
         .unwrap();
     let listener = runtime
-        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .go_block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .expect("cannot find available port");
     let address = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -109,7 +110,7 @@ impl SearchLogSuite {
     /// Streams one `SearchLog` request and gathers every message.
     fn search(&self, req: pb::SearchLogRequest) -> Vec<pb::LogMessage> {
         let address = format!("http://{}", self.address);
-        self.runtime.block_on(async move {
+        self.runtime.go_block_on(async move {
             let mut client = pb::diagnostics_client::DiagnosticsClient::connect(address)
                 .await
                 .unwrap();
@@ -849,7 +850,7 @@ fn search_log_errors_reach_the_client_as_unknown() {
             DiagnosticsServer::new(log_file),
         );
         let address = format!("http://{}", s.address);
-        let status = s.runtime.block_on(async move {
+        let status = s.runtime.go_block_on(async move {
             let mut client = pb::diagnostics_client::DiagnosticsClient::connect(address)
                 .await
                 .unwrap();

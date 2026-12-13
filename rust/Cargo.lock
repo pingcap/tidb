@@ -11766,6 +11766,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-failpoint",
  "tidb-gocontext",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-oss-sdk",
  "tidb-stringutil",
@@ -16185,10 +16186,10 @@ dependencies = [
 name = "tidb-stats-handle-usage-collector"
 version = "0.0.0"
 dependencies = [
- "crossbeam-channel",
  "tidb-dev-unify",
  "tidb-goruntime",
  "tidb-jemalloc",
+ "tokio",
 ]
 
 [[package]]

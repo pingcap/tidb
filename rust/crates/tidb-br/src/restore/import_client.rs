@@ -18,6 +18,7 @@
 //! The KV-file apply, clear and batch-download RPCs serve log and compacted
 //! restore and are not ported.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -198,7 +199,7 @@ impl ImportClient {
             .keep_alive_timeout(self.keepalive.timeout)
             .connect_timeout(GRPC_BACKOFF_MAX_DELAY * 10);
         self.runtime
-            .block_on(endpoint.connect())
+            .go_block_on(endpoint.connect())
             .map_err(|e| errors::errorf(e.to_string()))
     }
 
@@ -235,7 +236,7 @@ impl ImportClient {
     {
         let cli = self.cached_connection_from(ctx, store_id, ingest)?;
         let done = ctx.done();
-        let res = self.runtime.block_on(async move {
+        let res = self.runtime.go_block_on(async move {
             let rpc = f(cli);
             tokio::select! {
                 r = rpc => Some(r.map(tonic::Response::into_inner).map_err(errors::grpc)),

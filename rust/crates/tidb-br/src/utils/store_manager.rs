@@ -17,6 +17,7 @@
 //! by the log backup and restore importers) comes with the code that uses
 //! it.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -139,7 +140,7 @@ impl StoreManager {
             .keep_alive_timeout(self.keepalive.timeout);
         let timeout = self.get_dial_timeout();
         self.runtime
-            .block_on(async move { tokio::time::timeout(timeout, endpoint.connect()).await })
+            .go_block_on(async move { tokio::time::timeout(timeout, endpoint.connect()).await })
             .map_err(|_| wrap("context deadline exceeded".into()))?
             .map_err(|e| wrap(e.to_string()))
     }

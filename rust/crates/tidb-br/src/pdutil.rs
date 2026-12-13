@@ -26,6 +26,7 @@
 //! `pauseSchedulerByKeyRangeWithTTL`, over the PD HTTP calls it makes
 //! ([`LabelRuleClient`]).
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -195,7 +196,7 @@ impl PdController {
             PD_REQUEST_RETRY_TIME * second,
         ));
         let http = pd_http.clone();
-        let version_str = runtime.block_on(async move { http.get_pd_version().await }).map_err(pd_err)?;
+        let version_str = runtime.go_block_on(async move { http.get_pd_version().await }).map_err(pd_err)?;
         Ok(Self::with_pd_client(pd_client, pd_http, parse_version(&version_str), runtime))
     }
 
@@ -211,7 +212,7 @@ impl PdController {
     }
 
     fn block_on<F: std::future::Future>(&self, f: F) -> F::Output {
-        self.runtime.block_on(f)
+        self.runtime.go_block_on(f)
     }
 
     /// Go `isPauseConfigEnabled`.

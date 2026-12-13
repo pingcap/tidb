@@ -11,6 +11,7 @@ description = "Go metering_sdk configuration, providers and metering writer used
 workspace = true
 
 [dependencies]
+tidb-goruntime = { path = "../tidb-goruntime" }
 reqsign = { version = "0.16.5", default-features = false, features = ["services-azblob"] }
 tidb-azure-sdk = { path = "../tidb-azure-sdk" }
 tidb-aws-sdk = { path = "../tidb-aws-sdk" }

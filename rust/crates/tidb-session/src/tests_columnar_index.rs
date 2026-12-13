@@ -132,6 +132,13 @@ fn index_names(session: &mut Session, table: &str) -> Vec<String> {
 }
 
 /// Go `TestAddVectorIndexSimple` (`pkg/ddl/index_modify_test.go`).
+///
+/// Like [`add_columnar_index_simple_like_go`], Go's test races
+/// `PollTiFlashRoutine`'s `update tiflash replica status` job: landing under
+/// a DDL statement that fails its precheck, it turns the statement's error
+/// into 8028 (`DDLExec.toErr` checks with no related tables, so any newer
+/// schema version fails; 9 of 192 runs under load). The port waits for that
+/// job after each `set tiflash replica`.
 #[test]
 fn add_vector_index_simple_like_go() {
     let mut session = mock_tiflash_session();
@@ -155,6 +162,7 @@ fn add_vector_index_simple_like_go() {
         "columnar replica must exist",
     );
     exec(session, "alter table t set tiflash replica 2 location labels 'a','b';");
+    wait_tiflash_replica_status_updated(session);
     assert_eq!(
         error_of(session, "alter table t add key idx(a) USING HNSW;"),
         (8200, "'USING HNSW' can be only used for VECTOR INDEX".to_owned())
@@ -217,6 +225,7 @@ fn add_vector_index_simple_like_go() {
     exec(session, "drop table if exists t;");
     exec(session, "create table t (a int, b vector(3));");
     exec(session, "alter table t set tiflash replica 2 location labels 'a','b';");
+    wait_tiflash_replica_status_updated(session);
     exec(session, "insert into t values (1, '[1,2.1,3.3]');");
     assert!(index_names(session, "t").is_empty());
     exec(

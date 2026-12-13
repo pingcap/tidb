@@ -15,6 +15,7 @@
 //! Go `br/pkg/restore/import_mode_switcher.go`: TiKV's import mode during
 //! an offline restore, and the schedulers paused around it.
 
+use tidb_goruntime::proc::GoBlockOn as _;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
@@ -87,7 +88,7 @@ impl ImportModeSwitcher {
                 let endpoint = tidb_pd_client::secure_endpoint(&store.address, &security)
                     .map_err(|e| errors::errorf(e.to_string()))?
                     .connect_timeout(Duration::from_secs(5));
-                runtime.block_on(async move {
+                runtime.go_block_on(async move {
                     let channel = endpoint
                         .connect()
                         .await

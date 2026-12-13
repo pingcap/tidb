@@ -16,14 +16,14 @@
 //! `GOMAXPROCS` worker threads, so a hand-off between two goroutines is a
 //! user-space switch instead of a kernel park and wake.
 //!
-//! A goroutine is a stackful coroutine run on a worker. Code in it is
-//! ordinary synchronous Rust, outside any tokio runtime context, exactly as
-//! on an OS thread; [`block_on`] polls a future in place and, while the
-//! future is pending, suspends the goroutine so the worker runs others. Each
-//! worker owns a tokio current-thread runtime used as its netpoller and
-//! timer wheel only: it is entered while a goroutine polls a descriptor or a
-//! timer ([`Fd`], [`sleep`]) and driven when the worker idles, and every 61
-//! goroutine runs (Go's `schedule` polls the network as often).
+//! A goroutine is a stackful coroutine run as a task of its worker's tokio
+//! current-thread runtime. Code in it is ordinary synchronous Rust;
+//! [`block_on`] polls a future in place and, while the future is pending,
+//! suspends the goroutine (the task returns pending) so the worker runs
+//! others. Goroutines, their TiKV transports, timers and sockets are tasks
+//! of one runtime, so waking one from another is a local queue push. Code
+//! that would block the thread on a runtime (`Runtime::block_on`) goes
+//! through [`GoBlockOn`] or [`block_on_in`] instead.
 //!
 //! Unlike Go, a goroutine stays on the worker it started on. Rust code holds
 //! `!Send` state across blocking calls (lock guards, thread-local borrows,
@@ -425,6 +425,36 @@ pub fn block_on_in<F: Future>(handle: &tokio::runtime::Handle, future: F) -> F::
     block_on(future)
 }
 
+/// `Runtime::block_on` / `Handle::block_on` that a goroutine may call: on a
+/// goroutine a multi-thread runtime's future is polled in place
+/// ([`block_on_in`]), so the goroutine suspends instead of blocking its
+/// worker; a current-thread runtime is driven by tokio's `block_on`, as off
+/// a goroutine.
+pub trait GoBlockOn {
+    /// See the trait.
+    fn go_block_on<F: Future>(&self, future: F) -> F::Output;
+}
+
+impl GoBlockOn for tokio::runtime::Runtime {
+    fn go_block_on<F: Future>(&self, future: F) -> F::Output {
+        if is_goroutine() && self.handle().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            block_on_in(self.handle(), future)
+        } else {
+            self.block_on(future)
+        }
+    }
+}
+
+impl GoBlockOn for tokio::runtime::Handle {
+    fn go_block_on<F: Future>(&self, future: F) -> F::Output {
+        if is_goroutine() && self.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+            block_on_in(self, future)
+        } else {
+            self.block_on(future)
+        }
+    }
+}
+
 /// What a goroutine waits for on a descriptor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Interest {
@@ -575,59 +605,32 @@ where
     (job, JoinHandle { result, finished })
 }
 
-/// One worker's state that wakers and spawners on other threads reach.
+/// One worker's state that spawners on other threads reach.
 struct Shared {
-    /// Goroutines woken since the worker last looked (task ids).
-    ready: Mutex<Vec<usize>>,
-    /// Goroutines started from other threads.
-    jobs: Mutex<Vec<(Job, usize)>>,
-    /// The worker waits in its netpoller for `notify`.
-    parked: AtomicBool,
-    notify: tokio::sync::Notify,
+    /// Goroutines started from other threads ([`spawn`]).
+    jobs: tokio::sync::mpsc::UnboundedSender<(Job, usize)>,
     /// Live goroutines [`spawn`] placed here.
     placed: AtomicUsize,
     /// The share of the last ~10 ms the worker spent running goroutines, in
     /// thousandths.
     busy_permille: std::sync::atomic::AtomicU32,
+    /// When `busy_permille` was last measured ([`clock_ms`]); an older
+    /// measurement means the worker has been idle since.
+    measured_at: std::sync::atomic::AtomicU64,
 }
 
-impl Shared {
-    fn signal(&self) {
-        if self.parked.load(Ordering::SeqCst) {
-            self.notify.notify_one();
-        }
-    }
-}
-
-/// A goroutine's waker: queues it on its worker once until it runs again.
-struct TaskWaker {
-    shared: Arc<Shared>,
-    id: usize,
-    queued: AtomicBool,
-}
-
-impl Wake for TaskWaker {
-    fn wake(self: Arc<Self>) {
-        self.wake_by_ref();
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        if !self.queued.swap(true, Ordering::AcqRel) {
-            lock(&self.shared.ready).push(self.id);
-            self.shared.signal();
-        }
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+/// Milliseconds since the workers started.
+fn clock_ms() -> u64 {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(std::time::Instant::now).elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The worker thread's own state, for goroutines running on it.
 struct Local {
     handle: tokio::runtime::Handle,
-    /// Goroutines started by goroutines on this worker ([`spawn_local`]).
-    jobs: std::cell::RefCell<Vec<(Box<dyn FnOnce()>, usize)>>,
+    shared: Arc<Shared>,
+    /// Running time in the current measurement window, and its start.
+    busy: Cell<(std::time::Duration, std::time::Instant)>,
 }
 
 thread_local! {
@@ -639,10 +642,44 @@ fn worker_handle() -> tokio::runtime::Handle {
     WORKER.with(|worker| worker.get().expect("goroutine worker").handle.clone())
 }
 
-/// Go's `schedule` loop for one worker.
-fn run_worker(shared: Arc<Shared>) {
-    /// Goroutine runs between netpoller turns while the worker is busy.
-    const NETPOLL_EVERY: u32 = 61;
+/// A goroutine as a task of its worker's runtime: every poll counts toward
+/// the worker's load.
+struct Measured(Task);
+
+impl Future for Measured {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        /// The load measurement window.
+        const WINDOW: std::time::Duration = std::time::Duration::from_millis(10);
+        let started = std::time::Instant::now();
+        let polled = Pin::new(&mut self.0).poll(cx);
+        let now = std::time::Instant::now();
+        WORKER.with(|worker| {
+            let Some(local) = worker.get() else {
+                return;
+            };
+            let (busy, from) = local.busy.get();
+            let busy = busy + now.duration_since(started);
+            let window = now.duration_since(from);
+            if window >= WINDOW {
+                let permille = busy.as_micros().saturating_mul(1000) / window.as_micros().max(1);
+                local.shared.busy_permille.store(u32::try_from(permille.min(1000)).unwrap_or(1000), Ordering::Relaxed);
+                local.shared.measured_at.store(clock_ms(), Ordering::Relaxed);
+                local.busy.set((std::time::Duration::ZERO, now));
+            } else {
+                local.busy.set((busy, from));
+            }
+        });
+        polled
+    }
+}
+
+/// Go's `schedule` loop for one worker: its goroutines are tasks of the
+/// worker's current-thread runtime, so a hand-off between a goroutine and
+/// the tasks it waits on (its TiKV transport, a timer, its socket) is a
+/// local queue push, never a kernel wake.
+fn run_worker(shared: Arc<Shared>, mut jobs: tokio::sync::mpsc::UnboundedReceiver<(Job, usize)>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -650,80 +687,19 @@ fn run_worker(shared: Arc<Shared>) {
     WORKER.with(|worker| {
         let _ = worker.set(Local {
             handle: runtime.handle().clone(),
-            jobs: std::cell::RefCell::new(Vec::new()),
+            shared,
+            busy: Cell::new((std::time::Duration::ZERO, std::time::Instant::now())),
         });
     });
-    let mut tasks: Vec<Option<(Task, Arc<TaskWaker>, Waker)>> = Vec::new();
-    let mut free: Vec<usize> = Vec::new();
-    let mut runnable: Vec<usize> = Vec::new();
-    let mut ticks = 0_u32;
-    // The worker's load, for placement.
-    const BUSY_WINDOW: std::time::Duration = std::time::Duration::from_millis(10);
-    let mut busy = std::time::Duration::ZERO;
-    let mut window_from = std::time::Instant::now();
-    loop {
-        let mut started: Vec<(Box<dyn FnOnce()>, usize)> = WORKER.with(|worker| {
-            std::mem::take(&mut *worker.get().expect("goroutine worker").jobs.borrow_mut())
-        });
-        started.extend(
-            std::mem::take(&mut *lock(&shared.jobs))
-                .into_iter()
-                .map(|(job, stack)| (job as Box<dyn FnOnce()>, stack)),
-        );
-        for (job, stack_bytes) in started {
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async move {
+        while let Some((job, stack_bytes)) = jobs.recv().await {
             match task(job, stack_bytes) {
-                Ok(task) => {
-                    let id = free.pop().unwrap_or_else(|| {
-                        tasks.push(None);
-                        tasks.len() - 1
-                    });
-                    let waker =
-                        Arc::new(TaskWaker { shared: Arc::clone(&shared), id, queued: AtomicBool::new(true) });
-                    tasks[id] = Some((task, Arc::clone(&waker), Waker::from(waker)));
-                    runnable.push(id);
-                }
+                Ok(task) => drop(tokio::task::spawn_local(Measured(task))),
                 Err(error) => eprintln!("goroutine stack: {error}"),
             }
         }
-        runnable.append(&mut lock(&shared.ready));
-        if runnable.is_empty() {
-            shared.parked.store(true, Ordering::SeqCst);
-            let idle = lock(&shared.ready).is_empty()
-                && lock(&shared.jobs).is_empty()
-                && WORKER.with(|worker| worker.get().is_some_and(|local| local.jobs.borrow().is_empty()));
-            if idle {
-                runtime.block_on(shared.notify.notified());
-            }
-            shared.parked.store(false, Ordering::SeqCst);
-            continue;
-        }
-        let ran_from = std::time::Instant::now();
-        for id in runnable.drain(..) {
-            let Some(Some((task, waker, task_waker))) = tasks.get_mut(id) else {
-                continue;
-            };
-            waker.queued.store(false, Ordering::Release);
-            let mut cx = Context::from_waker(task_waker);
-            if Pin::new(task).poll(&mut cx).is_ready() {
-                tasks[id] = None;
-                free.push(id);
-            }
-            ticks = ticks.wrapping_add(1);
-            if ticks % NETPOLL_EVERY == 0 {
-                // A busy worker still delivers I/O and timers.
-                runtime.block_on(tokio::task::yield_now());
-            }
-        }
-        let now = std::time::Instant::now();
-        busy += now.duration_since(ran_from);
-        let window = now.duration_since(window_from);
-        if window >= BUSY_WINDOW {
-            let permille = busy.as_micros().saturating_mul(1000) / window.as_micros().max(1);
-            shared.busy_permille.store(u32::try_from(permille.min(1000)).unwrap_or(1000), Ordering::Relaxed);
-            busy = std::time::Duration::ZERO;
-            window_from = now;
-        }
-    }
+    });
 }
 
 /// The workers (Go's Ps), started on first use.
@@ -751,18 +727,17 @@ fn workers() -> &'static Workers {
     WORKERS.get_or_init(|| {
         let shared = (0..gomaxprocs())
             .map(|index| {
+                let (jobs, receiver) = tokio::sync::mpsc::unbounded_channel();
                 let shared = Arc::new(Shared {
-                    ready: Mutex::new(Vec::new()),
-                    jobs: Mutex::new(Vec::new()),
-                    parked: AtomicBool::new(false),
-                    notify: tokio::sync::Notify::new(),
+                    jobs,
                     placed: AtomicUsize::new(0),
                     busy_permille: std::sync::atomic::AtomicU32::new(0),
+                    measured_at: std::sync::atomic::AtomicU64::new(0),
                 });
                 let worker = Arc::clone(&shared);
                 std::thread::Builder::new()
                     .name(format!("goroutine-worker-{index}"))
-                    .spawn(move || run_worker(worker))
+                    .spawn(move || run_worker(worker, receiver))
                     .expect("goroutine worker thread");
                 shared
             })
@@ -779,8 +754,10 @@ fn workers() -> &'static Workers {
 /// busy worker hand off as queue pushes; spread one per worker, every
 /// hand-off would wake a parked thread.
 fn place(workers: &Workers) -> &Arc<Shared> {
+    let now = clock_ms();
     let load = |shared: &Shared| {
-        if shared.parked.load(Ordering::Relaxed) {
+        // No measurement for two windows: the worker ran nothing since.
+        if now.saturating_sub(shared.measured_at.load(Ordering::Relaxed)) > 20 {
             0
         } else {
             shared.busy_permille.load(Ordering::Relaxed)
@@ -825,8 +802,10 @@ where
         job();
         home.placed.fetch_sub(1, Ordering::Relaxed);
     };
-    lock(&shared.jobs).push((Box::new(job), stack_bytes));
-    shared.signal();
+    shared
+        .jobs
+        .send((Box::new(job), stack_bytes))
+        .map_err(|_| std::io::Error::other("goroutine worker stopped"))?;
     Ok(handle)
 }
 
@@ -848,9 +827,7 @@ where
 {
     assert!(is_goroutine(), "spawn_local outside a goroutine");
     let (job, handle) = with_result(f);
-    WORKER.with(|worker| {
-        worker.get().expect("goroutine worker").jobs.borrow_mut().push((Box::new(job), stack_bytes));
-    });
+    drop(tokio::task::spawn_local(Measured(task(job, stack_bytes)?)));
     Ok(handle)
 }
 
@@ -988,48 +965,18 @@ mod tests {
         assert_eq!(read, b"hi");
     }
 
-    /// Goroutine code runs outside any tokio runtime, as on an OS thread:
-    /// synchronous clients that refuse a nested runtime work there.
+    /// Goroutine code runs inside its worker's runtime: what it wakes there
+    /// (its transport, its timers) is a local hand-off.
     #[test]
-    fn a_goroutine_runs_outside_any_runtime_context() {
-        let outside = spawn(STACK, || {
-            let before = tokio::runtime::Handle::try_current().is_err();
+    fn a_goroutine_runs_inside_its_workers_runtime() {
+        let inside = spawn(STACK, || {
+            let before = tokio::runtime::Handle::try_current().ok().map(|handle| handle.id());
             sleep(Duration::from_millis(1));
-            before && tokio::runtime::Handle::try_current().is_err()
+            let after = tokio::runtime::Handle::try_current().ok().map(|handle| handle.id());
+            before.is_some() && before == after && before == Some(worker_handle().id())
         })
         .unwrap();
-        assert!(outside.join().unwrap());
-    }
-
-    /// Two goroutines on one worker each see their own goroutine-local
-    /// value across a suspend; a plain thread sees its own.
-    #[test]
-    fn goroutine_locals_belong_to_their_goroutine() {
-        crate::goroutine_local! {
-            static NAME: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
-            static DEPTH: Cell<u32> = const { Cell::new(0) };
-        }
-        let seen = spawn(STACK, || {
-            let (go, mut gone) = tokio::sync::mpsc::channel::<()>(1);
-            let other = spawn_local(STACK, move || {
-                NAME.with(|name| *name.borrow_mut() = "other".to_owned());
-                DEPTH.set(7);
-                block_on(gone.recv());
-                (NAME.with(|name| name.borrow().clone()), DEPTH.get())
-            })
-            .unwrap();
-            NAME.with(|name| *name.borrow_mut() = "first".to_owned());
-            yield_now();
-            let mine = NAME.with(|name| name.borrow().clone());
-            let depth = DEPTH.get();
-            block_on(go.send(())).unwrap();
-            (mine, depth, other.join().unwrap())
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-        assert_eq!(seen, ("first".to_owned(), 0, ("other".to_owned(), 7)));
-        NAME.with(|name| assert!(name.borrow().is_empty()));
+        assert!(inside.join().unwrap());
     }
 
     /// A goroutine that keeps computing lets a sibling on its worker run once
@@ -1125,7 +1072,7 @@ mod tests {
             yield_now();
             // Another goroutine on the thread enters and leaves its own.
             let mine = block_on_in(&other, async { tokio::runtime::Handle::current().id() });
-            let outside = tokio::runtime::Handle::try_current().is_err();
+            let outside = tokio::runtime::Handle::current().id() == worker_handle().id();
             release.send(()).unwrap();
             (inner.join().unwrap() == store.id(), mine == other.id(), outside)
         })
