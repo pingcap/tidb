@@ -746,17 +746,20 @@ struct Parked<F> {
     future: Pin<Box<F>>,
     parking: Arc<Parking>,
     waker: Waker,
+    /// The root waker last published to [`Parking::root`]: the worker
+    /// compares against its own copy, so the shared slot, which wakers on
+    /// other threads lock, is locked only when the waker changes.
+    published: Option<Waker>,
 }
 
 impl<F: Future> Future for Parked<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        {
-            let mut root = self.parking.root.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if !root.as_ref().is_some_and(|root| root.will_wake(cx.waker())) {
-                *root = Some(cx.waker().clone());
-            }
+        if !self.published.as_ref().is_some_and(|published| published.will_wake(cx.waker())) {
+            let waker = cx.waker().clone();
+            *self.parking.root.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker.clone());
+            self.published = Some(waker);
         }
         // Cleared before polling: a wake from here on is seen by the next
         // `before_park`.
@@ -788,7 +791,7 @@ fn parked_runtime() -> (tokio::runtime::Runtime, Arc<Parking>) {
 fn run_parked<F: Future>(runtime: &tokio::runtime::Runtime, parking: Arc<Parking>, future: F) -> F::Output {
     let local = tokio::task::LocalSet::new();
     let waker = Waker::from(Arc::clone(&parking));
-    runtime.block_on(Parked { future: Box::pin(local.run_until(future)), parking, waker })
+    runtime.block_on(Parked { future: Box::pin(local.run_until(future)), parking, waker, published: None })
 }
 
 fn run_worker(shared: Arc<Shared>, mut jobs: tokio::sync::mpsc::UnboundedReceiver<(Job, usize)>) {
