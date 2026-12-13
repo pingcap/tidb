@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::prelude::*;
 use tokio::sync::{Mutex, Semaphore};
-use tokio::task::JoinSet;
+use crate::go::GoSet;
 use tokio::time::sleep;
 
 use crate::async_util::Cancellation;
@@ -947,14 +947,14 @@ pub(crate) async fn invalidate_connection_for_error<PdC: PdClient>(
 /// Await every task in `join_set`, reassembling the results in spawn order.
 ///
 /// Contract: on any join failure (a panicked or cancelled task) the remaining tasks
-/// are aborted via [`JoinSet::shutdown`] before the error is returned — an error from
+/// are aborted via [`GoSet::shutdown`] before the error is returned — an error from
 /// the surrounding handler therefore means *no further effects from this call*. The
 /// previous `try_join_all`-over-`JoinHandle`s code instead **detached** in-flight
 /// tasks on early return, which let them race on after the caller had already
 /// observed the failure and panicked the runtime's timer driver when a short-lived
 /// runtime shut down underneath them (#534).
 async fn collect_join_set_results<T>(
-    mut join_set: JoinSet<(usize, T)>,
+    mut join_set: GoSet<(usize, T)>,
     task_count: usize,
     _handler_name: &str,
 ) -> Result<Vec<T>>
@@ -967,7 +967,7 @@ where
             Ok((idx, val)) => results[idx] = Some(val),
             Err(e) => {
                 join_set.shutdown().await;
-                return Err(Error::JoinError(e));
+                return Err(e);
             }
         }
     }
@@ -1647,7 +1647,7 @@ where
         };
         let (forked_backoff, cancel) = backoff.fork();
         let mut forked_backoff = Some(forked_backoff);
-        let mut join_set = JoinSet::new();
+        let mut join_set = GoSet::new();
         for (idx, shard) in shards.into_iter().enumerate() {
             let (shard, region) = shard.expect("all shard lookups were validated before fanout");
             let mut clone = current_plan.clone_then_apply_shard(shard);
@@ -1708,10 +1708,7 @@ where
         let mut selected_error_is_assertion = false;
         let mut last_forked = None;
         while let Some(joined) = join_set.join_next().await {
-            let (index, (result, forked)) = match joined {
-                Ok(joined) => joined,
-                Err(error) => return Err(error.into()),
-            };
+            let (index, (result, forked)) = joined?;
             if let Some(error) = multi_region_shard_error(&result) {
                 if snapshot_waits_for_all_shards {
                     // client-go's synchronous and callback BatchGet fanout
@@ -3079,7 +3076,7 @@ where
             stores.retain(|store| store.endpoint_type == crate::store::EndpointType::TiKv);
         }
         let stores_len = stores.len();
-        let mut join_set = JoinSet::new();
+        let mut join_set = GoSet::new();
         for (idx, store) in stores.into_iter().enumerate() {
             let mut clone = self.inner.clone();
             clone.apply_store(&store);
@@ -3196,7 +3193,7 @@ impl<P: Plan + StoreRequest, PdC: PdClient> Plan for BroadcastTiKvStores<P, PdC>
             BROADCAST_MAX_CONCURRENCY.min(stores.len()).max(1),
         ));
         let stores_len = stores.len();
-        let mut join_set = JoinSet::new();
+        let mut join_set = GoSet::new();
         for (idx, store) in stores.into_iter().enumerate() {
             let mut plan = self.inner.clone();
             plan.apply_store(&store);
@@ -7146,7 +7143,7 @@ mod test {
 
     #[tokio::test]
     async fn test_join_set_results_keep_spawn_order() {
-        let mut join_set = JoinSet::new();
+        let mut join_set = GoSet::new();
         for (idx, delay_ms) in [(0, 30), (1, 10), (2, 20)] {
             join_set.spawn(async move {
                 sleep(Duration::from_millis(delay_ms)).await;

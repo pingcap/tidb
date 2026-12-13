@@ -1,0 +1,198 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+//! client-go's goroutines on a request's path: the 2PC batch fan-out, the
+//! asynchronous secondary commit. Without an embedder they are tokio tasks
+//! on the current runtime. An embedder that runs its callers as stackful
+//! goroutines installs a [`Spawner`]: they then start as goroutines beside
+//! their caller, so a request, its fan-out and their responses stay on the
+//! caller's thread (Go starts a goroutine on its creator's P), and the locks
+//! the embedder's callbacks take park a goroutine, not a thread.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::OnceLock;
+use std::task::{Context, Poll};
+
+use futures::future::{AbortHandle, Abortable};
+use futures::stream::{FuturesUnordered, StreamExt};
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+
+use crate::{Error, Result};
+
+/// A goroutine's body.
+pub type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// How an embedder starts client-go's goroutines.
+#[derive(Clone, Copy)]
+pub struct Spawner {
+    /// Whether the current caller runs as one of the embedder's goroutines.
+    pub applies: fn() -> bool,
+    /// Starts `job` as a goroutine beside the caller.
+    pub spawn: fn(Job),
+}
+
+static SPAWNER: OnceLock<Spawner> = OnceLock::new();
+
+/// Installs the embedder's spawner; the first installation wins.
+pub fn set_spawner(spawner: Spawner) {
+    let _ = SPAWNER.set(spawner);
+}
+
+fn spawner() -> Option<&'static Spawner> {
+    SPAWNER.get().filter(|spawner| (spawner.applies)())
+}
+
+/// Go `go f()` for a goroutine nobody waits for.
+pub(crate) fn go_detached<F>(future: F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    match spawner() {
+        Some(spawner) => (spawner.spawn)(Box::pin(future)),
+        None => drop(tokio::spawn(future)),
+    }
+}
+
+/// A goroutine's result: the goroutine ended without one when it panicked.
+struct Goroutine<T> {
+    result: oneshot::Receiver<T>,
+    abort: AbortHandle,
+}
+
+impl<T> Future for Goroutine<T> {
+    type Output = Option<T>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+        Pin::new(&mut self.result).poll(cx).map(std::result::Result::ok)
+    }
+}
+
+/// Goroutines whose results a caller collects, aborted when it drops them
+/// (tokio's `JoinSet`, the shape client-go's `errgroup`-like fan-outs
+/// take here).
+pub(crate) enum GoSet<T> {
+    Tokio(JoinSet<T>),
+    Go(FuturesUnordered<Goroutine<T>>),
+}
+
+impl<T: Send + 'static> GoSet<T> {
+    /// A set whose goroutines start the way the current caller's would.
+    pub(crate) fn new() -> Self {
+        match spawner() {
+            Some(_) => GoSet::Go(FuturesUnordered::new()),
+            None => GoSet::Tokio(JoinSet::new()),
+        }
+    }
+
+    pub(crate) fn spawn<F>(&mut self, future: F)
+    where
+        F: Future<Output = T> + Send + 'static,
+    {
+        match self {
+            GoSet::Tokio(set) => drop(set.spawn(future)),
+            GoSet::Go(set) => {
+                let spawner = SPAWNER.get().expect("a Go set has a spawner");
+                let (sender, result) = oneshot::channel();
+                let (abort, registration) = AbortHandle::new_pair();
+                (spawner.spawn)(Box::pin(async move {
+                    if let Ok(value) = Abortable::new(future, registration).await {
+                        let _ = sender.send(value);
+                    }
+                }));
+                set.push(Goroutine { result, abort });
+            }
+        }
+    }
+
+    /// The next goroutine's result; an error when one panicked.
+    pub(crate) async fn join_next(&mut self) -> Option<Result<T>> {
+        match self {
+            GoSet::Tokio(set) => set.join_next().await.map(|joined| joined.map_err(Error::JoinError)),
+            GoSet::Go(set) => set.next().await.map(|joined| {
+                joined.ok_or_else(|| Error::StringError("client goroutine panicked".to_owned()))
+            }),
+        }
+    }
+
+    /// Aborts the goroutines still running and waits for the tokio ones.
+    pub(crate) async fn shutdown(&mut self) {
+        match self {
+            GoSet::Tokio(set) => set.shutdown().await,
+            GoSet::Go(set) => {
+                for goroutine in set.iter() {
+                    goroutine.abort.abort();
+                }
+                set.clear();
+            }
+        }
+    }
+}
+
+impl<T> Drop for GoSet<T> {
+    fn drop(&mut self) {
+        if let GoSet::Go(set) = self {
+            for goroutine in set.iter() {
+                goroutine.abort.abort();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    static SPAWNED: AtomicUsize = AtomicUsize::new(0);
+
+    fn install() {
+        set_spawner(Spawner {
+            applies: || true,
+            spawn: |job| {
+                SPAWNED.fetch_add(1, Ordering::SeqCst);
+                drop(tokio::spawn(job));
+            },
+        });
+    }
+
+    /// With a spawner, a fan-out's goroutines start through it and their
+    /// results come back; dropping the set aborts the ones still running.
+    /// (Installs the process-wide spawner: nextest runs it alone.)
+    #[tokio::test]
+    async fn a_go_set_starts_its_goroutines_through_the_spawner() {
+        install();
+        let before = SPAWNED.load(Ordering::SeqCst);
+        let mut set = GoSet::new();
+        for index in 0..3u64 {
+            set.spawn(async move {
+                tokio::time::sleep(Duration::from_millis(10 * (3 - index))).await;
+                index
+            });
+        }
+        let mut results = Vec::new();
+        while let Some(result) = set.join_next().await {
+            results.push(result.unwrap());
+        }
+        results.sort_unstable();
+        assert_eq!(results, [0, 1, 2]);
+        assert_eq!(SPAWNED.load(Ordering::SeqCst) - before, 3);
+
+        let finished = std::sync::Arc::new(AtomicUsize::new(0));
+        let mut set = GoSet::new();
+        let marker = std::sync::Arc::clone(&finished);
+        set.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            marker.fetch_add(1, Ordering::SeqCst);
+        });
+        drop(set);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(finished.load(Ordering::SeqCst), 0, "a dropped set's goroutine ran on");
+
+        let mut set = GoSet::<()>::new();
+        set.spawn(async { panic!("boom") });
+        assert!(set.join_next().await.unwrap().is_err());
+    }
+}

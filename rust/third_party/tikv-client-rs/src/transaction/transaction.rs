@@ -8097,7 +8097,7 @@ impl<PdC: PdClient> Committer<PdC> {
         let is_pessimistic = matches!(committer.options.kind, TransactionKind::Pessimistic(_));
         let is_one_pc = committer.options.try_one_pc;
         let cancellation = committer.lock_resolver_context.background_cancellation();
-        tokio::spawn(async move {
+        crate::go::go_detached(async move {
             match committer.rollback(prewritten, cancellation).await {
                 Err(error) => log::info!(
                     error:% = error,
@@ -8434,7 +8434,8 @@ impl<PdC: PdClient> Committer<PdC> {
         if let Some(pre) = &hooks.pre {
             pre();
         }
-        tokio::spawn(async move {
+        // client-go `go func() { ... commitSecondaries }`.
+        crate::go::go_detached(async move {
             let skip_async_commit = crate::util::eval_failpoint_async("asyncCommitDoNothing", |_| ()).await
                 .ok()
                 .flatten()

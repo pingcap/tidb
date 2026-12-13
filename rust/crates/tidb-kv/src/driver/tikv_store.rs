@@ -174,6 +174,10 @@ impl<PdC: PdClient> std::fmt::Debug for TikvStore<PdC> {
     }
 }
 
+/// A client goroutine's stack ([`tikv_client::go`]): its futures live on the
+/// heap; this is reserved address space, committed as touched.
+const CLIENT_GOROUTINE_STACK_BYTES: usize = 1024 * 1024;
+
 /// The process's runtime for client-rust stores, the stand-in for Go's one
 /// goroutine scheduler: one worker per `GOMAXPROCS`
 /// ([`crate::rpc::go_max_procs`]). It is never dropped, so a store or transaction
@@ -191,6 +195,23 @@ pub fn store_runtime() -> Result<Arc<tokio::runtime::Runtime>, String> {
                 run: |handle, future| tidb_goruntime::proc::block_on_in(handle, future),
             });
             tikv_client::connection_thread::set_local_reactor(tidb_goruntime::proc::worker_reactor);
+            // client-go's goroutines on a request's path (2PC batch fan-out,
+            // the asynchronous secondary commit) start as goroutines beside
+            // their caller (`proc::go`), entered into the store runtime as
+            // the caller is: their RPCs take the caller's worker transport
+            // and the session callbacks they run park a goroutine.
+            tikv_client::go::set_spawner(tikv_client::go::Spawner {
+                applies: tidb_goruntime::proc::is_goroutine,
+                spawn: |job| {
+                    let started = tidb_goruntime::proc::go(CLIENT_GOROUTINE_STACK_BYTES, move || match store_runtime() {
+                        Ok(runtime) => tidb_goruntime::proc::block_on_in(runtime.handle(), job),
+                        Err(_) => tidb_goruntime::proc::block_on(job),
+                    });
+                    if let Err(error) = started {
+                        panic!("start a client goroutine: {error}");
+                    }
+                },
+            });
             tikv_client::pd_home::set_home(pd_client_home);
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(crate::rpc::go_max_procs())

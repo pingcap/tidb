@@ -133,6 +133,7 @@ static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemall
 pub mod async_util;
 pub mod backoff;
 pub mod error;
+pub mod go;
 pub mod interceptor;
 #[doc(hidden)]
 pub mod intest;
