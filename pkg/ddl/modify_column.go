@@ -264,6 +264,9 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 			return rollbackModifyColumnJob(jobCtx, tblInfo, job, args.Column, oldCol)
 		case model.ModifyTypeReorg:
 			// For those column-type-change jobs which need reorg.
+			if tblInfo.ShadowReorg != nil || args.ShadowTableID != 0 {
+				return w.rollbackShadowModifyColumn(jobCtx, job, tblInfo, oldCol, args.ChangingColumn, args)
+			}
 			return rollbackModifyColumnJobWithReorg(jobCtx, tblInfo, job, oldCol, args)
 		case model.ModifyTypeIndexReorg:
 			// For those column-type-change jobs which reorg the index only.
@@ -349,6 +352,16 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		}
 		return w.doModifyColumnIndexReorg(
 			jobCtx, job, dbInfo, tblInfo, oldCol, args)
+	}
+
+	if canUseShadowFastReorg(job, tblInfo, oldCol) {
+		changingCol, err := getShadowChangingCol(args, tblInfo, oldCol)
+		if err != nil {
+			job.State = model.JobStateCancelled
+			return ver, errors.Trace(err)
+		}
+		return w.doModifyColumnShadowReorg(
+			jobCtx, job, dbInfo, tblInfo, changingCol, oldCol, args)
 	}
 
 	changingCol, err := getChangingCol(args, tblInfo, oldCol)

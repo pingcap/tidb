@@ -178,7 +178,7 @@ func expectedDeleteRangeCnt(ctx delRangeCntCtx, job *model.Job) (int, error) {
 			return 0, errors.Trace(err)
 		}
 		physicalCnt := max(len(args.PartitionIDs), 1)
-		return physicalCnt * ctx.deduplicateIdxCnt(args.IndexIDs), nil
+		return physicalCnt*ctx.deduplicateIdxCnt(args.IndexIDs) + len(args.OldPhysicalTableIDs), nil
 	case model.ActionMultiSchemaChange:
 		totalExpectedCnt := 0
 		for i, sub := range job.MultiSchemaInfo.SubJobs {

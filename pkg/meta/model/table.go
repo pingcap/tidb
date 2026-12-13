@@ -227,6 +227,9 @@ type TableInfo struct {
 	// TableSplitPolicy stores region split policy.
 	TableSplitPolicy *RegionSplitPolicy `json:"table_split_policy,omitempty"`
 
+	// ShadowReorg tracks an in-progress shadow-table Fast Ingest rewrite for MODIFY COLUMN.
+	ShadowReorg *ShadowReorgInfo `json:"shadow_reorg,omitempty"`
+
 	// Revision is per table schema's version, it will be increased when the schema changed.
 	Revision uint64 `json:"revision"`
 
@@ -323,6 +326,9 @@ func (t *TableInfo) Clone() *TableInfo {
 	}
 	if t.MaterializedView != nil {
 		nt.MaterializedView = t.MaterializedView.Clone()
+	}
+	if t.ShadowReorg != nil {
+		nt.ShadowReorg = t.ShadowReorg.Clone()
 	}
 	if t.MaterializedViewShadow != nil {
 		nt.MaterializedViewShadow = t.MaterializedViewShadow.Clone()
@@ -1720,5 +1726,32 @@ func NewTableAffinityInfoWithLevel(level string) (*TableAffinityInfo, error) {
 // Clone clones TableAffinityInfo
 func (t *TableAffinityInfo) Clone() *TableAffinityInfo {
 	cloned := *t
+	return &cloned
+}
+
+// ShadowReorgInfo tracks an active shadow-table Fast Ingest rewrite for MODIFY COLUMN.
+type ShadowReorgInfo struct {
+	// ShadowTableID is the newly allocated physical TableID that receives
+	// Fast Ingest row + index data before atomic cutover.
+	ShadowTableID int64 `json:"shadow_table_id,omitempty"`
+	// DeltaTableID is a lightweight table-ID prefix used as a concurrent DML
+	// changelog (handle markers) while Fast Ingest populates ShadowTableID.
+	DeltaTableID int64 `json:"delta_table_id,omitempty"`
+	// OldColID is the ID of the column being modified (preserved in the final schema).
+	OldColID int64 `json:"old_col_id,omitempty"`
+	// ChangingColID is the temporary column ID carrying the target FieldType during reorg.
+	ChangingColID int64 `json:"changing_col_id,omitempty"`
+	// State controls concurrent DML behavior:
+	//   StateWriteOnly / StateWriteReorganization: record touched handles in DeltaTableID.
+	//   StateDeleteReorganization: double-write final row + indexes to ShadowTableID.
+	State SchemaState `json:"state,omitempty"`
+}
+
+// Clone clones ShadowReorgInfo.
+func (s *ShadowReorgInfo) Clone() *ShadowReorgInfo {
+	if s == nil {
+		return nil
+	}
+	cloned := *s
 	return &cloned
 }

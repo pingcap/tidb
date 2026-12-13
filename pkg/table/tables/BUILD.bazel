@@ -9,6 +9,7 @@ go_library(
         "mutation_checker.go",
         "mview_log.go",
         "partition.go",
+        "shadow_reorg.go",
         "state_remote.go",
         "tables.go",
         "testutil.go",

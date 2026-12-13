@@ -449,6 +449,11 @@ func insertJobIntoDeleteRangeTable(ctx context.Context, wrapper DelRangeExecWrap
 		if err != nil {
 			return errors.Trace(err)
 		}
+		if len(args.OldPhysicalTableIDs) > 0 {
+			if err := doBatchDeleteTablesRange(ctx, wrapper, job.ID, args.OldPhysicalTableIDs, ea, "modify column shadow reorg"); err != nil {
+				return errors.Trace(err)
+			}
+		}
 		indexIDs, partitionIDs := args.IndexIDs, args.PartitionIDs
 		if len(indexIDs) == 0 {
 			return nil

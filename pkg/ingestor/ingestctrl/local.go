@@ -1475,6 +1475,16 @@ func (local *Ingestor) IngestExternalEngine(
 	e *globalsort.Engine,
 	regionSplitSize, regionSplitKeys int64,
 ) error {
+	return local.IngestEngine(ctx, e, regionSplitSize, regionSplitKeys)
+}
+
+// IngestEngine ingests any engineapi.Engine (e.g. external or sorted in-memory
+// engine) to TiKV via the configured ingest backend (tikv-worker or ImportSST).
+func (local *Ingestor) IngestEngine(
+	ctx context.Context,
+	e engineapi.Engine,
+	regionSplitSize, regionSplitKeys int64,
+) error {
 	regionSplitSize, regionSplitKeys = local.adjustRegionSplitSizeKeys(ctx, regionSplitSize, regionSplitKeys)
 	return local.ingestEngine(ctx, e, regionSplitSize, regionSplitKeys)
 }

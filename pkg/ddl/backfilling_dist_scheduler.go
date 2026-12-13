@@ -61,10 +61,12 @@ import (
 // LitBackfillScheduler wraps BaseScheduler.
 type LitBackfillScheduler struct {
 	*scheduler.BaseScheduler
-	d              *ddl
-	GlobalSort     bool
-	MergeTempIndex bool
-	nodeRes        *proto.NodeResource
+	d                  *ddl
+	GlobalSort         bool
+	MergeTempIndex     bool
+	ShadowModifyColumn bool
+	HasShadowIndices   bool
+	nodeRes            *proto.NodeResource
 }
 
 var _ scheduler.Extension = (*LitBackfillScheduler)(nil)
@@ -98,6 +100,8 @@ func (sch *LitBackfillScheduler) Init() (err error) {
 	}
 	sch.GlobalSort = len(taskMeta.CloudStorageURI) > 0
 	sch.MergeTempIndex = taskMeta.MergeTempIndex
+	sch.ShadowModifyColumn = taskMeta.ShadowModifyColumn
+	sch.HasShadowIndices = taskMeta.HasShadowIndices
 	sch.BaseScheduler.Extension = sch
 	return sch.BaseScheduler.Init()
 }
@@ -224,6 +228,12 @@ func (sch *LitBackfillScheduler) GetNextStep(task *proto.TaskBase) proto.Step {
 		}
 		return proto.BackfillStepReadIndex
 	case proto.BackfillStepReadIndex:
+		if sch.ShadowModifyColumn {
+			if sch.GlobalSort && sch.HasShadowIndices {
+				return proto.BackfillStepMergeSort
+			}
+			return proto.StepDone
+		}
 		if sch.GlobalSort {
 			return proto.BackfillStepMergeSort
 		}

@@ -552,6 +552,11 @@ func (t *TableCommon) updateRecord(sctx table.MutateContext, txn kv.Transaction,
 	}
 
 	memBuffer.Release(sh)
+	if t.meta.ShadowReorg != nil {
+		if err = t.syncShadowReorgPut(sctx, txn, h, newData); err != nil {
+			return err
+		}
+	}
 
 	if s, ok := sctx.GetStatisticsSupport(); ok {
 		s.UpdatePhysicalTableDelta(t.physicalTableID, 0, 1)
@@ -962,6 +967,11 @@ func (t *TableCommon) addRecord(sctx table.MutateContext, txn kv.Transaction, r 
 	}
 
 	memBuffer.Release(sh)
+	if t.meta.ShadowReorg != nil {
+		if err = t.syncShadowReorgPut(sctx, txn, recordID, r); err != nil {
+			return nil, err
+		}
+	}
 
 	if s, ok := sctx.GetStatisticsSupport(); ok {
 		s.UpdatePhysicalTableDelta(t.physicalTableID, 1, 1)
@@ -1233,6 +1243,11 @@ func (t *TableCommon) removeRecord(ctx table.MutateContext, txn kv.Transaction, 
 		}
 	}
 	memBuffer.Release(sh)
+	if t.meta.ShadowReorg != nil {
+		if err = t.syncShadowReorgDelete(ctx, txn, h); err != nil {
+			return err
+		}
+	}
 
 	if s, ok := ctx.GetStatisticsSupport(); ok {
 		s.UpdatePhysicalTableDelta(

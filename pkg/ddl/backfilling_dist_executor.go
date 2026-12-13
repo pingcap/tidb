@@ -33,6 +33,7 @@ import (
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
 	"github.com/pingcap/tidb/pkg/resourcegroup"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/table/tables"
 	"go.uber.org/zap"
 )
 
@@ -69,9 +70,11 @@ type BackfillTaskMeta struct {
 	// For now, only index type is supported.
 	EleTypeKey []byte `json:"ele_type_key"`
 
-	CloudStorageURI string `json:"cloud_storage_uri"`
-	EstimateRowSize int    `json:"estimate_row_size"`
-	MergeTempIndex  bool   `json:"merge_temp_index"`
+	CloudStorageURI    string `json:"cloud_storage_uri"`
+	EstimateRowSize    int    `json:"estimate_row_size"`
+	MergeTempIndex     bool   `json:"merge_temp_index"`
+	ShadowModifyColumn bool   `json:"shadow_modify_column,omitempty"`
+	HasShadowIndices   bool   `json:"has_shadow_indices,omitempty"`
 
 	Summary *BackfillTaskSummary `json:"summary,omitempty"`
 
@@ -163,6 +166,31 @@ func (s *backfillDistExecutor) newBackfillStepExecutor(
 		return nil, err
 	}
 	tbl := tblIface.(table.PhysicalTable)
+	cloudStorageURI := s.taskMeta.CloudStorageURI
+	estRowSize := s.taskMeta.EstimateRowSize
+
+	if s.taskMeta.ShadowModifyColumn {
+		switch stage {
+		case proto.BackfillStepReadIndex:
+			return newShadowModifyColumnStepExecutor(store, sessPool, jobMeta, tbl, cloudStorageURI)
+		case proto.BackfillStepMergeSort, proto.BackfillStepWriteAndIngest:
+			targetTbl, err := tables.BuildShadowTargetTable(tbl.Meta())
+			if err != nil {
+				return nil, errors.Trace(err)
+			}
+			shadowIdxs := shadowWritableIndices(targetTbl.Meta())
+			if stage == proto.BackfillStepMergeSort {
+				return newMergeSortExecutor(&s.task.TaskBase, store, jobMeta.ID, shadowIdxs, targetTbl, cloudStorageURI)
+			}
+			if len(cloudStorageURI) == 0 {
+				return nil, errors.Errorf("local import does not have write & ingest step")
+			}
+			return newCloudImportExecutor(jobMeta, store, shadowIdxs, targetTbl, cloudStorageURI)
+		default:
+			return nil, errors.Errorf("unknown shadow modify column step %d for job %d", stage, jobMeta.ID)
+		}
+	}
+
 	eleIDs := s.taskMeta.EleIDs
 	indexInfos := make([]*model.IndexInfo, 0, len(eleIDs))
 	for _, eid := range eleIDs {
@@ -177,8 +205,6 @@ func (s *backfillDistExecutor) newBackfillStepExecutor(
 		}
 		indexInfos = append(indexInfos, indexInfo)
 	}
-	cloudStorageURI := s.taskMeta.CloudStorageURI
-	estRowSize := s.taskMeta.EstimateRowSize
 
 	switch stage {
 	case proto.BackfillStepReadIndex:

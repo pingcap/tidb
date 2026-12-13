@@ -1970,6 +1970,10 @@ type ModifyColumnArgs struct {
 	IndexIDs     []int64 `json:"index_ids,omitempty"`
 	NewIndexIDs  []int64 `json:"new_index_ids,omitempty"`
 	PartitionIDs []int64 `json:"partition_ids,omitempty"`
+	// Shadow table Fast Ingest args.
+	ShadowTableID       int64   `json:"shadow_table_id,omitempty"`
+	DeltaTableID        int64   `json:"delta_table_id,omitempty"`
+	OldPhysicalTableIDs []int64 `json:"old_physical_table_ids,omitempty"`
 }
 
 func (a *ModifyColumnArgs) getArgsV1(*Job) []any {

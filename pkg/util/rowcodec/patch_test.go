@@ -188,6 +188,69 @@ func TestRowPatcherByteExactMatch(t *testing.T) {
 	}
 }
 
+func TestRowPatcherReplaceByteExactMatch(t *testing.T) {
+	loc := time.UTC
+	handle := kv.IntHandle(99)
+
+	baseColIDs := []int64{1, 3, 5, 10, 15}
+	baseVals := []types.Datum{
+		types.NewIntDatum(100),
+		types.NewDatum(nil),
+		types.NewStringDatum("hello-world-longer"),
+		types.NewDatum(nil),
+		types.NewFloat64Datum(3.14),
+	}
+
+	cases := []struct {
+		name      string
+		colIDs    []int64
+		vals      []types.Datum
+		replaceID int64
+		newVal    types.Datum
+		checksum  Checksum
+	}{
+		{"non_null_to_longer", baseColIDs, baseVals, 1, types.NewStringDatum("10000000000000"), RawChecksum{Handle: handle}},
+		{"non_null_to_shorter", baseColIDs, baseVals, 5, types.NewIntDatum(42), RawChecksum{Handle: handle}},
+		{"non_null_to_null", baseColIDs, baseVals, 5, types.NewDatum(nil), RawChecksum{Handle: handle}},
+		{"null_to_non_null", baseColIDs, baseVals, 3, types.NewStringDatum("was-null"), RawChecksum{Handle: handle}},
+		{"null_to_null", baseColIDs, baseVals, 10, types.NewDatum(nil), RawChecksum{Handle: handle}},
+		{"missing_col_insert", baseColIDs, baseVals, 7, types.NewStringDatum("inserted"), NoChecksum{}},
+		{"promote_small_to_large", baseColIDs, baseVals, 5, types.NewStringDatum(strings.Repeat("a", 70000)), RawChecksum{Handle: handle}},
+		{"large_replace_middle", []int64{1, 300, 400}, []types.Datum{types.NewIntDatum(1), types.NewStringDatum("abc"), types.NewDatum(nil)}, 300, types.NewIntDatum(999999), RawChecksum{Handle: handle}},
+	}
+
+	var enc Encoder
+	var patcher RowPatcher
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rawRow, err := enc.Encode(loc, tc.colIDs, tc.vals, tc.checksum, nil)
+			require.NoError(t, err)
+
+			fullIDs := append([]int64(nil), tc.colIDs...)
+			fullVals := append([]types.Datum(nil), tc.vals...)
+			found := false
+			for i, id := range fullIDs {
+				if id == tc.replaceID {
+					fullVals[i] = tc.newVal
+					found = true
+					break
+				}
+			}
+			if !found {
+				fullIDs = append(fullIDs, tc.replaceID)
+				fullVals = append(fullVals, tc.newVal)
+			}
+			expected, err := enc.Encode(loc, fullIDs, fullVals, tc.checksum, nil)
+			require.NoError(t, err)
+
+			require.NoError(t, patcher.Parse(rawRow))
+			patched, err := patcher.ReplaceCol(tc.replaceID, &tc.newVal, loc, tc.checksum, nil)
+			require.NoError(t, err)
+			require.Equal(t, expected, patched)
+		})
+	}
+}
+
 func BenchmarkRowPatcherVsFullReencode(b *testing.B) {
 	loc := time.UTC
 	handle := kv.IntHandle(12345)

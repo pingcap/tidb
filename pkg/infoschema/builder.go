@@ -632,6 +632,14 @@ func (b *Builder) getTableIDs(m meta.Reader, diff *model.SchemaDiff) (oldTableID
 		model.ActionRemovePartitioning, model.ActionMViewRefreshOutOfPlaceCutover:
 		oldTableID = diff.OldTableID
 		newTableID = diff.TableID
+	case model.ActionModifyColumn:
+		if diff.OldTableID != 0 && diff.OldTableID != diff.TableID {
+			oldTableID = diff.OldTableID
+			newTableID = diff.TableID
+		} else {
+			oldTableID = diff.TableID
+			newTableID = diff.TableID
+		}
 	default:
 		oldTableID = diff.TableID
 		newTableID = diff.TableID
