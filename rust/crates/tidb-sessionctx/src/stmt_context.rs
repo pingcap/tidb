@@ -823,7 +823,7 @@ impl CachedStmtCtx {
                     memory,
                     session,
                 );
-                return StmtContext(arc_data, target);
+                return StmtContext(arc_data, target, None);
             }
         }
 
@@ -865,7 +865,7 @@ impl CachedStmtCtx {
         if !matches!(statement_class, StatementClass::Select) {
             data.set_strict_sql_mode(strict_sql_mode);
         }
-        StmtContext(Arc::new(data), recycle_target)
+        StmtContext(Arc::new(data), recycle_target, None)
     }
 }
 
@@ -1044,8 +1044,13 @@ impl ReusableStmtCells {
     }
 }
 
+/// The statement's shared data, where it returns to the session's pool, and
+/// the session-owned publication cell for the plan-derived fields Go stores
+/// on `ProcessInfo`. The cell is the handle's, not the data's: the lazy plan
+/// sources the cell keeps hold a handle without it, so neither owns the other
+/// and leaving it out copies nothing.
 #[derive(Clone, Default)]
-pub struct StmtContext(Arc<StmtContextData>, RecycleTarget);
+pub struct StmtContext(Arc<StmtContextData>, RecycleTarget, Option<Arc<Mutex<ProcessPlanInfo>>>);
 
 impl Drop for StmtContext {
     fn drop(&mut self) {
@@ -2536,9 +2541,6 @@ pub struct StmtContextData {
     /// prepared-statement layer that reads it is outside the driver that
     /// knows.
     planned_apply: Arc<AtomicBool>,
-    /// The session-owned publication cell for the plan-derived fields Go
-    /// stores on `ProcessInfo` while building the ordinary executor.
-    process_plan_info: Option<Arc<Mutex<ProcessPlanInfo>>>,
     /// Whether the published process info renders `BriefBinaryPlan`. Go
     /// drops the plan detail for a binary-protocol EXECUTE (`executeStmtImpl`,
     /// `pkg/session/session.go`: "for exec-stmt on bin-protocol, ignore the
@@ -3029,7 +3031,6 @@ impl StmtContextData {
         self.hypo_indexes = None;
         self.hypo_tiflash_replicas = None;
         self.optimizer_cost_env = None;
-        self.process_plan_info = None;
         self.cached_plan_digest = None;
         self.statement_phase_observer = None;
         self.sql_cpu_usages = None;
@@ -3886,13 +3887,6 @@ context_configuration! {
     #[must_use]
     pub fn with_allow_write_row_id(mut self, allowed: bool) -> Self {
         self.allow_write_row_id = allowed;
-        self
-    }
-
-    /// Installs the current session's process-plan publication cell.
-    #[must_use]
-    pub fn with_process_plan_info_sink(mut self, sink: Arc<Mutex<ProcessPlanInfo>>) -> Self {
-        self.process_plan_info = Some(sink);
         self
     }
 
@@ -4895,7 +4889,6 @@ impl StmtContext {
             index_merge: true,
             no_index_merge_hint: false,
             planned_apply: session.planned_apply,
-            process_plan_info: None,
             publish_brief_binary_plan: true,
             in_execute: false,
             cached_plan_digest: None,
@@ -5036,6 +5029,7 @@ impl StmtContext {
                 session,
             )),
             RecycleTarget(None),
+            None,
         )
     }
 
@@ -6884,7 +6878,7 @@ impl StmtContext {
     /// Go `StmtCtx.IsDDLJobInQueue.Store(in_queue)`, which the process list
     /// shows the min-start-TS reporter.
     pub fn set_ddl_job_in_queue(&self, in_queue: bool) {
-        if let Some(sink) = &self.process_plan_info {
+        if let Some(sink) = &self.2 {
             sink.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_ddl_job_in_queue = in_queue;
@@ -6897,7 +6891,7 @@ impl StmtContext {
     /// `a.Plan` and `StmtCtx.RuntimeStatsColl`) of a statement that publishes
     /// no physical plan, such as ANALYZE.
     pub fn record_statement_ru_plan(&self, plan: tidb_stmtctx::StoredPlan, runtime_stats_coll: Option<tidb_stmtctx::StoredPlan>) {
-        if let Some(sink) = &self.process_plan_info {
+        if let Some(sink) = &self.2 {
             let mut cell = sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             cell.stmt_plan = Some(plan);
             cell.stmt_runtime_stats_coll = runtime_stats_coll;
@@ -6905,7 +6899,7 @@ impl StmtContext {
     }
 
     pub fn publish_process_plan_info(&self, mut plan: ProcessPlanInfo) {
-        if let Some(sink) = &self.process_plan_info {
+        if let Some(sink) = &self.2 {
             let mut cell = sink
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6937,7 +6931,7 @@ impl StmtContext {
     ) -> Option<(std::time::Instant, chrono::DateTime<chrono::Utc>)> {
         // Go `optimize` returns its plan here: `DurationOptimizer.Total`.
         self.phase_durations.finish_optimize();
-        if self.process_plan_info.is_none() {
+        if self.2.is_none() {
             return None;
         }
         if let Some(observer) = &self.statement_phase_observer {
@@ -6964,7 +6958,14 @@ impl StmtContext {
     /// two do not own each other.
     #[must_use]
     pub fn without_process_plan_info(mut self) -> Self {
-        self.process_plan_info = None;
+        self.2 = None;
+        self
+    }
+
+    /// Installs the current session's process-plan publication cell.
+    #[must_use]
+    pub fn with_process_plan_info_sink(mut self, sink: Arc<Mutex<ProcessPlanInfo>>) -> Self {
+        self.2 = Some(sink);
         self
     }
 
@@ -7004,7 +7005,7 @@ impl StmtContext {
     /// statement published it.
     #[must_use]
     pub fn stmt_plan(&self) -> Option<tidb_stmtctx::StoredPlan> {
-        self.process_plan_info
+        self.2
             .as_ref()?
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -9438,6 +9439,22 @@ mod tests {
         assert!(cell.lock().unwrap().is_ddl_job_in_queue);
         ctx.set_ddl_job_in_queue(false);
         assert!(!cell.lock().unwrap().is_ddl_job_in_queue);
+    }
+
+    /// The lazy plan sources a statement's process info keeps plan under the
+    /// statement's context without its sink, so the two do not own each
+    /// other. Leaving the sink out shares the statement's data rather than
+    /// copying it per statement, and the statement still publishes.
+    #[test]
+    fn a_context_without_its_process_info_sink_shares_the_statement_data() {
+        let cell = std::sync::Arc::new(tidb_goruntime::sync::Mutex::new(tidb_stmtctx::ProcessPlanInfo::default()));
+        let ctx = super::StmtContext::for_query().with_process_plan_info_sink(std::sync::Arc::clone(&cell));
+        let source = ctx.clone().without_process_plan_info();
+        assert!(Arc::ptr_eq(&ctx.0, &source.0), "the statement data was copied");
+        source.set_ddl_job_in_queue(true);
+        assert!(!cell.lock().unwrap().is_ddl_job_in_queue, "the source publishes nothing");
+        ctx.set_ddl_job_in_queue(true);
+        assert!(cell.lock().unwrap().is_ddl_job_in_queue);
     }
 
     /// Go `initStats`' `RecordUsedInfo` stores a source's table entry like
